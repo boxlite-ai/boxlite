@@ -29,6 +29,7 @@ describe('Domain acquisition authorization', () => {
   let jwks: Server
   let issuer: string
   let claim: jest.Mock
+  let bindApp: jest.Mock
   let readerPermissions: OrganizationResourcePermission[]
   const cache = new Map<string, string>()
   const keys = generateKeyPairSync('rsa', { modulusLength: 2048 })
@@ -88,16 +89,23 @@ describe('Domain acquisition authorization', () => {
     const config = { get: (key: string) => (key === 'proxy.apiKey' ? 'domain-proxy-key' : 30) }
     const apiKeys = {
       getApiKeyByValue: async (token: string) => {
-        if (!['domain-write-key', 'domain-read-key', 'domain-expired-key'].includes(token))
+        if (
+          !['domain-write-key', 'domain-read-key', 'domain-expired-key', 'app-write-key', 'app-scoped-key'].includes(
+            token,
+          )
+        )
           throw new UnauthorizedException()
         return {
           organizationId,
           userId: 'owner',
           name: token,
+          cloudAppId: token === 'app-scoped-key' ? 'shop' : null,
           permissions: [
-            token === 'domain-read-key'
-              ? OrganizationResourcePermission.READ_IMAGES
-              : OrganizationResourcePermission.WRITE_BOXES,
+            token.startsWith('app-')
+              ? OrganizationResourcePermission.WRITE_APPS
+              : token === 'domain-read-key'
+                ? OrganizationResourcePermission.READ_IMAGES
+                : OrganizationResourcePermission.WRITE_BOXES,
           ],
           expiresAt: token === 'domain-expired-key' ? new Date(0) : undefined,
         }
@@ -110,25 +118,49 @@ describe('Domain acquisition authorization', () => {
       organizationUserRepository: {
         findOne: async ({ where }: { where: { organizationId: string; userId: string } }) => {
           if (where.organizationId !== organizationId || where.userId === 'outsider') return null
+          const permissionsByUser: Record<string, OrganizationResourcePermission[]> = {
+            writer: [OrganizationResourcePermission.WRITE_BOXES],
+            'app-writer': [OrganizationResourcePermission.WRITE_APPS],
+            'app-reader': [OrganizationResourcePermission.READ_APPS],
+          }
           return {
             organizationId,
             userId: where.userId,
             role: where.userId === 'owner' ? OrganizationMemberRole.OWNER : OrganizationMemberRole.MEMBER,
-            assignedRoles: [
-              {
-                permissions:
-                  where.userId === 'writer' ? [OrganizationResourcePermission.WRITE_BOXES] : readerPermissions,
-              },
-            ],
+            assignedRoles: [{ permissions: permissionsByUser[where.userId] ?? readerPermissions }],
           }
         },
       },
     })
+    bindApp = jest
+      .fn()
+      .mockResolvedValue({
+        hostname: 'my-app.apps.test',
+        url: 'https://my-app.apps.test',
+        target: { type: 'app', app: 'shop', environment: 'env-main' },
+      })
     const moduleRef = await Test.createTestingModule({
       imports: [PassportModule.register({ session: false })],
       controllers: [BoxliteDomainController, BoxliteImageController, BoxliteMeController],
       providers: [
-        { provide: DomainService, useValue: { claim } },
+        {
+          provide: DomainService,
+          useValue: {
+            claim,
+            bindApp,
+            owned: jest.fn().mockResolvedValue({ target: null }),
+            listHeld: jest
+              .fn()
+              .mockResolvedValue({
+                domains: [],
+                limit: 1,
+                used: 0,
+                remaining: 1,
+                minLength: 5,
+                domainSuffix: 'apps.test',
+              }),
+          },
+        },
         { provide: BoxService, useValue: {} },
         { provide: getRedisConnectionToken(), useValue: redis },
         { provide: ImageCatalogService, useValue: { listReferences: async () => [] } },
@@ -183,13 +215,18 @@ describe('Domain acquisition authorization', () => {
     claim.mockClear()
     cache.clear()
     readerPermissions = [OrganizationResourcePermission.READ_IMAGES]
+    bindApp.mockClear()
   })
 
-  async function request(path: string, token?: string, method = 'POST'): Promise<Response> {
+  async function request(
+    path: string,
+    token?: string,
+    options: { method?: string; body?: unknown } = {},
+  ): Promise<Response> {
     return fetch(`http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/api${path}`, {
-      method,
+      method: options.method ?? 'POST',
       headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
-      body: method === 'POST' ? JSON.stringify({ name: 'my-app' }) : undefined,
+      body: options.method === 'GET' ? undefined : JSON.stringify(options.body ?? { name: 'my-app' }),
     })
   }
 
@@ -245,19 +282,48 @@ describe('Domain acquisition authorization', () => {
     const cacheKey = OrganizationUserService.membershipCacheKey(organizationId, 'reader')
     readerPermissions = []
 
-    expect((await request(images, token, 'GET')).status).toBe(403)
+    expect((await request(images, token, { method: 'GET' })).status).toBe(403)
     expect(cache.has(cacheKey)).toBe(true)
 
     readerPermissions = [OrganizationResourcePermission.READ_IMAGES]
-    expect((await request(images, token, 'GET')).status).toBe(403)
-    const cachedPrincipal = await request('/v1/me', token, 'GET')
+    expect((await request(images, token, { method: 'GET' })).status).toBe(403)
+    const cachedPrincipal = await request('/v1/me', token, { method: 'GET' })
     expect(cachedPrincipal.status).toBe(200)
     expect((await cachedPrincipal.json()).scopes).not.toContain('image:read')
 
     cache.delete(cacheKey)
-    const refreshedPrincipal = await request('/v1/me', token, 'GET')
+    const refreshedPrincipal = await request('/v1/me', token, { method: 'GET' })
     expect(refreshedPrincipal.status).toBe(200)
     expect((await refreshedPrincipal.json()).scopes).toContain('image:read')
-    expect((await request(images, token, 'GET')).status).toBe(200)
+    expect((await request(images, token, { method: 'GET' })).status).toBe(200)
+  })
+
+  it('allows App writers to claim and bind App targets but not Box targets', async () => {
+    expect((await request('/v1/org-1/domains', jwt('app-writer'))).status).toBe(201)
+    expect((await request('/v1/org-1/domains', 'app-write-key')).status).toBe(201)
+    const input = { method: 'PUT', body: { type: 'app', app: 'shop', environment: 'staging' } }
+    expect((await request('/v1/org-1/domains/my-app.apps.test/target', jwt('app-writer'), input)).status).toBe(200)
+    expect(bindApp).toHaveBeenCalledWith('org-1', 'shop', 'staging', 'my-app.apps.test')
+    expect((await request('/v1/org-1/domains/my-app.apps.test/target', jwt('writer'), input)).status).toBe(403)
+    expect(
+      (
+        await request('/v1/org-1/domains/my-app.apps.test/target', jwt('app-writer'), {
+          method: 'PUT',
+          body: { type: 'box', box: 'web', port: 3000 },
+        })
+      ).status,
+    ).toBe(403)
+    expect(bindApp).toHaveBeenCalledTimes(1)
+  })
+
+  it('allows an App reader to list domains but not claim them', async () => {
+    expect((await request('/v1/org-1/domains', jwt('app-reader'), { method: 'GET' })).status).toBe(200)
+    expect((await request('/v1/org-1/domains', jwt('app-reader'))).status).toBe(403)
+    expect(claim).not.toHaveBeenCalled()
+  })
+
+  it('refuses App-scoped keys on the organization-wide domains API', async () => {
+    expect((await request('/v1/org-1/domains', 'app-scoped-key')).status).toBe(403)
+    expect(claim).not.toHaveBeenCalled()
   })
 })
