@@ -46,6 +46,7 @@ import { CiListenerService } from './ci/ci-listener.service'
 import { RequestReplayInterceptor } from './boxlite-rest/request-replay.interceptor'
 import { RequestReplayPolicy } from './boxlite-rest/request-replay-policy'
 import { ReplayValidationPipe } from './common/replay-validation.pipe'
+import { captureRequestTiming } from './common/utils/request-timing.util'
 
 // https options
 const httpsEnabled = process.env.CERT_PATH && process.env.CERT_KEY_PATH
@@ -65,6 +66,7 @@ async function bootstrap() {
     // after authentication.
     bodyParser: false,
   })
+  app.use(captureRequestTiming)
   installCiWebhookBodyParser(app)
   app.useLogger(app.get(PinoLogger))
   app.flushLogs()
