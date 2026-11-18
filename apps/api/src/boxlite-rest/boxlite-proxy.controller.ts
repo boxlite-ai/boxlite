@@ -28,7 +28,7 @@ import {
   Header,
 } from '@nestjs/common'
 import { ApiTags, ApiBearerAuth, ApiExcludeController } from '@nestjs/swagger'
-import { createProxyMiddleware, errorResponsePlugin, fixRequestBody } from 'http-proxy-middleware'
+import { createProxyMiddleware, errorResponsePlugin, fixRequestBody, type Options } from 'http-proxy-middleware'
 import { Request, Response, NextFunction } from 'express'
 import type { IncomingMessage } from 'node:http'
 import { context, propagation, type Context as TelemetryContext } from '@opentelemetry/api'
@@ -56,8 +56,10 @@ import { noEffect } from '../common/replay-no-effect'
 import { ReplayParseIntPipe, ReplayValidationPipe } from '../common/replay-validation.pipe'
 import { trackReplayUpstream } from './request-replay-response'
 import { startTimedOperation, TimedOperation, withResponseInstrumentation } from '../common/decorators/otel.decorator'
+import { emitTiming, startTiming, TimingStatus } from '../common/utils/tti-timing.util'
 
 const RUNNER_ROUTE = Symbol('runnerRoute')
+type RunnerProxyTiming = Pick<NonNullable<Options['on']>, 'start' | 'proxyRes'>
 type RunnerProxyRequest = Request & {
   [RUNNER_ROUTE]: {
     target: string
@@ -66,6 +68,7 @@ type RunnerProxyRequest = Request & {
     timeout: number
     boxId: string
     context: TelemetryContext
+    timing?: RunnerProxyTiming
   }
 }
 
@@ -226,6 +229,7 @@ export class BoxliteProxyController {
         this.proxyCloseHandlers.delete(request)
         if (onClientClose) response.off('close', onClientClose)
         trackReplayUpstream(proxyRes, request, response)
+        request[RUNNER_ROUTE].timing?.proxyRes?.(proxyRes, request, response)
         timing?.ttfb.finish((proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success', undefined, responseAttributes)
         proxyRes.once('end', () => {
           timing?.upstream.finish(
@@ -280,6 +284,22 @@ export class BoxliteProxyController {
     @Res() res: Response,
     @Next() next: NextFunction,
   ) {
+    const startedAt = startTiming()
+    let end: { at: ReturnType<typeof startTiming>; status: TimingStatus } | undefined
+    const captureEnd = (closed: boolean) => {
+      if (end) return
+      try {
+        end = { at: startTiming(), status: closed || res.statusCode >= 400 ? 'error' : 'ok' }
+      } catch {}
+    }
+    // Capture the response end even while admission is pending; don't write yet.
+    try {
+      res.once('finish', () => captureEnd(false))
+      res.once('close', () => captureEnd(true))
+      if (res.writableFinished) captureEnd(false)
+      else if (res.destroyed || res.closed) captureEnd(true)
+    } catch {}
+
     const proxy = () =>
       this.proxyToRunner(
         authContext,
@@ -292,6 +312,48 @@ export class BoxliteProxyController {
         {
           operation: req.method === 'POST' ? 'box.exec' : undefined,
           admit: req.method === 'POST' ? requireExecReady : undefined,
+          timing: (resolvedBoxId) => {
+            let forwardedAt: ReturnType<typeof startTiming>
+            let execId: string | undefined
+            let recorded = false
+            const ids = () => ({ box_id: resolvedBoxId, ...(execId ? { exec_id: execId } : {}) })
+            const recordForwarded = (status: TimingStatus) => {
+              if (forwardedAt === undefined) return
+              const started = forwardedAt
+              forwardedAt = undefined
+              try {
+                emitTiming('exec', 'exec.forwarded', status, started, ids())
+              } catch {}
+            }
+            const record = () => {
+              if (recorded || !end) return
+              recorded = true
+              recordForwarded('error')
+              if (end.at === undefined) return
+              try {
+                emitTiming('exec', 'exec.request', end.status, startedAt, ids(), end.at)
+              } catch {}
+            }
+            try {
+              if (end) record()
+              else {
+                res.once('finish', record)
+                res.once('close', record)
+              }
+            } catch {}
+
+            return {
+              start: () => {
+                forwardedAt = startTiming()
+              },
+              proxyRes: (upstream) => {
+                try {
+                  execId = upstream.headers.location?.match(/\/executions\/([^/?#]+)(?:[?#]|$)/)?.[1]
+                  recordForwarded((upstream.statusCode ?? 500) >= 400 ? 'error' : 'ok')
+                } catch {}
+              },
+            }
+          },
         },
       )
     return req.method === 'POST'
@@ -689,6 +751,7 @@ export class BoxliteProxyController {
       setup.finish(setupError === undefined && !closedEarly ? 'success' : 'error', setupError)
     }
     if (!request || res.destroyed || res.writableEnded) return
+    request[RUNNER_ROUTE].timing?.start?.(request, res, request[RUNNER_ROUTE].target)
     return context.with(parentContext, () => this.runnerProxy(request, res, next))
   }
 
@@ -702,7 +765,12 @@ export class BoxliteProxyController {
     policy: ProxyActivityPolicy,
     // admit throws to refuse the request after activity is recorded and before
     // any resume.
-    opts?: { proxyTimeoutMs?: number; admit?: ProxyAdmission; operation?: ProxiedOperation },
+    opts?: {
+      proxyTimeoutMs?: number
+      admit?: ProxyAdmission
+      operation?: ProxiedOperation
+      timing?: (boxId: string) => RunnerProxyTiming
+    },
   ) {
     const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (!box) {
@@ -771,6 +839,7 @@ export class BoxliteProxyController {
         timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
         boxId: box.id,
         context: parentContext,
+        timing: opts?.timing?.(box.id),
       },
     })
     return request

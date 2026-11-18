@@ -13,6 +13,7 @@ import (
 	"time"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/internal/timing"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -436,12 +437,16 @@ func (m *ExecManager) start(ctx context.Context, source executionStarter, boxID 
 	parentSpan := trace.SpanFromContext(ctx)
 	ctx, startSpan := otel.Tracer("runner").Start(ctx, "box.exec.start_execution",
 		trace.WithAttributes(attribute.String("box_id", boxID)))
+	startPhase := time.Now()
 	handle, stdin, id, err := source.start(ctx, opts, exec.stdoutBus, exec.stderrBus)
 	if err != nil {
+		timing.Emit("exec", "exec.started", timing.Error, startPhase, timing.IDs{BoxID: boxID})
 		startSpan.SetStatus(codes.Error, "StartExecution failed")
 		startSpan.End()
 		return "", fmt.Errorf("failed to start execution: %w", err)
 	}
+	ids := timing.IDs{BoxID: boxID, ExecID: id}
+	timing.Emit("exec", "exec.started", timing.OK, startPhase, ids)
 	startSpan.SetAttributes(attribute.String("execution_id", id))
 	startSpan.SetStatus(codes.Ok, "")
 	startSpan.End()
@@ -463,7 +468,13 @@ func (m *ExecManager) start(ctx context.Context, source executionStarter, boxID 
 
 		waitCtx, waitSpan := otel.Tracer("runner").Start(waitCtx, "box.exec.wait",
 			trace.WithAttributes(attribute.String("box_id", boxID), attribute.String("execution_id", id)))
+		waitStart := time.Now()
 		exitCode, err := handle.Wait(waitCtx)
+		status := timing.Status(err)
+		if exitCode != 0 {
+			status = timing.Error
+		}
+		timing.Emit("exec", "exec.exited", status, waitStart, ids)
 		exec.ExitCode = exitCode
 		exec.Err = err
 		waitSpan.SetAttributes(attribute.Int("exit_code", exitCode))
