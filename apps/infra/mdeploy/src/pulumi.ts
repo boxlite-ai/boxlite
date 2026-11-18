@@ -286,7 +286,7 @@ export const pulumiDeploy = async ({
         retainedImages: retained?.retainedImages,
       }
       return scope.home === 'aws'
-        ? awsProgram({ ...common, protectedStage: scope.protect })()
+        ? awsProgram({ ...common, stateBucket: state.bucket, protectedStage: scope.protect })()
         : programWith({
             ...common, project: project!, zone: scope.zone,
             // Read inside the inline program so an apply observes state under its stack lock.
