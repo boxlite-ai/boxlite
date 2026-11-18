@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/boxlite-ai/runner/internal/timing"
 	"github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/gin-gonic/gin"
@@ -229,7 +230,7 @@ func BoxliteExecAttach(ctx *gin.Context) {
 		return
 	}
 
-	runAttachLoop(ctx.Request.Context(), conn, target, boxId, execId)
+	runAttachLoop(ctx.Request.Context(), conn, target, boxId, execId, timing.IDs{BoxID: boxId, ExecID: execId})
 }
 
 // attachEndReason is how an attach session ended. It is the `reason` label
@@ -399,7 +400,9 @@ func logAttachRefused(boxId, execId string, exec attachExec) {
 // unbounded allocation.
 const maxAttachFrameBytes = 1 * 1024 * 1024 // 1 MiB
 
-func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachExec, boxId, execId string) {
+func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachExec, boxId, execId string, ids timing.IDs) {
+	attachStartedAt := time.Now()
+	attachDone := func(status string) { timing.Emit("exec", "exec.attach_done", status, attachStartedAt, ids) }
 	conn.SetReadLimit(maxAttachFrameBytes)
 
 	// Detect a dead client via Pong liveness: a tiny Ping write fits in
@@ -559,6 +562,7 @@ func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachE
 		// pump goroutines drain their remaining buffered data and exit
 		// naturally — no ctx cancellation needed for pumps. This
 		// ensures all output is written before the exit frame.
+		drainStart := time.Now()
 		unsubscribe()
 
 		pumpsDone := make(chan struct{})
@@ -573,19 +577,30 @@ func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachE
 		case <-time.After(2 * time.Second):
 		}
 
+		drainStatus := timing.Error
+		if drained && loopCtx.Err() == nil {
+			drainStatus = timing.OK
+		}
+		timing.Emit("exec", "exec.output_drained", drainStatus, drainStart, ids)
 		if drained {
 			if err := writeJSONFrame(conn, &writeMu, map[string]any{
 				"type":      "exit",
 				"exit_code": exec.ExitCodeValue(),
 			}); err == nil {
 				exitFrameSent = true
+				attachDone(drainStatus)
+			} else {
+				attachDone(timing.Error)
 			}
 			closeWS(websocket.CloseNormalClosure, "")
 		} else {
+			attachDone(timing.Error)
 			closeWS(websocket.CloseInternalServerErr, "pump drain timed out")
 		}
 	} else {
 		endReason = classifyAttachEnd(end.get())
+		timing.Emit("exec", "exec.output_drained", timing.Skipped, time.Now(), ids)
+		attachDone(timing.Error)
 		// The failure exits send their Close here rather than leaving it to the
 		// deferred cleanup, so that every path that sends one goes on to
 		// complete the handshake below. A cancelled loop is not always a dead
