@@ -13,6 +13,7 @@ import (
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	"github.com/boxlite-ai/runner/internal/timing"
 	runnerapiclient "github.com/boxlite-ai/runner/pkg/apiclient"
 	"github.com/boxlite-ai/runner/pkg/runner/v2/executor"
 )
@@ -102,7 +103,7 @@ func (s *Service) Start(ctx, intake context.Context) {
 		if len(jobs) > 0 {
 			s.log.DebugContext(ctx, "Received jobs", "count", len(jobs))
 			for _, job := range jobs {
-				go s.executor.Execute(ctx, &job)
+				s.execute(ctx, &job)
 			}
 		}
 	}
@@ -166,6 +167,15 @@ func readStartup[T any](ctx context.Context, log *slog.Logger, read func(context
 		}
 	}
 	return nil, ctx.Err()
+}
+
+func (s *Service) execute(ctx context.Context, job *apiclient.Job) {
+	if job.GetType() == apiclient.JOBTYPE_CREATE_BOX {
+		received := time.Now()
+		timing.Emit("create", "create.received", timing.OK, received, timing.IDs{BoxID: job.GetResourceId(), JobID: job.GetId()})
+		ctx = timing.WithReceipt(ctx, received)
+	}
+	go s.executor.Execute(ctx, job)
 }
 
 // pollJobs polls the API for pending jobs
