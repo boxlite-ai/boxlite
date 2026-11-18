@@ -75,7 +75,10 @@ gh workflow run mdeploy-all.yml --ref main -f stage=dev -f ref='<full-main-sha>'
 ```
 
 For environment changes alone, reuse the deployed component's ref; its existing env group remains the configuration source.
-Single-component runs pass `--components api` or `--components runner` to the deployment CLI. Full deployments use the CLI default, including when selecting a historical infrastructure SHA. AWS rejects single-component requests before the Backoffice callback.
+Single-component runs pass `--components api` or `--components runner` to the deployment CLI. Full deployments use the CLI default, including when selecting a historical infrastructure SHA.
+
+On AWS and GCP, an API release changes the API image and retains the deployed Runner binary and other images. A Runner release retains all deployed container images. A scoped release requires an existing stack whose deployed versions can be read from its checkpoint.
+
 
 Image releases are published to GHCR through [mbuild-release](../../../.github/workflows/mbuild-release.yml).
 Release deployment imports these existing images into the target stage's AR/ECR repository,

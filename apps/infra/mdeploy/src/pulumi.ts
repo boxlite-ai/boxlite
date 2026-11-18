@@ -1,3 +1,4 @@
+import { deployedReleases } from './deployed-releases.ts'
 /** Pulumi drives both clouds; configuration and deployment state share the stage's own cloud. */
 
 import { isDeepStrictEqual } from 'node:util'
@@ -267,18 +268,27 @@ export const pulumiDeploy = async ({
     })
   }
 
+  let resources: DeployedResource[] = []
   const stack: PulumiStack = await createStackWith({
     projectName: app,
     stackName: stage,
-    program:
-      scope.home === 'aws'
-        ? awsProgram({ app, stage, region: scope.region, protectedStage: scope.protect, environment, cwd: config.root })
+    program: async () => {
+      const retained =
+        components === 'api+runner'
+          ? undefined
+          : deployedReleases({ components, home: scope.home, app, stage, resources })
+      const common = {
+        app,
+        stage,
+        region: scope.region,
+        environment: { ...environment, ...retained?.releaseEnvironment },
+        cwd: config.root,
+        retainedImages: retained?.retainedImages,
+      }
+      return scope.home === 'aws'
+        ? awsProgram({ ...common, protectedStage: scope.protect })()
         : programWith({
-            app,
-            stage,
-            region: scope.region,
-            project: project!,
-            zone: scope.zone,
+            ...common, project: project!, zone: scope.zone,
             // Read inside the inline program so an apply observes state under its stack lock.
             readResources: async () => {
               const { deployment } = await stack.exportStack()
@@ -293,9 +303,8 @@ export const pulumiDeploy = async ({
               return deployment.resources
             },
             components,
-            environment,
-            cwd: config.root,
-          }),
+          })()
+    },
     /*
      * The whole stage environment, not only the credentials and the passphrase.
      * The engine spawns a provider plugin per provider, and those are the
@@ -307,7 +316,8 @@ export const pulumiDeploy = async ({
     ...(components === 'api+runner' ? {} : { selectOnly: true }),
   })
 
-  // Exported state can contain secrets: inspect identities/labels only and never log the payload.
+  // Keep exported inputs in memory for the inline program. They can contain secrets.
+  if (components !== 'api+runner') resources = (await stack.exportStack()).deployment?.resources ?? []
   const targets =
     components === 'api+runner'
       ? undefined
@@ -317,7 +327,7 @@ export const pulumiDeploy = async ({
           app,
           stage,
           environment,
-          resources: (await stack.exportStack()).deployment?.resources ?? [],
+          resources,
         })
   if (targets) log(`pulumi targets: ${targets.join(', ')}`)
 

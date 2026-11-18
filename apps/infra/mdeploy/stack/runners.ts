@@ -114,6 +114,7 @@ export type RunnerRequest = {
   checkpointBucket: $util.Output<string> | null
   /** Publish the fetch service once the registered GCE fleet is known. */
   deploySecretFetch?: DeploySecretFetch
+  migrationArchivePrefix?: $util.Input<string>
   /** Values every host reads. */
   environment: Record<string, $util.Input<string>>
   /** Names it reads by reference: its own registration key, and the admin key. */
