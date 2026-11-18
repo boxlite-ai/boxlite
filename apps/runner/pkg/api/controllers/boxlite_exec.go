@@ -10,6 +10,7 @@ import (
 	"time"
 
 	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/internal/timing"
 	"github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
@@ -129,6 +130,12 @@ const (
 )
 
 func BoxliteExec(ctx *gin.Context) {
+	started := time.Now()
+	boxId := ctx.Param("boxId")
+	ids := timing.IDs{BoxID: boxId}
+	status := timing.Error
+	defer func() { timing.Emit("exec", "exec.request", status, started, ids) }()
+
 	var req ExecRequest
 	if err := ctx.ShouldBindJSON(&req); err != nil {
 		respondError(ctx, http.StatusBadRequest, fmt.Sprintf("invalid request: %s", err), "InvalidArgumentError", "invalid_argument")
@@ -140,13 +147,17 @@ func BoxliteExec(ctx *gin.Context) {
 		return
 	}
 
-	execId, status, err := startAsyncExec(ctx, ctx.Param("boxId"), startOptionsFrom(req))
+	startPhase := time.Now()
+	execId, status, err := startAsyncExec(ctx, boxId, startOptionsFrom(req))
+	ids.ExecID = execId
+	timing.Emit("exec", "exec.manager_start", timing.Status(err), startPhase, ids)
 	if err != nil {
 		ctx.JSON(status, gin.H{"error": err.Error()})
 		return
 	}
 
 	ctx.JSON(http.StatusCreated, ExecResponse{ExecutionID: execId})
+	status = timing.OK
 }
 
 func validateSyncExec(req ExecRequest) (time.Duration, int, string) {
