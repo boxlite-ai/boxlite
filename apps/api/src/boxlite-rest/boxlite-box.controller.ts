@@ -54,7 +54,7 @@ import { ReplayValidationPipe } from '../common/replay-validation.pipe'
 import { noEffect } from '../common/replay-no-effect'
 import { Context } from '../common/context/context'
 import { BoxPageQuery } from './dto/box-page-query.dto'
-import { ObserveBoxReadiness } from '../box/interceptors/box-readiness.interceptor'
+import { ObserveBoxReadiness, ON_BOX_STARTED } from '../box/interceptors/box-readiness.interceptor'
 
 const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
@@ -149,11 +149,12 @@ export class BoxliteBoxController {
       let box = await this.boxService.create(createBoxDto, organization, ctx, {
         maxCreatedBoxes,
         createdBy: authContext.userId,
+        onStarted: request?.[ON_BOX_STARTED],
       })
       boxId = box.id
       if (request) request[AUDIT_TARGET_ID] = box.id
       if (box.state !== BoxState.STARTED) {
-        box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30)
+        box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED])
       }
       return boxToBoxResponse(box)
     } catch (error) {
@@ -221,7 +222,9 @@ export class BoxliteBoxController {
     recordBoxRequested('box.create', box, ctx)
     if (request) request[AUDIT_TARGET_ID] = box.id
     try {
-      return boxToBoxResponse(await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30))
+      return boxToBoxResponse(
+        await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30, request?.[ON_BOX_STARTED]),
+      )
     } catch (error) {
       // Admission already created this identity. Clients must query it after
       // any wait failure instead of submitting another anonymous Box.
@@ -352,14 +355,20 @@ export class BoxliteBoxController {
     if (request) request[AUDIT_TARGET_ID] = box.id
 
     if (this.isStartAlreadyInProgress(box)) {
-      const dto = await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30)
+      const dto = await this.boxStateWaiter.waitForStarted(
+        box.id,
+        authContext.organizationId,
+        30,
+        request?.[ON_BOX_STARTED],
+      )
       return boxToBoxResponse(dto)
     }
 
     box = await this.boxService.start(box.id, authContext.organization, ctx, { idOnly: true })
+    if (box.state === BoxState.STARTED) request?.[ON_BOX_STARTED]?.()
     let dto = await this.boxService.toBoxDto(box)
     if (dto.state !== BoxState.STARTED) {
-      dto = await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30)
+      dto = await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30, request?.[ON_BOX_STARTED])
     }
     return boxToBoxResponse(dto)
   }

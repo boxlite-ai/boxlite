@@ -103,7 +103,7 @@ help:
 	@echo "    make test:integration:node  - Run Node.js SDK integration tests (requires VM)"
 	@echo "    make test:all:node          - Run all Node.js SDK tests"
 	@echo "    make test:unit:go           - Run Go SDK unit tests"
-	@echo "    make test:integration:go    - Run Go SDK archive round-trip test (requires VM, FILTER=<pattern>)"
+	@echo "    make test:integration:go    - Run Go SDK archive and SSH usage integration tests (requires virtualization, FILTER=<pattern>)"
 	@echo "    make test:integration:go:agents - Compare Go, C and Rust OpenCode agent behavior (requires VM)"
 	@echo "    make test:integration:go:agents:parity - Run Go equivalents of the Rust agent VM scenarios"
 	@echo "    make test:integration:runner - Run runner native archive recovery tests (FILTER=<pattern>)"
