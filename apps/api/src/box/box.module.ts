@@ -91,6 +91,8 @@ import { RunnerDiskUsageSample } from './entities/runner-disk-usage-sample.entit
 import { RunnerDiskExpansionService } from './services/runner-disk-expansion.service'
 import { GcpDiskClient } from './services/gcp-disk-client'
 import { BoxCreationCompensationService } from './services/box-creation-compensation.service'
+import { AwsDiskClient } from './services/aws-disk-client'
+import { CloudDiskClient } from './services/disk-client'
 
 @Module({
   imports: [
@@ -177,6 +179,8 @@ import { BoxCreationCompensationService } from './services/box-creation-compensa
     AttachTicketService,
     RunnerDiskExpansionService,
     GcpDiskClient,
+    AwsDiskClient,
+    CloudDiskClient,
     BoxAccessGuard,
     RegionRunnerAccessGuard,
     RegionBoxAccessGuard,
