@@ -1947,6 +1947,12 @@ enum BoxliteErrorCode boxlite_tunnel_forward(CBoxTunnelHandle *tunnel,
                                              CTunnelForwarderHandle **out_forwarder,
                                              CBoxliteError *out_error);
 
+// Read assigned host bindings as a JSON array or null when unknown.
+// On success, release *out_json with boxlite_free_string. On error it is NULL.
+enum BoxliteErrorCode boxlite_network_published_ports(CBoxNetworkHandle *network,
+                                                      char **out_json,
+                                                      CBoxliteError *out_error);
+
 enum BoxliteErrorCode boxlite_options_new(const char *image,
                                           CBoxliteOptions **out_opts,
                                           CBoxliteError *out_error);
