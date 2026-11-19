@@ -25,7 +25,12 @@ impl BoxImpl {
         let mut options = self.config.options.clone();
         let native = self.config.engine_kind == crate::vmm::VmmKind::Native;
         tokio::task::spawn_blocking(move || {
-            let state = runtime.box_manager.update_box(&id)?;
+            let (state, _, complete) = runtime.box_manager.outbound_state(&id)?;
+            if complete.is_some() {
+                return Err(BoxliteError::Unsupported(
+                    "copy does not support complete outbound policy".into(),
+                ));
+            }
             options.disk_size_gb = state.disk_size_gb.or(options.disk_size_gb);
             if let Some(policy) = state.outbound_policy {
                 options.network = policy.try_into()?;
@@ -86,6 +91,7 @@ impl BoxImpl {
             Arc::new(crate::lock::OwnedLockGuard::new_async(self.disk_locker()?).await);
         self.ensure_box_exists()?;
         (async {
+            let copy_options = self.options_for_copy().await?;
             let rt = Arc::clone(&self.runtime);
             let src_disks = self.config.box_home.join("disks");
             let src_container = src_disks.join(disk_filenames::CONTAINER_DISK);
@@ -120,10 +126,6 @@ impl BoxImpl {
 
             // Read virtual size from the shared base for overlay creation.
             let container_vsize = Qcow2Helper::qcow2_virtual_size(&shared_container)?;
-            // Before any staging directory exists: once one does, a caller that
-            // gives up must still get its clone, so nothing may await between
-            // staging and provisioning.
-            let copy_options = self.options_for_copy().await?;
 
             // Phase B: Create N container overlay headers (VM is resumed, fast).
             // Guest rootfs is NOT cloned — each clone creates its own on first start.
@@ -223,6 +225,7 @@ impl BoxImpl {
 
         let t0 = Instant::now();
         self.with_disk_admission(async {
+            let config_options = self.options_for_copy().await?;
             let box_home = self.config.box_home.clone();
             let runtime_layout = self.runtime.layout.clone();
 
@@ -243,7 +246,6 @@ impl BoxImpl {
             // Phase 2: Checksum + manifest + archive run with VM resumed.
             // These only read static temp files, no disk consistency needed.
             let config_name = self.config.name.clone();
-            let config_options = self.options_for_copy().await?;
             let box_id_str = self.id().to_string();
             let dest = dest.to_path_buf();
 

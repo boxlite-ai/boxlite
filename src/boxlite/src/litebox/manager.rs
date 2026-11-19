@@ -51,22 +51,14 @@ impl BoxManager {
 
     /// Add a new box to the database.
     pub fn add_box(&self, config: &BoxConfig, state: &BoxState) -> BoxliteResult<()> {
-        self.add_box_impl(config, state, None)
+        self.add_box_with_outbound(config, state, None, None)
     }
 
-    pub(crate) fn add_clone_box(
+    pub(crate) fn add_box_with_outbound(
         &self,
         config: &BoxConfig,
         state: &BoxState,
-        base_disk_id: &crate::BaseDiskID,
-    ) -> BoxliteResult<()> {
-        self.add_box_impl(config, state, Some(base_disk_id))
-    }
-
-    fn add_box_impl(
-        &self,
-        config: &BoxConfig,
-        state: &BoxState,
+        outbound: Option<super::box_impl::outbound::CompleteOutboundControl>,
         base_disk_id: Option<&crate::BaseDiskID>,
     ) -> BoxliteResult<()> {
         // Check name uniqueness if name is set
@@ -87,11 +79,8 @@ impl BoxManager {
             )));
         }
 
-        if let Some(base_disk_id) = base_disk_id {
-            self.store.save_clone(config, state, base_disk_id)?;
-        } else {
-            self.store.save(config, state)?;
-        }
+        self.store
+            .save_with_outbound(config, state, outbound, base_disk_id)?;
 
         tracing::debug!(
             box_id = %config.id,
@@ -182,6 +171,10 @@ impl BoxManager {
         self.store.list_configs()
     }
 
+    pub(crate) fn list_for_info(&self) -> BoxliteResult<Vec<(BoxConfig, BoxState, bool)>> {
+        self.store.list_for_info()
+    }
+
     /// Save box state to the database.
     ///
     /// Reads state from the provided BoxState and persists to DB.
@@ -210,6 +203,7 @@ impl BoxManager {
         self.store.update_outbound(id.as_str(), policy)
     }
 
+    #[cfg(test)]
     pub(crate) fn outbound_control(
         &self,
         id: &BoxID,
@@ -220,8 +214,30 @@ impl BoxManager {
     pub(crate) fn outbound_state(
         &self,
         id: &BoxID,
-    ) -> BoxliteResult<(BoxState, Option<super::box_impl::outbound::OutboundControl>)> {
+    ) -> BoxliteResult<(
+        BoxState,
+        Option<super::box_impl::outbound::OutboundControl>,
+        Option<super::box_impl::outbound::CompleteOutboundControl>,
+    )> {
         self.store.outbound_state(id.as_str())
+    }
+
+    pub(crate) fn save_complete_outbound(
+        &self,
+        id: &BoxID,
+        complete: &super::box_impl::outbound::CompleteOutboundControl,
+    ) -> BoxliteResult<()> {
+        self.store.save_complete_outbound(id.as_str(), complete)
+    }
+
+    pub(crate) fn restore_legacy_outbound(
+        &self,
+        id: &BoxID,
+        state: &BoxState,
+        control: Option<&super::box_impl::outbound::OutboundControl>,
+    ) -> BoxliteResult<()> {
+        self.store
+            .restore_legacy_outbound(id.as_str(), state, control)
     }
 
     pub(crate) fn save_outbound_control(
