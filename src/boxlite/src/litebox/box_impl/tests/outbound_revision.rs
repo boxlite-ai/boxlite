@@ -696,6 +696,44 @@ async fn outbound_revision_does_not_reserve_an_oversized_update() {
 }
 
 #[tokio::test]
+async fn outbound_network_handle_distinguishes_payload_size_from_rule_count() {
+    let (fixture, backend) = fixture(Reply::Ack).await;
+    let network = crate::litebox::NetworkHandle::new(fixture.box_impl.clone());
+
+    for (rule_count, oversized) in [(5_000, true), (11, false)] {
+        let policy = OutboundNetworkConfig {
+            allow_net: vec!["api.example.com".to_string(); rule_count],
+            ..Default::default()
+        };
+        let mut candidate = snapshot("next", NetworkMode::Enabled);
+        candidate.policy = policy.clone();
+        let update = network.update_outbound(policy).await.unwrap_err();
+        let replace = network
+            .replace_outbound_snapshot(replacement("initial", candidate))
+            .await
+            .unwrap_err();
+        if oversized {
+            assert!(
+                matches!(update, BoxliteError::InvalidArgument(_)),
+                "{update:?}"
+            );
+            assert!(
+                matches!(replace, BoxliteError::InvalidArgument(_)),
+                "{replace:?}"
+            );
+        } else {
+            assert!(matches!(update, BoxliteError::Unsupported(_)), "{update:?}");
+            assert!(
+                matches!(replace, BoxliteError::Unsupported(_)),
+                "{replace:?}"
+            );
+        }
+    }
+    assert!(backend.calls.lock().unwrap().is_empty());
+    assert!(control(&fixture.box_impl).is_none());
+}
+
+#[tokio::test]
 async fn outbound_revision_keeps_applied_identity_if_restoration_exceeds_wire_limit() {
     let (fixture, backend) = fixture(Reply::Ack).await;
     let bx = &fixture.box_impl;
@@ -1322,6 +1360,15 @@ async fn outbound_status_discards_a_reply_after_the_vm_run_changes() {
 
 #[tokio::test]
 async fn outbound_status_omits_observation_when_exit_is_seen_before_the_stop_commit() {
+    status_omits_observation_after_watched_exit(false).await;
+}
+
+#[tokio::test]
+async fn complete_outbound_status_omits_observation_when_exit_is_seen_before_the_stop_commit() {
+    status_omits_observation_after_watched_exit(true).await;
+}
+
+async fn status_omits_observation_after_watched_exit(complete: bool) {
     let (fixture, backend) = fixture(Reply::HeldStatus).await;
     let bx = &fixture.box_impl;
     let mut child = ChildGuard(
@@ -1342,7 +1389,15 @@ async fn outbound_status_omits_observation_when_exit_is_seen_before_the_stop_com
 
     let locker = bx.runtime.box_locker(bx.id()).unwrap().unwrap();
     let admission = LockGuard::new_async(locker.as_ref()).await;
-    let read = bx.outbound_status();
+    let read = async {
+        if complete {
+            let status = bx.complete_outbound_status().await.unwrap();
+            (status.application_state, status.observed.is_some())
+        } else {
+            let status = bx.outbound_status().await.unwrap();
+            (status.application_state, status.observed.is_some())
+        }
+    };
     tokio::pin!(read);
     tokio::select! {
         _ = backend.entered.notified() => {}
@@ -1362,12 +1417,43 @@ async fn outbound_status_omits_observation_when_exit_is_seen_before_the_stop_com
     );
 
     backend.release.add_permits(1);
-    let status = read.await.unwrap();
+    let status = read.await;
     drop(admission);
+    assert_eq!(status, (OutboundApplicationState::Uncertain, false));
+}
+
+#[tokio::test]
+async fn complete_outbound_status_reads_the_current_policy_after_a_concurrent_update() {
+    let (fixture, backend) = fixture(Reply::HeldStatus).await;
+    let bx = &fixture.box_impl;
+    let read = bx.complete_outbound_status();
+    tokio::pin!(read);
+    tokio::select! {
+        _ = backend.entered.notified() => {}
+        result = &mut read => panic!("status finished before the backend reply was released: {result:?}"),
+    }
+
+    let committed: crate::net::CompleteOutboundSnapshot =
+        snapshot("concurrent-update", NetworkMode::Disabled).into();
+    bx.runtime
+        .box_manager
+        .save_complete_outbound(
+            bx.id(),
+            &crate::litebox::box_impl::outbound::CompleteOutboundControl {
+                committed: committed.clone(),
+                pending: None,
+            },
+        )
+        .await
+        .unwrap();
+    backend.release.add_permits(1);
+
+    let status = read.await.unwrap();
     assert_eq!(
         status.application_state,
         OutboundApplicationState::Uncertain
     );
+    assert_eq!(status.persisted, committed);
     assert!(status.observed.is_none());
 }
 

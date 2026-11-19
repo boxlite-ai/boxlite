@@ -3,7 +3,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-#[cfg(test)]
 use crate::BoxOptions;
 use crate::experimental::ExperimentalFeatures;
 use crate::litebox::LiteBox;
@@ -355,6 +354,33 @@ impl BoxliteRuntime {
         options.sanitize_create()?;
         self.backend
             .get_or_create(options.into_entries(), name)
+            .await
+    }
+
+    /// Configure a new local Box with complete outbound policy and extended IPv4 admission.
+    pub async fn create_with_outbound_policy(
+        &self,
+        options: BoxOptions,
+        name: Option<String>,
+        policy: crate::net::CompleteOutboundPolicy,
+    ) -> BoxliteResult<LiteBox> {
+        options.sanitize_create()?;
+        self.backend
+            .create_with_outbound_policy(options, name, policy, false)
+            .await
+            .map(|(handle, _)| handle)
+    }
+
+    /// Configure or reuse a local Box whose committed complete policy matches exactly.
+    pub async fn get_or_create_with_outbound_policy(
+        &self,
+        options: BoxOptions,
+        name: Option<String>,
+        policy: crate::net::CompleteOutboundPolicy,
+    ) -> BoxliteResult<(LiteBox, bool)> {
+        options.sanitize_create()?;
+        self.backend
+            .create_with_outbound_policy(options, name, policy, true)
             .await
     }
 

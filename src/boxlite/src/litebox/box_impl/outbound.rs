@@ -3,15 +3,16 @@
 use super::*;
 use crate::net::constants::OUTBOUND_REQUIRES_RUNNING;
 use crate::net::{
-    OutboundApplicationState, OutboundRecoveryStatus, OutboundReplaceOutcome, OutboundReplacement,
-    OutboundRevision, OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
+    CompleteOutboundObservation, CompleteOutboundPolicy, CompleteOutboundSnapshot,
+    CompleteOutboundStatus, OutboundAdmission, OutboundApplicationState, OutboundCapabilities,
+    OutboundRecoveryStatus, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
+    OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus, outbound_policy_fits,
 };
 use crate::runtime::options::OutboundNetworkConfig;
 
 // Bound observation independently of an updater and of custom backend behavior.
 const STATUS_READBACK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OUTBOUND_DISPATCHES: usize = 16;
-const GVPROXY_REPLACEMENT_BODY_LIMIT: usize = 64 * 1024;
 // One observed candidate is evidence rather than a dispatch. One extra slot
 // lets the coordinator advance the live revision even at capacity.
 pub(crate) const MAX_OUTBOUND_RECORDS: usize = MAX_OUTBOUND_DISPATCHES + 2;
@@ -143,7 +144,369 @@ impl PendingOutbound {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CompleteOutboundControl {
+    pub committed: CompleteOutboundSnapshot,
+    pub pending: Option<CompleteOutboundAttempt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CompleteOutboundAttempt {
+    pub expected: OutboundRevision,
+    pub candidate: CompleteOutboundSnapshot,
+    pub possible: OutboundCapabilities,
+    pub restoration: Option<CompleteOutboundSnapshot>,
+}
+
+impl CompleteOutboundControl {
+    pub(crate) fn validate(&self) -> BoxliteResult<()> {
+        self.committed.validate_installed()?;
+        if let Some(attempt) = &self.pending {
+            attempt.candidate.validate_installed()?;
+            if attempt.candidate.revision == attempt.expected
+                || attempt.candidate.revision == OutboundRevision::initial()
+            {
+                return Err(BoxliteError::InvalidArgument(
+                    "invalid pending outbound revision".into(),
+                ));
+            }
+            if let Some(restoration) = &attempt.restoration
+                && (restoration.revision == OutboundRevision::initial()
+                    || restoration.revision == attempt.candidate.revision
+                    || restoration.revision == self.committed.revision
+                    || restoration.policy != self.committed.policy
+                    || restoration.admission != self.committed.admission)
+            {
+                return Err(BoxliteError::InvalidArgument(
+                    "invalid outbound restoration identity".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn from_legacy(committed: OutboundSnapshot, legacy: Option<&OutboundControl>) -> Self {
+        Self {
+            committed: committed.into(),
+            pending: legacy
+                .and_then(|control| control.pending.as_ref())
+                .map(|attempt| CompleteOutboundAttempt {
+                    expected: attempt.expected.clone(),
+                    candidate: attempt.candidate.clone().into(),
+                    possible: OutboundCapabilities::default(),
+                    restoration: None,
+                }),
+        }
+    }
+
+    pub(crate) fn requirements(&self) -> OutboundCapabilities {
+        let mut required = self.committed.requirements();
+        if let Some(pending) = &self.pending {
+            required = required
+                .union(pending.possible)
+                .union(pending.candidate.requirements());
+            if let Some(restoration) = &pending.restoration {
+                required = required.union(restoration.requirements());
+            }
+        }
+        required
+    }
+
+    pub(crate) fn legacy(&self) -> Option<(OutboundNetworkConfig, OutboundControl)> {
+        if self.requirements() != OutboundCapabilities::default() {
+            return None;
+        }
+        let pending = match &self.pending {
+            None => None,
+            Some(pending) if pending.restoration.is_none() => Some(PendingOutbound {
+                expected: pending.expected.clone(),
+                candidate: pending.candidate.legacy().ok()?,
+                process: None,
+                fence: false,
+            }),
+            Some(_) => return None,
+        };
+        let snapshot = self.committed.legacy().ok()?;
+        Some((
+            snapshot.policy,
+            OutboundControl {
+                revision: snapshot.revision,
+                pending,
+                earlier: Vec::new(),
+            },
+        ))
+    }
+}
+
+impl CompleteOutboundAttempt {
+    fn confirmation(&self) -> &CompleteOutboundSnapshot {
+        self.restoration.as_ref().unwrap_or(&self.candidate)
+    }
+}
+
 impl BoxImpl {
+    pub(super) fn read_complete_control(
+        &self,
+    ) -> BoxliteResult<(BoxState, CompleteOutboundControl)> {
+        let (state, legacy, complete) = self.runtime.box_manager.outbound_state(&self.config.id)?;
+        let control = self.complete_control_from_row(&state, legacy.as_ref(), complete);
+        Ok((state, control))
+    }
+
+    fn complete_control_from_row(
+        &self,
+        state: &BoxState,
+        legacy: Option<&OutboundControl>,
+        complete: Option<CompleteOutboundControl>,
+    ) -> CompleteOutboundControl {
+        complete.unwrap_or_else(|| {
+            CompleteOutboundControl::from_legacy(self.snapshot_from_state(state, legacy), legacy)
+        })
+    }
+
+    pub(super) async fn read_complete_outbound_status(
+        &self,
+    ) -> BoxliteResult<CompleteOutboundStatus> {
+        let (state, control) = self.read_complete_control()?;
+        let durable_status = |control: &CompleteOutboundControl| CompleteOutboundStatus {
+            persisted: control.committed.clone(),
+            observed: None,
+            pending_revision: control
+                .pending
+                .as_ref()
+                .map(|attempt| attempt.confirmation().revision.clone()),
+            observation_error: None,
+            application_state: OutboundApplicationState::Uncertain,
+        };
+        let mut status = durable_status(&control);
+        if state.status != BoxStatus::Running {
+            status.observation_error = Some("box is not running".into());
+            return Ok(status);
+        }
+        let backend = match self.observation_backend(
+            &state,
+            &status.persisted.policy.mode,
+            &status.persisted.policy.allow_net,
+        ) {
+            Ok(backend) => backend,
+            Err(BoxliteError::InvalidState(error)) => {
+                status.observation_error = Some(error);
+                return Ok(status);
+            }
+            Err(error) => return Err(error),
+        };
+        match tokio::time::timeout(
+            STATUS_READBACK_TIMEOUT,
+            backend.complete_outbound_snapshot(),
+        )
+        .await
+        {
+            Ok(Ok((observation, _))) => {
+                let Some((current, legacy, complete)) = self
+                    .read_outbound_observation_state(BoxRun::from_state(&state))
+                    .await?
+                else {
+                    status.observation_error =
+                        Some("box run ended during outbound observation".into());
+                    return Ok(status);
+                };
+                let current_control =
+                    self.complete_control_from_row(&current, legacy.as_ref(), complete);
+                if current.status != BoxStatus::Running
+                    || current.pid != state.pid
+                    || current.started_at != state.started_at
+                    || current_control != control
+                {
+                    status = durable_status(&current_control);
+                    status.observation_error =
+                        Some("outbound state changed during observation".into());
+                    return Ok(status);
+                }
+                status.application_state = match observation.application_state {
+                    OutboundApplicationState::Pending => OutboundApplicationState::Pending,
+                    OutboundApplicationState::Confirmed
+                        if status.pending_revision.is_none()
+                            && observation.snapshot == status.persisted =>
+                    {
+                        OutboundApplicationState::Confirmed
+                    }
+                    _ => OutboundApplicationState::Uncertain,
+                };
+                status.observed = Some(observation);
+            }
+            Ok(Err(error @ BoxliteError::Unsupported(_))) => return Err(error),
+            Ok(Err(error)) => status.observation_error = Some(error.to_string()),
+            Err(_) => {
+                status.observation_error =
+                    Some("outbound status readback timed out after 10s".into())
+            }
+        }
+        Ok(status)
+    }
+
+    pub(super) fn observation_backend(
+        &self,
+        state: &BoxState,
+        mode: &crate::runtime::options::NetworkMode,
+        allow_net: &[String],
+    ) -> BoxliteResult<Arc<dyn NetworkBackend>> {
+        let backend = if let Some(live) = self.live.get() {
+            let cached = self.state.read();
+            if cached.status != BoxStatus::Running
+                || cached.pid != state.pid
+                || cached.started_at != state.started_at
+            {
+                return Err(BoxliteError::InvalidState(
+                    "Box handle belongs to an earlier VM; use runtime.get()".into(),
+                ));
+            }
+            live.network.clone()
+        } else if matches!(
+            self.config.options.network,
+            crate::runtime::options::NetworkSpec::Disabled
+        ) {
+            None
+        } else {
+            let config = crate::net::NetworkBackendConfig {
+                outbound_disabled: *mode == crate::runtime::options::NetworkMode::Disabled,
+                allow_net: allow_net.to_vec(),
+                socket_path: self.layout.net_backend_socket_path(),
+                secrets: self.config.options.secrets.clone(),
+                ca_dir: self.layout.ca_dir(),
+                rate_limit: self.config.options.advanced.network_rate_limit,
+            };
+            self.runtime.network_factory.create(&config).map(Arc::from)
+        };
+        backend.ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))
+    }
+
+    pub(super) async fn replace_complete_outbound_control(
+        &self,
+        policy: CompleteOutboundPolicy,
+        revision: OutboundRevision,
+        expected: Option<OutboundRevision>,
+    ) -> BoxliteResult<OutboundReplaceOutcome> {
+        policy.validate()?;
+        if revision == OutboundRevision::initial() || expected.as_ref() == Some(&revision) {
+            return Err(BoxliteError::InvalidArgument(
+                "candidate outbound revision must be fresh".into(),
+            ));
+        }
+
+        // A complete replacement can change whether a source may be copied.
+        self.with_disk_admission(self.with_operation(async {
+            if self.shutdown_token.is_cancelled() || self.state.read().status != BoxStatus::Running {
+                return Err(BoxliteError::InvalidState("outbound policy updates require a running box".into()));
+            }
+            let store = &self.runtime.box_manager;
+            let (state, legacy, complete) = store.outbound_state(&self.config.id)?;
+            let mut control = complete.clone().unwrap_or_else(|| CompleteOutboundControl::from_legacy(
+                self.snapshot_from_state(&state, legacy.as_ref()), legacy.as_ref(),
+            ));
+            let live = self.ensure_booted_locked(false).await?;
+            let backend = live.network.as_deref().ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))?;
+            let (observed, capabilities) = backend.complete_outbound_snapshot().await?;
+
+            let mut reconciled = false;
+            if let Some(attempt) = &control.pending
+                && confirms(&observed, attempt.confirmation())
+            {
+                let committed = attempt.confirmation().clone();
+                self.confirm_complete_outbound(&committed).await?;
+                control = CompleteOutboundControl { committed, pending: None };
+                reconciled = true;
+            }
+            if let Some(expected) = &expected {
+                if expected != &control.committed.revision {
+                    return Ok(OutboundReplaceOutcome::PreconditionFailed);
+                }
+                if control.pending.is_some() || !confirms(&observed, &control.committed) {
+                    return Err(BoxliteError::InvalidState("conditional replace requires confirmed matching outbound state".into()));
+                }
+            }
+            if observed.snapshot.revision == revision {
+                return Err(BoxliteError::InvalidArgument("candidate outbound revision must be fresh".into()));
+            }
+
+            let possible = control.requirements().union(observed.snapshot.requirements());
+            if possible.deny && policy.deny_net.is_none() {
+                return Err(BoxliteError::InvalidArgument("deny_net is required while outbound denies may be active".into()));
+            }
+            let admission = if possible.admission { OutboundAdmission::ExtendedIpv4 } else { OutboundAdmission::Legacy };
+            let candidate = policy.prepare(admission, revision)?;
+            let deny_supplied = policy.deny_net.is_some();
+            let mut required = possible.union(candidate.requirements());
+            required.deny |= deny_supplied;
+            capabilities.require(required)?;
+            let versioned = required != OutboundCapabilities::default();
+            let mut restoration = control.committed.clone();
+            restoration.revision = OutboundRevision::fresh();
+            candidate.encode_replacement(deny_supplied, false, versioned)?;
+            restoration.encode_replacement(false, true, versioned)?;
+
+            let expected_live = observed.snapshot.revision;
+            let mut reserved = CompleteOutboundControl {
+                committed: control.committed.clone(),
+                pending: Some(CompleteOutboundAttempt {
+                    expected: expected_live.clone(), candidate: candidate.clone(), possible, restoration: None,
+                }),
+            };
+            store.save_complete_outbound(&self.config.id, &reserved).await?;
+            let result = apply_complete(backend, &expected_live, &candidate, deny_supplied, false, versioned).await;
+            if matches!(result, Ok(OutboundReplaceOutcome::PreconditionFailed) | Err(BoxliteError::Unsupported(_))) {
+                if complete.is_some() || reconciled {
+                    store.save_complete_outbound(&self.config.id, &control).await?;
+                } else {
+                    store.restore_legacy_outbound(&self.config.id, &state, legacy.as_ref()).await?;
+                }
+                return result;
+            }
+            if let Err(error) = result
+                && !backend_confirms(backend, &candidate).await
+            {
+                return Err(BoxliteError::Network(format!("outbound application is uncertain: {error}")));
+            }
+            #[cfg(test)]
+            if let Some(entered) = &self.outbound_before_persist {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            if let Err(error) = self.confirm_complete_outbound(&candidate).await {
+                if let Some(pending) = &mut reserved.pending {
+                    pending.restoration = Some(restoration.clone());
+                }
+                store.save_complete_outbound(&self.config.id, &reserved).await?;
+                let restored = apply_complete(backend, &candidate.revision, &restoration, false, true, versioned).await;
+                if !matches!(restored, Ok(OutboundReplaceOutcome::Applied))
+                    && !backend_confirms(backend, &restoration).await
+                {
+                    return Err(BoxliteError::InvalidState(format!("outbound persistence failed ({error}); restoration is uncertain ({restored:?})")));
+                }
+                self.confirm_complete_outbound(&restoration).await?;
+                return Err(error);
+            }
+            Ok(OutboundReplaceOutcome::Applied)
+        })).await
+    }
+
+    async fn confirm_complete_outbound(
+        &self,
+        snapshot: &CompleteOutboundSnapshot,
+    ) -> BoxliteResult<()> {
+        let committed = CompleteOutboundControl {
+            committed: snapshot.clone(),
+            pending: None,
+        };
+        self.runtime
+            .box_manager
+            .save_complete_outbound(&self.config.id, &committed)
+            .await?;
+        self.state.write().outbound_policy = snapshot.legacy().ok().map(|snapshot| snapshot.policy);
+        Ok(())
+    }
+
     pub(super) async fn persisted_outbound(&self) -> BoxliteResult<OutboundSnapshot> {
         let (state, control) = self.read_committed_outbound().await?;
         Ok(self.snapshot_from_state(&state, control.as_ref()))
@@ -152,17 +515,28 @@ impl BoxImpl {
     async fn read_committed_outbound(&self) -> BoxliteResult<(BoxState, Option<OutboundControl>)> {
         let runtime = self.runtime.clone();
         let id = self.config.id.clone();
-        tokio::task::spawn_blocking(move || runtime.box_manager.outbound_state(&id))
-            .await
-            .map_err(|error| {
-                BoxliteError::Internal(format!("outbound state read failed: {error}"))
-            })?
+        let (state, control, complete) =
+            tokio::task::spawn_blocking(move || runtime.box_manager.outbound_state(&id))
+                .await
+                .map_err(|error| {
+                    BoxliteError::Internal(format!("outbound state read failed: {error}"))
+                })??;
+        if complete.is_some() {
+            return Err(complete_only());
+        }
+        Ok((state, control))
     }
 
     async fn read_outbound_observation_state(
         &self,
         run: Option<BoxRun>,
-    ) -> BoxliteResult<Option<(BoxState, Option<OutboundControl>)>> {
+    ) -> BoxliteResult<
+        Option<(
+            BoxState,
+            Option<OutboundControl>,
+            Option<CompleteOutboundControl>,
+        )>,
+    > {
         let runtime = self.runtime.clone();
         let id = self.config.id.clone();
         tokio::task::spawn_blocking(move || {
@@ -171,7 +545,7 @@ impl BoxImpl {
                     return Ok(None);
                 }
                 match runtime.box_manager.outbound_state(&id) {
-                    Ok(current) => Ok(Some(current)),
+                    Ok(row) => Ok(Some(row)),
                     Err(BoxliteError::NotFound(_)) => Ok(None),
                     Err(error) => Err(error),
                 }
@@ -215,7 +589,7 @@ impl BoxImpl {
             .await?;
         let boot = OutboundProcess::running(&state);
         if status.observed.is_some() {
-            let Some((current, current_control)) = self
+            let Some((current, current_control, complete)) = self
                 .read_outbound_observation_state(BoxRun::from_state(&state))
                 .await?
             else {
@@ -226,6 +600,9 @@ impl BoxImpl {
                     boot_id: None,
                 });
             };
+            if complete.is_some() {
+                return Err(complete_only());
+            }
             if current.status != BoxStatus::Running
                 || current.pid != state.pid
                 || current.started_at != state.started_at
@@ -345,7 +722,7 @@ impl BoxImpl {
         candidate: OutboundSnapshot,
         write: OutboundWrite<'_>,
     ) -> BoxliteResult<OutboundReplaceOutcome> {
-        candidate.policy.validate()?;
+        crate::net::require_legacy_outbound_write(&candidate.policy)?;
         self.with_operation_lock(self.replace_outbound_locked(candidate, write))
             .await
     }
@@ -716,10 +1093,44 @@ fn outbound_fence_policy(
     Ok(requested.clone())
 }
 
-fn outbound_policy_fits(policy: &OutboundNetworkConfig) -> BoxliteResult<bool> {
-    serde_json::to_vec(policy)
-        .map(|bytes| bytes.len() <= GVPROXY_REPLACEMENT_BODY_LIMIT)
-        .map_err(|error| BoxliteError::Internal(error.to_string()))
+fn confirms(
+    observation: &CompleteOutboundObservation,
+    candidate: &CompleteOutboundSnapshot,
+) -> bool {
+    observation.application_state == OutboundApplicationState::Confirmed
+        && observation.snapshot == *candidate
+}
+
+async fn backend_confirms(
+    backend: &dyn NetworkBackend,
+    candidate: &CompleteOutboundSnapshot,
+) -> bool {
+    backend
+        .complete_outbound_snapshot()
+        .await
+        .is_ok_and(|(observed, _)| confirms(&observed, candidate))
+}
+
+async fn apply_complete(
+    backend: &dyn NetworkBackend,
+    expected: &OutboundRevision,
+    candidate: &CompleteOutboundSnapshot,
+    deny_supplied: bool,
+    restore: bool,
+    versioned: bool,
+) -> BoxliteResult<OutboundReplaceOutcome> {
+    if versioned {
+        backend
+            .replace_complete_outbound_snapshot(expected, candidate, deny_supplied, restore)
+            .await
+    } else {
+        let replacement = OutboundReplacement::new(expected.clone(), candidate.legacy()?)?;
+        backend.replace_outbound_snapshot(&replacement).await
+    }
+}
+
+fn complete_only() -> BoxliteError {
+    BoxliteError::Unsupported("outbound policy requires the complete policy interface".into())
 }
 
 async fn read_confirmed_candidate(

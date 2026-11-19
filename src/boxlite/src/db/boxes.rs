@@ -19,7 +19,9 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
 use crate::BaseDiskID;
-use crate::litebox::box_impl::outbound::{MAX_OUTBOUND_RECORDS, OutboundControl};
+use crate::litebox::box_impl::outbound::{
+    CompleteOutboundControl, MAX_OUTBOUND_RECORDS, OutboundControl,
+};
 use crate::litebox::config::BoxConfig;
 use crate::runtime::id::BoxID;
 use crate::runtime::types::BoxState;
@@ -137,10 +139,8 @@ impl BoxStore {
 
         match json {
             Some(j) => {
-                let state: BoxState = serde_json::from_str(&j).map_err(|e| {
-                    BoxliteError::Database(format!("Failed to deserialize state: {}", e))
-                })?;
-                Ok(Some(state))
+                let (state, _) = decode_box_state(&j)?;
+                Ok(Some(serde_json::from_value(state).map_err(state_error)?))
             }
             None => Ok(None),
         }
@@ -240,6 +240,7 @@ impl BoxStore {
     // Combined operations
     // ========================================================================
 
+    #[cfg(test)]
     pub(crate) fn outbound_control(&self, box_id: &str) -> BoxliteResult<Option<OutboundControl>> {
         let body: Option<String> =
             db_err!(self.db.conn().query_row(
@@ -260,7 +261,11 @@ impl BoxStore {
     pub(crate) fn outbound_state(
         &self,
         box_id: &str,
-    ) -> BoxliteResult<(BoxState, Option<OutboundControl>)> {
+    ) -> BoxliteResult<(
+        BoxState,
+        Option<OutboundControl>,
+        Option<CompleteOutboundControl>,
+    )> {
         #[derive(serde::Deserialize)]
         struct Stored {
             #[serde(flatten)]
@@ -281,14 +286,47 @@ impl BoxStore {
             .optional()
         )?
         .ok_or_else(|| BoxliteError::NotFound(box_id.into()))?;
-        let stored: Stored = serde_json::from_str(&body).map_err(|e| {
+        let (state, complete) = decode_box_state(&body)?;
+        let stored: Stored = serde_json::from_value(state).map_err(|e| {
             BoxliteError::Database(format!("invalid outbound state for {box_id}: {e}"))
         })?;
         let control = stored
             .outbound_control
             .map(|value| validate_outbound_control(box_id, value))
             .transpose()?;
-        Ok((stored.state, control))
+        Ok((stored.state, control, complete))
+    }
+
+    pub(crate) async fn save_complete_outbound(
+        &self,
+        box_id: &str,
+        complete: &CompleteOutboundControl,
+    ) -> BoxliteResult<()> {
+        if let Some((policy, control)) = complete.legacy() {
+            return self
+                .save_outbound_control(box_id, Some(&control), Some(&policy))
+                .await;
+        }
+        let policy = serde_json::to_string(&CompletePolicyField {
+            outbound_v1: complete.clone(),
+        })
+        .map_err(state_error)?;
+        self.write_outbound_row(box_id, Some(policy), "null".into())
+            .await
+    }
+
+    pub(crate) async fn restore_legacy_outbound(
+        &self,
+        box_id: &str,
+        state: &BoxState,
+        control: Option<&OutboundControl>,
+    ) -> BoxliteResult<()> {
+        self.write_outbound_row(
+            box_id,
+            Some(serde_json::to_string(&state.outbound_policy).map_err(state_error)?),
+            serde_json::to_string(&control).map_err(state_error)?,
+        )
+        .await
     }
 
     pub(crate) async fn save_outbound_control(
@@ -303,6 +341,15 @@ impl BoxStore {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| BoxliteError::Database(e.to_string()))?;
+        self.write_outbound_row(box_id, policy, control).await
+    }
+
+    async fn write_outbound_row(
+        &self,
+        box_id: &str,
+        policy: Option<String>,
+        control: String,
+    ) -> BoxliteResult<()> {
         let deadline = Instant::now() + OUTBOUND_WRITE_BUDGET;
         let changed = loop {
             let result = self.outbound_writer().and_then(|conn| {
@@ -346,23 +393,16 @@ impl BoxStore {
     ///
     /// Uses a transaction to ensure both inserts succeed or neither does.
     /// Follows Podman pattern of explicit transactions for multi-statement operations.
+    #[cfg(test)]
     pub fn save(&self, config: &BoxConfig, state: &BoxState) -> BoxliteResult<()> {
-        self.save_impl(config, state, None)
+        self.save_with_outbound(config, state, None, None)
     }
 
-    pub(crate) fn save_clone(
+    pub(crate) fn save_with_outbound(
         &self,
         config: &BoxConfig,
         state: &BoxState,
-        base_disk_id: &BaseDiskID,
-    ) -> BoxliteResult<()> {
-        self.save_impl(config, state, Some(base_disk_id))
-    }
-
-    fn save_impl(
-        &self,
-        config: &BoxConfig,
-        state: &BoxState,
+        outbound: Option<CompleteOutboundControl>,
         base_disk_id: Option<&BaseDiskID>,
     ) -> BoxliteResult<()> {
         let mut conn = self.db.conn();
@@ -373,8 +413,12 @@ impl BoxStore {
             .map_err(|e| BoxliteError::Database(format!("Failed to serialize config: {}", e)))?;
 
         // Serialize state
-        let state_json = serde_json::to_string(state)
-            .map_err(|e| BoxliteError::Database(format!("Failed to serialize state: {}", e)))?;
+        let mut state_json = serde_json::to_value(state).map_err(state_error)?;
+        if let Some(outbound_v1) = outbound {
+            state_json["outbound_policy"] =
+                serde_json::to_value(CompletePolicyField { outbound_v1 }).map_err(state_error)?;
+        }
+        let state_json = serde_json::to_string(&state_json).map_err(state_error)?;
 
         // Insert config (name has UNIQUE constraint, will fail on duplicate)
         db_err!(tx.execute(
@@ -439,6 +483,14 @@ impl BoxStore {
     ///
     /// Returns boxes sorted by creation time (newest first).
     pub fn list_all(&self) -> BoxliteResult<Vec<(BoxConfig, BoxState)>> {
+        Ok(self
+            .list_for_info()?
+            .into_iter()
+            .map(|(config, state, _)| (config, state))
+            .collect())
+    }
+
+    pub(crate) fn list_for_info(&self) -> BoxliteResult<Vec<(BoxConfig, BoxState, bool)>> {
         let conn = self.db.conn();
 
         let mut stmt = db_err!(conn.prepare(
@@ -462,10 +514,9 @@ impl BoxStore {
             let config: BoxConfig = serde_json::from_str(&config_json).map_err(|e| {
                 BoxliteError::Database(format!("Failed to deserialize config: {}", e))
             })?;
-            let state: BoxState = serde_json::from_str(&state_json).map_err(|e| {
-                BoxliteError::Database(format!("Failed to deserialize state: {}", e))
-            })?;
-            result.push((config, state));
+            let (state, complete) = decode_box_state(&state_json)?;
+            let state: BoxState = serde_json::from_value(state).map_err(state_error)?;
+            result.push((config, state, complete.is_none()));
         }
 
         Ok(result)
@@ -497,9 +548,8 @@ impl BoxStore {
             let config: BoxConfig = serde_json::from_str(&config_json).map_err(|e| {
                 BoxliteError::Database(format!("Failed to deserialize config: {}", e))
             })?;
-            let state: BoxState = serde_json::from_str(&state_json).map_err(|e| {
-                BoxliteError::Database(format!("Failed to deserialize state: {}", e))
-            })?;
+            let (state, _) = decode_box_state(&state_json)?;
+            let state: BoxState = serde_json::from_value(state).map_err(state_error)?;
             result.push((config, state));
         }
 
@@ -564,6 +614,33 @@ impl BoxStore {
 
         Ok(reset_ids)
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompletePolicyField {
+    outbound_v1: CompleteOutboundControl,
+}
+
+fn state_error(error: serde_json::Error) -> BoxliteError {
+    BoxliteError::Database(format!("invalid JSON for Box state: {error}"))
+}
+
+fn decode_box_state(
+    body: &str,
+) -> BoxliteResult<(serde_json::Value, Option<CompleteOutboundControl>)> {
+    let mut state: serde_json::Value = serde_json::from_str(body).map_err(state_error)?;
+    let Some(policy) = state.get_mut("outbound_policy") else {
+        return Ok((state, None));
+    };
+    if policy.get("outbound_v1").is_none() {
+        return Ok((state, None));
+    }
+    let stored: CompletePolicyField = serde_json::from_value(policy.take()).map_err(state_error)?;
+    stored.outbound_v1.validate().map_err(|error| {
+        BoxliteError::Database(format!("invalid complete outbound state: {error}"))
+    })?;
+    Ok((state, Some(stored.outbound_v1)))
 }
 
 fn validate_outbound_control(
