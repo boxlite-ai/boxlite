@@ -187,7 +187,10 @@ impl CompleteOutboundControl {
         Ok(())
     }
 
-    fn from_legacy(committed: OutboundSnapshot, legacy: Option<&OutboundControl>) -> Self {
+    pub(super) fn from_legacy(
+        committed: OutboundSnapshot,
+        legacy: Option<&OutboundControl>,
+    ) -> Self {
         Self {
             committed: committed.into(),
             pending: legacy
@@ -402,6 +405,9 @@ impl BoxImpl {
             }
             let store = &self.runtime.box_manager;
             let (state, legacy, complete) = store.outbound_state(&self.config.id)?;
+            if self.has_hosted_outbound_owner(complete.is_some())? {
+                return Err(complete_only());
+            }
             let mut control = complete.clone().unwrap_or_else(|| CompleteOutboundControl::from_legacy(
                 self.snapshot_from_state(&state, legacy.as_ref()), legacy.as_ref(),
             ));
@@ -559,7 +565,7 @@ impl BoxImpl {
         .map_err(|error| BoxliteError::Internal(format!("outbound run check failed: {error}")))?
     }
 
-    fn snapshot_from_state(
+    pub(super) fn snapshot_from_state(
         &self,
         state: &BoxState,
         control: Option<&OutboundControl>,
@@ -733,6 +739,9 @@ impl BoxImpl {
         write: OutboundWrite<'_>,
     ) -> BoxliteResult<OutboundReplaceOutcome> {
         let (state, mut stored) = self.read_committed_outbound().await?;
+        if self.has_hosted_outbound_owner(false)? {
+            return Err(complete_only());
+        }
         self.refresh_cached_state(&state)?;
         if self.shutdown_token.is_cancelled()
             || state.status != BoxStatus::Running
@@ -1093,7 +1102,7 @@ fn outbound_fence_policy(
     Ok(requested.clone())
 }
 
-fn confirms(
+pub(super) fn confirms(
     observation: &CompleteOutboundObservation,
     candidate: &CompleteOutboundSnapshot,
 ) -> bool {
@@ -1101,7 +1110,7 @@ fn confirms(
         && observation.snapshot == *candidate
 }
 
-async fn backend_confirms(
+pub(super) async fn backend_confirms(
     backend: &dyn NetworkBackend,
     candidate: &CompleteOutboundSnapshot,
 ) -> bool {
@@ -1111,7 +1120,7 @@ async fn backend_confirms(
         .is_ok_and(|(observed, _)| confirms(&observed, candidate))
 }
 
-async fn apply_complete(
+pub(super) async fn apply_complete(
     backend: &dyn NetworkBackend,
     expected: &OutboundRevision,
     candidate: &CompleteOutboundSnapshot,

@@ -207,45 +207,73 @@ func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dt
 			continue
 		}
 
-		volumeIdPrefixed := fmt.Sprintf("%s%s", volumeMountPrefix, vol.VolumeId)
-		baseMountPath := filepath.Join(getVolumeMountBasePath(), volumeIdPrefixed)
-
-		subpathStr := ""
-		if vol.Subpath != nil {
-			subpathStr = *vol.Subpath
-		}
-
-		if !fuseMountedVolumes[volumeIdPrefixed] {
-			err := c.ensureVolumeFuseMounted(ctx, volumeIdPrefixed, baseMountPath)
-			if err != nil {
+		mount, bucket := c.planObjectVolumeMount(vol)
+		if !fuseMountedVolumes[bucket] {
+			if err := c.ensureVolumeFuseMounted(ctx, bucket, mount.rootPath); err != nil {
 				return nil, err
 			}
-			fuseMountedVolumes[volumeIdPrefixed] = true
+			fuseMountedVolumes[bucket] = true
 		}
-
-		// ensureVolumeFuseMounted owns the mountpoint's defenses — the
-		// pre-mount lstat, the bounded probe, and the re-check before the
-		// mount exec — and its mounted verdict is authoritative here. Runner
-		// never joins subpath into hostPath: read-write creation is
-		// guest-side and descriptor-based.
-		c.logger.DebugContext(
-			ctx, "planning volume mount",
-			"volumeId", volumeIdPrefixed,
-			"subpath", subpathStr,
-			"readOnly", vol.ReadOnly,
-			"mountPath", vol.MountPath,
-		)
-		volumeMounts = append(volumeMounts, volumeMount{
-			hostPath:  baseMountPath,
-			mountPath: vol.MountPath,
-			subPath:   subpathStr,
-			readOnly:  vol.ReadOnly,
-			rootPath:  baseMountPath,
-			backend:   c.volumeBackend,
-		})
+		c.logger.DebugContext(ctx, "planning volume mount", "volumeId", bucket,
+			"subpath", mount.subPath, "readOnly", mount.readOnly, "mountPath", mount.mountPath)
+		volumeMounts = append(volumeMounts, mount)
 	}
 
 	return volumeMounts, nil
+}
+
+// planVolumeMounts resolves bind sources without mounting or publishing records.
+func (c *Client) planVolumeMounts(volumes []dto.VolumeDTO) ([]volumeMount, error) {
+	mounts := make([]volumeMount, 0, len(volumes))
+	for _, volume := range volumes {
+		volume.Subpath = normalizeLegacySubPath(volume.Subpath)
+		if err := validateVolumeDTOShape(volume); err != nil {
+			return nil, err
+		}
+		if volume.Filestore != nil {
+			mounts = append(mounts, planFilestoreVolumeMount(volume))
+		} else {
+			mount, _ := c.planObjectVolumeMount(volume)
+			mounts = append(mounts, mount)
+		}
+	}
+	return mounts, nil
+}
+
+func (c *Client) planObjectVolumeMount(vol dto.VolumeDTO) (volumeMount, string) {
+	bucket := volumeMountPrefix + vol.VolumeId
+	root := filepath.Join(getVolumeMountBasePath(), bucket)
+	subPath := ""
+	if vol.Subpath != nil {
+		subPath = *vol.Subpath
+	}
+	return volumeMount{
+		hostPath:  root,
+		mountPath: vol.MountPath,
+		subPath:   subPath,
+		readOnly:  vol.ReadOnly,
+		rootPath:  root,
+		backend:   c.volumeBackend,
+	}, bucket
+}
+
+func planFilestoreVolumeMount(vol dto.VolumeDTO) volumeMount {
+	root := filepath.Join(getVolumeMountBasePath(), filestoreMountPrefix+vol.Filestore.Instance)
+	dataDir := filestoreDataDir(root, vol.VolumeId)
+	subPath := ""
+	if vol.Subpath != nil {
+		subPath = *vol.Subpath
+	}
+	return volumeMount{
+		hostPath:          dataDir,
+		mountPath:         vol.MountPath,
+		subPath:           subPath,
+		readOnly:          vol.ReadOnly,
+		rootPath:          root,
+		backend:           volumeBackendFilestore,
+		dataDir:           dataDir,
+		filestoreInstance: vol.Filestore.Instance,
+	}
 }
 
 // filestoreVolumeMount prepares one filestore volume reference for binding:
@@ -261,32 +289,12 @@ func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dt
 // the same per-instance mutex, so a mount cannot be reclaimed in the window
 // between "usable" and "referenced" (design §4.5).
 func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto.VolumeDTO, ensured map[string]string) (volumeMount, error) {
-	// The volume id names a data directory under the instance's mount root.
-	// The control plane mints uuids, which cannot carry separators or '..',
-	// but this boundary must not lean on that — the same posture as the box
-	// id guard in client.go: a traversal-shaped or empty id is rejected
-	// before any path is derived. An empty id is refused outright because
-	// filestoreDataDir(root, "") would name the mount root itself, putting
-	// every volume of the instance behind one box's bind mount.
-	if vol.VolumeId == "" || vol.VolumeId == "." || strings.ContainsAny(vol.VolumeId, "/\\") || strings.Contains(vol.VolumeId, "..") {
-		return volumeMount{}, fmt.Errorf(
-			"invalid filestore volume id %q: must be a bare identifier without path separators or '..'",
-			vol.VolumeId,
-		)
-	}
-	ref := vol.Filestore
-	if !filestoreInstanceNamePattern.MatchString(ref.Instance) {
-		return volumeMount{}, fmt.Errorf("invalid filestore instance %q: must match %s", ref.Instance, filestoreInstanceNamePattern)
-	}
-	if err := validateFilestoreTarget(ref); err != nil {
+	if err := validateVolumeDTOShape(vol); err != nil {
 		return volumeMount{}, err
 	}
-	subpath := ""
-	if vol.Subpath != nil {
-		subpath = *vol.Subpath
-	}
-
-	rootPath := filepath.Join(getVolumeMountBasePath(), filestoreMountPrefix+ref.Instance)
+	mount := planFilestoreVolumeMount(vol)
+	ref := vol.Filestore
+	rootPath := mount.rootPath
 
 	mountKey := filestoreMountPrefix + ref.Instance
 	mutex := c.volumeMutexFor(mountKey)
@@ -308,7 +316,7 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 		ensured[ref.Instance] = target
 	}
 
-	dataDir := filestoreDataDir(rootPath, vol.VolumeId)
+	dataDir := mount.dataDir
 
 	// This check happens before preparation writes. For read-only mounts it is
 	// the zero-write gate: missing, symlinked, or non-directory roots fail
@@ -379,17 +387,6 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 		c.reclaimFilestoreMount(context.Background(), rootPath)
 	}); err != nil {
 		return volumeMount{}, err
-	}
-
-	mount := volumeMount{
-		hostPath:          dataDir,
-		mountPath:         vol.MountPath,
-		subPath:           subpath,
-		readOnly:          vol.ReadOnly,
-		rootPath:          rootPath,
-		backend:           volumeBackendFilestore,
-		dataDir:           dataDir,
-		filestoreInstance: ref.Instance,
 	}
 
 	// The referencing record is written inside the same critical section —
