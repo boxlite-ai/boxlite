@@ -1770,12 +1770,11 @@ domain, API + proxy URLs, BoxLite ping result, and the current metrics
 snapshot. Failures are logged but never crash the runner — this is the
 control plane's view of the runner's liveness, not a self-test.
 
-GCP runners also carry the data disk identity: when infra injects all
-three `GCP_PROJECT_ID`, `GCP_ZONE` and `RUNNER_DATA_DISK_NAME` env
-keys, every healthcheck includes `dataDiskRef` with provider, project,
-zone and disk name; any missing key omits the whole field, so AWS and
-local runners never send a partial identity. The API's disk-expansion
-controller uses this ref to address the right disk. Infra also injects
+GCP runners report `dataDiskRef` only when `GCP_PROJECT_ID`, `GCP_ZONE`
+and `RUNNER_DATA_DISK_NAME` are set and the data device backs the
+BoxLite home directory. Linux checks the device numbers on each heartbeat.
+An omitted ref clears the API's stored identity and pauses automatic
+expansion until the runner reports the disk again. Infra also injects
 `RUNNER_DATA_DISK_TYPE` (derived from the provisioned disk type, e.g.
 `hyperdisk_balanced`); the ref carries it as `diskType` so the API can
 tell expandable block disks from backends with a different resize path
