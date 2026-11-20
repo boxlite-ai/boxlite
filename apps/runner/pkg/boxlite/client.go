@@ -655,17 +655,9 @@ func (c *Client) create(
 		}
 		bx, err = c.createPreparedNative(ctx, boxDto.Image, operation, *complete, opts)
 	} else {
-		bx, err = c.getOrCreateLegacyNative(ctx, boxDto, operation, opts)
+		bx, err = c.getOrCreateLegacyNative(ctx, boxDto, operation, opts, priorVolumeRecord)
 	}
 	if err != nil {
-		if complete == nil && len(volumeMounts) > 0 {
-			if boxDto.RequireExisting && boxlite.IsNotFound(err) {
-				// The target is absent. Release its recorded mount references.
-				c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, nil)
-			} else if !boxDto.RequireExisting {
-				c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
-			}
-		}
 		return "", "", fmt.Errorf("failed to create box: %w", err)
 	}
 	if complete != nil {
@@ -732,18 +724,27 @@ func (c *Client) prepareLegacyCreate(ctx context.Context, operation *checkpoint.
 	return operation.Invalidate()
 }
 
-func (c *Client) getOrCreateLegacyNative(ctx context.Context, boxDto dto.CreateBoxDTO, operation *checkpoint.TargetLease, opts []boxlite.BoxOption) (*boxlite.Box, error) {
+func (c *Client) getOrCreateLegacyNative(ctx context.Context, boxDto dto.CreateBoxDTO, operation *checkpoint.TargetLease, opts []boxlite.BoxOption, priorVolumeRecord *boxVolumeMountRecord) (*boxlite.Box, error) {
 	id, err := c.nativeBoxID(boxDto.Id)
 	if err != nil {
+		if !boxDto.RequireExisting && hasFilestoreRef(boxDto.Volumes) {
+			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
+		}
 		return nil, err
 	}
 	if boxDto.RequireExisting || id != boxDto.Id {
 		box, err := c.runtime.Get(ctx, id)
 		// A replay that skipped a single-use credential can only adopt.
 		if boxDto.RequireExisting && box == nil {
+			if boxlite.IsNotFound(err) && len(boxDto.Volumes) > 0 {
+				c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, nil)
+			}
 			return nil, fmt.Errorf("existing box unavailable: %w", err)
 		}
 		if box != nil || (err != nil && !boxlite.IsNotFound(err)) {
+			if err != nil && !boxDto.RequireExisting && len(boxDto.Volumes) > 0 {
+				c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
+			}
 			return box, err
 		}
 	}
@@ -752,6 +753,9 @@ func (c *Client) getOrCreateLegacyNative(ctx context.Context, boxDto dto.CreateB
 		clearPublished = c.clearPublishedRunner
 	}
 	if err := clearPublished(); err != nil {
+		if hasFilestoreRef(boxDto.Volumes) {
+			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
+		}
 		return nil, err
 	}
 	ctx, getOrCreateSpan := otel.Tracer("runner").Start(ctx, "box.get_or_create")
@@ -761,6 +765,9 @@ func (c *Client) getOrCreateLegacyNative(ctx context.Context, boxDto dto.CreateB
 	if err != nil {
 		getOrCreateSpan.RecordError(err)
 		getOrCreateSpan.SetStatus(codes.Error, "GetOrCreate failed")
+		if len(boxDto.Volumes) > 0 {
+			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
+		}
 	}
 	return box, err
 }

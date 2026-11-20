@@ -823,12 +823,37 @@ impl BoxNetworkBackend for RestBox {
         self.client.read_outbound_status(&self.box_id_str()).await
     }
 
+    async fn complete_outbound_snapshot(
+        &self,
+    ) -> BoxliteResult<crate::net::CompleteOutboundSnapshot> {
+        self.client
+            .read_cloud_outbound_snapshot(&self.box_id_str())
+            .await
+    }
+
     async fn replace_outbound_snapshot(
         &self,
         replacement: crate::net::OutboundReplacement,
     ) -> BoxliteResult<crate::net::OutboundReplaceOutcome> {
         self.client
             .replace_outbound_snapshot(&self.box_id_str(), &replacement)
+            .await
+    }
+
+    async fn replace_complete_outbound(
+        &self,
+        policy: crate::net::CompleteOutboundPolicy,
+        _revision: crate::net::OutboundRevision,
+        expected: Option<crate::net::OutboundRevision>,
+    ) -> BoxliteResult<crate::net::OutboundReplaceOutcome> {
+        if expected.is_some() {
+            return Err(BoxliteError::Unsupported(
+                "Cloud complete outbound replacement does not accept a revision precondition"
+                    .into(),
+            ));
+        }
+        self.client
+            .replace_cloud_outbound(&self.box_id_str(), &policy)
             .await
     }
 

@@ -5,7 +5,14 @@
  */
 
 import { InjectRedis } from '@nestjs-modules/ioredis'
-import { BadRequestException, Injectable, Logger, OnModuleDestroy, RequestTimeoutException } from '@nestjs/common'
+import {
+  BadRequestException,
+  HttpException,
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  RequestTimeoutException,
+} from '@nestjs/common'
 import Redis from 'ioredis'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { BoxDto } from '../dto/box.dto'
@@ -13,6 +20,7 @@ import { Box } from '../entities/box.entity'
 import { BoxPreparingImageTimeoutError } from '../errors/box-preparing-image-timeout.error'
 import { BoxReadinessError } from '../errors/box-readiness.error'
 import { BoxState } from '../enums/box-state.enum'
+import { COMPLETE_CREATE_UNSUPPORTED_REASON } from '../entities/outbound-control-record'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { BoxService } from './box.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
@@ -65,8 +73,17 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     timeoutSeconds: number,
     onStarted?: () => void,
     initialBox?: InitialWaitBox,
+    completeCreate = false,
   ): Promise<BoxDto> {
-    return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, onStarted, initialBox)
+    return this.waitForState(
+      boxId,
+      organizationId,
+      BoxState.STARTED,
+      timeoutSeconds,
+      onStarted,
+      initialBox,
+      completeCreate,
+    )
   }
 
   waitForStopped(boxId: string, organizationId: string, timeoutSeconds: number): Promise<BoxDto> {
@@ -81,6 +98,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     timeoutSeconds: number,
     onReached?: () => void,
     initialBox?: InitialWaitBox,
+    completeCreate = false,
   ): Promise<BoxDto> {
     const current = initialBox ?? (await this.boxService.findOneByIdOrName(boxId, organizationId))
     if (current.state === targetState) {
@@ -91,7 +109,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       return this.toBoxDto(box)
     }
     await this.ensureSubscribed()
-    this.assertNotFailed(current.id, current.state, current.errorReason)
+    this.assertNotFailed(current.id, current.state, current.errorReason, completeCreate)
 
     const waitContext = context.active()
     return new Promise<BoxDto>((resolve, reject) => {
@@ -127,7 +145,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
           return
         }
         try {
-          this.assertNotFailed(event.box.id, event.box.state, event.box.errorReason)
+          this.assertNotFailed(event.box.id, event.box.state, event.box.errorReason, completeCreate)
         } catch (error) {
           fail(error)
         }
@@ -143,7 +161,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
         .findOneByIdOrName(boxId, organizationId)
         .then((box) => {
           if (box.state === targetState) return finish(box)
-          this.assertNotFailed(box.id, box.state, box.errorReason)
+          this.assertNotFailed(box.id, box.state, box.errorReason, completeCreate)
         })
         .catch(fail)
 
@@ -197,8 +215,11 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     return new RequestTimeoutException({ message, boxId })
   }
 
-  private assertNotFailed(boxId: string, state: BoxState, errorReason?: string | null) {
+  private assertNotFailed(boxId: string, state: BoxState, errorReason?: string | null, completeCreate = false) {
     if (state === BoxState.ERROR) {
+      if (completeCreate && errorReason === COMPLETE_CREATE_UNSUPPORTED_REASON) {
+        throw new HttpException({ code: 'unsupported', message: 'Runner lacks required outbound capabilities' }, 501)
+      }
       throw new BoxReadinessError({
         message: `Box state transition failed: ${errorReason || 'Unknown error'}`,
         code: 'BOX_STATE_TRANSITION_FAILED',

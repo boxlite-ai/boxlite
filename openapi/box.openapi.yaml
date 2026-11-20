@@ -1633,23 +1633,57 @@ paths:
     parameters:
       - $ref: "#/components/parameters/prefix"
       - $ref: "#/components/parameters/boxId"
+    get:
+      operationId: getOutboundNetwork
+      summary: Read the persisted outbound policy and revision
+      description: |
+        Cloud returns a typed committed snapshot with its revision in the body.
+        Reading the saved policy does not start a Box or confirm live application.
+        Standalone Serve and the reference server implement only the PUT on this resource.
+      tags: [Network]
+      responses:
+        "200":
+          description: Committed Cloud snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CloudOutboundSnapshot"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          description: Cloud first create has no committed policy (outbound_pending).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
     put:
       operationId: updateOutboundNetwork
       summary: Replace a running box's outbound policy
       description: |
-        Replaces mode and the entire allow_net list without changing inbound.
-        Enabled with an omitted or empty list clears allowlist restrictions.
-        Disabled with a non-empty list is invalid. Requires a running box
-        created with a NIC; unsupported backends return an explicit error.
+        Cloud accepts the legacy mode and allow_net body when policy_version is
+        absent. A protected Box rejects that write with complete_policy_required.
+        Numeric policy_version 2 selects complete replacement, including when
+        deny_net is omitted. Other explicit versions and public revision headers
+        are invalid. A busy complete replacement returns outbound_replace_busy.
+
+        Standalone Serve and the reference server use the legacy body and response.
+        Public Serve also rejects revision headers before application.
+        The reference server does not implement revision preconditions.
+
+        Replaces the entire policy without changing inbound. Enabled with an
+        omitted or empty legacy list clears allowlist restrictions. Disabled with
+        a non-empty allow list is invalid. Requires a running Box created with a NIC.
 
         New TCP/UDP flows use the replacement allowlist. Existing flows retain
         their policy. Disabled suspends NIC traffic, including DNS and inbound,
         while preserving the control channel for re-enabling.
 
-        Success confirms application and persistence of the requested policy.
-        A later successful replacement can overwrite an earlier one. Use Box
-        details to read the persisted policy.
-
+        Timeouts or persistence failures can leave live and stored policy
+        different; read the separate status resource before retrying the full
+        replacement. A committed Cloud write returns success after exact Runner
+        confirmation even if finalization must be retried.
         While Redis retains an unknown idempotency outcome, retrying that key
         returns the existing outcome. Reusing an expired key starts a new write.
       tags: [Network]
@@ -1660,14 +1694,18 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/OutboundNetworkSpec"
+              oneOf:
+                - $ref: "#/components/schemas/OutboundNetworkSpec"
+                - $ref: "#/components/schemas/CloudOutboundReplacement"
       responses:
         "200":
-          description: Applied outbound policy
+          description: Flat policy for a legacy request or committed snapshot for Cloud version 2.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/OutboundNetworkSpec"
+                oneOf:
+                  - $ref: "#/components/schemas/OutboundNetworkSpec"
+                  - $ref: "#/components/schemas/CloudOutboundSnapshot"
         "400":
           $ref: "#/components/responses/BadRequestError"
         "404":
@@ -1954,6 +1992,38 @@ paths:
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
+
+  /{prefix}/boxes/{box_id}/network/outbound/status:
+    parameters:
+      - $ref: "#/components/parameters/prefix"
+      - $ref: "#/components/parameters/boxId"
+    get:
+      operationId: getOutboundStatus
+      summary: Compare persisted policy with Runtime persistence and application
+      description: |
+        Read-only control-plane observation; does not start a Box, clear pending
+        intent, or probe Internet connectivity. Confirmation requires complete
+        matching policy and revision at coordinator persistence, Runtime persistence,
+        and the observed backend, with no unresolved pending attempt. Cloud returns
+        the typed committed policy in persisted, which is null during a first create,
+        and reports uncertain when observation fails or ownership changes.
+        Standalone Serve and the reference server omit this operation.
+      tags: [Network]
+      responses:
+        "200":
+          description: Persisted and observed outbound application state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CloudOutboundStatus"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   /{prefix}/domains:
     parameters:
@@ -3243,6 +3313,9 @@ components:
               type: boolean
               description: "Whether the server supports synchronous execution (`sync: true`)."
               example: true
+            complete_outbound_policy_enabled:
+              type: boolean
+              description: Server accepts complete outbound policy on Box creation and reports its committed snapshot.
             volume_read_only_enabled:
               type: boolean
               description: "Whether managed-volume mounts may set `read_only: true`."
@@ -4115,7 +4188,7 @@ components:
       additionalProperties: false
       properties:
         outbound:
-          $ref: "#/components/schemas/OutboundNetworkSpec"
+          $ref: "#/components/schemas/CompleteCreateOutboundPolicy"
         inbound:
           $ref: "#/components/schemas/InboundNetworkSpec"
           description: |
@@ -4165,6 +4238,169 @@ components:
             gate. That connection is dialed by name, and under a non-empty
             list an answer in a private, loopback or CGNAT range is refused
             unless an IP or CIDR rule covers it.
+
+    OutboundSnapshot:
+      type: object
+      required: [revision, policy]
+      properties:
+        revision:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[A-Za-z0-9_-]+$'
+          description: Opaque Box-scoped identity, compared only for equality.
+        policy:
+          $ref: "#/components/schemas/OutboundNetworkSpec"
+
+    OutboundStatus:
+      type: object
+      required: [persisted, runtime_persisted, observed, application_state, capabilities]
+      properties:
+        persisted:
+          $ref: "#/components/schemas/OutboundSnapshot"
+        runtime_persisted:
+          $ref: "#/components/schemas/OutboundSnapshot"
+        observed:
+          anyOf:
+            - allOf:
+                - $ref: "#/components/schemas/OutboundSnapshot"
+                - type: object
+                  required: [application_state]
+                  properties:
+                    application_state:
+                      type: string
+                      enum: [pending, confirmed, uncertain]
+            - type: "null"
+        application_state:
+          type: string
+          enum: [pending, confirmed, uncertain]
+        pending_revision:
+          type: string
+        capabilities:
+          type: array
+          items:
+            type: string
+
+    CompleteOutboundRuleList:
+      type: array
+      maxItems: 64
+      items:
+        type: string
+        pattern: '\S'
+
+    CompleteCreateOutboundPolicy:
+      type: object
+      description: Outbound rules for Box creation. Standalone Serve and the reference server accept legacy outbound rules.
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [enabled, disabled]
+        allow_net:
+          $ref: "#/components/schemas/CompleteOutboundRuleList"
+        deny_net:
+          $ref: "#/components/schemas/CompleteOutboundRuleList"
+          description: Cloud only. An explicit empty list requires deny support. Omission leaves deny support optional.
+      if:
+        properties:
+          mode:
+            const: disabled
+      then:
+        properties:
+          allow_net:
+            maxItems: 0
+
+    CloudOutboundReplacement:
+      type: object
+      additionalProperties: false
+      required: [policy_version, mode, allow_net]
+      properties:
+        policy_version:
+          type: integer
+          const: 2
+        mode:
+          type: string
+          enum: [enabled, disabled]
+        allow_net:
+          $ref: "#/components/schemas/CompleteOutboundRuleList"
+        deny_net:
+          $ref: "#/components/schemas/CompleteOutboundRuleList"
+          description: Optional deny rules. An explicit empty list requires deny support.
+      if:
+        properties:
+          mode:
+            const: disabled
+      then:
+        properties:
+          allow_net:
+            maxItems: 0
+
+    CompleteOutboundSnapshot:
+      type: object
+      required: [revision, admission, policy]
+      properties:
+        revision:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{1,128}$'
+          description: Opaque Box-scoped identity, compared only for equality.
+        admission:
+          type: string
+          enum: [legacy, extended_ipv4]
+        policy:
+          type: object
+          additionalProperties: false
+          required: [mode, allow_net, deny_net]
+          properties:
+            mode:
+              type: string
+              enum: [enabled, disabled]
+            allow_net:
+              $ref: "#/components/schemas/CompleteOutboundRuleList"
+            deny_net:
+              $ref: "#/components/schemas/CompleteOutboundRuleList"
+
+    CloudOutboundSnapshot:
+      allOf:
+        - $ref: "#/components/schemas/CompleteOutboundSnapshot"
+        - type: object
+          required: [policy_type]
+          properties:
+            policy_type:
+              type: string
+              enum: [legacy, complete]
+              description: Committed policy type, which can differ from the current write owner.
+
+    CloudOutboundStatus:
+      type: object
+      required: [persisted, runtime_persisted, observed, application_state]
+      properties:
+        persisted:
+          anyOf:
+            - $ref: "#/components/schemas/CloudOutboundSnapshot"
+            - type: "null"
+        runtime_persisted:
+          anyOf:
+            - $ref: "#/components/schemas/CompleteOutboundSnapshot"
+            - type: "null"
+        observed:
+          anyOf:
+            - type: object
+              required: [snapshot, application_state]
+              properties:
+                snapshot:
+                  $ref: "#/components/schemas/CompleteOutboundSnapshot"
+                application_state:
+                  $ref: "#/components/schemas/OutboundApplicationState"
+            - type: "null"
+        application_state:
+          $ref: "#/components/schemas/OutboundApplicationState"
+        pending_revision:
+          type: string
+
+    OutboundApplicationState:
+      type: string
+      enum: [pending, confirmed, uncertain]
 
     InboundNetworkSpec:
       type: object

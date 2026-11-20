@@ -37,7 +37,12 @@ function memoryStore(record: OutboundControlRecord, rejectDisabled = false) {
     } as Box,
     manager: {} as EntityManager,
   })
-  const read: OutboundPolicyStore['read'] = async (_id, _org, run) => run(entry())
+  async function read(id: string, org: string): Promise<Box>
+  async function read<T>(id: string, org: string, run: (value: ReturnType<typeof entry>) => Promise<T>): Promise<T>
+  async function read<T>(_id: string, _org: string, run?: (value: ReturnType<typeof entry>) => Promise<T>) {
+    const value = entry()
+    return run ? run(value) : value.box
+  }
   const locked: OutboundPolicyStore['locked'] = async (_id, _org, run) => {
     const { box, manager } = entry()
     let next = saved

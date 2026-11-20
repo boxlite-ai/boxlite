@@ -503,7 +503,7 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 </details>
 
 <details>
-<summary><b>Runners and jobs</b> · 11 routes</summary>
+<summary><b>Runners and jobs</b> · 13 routes</summary>
 
 Platform operators register and manage runners through the administrator API. Runners use the endpoints below to report health and process jobs.
 
@@ -520,6 +520,8 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`    | `/jobs/poll`                       | Long-polls for work assigned to the runner.                    |
 | `GET`    | `/jobs/{jobId}`                    | Gets a job by ID.                                              |
 | `POST`   | `/jobs/{jobId}/status`             | Reports job progress, success, or failure.                     |
+| `POST` | `/jobs/complete-outbound/claim` | Claims one protected V2 create using the Runner bearer and current `X-BoxLite-Complete-Lease`. |
+| `POST` | `/jobs/complete-outbound/{jobId}/receipt` | Commits terminal proof for the exact protected claim before Box publication. |
 
 </details>
 
@@ -1060,7 +1062,7 @@ for storage and lifecycle details.
 </details>
 
 <details>
-<summary><b>Execution, files, metrics, networking, and SSH</b> · 23 routes</summary>
+<summary><b>Execution, files, metrics, networking, and SSH</b> · 26 routes</summary>
 
 | Method   | Path                                                          | What it does                                            |
 | -------- | ------------------------------------------------------------- | ------------------------------------------------------- |
@@ -1080,16 +1082,20 @@ for storage and lifecycle details.
 | `PUT`    | `/v1[/{prefix}]/domains/{domain}/target`                  | Routes an owned full hostname to a Box port or App environment (`{"type":"app","app":"<id-or-name>","environment":"main"}`); does not declare Box ports public. |
 | `DELETE` | `/v1[/{prefix}]/domains/{domain}/target`                  | Requires the full held hostname; stops routing it and keeps ownership; `204`, idempotent. |
 | `PUT`    | `/v1[/{prefix}]/boxes/{boxId}/network/inbound`            | Enables or disables a box's inbound access.             |
-| `PUT`    | `/v1[/{prefix}]/boxes/{boxId}/network/outbound` | Replaces the entire outbound policy and returns the confirmed policy body. |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/network/outbound` | Reads the committed policy, type, admission, and revision. A first create awaiting commit returns `409 outbound_pending`. |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/network/outbound/status` | Compares Cloud persistence with Runner durability and live application. |
+| `PUT`    | `/v1[/{prefix}]/boxes/{boxId}/network/outbound` | Replaces the legacy policy when unversioned. With `policy_version: 2`, replaces the complete policy and returns the committed snapshot. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/ssh`                        | Replaces guest SSH configuration once; counts as activity and may auto-resume a box. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/ssh/enable`                 | Enables saved SSH configuration on a running box; no auto-resume or activity. |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/ssh`                        | Reads guest SSH status without resuming the box or counting as activity. |
 | `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/ssh`                        | Disables guest SSH on a running box; otherwise `409`. No auto-resume or activity. |
 
-Read saved outbound policy in `network.outbound` from Box details as an organization member.
-Replacement requires `write:boxes` and a running Box. Each successful replacement can overwrite the previously stored policy.
+Organization members can read outbound policy and status. Writes require `write:boxes` and a running Box.
+Policy GET returns configuration, while status reports Runner application evidence.
 
-See the [outbound control contract](../outbound-contract.md#public-cloud-control-resources) for idempotency and uncertain outcomes.
+Cloud PUT rejects `If-Match` and `X-Boxlite-Outbound-Revision`. The committed revision is in the snapshot body.
+
+See the [outbound control contract](../outbound-contract.md#public-cloud-control-resources) for request forms and [hosted recovery](../outbound-contract.md#hosted-replacement-and-rebuild) for pending outcomes.
 
 Execution inventory is an organization-member read, like execution status; it
 does not require `write:boxes`. Box lookup remains scoped to that organization.
@@ -1649,7 +1655,7 @@ runtime and its microVMs.
 </details>
 
 <details>
-<summary><b>Embedded BoxLite operations</b> · 19 routes</summary>
+<summary><b>Embedded BoxLite operations</b> · 26 routes</summary>
 
 | Method    | Path                                           | What it does                                          |
 | --------- | ---------------------------------------------- | ----------------------------------------------------- |
@@ -1668,6 +1674,13 @@ runtime and its microVMs.
 | `GET`     | `/v1/boxes/{boxId}/network/outbound/status` | Reads Runtime persistence, backend observation, completion phase and `revision-v1` capability. |
 | `PUT`     | `/v1/boxes/{boxId}/network/outbound` | Replaces the complete local policy; rejects revision headers, which require the dedicated snapshot resource. |
 | `PUT`     | `/v1/boxes/{boxId}/network/outbound/snapshot` | Requires one strong expected ETag and a fresh `X-Boxlite-Outbound-Revision`; acknowledges the exact policy and candidate revision. |
+| `GET` | `/v1/boxes/{boxId}/network/outbound/complete` | Reads the complete durable Runtime policy. |
+| `GET` | `/v1/boxes/{boxId}/network/outbound/complete/status` | Compares complete durable and live policy. |
+| `POST` | `/v1/boxes/{boxId}/network/outbound/complete/prepare-create` | Checks capabilities and prepares an exact create snapshot. |
+| `POST` | `/v1/boxes/{boxId}/network/outbound/complete/create` | Provisions a bound V0 create. |
+| `POST` | `/v1/boxes/{boxId}/network/outbound/complete/cancel-create` | Settles the matching create attempt or returns evidence of its installed policy. |
+| `POST` | `/v1/boxes/{boxId}/network/outbound/complete/replace-control` | Carries owned replacement, restoration and finalization commands. |
+| `POST` | `/v1/boxes/{boxId}/network/outbound/complete/rebuild` | Rebuilds V0 with the verified backend and saved revision. |
 | `POST`    | `/v1/boxes/{boxId}/ssh`                        | Configures guest SSH once after checking that the box is running; otherwise `409 invalid_state`. |
 | `POST`    | `/v1/boxes/{boxId}/ssh/enable`                 | Enables saved SSH configuration only while running; otherwise `409 invalid_state`. |
 | `GET`     | `/v1/boxes/{boxId}/ssh`                        | Reads guest SSH status; a stopped box answers disabled status without a handle. |

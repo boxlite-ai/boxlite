@@ -62,6 +62,7 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
     getOrganizationId: jest.fn(),
     start: jest.fn(),
     toBoxDto: jest.fn(),
+    getBoxNetworkProjections: jest.fn().mockResolvedValue([]),
   }
   const waiter = { waitForStarted: jest.fn() }
   const limits = { resolveMaxCreatedBoxes: jest.fn() }

@@ -16,8 +16,20 @@ import {
 } from '@nestjs/common'
 import type { Request, Response } from 'express'
 import { catchError, Observable, of } from 'rxjs'
-import { BoxRequestReplayService, ReplayResource, REPLAY_HEARTBEAT_MS } from './box-request-replay.service'
-import { replayIdentity, replayPolicy, REPLAY_ONLY, REPLAY_RESOURCE, validateReplayKey } from './request-replay-policy'
+import {
+  BoxRequestReplayService,
+  ReplayResource,
+  replayRequestMismatch,
+  REPLAY_HEARTBEAT_MS,
+} from './box-request-replay.service'
+import {
+  boxResponseVariant,
+  replayIdentity,
+  replayPolicy,
+  REPLAY_ONLY,
+  REPLAY_RESOURCE,
+  validateReplayKey,
+} from './request-replay-policy'
 import { captureReplayResponse } from './request-replay-response'
 import { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
 import { hasNoEffect } from '../common/replay-no-effect'
@@ -73,6 +85,7 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
     const response = context.switchToHttp().getResponse<Response>()
     if (session.response) {
       const stored = session.response
+      if (stored.boxVariant && stored.boxVariant !== boxResponseVariant(req)) throw replayRequestMismatch()
       const recheckBalance = ['startExecution', 'POST /api/v1/boxes/*/start', 'POST /api/v1/checkpoints'].includes(
         identity.operation,
       )
@@ -80,8 +93,8 @@ export class RequestReplayInterceptor implements NestInterceptor, OnModuleDestro
         billingAdmission.assertAllowed(user.organizationId)
       if (stored.auditTargetId) req[AUDIT_TARGET_ID] = stored.auditTargetId
       response.status(stored.status)
-      for (const [name, value] of Object.entries(stored.headers ?? { 'content-type': 'application/json' }))
-        response.setHeader(name, value)
+      const headers = { ...(stored.headers ?? { 'content-type': 'application/json' }), ...stored.cacheHeaders }
+      for (const [name, value] of Object.entries(headers)) response.setHeader(name, value)
       // Nest writes ordinary return values itself; @Res/@Next handlers own their response.
       const metadata: Record<string, unknown> =
         Reflect.getMetadata(ROUTE_ARGS_METADATA, context.getClass(), context.getHandler().name) ?? {}

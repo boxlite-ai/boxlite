@@ -7,7 +7,7 @@
 import { ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common'
 import { JobConflictError } from '../errors/job-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
-import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
+import { Repository, LessThan, MoreThan, In, Not, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
@@ -87,6 +87,7 @@ export class JobService implements OnModuleDestroy {
     resourceType: ResourceTypeForJobType<T>,
     resourceId: string,
     payload?: string | Record<string, any>,
+    id?: string,
   ): Promise<Job> {
     // Use provided manager if available, otherwise use default repository
     const repo = manager ? manager.getRepository(Job) : this.jobRepository
@@ -98,6 +99,7 @@ export class JobService implements OnModuleDestroy {
 
     try {
       const job = new Job({
+        id,
         type,
         runnerId,
         resourceType,
@@ -114,7 +116,7 @@ export class JobService implements OnModuleDestroy {
 
       this.logger.debug(`Created job ${job.id} of type ${type} for ${contextInfo} on runner ${runnerId}`)
 
-      if (!manager) await this.notifyRunner(runnerId, job.id)
+      if (!manager && type !== JobType.CREATE_COMPLETE_OUTBOUND_BOX) await this.notifyRunner(runnerId, job.id)
 
       return job
     } catch (error) {
@@ -301,6 +303,9 @@ export class JobService implements OnModuleDestroy {
       })
       if (!job) {
         throw new NotFoundException(`Job with ID ${jobId} not found`)
+      }
+      if (job.type === JobType.CREATE_COMPLETE_OUTBOUND_BOX) {
+        throw new ConflictException('Complete outbound jobs require a bound receipt')
       }
 
       if (!this.isValidStatusTransition(job.status, status)) {
@@ -628,6 +633,7 @@ export class JobService implements OnModuleDestroy {
       where: {
         runnerId,
         status: JobStatus.PENDING,
+        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
       },
       order: {
         createdAt: 'ASC',
@@ -644,7 +650,12 @@ export class JobService implements OnModuleDestroy {
     afterId?: string,
   ): Promise<PaginatedList<JobDto>> {
     const [jobs, total] = await this.jobRepository.findAndCount({
-      where: { runnerId, ...(status && { status }), ...(afterId && { id: MoreThan(afterId) }) },
+      where: {
+        runnerId,
+        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+        ...(status && { status }),
+        ...(afterId && { id: MoreThan(afterId) }),
+      },
       order: afterId ? { id: 'ASC' } : { createdAt: 'DESC' },
       skip: afterId ? 0 : (page - 1) * limit,
       take: limit,
@@ -744,7 +755,7 @@ export class JobService implements OnModuleDestroy {
       const staleJobs = await this.jobRepository.find({
         where: {
           status: JobStatus.IN_PROGRESS,
-          type: In(Object.values(JobType)),
+          type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
           updatedAt: LessThan(threshold),
         },
         take: 500,
@@ -796,6 +807,7 @@ export class JobService implements OnModuleDestroy {
       where: {
         runnerId,
         status: JobStatus.PENDING,
+        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
       },
       order: {
         createdAt: 'ASC',
@@ -837,6 +849,7 @@ export class JobService implements OnModuleDestroy {
       {
         id: In(claimableJobs.map((job) => job.id)),
         status: JobStatus.PENDING,
+        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
       },
       {
         status: JobStatus.IN_PROGRESS,

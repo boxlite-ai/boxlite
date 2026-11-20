@@ -132,7 +132,8 @@ function toOperation(
     const param = resolve(raw) as Record<string, unknown>
     const name = param.name as string
     const location = param.in as McpOperationParam['in']
-    if (name === 'prefix' || !['path', 'query', 'header'].includes(location)) continue
+    if (name === 'prefix' || param['x-boxlite-standalone-only'] || !['path', 'query', 'header'].includes(location))
+      continue
     if (location === 'header' && RESERVED_HEADERS.test(name)) continue
     if (supportsReplay && location === 'header' && name.toLowerCase() === 'idempotency-key') continue
     params.push({ name, in: location, required: param.required === true })

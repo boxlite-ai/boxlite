@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, Logger, OnApplicationShutdown } from '@nestjs/common'
+import { Injectable, Logger, OnApplicationBootstrap, OnApplicationShutdown } from '@nestjs/common'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { randomUUID } from 'crypto'
 
@@ -50,7 +50,7 @@ import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
 
 @Injectable()
-export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown {
+export class BoxManager implements TrackableJobExecutions, OnApplicationBootstrap, OnApplicationShutdown {
   activeJobs = new Set<string>()
 
   private readonly logger = new Logger(BoxManager.name)
@@ -67,11 +67,34 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
     private readonly configService: TypedConfigService,
   ) {}
 
+  onApplicationBootstrap(): void {
+    void this.reconcileV0Creates().catch(() => this.logger.warn('Could not reconcile complete V0 creates at startup'))
+  }
+
   async onApplicationShutdown() {
     //  wait for all active jobs to finish
     while (this.activeJobs.size > 0) {
       this.logger.log(`Waiting for ${this.activeJobs.size} active jobs to finish`)
       await setTimeout(1000)
+    }
+  }
+
+  @Cron(CronExpression.EVERY_10_SECONDS, { name: 'reconcile-complete-v0-creates', waitForCompletion: true })
+  @TrackJobExecution()
+  async reconcileV0Creates(): Promise<void> {
+    // Allow the post-commit create dispatch to reach the Runner before issuing
+    // an absence fence. The fence is still authoritative if the sender is late.
+    const before = new Date(Date.now() - 30_000)
+    let after = ''
+    for (;;) {
+      const ids = await this.boxRepository.pendingV0CreateIds(after, before)
+      if (!ids.length) return
+      for (let index = 0; index < ids.length; index += 10) {
+        await Promise.allSettled(
+          ids.slice(index, index + 10).map((id) => this.syncInstanceState(id, undefined, 'reconcile')),
+        )
+      }
+      after = ids[ids.length - 1]
     }
   }
 
@@ -337,7 +360,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
   async syncInstanceState(
     boxId: string,
     force?: boolean,
-    committed?: { box: Box; checkpointState: BoxCheckpointState | null },
+    initial?: { box: Box; checkpointState: BoxCheckpointState | null } | 'dispatch' | 'reconcile',
   ): Promise<void> {
     // Track the start time of the sync operation.
     const startedAt = new Date()
@@ -353,11 +376,25 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
     }
 
     try {
-      const { box, checkpointState } = committed ?? (await this.boxRepository.findWithCheckpointState(boxId))
+      const completeCreate = typeof initial === 'string' ? initial : undefined
+      const committed = typeof initial === 'object' ? initial : undefined
+      const { box, checkpointState, outboundCreate } = committed
+        ? { ...committed, outboundCreate: null }
+        : await this.boxRepository.findWithCheckpointState(boxId)
 
       // Checkpoint import commits its configuration before ordinary lifecycle
       // reconciliation may start or stop the replacement.
       if (checkpointState?.activeJobId) return
+      if (outboundCreate) {
+        if (!completeCreate) return
+        try {
+          await this.boxStartAction.runCompleteV0Create(box, outboundCreate, completeCreate === 'dispatch')
+        } catch {
+          this.logger.debug(`Complete create for Box ${boxId} still needs reconciliation`)
+        }
+        return
+      }
+      if (completeCreate === 'reconcile') return
 
       while (new Date().getTime() - startedAt.getTime() <= 10000) {
         if (
@@ -495,6 +532,6 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
   @WithMetric('box.created_event')
   @WithSpan()
   private async handleBoxCreatedEvent(event: BoxCreatedEvent) {
-    await this.syncInstanceState(event.box.id)
+    await this.syncInstanceState(event.box.id, undefined, 'dispatch')
   }
 }

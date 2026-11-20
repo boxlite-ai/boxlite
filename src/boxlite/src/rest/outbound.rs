@@ -2,12 +2,35 @@
 use super::client::{ApiClient, transport_error};
 use super::error::map_http_body;
 use crate::net::{
-    OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
-    OutboundSnapshot, OutboundStatus,
+    CompleteOutboundPolicy, CompleteOutboundSnapshot, OutboundApplicationState,
+    OutboundReplaceOutcome, OutboundReplacement, OutboundRevision, OutboundSnapshot,
+    OutboundStatus,
 };
 use crate::runtime::options::OutboundNetworkConfig;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use reqwest::{Method, Response, StatusCode, header};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize)]
+struct CloudOutboundReplacement<'a> {
+    policy_version: u8,
+    #[serde(flatten)]
+    policy: &'a CompleteOutboundPolicy,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum CloudPolicyType {
+    Legacy,
+    Complete,
+}
+
+#[derive(Deserialize)]
+struct CloudOutboundSnapshot {
+    policy_type: CloudPolicyType,
+    #[serde(flatten)]
+    snapshot: CompleteOutboundSnapshot,
+}
 
 fn uncertain(reason: impl std::fmt::Display) -> BoxliteError {
     BoxliteError::Network(format!("invalid revisioned outbound response: {reason}"))
@@ -81,6 +104,72 @@ async fn legacy_reply<T: serde::de::DeserializeOwned>(response: Response) -> Box
 }
 
 impl ApiClient {
+    pub(super) async fn read_cloud_outbound_snapshot(
+        &self,
+        box_id: &str,
+    ) -> BoxliteResult<CompleteOutboundSnapshot> {
+        let path = format!("/boxes/{box_id}/network/outbound");
+        let response = self
+            .outbound_request(Method::GET, &path)
+            .await?
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let response = checked(response).await?;
+        let body: serde_json::Value = response.json().await.map_err(body_error)?;
+        if body.get("policy_type").is_none() {
+            return Err(BoxliteError::Unsupported(
+                "server does not support complete outbound policies".into(),
+            ));
+        }
+        let current: CloudOutboundSnapshot = serde_json::from_value(body).map_err(uncertain)?;
+        current.snapshot.validate_installed().map_err(uncertain)?;
+        if current.policy_type == CloudPolicyType::Legacy
+            && current.snapshot.admission != crate::net::OutboundAdmission::Legacy
+        {
+            return Err(uncertain("legacy Cloud policy has extended admission"));
+        }
+        Ok(current.snapshot)
+    }
+
+    pub(super) async fn replace_cloud_outbound(
+        &self,
+        box_id: &str,
+        policy: &CompleteOutboundPolicy,
+    ) -> BoxliteResult<OutboundReplaceOutcome> {
+        policy.validate()?;
+        // A flat response identifies a server that cannot safely accept a versioned write.
+        self.read_cloud_outbound_snapshot(box_id).await?;
+        let path = format!("/boxes/{box_id}/network/outbound");
+        let response = self
+            .outbound_request(Method::PUT, &path)
+            .await?
+            .json(&CloudOutboundReplacement {
+                policy_version: 2,
+                policy,
+            })
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let applied: CloudOutboundSnapshot =
+            checked(response).await?.json().await.map_err(body_error)?;
+        applied.snapshot.validate_installed().map_err(uncertain)?;
+        let requested = policy.prepare(
+            applied.snapshot.admission,
+            applied.snapshot.revision.clone(),
+        )?;
+        if applied.policy_type != CloudPolicyType::Complete
+            || applied.snapshot != requested
+            || (policy.deny_net.is_some()
+                && applied.snapshot.admission == crate::net::OutboundAdmission::Legacy)
+        {
+            return Err(uncertain(
+                "acknowledgement does not match the requested complete policy",
+            ));
+        }
+        Ok(OutboundReplaceOutcome::Applied)
+    }
+
     pub(super) async fn read_outbound_snapshot(
         &self,
         box_id: &str,

@@ -4,9 +4,21 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Response } from 'express'
-import { ReplayResponse, REPLAY_MAX_RESPONSE_BYTES } from './box-request-replay.service'
+import {
+  isReplayCacheHeader,
+  isReplayResponseHeader,
+  ReplayResponse,
+  REPLAY_CACHE_HEADERS,
+  REPLAY_MAX_RESPONSE_BYTES,
+  REPLAY_RESPONSE_HEADERS,
+} from './box-request-replay.service'
 
 const replayUpstreams = new WeakMap<ServerResponse, IncomingMessage | undefined>()
+const replayBoxVariants = new WeakMap<Response, NonNullable<ReplayResponse['boxVariant']>>()
+
+export function markReplayBoxVariant(response: Response, variant: NonNullable<ReplayResponse['boxVariant']>): void {
+  replayBoxVariants.set(response, variant)
+}
 
 export function trackReplayUpstream(
   upstream: IncomingMessage,
@@ -76,9 +88,14 @@ export function captureReplayResponse(
       collect(args[0], args[1])
       const status = response.statusCode
       const headers: Record<string, string> = {}
-      for (const name of ['content-type', 'location']) {
+      for (const name of REPLAY_RESPONSE_HEADERS) {
         const value = response.getHeader(name)
-        if (typeof value === 'string') headers[name] = value
+        if (isReplayResponseHeader(name, value)) headers[name] = value
+      }
+      const cacheHeaders: Record<string, string> = {}
+      for (const name of REPLAY_CACHE_HEADERS) {
+        const value = response.getHeader(name)
+        if (isReplayCacheHeader(name, value)) cacheHeaders[name] = value
       }
       const upstream = replayUpstreams.get(response)
       // A proxy error can end the downstream response after a partial upstream 2xx.
@@ -90,7 +107,14 @@ export function captureReplayResponse(
         (!upstream || upstream.complete)
       ) {
         const body = status === 204 ? '' : Buffer.concat(chunks, size).toString('base64')
-        complete({ status, body, encoding: 'base64', headers })
+        complete({
+          status,
+          body,
+          encoding: 'base64',
+          headers,
+          cacheHeaders: Object.keys(cacheHeaders).length ? cacheHeaders : undefined,
+          boxVariant: replayBoxVariants.get(response),
+        })
       } else unknown()
       cleanup()
     }

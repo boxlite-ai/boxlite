@@ -95,6 +95,7 @@ function makeService() {
     {} as any, // organizationBoxLimits (unused by these lifecycle tests)
     disabledSecretServer(),
     noop,
+    noop, // completeCreateJobs
   )
   return { service, boxRepository, eventEmitter, organizationService }
 }
@@ -237,6 +238,7 @@ function makeNetworkTunnelService() {
     {} as any, // organizationBoxLimits (unused by these lifecycle tests)
     disabledSecretServer(),
     noop,
+    noop, // completeCreateJobs
   )
   jest.spyOn(service, 'findOneByIdOrName').mockResolvedValue({
     id: 'MixedCaseBox',
@@ -269,7 +271,7 @@ describe('BoxService image reporting', () => {
     Object.assign(service as any, {
       // The ERROR case runs on past the image report into the real state
       // update, so the write it ends with has to exist.
-      boxRepository: { findOne: jest.fn().mockResolvedValue(box), updateWhere: jest.fn() },
+      boxRepository: { findWithCheckpointState: jest.fn().mockResolvedValue({ box }), updateWhere: jest.fn() },
       logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       imageRegistrarService: { onBoxStarted: jest.fn().mockResolvedValue(undefined) },
       imagePullFailureService: passThroughPullFailures(),
@@ -399,7 +401,10 @@ describe('BoxService stale runner state reports', () => {
     const service = Object.create(BoxService.prototype) as BoxService
     const updateWhere = jest.fn()
     Object.assign(service as any, {
-      boxRepository: { findOne: jest.fn().mockResolvedValue(box), updateWhere },
+      boxRepository: {
+        findWithCheckpointState: jest.fn().mockResolvedValue({ box, checkpointState: null, outboundCreate: null }),
+        updateWhere,
+      },
       logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       imageRegistrarService: { onBoxStarted: jest.fn().mockResolvedValue(undefined) },
       imagePullFailureService: passThroughPullFailures(),
@@ -536,6 +541,19 @@ describe('BoxService inbound defaults', () => {
     return { service, boxRepository, runnerService, warmPoolService }
   }
 
+  it('rejects a malformed numeric deny rule before selecting a Runner for complete outbound create', async () => {
+    const { service, boxRepository, runnerService } = makeCreateService()
+    runnerService.getRandomAvailableRunner.mockRejectedValue(new Error('Fixture reached Runner placement'))
+    const error = await service
+      .create({ image: 'alpine:latest' }, activeOrg, Context.user(), {
+        completeOutbound: { mode: 'enabled', allow_net: [], deny_net: ['*.192.0.2.1:443'] },
+      })
+      .catch((cause: unknown) => cause)
+    expect(runnerService.getRandomAvailableRunner).not.toHaveBeenCalled()
+    expect(error).toMatchObject({ status: 400, message: 'Invalid complete outbound policy' })
+    expect(boxRepository.insert).not.toHaveBeenCalled()
+  })
+
   it('starts nested-policy, region and per-box-limit reads together', async () => {
     let resolveNested!: (value: boolean) => void
     const organizationService = {
@@ -661,8 +679,10 @@ describe('BoxService inbound defaults', () => {
         'secretServer.url': `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
         'secretServer.devToken': 'test-token',
       }
+      const configService = { get: (key: string) => values[key] }
       const { service, boxRepository, warmPoolService } = makeCreateService({
-        secretServerClient: new SecretServerClient({ get: (key: string) => values[key] } as any),
+        configService,
+        secretServerClient: new SecretServerClient(configService as any),
       })
       const persist = jest.fn(async (box) => box)
       const manager = { query: jest.fn(async () => [[{ box_id: 'claimed' }], 1]) }
@@ -687,6 +707,22 @@ describe('BoxService inbound defaults', () => {
         },
       }
     }
+
+    it('rejects complete create with Secret Server secrets before transferring them', async () => {
+      const f = await fixture()
+      try {
+        await expect(
+          f.service.create({ image: 'ubuntu:22.04', secrets }, activeOrg, Context.user(), {
+            createdBy: 'creator',
+            completeOutbound: { mode: 'enabled', allow_net: [], deny_net: [] },
+          }),
+        ).rejects.toThrow('Complete outbound create does not support Secret Server secrets')
+        expect(f.transfer()).toBeUndefined()
+        expect(f.boxRepository.insert).not.toHaveBeenCalled()
+      } finally {
+        await f.close()
+      }
+    })
 
     it('forwards with the generated ID before insertion, callback, and creation event', async () => {
       const f = await fixture()

@@ -32,6 +32,8 @@ import { IsString } from 'class-validator'
 import type { Request, Response, NextFunction } from 'express'
 import { BoxRequestReplayService, REPLAY_MAX_RESPONSE_BYTES } from './box-request-replay.service'
 import { RequestReplayInterceptor } from './request-replay.interceptor'
+import { boxResponseVariant } from './request-replay-policy'
+import { markReplayBoxVariant } from './request-replay-response'
 import { ReplayParseIntPipe, ReplayValidationPipe } from '../common/replay-validation.pipe'
 import { BoxCreationLimitExceededError } from '../box/errors/box-creation-limit.error'
 import { Audit } from '../audit/decorators/audit.decorator'
@@ -109,16 +111,31 @@ class ProbeController {
 class BoxCreateController {
   @Post()
   @UseGuards(BoxVolumeAttachmentGuard, BillingAdmissionGuard)
-  create() {
-    return { id: ++effects }
+  create(@Body() body: { protected?: boolean }, @Res({ passthrough: true }) response: Response) {
+    response.setHeader('Cache-Control', 'private, no-store')
+    response.setHeader('ETag', '"fixture-box"')
+    response.vary('X-BoxLite-Source')
+    const variant = boxResponseVariant(response.req)
+    if (body.protected) markReplayBoxVariant(response, variant)
+    return { id: ++effects, dashboard: body.protected === true && variant === 'dashboard' }
   }
 
   @Put(':boxId/network/outbound')
-  replaceOutbound(@Body() policy: unknown, @Res() response: Response) {
+  replaceOutbound(@Body() policy: { policy_version?: number }, @Res() response: Response) {
     effects++
     lastOutbound = policy
     if (loseOutboundReply) {
       response.destroy()
+      return
+    }
+    if (policy.policy_version === 2) {
+      response.setHeader('Cache-Control', 'private, no-store')
+      response.json({
+        policy_type: 'complete',
+        admission: 'complete',
+        revision: 'fixture-revision',
+        policy: { mode: 'disabled', allow_net: [], deny_net: [] },
+      })
       return
     }
     response.json({ mode: 'disabled', allow_net: [] })
@@ -268,6 +285,46 @@ integration('Replay HTTP contract with shared Redis', () => {
     expect((await send(key, 'foreign/probe/target')).status).toBe(403)
   })
 
+  it('preserves Box response headers on replay across replicas', async () => {
+    const key = randomUUID()
+    const before = effects
+    const dashboard = { 'X-BoxLite-Source': 'dashboard' }
+    const protectedBox = { protected: true }
+    const original = await send(key, 'boxes', protectedBox, 0, dashboard)
+    expect(original.status).toBe(201)
+    expect(JSON.parse(original.text)).toMatchObject({ dashboard: true })
+    await completed(key)
+    const replay = await send(key, 'boxes', protectedBox, 1, dashboard)
+    expect(replay.status).toBe(201)
+    expect(replay.text).toBe(original.text)
+    expect(replay.headers.get('cache-control')).toBe('private, no-store')
+    expect(replay.headers.get('vary')).toBe('X-BoxLite-Source')
+    expect(replay.headers.get('etag')).toBe('"fixture-box"')
+    const differentVariant = await send(key, 'boxes', protectedBox, 1)
+    expect(differentVariant.status).toBe(409)
+    expect(JSON.parse(differentVariant.text)).toMatchObject({ code: 'idempotency_request_mismatch' })
+    expect(effects).toBe(before + 1)
+  })
+
+  it('retains the legacy request identity and response headers map during rollout', async () => {
+    const key = randomUUID()
+    const before = effects
+    const original = await send(key, 'boxes')
+    expect(original.status).toBe(201)
+    const record = await completed(key)
+    const stored = JSON.parse((await redis.hget(record, 'response'))!)
+    expect(stored.headers).toEqual({ 'content-type': expect.any(String), etag: '"fixture-box"' })
+    expect(stored.cacheHeaders).toEqual({ 'cache-control': 'private, no-store', vary: 'X-BoxLite-Source' })
+    expect(stored).not.toHaveProperty('boxVariant')
+    // A record written by an earlier replica has only the original map.
+    delete stored.cacheHeaders
+    await redis.hset(record, 'response', JSON.stringify(stored))
+    const replay = await send(key, 'boxes', {}, 1, { 'X-BoxLite-Source': 'dashboard' })
+    expect(replay.status).toBe(201)
+    expect(replay.text).toBe(original.text)
+    expect(effects).toBe(before + 1)
+  })
+
   it('passes unkeyed writes through and rejects malformed keys before effects', async () => {
     const before = effects
     expect((await send()).status).toBe(201)
@@ -290,6 +347,32 @@ integration('Replay HTTP contract with shared Redis', () => {
       body: JSON.stringify(body),
     })
   }
+
+  it('validates complete outbound request headers before a keyed reply', async () => {
+    const before = effects
+    const key = randomUUID()
+    const policy = { policy_version: 2, mode: 'disabled', allow_net: [], deny_net: [] }
+    const put = (replica: number, headers: Record<string, string> = {}) =>
+      replaceOutbound(key, policy, replica, headers)
+    const original = await put(0)
+    expect(original.status).toBe(200)
+    const committed = await original.json()
+    expect(committed).toMatchObject({ policy_type: 'complete', revision: 'fixture-revision' })
+    await completed(key)
+    const disallowed: Record<string, string>[] = [
+      { 'If-Match': '"fixture-revision"' },
+      { 'X-BoxLite-Outbound-Revision': 'fixture' },
+    ]
+    for (const headers of disallowed) {
+      expect((await put(1, headers)).status).toBe(400)
+    }
+    const replay = await put(1)
+    expect(replay.status).toBe(200)
+    expect(await replay.json()).toEqual(committed)
+    expect(replay.headers.get('cache-control')).toBe('private, no-store')
+    expect(replay.headers.get('etag') ?? '').not.toMatch(/^"/)
+    expect(effects).toBe(before + 1)
+  })
 
   it('replays the hosted outbound body across API replicas without a policy ETag', async () => {
     const before = effects

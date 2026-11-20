@@ -854,6 +854,14 @@ impl ApiClient {
         ensure_capability("sync exec", capabilities.sync_exec_enabled)
     }
 
+    pub(super) async fn require_complete_outbound_policy(&self) -> BoxliteResult<()> {
+        let capabilities = self.fetch_config().await?.capabilities.unwrap_or_default();
+        ensure_capability(
+            "complete outbound policy",
+            capabilities.complete_outbound_policy_enabled,
+        )
+    }
+
     pub async fn require_linux_capabilities_enabled(&self) -> BoxliteResult<()> {
         // This gate protects a security policy, so a cached positive response
         // is insufficient after a server rollback or replacement. Recheck the

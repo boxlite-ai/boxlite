@@ -1,6 +1,5 @@
-import { BadRequestException, ConflictException, ServiceUnavailableException } from '@nestjs/common'
+import { BadRequestException, ConflictException, HttpException, ServiceUnavailableException } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
-import { isIPv4 } from 'node:net'
 import { isDeepStrictEqual } from 'node:util'
 import type { EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
@@ -9,22 +8,28 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
 import {
+  CompleteOutboundSnapshot,
+  CompleteOutboundStatus,
   OutboundControl,
   OutboundSnapshot,
   OutboundStatus,
   outboundPolicyFitsRunner,
   sameOutboundPolicy,
+  sameCompleteOutboundSnapshot,
   sameOutboundSnapshot,
   validOutboundSnapshot,
 } from '../runner-adapter/outbound-control'
 import {
+  CloudOutboundSnapshot,
   LockedOutboundBox,
   OutboundCommitUnknown,
   OutboundPolicyStore,
   outboundRecord,
+  pendingCompleteOutboundRevision,
+  persistedCloudOutbound,
   persistedOutbound,
 } from '../stores/outbound-policy.store'
-import { normalizeOutboundRule } from '../utils/network-validation.util'
+import { isInvalidNumericOutboundHost, normalizeOutboundRule } from '../utils/network-validation.util'
 
 type Attempt = {
   pending: OutboundPending
@@ -39,6 +44,77 @@ type Attempt = {
 type Reservation = { attempt: Attempt } | { completed: Box }
 
 const GUARDED_STATUS_TIMEOUT_MS = 2000
+
+type CloudOutboundStatus = Omit<CompleteOutboundStatus, 'persisted' | 'observation_error'> & {
+  persisted: CloudOutboundSnapshot | null
+  runtime_persisted: CompleteOutboundSnapshot | null
+}
+
+export async function cloudOutboundStatus(
+  store: OutboundPolicyStore,
+  id: string,
+  organizationId: string,
+  observe: (box: Box) => Promise<CompleteOutboundStatus>,
+): Promise<CloudOutboundStatus> {
+  const before = await store.read(id, organizationId)
+  const pendingBefore = pendingCompleteOutboundRevision(before)
+  if (pendingBefore) {
+    return {
+      persisted: persistedCloudOutbound(before),
+      runtime_persisted: null,
+      observed: null,
+      application_state: 'pending',
+      pending_revision: pendingBefore,
+    }
+  }
+
+  let runtime: CompleteOutboundStatus | undefined
+  try {
+    runtime = await observe(before)
+  } catch (error) {
+    if (!(error instanceof HttpException)) throw error
+  }
+
+  // Recheck the owner and intent after the bounded Runner call.
+  const current = await store.read(id, organizationId)
+  const persisted = persistedCloudOutbound(current)
+  const pendingRevision = pendingCompleteOutboundRevision(current)
+  const prior = persistedCloudOutbound(before)
+  if (
+    pendingRevision ||
+    current.runnerId !== before.runnerId ||
+    !isDeepStrictEqual(current.outboundControl, before.outboundControl) ||
+    current.completeOutboundGeneration !== before.completeOutboundGeneration ||
+    !isDeepStrictEqual(current.completeOutboundControl?.finalization, before.completeOutboundControl?.finalization) ||
+    !persisted ||
+    !prior ||
+    persisted.policy_type !== prior.policy_type ||
+    !sameCompleteOutboundSnapshot(persisted, prior)
+  ) {
+    runtime = undefined
+  }
+  const confirmed =
+    persisted &&
+    runtime?.application_state === 'confirmed' &&
+    runtime.observed?.application_state === 'confirmed' &&
+    runtime.pending_revision === undefined &&
+    runtime.observation_error === undefined &&
+    sameCompleteOutboundSnapshot(persisted, runtime.persisted) &&
+    sameCompleteOutboundSnapshot(persisted, runtime.observed.snapshot)
+  const runtimePending =
+    persisted &&
+    runtime &&
+    sameCompleteOutboundSnapshot(persisted, runtime.persisted) &&
+    (runtime.application_state === 'pending' || runtime.pending_revision !== undefined)
+  const pending = pendingRevision ?? (runtimePending ? runtime?.pending_revision : undefined)
+  return {
+    persisted,
+    runtime_persisted: runtime?.persisted ?? null,
+    observed: runtime?.observed ?? null,
+    application_state: pending || runtimePending ? 'pending' : confirmed ? 'confirmed' : 'uncertain',
+    ...(pending ? { pending_revision: pending } : {}),
+  }
+}
 
 function samePending(left: OutboundPending | undefined, right: OutboundPending): boolean {
   return (
@@ -114,13 +190,7 @@ export class OutboundPolicyCoordinator {
     canAdoptImport: boolean,
   ): Promise<Box> {
     const candidate: OutboundSnapshot = { revision: randomUUID(), policy: structuredClone(policy) }
-    if (
-      !validOutboundSnapshot(candidate) ||
-      candidate.policy.allow_net.some((rule) => {
-        const host = rule.trim()
-        return /^(?:\*\.)?(?:[0-9]+\.){3}[0-9]+$/.test(host) && !isIPv4(host)
-      })
-    ) {
+    if (!validOutboundSnapshot(candidate) || candidate.policy.allow_net.some(isInvalidNumericOutboundHost)) {
       throw new BadRequestException('Invalid outbound policy')
     }
     const reservation = await this.reserveObserved(id, organizationId, async (locked, runtime) => {

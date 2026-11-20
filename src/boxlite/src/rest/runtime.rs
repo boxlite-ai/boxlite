@@ -446,12 +446,12 @@ impl<S> crate::CreateBoxOptions<S> {
     }
 }
 
-#[async_trait::async_trait]
-impl RuntimeBackend for RestRuntime {
-    async fn create(
+impl RestRuntime {
+    async fn create_box(
         &self,
         options: crate::CreateBoxOptions,
         name: Option<String>,
+        policy: Option<crate::net::CompleteOutboundPolicy>,
     ) -> BoxliteResult<LiteBox> {
         // A checkpoint source carries no other option: the server restores
         // the saved box, so this never builds a `CreateBoxRequest`.
@@ -508,11 +508,76 @@ impl RuntimeBackend for RestRuntime {
                 "secrets must contain at most 64 entries".into(),
             ));
         }
-        let req = CreateBoxRequest::from_options(&options, name);
+        let mut req = CreateBoxRequest::from_options(&options, name);
+        if let Some(policy) = policy {
+            self.client.require_complete_outbound_policy().await?;
+            req.network = Some(super::types::CreateBoxNetworkSpec::complete(
+                policy,
+                &options.inbound_network,
+            ));
+        }
         let resp = self.client.create_box(&req).await?;
         let info = resp.to_box_info()?;
         let rest_box = Arc::new(RestBox::new(self.client.clone(), info));
         Ok(litebox_from_rest(rest_box))
+    }
+}
+
+#[async_trait::async_trait]
+impl RuntimeBackend for RestRuntime {
+    async fn create(
+        &self,
+        options: crate::CreateBoxOptions,
+        name: Option<String>,
+    ) -> BoxliteResult<LiteBox> {
+        self.create_box(options, name, None).await
+    }
+
+    async fn create_with_outbound_policy(
+        &self,
+        options: BoxOptions,
+        name: Option<String>,
+        policy: crate::net::CompleteOutboundPolicy,
+        reuse_existing: bool,
+    ) -> BoxliteResult<(LiteBox, bool)> {
+        use crate::runtime::options::NetworkSpec;
+        if reuse_existing {
+            return Err(BoxliteError::Unsupported(
+                "Cloud does not support reusing a Box through this complete policy API".into(),
+            ));
+        }
+        if options.checkpoint_source()?.is_some()
+            || !matches!(&options.network, NetworkSpec::Enabled { allow_net } if allow_net.is_empty())
+        {
+            return Err(BoxliteError::InvalidArgument(
+                "complete outbound policy cannot be combined with checkpoint or legacy outbound options".into(),
+            ));
+        }
+        policy.validate()?;
+        let handle = self
+            .create_box(options.into_entries(), name, Some(policy.clone()))
+            .await?;
+        let installed = handle
+            .network()
+            .complete_outbound_snapshot()
+            .await
+            .map_err(|cause| {
+                BoxliteError::Network(format!(
+                    "Box {} was created but its outbound policy could not be verified: {cause}",
+                    handle.id()
+                ))
+            })?;
+        let expected = policy.prepare(installed.admission, installed.revision.clone())?;
+        if installed != expected
+            || (policy.deny_net.is_some()
+                && installed.admission == crate::net::OutboundAdmission::Legacy)
+        {
+            return Err(BoxliteError::Network(format!(
+                "Box {} committed a different outbound policy",
+                handle.id()
+            )));
+        }
+        Ok((handle, true))
     }
 
     async fn get_or_create(
@@ -742,6 +807,69 @@ mod tests {
     use tokio::net::TcpListener;
 
     const BOX_RESPONSE: &str = r#"{"box_id":"01HJK4TNRPQSXYZ8WM6NCVT9R5","name":"named","status":"configured","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","pid":null,"image":"alpine:latest","cpus":2,"memory_mib":512,"labels":{}}"#;
+
+    #[tokio::test]
+    async fn cloud_complete_outbound_create_preserves_deny_presence_on_the_wire() {
+        let legacy = r#"{"policy_type":"legacy","revision":"initial","admission":"legacy","policy":{"mode":"enabled","allow_net":[],"deny_net":[]}}"#;
+        let empty = r#"{"policy_type":"complete","revision":"rev-a","admission":"extended_ipv4","policy":{"mode":"enabled","allow_net":[],"deny_net":[]}}"#;
+        let populated = r#"{"policy_type":"complete","revision":"rev-b","admission":"extended_ipv4","policy":{"mode":"enabled","allow_net":[],"deny_net":["example.com:443"]}}"#;
+        for (deny_net, snapshot) in [
+            (None, legacy),
+            (Some(Vec::new()), empty),
+            (Some(vec!["example.com:443".to_string()]), populated),
+        ] {
+            let (port, server) = capture_server(vec![
+                (
+                    200,
+                    r#"{"capabilities":{"complete_outbound_policy_enabled":true}}"#,
+                ),
+                (201, BOX_RESPONSE),
+                (200, snapshot),
+            ])
+            .await;
+            let runtime = crate::BoxliteRuntime::rest(BoxliteRestOptions::new(format!(
+                "http://127.0.0.1:{port}"
+            )))
+            .unwrap();
+            runtime
+                .create_with_outbound_policy(
+                    BoxOptions::default(),
+                    None,
+                    crate::net::CompleteOutboundPolicy {
+                        mode: crate::runtime::options::NetworkMode::Enabled,
+                        allow_net: Vec::new(),
+                        deny_net: deny_net.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            let requests = server.await.unwrap();
+            assert_eq!(
+                requests[0].0.lines().next(),
+                Some("GET /v1/config HTTP/1.1")
+            );
+            assert_eq!(
+                requests[1].0.lines().next(),
+                Some("POST /v1/boxes HTTP/1.1")
+            );
+            assert!(
+                requests[1]
+                    .0
+                    .to_ascii_lowercase()
+                    .contains("content-type: application/json\r\n")
+            );
+            let request: serde_json::Value = serde_json::from_str(&requests[1].1).unwrap();
+            let mut expected = serde_json::json!({"mode": "enabled"});
+            if let Some(deny_net) = deny_net {
+                expected["deny_net"] = serde_json::json!(deny_net);
+            }
+            assert_eq!(request.pointer("/network/outbound"), Some(&expected));
+            assert_eq!(
+                requests[2].0.lines().next(),
+                Some("GET /v1/boxes/01HJK4TNRPQSXYZ8WM6NCVT9R5/network/outbound HTTP/1.1")
+            );
+        }
+    }
 
     fn capability_options() -> BoxOptions {
         let mut advanced = crate::AdvancedBoxOptions::default();

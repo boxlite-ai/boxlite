@@ -1,18 +1,26 @@
-import { NotFoundException, ServiceUnavailableException } from '@nestjs/common'
-import { DataSource, EntityManager } from 'typeorm'
+import { ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
+import { DataSource, EntityManager, IsNull, Not } from 'typeorm'
 import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 import { Box } from '../entities/box.entity'
+import { Runner } from '../entities/runner.entity'
+import { RunnerState } from '../enums/runner-state.enum'
 import {
+  CompleteOutboundControlRecord,
   MAX_OUTBOUND_ATTEMPTS,
   outboundAttempts,
   OutboundControlRecord,
   OutboundPending,
 } from '../entities/outbound-control-record'
 import {
+  completeLegacySnapshot,
+  CompleteOutboundSnapshot,
   OutboundSnapshot,
+  validCompleteOutboundSnapshot,
   validOutboundObservation,
   validOutboundRevision,
   validOutboundSnapshot,
+  validPreparedOutbound,
+  validPreparedOutboundCreate,
 } from '../runner-adapter/outbound-control'
 
 /** COMMIT may have succeeded; callers must inspect a new primary transaction before recovery. */
@@ -98,6 +106,7 @@ export async function bindImportedOutboundOwner(
 }
 
 export function persistedOutbound(box: Box): OutboundSnapshot {
+  requireLegacyOutbound(box)
   const result: OutboundSnapshot = {
     revision: outboundRecord(box).revision,
     policy: box.outboundEnabled
@@ -108,6 +117,131 @@ export function persistedOutbound(box: Box): OutboundSnapshot {
   return result
 }
 
+function requireLegacyOutbound(box: Box): void {
+  if (box.completeOutboundControl != null) {
+    throw new ConflictException({ code: 'complete_policy_required', message: 'Box requires complete outbound control' })
+  }
+}
+
+/** Call with the Box row locked when making an archive admission decision. */
+export function hasCompleteOutboundControl(manager: EntityManager, id: string): Promise<boolean> {
+  return manager.existsBy(Box, { id, completeOutboundControl: Not(IsNull()) })
+}
+
+/** Take ownership locks before locking a Box or a job. */
+export async function lockCompleteRunner(manager: EntityManager, runnerId?: string): Promise<void> {
+  if (!runnerId) return
+  await manager.query('SELECT id FROM "runner" WHERE id = $1 FOR SHARE', [runnerId])
+  await manager.query('SELECT runner_id FROM complete_outbound_runner_enrollment WHERE runner_id = $1 FOR SHARE', [
+    runnerId,
+  ])
+}
+
+export async function verifiedCompleteRunner(
+  manager: EntityManager,
+  runnerId?: string,
+  expectedLease?: string,
+  allowExpired = false,
+  forNewWork = false,
+): Promise<{ runner: Runner; leaseId: string }> {
+  if (!runnerId) throw new ServiceUnavailableException('No Runner owns the Box')
+  await lockCompleteRunner(manager, runnerId)
+  const [enrollment] = await manager.query(
+    `SELECT e.lease_id FROM complete_outbound_runner_enrollment e
+    JOIN "runner" r ON r.id = e.runner_id
+    WHERE e.runner_id = $1
+      AND r."apiVersion" IN ('0', '2')
+      AND e.runner_key_sha256 = encode(sha256(convert_to(r."apiKey", 'UTF8')), 'hex')
+      AND ($2::uuid IS NULL OR e.lease_id = $2) AND ($3 OR e.expires_at > clock_timestamp())
+    FOR SHARE OF e`,
+    [runnerId, expectedLease ?? null, allowExpired],
+  )
+  if (!enrollment) throw new ServiceUnavailableException('Runner has no verified complete outbound enrollment')
+  const runner = await manager.findOneByOrFail(Runner, { id: runnerId })
+  if (forNewWork && (runner.state !== RunnerState.READY || runner.unschedulable || runner.draining)) {
+    throw new ServiceUnavailableException('Runner is unavailable for new complete outbound work')
+  }
+  return { runner, leaseId: enrollment.lease_id }
+}
+
+export function completeOutboundRecord(box: Box): CompleteOutboundControlRecord | null {
+  const control = box.completeOutboundControl
+  if (control == null) return null
+  const pending = control.pending
+  const finalization = control.finalization
+  if (
+    control.version !== 2 ||
+    (control.committed === null ? pending?.kind !== 'create' : !validCompleteOutboundSnapshot(control.committed)) ||
+    (pending !== undefined &&
+      (!pending ||
+        pending.kind !== (control.committed === null ? 'create' : 'replace') ||
+        !validOutboundRevision(pending.attemptId) ||
+        !pending.runnerId ||
+        typeof pending.runnerId !== 'string' ||
+        !Number.isSafeInteger(pending.generation) ||
+        pending.generation <= 0 ||
+        !validPreparedOutbound(pending.candidate) ||
+        (pending.kind === 'create' &&
+          ((pending.transport !== 'v0' && pending.transport !== 'v2') ||
+            (pending.transport === 'v0' && !validOutboundRevision(pending.runnerLeaseId)) ||
+            (pending.transport === 'v2' &&
+              (!validOutboundRevision(pending.jobId) || !validOutboundRevision(pending.claimId))) ||
+            !validOutboundRevision(pending.incarnation) ||
+            !validPreparedOutboundCreate(pending.candidate))) ||
+        (pending.kind === 'replace' &&
+          (!validOutboundRevision(pending.incarnation) ||
+            !validOutboundRevision(pending.runnerLeaseId) ||
+            typeof pending.previousProtected !== 'boolean' ||
+            (pending.restorationRevision !== undefined &&
+              (!validOutboundRevision(pending.restorationRevision) ||
+                pending.restorationRevision === 'initial' ||
+                pending.restorationRevision === pending.candidate.snapshot.revision ||
+                pending.restorationRevision === control.committed?.revision)))) ||
+        pending.candidate.snapshot.revision === control.committed?.revision)) ||
+    (finalization !== undefined &&
+      (!finalization ||
+        pending !== undefined ||
+        !control.committed ||
+        typeof finalization.retainProtection !== 'boolean' ||
+        typeof finalization.runnerId !== 'string' ||
+        !finalization.runnerId ||
+        !validOutboundRevision(finalization.runnerLeaseId) ||
+        !validOutboundRevision(finalization.attempt?.incarnation) ||
+        !validOutboundRevision(finalization.attempt.attempt_id) ||
+        !Number.isSafeInteger(finalization.attempt.generation) ||
+        finalization.attempt.generation <= 0 ||
+        !validCompleteOutboundSnapshot(finalization.attempt.previous) ||
+        !validPreparedOutbound(finalization.attempt.candidate)))
+  ) {
+    throw new ServiceUnavailableException('Stored complete outbound control metadata is invalid')
+  }
+  return control
+}
+
+export function persistedCompleteOutbound(box: Box): CompleteOutboundSnapshot | null {
+  const control = completeOutboundRecord(box)
+  if (control) return control.committed
+  return completeLegacySnapshot(persistedOutbound(box))
+}
+
+export type CloudOutboundSnapshot = CompleteOutboundSnapshot & { policy_type: 'legacy' | 'complete' }
+
+export function persistedCloudOutbound(box: Box): CloudOutboundSnapshot | null {
+  const snapshot = persistedCompleteOutbound(box)
+  if (!snapshot) return null
+  const control = box.completeOutboundControl
+  const protectedCommit =
+    control &&
+    (control.pending?.kind !== 'replace' || control.pending.previousProtected) &&
+    (control.finalization?.retainProtection ?? true)
+  return { ...snapshot, policy_type: protectedCommit ? 'complete' : 'legacy' }
+}
+
+export function pendingCompleteOutboundRevision(box: Box): string | undefined {
+  const control = completeOutboundRecord(box)
+  return control ? control.pending?.candidate.snapshot.revision : outboundRecord(box).pending?.candidate.revision
+}
+
 type OutboundBox = {
   box: Box
   manager: EntityManager
@@ -116,6 +250,17 @@ type OutboundBox = {
 export type LockedOutboundBox = OutboundBox & {
   beforeDispatch(): Promise<{ signal: AbortSignal; check(): void }>
   write(control: OutboundControlRecord, confirmed?: OutboundSnapshot): Promise<void>
+}
+
+type OutboundUpdate = Pick<
+  Partial<Box>,
+  'outboundControl' | 'outboundEnabled' | 'outboundAllowNet' | 'completeOutboundControl' | 'completeOutboundGeneration'
+>
+
+type OutboundTransaction = OutboundBox & {
+  database<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T>
+  beforeDispatch: LockedOutboundBox['beforeDispatch']
+  update(change: OutboundUpdate, confirmed?: boolean): Promise<void>
 }
 
 type PgSession = {
@@ -141,6 +286,16 @@ function databaseDeadline<T>(operation: (signal: AbortSignal) => Promise<T>, dis
   return Promise.race([operation(deadline.signal), expired]).finally(() => clearTimeout(timer))
 }
 
+export type LockedCompleteOutboundBox = {
+  box: Box
+  runner(expectedLease?: string, allowExpired?: boolean): ReturnType<typeof verifiedCompleteRunner>
+  write(
+    control: CompleteOutboundControlRecord | null,
+    generation?: number,
+    legacy?: CompleteOutboundSnapshot,
+  ): Promise<void>
+}
+
 /** All callbacks use a primary connection; a failed transaction is released before another operation starts. */
 export class OutboundPolicyStore {
   constructor(
@@ -148,12 +303,14 @@ export class OutboundPolicyStore {
     private readonly invalidateLookup?: (box: Box) => void,
   ) {}
 
-  async read<T>(id: string, organizationId: string, operation: (entry: OutboundBox) => Promise<T>): Promise<T> {
+  read(id: string, organizationId: string): Promise<Box>
+  read<T>(id: string, organizationId: string, operation: (entry: OutboundBox) => Promise<T>): Promise<T>
+  async read<T>(id: string, organizationId: string, operation?: (entry: OutboundBox) => Promise<T>): Promise<T | Box> {
     const runner = this.dataSource.createQueryRunner('master')
     try {
       await runner.connect()
       const box = await this.find(runner.manager, id, organizationId, false)
-      return await operation({ box, manager: runner.manager })
+      return operation ? await operation({ box, manager: runner.manager }) : box
     } finally {
       await runner.release()
     }
@@ -164,6 +321,37 @@ export class OutboundPolicyStore {
     organizationId: string,
     operation: (locked: LockedOutboundBox) => Promise<T>,
     recovery?: { invalidateAfterRead?: Box },
+  ): Promise<T> {
+    return this.transaction(
+      id,
+      organizationId,
+      async ({ box, manager, beforeDispatch, update }) => {
+        requireLegacyOutbound(box)
+        return operation({
+          box,
+          manager,
+          beforeDispatch,
+          write: async (control, confirmed) => {
+            outboundRecord({ outboundControl: control } as Box)
+            if (
+              confirmed &&
+              (!validOutboundSnapshot(confirmed) || control.revision !== confirmed.revision || control.pending)
+            ) {
+              throw new ServiceUnavailableException('Invalid confirmed outbound transaction')
+            }
+            await update({ outboundControl: control, ...(confirmed ? this.legacyPolicy(confirmed) : {}) }, !!confirmed)
+          },
+        })
+      },
+      { recovery },
+    )
+  }
+
+  private transaction<T>(
+    id: string,
+    organizationId: string,
+    operation: (transaction: OutboundTransaction) => Promise<T>,
+    { lockRunner = false, recovery }: { lockRunner?: boolean; recovery?: { invalidateAfterRead?: Box } },
   ): Promise<T> {
     const runner = this.dataSource.createQueryRunner('master')
     let session: PgSession | undefined
@@ -207,11 +395,19 @@ export class OutboundPolicyStore {
                    set_config('idle_in_transaction_session_timeout', '40s', true)
           `)
         })
+        const owner = lockRunner
+          ? await database(() => runner.manager.findOne(Box, { select: ['runnerId'], where: { id, organizationId } }))
+          : undefined
+        if (owner) await database(() => lockCompleteRunner(runner.manager, owner.runnerId))
         const box = await database(() => this.find(runner.manager, id, organizationId, true))
+        if (lockRunner && owner?.runnerId !== box.runnerId) {
+          throw new ServiceUnavailableException('Box Runner changed before locking outbound control')
+        }
         if (recovery?.invalidateAfterRead) rechecked = runner.manager.create(Box, box)
         const result = await operation({
           box,
           manager: runner.manager,
+          database,
           beforeDispatch: async () => {
             const expiresAt = performance.now() + OUTBOUND_DB_DEADLINE_MS
             // The query runner keeps the same session and row lock for both checks.
@@ -226,24 +422,7 @@ export class OutboundPolicyStore {
               },
             }
           },
-          write: async (control, confirmed) => {
-            signal.throwIfAborted()
-            outboundRecord({ outboundControl: control } as Box)
-            if (
-              confirmed &&
-              (!validOutboundSnapshot(confirmed) || control.revision !== confirmed.revision || control.pending)
-            ) {
-              throw new ServiceUnavailableException('Invalid confirmed outbound transaction')
-            }
-            const update = {
-              outboundControl: control,
-              ...(confirmed
-                ? {
-                    outboundEnabled: confirmed.policy.mode === 'enabled',
-                    outboundAllowNet: confirmed.policy.allow_net.length ? confirmed.policy.allow_net : null,
-                  }
-                : {}),
-            }
+          update: async (change, confirmed) => {
             const written = await database(async (active) => {
               await runner.query(`
                 SELECT set_config('statement_timeout', '5s', true),
@@ -253,13 +432,13 @@ export class OutboundPolicyStore {
               return runner.manager
                 .createQueryBuilder()
                 .update(Box)
-                .set({ ...update, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
+                .set({ ...change, updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL })
                 .where({ id, organizationId })
                 .returning(['updatedAt'])
                 .execute()
             })
             if (written.affected !== 1) throw new NotFoundException('Box not found')
-            Object.assign(box, update, { updatedAt: (written.raw as { updatedAt: Date }[])[0].updatedAt })
+            Object.assign(box, change, { updatedAt: (written.raw as { updatedAt: Date }[])[0].updatedAt })
             if (confirmed) confirmedBox = box
           },
         })
@@ -295,15 +474,66 @@ export class OutboundPolicyStore {
     return recovery ? databaseDeadline(transact, discard) : transact()
   }
 
+  async lockedComplete<T>(
+    id: string,
+    organizationId: string,
+    admit: boolean,
+    operation: (locked: LockedCompleteOutboundBox) => Promise<T>,
+  ): Promise<T> {
+    return this.transaction(
+      id,
+      organizationId,
+      ({ box, manager, database, update }) =>
+        operation({
+          box,
+          runner: (expectedLease, allowExpired = !admit) =>
+            database(() => verifiedCompleteRunner(manager, box.runnerId, expectedLease, allowExpired, admit)),
+          write: async (control, generation, legacy) => {
+            completeOutboundRecord({ completeOutboundControl: control } as Box)
+            if (
+              legacy &&
+              (control ||
+                legacy.admission !== 'legacy' ||
+                legacy.policy.deny_net.length ||
+                !validOutboundSnapshot({
+                  revision: legacy.revision,
+                  policy: { mode: legacy.policy.mode, allow_net: legacy.policy.allow_net },
+                }))
+            ) {
+              throw new ServiceUnavailableException('Invalid legacy restoration')
+            }
+            await update({
+              completeOutboundControl: control,
+              ...(generation === undefined ? {} : { completeOutboundGeneration: generation }),
+              ...(legacy
+                ? { outboundControl: { version: 1, revision: legacy.revision }, ...this.legacyPolicy(legacy) }
+                : {}),
+            })
+          },
+        }),
+      { lockRunner: true },
+    )
+  }
+
+  private legacyPolicy(snapshot: OutboundSnapshot) {
+    return {
+      outboundEnabled: snapshot.policy.mode === 'enabled',
+      outboundAllowNet: snapshot.policy.allow_net.length ? snapshot.policy.allow_net : null,
+    }
+  }
+
   private async find(manager: EntityManager, id: string, organizationId: string, lock: boolean): Promise<Box> {
     const query = manager
       .createQueryBuilder(Box, 'box')
       .addSelect('box.outboundControl')
+      .addSelect('box.completeOutboundControl')
+      .addSelect('box.completeOutboundGeneration')
       .where('box.id = :id AND box.organizationId = :organizationId', { id, organizationId })
     if (lock) query.setLock('pessimistic_write')
     const box = await query.getOne()
     if (!box) throw new NotFoundException('Box not found')
-    persistedOutbound(box)
+    if (box.completeOutboundControl == null) persistedOutbound(box)
+    else completeOutboundRecord(box)
     return box
   }
 }

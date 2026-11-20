@@ -357,7 +357,7 @@ impl BoxliteRuntime {
             .await
     }
 
-    /// Configure a new local Box with complete outbound policy and extended IPv4 admission.
+    /// Configure a new Box with complete outbound rules. Cloud negotiates admission based on the supplied rules.
     pub async fn create_with_outbound_policy(
         &self,
         options: BoxOptions,

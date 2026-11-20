@@ -184,6 +184,27 @@ describe('McpTools.register', () => {
     expect(catalog.get('startExecution')?.path).toBe('/api/v1/boxes/{box_id}/exec')
   })
 
+  it('advertises both Cloud outbound write bodies without the standalone precondition header', async () => {
+    const { catalog } = await registered()
+    const update = catalog.get('updateOutboundNetwork')
+    expect(update?.path).toBe('/api/v1/boxes/{box_id}/network/outbound')
+    expect(update?.params.map(({ name }) => name)).toEqual(['box_id', 'Idempotency-Key'])
+    expect(update?.inputSchema).toMatchObject({
+      properties: {
+        body: {
+          oneOf: [
+            { required: ['mode'], additionalProperties: false },
+            {
+              required: ['policy_version', 'mode', 'allow_net'],
+              additionalProperties: false,
+              properties: { policy_version: { const: 2 } },
+            },
+          ],
+        },
+      },
+    })
+  })
+
   it('leaves out spec operations the served predicate rejects', async () => {
     const { catalog } = await registered((op) => !op.path.includes('/volumes'))
 

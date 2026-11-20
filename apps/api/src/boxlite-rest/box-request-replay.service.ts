@@ -12,6 +12,27 @@ export const REPLAY_COMMAND_TIMEOUT_MS = 1_000
 export const REPLAY_HEARTBEAT_MS = 1_000
 const COMPLETION_DEADLINE_MS = 5_000
 export const REPLAY_MAX_RESPONSE_BYTES = 1024 * 1024
+export const REPLAY_RESPONSE_HEADERS: readonly string[] = ['content-type', 'location', 'etag']
+export const REPLAY_CACHE_HEADERS: readonly string[] = ['cache-control', 'vary']
+
+export function isReplayResponseHeader(name: string, value: unknown): value is string {
+  if (typeof value !== 'string' || !REPLAY_RESPONSE_HEADERS.includes(name)) return false
+  if (name === 'etag') return /^"[A-Za-z0-9_-]{1,128}"$/.test(value)
+  return true
+}
+
+export function isReplayCacheHeader(name: string, value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  if (name === 'cache-control') return value === 'private, no-store'
+  return name === 'vary' && /^[A-Za-z0-9-]+(?:, *[A-Za-z0-9-]+)*$/.test(value)
+}
+
+export function replayRequestMismatch(): HttpException {
+  return new HttpException(
+    { message: 'Idempotency-Key was already used with a different request', code: 'idempotency_request_mismatch' },
+    HttpStatus.CONFLICT,
+  )
+}
 
 export interface ReplayResource {
   id: string
@@ -22,6 +43,8 @@ export interface ReplayResponse {
   body: string
   encoding?: 'base64'
   headers?: Record<string, string>
+  cacheHeaders?: Record<string, string>
+  boxVariant?: 'dashboard' | 'default'
   resource?: ReplayResource
   auditTargetId?: string
 }
@@ -150,12 +173,7 @@ function storedResponse(raw: string): ReplayResponse | undefined {
       'headers' in value &&
       (!value.headers ||
         typeof value.headers !== 'object' ||
-        Object.entries(value.headers).some(
-          ([key, item]) =>
-            !['content-type', 'location', 'etag'].includes(key) ||
-            typeof item !== 'string' ||
-            (key === 'etag' && !/^"[A-Za-z0-9_-]{1,128}"$/.test(item)),
-        ))
+        Object.entries(value.headers).some(([key, item]) => !isReplayResponseHeader(key, item)))
     )
       return undefined
     if (
@@ -169,6 +187,14 @@ function storedResponse(raw: string): ReplayResponse | undefined {
     )
       return undefined
     if ('auditTargetId' in value && typeof value.auditTargetId !== 'string') return undefined
+    if (
+      'cacheHeaders' in value &&
+      (!value.cacheHeaders ||
+        typeof value.cacheHeaders !== 'object' ||
+        Object.entries(value.cacheHeaders).some(([key, item]) => !isReplayCacheHeader(key, item)))
+    )
+      return undefined
+    if ('boxVariant' in value && value.boxVariant !== 'dashboard' && value.boxVariant !== 'default') return undefined
     // Every optional field was validated above; this is the persisted response boundary.
     return value as ReplayResponse
   } catch {
@@ -213,11 +239,7 @@ export class BoxRequestReplayService implements OnModuleDestroy {
       if (response) return new ReplaySession(response, undefined, undefined)
       this.logger.warn(`Corrupt replay record for ${operation}; retaining fence`)
     }
-    if (result[0] === 'mismatch')
-      throw new HttpException(
-        { message: 'Idempotency-Key was already used with a different request', code: 'idempotency_request_mismatch' },
-        HttpStatus.CONFLICT,
-      )
+    if (result[0] === 'mismatch') throw replayRequestMismatch()
     if (result[0] === 'pending')
       throw new HttpException(
         {

@@ -482,7 +482,7 @@ impl NetworkHandle {
         self.network_backend.hosted_outbound(command).await
     }
 
-    /// Replace the local outbound policy. Omission cannot clear effective denies.
+    /// Replace the outbound policy. Omission cannot clear effective denies.
     pub async fn update_outbound_policy(
         &self,
         policy: crate::net::CompleteOutboundPolicy,
