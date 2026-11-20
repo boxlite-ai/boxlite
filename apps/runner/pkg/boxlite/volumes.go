@@ -169,44 +169,58 @@ func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dt
 			continue
 		}
 
-		volumeIdPrefixed := fmt.Sprintf("%s%s", volumeMountPrefix, vol.VolumeId)
-		baseMountPath := filepath.Join(getVolumeMountBasePath(), volumeIdPrefixed)
-
-		subpathStr := ""
-		if vol.Subpath != nil {
-			subpathStr = *vol.Subpath
+		mount, bucket, err := c.planObjectVolumeMount(vol)
+		if err != nil {
+			return nil, err
 		}
-
-		if !fuseMountedVolumes[volumeIdPrefixed] {
-			err := c.ensureVolumeFuseMounted(ctx, volumeIdPrefixed, baseMountPath)
-			if err != nil {
+		if !fuseMountedVolumes[bucket] {
+			if err := c.ensureVolumeFuseMounted(ctx, bucket, mount.rootPath); err != nil {
 				return nil, err
 			}
-			fuseMountedVolumes[volumeIdPrefixed] = true
+			fuseMountedVolumes[bucket] = true
 		}
-
-		bindSource := baseMountPath
 		if vol.Subpath != nil && *vol.Subpath != "" {
-			bindSource = filepath.Join(baseMountPath, *vol.Subpath)
-			if !strings.HasPrefix(filepath.Clean(bindSource), filepath.Clean(baseMountPath)) {
-				return nil, fmt.Errorf("invalid subpath %q: resolves outside volume mount", *vol.Subpath)
-			}
-			err := os.MkdirAll(bindSource, 0755)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create subpath directory %s: %s", bindSource, err)
+			if err := os.MkdirAll(mount.hostPath, 0755); err != nil {
+				return nil, fmt.Errorf("failed to create subpath directory %s: %w", mount.hostPath, err)
 			}
 		}
-
-		c.logger.DebugContext(ctx, "binding volume subpath", "volumeId", volumeIdPrefixed, "subpath", subpathStr, "mountPath", vol.MountPath)
-		volumeMounts = append(volumeMounts, volumeMount{
-			hostPath:  bindSource,
-			mountPath: vol.MountPath,
-			rootPath:  baseMountPath,
-			backend:   c.volumeBackend,
-		})
+		c.logger.DebugContext(ctx, "binding volume", "volumeId", bucket, "hostPath", mount.hostPath, "mountPath", mount.mountPath)
+		volumeMounts = append(volumeMounts, mount)
 	}
 
 	return volumeMounts, nil
+}
+
+// planVolumeMounts resolves bind sources without mounting or publishing records.
+func (c *Client) planVolumeMounts(volumes []dto.VolumeDTO) ([]volumeMount, error) {
+	mounts := make([]volumeMount, 0, len(volumes))
+	for _, volume := range volumes {
+		var mount volumeMount
+		var err error
+		if volume.Filestore != nil {
+			mount, err = planFilestoreVolumeMount(volume)
+		} else {
+			mount, _, err = c.planObjectVolumeMount(volume)
+		}
+		if err != nil {
+			return nil, err
+		}
+		mounts = append(mounts, mount)
+	}
+	return mounts, nil
+}
+
+func (c *Client) planObjectVolumeMount(volume dto.VolumeDTO) (volumeMount, string, error) {
+	bucket := volumeMountPrefix + volume.VolumeId
+	root := filepath.Join(getVolumeMountBasePath(), bucket)
+	source := root
+	if volume.Subpath != nil && *volume.Subpath != "" {
+		source = filepath.Join(root, *volume.Subpath)
+		if !strings.HasPrefix(filepath.Clean(source), filepath.Clean(root)) {
+			return volumeMount{}, "", fmt.Errorf("invalid subpath %q: resolves outside volume mount", *volume.Subpath)
+		}
+	}
+	return volumeMount{hostPath: source, mountPath: volume.MountPath, rootPath: root, backend: c.volumeBackend}, bucket, nil
 }
 
 // filestoreVolumeMount prepares one filestore volume reference for binding:
@@ -222,6 +236,74 @@ func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dt
 // the same per-instance mutex, so a mount cannot be reclaimed in the window
 // between "usable" and "referenced" (design §4.5).
 func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto.VolumeDTO, ensured map[string]string) (volumeMount, error) {
+	mount, err := planFilestoreVolumeMount(vol)
+	if err != nil {
+		return volumeMount{}, err
+	}
+	ref := vol.Filestore
+	rootPath := mount.rootPath
+	mountKey := filestoreMountPrefix + ref.Instance
+	mutex := c.volumeMutexFor(mountKey)
+	mutex.Lock()
+	defer mutex.Unlock()
+	if err := c.checkVolumeOperation(mountKey); err != nil {
+		return volumeMount{}, err
+	}
+
+	target := filestoreTarget(ref)
+	if ensuredTarget, ok := ensured[ref.Instance]; ok {
+		if ensuredTarget != target {
+			return volumeMount{}, fmt.Errorf("conflicting filestore target for instance %s: request already verified %q, reference requests %q", ref.Instance, ensuredTarget, target)
+		}
+	} else {
+		if err := c.ensureFilestoreMounted(ctx, ref, rootPath, mountKey); err != nil {
+			return volumeMount{}, err
+		}
+		ensured[ref.Instance] = target
+	}
+
+	dataDir := mount.dataDir
+
+	// NFS permissions are real (unlike the FUSE backends' --dir-mode
+	// fakes), so the directory needs an explicit chmod after mkdir — plain
+	// MkdirAll is masked by umask, and 0777 matches the posture the FUSE
+	// backends reach for with --dir-mode 0777.
+	prepare := c.prepareRunner
+	if prepare == nil {
+		prepare = func(dataDir string) error {
+			if err := os.MkdirAll(dataDir, 0777); err != nil {
+				return fmt.Errorf("failed to create filestore data directory %s: %s", dataDir, err)
+			}
+			if err := os.Chmod(dataDir, 0777); err != nil {
+				return fmt.Errorf("failed to chmod filestore data directory %s: %s", dataDir, err)
+			}
+			return nil
+		}
+	}
+	prepareCtx, cancelPrepare := context.WithTimeout(ctx, volumeProbeTimeout)
+	defer cancelPrepare()
+	if _, err := c.runBoundedVolumeOperation(prepareCtx, mountKey, func() error { return prepare(dataDir) }, func() {
+		c.reclaimFilestoreMount(context.Background(), rootPath)
+	}); err != nil {
+		return volumeMount{}, err
+	}
+
+	// The referencing record is written inside the same critical section —
+	// this is what design §4.5.2 pins: reclaim rescans records under this
+	// instance's mutex, so the reference must become visible while the mount
+	// is still protected. The entry is merged into the record instead of
+	// replacing it: the record stays authoritative for a running box, and an
+	// in-lock replacement would publish just the processed prefix — a
+	// Start whose later volume failed would leave the record truncated while
+	// the box kept every mount, handing the orphan reclaimer live references.
+	if err := c.mergeBoxVolumeMountRecord(ctx, boxID, []volumeMount{mount}); err != nil {
+		return volumeMount{}, err
+	}
+
+	return mount, nil
+}
+
+func planFilestoreVolumeMount(vol dto.VolumeDTO) (volumeMount, error) {
 	// The volume id names a data directory under the instance's mount root.
 	// The control plane mints uuids, which cannot carry separators or '..',
 	// but this boundary must not lean on that — the same posture as the box
@@ -248,74 +330,15 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 
 	rootPath := filepath.Join(getVolumeMountBasePath(), filestoreMountPrefix+ref.Instance)
 
-	mountKey := filestoreMountPrefix + ref.Instance
-	mutex := c.volumeMutexFor(mountKey)
-	mutex.Lock()
-	defer mutex.Unlock()
-	if err := c.checkVolumeOperation(mountKey); err != nil {
-		return volumeMount{}, err
-	}
-
-	target := filestoreTarget(ref)
-	if ensuredTarget, ok := ensured[ref.Instance]; ok {
-		if ensuredTarget != target {
-			return volumeMount{}, fmt.Errorf("conflicting filestore target for instance %s: request already verified %q, reference requests %q", ref.Instance, ensuredTarget, target)
-		}
-	} else {
-		if err := c.ensureFilestoreMounted(ctx, ref, rootPath, mountKey); err != nil {
-			return volumeMount{}, err
-		}
-		ensured[ref.Instance] = target
-	}
-
 	dataDir := filestoreDataDir(rootPath, vol.VolumeId)
-
-	// NFS permissions are real (unlike the FUSE backends' --dir-mode
-	// fakes), so the directory needs an explicit chmod after mkdir — plain
-	// MkdirAll is masked by umask, and 0777 matches the posture the FUSE
-	// backends reach for with --dir-mode 0777.
-	prepare := c.prepareRunner
-	if prepare == nil {
-		prepare = func(dataDir string) error {
-			if err := os.MkdirAll(dataDir, 0777); err != nil {
-				return fmt.Errorf("failed to create filestore data directory %s: %s", dataDir, err)
-			}
-			if err := os.Chmod(dataDir, 0777); err != nil {
-				return fmt.Errorf("failed to chmod filestore data directory %s: %s", dataDir, err)
-			}
-			return nil
-		}
-	}
-	prepareCtx, cancelPrepare := context.WithTimeout(ctx, volumeProbeTimeout)
-	defer cancelPrepare()
-	if _, err := c.runBoundedVolumeOperation(prepareCtx, mountKey, func() error { return prepare(dataDir) }, func() {
-		c.reclaimFilestoreMount(context.Background(), rootPath)
-	}); err != nil {
-		return volumeMount{}, err
-	}
-
-	mount := volumeMount{
+	return volumeMount{
 		hostPath:          dataDir,
 		mountPath:         vol.MountPath,
 		rootPath:          rootPath,
 		backend:           volumeBackendFilestore,
 		dataDir:           dataDir,
 		filestoreInstance: ref.Instance,
-	}
-
-	// The referencing record is written inside the same critical section —
-	// this is what design §4.5.2 pins: reclaim rescans records under this
-	// instance's mutex, so the reference must become visible while the mount
-	// is still protected. The entry is merged into the record instead of
-	// replacing it: the record stays authoritative for a running box, and an
-	// in-lock replacement would publish just the processed prefix — a
-	// Start whose later volume failed would leave the record truncated while
-	// the box kept every mount, handing the orphan reclaimer live references.
-	if err := c.mergeBoxVolumeMountRecord(ctx, boxID, []volumeMount{mount}); err != nil {
-		return volumeMount{}, err
-	}
-
-	return mount, nil
+	}, nil
 }
 
 func filestoreTarget(ref *dto.FilestoreRef) string {

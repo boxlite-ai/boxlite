@@ -17,7 +17,9 @@
 mod handler;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub mod mount_control;
+mod rebuild_shim;
 mod shim;
+pub(crate) use rebuild_shim::{copy_rebuild_shim, pin_rebuild_shim, rebuild_shim_for_box};
 pub(crate) use shim::probe_outbound_capabilities;
 mod spawn;
 pub mod watchdog;

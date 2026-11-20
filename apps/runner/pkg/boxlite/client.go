@@ -8,6 +8,7 @@ package boxlite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -22,6 +23,7 @@ import (
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/models"
 	"github.com/boxlite-ai/runner/pkg/models/enums"
 	"github.com/containerd/errdefs"
@@ -461,16 +463,10 @@ func (c *Client) NestedVirtualizationEnabled() bool {
 // Create creates a new box (VM) from the given image and configuration.
 // Returns the box ID and runtime version.
 func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, string, error) {
-	cpus, err := dto.CPUAllocation(boxDto.CpuQuota)
+	resources, err := validateCreateResources(boxDto)
 	if err != nil {
-		return "", "", errdefs.ErrInvalidArgument.WithMessage(err.Error())
+		return "", "", err
 	}
-	memoryMiB, err := dto.MemoryMiB(boxDto.MemoryQuota)
-	if err != nil {
-		return "", "", errdefs.ErrInvalidArgument.WithMessage(err.Error())
-	}
-	// Before any side effect: a request without a policy must not leave
-	// volume mounts or a box behind.
 	network, err := networkSpec(boxDto)
 	if err != nil {
 		return "", "", err
@@ -495,26 +491,43 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 		return "", "", err
 	}
 	defer operation.Close()
-	if err := operation.CheckIdle(); err != nil {
+	if err := operation.CheckNoCompleteCreate(); err != nil {
 		return "", "", err
 	}
-	candidate, err := operation.UnpublishedCandidate()
+	return c.create(ctx, boxDto, operation, resources, network, nil)
+}
+
+type createResources struct {
+	cpus      float64
+	memoryMiB int
+}
+
+func validateCreateResources(boxDto dto.CreateBoxDTO) (createResources, error) {
+	cpus, err := dto.CPUAllocation(boxDto.CpuQuota)
 	if err != nil {
-		return "", "", err
+		return createResources{}, errdefs.ErrInvalidArgument.WithMessage(err.Error())
 	}
-	if candidate != "" {
-		if err := c.runtime.ForceRemove(ctx, candidate); err != nil && !boxlite.IsNotFound(err) {
+	memoryMiB, err := dto.MemoryMiB(boxDto.MemoryQuota)
+	if err != nil {
+		return createResources{}, errdefs.ErrInvalidArgument.WithMessage(err.Error())
+	}
+	return createResources{cpus: cpus, memoryMiB: memoryMiB}, nil
+}
+
+func (c *Client) create(
+	ctx context.Context, boxDto dto.CreateBoxDTO, operation *checkpoint.TargetLease,
+	resources createResources, network boxlite.NetworkSpec, complete *completeCreatePreparation,
+) (string, string, error) {
+	if complete == nil {
+		if err := c.prepareLegacyCreate(ctx, operation); err != nil {
 			return "", "", err
 		}
-	}
-	if err := operation.Invalidate(); err != nil {
-		return "", "", err
 	}
 
 	opts := []boxlite.BoxOption{
 		boxlite.WithName(boxDto.Id),
-		boxlite.WithCPUs(cpus),
-		boxlite.WithMemory(memoryMiB),
+		boxlite.WithCPUs(resources.cpus),
+		boxlite.WithMemory(resources.memoryMiB),
 		boxlite.WithAutoRemove(false),
 		boxlite.WithDetach(true),
 	}
@@ -582,47 +595,23 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	}
 
 	var priorVolumeRecord *boxVolumeMountRecord
-	if hasFilestoreRef(boxDto.Volumes) {
-		priorVolumeRecord, err = c.readBoxVolumeMountRecord(boxDto.Id)
-		if err != nil {
-			return "", "", fmt.Errorf("failed to read existing volume mount record: %w", err)
-		}
+	var volumeMounts []volumeMount
+	var err error
+	if complete == nil {
+		volumeMounts, priorVolumeRecord, err = c.prepareCreateVolumes(ctx, boxDto.Id, boxDto.Volumes)
+	} else {
+		volumeMounts, err = c.planVolumeMounts(boxDto.Volumes)
 	}
-
-	volumeMounts, err := c.getVolumeMounts(ctx, boxDto.Id, boxDto.Volumes)
 	if err != nil {
-		// A filestore volume earlier in the list may already have written its
-		// record entry inside the instance critical section. The failed create
-		// must not leave it behind: no box ever exists to destroy, so the
-		// dangling entry would count a reference forever and keep the NFS
-		// mount from reclaiming.
-		if hasFilestoreRef(boxDto.Volumes) {
-			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
-		}
 		return "", "", err
 	}
-	for _, vol := range volumeMounts {
-		// The bucket is already FUSE-mounted on this host, so the runner is a
-		// host-bind consumer even though the box is mounting a managed volume.
-		opts = append(opts, boxlite.WithBindMount(vol.hostPath, vol.mountPath))
-	}
-
-	if len(volumeMounts) > 0 {
-		if err := c.recordBoxVolumeMounts(ctx, boxDto.Id, volumeMounts); err != nil {
-			// The final write failed after earlier volumes already published
-			// their entries in-lock. Same rule as the getVolumeMounts path:
-			// no box will exist to destroy, so the dangling entries must not
-			// survive.
-			if hasFilestoreRef(boxDto.Volumes) {
-				c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
-			}
-			return "", "", err
-		}
+	for _, volume := range volumeMounts {
+		opts = append(opts, boxlite.WithBindMount(volume.hostPath, volume.mountPath))
 	}
 
 	opts = append(opts, boxlite.WithNetwork(network))
 	if err := ctx.Err(); err != nil {
-		if len(volumeMounts) > 0 {
+		if complete == nil && len(volumeMounts) > 0 {
 			cleanupCtx, cancel := cleanupContext(ctx)
 			defer cancel()
 			c.rollbackVolumeMountRecord(cleanupCtx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
@@ -641,35 +630,28 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	// failing with "already exists", which the API would surface as a 400.
 	// The created flag (new vs adopted) is irrelevant here: either way the box
 	// now exists locally and the job can proceed, so it is discarded.
-	id, err := c.nativeBoxID(boxDto.Id)
-	if err != nil {
-		if len(volumeMounts) > 0 && hasFilestoreRef(boxDto.Volumes) {
-			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
-		}
-		return "", "", err
-	}
 	var bx *boxlite.Box
-	if id != boxDto.Id {
-		bx, err = c.runtime.Get(ctx, id)
-	}
-	if bx == nil && (err == nil || boxlite.IsNotFound(err)) {
-		clearPublished := operation.ClearPublished
-		if c.clearPublishedRunner != nil {
-			clearPublished = c.clearPublishedRunner
-		}
-		if err := clearPublished(); err != nil {
-			if len(volumeMounts) > 0 && hasFilestoreRef(boxDto.Volumes) {
-				c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
+	if complete != nil {
+		if !complete.rebuild {
+			if err := operation.BeginCompleteProvisioning(complete.owner); err != nil {
+				return "", "", err
 			}
-			return "", "", err
 		}
-		bx, _, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+		bx, err = c.createPreparedNative(ctx, boxDto.Image, operation, *complete, opts)
+	} else {
+		bx, err = c.getOrCreateLegacyNative(ctx, boxDto, operation, opts)
 	}
 	if err != nil {
-		if len(volumeMounts) > 0 {
+		if complete == nil && len(volumeMounts) > 0 {
 			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
 		}
 		return "", "", fmt.Errorf("failed to create box: %w", err)
+	}
+	if complete != nil {
+		if _, _, err := c.prepareCreateVolumes(ctx, boxDto.Id, boxDto.Volumes); err != nil {
+			bx.Close()
+			return "", "", err
+		}
 	}
 
 	c.mu.Lock()
@@ -705,6 +687,84 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	}
 
 	return bx.ID(), "boxlite", nil
+}
+
+func (c *Client) prepareLegacyCreate(ctx context.Context, operation *checkpoint.TargetLease) error {
+	if err := operation.CheckIdle(); err != nil {
+		return err
+	}
+	candidate, err := operation.UnpublishedCandidate()
+	if err != nil {
+		return err
+	}
+	if candidate != "" {
+		if err := c.runtime.ForceRemove(ctx, candidate); err != nil && !boxlite.IsNotFound(err) {
+			return err
+		}
+	}
+	return operation.Invalidate()
+}
+
+func (c *Client) getOrCreateLegacyNative(ctx context.Context, boxDto dto.CreateBoxDTO, operation *checkpoint.TargetLease, opts []boxlite.BoxOption) (*boxlite.Box, error) {
+	id, err := c.nativeBoxID(boxDto.Id)
+	if err != nil {
+		return nil, err
+	}
+	if id != boxDto.Id {
+		box, err := c.runtime.Get(ctx, id)
+		if box != nil || (err != nil && !boxlite.IsNotFound(err)) {
+			return box, err
+		}
+	}
+	clearPublished := operation.ClearPublished
+	if c.clearPublishedRunner != nil {
+		clearPublished = c.clearPublishedRunner
+	}
+	if err := clearPublished(); err != nil {
+		return nil, err
+	}
+	box, _, err := c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+	return box, err
+}
+
+func (c *Client) createPreparedNative(ctx context.Context, image string, operation *checkpoint.TargetLease, complete completeCreatePreparation, opts []boxlite.BoxOption) (*boxlite.Box, error) {
+	box, created, err := c.runtime.GetOrCreateWithPreparedOutbound(ctx, image, complete.prepared, opts...)
+	var nativeError *boxlite.Error
+	if !complete.rebuild && errors.As(err, &nativeError) && nativeError.Code == boxlite.ErrUnsupported {
+		if fenceErr := operation.FenceRefusedCompleteCreate(complete.owner); fenceErr != nil {
+			return nil, fmt.Errorf("persist complete create refusal: %w", fenceErr)
+		}
+	}
+	if err == nil && !created && !complete.rebuild {
+		box.Close()
+		return nil, checkpoint.ErrCompleteCreateConflict
+	}
+	return box, err
+}
+
+func (c *Client) prepareCreateVolumes(ctx context.Context, id string, volumes []dto.VolumeDTO) ([]volumeMount, *boxVolumeMountRecord, error) {
+	if len(volumes) == 0 {
+		return nil, nil, nil
+	}
+	filestore := hasFilestoreRef(volumes)
+	var prior *boxVolumeMountRecord
+	var err error
+	if filestore {
+		prior, err = c.readBoxVolumeMountRecord(id)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to read existing volume mount record: %w", err)
+		}
+	}
+	mounts, err := c.getVolumeMounts(ctx, id, volumes)
+	if err == nil {
+		err = c.recordBoxVolumeMounts(ctx, id, mounts)
+	}
+	if err != nil && filestore {
+		cleanupCtx, cancel := cleanupContext(ctx)
+		defer cancel()
+		c.rollbackVolumeMountRecord(cleanupCtx, id, volumes, prior)
+	}
+	return mounts, prior, err
 }
 
 // boxInfoReader is the one thing recordPulledImage needs from a box. A
@@ -813,6 +873,10 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 		return err
 	}
 	defer operation.Close()
+	return c.destroy(ctx, boxId, operation)
+}
+
+func (c *Client) destroy(ctx context.Context, boxId string, operation *checkpoint.TargetLease) error {
 	if err := operation.Invalidate(); err != nil {
 		return err
 	}
