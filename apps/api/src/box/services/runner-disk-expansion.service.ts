@@ -127,14 +127,13 @@ export function resolveEffectiveCapGiB(
 export const PERFORMANCE_COOLDOWN_MS = 4 * 60 * 60 * 1000 + 10 * 60 * 1000
 
 /**
- * Bounds the optional baseline read (disks.get) so a hung read cannot stall
+ * Bounds the device size read (disks.get) so a hung read cannot stall
  * the round. The generated client's default Get config is a 600,000 ms
  * timeout with idempotent retries (SDK 7.9.0), runners are evaluated
  * sequentially, and the cron lease lasts 60s — one black-holed read would
  * delay every later runner's expansion and outlive the lease. 5 seconds is
- * far above a healthy read; expiry takes the same size-only fallback as a
- * failed read, and the next cron round retries naturally: that retry is the
- * bounded retry.
+ * far above a healthy read. On timeout the next cron round retries the
+ * resize decision; a dry run can still log the policy's size-only target.
  */
 export const BASELINE_READ_DEADLINE_MS = 5_000
 
@@ -560,7 +559,7 @@ export class RunnerDiskExpansionService {
     }
     if (decision.action === 'hold') return false
 
-    await this.initiate(runner, dataDiskRef, decision.toGiB, now, expansion.dryRun, {
+    return this.initiate(runner, dataDiskRef, decision.toGiB, now, expansion.dryRun, {
       'disk.used_gib': current.usedGiB,
       'disk.free_gib': current.capacityGiB - current.usedGiB,
       'disk.usage_percent': runner.currentDiskUsagePercentage,
@@ -579,7 +578,6 @@ export class RunnerDiskExpansionService {
       'disk.sample_interval_min': expansion.sampleIntervalMinutes,
       'disk.sample_retention_hours': expansion.sampleRetentionHours,
     })
-    return true
   }
 
   private async canExpand(
@@ -652,15 +650,27 @@ export class RunnerDiskExpansionService {
     now: Date,
     dryRun: boolean,
     decision: Record<string, string | number>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     // A preview must never own a pending slot or start a cooldown.
     if (dryRun) {
-      const performance = await this.resolvePerformanceFields(runner, ref, toGiB, now, dryRun)
+      const performance = await this.resolvePerformanceFields(runner, ref, toGiB, now, 'dryRun')
       this.logRequest(runner, ref, toGiB, decision, performance.attributes, null)
-      return
+      return true
     }
 
-    // The intent row lands before the cloud call. It is what keeps a later
+    // A legacy runner can report root filesystem usage alongside the name
+    // of an unattached disk. Never raise the policy target to fit that disk.
+    const disk = await this.readDiskSnapshot(runner, ref)
+    if (!disk) return false
+    if (toGiB <= Number(disk.sizeGb)) {
+      this.logger.debug(
+        `Runner ${runner.id} target ${toGiB}GiB is not larger than disk ${ref.diskName} (${disk.sizeGb}GiB); skipping this round`,
+        expansionLogBase(runner, ref),
+      )
+      return false
+    }
+
+    // The intent row lands before the resize. It is what keeps a later
     // round from re-requesting this resize while one is in flight (the
     // pending gate reads it), and it separates persistence failures from
     // cloud failures: an insert failure here propagates as itself instead of
@@ -679,13 +689,7 @@ export class RunnerDiskExpansionService {
       confirmedAt: null,
     })
     const rowId = inserted.identifiers[0].id as string
-    // Performance rides the same PATCH when its own cooldown allows. The
-    // decision lands after the intent row exists (the pending gate already
-    // owns the runner) and before the cloud call, so only gate-passing
-    // runners pay the disk read. A read failure degrades to size-only here —
-    // it must never reach the resizeDisk catch, which would misclassify it
-    // as a cloud rejection and drop the capacity PATCH the design protects.
-    const performance = await this.resolvePerformanceFields(runner, ref, toGiB, now, dryRun)
+    const performance = await this.resolvePerformanceFields(runner, ref, toGiB, now, disk)
     let operation: string
     try {
       ;({ operation } = performance?.fields
@@ -724,7 +728,7 @@ export class RunnerDiskExpansionService {
         ...decision,
         ...performance?.attributes,
       })
-      return
+      return true
     }
     await this.expansions.update(rowId, {
       accepted: true,
@@ -732,6 +736,30 @@ export class RunnerDiskExpansionService {
       ...(performance?.fields && { performanceUpdated: true }),
     })
     this.logRequest(runner, ref, toGiB, decision, performance.attributes, operation)
+    return true
+  }
+
+  private async readDiskSnapshot(runner: Runner, ref: RunnerDataDiskRef): Promise<GcpDiskSnapshot | null> {
+    let snapshot: GcpDiskSnapshot
+    try {
+      snapshot = await raceDeadline(this.gcpDiskClient.getDisk(ref))
+    } catch (e) {
+      this.logger.warn(`Runner ${runner.id} device size read failed, skipping expansion this round: ${errorMessage(e)}`, {
+        ...expansionLogBase(runner, ref),
+        'disk.expansion_result': 'device_read_failed',
+      })
+      return null
+    }
+    const sizeGb = Number(snapshot.sizeGb)
+    if (!Number.isFinite(sizeGb) || sizeGb <= 0) {
+      this.logger.warn(`Runner ${runner.id} disk snapshot lacks a usable device size, skipping expansion this round`, {
+        ...expansionLogBase(runner, ref),
+        'disk.expansion_result': 'device_size_missing',
+        'disk.perf_baseline_size_gib': String(snapshot.sizeGb ?? ''),
+      })
+      return null
+    }
+    return snapshot
   }
 
   private logRequest(
@@ -760,8 +788,8 @@ export class RunnerDiskExpansionService {
    * The cooldown gate runs first: a performance change is budgeted once per
    * 4h per disk and a rejected attempt also starts the cooldown, so one
    * (runnerId, requestedAt) query over performanceUpdated rows answers it.
-   * The disk read next: a failure degrades to size-only — capacity never
-   * waits on a read, and the baseline is never guessed from local state.
+   * Live resizes reuse the device snapshot. Dry runs read the baseline
+   * only when performance can change and fall back to a size-only preview.
    * Both fields flat relative to the disk's current values also yields
    * size-only: sending a same-value field is unreliable (the sibling size
    * field has proof GCP 400s on "must be larger") and at minimum burns a 4h
@@ -772,8 +800,9 @@ export class RunnerDiskExpansionService {
     ref: RunnerDataDiskRef,
     toGiB: number,
     now: Date,
-    dryRun: boolean,
+    source: GcpDiskSnapshot | 'dryRun',
   ): Promise<{ fields: GcpDiskPerformanceFields | undefined; attributes: Record<string, string | number> }> {
+    const dryRun = source === 'dryRun'
     const cooldownStart = new Date(now.getTime() - PERFORMANCE_COOLDOWN_MS)
     let perfCooldownActive = false
     try {
@@ -799,9 +828,7 @@ export class RunnerDiskExpansionService {
 
     let disk: GcpDiskSnapshot
     try {
-      // Deadline-raced: see BASELINE_READ_DEADLINE_MS. Expiry lands in the
-      // same size-only fallback as a failed read below.
-      disk = await raceDeadline(this.gcpDiskClient.getDisk(ref))
+      disk = dryRun ? await raceDeadline(this.gcpDiskClient.getDisk(ref)) : source
     } catch (e) {
       this.logger.warn(`Runner ${runner.id} disk read failed, expanding size only: ${errorMessage(e)}`, {
         ...expansionLogBase(runner, ref, dryRun),
