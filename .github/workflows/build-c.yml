@@ -24,18 +24,20 @@ permissions:
   contents: read
 
 jobs:
-  config:
-    uses: ./.github/workflows/config.yml
-
   resolve-ref:
-    name: Resolve build commit
+    name: Prepare build configuration and commit
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.ref.outputs.sha }}
+      platforms: ${{ steps.config.outputs.platforms }}
+      rust-toolchain: ${{ steps.config.outputs.rust-toolchain }}
+      artifact-retention-days: ${{ steps.config.outputs.artifact-retention-days }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: ./.github/actions/ci-config
+        id: config
       - name: Validate build commit
         id: ref
         shell: bash
@@ -71,13 +73,13 @@ jobs:
   # ============================================================================
   build:
     name: Build (${{ matrix.target }})
-    needs: [ config, resolve-ref ]
+    needs: resolve-ref
     # Selected commits and runner recovery must build independently of the BoxLite fleet.
     runs-on: ${{ matrix.os == 'ubuntu-latest' && !inputs.ref && !inputs.linux_x64_only && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(inputs.linux_x64_only && '[{"os":"ubuntu-latest","target":"linux-x64-gnu","rust_target":"x86_64-unknown-linux-gnu"}]' || needs.config.outputs.platforms) }}
+        include: ${{ fromJson(inputs.linux_x64_only && '[{"os":"ubuntu-latest","target":"linux-x64-gnu","rust_target":"x86_64-unknown-linux-gnu"}]' || needs.resolve-ref.outputs.platforms) }}
 
     steps:
       - name: Install BoxLite worker build tools
@@ -100,7 +102,7 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
         with:
-          toolchain: ${{ needs.config.outputs.rust-toolchain }}
+          toolchain: ${{ needs.resolve-ref.outputs.rust-toolchain }}
           cache: ${{ runner.os != 'Linux' }}
 
       - uses: ./.github/actions/sccache
@@ -167,4 +169,4 @@ jobs:
           path: |
             boxlite-c-v*-${{ matrix.target }}.tar.gz
             ./producer.json
-          retention-days: ${{ needs.config.outputs.artifact-retention-days }}
+          retention-days: ${{ needs.resolve-ref.outputs.artifact-retention-days }}
