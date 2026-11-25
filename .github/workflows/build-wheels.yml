@@ -6,7 +6,6 @@ on:
       ref:
         required: true
         type: string
-  workflow_dispatch:  # Allow manual triggering
 
 env:
   SKIP_INSTALL_NODEJS: '1'
@@ -27,16 +26,23 @@ jobs:
         include: ${{ fromJson(needs.config.outputs.platforms) }}
 
     steps:
+      - name: Check out BoxLite runner setup
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/actions/setup-boxlite-runner
+          persist-credentials: false
+      - uses: ./.github/actions/setup-boxlite-runner
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          native-build: 'true'
+
       - name: Checkout code
         uses: actions/checkout@v5
         with:
           ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
-
-      - uses: ./.github/actions/setup-boxlite-runner
-        if: matrix.os == 'ubuntu-latest'
-        with:
-          native-build: 'true'
 
       # cibuildwheel uses this interpreter range with environment updates disabled.
       # Its host interpreter needs the library path from the BoxLite tool cache.

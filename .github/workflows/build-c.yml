@@ -2,7 +2,6 @@
 name: Build C SDK
 
 on:
-  workflow_dispatch:
   workflow_call:
     inputs:
       ref:
@@ -87,7 +86,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends make ripgrep xz-utils zstd \
-            build-essential pkg-config libssl-dev patchelf python3
+            build-essential pkg-config libssl-dev patchelf python3 jq
 
       # This job builds a caller-selected commit, and a `uses: ./...` action is resolved from the
       # checked-out tree rather than from this workflow's own ref. So the steps below need

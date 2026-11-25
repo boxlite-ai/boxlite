@@ -6,7 +6,6 @@ on:
       ref:
         required: true
         type: string
-  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -44,15 +43,22 @@ jobs:
         include: ${{ fromJson(needs.config.outputs.platforms) }}
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out BoxLite runner setup
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
-          submodules: recursive
-
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/actions/setup-boxlite-runner
+          persist-credentials: false
       - uses: ./.github/actions/setup-boxlite-runner
         if: matrix.os == 'ubuntu-latest'
         with:
           native-build: 'true'
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          submodules: recursive
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -163,13 +169,20 @@ jobs:
         node-version: ${{ fromJson(needs.config.outputs.node-versions) }}
 
     steps:
+      - name: Check out BoxLite runner setup
+        if: runner.environment == 'self-hosted'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/actions/setup-boxlite-runner
+          persist-credentials: false
+      - uses: ./.github/actions/setup-boxlite-runner
+        if: runner.environment == 'self-hosted'
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
-
-      - uses: ./.github/actions/setup-boxlite-runner
-        if: runner.environment == 'self-hosted'
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
