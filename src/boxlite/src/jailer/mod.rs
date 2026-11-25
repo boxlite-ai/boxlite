@@ -1108,12 +1108,14 @@ mod tests {
                 host_path: vol_ro.to_string_lossy().to_string(),
                 guest_path: "/mnt/input".to_string(),
                 read_only: true,
+                ..Default::default()
             },
             VolumeSpec {
                 managed_volume: None,
                 host_path: vol_rw.to_string_lossy().to_string(),
                 guest_path: "/mnt/output".to_string(),
                 read_only: false,
+                ..Default::default()
             },
         ];
 
@@ -1142,6 +1144,7 @@ mod tests {
             host_path: "/does/not/exist".to_string(),
             guest_path: "/mnt/data".to_string(),
             read_only: true,
+            ..Default::default()
         }];
 
         let paths = build_path_access(&layout, &volumes, &[]);
@@ -1167,6 +1170,7 @@ mod tests {
             host_path: file.to_string_lossy().to_string(),
             guest_path: "/etc/app.conf".to_string(),
             read_only: true,
+            ..Default::default()
         }];
 
         let paths = build_path_access(&layout, &volumes, &[]);
@@ -1420,6 +1424,7 @@ mod tests {
                 host_path: vol_dir.to_string_lossy().to_string(),
                 guest_path: "/mnt/data".to_string(),
                 read_only: false,
+                ..Default::default()
             }])
             .build()
             .unwrap();

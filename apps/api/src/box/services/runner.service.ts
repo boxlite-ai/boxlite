@@ -313,7 +313,11 @@ export class RunnerService {
     })
 
     const { requiredCapability } = params
-    return runners
+    const eligible = params.requiresVolumeMountOptions
+      ? runners.filter((runner) => runner.capabilities?.includes(VOLUME_MOUNT_OPTIONS_CAPABILITY))
+      : runners
+
+    return eligible
       .filter((runner) => requiredCapability === undefined || runner.capabilities?.includes(requiredCapability))
       .sort((a, b) => b.availabilityScore - a.availabilityScore)
       .slice(0, 10)
@@ -621,6 +625,7 @@ export class RunnerService {
                       signal: abortController.signal,
                       infoFailed: runnerInfoFailed,
                       nestedVirtualizationEnabled: runnerInfo?.nestedVirtualizationEnabled,
+                      capabilities: runnerInfo?.capabilities,
                     },
                   )
                 })(),
@@ -1046,6 +1051,8 @@ export class RunnerService {
  */
 export const NO_AVAILABLE_RUNNERS = 'No available runners'
 
+export const VOLUME_MOUNT_OPTIONS_CAPABILITY = 'volume-mount-options'
+
 export class GetRunnerParams {
   regions?: string[]
   boxClass?: BoxClass
@@ -1053,6 +1060,7 @@ export class GetRunnerParams {
   availabilityScoreThreshold?: number
   requiresPrivileged?: boolean
   requiredCapability?: string
+  requiresVolumeMountOptions?: boolean
 }
 
 interface AvailabilityScoreParams {
