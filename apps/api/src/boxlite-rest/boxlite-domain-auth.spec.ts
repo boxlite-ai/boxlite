@@ -158,7 +158,13 @@ describe('Domain acquisition authorization', () => {
         {
           provide: OrganizationService,
           useValue: {
-            findOne: async (id: string) => ({ id }),
+            findOne: async (id: string) => ({
+              id,
+              appHostingPermissions: [
+                OrganizationResourcePermission.READ_APPS,
+                OrganizationResourcePermission.WRITE_APPS,
+              ],
+            }),
             findByUserWithDefaultFlag: async () => [
               { organization: { id: organizationId }, isDefaultForAuthenticatedUser: true },
             ],
