@@ -53,6 +53,7 @@ import { noEffect } from '../common/replay-no-effect'
 import { ReplayParseIntPipe, ReplayValidationPipe } from '../common/replay-validation.pipe'
 import { trackReplayUpstream } from './request-replay-response'
 import { emitTiming, startTiming, TimingStatus } from '../common/utils/tti-timing.util'
+import { WithInstrumentation, withResponseInstrumentation } from '../common/decorators/otel.decorator'
 
 type ProxyActivityPolicy = { activity: boolean; autoResume: boolean }
 const USER_OPERATION: ProxyActivityPolicy = { activity: true, autoResume: true }
@@ -154,61 +155,68 @@ export class BoxliteProxyController {
       else if (res.destroyed || res.closed) captureEnd(true)
     } catch {}
 
-    return this.proxyToRunner(
-      authContext,
-      boxId,
-      (runnerBoxId) => `/v1/boxes/${runnerBoxId}/exec`,
-      req,
-      res,
-      next,
-      USER_OPERATION,
-      {
-        operation: req.method === 'POST' ? 'box.exec' : undefined,
-        admit: req.method === 'POST' ? requireExecReady : undefined,
-        timing: (resolvedBoxId) => {
-          let forwardedAt: ReturnType<typeof startTiming>
-          let execId: string | undefined
-          let recorded = false
-          const ids = () => ({ box_id: resolvedBoxId, ...(execId ? { exec_id: execId } : {}) })
-          const recordForwarded = (status: TimingStatus) => {
-            if (forwardedAt === undefined) return
-            const started = forwardedAt
-            forwardedAt = undefined
-            try {
-              emitTiming('exec', 'exec.forwarded', status, started, ids())
-            } catch {}
-          }
-          const record = () => {
-            if (recorded || !end) return
-            recorded = true
-            recordForwarded('error')
-            if (end.at === undefined) return
-            try {
-              emitTiming('exec', 'exec.request', end.status, startedAt, ids(), end.at)
-            } catch {}
-          }
-          try {
-            if (end) record()
-            else {
-              res.once('finish', record)
-              res.once('close', record)
-            }
-          } catch {}
-
-          return {
-            start: () => {
-              forwardedAt = startTiming()
-            },
-            proxyRes: (upstream) => {
+    const proxy = () =>
+      this.proxyToRunner(
+        authContext,
+        boxId,
+        (runnerBoxId) => `/v1/boxes/${runnerBoxId}/exec`,
+        req,
+        res,
+        next,
+        USER_OPERATION,
+        {
+          operation: req.method === 'POST' ? 'box.exec' : undefined,
+          admit: req.method === 'POST' ? requireExecReady : undefined,
+          timing: (resolvedBoxId) => {
+            let forwardedAt: ReturnType<typeof startTiming>
+            let execId: string | undefined
+            let recorded = false
+            const ids = () => ({ box_id: resolvedBoxId, ...(execId ? { exec_id: execId } : {}) })
+            const recordForwarded = (status: TimingStatus) => {
+              if (forwardedAt === undefined) return
+              const started = forwardedAt
+              forwardedAt = undefined
               try {
-                execId = upstream.headers.location?.match(/\/executions\/([^/?#]+)(?:[?#]|$)/)?.[1]
-                recordForwarded((upstream.statusCode ?? 500) >= 400 ? 'error' : 'ok')
+                emitTiming('exec', 'exec.forwarded', status, started, ids())
               } catch {}
-            },
-          }
+            }
+            const record = () => {
+              if (recorded || !end) return
+              recorded = true
+              recordForwarded('error')
+              if (end.at === undefined) return
+              try {
+                emitTiming('exec', 'exec.request', end.status, startedAt, ids(), end.at)
+              } catch {}
+            }
+            try {
+              if (end) record()
+              else {
+                res.once('finish', record)
+                res.once('close', record)
+              }
+            } catch {}
+
+            return {
+              start: () => {
+                forwardedAt = startTiming()
+              },
+              proxyRes: (upstream) => {
+                try {
+                  execId = upstream.headers.location?.match(/\/executions\/([^/?#]+)(?:[?#]|$)/)?.[1]
+                  recordForwarded((upstream.statusCode ?? 500) >= 400 ? 'error' : 'ok')
+                } catch {}
+              },
+            }
+          },
         },
-      },
-    )
+      )
+    return req.method === 'POST'
+      ? withResponseInstrumentation('box.exec.http', res, proxy, {
+          component: BoxliteProxyController.name,
+          method: 'proxyExec',
+        })
+      : proxy()
   }
 
   @All(':boxId/executions/:execId/signal')
@@ -570,6 +578,7 @@ export class BoxliteProxyController {
     await this.tunnelService.revoke(box.id, port)
   }
 
+  @WithInstrumentation('box.runner_proxy_setup')
   private async proxyToRunner(
     authContext: OrganizationAuthContext,
     boxId: string,
