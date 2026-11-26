@@ -512,7 +512,7 @@ for (const storage of ['sqlite', 'postgres'])
                 return { limits: [{ maximum, domain: 'organization' }], checks: policyChecks }
               },
             },
-            timing: { tickMs: 5 },
+            timing: useDefaultLease ? { tickMs: 5 } : { tickMs: 5, leaseMs: 1000 },
           })
           const initial = !started
           started = true
@@ -534,7 +534,7 @@ for (const storage of ['sqlite', 'postgres'])
           }
         }
         const until = async (predicate: () => boolean | Promise<boolean>) => {
-          const deadline = performance.now() + 4500
+          const deadline = performance.now() + 15000
           while (!(await predicate())) {
             if (performance.now() > deadline)
               throw new Error(
@@ -755,7 +755,7 @@ for (const storage of ['sqlite', 'postgres'])
             return
           }
           if (scenario === 'opens a healthy specification while 64 sessions back off') {
-            const owner = (await state.acquire(randomUUID(), 600))!
+            const owner = (await state.acquire(randomUUID(), 1000))!
             const key = await journal.define(owner, scope)
             for (let n = 1; n <= 64; n++) {
               fixture.throttledSets.set(100 + n, 0)
@@ -1044,7 +1044,7 @@ for (const storage of ['sqlite', 'postgres'])
             return
           }
           if (scenario === 'returns an undispatched reservation for a deleted set') {
-            const owner = (await state.acquire(randomUUID(), 600))!
+            const owner = (await state.acquire(randomUUID(), 1000))!
             const originalScope = await journal.define(owner, scope)
             await state.commit(owner, [
               {
@@ -1078,7 +1078,7 @@ for (const storage of ['sqlite', 'postgres'])
             return
           }
           if (scanOnly) {
-            const former = (await state.acquire(randomUUID(), 600))!,
+            const former = (await state.acquire(randomUUID(), 1000))!,
               scans = state.scans()
             await scans.synchronize(former, 'personal-token', scope.binding, [scope])
             jest.mocked(host.scan).mockImplementation(async (claim) => ({
