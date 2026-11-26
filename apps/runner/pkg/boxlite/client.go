@@ -468,6 +468,7 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (_ string,
 	started := time.Now()
 	ids := timing.IDs{BoxID: boxDto.Id, JobID: timing.JobID(ctx)}
 	defer func() { timing.Emit("create", "create.client", timing.Status(createErr), started, ids) }()
+	parentCtx := ctx
 	ctx, prepareSpan := otel.Tracer("runner").Start(ctx, "box.create_prepare")
 	prepareSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
 	prepareOpen := true
@@ -647,7 +648,7 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (_ string,
 	}
 	// Native creation cannot be cancelled after admission. Keep the target
 	// lease until it finishes; preparation above still obeys caller cancellation.
-	ctx = context.WithoutCancel(ctx)
+	ctx = context.WithoutCancel(parentCtx)
 
 	prepareOpen = false
 	prepareSpan.End()
@@ -737,9 +738,9 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (_ string,
 	skipStart := boxDto.SkipStart != nil && *boxDto.SkipStart
 	startPhase := time.Now()
 	if !skipStart {
-		ctx, startSpan := otel.Tracer("runner").Start(ctx, "box.start")
+		startSpanCtx, startSpan := otel.Tracer("runner").Start(ctx, "box.start")
 		startSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
-		if err := bx.Start(ctx); err != nil {
+		if err := bx.Start(startSpanCtx); err != nil {
 			timing.Emit("create", "create.started", timing.Error, startPhase, ids)
 			startSpan.RecordError(err)
 			startSpan.SetStatus(codes.Error, "box start failed")
