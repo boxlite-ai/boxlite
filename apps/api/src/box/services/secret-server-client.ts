@@ -12,6 +12,7 @@ import { GoogleAuth } from 'google-auth-library'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { BoxSecret } from '../dto/box.dto'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
+import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 const TRANSFER_TIMEOUT_MS = 6000
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -287,6 +288,7 @@ export class SecretServerClient {
     })
   }
 
+  @WithInstrumentation('secret.store_transfer')
   private async transfer(
     boxId: string,
     orgId: string,
@@ -350,5 +352,29 @@ export class SecretServerClient {
       placeholder,
       secretId: idsByName.get(name),
     }))
+  }
+
+  @WithInstrumentation('secret.store_auth')
+  private async googleAuthorization(url: string): Promise<string | undefined> {
+    return (await (await this.auth.getIdTokenClient(url)).getRequestHeaders()).get('authorization')
+  }
+
+  @WithInstrumentation('secret.store_http')
+  private async postSecrets(
+    url: string,
+    boxId: string,
+    orgId: string,
+    createdBy: string,
+    payload: unknown,
+    authorization: string,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    return fetch(`${url}/internal/v1/boxes/${encodeURIComponent(boxId)}/secrets`, {
+      method: 'POST',
+      headers: { authorization, 'content-type': 'application/json' },
+      body: JSON.stringify({ org_id: orgId, created_by: createdBy, secrets: payload }),
+      redirect: 'error',
+      signal,
+    })
   }
 }

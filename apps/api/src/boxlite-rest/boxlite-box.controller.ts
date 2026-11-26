@@ -61,6 +61,7 @@ import { Context } from '../common/context/context'
 import { emitTiming, startTiming } from '../common/utils/tti-timing.util'
 import { BoxPageQuery } from './dto/box-page-query.dto'
 import { ObserveBoxReadiness, ON_BOX_STARTED } from '../box/interceptors/box-readiness.interceptor'
+import { WithInstrumentation } from '../common/decorators/otel.decorator'
 
 const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
@@ -137,6 +138,7 @@ export class BoxliteBoxController {
       }),
     },
   })
+  @WithInstrumentation('box.create_http')
   async createBox(
     @AuthContext() authContext: OrganizationAuthContext,
     @Body() dto: CreateBoxDto,
