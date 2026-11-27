@@ -11,6 +11,7 @@ import { Reflector } from '@nestjs/core'
 import { createProxyMiddleware, type Options } from 'http-proxy-middleware'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
 import { hasNoEffect } from '../common/replay-no-effect'
+import { requestTiming } from '../common/utils/request-timing.util'
 import { Context } from '../common/context/context'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
@@ -170,6 +171,57 @@ describe('BoxliteProxyController', () => {
     expect(autoResume.ensureReady).not.toHaveBeenCalled()
     expect(proxyHandler).not.toHaveBeenCalled()
   })
+
+  it('looks up the runner while auto-resume is still pending', async () => {
+    jest.mocked(createProxyMiddleware).mockReturnValue(jest.fn() as never)
+    const { controller, runnerService, autoResume } = makeHarness()
+    let finishResume: () => void
+    autoResume.ensureReady.mockReturnValue(
+      new Promise<void>((resolve) => {
+        finishResume = resolve
+      }),
+    )
+
+    const pending = controller.proxyExec(
+      activeAuth as never,
+      { id: 'box-uuid', runnerId: 'runner-1', autoResume: true, state: 'stopped', desiredState: 'stopped' } as never,
+      activeAuth.organization as never,
+      undefined,
+      requestTiming(),
+    )
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect(runnerService.findOne).toHaveBeenCalledWith('runner-1')
+    finishResume!()
+    await pending
+  })
+
+  it('waits for both parallel failures and reports the auto-resume error first', async () => {
+    const { controller, runnerService, autoResume } = makeHarness()
+    let rejectResume!: (error: Error) => void
+    let rejectRunner!: (error: Error) => void
+    autoResume.ensureReady.mockReturnValue(new Promise((_resolve, reject) => (rejectResume = reject)))
+    runnerService.findOne.mockReturnValue(new Promise((_resolve, reject) => (rejectRunner = reject)))
+
+    const pending = controller.proxyExec(
+      activeAuth as never,
+      { id: 'box-uuid', runnerId: 'runner-1', autoResume: true, state: 'stopped', desiredState: 'stopped' } as never,
+      activeAuth.organization as never,
+      undefined,
+      requestTiming(),
+    )
+    let settled = false
+    void pending.finally(() => (settled = true)).catch(() => undefined)
+    await new Promise(setImmediate)
+    rejectRunner(new Error('runner lookup failed'))
+    await new Promise(setImmediate)
+    expect(settled).toBe(false)
+    rejectResume(new Error('resume failed'))
+
+    await expect(pending).rejects.toThrow('resume failed')
+    expect(createProxyMiddleware).not.toHaveBeenCalled()
+  })
+
   it('lists a stopped box without resuming it or extending its idle lifetime', async () => {
     const { controller, boxService, autoResume } = makeHarness()
     boxService.findOneByIdOrName.mockResolvedValue({

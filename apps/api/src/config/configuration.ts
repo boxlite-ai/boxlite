@@ -803,6 +803,12 @@ const configuration = {
   billing: {
     apiKey: process.env.BILLING_API_KEY,
   },
+  apiModuleCache: {
+    enabled: process.env.ENABLE_API_MODULE_CACHE === 'true',
+  },
+  runnerAuthCache: {
+    enabled: process.env.ENABLE_RUNNER_AUTH_CACHE !== 'false',
+  },
   organizationBoxDefaultLimitedNetworkEgress: process.env.ORGANIZATION_BOX_DEFAULT_LIMITED_NETWORK_EGRESS === 'true',
   pylonAppId: process.env.PYLON_APP_ID,
   billingApiUrl: billingApiUrlConfig(),

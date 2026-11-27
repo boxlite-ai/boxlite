@@ -62,6 +62,7 @@ import { emitTiming, startTiming } from '../common/utils/tti-timing.util'
 import { BoxPageQuery } from './dto/box-page-query.dto'
 import { ObserveBoxReadiness, ON_BOX_STARTED } from '../box/interceptors/box-readiness.interceptor'
 import { WithInstrumentation } from '../common/decorators/otel.decorator'
+import { withCommerceOrganizationPlanScope } from '../common/utils/commerce-organization-plan.util'
 
 const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
@@ -169,40 +170,43 @@ export class BoxliteBoxController {
       }
     } catch {}
 
-    if (dto.checkpoint_id !== undefined) {
-      return this.createBoxFromCheckpoint(authContext, dto, ctx, request)
-    }
-    if (dto.volumes?.length) this.assertCanAttachVolumes(authContext)
-    const organization = authContext.organization
-    const createBoxDto = createBoxToCreateBox(dto)
-    const maxCreatedBoxes = await this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
-
-    let boxId: string | undefined
-    try {
-      let box = await this.boxService.create(createBoxDto, organization, ctx, {
-        maxCreatedBoxes,
-        createdBy: authContext.userId,
-        onStarted: request?.[ON_BOX_STARTED],
-      })
-      boxId = box.id
-      if (request) request[AUDIT_TARGET_ID] = box.id
-      if (box.state !== BoxState.STARTED) {
-        const waitStartedAt = startTiming()
-        let status: 'ok' | 'error' = 'error'
-        try {
-          box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED])
-          status = 'ok'
-        } finally {
-          try {
-            emitTiming('create', 'create.wait_started', status, waitStartedAt, { box_id: boxId })
-          } catch {}
-        }
+    return withCommerceOrganizationPlanScope(async () => {
+      if (dto.checkpoint_id !== undefined) {
+        return this.createBoxFromCheckpoint(authContext, dto, ctx, request)
       }
-      return boxToBoxResponse(box)
-    } catch (error) {
-      this.logCreateFailure(error, dto, organization.id, boxId)
-      throw error
-    }
+      if (dto.volumes?.length) this.assertCanAttachVolumes(authContext)
+      const organization = authContext.organization
+      const createBoxDto = createBoxToCreateBox(dto)
+      const maxCreatedBoxes = this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
+      void maxCreatedBoxes.catch(() => undefined)
+
+      let boxId: string | undefined
+      try {
+        let box = await this.boxService.create(createBoxDto, organization, ctx, {
+          maxCreatedBoxesPromise: maxCreatedBoxes,
+          createdBy: authContext.userId,
+          onStarted: request?.[ON_BOX_STARTED],
+        })
+        boxId = box.id
+        if (request) request[AUDIT_TARGET_ID] = box.id
+        if (box.state !== BoxState.STARTED) {
+          const waitStartedAt = startTiming()
+          let status: 'ok' | 'error' = 'error'
+          try {
+            box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED])
+            status = 'ok'
+          } finally {
+            try {
+              emitTiming('create', 'create.wait_started', status, waitStartedAt, { box_id: boxId })
+            } catch {}
+          }
+        }
+        return boxToBoxResponse(box)
+      } catch (error) {
+        this.logCreateFailure(error, dto, organization.id, boxId)
+        throw error
+      }
+    })
   }
 
   private logCreateFailure(error: unknown, dto: CreateBoxDto, organizationId: string, boxId?: string): void {
