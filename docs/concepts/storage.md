@@ -21,6 +21,13 @@ Image Layers          Rootfs Builder              Box Rootfs
 - DNS configuration injection
 - Copy-on-write snapshot creation
 
+### ext4 image disk cache
+
+On a cache miss, concurrent requests in the same process for the same image
+digest and reserved disk space share one in-flight ext4 build. Once the build
+installs the disk in the cache, waiting requests reuse it. Cache hits and builds
+for other image digests or reserve sizes do not wait for that build.
+
 ## Volume management
 
 **Supported volume types:**
