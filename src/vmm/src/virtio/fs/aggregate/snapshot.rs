@@ -1,0 +1,422 @@
+// Copyright 2026 BoxLite Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Snapshot export and restore orchestration for [`AggregateFs`].
+//!
+//! Keeps snapshot capture and rebuild separate from live FUSE request routing
+//! while sharing the aggregate's private tables without widening visibility.
+
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use super::super::fuse::{KERNEL_MINOR_VERSION, KERNEL_VERSION};
+use super::super::linux::passthrough::{ExportedInode, InodeAltKey, PassthroughFs, file_handle};
+use super::super::state::{
+    ExportState, FileHandle, FsState, HandleState, NodeLocation, NodeState, refuse, refused,
+};
+use super::{AggregateFs, Export, ExportPhase, Handle, Node, NodeRecord, ROOT, StaleNode, errno};
+use crate::virtio::{RestoreExport, SnapshotError};
+
+/// What a snapshot takes under the two locks. Every host call runs once they are released.
+struct Listed {
+    /// The registered exports, each with the nodes the guest still holds below its root.
+    groups: BTreeMap<u64, Group>,
+    handles: Vec<HandleState>,
+    next_node: u64,
+    next_identity: u64,
+    next_handle: u64,
+}
+
+/// One export's live nodes.
+struct Group {
+    export: Arc<Export>,
+    /// The lookups held on the export root; a session waiting for FUSE_INIT holds none.
+    root_lookups: u64,
+    nodes: Vec<(Arc<Node>, u64)>,
+}
+
+/// Ends the enclosing function with a restore failure that names what did not match.
+macro_rules! mismatch {
+    ($($arg:tt)*) => {
+        return Err(mismatch(format!($($arg)*)))
+    };
+}
+
+/// A restore failure that names what did not match its saved state.
+fn mismatch(reason: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+/// The device and inode still identify a file when the host cannot supply its handle.
+fn saved_handle(
+    result: io::Result<Option<FileHandle>>,
+    node: u64,
+    export: &str,
+) -> Option<FileHandle> {
+    result.unwrap_or_else(|error| {
+        tracing::warn!(node, export, %error, errno = error.raw_os_error(), "saving inode without a filesystem handle");
+        None
+    })
+}
+
+/// Checks that a reopened host file is the object `node` saved: the same
+/// device and inode and, when one was saved, the same file handle.
+fn verify(node: &NodeState, key: (u64, u64, u64), handle: Option<FileHandle>) -> io::Result<()> {
+    if (key.0, key.1) != (node.dev, node.ino) {
+        mismatch!(
+            "node {} is now device {} inode {} and was saved as device {} inode {}",
+            node.node,
+            key.0,
+            key.1,
+            node.dev,
+            node.ino
+        );
+    }
+    match (&node.handle, &handle) {
+        (Some(saved), Some(actual)) if saved == actual => {}
+        (None, _) => {}
+        (Some(_), Some(_)) => mismatch!("node {} now has a different file handle", node.node),
+        (Some(_), None) => mismatch!(
+            "node {} was saved with a file handle that its file system no longer provides",
+            node.node
+        ),
+    }
+    Ok(())
+}
+
+/// Asks for the file handle of a reopened object only when `saved` holds one to compare.
+fn checked_handle(
+    saved: &Option<FileHandle>,
+    handle: impl FnOnce() -> io::Result<Option<FileHandle>>,
+) -> io::Result<Option<FileHandle>> {
+    match saved {
+        Some(_) => handle(),
+        None => Ok(None),
+    }
+}
+
+/// Reopens and verifies a non-root inode, returning the reopened object's
+/// actual host identity key so aggregate and backend stay aligned.
+fn reopen_node(node: &NodeState, backend: &PassthroughFs) -> io::Result<InodeAltKey> {
+    let NodeLocation::Path(path) = &node.location else {
+        return Err(mismatch("saved without a path".into()));
+    };
+    let file = backend.open_beneath(path)?;
+    let key = InodeAltKey::of(&file)?;
+    let handle = checked_handle(&node.handle, || file_handle(&file))?;
+    verify(node, key.parts(), handle)?;
+    // One backend lookup belongs to the aggregate until its last Node reference drops.
+    backend.restore_inode(node.local, file, key.clone(), node.lookups + 1)?;
+    Ok(key)
+}
+
+fn handle_requests_write(flags: u32) -> bool {
+    flags as i32 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY
+}
+
+impl AggregateFs {
+    /// Captures the session of a frozen aggregate for a snapshot.
+    ///
+    /// The locks only list the tables. Paths and file handles are read
+    /// afterwards, so a slow host never widens a critical section.
+    /// Unreachable inodes keep their guest references and are saved without a path.
+    pub(crate) fn export_state(
+        &self,
+        tag: &str,
+        handshake: (bool, u64),
+    ) -> Result<FsState, SnapshotError> {
+        if !self.is_frozen() {
+            refuse!("the device is not quiesced");
+        }
+        // Lock order is `registry` before `state`.
+        let listed = {
+            let registry = self.registry.lock().unwrap();
+            let state = self.state.lock().unwrap();
+            for export in registry.exports.values() {
+                // An export without a phase is not known to be mounted.
+                let phase = registry
+                    .phases
+                    .get(&export.root)
+                    .copied()
+                    .unwrap_or(ExportPhase::Preparing);
+                if phase != ExportPhase::Mounted {
+                    refuse!("export {} is {phase:?}", export.name.to_string_lossy());
+                }
+            }
+            let mut listed = Listed {
+                groups: registry
+                    .exports
+                    .values()
+                    .map(|export| {
+                        (
+                            export.root,
+                            Group {
+                                export: export.clone(),
+                                root_lookups: 0,
+                                nodes: Vec::new(),
+                            },
+                        )
+                    })
+                    .collect(),
+                handles: state
+                    .handles
+                    .iter()
+                    .map(|(number, handle)| HandleState {
+                        fh: *number,
+                        node: handle.node.as_ref().map_or(ROOT, |node| node.global),
+                        local: handle.local,
+                        flags: handle.flags,
+                        directory: handle.directory,
+                    })
+                    .collect(),
+                next_node: state.next_node,
+                next_identity: state.next_identity,
+                next_handle: state.next_handle,
+            };
+            for record in state.nodes.values() {
+                let Some(group) = listed.groups.get_mut(&record.node.export.root) else {
+                    refuse!("node {} belongs to an unmounted export", record.node.global);
+                };
+                if record.node.root {
+                    group.root_lookups = record.lookups;
+                } else {
+                    group.nodes.push((record.node.clone(), record.lookups));
+                }
+            }
+            listed
+        };
+        let mut saved = FsState {
+            tag: tag.to_string(),
+            fuse_initialized: handshake.0,
+            fuse_options: handshake.1,
+            fuse_version: (KERNEL_VERSION, KERNEL_MINOR_VERSION),
+            exports: Vec::new(),
+            nodes: Vec::new(),
+            handles: listed.handles,
+            next_node: listed.next_node,
+            next_identity: listed.next_identity,
+            next_handle: listed.next_handle,
+        };
+        for Group {
+            export,
+            root_lookups,
+            nodes,
+        } in listed.groups.into_values()
+        {
+            let name = export.name.to_string_lossy();
+            let backend = &export.backend;
+            let failed = |error: io::Error| refused(format!("export {name}: {error}"));
+            let root_path = backend.root_path().map_err(failed)?;
+            // The root is the export itself.
+            let (dev, ino, _mount) = backend.root_key();
+            saved.nodes.push(NodeState {
+                node: export.root,
+                identity: export.identity,
+                export_root: export.root,
+                lookups: root_lookups,
+                local: ROOT,
+                location: NodeLocation::Path(Vec::new()),
+                dev,
+                ino,
+                handle: saved_handle(backend.root_handle(), export.root, &name),
+            });
+            for (node, lookups) in &nodes {
+                let inode = match &node.stale {
+                    // A node without a path cannot be reopened; its guest number
+                    // travels in the node row itself.
+                    Some(stale) => ExportedInode {
+                        location: NodeLocation::Invalid,
+                        key: (stale.dev, stale.ino, 0),
+                        handle: Ok(None),
+                    },
+                    None => backend
+                        .export_inode(node.local, &root_path)
+                        .map_err(failed)?,
+                };
+                if inode.location == NodeLocation::Invalid {
+                    tracing::warn!(node = node.global, export = %name, "saving inode without a path below the export");
+                }
+                let (dev, ino, _mount) = inode.key;
+                saved.nodes.push(NodeState {
+                    node: node.global,
+                    identity: node.identity,
+                    export_root: export.root,
+                    lookups: *lookups,
+                    local: node.local,
+                    location: inode.location,
+                    dev,
+                    ino,
+                    handle: saved_handle(inode.handle, node.global, &name),
+                });
+            }
+            let (next_inode, next_handle) = backend.allocators();
+            saved.exports.push(ExportState {
+                root: export.root,
+                identity: export.identity,
+                name: name.into_owned(),
+                read_only: export.read_only,
+                next_inode,
+                next_handle,
+            });
+        }
+        saved.nodes.sort_by_key(|node| node.node);
+        Ok(saved)
+    }
+
+    /// Builds the aggregate that `saved` describes over the directories the
+    /// caller supplies, one per export.
+    ///
+    /// Export roots must match. Unrecoverable children and handles retain their
+    /// guest numbers and return ESTALE until the guest drops its references.
+    /// A failed restore drops the unpublished aggregate.
+    pub(crate) fn restore(saved: &FsState, directories: Vec<RestoreExport>) -> io::Result<Self> {
+        let mut fs = Self::new(Vec::new())?;
+        // The aggregate is not published yet, so nothing else can reach either table.
+        let registry = fs.registry.get_mut().unwrap();
+        let state = fs.state.get_mut().unwrap();
+        // A name given twice or an unknown name leaves a directory unmatched.
+        let mut directories = directories;
+        if directories.len() != saved.exports.len() {
+            mismatch!(
+                "the state lists {} exports and {} directories were supplied",
+                saved.exports.len(),
+                directories.len()
+            );
+        }
+        for entry in &saved.exports {
+            let position = directories
+                .iter()
+                .position(|directory| directory.name == entry.name)
+                .ok_or_else(|| {
+                    mismatch(format!(
+                        "no directory was supplied for export {}",
+                        entry.name
+                    ))
+                })?;
+            let directory = directories.swap_remove(position);
+            if directory.read_only != entry.read_only {
+                mismatch!(
+                    "export {} was saved read-only = {} and is supplied read-only = {}",
+                    entry.name,
+                    entry.read_only,
+                    directory.read_only
+                );
+            }
+            let backend = Arc::new(PassthroughFs::from_dir_fd(directory.directory).map_err(
+                |error| {
+                    mismatch(format!(
+                        "the directory of export {} is unusable: {error}",
+                        entry.name
+                    ))
+                },
+            )?);
+            let root = saved
+                .nodes
+                .binary_search_by_key(&entry.root, |node| node.node)
+                .ok()
+                .map(|index| &saved.nodes[index])
+                .ok_or_else(|| mismatch(format!("export {} has no root node", entry.name)))?;
+            let handle = checked_handle(&root.handle, || backend.root_handle())?;
+            verify(root, backend.root_key(), handle)?;
+            let export = Arc::new(Export {
+                name: CString::new(entry.name.clone()).map_err(|_| errno(libc::EINVAL))?,
+                root: entry.root,
+                identity: entry.identity,
+                backend: backend.clone(),
+                read_only: entry.read_only,
+            });
+            Self::install_root(state, &export).lookups = root.lookups;
+            registry.phases.insert(entry.root, ExportPhase::Mounted);
+            registry.exports.insert(entry.root, export);
+        }
+        for node in saved
+            .nodes
+            .iter()
+            .filter(|node| !registry.exports.contains_key(&node.node))
+        {
+            let export = &registry.exports[&node.export_root];
+            let stale = match reopen_node(node, &export.backend) {
+                Ok(key) => {
+                    state.local_ids.insert((export.root, node.local), node.node);
+                    // Record the reopened object's actual `(dev, ino, mnt_id)` so
+                    // aggregate and backend identity lookups always agree.
+                    state.identities.insert((export.root, key), node.identity);
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(node = node.node, export = %export.name.to_string_lossy(), %error, "restoring stale inode");
+                    Some(StaleNode {
+                        dev: node.dev,
+                        ino: node.ino,
+                    })
+                }
+            };
+            state.nodes.insert(
+                node.node,
+                NodeRecord {
+                    node: Arc::new(Node {
+                        global: node.node,
+                        identity: node.identity,
+                        export: export.clone(),
+                        local: node.local,
+                        stale,
+                        root: false,
+                        retired: AtomicBool::new(false),
+                    }),
+                    lookups: node.lookups,
+                    opens: 0,
+                },
+            );
+        }
+        // Handles keep their numbers and are reopened the way they were opened.
+        for handle in &saved.handles {
+            let (node, stale) = if handle.node == ROOT {
+                (None, false)
+            } else {
+                let record = state.nodes.get_mut(&handle.node).unwrap();
+                let node = &record.node;
+                let stale = if node.stale.is_some() {
+                    true
+                } else if node.export.read_only && handle_requests_write(handle.flags) {
+                    tracing::warn!(
+                        fh = handle.fh,
+                        node = node.global,
+                        "restoring stale handle: writable flags on read-only export"
+                    );
+                    true
+                } else {
+                    node.export
+                        .backend
+                        .restore_handle(node.local, handle.local, handle.flags, handle.directory)
+                        .inspect_err(|error| tracing::warn!(fh = handle.fh, node = node.global, %error, "restoring stale handle"))
+                        .is_err()
+                };
+                record.opens += 1;
+                (Some(node.clone()), stale)
+            };
+            state.handles.insert(
+                handle.fh,
+                Arc::new(Handle {
+                    inode: handle.node,
+                    node,
+                    local: handle.local,
+                    directory: handle.directory,
+                    flags: handle.flags,
+                    stale,
+                }),
+            );
+        }
+        state.next_node = saved.next_node;
+        state.next_identity = saved.next_identity;
+        state.next_handle = saved.next_handle;
+        for entry in &saved.exports {
+            registry.exports[&entry.root]
+                .backend
+                .restore_allocators(entry.next_inode, entry.next_handle);
+        }
+        Ok(fs)
+    }
+}

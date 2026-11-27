@@ -131,6 +131,7 @@ impl VirtioDevice for Fs {
 
     fn reset(&mut self) -> Result<(), DeviceError> {
         self.server.reset();
+        self.server.filesystem().unfreeze();
         self.activation = None;
         self.features = 0;
         Ok(())
@@ -160,24 +161,48 @@ impl VirtioDevice for Fs {
                 "restoring an active virtio-fs device",
             ));
         }
-        if self.server.filesystem().has_exports() {
+        let previous = self.server.filesystem();
+        if previous.has_exports() {
+            return Err(DeviceError::Unsupported(
+                "restoring virtio-fs state over configured exports",
+            ));
+        }
+        // Freeze the old aggregate before checking again so concurrent
+        // mount-control calls fail with EBUSY instead of silently succeeding
+        // into an instance about to be replaced.
+        let was_frozen = previous.is_frozen();
+        previous.freeze();
+        if previous.has_exports() {
+            if !was_frozen {
+                previous.unfreeze();
+            }
             return Err(DeviceError::Unsupported(
                 "restoring virtio-fs state over configured exports",
             ));
         }
         // The new session is built beside this one; a refused state leaves the device untouched.
-        self.server = state::decode(&snapshot, self.tag())
+        let restored = state::decode(&snapshot, self.tag())
             .and_then(|saved| {
                 let handshake = (saved.fuse_initialized, saved.fuse_options);
                 AggregateFs::restore(&saved, ctx.exports)
                     .map(|filesystem| Server::with_handshake(filesystem, handshake.0, handshake.1))
                     .map_err(|error| SnapshotError::Refused(error.to_string()))
             })
-            .inspect_err(|error| tracing::warn!(%error, "virtio-fs state refused"))
-            .map_err(|_| DeviceError::Unsupported("virtio-fs restore_state"))?;
-        // The control plane reaches the restored session through the same tag.
-        super::insert_aggregate(self.tag(), self.server.filesystem());
-        Ok(())
+            .inspect_err(|error| tracing::warn!(%error, "virtio-fs state refused"));
+        match restored {
+            Ok(server) => {
+                self.server = server;
+                // The control plane reaches the restored session through the same tag.
+                super::insert_aggregate(self.tag(), self.server.filesystem());
+                Ok(())
+            }
+            Err(_) => {
+                if !was_frozen {
+                    previous.unfreeze();
+                }
+                Err(DeviceError::Unsupported("virtio-fs restore_state"))
+            }
+        }
     }
 
     fn on_event(&mut self, event: DeviceEvent) -> Result<(), DeviceError> {
