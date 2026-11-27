@@ -84,6 +84,20 @@ impl GuestServer {
         }
     }
 
+    /// In-memory exit status for Exec admission. The shared exit file is only
+    /// a durable record for the host, not a guest-side liveness probe.
+    pub(super) async fn init_exit_code(&self, container_id: &str) -> Option<i32> {
+        let exit = self
+            .init_exits
+            .lock()
+            .await
+            .get(container_id)
+            .filter(|slot| slot.has_exited())
+            .cloned()?;
+        // Once populated, the slot never clears, so get() will not wait.
+        Some(exit.get().await.shell_code())
+    }
+
     /// Run the tonic server listening on the specified transport.
     ///
     /// Binds to the specified transport (Unix, TCP, or Vsock) and serves
