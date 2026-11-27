@@ -24,7 +24,7 @@
 //! before Status=0 resets the device, and it rejects queue-configuration writes
 //! after DRIVER_OK. Every device needs the methods here first.
 
-use std::{fmt, io, sync::Arc};
+use std::{fmt, fs::File, io, sync::Arc};
 
 use self::{queue::VirtQueues, worker::VirtioWorkers};
 pub(crate) use crate::bus::{DeviceSnapshot, SnapshotSupport};
@@ -266,7 +266,7 @@ impl fmt::Display for DeviceError {
 impl std::error::Error for DeviceError {}
 
 /// A snapshot encoding failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SnapshotError {
     /// The device does not support snapshots.
     Unsupported,
@@ -278,6 +278,8 @@ pub(crate) enum SnapshotError {
     Memory,
     /// A device-level error occurred.
     Device(DeviceError),
+    /// The device cannot be saved in its current state. The text says what blocks it.
+    Refused(String),
 }
 
 impl fmt::Display for SnapshotError {
@@ -290,6 +292,7 @@ impl fmt::Display for SnapshotError {
             Self::InvalidState(what) => write!(f, "invalid snapshot state: {what}"),
             Self::Memory => f.write_str("guest memory snapshot error"),
             Self::Device(err) => err.fmt(f),
+            Self::Refused(reason) => write!(f, "the device cannot be saved: {reason}"),
         }
     }
 }
@@ -332,6 +335,8 @@ pub(crate) struct RestoreContext {
     pub(crate) event_idx: bool,
     /// Whether `VIRTIO_RING_F_INDIRECT_DESC` was negotiated.
     pub(crate) indirect: bool,
+    /// One entry for each export of the saved state.
+    pub(crate) exports: Vec<RestoreExport>,
 }
 
 impl RestoreContext {
@@ -346,6 +351,17 @@ impl RestoreContext {
             sender: self.sender,
         }
     }
+}
+
+/// A directory the caller supplies for one export of a restored device.
+#[derive(Debug)]
+pub(crate) struct RestoreExport {
+    /// The export name the saved state lists.
+    pub(crate) name: String,
+    /// The exported directory.
+    pub(crate) directory: File,
+    /// Whether the export was saved read-only.
+    pub(crate) read_only: bool,
 }
 
 /// One virtio device.
