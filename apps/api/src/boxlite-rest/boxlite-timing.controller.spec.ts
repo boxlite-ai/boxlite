@@ -83,7 +83,7 @@ describe('BoxliteTimingController', () => {
         { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
         {
           provide: OrganizationUserService,
-          useValue: { findOne: async () => ({ role: OrganizationMemberRole.MEMBER }) },
+          useValue: { findOneCached: async () => ({ role: OrganizationMemberRole.MEMBER }) },
         },
       ],
     })

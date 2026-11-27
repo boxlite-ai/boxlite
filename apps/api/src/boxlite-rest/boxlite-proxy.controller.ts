@@ -647,6 +647,7 @@ export class BoxliteProxyController {
       throw new NotFoundException(`Runner endpoint for box ${boxId} not found`)
     }
 
+    const timingHandlers = opts?.timing?.(box.id)
     const proxyOptions: Options = {
       target: targetUrl,
       secure: false,
@@ -659,10 +660,10 @@ export class BoxliteProxyController {
           proxyReq.setHeader('Authorization', `Bearer ${runner.apiKey}`)
           fixRequestBody(proxyReq, originalReq)
         },
-        ...(opts?.timing?.(box.id) ?? {}),
+        ...(timingHandlers ?? {}),
         proxyRes: (upstream, request, response) => {
           trackReplayUpstream(upstream, request, response)
-          opts?.timing?.(box.id)?.proxyRes?.(upstream)
+          timingHandlers?.proxyRes?.(upstream, request, response)
         },
       },
       proxyTimeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
