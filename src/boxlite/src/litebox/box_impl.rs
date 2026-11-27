@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
-use tokio::sync::OnceCell;
+use parking_lot::{Mutex, RwLock};
+use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -164,13 +164,14 @@ pub(crate) struct BoxImpl {
     /// exactly as [`Self::live`] does for the VM. Held so `stop()` can abort it.
     watcher: std::sync::OnceLock<JoinHandle<()>>,
 
-    /// Runs the container's init exactly once. Booting only *creates* the
-    /// container now (docker's create); running its init is a separate step so a
-    /// client can attach first. This single-flights that step across every
-    /// implicit-boot caller and an explicit `start()`, and is pre-set when we
-    /// reattach to a box whose init is already running.
+    /// Single-flights Container.Start across implicit and explicit callers.
+    /// Bootstrap and reattach pre-set the cell when init is already running.
     container_start: Arc<OnceCell<()>>,
+    /// Completion of the one background start scheduled by explicit callers.
+    started_rx: Mutex<Option<oneshot::Receiver<()>>>,
 
+    #[cfg(test)]
+    background_starts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     background_starts_finished: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -214,6 +215,9 @@ impl BoxImpl {
             live: OnceCell::new(),
             watcher: std::sync::OnceLock::new(),
             container_start: Arc::new(OnceCell::new()),
+            started_rx: Mutex::new(None),
+            #[cfg(test)]
+            background_starts: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             background_starts_finished: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
@@ -368,20 +372,33 @@ impl BoxImpl {
     ///
     /// A Running VM may still have an unstarted container; this starts its main command once.
     pub(crate) async fn start(&self) -> BoxliteResult<()> {
-        match self.with_operation(self.start_inner()).await {
+        let t0 = Instant::now();
+        match self.with_operation(self.start_inner(t0)).await {
+            Ok(bootstrapped) => {
+                if bootstrapped {
+                    for listener in &self.event_listeners {
+                        listener.on_box_started(&self.config.id);
+                    }
+                    tracing::info!(
+                        box_id = %self.config.id,
+                        elapsed_ms = t0.elapsed().as_millis() as u64,
+                        "Box started"
+                    );
+                }
+                Ok(())
+            }
             Err(BoxliteError::NotFound(_)) if self.shutdown_token.is_cancelled() => {
                 Err(BoxliteError::Stopped(
                     "Handle invalidated after stop(). Use runtime.get() to get a new handle."
                         .into(),
                 ))
             }
-            result => result,
+            Err(error) => Err(error),
         }
     }
 
-    async fn start_inner(&self) -> BoxliteResult<()> {
-        let t0 = Instant::now();
-
+    /// Returns true if this call started init as part of Bootstrap.
+    async fn start_inner(&self, t0: Instant) -> BoxliteResult<bool> {
         // Check if already shutdown (via stop() or runtime shutdown)
         if self.shutdown_token.is_cancelled() {
             return Err(BoxliteError::Stopped(
@@ -402,16 +419,32 @@ impl BoxImpl {
             )));
         }
 
-        // Boot creates the container; running its init is the separate step that
-        // makes `run` docker-shaped — create, attach, then start. `run` slips the
-        // attach between these two calls; every other caller just wants both.
-        let live = self.ensure_booted_locked().await?;
+        // A fresh default-command boot can start init inside Bootstrap. User
+        // commands and containers already created by attach use Container.Start.
+        let (live, started_here) = self.ensure_booted_with_start_locked(true).await?;
+        if started_here || self.is_started() {
+            return Ok(started_here);
+        }
+        let mut started_rx = self.started_rx.lock();
+        if started_rx
+            .as_mut()
+            .is_some_and(|rx| matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
+            || self.is_started()
+        {
+            return Ok(false);
+        }
+        // A completed or cancelled worker may be replaced on retry. Only the
+        // caller that actually runs Container.Start can emit the started event.
+        let (started_tx, rx) = oneshot::channel();
+        *started_rx = Some(rx);
         let guest_session = live.guest_session.clone();
         let container_start = Arc::clone(&self.container_start);
         let shutdown_token = self.shutdown_token.child_token();
         let container_id = self.container_id().to_owned();
         let box_id = self.config.id.clone();
         let event_listeners = self.event_listeners.clone();
+        #[cfg(test)]
+        self.background_starts.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         let background_starts_finished = Arc::clone(&self.background_starts_finished);
         #[cfg(test)]
@@ -452,13 +485,14 @@ impl BoxImpl {
                 }
             }
 
+            let _ = started_tx.send(());
             #[cfg(test)]
             {
                 background_starts_finished.fetch_add(1, Ordering::SeqCst);
                 background_start_finished.notify_waiters();
             }
         });
-        Ok(())
+        Ok(false)
     }
 
     /// Guard every operation that would lazily boot the VM.
@@ -809,7 +843,10 @@ impl BoxImpl {
             )));
         }
         self.live
-            .get_or_try_init(|| self.init_live_state(false))
+            .get_or_try_init(|| async {
+                let (live, _) = self.init_live_state(false, false).await?;
+                Ok(live)
+            })
             .await
     }
 
@@ -907,7 +944,7 @@ impl BoxImpl {
         // through the restart pipeline and spawn a new VM — exactly what
         // stop() must NOT do.
         let should_attach = self.state.read().status == BoxStatus::Running;
-        if should_attach && let Ok(live) = self.ensure_booted_locked().await {
+        if should_attach && let Ok(live) = self.ensure_booted_locked(false).await {
             // Recovered boxes lazy-attach here via vmm_attach (now
             // ProcessIdentity-gated). Live boxes hit the cached LiveState.
             // Either way the teardown is identical:
@@ -1277,11 +1314,9 @@ impl BoxImpl {
 
     /// The implicit-boot funnel: boot the box and make sure its container's init
     /// is running. `exec`, `metrics`, `copy_into` and `copy_out` pass through
-    /// here and, as before, get a box whose container is *running* — booting and
-    /// running init used to be one pipeline step. Now booting only creates the
-    /// container, so this starts it (once, and safely alongside an explicit
-    /// `start()`). `attach` deliberately does *not* use this: it boots without
-    /// running init, so a client can attach before `start()`.
+    /// here and get a box whose container is *running*. Bootstrap can start a
+    /// default command during boot; otherwise this starts it exactly once.
+    /// `attach` deliberately boots without starting init.
     async fn live_state(&self) -> BoxliteResult<&LiveState> {
         let live = self
             .with_operation(async {
@@ -1289,15 +1324,14 @@ impl BoxImpl {
                     return Err(BoxliteError::Stopped("Box handle has been stopped".into()));
                 }
                 self.ensure_usable_without_rerunning_main("use")?;
-                self.ensure_booted_locked().await
+                self.ensure_booted_locked(true).await
             })
             .await?;
         self.ensure_container_started(live).await?;
         Ok(live)
     }
 
-    /// Boot the box to the point its container is *created* — VM up, guest
-    /// connected, `Container.Init` done — without running init.
+    /// Boot the box without running init, so the caller can attach first.
     ///
     /// Refuses to hand back a **spent** handle. A box can now stop *itself* — its
     /// main command exits, the guest powers the VM off, the watcher marks it
@@ -1314,13 +1348,24 @@ impl BoxImpl {
             if self.shutdown_token.is_cancelled() {
                 return Err(BoxliteError::Stopped("Box handle has been stopped".into()));
             }
-            self.ensure_booted_locked().await
+            self.ensure_booted_locked(false).await
         })
         .await
     }
 
     /// Caller owns lifecycle admission, including when stop attaches for teardown.
-    async fn ensure_booted_locked(&self) -> BoxliteResult<&LiveState> {
+    async fn ensure_booted_locked(&self, start_container: bool) -> BoxliteResult<&LiveState> {
+        let (live, _) = self
+            .ensure_booted_with_start_locked(start_container)
+            .await?;
+        Ok(live)
+    }
+
+    /// Only the caller that initializes the cell can claim a Bootstrap start.
+    async fn ensure_booted_with_start_locked(
+        &self,
+        start_container: bool,
+    ) -> BoxliteResult<(&LiveState, bool)> {
         if self.live.initialized() && self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::Stopped(format!(
                 "Box {} is no longer running and this handle is spent — it still holds the \
@@ -1331,9 +1376,16 @@ impl BoxImpl {
             )));
         }
 
-        self.live
-            .get_or_try_init(|| self.init_live_state(true))
-            .await
+        let mut started_here = false;
+        let live = self
+            .live
+            .get_or_try_init(|| async {
+                let (live, container_started) = self.init_live_state(true, start_container).await?;
+                started_here = container_started;
+                Ok::<_, BoxliteError>(live)
+            })
+            .await?;
+        Ok((live, started_here))
     }
 
     /// Hold the agent-install lock of this VM run, booting the Box if needed.
@@ -1376,11 +1428,16 @@ impl BoxImpl {
         Ok(())
     }
 
-    /// Run the container's init exactly once. Booting only creates the container;
-    /// this is the separate `Container.Start`. Single-flighted via `OnceCell`,
-    /// so the implicit-boot funnel and an explicit `start()` cannot double-run it,
-    /// and a box reattached with init already running pre-sets the cell.
+    fn is_started(&self) -> bool {
+        self.container_start.initialized()
+    }
+
+    /// Run the container's init exactly once. Bootstrap and reattach pre-set
+    /// the cell; otherwise it single-flights Container.Start.
     async fn ensure_container_started(&self, live: &LiveState) -> BoxliteResult<()> {
+        if self.is_started() && !self.shutdown_token.is_cancelled() {
+            return Ok(());
+        }
         Self::ensure_container_started_owned(
             Arc::clone(&self.container_start),
             live.guest_session.clone(),
@@ -1452,7 +1509,11 @@ impl BoxImpl {
     ///
     /// Note: Lock is allocated in create(), not here. DB persistence also
     /// happens in create().
-    async fn init_live_state(&self, allow_start: bool) -> BoxliteResult<LiveState> {
+    async fn init_live_state(
+        &self,
+        allow_start: bool,
+        start_container: bool,
+    ) -> BoxliteResult<(LiveState, bool)> {
         use super::BoxBuilder;
         use std::sync::Arc;
 
@@ -1478,19 +1539,14 @@ impl BoxImpl {
         let mut config = self.config.clone();
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
         let builder = BoxBuilder::new(Arc::clone(&self.runtime), config, state)?;
+        let auto_start = start_container && !self.has_user_main_command();
         let crate::litebox::init::BuiltBox {
             live: live_state,
             guard: mut cleanup_guard,
+            container_started,
             resolved_image,
             mounts,
-        } = builder.build().await?;
-
-        // The box is up. If we adopted one whose init was already running, that
-        // init needs no `Container.Start`; recording it now keeps
-        // `ensure_container_started` a no-op for this handle.
-        if adopting_running {
-            let _ = self.container_start.set(());
-        }
+        } = builder.build(auto_start).await?;
 
         // Read PID from file (single source of truth) and update state.
         //
@@ -1610,12 +1666,16 @@ impl BoxImpl {
         // Stash (rename → exit.previous) preserves forensic data.
         crate::runtime::rt_impl::stash_exit_file(&self.layout);
 
+        if adopting_running || container_started {
+            let _ = self.container_start.set(());
+        }
+
         tracing::info!(
             box_id = %self.config.id,
             "Box booted successfully (first_start={})",
             is_first_start
         );
-        Ok(live_state)
+        Ok((live_state, container_started))
     }
 }
 
@@ -1744,7 +1804,7 @@ impl BoxImpl {
     /// Best-effort guest filesystem quiesce (FIFREEZE) with timeout.
     /// Returns true if quiesce succeeded.
     async fn guest_quiesce(&self) -> bool {
-        let Ok(live) = self.ensure_booted_locked().await else {
+        let Ok(live) = self.ensure_booted_locked(false).await else {
             tracing::warn!("Cannot quiesce: LiveState not available");
             return false;
         };
@@ -1778,7 +1838,7 @@ impl BoxImpl {
 
     /// Best-effort guest filesystem thaw (FITHAW) with timeout.
     async fn guest_thaw(&self) {
-        let Ok(live) = self.ensure_booted_locked().await else {
+        let Ok(live) = self.ensure_booted_locked(false).await else {
             tracing::warn!("Cannot thaw: LiveState not available");
             return;
         };
@@ -2001,7 +2061,7 @@ impl crate::runtime::backend::BoxNetworkBackend for BoxImpl {
                     "outbound policy updates require a running box".into(),
                 ));
             }
-            let live = self.ensure_booted_locked().await?;
+            let live = self.ensure_booted_locked(false).await?;
             let backend = live.network.as_deref().ok_or_else(|| {
                 BoxliteError::Unsupported("box networking is disabled".into())
             })?;
@@ -2533,14 +2593,18 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), fixture.listener.wait_for(1))
             .await
             .expect("successful Container.Start did not emit started event");
-        wait_for_background_starts(&fixture.box_impl, 2).await;
+        wait_for_background_starts(&fixture.box_impl, 1).await;
 
         fixture
             .box_impl
             .start()
             .await
             .expect("idempotent explicit start failed");
-        wait_for_background_starts(&fixture.box_impl, 3).await;
+        assert_eq!(
+            fixture.box_impl.background_starts.load(Ordering::SeqCst),
+            1,
+            "concurrent and repeated explicit starts share one background start"
+        );
         assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.listener.count.load(Ordering::SeqCst), 1);
     }
