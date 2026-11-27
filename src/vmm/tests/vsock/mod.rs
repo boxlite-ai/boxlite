@@ -1184,6 +1184,7 @@ fn quiesce_succeeds_while_snapshots_stay_unsupported_and_event_buffers_remain_av
                     sender: EventLoop::new().unwrap().sender(),
                     event_idx: false,
                     indirect: false,
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     exports: Vec::new(),
                 },
             ),

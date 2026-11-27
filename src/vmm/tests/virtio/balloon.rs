@@ -907,6 +907,7 @@ fn snapshot_restore_preserves_actual_and_recomputes_control_ranges_for_new_memor
         sender: EventLoop::new().unwrap().sender(),
         event_idx: false,
         indirect: false,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         exports: Vec::new(),
     };
     b2.restore_state(decoded, restore_ctx).unwrap();
@@ -986,6 +987,7 @@ fn snapshot_restore_rejects_invalid_envelope_features_and_diverged_indices() {
             sender: EventLoop::new().unwrap().sender(),
             event_idx: false,
             indirect: false,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             exports: Vec::new(),
         };
         assert_eq!(
@@ -1008,6 +1010,7 @@ fn snapshot_restore_rejects_invalid_envelope_features_and_diverged_indices() {
         sender: EventLoop::new().unwrap().sender(),
         event_idx: false,
         indirect: false,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         exports: Vec::new(),
     };
     assert_eq!(
@@ -1031,6 +1034,7 @@ fn snapshot_restore_rejects_invalid_envelope_features_and_diverged_indices() {
             sender: EventLoop::new().unwrap().sender(),
             event_idx,
             indirect,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             exports: Vec::new(),
         };
         assert_eq!(
@@ -1054,6 +1058,7 @@ fn snapshot_restore_rejects_invalid_envelope_features_and_diverged_indices() {
         sender: EventLoop::new().unwrap().sender(),
         event_idx: false,
         indirect: false,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         exports: Vec::new(),
     };
     assert_eq!(
@@ -1093,6 +1098,7 @@ fn snapshot_round_trips_without_reporting_feature_and_unready_q2() {
             sender: EventLoop::new().unwrap().sender(),
             event_idx: false,
             indirect: false,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             exports: Vec::new(),
         },
     )
