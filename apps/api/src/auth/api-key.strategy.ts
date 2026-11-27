@@ -23,6 +23,7 @@ import { JWT_REGEX } from './constants/jwt-regex.constant'
 import { WithInstrumentation } from '../common/decorators/otel.decorator'
 import { TtlLruCache } from '../common/utils/ttl-lru-cache.util'
 import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
+import { Singleflight } from '../common/utils/singleflight.util'
 
 type UserCache = {
   userId: string
@@ -34,6 +35,7 @@ type UserCache = {
 export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implements OnModuleInit {
   private readonly logger = new Logger(ApiKeyStrategy.name)
   private readonly runnerAuthCache = new TtlLruCache<string, AuthContextType>(10_000, 60_000)
+  private readonly validationSingleflight = new Singleflight()
 
   constructor(
     @InjectRedis() private readonly redis: Redis,
@@ -53,6 +55,10 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
 
   @WithInstrumentation('auth.api_key_validate')
   async validate(token: string): Promise<AuthContextType | null> {
+    return this.validationSingleflight.run(generateApiKeyHash(token), () => this.validateUncached(token))
+  }
+
+  private async validateUncached(token: string): Promise<AuthContextType | null> {
     this.logger.debug('Validate method called')
 
     // Tokens matching JWT structure are not API keys. Return null so Passport can continue with the JWT strategy.
