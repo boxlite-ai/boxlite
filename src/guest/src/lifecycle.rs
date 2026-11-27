@@ -1,4 +1,4 @@
-//! PID 1 must reset the guest instead of returning through Rust or clap.
+//! PID 1 must reset the guest instead of returning through Rust.
 
 use nix::{libc, unistd::getpid};
 use std::io::Write;
