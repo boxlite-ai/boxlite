@@ -6,15 +6,12 @@
 //!
 //! Bind mounts need privileges this suite does not assume. Their effect, one
 //! host file behind two mount IDs, is modeled instead: the statx interposer in
-//! `linux_tests` reports the mount ID a test assigns, and the mount table is
-//! replaced for the thread.
+//! `linux_tests` reports the mount ID a test assigns.
 
 use std::{
-    collections::BTreeMap,
     ffi::CString,
     fs::{self, File},
     io,
-    os::fd::AsRawFd,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
@@ -39,12 +36,9 @@ use crate::{
             filesystem::{Context, FileSystem},
             fuse::*,
             insert_aggregate,
-            linux::{mounts, passthrough},
+            linux::passthrough,
             lookup_aggregate,
-            state::{
-                self, ExportState, FileHandle, FsState, HandleState, IdentityState, MountState,
-                NodeLocation, NodeState,
-            },
+            state::{self, ExportState, FileHandle, FsState, HandleState, NodeLocation, NodeState},
         },
         queue::VirtQueues,
     },
@@ -475,24 +469,6 @@ fn host_id(path: &Path) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
-/// The mount ID statx reports for an open directory.
-fn mount_id(file: &File) -> u64 {
-    let mut status = std::mem::MaybeUninit::<libc::statx>::zeroed();
-    // SAFETY: the empty path addresses the owned descriptor and the output has room.
-    let result = unsafe {
-        libc::statx(
-            file.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH,
-            libc::STATX_MNT_ID,
-            status.as_mut_ptr(),
-        )
-    };
-    assert_eq!(result, 0);
-    // SAFETY: a successful statx initialized the status.
-    unsafe { status.assume_init() }.stx_mnt_id
-}
-
 fn busy<T: std::fmt::Debug>(result: io::Result<T>) {
     assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EBUSY));
 }
@@ -582,11 +558,6 @@ fn consistent() -> FsState {
             next_inode: 3,
             next_handle: 2,
         }],
-        mounts: vec![MountState {
-            export_root: 2,
-            mnt_id: 7,
-            path: Vec::new(),
-        }],
         nodes: vec![
             NodeState {
                 node: 2,
@@ -625,13 +596,6 @@ fn consistent() -> FsState {
         next_node: 4,
         next_identity: 4,
         next_handle: 2,
-        identities: vec![IdentityState {
-            export_root: 2,
-            dev: 3,
-            ino: 101,
-            mnt_id: 7,
-            identity: 3,
-        }],
     }
 }
 
@@ -669,8 +633,6 @@ fn snapshot_decode_accepts_a_handle_on_an_invalid_node() {
     let mut saved = consistent();
     saved.nodes[1].location = NodeLocation::Invalid;
     saved.nodes[1].handle = None;
-    // A node without a path takes no identity row.
-    saved.identities.clear();
     assert_eq!(
         state::decode(&unchecked(&saved), &saved.tag).unwrap(),
         saved
@@ -682,7 +644,7 @@ type Mutation = fn(&mut FsState);
 
 #[test]
 fn snapshot_decode_refuses_states_that_disagree_with_themselves() {
-    let cases: [(&str, Mutation, &str); 26] = [
+    let cases: [(&str, Mutation, &str); 16] = [
         (
             "another tag",
             |saved| saved.tag = "other".into(),
@@ -692,40 +654,6 @@ fn snapshot_decode_refuses_states_that_disagree_with_themselves() {
             "another FUSE version",
             |saved| saved.fuse_version = (7, 28),
             "negotiated FUSE 7.28",
-        ),
-        (
-            "a mount of no export",
-            |saved| saved.mounts[0].export_root = 9,
-            "belongs to no export",
-        ),
-        (
-            "an identity on an unlisted mount",
-            |saved| saved.identities[0].mnt_id = 8,
-            "does not list",
-        ),
-        (
-            "two mounts at one path",
-            |saved| {
-                let mount = MountState {
-                    export_root: 2,
-                    mnt_id: 8,
-                    path: vec![b"m".to_vec()],
-                };
-                saved.mounts.push(mount.clone());
-                saved.mounts.push(MountState { mnt_id: 9, ..mount });
-            },
-            "two mounts at one path",
-        ),
-        (
-            "two mounts at the export root",
-            |saved| {
-                saved.mounts.push(MountState {
-                    export_root: 2,
-                    mnt_id: 8,
-                    path: Vec::new(),
-                });
-            },
-            "two mounts at one path",
         ),
         (
             "a node outside its export",
@@ -758,24 +686,6 @@ fn snapshot_decode_refuses_states_that_disagree_with_themselves() {
                 });
             },
             "aggregate root",
-        ),
-        (
-            "an identity without a node",
-            |saved| {
-                saved.identities.push(IdentityState {
-                    export_root: 2,
-                    dev: 3,
-                    ino: 102,
-                    mnt_id: 7,
-                    identity: 9,
-                });
-            },
-            "no node with a path uses",
-        ),
-        (
-            "a node without an identity",
-            |saved| saved.identities.clear(),
-            "no identity entry",
         ),
         (
             "a node nobody references",
@@ -825,39 +735,9 @@ fn snapshot_decode_refuses_states_that_disagree_with_themselves() {
             "invalid but carries a file handle",
         ),
         (
-            "an invalid node with an identity row",
-            |saved| {
-                saved.nodes[1].location = NodeLocation::Invalid;
-                saved.nodes[1].handle = None;
-            },
-            "no node with a path uses",
-        ),
-        (
-            "a node identity that disagrees with its row",
-            |saved| saved.nodes[1].identity = 9,
-            "has no identity entry",
-        ),
-        (
-            "a node identity at the identity allocator",
-            |saved| {
-                saved.nodes[1].identity = 4;
-                saved.identities[0].identity = 4;
-                saved.next_identity = 4;
-            },
-            "identity allocator 4",
-        ),
-        (
             "nodes out of ascending order",
             |saved| saved.nodes.swap(0, 1),
             "ascending order",
-        ),
-        (
-            "an identity row repeated for one file",
-            |saved| {
-                let row = saved.identities[0].clone();
-                saved.identities.push(row);
-            },
-            "repeats a file",
         ),
     ];
     for (what, mutate, reason) in cases {
@@ -892,52 +772,16 @@ fn snapshot_decode_refuses_malformed_snapshots() {
     other = snapshot.clone();
     other.payload = vec![0; state::MAX_PAYLOAD_BYTES + 1];
     assert!(refusal(&other).contains("above the limit"));
-    // Tables and handles beyond their limits are refused before anything indexes them.
+    // Tables and handles beyond their limits are refused while decoding.
     let mut saved = consistent();
-    let mount = saved.mounts[0].clone();
-    saved.mounts = vec![mount; state::MAX_MOUNTS + 1];
+    let export = saved.exports[0].clone();
+    saved.exports = vec![export; state::MAX_EXPORTS + 1];
     assert!(state::encode(&saved).is_err());
-    assert!(refusal(&unchecked(&saved)).contains("more than"));
+    assert!(refusal(&unchecked(&saved)).contains("not a virtio-fs state"));
     let mut saved = consistent();
     saved.nodes[1].handle.as_mut().unwrap().handle = vec![0; state::MAX_HANDLE_BYTES + 1];
     assert!(state::encode(&saved).is_err());
-    assert!(refusal(&unchecked(&saved)).contains("longer than"));
-}
-
-#[test]
-fn snapshot_mount_table_decodes_ids_and_escaped_points() {
-    let table = mounts::parse_mountinfo(
-        b"25 1 0:20 / /rw rw,noatime shared:1 - ext4 /dev/vda rw\n26 25 0:20 /dir\\040x /mnt/b\\011c rw - ext4 /dev/vda rw\n",
-    )
-    .unwrap();
-    assert_eq!(
-        table,
-        BTreeMap::from([(25, b"/rw".to_vec()), (26, b"/mnt/b\tc".to_vec())])
-    );
-    let short = mounts::parse_mountinfo(b"25 1 0:20 /\n").unwrap_err();
-    assert_eq!(short.raw_os_error(), Some(libc::EINVAL));
-}
-
-#[test]
-fn snapshot_mount_points_resolve_against_the_export_root() {
-    let path = |root: &str, point: &str| mounts::mount_path(root.as_bytes(), point.as_bytes());
-    assert_eq!(path("/srv/box", "/srv/box").unwrap(), Vec::<Vec<u8>>::new());
-    // The mount of an export root is usually the mount of one of its ancestors.
-    assert_eq!(path("/srv/box", "/").unwrap(), Vec::<Vec<u8>>::new());
-    assert_eq!(
-        path("/srv/box", "/srv/box/mnt/a").unwrap(),
-        [b"mnt".to_vec(), b"a".to_vec()]
-    );
-    assert_eq!(path("/", "/mnt").unwrap(), [b"mnt".to_vec()]);
-    // A sibling is neither below the export nor above it.
-    assert_eq!(
-        path("/srv/box", "/srv/boxer").unwrap_err().raw_os_error(),
-        Some(libc::EINVAL)
-    );
-    assert_eq!(
-        path("/srv/box", "/elsewhere").unwrap_err().raw_os_error(),
-        Some(libc::EINVAL)
-    );
+    assert!(refusal(&unchecked(&saved)).contains("not a virtio-fs state"));
 }
 
 #[test]
@@ -1096,51 +940,6 @@ fn snapshot_save_refuses_an_export_whose_mount_is_in_flight() {
 }
 
 #[test]
-fn snapshot_save_refuses_without_a_mount_table() {
-    let directory = Directory::new();
-    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
-    guest.init();
-    guest.lookup(ROOT_ID, b"data");
-    {
-        let _unreadable = mounts::replace_mountinfo(Err(io::ErrorKind::PermissionDenied));
-        assert!(guest.refusal().contains("mount table cannot be read"));
-    }
-    // A table that no longer lists the export's mount cannot name where to find it again.
-    let _empty = mounts::replace_mountinfo(Ok(Vec::new()));
-    assert!(
-        guest
-            .refusal()
-            .contains("which the mount table does not list")
-    );
-}
-
-#[test]
-fn snapshot_save_refuses_two_mounts_at_one_path() {
-    let directory = Directory::new();
-    directory.file("a", b"a");
-    directory.file("b", b"b");
-    let root = directory.path.to_str().unwrap();
-    let _table = mounts::replace_mountinfo(Ok(format!(
-        "1000 1 0:1 / {root} rw - ext4 /dev/x rw\n1001 1 0:1 / {root}/stacked rw - ext4 /dev/x rw\n1002 1 0:1 / {root}/stacked rw - ext4 /dev/x rw\n"
-    ).into_bytes()));
-    // Each file sits on its own mount; both mounts are stacked on one path.
-    let _mounts = super::linux_tests::mount_ids(vec![
-        (root.as_bytes().to_vec(), 1000),
-        (format!("{root}/a").into_bytes(), 1001),
-        (format!("{root}/b").into_bytes(), 1002),
-    ]);
-    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
-    guest.init();
-    let root = guest.lookup(ROOT_ID, b"data").nodeid;
-    guest.lookup(root, b"a");
-    guest.lookup(root, b"b");
-    assert_eq!(
-        guest.refusal(),
-        "export data stacks mounts 1001 and 1002 at stacked"
-    );
-}
-
-#[test]
 fn snapshot_save_marks_an_unlinked_open_file_invalid() {
     let directory = Directory::new();
     let file = directory.file("gone", b"g");
@@ -1156,9 +955,6 @@ fn snapshot_save_marks_an_unlinked_open_file_invalid() {
     assert_eq!(row.location, NodeLocation::Invalid);
     assert_eq!(row.handle, None);
     assert_eq!(row.lookups, 0);
-    // Nothing can be reopened for the node, so it brings no identity or mount along.
-    assert!(saved.identities.is_empty());
-    assert_eq!(saved.mounts.len(), 1);
     assert!(
         saved
             .handles
@@ -1182,8 +978,6 @@ fn snapshot_save_marks_an_unlinked_looked_up_file_invalid() {
     assert_eq!(row.handle, None);
     assert_eq!(row.lookups, 1);
     assert!(saved.handles.is_empty());
-    assert!(saved.identities.is_empty());
-    assert_eq!(saved.mounts.len(), 1);
 }
 
 #[test]
@@ -1230,15 +1024,6 @@ fn snapshot_saved_state_lists_the_session() {
             read_only: false,
             next_inode: 3,
             next_handle: 2,
-        }]
-    );
-    // The export sits on one mount whose mount point lies outside the export.
-    assert_eq!(
-        saved.mounts,
-        [MountState {
-            export_root: root.nodeid,
-            mnt_id: mount_id(&exported),
-            path: Vec::new(),
         }]
     );
     assert_eq!(
@@ -1288,16 +1073,6 @@ fn snapshot_saved_state_lists_the_session() {
     if let Some(handle) = &saved.nodes[1].handle {
         assert_ne!(handle.handle_type, 255);
     }
-    assert_eq!(
-        saved.identities,
-        [IdentityState {
-            export_root: root.nodeid,
-            dev: host_id(&file).0,
-            ino: host_id(&file).1,
-            mnt_id: mount_id(&exported),
-            identity: entry.attr.ino,
-        }]
-    );
 }
 
 #[test]
@@ -1328,27 +1103,16 @@ fn snapshot_saved_state_leaves_forgotten_and_unmounted_entries_out() {
             .nodes
             .iter()
             .any(|node| node.node != root && (node.dev, node.ino) == (dev, ino))
-            || saved
-                .identities
-                .iter()
-                .any(|id| (id.dev, id.ino) == (dev, ino))
     };
     assert!(!forgotten(&before));
     assert!(!forgotten(&after));
     assert!(before.nodes.iter().any(|node| node.node == kept.nodeid));
-    assert!(
-        before
-            .identities
-            .iter()
-            .any(|id| id.identity == kept.attr.ino)
-    );
     // Removing an export allocates nothing, so every allocator is where it was.
     assert_eq!(
         (after.next_node, after.next_identity, after.next_handle),
         (before.next_node, before.next_identity, before.next_handle)
     );
     assert_eq!(after.exports.len(), 1);
-    assert!(after.identities.iter().all(|id| id.export_root != late));
 }
 
 #[test]
@@ -1393,7 +1157,7 @@ fn snapshot_session_reset_by_the_driver_restores_ready_for_a_new_handshake() {
     let snapshot = guest.save();
     let saved = state::decode(&snapshot, &directory.tag).unwrap();
     assert!(!saved.fuse_initialized);
-    assert!(saved.handles.is_empty() && saved.identities.is_empty());
+    assert!(saved.handles.is_empty());
     let [only] = saved.nodes.as_slice() else {
         panic!("only the export root is saved after a reset");
     };
@@ -1998,83 +1762,6 @@ fn snapshot_restored_directory_handles_list_their_entries() {
 }
 
 #[test]
-fn snapshot_save_keeps_only_the_mounts_of_live_nodes() {
-    let directory = Directory::new();
-    let file = directory.file("shared", b"same");
-    fs::create_dir(directory.path.join("left")).unwrap();
-    fs::create_dir(directory.path.join("right")).unwrap();
-    // One host file behind two mounts, as two bind mounts of one directory would show it.
-    fs::hard_link(&file, directory.path.join("left/shared")).unwrap();
-    fs::hard_link(&file, directory.path.join("right/shared")).unwrap();
-    let root_path = directory.path.to_str().unwrap();
-    let root_bytes = |suffix: &str| format!("{root_path}{suffix}").into_bytes();
-    let _mounts = super::linux_tests::mount_ids(vec![
-        (root_bytes(""), 1000),
-        (root_bytes("/left"), 1001),
-        (root_bytes("/right"), 1002),
-    ]);
-    let table = |mounts: &[(&str, u64)]| {
-        mounts
-            .iter()
-            .map(|(suffix, id)| format!("{id} 1 0:1 / {root_path}{suffix} rw - ext4 /dev/x rw\n"))
-            .collect::<String>()
-            .into_bytes()
-    };
-    let _table =
-        mounts::replace_mountinfo(Ok(table(&[("", 1000), ("/left", 1001), ("/right", 1002)])));
-    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
-    guest.init();
-    let root = guest.lookup(ROOT_ID, b"data").nodeid;
-    let left = guest.lookup(root, b"left").nodeid;
-    let left_file = guest.lookup(left, b"shared");
-    let right = guest.lookup(root, b"right").nodeid;
-    let right_file = guest.lookup(right, b"shared");
-    // The guest forgets the left alias, and the host then unmounts its mount.
-    guest.forget(left_file.nodeid, 1);
-    guest.forget(left, 1);
-    let _table = mounts::replace_mountinfo(Ok(table(&[("", 1000), ("/right", 1002)])));
-    let saved = state::decode(&guest.save(), &directory.tag).unwrap();
-    assert_eq!(
-        saved.mounts,
-        [
-            MountState {
-                export_root: root,
-                mnt_id: 1000,
-                path: Vec::new(),
-            },
-            MountState {
-                export_root: root,
-                mnt_id: 1002,
-                path: vec![b"right".to_vec()],
-            },
-        ]
-    );
-    let (dev, ino) = host_id(&file);
-    let shared: Vec<IdentityState> = saved
-        .identities
-        .iter()
-        .filter(|identity| (identity.dev, identity.ino) == (dev, ino))
-        .cloned()
-        .collect();
-    assert_eq!(
-        shared,
-        [IdentityState {
-            export_root: root,
-            dev,
-            ino,
-            mnt_id: 1002,
-            identity: right_file.attr.ino,
-        }]
-    );
-    assert!(
-        saved
-            .identities
-            .iter()
-            .all(|identity| identity.mnt_id != 1001)
-    );
-}
-
-#[test]
 fn snapshot_mount_point_missing_still_restores() {
     let directory = Directory::new();
     let subdir = directory.path.join("mount");
@@ -2084,9 +1771,6 @@ fn snapshot_mount_point_missing_still_restores() {
         (root_path.as_bytes().to_vec(), 1000),
         (format!("{root_path}/mount").into_bytes(), 1001),
     ]);
-    let root_row = format!("1000 1 0:1 / {root_path} rw - ext4 /dev/x rw\n");
-    let sub_row = format!("1001 1 0:1 / {root_path}/mount rw - ext4 /dev/x rw\n");
-    let _table = mounts::replace_mountinfo(Ok(format!("{root_row}{sub_row}").into_bytes()));
     let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
     guest.init();
     let root = guest.lookup(ROOT_ID, b"data").nodeid;
@@ -2094,7 +1778,6 @@ fn snapshot_mount_point_missing_still_restores() {
     let snapshot = guest.save();
     let before = state::decode(&snapshot, &directory.tag).unwrap();
     fs::remove_dir(subdir).unwrap();
-    let _table = mounts::replace_mountinfo(Ok(root_row.into_bytes()));
     let mut restored = Guest::restore(
         &directory.tag,
         snapshot,
@@ -2104,9 +1787,6 @@ fn snapshot_mount_point_missing_still_restores() {
     assert_eq!(restored.getattr(root), 0);
     assert_eq!(restored.getattr(node), libc::ESTALE);
     let after = state::decode(&restored.save(), &directory.tag).unwrap();
-    // The vanished mount and its identity row leave with the node's path.
-    assert_eq!(after.mounts, [before.mounts[0].clone()]);
-    assert!(after.identities.is_empty());
     let mut expected = before.nodes;
     let row = expected.iter_mut().find(|row| row.node == node).unwrap();
     row.location = NodeLocation::Invalid;
@@ -2124,9 +1804,6 @@ fn snapshot_restores_submount_identities_under_new_mount_ids() {
     fs::hard_link(&file, directory.path.join("left/shared")).unwrap();
     fs::hard_link(&file, directory.path.join("right/shared")).unwrap();
     let root_path = directory.path.to_str().unwrap();
-    let _table = mounts::replace_mountinfo(Ok(format!(
-        "1000 1 0:1 / {root_path} rw - ext4 /dev/x rw\n1001 1 0:1 / {root_path}/left rw - ext4 /dev/x rw\n1002 1 0:1 / {root_path}/right rw - ext4 /dev/x rw\n"
-    ).into_bytes()));
     let root_bytes = |suffix: &str| format!("{root_path}{suffix}").into_bytes();
     let _mounts = super::linux_tests::mount_ids(vec![
         (root_bytes(""), 1000),
@@ -2142,51 +1819,15 @@ fn snapshot_restores_submount_identities_under_new_mount_ids() {
     let right_file = guest.lookup(right, b"shared");
     assert_ne!(left_file.attr.ino, right_file.attr.ino);
     let saved = state::decode(&guest.save(), &directory.tag).unwrap();
-    assert_eq!(
-        saved.mounts,
-        [
-            MountState {
-                export_root: root,
-                mnt_id: 1000,
-                path: Vec::new()
-            },
-            MountState {
-                export_root: root,
-                mnt_id: 1001,
-                path: vec![b"left".to_vec()]
-            },
-            MountState {
-                export_root: root,
-                mnt_id: 1002,
-                path: vec![b"right".to_vec()]
-            },
-        ]
-    );
     let (dev, ino) = host_id(&file);
-    let shared: Vec<IdentityState> = saved
-        .identities
-        .iter()
-        .filter(|identity| (identity.dev, identity.ino) == (dev, ino))
-        .cloned()
-        .collect();
     assert_eq!(
-        shared,
-        [
-            IdentityState {
-                export_root: root,
-                dev,
-                ino,
-                mnt_id: 1001,
-                identity: left_file.attr.ino
-            },
-            IdentityState {
-                export_root: root,
-                dev,
-                ino,
-                mnt_id: 1002,
-                identity: right_file.attr.ino
-            },
-        ]
+        saved
+            .nodes
+            .iter()
+            .filter(|node| (node.dev, node.ino) == (dev, ino))
+            .map(|node| node.identity)
+            .collect::<Vec<_>>(),
+        [left_file.attr.ino, right_file.attr.ino]
     );
     // The restored process reports other mount IDs. Each path still answers
     // with the node and inode number it had before the snapshot.
@@ -2244,4 +1885,175 @@ fn snapshot_aggregate_paths_still_answer_after_a_round_trip() {
         .unwrap();
     assert_eq!((entry.inode, entry.attr.st_ino), (node, 3));
     assert_eq!(fs.export_phase("data").unwrap(), ExportPhase::Mounted);
+}
+
+#[test]
+fn snapshot_reset_clears_freeze_so_mount_changes_work_again() {
+    let directory = Directory::new();
+    let second = Directory::new();
+    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
+    guest.init();
+    guest.freeze();
+    guest.device.reset().unwrap();
+    guest.activate();
+    guest.init();
+    guest
+        .device
+        .filesystem()
+        .register_fd("extra".into(), File::open(&second.path).unwrap(), false)
+        .expect("mount registration must succeed after reset clears freeze");
+}
+
+#[test]
+fn snapshot_file_ending_in_deleted_suffix_stays_valid() {
+    let directory = Directory::new();
+    directory.file("keep (deleted)", b"intact");
+    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
+    guest.init();
+    let root = guest.lookup(ROOT_ID, b"data").nodeid;
+    let node = guest.lookup(root, b"keep (deleted)").nodeid;
+    let fh = guest.open(node, libc::O_RDONLY);
+    let snapshot = guest.save();
+    let saved = state::decode(&snapshot, &directory.tag).unwrap();
+    let row = saved.nodes.iter().find(|row| row.node == node).unwrap();
+    assert_eq!(
+        row.location,
+        NodeLocation::Path(vec![b"keep (deleted)".to_vec()])
+    );
+    let mut restored = Guest::restore(
+        &directory.tag,
+        snapshot,
+        vec![directory.export("data", false)],
+    )
+    .unwrap();
+    assert_eq!(restored.read(node, fh).unwrap(), b"intact");
+}
+
+#[test]
+fn snapshot_decode_refuses_reserved_identity_and_uninitialized_session_state() {
+    let mut reserved = consistent();
+    reserved.nodes[1].identity = ROOT_ID;
+    assert!(
+        refusal(reserved).contains("aggregate root"),
+        "node identity 1 conflicts with the aggregate root"
+    );
+    let mut uninit_node = consistent();
+    uninit_node.fuse_initialized = false;
+    assert!(
+        refusal(uninit_node).contains("uninitialized"),
+        "uninitialized session cannot carry non-root nodes"
+    );
+    let mut uninit_handle = consistent();
+    uninit_handle.fuse_initialized = false;
+    uninit_handle.nodes.retain(|node| node.local == ROOT_ID);
+    uninit_handle.nodes[0].lookups = 0;
+    uninit_handle.handles = vec![HandleState {
+        fh: 1,
+        node: ROOT_ID,
+        local: 0,
+        flags: libc::O_RDONLY as u32,
+        directory: true,
+    }];
+    assert!(
+        refusal(uninit_handle).contains("uninitialized"),
+        "uninitialized session cannot carry open handles"
+    );
+}
+
+#[test]
+fn snapshot_decode_rejects_oversized_path_during_deserialization() {
+    // One empty Vec<u8> path component takes only 1 byte on the wire (length 0),
+    // so 5000 components fit well under MAX_PAYLOAD_BYTES while exceeding
+    // MAX_PATH_BYTES. Bounded deserialization must reject it mid-decode.
+    let mut saved = consistent();
+    saved.nodes[1].location = NodeLocation::Path(vec![Vec::new(); state::MAX_PATH_BYTES + 1]);
+    let err = state::decode(&unchecked(&saved), "boxlite").unwrap_err();
+    let SnapshotError::Refused(reason) = err else {
+        panic!("expected refusal, got {err:?}");
+    };
+    assert!(
+        reason.contains("Serde Deserialization Error"),
+        "expected bounded path visitor refusal during decode, got {reason}"
+    );
+}
+
+#[test]
+fn snapshot_restore_marks_writable_handle_on_readonly_export_stale() {
+    let directory = Directory::new();
+    directory.file("file", b"readonly");
+    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
+    guest.init();
+    let root = guest.lookup(ROOT_ID, b"data").nodeid;
+    let node = guest.lookup(root, b"file").nodeid;
+    let fh = guest.open(node, libc::O_RDWR);
+    let mut saved = state::decode(&guest.save(), &directory.tag).unwrap();
+    saved.exports[0].read_only = true;
+    let snapshot = state::encode(&saved).unwrap();
+    let mut restored = Guest::restore(
+        &directory.tag,
+        snapshot,
+        vec![directory.export("data", true)],
+    )
+    .unwrap();
+    // A writable handle on a read-only export must not reopen a writable host FD.
+    assert_eq!(restored.read(node, fh), Err(libc::ESTALE));
+}
+
+#[test]
+fn snapshot_open_beneath_rejects_intermediate_symlink_escape() {
+    let root = Directory::new();
+    let outside = Directory::new();
+    outside.file("secret", b"outside");
+    std::os::unix::fs::symlink(&outside.path, root.path.join("escape")).unwrap();
+    let fs = passthrough::PassthroughFs::new(root.path.clone()).unwrap();
+    let err = fs
+        .open_beneath(&[b"escape".to_vec(), b"secret".to_vec()])
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+}
+
+#[test]
+fn snapshot_restore_reopens_under_changed_mount_topology_without_stale_identity_mismatch() {
+    let directory = Directory::new();
+    let file = directory.file("shared", b"same");
+    fs::create_dir(directory.path.join("left")).unwrap();
+    fs::hard_link(&file, directory.path.join("left/shared")).unwrap();
+    let root_path = directory.path.to_str().unwrap();
+    let root_bytes = |suffix: &str| format!("{root_path}{suffix}").into_bytes();
+    let _mounts =
+        super::linux_tests::mount_ids(vec![(root_bytes(""), 1000), (root_bytes("/left"), 1001)]);
+    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
+    guest.init();
+    let root = guest.lookup(ROOT_ID, b"data").nodeid;
+    let left = guest.lookup(root, b"left").nodeid;
+    let left_file = guest.lookup(left, b"shared");
+    let snapshot = guest.save();
+    // After restore, `left/shared` reports mount ID 2005 directly even though
+    // `left` itself has mount ID 2001 (topology moved below `left`).
+    let _new_mounts = super::linux_tests::mount_ids(vec![
+        (root_bytes(""), 2000),
+        (root_bytes("/left"), 2001),
+        (root_bytes("/left/shared"), 2005),
+    ]);
+    let mut restored = Guest::restore(
+        &directory.tag,
+        snapshot,
+        vec![directory.export("data", false)],
+    )
+    .unwrap();
+    // Drop the guest lookup and re-lookup so AggregateFs consults `state.identities`.
+    restored.forget(left_file.nodeid, 1);
+    let looked_up_again = restored.lookup(left, b"shared");
+    assert_eq!(
+        looked_up_again.attr.ino, left_file.attr.ino,
+        "aggregate identity table must record the reopened object's actual mount ID"
+    );
+}
+
+#[test]
+fn snapshot_decode_refuses_node_identity_at_allocator() {
+    let mut saved = consistent();
+    saved.nodes[1].identity = 4;
+    saved.next_identity = 4;
+    assert!(refusal(saved).contains("identity allocator 4"));
 }
