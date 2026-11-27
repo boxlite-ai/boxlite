@@ -210,7 +210,7 @@ describe('BoxliteBoxController volume mount options', () => {
       {} as any,
       config,
     )
-    return { controller, boxService }
+    return { controller, boxService, commerceBoxLimitService }
   }
 
   function keyContext(permissions: OrganizationResourcePermission[]) {
@@ -309,6 +309,94 @@ describe('Box volume attachment permission guard', () => {
 
   it('allows a Box-only key to create without a volume', () => {
     expect(check(key([WRITE_BOXES]))).toBe(true)
+  it('refuses a key missing only read:volumes', async () => {
+    const { controller, boxService } = makeController()
+
+    await expect(
+      controller.createBox(keyContext([WRITE_BOXES, WRITE_VOLUMES]), dtoWithVolume, Context.user()),
+    ).rejects.toThrow(/read:volumes/)
+    expect(boxService.create).not.toHaveBeenCalled()
+  })
+
+  it('starts box creation reads before the Commerce limit request finishes', async () => {
+    const { controller, boxService, commerceBoxLimitService } = makeController()
+    let resolveLimit!: (value: number) => void
+    commerceBoxLimitService.resolveMaxCreatedBoxes.mockReturnValue(
+      new Promise<number>((resolve) => {
+        resolveLimit = resolve
+      }),
+    )
+
+    const creating = controller.createBox(keyContext([WRITE_BOXES]), { image: 'alpine:latest' } as any, Context.user())
+    await new Promise(setImmediate)
+    const createStarted = boxService.create.mock.calls.length === 1
+    resolveLimit(10)
+    await creating
+
+    expect(createStarted).toBe(true)
+    await expect(boxService.create.mock.calls[0][3].maxCreatedBoxesPromise).resolves.toBe(10)
+  })
+
+  it('allows a key holding both volume permissions', async () => {
+    const { controller, boxService } = makeController()
+
+    await controller.createBox(keyContext([WRITE_BOXES, READ_VOLUMES, WRITE_VOLUMES]), dtoWithVolume, Context.user())
+
+    expect(boxService.create).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not gate a volume-free create on volume permissions', async () => {
+    const { controller, boxService } = makeController()
+
+    await controller.createBox(keyContext([WRITE_BOXES]), { image: 'alpine:latest' } as any, Context.user())
+
+    expect(boxService.create).toHaveBeenCalledTimes(1)
+  })
+
+  it('exempts a system admin and an interactive owner without a key', async () => {
+    const { controller, boxService } = makeController()
+    const admin = { role: 'admin', organization: { id: 'org-1' }, organizationId: 'org-1' } as any
+    const owner = {
+      role: 'user',
+      organization: { id: 'org-1' },
+      organizationId: 'org-1',
+      organizationUser: { role: 'owner', assignedRoles: [] },
+    } as any
+
+    await controller.createBox(admin, dtoWithVolume, Context.user())
+    await controller.createBox(owner, dtoWithVolume, Context.user())
+
+    expect(boxService.create).toHaveBeenCalledTimes(2)
+  })
+
+  it('allows a member whose assigned roles grant both volume permissions', async () => {
+    const { controller, boxService } = makeController()
+
+    await controller.createBox(
+      memberContext([{ permissions: [READ_VOLUMES, WRITE_VOLUMES] }]),
+      dtoWithVolume,
+      Context.user(),
+    )
+
+    expect(boxService.create).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses a member whose assigned roles lack the volume permissions', async () => {
+    const { controller, boxService } = makeController()
+
+    await expect(
+      controller.createBox(memberContext([{ permissions: [WRITE_BOXES] }]), dtoWithVolume, Context.user()),
+    ).rejects.toThrow(/Attaching a volume requires/)
+    expect(boxService.create).not.toHaveBeenCalled()
+  })
+
+  it('refuses a member that carries no assigned roles', async () => {
+    const { controller, boxService } = makeController()
+
+    await expect(controller.createBox(memberContext(undefined), dtoWithVolume, Context.user())).rejects.toThrow(
+      /Attaching a volume requires/,
+    )
+    expect(boxService.create).not.toHaveBeenCalled()
   })
 })
 

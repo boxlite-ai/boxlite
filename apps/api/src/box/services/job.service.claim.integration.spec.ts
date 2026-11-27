@@ -58,6 +58,7 @@ describeIfDatabase('JobService.claimPendingJobs (integration, real Postgres)', (
       entities: [Job, Box, BoxLastActivity, BoxCheckpointState],
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
+      extra: { options: `-c search_path=${schemaName},public` },
       synchronize: false,
       extra: { options: `-c search_path=${schemaName},public` },
     }).initialize()

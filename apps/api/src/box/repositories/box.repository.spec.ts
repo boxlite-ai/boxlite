@@ -414,6 +414,79 @@ describe('BoxRepository.requestDestroy', () => {
   })
 })
 
+describe('BoxRepository lifecycle lookup', () => {
+  function makeLifecycleRepository(results: Array<{ entities: Box[]; raw: any[] }>) {
+    const queries: any[] = []
+    const repository = {
+      createQueryBuilder: jest.fn(() => {
+        const query: any = {}
+        query.leftJoin = jest.fn(() => query)
+        query.addSelect = jest.fn(() => query)
+        query.where = jest.fn(() => query)
+        query.getRawAndEntities = jest.fn().mockImplementation(async () => results[queries.length - 1])
+        queries.push(query)
+        return query
+      }),
+    }
+    const repo = Object.create(BoxRepository.prototype) as BoxRepository
+    Object.assign(repo as any, { repository })
+    return { repo, queries }
+  }
+
+  it('keeps primary-key ID ahead of a colliding Box name', async () => {
+    const box = new Box('region-1', 'colliding-name')
+    const { repo, queries } = makeLifecycleRepository([
+      { entities: [box], raw: [{ checkpoint_job_id: null, checkpoint_sequence: null }] },
+    ])
+
+    await expect(repo.findWithCheckpointStateForLifecycle('box-id', 'org-1', 'id-or-name')).resolves.toMatchObject({
+      box,
+    })
+
+    expect(queries).toHaveLength(1)
+    expect(queries[0].where).toHaveBeenCalledWith({ id: 'box-id', organizationId: 'org-1', state: expect.anything() })
+  })
+
+  it('rejects ID-only lifecycle deletion without an organization', async () => {
+    const { repo, queries } = makeLifecycleRepository([])
+
+    await expect(repo.findWithCheckpointStateForLifecycle('box-1', undefined, 'id')).rejects.toThrow(NotFoundException)
+    expect(queries).toHaveLength(0)
+  })
+
+  it('allows ID-only deletion to finish an existing destroy intent', async () => {
+    const box = Object.assign(new Box('region-1'), {
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.DESTROYED,
+    })
+    const { repo } = makeLifecycleRepository([
+      { entities: [box], raw: [{ checkpoint_job_id: null, checkpoint_sequence: null }] },
+    ])
+
+    await expect(repo.findWithCheckpointStateForLifecycle('box-1', 'org-1', 'id')).resolves.toMatchObject({ box })
+  })
+
+  it('falls back to name only after the primary-key lookup misses', async () => {
+    const box = new Box('region-1', 'box-name')
+    const { repo, queries } = makeLifecycleRepository([
+      { entities: [], raw: [] },
+      { entities: [box], raw: [{ checkpoint_job_id: null, checkpoint_sequence: null }] },
+    ])
+
+    await expect(repo.findWithCheckpointStateForLifecycle('box-name', 'org-1', 'id-or-name')).resolves.toMatchObject({
+      box,
+    })
+
+    expect(queries).toHaveLength(2)
+    expect(queries[0].where).toHaveBeenCalledWith({ id: 'box-name', organizationId: 'org-1', state: expect.anything() })
+    expect(queries[1].where).toHaveBeenCalledWith({
+      name: 'box-name',
+      organizationId: 'org-1',
+      state: expect.anything(),
+    })
+  })
+})
+
 describe('BoxRepository.updateWhere', () => {
   it.each([500, undefined])(
     'uses the optional lock timeout (%s) and propagates a row-lock failure',

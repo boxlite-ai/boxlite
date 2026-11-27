@@ -1973,11 +1973,11 @@ targets the secondary `provider|userId`. Invalid identity fields leave the targe
 
 Proxy operations use response completion: `finish` records the response status;
 `close` before completion or a response error records unknown (`0`). Completion is
-claimed once before persisting, and its listeners are removed. A client disconnect
-while the initial insert is pending prevents forwarding once that insert returns.
-`finish` confirms server-side transmission, not client receipt.
+claimed once before persisting, and its listeners are removed. A client disconnect is
+captured by those listeners even while the initial insert is pending. `finish` confirms
+server-side transmission, not client receipt.
 
-Before forwarding, response-completion audits acquire a five-minute database lease,
+Response-completion audits acquire a five-minute database lease after the pending INSERT,
 renewed every minute. Active uploads and streaming responses remain pending beyond
 30 minutes. A failed renewal closes the response in synchronous mode; asynchronous mode
 records unknown without destroying the response. A crashed owner's expired lease allows

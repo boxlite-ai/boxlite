@@ -226,6 +226,20 @@ export class AuditInterceptor implements NestInterceptor {
     return complete
   }
 
+  private afterPendingWrite(pending: Promise<unknown>, operation: () => Promise<void>, auditLog: AuditLog): void {
+    void pending.then(operation).catch((error) =>
+      this.logger.error({
+        event: 'audit.write.failed',
+        stage: 'pending',
+        auditId: auditLog.id,
+        action: auditLog.action,
+        organizationId: auditLog.organizationId,
+        targetId: auditLog.targetId,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    )
+  }
+
   private resolveOrganizationId(auditContext: AuditContext, request: RequestWithUser, result?: any): string | null {
     const requested = auditContext.organizationIdFromRequest?.(request)
     return (
@@ -314,7 +328,15 @@ export class AuditInterceptor implements NestInterceptor {
       if (pending) await this.auditService.updateLogAsync(auditLog.id, update, pending)
       else await this.auditService.updateLog(auditLog.id, update, AUDIT_WRITE_TIMEOUT_MS)
     } catch (error) {
-      this.logger.error('Failed to record handler result:', error)
+      this.logger.error({
+        event: 'audit.write.failed',
+        stage: 'complete',
+        auditId: auditLog.id,
+        action: auditLog.action,
+        organizationId: auditLog.organizationId,
+        targetId: auditLog.targetId,
+        error: error instanceof Error ? error.message : String(error),
+      })
     }
   }
 
@@ -334,7 +356,15 @@ export class AuditInterceptor implements NestInterceptor {
       if (pending) await this.auditService.updateLogAsync(auditLog.id, update, pending)
       else await this.auditService.updateLog(auditLog.id, update, AUDIT_WRITE_TIMEOUT_MS)
     } catch (error) {
-      this.logger.error('Failed to record handler error:', error)
+      this.logger.error({
+        event: 'audit.write.failed',
+        stage: 'complete',
+        auditId: auditLog.id,
+        action: auditLog.action,
+        organizationId: auditLog.organizationId,
+        targetId: auditLog.targetId,
+        error: error instanceof Error ? error.message : String(error),
+      })
     }
   }
 

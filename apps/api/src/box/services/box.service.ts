@@ -156,7 +156,10 @@ export type BoxCreationOptions = {
   checkBillingAdmission?: () => void
   onStarted?: () => void
   maxCreatedBoxes?: number
+<<<<<<< HEAD
   /** Kicked off by the caller so admission resolves alongside the other create reads. */
+=======
+>>>>>>> 9a57c12d2 (perf(api): reduce box request database latency)
   maxCreatedBoxesPromise?: Promise<number | undefined>
   /** Authenticated creator, supplied by the caller rather than the request DTO. */
   createdBy?: string
@@ -354,11 +357,14 @@ export class BoxService {
     ctx: Context,
     options: BoxCreationOptions = {},
   ): Promise<BoxDto> {
+<<<<<<< HEAD
     const checkBillingAdmission =
       options.checkBillingAdmission ?? (() => billingAdmission.assertAllowed(organization.id))
     checkBillingAdmission()
     // Admission's Commerce plan read is the slowest leg; the caller starts it
     // so all four independent reads below resolve concurrently.
+=======
+>>>>>>> 9a57c12d2 (perf(api): reduce box request database latency)
     const admissionPromise = Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
     const nestedPromise = this.organizationService.isNestedVirtualizationEnabled(organization.id)
     const regionPromise = this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
@@ -1001,6 +1007,7 @@ export class BoxService {
     organizationId?: string,
     returnDestroyed?: boolean,
     lockTimeoutMs?: number,
+    useCache = true,
   ): Promise<Box> {
     const stateFilter = returnDestroyed ? {} : { state: Not(BoxState.DESTROYED) }
     const organizationFilter = organizationId ? { organizationId } : {}
@@ -1013,10 +1020,12 @@ export class BoxService {
         ...organizationFilter,
         ...stateFilter,
       },
-      cache: {
-        id: boxLookupCacheKeyById({ organizationId, returnDestroyed, id: boxIdOrName }),
-        milliseconds: BOX_LOOKUP_CACHE_TTL_MS,
-      },
+      cache: useCache
+        ? {
+            id: boxLookupCacheKeyById({ organizationId, returnDestroyed, id: boxIdOrName }),
+            milliseconds: BOX_LOOKUP_CACHE_TTL_MS,
+          }
+        : undefined,
     })
 
     if (!box) {
@@ -1027,10 +1036,12 @@ export class BoxService {
           ...organizationFilter,
           ...stateFilter,
         },
-        cache: {
-          id: boxLookupCacheKeyByName({ organizationId, returnDestroyed, boxName: boxIdOrName }),
-          milliseconds: BOX_LOOKUP_CACHE_TTL_MS,
-        },
+        cache: useCache
+          ? {
+              id: boxLookupCacheKeyByName({ organizationId, returnDestroyed, boxName: boxIdOrName }),
+              milliseconds: BOX_LOOKUP_CACHE_TTL_MS,
+            }
+          : undefined,
       })
     }
 
@@ -1169,10 +1180,10 @@ export class BoxService {
     ctx: Context,
     lookup: 'id' | 'id-or-name' = 'id-or-name',
   ): Promise<Box> {
-    const selected = await this.lifecycleBox(boxIdOrName, organizationId, lookup)
-    const { box, checkpointState } = await this.boxRepository.findWithCheckpointState(
-      selected.id,
-      selected.organizationId,
+    const { box, checkpointState } = await this.boxRepository.findWithCheckpointStateForLifecycle(
+      boxIdOrName,
+      organizationId,
+      lookup,
     )
 
     const waitingFilestoreRestart =
@@ -1262,7 +1273,12 @@ export class BoxService {
    * states are returned unchanged so the caller can wait and retry. Unexpected
    * database errors propagate; AutoResume must never proxy before readiness.
    */
+  assertOrganizationIsNotSuspended(organization: Organization): void {
+    this.organizationService.assertOrganizationIsNotSuspended(organization)
+  }
+
   @WithInstrumentation('box.proxy_start')
+<<<<<<< HEAD
   async ensureStartedForProxy(
     boxIdOrName: string,
     organization: Organization,
@@ -1270,6 +1286,10 @@ export class BoxService {
     activeReplacement = false,
   ): Promise<Box> {
     this.organizationService.assertOrganizationIsNotSuspended(organization)
+=======
+  async ensureStartedForProxy(boxIdOrName: string, organization: Organization, admit?: ProxyAdmission): Promise<Box> {
+    this.assertOrganizationIsNotSuspended(organization)
+>>>>>>> 9a57c12d2 (perf(api): reduce box request database latency)
     const box = await this.findOneByIdOrName(boxIdOrName, organization.id)
 
     // Check the freshly read state inside the caller's lifecycle lock.
@@ -1696,10 +1716,14 @@ export class BoxService {
     recoverable = false,
     errorReason?: string,
     reportedImage?: ReportedImage,
+    snapshot?: Box,
   ): Promise<void> {
-    const box = await this.boxRepository.findOne({
-      where: { id: boxId },
-    })
+    if (snapshot && snapshot.id !== boxId) throw new NotFoundException(`Box with ID ${boxId} not found`)
+    const box =
+      snapshot ??
+      (await this.boxRepository.findOne({
+        where: { id: boxId },
+      }))
 
     if (!box) {
       throw new NotFoundException(`Box with ID ${boxId} not found`)

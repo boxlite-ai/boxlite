@@ -878,11 +878,14 @@ export class BoxliteProxyController {
       throw error
     }
 
-    if (policy.autoResume && box.autoResume) {
-      await this.autoResume.ensureReady(box, authContext.organization, opts?.admit, requestTiming(req))
-    }
-
-    const runner = await this.runnerService.findOne(box.runnerId)
+    const resume =
+      policy.autoResume && box.autoResume
+        ? this.autoResume.ensureReady(box, authContext.organization, opts?.admit, requestTiming(req))
+        : Promise.resolve()
+    const [resumeResult, runnerResult] = await Promise.allSettled([resume, this.runnerService.findOne(box.runnerId)])
+    if (resumeResult.status === 'rejected') throw resumeResult.reason
+    if (runnerResult.status === 'rejected') throw runnerResult.reason
+    const runner = runnerResult.value
     if (!runner) {
       throw new NotFoundException(`Runner for box ${boxId} not found`)
     }

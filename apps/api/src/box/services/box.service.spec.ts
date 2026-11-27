@@ -244,6 +244,23 @@ function makeNetworkTunnelService() {
   return service
 }
 
+describe('BoxService uncached runner ownership lookup', () => {
+  it('bypasses the lookup cache while preserving id-first resolution', async () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const box = { id: 'box-1', runnerId: 'runner-new', state: BoxState.STARTED }
+    const boxRepository = { findOne: jest.fn().mockResolvedValue(box) }
+    Object.assign(service as any, { boxRepository })
+
+    await expect((service.findOneByIdOrName as any)('box-1', undefined, true, undefined, false)).resolves.toBe(box)
+
+    expect(boxRepository.findOne).toHaveBeenCalledWith({
+      lockTimeoutMs: undefined,
+      where: { id: 'box-1' },
+      cache: undefined,
+    })
+  })
+})
+
 describe('BoxService network tunnel URLs', () => {
   it('creates a case-safe endpoint for an SDK tunnel', async () => {
     const service = makeNetworkTunnelService()
@@ -281,6 +298,16 @@ describe('BoxService image reporting', () => {
   }
 
   const reported = { digest: `sha256:${'a'.repeat(64)}`, sizeBytes: 4096 }
+
+  it('reuses the access-guard snapshot without dropping image registration', async () => {
+    const { service, registrar } = makeService(BoxState.STARTED)
+    const snapshot = await (service as any).boxRepository.findOne()
+
+    await (service.updateState as any)('box-1', BoxState.STARTED, false, undefined, reported, snapshot)
+
+    expect((service as any).boxRepository.findOne).toHaveBeenCalledTimes(1)
+    expect(registrar.onBoxStarted).toHaveBeenCalledTimes(1)
+  })
 
   /**
    * The report arrives on a state the control plane usually already has: it
