@@ -109,6 +109,7 @@ fn restore_ctx_with(
         sender: EventLoop::new().unwrap().sender(),
         event_idx,
         indirect,
+        exports: Vec::new(),
     }
 }
 
