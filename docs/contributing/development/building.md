@@ -60,6 +60,15 @@ nix develop -c make cli
 | `make dist:python` | Build portable Python wheels             |
 | `make clean`       | Clean build artifacts                    |
 
+## Release build profile
+
+The workspace's `[profile.release]` in `Cargo.toml` sets `strip = "symbols"`
+to strip debug symbols from release binaries without removing unwind tables.
+Backtraces still work, but may show fewer function names or source locations.
+`lto = "thin"` enables cross-codegen-unit link-time optimization (ThinLTO),
+balancing runtime optimization with build time. The profile keeps Cargo's
+`panic = "unwind"` default.
+
 ## Release version alignment
 
 The runtime, CLI, C bindings, and Python/Node SDKs share the Rust workspace version.
