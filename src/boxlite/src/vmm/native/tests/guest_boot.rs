@@ -54,6 +54,9 @@ async fn boot(scenario: &str, memory_mib: u32) -> String {
         device_path: Some("/dev/vdb".to_string()),
     };
     spec.memory_mib = Some(memory_mib);
+    spec.guest_entrypoint
+        .env
+        .push(("BOXLITE_GUEST_BOOT_TIMING".into(), "1".into()));
     spec.guest_entrypoint.args.push(scenario.to_string());
 
     let exit = test_box.run_shim(&spec).await;
@@ -93,8 +96,8 @@ async fn init_reuses_existing_mounts_and_applies_hostname() {
 #[ignore = "requires native shim, KVM, VMM_KERNEL, VMM_GUEST and VMM_GUEST_PROBE"]
 async fn init_restarts_on_argument_and_startup_errors() {
     for (scenario, diagnostic, status) in [
-        ("bad-args", "unexpected argument", 2),
-        ("help", "BoxLite Guest Agent", 0),
+        ("bad-args", "unknown argument: --unknown-option", 2),
+        ("help", "Usage: boxlite-guest -l|--listen URI", 0),
         ("bad-uri", "Invalid listen URI", 1),
     ] {
         let console = boot(scenario, DEFAULT_MEMORY_MIB).await;
@@ -122,6 +125,10 @@ async fn init_rejects_incorrect_mount_types_without_overmounting() {
         let console = boot(scenario, DEFAULT_MEMORY_MIB).await;
         assert!(console.contains(diagnostic), "{console}");
         assert!(console.contains("PID 1 restarting (status 1)"), "{console}");
+        assert!(
+            console.contains("[guest] T+0ms: agent starting"),
+            "{console}"
+        );
         assert!(!console.contains("zygote started"), "{console}");
     }
 }
