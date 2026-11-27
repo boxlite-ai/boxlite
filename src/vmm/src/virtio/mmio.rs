@@ -432,6 +432,7 @@ impl MmioTransport {
             sender: self.sender.clone(),
             event_idx,
             indirect,
+            exports: Vec::new(),
         };
 
         let restore_result = self

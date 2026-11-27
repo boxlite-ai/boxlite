@@ -300,6 +300,7 @@ fn restore_context(guest: &Guest, event_idx: bool) -> RestoreContext {
         sender: EventLoop::new().unwrap().sender(),
         event_idx,
         indirect: false,
+        exports: Vec::new(),
     }
 }
 

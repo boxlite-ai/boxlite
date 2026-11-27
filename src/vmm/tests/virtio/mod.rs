@@ -236,6 +236,7 @@ fn restore_context_with(events: Arc<dyn EventRegistrar>, waker: Waker) -> Restor
         sender: sender(),
         event_idx: false,
         indirect: false,
+        exports: Vec::new(),
     }
 }
 

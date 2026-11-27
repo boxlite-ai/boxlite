@@ -1077,6 +1077,7 @@ fn quiesce_succeeds_and_snapshots_are_explicitly_unsupported() {
                 sender: h._event_loop.sender(),
                 event_idx: false,
                 indirect: false,
+                exports: Vec::new(),
             }
         ),
         Err(DeviceError::Unsupported("restore_state"))

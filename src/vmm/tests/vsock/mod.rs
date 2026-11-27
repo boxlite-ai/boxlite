@@ -1184,6 +1184,7 @@ fn quiesce_succeeds_while_snapshots_stay_unsupported_and_event_buffers_remain_av
                     sender: EventLoop::new().unwrap().sender(),
                     event_idx: false,
                     indirect: false,
+                    exports: Vec::new(),
                 },
             ),
             Err(DeviceError::Unsupported("restore_state"))
