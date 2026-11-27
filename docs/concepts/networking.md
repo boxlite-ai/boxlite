@@ -4,7 +4,10 @@
 
 BoxLite provides isolated networking with optional outbound secret header injection.
 
-BoxLite supports pluggable network backends for Box connectivity.
+BoxLite supports pluggable network backends for Box connectivity. During network
+setup, the guest leaves the virtual network device's MTU unchanged instead of
+forcing it to 1500 bytes. The guest and its containers use the MTU already set
+on the device.
 
 ## Available backends
 
