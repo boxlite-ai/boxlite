@@ -803,6 +803,9 @@ const configuration = {
   billing: {
     apiKey: process.env.BILLING_API_KEY,
   },
+  boxCreationQuota: {
+    redisEnabled: process.env.BOX_CREATION_QUOTA_REDIS_ENABLED === 'true',
+  },
   organizationBoxDefaultLimitedNetworkEgress: process.env.ORGANIZATION_BOX_DEFAULT_LIMITED_NETWORK_EGRESS === 'true',
   pylonAppId: process.env.PYLON_APP_ID,
   billingApiUrl: billingApiUrlConfig(),
