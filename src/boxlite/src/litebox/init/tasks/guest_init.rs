@@ -1,10 +1,7 @@
 //! Task: Guest initialization.
 //!
-//! Sends init configuration to the guest and *creates* the container. Running
-//! its init is a separate, host-driven step (`Container.Start`), so a client can
-//! attach to the created-but-not-started session first and miss none of its
-//! output. Builds guest volumes from the volume manager, uses rootfs config from
-//! the vmm_config stage.
+//! Configures the guest and creates its container. For boots that do not
+//! need attach-before-start, Bootstrap also releases the container's init.
 
 use super::{InitCtx, log_task_error, task_start};
 use crate::net::constants::{GATEWAY_IP, GUEST_CIDR, GUEST_INTERFACE};
@@ -16,7 +13,12 @@ use crate::runtime::cpu_count::{CPU_PERIOD_US, CpuCount};
 use crate::runtime::options::BoxOptions;
 use async_trait::async_trait;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
-use boxlite_shared::{ContainerDevice, ContainerResources};
+use boxlite_shared::{
+    ContainerDevice, ContainerInitRequest, ContainerResources, GuestBootstrapRequest,
+    GuestInitRequest,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Oldest guest release that honors `advanced.capabilities` on
 /// `Container.Init`. An earlier guest drops the field and starts the container
@@ -38,7 +40,14 @@ const MIN_PRIVILEGED_CONTAINER_GUEST_VERSION: crate::portal::interfaces::guest::
 /// with no `/dev/kvm` while the caller believes nesting was granted.
 const MIN_DEVICE_GUEST_VERSION: crate::portal::interfaces::guest::GuestVersion = (0, 9, 8);
 
-pub struct GuestInitTask;
+/// Bootstrap may start init, so fields introduced after its first release
+/// must be version-checked before sending the request.
+const FIRST_BOOTSTRAP_GUEST_VERSION: crate::portal::interfaces::guest::GuestVersion = (0, 15, 0);
+
+pub struct GuestInitTask {
+    pub auto_start: bool,
+    pub started: Arc<AtomicBool>,
+}
 
 struct GuestBootstrapConfig {
     guest: GuestInitConfig,
@@ -122,9 +131,10 @@ impl PipelineTask<InitCtx> for GuestInitTask {
             )
         };
 
-        let records = run_guest_init(guest_session.clone(), bootstrap)
+        let (started, records) = run_guest_init(guest_session.clone(), bootstrap, self.auto_start)
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+        self.started.store(started, Ordering::Relaxed);
 
         let mut ctx = ctx.lock().await;
         if !records {
@@ -167,39 +177,35 @@ fn unrecord(mounts: &mut [crate::volumes::ContainerMount]) {
     }
 }
 
-/// Initialize the guest and create the container (init is *not* run here).
-/// Returns whether the guest records the mounts of declared directories.
+/// Initialize the guest and create the container. On a guest that supports
+/// the combined RPC this may also start it.
+/// Returns whether it started and whether the guest records the mounts of
+/// declared directories.
 async fn run_guest_init(
     guest_session: GuestSession,
     mut bootstrap: GuestBootstrapConfig,
-) -> BoxliteResult<bool> {
-    // Step 1: Guest Init (volumes + network)
-    tracing::info!("Sending guest initialization request");
+    auto_start: bool,
+) -> BoxliteResult<(bool, bool)> {
     let mut guest_interface = guest_session.guest().await?;
-    if !bootstrap.container.advanced.capabilities.is_empty() {
-        guest_interface
-            .require_min_version(MIN_CAPABILITY_GUEST_VERSION)
-            .await?;
+    let advanced = &bootstrap.container.advanced;
+    let minimum = [
+        (!advanced.capabilities.is_empty()).then_some(MIN_CAPABILITY_GUEST_VERSION),
+        // Older guests silently retain hardened defaults in privileged mode.
+        advanced
+            .linux
+            .readonly_paths
+            .is_empty()
+            .then_some(MIN_PRIVILEGED_CONTAINER_GUEST_VERSION),
+        (!bootstrap.container.devices.is_empty()).then_some(MIN_DEVICE_GUEST_VERSION),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    if let Some(minimum) = minimum.filter(|&version| version > FIRST_BOOTSTRAP_GUEST_VERSION) {
+        guest_interface.require_min_version(minimum).await?;
     }
-    // An older guest's Container.Init doesn't understand
-    // readonly_paths/mount.options at all and would silently keep its own
-    // hardened defaults, so privileged mode needs a version gate the same way
-    // capability overrides do. (No masked_paths here: it never varies with
-    // `privileged` — see advanced_options.rs — so it carries no version
-    // requirement of its own.)
-    if bootstrap.container.advanced.linux.readonly_paths.is_empty() {
-        guest_interface
-            .require_min_version(MIN_PRIVILEGED_CONTAINER_GUEST_VERSION)
-            .await?;
-    }
-    if !bootstrap.container.devices.is_empty() {
-        guest_interface
-            .require_min_version(MIN_DEVICE_GUEST_VERSION)
-            .await?;
-    }
-    if requires_safe_volume_sub_path(&bootstrap.container.mounts) {
-        guest_interface.require_safe_volume_sub_path().await?;
-    }
+    let needs_safe_subpaths = requires_safe_volume_sub_path(&bootstrap.container.mounts);
+
     // The guest records the mounts of declared directories while it creates
     // the container, which is what lets an online removal select them.
     let recorded = |mount: &crate::volumes::ContainerMount| {
@@ -237,21 +243,39 @@ async fn run_guest_init(
             }
         }
     };
-    guest_interface.init(bootstrap.guest).await?;
+
+    let guest_init = GuestInitRequest::from(bootstrap.guest);
+    let container_init = ContainerInitRequest::from(bootstrap.container);
+    if let Some(started) = guest_interface
+        .bootstrap(GuestBootstrapRequest {
+            guest_init: Some(guest_init.clone()),
+            container_init: Some(container_init.clone()),
+            auto_start,
+        })
+        .await?
+    {
+        return Ok((started, records));
+    }
+
+    // Bootstrap supplies version and capabilities inline. On legacy guests,
+    // only the checks that apply to this request need Ping before either Init.
+    if let Some(minimum) = minimum.filter(|&version| version <= FIRST_BOOTSTRAP_GUEST_VERSION) {
+        guest_interface.require_min_version(minimum).await?;
+    }
+    if needs_safe_subpaths {
+        guest_interface.require_safe_volume_sub_path().await?;
+    }
+
+    guest_interface.init(guest_init).await?;
     tracing::info!("Guest initialized successfully");
 
-    // Step 2: create the container (rootfs + image config + user mounts). This
-    // does NOT run init — Container.Init only creates.
     tracing::info!("Sending container configuration to guest");
-    let mut container_interface = guest_session.container().await?;
-    let returned_id = container_interface.init(bootstrap.container).await?;
-    tracing::info!(container_id = %returned_id, "Container created");
-
-    // Running init is deliberately *not* done here. The container is created and
-    // left standing at the gate; the host runs it with `Container.Start` after a
-    // client has attached, so nothing it prints can be missed however fast it is.
-
-    Ok(records)
+    guest_session
+        .container()
+        .await?
+        .init(container_init)
+        .await?;
+    Ok((false, records))
 }
 
 /// The box limits the container reads in its cgroup, from the values the VM
@@ -368,6 +392,14 @@ mod tests {
 
     #[tonic::async_trait]
     impl boxlite_shared::Guest for VersionedGuest {
+        async fn bootstrap(
+            &self,
+            _: tonic::Request<GuestBootstrapRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::GuestBootstrapResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("legacy guest"))
+        }
+
         async fn init(
             &self,
             _: tonic::Request<boxlite_shared::GuestInitRequest>,
@@ -519,7 +551,7 @@ mod tests {
     async fn run_with_guest(
         guest: VersionedGuest,
         bootstrap: GuestBootstrapConfig,
-    ) -> (BoxliteResult<bool>, VersionedGuest) {
+    ) -> (BoxliteResult<(bool, bool)>, VersionedGuest) {
         let served = guest.clone();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -542,6 +574,7 @@ mod tests {
         let result = run_guest_init(
             crate::portal::GuestSession::new(boxlite_shared::BoxTransport::tcp(addr.port())),
             bootstrap,
+            false,
         )
         .await;
         (result, served)
@@ -550,14 +583,14 @@ mod tests {
     async fn run_with_guest_version(
         version: &'static str,
         safe_managed_volume_sub_path: bool,
-    ) -> (BoxliteResult<bool>, usize, usize) {
+    ) -> (BoxliteResult<()>, usize, usize) {
         let guest = guest_that(version, safe_managed_volume_sub_path);
         let (result, guest) = run_with_guest(guest, bootstrap_for_version_gate()).await;
         let calls = (
             *guest.guest_init_calls.lock().unwrap(),
             *guest.container_init_calls.lock().unwrap(),
         );
-        (result, calls.0, calls.1)
+        (result.map(|_| ()), calls.0, calls.1)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -596,7 +629,7 @@ mod tests {
             guest
         };
         let (result, served) = run_with_guest(silent(), creation).await;
-        assert!(!result.unwrap());
+        assert!(!result.unwrap().1);
         assert_eq!(
             (
                 *served.guest_init_calls.lock().unwrap(),

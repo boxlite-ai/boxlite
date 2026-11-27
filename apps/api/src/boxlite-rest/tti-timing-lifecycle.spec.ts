@@ -57,6 +57,7 @@ function boxHarness() {
     { waitForStarted } as never,
     { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(3) } as never,
     {} as never,
+    {} as never,
   )
   const res = Object.assign(new EventEmitter(), { statusCode: 201 })
   const create = () => controller.createBox(auth, dto, ctx, { res } as never)
@@ -143,7 +144,7 @@ describe.each([false, true])('TTI lifecycle (emitTiming throws: %s)', (emitThrow
   it('times the create wait and the completed HTTP response separately', async () => {
     const { create, waitForStarted, res } = boxHarness()
     await expect(create()).resolves.toEqual(boxToBoxResponse(started as never))
-    expect(waitForStarted).toHaveBeenCalledWith(boxId, organization.id, 30)
+    expect(waitForStarted).toHaveBeenCalledWith(boxId, organization.id, 30, undefined)
     expect(emit).toHaveBeenCalledTimes(1)
     jest.advanceTimersByTime(3)
     res.emit('finish')

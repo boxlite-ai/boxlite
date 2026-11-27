@@ -12,7 +12,10 @@ import { JwtStrategy } from '../auth/jwt.strategy'
 import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
 import { ImageCatalogService } from '../image/services/image-catalog.service'
 import { OrganizationMemberRole } from '../organization/enums/organization-member-role.enum'
-import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
+import {
+  APP_HOSTING_PERMISSIONS,
+  OrganizationResourcePermission,
+} from '../organization/enums/organization-resource-permission.enum'
 import { OrganizationService } from '../organization/services/organization.service'
 import { OrganizationUserService } from '../organization/services/organization-user.service'
 import { SystemRole } from '../user/enums/system-role.enum'
@@ -89,12 +92,17 @@ describe('Domain acquisition authorization', () => {
     const config = { get: (key: string) => (key === 'proxy.apiKey' ? 'domain-proxy-key' : 30) }
     const apiKeys = {
       getApiKeyByValue: async (token: string) => {
-        if (!['domain-write-key', 'domain-read-key', 'domain-expired-key', 'app-write-key'].includes(token))
+        if (
+          !['domain-write-key', 'domain-read-key', 'domain-expired-key', 'app-write-key', 'app-scoped-key'].includes(
+            token,
+          )
+        )
           throw new UnauthorizedException()
         return {
           organizationId,
           userId: 'owner',
           name: token,
+          cloudAppId: token === 'app-scoped-key' ? 'shop' : null,
           permissions: [
             token.startsWith('app-')
               ? OrganizationResourcePermission.WRITE_APPS
