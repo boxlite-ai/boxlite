@@ -25,6 +25,7 @@ import { Context } from '../../common/context/context'
 import { OrganizationService } from '../../organization/services/organization.service'
 import { CreateBoxDto } from '../dto/create-box.dto'
 import { Organization } from '../../organization/entities/organization.entity'
+import { Singleflight } from '../../common/utils/singleflight.util'
 import { SecretServerClient } from './secret-server-client'
 import { createServer } from 'node:http'
 import { AddressInfo } from 'node:net'
@@ -934,6 +935,7 @@ describe('BoxService inbound defaults', () => {
           organizationRepository,
           assertOrganizationIsNotSuspended: jest.fn(),
           configService: { get: () => undefined },
+          nestedVirtualizationSingleflight: new Singleflight(),
         })
         const { service, boxRepository } = makeCreateService({ organizationService })
         await expect(
@@ -955,6 +957,7 @@ describe('BoxService inbound defaults', () => {
           organizationRepository,
           assertOrganizationIsNotSuspended: jest.fn(),
           configService: { get: () => undefined },
+          nestedVirtualizationSingleflight: new Singleflight(),
         })
         const { service, boxRepository, warmPoolService } = makeCreateService({
           organizationService,
