@@ -69,7 +69,6 @@ impl BoxMetricsStorage {
     }
 
     /// Set guest boot duration (called once after guest is ready).
-    #[allow(dead_code)] // API designed but not yet wired up
     pub(crate) fn set_guest_boot_duration(&mut self, duration_ms: u128) {
         self.guest_boot_duration_ms = Some(duration_ms);
     }
@@ -158,7 +157,7 @@ pub struct BoxMetrics {
     pub bytes_received_total: u64,
     /// Total time from create() call to LiteBox ready (milliseconds)
     pub total_create_duration_ms: Option<u128>,
-    /// Time from box subprocess spawn to guest agent ready (milliseconds)
+    /// Guest connection duration during a cold boot (milliseconds), absent on reattach.
     pub guest_boot_duration_ms: Option<u128>,
     /// CPU usage percent (0.0-100.0)
     pub cpu_percent: Option<f32>,
@@ -260,10 +259,9 @@ impl BoxMetrics {
         self.total_create_duration_ms
     }
 
-    /// Time from box subprocess spawn to guest agent ready (milliseconds).
+    /// Guest connection duration during a cold boot (milliseconds).
     ///
-    /// Measures guest boot time only (excludes image preparation).
-    /// Returns None if guest not yet ready.
+    /// Returns None if the guest is not yet ready or the box was reattached.
     pub fn guest_boot_duration_ms(&self) -> Option<u128> {
         self.guest_boot_duration_ms
     }
