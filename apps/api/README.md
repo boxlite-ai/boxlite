@@ -124,9 +124,12 @@ JWT identity setup, rate limiting, and Redis transport use test doubles.
 
 ## Organization suspension
 
-Organization access caches organization records as JSON for 10 seconds. On cache reads,
-`suspendedUntil` is restored to a `Date` so temporary suspensions are enforced until their
-deadline on both cached and database reads. A null deadline keeps a suspension indefinite.
+Organization access caches organization records as JSON for 60 seconds. Suspension,
+unsuspension, email-verification unsuspension, and deletion invalidate the entry after their
+transactions commit. Cache backfills carry a Redis generation: an in-flight query that started
+before invalidation cannot write its old result back afterward. On cache reads, organization
+timestamps are restored to `Date` values, including `suspendedUntil`; a null deadline keeps a
+suspension indefinite. Failed invalidation falls back to the 60-second TTL.
 
 `OrganizationAccessCache` backs the HTTP guards and the WebSocket attach path with the
 same `organization:<id>` and `organization-user:<id>:<userId>` keys, JSON shapes and TTLs,
@@ -1943,6 +1946,14 @@ deadline that destroys the runner request, after which the handshake's normal er
 path closes the client socket. A fresh runner connection keeps the 120-second
 client-facing deadline and its `504 Gateway Timeout`. Established WebSockets have no
 deadline, and proxying does not retry non-idempotent POSTs.
+
+Proxy execution starts its initial Redis activity write without awaiting it. A valid request
+counts as activity even if runner forwarding later fails, and activity failure is logged without
+changing the exec response; there is no retry. The write still uses the same throttle and
+10-second PostgreSQL batch flush. AutoResume and runner readiness remain awaited. AutoStop
+rechecks activity under the Box state lock and, if the first read is stale, waits 30ms before a
+second read. This debounce reduces the chance of stopping during an unobserved asynchronous
+write but is not a strict barrier: Redis failure or process exit can still lose activity.
 
 ### Redis Box creation quota POC
 

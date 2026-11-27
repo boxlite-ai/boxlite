@@ -26,6 +26,7 @@ import { OrganizationService } from '../../organization/services/organization.se
 import { Singleflight } from '../../common/utils/singleflight.util'
 import { CreateBoxDto } from '../dto/create-box.dto'
 import { Organization } from '../../organization/entities/organization.entity'
+import { Singleflight } from '../../common/utils/singleflight.util'
 import { SecretServerClient } from './secret-server-client'
 import { billingAdmission } from './billing-admission'
 import { InsufficientBalanceError } from '../errors/insufficient-balance.error'

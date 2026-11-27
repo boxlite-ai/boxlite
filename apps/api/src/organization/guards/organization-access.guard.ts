@@ -19,6 +19,7 @@ import { OrganizationAccessCache } from '../services/organization-access-cache.s
 export class OrganizationAccessGuard implements CanActivate {
   protected readonly logger = new Logger(OrganizationAccessGuard.name)
   @InjectRedis() private readonly redis: Redis
+  private accessCache?: OrganizationAccessCache
 
   constructor(
     private readonly organizationService: OrganizationService,
@@ -140,4 +141,15 @@ export class OrganizationAccessGuard implements CanActivate {
       return null
     }
   }
+
+  private async getCachedOrganizationUser(organizationId: string, userId: string): Promise<OrganizationUser | null> {
+    try {
+      this.accessCache ??= new OrganizationAccessCache(this.redis)
+      return await this.accessCache.getOrganizationUser(organizationId, userId, () =>
+        this.organizationUserService.findOne(organizationId, userId),
+      )
+    } catch (ex) {
+      this.logger.error('Error getting cached organization user:', ex)
+      return null
+    }
 }

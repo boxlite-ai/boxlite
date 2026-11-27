@@ -136,7 +136,7 @@ describe('attach audit over real WebSocket connections', () => {
         findOneByIdOrName: async () => ({ id: 'canonical-box', runnerId: 'runner' }),
         updateLastActivityAt: async () => undefined,
       } as never,
-      { findOne: async () => runnerConfig } as never,
+      { findProxyTarget: async () => runnerConfig } as never,
       {} as never,
       { verifyToken: async () => ({ sub: 'jwt-user' }) } as never,
       {

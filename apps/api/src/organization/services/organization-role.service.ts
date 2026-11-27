@@ -124,6 +124,7 @@ export class OrganizationRoleService {
         { id: roleId, organizationId },
         { id: roleId, isGlobal: true },
       ],
+      relations: { users: true },
     })
 
     if (!role) {
