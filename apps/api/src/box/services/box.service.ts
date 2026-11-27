@@ -138,6 +138,7 @@ const PREVIEW_ACTIVITY_TIMEOUT_MS = 1500
 export type BoxCreationOptions = {
   onStarted?: () => void
   maxCreatedBoxes?: number
+  maxCreatedBoxesPromise?: Promise<number | undefined>
   /** Authenticated creator, supplied by the caller rather than the request DTO. */
   createdBy?: string
   /** Internal transactional admission/ownership; never accepted from a public DTO. */
@@ -330,17 +331,30 @@ export class BoxService {
     ctx: Context,
     options: BoxCreationOptions = {},
   ): Promise<BoxDto> {
-    // Authentication caches organizations; admission must use the current policy.
-    const nestedVirtualizationEnabled = await this.organizationService.isNestedVirtualizationEnabled(organization.id)
+    const admissionPromise = Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
+    const nestedPromise = this.organizationService.isNestedVirtualizationEnabled(organization.id)
+    const regionPromise = this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
+    const limitsPromise = this.organizationBoxLimits.resolve(organization)
+    const [admission, nested, regionResult, limitsResult] = await Promise.allSettled([
+      admissionPromise,
+      nestedPromise,
+      regionPromise,
+      limitsPromise,
+    ])
+
+    if (admission.status === 'rejected') throw admission.reason
+    const maxCreatedBoxes = admission.value
+    if (nested.status === 'rejected') throw nested.reason
     organization = Object.assign(Object.create(Object.getPrototypeOf(organization)) as Organization, organization, {
-      nestedVirtualizationEnabled,
+      nestedVirtualizationEnabled: nested.value,
     })
     validateSecrets(createBoxDto.secrets)
     const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
     if (hasDisabledOutboundRules(outboundEnabled ? 'enabled' : 'disabled', createBoxDto.outboundAllowNet)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
     }
-    const region = await this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
+    if (regionResult.status === 'rejected') throw regionResult.reason
+    const region = regionResult.value
 
     try {
       const boxClass = this.getValidatedOrDefaultClass(createBoxDto.class)
@@ -352,8 +366,8 @@ export class BoxService {
       const gpu = createBoxDto.gpu ?? DEFAULT_BOX_GPU
       // Reject over-limit requests at the boundary (the "security option"
       // per-box ceilings) rather than persisting out-of-range values.
-      const limits = await this.organizationBoxLimits.resolve(organization)
-      assertWithinPerBoxLimits(cpu, mem, disk, limits)
+      if (limitsResult.status === 'rejected') throw limitsResult.reason
+      assertWithinPerBoxLimits(cpu, mem, disk, limitsResult.value)
       this.organizationService.assertOrganizationIsNotSuspended(organization)
 
       // Admission decides whether this organization may boot from this image at
@@ -528,8 +542,8 @@ export class BoxService {
         coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
         const insert = () =>
           options.onPersist
-            ? this.boxRepository.insert(box, options.maxCreatedBoxes, options.onPersist)
-            : this.boxRepository.insert(box, options.maxCreatedBoxes)
+            ? this.boxRepository.insert(box, maxCreatedBoxes, options.onPersist)
+            : this.boxRepository.insert(box, maxCreatedBoxes)
         return createBoxDto.name
           ? insert()
           : persistWithGeneratedBoxName(box.id, (name) => {
@@ -931,6 +945,7 @@ export class BoxService {
     organizationId?: string,
     returnDestroyed?: boolean,
     lockTimeoutMs?: number,
+    useCache = true,
   ): Promise<Box> {
     const stateFilter = returnDestroyed ? {} : { state: Not(BoxState.DESTROYED) }
     const organizationFilter = organizationId ? { organizationId } : {}
@@ -943,10 +958,12 @@ export class BoxService {
         ...organizationFilter,
         ...stateFilter,
       },
-      cache: {
-        id: boxLookupCacheKeyById({ organizationId, returnDestroyed, id: boxIdOrName }),
-        milliseconds: BOX_LOOKUP_CACHE_TTL_MS,
-      },
+      cache: useCache
+        ? {
+            id: boxLookupCacheKeyById({ organizationId, returnDestroyed, id: boxIdOrName }),
+            milliseconds: BOX_LOOKUP_CACHE_TTL_MS,
+          }
+        : undefined,
     })
 
     if (!box) {
@@ -957,10 +974,12 @@ export class BoxService {
           ...organizationFilter,
           ...stateFilter,
         },
-        cache: {
-          id: boxLookupCacheKeyByName({ organizationId, returnDestroyed, boxName: boxIdOrName }),
-          milliseconds: BOX_LOOKUP_CACHE_TTL_MS,
-        },
+        cache: useCache
+          ? {
+              id: boxLookupCacheKeyByName({ organizationId, returnDestroyed, boxName: boxIdOrName }),
+              milliseconds: BOX_LOOKUP_CACHE_TTL_MS,
+            }
+          : undefined,
       })
     }
 
@@ -1099,10 +1118,10 @@ export class BoxService {
     ctx: Context,
     lookup: 'id' | 'id-or-name' = 'id-or-name',
   ): Promise<Box> {
-    const selected = await this.lifecycleBox(boxIdOrName, organizationId, lookup)
-    const { box, checkpointState } = await this.boxRepository.findWithCheckpointState(
-      selected.id,
-      selected.organizationId,
+    const { box, checkpointState } = await this.boxRepository.findWithCheckpointStateForLifecycle(
+      boxIdOrName,
+      organizationId,
+      lookup,
     )
 
     const waitingFilestoreRestart =
@@ -1189,9 +1208,13 @@ export class BoxService {
    * states are returned unchanged so the caller can wait and retry. Unexpected
    * database errors propagate; AutoResume must never proxy before readiness.
    */
+  assertOrganizationIsNotSuspended(organization: Organization): void {
+    this.organizationService.assertOrganizationIsNotSuspended(organization)
+  }
+
   @WithInstrumentation('box.proxy_start')
   async ensureStartedForProxy(boxIdOrName: string, organization: Organization, admit?: ProxyAdmission): Promise<Box> {
-    this.organizationService.assertOrganizationIsNotSuspended(organization)
+    this.assertOrganizationIsNotSuspended(organization)
     const box = await this.findOneByIdOrName(boxIdOrName, organization.id)
 
     // Check the freshly read state inside the caller's lifecycle lock.
@@ -1583,10 +1606,14 @@ export class BoxService {
     recoverable = false,
     errorReason?: string,
     reportedImage?: ReportedImage,
+    snapshot?: Box,
   ): Promise<void> {
-    const box = await this.boxRepository.findOne({
-      where: { id: boxId },
-    })
+    if (snapshot && snapshot.id !== boxId) throw new NotFoundException(`Box with ID ${boxId} not found`)
+    const box =
+      snapshot ??
+      (await this.boxRepository.findOne({
+        where: { id: boxId },
+      }))
 
     if (!box) {
       throw new NotFoundException(`Box with ID ${boxId} not found`)
