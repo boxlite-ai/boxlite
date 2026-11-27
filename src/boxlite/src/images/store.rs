@@ -274,6 +274,14 @@ impl RegistryClientCache {
     }
 }
 
+struct VerifiedCachedImage {
+    manifest: ImageManifest,
+    /// This index entry must exist for restarts pinned to the build.
+    digest_ref: String,
+}
+
+type RegistryClientCell = Arc<OnceCell<Arc<oci_client::Client>>>;
+
 impl ImageStoreInner {
     fn new(images_dir: PathBuf, db: Database) -> BoxliteResult<Self> {
         let storage = Arc::new(ImageStorage::new(images_dir)?);
@@ -565,6 +573,7 @@ impl ImageStore {
     /// what changed. The cache stands in only for a registry that did not
     /// answer — see [`RegistryPullError`] — never for one that said the image
     /// is gone or not this caller's to read.
+    #[allow(dead_code)]
     pub async fn refresh(&self, image_ref: &str) -> BoxliteResult<ImageManifest> {
         self.resolve(image_ref, CacheUse::Fallback).await
     }
@@ -1313,8 +1322,8 @@ impl ImageStore {
     /// entry keeps the build this host first cached for it, as it always has,
     /// because a box made before builds were recorded restarts by reading it,
     /// and moving it to follow the tag would pair a newer build's config with
-    /// that box's disk. A new disk never reads it — a refresh hands its answer
-    /// straight back — so nothing needs it to move.
+    /// that box's disk. New disks also use this cached entry by default; an
+    /// explicit refresh returns the registry's current build without moving it.
     async fn record_in_index(
         &self,
         reference: &Reference,

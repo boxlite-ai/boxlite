@@ -603,6 +603,58 @@ mod plan_tests {
     }
 
     #[test]
+    fn guest_connect_duration_is_reported_as_guest_boot_duration() {
+        use crate::pipeline::{StageMetrics, TaskMetrics};
+
+        let pipeline = PipelineMetrics {
+            total_duration_ms: 100,
+            stages: vec![StageMetrics {
+                index: 0,
+                execution: ExecutionMode::Sequential,
+                duration_ms: 40,
+                tasks: vec![TaskMetrics {
+                    name: "guest_connect".into(),
+                    duration_ms: 37,
+                }],
+            }],
+        };
+        assert_eq!(
+            box_metrics_from_pipeline(&pipeline).guest_boot_duration_ms,
+            Some(37)
+        );
+    }
+
+    #[test]
+    fn running_box_reattach_does_not_report_guest_boot_duration() {
+        use crate::pipeline::{StageMetrics, TaskMetrics};
+
+        let stages = plan_shape(BoxStatus::Running)
+            .into_iter()
+            .enumerate()
+            .map(|(index, (execution, names))| StageMetrics {
+                index,
+                execution,
+                duration_ms: 0,
+                tasks: names
+                    .into_iter()
+                    .map(|name| TaskMetrics {
+                        name,
+                        duration_ms: 0,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let pipeline = PipelineMetrics {
+            total_duration_ms: 0,
+            stages,
+        };
+        assert_eq!(
+            box_metrics_from_pipeline(&pipeline).guest_boot_duration_ms,
+            None
+        );
+    }
+
+    #[test]
     fn configured_box_prepares_boot_assets_before_vmm_spawn() {
         assert_eq!(plan_shape(BoxStatus::Configured), boot_pipeline_shape());
     }
