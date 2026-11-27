@@ -49,14 +49,19 @@ func NewService(cfg *PollerServiceConfig) (*Service, error) {
 	}, nil
 }
 
-// Start begins the job polling loop
-func (s *Service) Start(ctx context.Context) {
-	ids, err := s.listStartupJobs(ctx)
+// Start runs until intake closes. The process context keeps admitted work and
+// the last mutating poll alive while the runner drains.
+func (s *Service) Start(ctx, intake context.Context) {
+	defer s.log.InfoContext(ctx, "Job poller stopped")
+	if intake.Err() != nil {
+		return
+	}
+	ids, err := s.listStartupJobs(intake)
 	if err != nil {
 		return
 	}
 	for _, id := range ids {
-		job, err := readStartup(ctx, s.log, func(attempt context.Context) (*apiclient.Job, *http.Response, error) {
+		job, err := readStartup(intake, s.log, func(attempt context.Context) (*apiclient.Job, *http.Response, error) {
 			job, response, err := s.client.JobsAPI.GetJob(attempt, id).Execute()
 			if response != nil && response.StatusCode == http.StatusNotFound {
 				return nil, response, nil
@@ -66,7 +71,7 @@ func (s *Service) Start(ctx context.Context) {
 			}
 			return job, response, err
 		})
-		if err != nil {
+		if err != nil || intake.Err() != nil {
 			return
 		}
 		if job != nil && job.Status == apiclient.JOBSTATUS_IN_PROGRESS {
@@ -75,29 +80,29 @@ func (s *Service) Start(ctx context.Context) {
 	}
 
 	s.log.InfoContext(ctx, "Starting job poller")
-
-	for {
-		select {
-		case <-ctx.Done():
-			s.log.InfoContext(ctx, "Job poller stopped")
-			return
-		default:
-			// Poll for jobs
-			jobs, err := s.pollJobs(ctx)
+	for intake.Err() == nil {
+		jobs, err := s.pollJobs(ctx)
+		// Receiving the response orders the API's claim before our exit. A batch
+		// returned after intake closed belongs to the next runner's startup scan.
+		if intake.Err() != nil {
 			if err != nil {
-				s.log.ErrorContext(ctx, "Failed to poll jobs", "error", err)
-				// Wait a bit before retrying on error
-				time.Sleep(5 * time.Second)
-				continue
+				s.log.WarnContext(ctx, "Final job poll failed during shutdown", "error", err)
 			}
-
-			// Process jobs
-			if len(jobs) > 0 {
-				s.log.DebugContext(ctx, "Received jobs", "count", len(jobs))
-				for _, job := range jobs {
-					// Execute job in goroutine for parallel processing
-					go s.executor.Execute(ctx, &job)
-				}
+			return
+		}
+		if err != nil {
+			s.log.ErrorContext(ctx, "Failed to poll jobs", "error", err)
+			select {
+			case <-intake.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
+			continue
+		}
+		if len(jobs) > 0 {
+			s.log.DebugContext(ctx, "Received jobs", "count", len(jobs))
+			for _, job := range jobs {
+				go s.executor.Execute(ctx, &job)
 			}
 		}
 	}

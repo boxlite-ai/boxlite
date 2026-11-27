@@ -78,7 +78,7 @@ func TestStartupRecoveryReadFailures(t *testing.T) {
 			if len(tc.replies) == 0 {
 				cancel()
 			}
-			service.Start(ctx)
+			service.Start(ctx, ctx)
 			server.Close()
 			if got := int(count.Load()); got != len(tc.replies) {
 				t.Errorf("received %d requests, want %d", got, len(tc.replies))

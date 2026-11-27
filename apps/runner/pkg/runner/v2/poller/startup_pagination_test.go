@@ -137,7 +137,7 @@ func TestStartupRecoveryListsAllJobs(t *testing.T) {
 			stopped := make(chan struct{})
 			go func() {
 				defer close(stopped)
-				service.Start(ctx)
+				service.Start(ctx, ctx)
 			}()
 			defer func() { cancel(); <-stopped }()
 
