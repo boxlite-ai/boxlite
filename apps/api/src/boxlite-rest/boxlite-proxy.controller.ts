@@ -28,7 +28,7 @@ import {
   Header,
 } from '@nestjs/common'
 import { ApiTags, ApiBearerAuth, ApiExcludeController } from '@nestjs/swagger'
-import { createProxyMiddleware, fixRequestBody } from 'http-proxy-middleware'
+import { createProxyMiddleware, errorResponsePlugin, fixRequestBody } from 'http-proxy-middleware'
 import { Request, Response, NextFunction } from 'express'
 import type { IncomingMessage } from 'node:http'
 import { context } from '@opentelemetry/api'
@@ -130,6 +130,7 @@ export class BoxliteProxyController {
   private readonly proxyTimings = new WeakMap<Request, { upstream: TimedOperation; ttfb: TimedOperation }>()
 
   private readonly runnerProxy = createProxyMiddleware<RunnerProxyRequest, Response>({
+    plugins: [errorResponsePlugin],
     secure: false,
     changeOrigin: true,
     autoRewrite: true,
