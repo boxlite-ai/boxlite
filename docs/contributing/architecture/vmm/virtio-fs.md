@@ -386,33 +386,32 @@ the registry unchanged too.
 | --- | --- |
 | Session | Device tag; whether `FUSE_INIT` completed, the negotiated options and the protocol version |
 | Exports | Root number, visible inode number, name, read-only flag and the backend's two allocators |
-| Mounts | Per export, the mount IDs its nodes with a path use and where each mount point sits relative to the export root |
 | Nodes | Number, visible inode number, lookups, backend number, path below the export or `Invalid`, host device and inode, and an optional file-system handle for a valid path |
 | Handles | Number, node, backend number, POSIX open flags and whether it is a directory handle |
-| Allocators and identities | The three aggregate allocators and the identity entries of the nodes with a path |
+| Allocators | The three aggregate allocators (`next_node`, `next_identity`, `next_handle`) |
 
-Host descriptors, directory contents, read offsets and host paths are not part
-of the state; each file is reopened from the directory the caller supplies. The
-tables are listed under the two aggregate locks, and paths, file handles and
-`/proc/self/mountinfo` are read only after the locks are released.
+Host descriptors, directory contents, read offsets, mount tables and host paths
+are not part of the state; each file is reopened from the directory the caller
+supplies, and the reopened descriptor's current `statx` identity `(dev, ino,
+mnt_id)` repopulates both the backend and aggregate identity tables directly.
+The tables are listed under the two aggregate locks, and paths and file handles
+are read only after the locks are released.
 
 A save returns `SnapshotError::Refused` with the affected object and reason
 under these conditions:
 
 - The device has not been frozen.
 - An export is `Preparing` or `Detaching`.
-- The mount table cannot be read or parsed, or it omits a live node's mount.
-- Two mounts in one export resolve to the same path.
 - A live node belongs to an export that has been unmounted.
-- A mount of the export's nodes is neither below the export root nor above it, so the mount table disagrees with the nodes.
 - The host path of an export root cannot be read, so no node path can be made relative to it.
 
-If `/proc/self/fd` cannot supply a node's path, the path ends in ` (deleted)`,
-or it lies outside the export, the save records `NodeLocation::Invalid` and
-omits the file-system handle, the identity entry and the mount. It preserves
-every other node field and any open guest handles. This needs no extra `stat`
-or file probe. One warning names the node and its export, and the save
-continues.
+If `/proc/self/fd` cannot supply a node's path or the path lies outside the
+export, the save records `NodeLocation::Invalid` and omits the file-system
+handle. When the final path component ends in ` (deleted)`, the backend probes
+that relative path once to distinguish the kernel's procfs deletion marker from
+a live file whose name ends in ` (deleted)`. It preserves every other node
+field and any open guest handles, logs one warning naming the node and its
+export, and continues.
 
 If `name_to_handle_at` fails for a node with a valid path, including an export
 root, the save omits its file-system handle and restore checks only device and
@@ -420,36 +419,44 @@ inode. `EOPNOTSUPP` and `ENOSYS` are silent. Any other error produces one
 warning with the node number, export name and errno.
 
 `Fs::restore_state` succeeds only on an inactive device built without exports.
+While restoring, it freezes the previous empty aggregate so concurrent control
+calls fail with `EBUSY` instead of registering into an aggregate about to be
+replaced; a failed restore restores the previous freeze state. `Fs::reset`
+clears the freeze flag together with the session so a reset cycle never leaves
+mount mutations permanently blocked.
+
 `RestoreContext` carries one directory per export, keyed by export name. The
 reader treats the payload as untrusted: format, version, device tag and
 protocol version must match, a payload above the limits is refused before
-decoding, trailing bytes are refused, and the decoded tables must agree with
-each other before one file is reopened. The limits are 64 MiB of payload,
-65,536 exports and mounts, 1,048,576 nodes, handles and identities, 4096 bytes
-per path and 128 bytes per file handle, the kernel's `MAX_HANDLE_SZ`. The
-writer runs the same checks, so a save never produces a state this build
-would refuse. A new aggregate is then built beside the old one:
+decoding, collection/path/handle bounds are enforced while deserializing,
+trailing bytes are refused, and the decoded tables must agree with each other
+(including rejecting reserved root identities and active nodes/handles on an
+uninitialized session) before one file is reopened. The limits are 64 MiB of
+payload, 65,536 exports, 1,048,576 nodes and handles, 4096 bytes per path and
+128 bytes per file handle, the kernel's `MAX_HANDLE_SZ`. The writer runs the
+same checks, so a save never produces a state this build would refuse. A new
+aggregate is then built beside the old one:
 
 1. Match the supplied directories to all saved exports by count, name and
    read-only flag. Each directory must be usable and its root node present.
    Verify each root's device, inode and any saved file-system handle.
-2. Reopen the saved mount points and use `statx` to obtain their current mount
-   IDs. If a mount point cannot be opened, keep its saved ID and log one warning.
-3. Reopen each non-root node beneath its export one component at a time with
-   `O_PATH | O_NOFOLLOW`. Compare its device and inode. If the snapshot has a
-   file-system handle, obtain it again and compare it without the mount ID.
-   Device and inode alone cannot detect a reused inode number. An `Invalid`
-   location, reopen failure, identity mismatch, unavailable saved handle or
-   backend registration failure makes just this node stale. Keep its number,
-   identity and lookup count, omit it from `local_ids`, and log one warning
-   naming the node and the reason.
-4. Reopen handles with their saved access mode and `O_APPEND`, stripping
-   `O_CREAT`, `O_EXCL` and `O_TRUNC`. A handle on a stale node, or one that
-   cannot reopen on a live node, stays under its saved number as stale and
-   counts toward the node's open count.
-5. Rebuild identity keys with the remapped mount IDs, restore every allocator
-   to its saved value, and install the handshake result. A device saved before
-   `FUSE_INIT` waits for the guest's handshake.
+2. Reopen each non-root node beneath its export in one `openat2` call with
+   `O_PATH | O_NOFOLLOW` and `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, keeping
+   the entire walk confined even across concurrent host directory renames.
+   Compare its device and inode. If the snapshot has a file-system handle,
+   obtain it again and compare it without the mount ID. Device and inode alone
+   cannot detect a reused inode number. An `Invalid` location, reopen failure,
+   identity mismatch, unavailable saved handle or backend registration failure
+   makes just this node stale. Keep its number, identity and lookup count, omit
+   it from `local_ids`, and log one warning naming the node and the reason.
+   For live nodes, record the reopened object's actual `(dev, ino, mnt_id)` in
+   both the backend and aggregate identity maps.
+3. Reopen handles with their saved access mode and `O_APPEND`, stripping
+   `O_CREAT`, `O_EXCL` and `O_TRUNC`. A handle on a stale node, a writable
+   handle on a read-only export, or one that cannot reopen on a live node stays
+   under its saved number as stale and counts toward the node's open count.
+4. Restore every allocator to its saved value and install the handshake result.
+   A device saved before `FUSE_INIT` waits for the guest's handshake.
 
 The device publishes the new aggregate only after decoding succeeds and every
 export and root passes validation. A failure at that level leaves the device
@@ -463,17 +470,15 @@ handle. Cleanup of a stale object requires no backend call and logs no error.
 A fresh lookup under a live parent gives a replacement file a new node number
 or returns `ENOENT` if the name was deleted.
 
-A later save records a stale node as `Invalid` without a file-system handle,
-an identity entry or a mount. It keeps the guest inode number and the lookup
-count so open guest handles still refer to it. For a stale handle on a live
-node, the next save preserves its open flags and the next restore retries the
-open, making the same handle number usable again on success.
+A later save records a stale node as `Invalid` without a file-system handle. It
+keeps the guest inode number and the lookup count so open guest handles still
+refer to it. For a stale handle on a live node, the next save preserves its
+open flags and the next restore retries the open, making the same handle number
+usable again on success.
 
-Three test-only seams keep the suite free of mount privileges and host file
-system quirks. The first is compiled only in test builds; the other two exist
-only in test binaries:
+Two test-only interposers in test binaries keep the suite free of mount
+privileges and host file system quirks:
 
-- `mounts::replace_mountinfo` substitutes the mount table.
 - The `statx` interposer in the Linux backend tests assigns mount IDs by path.
 - The `name_to_handle_at` interposer in the snapshot tests answers like a file
   system without handles, or like a failing host call.

@@ -29,7 +29,6 @@ use super::super::filesystem::{
 };
 use super::super::multikey::MultikeyBTreeMap;
 use super::super::state::{FileHandle, MAX_HANDLE_BYTES, NodeLocation};
-use super::mounts;
 
 use caps::{CapSet, Capability};
 
@@ -181,24 +180,47 @@ fn fd_path(proc_self_fd: &File, file: &File) -> io::Result<Vec<u8>> {
     Ok(path)
 }
 
+/// The components of `path` below `prefix`, or `None` when `path` lies elsewhere.
+/// Both are absolute, resolved paths. An equal path yields no components.
+fn path_beneath(prefix: &[u8], path: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if path == prefix {
+        return Some(Vec::new());
+    }
+    let root = prefix.strip_suffix(b"/").unwrap_or(prefix);
+    let rest = path.strip_prefix(root)?.strip_prefix(b"/")?;
+    (!rest.is_empty()).then(|| {
+        rest.split(|byte| *byte == b'/')
+            .map(<[u8]>::to_vec)
+            .collect()
+    })
+}
+
 /// The file handle of the `O_PATH` descriptor `file`, or `None` on a file
 /// system that does not provide one. Every other failure is reported.
 pub(crate) fn file_handle(file: &File) -> io::Result<Option<FileHandle>> {
-    // The kernel returns no more than MAX_HANDLE_SZ bytes, so one call that
-    // offers them all answers with the handle's type and its real length.
-    let mut buffer = [0_u8; mem::size_of::<libc::file_handle>() + MAX_HANDLE_BYTES];
-    // SAFETY: the buffer is zeroed and holds the header followed by MAX_HANDLE_BYTES.
-    let handle = buffer.as_mut_ptr().cast::<libc::file_handle>();
-    // SAFETY: handle points into the writable buffer.
-    unsafe { (*handle).handle_bytes = MAX_HANDLE_BYTES as libc::c_uint };
+    // Keeping the kernel header and payload in one `repr(C)` struct gives the
+    // header its native alignment instead of casting from a byte array.
+    #[repr(C)]
+    struct FileHandleBuffer {
+        header: libc::file_handle,
+        bytes: [u8; MAX_HANDLE_BYTES],
+    }
+    let mut buffer = FileHandleBuffer {
+        header: libc::file_handle {
+            handle_bytes: MAX_HANDLE_BYTES as libc::c_uint,
+            handle_type: 0,
+            f_handle: [],
+        },
+        bytes: [0_u8; MAX_HANDLE_BYTES],
+    };
     let mut mount_id: libc::c_int = 0;
     // SAFETY: the empty path addresses the owned descriptor; the header, the
-    // payload and the mount ID stay alive for the call.
+    // trailing bytes buffer and the mount ID stay alive for the call.
     let result = unsafe {
         libc::name_to_handle_at(
             file.as_raw_fd(),
             c"".as_ptr(),
-            handle,
+            &mut buffer.header,
             &mut mount_id,
             libc::AT_EMPTY_PATH,
         )
@@ -211,16 +233,13 @@ pub(crate) fn file_handle(file: &File) -> io::Result<Option<FileHandle>> {
         }
         Err(error) => return Err(error),
     }
-    // SAFETY: the call succeeded and filled the handle_bytes bytes after the header.
-    let (handle_type, bytes) = unsafe {
-        (
-            (*handle).handle_type,
-            std::slice::from_raw_parts(handle.add(1).cast::<u8>(), (*handle).handle_bytes as usize),
-        )
-    };
+    let len = buffer.header.handle_bytes as usize;
+    if len > MAX_HANDLE_BYTES {
+        return Err(errno(libc::EIO));
+    }
     Ok(Some(FileHandle {
-        handle_type,
-        handle: bytes.to_vec(),
+        handle_type: buffer.header.handle_type,
+        handle: buffer.bytes[..len].to_vec(),
     }))
 }
 
@@ -248,11 +267,6 @@ impl InodeAltKey {
     /// The identity as a snapshot records it: `(dev, ino, mnt_id)`.
     pub(crate) fn parts(&self) -> (u64, u64, u64) {
         (self.dev, self.ino, self.mnt_id)
-    }
-
-    /// The identity of a file that now sits on mount `mnt_id`.
-    pub(crate) fn from_parts(dev: u64, ino: u64, mnt_id: u64) -> Self {
-        Self { ino, dev, mnt_id }
     }
 }
 
@@ -515,8 +529,8 @@ impl PassthroughFs {
             .ok_or_else(|| errno(libc::EBADF))?;
         let path = fd_path(&self.proc_self_fd, &data.file)
             .ok()
-            .filter(|path| !path.ends_with(b" (deleted)"))
-            .and_then(|path| mounts::beneath(root_path, &path));
+            .and_then(|path| path_beneath(root_path, &path))
+            .filter(|components| !self.looks_deleted(components, &data));
         let (location, handle) = match path {
             Some(path) => (NodeLocation::Path(path), file_handle(&data.file)),
             None => (NodeLocation::Invalid, Ok(None)),
@@ -526,6 +540,25 @@ impl PassthroughFs {
             key: data.identity.parts(),
             handle,
         })
+    }
+
+    /// Distinguishes the kernel's ` (deleted)` procfs marker from a live host
+    /// file whose real name ends with ` (deleted)`. Only probes when the final
+    /// component carries that suffix.
+    fn looks_deleted(&self, components: &[Vec<u8>], data: &InodeData) -> bool {
+        let Some(last) = components.last() else {
+            return false;
+        };
+        if !last.ends_with(b" (deleted)") {
+            return false;
+        }
+        let Ok(reopened) = self.open_beneath(components) else {
+            return true;
+        };
+        let Ok(key) = InodeAltKey::of(&reopened) else {
+            return true;
+        };
+        key != data.identity
     }
 
     /// Where this process sees the export root.
@@ -549,30 +582,45 @@ impl PassthroughFs {
         (state.next_inode, state.next_handle)
     }
 
-    /// The mount ID of the directory at `path` below the export root. An
-    /// empty path is the export root itself.
-    pub(crate) fn mount_id_at(&self, path: &[Vec<u8>]) -> io::Result<u64> {
-        if path.is_empty() {
-            return Ok(self.root_key.parts().2);
-        }
-        Ok(statx(&self.open_beneath(path)?)?.1)
-    }
-
-    /// Opens `path` below the export root one component at a time. No
-    /// component is followed through a symlink, so the walk stays confined.
+    /// Opens `path` strictly below the export root in one `openat2` call with
+    /// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. The kernel confines the entire
+    /// walk to `self.root` even if the host renames an intermediate directory
+    /// concurrently, while `O_PATH | O_NOFOLLOW` still opens a trailing symlink.
     pub(crate) fn open_beneath(&self, path: &[Vec<u8>]) -> io::Result<File> {
-        let mut current: Option<File> = None;
-        for bytes in path {
-            let parent = current.as_ref().unwrap_or(&self.root.file);
-            let name = CString::new(bytes.as_slice()).map_err(|_| errno(libc::EINVAL))?;
-            current = Some(openat(
-                parent.as_raw_fd(),
-                &name,
-                libc::O_PATH | libc::O_NOFOLLOW,
-                0,
-            )?);
+        if path.is_empty() {
+            return Err(errno(libc::EINVAL));
         }
-        current.ok_or_else(|| errno(libc::EINVAL))
+        let mut joined = Vec::new();
+        for (index, bytes) in path.iter().enumerate() {
+            if bytes.is_empty() || bytes.contains(&b'/') || bytes.contains(&0) {
+                return Err(errno(libc::EINVAL));
+            }
+            if index > 0 {
+                joined.push(b'/');
+            }
+            joined.extend_from_slice(bytes);
+        }
+        let name = CString::new(joined).map_err(|_| errno(libc::EINVAL))?;
+        // SAFETY: open_how is a plain integer struct and non-exhaustive; zeroed
+        // padding is the valid initializer the kernel expects.
+        let mut how: libc::open_how = unsafe { mem::zeroed() };
+        how.flags = (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+        how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: name is NUL-terminated and root owns the directory FD during the call.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                self.root.file.as_raw_fd(),
+                name.as_ptr(),
+                &how,
+                mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat2 returned a new owned descriptor.
+        Ok(unsafe { File::from_raw_fd(fd as i32) })
     }
 
     /// Registers the verified descriptor under its saved number and lookup count.

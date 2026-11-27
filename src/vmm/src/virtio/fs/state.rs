@@ -12,7 +12,9 @@
 //! never part of the state.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use super::fuse::{KERNEL_MINOR_VERSION, KERNEL_VERSION, ROOT_ID};
@@ -26,15 +28,11 @@ pub(crate) const VERSION: u32 = 1;
 pub(crate) const MAX_PAYLOAD_BYTES: usize = 64 << 20;
 /// Largest number of exports accepted in one state.
 pub(crate) const MAX_EXPORTS: usize = 1 << 16;
-/// Largest number of mount entries accepted in one state.
-pub(crate) const MAX_MOUNTS: usize = 1 << 16;
 /// Largest number of nodes accepted in one state.
 pub(crate) const MAX_NODES: usize = 1 << 20;
 /// Largest number of handles accepted in one state.
 pub(crate) const MAX_HANDLES: usize = 1 << 20;
-/// Largest number of identity entries accepted in one state.
-pub(crate) const MAX_IDENTITIES: usize = 1 << 20;
-/// Longest path a node or a mount may name, in bytes across its components.
+/// Longest path a node may name, in bytes across its components.
 pub(crate) const MAX_PATH_BYTES: usize = 4096;
 /// Longest file handle in one node. The kernel returns no more than this.
 pub(crate) const MAX_HANDLE_BYTES: usize = libc::MAX_HANDLE_SZ as usize;
@@ -51,12 +49,13 @@ pub(crate) struct FsState {
     /// The protocol version the handshake replied with; it must equal this build's.
     pub(crate) fuse_version: (u32, u32),
     /// The registered exports, by ascending root.
+    #[serde(deserialize_with = "deserialize_bounded_exports")]
     pub(crate) exports: Vec<ExportState>,
-    /// The mounts the nodes with a path are on, by ascending `(export_root, mnt_id)`.
-    pub(crate) mounts: Vec<MountState>,
     /// The nodes the guest still references, by ascending number. Export roots included.
+    #[serde(deserialize_with = "deserialize_bounded_nodes")]
     pub(crate) nodes: Vec<NodeState>,
     /// The handles the guest still holds, by ascending number.
+    #[serde(deserialize_with = "deserialize_bounded_handles")]
     pub(crate) handles: Vec<HandleState>,
     /// The node allocator. It is restored as saved, so a new node never repeats a saved number.
     pub(crate) next_node: u64,
@@ -64,10 +63,7 @@ pub(crate) struct FsState {
     pub(crate) next_identity: u64,
     /// The handle allocator, restored as saved.
     pub(crate) next_handle: u64,
-    /// One entry per node below an export root that has a path: the inode number the guest sees for its host file.
-    pub(crate) identities: Vec<IdentityState>,
 }
-
 /// One export. The directory is not part of the state; the caller supplies it on restore.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExportState {
@@ -82,16 +78,6 @@ pub(crate) struct ExportState {
     pub(crate) next_inode: u64,
     /// The backend's handle allocator, restored as saved.
     pub(crate) next_handle: u64,
-}
-
-/// One mount an export's nodes with a path are on.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct MountState {
-    pub(crate) export_root: u64,
-    /// The mount ID when the state was saved.
-    pub(crate) mnt_id: u64,
-    /// The mount point below the export root. The mount of the export root itself is empty.
-    pub(crate) path: Vec<Vec<u8>>,
 }
 
 /// One node the guest still references.
@@ -120,7 +106,7 @@ pub(crate) struct NodeState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum NodeLocation {
     /// One component per name; empty for an export root.
-    Path(Vec<Vec<u8>>),
+    Path(#[serde(deserialize_with = "deserialize_bounded_path")] Vec<Vec<u8>>),
     /// The host file could no longer be found below the export root.
     Invalid,
 }
@@ -129,6 +115,7 @@ pub(crate) enum NodeLocation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FileHandle {
     pub(crate) handle_type: i32,
+    #[serde(deserialize_with = "deserialize_bounded_handle")]
     pub(crate) handle: Vec<u8>,
 }
 
@@ -146,16 +133,158 @@ pub(crate) struct HandleState {
     pub(crate) directory: bool,
 }
 
-/// One identity entry: which inode number the guest sees for one host file.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct IdentityState {
-    pub(crate) export_root: u64,
-    pub(crate) dev: u64,
-    pub(crate) ino: u64,
-    /// The mount ID when the state was saved.
-    pub(crate) mnt_id: u64,
-    /// The inode number the guest sees.
-    pub(crate) identity: u64,
+/// Deserializes a sequence with at most `MAX` elements so untrusted varint
+/// lengths fail during decoding instead of after allocating an unbounded `Vec`.
+fn deserialize_bounded_vec<'de, D, T, const MAX: usize>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct BoundedSeq<T, const MAX: usize>(std::marker::PhantomData<T>);
+
+    impl<'de, T, const MAX: usize> Visitor<'de> for BoundedSeq<T, MAX>
+    where
+        T: Deserialize<'de>,
+    {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "at most {MAX} entries")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            if let Some(hint) = seq.size_hint()
+                && hint > MAX
+            {
+                return Err(de::Error::custom("sequence exceeds maximum length"));
+            }
+            let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+            while let Some(item) = seq.next_element()? {
+                if items.len() == MAX {
+                    return Err(de::Error::custom("sequence exceeds maximum length"));
+                }
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedSeq::<T, MAX>(std::marker::PhantomData))
+}
+
+fn deserialize_bounded_exports<'de, D>(deserializer: D) -> Result<Vec<ExportState>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, ExportState, MAX_EXPORTS>(deserializer)
+}
+
+fn deserialize_bounded_nodes<'de, D>(deserializer: D) -> Result<Vec<NodeState>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, NodeState, MAX_NODES>(deserializer)
+}
+
+fn deserialize_bounded_handles<'de, D>(deserializer: D) -> Result<Vec<HandleState>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, HandleState, MAX_HANDLES>(deserializer)
+}
+
+fn deserialize_bounded_handle<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, u8, MAX_HANDLE_BYTES>(deserializer)
+}
+
+/// Deserializes a relative path whose joined byte length never exceeds [`MAX_PATH_BYTES`].
+fn deserialize_bounded_path<'de, D>(deserializer: D) -> Result<Vec<Vec<u8>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedPath;
+
+    impl<'de> Visitor<'de> for BoundedPath {
+        type Value = Vec<Vec<u8>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "path components totaling at most {MAX_PATH_BYTES} bytes")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            if let Some(hint) = seq.size_hint()
+                && hint > MAX_PATH_BYTES
+            {
+                return Err(de::Error::custom("path exceeds maximum length"));
+            }
+            let mut components: Vec<Vec<u8>> =
+                Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64));
+            let mut total: usize = 0;
+            while let Some(part) = seq.next_element_seed(BoundedBytes(MAX_PATH_BYTES))? {
+                let sep = usize::from(!components.is_empty());
+                total = total.saturating_add(sep).saturating_add(part.len());
+                if part.is_empty() || total > MAX_PATH_BYTES {
+                    return Err(de::Error::custom("path exceeds maximum length"));
+                }
+                components.push(part);
+            }
+            Ok(components)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedPath)
+}
+
+/// Deserializes a single byte component with an upper bound before allocating.
+struct BoundedBytes(usize);
+
+impl<'de> de::DeserializeSeed<'de> for BoundedBytes {
+    type Value = Vec<u8>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BytesVisitor(usize);
+
+        impl<'de> Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "at most {} bytes", self.0)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                if let Some(hint) = seq.size_hint()
+                    && hint > self.0
+                {
+                    return Err(de::Error::custom("component exceeds maximum length"));
+                }
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(256));
+                while let Some(byte) = seq.next_element()? {
+                    if out.len() == self.0 {
+                        return Err(de::Error::custom("component exceeds maximum length"));
+                    }
+                    out.push(byte);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_seq(BytesVisitor(self.0))
+    }
 }
 
 /// Ends the enclosing function with a refusal that names what failed.
@@ -229,10 +358,8 @@ fn check(state: &FsState, tag: &str) -> Result<(), SnapshotError> {
         );
     }
     let exports = check_exports(state)?;
-    let mounts = check_mounts(state, &exports)?;
     let (nodes, inodes) = check_nodes(state, &exports)?;
     let handles = check_handles(state, &nodes)?;
-    check_identities(state, &mounts)?;
     check_allocators(state, &nodes, &inodes, &handles)
 }
 
@@ -263,34 +390,6 @@ fn check_exports(state: &FsState) -> Result<BTreeMap<u64, u64>, SnapshotError> {
     Ok(by_root)
 }
 
-/// Returns the `(export root, mount ID)` pairs the state lists.
-fn check_mounts(
-    state: &FsState,
-    exports: &BTreeMap<u64, u64>,
-) -> Result<BTreeSet<(u64, u64)>, SnapshotError> {
-    bound(state.mounts.len(), MAX_MOUNTS, "mount")?;
-    let mut listed = BTreeSet::new();
-    let mut paths = BTreeSet::new();
-    for mount in &state.mounts {
-        if !exports.contains_key(&mount.export_root) {
-            refuse!("mount {} belongs to no export", mount.mnt_id);
-        }
-        if !listed.insert((mount.export_root, mount.mnt_id)) {
-            refuse!(
-                "export {} lists mount {} twice",
-                mount.export_root,
-                mount.mnt_id
-            );
-        }
-        // The one empty path an export may list is the mount of its own root.
-        if !paths.insert((mount.export_root, mount.path.as_slice())) {
-            refuse!("export {} lists two mounts at one path", mount.export_root);
-        }
-        check_path(&mount.path)?;
-    }
-    Ok(listed)
-}
-
 /// The nodes of a state, by number.
 type Nodes<'a> = BTreeMap<u64, &'a NodeState>;
 /// The highest backend number each export uses.
@@ -311,6 +410,13 @@ fn check_nodes<'a>(
             refuse!(
                 "node number {} is reserved for the aggregate root",
                 node.node
+            );
+        }
+        if node.identity <= ROOT_ID {
+            refuse!(
+                "node {} uses identity {}, which is reserved for the aggregate root",
+                node.node,
+                node.identity
             );
         }
         if !exports.contains_key(&node.export_root) {
@@ -338,7 +444,19 @@ fn check_nodes<'a>(
             {
                 refuse!("export {} has no root node at its own number", node.node);
             }
+            if !state.fuse_initialized && node.lookups != 0 {
+                refuse!(
+                    "uninitialized session holds lookups on export root {}",
+                    node.node
+                );
+            }
         } else {
+            if !state.fuse_initialized {
+                refuse!(
+                    "uninitialized session cannot contain non-root node {}",
+                    node.node
+                );
+            }
             // No other row may sit at the top of an export or share a backend inode.
             if at_root(node)
                 || node.local == ROOT_ID
@@ -385,6 +503,9 @@ fn at_root(node: &NodeState) -> bool {
 /// each handle against the node it is open on.
 fn check_handles(state: &FsState, nodes: &Nodes) -> Result<BTreeMap<u64, u64>, SnapshotError> {
     bound(state.handles.len(), MAX_HANDLES, "handle")?;
+    if !state.fuse_initialized && !state.handles.is_empty() {
+        refuse!("uninitialized session cannot contain open handles");
+    }
     let mut numbers = BTreeSet::new();
     let mut locals = BTreeSet::new();
     let mut open = BTreeSet::new();
@@ -426,58 +547,6 @@ fn check_handles(state: &FsState, nodes: &Nodes) -> Result<BTreeMap<u64, u64>, S
     Ok(handles)
 }
 
-/// Whether a node below an export root has a path. Only such a node takes an identity row.
-fn has_path(node: &NodeState) -> bool {
-    node.local != ROOT_ID && matches!(node.location, NodeLocation::Path(_))
-}
-
-/// Checks that every identity row describes a node below an export root that has a
-/// path, and every such node has a row that agrees with it.
-fn check_identities(state: &FsState, mounts: &BTreeSet<(u64, u64)>) -> Result<(), SnapshotError> {
-    bound(state.identities.len(), MAX_IDENTITIES, "identity")?;
-    if let Some(row) = state
-        .identities
-        .iter()
-        .find(|row| !mounts.contains(&(row.export_root, row.mnt_id)))
-    {
-        refuse!(
-            "identity {} is on mount {}, which its export does not list",
-            row.identity,
-            row.mnt_id
-        );
-    }
-    let rows: BTreeSet<(u64, u64, u64, u64)> = state
-        .identities
-        .iter()
-        .map(|row| (row.export_root, row.dev, row.ino, row.identity))
-        .collect();
-    let located: BTreeSet<(u64, u64, u64, u64)> = state
-        .nodes
-        .iter()
-        .filter(|node| has_path(node))
-        .map(|node| (node.export_root, node.dev, node.ino, node.identity))
-        .collect();
-    if rows.len() != state.identities.len() {
-        refuse!("an identity row repeats a file of its export");
-    }
-    if let Some(node) = state.nodes.iter().find(|node| {
-        has_path(node) && !rows.contains(&(node.export_root, node.dev, node.ino, node.identity))
-    }) {
-        refuse!("node {} has no identity entry", node.node);
-    }
-    if let Some(row) = state
-        .identities
-        .iter()
-        .find(|row| !located.contains(&(row.export_root, row.dev, row.ino, row.identity)))
-    {
-        refuse!(
-            "identity {} describes a file that no node with a path uses",
-            row.identity
-        );
-    }
-    Ok(())
-}
-
 /// Checks every allocator against the largest number its table uses.
 fn check_allocators(
     state: &FsState,
@@ -495,10 +564,9 @@ fn check_allocators(
             "identity",
             state.next_identity,
             state
-                .identities
+                .nodes
                 .iter()
-                .map(|row| row.identity)
-                .chain(state.nodes.iter().map(|node| node.identity))
+                .map(|node| node.identity)
                 .max()
                 .unwrap_or(ROOT_ID),
         ),
