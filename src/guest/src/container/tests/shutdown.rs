@@ -1,7 +1,6 @@
 //! Unit and Linux process-behavior tests for `Container::shutdown` and `/proc/<pid>/status` parsing.
 
 use super::*;
-use libcontainer::container::{ContainerStatus, State};
 use nix::sys::signal::{killpg, Signal as NixSignal};
 use nix::unistd::Pid;
 use std::io::Read;
@@ -58,21 +57,16 @@ impl Drop for ChildGuard {
     }
 }
 
-fn setup_container(dir: &Path, id: &str, pid: Option<i32>, status: ContainerStatus) -> Container {
+fn setup_container(dir: &Path, id: &str, pid: Option<i32>, running: bool) -> Container {
     let state_root = dir.to_path_buf();
-    let state_dir = state_root.join(id);
-    std::fs::create_dir_all(&state_dir).unwrap();
     let bundle = dir.join("bundle");
     std::fs::create_dir_all(&bundle).unwrap();
 
-    State::new(id, status, pid, bundle.clone())
-        .save(&state_dir)
-        .unwrap();
-
-    let container = Container::for_unit_test(id, state_root, bundle);
-    container
-        .is_shutdown
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut container = Container::for_unit_test(id, state_root, bundle);
+    container.set_init_pid_for_unit_test(pid.map(Pid::from_raw));
+    if running {
+        container.mark_running_for_unit_test();
+    }
     container
 }
 
@@ -232,15 +226,10 @@ fn pid_handles_sigterm_at_falls_back_conservatively() {
 fn shutdown_skips_sigterm_wait_when_init_ignores_sigterm() {
     let dir = tempfile::tempdir().unwrap();
     let mut child = spawn_sleep_with_sigterm(true, false);
-    let container = setup_container(
-        dir.path(),
-        "sigign-container",
-        Some(child.pid()),
-        ContainerStatus::Running,
-    );
+    let container = setup_container(dir.path(), "sigign-container", Some(child.pid()), true);
 
     let start = Instant::now();
-    container.shutdown_with(1000, false).unwrap();
+    container.shutdown(1000).unwrap();
     let elapsed = start.elapsed();
 
     assert!(
@@ -256,14 +245,9 @@ fn shutdown_skips_sigterm_wait_when_init_ignores_sigterm() {
 fn shutdown_sends_sigkill_directly_for_default_disposition() {
     let dir = tempfile::tempdir().unwrap();
     let mut child = spawn_sleep_with_sigterm(false, false);
-    let container = setup_container(
-        dir.path(),
-        "sigdfl-container",
-        Some(child.pid()),
-        ContainerStatus::Running,
-    );
+    let container = setup_container(dir.path(), "sigdfl-container", Some(child.pid()), true);
 
-    container.shutdown_with(1000, false).unwrap();
+    container.shutdown(1000).unwrap();
 
     // `sleep` has SIG_DFL for SIGTERM: if SIGTERM had been sent, it would have died with SIGTERM.
     // Receiving SIGKILL proves SIGTERM was skipped.
@@ -304,15 +288,10 @@ fn shutdown_waits_for_graceful_exit_when_init_catches_sigterm() {
     let dir = tempfile::tempdir().unwrap();
     let mut child = spawn_trapping_shell();
 
-    let container = setup_container(
-        dir.path(),
-        "sigcgt-container",
-        Some(child.pid()),
-        ContainerStatus::Running,
-    );
+    let container = setup_container(dir.path(), "sigcgt-container", Some(child.pid()), true);
 
     let start = Instant::now();
-    container.shutdown_with(2000, false).unwrap();
+    container.shutdown(2000).unwrap();
     let elapsed = start.elapsed();
 
     let status = child.wait();
@@ -328,15 +307,10 @@ fn shutdown_waits_for_graceful_exit_when_init_catches_sigterm() {
 fn shutdown_waits_grace_period_when_init_blocks_sigterm() {
     let dir = tempfile::tempdir().unwrap();
     let mut child = spawn_sleep_with_sigterm(false, true);
-    let container = setup_container(
-        dir.path(),
-        "sigblk-container",
-        Some(child.pid()),
-        ContainerStatus::Running,
-    );
+    let container = setup_container(dir.path(), "sigblk-container", Some(child.pid()), true);
 
     let start = Instant::now();
-    container.shutdown_with(400, false).unwrap();
+    container.shutdown(400).unwrap();
     let elapsed = start.elapsed();
 
     let status = child.wait();
@@ -359,18 +333,13 @@ fn shutdown_zero_timeout_skips_sigterm_and_stopped_container_is_noop() {
         dir.path(),
         "zero-timeout-container",
         Some(child.pid()),
-        ContainerStatus::Running,
+        true,
     );
-    running_container.shutdown_with(0, false).unwrap();
+    running_container.shutdown(0).unwrap();
     let status = child.wait();
     assert_eq!(status.signal(), Some(NixSignal::SIGKILL as i32));
 
     // Case 2: Stopped container with pid == None is a clean no-op.
-    let stopped_container = setup_container(
-        dir.path(),
-        "stopped-container",
-        None,
-        ContainerStatus::Stopped,
-    );
-    assert!(stopped_container.shutdown_with(1000, false).is_ok());
+    let stopped_container = setup_container(dir.path(), "stopped-container", None, false);
+    assert!(stopped_container.shutdown(1000).is_ok());
 }

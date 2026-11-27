@@ -146,8 +146,8 @@ Successful container exit and host-driven Shutdown keep their existing exit-reco
 
 - `SIGTERM` (signal 15, bit 14 / `0x4000`) is delivered to container PID 1 (`SIGNAL_UNKILLABLE` in its PID namespace) only when `SigCgt` or `SigBlk` has bit 14 set.
 - When neither `SigCgt` nor `SigBlk` handles `SIGTERM` (for example `SIG_DFL` or `SIG_IGN`), or when `timeout_ms == 0`, `Container::shutdown` skips `SIGTERM` and its polling loop and sends `SIGKILL` immediately.
-- `LibContainer::load` marks containers without a PID as `Stopped` (`!container.can_kill()`), so `Container::shutdown` returns `Ok(())` without signaling; if `/proc/<pid>/status` cannot be read or parsed for a running init, shutdown falls back conservatively to sending `SIGTERM` and waiting up to `timeout_ms`.
-- This check is based on container PID 1's signal disposition (after `ExecutionRegistry::shutdown_all` has already stopped managed exec processes); when `SIGTERM` is skipped, `Container::shutdown` sends `SIGKILL` directly to the container cgroup, so unmanaged descendants under a non-`exec` shell wrapper do not receive `SIGTERM`.
+- Only containers in `Status::Running` enter the `SIGTERM` check and polling loop; `Created` or `Stopped` containers skip `SIGTERM` and proceed directly to zygote force-kill/cgroup cleanup. If `/proc/<pid>/status` cannot be read or parsed for a running init, shutdown falls back conservatively to sending `SIGTERM` and waiting up to `timeout_ms`.
+- This check is based on container PID 1's signal disposition (after `ExecutionRegistry::shutdown_all` has already stopped managed exec processes); when `SIGTERM` is skipped, `Container::shutdown` sends `SIGKILL` directly to container init and its cgroup, so unmanaged descendants under a non-`exec` shell wrapper do not receive `SIGTERM`.
 - Guest `Shutdown` Step 2b (`exit_slot` -> `exit_file`, yielding exit code `137` on `SIGKILL`) and Step 3 (`sync()`) remain unchanged.
 
 Run `make test:unit:guest FILTER=container::lifecycle::shutdown_tests` on Linux to verify `/proc/<pid>/status` parsing and real-process shutdown behavior.

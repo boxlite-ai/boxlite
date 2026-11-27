@@ -699,6 +699,7 @@ impl ContainerService for GuestServer {
                 // host calls Container.Start for that. That its pid and stdio
                 // exist already is what lets the session below be registered
                 // against it, and a client attach to it, before it runs.
+                // The handle uses the PID returned by the runner.
                 debug!(container_id = %container_id, "Container created");
 
                 // The runtime made the mounts of declared directories. Their
@@ -739,7 +740,7 @@ impl ContainerService for GuestServer {
                         // Register init's exit slot and the follow-up the reaper
                         // fires on delivery (docker semantics: the box
                         // stops when init exits). Init is created but not yet
-                        // started here — it blocks on libcontainer's exec fifo —
+                        // started here — it blocks on the runner's start gate —
                         // so it cannot have exited, and `now` is a sound cutoff:
                         // any slot already under this pid is a recycled-pid
                         // leftover.
@@ -1419,7 +1420,6 @@ mod tests {
     #[tokio::test]
     async fn mounts_without_a_record_are_still_noted() {
         use crate::container::Container;
-        use libcontainer::container::{ContainerStatus, State};
 
         // A created container whose init is this test's own process.
         let home = tempfile::tempdir().unwrap();
@@ -1429,19 +1429,15 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        State::new(
-            &id,
-            ContainerStatus::Running,
-            Some(i32::try_from(std::process::id()).unwrap()),
-            home.path().join("bundle"),
-        )
-        .save(home.path())
-        .unwrap();
-        let container = Container::for_unit_test(
+        let mut container = Container::for_unit_test(
             &id,
             home.path().parent().unwrap().to_path_buf(),
             home.path().join("bundle"),
         );
+        container.set_init_pid_for_unit_test(Some(nix::unistd::Pid::from_raw(
+            i32::try_from(std::process::id()).unwrap(),
+        )));
+        container.mark_running_for_unit_test();
 
         // Only mounts the runtime made without a record: there is nothing to
         // adopt, yet a later runtime mount must not cover them.
