@@ -432,6 +432,7 @@ impl MmioTransport {
             sender: self.sender.clone(),
             event_idx,
             indirect,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             exports: Vec::new(),
         };
 

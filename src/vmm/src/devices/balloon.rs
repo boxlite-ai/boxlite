@@ -293,6 +293,7 @@ impl VirtioDevice for VirtioBalloon {
             SnapshotError::Unsupported | SnapshotError::DeferredChains { .. } => {
                 DeviceError::NeedsReset("balloon queue restore")
             }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             SnapshotError::Refused(_) => DeviceError::NeedsReset("balloon queue restore"),
         })?;
         self.attach_active(ctx.into_activation(queues))?;

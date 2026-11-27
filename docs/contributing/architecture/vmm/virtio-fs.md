@@ -330,6 +330,11 @@ transport state, the device section of the state file and the wiring that
 pauses, exports and restores a VM with devices are separate work; this section
 covers the device's own four hooks.
 
+The virtio-fs payload, detailed refusal variant and restore export directories
+are compiled only on Linux x86_64, matching the device module. Other targets
+retain the common device hooks and an empty `RestoreContext`; their devices
+continue to report snapshots as unsupported.
+
 `Fs::quiesce` freezes the namespace: it sets one flag on the aggregate and
 touches nothing else. The handshake, every node and every handle stay, and the
 device remains published under its tag. While the device is frozen,

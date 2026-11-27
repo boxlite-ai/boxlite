@@ -24,7 +24,9 @@
 //! before Status=0 resets the device, and it rejects queue-configuration writes
 //! after DRIVER_OK. Every device needs the methods here first.
 
-use std::{fmt, fs::File, io, sync::Arc};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::fs::File;
+use std::{fmt, io, sync::Arc};
 
 use self::{queue::VirtQueues, worker::VirtioWorkers};
 pub(crate) use crate::bus::{DeviceSnapshot, SnapshotSupport};
@@ -279,6 +281,7 @@ pub(crate) enum SnapshotError {
     /// A device-level error occurred.
     Device(DeviceError),
     /// The device cannot be saved in its current state. The text says what blocks it.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     Refused(String),
 }
 
@@ -292,6 +295,7 @@ impl fmt::Display for SnapshotError {
             Self::InvalidState(what) => write!(f, "invalid snapshot state: {what}"),
             Self::Memory => f.write_str("guest memory snapshot error"),
             Self::Device(err) => err.fmt(f),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             Self::Refused(reason) => write!(f, "the device cannot be saved: {reason}"),
         }
     }
@@ -336,6 +340,7 @@ pub(crate) struct RestoreContext {
     /// Whether `VIRTIO_RING_F_INDIRECT_DESC` was negotiated.
     pub(crate) indirect: bool,
     /// One entry for each export of the saved state.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) exports: Vec<RestoreExport>,
 }
 
@@ -354,6 +359,7 @@ impl RestoreContext {
 }
 
 /// A directory the caller supplies for one export of a restored device.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[derive(Debug)]
 pub(crate) struct RestoreExport {
     /// The export name the saved state lists.
