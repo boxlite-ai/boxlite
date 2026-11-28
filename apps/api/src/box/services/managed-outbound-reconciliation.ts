@@ -47,7 +47,7 @@ function matchesPin(pin: Pin | undefined, binding: ManagedBinding | null, runner
   )
 }
 
-/** Reconcile only an exact observation from the enrolled Runner under the primary Box lock. */
+/** Reconcile exact observations from the assigned Runner under the primary Box lock. */
 export async function reconcileManagedOutbound(
   locked: LockedOutboundBox,
   control: ManagedRunnerControl,

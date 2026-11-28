@@ -1,19 +1,27 @@
 import type { OutboundSnapshot } from '../runner-adapter/outbound-control'
 import type { ManagedBinding, ManagedUpdate, SealedEvidence } from '../runner-adapter/protected-outbound'
-import type { ProtectedBootKey } from '../runner-adapter/protected-runner'
+import type { ProtectedBootKey, ProtectedBootReceipt } from '../runner-adapter/protected-runner'
 
 export type ManagedBoot = {
   key: ProtectedBootKey
   generation: string
+  nativeId?: string
 }
 
-export type BootstrapIntent = ManagedBoot & {
-  proxyName: string | null
+export type BootstrapIntent = {
+  key: ProtectedBootKey
+  generation?: string
+  proxyName?: string | null
   claim?: string
   epoch?: string
-  retiredEpoch?: string | null
   restart?: boolean
+  retainedProxyRevision?: true
   recovery?: { runnerId: string; epoch: string; binding: ManagedBinding | null }
+  prepareFingerprint?: string
+  startFingerprint?: string
+  phase?: 'reserved' | 'claimed' | 'confirmed' | 'retiring'
+  nativeId?: string
+  startClaimed?: boolean
 }
 
 /** Private durable intent; the full candidate survives loss of its coordinator. */
@@ -28,6 +36,8 @@ export type OutboundControlRecord = {
   revision: string
   pending?: OutboundPending
   bootstrap?: BootstrapIntent
+  bootstrapGeneration?: string
+  bootstrapRetirement?: ProtectedBootReceipt
   managed?: {
     runnerId: string
     epoch: string
