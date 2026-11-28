@@ -23,6 +23,7 @@ import { runnerJobQueueKey } from '../constants/runner-job-queue'
 import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { isUUID } from 'class-validator'
 import { emitTiming, startTiming } from '../../common/utils/tti-timing.util'
+import { isUUID } from 'class-validator'
 
 const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
@@ -44,7 +45,8 @@ export class JobService {
   /**
    * Create a job within the provided transaction manager
    * With a manager, the transaction owner must call notifyRunner after commit.
-   * With null, insertion commits before this method notifies the runner.
+   * With null, queued insertion commits before this method notifies the runner.
+   * Direct CREATE_BOX insertion starts IN_PROGRESS and leaves dispatch to the caller.
    * @template T The JobType enum value - ensures compile-time type safety for resourceType and payload
    */
   @WithInstrumentation('box.job_create')
@@ -55,6 +57,7 @@ export class JobService {
     resourceType: ResourceTypeForJobType<T>,
     resourceId: string,
     payload?: string | Record<string, any>,
+    options: { direct?: boolean } = {},
   ): Promise<Job> {
     const startedAt = type === JobType.CREATE_BOX ? startTiming() : undefined
     // Use provided manager if available, otherwise use default repository
@@ -66,15 +69,20 @@ export class JobService {
     const encodedPayload = typeof payload === 'string' ? payload : payload ? JSON.stringify(payload) : undefined
 
     try {
+      const now = new Date()
       const job = new Job({
         type,
         runnerId,
         resourceType,
         resourceId,
-        status: JobStatus.PENDING,
+        status: options.direct ? JobStatus.IN_PROGRESS : JobStatus.PENDING,
         payload: encodedPayload,
         traceContext,
       })
+      if (options.direct) {
+        job.startedAt = now
+        job.updatedAt = now
+      }
 
       await repo.insert(job)
 
@@ -89,7 +97,7 @@ export class JobService {
 
       this.logger.debug(`Created job ${job.id} of type ${type} for ${contextInfo} on runner ${runnerId}`)
 
-      if (!manager) await this.notifyRunner(runnerId, job.id)
+      if (!manager && !options.direct) await this.notifyRunner(runnerId, job.id)
 
       return job
     } catch (error) {

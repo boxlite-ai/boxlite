@@ -1898,6 +1898,7 @@ and is dropped without retries. Module shutdown cancels the scheduled flush.
 failure or process exit before flushing can lose activity updates; set the
 variable to false to wait for one best-effort upsert synchronously after each Box
 commit, without retries.
+## Direct CREATE_BOX dispatch POC
 
 ## Runner forwarding connections
 

@@ -82,6 +82,7 @@ import { RunnerProxyAgents } from './runner-proxy-agents'
   providers: [
     RunnerProxyAgents,
     BoxReadinessInterceptor,
+    RunnerProxyAgents,
     BoxliteWsProxyService,
     CommerceBoxLimitService,
     CiConnectService,

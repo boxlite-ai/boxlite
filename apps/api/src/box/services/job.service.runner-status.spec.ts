@@ -56,11 +56,16 @@ function makeService(returnedRows: Array<Partial<Job>>, storedJob: Job | null) {
     },
   }
   const jobStateHandlerService = { handleJobCompletion: jest.fn().mockResolvedValue(undefined) }
+<<<<<<< HEAD
   const service = new JobService(jobRepository as any, {} as any, {} as any, jobStateHandlerService as any)
+=======
+  const service = new JobService(jobRepository as any, {} as any, jobStateHandlerService as any)
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
   return { entityManager, jobRepository, jobStateHandlerService, service }
 }
 
 describe('JobService.updateRunnerJobStatus', () => {
+<<<<<<< HEAD
   it('logs a completion-handler failure without failing the status update', async () => {
     const storedJob = makeJob(JobStatus.IN_PROGRESS)
     const returnedRow = { ...makeJob(JobStatus.COMPLETED), status: JobStatus.COMPLETED, version: 2 }
@@ -76,6 +81,8 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(error).toHaveBeenCalledWith(expect.stringContaining('Error handling job completion'), expect.anything())
   })
 
+=======
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
   it('uses one conditional UPDATE and restores the returned row to a Job', async () => {
     const storedJob = makeJob(JobStatus.IN_PROGRESS)
     const returnedRow = {
@@ -123,9 +130,15 @@ describe('JobService.updateRunnerJobStatus', () => {
     const storedJob = makeJob(JobStatus.IN_PROGRESS)
     const { jobRepository, jobStateHandlerService, service } = makeService([], storedJob)
 
+<<<<<<< HEAD
     await expect(updateRunnerJobStatus(service, storedJob.id, 'runner-2', JobStatus.COMPLETED)).rejects.toBeInstanceOf(
       NotFoundException,
     )
+=======
+    await expect(
+      updateRunnerJobStatus(service, storedJob.id, 'runner-2', JobStatus.COMPLETED),
+    ).rejects.toBeInstanceOf(NotFoundException)
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
     expect(storedJob.status).toBe(JobStatus.IN_PROGRESS)
     expect(jobRepository.query).toHaveBeenCalledTimes(1)
     expect(jobRepository.findOneBy).toHaveBeenCalledWith({ id: storedJob.id })
@@ -137,9 +150,15 @@ describe('JobService.updateRunnerJobStatus', () => {
   it('hides a malformed job ID without sending it to PostgreSQL', async () => {
     const { jobRepository, service } = makeService([], null)
 
+<<<<<<< HEAD
     await expect(updateRunnerJobStatus(service, 'not-a-uuid', 'runner-1', JobStatus.COMPLETED)).rejects.toBeInstanceOf(
       NotFoundException,
     )
+=======
+    await expect(
+      updateRunnerJobStatus(service, 'not-a-uuid', 'runner-1', JobStatus.COMPLETED),
+    ).rejects.toBeInstanceOf(NotFoundException)
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
     expect(jobRepository.query).not.toHaveBeenCalled()
     expect(jobRepository.findOneBy).not.toHaveBeenCalled()
   })

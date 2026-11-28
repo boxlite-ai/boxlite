@@ -7,16 +7,27 @@ import { EventEmitter, once } from 'node:events'
 import http, { type Server } from 'node:http'
 import https from 'node:https'
 import type { AddressInfo, Socket } from 'node:net'
+<<<<<<< HEAD
 import { rootCertificates } from 'node:tls'
 import { WebSocket, WebSocketServer } from 'ws'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
 import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
 import { RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS, RunnerProxyAgents } from './runner-proxy-agents'
+=======
+import { WebSocket, WebSocketServer } from 'ws'
+import { BoxliteProxyController } from './boxlite-proxy.controller'
+import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
+import {
+  RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS,
+  RunnerProxyAgents,
+} from './runner-proxy-agents'
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
 
 jest.mock('http-proxy-middleware', () =>
   process.getBuiltinModule('node:module').createRequire(__filename)('http-proxy-middleware'),
 )
 
+<<<<<<< HEAD
 // A throwaway CA and a leaf it signed for 127.0.0.1, so the HTTPS cases prove
 // verification against a trusted CA instead of disabling it.
 const TEST_CA = `-----BEGIN CERTIFICATE-----
@@ -85,6 +96,52 @@ YPPjyhLkPr3XZ2/XvgDwHXQyL5Qyu2YgaO3lkqRf8Xe+mj6FJ09IAHT3zQh9CCfw
 0AVOcD/pXifqkT6hczKdLPZGxDH52Ed+H9J0BwCCoWPArLXCKueRSiNem0EjoOCg
 p09ilefP67v8ZpoagBN7MAyXjFBl0ldqMZ6vdVbvTpGpWWn54e7at9aAA8rWHNh/
 t5Lifn0mzCOM8g==
+=======
+const TEST_KEY = `-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDdB67hZztxH073
+cq4p4CzJoRre5IFEv4y/7NRAqVW7akwBVqwBwfNeX1Ji0q8tYhXT1u/jNMBcZdRY
+5zwDET326ZxYztYmhOY5rS+2JUQbEsPrnxGLOzm2N9l6xMqCXIeUtxsByzWyszVF
+r35y6tps43oJL1aw5A2TOLbMlGB2SPpYzvdZcr0mt5xegRHEYkT9IJqzhO4IOM9Y
+wMY8sO2kVEXVhxjWS9/j1VVNuykCzWD1AhGeo1+Cos1az6hNfK00NB32Ho9BzHdG
+r2XPV0a0uyj4cgGUamzDmX30l6nSPybZSEQzloV4ZhSPvcA8G8ngODu3Z/q4FTqd
+xEuPVzyjAgMBAAECggEBAIBIlkqClPBqAHYD3Gu3jacU1zionRJern0yIlrJLVYS
+MrzQJhL7E5ohbvqmVz/a3tpNtHtFQaQfAej7hEwvdKxbGAA/Q/GlTs4I41kvNeEU
+uhuF/jO2Ex/cOGBV2UdiFtrMj2MyIx9tfazNV3GxN0bdnBW6oPEX230n/IiuUXI0
+gsB0WsoQJzALy8OhW8rcrWqxCakC6xnv9vFViL5T2xfx0FJztx5sLE7A0ahJNUNH
+EKu/7HlH4pwEBK7kFSf14Ri4tVtJydk4dT/suXE867Rk/ErCkG/kldOek7NQesfy
+PZdYbrZBvSb7nlUrbOktvYSPzsyA58b4cIQIZVLVIckCgYEA9ThdBL0dfugMY+qS
+NpmNn9BF4FEVvesi1BdwiUqv0CS8xmx3LanFSOJv1ywJ0dU6ZbArShkYHqYc8W8m
+g04RD/L5g1UmXAE1yU6hxg0H5pyfNiN2wmHwSUOlRDeJdppyRiXpGLe42nScPJQ/
+qNGLiGh1GUZEpNSsd/TVpQwwHy8CgYEA5r8XPDePjXxivJDI8sMgj52Y3qyEd+Zc
+h3cZQ7lB25cMJul7ifJ+xx7r36VkVeqLhJoIoQ6CeJh5toHqfsy4ioU2f34GX47H
+bjy+IwpQomKppLjQ7qVgXsrTZJ4uszLCWRMd30kd0YHXcYdUUqASVz64ieQgg3yi
+4UCqzMyk/M0CgYEA4wRLGRf7NoGc9uMyeVmuw0UNa52lgy0sES2iAXgjS463NPs1
+WhDRk6gN4iXi8V91sK5nZTHWIommQd2kyep74UgPtoYd/Q8hvDwPiEqIBfb5biVm
+zI3e5fS6C21e1W4mXMq8ASYU/Cj4exzD0oYrpx0NS1jCM9av1F3Va/bclgECgYAq
+bgsEvKa9+phhWjJJSY4sOmuIzqpRLd/n3QOdS2yLx3upkBdyZ0/ep5Xx+wS3M7jR
++k0J6JQfPtJqt/r5tAVfG13JFdBwM94CLFM+OEBZi9DsBDwPFgPhimRSxS+LLhNE
+s9ozW8uK4dhO/PaJdvvIZTUjzfoYk4uT5gNCQ4M3JQKBgBJS+hGbhgWzSrHDhuC6
+pkyi6ao7bxpv1T2rg4ehxsgAPzGc7n1Mn1yr5uF0U3/DYi3uJvVrIAvvUwXPsN7R
+1XqUo9pMFAH1PZsMDg8r00ScXCA2MIF/IylJ2299DmDD98E8Mz0uGK3d2hGWOvTs
+7jx/4gVnT4wfnjhWZ4obRlcE
+-----END PRIVATE KEY-----`
+const TEST_CERT = `-----BEGIN CERTIFICATE-----
+MIICpDCCAYwCCQC8FarCXpuKsTANBgkqhkiG9w0BAQsFADAUMRIwEAYDVQQDDAls
+b2NhbGhvc3QwHhcNMjYxMTI4MDYzMjEwWhcNMzYxMTI1MDYzMjEwWjAUMRIwEAYD
+VQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDd
+B67hZztxH073cq4p4CzJoRre5IFEv4y/7NRAqVW7akwBVqwBwfNeX1Ji0q8tYhXT
+1u/jNMBcZdRY5zwDET326ZxYztYmhOY5rS+2JUQbEsPrnxGLOzm2N9l6xMqCXIeU
+txsByzWyszVFr35y6tps43oJL1aw5A2TOLbMlGB2SPpYzvdZcr0mt5xegRHEYkT9
+IJqzhO4IOM9YwMY8sO2kVEXVhxjWS9/j1VVNuykCzWD1AhGeo1+Cos1az6hNfK00
+NB32Ho9BzHdGr2XPV0a0uyj4cgGUamzDmX30l6nSPybZSEQzloV4ZhSPvcA8G8ng
+ODu3Z/q4FTqdxEuPVzyjAgMBAAEwDQYJKoZIhvcNAQELBQADggEBADpda9bq2cKQ
+w4N8jSjGCeA0IkvS3bpWg5qq6BPq0GgvvP+wldJDqCgrzpnYoRLuK7hZRRIt/1h+
+yWcmlH5JDOi+y5qpBt4Ic6AdB+4mFdixW2PA+rfEIu44/EO30fSutXnW3jmQZ5+3
+CQuiwj4mO9eYIWiKaLWvXZp0h+clKTSHv1iArkL/AgMiyUNOIrlhi4Mo56TnKuUt
+DwNH2aiDzzW2i30V1gGJ+Yk1Z58wcCKsu2KDqL1eIPpT5+m46ISKiuyF6hiMw6tB
+cOcxvxEvVt7lcTiKyQSTukXROXW9GE4LOtPjPklrt08fJv7CGSY589d/kKjGpjqQ
+xtq03/o8mo8=
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
 -----END CERTIFICATE-----`
 
 type TestAgentPool = RunnerProxyAgents
@@ -107,8 +164,11 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
   let upgradeMode: 'accept' | 'reset' | 'hold'
   let holdResponses: boolean
   let heldResponse: http.ServerResponse | undefined
+<<<<<<< HEAD
   let responseHeld: Promise<void>
   let announceHeld!: () => void
+=======
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
   let agents: TestAgentPool
 
   const listen = async (server: Server) => {
@@ -126,7 +186,10 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
       requests.push(req.socket.remotePort)
       if (holdResponses && !heldResponse) {
         heldResponse = res
+<<<<<<< HEAD
         announceHeld()
+=======
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
         return
       }
       res.writeHead(200, { 'content-type': 'application/json' }).end('{}')
@@ -160,8 +223,12 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
     upgradeMode = 'accept'
     holdResponses = false
     heldResponse = undefined
+<<<<<<< HEAD
     responseHeld = new Promise<void>((resolve) => (announceHeld = resolve))
     agents = new RunnerProxyAgents(protocol === 'https' ? { ca: TEST_CA } : {})
+=======
+    agents = new RunnerProxyAgents()
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
     const first = await createRunner()
     runner = first.server
     runnerWs = first.wss
@@ -174,8 +241,58 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
     otherRunnerWs = second.wss
     otherTarget = second.target
 
+<<<<<<< HEAD
     const controller = buildController(agents)
     const wsProxy = buildWsProxy(agents)
+=======
+    const controller = new (BoxliteProxyController as any)(
+      {
+        findOneByIdOrName: async () => ({
+          id: 'canonical-box',
+          organizationId: 'org-1',
+          runnerId: 'runner',
+          autoResume: false,
+          autoStop: 0,
+          state: 'started',
+          desiredState: 'started',
+        }),
+        updateLastActivityAt: async () => undefined,
+      },
+      { findProxyTarget: async () => ({ apiUrl: target, apiKey: 'runner-key' }) },
+      {},
+      {},
+      agents,
+    )
+    const wsProxy = new (BoxliteWsProxyService as any)(
+      {
+        findApiKey: async () => ({
+          organizationId: 'org-1',
+          userId: 'user-1',
+          permissions: ['write:boxes'],
+          expiresAt: null,
+        }),
+        findUser: async () => ({ userId: 'user-1', role: 'user', email: 'user@example.test' }),
+      },
+      { findOne: async () => ({ role: 'owner' }) },
+      { findOne: async () => ({ id: 'org-1' }) },
+      {
+        findOneByIdOrName: async () => ({ id: 'canonical-box', runnerId: 'runner', autoResume: false }),
+        updateLastActivityAt: async () => undefined,
+      },
+      { findProxyTarget: async () => ({ apiUrl: target, apiKey: 'runner-key' }) },
+      {},
+      undefined,
+      { consume: async () => null },
+      { createLog: async () => ({ id: 'audit' }), updateLog: async () => undefined },
+      agents,
+    )
+    Object.assign(wsProxy, {
+      redis: {
+        get: async () => null,
+        eval: async () => 1,
+      },
+    })
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
 
     frontend = http.createServer((req, res) => {
       Object.assign(req, {
@@ -203,6 +320,7 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
     for (const socket of sockets) socket.destroy()
     agents.onModuleDestroy()
     await Promise.all(
+<<<<<<< HEAD
       [frontend, runner, otherRunner].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))),
     )
   })
@@ -260,6 +378,14 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
     return wsProxy
   }
 
+=======
+      [frontend, runner, otherRunner].map(
+        (server) => new Promise<void>((resolve) => server.close(() => resolve())),
+      ),
+    )
+  })
+
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
   const post = async () => {
     const address = frontend.address() as AddressInfo
     const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/boxes/public-box/exec`, { method: 'POST' })
@@ -284,6 +410,7 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
     const client = attach()
     await once(client, 'open')
 
+<<<<<<< HEAD
     if (protocol === 'http') {
       expect(upgradePorts).toEqual([requestPorts[0]])
       expect(connections).toBe(1)
@@ -300,17 +427,32 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
     expect(free).not.toContain(upgradeSockets[0])
     // Over HTTPS the REST socket stays pooled; over HTTP the one socket was upgraded.
     expect(free).toHaveLength(protocol === 'https' ? 1 : 0)
+=======
+    expect(upgradePorts).toEqual([requestPorts[0]])
+    expect(connections).toBe(1)
+    const agent = agents.forTarget(target)
+    const free = Object.values(agent.freeSockets).flat()
+    expect(free).not.toContain(upgradeSockets[0])
+    expect(free).toHaveLength(0)
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
 
     const echo = once(client, 'message')
     client.send('active')
     expect((await echo)[0].toString()).toBe('active')
 
+<<<<<<< HEAD
     // Posting to another Runner origin must not touch this Runner's sockets.
     target = otherTarget
     const connectionsHere = connections
     await post()
     expect(otherConnections).toBe(1)
     expect(connections).toBe(connectionsHere)
+=======
+    target = otherTarget
+    await post()
+    expect(otherConnections).toBe(1)
+    expect(connections).toBe(1)
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
   })
 
   it('releases a failed handshake without leaving an active or free upstream socket', async () => {
@@ -321,8 +463,12 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
 
     const agent = agents.forTarget(target)
     expect(Object.values(agent.sockets).flat()).toHaveLength(0)
+<<<<<<< HEAD
     // Over HTTPS the REST socket remains pooled; the failed upgrade left nothing behind.
     expect(Object.values(agent.freeSockets).flat()).toHaveLength(protocol === 'https' ? 1 : 0)
+=======
+    expect(Object.values(agent.freeSockets).flat()).toHaveLength(0)
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
   })
 
   it('does not return a server-closed WebSocket to the free pool', async () => {
@@ -335,7 +481,11 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
 
     const agent = agents.forTarget(target)
     expect(Object.values(agent.sockets).flat()).toHaveLength(0)
+<<<<<<< HEAD
     expect(Object.values(agent.freeSockets).flat()).toHaveLength(protocol === 'https' ? 1 : 0)
+=======
+    expect(Object.values(agent.freeSockets).flat()).toHaveLength(0)
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
   })
 
   it('applies the total socket bound across different Runner origins', async () => {
@@ -343,7 +493,11 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
     agent.maxTotalSockets = 1
     holdResponses = true
     const first = post()
+<<<<<<< HEAD
     await responseHeld
+=======
+    for (let attempt = 0; !heldResponse && attempt < 50; attempt++) await new Promise(setImmediate)
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
     expect(heldResponse).toBeDefined()
 
     target = otherTarget
@@ -356,6 +510,7 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
     expect(otherConnections).toBe(0)
 
     holdResponses = false
+<<<<<<< HEAD
     if (!heldResponse) throw new Error('expected the first response to be held')
     heldResponse.writeHead(200, { 'content-type': 'application/json' }).end('{}')
     await first
@@ -408,6 +563,12 @@ describe('RunnerProxyAgents trust store', () => {
     expect(withCa.https.options.ca).toEqual([...rootCertificates, TEST_CA])
     withCa.onModuleDestroy()
     plain.onModuleDestroy()
+=======
+    heldResponse!.writeHead(200, { 'content-type': 'application/json' }).end('{}')
+    await first
+    await second
+    expect(otherConnections).toBe(1)
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
   })
 })
 
@@ -448,6 +609,7 @@ describe('RunnerProxyAgents idle socket lifecycle', () => {
     expect(agents.https.maxFreeSockets).toBe(16)
     expect(agents.http.maxTotalSockets).toBe(512)
     expect(agents.https.maxTotalSockets).toBe(512)
+<<<<<<< HEAD
     expect(agents.transferHttp.maxSockets).toBe(64)
     expect(agents.transferHttps.maxSockets).toBe(64)
     expect(agents.transferHttp.maxFreeSockets).toBe(16)
@@ -464,6 +626,18 @@ describe('RunnerProxyAgents idle socket lifecycle', () => {
     expect(socket.destroy).not.toHaveBeenCalled()
 
     setFreeSockets(agents.http, [socket])
+=======
+
+    const socket = idleSocket()
+    emitFree(agents.http, socket)
+    jest.advanceTimersByTime(RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS - 1)
+    expect(socket.destroy).not.toHaveBeenCalled()
+    setFreeSockets(agents.http, [])
+    agents.http.emit('reuse', socket, {})
+    jest.advanceTimersByTime(RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS * 2)
+    expect(socket.destroy).not.toHaveBeenCalled()
+
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
     emitFree(agents.http, socket)
     jest.advanceTimersByTime(RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS)
     expect(socket.destroy).toHaveBeenCalledTimes(1)
@@ -471,6 +645,7 @@ describe('RunnerProxyAgents idle socket lifecycle', () => {
     agents.onModuleDestroy()
   })
 
+<<<<<<< HEAD
   it('keeps file transfers on their own pool, with the runner CA trusted for HTTPS', () => {
     const agents = new RunnerProxyAgents({ ca: 'runner-ca' })
     expect(agents.forTransfer('http://runner.local')).toBe(agents.transferHttp)
@@ -534,5 +709,15 @@ describe('RunnerProxyAgents idle socket lifecycle', () => {
     jest.advanceTimersByTime(RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS * 2)
     expect(pooled.destroy).toHaveBeenCalledTimes(1)
     expect(inFlight.destroy).not.toHaveBeenCalled()
+=======
+  it('clears pending idle collection on module shutdown', () => {
+    const agents = new RunnerProxyAgents()
+    const socket = idleSocket()
+    emitFree(agents.https, socket)
+    agents.onModuleDestroy()
+    expect(socket.destroy).toHaveBeenCalledTimes(1)
+    jest.advanceTimersByTime(RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS * 2)
+    expect(socket.destroy).toHaveBeenCalledTimes(1)
+>>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
   })
 })
