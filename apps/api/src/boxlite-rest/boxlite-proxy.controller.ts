@@ -48,6 +48,7 @@ import { Box } from '../box/entities/box.entity'
 import { TunnelService } from '../box/services/tunnel.service'
 import { PrepareTunnelDto } from '../box/dto/tunnel.dto'
 import { requestTiming } from '../common/utils/request-timing.util'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 import { requestContext, UserContext } from '../common/decorators/user-context.decorator'
 import { Context } from '../common/context/context'
 import { recordBusinessEvent, recordOutcomes } from '../common/utils/business-event.util'
@@ -128,6 +129,7 @@ export class BoxliteProxyController {
     private readonly runnerService: RunnerService,
     private readonly autoResume: BoxAutoResumeService,
     private readonly tunnelService: TunnelService,
+    private readonly proxyAgents: RunnerProxyAgents,
   ) {}
 
   @All(':boxId/exec')
@@ -653,7 +655,10 @@ export class BoxliteProxyController {
       policy.autoResume && box.autoResume
         ? this.autoResume.ensureReady(box, authContext.organization, opts?.admit, requestTiming(req))
         : Promise.resolve()
-    const [resumeResult, runnerResult] = await Promise.allSettled([resume, this.runnerService.findProxyTarget(box.runnerId)])
+    const [resumeResult, runnerResult] = await Promise.allSettled([
+      resume,
+      this.runnerService.findProxyTarget(box.runnerId),
+    ])
     if (resumeResult.status === 'rejected') throw resumeResult.reason
     if (runnerResult.status === 'rejected') throw runnerResult.reason
     const runner = runnerResult.value
@@ -668,13 +673,20 @@ export class BoxliteProxyController {
 
     const timingHandlers = opts?.timing?.(box.id)
     const proxyContext = context.active()
+    const protocol = targetUrl.toLowerCase().startsWith('https:') ? 'https' : 'http'
     const spanAttributes = {
       component: BoxliteProxyController.name,
       method: 'proxyToRunner',
       box_id: box.id,
+      'runner.protocol': protocol,
       ...(typeof req.params?.execId === 'string' ? { execution_id: req.params.execId } : {}),
     }
-    const metricAttributes = { component: BoxliteProxyController.name, method: 'proxyToRunner' }
+    const metricAttributes: Record<string, string> = {
+      component: BoxliteProxyController.name,
+      method: 'proxyToRunner',
+      protocol,
+      reused_socket: 'unknown',
+    }
     let upstreamOp: TimedOperation | undefined
     let ttfbOp: TimedOperation | undefined
     const finishUpstream = (status: 'success' | 'error' | 'timeout', error?: unknown) => {
@@ -699,6 +711,7 @@ export class BoxliteProxyController {
 
     const proxyOptions: Options = {
       target: targetUrl,
+      agent: this.proxyAgents.forTarget(targetUrl),
       secure: false,
       changeOrigin: true,
       autoRewrite: true,
@@ -707,10 +720,19 @@ export class BoxliteProxyController {
       pathRewrite: () => targetPathForRunnerBox(box.id),
       on: {
         proxyReq: (proxyReq: any, originalReq: any) => {
+          timing?.start?.(proxyReq, originalReq, targetUrl)
           upstreamOp = startTimedOperation('box.runner_proxy_upstream', spanAttributes, metricAttributes, proxyContext)
           ttfbOp = startTimedOperation('box.runner_proxy_ttfb', spanAttributes, metricAttributes, proxyContext)
+          const recordSocket = () => {
+            const reused = proxyReq.reusedSocket === true
+            metricAttributes.reused_socket = String(reused)
+            upstreamOp?.setAttributes({ 'runner.reused_socket': reused })
+            ttfbOp?.setAttributes({ 'runner.reused_socket': reused })
+          }
+          proxyReq.once('socket', recordSocket)
+          if (proxyReq.socket) recordSocket()
           proxyReq.setHeader('Authorization', `Bearer ${runner.apiKey}`)
-          propagation.inject(upstream.ctx, {}, { set: (_carrier, key, value) => proxyReq.setHeader(key, value) })
+          propagation.inject(upstreamOp.ctx, {}, { set: (_carrier, key, value) => proxyReq.setHeader(key, value) })
           proxyReq.once('timeout', () => finishUpstream('timeout', new Error('upstream request timed out')))
           proxyReq.once('error', (error) => finishUpstream('error', error))
           fixRequestBody(proxyReq, originalReq)
