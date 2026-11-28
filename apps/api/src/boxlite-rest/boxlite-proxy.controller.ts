@@ -49,6 +49,7 @@ import { TunnelService } from '../box/services/tunnel.service'
 import { PrepareTunnelDto } from '../box/dto/tunnel.dto'
 import { requestTiming } from '../common/utils/request-timing.util'
 import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 import { requestContext, UserContext } from '../common/decorators/user-context.decorator'
 import { Context } from '../common/context/context'
 import { recordBusinessEvent, recordOutcomes } from '../common/utils/business-event.util'
@@ -68,6 +69,7 @@ type RunnerProxyRequest = Request & {
     timeout: number
     boxId: string
     context: TelemetryContext
+    agent: Options['agent']
     timing?: RunnerProxyTiming
   }
 }
@@ -148,6 +150,7 @@ export class BoxliteProxyController {
     router: (req, _res, options) => {
       // The middleware gives each request its own options copy before routing.
       options.proxyTimeout = req[RUNNER_ROUTE].timeout
+      options.agent = req[RUNNER_ROUTE].agent
       return req[RUNNER_ROUTE].target
     },
     pathRewrite: (_path, req) => req[RUNNER_ROUTE].path,
@@ -842,6 +845,7 @@ export class BoxliteProxyController {
         timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
         boxId: box.id,
         context: parentContext,
+        agent: this.proxyAgents.forTarget(targetUrl),
         timing: opts?.timing?.(box.id),
       },
     })
