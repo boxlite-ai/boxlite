@@ -12,6 +12,7 @@ use crate::net::{NetworkBackendConfig, OutboundApplicationState, OutboundRevisio
 use crate::runtime::options::NetworkSpec;
 use crate::util::{PidFileReader, PidRecord, process_start_time};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
+use std::time::Duration;
 
 impl BoxImpl {
     pub(crate) async fn has_protected_boot(&self) -> BoxliteResult<bool> {
@@ -34,6 +35,16 @@ impl BoxImpl {
             let manager = &self.runtime.box_manager;
             let mut record = manager.protected_boot(self.id())?.unwrap_or_default();
             let key = request.key.clone();
+            if !request.restart
+                && self
+                    .config
+                    .options
+                    .advanced
+                    .runner_allocation()
+                    .is_some_and(|allocation| allocation != &key.attempt_id)
+            {
+                return Err(conflict("Protected boot does not match the allocation"));
+            }
             if record
                 .retired
                 .iter()
@@ -94,6 +105,10 @@ impl BoxImpl {
             self.confirm_protected_boot(&key).await
         })
         .await
+    }
+
+    pub(crate) fn runner_allocation(&self) -> Option<crate::net::OutboundRevision> {
+        self.config.options.advanced.runner_allocation().cloned()
     }
 
     pub(crate) async fn change_protected_gate(
@@ -219,62 +234,88 @@ impl BoxImpl {
                 boot,
                 generation: request.generation,
                 closed: true,
-                sealed: true,
+                sealed: !evidence.terminated,
                 outbound: evidence.durable.clone(),
                 evidence: Some(evidence),
             });
         }
         let durable = self.protected_outbound_durable(record, attempt)?;
-        let owner = self.verify_protected_owner(attempt)?;
         let id = attempt
             .gate_id()
             .ok_or_else(|| conflict("Protected recovery gate is missing"))?;
         let manager = &self.runtime.box_manager;
-        let backend = self.protected_bridge();
-        let observed = backend.managed_proxy_status().await?;
-        if !observed
-            .recovery_gate
-            .as_ref()
-            .is_some_and(|gate| gate.epoch == id.epoch && gate.generation == id.generation)
-            || observed
-                .binding
+        let owner_exited = {
+            let state = self.state.read();
+            attempt.confirmed
+                && attempt
+                    .owner
+                    .is_some_and(|owner| owner.start_time.is_some() && !owns_shim(owner))
+                && !state.status.is_active()
+                && state.pid.is_none()
+                && !has_shim(&self.layout.pid_file_path())
+        };
+        let terminated = if owner_exited {
+            self.reap_protected_orphans(attempt).await;
+            termination_confirmed(self.id(), attempt)
+        } else {
+            false
+        };
+        let installed = if terminated {
+            None
+        } else {
+            let owner = self.verify_protected_owner(attempt)?;
+            let backend = self.protected_bridge();
+            let observed = backend.managed_proxy_status().await?;
+            if !observed
+                .recovery_gate
                 .as_ref()
-                .is_some_and(|binding| binding.epoch != id.epoch)
-            || !owns_shim(owner)
-        {
-            return Err(conflict("Installed protected epoch is unconfirmed"));
-        }
-        let stored = record
-            .active
-            .as_mut()
-            .and_then(|attempt| attempt.recovery_gate.as_mut())
-            .ok_or_else(|| conflict("Protected recovery gate is missing"))?;
-        stored.seal_requested = true;
-        manager.save_protected_boot(self.id(), record)?;
-        backend
-            .change_recovery_gate(
-                &id,
-                &observed.status.snapshot.revision,
-                observed.binding.as_ref(),
-                RecoveryGateAction::Seal,
-            )
-            .await?;
-        let sealed = backend.managed_proxy_status().await?;
-        if !sealed.recovery_gate.as_ref().is_some_and(|gate| {
-            gate.epoch == id.epoch && gate.generation == id.generation && gate.closed && gate.sealed
-        }) || sealed.status.snapshot != observed.status.snapshot
-            || sealed.binding != observed.binding
-            || !owns_shim(owner)
-        {
-            return Err(conflict("Protected epoch sealing is unconfirmed"));
-        }
-        let evidence = ProtectedSealedEvidence {
-            durable: durable.clone(),
-            installed: (sealed.status.application_state == OutboundApplicationState::Confirmed)
-                .then_some(ProtectedRouteSnapshot {
+                .is_some_and(|gate| gate.epoch == id.epoch && gate.generation == id.generation)
+                || observed
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.epoch != id.epoch)
+                || !owns_shim(owner)
+            {
+                return Err(conflict("Installed protected epoch is unconfirmed"));
+            }
+            let stored = record
+                .active
+                .as_mut()
+                .and_then(|attempt| attempt.recovery_gate.as_mut())
+                .ok_or_else(|| conflict("Protected recovery gate is missing"))?;
+            stored.seal_requested = true;
+            manager.save_protected_boot(self.id(), record)?;
+            backend
+                .change_recovery_gate(
+                    &id,
+                    &observed.status.snapshot.revision,
+                    observed.binding.as_ref(),
+                    RecoveryGateAction::Seal,
+                )
+                .await?;
+            let sealed = backend.managed_proxy_status().await?;
+            if !sealed.recovery_gate.as_ref().is_some_and(|gate| {
+                gate.epoch == id.epoch
+                    && gate.generation == id.generation
+                    && gate.closed
+                    && gate.sealed
+            }) || sealed.status.snapshot != observed.status.snapshot
+                || sealed.binding != observed.binding
+                || !owns_shim(owner)
+            {
+                return Err(conflict("Protected epoch sealing is unconfirmed"));
+            }
+            (sealed.status.application_state == OutboundApplicationState::Confirmed).then_some(
+                ProtectedRouteSnapshot {
                     snapshot: sealed.status.snapshot,
                     binding: sealed.binding,
-                }),
+                },
+            )
+        };
+        let evidence = ProtectedSealedEvidence {
+            durable: durable.clone(),
+            installed,
+            terminated,
             pending: record
                 .outbound
                 .pending
@@ -291,7 +332,8 @@ impl BoxImpl {
             .as_mut()
             .and_then(|attempt| attempt.recovery_gate.as_mut())
             .ok_or_else(|| conflict("Protected recovery gate is missing"))?;
-        stored.seal_confirmed = true;
+        stored.seal_requested = true;
+        stored.seal_confirmed = !terminated;
         stored.released = false;
         stored.evidence = Some(evidence.clone());
         manager.save_protected_boot(self.id(), record)?;
@@ -299,7 +341,7 @@ impl BoxImpl {
             boot,
             generation: request.generation,
             closed: true,
-            sealed: true,
+            sealed: !terminated,
             outbound: durable,
             evidence: Some(evidence),
         })
@@ -334,6 +376,21 @@ impl BoxImpl {
         &self,
         key: ProtectedBootKey,
     ) -> BoxliteResult<ProtectedBootReceipt> {
+        self.retire_protected_boot_inner(key, false).await
+    }
+
+    pub(crate) async fn stop_and_retire_protected(
+        &self,
+        key: ProtectedBootKey,
+    ) -> BoxliteResult<ProtectedBootReceipt> {
+        self.retire_protected_boot_inner(key, true).await
+    }
+
+    async fn retire_protected_boot_inner(
+        &self,
+        key: ProtectedBootKey,
+        stop_owned: bool,
+    ) -> BoxliteResult<ProtectedBootReceipt> {
         key.validate()?;
         self.with_operation(async {
             let manager = &self.runtime.box_manager;
@@ -348,6 +405,41 @@ impl BoxImpl {
                 } else {
                     Err(conflict("Retired attempt identity differs"))
                 };
+            }
+            if stop_owned && let Some(attempt) = record.active.as_ref() {
+                if attempt.key != key {
+                    return Err(conflict("Protected stop does not match its attempt"));
+                }
+                let mut seal = attempt
+                    .recovery_gate
+                    .as_ref()
+                    .filter(|gate| attempt.confirmed && !gate.seal_confirmed && gate.evidence.is_none())
+                    .map(|gate| ProtectedGateRequest {
+                        key: key.clone(),
+                        epoch: attempt.epoch.clone(),
+                        generation: gate.generation.clone(),
+                        outbound: None,
+                    });
+                if attempt.owner.is_some_and(owns_shim) && let Some(request) = seal.take() {
+                    self.seal_protected_gate(&mut record, request).await?;
+                }
+                let attempt = record
+                    .active
+                    .as_ref()
+                    .ok_or_else(|| conflict("Protected stop lost its attempt"))?;
+                let pid_file = self.layout.pid_file_path();
+                if self.state.read().status.is_active() {
+                    if !attempt.owner.is_some_and(owns_shim)
+                        && (attempt.owner.is_none() || has_shim(&pid_file))
+                    {
+                        return Err(conflict("Protected stop has no exact process owner"));
+                    }
+                    self.stop_inner().await?;
+                }
+                self.reap_protected_orphans(attempt).await;
+                if let Some(request) = seal {
+                    self.seal_protected_gate(&mut record, request).await?;
+                }
             }
             let state = self.state.read();
             let legacy_unbound_restart = key.registration_id.is_none() && state.status == BoxStatus::Stopped
@@ -366,10 +458,14 @@ impl BoxImpl {
             {
                 return Err(conflict("Protected bootstrap child may still be live"));
             }
-            let epoch = match record.active.take() {
+            let receipt = match record.active.take() {
                 Some(attempt) => {
                     if attempt.key != key
-                        || (attempt.confirmed && attempt.recovery_gate.as_ref().is_some_and(|gate| !gate.seal_confirmed))
+                        || (attempt.confirmed
+                            && attempt.recovery_gate.as_ref().is_some_and(|gate| {
+                                !gate.seal_confirmed
+                                    && !gate.evidence.as_ref().is_some_and(|proof| proof.terminated)
+                            }))
                         || !termination_confirmed(self.id(), &attempt)
                     {
                         return Err(conflict("Protected bootstrap retirement is unconfirmed"));
@@ -377,14 +473,14 @@ impl BoxImpl {
                     // Sealed evidence belongs to the terminated epoch. Keep the retirement receipt
                     // and persisted policy, and discard authorizations that cannot cross a restart.
                     record.outbound = Default::default();
-                    Some(attempt.epoch)
+                    attempt.receipt(ProtectedBootOutcome::Retired)
                 }
-                None => None,
-            };
-            let receipt = ProtectedBootReceipt {
-                key,
-                epoch,
-                outcome: ProtectedBootOutcome::Retired,
+                None => ProtectedBootReceipt {
+                    key,
+                    epoch: None,
+                    generation: None,
+                    outcome: ProtectedBootOutcome::Retired,
+                },
             };
             record.removable_attempt = Some(receipt.key.attempt_id.clone());
             record.retired.push(receipt.clone());
@@ -392,6 +488,37 @@ impl BoxImpl {
             Ok(receipt)
         })
         .await
+    }
+
+    pub(crate) async fn remove_retired_allocation(
+        &self,
+        receipt: &ProtectedBootReceipt,
+    ) -> BoxliteResult<()> {
+        self.with_operation(async {
+            if has_shim(&self.layout.pid_file_path()) {
+                return Err(conflict("Protected removal may still have a live shim"));
+            }
+            self.runtime
+                .remove_box_with_retirement(self.id(), false, Some((receipt, None)))
+        })
+        .await
+    }
+
+    async fn reap_protected_orphans(&self, attempt: &ProtectedBootAttempt) {
+        // An admitted owner proves membership in this Box's cgroup. The
+        // remaining tree can outlive the launcher after a crash.
+        if attempt.owner.is_some()
+            && !has_shim(&self.layout.pid_file_path())
+            && !termination_confirmed(self.id(), attempt)
+            && crate::jailer::reap_box(self.id())
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while !termination_confirmed(self.id(), attempt) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+        }
     }
 
     fn can_admit_protected_boot(&self, status: BoxStatus, has_retirement: bool) -> bool {
@@ -491,10 +618,11 @@ impl BoxImpl {
         if observed.status.application_state != OutboundApplicationState::Confirmed
             || observed.status.snapshot != expected.snapshot
             || observed.binding != expected.binding
-            || !observed
-                .capabilities
-                .iter()
-                .any(|capability| capability == "managed-proxy-v1")
+            || (attempt.gate_id().is_some()
+                && !observed
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "managed-proxy-v1"))
             || !gate_matches
             || !owns_shim(owner)
         {
@@ -531,4 +659,79 @@ fn termination_confirmed(box_id: &crate::BoxID, attempt: &ProtectedBootAttempt) 
 
 fn conflict(message: &str) -> BoxliteError {
     BoxliteError::InvalidState(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::OutboundSnapshot;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn protected_boot_reads_legacy_gate_free_bridge() {
+        let temp = tempfile::TempDir::new_in("/tmp").unwrap();
+        let config = NetworkBackendConfig {
+            outbound_disabled: true,
+            socket_path: temp.path().join("net.sock"),
+            ca_dir: temp.path().to_path_buf(),
+            allow_net: vec![],
+            secrets: vec![],
+            rate_limit: Default::default(),
+        };
+        let listener = tokio::net::UnixListener::bind(crate::net::gvproxy::control_socket_path(
+            &config.socket_path,
+        ))
+        .unwrap();
+        let key = ProtectedBootKey {
+            runner_id: OutboundRevision::fresh(),
+            attempt_id: OutboundRevision::fresh(),
+            registration_id: Some(OutboundRevision::fresh()),
+            registration_revision: Some(OutboundRevision::parse("1").unwrap()),
+            policy: OutboundSnapshot {
+                policy: Default::default(),
+                revision: OutboundRevision::fresh(),
+            },
+        };
+        let owner = PidRecord::current();
+        let attempt = ProtectedBootAttempt {
+            key,
+            epoch: OutboundRevision::fresh(),
+            spawning: false,
+            owner: Some(owner),
+            confirmed: true,
+            recovery_gate: None,
+        };
+        let expected = ProtectedRouteSnapshot {
+            snapshot: attempt.key.policy.clone(),
+            binding: attempt.binding(),
+        };
+        let response = serde_json::json!({
+            "policy": expected.snapshot.policy,
+            "revision": expected.snapshot.revision,
+            "application_state": "confirmed",
+            "capabilities": ["revision-v1"],
+            "binding": expected.binding,
+        })
+        .to_string();
+        let bridge = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let n = peer.read(&mut request).await.unwrap();
+            assert!(request[..n].starts_with(b"GET /network/outbound/status HTTP/1.1"));
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            );
+            peer.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let observed = BoxImpl::verify_protected_bridge(
+            &GvproxyBackend::from_config(&config),
+            &attempt,
+            owner,
+            &expected,
+        )
+        .await;
+        bridge.await.unwrap();
+        assert!(observed.is_ok(), "{observed:?}");
+    }
 }

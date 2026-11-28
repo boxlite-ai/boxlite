@@ -362,6 +362,7 @@ export class ProxyRegistryStore implements OnModuleInit {
     tx: RegistryTransaction,
     reference: ProxyReservation<null>,
     recovery?: { runnerId: string; binding: ManagedBinding },
+    retainedProxyRevision = false,
   ): Promise<ProtectedBootRoute> {
     const pin = await this.pending(tx, reference)
     if (pin?.purpose !== 'bootstrap' || !this.sameReference(pin, reference)) throw conflict()
@@ -369,7 +370,7 @@ export class ProxyRegistryStore implements OnModuleInit {
     if (recovery) {
       const predecessor = await this.reference(tx, reference, 'committed')
       if (!this.matchesBinding(predecessor, recovery.binding, recovery.runnerId)) throw conflict()
-    } else if (versions.get(reference.registrationId) !== reference.revision) throw conflict()
+    } else if (!retainedProxyRevision && versions.get(reference.registrationId) !== reference.revision) throw conflict()
     return this.loadPinnedRoute(tx, reference.organizationId, reference.registrationId, reference.revision)
   }
 
@@ -380,6 +381,21 @@ export class ProxyRegistryStore implements OnModuleInit {
     await tx.query(
       "DELETE FROM outbound_proxy_reference WHERE organization_id = $1 AND box_id = $2 AND kind = 'pending'",
       [reference.organizationId, reference.boxId],
+    )
+  }
+
+  async transferBootstrapInTransaction(
+    tx: RegistryTransaction,
+    reference: ProxyReservation<null>,
+    replacement: Pick<ReferenceOwner, 'runnerId' | 'attemptId'>,
+  ): Promise<void> {
+    const pending = await this.pending(tx, reference)
+    if (pending?.purpose !== 'bootstrap' || !this.sameReference(pending, reference)) throw conflict()
+    await this.lockVersions(tx, reference.organizationId, [reference.registrationId])
+    await tx.query(
+      `UPDATE outbound_proxy_reference SET runner_id = $3, attempt_id = $4
+      WHERE organization_id = $1 AND box_id = $2 AND kind = 'pending'`,
+      [reference.organizationId, reference.boxId, replacement.runnerId, replacement.attemptId],
     )
   }
 

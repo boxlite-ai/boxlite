@@ -115,6 +115,7 @@ import { assertWithinPerBoxLimits } from './per-box-limits'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
 import { ManagedOutboundBootstrap } from './managed-outbound-bootstrap'
+import { outboundRecord } from '../stores/outbound-policy.store'
 import { ManagedOutboundCoordinator } from './managed-outbound.coordinator'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
 import { RunnerOutboundControl } from '../runner-adapter/outbound-control'
@@ -1534,6 +1535,25 @@ export class BoxService {
         if (!previous || previous.state !== RunnerState.READY) return
         const adapter = await this.runnerAdapterFactory.create(previous)
         await this.outboundBootstrap?.retire(box, adapter, 'previous')
+      },
+      async (box) => {
+        const { bootstrap, managed } = outboundRecord(box)
+        if (!this.outboundBootstrap || !box.runnerId || (!bootstrap?.generation && !managed?.retirement)) {
+          return false
+        }
+        const runner = await this.runnerService.findOne(box.runnerId)
+        if (!runner || runner.state !== RunnerState.READY) return true
+        const adapter = await this.runnerAdapterFactory.create(runner)
+        if (box.desiredState === BoxDesiredState.STARTED) {
+          await this.outboundBootstrap.start(box, adapter)
+        } else if (box.desiredState === BoxDesiredState.STOPPED || box.desiredState === BoxDesiredState.DESTROYED) {
+          await this.outboundBootstrap.retire(
+            box,
+            adapter,
+            box.desiredState === BoxDesiredState.STOPPED ? 'stop' : 'destroy',
+          )
+        }
+        return true
       },
     )
     if (errors) this.logger.warn(`Managed outbound reconciliation deferred for ${errors} Boxes`)

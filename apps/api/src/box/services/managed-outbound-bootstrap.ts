@@ -1,5 +1,6 @@
-import { Injectable } from '@nestjs/common'
+import { Injectable, Optional } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { DataSource, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BootstrapIntent } from '../entities/outbound-control-record'
@@ -7,9 +8,11 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { ProxyRegistryStore, ProxyReservation } from '../outbound-proxy/proxy-registry.store'
 import { RunnerAdapter } from '../runner-adapter/runnerAdapter'
+import { BoxRepository } from '../repositories/box.repository'
 import { ProtectedBootControl, ProtectedBootReceipt } from '../runner-adapter/protected-runner'
 import {
   LockedOutboundBox,
+  OutboundCommitUnknown,
   OutboundPolicyStore,
   outboundRecord,
   persistedOutbound,
@@ -27,6 +30,7 @@ export class ManagedOutboundBootstrap {
   constructor(
     source: DataSource,
     private readonly registry: ProxyRegistryStore,
+    @Optional() private readonly boxes?: BoxRepository,
   ) {
     this.store = new OutboundPolicyStore(source)
   }
@@ -133,23 +137,7 @@ export class ManagedOutboundBootstrap {
       const { managed } = record
       if (!managed) return 'ordinary'
       const assigned = current.runnerId === managed.runnerId && !current.prevRunnerId
-      if (current.state !== BoxState.STOPPED) return assigned ? 'ready' : 'pending'
-
-      // Gate release and the lifecycle write commit separately. A worker can resume between them.
-      const control = adapter.protectedBootstrap
-      if (
-        !assigned ||
-        !current.pending ||
-        current.desiredState !== BoxDesiredState.STARTED ||
-        !managed.launch ||
-        managed.retirement ||
-        !control
-      )
-        return 'managed-stopped'
-      const receipt = await control
-        .readProtectedBoot(current.id, managed.launch.key, managed.epoch)
-        .catch(() => undefined)
-      return receipt?.outcome === 'confirmed' && receipt.epoch === managed.epoch ? 'ready' : 'managed-stopped'
+      return assigned && current.state === BoxState.STARTED && !managed.retirement ? 'ready' : 'managed-stopped'
     }
     const control = adapter.protectedBootstrap
     if (!control || !this.ownsStart(current, record.bootstrap)) return 'pending'
@@ -159,10 +147,7 @@ export class ManagedOutboundBootstrap {
       if (!(await control.supportsProtectedBootstrap(true, volumeRestart))) return 'pending'
       if (record.bootstrap.epoch) return await this.release(current, control)
       if (record.bootstrap.claim) return await this.recover(current, control)
-      if (!record.bootstrap.restart) {
-        if (!placeholder) return 'pending'
-        await control.prepareProtectedBox(current, placeholder.image, placeholder.metadata, placeholder.nested)
-      }
+      if (!record.bootstrap.restart && !placeholder) return 'pending'
       const claim = randomUUID()
       const reserved = await this.store.locked(current.id, current.organizationId, async (locked) => {
         const currentRecord = outboundRecord(locked.box)
@@ -175,28 +160,26 @@ export class ManagedOutboundBootstrap {
           intent.key.attempt_id !== record.bootstrap.key.attempt_id
         )
           return false
-        await locked.write({ ...currentRecord, bootstrap: { ...intent, claim } })
+        await locked.write({ ...currentRecord, bootstrap: { ...intent, claim } }, undefined, new Date())
         return true
       })
       if (!reserved) return 'pending'
+      const { key, generation, restart } = record.bootstrap
+      const restartVolumes =
+        restart && current.volumes?.length
+          ? current.volumes.map(({ volumeId, mountPath, subpath }) => ({ volumeId, mountPath, subpath }))
+          : undefined
+      const receipt = await control.startProtectedBox(
+        current.id,
+        key,
+        generation,
+        restart,
+        restartVolumes,
+        !restart && placeholder ? { ...placeholder, box: current } : undefined,
+      )
       await this.store.locked(current.id, current.organizationId, async (locked) => {
         const intent = outboundRecord(locked.box).bootstrap
         if (!intent || intent.claim !== claim || intent.epoch || !this.ownsStart(locked.box, intent)) return
-        const restartVolumes =
-          intent.restart && locked.box.volumes?.length
-            ? locked.box.volumes.map(({ volumeId, mountPath, subpath }) => ({ volumeId, mountPath, subpath }))
-            : undefined
-        if (!(await control.supportsProtectedBootstrap(true, restartVolumes !== undefined))) return
-        const pin = this.pin(locked.box, intent)
-        const route = pin ? await this.registry.loadBootstrapRoute(locked.manager, pin, this.recoveryPin(intent)) : null
-        const receipt = await control.startProtectedBox(
-          current.id,
-          intent.key,
-          route,
-          intent.generation,
-          intent.restart,
-          restartVolumes,
-        )
         await this.confirm(locked, intent, receipt)
       })
       return await this.release(current, control)
@@ -207,17 +190,27 @@ export class ManagedOutboundBootstrap {
   }
 
   private async recover(box: Box, control: ProtectedBootControl): Promise<StartResult> {
+    const current = await this.store.read(box.id, box.organizationId)
+    const previous = outboundRecord(current).bootstrap
+    if (!previous?.claim || previous.epoch || !this.ownsStart(current, previous)) return 'pending'
+    const receipt = await control.readProtectedBoot(box.id, previous.key).catch(() => undefined)
+    const installed = receipt?.outcome === 'confirmed' ? receipt : undefined
+    const recoverStart = previous.phase === 'retiring' ? undefined : installed
+    const retired = recoverStart ? undefined : await this.retireUnconfirmedLaunch(box.id, control, previous, installed)
     await this.store.locked(box.id, box.organizationId, async (locked) => {
       const record = outboundRecord(locked.box)
       const intent = record.bootstrap
-      if (!intent?.claim || intent.epoch || !this.ownsStart(locked.box, intent)) return
-      const receipt = await control.readProtectedBoot(box.id, intent.key).catch(() => undefined)
-      if (receipt?.outcome === 'confirmed') {
-        await this.confirm(locked, intent, receipt)
+      if (intent?.claim !== previous.claim || intent.epoch || !this.ownsStart(locked.box, intent)) return
+      if (recoverStart) {
+        await this.confirm(locked, intent, recoverStart)
         return
       }
-      const retired = receipt ?? (await control.retireProtectedBoot(box.id, intent.key).catch(() => undefined))
-      if (retired?.outcome !== 'retired') return
+      if (retired?.outcome !== 'retired' || (!intent.restart && !retired.allocationClosed)) return
+      if (intent.retainedProxyRevision) {
+        const next = await this.transferBootstrap(locked, intent, intent.key.runner_id)
+        await locked.write({ ...record, bootstrap: next }, undefined, new Date())
+        return
+      }
       const pin = this.pin(locked.box, intent)
       if (pin) await this.registry.retireBootstrapInTransaction(locked.manager, pin)
       const next = await this.makeIntent(locked.manager, locked.box, intent.proxyName, intent.recovery)
@@ -227,7 +220,16 @@ export class ManagedOutboundBootstrap {
   }
 
   private async confirm(locked: LockedOutboundBox, intent: BootstrapIntent, receipt: ProtectedBootReceipt) {
-    if (receipt.outcome !== 'confirmed' || !receipt.epoch || receipt.epoch === intent.recovery?.epoch) return
+    if (
+      intent.phase === 'retiring' ||
+      receipt.outcome !== 'confirmed' ||
+      !receipt.epoch ||
+      !receipt.nativeId ||
+      receipt.nativeId !== intent.nativeId ||
+      receipt.generation !== intent.generation ||
+      receipt.epoch === intent.recovery?.epoch
+    )
+      return
     const pin = this.pin(locked.box, intent)
     if (pin)
       await this.registry.promoteBootstrapInTransaction(locked.manager, pin, receipt.epoch, this.recoveryPin(intent))
@@ -247,7 +249,7 @@ export class ManagedOutboundBootstrap {
                 registration_revision: String(pin.revision),
               }
             : null,
-          launch: { key, generation },
+          launch: { key, generation, nativeId: receipt.nativeId },
         },
       },
       key.policy,
@@ -255,32 +257,72 @@ export class ManagedOutboundBootstrap {
   }
 
   private async release(box: Box, control: ProtectedBootControl): Promise<StartResult> {
-    return this.store.locked(box.id, box.organizationId, async (locked) => {
-      const record = outboundRecord(locked.box)
-      const { bootstrap, managed } = record
-      if (
-        !bootstrap ||
-        !bootstrap.epoch ||
-        !managed ||
-        bootstrap.epoch !== managed.epoch ||
-        !this.ownsStart(locked.box, bootstrap)
-      )
-        return 'pending'
-      if (bootstrap.recovery && bootstrap.recovery.epoch === bootstrap.epoch) return 'pending'
-      await control.changeProtectedBootGate(box.id, bootstrap.key, bootstrap.epoch, bootstrap.generation, 'release', {
-        snapshot: persistedOutbound(locked.box),
-        binding: managed.binding,
+    let notification: Parameters<BoxRepository['publishCommittedUpdate']> | undefined
+    const release = () =>
+      this.store.locked<StartResult>(box.id, box.organizationId, async (locked) => {
+        const record = outboundRecord(locked.box)
+        const { bootstrap, managed } = record
+        if (
+          !bootstrap ||
+          bootstrap.phase === 'retiring' ||
+          !bootstrap.epoch ||
+          !managed ||
+          bootstrap.epoch !== managed.epoch ||
+          !this.ownsStart(locked.box, bootstrap)
+        )
+          return 'pending'
+        if (bootstrap.recovery && bootstrap.recovery.epoch === bootstrap.epoch) return 'pending'
+        const nativeId = await control.changeProtectedBootGate(
+          box.id,
+          bootstrap.key,
+          bootstrap.epoch,
+          bootstrap.generation,
+          'release',
+          { snapshot: persistedOutbound(locked.box), binding: managed.binding },
+        )
+        if (!bootstrap.nativeId || nativeId !== bootstrap.nativeId) return 'pending'
+        const previous = { ...locked.box }
+        await locked.write(
+          { ...record, bootstrap: undefined, bootstrapGeneration: bootstrap.key.attempt_id },
+          undefined,
+          null,
+          BoxState.STARTED,
+        )
+        if (this.boxes && previous.state !== BoxState.STARTED) {
+          await this.boxes.upsertLastActivity(locked.manager, box.id, locked.box.updatedAt)
+          notification = [locked.box, previous]
+        }
+        return 'ready'
       })
-      await locked.write({ ...record, bootstrap: undefined })
+    const result = await release().catch(async (error: unknown): Promise<StartResult> => {
+      if (!(error instanceof OutboundCommitUnknown) || !notification) throw error
+      const current = await this.store.read(box.id, box.organizationId)
+      const [candidate] = notification
+      if (
+        current.state !== BoxState.STARTED ||
+        !isDeepStrictEqual(outboundRecord(current), outboundRecord(candidate))
+      ) {
+        throw error
+      }
       return 'ready'
     })
+    if (notification) {
+      const [started, before] = notification
+      delete started.outboundControl
+      await this.boxes.publishCommittedUpdate(started, before)
+    }
+    return result
   }
 
-  async retire(box: Box, adapter: RunnerAdapter, purpose: Retirement, force = false): Promise<boolean> {
+  async retire(box: Box, adapter: RunnerAdapter, purpose: Retirement, _force = false): Promise<boolean> {
     const control = adapter.protectedBootstrap
     if (!control) return false
     try {
-      if (purpose === 'destroy') await this.abandonUnconfirmed(box, control)
+      if (purpose === 'previous') {
+        const settled = await this.retirePreviousBootstrap(box, control)
+        if (settled !== undefined) return settled
+      }
+      const cancelled = purpose !== 'previous' && (await this.abandonUnconfirmed(box, control, purpose))
       const sealed = await this.store.locked(box.id, box.organizationId, async (locked) => {
         const record = outboundRecord(locked.box)
         const managed = record.managed
@@ -288,23 +330,39 @@ export class ManagedOutboundBootstrap {
         if (managed.retirement) return true
         const { key, generation } = managed.launch
         const evidence = await control.sealProtectedEpoch(box.id, key, managed.epoch, generation)
-        await locked.write({ ...record, managed: { ...managed, retirement: { evidence, terminated: false } } })
+        await locked.write(
+          { ...record, managed: { ...managed, retirement: { evidence, terminated: false } } },
+          undefined,
+          new Date(),
+        )
         return true
       })
-      if (!sealed) return false
+      if (!sealed) return cancelled
+      const target = outboundRecord(await this.store.read(box.id, box.organizationId)).managed
+      if (!target?.launch || !target.retirement) return false
+      const receipt = target.retirement.terminated
+        ? undefined
+        : await control.retireProtectedBoot(box.id, target.launch.key, target.epoch).catch(() => undefined)
       const reconciled = await this.store.locked(box.id, box.organizationId, async (locked) => {
         const record = outboundRecord(locked.box)
         const managed = record.managed
         const retirement = managed?.retirement
-        if (!retirement || !managed.launch || !this.ownsRetirement(locked.box, managed.runnerId, purpose)) return false
+        if (
+          !retirement ||
+          !managed.launch ||
+          managed.launch.key.attempt_id !== target.launch.key.attempt_id ||
+          managed.epoch !== target.epoch ||
+          !this.ownsRetirement(locked.box, managed.runnerId, purpose)
+        )
+          return false
         if (!retirement.terminated) {
-          const { key } = managed.launch
-          let receipt = await control.retireProtectedBoot(box.id, key, managed.epoch).catch(() => undefined)
-          if (!receipt) {
-            await adapter.stopBox(box.id, force).catch(() => undefined)
-            receipt = await control.retireProtectedBoot(box.id, key, managed.epoch).catch(() => undefined)
-          }
-          if (receipt?.outcome !== 'retired' || receipt.epoch !== managed.epoch) return false
+          if (
+            receipt?.outcome !== 'retired' ||
+            receipt.epoch !== managed.epoch ||
+            receipt.generation !== managed.launch.generation ||
+            receipt.nativeId !== managed.launch.nativeId
+          )
+            return false
           await locked.write({
             ...record,
             bootstrap: undefined,
@@ -314,24 +372,30 @@ export class ManagedOutboundBootstrap {
         if (!retirement.resolved) {
           if (!(await settleTerminatedOutbound(locked))) return false
           const current = outboundRecord(locked.box)
-          await locked.write({
-            ...current,
-            managed: { ...current.managed, retirement: { ...current.managed.retirement, resolved: true } },
-          })
+          await locked.write(
+            {
+              ...current,
+              managed: { ...current.managed, retirement: { ...current.managed.retirement, resolved: true } },
+            },
+            undefined,
+            purpose === 'stop' ? null : new Date(),
+          )
         }
         return true
       })
       if (!reconciled || purpose === 'stop') return reconciled
+      await control.removeRetiredEpoch(box.id, target.launch.key, target.epoch)
       return await this.store.locked(box.id, box.organizationId, async (locked) => {
         const record = outboundRecord(locked.box)
         const managed = record.managed
         if (
           !managed?.launch ||
           !managed.retirement?.resolved ||
+          managed.launch.key.attempt_id !== target.launch.key.attempt_id ||
+          managed.epoch !== target.epoch ||
           !this.ownsRetirement(locked.box, managed.runnerId, purpose)
         )
           return false
-        await control.removeRetiredEpoch(box.id, managed.launch.key, managed.epoch)
         if (purpose === 'previous') {
           const needsStart =
             locked.box.state === BoxState.STARTED && locked.box.desiredState === BoxDesiredState.STARTED
@@ -366,44 +430,161 @@ export class ManagedOutboundBootstrap {
     }
   }
 
-  private async abandonUnconfirmed(box: Box, control: ProtectedBootControl) {
-    const retired = await this.store.locked(box.id, box.organizationId, async (locked) => {
+  private async retirePreviousBootstrap(box: Box, control: ProtectedBootControl): Promise<boolean | undefined> {
+    const previous = await this.store.locked(box.id, box.organizationId, async (locked) => {
+      const { bootstrap, managed } = outboundRecord(locked.box)
+      if (
+        !bootstrap?.generation ||
+        managed?.launch?.key.attempt_id === bootstrap.key.attempt_id ||
+        !this.ownsRetirement(locked.box, bootstrap.key.runner_id, 'previous')
+      ) {
+        return
+      }
+      if (bootstrap.phase !== 'retiring') {
+        await locked.writeBootstrap({ ...bootstrap, phase: 'retiring', startClaimed: !!bootstrap.startClaimed })
+      }
+      return { intent: bootstrap, generation: bootstrap.generation, replacement: locked.box.runnerId }
+    })
+    if (!previous) return
+
+    const { intent, generation, replacement } = previous
+    const receipt = await control.readProtectedBoot(box.id, intent.key).catch(() => undefined)
+    if (receipt?.outcome === 'confirmed') {
+      if (!receipt.epoch || receipt.nativeId !== intent.nativeId || receipt.generation !== generation) return false
+      await control.sealProtectedEpoch(box.id, intent.key, receipt.epoch, generation)
+    }
+    const retired = await control.retireProtectedBoot(box.id, intent.key).catch(() => undefined)
+    if (
+      retired?.outcome !== 'retired' ||
+      (intent.nativeId && retired.nativeId !== intent.nativeId) ||
+      (receipt?.outcome === 'confirmed' && retired.epoch !== receipt.epoch) ||
+      (retired.epoch === null ? !retired.noSpawn : retired.generation !== generation)
+    ) {
+      return false
+    }
+
+    return this.store.locked(box.id, box.organizationId, async (locked) => {
       const record = outboundRecord(locked.box)
-      const intent = record.bootstrap
-      if (!intent || intent.epoch || !this.ownsRetirement(locked.box, intent.key.runner_id, 'destroy')) return false
-      const pin = this.pin(locked.box, intent)
-      if (!intent.claim) {
+      const retiring = record.bootstrap
+      if (
+        retiring?.key.attempt_id !== intent.key.attempt_id ||
+        retiring.phase !== 'retiring' ||
+        locked.box.runnerId !== replacement ||
+        !this.ownsRetirement(locked.box, retiring.key.runner_id, 'previous')
+      ) {
+        return false
+      }
+      const pin = this.pin(locked.box, retiring)
+      const managed = record.managed
+      const predecessorStillOwnsAllocation =
+        retiring.restart &&
+        retired.noSpawn &&
+        retired.epoch === null &&
+        !!retiring.nativeId &&
+        managed?.runnerId === retiring.key.runner_id &&
+        managed.launch?.nativeId === retiring.nativeId &&
+        (!pin ||
+          (managed.binding?.registration_id === pin.registrationId &&
+            managed.binding.registration_revision === String(pin.revision)))
+      if (!retired.allocationClosed && !predecessorStillOwnsAllocation) return false
+      if (record.managed) {
         if (pin) await this.registry.retireBootstrapInTransaction(locked.manager, pin)
-        await locked.write({ ...record, bootstrap: undefined })
-        return false
+        await locked.write({ ...record, bootstrap: undefined }, undefined, new Date())
+        return
       }
-      if (intent.retiredEpoch !== undefined) return true
-      const observed = await control.readProtectedBoot(box.id, intent.key).catch(() => undefined)
-      if (observed?.outcome === 'confirmed') {
-        await this.confirm(locked, intent, observed)
-        return false
-      }
-      const receipt = observed ?? (await control.retireProtectedBoot(box.id, intent.key).catch(() => undefined))
-      if (receipt?.outcome !== 'retired') return false
-      await locked.write({ ...record, bootstrap: { ...intent, retiredEpoch: receipt.epoch } })
+
+      const shouldStart = locked.box.desiredState === BoxDesiredState.STARTED
+      if (shouldStart && !replacement) return false
+      const next = shouldStart && replacement ? await this.transferBootstrap(locked, retiring, replacement) : undefined
+      if (!next && pin) await this.registry.retireBootstrapInTransaction(locked.manager, pin)
+      await locked.manager.update(Box, { id: box.id, organizationId: box.organizationId }, { prevRunnerId: null })
+      box.prevRunnerId = null
+      if (next) box.state = BoxState.UNKNOWN
+      await locked.write(
+        { ...record, bootstrap: next, bootstrapGeneration: next?.key.attempt_id ?? retiring.key.attempt_id },
+        undefined,
+        next ? new Date() : null,
+        next ? BoxState.UNKNOWN : undefined,
+      )
       return true
     })
-    if (!retired) return
-    await this.store.locked(box.id, box.organizationId, async (locked) => {
+  }
+
+  private async transferBootstrap(
+    locked: LockedOutboundBox,
+    intent: BootstrapIntent,
+    runnerId: string,
+  ): Promise<BootstrapIntent> {
+    const attemptId = randomUUID()
+    const pin = this.pin(locked.box, intent)
+    if (pin) await this.registry.transferBootstrapInTransaction(locked.manager, pin, { runnerId, attemptId })
+    return {
+      proxyName: intent.proxyName,
+      generation: randomUUID(),
+      key: { ...intent.key, runner_id: runnerId, attempt_id: attemptId },
+      retainedProxyRevision: pin ? true : undefined,
+    }
+  }
+
+  private async abandonUnconfirmed(box: Box, control: ProtectedBootControl, purpose: 'stop' | 'destroy') {
+    const observed = await this.store.read(box.id, box.organizationId)
+    const target = outboundRecord(observed).bootstrap
+    if (!target || target.epoch || !this.ownsRetirement(observed, target.key.runner_id, purpose)) return false
+    const receipt = target.claim
+      ? await control.readProtectedBoot(box.id, target.key).catch(() => undefined)
+      : undefined
+    const installed = receipt?.outcome === 'confirmed' ? receipt : undefined
+    const promoteStart = target.phase === 'retiring' ? undefined : installed
+    const retired =
+      target.claim && !promoteStart ? await this.retireUnconfirmedLaunch(box.id, control, target, installed) : undefined
+    return this.store.locked(box.id, box.organizationId, async (locked) => {
       const record = outboundRecord(locked.box)
       const intent = record.bootstrap
       if (
         !intent ||
-        intent.retiredEpoch === undefined ||
+        intent.key.attempt_id !== target.key.attempt_id ||
+        intent.claim !== target.claim ||
         intent.epoch ||
-        !this.ownsRetirement(locked.box, intent.key.runner_id, 'destroy')
+        !this.ownsRetirement(locked.box, intent.key.runner_id, purpose)
       )
-        return
-      await control.removeRetiredEpoch(box.id, intent.key, intent.retiredEpoch)
+        return false
       const pin = this.pin(locked.box, intent)
+      if (promoteStart) {
+        await this.confirm(locked, intent, promoteStart)
+        return false
+      }
+      if (
+        intent.claim &&
+        (retired?.outcome !== 'retired' || (!(intent.restart && purpose === 'stop') && !retired.allocationClosed))
+      )
+        return false
       if (pin) await this.registry.retireBootstrapInTransaction(locked.manager, pin)
-      await locked.write({ ...record, bootstrap: undefined })
+      await locked.write({ ...record, bootstrap: undefined }, undefined, record.managed ? new Date() : null)
+      return true
     })
+  }
+
+  private async retireUnconfirmedLaunch(
+    boxId: string,
+    control: ProtectedBootControl,
+    intent: BootstrapIntent,
+    installed?: ProtectedBootReceipt,
+  ): Promise<ProtectedBootReceipt | undefined> {
+    if (installed) {
+      const { epoch, generation, nativeId } = installed
+      if (!epoch || !generation || !nativeId || generation !== intent.generation || nativeId !== intent.nativeId) return
+      await control.sealProtectedEpoch(boxId, intent.key, epoch, generation)
+    }
+    const retired = await control.retireProtectedBoot(boxId, intent.key, undefined, true).catch(() => undefined)
+    if (
+      installed &&
+      (retired?.epoch !== installed.epoch ||
+        retired?.generation !== installed.generation ||
+        retired?.nativeId !== installed.nativeId)
+    ) {
+      return
+    }
+    return retired
   }
 
   private async beginRestart(box: Box): Promise<Box> {
@@ -423,9 +604,10 @@ export class ManagedOutboundBootstrap {
         : null
       if (binding && !name) return locked.box
       const bootstrap = await this.makeIntent(locked.manager, locked.box, name, { binding, runnerId, epoch })
+      const restart = locked.box.runnerId === runnerId
       await locked.write({
         ...record,
-        bootstrap: { ...bootstrap, restart: locked.box.runnerId === runnerId },
+        bootstrap: { ...bootstrap, restart, nativeId: restart ? managed.launch?.nativeId : undefined },
       })
       return locked.box
     })

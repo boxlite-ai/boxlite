@@ -3170,7 +3170,7 @@ components:
           description: |
             A BoxLite Cloud proxy registration selected by name. Omission on
             create leaves the Box unbound. Explicit null is an unbind on update.
-            Local runtimes and unenrolled Runners do not support binding.
+            Binding requires a compatible BoxLite Cloud V0 Runner.
 
     OutboundSnapshot:
       type: object

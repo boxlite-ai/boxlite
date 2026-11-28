@@ -104,7 +104,8 @@ export class BoxStartAction extends BoxAction {
     )
     const protectedStart = await this.outboundBootstrap?.start(box, runnerAdapter, { image, metadata, nested })
     if (protectedStart === 'pending' || protectedStart === 'managed-stopped') return DONT_SYNC_AGAIN
-    if (protectedStart !== 'ready') await runnerAdapter.createBox(box, image, metadata, nested)
+    if (protectedStart === 'ready') return DONT_SYNC_AGAIN
+    await runnerAdapter.createBox(box, image, metadata, nested)
 
     await this.updateBoxState(box, BoxState.CREATING, lockCode)
     return SYNC_AGAIN
@@ -128,6 +129,7 @@ export class BoxStartAction extends BoxAction {
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
     const protectedStart = await this.outboundBootstrap?.start(box, runnerAdapter)
     if (protectedStart === 'pending' || protectedStart === 'managed-stopped') return DONT_SYNC_AGAIN
+    if (protectedStart === 'ready') return DONT_SYNC_AGAIN
 
     const metadata: { [key: string]: string } = { ...organization?.boxMetadata }
     if (box.volumes?.length) {
@@ -136,7 +138,7 @@ export class BoxStartAction extends BoxAction {
       )
     }
 
-    if (protectedStart !== 'ready') await runnerAdapter.startBox(box.id, box.authToken, metadata)
+    await runnerAdapter.startBox(box.id, box.authToken, metadata)
 
     await this.updateBoxState(box, BoxState.STARTING, lockCode)
     return SYNC_AGAIN
@@ -153,7 +155,8 @@ export class BoxStartAction extends BoxAction {
     const runner = await this.runnerService.findOneOrFail(box.runnerId)
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
-    if ((await this.outboundBootstrap?.start(box, runnerAdapter)) === 'pending') return DONT_SYNC_AGAIN
+    const protectedStart = await this.outboundBootstrap?.start(box, runnerAdapter)
+    if (protectedStart && protectedStart !== 'ordinary') return DONT_SYNC_AGAIN
     const boxInfo = await runnerAdapter.boxInfo(box.id)
 
     switch (boxInfo.state) {

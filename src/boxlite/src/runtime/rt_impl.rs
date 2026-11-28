@@ -1150,30 +1150,34 @@ impl RuntimeImpl {
                 .protected_boot(&id)?
                 .filter(|record| {
                     record.active.is_none()
-                        && record.removable_attempt.as_ref() == Some(&request.key.attempt_id)
+                        && record
+                            .removable_attempt
+                            .as_ref()
+                            .is_none_or(|attempt| attempt == &request.key.attempt_id)
                 })
                 .ok_or_else(|| {
                     BoxliteError::InvalidState("Exact protected retirement is required".into())
                 })?;
             let receipt = protection
                 .retired
-                .iter()
-                .find(|receipt| matches(receipt))
+                .last()
+                .filter(|receipt| matches(receipt))
                 .cloned()
                 .ok_or_else(|| {
                     BoxliteError::InvalidState("Exact protected retirement is unknown".into())
                 })?;
-            self.remove_box_with_retirement(&id, false, Some((&protection, runner_name)))?;
+            self.remove_box_with_retirement(&id, false, Some((&receipt, runner_name)))?;
             Ok(receipt)
         })
     }
 
-    fn remove_box_with_retirement(
+    /// The Runner journals the receipt before requesting exact native removal.
+    pub(crate) fn remove_box_with_retirement(
         &self,
         id: &BoxID,
         force: bool,
         retired: Option<(
-            &crate::litebox::protected_boot::ProtectedBootState,
+            &crate::litebox::protected_boot::ProtectedBootReceipt,
             Option<&str>,
         )>,
     ) -> BoxliteResult<()> {
@@ -1199,9 +1203,11 @@ impl RuntimeImpl {
                     "box {id} has a disk operation in progress; retry removal"
                 ))
             })?;
-            return self.remove_box_with_retirement_holding_admissions(
-                id, force, config, state, lock_id, retired,
-            );
+            return self.remove_box_holding_admissions(id, force, config, state, lock_id, retired);
+        }
+
+        if retired.is_some() {
+            return Err(BoxliteError::NotFound(id.to_string()));
         }
 
         // Box not in database - check in-memory cache
@@ -1278,27 +1284,30 @@ impl RuntimeImpl {
         config: BoxConfig,
         state: BoxState,
         lock_id: crate::lock::LockId,
-    ) -> BoxliteResult<()> {
-        self.remove_box_with_retirement_holding_admissions(id, force, config, state, lock_id, None)
-    }
-
-    fn remove_box_with_retirement_holding_admissions(
-        &self,
-        id: &BoxID,
-        force: bool,
-        config: BoxConfig,
-        state: BoxState,
-        lock_id: crate::lock::LockId,
         retired: Option<(
-            &crate::litebox::protected_boot::ProtectedBootState,
+            &crate::litebox::protected_boot::ProtectedBootReceipt,
             Option<&str>,
         )>,
     ) -> BoxliteResult<()> {
-        if retired.is_none() && self.box_manager.protected_boot(id)?.is_some() {
-            return Err(BoxliteError::InvalidState(
-                "Protected bootstrap records require coordinated removal".into(),
-            ));
-        }
+        let retirement = match (self.box_manager.protected_boot(id)?, retired) {
+            (None, None) => None,
+            (Some(record), Some((receipt, runner_name)))
+                if !force
+                    && record.active.is_none()
+                    && record
+                        .removable_attempt
+                        .as_ref()
+                        .is_none_or(|attempt| attempt == &receipt.key.attempt_id)
+                    && record.retired.last() == Some(receipt) =>
+            {
+                Some((record, runner_name))
+            }
+            _ => {
+                return Err(BoxliteError::InvalidState(
+                    "Protected bootstrap records require exact coordinated removal".into(),
+                ));
+            }
+        };
         let mut state = state;
         if state.status.is_active() || state.pid.is_some() {
             if force {
@@ -1339,9 +1348,9 @@ impl RuntimeImpl {
         }
 
         // Remove from BoxManager (database-first)
-        if let Some((retired, runner_name)) = retired {
+        if let Some((retired, runner_name)) = retirement {
             self.box_manager
-                .remove_protected_box(id, retired, runner_name)?;
+                .remove_protected_box(id, &retired, runner_name)?;
         } else {
             self.box_manager.remove_box(id)?;
         }

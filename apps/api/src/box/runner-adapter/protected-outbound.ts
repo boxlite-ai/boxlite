@@ -34,6 +34,7 @@ export type ManagedReceipt = {
 export type SealedEvidence = Pick<ManagedReceipt, 'durable' | 'installed' | 'rollback' | 'unbind_settlement'> & {
   pending: ManagedUpdate | null
   ordinary_pending: boolean
+  terminated?: true
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -158,7 +159,12 @@ function rollbackEvidence(value: unknown, epoch: string): ManagedReceipt['rollba
 
 export function checkedSealedEvidence(value: unknown, epoch: string): SealedEvidence {
   const evidence = record(value)
-  if (!evidence || typeof evidence.ordinary_pending !== 'boolean') throw invalid()
+  if (
+    !evidence ||
+    typeof evidence.ordinary_pending !== 'boolean' ||
+    (evidence.terminated !== undefined && (evidence.terminated !== true || evidence.installed !== null))
+  )
+    throw invalid()
   return {
     durable: checkedManagedSnapshot(evidence.durable, epoch),
     installed: evidence.installed === null ? null : checkedManagedSnapshot(evidence.installed, epoch),
@@ -166,6 +172,7 @@ export function checkedSealedEvidence(value: unknown, epoch: string): SealedEvid
     rollback: rollbackEvidence(evidence.rollback, epoch),
     unbind_settlement: token(evidence.unbind_settlement),
     ordinary_pending: evidence.ordinary_pending,
+    ...(evidence.terminated === true ? { terminated: true } : {}),
   }
 }
 
