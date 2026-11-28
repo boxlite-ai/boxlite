@@ -2626,7 +2626,30 @@ mod tests {
                 // assertion below has something to observe — without this
                 // ordering the client may abort its stdin pump before the
                 // bytes traverse the WS.
-                if let Some(Ok(Message::Binary(b))) = ws.next().await {
+                //
+                // CI can pause this task for longer than the client's short
+                // test watchdog. Keep the client's read side fed with server
+                // pings until the stdin frame arrives; this preserves frame
+                // order and keeps the test measuring the wire contract rather
+                // than scheduler latency.
+                let mut keepalive = tokio::time::interval(Duration::from_millis(50));
+                keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                keepalive.tick().await;
+                let first_stdin = loop {
+                    tokio::select! {
+                        _ = keepalive.tick() => {
+                            ws.send(Message::Ping(Vec::new())).await.unwrap();
+                        }
+                        message = ws.next() => {
+                            match message {
+                                Some(Ok(Message::Binary(bytes))) => break Some(bytes),
+                                _ => break None,
+                            }
+                        }
+                    }
+                };
+
+                if let Some(b) = first_stdin {
                     let mut s = state.lock().await;
                     s.received_stdin.push(b);
                 }
@@ -2662,7 +2685,7 @@ mod tests {
             .await
             .expect("result channel timed out")
             .expect("result channel closed without value");
-        assert_eq!(res.exit_code, 7);
+        assert_eq!(res.exit_code, 7, "unexpected attach result: {res:?}");
         assert!(res.error_message.is_none());
 
         let out = tokio::time::timeout(Duration::from_secs(1), stdout_rx.recv())
