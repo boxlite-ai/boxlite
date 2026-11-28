@@ -37,6 +37,7 @@ import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constant
 import { TypedConfigService } from '../../config/typed-config.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import type { BoxCreationQuotaService } from '../services/box-creation-quota.service'
+import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 // SQLSTATE lock_not_available — a statement waited longer than lock_timeout to
 // acquire a lock.

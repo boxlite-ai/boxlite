@@ -6,6 +6,8 @@
 import { Logger } from '@nestjs/common'
 import Redis from 'ioredis'
 import { Singleflight } from '../../common/utils/singleflight.util'
+import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
 import { Organization } from '../entities/organization.entity'
 import { OrganizationUser } from '../entities/organization-user.entity'
 
@@ -142,6 +144,7 @@ export class OrganizationAccessCache {
     await invalidateOrganizationAccessCache(this.redis, organizationId)
   }
 
+  @WithInstrumentation('organization.access_cache_read')
   private async read<T>(
     cacheKey: string,
     ttlSeconds: number,
