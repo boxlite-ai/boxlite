@@ -10,6 +10,7 @@ import { HTTP_CODE_METADATA, METHOD_METADATA, PATH_METADATA, ROUTE_ARGS_METADATA
 import { Reflector } from '@nestjs/core'
 import { createProxyMiddleware } from 'http-proxy-middleware'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 import { hasNoEffect } from '../common/replay-no-effect'
 import { requestTiming } from '../common/utils/request-timing.util'
 import { Context } from '../common/context/context'
@@ -53,6 +54,7 @@ function makeHarness() {
     runnerService as never,
     autoResume as never,
     tunnelService as never,
+    new RunnerProxyAgents() as never,
   )
   return { controller, boxService, runnerService, autoResume, tunnelService }
 }
