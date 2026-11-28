@@ -2626,30 +2626,7 @@ mod tests {
                 // assertion below has something to observe — without this
                 // ordering the client may abort its stdin pump before the
                 // bytes traverse the WS.
-                //
-                // CI can pause this task for longer than the client's short
-                // test watchdog. Keep the client's read side fed with server
-                // pings until the stdin frame arrives; this preserves frame
-                // order and keeps the test measuring the wire contract rather
-                // than scheduler latency.
-                let mut keepalive = tokio::time::interval(Duration::from_millis(50));
-                keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                keepalive.tick().await;
-                let first_stdin = loop {
-                    tokio::select! {
-                        _ = keepalive.tick() => {
-                            ws.send(Message::Ping(Vec::new())).await.unwrap();
-                        }
-                        message = ws.next() => {
-                            match message {
-                                Some(Ok(Message::Binary(bytes))) => break Some(bytes),
-                                _ => break None,
-                            }
-                        }
-                    }
-                };
-
-                if let Some(b) = first_stdin {
+                if let Some(Ok(Message::Binary(b))) = ws.next().await {
                     let mut s = state.lock().await;
                     s.received_stdin.push(b);
                 }
