@@ -12,6 +12,7 @@ import { BoxCreationAdmissionUnavailableError } from '../box/errors/box-creation
 import { WithInstrumentation } from '../common/decorators/otel.decorator'
 import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
 import { fetchCommerceOrganizationPlan } from '../common/utils/commerce-organization-plan.util'
+import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
 
 export { withCommerceOrganizationPlanScope } from '../common/utils/commerce-organization-plan.util'
 
@@ -107,6 +108,7 @@ export class CommerceBoxLimitService {
     } catch {
       recordApiModuleCacheAccess('commerce_box_limit', 'miss')
       this.logger.warn(`Failed to read Commerce box limit cache for ${cacheKey}; falling back to Commerce`)
+      recordApiModuleCacheAccess('commerce_box_limit', 'miss')
       return { hit: false }
     }
 
@@ -130,6 +132,7 @@ export class CommerceBoxLimitService {
 
     recordApiModuleCacheAccess('commerce_box_limit', 'miss')
     this.logger.warn(`Ignoring invalid Commerce box limit cache value for ${cacheKey}`)
+    recordApiModuleCacheAccess('commerce_box_limit', 'miss')
     return { hit: false }
   }
 

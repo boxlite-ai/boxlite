@@ -31,6 +31,8 @@ import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { isEnableApiModuleCache } from '../../common/utils/api-module-cache.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
 import { copyEntity } from '../../common/utils/entity-copy.util'
+import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
 
 @Injectable()
 export class RegionService {
@@ -110,6 +112,7 @@ export class RegionService {
   async findOne(id: string, cache?: boolean): Promise<Region | null> {
     const cacheEnabled = cache ?? isEnableApiModuleCache(this.configService.get('apiModuleCache.enabled'))
     if (!cacheEnabled) {
+      recordApiModuleCacheAccess('region', 'bypass')
       return this.regionRepository.findOne({ where: { id } })
     }
 
