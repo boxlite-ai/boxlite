@@ -98,6 +98,8 @@ impl ProtectedBootKey {
 pub struct ProtectedBootReceipt {
     pub key: ProtectedBootKey,
     pub epoch: Option<OutboundRevision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<OutboundRevision>,
     pub outcome: ProtectedBootOutcome,
 }
 
@@ -148,6 +150,8 @@ pub struct ProtectedGateReceipt {
 pub struct ProtectedSealedEvidence {
     pub durable: ProtectedRouteSnapshot,
     pub installed: Option<ProtectedRouteSnapshot>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminated: bool,
     pub pending: Option<ProtectedRouteUpdate>,
     pub rollback: Option<ProtectedRouteRollback>,
     pub unbind_settlement: Option<OutboundRevision>,
@@ -228,6 +232,10 @@ impl ProtectedBootAttempt {
         ProtectedBootReceipt {
             key: self.key.clone(),
             epoch: Some(self.epoch.clone()),
+            generation: self
+                .recovery_gate
+                .as_ref()
+                .map(|gate| gate.generation.clone()),
             outcome,
         }
     }

@@ -16,30 +16,48 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (c *Client) drainProtectedAllocations() {
-	c.protectedAllocationShutdown.Lock()
-	c.protectedAllocationStopping = true
-	c.protectedAllocationShutdown.Unlock()
+func (c *Client) stopProtectedPreparation() {
+	c.protectedAllocationStopping.Store(true)
+	if c.cancelProtectedPreparation != nil {
+		c.cancelProtectedPreparation()
+	}
 }
 
-func (c *Client) AllocateProtectedPlaceholder(ctx context.Context, request dto.CreateBoxDTO, attempt string) (string, error) {
-	if attempt == "" {
+type ProtectedPreparation struct {
+	AttemptID   string
+	Fingerprint string
+	Authorize   func(context.Context) error
+}
+
+func (c *Client) AllocateProtectedPlaceholder(ctx context.Context, request dto.CreateBoxDTO, preparation ProtectedPreparation) (string, error) {
+	if preparation.AttemptID == "" || preparation.Fingerprint == "" || preparation.Authorize == nil {
 		return "", errdefs.ErrInvalidArgument.WithMessage("protected allocation needs an attempt")
 	}
 	c.protectedAllocationShutdown.RLock()
 	defer c.protectedAllocationShutdown.RUnlock()
-	if c.protectedAllocationStopping {
+	if c.protectedAllocationStopping.Load() {
 		return "", errdefs.ErrUnavailable.WithMessage("Runner allocations are draining")
+	}
+	if c.protectedPreparationContext != nil {
+		requestContext, cancel := context.WithCancel(ctx)
+		unsubscribe := context.AfterFunc(c.protectedPreparationContext, cancel)
+		defer cancel()
+		defer unsubscribe()
+		ctx = requestContext
 	}
 	stop, outbound := true, false
 	request.SkipStart = &stop
 	request.OutboundEnabled = &outbound
 	request.OutboundAllowNet = nil
-	id, _, err := c.createBox(ctx, request, attempt)
+	id, _, err := c.createBox(ctx, request, &preparation, nil)
 	return id, err
 }
 
-func (c *Client) reserveProtectedAllocation(ctx context.Context, lease *checkpoint.TargetLease, boxID, attempt string) (*checkpoint.ProtectedAllocation, bool, error) {
+func (c *Client) reserveProtectedAllocation(ctx context.Context, lease *checkpoint.TargetLease, boxID string, preparation ProtectedPreparation) (*checkpoint.ProtectedAllocation, bool, error) {
+	attempt := preparation.AttemptID
+	if err := preparation.Authorize(ctx); err != nil {
+		return nil, false, err
+	}
 	closed, err := lease.ProtectedAllocationClosed(attempt)
 	if err != nil {
 		return nil, false, err
@@ -52,7 +70,7 @@ func (c *Client) reserveProtectedAllocation(ctx context.Context, lease *checkpoi
 		return nil, false, err
 	}
 	if owner != nil {
-		if owner.AttemptID != attempt || owner.BootAttempt != "" {
+		if owner.AttemptID != attempt || owner.Fingerprint != preparation.Fingerprint || owner.BootAttempt != "" {
 			return nil, false, errProtectedBox
 		}
 		info, err := c.runtime.GetInfo(ctx, owner.NativeName())
@@ -76,7 +94,9 @@ func (c *Client) reserveProtectedAllocation(ctx context.Context, lease *checkpoi
 		}
 		return nil, false, err
 	}
-	owner = &checkpoint.ProtectedAllocation{BoxID: boxID, AttemptID: attempt, CreatorPID: os.Getpid()}
+	owner = &checkpoint.ProtectedAllocation{
+		BoxID: boxID, AttemptID: attempt, Fingerprint: preparation.Fingerprint, CreatorPID: os.Getpid(),
+	}
 	if _, err := c.runtime.GetInfo(ctx, owner.NativeName()); !boxlite.IsNotFound(err) {
 		if err == nil {
 			err = errProtectedBox
@@ -86,12 +106,7 @@ func (c *Client) reserveProtectedAllocation(ctx context.Context, lease *checkpoi
 	return owner, false, lease.SaveProtectedAllocation(*owner)
 }
 
-func (c *Client) CloseProtectedPlaceholder(ctx context.Context, boxID, attempt string) error {
-	lease, err := c.checkpointOperations().Lock(ctx, boxID)
-	if err != nil {
-		return err
-	}
-	defer lease.Close()
+func (c *Client) closeProtectedPlaceholder(ctx context.Context, lease *checkpoint.TargetLease, boxID, attempt string) error {
 	owner, err := lease.ProtectedAllocation()
 	if err != nil {
 		return err
@@ -198,6 +213,31 @@ func (c *Client) ordinaryAllocationAllowed(boxID string) error {
 		return err
 	}
 	if allocation != nil && !allocation.Booted {
+		return errProtectedBox
+	}
+	return nil
+}
+
+func (c *Client) requireOrdinaryLifecycle(ctx context.Context, lease *checkpoint.TargetLease, boxID string) error {
+	owner, err := lease.ProtectedAllocation()
+	if err != nil {
+		return err
+	}
+	if owner != nil {
+		return errProtectedBox
+	}
+	id, err := c.nativeBoxID(boxID)
+	if err != nil {
+		return err
+	}
+	tag, err := c.nativeRunnerAllocation(ctx, id)
+	if boxlite.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if tag != "" {
 		return errProtectedBox
 	}
 	return nil

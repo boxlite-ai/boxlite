@@ -5,6 +5,7 @@ export class PostgresCommitProxy {
   private readonly server: Server
   private readonly sockets = new Set<Socket>()
   private fault?: 'before' | 'after'
+  private hold?: { reached: () => void; decision: Promise<boolean> }
   rejectConnections = false
   rejectAfterCut = false
   cuts = 0
@@ -38,7 +39,20 @@ export class PostgresCommitProxy {
           if (front.length < length) return
           const frame = front.subarray(0, length)
           front = front.subarray(length)
-          if (!startup && frame[0] === 81 && frame.subarray(5).toString() === 'COMMIT\0' && this.fault) {
+          const commit = !startup && frame[0] === 81 && frame.subarray(5).toString() === 'COMMIT\0'
+          if (commit && this.hold) {
+            const hold = this.hold
+            this.hold = undefined
+            client.pause()
+            hold.reached()
+            void hold.decision.then((deliver) => {
+              if (!deliver) return close()
+              upstream.write(frame)
+              client.resume()
+            })
+            return
+          }
+          if (commit && this.fault) {
             const fault = this.fault
             this.fault = undefined
             this.cuts++
@@ -75,6 +89,20 @@ export class PostgresCommitProxy {
 
   arm(fault: 'before' | 'after') {
     this.fault = fault
+  }
+
+  holdNextCommit() {
+    if (this.hold) throw new Error('A COMMIT hold is already armed')
+    let markReached!: () => void
+    let finish!: (deliver: boolean) => void
+    const reached = new Promise<void>((resolve) => {
+      markReached = resolve
+    })
+    const decision = new Promise<boolean>((resolve) => {
+      finish = resolve
+    })
+    this.hold = { reached: markReached, decision }
+    return { reached, finish }
   }
 
   async stop(): Promise<void> {

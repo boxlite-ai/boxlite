@@ -153,6 +153,28 @@ impl LiteBox {
         self.protected_backend()?.retire_protected_boot(key).await
     }
 
+    /// Stop and retire only the exact locally owned protected allocation.
+    #[doc(hidden)]
+    pub async fn stop_and_retire_protected(
+        &self,
+        key: protected_boot::ProtectedBootKey,
+    ) -> BoxliteResult<protected_boot::ProtectedBootReceipt> {
+        self.protected_backend()?
+            .stop_and_retire_protected(key)
+            .await
+    }
+
+    /// Remove the native allocation after the Runner journals this receipt.
+    #[doc(hidden)]
+    pub async fn remove_retired_allocation(
+        &self,
+        receipt: &protected_boot::ProtectedBootReceipt,
+    ) -> BoxliteResult<()> {
+        self.protected_backend()?
+            .remove_retired_allocation(receipt)
+            .await
+    }
+
     /// Check whether legacy destructive entry points must defer to the coordinator.
     #[doc(hidden)]
     pub async fn has_protected_boot(&self) -> BoxliteResult<bool> {

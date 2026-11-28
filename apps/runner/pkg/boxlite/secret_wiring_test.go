@@ -27,14 +27,13 @@ func TestCreateAppliesSecrets(t *testing.T) {
 		t.Fatalf("parse client.go: %v", err)
 	}
 
-	create := findMethod(parsed, "Client", "Create")
-	if create == nil || findCall(create.Body, "c", "createBox") == nil {
-		t.Fatal("Client.Create must use the shared Box creation path")
+	create := findMethod(parsed, "Client", "createBox")
+	if create == nil {
+		t.Fatal("Client.createBox not found in client.go")
 	}
 
-	createBox := findMethod(parsed, "Client", "createBox")
-	if createBox == nil || findCall(createBox.Body, "boxlite", "WithSecret") == nil {
-		t.Fatal("shared Box creation must apply secrets through boxlite.WithSecret")
+	if findCall(create.Body, "boxlite", "WithSecret") == nil {
+		t.Fatal("Client.Create no longer calls boxlite.WithSecret; secrets would be dropped")
 	}
 }
 

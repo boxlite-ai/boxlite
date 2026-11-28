@@ -15,6 +15,8 @@ import { UserModule } from '../user/user.module'
 import { RunnerService } from './services/runner.service'
 import { Runner } from './entities/runner.entity'
 import { RunnerController } from './controllers/runner.controller'
+import { ProtectedBootstrapController } from './controllers/protected-bootstrap.controller'
+import { ProtectedBootstrapService } from './services/protected-bootstrap.service'
 import { BoxManager } from './managers/box.manager'
 import { BoxMigrationManager } from './managers/box-migration.manager'
 import { RedisLockProvider } from './common/redis-lock.provider'
@@ -115,6 +117,7 @@ import { ManagedOutboundCoordinator } from './services/managed-outbound.coordina
   controllers: [
     BoxController,
     RunnerController,
+    ProtectedBootstrapController,
     PreviewController,
     VolumeController,
     JobController,
@@ -129,7 +132,7 @@ import { ManagedOutboundCoordinator } from './services/managed-outbound.coordina
         const enabled = process.env.OUTBOUND_PROXY_REGISTRY_ENABLED === 'true'
         return new ProxyRegistryStore(
           source,
-          new ProxyCredentialCipher(enabled ? process.env.OUTBOUND_PROXY_REGISTRY_KEYS : undefined),
+          new ProxyCredentialCipher(process.env.OUTBOUND_PROXY_REGISTRY_KEYS),
           enabled,
         )
       },
@@ -144,6 +147,7 @@ import { ManagedOutboundCoordinator } from './services/managed-outbound.coordina
     BoxManager,
     BoxWarmPoolService,
     RunnerService,
+    ProtectedBootstrapService,
     BoxLookupCacheInvalidationService,
     RedisLockProvider,
     VolumeService,

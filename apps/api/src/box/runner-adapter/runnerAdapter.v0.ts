@@ -4,11 +4,13 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import axios, { AxiosError, AxiosInstance } from 'axios'
+import axios, { AxiosError, AxiosInstance, AxiosRequestConfig } from 'axios'
 import axiosDebug from 'axios-debug-log'
 import axiosRetry from 'axios-retry'
+import { createHmac, randomBytes } from 'node:crypto'
+import { Agent } from 'node:https'
 
-import { Injectable, Logger } from '@nestjs/common'
+import { Injectable, Logger, Optional } from '@nestjs/common'
 import { RunnerAdapter, RunnerInfo, RunnerBoxInfo, StartBoxResponse } from './runnerAdapter'
 import { Runner } from '../entities/runner.entity'
 import {
@@ -24,14 +26,14 @@ import type { BoxVolume } from '../dto/box.dto'
 import { memoryGiBOf } from '../utils/memory-allocation'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerApiError } from '../errors/runner-api-error'
+import { ProtectedBootstrapService } from '../services/protected-bootstrap.service'
+import { OutboundCommitUnknown } from '../stores/outbound-policy.store'
 import {
   checkedBootReceipt,
-  enrolledRunnerAgent,
-  PROTECTED_RUNNER_CONTROL_TIMEOUT_MS,
-  PROTECTED_RUNNER_REQUEST_TIMEOUT_MS,
   ProtectedBootCapability,
   ProtectedBootControl,
   ProtectedBootKey,
+  ProtectedBootPlacement,
   ProtectedBootRoute,
 } from './protected-runner'
 import {
@@ -50,6 +52,15 @@ const isDebugEnabled = process.env.DEBUG === 'true'
 const RETRYABLE_NETWORK_ERROR_CODES = ['ECONNRESET', 'ETIMEDOUT']
 const RUNNER_NON_JSON_ERROR_CODE = 'runner_non_json_error'
 const NON_JSON_SNIPPET_MAX_LENGTH = 180
+
+type ProtectedRequestConfig = AxiosRequestConfig & { launchDeadlineMs?: number }
+
+function protectedCommand(payload: unknown) {
+  const body = JSON.stringify(payload)
+  const requestKey = randomBytes(32)
+  const fingerprint = createHmac('sha256', requestKey).update(body).digest('hex')
+  return { body, fingerprint, headers: { 'X-BoxLite-Bootstrap-Key': requestKey.toString('base64url') } }
+}
 
 function statusCodeFrom(error: AxiosError): number | undefined {
   return error.response?.status || (error as any).status
@@ -146,6 +157,8 @@ export class RunnerAdapterV0 implements RunnerAdapter {
   private runner: Runner
   private bootstrapApi?: AxiosInstance
 
+  constructor(@Optional() private readonly bootstrapAuthority?: ProtectedBootstrapService) {}
+
   private convertBoxState(state: EnumsBoxState): BoxState {
     switch (state) {
       case EnumsBoxState.BoxStateCreating:
@@ -177,29 +190,50 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     }
     this.runner = runner
 
-    const httpsAgent = enrolledRunnerAgent(runner)
-    const enrolledTransport = httpsAgent && { httpsAgent, maxRedirects: 0, proxy: false as const }
+    const endpoint = URL.parse(runner.apiUrl)
     const headers = { Authorization: `Bearer ${runner.apiKey}` }
-    this.bootstrapApi = enrolledTransport
-      ? axios.create({
-          ...enrolledTransport,
-          baseURL: runner.apiUrl,
-          headers: { ...headers, 'X-BoxLite-Runner-Id': runner.id },
-          timeout: PROTECTED_RUNNER_REQUEST_TIMEOUT_MS,
-        })
-      : undefined
+    this.bootstrapApi =
+      endpoint?.protocol === 'https:' && !endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash
+        ? axios.create({
+            baseURL: endpoint.href,
+            headers: { ...headers, 'X-BoxLite-Runner-Id': runner.id },
+            httpsAgent: new Agent({ rejectUnauthorized: true }),
+            maxRedirects: 0,
+            proxy: false,
+            timeout: 120_000,
+          })
+        : undefined
+    if (this.bootstrapApi) {
+      this.bootstrapApi.interceptors.request.use((config) => {
+        const { launchDeadlineMs } = config as ProtectedRequestConfig
+        if (launchDeadlineMs !== undefined) {
+          const remaining = launchDeadlineMs - Date.now()
+          if (remaining <= 0) throw new Error('Protected Runner launch expired')
+          config.timeout = Math.min(config.timeout || remaining, remaining)
+        }
+        return config
+      })
+      axiosRetry(this.bootstrapApi, {
+        retries: 3,
+        // Keep the request body, fingerprint and timeout budget on the same preparation.
+        retryCondition: (error) =>
+          error.config?.method === 'post' &&
+          error.config.url?.endsWith('/network/outbound/bootstrap/prepare') === true &&
+          !error.response &&
+          error.code === 'ECONNRESET',
+      })
+    }
 
     const axiosInstance = axios.create({
       baseURL: runner.apiUrl,
       headers,
-      ...enrolledTransport,
       timeout: 1 * 60 * 60 * 1000, // 1 hour
     })
 
     const retryErrorMap = new WeakMap<AxiosError, string>()
 
     // Configure axios-retry to handle network errors
-    const retryOptions: Parameters<typeof axiosRetry>[1] = {
+    axiosRetry(axiosInstance, {
       retries: 3,
       retryDelay: axiosRetry.exponentialDelay,
       retryCondition: (error) => {
@@ -221,17 +255,7 @@ export class RunnerAdapterV0 implements RunnerAdapter {
           `Retrying request due to ${retryErrorMap.get(error)} (attempt ${retryCount}): ${requestConfig.method?.toUpperCase()} ${requestConfig.url}`,
         )
       },
-    }
-    axiosRetry(axiosInstance, retryOptions)
-    if (this.bootstrapApi) {
-      axiosRetry(this.bootstrapApi, {
-        ...retryOptions,
-        retryCondition: (error) =>
-          error.config?.method === 'post' &&
-          !!error.config.url?.includes('/bootstrap/allocation/') &&
-          !!retryOptions.retryCondition?.(error),
-      })
-    }
+    })
 
     axiosInstance.interceptors.response.use(
       (response) => {
@@ -277,34 +301,29 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     }
   }
 
-  async supportsProtectedBootstrap(recovery = false, volumeRestart = false, allocation = false): Promise<boolean> {
-    return (await this.protectedBootstrapCapability(recovery, volumeRestart, allocation)) === 'supported'
+  async supportsProtectedBootstrap(recovery = false, volumeRestart = false): Promise<boolean> {
+    return (await this.protectedBootstrapCapability(recovery, volumeRestart)) === 'supported'
   }
 
-  async protectedBootstrapCapability(
-    recovery = false,
-    volumeRestart = false,
-    allocation = false,
-  ): Promise<ProtectedBootCapability> {
+  async protectedBootstrapCapability(recovery = false, volumeRestart = false): Promise<ProtectedBootCapability> {
     if (!this.bootstrapApi) return 'unverified'
     try {
       const { data } = await this.bootstrapApi.get('/v1/outbound-proxy/bootstrap', { timeout: 3000 })
       const required = recovery
         ? [
+            'prepare',
             'start',
             'receipt',
             'retire',
             'release-gate',
             'seal-gate',
             'managed-route',
-            'unbound-start',
-            'remove-retired',
+            'nonblocking-epoch-control',
           ]
-        : ['start', 'receipt', 'retire']
+        : ['prepare', 'start', 'receipt', 'retire']
       if (volumeRestart) required.push('restart-volumes')
-      if (allocation) required.push('allocate-attempt', 'close-allocation')
       if (
-        data.runner_id !== this.runner.id ||
+        data?.runner_id !== this.runner.id ||
         data.version !== 1 ||
         !Array.isArray(data.operations) ||
         !data.operations.every((operation: unknown) => typeof operation === 'string')
@@ -321,58 +340,71 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     return this.bootstrapApi ? this : undefined
   }
 
-  async prepareProtectedBox(
-    box: Box,
-    image: string,
-    metadata: Record<string, string>,
-    nestedVirtualization: boolean,
-    attemptId: string,
-  ): Promise<void> {
-    if (!this.bootstrapApi || box.runnerId !== this.runner.id) throw new Error('Protected Runner enrollment is missing')
-    const request = this.createBoxRequest(box, image, metadata, nestedVirtualization, true)
-    try {
-      const { data } = await this.bootstrapApi.post(this.allocationPath(box.id, attemptId), request)
-      if (data.box_id !== box.id || data.attempt_id !== attemptId || data.state !== 'allocated') {
-        throw new Error('Protected allocation receipt does not match the request')
-      }
-    } catch {
-      throw new Error('Protected Runner allocation outcome is unconfirmed')
-    }
-  }
-
-  private allocationPath(boxId: string, attemptId: string): string {
-    return `/v1/boxes/${encodeURIComponent(boxId)}/network/outbound/bootstrap/allocation/${encodeURIComponent(attemptId)}`
-  }
-
-  async destroyProtectedPlaceholder(boxId: string, attemptId: string): Promise<void> {
-    if (!this.bootstrapApi) throw new Error('Protected Runner enrollment is missing')
-    try {
-      const { data } = await this.bootstrapApi.delete(this.allocationPath(boxId, attemptId), {
-        timeout: PROTECTED_RUNNER_CONTROL_TIMEOUT_MS,
-      })
-      if (data.box_id !== boxId || data.attempt_id !== attemptId || data.state !== 'closed') {
-        throw new Error('Protected allocation closure does not match the request')
-      }
-    } catch {
-      throw new Error('Protected Runner allocation closure is unconfirmed')
-    }
-  }
-
   async startProtectedBox(
     boxId: string,
     key: ProtectedBootKey,
-    route: ProtectedBootRoute | null,
-    generation?: string,
+    generation: string,
     restart?: boolean,
     restartVolumes?: BoxVolume[],
+    placement?: ProtectedBootPlacement,
   ) {
-    return this.protectedBootOperation(boxId, '', key, {
-      ...route,
+    if (
+      !this.bootstrapAuthority ||
+      !this.bootstrapApi ||
+      this.runner.id !== key.runner_id ||
+      (!restart && !placement)
+    ) {
+      throw new Error('Protected Runner launch is unavailable')
+    }
+    const start = protectedCommand({
       key,
       recovery_generation: generation,
       restart,
       restart_volumes: restartVolumes,
     })
+    const prepare = placement
+      ? protectedCommand({
+          key,
+          configuration: {
+            ...this.createParameters(placement.box, placement.image, placement.metadata, placement.nested, true),
+            volumes: placement.box.volumes,
+          },
+        })
+      : undefined
+    const launchDeadlineMs = await this.bootstrapAuthority.armManagedAttempt(
+      boxId,
+      key,
+      start.fingerprint,
+      prepare?.fingerprint,
+    )
+    if (prepare) {
+      try {
+        const prepared = (await this.sendProtectedCommand(
+          boxId,
+          '/prepare',
+          key,
+          prepare.body,
+          prepare.headers,
+          launchDeadlineMs,
+        )) as {
+          box_id?: string
+          native_id?: string
+        }
+        if (prepared?.box_id !== boxId || typeof prepared.native_id !== 'string' || !prepared.native_id) {
+          throw new Error('Runner did not confirm the prepared native Box')
+        }
+        await this.bootstrapAuthority.prepared(boxId, key, prepared.native_id)
+      } catch (error) {
+        await this.bootstrapAuthority.beginRetirement(boxId, key, undefined, true).catch(() => undefined)
+        throw error
+      }
+    }
+    const evidence = await this.sendProtectedCommand(boxId, '', key, start.body, start.headers, launchDeadlineMs)
+    const receipt = checkedBootReceipt(evidence, boxId, key)
+    if (receipt.outcome !== 'confirmed' || receipt.generation !== generation || !receipt.nativeId) {
+      throw new Error('Runner did not attest the exact protected launch')
+    }
+    return receipt
   }
 
   async createProtectedBox(
@@ -382,29 +414,80 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     loadRoute: () => Promise<ProtectedBootRoute>,
     recoveryGeneration?: string,
   ) {
+    const bootstrap = this.bootstrapAuthority
     if (
+      !bootstrap ||
       box.runnerId !== this.runner.id ||
       key.runner_id !== this.runner.id ||
-      !(await this.supportsProtectedBootstrap(recoveryGeneration !== undefined, false, true))
+      !(await this.supportsProtectedBootstrap(recoveryGeneration !== undefined))
     ) {
       throw new Error('Runner does not qualify for protected bootstrap')
     }
-    await this.prepareProtectedBox(box, image, {}, false, key.attempt_id)
-    return this.startProtectedBox(box.id, key, await loadRoute(), recoveryGeneration)
+    const route = await loadRoute()
+    const prepare = protectedCommand({
+      key,
+      configuration: { ...this.createParameters(box, image, undefined, false, true), volumes: box.volumes },
+    })
+    const start = protectedCommand({ ...route, key, recovery_generation: recoveryGeneration })
+    const reserve = () => bootstrap.reserve(box, key, prepare.fingerprint, start.fingerprint)
+    try {
+      await reserve()
+    } catch (error) {
+      if (!(error instanceof OutboundCommitUnknown)) throw error
+      try {
+        await reserve()
+      } catch (recoveryError) {
+        await this.retireProtectedBoot(box.id, key, undefined, true).catch(() => undefined)
+        throw recoveryError
+      }
+    }
+    try {
+      const prepared = (await this.sendProtectedCommand(box.id, '/prepare', key, prepare.body, prepare.headers)) as {
+        box_id?: string
+        native_id?: string
+      }
+      if (prepared?.box_id !== box.id || typeof prepared.native_id !== 'string' || !prepared.native_id) {
+        throw new Error('Runner did not confirm the prepared native Box')
+      }
+      await bootstrap.prepared(box.id, key, prepared.native_id)
+      const evidence = await this.sendProtectedCommand(box.id, '', key, start.body, start.headers)
+      const receipt = checkedBootReceipt(evidence, box.id, key)
+      if (receipt.outcome !== 'confirmed') throw new Error('Runner did not confirm protected startup')
+      await bootstrap.settle(box.id, key, evidence)
+      return receipt
+    } catch (error) {
+      let failure = error
+      const receipt = await this.readProtectedBoot(box.id, key).catch(() => undefined)
+      if (receipt?.outcome === 'confirmed') {
+        try {
+          await bootstrap.settle(box.id, key, { box_id: box.id, receipt })
+          return receipt
+        } catch (settlementError) {
+          failure = settlementError
+        }
+      }
+      await this.retireProtectedBoot(box.id, key, undefined, true).catch(() => undefined)
+      throw failure
+    }
   }
 
   async readProtectedBoot(boxId: string, key: ProtectedBootKey, expectedEpoch?: string) {
-    return this.protectedBootOperation(boxId, '/receipt', key, key, expectedEpoch)
+    return checkedBootReceipt(await this.sendProtectedCommand(boxId, '/receipt', key, key), boxId, key, expectedEpoch)
   }
 
-  async retireProtectedBoot(boxId: string, key: ProtectedBootKey, expectedEpoch?: string) {
-    return this.protectedBootOperation(boxId, '/retire', key, key, expectedEpoch)
+  async retireProtectedBoot(boxId: string, key: ProtectedBootKey, expectedEpoch?: string, onlyUnsettled = false) {
+    if (!this.bootstrapAuthority) throw new Error('Protected bootstrap settlement is unavailable')
+    const epoch = await this.bootstrapAuthority.beginRetirement(boxId, key, expectedEpoch, onlyUnsettled)
+    const evidence = await this.sendProtectedCommand(boxId, '/retire', key, key)
+    const receipt = checkedBootReceipt(evidence, boxId, key, epoch)
+    if (receipt.outcome !== 'retired') throw new Error('Runner did not confirm protected retirement')
+    await this.bootstrapAuthority.settle(boxId, key, evidence)
+    return receipt
   }
 
   async removeRetiredEpoch(boxId: string, key: ProtectedBootKey, epoch: string | null) {
-    const evidence = await this.postProtectedOutbound(boxId, '/bootstrap/remove-retired', key.runner_id, { key, epoch })
-    const receipt = checkedBootReceipt(evidence, boxId, key, epoch)
-    if (receipt.outcome !== 'retired') throw new Error('Protected Runner removal is unconfirmed')
+    const receipt = await this.retireProtectedBoot(boxId, key, epoch ?? undefined)
+    if (!receipt.allocationClosed) throw new Error('Protected Runner removal is unconfirmed')
     return receipt
   }
 
@@ -413,6 +496,7 @@ export class RunnerAdapterV0 implements RunnerAdapter {
       runner_id: this.runner.id,
       epoch,
       command,
+      lease_mode: 'try',
     })
     return checkedManagedReceipt(evidence, boxId, this.runner.id, epoch)
   }
@@ -424,12 +508,13 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     generation: string,
     action: 'release' | 'seal',
     outbound?: ManagedSnapshot,
-  ): Promise<void> {
-    await this.readGateChange(boxId, key, epoch, generation, action, outbound)
+  ): Promise<string> {
+    const { nativeId } = await this.readGateChange(boxId, key, epoch, generation, action, outbound)
+    return nativeId
   }
 
   async sealProtectedEpoch(boxId: string, key: ProtectedBootKey, epoch: string, generation: string) {
-    const receipt = await this.readGateChange(boxId, key, epoch, generation, 'seal')
+    const { receipt } = await this.readGateChange(boxId, key, epoch, generation, 'seal')
     return checkedSealedEvidence(receipt.evidence, epoch)
   }
 
@@ -446,9 +531,11 @@ export class RunnerAdapterV0 implements RunnerAdapter {
       epoch,
       generation,
       outbound,
+      lease_mode: 'try',
     })
     const response = evidence as {
       box_id?: unknown
+      native_id?: unknown
       receipt?: {
         boot?: unknown
         generation?: unknown
@@ -461,31 +548,42 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     const receipt = response?.receipt
     const boot = checkedBootReceipt({ box_id: response?.box_id, receipt: receipt?.boot }, boxId, key, epoch)
     const sealing = action === 'seal'
+    const terminated = sealing && receipt?.sealed === false && checkedSealedEvidence(receipt.evidence, epoch).terminated
     if (
       boot.outcome !== 'confirmed' ||
+      typeof response?.native_id !== 'string' ||
+      !response.native_id ||
       receipt?.generation !== generation ||
       receipt.closed !== sealing ||
-      receipt.sealed !== sealing ||
+      (receipt.sealed !== sealing && !terminated) ||
       (outbound && !sameManagedSnapshot(checkedManagedSnapshot(receipt.outbound, epoch), outbound))
     ) {
       throw new Error('Runner did not confirm the exact protected recovery gate change')
     }
-    return receipt
+    return { receipt, nativeId: response.native_id }
   }
 
-  private async protectedBootOperation(
+  private async sendProtectedCommand(
     boxId: string,
-    suffix: '' | '/receipt' | '/retire',
+    suffix: '' | '/prepare' | '/receipt' | '/retire',
     key: ProtectedBootKey,
     body: unknown,
-    expectedEpoch?: string,
-  ) {
-    const evidence = await this.postProtectedOutbound(boxId, `/bootstrap${suffix}`, key.runner_id, body)
-    const receipt = checkedBootReceipt(evidence, boxId, key, expectedEpoch)
-    if ((!suffix && receipt.outcome !== 'confirmed') || (suffix === '/retire' && receipt.outcome !== 'retired')) {
-      throw new Error('Unexpected protected bootstrap outcome')
+    headers?: Record<string, string>,
+    launchDeadlineMs?: number,
+  ): Promise<unknown> {
+    if (!this.bootstrapApi || key.runner_id !== this.runner.id)
+      throw new Error('Protected bootstrap requires the assigned Runner HTTPS endpoint')
+    try {
+      const path = `/v1/boxes/${encodeURIComponent(boxId)}/network/outbound/bootstrap${suffix}`
+      const config: ProtectedRequestConfig = {
+        headers: { 'Content-Type': 'application/json', ...headers },
+        launchDeadlineMs,
+      }
+      return (await this.bootstrapApi.post(path, body, config)).data
+    } catch {
+      // Axios errors retain the request body, including the proxy credential.
+      throw new Error('Protected Runner bootstrap outcome is unconfirmed')
     }
-    return receipt
   }
 
   private async postProtectedOutbound(
@@ -496,21 +594,16 @@ export class RunnerAdapterV0 implements RunnerAdapter {
       | '/bootstrap/retire'
       | '/bootstrap/release-gate'
       | '/bootstrap/seal-gate'
-      | '/bootstrap/remove-retired'
       | '/managed-route',
     runnerId: string,
     body: unknown,
   ): Promise<unknown> {
-    if (!this.bootstrapApi || runnerId !== this.runner.id) throw new Error('Protected Runner enrollment is missing')
+    if (!this.bootstrapApi || runnerId !== this.runner.id) {
+      throw new Error('Protected outbound control requires the assigned Runner HTTPS endpoint')
+    }
     try {
       const path = `/v1/boxes/${encodeURIComponent(boxId)}/network/outbound${suffix}`
-      return (
-        await this.bootstrapApi.post(
-          path,
-          body,
-          suffix === '/bootstrap' ? undefined : { timeout: PROTECTED_RUNNER_CONTROL_TIMEOUT_MS },
-        )
-      ).data
+      return (await this.bootstrapApi.post(path, body, suffix === '/bootstrap' ? undefined : { timeout: 10_000 })).data
     } catch {
       // Axios errors retain the request body, including the proxy credential.
       throw new Error('Protected Runner outbound outcome is unconfirmed')
@@ -542,18 +635,18 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     metadata?: { [key: string]: string },
     nestedVirtualization = false,
   ): Promise<StartBoxResponse | undefined> {
-    const response = await this.boxApiClient.create(this.createBoxRequest(box, image, metadata, nestedVirtualization))
+    const response = await this.boxApiClient.create(this.createParameters(box, image, metadata, nestedVirtualization))
     if (!response?.data?.daemonVersion) return undefined
     return { daemonVersion: response.data.daemonVersion }
   }
 
-  private createBoxRequest(
+  private createParameters(
     box: Box,
     image: string,
     metadata?: Record<string, string>,
     nestedVirtualization = false,
     protectedPlaceholder = false,
-  ) {
+  ): Parameters<BoxApi['create']>[0] {
     if (box.privileged && !this.runner.supportsPrivileged) {
       throw new Error(`Runner ${this.runner.id} does not support privileged Boxes`)
     }
@@ -580,7 +673,7 @@ export class RunnerAdapterV0 implements RunnerAdapter {
         headers: secret.headers,
       })),
       ...(protectedPlaceholder
-        ? { outboundEnabled: false, skipStart: true, volumes: box.volumes }
+        ? { outboundEnabled: false, skipStart: true }
         : { outboundEnabled: box.outboundEnabled, outboundAllowNet: box.outboundAllowNet ?? undefined }),
       metadata,
       authToken: box.authToken,

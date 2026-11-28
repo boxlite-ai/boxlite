@@ -25,8 +25,9 @@ const (
 	ProtectedBootReleaseGate
 	ProtectedBootSealGate
 	ProtectedOutboundControl
-	ProtectedBootRemove
+	ProtectedRemoveRetiredAllocation
 	protectedAllocationRead
+	ProtectedStopAndRetire
 )
 
 // RunnerProtectedBoot invokes the local bootstrap ABI. Transport authority and
@@ -103,7 +104,7 @@ func (b *Box) HasRunnerProtection(ctx context.Context) (bool, error) {
 	return protected, err
 }
 
-// RunnerAllocation reads the immutable attempt claimed by the local Runner.
+// RunnerAllocation reads the immutable allocation attempt without opening the guest.
 func (b *Box) RunnerAllocation(ctx context.Context) (string, error) {
 	result, err := b.RunnerProtectedBoot(ctx, protectedAllocationRead, nil)
 	if err != nil {

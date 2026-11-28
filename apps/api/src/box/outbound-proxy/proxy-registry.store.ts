@@ -61,6 +61,10 @@ export class ProxyRegistryStore implements OnModuleInit {
     private readonly enabled: boolean,
   ) {}
 
+  get acceptsNewWork(): boolean {
+    return this.enabled
+  }
+
   async onModuleInit(): Promise<void> {
     if (!this.enabled) return
     await this.transaction(async (tx) => {
@@ -362,6 +366,7 @@ export class ProxyRegistryStore implements OnModuleInit {
     tx: RegistryTransaction,
     reference: ProxyReservation<null>,
     recovery?: { runnerId: string; binding: ManagedBinding },
+    retainedProxyRevision = false,
   ): Promise<ProtectedBootRoute> {
     const pin = await this.pending(tx, reference)
     if (pin?.purpose !== 'bootstrap' || !this.sameReference(pin, reference)) throw conflict()
@@ -369,7 +374,7 @@ export class ProxyRegistryStore implements OnModuleInit {
     if (recovery) {
       const predecessor = await this.reference(tx, reference, 'committed')
       if (!this.matchesBinding(predecessor, recovery.binding, recovery.runnerId)) throw conflict()
-    } else if (versions.get(reference.registrationId) !== reference.revision) throw conflict()
+    } else if (!retainedProxyRevision && versions.get(reference.registrationId) !== reference.revision) throw conflict()
     return this.loadPinnedRoute(tx, reference.organizationId, reference.registrationId, reference.revision)
   }
 
@@ -380,6 +385,21 @@ export class ProxyRegistryStore implements OnModuleInit {
     await tx.query(
       "DELETE FROM outbound_proxy_reference WHERE organization_id = $1 AND box_id = $2 AND kind = 'pending'",
       [reference.organizationId, reference.boxId],
+    )
+  }
+
+  async transferBootstrapInTransaction(
+    tx: RegistryTransaction,
+    reference: ProxyReservation<null>,
+    replacement: Pick<ReferenceOwner, 'runnerId' | 'attemptId'>,
+  ): Promise<void> {
+    const pending = await this.pending(tx, reference)
+    if (pending?.purpose !== 'bootstrap' || !this.sameReference(pending, reference)) throw conflict()
+    await this.lockVersions(tx, reference.organizationId, [reference.registrationId])
+    await tx.query(
+      `UPDATE outbound_proxy_reference SET runner_id = $3, attempt_id = $4
+      WHERE organization_id = $1 AND box_id = $2 AND kind = 'pending'`,
+      [reference.organizationId, reference.boxId, replacement.runnerId, replacement.attemptId],
     )
   }
 
@@ -532,7 +552,6 @@ export class ProxyRegistryStore implements OnModuleInit {
 
   /** Callers hold the primary Box lock first. Registration locks last through dispatch and finalization. */
   async lockVersions(tx: RegistryTransaction, org: string, ids: string[]): Promise<Map<string, number>> {
-    if (!this.enabled) throw unavailable()
     const ordered = [...new Set(ids)].sort()
     if (ordered.length === 0) return new Map()
     const rows: { id: string; current_revision: number }[] = await tx.query(
@@ -550,7 +569,6 @@ export class ProxyRegistryStore implements OnModuleInit {
     id: string,
     revision: number,
   ): Promise<ProtectedBootRoute> {
-    if (!this.enabled) throw unavailable()
     const [row] = await tx.query(
       'SELECT url, envelope FROM outbound_proxy_revision WHERE organization_id = $1 AND registration_id = $2 AND revision = $3',
       [org, id, revision],

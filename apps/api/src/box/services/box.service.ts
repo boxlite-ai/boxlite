@@ -13,6 +13,7 @@ import {
   Logger,
   NotFoundException,
   ConflictException,
+  ServiceUnavailableException,
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import {
@@ -115,6 +116,7 @@ import { assertWithinPerBoxLimits } from './per-box-limits'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
 import { ManagedOutboundBootstrap } from './managed-outbound-bootstrap'
+import { outboundRecord } from '../stores/outbound-policy.store'
 import { ManagedOutboundCoordinator } from './managed-outbound.coordinator'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
 import { RunnerOutboundControl } from '../runner-adapter/outbound-control'
@@ -324,6 +326,16 @@ export class BoxService {
     )
   }
 
+  async verifyDefaultProxyPlacement(organization: Organization): Promise<void> {
+    const region = await this.getValidatedOrDefaultRegion(organization)
+    const eligible = await this.runnerService.findAvailableRunners({
+      regions: [region.id],
+      boxClass: this.getValidatedOrDefaultClass(),
+      requiresProtectedProxyBootstrap: true,
+    })
+    if (!eligible.length) throw new ServiceUnavailableException('No compatible HTTPS V0 Runner is ready')
+  }
+
   async create(
     createBoxDto: CreateBoxDto,
     organization: Organization,
@@ -515,7 +527,7 @@ export class BoxService {
         if (!managed && proxyEnabled && this.outboundBootstrap && runner.apiVersion === '0') {
           managed = await this.runnerAdapterFactory
             .create(runner)
-            .then((adapter) => adapter.supportsProtectedBootstrap?.(true, false, true))
+            .then((adapter) => adapter.supportsProtectedBootstrap?.(true))
             .then(
               (eligible) => eligible === true,
               () => false,
@@ -1469,7 +1481,7 @@ export class BoxService {
     return region
   }
 
-  private getValidatedOrDefaultClass(boxClass: BoxClass): BoxClass {
+  private getValidatedOrDefaultClass(boxClass?: BoxClass): BoxClass {
     if (!boxClass) {
       return BoxClass.SMALL
     }
@@ -1526,7 +1538,7 @@ export class BoxService {
 
   @Cron(CronExpression.EVERY_30_SECONDS, { name: 'reconcile-managed-outbound', waitForCompletion: true })
   async reconcileManagedOutbound(): Promise<void> {
-    if (process.env.OUTBOUND_PROXY_REGISTRY_ENABLED !== 'true' || !this.outboundCoordinator) return
+    if (!this.outboundCoordinator) return
     const errors = await this.outboundCoordinator.poll(
       (box, manager) => this.outboundControl(box, manager),
       async (box) => {
@@ -1536,10 +1548,23 @@ export class BoxService {
         await this.outboundBootstrap?.retire(box, adapter, 'previous')
       },
       async (box) => {
+        const { bootstrap, managed } = outboundRecord(box)
+        if (!this.outboundBootstrap || !box.runnerId || (!bootstrap?.generation && !managed?.retirement)) {
+          return false
+        }
         const runner = await this.runnerService.findOne(box.runnerId)
-        if (!runner || runner.state !== RunnerState.READY) return
+        if (!runner || runner.state !== RunnerState.READY) return true
         const adapter = await this.runnerAdapterFactory.create(runner)
-        await this.outboundBootstrap?.reconcileAllocation(box, adapter)
+        if (box.desiredState === BoxDesiredState.STARTED) {
+          await this.outboundBootstrap.start(box, adapter)
+        } else if (box.desiredState === BoxDesiredState.STOPPED || box.desiredState === BoxDesiredState.DESTROYED) {
+          await this.outboundBootstrap.retire(
+            box,
+            adapter,
+            box.desiredState === BoxDesiredState.STOPPED ? 'stop' : 'destroy',
+          )
+        }
+        return true
       },
     )
     if (errors) this.logger.warn(`Managed outbound reconciliation deferred for ${errors} Boxes`)

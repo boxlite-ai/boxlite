@@ -314,6 +314,7 @@ impl BoxImpl {
                 self.config.clone(),
                 state,
                 locker.id(),
+                None,
             )?;
             self.auto_removed.store(true, Ordering::Release);
             Ok(())
@@ -1498,9 +1499,13 @@ impl BoxImpl {
         match (protection, &protected) {
             (None, None) => {}
             (Some(record), None) if adopting_running => {
-                let active = record.active.as_ref().ok_or_else(|| {
-                    BoxliteError::InvalidState("Missing protected bootstrap attempt".into())
-                })?;
+                let active = record
+                    .active
+                    .as_ref()
+                    .filter(|active| active.confirmed)
+                    .ok_or_else(|| {
+                        BoxliteError::InvalidState("Missing protected bootstrap attempt".into())
+                    })?;
                 let expected = self.protected_outbound_durable(&record, active)?;
                 self.verify_protected_boot(active, &expected).await?;
             }

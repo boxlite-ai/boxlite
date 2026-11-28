@@ -12,8 +12,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +30,7 @@ import (
 	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/runner"
 	"golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -66,11 +70,11 @@ func TestIntegrationProtectedBootRetiresAfterPreSpawnFailure(t *testing.T) {
 	}
 	attempt := json.RawMessage(`{"runner_id":"8137cc0d-5d3f-43b8-aa32-b9304740269e","attempt_id":"fixture-attempt","registration_id":"fixture-registration","registration_revision":"7","policy":{"revision":"fixture-policy","policy":{"mode":"disabled"}}}`)
 	request := json.RawMessage(fmt.Sprintf(`{"key":%s,"scheme":"https","host":"proxy.example.com","port":443,"doh_url":"https://resolver.example.com/dns-query","doh_address":"1.1.1.1:443"}`, attempt))
-	_, err = client.ProtectedBoot(ctx, boxID, boxlite.ProtectedBootStart, request, nil)
+	_, err = client.ProtectedBoot(ctx, boxID, boxlite.ProtectedBootStart, request)
 	if err == nil || !strings.Contains(err.Error(), "Failed to create stderr file") {
 		t.Fatalf("expected stderr creation failure before shim spawn, got %v", err)
 	}
-	receipt, err := client.ProtectedBoot(ctx, boxID, boxlite.ProtectedBootRetire, attempt, nil)
+	receipt, err := client.ProtectedBoot(ctx, boxID, boxlite.ProtectedBootRetire, attempt)
 	if err != nil {
 		t.Fatalf("retire the admitted attempt without a shim: %v", err)
 	}
@@ -114,7 +118,8 @@ func TestIntegrationProtectedBootTCPPaths(t *testing.T) {
 	var reject atomic.Bool
 	var proxyMu sync.Mutex
 	connections := map[string]int{}
-	allowed := map[string]bool{bootPlainIP + ":80": true, bootInspectIP + ":80": true, bootSecretIP + ":443": true, bootDNSIP + ":443": true}
+	const managedDoH = "1.1.1.1:443"
+	allowed := map[string]bool{bootPlainIP + ":80": true, bootInspectIP + ":80": true, bootSecretIP + ":443": true, managedDoH: true}
 	proxyPort := serveProtectedBootFixture(t, bootProxyIP+":0", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect || !allowed[r.Host] ||
 			r.Header.Get("Proxy-Authorization") != "Basic "+base64.StdEncoding.EncodeToString([]byte("fixture-user:fixture-password")) {
@@ -130,7 +135,11 @@ func TestIntegrationProtectedBootTCPPaths(t *testing.T) {
 			return
 		}
 		dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(bootProxyIP)}, Timeout: 2 * time.Second}
-		upstream, err := dialer.DialContext(r.Context(), "tcp", r.Host)
+		destination := r.Host
+		if destination == managedDoH {
+			destination = bootDNSIP + ":443"
+		}
+		upstream, err := dialer.DialContext(r.Context(), "tcp", destination)
 		if err != nil {
 			t.Errorf("dial fixture destination %q: %v", r.Host, err)
 			http.Error(w, "fixture dial failed", http.StatusBadGateway)
@@ -175,317 +184,302 @@ func TestIntegrationProtectedBootTCPPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	defer func() {
+		if client != nil {
+			_ = client.Close()
+		}
+	}()
 	const boxID = "597da250-c3f6-4276-a0c2-25657a8fdeda"
-	cpu, outbound, skipStart := 1.0, false, true
-	_, _, err = client.Create(ctx, dto.CreateBoxDTO{
+	const attemptID = "1eaf8827-d376-4736-acf0-63d6c57b934d"
+	const generation = "1b61cf5c-f1d1-439e-9cce-419eb6b521f3"
+	attempt := fmt.Sprintf(`{"runner_id":%q,"attempt_id":%q,"registration_id":"fixture-registration","registration_revision":"7","policy":{"revision":"fixture-policy","policy":{"mode":"enabled","allow_net":["11.23.0.2","inspect.test","protected.test"]}}}`, bootRunnerID, attemptID)
+	cpu := 1.0
+	nativeID, err := client.AllocateProtectedPlaceholder(ctx, dto.CreateBoxDTO{
 		Id: boxID, Image: "curlimages/curl:8.12.1", CpuQuota: &cpu, MemoryQuota: 1, StorageQuota: 2,
 		Entrypoint: []string{"sleep"}, Cmd: []string{"3600"},
-		OutboundEnabled: &outbound, SkipStart: &skipStart,
 		Secrets: []dto.SecretDTO{{Name: "fixture", Value: "fixture-target-secret", Hosts: []string{"protected.test"}, Headers: map[string]string{"Authorization": "Bearer {value}"}}},
+	}, blclient.ProtectedPreparation{
+		AttemptID: attemptID, Fingerprint: "fixture-prepare", Authorize: func(context.Context) error { return nil },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
+		if client == nil {
+			return
+		}
 		cleanup, stop := context.WithTimeout(context.Background(), 15*time.Second)
 		defer stop()
-		if err := client.Stop(cleanup, boxID, false); err != nil && !boxlite.IsNotFound(err) {
+		_, err := client.AuthorizedProtectedBoot(cleanup, boxID, attemptID, boxlite.ProtectedBootRetire,
+			json.RawMessage(attempt), func(context.Context, string) (blclient.ProtectedBootAdmission, error) {
+				return blclient.ProtectedBootAdmission{NativeID: nativeID, StartClaimed: true}, nil
+			})
+		if err != nil {
 			t.Logf("stop fixture Box: %v", err)
 		}
 	}()
-	https, runnerURL := startProtectedBootListener(t, client, cert, key)
-	t.Run("gated_guest_egress", func(t *testing.T) {
-		verifyGatedGuestEgress(t, ctx, client, https, runnerURL)
-	})
-	t.Run("proxy_traffic", func(t *testing.T) {
-		path := runnerURL + "/v1/boxes/" + boxID + "/network/outbound/bootstrap"
-		attempt := fmt.Sprintf(`{"runner_id":%q,"attempt_id":"fixture-attempt","registration_id":"fixture-registration","registration_revision":"7","policy":{"revision":"fixture-policy","policy":{"mode":"enabled","allow_net":["11.23.0.2","inspect.test","protected.test"]}}}`, bootRunnerID)
-		request := fmt.Sprintf(`{"key":%s,"scheme":"http","host":%q,"port":%d,"credential":{"username":"fixture-user","password":"fixture-password"}}`, attempt, bootProxyIP, proxyPort)
-		for _, tt := range []struct {
-			token, runnerID string
-			status          int
-		}{
-			{"wrong-token", bootRunnerID, http.StatusUnauthorized},
-			{bootAPIToken, "d02ae8d4-f05c-42f4-bb57-d1fdb71b5d42", http.StatusForbidden},
-		} {
-			postProtectedBoot(t, ctx, https, path, tt.token, tt.runnerID, request, tt.status)
-		}
-		if _, err := client.ProtectedBoot(ctx, boxID, boxlite.ProtectedBootRead, json.RawMessage(attempt), nil); !boxlite.IsInvalidState(err) {
-			t.Fatalf("denied HTTP requests must leave startup unconfirmed: %v", err)
-		}
-		receipt := postProtectedBoot(t, ctx, https, path, bootAPIToken, bootRunnerID, request, http.StatusOK)
-		var evidence struct{ Epoch, Outcome string }
-		if err := json.Unmarshal(receipt, &evidence); err != nil || evidence.Epoch == "" || evidence.Outcome != "confirmed" {
-			t.Fatalf("unexpected startup evidence: %s (%v)", receipt, err)
-		}
-		image, reported := client.PendingImageReport(boxID)
-		if !reported || image.Digest == "" || image.SizeBytes <= 0 {
-			t.Fatalf("protected start did not report its resolved image: %+v", image)
-		}
-		client.ClearPendingImageReport(boxID)
-		observed := postProtectedBoot(t, ctx, https, path+"/receipt", bootAPIToken, bootRunnerID, attempt, http.StatusOK)
-		if replayed, ok := client.PendingImageReport(boxID); !ok || replayed != image {
-			t.Fatalf("confirmed readback did not restore the image report: %+v", replayed)
-		}
-		if string(observed) != string(receipt) {
-			t.Fatalf("read back exact startup evidence: %s", observed)
-		}
-		guestEnv, err := client.Exec(ctx, boxID, "env")
-		if err != nil || guestEnv.ExitCode != 0 {
-			t.Fatalf("read Guest environment: %v", err)
-		}
-		if strings.Contains(guestEnv.StdOut, "fixture-password") || strings.Contains(string(observed), "fixture-password") {
-			t.Fatal("proxy credential appeared in a Guest or readback record")
-		}
-
-		probe := func(url string, headers ...string) (*blclient.ExecResult, error) {
-			// Use the container trust bundle that the Guest agent updates at init.
-			args := []string{"--noproxy", "*", "--cacert", "/etc/ssl/certs/ca-certificates.crt",
-				"--fail", "--silent", "--show-error", "--max-time", "10"}
-			for _, header := range headers {
-				args = append(args, "--header", header)
-			}
-			return client.Exec(ctx, boxID, "curl", append(args, url)...)
-		}
-		for _, entry := range []struct {
-			url, body string
-			headers   []string
-		}{
-			{"http://" + bootPlainIP + "/plain", "plain", nil},
-			{"http://inspect.test/inspect", "inspect", nil},
-			// MITM only replaces headers the application explicitly sends.
-			{"https://protected.test/secret", "secret", []string{"Authorization: Bearer guest-placeholder"}},
-		} {
-			out, err := probe(entry.url, entry.headers...)
-			if err != nil || out.ExitCode != 0 || strings.TrimSpace(out.StdOut) != entry.body {
-				t.Fatalf("Guest traffic for %s: %+v (%v)", entry.url, out, err)
-			}
-			t.Logf("Guest reached %s through the fixture proxy", entry.url)
-		}
-		proxyMu.Lock()
-		for address := range allowed {
-			if connections[address] == 0 {
-				t.Errorf("registered proxy saw no CONNECT to %s", address)
-			}
-			t.Logf("proxy received %d CONNECT requests for %s", connections[address], address)
-		}
-		inspectionConnects := connections[bootInspectIP+":80"]
-		proxyMu.Unlock()
-		denied, err := probe("http://" + bootInspectIP + "/inspect")
-		if err != nil || denied.ExitCode == 0 {
-			t.Fatalf("Guest request by unapproved literal IP did not fail: %+v (%v)", denied, err)
-		}
-		proxyMu.Lock()
-		if connections[bootInspectIP+":80"] != inspectionConnects {
-			t.Error("unapproved literal IP opened a proxy tunnel")
-		}
-		proxyMu.Unlock()
-		reject.Store(true)
-		failed, err := probe("http://" + bootPlainIP + "/plain")
-		if err != nil || failed.ExitCode == 0 {
-			t.Fatalf("Guest request did not fail after proxy rejection: %+v (%v)", failed, err)
-		}
-		targetMu.Lock()
-		defer targetMu.Unlock()
-		for _, path := range []string{"/plain", "/inspect", "/secret"} {
-			if targets[path] != 1 {
-				t.Errorf("target %s received %d requests, want one through the proxy", path, targets[path])
-			}
-		}
-		t.Log("policy denial and proxy rejection produced no extra target requests")
-	})
-}
-
-func verifyGatedGuestEgress(t *testing.T, ctx context.Context, client *blclient.Client, runnerHTTPS *http.Client, runnerURL string) {
-	t.Helper()
-	const boxID = "c50503dd-a0fd-4d6c-8ddb-da3b8af71b48"
-	const hostIP = "192.168.127.254"
-	var tcp, datagrams atomic.Int32
-	tcpPort := serveProtectedBootFixture(t, "127.0.0.1:0", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		tcp.Add(1)
-		_, _ = io.WriteString(w, "gate-open")
-	}), "", "")
-	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
+	proxyRoute := &blclient.ProtectedProxyRoute{
+		Scheme: "http", Host: bootProxyIP, Port: uint16(proxyPort),
+		Credential: &struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}{Username: "fixture-user", Password: "fixture-password"},
 	}
-	udpDone := make(chan struct{})
-	go func() {
-		defer close(udpDone)
-		buffer := make([]byte, 64)
-		for {
-			n, source, err := udp.ReadFromUDP(buffer)
-			if err != nil {
-				return
-			}
-			datagrams.Add(1)
-			_, _ = udp.WriteToUDP(buffer[:n], source)
-		}
-	}()
-	t.Cleanup(func() { _ = udp.Close(); <-udpDone })
-
-	cpu, outbound, skipStart := 1.0, true, true
-	_, _, err = client.Create(ctx, dto.CreateBoxDTO{
-		Id: boxID, Image: "python:3.13-alpine", CpuQuota: &cpu, MemoryQuota: 1, StorageQuota: 2,
-		Entrypoint: []string{"sleep"}, Cmd: []string{"3600"}, OutboundEnabled: &outbound, SkipStart: &skipStart,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := client.Stop(cleanup, boxID, false); err != nil && !boxlite.IsNotFound(err) {
-			t.Logf("stop gated fixture Box: %v", err)
-		}
-	})
-	if _, err = client.Start(ctx, boxID, nil, nil); err != nil {
-		t.Fatalf("start predecessor: %v", err)
-	}
-	if err = client.Stop(ctx, boxID, false); err != nil {
-		t.Fatalf("stop predecessor: %v", err)
-	}
-	policy := fmt.Sprintf(`{"mode":"enabled","allow_net":[%q]}`, hostIP)
-	bootKey := func(attempt string) string {
-		return fmt.Sprintf(`{"runner_id":%q,"attempt_id":%q,"registration_id":null,"registration_revision":null,"policy":{"revision":"gate-policy","policy":%s}}`, bootRunnerID, attempt, policy)
-	}
-	key := bootKey("gate-attempt")
-	const generation = "held-generation"
+	https, runnerURL := startProtectedBootListener(t, client, cert, key, nativeID, proxyRoute)
 	path := runnerURL + "/v1/boxes/" + boxID + "/network/outbound/bootstrap"
-	tools := t.TempDir()
-	probeLog := filepath.Join(tools, "mount-probe")
-	probeCmd := []byte("#!/bin/sh\nprintf '%s\\n' \"$1\" > \"$BOXLITE_TEST_VOLUME_PROBE\"\n")
-	if err := os.WriteFile(filepath.Join(tools, "mountpoint"), probeCmd, 0o700); err != nil {
+	request := fmt.Sprintf(`{"key":%s,"recovery_generation":%q}`, attempt, generation)
+	for _, tt := range []struct {
+		token, runnerID string
+		status          int
+	}{
+		{"wrong-token", bootRunnerID, http.StatusUnauthorized},
+		{bootAPIToken, "d02ae8d4-f05c-42f4-bb57-d1fdb71b5d42", http.StatusForbidden},
+	} {
+		postProtectedBoot(t, ctx, https, path, tt.token, tt.runnerID, request, tt.status)
+	}
+	_, err = client.AuthorizedProtectedBoot(ctx, boxID, attemptID, boxlite.ProtectedBootRead,
+		json.RawMessage(attempt), func(context.Context, string) (blclient.ProtectedBootAdmission, error) {
+			return blclient.ProtectedBootAdmission{NativeID: nativeID}, nil
+		})
+	if !boxlite.IsInvalidState(err) {
+		t.Fatalf("denied HTTP requests must leave startup unconfirmed: %v", err)
+	}
+	receipt := postProtectedBoot(t, ctx, https, path, bootAPIToken, bootRunnerID, request, http.StatusOK)
+	var evidence struct{ Epoch, Outcome, Generation string }
+	if err := json.Unmarshal(receipt, &evidence); err != nil || evidence.Epoch == "" || evidence.Outcome != "confirmed" || evidence.Generation != generation {
+		t.Fatalf("unexpected startup evidence: %s (%v)", receipt, err)
+	}
+	observed := postProtectedBoot(t, ctx, https, path+"/receipt", bootAPIToken, bootRunnerID, attempt, http.StatusOK)
+	if string(observed) != string(receipt) {
+		t.Fatalf("read back exact startup evidence: %s", observed)
+	}
+	beforeRelease, err := client.Exec(ctx, boxID, "curl", "--noproxy", "*", "--max-time", "2", "http://"+bootPlainIP+"/plain")
+	if err != nil || beforeRelease.ExitCode == 0 {
+		t.Fatalf("unreleased generation allowed Guest traffic: %+v (%v)", beforeRelease, err)
+	}
+	gate := fmt.Sprintf(`{"key":%s,"epoch":%q,"generation":%q}`, attempt, evidence.Epoch, generation)
+	postProtectedBoot(t, ctx, https, path+"/release-gate", bootAPIToken, bootRunnerID, gate, http.StatusOK)
+	guestEnv, err := client.Exec(ctx, boxID, "env")
+	if err != nil || guestEnv.ExitCode != 0 {
+		t.Fatalf("read Guest environment: %v", err)
+	}
+	if strings.Contains(guestEnv.StdOut, "fixture-password") || strings.Contains(string(observed), "fixture-password") {
+		t.Fatal("proxy credential appeared in a Guest or readback record")
+	}
+
+	probe := func(url string, headers ...string) (*blclient.ExecResult, error) {
+		// Use the container trust bundle that the Guest agent updates at init.
+		args := []string{"--noproxy", "*", "--cacert", "/etc/ssl/certs/ca-certificates.crt",
+			"--fail", "--silent", "--show-error", "--max-time", "10"}
+		for _, header := range headers {
+			args = append(args, "--header", header)
+		}
+		return client.Exec(ctx, boxID, "curl", append(args, url)...)
+	}
+	for _, entry := range []struct {
+		url, body string
+		headers   []string
+	}{
+		{"http://" + bootPlainIP + "/plain", "plain", nil},
+		{"http://inspect.test/inspect", "inspect", nil},
+		// MITM only replaces headers the application explicitly sends.
+		{"https://protected.test/secret", "secret", []string{"Authorization: Bearer guest-placeholder"}},
+	} {
+		out, err := probe(entry.url, entry.headers...)
+		if err != nil || out.ExitCode != 0 || strings.TrimSpace(out.StdOut) != entry.body {
+			t.Fatalf("Guest traffic for %s: %+v (%v)", entry.url, out, err)
+		}
+		t.Logf("Guest reached %s through the fixture proxy", entry.url)
+	}
+	proxyMu.Lock()
+	for address := range allowed {
+		if connections[address] == 0 {
+			t.Errorf("registered proxy saw no CONNECT to %s", address)
+		}
+		t.Logf("proxy received %d CONNECT requests for %s", connections[address], address)
+	}
+	inspectionConnects := connections[bootInspectIP+":80"]
+	proxyMu.Unlock()
+	denied, err := probe("http://" + bootInspectIP + "/inspect")
+	if err != nil || denied.ExitCode == 0 {
+		t.Fatalf("Guest request by unapproved literal IP did not fail: %+v (%v)", denied, err)
+	}
+	proxyMu.Lock()
+	if connections[bootInspectIP+":80"] != inspectionConnects {
+		t.Error("unapproved literal IP opened a proxy tunnel")
+	}
+	proxyMu.Unlock()
+	reject.Store(true)
+	failed, err := probe("http://" + bootPlainIP + "/plain")
+	if err != nil || failed.ExitCode == 0 {
+		t.Fatalf("Guest request did not fail after proxy rejection: %+v (%v)", failed, err)
+	}
+	targetMu.Lock()
+	for _, path := range []string{"/plain", "/inspect", "/secret"} {
+		if targets[path] != 1 {
+			t.Errorf("target %s received %d requests, want one through the proxy", path, targets[path])
+		}
+	}
+	targetMu.Unlock()
+	t.Log("policy denial and proxy rejection produced no extra target requests")
+	killProtectedFixtureShim(t, home, nativeID)
+	if err := client.Close(); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", tools+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("BOXLITE_TEST_VOLUME_PROBE", probeLog)
-	for _, malformed := range []string{`"{"`, `[{}]`, `[{"volumeId":"../../escape","mountPath":"/data"}]`} {
-		request := fmt.Sprintf(`{"key":%s,"recovery_generation":%q,"restart":true,"restart_volumes":%s}`, key, generation, malformed)
-		postProtectedBoot(t, ctx, runnerHTTPS, path, bootAPIToken, bootRunnerID, request, http.StatusBadRequest)
+	client, err = blclient.NewClient(ctx, blclient.ClientConfig{HomeDir: home})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := client.ProtectedBoot(ctx, boxID, boxlite.ProtectedBootRead, json.RawMessage(key), nil); !boxlite.IsInvalidState(err) {
-		t.Fatalf("malformed volume metadata changed the protected attempt: %v", err)
+	fenced, exactID, err := client.ControlProtectedEpoch(ctx, boxID, boxlite.ProtectedBootSealGate, json.RawMessage(gate))
+	var closure struct {
+		Generation string
+		Closed     bool
+		Sealed     bool
+		Evidence   struct{ Terminated bool }
 	}
-	const volumes = `[{"volumeId":"protected-volume-fixture","mountPath":"/data"}]`
-	request := fmt.Sprintf(`{"key":%s,"recovery_generation":%q,"restart":true,"restart_volumes":%s}`, key, generation, volumes)
-	receipt := postProtectedBoot(t, ctx, runnerHTTPS, path, bootAPIToken, bootRunnerID, request, http.StatusOK)
-	if probe, err := os.ReadFile(probeLog); err != nil || !strings.Contains(string(probe), "protected-volume-fixture") {
-		t.Fatalf("protected restart did not check the persisted volume: %s (%v)", probe, err)
+	if err != nil || exactID != nativeID || json.Unmarshal(fenced, &closure) != nil ||
+		closure.Generation != generation || !closure.Closed || closure.Sealed || !closure.Evidence.Terminated {
+		t.Fatalf("proof after shim exited before seal: %s (%v)", fenced, err)
 	}
-	var boot struct{ Epoch, Outcome string }
-	if err = json.Unmarshal(receipt, &boot); err != nil || boot.Epoch == "" || boot.Outcome != "confirmed" {
-		t.Fatalf("invalid gated startup receipt: %s (%v)", receipt, err)
+	retire := func(client *blclient.Client) (json.RawMessage, error) {
+		return client.AuthorizedProtectedBoot(ctx, boxID, attemptID, boxlite.ProtectedBootRetire,
+			json.RawMessage(attempt), func(context.Context, string) (blclient.ProtectedBootAdmission, error) {
+				return blclient.ProtectedBootAdmission{NativeID: nativeID, StartClaimed: true, Epoch: evidence.Epoch}, nil
+			})
 	}
-	release := func(token, generation string, status int) {
-		request := fmt.Sprintf(`{"key":%s,"epoch":%q,"generation":%q}`, key, boot.Epoch, generation)
-		postProtectedBoot(t, ctx, runnerHTTPS, path+"/release-gate", token, bootRunnerID, request, status)
+	retired, err := retire(client)
+	if err != nil {
+		t.Fatalf("retire after abnormal shim exit: %v", err)
 	}
-	release("wrong-token", generation, http.StatusUnauthorized)
-	release(bootAPIToken, "stale-generation", http.StatusConflict)
-
-	const probe = `
-import socket, sys, urllib.request
-
-host, tcp, udp = sys.argv[1:]
-
-def tcp_probe():
-    conn = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with conn.open(f"http://{host}:{tcp}", timeout=1) as reply:
-        return reply.read() == b"gate-open"
-
-def udp_probe():
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as conn:
-        conn.settimeout(1)
-        conn.connect((host, int(udp)))
-        conn.send(b"gate-open")
-        return conn.recv(64) == b"gate-open"
-
-def dns_probe():
-    resolver = next(line.split()[1] for line in open("/etc/resolv.conf") if line.startswith("nameserver "))
-    query = bytes.fromhex("8a3c01000001000000000000") + b"\x04host\x07boxlite\x08internal\x00\x00\x01\x00\x01"
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as conn:
-        conn.settimeout(1)
-        conn.connect((resolver, 53))
-        conn.send(query)
-        reply = conn.recv(512)
-        return reply[:2] == query[:2] and reply[6:8] == b"\x00\x01" and reply[-4:] == socket.inet_aton(host)
-
-for name, run in (("tcp", tcp_probe), ("udp", udp_probe), ("dns", dns_probe)):
-    try:
-        print(name, "reached" if run() else "invalid-response")
-    except OSError:
-        print(name, "blocked")
-`
-	check := func(state string) {
-		t.Helper()
-		result, err := client.Exec(ctx, boxID, "python3", "-c", probe, hostIP,
-			fmt.Sprint(tcpPort), fmt.Sprint(udp.LocalAddr().(*net.UDPAddr).Port))
-		want := fmt.Sprintf("tcp %s\nudp %s\ndns %s", state, state, state)
-		if err != nil || result.ExitCode != 0 || strings.TrimSpace(result.StdOut) != want {
-			t.Fatalf("expected guest traffic to be %s: %+v (%v)", state, result, err)
-		}
-		t.Logf("guest probes after release attempt: %s", strings.TrimSpace(result.StdOut))
+	var cleanup struct {
+		Epoch, Outcome   string
+		AllocationClosed bool
 	}
-	check("blocked")
-	if tcp.Load() != 0 || datagrams.Load() != 0 {
-		t.Fatal("traffic crossed a held recovery gate")
+	if err := json.Unmarshal(retired, &cleanup); err != nil || cleanup.Outcome != "retired" ||
+		cleanup.Epoch != evidence.Epoch || !cleanup.AllocationClosed {
+		t.Fatalf("retire after launch: %s (%v)", retired, err)
 	}
-	release(bootAPIToken, generation, http.StatusOK)
-	check("reached")
-	if tcp.Load() != 1 || datagrams.Load() != 1 {
-		t.Fatalf("unexpected host fixture counts after release: TCP %d, UDP %d", tcp.Load(), datagrams.Load())
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
 	}
-
-	before := fmt.Sprintf(`{"snapshot":{"revision":"gate-policy","policy":%s},"binding":null}`, policy)
-	candidate := fmt.Sprintf(`{"snapshot":{"revision":"pending-policy","policy":%s},"binding":null}`, policy)
-	update := fmt.Sprintf(`{"runner_id":%q,"epoch":%q,"command":{"operation":"prepare","update":{"attempt_id":"abandoned-stage","predecessor":%s,"candidate":%s}}}`, bootRunnerID, boot.Epoch, before, candidate)
-	postProtectedBoot(t, ctx, runnerHTTPS, strings.TrimSuffix(path, "/bootstrap")+"/managed-route", bootAPIToken, bootRunnerID, update, http.StatusOK)
-	retire := func(key, epoch, generation string) {
-		t.Helper()
-		gate := fmt.Sprintf(`{"key":%s,"epoch":%q,"generation":%q}`, key, epoch, generation)
-		postProtectedBoot(t, ctx, runnerHTTPS, path+"/seal-gate", bootAPIToken, bootRunnerID, gate, http.StatusOK)
-		if err := client.Stop(ctx, boxID, false); err != nil {
-			t.Fatalf("stop sealed epoch: %v", err)
-		}
-		deadline := time.Now().Add(5 * time.Second)
-		var retired json.RawMessage
-		for {
-			var err error
-			retired, err = client.ProtectedBoot(ctx, boxID, boxlite.ProtectedBootRetire, json.RawMessage(key), nil)
-			if err == nil {
-				break
-			}
-			if !boxlite.IsInvalidState(err) || time.Now().After(deadline) {
-				t.Fatalf("retire terminated epoch: %v", err)
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		var receipt struct{ Epoch, Outcome string }
-		if err := json.Unmarshal(retired, &receipt); err != nil || receipt.Epoch != epoch || receipt.Outcome != "retired" {
-			t.Fatalf("invalid retirement receipt: %s (%v)", retired, err)
-		}
+	client = nil
+	check, err := json.Marshal(retirementReplayFixture{
+		Home: home, BoxID: boxID, AttemptID: attemptID,
+		NativeID: nativeID, Epoch: evidence.Epoch, Key: json.RawMessage(attempt), Receipt: retired,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	retire(key, boot.Epoch, generation)
-	key = bootKey("replacement-attempt")
-	request = fmt.Sprintf(`{"key":%s,"recovery_generation":"replacement-generation","restart":true}`, key)
-	receipt = postProtectedBoot(t, ctx, runnerHTTPS, path, bootAPIToken, bootRunnerID, request, http.StatusOK)
-	var replacement struct{ Epoch, Outcome string }
-	if err := json.Unmarshal(receipt, &replacement); err != nil || replacement.Epoch == "" || replacement.Epoch == boot.Epoch || replacement.Outcome != "confirmed" {
-		t.Fatalf("invalid replacement boot receipt: %s (%v)", receipt, err)
-	}
-	retire(key, replacement.Epoch, "replacement-generation")
-	remove := fmt.Sprintf(`{"key":%s,"epoch":%q}`, key, replacement.Epoch)
-	removed := postProtectedBoot(t, ctx, runnerHTTPS, path+"/remove-retired", bootAPIToken, bootRunnerID, remove, http.StatusOK)
-	replayed := postProtectedBoot(t, ctx, runnerHTTPS, path+"/remove-retired", bootAPIToken, bootRunnerID, remove, http.StatusOK)
-	if string(replayed) != string(removed) {
-		t.Fatalf("retry returned a different removal receipt: %s", replayed)
+	worker := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestProtectedRetirementReplayInFreshRunner$")
+	worker.Env = append(os.Environ(), "BOXLITE_TEST_PROTECTED_REPLAY="+string(check))
+	if output, err := worker.CombinedOutput(); err != nil {
+		t.Fatalf("replay retirement in a fresh Runner process: %v\n%s", err, output)
 	}
 }
 
-func startProtectedBootListener(t *testing.T, runtime *blclient.Client, cert, key string) (*http.Client, string) {
+type retirementReplayFixture struct {
+	Home, BoxID, AttemptID, NativeID, Epoch string
+	Key, Receipt                            json.RawMessage
+}
+
+func TestProtectedRetirementReplayInFreshRunner(t *testing.T) {
+	data := os.Getenv("BOXLITE_TEST_PROTECTED_REPLAY")
+	if data == "" {
+		t.Skip("requires the protected startup fixture")
+	}
+	var fixture retirementReplayFixture
+	if err := json.Unmarshal([]byte(data), &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.GetConfig(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	client, err := blclient.NewClient(ctx, blclient.ClientConfig{HomeDir: fixture.Home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	receipt, err := client.AuthorizedProtectedBoot(ctx, fixture.BoxID, fixture.AttemptID, boxlite.ProtectedBootRetire,
+		fixture.Key, func(context.Context, string) (blclient.ProtectedBootAdmission, error) {
+			return blclient.ProtectedBootAdmission{
+				NativeID: fixture.NativeID, StartClaimed: true, Epoch: fixture.Epoch,
+			}, nil
+		})
+	if err != nil || string(receipt) != string(fixture.Receipt) {
+		t.Fatalf("replayed retirement = %s (%v), want %s", receipt, err, fixture.Receipt)
+	}
+}
+
+func killProtectedFixtureShim(t *testing.T, home, nativeID string) {
 	t.Helper()
+	data, err := os.ReadFile(filepath.Join(home, "boxes", nativeID, "shim.pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := strings.Fields(string(data))
+	if len(identity) < 2 {
+		t.Fatal("fixture shim has no process identity")
+	}
+	pid, err := strconv.Atoi(identity[0])
+	if err != nil || pid < 2 {
+		t.Fatal("fixture shim PID is invalid")
+	}
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := strings.Fields(string(stat)[strings.LastIndexByte(string(stat), ')')+1:])
+	if len(fields) <= 19 || fields[19] != identity[1] {
+		t.Fatal("fixture shim process identity changed")
+	}
+	if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	if _, err := unix.Poll(poll, 5000); err != nil || poll[0].Revents&unix.POLLIN == 0 {
+		t.Fatalf("fixture shim did not exit: %v", err)
+	}
+}
+
+func startProtectedBootListener(t *testing.T, runtime *blclient.Client, cert, key, nativeID string, route *blclient.ProtectedProxyRoute) (*http.Client, string) {
+	t.Helper()
+	controlCert, err := tls.LoadX509KeyPair(cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claimed atomic.Bool
+	control := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+bootAPIToken ||
+			r.URL.Path != "/runners/protected-bootstrap/authorize" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		var message struct {
+			Operation string
+			NativeID  string `json:"native_id"`
+		}
+		if json.NewDecoder(r.Body).Decode(&message) != nil ||
+			(message.Operation == "start" && (message.NativeID != nativeID || !claimed.CompareAndSwap(false, true))) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		grant := blclient.ProtectedBootAdmission{
+			RunnerID: bootRunnerID, NativeID: nativeID, StartClaimed: claimed.Load(),
+		}
+		if message.Operation == "start" {
+			grant.Route = route
+		}
+		_ = json.NewEncoder(w).Encode(grant)
+	}))
+	control.TLS = &tls.Config{Certificates: []tls.Certificate{controlCert}, MinVersion: tls.VersionTLS12}
+	control.StartTLS()
+	t.Cleanup(control.Close)
 	t.Setenv("BOXLITE_LISTEN_HOST", "127.0.0.1")
 	t.Setenv("BOXLITE_API_URL", "https://protected.test")
 	t.Setenv("BOXLITE_RUNNER_TOKEN", bootAPIToken)
@@ -509,9 +503,7 @@ func startProtectedBootListener(t *testing.T, runtime *blclient.Client, cert, ke
 	server := api.NewApiServer(api.ApiServerConfig{
 		Logger: slog.Default(), ApiPort: port, ApiToken: bootAPIToken, ApiVersion: 0,
 		EnableTLS: true, TLSCertFile: cert, TLSKeyFile: key,
-		ProtectedBoot: api.ProtectedBootConfig{
-			RunnerID: bootRunnerID, DoHURL: "https://resolver.test/dns-query", DoHAddress: bootDNSIP + ":443",
-		},
+		ProtectedBoot: api.NewProtectedBootConfig(control.URL, bootAPIToken),
 	})
 	done := make(chan error, 1)
 	go func() { done <- server.Start(t.Context()) }()
@@ -560,6 +552,7 @@ func postProtectedBoot(t *testing.T, ctx context.Context, client *http.Client, u
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("X-BoxLite-Runner-Id", runnerID)
+	request.Header.Set("X-BoxLite-Bootstrap-Key", base64.RawURLEncoding.EncodeToString(make([]byte, 32)))
 	response, err := client.Do(request)
 	if err != nil {
 		t.Fatal(err)

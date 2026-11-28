@@ -118,7 +118,14 @@ func (a *ApiServer) Start(ctx context.Context) error {
 	a.router.Use(middlewares.RecoverableErrorsMiddleware())
 
 	public := a.router.Group("/")
-	public.GET("", controllers.HealthCheck)
+	needsCreateAuthority := a.apiVersion == 0 && a.enableTLS && a.protectedBoot.controlPlane != nil
+	public.GET("", func(ctx *gin.Context) {
+		if needsCreateAuthority && !a.protectedBoot.ordinaryCreateAvailable(ctx.Request.Context()) {
+			ctx.Status(http.StatusServiceUnavailable)
+			return
+		}
+		controllers.HealthCheck(ctx)
+	})
 
 	if config.GetEnvironment() == "development" {
 		public.GET("/api/*any", ginSwagger.WrapHandler(swaggerfiles.Handler))
@@ -141,7 +148,11 @@ func (a *ApiServer) Start(ctx context.Context) error {
 	boxControllerLogger := a.logger.With(slog.String("component", "box_controller"))
 	boxController := protected.Group("/boxes")
 	{
-		boxController.POST("", controllers.Create)
+		var authorizeCreate func(context.Context, string) error
+		if needsCreateAuthority {
+			authorizeCreate = a.protectedBoot.authorizeOrdinaryCreate
+		}
+		boxController.POST("", controllers.Create(authorizeCreate))
 		boxController.GET("/:boxId", controllers.Info)
 		boxController.POST("/:boxId/destroy", controllers.Destroy)
 		boxController.POST("/:boxId/start", controllers.Start)

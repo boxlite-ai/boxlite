@@ -5,6 +5,7 @@
 package controllers
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/boxlite-ai/runner/pkg/api/dto"
@@ -32,7 +33,11 @@ import (
 //	@Router			/boxes [post]
 //
 //	@id				Create
-func Create(ctx *gin.Context) {
+func Create(authorize func(context.Context, string) error) gin.HandlerFunc {
+	return func(ctx *gin.Context) { create(ctx, authorize) }
+}
+
+func create(ctx *gin.Context, authorize func(context.Context, string) error) {
 	var createBoxDto dto.CreateBoxDTO
 	err := ctx.ShouldBindJSON(&createBoxDto)
 	if err != nil {
@@ -46,7 +51,7 @@ func Create(ctx *gin.Context) {
 		return
 	}
 
-	_, daemonVersion, err := runner.Boxlite.Create(ctx.Request.Context(), createBoxDto)
+	_, daemonVersion, err := runner.Boxlite.CreateWithAuthority(ctx.Request.Context(), createBoxDto, authorize)
 	if err != nil {
 		common.ContainerOperationCount.WithLabelValues("create", string(common.PrometheusOperationStatusFailure)).Inc()
 		ctx.Error(err)

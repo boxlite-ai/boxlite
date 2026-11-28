@@ -290,16 +290,18 @@ export class ManagedOutboundCoordinator {
   async poll(
     control: Control,
     previous?: (box: Box) => Promise<void>,
-    allocation?: (box: Box) => Promise<void>,
+    lifecycle?: (box: Box) => Promise<boolean>,
   ): Promise<number> {
     const pending = await this.store.claimManagedWork(workBatchSize / 2)
-    const rollout = await this.registry.claimRolloutWork(workBatchSize - pending.length)
+    const rollout = this.registry.acceptsNewWork
+      ? await this.registry.claimRolloutWork(workBatchSize - pending.length)
+      : []
     pending.push(...(await this.store.claimManagedWork(workBatchSize - pending.length - rollout.length)))
     const work = await Promise.allSettled([
       ...pending.map(async ({ id, organizationId }) => {
         const box = await this.store.read(id, organizationId)
         if (box.prevRunnerId) return previous?.(box)
-        if (outboundRecord(box).bootstrap?.placeholderAllocation) return allocation?.(box)
+        if (await lifecycle?.(box)) return
         return this.advance(id, organizationId, control)
       }),
       ...rollout.map(({ id, organizationId, name, registrationId, revision }) =>
@@ -309,7 +311,7 @@ export class ManagedOutboundCoordinator {
         }),
       ),
     ])
-    await this.registry.completeRollouts()
+    if (this.registry.acceptsNewWork) await this.registry.completeRollouts()
     return work.filter(({ status }) => status === 'rejected').length
   }
 

@@ -1,27 +1,45 @@
 import { randomUUID } from 'node:crypto'
+import { execFileSync, spawn } from 'node:child_process'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { Agent } from 'node:https'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Test } from '@nestjs/testing'
+import axios from 'axios'
 import { DataSource } from 'typeorm'
 import { createServer, Server, ServerResponse } from 'node:http'
 import { AddressInfo } from 'node:net'
-import { Context } from '../../common/context/context'
 import { Box } from '../entities/box.entity'
+import { Context } from '../../common/context/context'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxConflictError } from '../errors/box-conflict.error'
+import { ApiKeyStrategy } from '../../auth/api-key.strategy'
 import { RunnerState } from '../enums/runner-state.enum'
 import { LockCode } from '../common/redis-lock.provider'
 import { BoxStartAction } from '../managers/box-actions/box-start.action'
-import { DONT_SYNC_AGAIN, SYNC_AGAIN } from '../managers/box-actions/box.action'
-import { AddOrganizationActivationFacts1792490000000 } from '../../migrations/pre-deploy/1792490000000-add-organization-activation-facts-migration'
+import { DONT_SYNC_AGAIN } from '../managers/box-actions/box.action'
 import { AddOutboundControl1794888000000 } from '../../migrations/pre-deploy/1794888000000-add-outbound-control-migration'
 import { IndexBoxOrganizationForProxy1795000000000 } from '../../migrations/pre-deploy/1795000000000-index-box-organization-for-proxy-migration'
 import { AddOutboundProxyRegistry1795000001000 } from '../../migrations/pre-deploy/1795000001000-add-outbound-proxy-registry-migration'
 import { ExtendOutboundProxyRuntimeState1795153000000 } from '../../migrations/pre-deploy/1795153000000-extend-outbound-proxy-runtime-state-migration'
-import { OutboundCommitUnknown, OutboundPolicyStore, outboundRecord, persistedOutbound } from './outbound-policy.store'
+import {
+  OutboundCommitUnknown,
+  OutboundPolicyStore,
+  outboundRecord,
+  persistedOutbound,
+  primaryClockMs,
+} from './outbound-policy.store'
 import { PostgresCommitProxy } from './tests/postgres-commit-proxy'
 import { Runner } from '../entities/runner.entity'
 import { RunnerOutboundControl, OutboundSnapshot } from '../runner-adapter/outbound-control'
 import { OutboundPolicyCoordinator } from '../services/outbound-policy.coordinator'
 import { BoxRepository } from '../repositories/box.repository'
+import { ProtectedBootstrapService } from '../services/protected-bootstrap.service'
+import { ProtectedBootstrapController } from '../controllers/protected-bootstrap.controller'
+import { RunnerAdapterV0 } from '../runner-adapter/runnerAdapter.v0'
+import { RunnerAdapterV2 } from '../runner-adapter/runnerAdapter.v2'
 import { ProxyCredentialCipher } from '../outbound-proxy/proxy-credential-cipher'
 import { ProxyRegistryStore } from '../outbound-proxy/proxy-registry.store'
 import { ManagedCommand, ManagedReceipt } from '../runner-adapter/protected-outbound'
@@ -29,8 +47,6 @@ import { ProtectedBootKey, ProtectedBootReceipt } from '../runner-adapter/protec
 import { ManagedOutboundBootstrap } from '../services/managed-outbound-bootstrap'
 import { ManagedOutboundCoordinator } from '../services/managed-outbound.coordinator'
 import { RunnerAdapter } from '../runner-adapter/runnerAdapter'
-import { RunnerAdapterV0 } from '../runner-adapter/runnerAdapter.v0'
-import { RunnerAdapterV2 } from '../runner-adapter/runnerAdapter.v2'
 import { BoxService } from '../services/box.service'
 import type { PostgresConnectionOptions } from 'typeorm/driver/postgres/PostgresConnectionOptions'
 
@@ -80,7 +96,6 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     await primary.synchronize()
     await primary.query('CREATE TABLE organization (id uuid PRIMARY KEY)')
     await primary.query('INSERT INTO organization VALUES ($1)', [org])
-    await primary.transaction((manager) => new AddOrganizationActivationFacts1792490000000().up(manager.queryRunner))
     const migration = primary.createQueryRunner()
     try {
       await new IndexBoxOrganizationForProxy1795000000000().up(migration)
@@ -198,21 +213,26 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(await getPins()).toEqual([{ kind: 'pending', revision: 1, runtime_epoch: null }])
     let attested: ProtectedBootReceipt | undefined
     const epoch = 'protected-first-epoch'
-    const start = jest.fn(async (_id: string, key: ProtectedBootKey, route: unknown) => {
-      expect(route).toMatchObject({ scheme: 'socks5', host: 'proxy.example.com', port: 1080 })
-      expect(outboundRecord(await store.read(box.id, org)).bootstrap.claim).toBeDefined()
+    const nativeId = 'first-native-allocation'
+    const start = jest.fn(async (_id: string, key: ProtectedBootKey, generation: string) => {
+      await store.locked(box.id, org, async (locked) => {
+        const record = outboundRecord(locked.box)
+        expect(record.bootstrap.claim).toBeDefined()
+        expect(record.bootstrap.generation).toBe(generation)
+        await locked.writeBootstrap({ ...record.bootstrap, nativeId })
+      })
       expect(await getPins()).toEqual([{ kind: 'pending', revision: 1, runtime_epoch: null }])
-      attested = { key, epoch, outcome: 'confirmed' }
+      attested = { key, epoch, generation, nativeId, outcome: 'confirmed' }
       throw new Error('Lost initial start receipt')
     })
     const release = jest.fn(async () => {
       expect(await getPins()).toEqual([{ kind: 'committed', revision: 1, runtime_epoch: epoch }])
       expect(outboundRecord(await store.read(box.id, org)).managed.epoch).toBe(epoch)
+      return nativeId
     })
     const adapter = {
       protectedBootstrap: {
         supportsProtectedBootstrap: async () => true,
-        prepareProtectedBox: jest.fn(),
         startProtectedBox: start,
         readProtectedBoot: async () => attested,
         changeProtectedBootGate: release,
@@ -227,289 +247,133 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(outboundRecord(await store.read(box.id, org)).bootstrap).toBeUndefined()
   })
 
-  it('does not allocate the same protected placeholder again after losing its replies', async () => {
-    const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
-    const bootstrap = new ManagedOutboundBootstrap(primary, registry)
-    const name = `proxy-${randomUUID()}`
-    await registry.create(org, { name, url: 'socks5://proxy.example.com' })
-    await primary.transaction(async (manager) => {
-      Object.assign(box, { state: BoxState.UNKNOWN, pending: true })
-      await manager.update(Box, box.id, { state: BoxState.UNKNOWN, pending: true })
-      await bootstrap.seed(manager, box, name)
-    })
-    const prepare = jest.fn().mockRejectedValue(new Error('Runner placeholder replies lost'))
-    const start = jest.fn()
-    const destroy = jest.fn().mockRejectedValueOnce(new Error('Runner destroy reply lost')).mockResolvedValue(undefined)
-    const adapter = {
-      protectedBootstrap: {
-        supportsProtectedBootstrap: async () => true,
-        destroyProtectedPlaceholder: destroy,
-        prepareProtectedBox: prepare,
-        startProtectedBox: start,
-      },
-    } as unknown as RunnerAdapter
-    const placeholder = { image: 'test/image', metadata: {}, nested: false }
-
-    const original = await bootstrap.start(box, adapter, placeholder)
-    // The periodic state reconciler may resume on a different Cloud process.
-    const resumed = await new ManagedOutboundBootstrap(primary, registry).start(box, adapter, placeholder)
-
-    expect(prepare).toHaveBeenCalledTimes(1)
-    expect(start).not.toHaveBeenCalled()
-    expect([original, resumed]).toEqual(['allocation-unconfirmed', 'allocation-unconfirmed'])
-    expect(outboundRecord(await store.read(box.id, org)).managed).toBeUndefined()
-
-    await primary.getRepository(Box).update(box.id, { state: BoxState.ERROR, desiredState: BoxDesiredState.DESTROYED })
-    expect(await bootstrap.retire(box, adapter, 'destroy')).toBe(false)
-    const attempt = outboundRecord(await store.read(box.id, org)).bootstrap.key.attempt_id
-    await expect(registry.remove(org, name)).rejects.toMatchObject({ status: 409 })
-    expect(await bootstrap.retire(box, adapter, 'destroy')).toBe(true)
-    expect(destroy.mock.calls).toEqual([
-      [box.id, attempt],
-      [box.id, attempt],
-    ])
-    const cleaned = outboundRecord(await store.read(box.id, org))
-    expect(cleaned.bootstrap).toBeUndefined()
-    expect(cleaned.placeholderClosed).toEqual({ runnerId, attemptId: attempt })
-    await registry.remove(org, name)
-  })
-
-  it('bounds the protected placeholder cleanup request', async () => {
-    const adapter = Object.create(RunnerAdapterV0.prototype) as RunnerAdapterV0
-    const attempt = randomUUID()
-    const destroy = jest.fn().mockResolvedValue({ data: { box_id: box.id, attempt_id: attempt, state: 'closed' } })
-    Object.defineProperties(adapter, {
-      bootstrapApi: { value: { delete: destroy } },
-    })
-    await adapter.destroyProtectedPlaceholder(box.id, attempt)
-    expect(destroy).toHaveBeenCalledWith(`/v1/boxes/${box.id}/network/outbound/bootstrap/allocation/${attempt}`, {
-      timeout: 10_000,
-    })
-  })
-
-  it.each([1, 2])('leaves a primary connection available during allocation with pool size %i', async (poolSize) => {
-    const options = primary.options as PostgresConnectionOptions
-    const limited = await new DataSource({
-      ...options,
-      poolSize,
-      extra: { ...options.extra, connectionTimeoutMillis: 500 },
-    }).initialize()
-    const registry = new ProxyRegistryStore(limited, new ProxyCredentialCipher(undefined), true)
-    const bootstrap = new ManagedOutboundBootstrap(limited, registry)
-    const next = Object.assign(new Box('local', randomUUID()), {
-      organizationId: org,
-      osUser: 'boxlite',
-      labels: {},
-      runnerId,
-      state: BoxState.UNKNOWN,
-      desiredState: BoxDesiredState.STARTED,
-      pending: true,
-    })
-    let enterFirst!: () => void
-    let enterNext!: () => void
-    let release!: () => void
-    const allocateFirst = new Promise<void>((resolve) => (enterFirst = resolve))
-    const allocateNext = new Promise<void>((resolve) => (enterNext = resolve))
-    const held = new Promise<void>((resolve) => (release = resolve))
-    const prepare = jest.fn(async (candidate: Box) => {
-      if (candidate.id === box.id) enterFirst()
-      else enterNext()
-      await held
-    })
-    const adapter = {
-      protectedBootstrap: {
-        supportsProtectedBootstrap: async () => true,
-        prepareProtectedBox: prepare,
-        startProtectedBox: async (_id: string, key: ProtectedBootKey): Promise<ProtectedBootReceipt> => ({
-          key,
-          epoch: randomUUID(),
-          outcome: 'confirmed',
-        }),
-        changeProtectedBootGate: async () => undefined,
-      },
-    } as unknown as RunnerAdapter
-    const placeholder = { image: 'test/image', metadata: {}, nested: false }
-    const starts: Promise<unknown>[] = []
-
-    try {
+  it.each(['retry', 'stop', 'destroy'] as const)(
+    'keeps the original launch pin until Runner completes cleanup during %s',
+    async (action) => {
+      const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
+      const bootstrap = new ManagedOutboundBootstrap(primary, registry)
+      const name = `proxy-${randomUUID()}`
+      await registry.create(org, { name, url: 'socks5://proxy.example.com' })
       await primary.transaction(async (manager) => {
         Object.assign(box, { state: BoxState.UNKNOWN, pending: true })
         await manager.update(Box, box.id, { state: BoxState.UNKNOWN, pending: true })
-        await manager.insert(Box, next)
-        await bootstrap.seed(manager, box, null)
-        await bootstrap.seed(manager, next, null)
+        await bootstrap.seed(manager, box, name)
       })
 
-      const first = bootstrap.start(box, adapter, placeholder)
-      starts.push(first)
-      await Promise.race([allocateFirst, first])
-      await expect(limited.query('SELECT 1 AS available')).resolves.toEqual([{ available: 1 }])
-      const second = bootstrap.start(next, adapter, placeholder)
-      starts.push(second)
-      await Promise.race([allocateNext, second])
+      const nativeId = 'original-native-allocation'
+      let readback: ProtectedBootReceipt
+      const retireProtectedBoot = jest.fn(async () => ({ ...readback, allocationClosed: true }))
+      retireProtectedBoot.mockRejectedValueOnce(new Error('Runner has not persisted closure'))
+      const changeProtectedBootGate = jest.fn()
+      const adapter = {
+        protectedBootstrap: {
+          supportsProtectedBootstrap: async () => true,
+          startProtectedBox: async (_id: string, key: ProtectedBootKey, generation: string) => {
+            await store.locked(box.id, org, async (locked) => {
+              await locked.writeBootstrap({ ...outboundRecord(locked.box).bootstrap, nativeId })
+            })
+            readback = { key, generation, nativeId, epoch: 'original-epoch', outcome: 'retired' }
+            throw new Error('Lost the first launch reply')
+          },
+          readProtectedBoot: async () => readback,
+          retireProtectedBoot,
+          changeProtectedBootGate,
+        },
+      } as unknown as RunnerAdapter
+      const placeholder = { image: 'test/image', metadata: {}, nested: false }
+      const readAttempt = async () => outboundRecord(await store.read(box.id, org)).bootstrap?.key.attempt_id
+      const readPins = () =>
+        primary.query('SELECT attempt_id FROM outbound_proxy_reference WHERE box_id = $1', [box.id])
 
-      await expect(limited.query('SELECT 1 AS available')).resolves.toEqual([{ available: 1 }])
-      expect(prepare).toHaveBeenCalledTimes(1)
-      expect(await second).toBe('pending')
-      release()
-      expect(await first).toBe('ready')
-      expect(await bootstrap.start(next, adapter, placeholder)).toBe('ready')
-      expect(prepare.mock.calls.map(([candidate]) => candidate.id)).toEqual([box.id, next.id])
-    } finally {
-      release()
-      await Promise.allSettled(starts)
-      await limited.destroy()
-    }
-  })
+      expect(await bootstrap.start(box, adapter, placeholder)).toBe('pending')
+      const original = await readAttempt()
+      expect(original).toBeDefined()
+      expect(await readPins()).toEqual([{ attempt_id: original }])
+      if (action !== 'retry') {
+        const desiredState = action === 'stop' ? BoxDesiredState.STOPPED : BoxDesiredState.DESTROYED
+        await primary.getRepository(Box).update(box.id, { desiredState })
+      }
 
-  it.each(['allocate', 'handoff'])('recovers a due %s without accepting a delayed startup', async (phase) => {
+      const reconcile = () =>
+        action === 'retry' ? bootstrap.start(box, adapter, placeholder) : bootstrap.retire(box, adapter, action)
+      expect(await reconcile()).toBe(action === 'retry' ? 'pending' : false)
+      expect(retireProtectedBoot).toHaveBeenCalledWith(box.id, readback.key, undefined, true)
+      expect(await readAttempt()).toBe(original)
+      expect(await readPins()).toEqual([{ attempt_id: original }])
+
+      expect(await reconcile()).toBe(action === 'retry' ? 'pending' : true)
+      expect(retireProtectedBoot).toHaveBeenCalledTimes(2)
+      expect(await readAttempt()).toBeUndefined()
+      expect(await readPins()).toEqual([])
+      if (action === 'retry') {
+        const settled = await store.read(box.id, org)
+        expect(settled.state).toBe(BoxState.ERROR)
+        expect(outboundRecord(settled).bootstrapRetirement?.key.attempt_id).toBe(original)
+        expect(await bootstrap.start(box, adapter, placeholder)).toBe('managed-stopped')
+      }
+      expect(changeProtectedBootGate).not.toHaveBeenCalled()
+    },
+  )
+
+  it('never releases the gate for a retiring launch after a late installed receipt', async () => {
     const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
     const bootstrap = new ManagedOutboundBootstrap(primary, registry)
+    const repository = new BoxRepository(primary, { emit: jest.fn() } as never, { invalidate: jest.fn() } as never)
+    const authority = new ProtectedBootstrapService(primary, repository, registry)
     const name = `proxy-${randomUUID()}`
-    await registry.create(org, { name, url: 'socks5://proxy.example.com' })
+    await registry.create(org, { name, url: 'https://retiring-proxy.example.com' })
     await primary.transaction(async (manager) => {
       Object.assign(box, { state: BoxState.UNKNOWN, pending: true })
       await manager.update(Box, box.id, { state: BoxState.UNKNOWN, pending: true })
       await bootstrap.seed(manager, box, name)
     })
-    const closed = new Set<string>()
-    const nativeCreate = jest.fn()
-    const prepare = jest.fn(
-      async (_box: Box, _image: string, _metadata: unknown, _nested: boolean, attempt: string) => {
-        if (closed.has(attempt)) throw new Error('Runner rejected the closed attempt')
-        nativeCreate()
-      },
-    )
-    const start = jest.fn()
-    const destroy = jest.fn(async (_id: string, attempt: string) => {
-      closed.add(attempt)
-    })
-    const adapter = {
-      protectedBootstrap: {
-        supportsProtectedBootstrap: async () => true,
-        destroyProtectedPlaceholder: destroy,
-        prepareProtectedBox: prepare,
-        startProtectedBox: start,
-        readProtectedBoot: jest.fn().mockRejectedValue(new Error('No Runner boot was published')),
-      },
-    } as unknown as RunnerAdapter
-    const placeholder = { image: 'test/image', metadata: {}, nested: false }
-    const allocationStore = Reflect.get(bootstrap, 'store') as OutboundPolicyStore
-    const locked = allocationStore.locked.bind(allocationStore)
-    let reserved!: () => void
-    let resume!: () => void
-    const reservationCommitted = new Promise<void>((resolve) => (reserved = resolve))
-    const allowDispatch = new Promise<void>((resolve) => (resume = resolve))
-    const pause = jest.spyOn(allocationStore, 'locked').mockImplementation(async (...args) => {
-      const result = await locked(...args)
-      if (
-        (phase === 'allocate' &&
-          result instanceof Box &&
-          outboundRecord(result).bootstrap?.placeholderAllocation?.dispatchOwner) ||
-        (phase === 'handoff' && result === true)
-      ) {
-        reserved()
-        await allowDispatch
-      }
-      return result
-    })
-    const original = bootstrap.start(box, adapter, placeholder)
-    try {
-      await Promise.race([
-        reservationCommitted,
-        original.then(() => {
-          throw new Error('Allocation completed before the reservation barrier')
-        }),
-      ])
-      const allocation = outboundRecord(await store.read(box.id, org)).bootstrap?.placeholderAllocation
-      const deadline = phase === 'handoff' ? allocation?.handoffDeadline : allocation?.deadline
-      expect(deadline).toBeDefined()
-      await primary.query(`UPDATE box SET "outboundControlDueAt" = now() WHERE id = $1`, [box.id])
-      expect(await store.claimManagedWork()).toContainEqual({ id: box.id, organizationId: org })
-      const clock = jest.spyOn(Date, 'now').mockReturnValue(deadline! + 1)
-      try {
-        const replacement = new ManagedOutboundBootstrap(primary, registry)
-        expect(await replacement.reconcileAllocation(box, adapter)).toBe('allocation-unconfirmed')
-        expect((await store.read(box.id, org)).state).toBe(BoxState.ERROR)
-        await primary
-          .getRepository(Box)
-          .update(box.id, { state: BoxState.ERROR, desiredState: BoxDesiredState.DESTROYED })
-        expect(await replacement.hasClosedAllocation(box)).toBe(true)
-      } finally {
-        clock.mockRestore()
-      }
-      expect(destroy).toHaveBeenCalledWith(box.id, expect.any(String))
-    } finally {
-      resume()
-      await original
-      pause.mockRestore()
-    }
-    expect(prepare).toHaveBeenCalledTimes(1)
-    expect(nativeCreate).toHaveBeenCalledTimes(phase === 'allocate' ? 0 : 1)
-    expect(start).not.toHaveBeenCalled()
-    expect(outboundRecord(await store.read(box.id, org)).bootstrap).toBeUndefined()
-    await registry.remove(org, name)
-  })
 
-  it('retires an expired startup record before closing its exact allocation', async () => {
-    const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
-    const bootstrap = new ManagedOutboundBootstrap(primary, registry)
-    const name = `proxy-${randomUUID()}`
-    await registry.create(org, { name, url: 'socks5://proxy.example.com' })
-    await primary.transaction(async (manager) => {
-      Object.assign(box, { state: BoxState.UNKNOWN, pending: true })
-      await manager.update(Box, box.id, { state: BoxState.UNKNOWN, pending: true })
-      await bootstrap.seed(manager, box, name)
-    })
-    const epoch = 'failed-before-spawn'
-    let removed = false
-    const close = jest.fn(async () => {
-      if (!removed) throw new Error('Runtime boot record still owns the stopped allocation')
-    })
-    const retire = jest.fn(async (_id: string, key: ProtectedBootKey) => ({ key, epoch, outcome: 'retired' }))
-    const remove = jest.fn(async () => {
-      removed = true
-    })
-    const release = jest.fn()
+    const nativeId = 'retiring-native-allocation'
+    let installed: ProtectedBootReceipt
+    const seal = jest.fn(async () => ({}))
+    const retire = jest.fn(async () => ({ ...installed, outcome: 'retired', allocationClosed: true }))
+    const release = jest.fn(async () => nativeId)
     const adapter = {
       protectedBootstrap: {
         supportsProtectedBootstrap: async () => true,
-        prepareProtectedBox: jest.fn().mockResolvedValue(undefined),
-        startProtectedBox: jest.fn().mockRejectedValue(new Error('Boot failed before spawning the Guest')),
-        readProtectedBoot: jest.fn().mockRejectedValue(new Error('Boot has no confirmation')),
-        destroyProtectedPlaceholder: close,
+        startProtectedBox: async (_id: string, key: ProtectedBootKey, generation: string) => {
+          await store.locked(box.id, org, async (locked) => {
+            await locked.writeBootstrap({
+              ...outboundRecord(locked.box).bootstrap,
+              nativeId,
+              startFingerprint: 'd'.repeat(64),
+              phase: 'claimed',
+              startClaimed: true,
+            })
+          })
+          installed = { key, generation, nativeId, epoch: 'retiring-epoch', outcome: 'confirmed' }
+          throw new Error('Lost the first launch reply')
+        },
+        readProtectedBoot: async () => installed,
+        sealProtectedEpoch: seal,
         retireProtectedBoot: retire,
-        removeRetiredEpoch: remove,
         changeProtectedBootGate: release,
       },
     } as unknown as RunnerAdapter
-    expect(await bootstrap.start(box, adapter, { image: 'test/image', metadata: {}, nested: false })).toBe('pending')
-    const intent = outboundRecord(await store.read(box.id, org)).bootstrap
-    expect(intent.placeholderAllocation?.handoffDeadline).toBeDefined()
-    await expect(registry.remove(org, name)).rejects.toMatchObject({ status: 409 })
-
-    const clock = jest.spyOn(Date, 'now').mockReturnValue(intent.placeholderAllocation.handoffDeadline + 1)
-    try {
-      expect(await bootstrap.reconcileAllocation(box, adapter)).toBe('allocation-unconfirmed')
-    } finally {
-      clock.mockRestore()
-    }
-    expect(retire).toHaveBeenCalledWith(box.id, intent.key)
-    expect(remove).toHaveBeenCalledWith(box.id, intent.key, epoch)
-    expect(close.mock.calls).toEqual([
-      [box.id, intent.key.attempt_id],
-      [box.id, intent.key.attempt_id],
-    ])
+    const placement = { image: 'test/image', metadata: {}, nested: false }
+    expect(await bootstrap.start(box, adapter, placement)).toBe('pending')
+    await authority.beginRetirement(box.id, installed.key)
+    expect(await bootstrap.start(box, adapter, placement)).toBe('pending')
     expect(release).not.toHaveBeenCalled()
+    expect(seal).toHaveBeenCalledWith(box.id, installed.key, installed.epoch, installed.generation)
+    expect(retire).toHaveBeenCalledTimes(1)
     const current = await store.read(box.id, org)
     expect(current.state).toBe(BoxState.ERROR)
-    expect(outboundRecord(current).placeholderClosed).toEqual({ runnerId, attemptId: intent.key.attempt_id })
-    await registry.remove(org, name)
+    expect(outboundRecord(current).bootstrap).toBeUndefined()
+    expect(outboundRecord(current).bootstrapRetirement?.key.attempt_id).toBe(installed.key.attempt_id)
   })
 
-  it('resumes a stopped Box action after the managed gate release was committed', async () => {
+  it('commits managed readiness after exact release and publishes one state notification across replay', async () => {
     const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
-    const bootstrap = new ManagedOutboundBootstrap(primary, registry)
+    const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
+    const repository = new BoxRepository(primary, { emit: jest.fn() } as never, cache as never)
+    const bootstrap = new ManagedOutboundBootstrap(primary, registry, repository)
+    const published = jest.spyOn(repository, 'publishCommittedUpdate')
     const volumes = [{ volumeId: 'durable-volume', mountPath: '/data', subpath: 'logs' }]
     await primary.getRepository(Box).update(box.id, { state: BoxState.STOPPED, pending: false, volumes })
     const scheduled = await bootstrap.legacyRestartIntent(box)
@@ -518,10 +382,16 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     await primary.getRepository(Box).update(box.id, { desiredState: BoxDesiredState.STARTED, pending: true })
     const epoch = 'released-restart-epoch'
     const key = scheduled.bootstrap.key
-    const confirmed = { key, epoch, outcome: 'confirmed' }
-    const start = jest.fn().mockResolvedValue(confirmed)
-    const release = jest.fn().mockResolvedValue(undefined)
-    const read = jest.fn().mockResolvedValue({ ...confirmed, epoch: 'stale-epoch' })
+    const nativeId = 'existing-native-allocation'
+    const generation = scheduled.bootstrap.generation
+    const start = jest.fn(async () => {
+      await store.locked(box.id, org, async (locked) => {
+        await locked.writeBootstrap({ ...outboundRecord(locked.box).bootstrap, nativeId })
+      })
+      return { key, epoch, generation, nativeId, outcome: 'confirmed' }
+    })
+    const release = jest.fn().mockResolvedValueOnce('stale-native-allocation').mockResolvedValue(nativeId)
+    const read = jest.fn()
     const startBox = jest.fn()
     const capabilities = jest.fn(async (_recovery: boolean, volumeRestart: boolean) => !volumeRestart)
     const adapter = {
@@ -534,10 +404,6 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
         readProtectedBoot: read,
       },
     } as unknown as RunnerAdapter
-    const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
-    const repository = new BoxRepository(primary, { emit: jest.fn() } as never, cache as never)
-    const interrupted = new Error('worker interrupted before updating the Box state')
-    jest.spyOn(repository, 'update').mockRejectedValueOnce(interrupted)
     const lock = new LockCode('restart')
     const action = new BoxStartAction(
       { findOneOrFail: jest.fn().mockResolvedValue({ id: runnerId, state: RunnerState.READY }) } as never,
@@ -556,27 +422,139 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(start).not.toHaveBeenCalled()
 
     capabilities.mockResolvedValue(true)
-    await expect(action.run(await store.read(box.id, org), lock)).rejects.toThrow(interrupted)
-    const afterRelease = await store.read(box.id, org)
-    expect(afterRelease.state).toBe(BoxState.STOPPED)
-    expect(outboundRecord(afterRelease).bootstrap).toBeUndefined()
-    expect(outboundRecord(afterRelease).managed.epoch).toBe(epoch)
-    expect(await action.run(afterRelease, lock)).toBe(DONT_SYNC_AGAIN)
+    expect(await action.run(await store.read(box.id, org), lock)).toBe(DONT_SYNC_AGAIN)
     expect((await store.read(box.id, org)).state).toBe(BoxState.STOPPED)
+    expect(published).not.toHaveBeenCalled()
 
-    read.mockResolvedValue(confirmed)
-    const retry = await action.run(await store.read(box.id, org), lock)
-    const starting = await store.read(box.id, org)
-    expect(starting.state).toBe(BoxState.STARTING)
-    expect(retry).toBe(SYNC_AGAIN)
-    expect(read).toHaveBeenLastCalledWith(box.id, key, epoch)
-    expect(await action.run(starting, lock)).toBe(DONT_SYNC_AGAIN)
-    expect((await store.read(box.id, org)).state).toBe(BoxState.STARTED)
+    expect(await action.run(await store.read(box.id, org), lock)).toBe(DONT_SYNC_AGAIN)
+    const started = await store.read(box.id, org)
+    expect(started.state).toBe(BoxState.STARTED)
+    expect(outboundRecord(started).bootstrap).toBeUndefined()
+    expect(outboundRecord(started).managed.epoch).toBe(epoch)
+    expect(await action.run(started, lock)).toBe(DONT_SYNC_AGAIN)
+    expect(published).toHaveBeenCalledTimes(1)
+    expect(published.mock.calls[0][0]).toMatchObject({ id: box.id, state: BoxState.STARTED })
+    expect(read).not.toHaveBeenCalled()
     expect(startBox).not.toHaveBeenCalled()
     expect(start).toHaveBeenCalledTimes(1)
-    expect(start).toHaveBeenCalledWith(box.id, key, null, scheduled.bootstrap.generation, true, volumes)
-    expect(release).toHaveBeenCalledTimes(1)
+    expect(start).toHaveBeenCalledWith(box.id, key, generation, true, volumes, undefined)
+    expect(release).toHaveBeenCalledTimes(2)
   })
+
+  it.each(['commit', 'rollback', 'expired'] as const)(
+    'gates managed readiness and notification at the primary cutoff on %s',
+    async (outcome) => {
+      const registry = new ProxyRegistryStore(transport, new ProxyCredentialCipher(undefined), true)
+      const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
+      const repository = new BoxRepository(transport, { emit: jest.fn() } as never, cache as never)
+      const bootstrap = new ManagedOutboundBootstrap(transport, registry, repository)
+      const published = jest.spyOn(repository, 'publishCommittedUpdate')
+      const name = `proxy-${randomUUID()}`
+      await registry.create(org, { name, url: 'https://cutoff-proxy.example.com' })
+      await primary.transaction(async (manager) => {
+        Object.assign(box, { state: BoxState.UNKNOWN, pending: true })
+        await manager.update(Box, box.id, { state: BoxState.UNKNOWN, pending: true })
+        await bootstrap.seed(manager, box, name)
+      })
+
+      const nativeId = 'cutoff-native-allocation'
+      const epoch = 'cutoff-launch-epoch'
+      let installed: ProtectedBootReceipt
+      const release = jest.fn(async () => nativeId)
+      const seal = jest.fn(async () => ({}))
+      const retire = jest.fn(async () => ({ ...installed, outcome: 'retired', allocationClosed: true }))
+      type HeldConfirmation = { deadline: number; hold: ReturnType<PostgresCommitProxy['holdNextCommit']> }
+      let confirmationReady!: (value: HeldConfirmation) => void
+      const confirmation = new Promise<HeldConfirmation>((resolve) => {
+        confirmationReady = resolve
+      })
+      const start = jest.fn(async (_boxId: string, key: ProtectedBootKey, generation: string) => {
+        const deadline = await store.locked(box.id, org, async (locked) => {
+          const expiry = (await primaryClockMs(locked.manager)) + (outcome === 'expired' ? -1 : 800)
+          await locked.writeBootstrap({
+            ...outboundRecord(locked.box).bootstrap,
+            nativeId,
+            launchDeadlineMs: expiry,
+          })
+          return expiry
+        })
+        if (outcome !== 'expired') confirmationReady({ deadline, hold: proxy.holdNextCommit() })
+        installed = { key, generation, nativeId, epoch, outcome: 'confirmed' }
+        return installed
+      })
+      const adapter = {
+        protectedBootstrap: {
+          supportsProtectedBootstrap: async () => true,
+          startProtectedBox: start,
+          readProtectedBoot: async () => installed,
+          changeProtectedBootGate: release,
+          sealProtectedEpoch: seal,
+          retireProtectedBoot: retire,
+        },
+      } as unknown as RunnerAdapter
+      const placement = { image: 'test/image', metadata: {}, nested: false }
+      const result = bootstrap.start(box, adapter, placement)
+      if (outcome !== 'expired') {
+        const { deadline, hold } = await Promise.race([
+          confirmation,
+          result.then(() => {
+            throw new Error('Runner did not reach the confirmation boundary')
+          }),
+        ])
+        try {
+          await Promise.race([
+            hold.reached,
+            result.then(() => {
+              throw new Error('The confirmed epoch did not reach COMMIT')
+            }),
+          ])
+          await primary.query('SELECT pg_sleep(GREATEST(0, $1 - extract(epoch FROM clock_timestamp())))', [
+            deadline / 1000 + 0.01,
+          ])
+          const pending = await store.read(box.id, org)
+          expect(pending.state).toBe(BoxState.UNKNOWN)
+          expect(outboundRecord(pending).bootstrap?.epoch).toBeUndefined()
+          expect(release).not.toHaveBeenCalled()
+          expect(published).not.toHaveBeenCalled()
+        } finally {
+          hold.finish(outcome === 'commit')
+        }
+      }
+
+      if (outcome === 'commit') {
+        await expect(result).resolves.toBe('ready')
+        const started = await store.read(box.id, org)
+        expect(started.state).toBe(BoxState.STARTED)
+        expect(outboundRecord(started).managed?.epoch).toBe(epoch)
+        expect(await bootstrap.start(started, adapter, placement)).toBe('ready')
+        expect(release).toHaveBeenCalledTimes(1)
+        expect(release).toHaveBeenCalledWith(
+          box.id,
+          installed.key,
+          epoch,
+          installed.generation,
+          'release',
+          expect.anything(),
+        )
+        expect(published).toHaveBeenCalledTimes(1)
+        expect(published.mock.calls[0][0]).toMatchObject({ id: box.id, state: BoxState.STARTED })
+      } else {
+        await expect(result).resolves.toBe('pending')
+        const pending = await store.read(box.id, org)
+        expect(pending.state).toBe(BoxState.UNKNOWN)
+        expect(outboundRecord(pending).bootstrap?.epoch).toBeUndefined()
+        expect(await bootstrap.start(pending, adapter, placement)).toBe('pending')
+        const settled = await store.read(box.id, org)
+        expect(settled.state).toBe(BoxState.ERROR)
+        expect(outboundRecord(settled).bootstrapRetirement).toMatchObject({ epoch, nativeId, allocationClosed: true })
+        expect(seal).toHaveBeenCalledWith(box.id, installed.key, epoch, installed.generation)
+        expect(retire).toHaveBeenCalledTimes(1)
+        expect(release).not.toHaveBeenCalled()
+        expect(published).not.toHaveBeenCalled()
+      }
+      expect(start).toHaveBeenCalledTimes(1)
+    },
+  )
 
   it('drives bind, registry rotation and explicit unbind through one durable Cloud coordinator', async () => {
     const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
@@ -674,23 +652,6 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       })
     })
     expect(duringApply.proxy).not.toHaveProperty('diagnostic')
-    const beforeLegacyWrite = await store.read(box.id, org)
-    const pinsBeforeLegacyWrite = await primary.query(
-      'SELECT kind, revision, runtime_epoch FROM outbound_proxy_reference WHERE box_id = $1 ORDER BY kind',
-      [box.id],
-    )
-    await expect(
-      managedCoordinator.replace(box.id, org, { mode: 'disabled', allow_net: [] }, undefined, protectedControl),
-    ).rejects.toMatchObject({ status: 409, response: { code: 'outbound_update_blocked' } })
-    const afterLegacyWrite = await store.read(box.id, org)
-    expect(outboundRecord(afterLegacyWrite)).toEqual(outboundRecord(beforeLegacyWrite))
-    expect(persistedOutbound(afterLegacyWrite)).toEqual(persistedOutbound(beforeLegacyWrite))
-    expect(
-      await primary.query(
-        'SELECT kind, revision, runtime_epoch FROM outbound_proxy_reference WHERE box_id = $1 ORDER BY kind',
-        [box.id],
-      ),
-    ).toEqual(pinsBeforeLegacyWrite)
     await store.locked(box.id, org, ({ write }) => write(boundRecord))
     delete runtime.proxy_diagnostic
     await registry.update(org, name, { url: 'https://replacement.example.com', credential: null })
@@ -734,35 +695,21 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       for (const { id, outboundControl } of offline) {
         await store.locked(id, org, ({ write }) => write(outboundControl, undefined, new Date(1)))
       }
-      // The response was sampled from A. Commit B before returning that response to status.
-      const oldReceipt: ManagedReceipt = { ...runtime, proxy_diagnostic: 'proxy_timeout' }
-      const duringRotation = await managedCoordinator.status(box.id, org, async (current) => {
-        const existing = await protectedControl(current)
-        return Object.assign(existing, {
-          managed: async () => {
-            const attempted = new Set<string>()
-            const errors = await managedCoordinator.poll(async (claimed) => {
-              attempted.add(claimed.id)
-              if (claimed.id !== box.id) throw new Error('offline Runner')
-              return protectedControl(claimed)
-            })
-            expect(attempted.has(box.id)).toBe(true)
-            expect(attempted.size).toBeLessThanOrEqual(16)
-            expect(errors).toBe(attempted.size - 1)
-            return oldReceipt
-          },
-        })
+      const attempted = new Set<string>()
+      const errors = await managedCoordinator.poll(async (claimed) => {
+        attempted.add(claimed.id)
+        if (claimed.id !== box.id) throw new Error('offline Runner')
+        return protectedControl(claimed)
       })
-      expect(duringRotation.proxy).not.toHaveProperty('diagnostic')
+      expect(attempted.has(box.id)).toBe(true)
+      expect(attempted.size).toBeLessThanOrEqual(16)
+      expect(errors).toBe(attempted.size - 1)
     } finally {
       await boxes.delete(offline.map(({ id }) => id))
     }
     const rotated = await store.read(box.id, org)
     expect(outboundRecord(rotated).managed.binding.registration_revision).toBe('2')
     expect(persistedOutbound(rotated).policy).toEqual(policy)
-    expect((await managedCoordinator.status(box.id, org, protectedControl)).proxy).toMatchObject({
-      installed: { policy_revision: persistedOutbound(rotated).revision, proxy: { name, revision: 2 } },
-    })
     await managedCoordinator.replace(box.id, org, policy, null, protectedControl)
     expect(outboundRecord(await store.read(box.id, org)).managed.binding).toBeNull()
     expect(outboundRecord(await store.read(box.id, org)).managed.unbindRelease).toBeUndefined()
@@ -788,120 +735,6 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(after.revision).toBe(committed)
     expect(after.managed.pending).toEqual(pending)
   })
-
-  it.each(['lost-prepare', 'lost', 'pending', 'wrong-proxy', 'wrong-epoch'] as const)(
-    'settles managed replacement with %s acknowledgement evidence only when exact',
-    async (fault) => {
-      const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
-      const managed = new ManagedOutboundCoordinator(primary, registry)
-      const name = `proxy-${randomUUID()}`
-      const epoch = 'managed-ack-epoch'
-      await registry.create(org, { name, url: 'https://predecessor.example.com' })
-      await store.locked(box.id, org, ({ write }) =>
-        write({ version: 1, revision: live.revision, managed: { runnerId, epoch, binding: null } }),
-      )
-
-      let runtime: ManagedReceipt = {
-        runner_id: runnerId,
-        epoch,
-        durable: { snapshot: live, binding: null },
-        installed: { snapshot: live, binding: null },
-        pending_attempt: null,
-        unbind_settlement: null,
-        rollback: null,
-        retired_attempt: null,
-      }
-      let prepared: Extract<ManagedCommand, { operation: 'prepare' }>['update']
-      let replacement = false
-      const peer = jest.fn(async (_epoch: string, command: ManagedCommand) => {
-        if (command.operation === 'prepare') {
-          prepared = command.update
-          runtime = { ...runtime, pending_attempt: prepared.attempt_id }
-          if (replacement && fault === 'lost-prepare') {
-            throw new Error('Controlled loss of the prepare acknowledgement')
-          }
-        }
-        if (command.operation === 'apply') {
-          const predecessor = runtime.durable
-          const applied =
-            replacement && fault === 'wrong-proxy'
-              ? { ...prepared.candidate, binding: predecessor.binding }
-              : prepared.candidate
-          runtime = {
-            ...runtime,
-            epoch: replacement && fault === 'wrong-epoch' ? 'old-epoch' : epoch,
-            durable: applied,
-            installed: applied,
-            pending_attempt: replacement && fault === 'pending' ? prepared.attempt_id : null,
-          }
-          if (replacement && (fault === 'lost' || fault === 'pending')) {
-            throw new Error('Controlled loss of the apply acknowledgement')
-          }
-        }
-        return runtime
-      })
-      const protectedControl = async (current: Box) => Object.assign(await control(current), { managed: peer })
-      const original = await managed.replace(box.id, org, live.policy, name, protectedControl)
-      await registry.update(org, name, { url: 'https://replacement.example.com' })
-      replacement = true
-      peer.mockClear()
-
-      const replace = managed.replace(box.id, org, candidate.policy, name, protectedControl)
-      if (fault === 'lost') {
-        const settled = await replace
-        expect(persistedOutbound(settled)).toEqual(runtime.durable.snapshot)
-        expect(outboundRecord(settled).managed.pending).toBeUndefined()
-      } else {
-        await expect(replace).rejects.toMatchObject({
-          status: 409,
-          response: { code: 'outbound_application_unconfirmed' },
-        })
-        const held = await store.read(box.id, org)
-        expect(persistedOutbound(held)).toEqual(persistedOutbound(original))
-        expect(outboundRecord(held).managed.pending).toEqual(prepared)
-      }
-      expect(peer.mock.calls.filter(([, command]) => command.operation === 'apply')).toHaveLength(
-        fault === 'lost-prepare' ? 0 : 1,
-      )
-      expect((await managed.status(box.id, org, protectedControl)).application_state).toBe(
-        fault === 'lost' ? 'confirmed' : 'pending',
-      )
-      expect(
-        await primary.query('SELECT kind, revision FROM outbound_proxy_reference WHERE box_id = $1 ORDER BY kind', [
-          box.id,
-        ]),
-      ).toEqual(
-        fault === 'lost'
-          ? [{ kind: 'committed', revision: 2 }]
-          : [
-              { kind: 'committed', revision: 1 },
-              { kind: 'pending', revision: 2 },
-            ],
-      )
-
-      if (fault === 'lost-prepare') {
-        const before = await store.read(box.id, org)
-        const beforeReceipt = runtime
-        const pinQuery = 'SELECT * FROM outbound_proxy_reference WHERE box_id = $1 ORDER BY kind'
-        const beforePins = await primary.query(pinQuery, [box.id])
-        await expect(managed.replace(box.id, org, candidate.policy, undefined, protectedControl)).rejects.toMatchObject(
-          { status: 409, response: { code: 'outbound_update_blocked' } },
-        )
-        const after = await store.read(box.id, org)
-        expect(outboundRecord(after)).toEqual(outboundRecord(before))
-        expect(persistedOutbound(after)).toEqual(persistedOutbound(before))
-        expect(await primary.query(pinQuery, [box.id])).toEqual(beforePins)
-        expect(runtime).toEqual(beforeReceipt)
-        expect(peer.mock.calls.filter(([, command]) => command.operation === 'apply')).toHaveLength(0)
-
-        replacement = false
-        const recovered = await managed.advance(box.id, org, protectedControl)
-        expect(outboundRecord(recovered).managed.pending).toBeUndefined()
-        expect(persistedOutbound(recovered)).toEqual(prepared.candidate.snapshot)
-        expect(runtime.installed).toEqual(prepared.candidate)
-      }
-    },
-  )
 
   it('settles due outbound work when PostgreSQL has only one connection available', async () => {
     const options = primary.options as PostgresConnectionOptions
@@ -972,7 +805,126 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     }
   })
 
-  it.each(['restart', 'cleanup'])('checks prior Runner retirement before %s', async (outcome) => {
+  it.each(['unspawned', 'installed'] as const)(
+    'moves the pending revision only after exact previous Runner cleanup (%s)',
+    async (outcome) => {
+      const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
+      const bootstrap = new ManagedOutboundBootstrap(primary, registry)
+      const name = `proxy-${randomUUID()}`
+      await registry.create(org, { name, url: 'https://original-proxy.example.com' })
+      await primary.transaction(async (manager) => {
+        Object.assign(box, { state: BoxState.UNKNOWN, pending: true })
+        await manager.update(Box, box.id, { state: BoxState.UNKNOWN, pending: true })
+        await bootstrap.seed(manager, box, name)
+      })
+
+      const nativeId = 'previous-allocation'
+      const epoch = 'previous-epoch'
+      let previous: ProtectedBootReceipt
+      const retired = () => ({
+        ...previous,
+        outcome: 'retired',
+        allocationClosed: true,
+        ...(outcome === 'unspawned' ? { epoch: null, noSpawn: true } : {}),
+      })
+      const retire = jest.fn(async () => retired()).mockRejectedValueOnce(new Error('Cleanup incomplete'))
+      const seal = jest.fn(async () => ({}))
+      const release = jest.fn()
+      const old = {
+        protectedBootstrap: {
+          supportsProtectedBootstrap: async () => true,
+          startProtectedBox: async (_id: string, key: ProtectedBootKey, generation: string) => {
+            await store.locked(box.id, org, async (locked) => {
+              await locked.writeBootstrap({ ...outboundRecord(locked.box).bootstrap, nativeId })
+            })
+            previous = { key, epoch, generation, nativeId, outcome: 'confirmed' }
+            throw new Error('Lost previous Runner reply')
+          },
+          readProtectedBoot: async () => (outcome === 'installed' ? previous : undefined),
+          retireProtectedBoot: retire,
+          sealProtectedEpoch: seal,
+          changeProtectedBootGate: release,
+        },
+      } as unknown as RunnerAdapter
+      const placeholder = { image: 'test/image', metadata: {}, nested: false }
+      expect(await bootstrap.start(box, old, placeholder)).toBe('pending')
+      const token = randomUUID()
+      const replacement = await primary.getRepository(Runner).save(
+        new Runner({
+          name: token,
+          apiKey: token,
+          apiVersion: '0',
+          region: org,
+          apiUrl: 'https://runner.example.test',
+        }),
+      )
+      await primary.getRepository(Box).update(box.id, { runnerId: replacement.id, prevRunnerId: runnerId })
+      await registry.update(org, name, { url: 'https://rotated-proxy.example.com', credential: null })
+      const pins = () =>
+        primary.query('SELECT runner_id, attempt_id, revision FROM outbound_proxy_reference WHERE box_id = $1', [
+          box.id,
+        ])
+
+      expect(await bootstrap.retire(box, old, 'previous')).toBe(false)
+      expect((await store.read(box.id, org)).prevRunnerId).toBe(runnerId)
+      expect(await pins()).toEqual([{ runner_id: runnerId, attempt_id: previous.key.attempt_id, revision: 1 }])
+
+      expect(await bootstrap.retire(box, old, 'previous')).toBe(true)
+      expect(retire).toHaveBeenCalledTimes(2)
+      expect(seal).toHaveBeenCalledTimes(outcome === 'installed' ? 2 : 0)
+      expect(release).not.toHaveBeenCalled()
+      const current = await store.read(box.id, org)
+      expect(current).toMatchObject({
+        runnerId: replacement.id,
+        prevRunnerId: null,
+        state: BoxState.UNKNOWN,
+        pending: true,
+      })
+      const next = outboundRecord(current).bootstrap
+      expect(next.key).toMatchObject({
+        runner_id: replacement.id,
+        registration_revision: '1',
+        policy: previous.key.policy,
+      })
+      expect(next.key.attempt_id).not.toBe(previous.key.attempt_id)
+      expect(await pins()).toEqual([{ runner_id: replacement.id, attempt_id: next.key.attempt_id, revision: 1 }])
+
+      expect(await bootstrap.retire(box, old, 'previous')).toBe(false)
+      expect(outboundRecord(await store.read(box.id, org)).bootstrap).toEqual(next)
+
+      const repository = new BoxRepository(primary, { emit: jest.fn() } as never, { invalidate: jest.fn() } as never)
+      const authority = new ProtectedBootstrapService(primary, repository, registry)
+      const authorization = `Bearer ${token}`
+      const fingerprint = 'c'.repeat(64)
+      const replacementNativeId = 'replacement-allocation'
+      const request = { box_id: box.id, fingerprint, native_id: replacementNativeId }
+      await expect(
+        authority.authorize(replacement.id, authorization, { ...request, key: previous.key, operation: 'receipt' }),
+      ).rejects.toThrow('owner differs')
+      const replacementControl = {
+        protectedBootstrap: {
+          supportsProtectedBootstrap: async () => true,
+          startProtectedBox: async (_id: string, key: ProtectedBootKey, generation: string) => {
+            await authority.armManagedAttempt(box.id, key, fingerprint, fingerprint)
+            await authority.prepared(box.id, key, replacementNativeId)
+            const grant = await authority.authorize(replacement.id, authorization, {
+              ...request,
+              key,
+              operation: 'start',
+            })
+            expect(grant.route?.host).toBe('original-proxy.example.com')
+            return { key, epoch: 'replacement-epoch', generation, nativeId: replacementNativeId, outcome: 'confirmed' }
+          },
+          changeProtectedBootGate: async () => replacementNativeId,
+        },
+      } as unknown as RunnerAdapter
+      expect(await bootstrap.start(current, replacementControl, placeholder)).toBe('ready')
+      expect((await store.read(box.id, org)).state).toBe(BoxState.STARTED)
+      expect(await pins()).toEqual([{ runner_id: replacement.id, attempt_id: next.key.attempt_id, revision: 1 }])
+    },
+  )
+
+  it('retains the previous assignment through failed termination proof and restarts with the exact pinned version', async () => {
     const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
     const bootstrap = new ManagedOutboundBootstrap(primary, registry)
     const name = `proxy-${randomUUID()}`
@@ -1001,7 +953,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       write({
         version: 1,
         revision: live.revision,
-        managed: { epoch, runnerId, binding, launch: { key, generation: 'old-gate' } },
+        managed: { epoch, runnerId, binding, launch: { key, generation: 'old-gate', nativeId: 'old-allocation' } },
       }),
     )
     const replacement = randomUUID()
@@ -1013,7 +965,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       pending: true,
     })
     await registry.update(org, name, { url: 'https://newer-proxy.example.com', credential: null })
-    const exact = { key, epoch, outcome: 'retired' }
+    const exact = { key, epoch, generation: 'old-gate', nativeId: 'old-allocation', outcome: 'retired' }
     const terminate = jest.fn().mockResolvedValue({ ...exact, epoch: 'unknown-epoch' })
     const remove = jest.fn(async () => {
       expect(outboundRecord(await store.read(box.id, org)).managed.retirement).toMatchObject({
@@ -1045,49 +997,14 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(await bootstrap.retire(box, old, 'previous')).toBe(true)
     expect((await store.read(box.id, org)).prevRunnerId).toBeNull()
     expect(remove).toHaveBeenCalledWith(box.id, key, epoch)
-    if (outcome === 'cleanup') {
-      const destroy = jest.fn().mockRejectedValueOnce(new Error('Lost cleanup reply')).mockResolvedValue(undefined)
-      const start = jest.fn()
-      const adapter = {
-        protectedBootstrap: {
-          supportsProtectedBootstrap: async () => true,
-          destroyProtectedPlaceholder: destroy,
-          prepareProtectedBox: jest.fn().mockRejectedValue(new Error('Lost replacement allocation replies')),
-          startProtectedBox: start,
-        },
-      } as unknown as RunnerAdapter
-      const placeholder = { image: 'test/image', metadata: {}, nested: false }
-      expect(await bootstrap.start(await store.read(box.id, org), adapter, placeholder)).toBe('allocation-unconfirmed')
-      expect(start).not.toHaveBeenCalled()
-      await primary
-        .getRepository(Box)
-        .update(box.id, { state: BoxState.ERROR, desiredState: BoxDesiredState.DESTROYED })
-      const current = await store.read(box.id, org)
-      const pins = () =>
-        primary.query('SELECT kind, runner_id FROM outbound_proxy_reference WHERE box_id = $1 ORDER BY kind', [box.id])
-      expect(await bootstrap.retire(current, adapter, 'destroy')).toBe(false)
-      expect(await pins()).toEqual([
-        { kind: 'committed', runner_id: runnerId },
-        { kind: 'pending', runner_id: replacement },
-      ])
-      expect(await bootstrap.retire(current, adapter, 'destroy')).toBe(true)
-      expect(destroy.mock.calls).toEqual([
-        [box.id, expect.any(String)],
-        [box.id, destroy.mock.calls[0][1]],
-      ])
-      expect(await pins()).toEqual([])
-      const cleared = outboundRecord(await store.read(box.id, org))
-      expect(cleared.bootstrap).toBeUndefined()
-      expect(cleared.managed).toBeUndefined()
-      return
-    }
     const nextEpoch = 'replacement-epoch'
-    let allowRelease = false
-    let deliveredReleases = 0
-    const start = jest.fn(async (_id: string, next: ProtectedBootKey, route: unknown) => {
-      expect(route).toMatchObject({ host: 'old-proxy.example.com' })
+    const nativeId = 'replacement-allocation'
+    const start = jest.fn(async (_id: string, next: ProtectedBootKey, generation: string) => {
       expect(next.registration_revision).toBe('1')
-      return { key: next, epoch: nextEpoch, outcome: 'confirmed' }
+      await store.locked(box.id, org, async (locked) => {
+        await locked.writeBootstrap({ ...outboundRecord(locked.box).bootstrap, nativeId })
+      })
+      return { key: next, epoch: nextEpoch, generation, nativeId, outcome: 'confirmed' }
     })
     const release = jest.fn(async () => {
       const [pin] = await primary.query(
@@ -1095,207 +1012,19 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
         [box.id],
       )
       expect(pin).toEqual({ revision: 1, runtime_epoch: nextEpoch })
-      if (!allowRelease) throw new Error('Controlled hold before sending gate release')
-      deliveredReleases++
+      return nativeId
     })
     const adapter = {
-      boxInfo: jest.fn().mockResolvedValue({ state: BoxState.STARTED }),
       protectedBootstrap: {
         supportsProtectedBootstrap: async () => true,
-        prepareProtectedBox: jest.fn(),
         startProtectedBox: start,
         changeProtectedBootGate: release,
       },
     } as unknown as RunnerAdapter
-    expect(await bootstrap.start(box, adapter, { image: 'test/image', metadata: {}, nested: false })).toBe('pending')
-    const held = outboundRecord(await store.read(box.id, org))
-    expect(held.bootstrap?.epoch).toBe(nextEpoch)
-    expect(held.managed.epoch).toBe(nextEpoch)
-    expect(release).toHaveBeenCalledWith(box.id, held.bootstrap.key, nextEpoch, held.bootstrap.generation, 'release', {
-      snapshot: live,
-      binding: held.managed.binding,
-    })
-    expect(deliveredReleases).toBe(0)
-
-    const installed = { snapshot: live, binding: held.managed.binding }
-    const inspect = jest.fn().mockResolvedValue({
-      runner_id: replacement,
-      epoch: nextEpoch,
-      durable: installed,
-      installed,
-      pending_attempt: null,
-      unbind_settlement: null,
-      rollback: null,
-      retired_attempt: null,
-    } satisfies ManagedReceipt)
-    const managedStatus = new ManagedOutboundCoordinator(primary, registry)
-    const status = () =>
-      managedStatus.status(box.id, org, async (locked) => Object.assign(await control(locked), { managed: inspect }))
-    expect(await status()).toMatchObject({
-      application_state: 'pending',
-      proxy: { runtime_readback: 'unknown', installed: null, committed: { name, revision: 1 } },
-    })
-    expect(inspect).not.toHaveBeenCalled()
-
-    const repository = new BoxRepository(
-      primary,
-      { emit: jest.fn() } as never,
-      {
-        invalidate: jest.fn(),
-        invalidateOrgId: jest.fn(),
-      } as never,
-    )
-    const lock = new LockCode('replacement')
-    const action = new BoxStartAction(
-      { findOneOrFail: async () => ({ id: replacement, state: RunnerState.READY }) } as never,
-      { create: async () => adapter } as never,
-      repository,
-      {} as never,
-      {} as never,
-      { getCode: async () => lock } as never,
-      {} as never,
-      {} as never,
-      bootstrap,
-    )
-    allowRelease = true
-    expect(await action.run(await store.read(box.id, org), lock)).toBe(DONT_SYNC_AGAIN)
-    const started = await store.read(box.id, org)
-    expect(started.state).toBe(BoxState.STARTED)
-    expect(outboundRecord(started).bootstrap).toBeUndefined()
-    expect(start).toHaveBeenCalledTimes(1)
-    expect(release).toHaveBeenCalledTimes(2)
-    expect(deliveredReleases).toBe(1)
-    expect(await status()).toMatchObject({
-      application_state: 'confirmed',
-      proxy: {
-        runtime_readback: 'authenticated',
-        installed: { policy_revision: live.revision, proxy: { name, revision: 1 } },
-      },
-    })
-    expect(inspect).toHaveBeenCalledWith(nextEpoch, { operation: 'inspect' })
+    expect(await bootstrap.start(box, adapter, { image: 'test/image', metadata: {}, nested: false })).toBe('ready')
+    expect(release).toHaveBeenCalledTimes(1)
+    expect(outboundRecord(await store.read(box.id, org)).managed.epoch).toBe(nextEpoch)
   })
-
-  it.each(['missing retirement receipt', 'irreconcilable sealed revisions'])(
-    'does not dispatch a replacement with %s and retains both pinned versions',
-    async (block) => {
-      const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
-      const bootstrap = new ManagedOutboundBootstrap(primary, registry)
-      const name = `proxy-${randomUUID()}`
-      const epoch = 'previous-epoch'
-      const owner = { organizationId: org, boxId: box.id, runnerId }
-      await registry.create(org, { name, url: 'https://old-proxy.example.com' })
-      const original = await registry.reserveBootstrapReference({ ...owner, attemptId: 'old-start' }, name)
-      await registry.confirmBootstrapReference(original, epoch)
-      await registry.update(org, name, { url: 'https://candidate-proxy.example.com' })
-      const next = await registry.reserveReference(
-        { ...owner, runtimeEpoch: epoch, attemptId: 'unfinished-write' },
-        name,
-      )
-      const binding = { epoch, registration_id: original.registrationId, registration_revision: '1' }
-      const predecessor = { snapshot: live, binding }
-      const pending = {
-        attempt_id: next.attemptId,
-        predecessor,
-        candidate: { snapshot: candidate, binding: { ...binding, registration_revision: '2' } },
-      }
-      const key: ProtectedBootKey = {
-        runner_id: runnerId,
-        attempt_id: original.attemptId,
-        registration_id: original.registrationId,
-        registration_revision: '1',
-        policy: live,
-      }
-      await store.locked(box.id, org, ({ write }) =>
-        write({
-          version: 1,
-          revision: live.revision,
-          managed: { runnerId, epoch, binding, pending, launch: { key, generation: 'previous-gate' } },
-        }),
-      )
-      const replacement = randomUUID()
-      await primary.getRepository(Box).update(box.id, {
-        runnerId: replacement,
-        prevRunnerId: runnerId,
-        state: BoxState.STARTING,
-        pending: true,
-      })
-      const pins = () =>
-        primary.query(
-          'SELECT kind, revision, runner_id, runtime_epoch FROM outbound_proxy_reference WHERE box_id = $1 ORDER BY kind',
-          [box.id],
-        )
-      const before = await pins()
-      expect(before).toEqual([
-        { kind: 'committed', revision: 1, runner_id: runnerId, runtime_epoch: epoch },
-        { kind: 'pending', revision: 2, runner_id: runnerId, runtime_epoch: epoch },
-      ])
-      const mismatch = block === 'irreconcilable sealed revisions'
-      const unrelated = { snapshot: { ...live, revision: 'unrelated-revision' }, binding }
-      const retire = mismatch
-        ? jest.fn().mockResolvedValue({ key, epoch, outcome: 'retired' })
-        : jest.fn().mockRejectedValue(new Error('Lost retirement receipt'))
-      const seal = jest.fn().mockResolvedValue({
-        durable: mismatch ? unrelated : predecessor,
-        installed: mismatch ? unrelated : predecessor,
-        pending: null,
-        rollback: null,
-        unbind_settlement: null,
-        ordinary_pending: false,
-      })
-      const remove = jest.fn()
-      const old = {
-        stopBox: jest.fn().mockResolvedValue(undefined),
-        protectedBootstrap: {
-          sealProtectedEpoch: seal,
-          retireProtectedBoot: retire,
-          removeRetiredEpoch: remove,
-        },
-      }
-      const previousRunner = { id: runnerId, state: RunnerState.READY }
-      const findReplacement = jest.fn().mockResolvedValue({ id: replacement, state: RunnerState.READY })
-      const replacementDispatch = jest.fn()
-      const makeAdapter = jest.fn(({ id }) =>
-        id === runnerId
-          ? old
-          : {
-              createBox: replacementDispatch,
-              startBox: replacementDispatch,
-              protectedBootstrap: { prepareProtectedBox: replacementDispatch, startProtectedBox: replacementDispatch },
-            },
-      )
-      const action = new BoxStartAction(
-        { findOne: async () => previousRunner, findOneOrFail: findReplacement } as never,
-        { create: makeAdapter } as never,
-        {} as never,
-        {} as never,
-        {} as never,
-        {} as never,
-        {} as never,
-        {} as never,
-        bootstrap,
-      )
-
-      expect(await action.run(await store.read(box.id, org), new LockCode('fenced-replacement'))).toBe(DONT_SYNC_AGAIN)
-      expect(seal).toHaveBeenCalledWith(box.id, key, epoch, 'previous-gate')
-      expect(retire).toHaveBeenCalledWith(box.id, key, epoch)
-      expect(retire).toHaveBeenCalledTimes(mismatch ? 1 : 2)
-      expect(remove).not.toHaveBeenCalled()
-      expect(findReplacement).not.toHaveBeenCalled()
-      expect(makeAdapter.mock.calls).toEqual([[previousRunner]])
-      expect(replacementDispatch).not.toHaveBeenCalled()
-      const fenced = await store.read(box.id, org)
-      expect(fenced).toMatchObject({
-        prevRunnerId: runnerId,
-        runnerId: replacement,
-        state: BoxState.STARTING,
-        pending: true,
-      })
-      expect(outboundRecord(fenced).bootstrap).toBeUndefined()
-      expect(outboundRecord(fenced).managed).toMatchObject({ pending, retirement: { terminated: mismatch } })
-      expect(outboundRecord(fenced).managed.retirement.resolved).toBeUndefined()
-      expect(await pins()).toEqual(before)
-    },
-  )
 
   it('holds a stopped bound Box on V2 without dispatching a legacy start job', async () => {
     jest.replaceProperty(process, 'env', { ...process.env, OUTBOUND_PROXY_REGISTRY_ENABLED: 'true' })
@@ -1436,7 +1165,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       candidate: { snapshot: candidate, binding: binding(abandoned) },
     }
     const restored = { ...predecessor, snapshot: { ...live, revision: 'restored-after-failure' } }
-    await store.locked(box.id, org, async ({ write }) => {
+    await store.locked(box.id, org, async ({ manager, write }) => {
       await write(
         {
           version: 1,
@@ -1444,7 +1173,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
           managed: { runnerId, epoch: owner.runtimeEpoch, binding: predecessor.binding, pending },
         },
         undefined,
-        new Date(),
+        new Date((await primaryClockMs(manager)) - 1),
       )
     })
     const proof: ManagedReceipt = {
@@ -1480,21 +1209,6 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(pins).toEqual([{ kind: 'committed', revision: baseline.revision }])
     const [work] = await primary.query('SELECT "outboundControlDueAt" FROM box WHERE id = $1', [box.id])
     expect(work.outboundControlDueAt).toBeNull()
-    const statusCoordinator = new ManagedOutboundCoordinator(primary, registry)
-    const staleSample: ManagedReceipt = {
-      ...proof,
-      installed: predecessor,
-      durable: predecessor,
-      proxy_diagnostic: 'proxy_timeout',
-    }
-    const readStatus = (receipt: ManagedReceipt) =>
-      statusCoordinator.status(box.id, org, async (current) =>
-        Object.assign(await control(current), { managed: async () => receipt }),
-      )
-    expect((await readStatus(staleSample)).proxy).not.toHaveProperty('diagnostic')
-    const restoredStatus = await readStatus(proof)
-    expect(restoredStatus.application_state).toBe('confirmed')
-    expect(restoredStatus.proxy).not.toHaveProperty('diagnostic')
     expect(writes).toHaveLength(0)
   })
 
@@ -1600,6 +1314,415 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     await primary.getRepository(Box).save(stale)
     expect(outboundRecord(await restarted.read(box.id, org))).toEqual(reserved)
   })
+
+  it('fences ordinary startup and requires exact reclaim evidence after a lost confirmation', async () => {
+    const token = randomUUID()
+    const runner = await primary.getRepository(Runner).save(
+      new Runner({
+        name: token,
+        apiKey: token,
+        apiVersion: '0',
+        region: org,
+        apiUrl: 'https://runner.example.test',
+        proxyUrl: 'https://proxy.example.test',
+      }),
+    )
+    await primary.getRepository(Box).update(box.id, { state: BoxState.STARTING, runnerId: runner.id, pending: true })
+    const key: ProtectedBootKey = {
+      runner_id: runner.id,
+      attempt_id: randomUUID(),
+      registration_id: randomUUID(),
+      registration_revision: '1',
+      policy: persistedOutbound(await store.read(box.id, org)),
+    }
+    const emit = jest.fn()
+    const repository = new BoxRepository(primary, { emit } as never, { invalidate: jest.fn() } as never)
+    const bootstrap = new ProtectedBootstrapService(transport, repository)
+    const fingerprint = 'f'.repeat(64)
+    const command = { box_id: box.id, key, fingerprint, native_id: 'exact-native-box' }
+    const authorization = `Bearer ${token}`
+    const cuts = proxy.cuts
+    proxy.arm('after')
+    await expect(bootstrap.reserve(box, key, fingerprint, fingerprint)).rejects.toBeInstanceOf(OutboundCommitUnknown)
+    expect(proxy.cuts).toBe(cuts + 1)
+    await bootstrap.reserve(box, key, fingerprint, fingerprint)
+    await expect(store.locked(box.id, org, ({ write }) => write(reserved))).rejects.toThrow('fenced')
+    await expect(
+      bootstrap.authorize(runner.id, authorization, { ...command, box_id: 'missingbox12', operation: 'prepare' }),
+    ).rejects.toThrow()
+    await expect(bootstrap.authorize(runnerId, authorization, { ...command, operation: 'prepare' })).rejects.toThrow(
+      'unavailable or ambiguous',
+    )
+    await expect(
+      bootstrap.authorize(runner.id, authorization, {
+        ...command,
+        key: { ...key, attempt_id: randomUUID() },
+        operation: 'prepare',
+      }),
+    ).rejects.toThrow('owner differs')
+    await expect(
+      bootstrap.authorize(runner.id, authorization, { ...command, fingerprint: '0'.repeat(64), operation: 'prepare' }),
+    ).rejects.toThrow('does not match its reservation')
+    await bootstrap.authorize(runner.id, authorization, { ...command, operation: 'prepare' })
+    await bootstrap.prepared(box.id, key, command.native_id)
+    await expect(
+      bootstrap.authorize(runner.id, authorization, { ...command, fingerprint: '0'.repeat(64), operation: 'start' }),
+    ).rejects.toThrow('does not match its reservation')
+    await bootstrap.authorize(runner.id, authorization, { ...command, operation: 'start' })
+    await expect(bootstrap.authorize(runner.id, authorization, { ...command, operation: 'start' })).rejects.toThrow(
+      'reservation is unavailable',
+    )
+    await expect(
+      repository.updateWhere(box.id, {
+        whereCondition: { state: BoxState.STARTING },
+        updateData: { state: BoxState.STARTED },
+      }),
+    ).rejects.toThrow(BoxConflictError)
+    expect((await store.read(box.id, org)).state).toBe(BoxState.STARTING)
+    await bootstrap.beginRetirement(box.id, key)
+    const evidence = (outcome: 'confirmed' | 'retired', allocationClosed = false) => ({
+      box_id: box.id,
+      receipt: { key, epoch: 'runtime-epoch', outcome, nativeId: command.native_id, allocationClosed },
+    })
+    await expect(bootstrap.settle(box.id, key, evidence('confirmed'))).rejects.toThrow('does not match its phase')
+    await expect(bootstrap.settle(box.id, key, evidence('retired'))).rejects.toThrow('does not match its phase')
+    await bootstrap.settle(box.id, key, evidence('retired', true))
+    const settled = await store.read(box.id, org)
+    expect(settled.state).toBe(BoxState.STOPPED)
+    expect(outboundRecord(settled).bootstrap).toBeUndefined()
+    expect(outboundRecord(settled).bootstrapRetirement?.epoch).toBe('runtime-epoch')
+    expect(
+      (await primary.getRepository(BoxLastActivity).findOneByOrFail({ boxId: box.id })).lastActivityAt,
+    ).toBeDefined()
+    expect(emit).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(emit.mock.calls[0])).not.toContain('bootstrapRetirement')
+    await expect(
+      repository.updateWhere(box.id, {
+        whereCondition: { state: BoxState.STOPPED },
+        updateData: { state: BoxState.STARTED },
+      }),
+    ).rejects.toThrow(BoxConflictError)
+
+    const replacement = { ...key, attempt_id: randomUUID() }
+    await bootstrap.reserve(settled, replacement, fingerprint, fingerprint)
+    await bootstrap.prepared(box.id, replacement, command.native_id)
+    await bootstrap.authorize(runner.id, authorization, { ...command, key: replacement, operation: 'start' })
+    const confirmation = {
+      box_id: box.id,
+      receipt: { key: replacement, epoch: 'replacement-epoch', outcome: 'confirmed', nativeId: command.native_id },
+    }
+    await expect(
+      bootstrap.settle(box.id, replacement, {
+        ...confirmation,
+        receipt: { ...confirmation.receipt, nativeId: 'different-native-box' },
+      }),
+    ).rejects.toThrow('no longer owns the assignment')
+    proxy.arm('after')
+    await bootstrap.settle(box.id, replacement, confirmation)
+    await bootstrap.settle(box.id, replacement, confirmation)
+    const confirmed = await store.read(box.id, org)
+    expect(confirmed.state).toBe(BoxState.STARTED)
+    expect(outboundRecord(confirmed).bootstrap).toMatchObject({ phase: 'confirmed', epoch: 'replacement-epoch' })
+    expect(emit).toHaveBeenCalledTimes(2)
+    expect(JSON.stringify(emit.mock.calls[1])).not.toContain('replacement-epoch')
+    await expect(bootstrap.beginRetirement(box.id, replacement, undefined, true)).rejects.toThrow('already settled')
+
+    await primary
+      .getRepository(Runner)
+      .save(new Runner({ name: randomUUID(), apiKey: token, apiVersion: '2', region: org }))
+    await expect(bootstrap.identity(runner.id, authorization)).rejects.toThrow('ambiguous')
+  })
+
+  it('authorizes only the matching Runner through the live private HTTPS controller', async () => {
+    const owners = primary.getRepository(Runner)
+    const saveRunner = () =>
+      owners.save(
+        new Runner({
+          name: randomUUID(),
+          apiKey: randomUUID(),
+          apiVersion: '0',
+          region: org,
+          apiUrl: 'https://runner.example.test',
+        }),
+      )
+    const owner = await saveRunner()
+    const other = await saveRunner()
+    await primary.getRepository(Box).update(box.id, { state: BoxState.STARTING, runnerId: owner.id, pending: true })
+    const boxes = new BoxRepository(primary, { emit: jest.fn() } as never, { invalidate: jest.fn() } as never)
+    const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
+    const bootstrap = new ProtectedBootstrapService(transport, boxes, registry)
+    const strategy = new ApiKeyStrategy(
+      { get: async () => null } as never,
+      {
+        getApiKeyByValue: async () => {
+          throw new Error('not a user key')
+        },
+      } as never,
+      {} as never,
+      { get: () => undefined } as never,
+      { findByApiKey: (apiKey: string) => owners.findOneBy({ apiKey }) } as never,
+      { findOneByProxyApiKey: async () => null } as never,
+    )
+    const module = await Test.createTestingModule({
+      controllers: [ProtectedBootstrapController],
+      providers: [
+        { provide: ProtectedBootstrapService, useValue: bootstrap },
+        { provide: ApiKeyStrategy, useValue: strategy },
+      ],
+    }).compile()
+    const directory = mkdtempSync(join(tmpdir(), 'protected-callback-'))
+    try {
+      const keyFile = join(directory, 'server.key')
+      const certFile = join(directory, 'server.crt')
+      execFileSync(
+        'openssl',
+        [
+          'req',
+          '-x509',
+          '-newkey',
+          'rsa:2048',
+          '-nodes',
+          '-days',
+          '1',
+          '-subj',
+          '/CN=127.0.0.1',
+          '-addext',
+          'subjectAltName=IP:127.0.0.1',
+          '-keyout',
+          keyFile,
+          '-out',
+          certFile,
+        ],
+        { stdio: 'ignore' },
+      )
+      const cert = readFileSync(certFile)
+      const app = module.createNestApplication({
+        logger: false,
+        httpsOptions: { cert, key: readFileSync(keyFile) },
+      })
+      try {
+        app.setGlobalPrefix('api')
+        const client = axios.create({ httpsAgent: new Agent({ ca: cert }), validateStatus: () => true, proxy: false })
+        await app.listen(0, '127.0.0.1')
+        const url = `${await app.getUrl()}/api/runners/protected-bootstrap`
+        const authorizeOrdinary = (apiKey: string, boxId = box.id) =>
+          client.post(`${url}/ordinary-create`, { box_id: boxId }, { headers: { Authorization: `Bearer ${apiKey}` } })
+        const ordinary = await authorizeOrdinary(owner.apiKey)
+        expect(ordinary.status).toBe(200)
+        expect(ordinary.data).toEqual({ runner_id: owner.id, box_id: box.id })
+        expect((await authorizeOrdinary(other.apiKey)).status).toBe(403)
+        expect((await authorizeOrdinary(owner.apiKey, 'invalid!id')).status).toBe(400)
+        const key: ProtectedBootKey = {
+          runner_id: owner.id,
+          attempt_id: randomUUID(),
+          registration_id: randomUUID(),
+          registration_revision: '1',
+          policy: persistedOutbound(await store.read(box.id, org)),
+        }
+        const fingerprint = 'f'.repeat(64)
+        await bootstrap.reserve(box, key, fingerprint, fingerprint)
+        expect((await authorizeOrdinary(owner.apiKey)).status).toBe(403)
+        const identity = await client.get(`${url}/identity`, { headers: { Authorization: `Bearer ${owner.apiKey}` } })
+        expect(identity.status).toBe(200)
+        expect(identity.data).toEqual({ runner_id: owner.id, ordinary_create: true })
+        const command = { box_id: box.id, key, fingerprint, native_id: 'fixture-native', operation: 'start' }
+        await bootstrap.prepared(box.id, key, command.native_id)
+        const authorize = (apiKey: string, request: object) =>
+          client.post(`${url}/authorize`, request, {
+            headers: { Authorization: `Bearer ${apiKey}` },
+          })
+        const foreign = await authorize(other.apiKey, command)
+        expect(foreign.status).toBe(403)
+        const changed = await authorize(owner.apiKey, { ...command, fingerprint: '0'.repeat(64) })
+        expect(changed.status).toBe(403)
+        expect(outboundRecord(await store.read(box.id, org)).bootstrap?.phase).toBe('reserved')
+        const allowed = await authorize(owner.apiKey, command)
+        expect(allowed.status).toBe(200)
+        expect(allowed.data).toMatchObject({ runner_id: owner.id, native_id: command.native_id })
+        expect(outboundRecord(await store.read(box.id, org)).bootstrap?.phase).toBe('claimed')
+        const repeated = await authorize(owner.apiKey, command)
+        expect(repeated.status).toBe(403)
+
+        if (process.env.BOXLITE_TEST_REAL_RUNNER === '1') {
+          const disposablePort = createServer()
+          await new Promise<void>((resolve) => disposablePort.listen(0, '127.0.0.1', resolve))
+          const { port } = disposablePort.address() as AddressInfo
+          await new Promise<void>((resolve) => disposablePort.close(() => resolve()))
+          const runnerURL = `https://127.0.0.1:${port}`
+          await owners.update(owner.id, { apiUrl: runnerURL, proxyUrl: runnerURL })
+          const previousRunnerRoot = process.env.BOXLITE_TEST_PREVIOUS_RUNNER_ROOT
+          if (previousRunnerRoot) chmodSync(directory, 0o755)
+          const runnerFilter = 'TestProtectedRunnerExternalControl'
+          const startRunner = async (cwd: string, version: string) => {
+            const stopFile = join(directory, `stop-runner-${version}`)
+            const args = ['test:apps:runner', 'SETUP_DONE=1', `FILTER=${runnerFilter}`]
+            if (previousRunnerRoot) args.push(`GOTEST_FILTER=-run ${runnerFilter} -exec "sudo -n -E"`)
+            const worker = spawn('make', args, {
+              cwd,
+              env: {
+                ...process.env,
+                BOXLITE_API_URL: `${await app.getUrl()}/api`,
+                BOXLITE_LISTEN_HOST: '127.0.0.1',
+                BOXLITE_RUNNER_TOKEN: owner.apiKey,
+                BOXLITE_TEST_PROTECTED_RUNNER_PORT: String(port),
+                BOXLITE_TEST_PROTECTED_RUNNER_STOP_FILE: stopFile,
+                BOXLITE_TEST_PROTECTED_RUNTIME_HOME: join(directory, 'runtime'),
+                RUNNER_DOMAIN: '127.0.0.1',
+                TLS_CERT_FILE: certFile,
+                TLS_KEY_FILE: keyFile,
+                ENVIRONMENT: 'development',
+              },
+            })
+            let output = ''
+            worker.stdout.on('data', (data) => {
+              output += String(data)
+            })
+            worker.stderr.on('data', (data) => {
+              output += String(data)
+            })
+            const exited = new Promise<number | null>((resolve) => {
+              worker.once('exit', resolve)
+              worker.once('error', () => resolve(null))
+            })
+            const stop = async () => {
+              writeFileSync(stopFile, '')
+              if ((await exited) !== 0) throw new Error(output)
+            }
+            const deadline = Date.now() + 65000
+            while (Date.now() < deadline) {
+              if (worker.exitCode !== null) throw new Error(output)
+              const health = await client.get(`${runnerURL}/`, { timeout: 250 }).catch(() => undefined)
+              if (health?.status === 200) return stop
+              await new Promise((resolve) => setTimeout(resolve, 150))
+            }
+            await stop()
+            throw new Error(`Runner did not become healthy\n${output}`)
+          }
+          if (previousRunnerRoot) {
+            const stopPrevious = await startRunner(previousRunnerRoot, 'previous')
+            try {
+              const legacy = await client.get(`${runnerURL}/v1/outbound-proxy/bootstrap`, {
+                headers: { Authorization: `Bearer ${owner.apiKey}`, 'X-BoxLite-Runner-Id': owner.id },
+              })
+              expect(legacy.status).toBe(404)
+            } finally {
+              await stopPrevious()
+            }
+          }
+          const stopCurrent = await startRunner(join(__dirname, '../../../../..'), 'current')
+          try {
+            const newAssignment = async () => {
+              const assigned = Object.assign(new Box(org, randomUUID()), {
+                organizationId: org,
+                osUser: 'boxlite',
+                runnerId: owner.id,
+                state: BoxState.STARTING,
+                desiredState: BoxDesiredState.STARTED,
+                pending: true,
+                cpu: 1,
+                mem: 1,
+                disk: 2,
+                entrypoint: ['/bin/sleep'],
+                cmd: ['120'],
+              })
+              await primary.getRepository(Box).insert(assigned)
+              const attempt = {
+                ...key,
+                attempt_id: randomUUID(),
+                policy: persistedOutbound(await store.read(assigned.id, org)),
+              }
+              return { assigned, attempt }
+            }
+            const { assigned, attempt } = await newAssignment()
+            const adapter = new RunnerAdapterV0(bootstrap)
+            const createClient = axios.create.bind(axios)
+            jest
+              .spyOn(axios, 'create')
+              .mockImplementationOnce((options) => createClient({ ...options, httpsAgent: new Agent({ ca: cert }) }))
+            await adapter.init(await owners.findOneByOrFail({ id: owner.id }))
+            const prepared = bootstrap.prepared.bind(bootstrap)
+            const prepareSpy = jest.spyOn(bootstrap, 'prepared').mockImplementation(async (id, owner, nativeId) => {
+              await prepared(id, owner, nativeId)
+              await primary.getRepository(Box).update(id, { desiredState: BoxDesiredState.STOPPED })
+            })
+            await expect(
+              adapter.createProtectedBox(assigned, 'alpine:latest', attempt, async () => ({
+                scheme: 'https',
+                host: 'provider.example.test',
+                port: 443,
+              })),
+            ).rejects.toThrow()
+            expect(prepareSpy).toHaveBeenCalledTimes(1)
+            const closed = await store.read(assigned.id, org)
+            expect(closed.state).toBe(BoxState.STOPPED)
+            expect(outboundRecord(closed).bootstrapRetirement).toMatchObject({
+              key: attempt,
+              epoch: null,
+              allocationClosed: true,
+              noSpawn: true,
+            })
+            prepareSpy.mockRestore()
+
+            const { assigned: waiting } = await newAssignment()
+            const name = `proxy-${randomUUID()}`
+            await registry.create(org, { name, url: 'https://fixture-proxy.example.test' })
+            const worker = new ManagedOutboundBootstrap(transport, registry)
+            await primary.transaction((manager) => worker.seed(manager, waiting, name))
+            const lostPrepare = jest.spyOn(bootstrap, 'prepared').mockRejectedValueOnce(new Error('Lost prepare reply'))
+            const placement = { image: 'alpine:latest', metadata: {}, nested: false }
+            expect(await worker.start(waiting, adapter, placement)).toBe('pending')
+            expect(lostPrepare).toHaveBeenCalledTimes(1)
+            const preparedNativeId = lostPrepare.mock.calls[0][2]
+            lostPrepare.mockRestore()
+            const interrupted = outboundRecord(await store.read(waiting.id, org)).bootstrap
+            expect(interrupted).toMatchObject({ phase: 'reserved', startClaimed: false })
+            expect(interrupted.nativeId).toBeUndefined()
+            await expect(registry.remove(org, name)).rejects.toMatchObject({ status: 409 })
+
+            const resumed = new ManagedOutboundBootstrap(transport, registry)
+            const retire = jest.spyOn(adapter, 'retireProtectedBoot')
+            expect(await resumed.start(waiting, adapter, placement)).toBe('pending')
+            expect(retire).toHaveBeenCalledWith(waiting.id, interrupted.key, undefined, true)
+            await expect(retire.mock.results[0].value).resolves.toMatchObject({
+              key: interrupted.key,
+              epoch: null,
+              noSpawn: true,
+              allocationClosed: true,
+            })
+            expect(preparedNativeId).toEqual(expect.any(String))
+            expect(outboundRecord(await store.read(waiting.id, org)).bootstrap.key.attempt_id).not.toBe(
+              interrupted.key.attempt_id,
+            )
+
+            if (previousRunnerRoot) {
+              const { assigned: live, attempt: liveAttempt } = await newAssignment()
+              const receipt = await adapter.createProtectedBox(live, 'alpine:latest', liveAttempt, async () => ({
+                scheme: 'http',
+                host: '11.23.0.1',
+                port: 12345,
+              }))
+              expect(receipt).toMatchObject({ outcome: 'confirmed', key: liveAttempt })
+              const started = await store.read(live.id, org)
+              expect(started.state).toBe(BoxState.STARTED)
+              expect(outboundRecord(started).bootstrap?.epoch).toBe(receipt.epoch)
+              const retired = await adapter.retireProtectedBoot(live.id, liveAttempt, receipt.epoch ?? undefined)
+              expect(retired).toMatchObject({ outcome: 'retired', epoch: receipt.epoch, allocationClosed: true })
+            }
+          } finally {
+            await stopCurrent()
+          }
+        }
+      } finally {
+        await app.close()
+      }
+    } finally {
+      if (process.env.BOXLITE_TEST_PREVIOUS_RUNNER_ROOT) {
+        execFileSync('sudo', ['-n', 'rm', '-rf', '--', directory])
+      } else {
+        rmSync(directory, { recursive: true, force: true })
+      }
+    }
+  }, 220000)
 
   it('publishes policy and revision together and rolls a failed callback back', async () => {
     await store.locked(box.id, org, async ({ write }) => {

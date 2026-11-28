@@ -12,6 +12,7 @@ import { loadConfig } from 'mstage/config'
 import { resolveScope } from 'mstage/scope'
 import { run as mstage } from 'mstage/run'
 import { resolveDeployTarget } from './deploy.ts'
+import { deployWithProxyAdmission } from './proxy-admission.ts'
 import type { Intent } from './deploy.ts'
 import { ambientEnvironment, assertAddressesAreNotSpent, fetchStageEnvironment, type StageEnvironment } from './env.ts'
 
@@ -88,10 +89,13 @@ export const run = async ({
   if (signedIn !== 0) throw new UsageError('Required sign-ins are missing; run `npm run mstage login -- -f` first')
   // One intent, named once. Three switches rather than two, so the pair test
   // this replaces would have let `--diff --refresh` through.
-  const named = [options.diff === true && 'diff', options.remove === true && 'remove', options.refresh === true && 'refresh'].filter(
-    Boolean,
-  ) as Intent[]
-  if (named.length > 1) throw new UsageError(`${named.map((one) => `--${one}`).join(' and ')} ask for different things; name one`)
+  const named = [
+    options.diff === true && 'diff',
+    options.remove === true && 'remove',
+    options.refresh === true && 'refresh',
+  ].filter(Boolean) as Intent[]
+  if (named.length > 1)
+    throw new UsageError(`${named.map((one) => `--${one}`).join(' and ')} ask for different things; name one`)
   const intent: Intent = named[0] ?? 'deploy'
   // A protected stage is asked before its state is rewritten, for the reason it
   // is asked before a rollout: the resources are the same ones, and a refresh
@@ -141,5 +145,9 @@ export const run = async ({
   // into a CI log.
   log(`environment from ${stageEnvironment.source}${names.length > 0 ? `: ${names.join(', ')}` : ''}`)
 
-  return target.run({ intent, stageEnvironment: stageEnvironment.values, log })
+  return deployWithProxyAdmission(
+    target,
+    { intent, stageEnvironment: stageEnvironment.values, log },
+    environment.BOXLITE_ROLLOUT_TEST_API_KEY,
+  )
 }

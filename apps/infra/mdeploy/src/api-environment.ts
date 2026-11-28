@@ -361,6 +361,7 @@ export const apiEnvironmentFrom = ({
   }
   const { values, addresses } = splitServiceChannels({ delivered, declaration, home })
   validateCiChannels(values, addresses)
+  if (values.OUTBOUND_PROXY_REGISTRY_ENABLED !== undefined) flag(values, 'OUTBOUND_PROXY_REGISTRY_ENABLED')
 
   return {
     environment: {

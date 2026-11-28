@@ -3,43 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { X509Certificate } from 'node:crypto'
-import { Agent } from 'node:https'
-import { isIP } from 'node:net'
-import type { Runner } from '../entities/runner.entity'
 import type { Box } from '../entities/box.entity'
-import type { BootstrapIntent } from '../entities/outbound-control-record'
 import type { BoxVolume } from '../dto/box.dto'
 import type { ManagedSnapshot, SealedEvidence } from './protected-outbound'
 import { validOutboundRevision, validOutboundSnapshot } from './outbound-control'
-
-type Enrollment = { runnerId: string; url: string; caPem: string }
-
-export function enrolledRunnerAgent(runner: Pick<Runner, 'id' | 'apiUrl'>): Agent | undefined {
-  const configured = process.env.BOXLITE_PROTECTED_PROXY_ENROLLMENTS
-  if (!configured) return undefined
-  const records: Enrollment[] = JSON.parse(configured)
-  if (!Array.isArray(records)) throw new Error('Invalid protected Runner enrollment list')
-  const matches = records.filter((record) => record.runnerId === runner.id)
-  if (matches.length === 0) return undefined
-  if (matches.length !== 1 || !runner.apiUrl) throw new Error('Invalid protected Runner enrollment')
-  const enrollment = matches[0]
-  const url = new URL(enrollment.url)
-  if (
-    url.protocol !== 'https:' ||
-    isIP(url.hostname.replace(/^\[|\]$/g, '')) ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash ||
-    url.pathname !== '/' ||
-    url.href !== new URL(runner.apiUrl).href ||
-    !new X509Certificate(enrollment.caPem).ca
-  ) {
-    throw new Error('Protected Runner endpoint does not match its HTTPS enrollment')
-  }
-  return new Agent({ ca: enrollment.caPem, rejectUnauthorized: true })
-}
 
 export type ProtectedBootKey = {
   runner_id: string
@@ -56,33 +23,43 @@ export type ProtectedBootRoute = {
   credential?: { username: string; password: string }
 }
 
-export type ProtectedBootReceipt = { key: ProtectedBootKey; epoch: string | null; outcome: 'confirmed' | 'retired' }
+export type ProtectedBootReceipt = {
+  key: ProtectedBootKey
+  epoch: string | null
+  generation?: string
+  outcome: 'confirmed' | 'retired'
+  nativeId?: string
+  allocationClosed?: boolean
+  noSpawn?: boolean
+}
+
+export type ProtectedBootPlacement = {
+  box: Box
+  image: string
+  metadata: Record<string, string>
+  nested: boolean
+}
 
 export type ProtectedBootCapability = 'supported' | 'unsupported' | 'unverified'
-
-export const PROTECTED_RUNNER_REQUEST_TIMEOUT_MS = 120_000
-export const PROTECTED_RUNNER_CONTROL_TIMEOUT_MS = 10_000
+export const PROTECTED_PREPARATION_TIMEOUT_MS = 120_000
 
 export interface ProtectedBootControl {
-  supportsProtectedBootstrap(recovery?: boolean, volumeRestart?: boolean, allocation?: boolean): Promise<boolean>
-  destroyProtectedPlaceholder(boxId: string, attemptId: string): Promise<void>
-  prepareProtectedBox(
-    box: Box,
-    image: string,
-    metadata: Record<string, string>,
-    nestedVirtualization: boolean,
-    attemptId: string,
-  ): Promise<unknown>
+  supportsProtectedBootstrap(recovery?: boolean, volumeRestart?: boolean): Promise<boolean>
   startProtectedBox(
     boxId: string,
     key: ProtectedBootKey,
-    route: ProtectedBootRoute | null,
-    generation?: string,
+    generation: string,
     restart?: boolean,
     restartVolumes?: BoxVolume[],
+    placement?: ProtectedBootPlacement,
   ): Promise<ProtectedBootReceipt>
   readProtectedBoot(boxId: string, key: ProtectedBootKey, expectedEpoch?: string): Promise<ProtectedBootReceipt>
-  retireProtectedBoot(boxId: string, key: ProtectedBootKey, expectedEpoch?: string): Promise<ProtectedBootReceipt>
+  retireProtectedBoot(
+    boxId: string,
+    key: ProtectedBootKey,
+    expectedEpoch?: string,
+    onlyUnsettled?: boolean,
+  ): Promise<ProtectedBootReceipt>
   removeRetiredEpoch(boxId: string, key: ProtectedBootKey, epoch: string | null): Promise<ProtectedBootReceipt>
   sealProtectedEpoch(boxId: string, key: ProtectedBootKey, epoch: string, generation: string): Promise<SealedEvidence>
   changeProtectedBootGate(
@@ -92,39 +69,46 @@ export interface ProtectedBootControl {
     generation: string,
     action: 'release' | 'seal',
     outbound?: ManagedSnapshot,
-  ): Promise<void>
+  ): Promise<string>
 }
 
 export function validBootstrapIntent(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false
   const input = value as Record<string, unknown>
   const key = input.key as ProtectedBootKey | undefined
-  const allocation = input.placeholderAllocation as BootstrapIntent['placeholderAllocation']
   if (
     !key ||
     !validOutboundRevision(key.runner_id) ||
     !validOutboundRevision(key.attempt_id) ||
-    !validOutboundRevision(input.generation) ||
+    (input.generation !== undefined && !validOutboundRevision(input.generation)) ||
     !validOutboundSnapshot(key.policy) ||
-    (allocation !== undefined &&
-      (!allocation ||
-        !Number.isSafeInteger(allocation.deadline) ||
-        allocation.deadline <= 0 ||
-        (allocation.dispatchOwner !== undefined && !validOutboundRevision(allocation.dispatchOwner)) ||
-        (allocation.allocated !== undefined && allocation.allocated !== true) ||
-        (allocation.handoffDeadline !== undefined &&
-          (!Number.isSafeInteger(allocation.handoffDeadline) || allocation.handoffDeadline <= 0)) ||
-        (allocation.unconfirmed !== undefined && allocation.unconfirmed !== true))) ||
     (input.claim !== undefined && !validOutboundRevision(input.claim)) ||
+    (input.launchDeadlineMs !== undefined &&
+      (typeof input.launchDeadlineMs !== 'number' ||
+        !Number.isSafeInteger(input.launchDeadlineMs) ||
+        input.launchDeadlineMs <= 0)) ||
     (input.epoch !== undefined && !validOutboundRevision(input.epoch)) ||
-    (input.retiredEpoch !== undefined && input.retiredEpoch !== null && !validOutboundRevision(input.retiredEpoch)) ||
-    (input.restart !== undefined && typeof input.restart !== 'boolean')
+    (input.restart !== undefined && typeof input.restart !== 'boolean') ||
+    (input.retainedProxyRevision !== undefined &&
+      (input.retainedProxyRevision !== true || !input.generation || key.registration_id === null))
   )
     return false
+  if (input.phase !== undefined || input.generation === undefined) {
+    if (
+      !['reserved', 'claimed', 'confirmed', 'retiring'].some((phase) => phase === input.phase) ||
+      typeof input.startClaimed !== 'boolean' ||
+      (input.prepareFingerprint !== undefined &&
+        (typeof input.prepareFingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(input.prepareFingerprint))) ||
+      (!(input.phase === 'retiring' && !input.startClaimed && input.startFingerprint === undefined) &&
+        (typeof input.startFingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(input.startFingerprint))) ||
+      (input.nativeId !== undefined && !validOutboundRevision(input.nativeId))
+    )
+      return false
+  }
   if (input.proxyName === null) return key.registration_id === null && key.registration_revision === null
   return (
-    typeof input.proxyName === 'string' &&
-    /^[a-z0-9][a-z0-9-]{0,62}$/.test(input.proxyName) &&
+    (input.generation === undefined ||
+      (typeof input.proxyName === 'string' && /^[a-z0-9][a-z0-9-]{0,62}$/.test(input.proxyName))) &&
     validOutboundRevision(key.registration_id) &&
     typeof key.registration_revision === 'string' &&
     /^[1-9][0-9]{0,9}$/.test(key.registration_revision) &&
@@ -158,11 +142,20 @@ export function checkedBootReceipt(
     allowNet.some((rule, index) => rule !== expectedAllowNet[index]) ||
     (receipt.outcome !== 'confirmed' && receipt.outcome !== 'retired') ||
     (expectedEpoch !== undefined && receipt.epoch !== expectedEpoch) ||
+    (receipt.generation !== undefined && !validOutboundRevision(receipt.generation)) ||
     (receipt.epoch === null
       ? receipt.outcome !== 'retired'
       : typeof receipt.epoch !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(receipt.epoch))
   ) {
     throw new Error('Runner did not return exact protected bootstrap evidence')
   }
-  return { key: expected, epoch: receipt.epoch, outcome: receipt.outcome }
+  return {
+    key: expected,
+    epoch: receipt.epoch,
+    outcome: receipt.outcome,
+    ...(receipt.generation === undefined ? {} : { generation: receipt.generation }),
+    ...(typeof receipt.nativeId === 'string' && receipt.nativeId ? { nativeId: receipt.nativeId } : {}),
+    ...(receipt.allocationClosed === true ? { allocationClosed: true } : {}),
+    ...(receipt.noSpawn === true ? { noSpawn: true } : {}),
+  }
 }

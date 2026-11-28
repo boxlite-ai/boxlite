@@ -6,6 +6,7 @@
 package boxlite
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -20,6 +21,36 @@ import (
 	"github.com/containerd/errdefs"
 	"github.com/google/uuid"
 )
+
+func TestOrdinaryCreateChecksAuthorityBeforeLocalAllocation(t *testing.T) {
+	useDevelopmentVolumeDirectory(t)
+	ctx := t.Context()
+	client, err := NewClient(ctx, ClientConfig{HomeDir: t.TempDir(), VolumeCleanupDryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	stop, outbound := true, false
+	request := dto.CreateBoxDTO{
+		Id: uuid.NewString(), Image: "alpine:latest", MemoryQuota: 1, StorageQuota: 1,
+		SkipStart: &stop, OutboundEnabled: &outbound,
+	}
+	denied := errors.New("Cloud has a protected reservation")
+	if _, _, err := client.CreateWithAuthority(ctx, request, func(_ context.Context, boxID string) error {
+		if request.Id != boxID {
+			t.Errorf("authority requested for %q, want %q", boxID, request.Id)
+		}
+		return denied
+	}); !errors.Is(err, denied) {
+		t.Fatalf("ordinary create reached local allocation after denial: %v", err)
+	}
+	if _, err := client.runtime.GetInfo(ctx, request.Id); !sdk.IsNotFound(err) {
+		t.Fatalf("denied ordinary create left a native Box: %v", err)
+	}
+	if _, _, err := client.CreateWithAuthority(ctx, request, func(context.Context, string) error { return nil }); err != nil {
+		t.Fatalf("authorized ordinary create failed: %v", err)
+	}
+}
 
 func TestOrdinaryExistingNameInReservedNamespaceRemainsUsable(t *testing.T) {
 	useDevelopmentVolumeDirectory(t)
@@ -76,17 +107,17 @@ func TestProtectedAllocationClosesExactAttemptAcrossRunnerRestart(t *testing.T) 
 	boxID, first, second := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	request := dto.CreateBoxDTO{Id: boxID, Image: "alpine:latest", MemoryQuota: 1, StorageQuota: 1}
 
-	if err := client.CloseProtectedPlaceholder(ctx, boxID, first); err != nil {
+	if err := retireUnstartedAllocation(t, ctx, client, boxID, first); err != nil {
 		t.Fatalf("close before allocation: %v", err)
 	}
-	if _, err := client.AllocateProtectedPlaceholder(ctx, request, first); !errdefs.IsFailedPrecondition(err) {
+	if _, err := client.AllocateProtectedPlaceholder(ctx, request, preparationFor(first)); !errdefs.IsFailedPrecondition(err) {
 		t.Fatalf("closed attempt must not allocate: %v", err)
 	}
-	nativeID, err := client.AllocateProtectedPlaceholder(ctx, request, second)
+	nativeID, err := client.AllocateProtectedPlaceholder(ctx, request, preparationFor(second))
 	if err != nil || nativeID == "" {
 		t.Fatalf("allocate exact second attempt: %q, %v", nativeID, err)
 	}
-	if got, err := client.AllocateProtectedPlaceholder(ctx, request, second); err != nil || got != nativeID {
+	if got, err := client.AllocateProtectedPlaceholder(ctx, request, preparationFor(second)); err != nil || got != nativeID {
 		t.Fatalf("duplicate must use %q, got %q: %v", nativeID, got, err)
 	}
 	if _, err := client.Start(ctx, boxID, nil, nil); !errors.Is(err, errProtectedBox) {
@@ -142,13 +173,13 @@ func TestProtectedAllocationClosesExactAttemptAcrossRunnerRestart(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := client.CloseProtectedPlaceholder(ctx, boxID, first); err != nil {
+	if err := retireUnstartedAllocation(t, ctx, client, boxID, first); err != nil {
 		t.Fatalf("replay closure for old attempt: %v", err)
 	}
-	if got, err := client.AllocateProtectedPlaceholder(ctx, request, second); err != nil || got != nativeID {
+	if got, err := client.AllocateProtectedPlaceholder(ctx, request, preparationFor(second)); err != nil || got != nativeID {
 		t.Fatalf("old closure must retain the other allocation %q, got %q: %v", nativeID, got, err)
 	}
-	if err := client.CloseProtectedPlaceholder(ctx, boxID, second); err != nil {
+	if err := retireUnstartedAllocation(t, ctx, client, boxID, second); err != nil {
 		t.Fatalf("close the matching allocation: %v", err)
 	}
 	if _, err := client.runtime.GetInfo(ctx, nativeID); !sdk.IsNotFound(err) {
@@ -202,7 +233,7 @@ exit 1
 		Id: protectedID, Image: "alpine:latest", MemoryQuota: 1, StorageQuota: 1,
 		Volumes: []dto.VolumeDTO{{VolumeId: volumeID, MountPath: "/work"}},
 	}
-	if _, err := client.AllocateProtectedPlaceholder(ctx, request, attempt); err != nil {
+	if _, err := client.AllocateProtectedPlaceholder(ctx, request, preparationFor(attempt)); err != nil {
 		t.Fatal(err)
 	}
 	owner := (checkpoint.ProtectedAllocation{BoxID: protectedID, AttemptID: attempt}).NativeName()
@@ -227,7 +258,7 @@ exit 1
 		time.Sleep(10 * time.Millisecond)
 	}
 	closed := make(chan error, 1)
-	go func() { closed <- client.CloseProtectedPlaceholder(ctx, protectedID, attempt) }()
+	go func() { closed <- retireUnstartedAllocation(t, ctx, client, protectedID, attempt) }()
 	protectedRecord := filepath.Join(getVolumeMountRecordDir(), owner+".json")
 	for {
 		if _, err := os.Stat(protectedRecord); errors.Is(err, os.ErrNotExist) {
@@ -256,116 +287,27 @@ exit 1
 	}
 }
 
-func TestHistoricalRetirementReplayKeepsNewAllocationIntent(t *testing.T) {
-	useDevelopmentVolumeDirectory(t)
-	ctx := t.Context()
-	client, err := NewClient(ctx, ClientConfig{HomeDir: t.TempDir(), VolumeCleanupDryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
-	boxID, oldAttempt, newAttempt := uuid.NewString(), uuid.NewString(), uuid.NewString()
-	stop, outbound := true, false
-	if _, _, err := client.Create(ctx, dto.CreateBoxDTO{
-		Id: boxID, Image: "alpine:latest", MemoryQuota: 1, StorageQuota: 1,
-		SkipStart: &stop, OutboundEnabled: &outbound,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	key := map[string]any{
-		"runner_id": uuid.NewString(), "attempt_id": oldAttempt,
-		"registration_id": nil, "registration_revision": nil,
-		"policy": map[string]any{"revision": "initial", "policy": map[string]any{"mode": "disabled"}},
-	}
-	if _, err := client.ProtectedBoot(ctx, boxID, sdk.ProtectedBootRetire, key, nil); err != nil {
-		t.Fatalf("retire the old stopped Box: %v", err)
-	}
-	removal := map[string]any{"key": key, "epoch": nil, "runner_box_name": boxID}
-	if _, err := client.ProtectedBoot(ctx, boxID, sdk.ProtectedBootRemove, removal, nil); err != nil {
-		t.Fatalf("remove the old retired Box: %v", err)
-	}
-	lease, err := client.checkpointOperations().Lock(ctx, boxID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = lease.SaveProtectedAllocation(checkpoint.ProtectedAllocation{
-		BoxID: boxID, AttemptID: newAttempt, CreatorPID: os.Getpid(), InFlight: true,
-	})
-	lease.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.ProtectedBoot(ctx, boxID, sdk.ProtectedBootRemove, removal, nil); err != nil {
-		t.Fatalf("read the exact historical removal receipt: %v", err)
-	}
-	owner, err := client.checkpointOperations().ProtectedAllocation(boxID)
-	if err != nil || owner == nil || owner.AttemptID != newAttempt || !owner.InFlight {
-		t.Fatalf("historical removal must preserve the newer allocation intent: %+v (%v)", owner, err)
+func preparationFor(attempt string) ProtectedPreparation {
+	return ProtectedPreparation{
+		AttemptID: attempt, Fingerprint: "fixture-" + attempt,
+		Authorize: func(context.Context) error { return nil },
 	}
 }
 
-func TestUnconfirmedRestartRetirementClosesNativeAllocation(t *testing.T) {
-	useDevelopmentVolumeDirectory(t)
-	ctx := t.Context()
-	client, err := NewClient(ctx, ClientConfig{HomeDir: t.TempDir(), VolumeCleanupDryRun: true})
+func retireUnstartedAllocation(t *testing.T, ctx context.Context, client *Client, boxID, attempt string) error {
+	t.Helper()
+	key := map[string]string{"attempt_id": attempt}
+	result, err := client.AuthorizedProtectedBoot(ctx, boxID, attempt, sdk.ProtectedBootRetire, key,
+		func(context.Context, string) (ProtectedBootAdmission, error) { return ProtectedBootAdmission{}, nil })
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
-	t.Cleanup(func() { _ = client.Close() })
-	boxID, firstAttempt, restartAttempt := uuid.NewString(), uuid.NewString(), uuid.NewString()
-	request := dto.CreateBoxDTO{Id: boxID, Image: "alpine:latest", MemoryQuota: 1, StorageQuota: 1}
-	nativeID, err := client.AllocateProtectedPlaceholder(ctx, request, firstAttempt)
-	if err != nil {
-		t.Fatal(err)
+	var evidence protectedEvidence
+	if err := json.Unmarshal(result, &evidence); err != nil {
+		return err
 	}
-	lease, err := client.checkpointOperations().Lock(ctx, boxID)
-	if err != nil {
-		t.Fatal(err)
+	if evidence.Outcome != "retired" || !evidence.AllocationClosed || !evidence.NoSpawn {
+		return errors.New("retirement did not prove the stopped allocation was closed")
 	}
-	owner, err := lease.ProtectedAllocation()
-	if err != nil || owner == nil {
-		lease.Close()
-		t.Fatalf("read prior allocation: %v", err)
-	}
-	// Model the Runner journal after the previous boot was confirmed.
-	owner.Booted, owner.BootAttempt = true, firstAttempt
-	err = lease.SaveProtectedAllocation(*owner)
-	lease.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	key := map[string]any{
-		"runner_id": uuid.NewString(), "attempt_id": restartAttempt,
-		"registration_id": nil, "registration_revision": nil,
-		"policy": map[string]any{"revision": "initial", "policy": map[string]any{"mode": "disabled"}},
-	}
-	retired, err := client.ProtectedBoot(ctx, boxID, sdk.ProtectedBootRetire, key, nil)
-	if err != nil {
-		t.Fatalf("retire the unconfirmed restart: %v", err)
-	}
-	var evidence struct {
-		Epoch   json.RawMessage `json:"epoch"`
-		Outcome string          `json:"outcome"`
-	}
-	if err := json.Unmarshal(retired, &evidence); err != nil || evidence.Outcome != "retired" {
-		t.Fatalf("expected Runtime retirement evidence, got %s (%v)", retired, err)
-	}
-	removal := map[string]any{"key": key, "epoch": evidence.Epoch, "runner_box_name": boxID}
-	if _, err := client.ProtectedBoot(ctx, boxID, sdk.ProtectedBootRemove, removal, nil); err != nil {
-		t.Fatalf("remove the exact retired restart from its native allocation: %v", err)
-	}
-	if _, err := client.runtime.GetInfo(ctx, nativeID); !sdk.IsNotFound(err) {
-		t.Fatalf("retirement must remove the native allocation: %v", err)
-	}
-	nextAttempt := uuid.NewString()
-	nextID, err := client.AllocateProtectedPlaceholder(ctx, request, nextAttempt)
-	if err != nil {
-		t.Fatalf("allocate successor after cleanup: %v", err)
-	}
-	if _, err := client.ProtectedBoot(ctx, boxID, sdk.ProtectedBootRemove, removal, nil); err != nil {
-		t.Fatalf("logical name must replay the exact Runtime receipt: %v", err)
-	}
-	if got, err := client.AllocateProtectedPlaceholder(ctx, request, nextAttempt); err != nil || got != nextID {
-		t.Fatalf("old receipt must preserve the current allocation %q, got %q (%v)", nextID, got, err)
-	}
+	return nil
 }

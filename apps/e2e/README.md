@@ -701,7 +701,7 @@ and any suspended reconciliation in `cleanup`.
 | `arm-create` with `drop-public-reply` | Allow exactly one complete upstream create through bootstrap. Close the public client connection after the upstream 201, before forwarding any response bytes. Observe all public POSTs for that name. |
 | `arm-create` with `reset-first-runner-reply` or `reset-all-runner-replies` | Deliver the exact stopped placeholder create on each Runner ingress. Reset the Cloud connection after the successful allocation but before sending response bytes, either once or on all four ingresses. |
 | `arm-create` with `hold-first-runner-reply` | Deliver the stopped placeholder create and keep its successful reply held beyond the public 30-second deadline. The public observer records that the Runner request remains active when Cloud sends 408. |
-| `finish-held-create` | End the held Runner request with HTTP 422 and wait for it to leave the fault relay. Record that status on the same create event. `cleanup` must also release the hold after a failed assertion. |
+| `finish-held-create` | End the held request with HTTP 422 by default. For `status: 200`, forward the original exact prepare reply before the launch cutoff. Record the result on the same create event and release any remaining hold in `cleanup`. |
 | `create-evidence` | Drain the public, Runner and V2 observers for `name` through the current barrier, including the terminal public response. Return `name`, `public_ready`, `public_posts` and cumulative Runner evidence. Include the incompatible candidate in `ready` when present. |
 | `stage-v2-restart` | Move only the isolated Box assignment from the primary to the V2 candidate and return `candidate_runner_id`. Keep the recorded epoch, binding and pins, and restore the original assignment in `cleanup`. |
 | `seed-warm-pool` | Arrange one claimable warm Box matching `image` and the ordinary create shape on the primary Runner. Return its `box_id` and begin recording the managed create for the requested `name`. The ordinary REST control omits the `network` field so it can claim the warm Box. |
@@ -711,7 +711,7 @@ and any suspended reconciliation in `cleanup`.
 | `arm-apply-evidence` | Forward the real Apply. For `lost-exact` and `lost-pending`, discard its reply and promptly fail the Cloud request to the Runner. Keep Inspect exact for `lost-exact`. For `lost-pending`, make Cloud-facing Inspect retain this attempt's pending marker over the candidate. For `wrong-proxy-revision` or `wrong-epoch`, modify the Apply reply and consistently obstruct exact Cloud-facing Inspect until resumed. |
 | `resume-apply-evidence` | Restore original forwarding and let Cloud reconcile the same pending attempt. |
 | `drop-inspect-reply` | Start a fresh evidence window, allow the Cloud-side `inspect` to reach the Runner, and return a prompt failure without forwarding its authenticated receipt. Leave direct acceptance readback available. |
-| `arm-delete-404` / `await-delete-404` | Pass the real seal, fail the exact retirement calls before delivery, and reply to fallback ordinary stop with 404. Wait for the refusal sequence to finish. Cleanup restores normal forwarding and lets the admitted deletion finish. |
+| `arm-delete-404` / `await-delete-404` | Pass the real seal, fail exact retirement before delivery, and reply once to the independent ordinary Runner status request with 404. Observe both outcomes. Cleanup restores normal forwarding and lets the admitted deletion finish. |
 | `arm-recovery` | Arm the fault for the exact `box_id` and `old_epoch`. For `missing-retire-reply` and `irreconcilable-seal`, arrange a durable pending update and pin before reassignment. |
 | `reassign` | Trigger the real Cloud reassignment from the primary Runner to the replacement. |
 | `await-recovery-barrier` | For `missing-retire-reply`, deliver retirement but withhold exact replies. For `irreconcilable-seal`, return the mismatched sealed revision before forwarding exact retirement. For `held-release`, wait for the replacement bootstrap receipt and hold release before delivery. |
@@ -740,13 +740,17 @@ sequenceDiagram
 
 Each Runner event contains `runner_id`, `box_id`, `operation`, and booleans
 `delivered`, `reply_forwarded` and `credential_present`. Use operation names
-`create`, `bootstrap`, `prepare`, `apply`, `retire` and `release-gate` for the
-corresponding V0 requests.
+`create`, `bootstrap`, `authorize-start`, `prepare`, `apply`, `retire` and
+`release-gate` for the corresponding V0 operations.
 
-Protected create is a POST to the enrolled Runner's
-`/v1/boxes/{boxId}/network/outbound/bootstrap/allocation/{attemptId}` route.
-Include `attempt_id` on protected create, prepare and bootstrap events and
-`epoch` and `generation` on release events.
+Record a POST to `/v1/boxes/{boxId}/network/outbound/bootstrap/prepare` as
+`create`. Record `bootstrap` for the following POST to the bootstrap route
+and `authorize-start` for the matching Cloud authorization response. Credentials
+are observable as a boolean on authorization, while launch and preparation
+carry only the reference.
+
+Include `attempt_id` on these events and on release. Include `epoch` and
+`generation` on release so it can be matched to the launch.
 
 On create, set `stopped_placeholder` only for a credential-free stopped placeholder request
 with a successful upstream allocation. Record `reply_fault` as
@@ -756,6 +760,11 @@ The Runner reports a configured placeholder as `creating`. Confirm its ID,
 the `skipStart` allocation, and zero start, credential delivery or target SYN.
 Cloud reserves the allocation before dispatch so a background worker cannot
 open another request after the adapter's four attempts are exhausted.
+
+After four resets, record the reference while retirement is pending. The
+acceptance check can also observe the already-retired attempt at the public
+response boundary. Verify its exact closed receipt, native absence and settled
+reference before finishing the case.
 
 Cloud records ownership on the Box row and waits for the Runner outside the
 database transaction. The Runner serializes dispatch and cleanup for the same
@@ -768,9 +777,9 @@ Record `runner_request_active` at the public response boundary for the held
 case.
 
 Include any mutating dispatch seen on an incompatible Runner or in its
-V2 job queue. The deletion observer uses `stop` with `response_status: 404`
-and `remove-retired` for protected removal. Leave payloads and credential
-values out of all evidence.
+V2 job queue. The deletion observer records ordinary 404 evidence and tracks
+authenticated retirement through `/bootstrap/retire`. Leave payloads and
+credential values out of all evidence.
 
 Apply evidence includes the `attempt_id` from the exact delivered Apply.
 For forwarded replies used as proof, `reply` reports the redacted `epoch`,
@@ -793,48 +802,52 @@ stale receipt or unconfirmed cleanup fails the case.
 make test:rest:e2e PYTEST_FILTER='-k managed_proxy_deployment --managed-outbound-config /absolute/path/managed-outbound.json'
 ```
 
-### HTTPS V0 credential cutover
+### HTTPS V0 rollout and rollback
 
-Run this check on the deployed revision during the dev rollout. Local fixtures
-verify request authorization before measuring stage traffic and login handoff.
+Run these checks on the deployed revision during the dev rollout. Start
+continuous ordinary requests on V0 and track ordinary V2 job completion before
+shifting API traffic. Continue both probes through admission and rollback.
 
-Before enabling exact allocation for an enrolled Runner, close its legacy
-protected admissions and settle existing placeholders. Give the upgraded API a
-distinct service identity and PostgreSQL login. Verify ordinary V0 and V2 traffic
-on the upgraded revision before moving traffic and draining the old revision and
-its database sessions.
+For first enablement, serve the callback-capable API with
+`OUTBOUND_PROXY_REGISTRY_ENABLED=false`. Verify the authenticated callback on
+the serving API before admitting an upgraded HTTPS V0 Runner. Run ordinary work
+against legacy and upgraded Runners during the handoff.
 
-Start continuous ordinary requests on an unaffected V0 Runner before shifting
-traffic. Track ordinary job completion on an unaffected V2 Runner throughout the
-same window. Continue both probes until the enrolled Runner reopens.
+Use the Runner's registered HTTPS URL, Bearer, and Runner ID to check its
+bootstrap capability. Hold an old API or worker across the traffic switch and
+verify that managed admission stays closed. Check from the deployment provider
+that the old workloads have exited and their routes and schedules are retired.
 
-With admission still closed, drain accepted work on the enrolled Runner, pin
-the replacement bearer version, and restart the Runner. Update the bearer in the
-existing Runner record by UUID and verify the matching capability and ordinary
-operation before reopening admission. If the host and record are on different
-versions, keep the enrollment closed and complete the update using that same
-version.
+Open admission in the same CI run after the deployment checks pass, then verify
+the serving configuration and a managed create. Record the results of the
+ordinary V0 and V2 probes throughout. Leave credentials and request payloads
+out of the evidence.
 
-Capture old login rejection, absence of old sessions and old bearer rejection
-on both ordinary and protected routes before allowing new allocations. Record
-the success and failure counts of the unaffected V0 and V2 probes for the
-whole interval, including database login revocation and Runner restart. Keep
-bearer values and request payloads out of the evidence.
+Capture exact launch and gate-release receipts for a successful managed create.
+Record the original Box ID and outcome when a held prepare response resumes.
+
+For rollback, close admission with the same setting and leave callbacks and
+cleanup active. Verify that new managed creates, bindings, and restarts are
+refused while outstanding attempts retire and their pins settle. Keep the
+callback-capable target in service until exact cleanup is recorded and every
+remaining Runner can use the chosen API version.
 
 ```mermaid
 sequenceDiagram
-    participant Ops as Rollout operator
-    participant API as Upgraded API
+    participant CI as Deployment CI
+    participant API as Serving API
     participant DB as PostgreSQL
-    participant Runner as Enrolled HTTPS V0 Runner
+    participant Runner as Registered HTTPS V0 Runner
     participant Probe as Ordinary V0 and V2 probes
-    Ops->>Probe: Start continuous ordinary checks
-    Ops->>API: Qualify and shift ordinary traffic
-    Ops->>DB: Revoke old login and drain old sessions
-    Ops->>Runner: Drain, rotate bearer and restart
-    Ops->>DB: Update the same Runner registration
-    API->>Runner: Verify enrolled capability with the new bearer
-    Ops->>Probe: Collect results through admission reopening
+    CI->>Probe: Start continuous ordinary checks
+    CI->>API: Serve callbacks with managed admission closed
+    CI->>Runner: Verify callback and upgrade health
+    CI->>API: Verify retirement of the old API and its workers
+    CI->>API: Open managed admission after the checks pass
+    CI->>API: Close admission for rollback
+    API->>Runner: Retire outstanding attempts
+    API->>DB: Verify exact cleanup and settled pins
+    CI->>Probe: Collect ordinary results through rollback
 ```
 
 ### Network boundary observers

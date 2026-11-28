@@ -80,6 +80,7 @@ async def test_managed_proxy_deployment_rejects_incompatible_admission(
 
 @pytest.mark.parametrize("fault", [
     "drop-public-reply", "reset-first-runner-reply", "reset-all-runner-replies", "hold-first-runner-reply",
+    "resume-first-runner-reply",
 ])
 async def test_managed_proxy_deployment_create_acknowledgement(
     managed_lab, deployment_runners, rt, image, isolated_org, fault,
@@ -97,7 +98,8 @@ async def test_managed_proxy_deployment_create_acknowledgement(
         positive = await literal_https_probe(control_box, lab, variant)
         require(await captures.syn.packets(*positive[:2]), "creation target capture missed its positive control")
         async with controlled_run(lab, deployment_runners) as (control, _):
-            await control.step("arm-create", name=name, fault=fault)
+            held = fault in {"hold-first-runner-reply", "resume-first-runner-reply"}
+            await control.step("arm-create", name=name, fault="hold-first-runner-reply" if held else fault)
             started = time.time_ns()
             if fault == "drop-public-reply":
                 options = boxlite.BoxOptions(image=image)
@@ -122,7 +124,7 @@ async def test_managed_proxy_deployment_create_acknowledgement(
             creates = [event for event in events if event["operation"] == "create"]
             boots = [event for event in events if event["operation"] == "bootstrap"]
             count = {"drop-public-reply": 1, "reset-first-runner-reply": 2,
-                     "reset-all-runner-replies": 4, "hold-first-runner-reply": 1}[fault]
+                     "reset-all-runner-replies": 4, "hold-first-runner-reply": 1, "resume-first-runner-reply": 1}[fault]
             require(len(creates) == count and all(event["delivered"] and event.get("stopped_placeholder") is True
                     and not event["credential_present"] and event["runner_id"] == lab.runner_id for event in creates),
                     "Runner create ingresses differ from the original credential-free stopped allocation")
@@ -139,9 +141,12 @@ async def test_managed_proxy_deployment_create_acknowledgement(
             row = await deployment_box(lab, box_id)
             if fault in {"drop-public-reply", "reset-first-runner-reply"}:
                 launch = row["control"]["managed"]["launch"]["key"]
+                grants = [event for event in events if event["operation"] == "authorize-start"]
                 require(post["status"] == 201 and len(boots) == 1 and boots[0]["delivered"]
                         and boots[0]["runner_id"] == lab.runner_id and creates[-1]["reply_forwarded"]
-                        and boots[0]["credential_present"] and boots[0].get("attempt_id") == launch["attempt_id"] == attempt_id,
+                        and not boots[0]["credential_present"]
+                        and len(grants) == 1 and grants[0]["credential_present"]
+                        and grants[0].get("attempt_id") == boots[0].get("attempt_id") == launch["attempt_id"] == attempt_id,
                         "creation did not complete exactly one bootstrap for the stored attempt")
                 if fault == "reset-first-runner-reply":
                     require(result.status == 201 and payload.get("box_id") == box_id,
@@ -154,14 +159,42 @@ async def test_managed_proxy_deployment_create_acknowledgement(
             require(result.status in {408, 422} and post["status"] == result.status
                     and payload.get("code") == "outbound_create_admitted" and payload.get("boxId") == box_id
                     and row["runner_id"] == lab.runner_id and not row["control"].get("managed")
-                    and row["control"]["bootstrap"]["key"]["attempt_id"] == attempt_id
                     and not boots and not any(event["credential_present"] or event["operation"] == "start"
                                               for event in events),
-                    "failed create did not preserve one unconfirmed allocation without dispatching bootstrap")
-            if fault == "hold-first-runner-reply":
-                require(result.status == 408 and elapsed >= 29.9 and post.get("runner_request_active") is True
-                        and creates[0].get("reply_fault") == "held" and not creates[0]["reply_forwarded"],
-                        "the public deadline was not reached with exactly one Runner request still held")
+                    "failed create did not preserve the original Box without dispatching bootstrap")
+            if fault == "reset-all-runner-replies":
+                async with asyncio.timeout(60):
+                    while (retirement := row["control"].get("bootstrapRetirement")) is None:
+                        key = (row["control"].get("bootstrap") or {}).get("key", {})
+                        require(key.get("attempt_id") == attempt_id and any(
+                            pin["kind"] == "pending" and pin["attempt_id"] == attempt_id
+                            and pin["runner_id"] == lab.runner_id
+                            and pin["registration_id"] == key.get("registration_id")
+                            and str(pin["revision"]) == key.get("registration_revision")
+                            for pin in row["pins"]
+                        ), "the in-flight retirement lost ownership or its exact proxy reference")
+                        await asyncio.sleep(1)
+                        row = await deployment_box(lab, box_id)
+                retired_key = retirement.get("key", {})
+                require(retirement.get("outcome") == "retired" and retirement.get("allocationClosed") is True
+                        and retired_key.get("attempt_id") == attempt_id and retired_key.get("runner_id") == lab.runner_id
+                        and row["state"] == "error" and not row["pins"] and not row["control"].get("bootstrap")
+                        and not row["control"].get("managed"),
+                        "the original attempt did not settle with exact closure before releasing its reference")
+                absent = await http(f"{lab.runner_origin}/boxes/{box_id}", headers=lab.runner_headers())
+                require(absent.status == 404, "Runner still has the retired placeholder")
+                _, settled_events = await control.create_evidence(name, box_id)
+                require(sum(event["operation"] == "create" for event in settled_events) == count
+                        and not any(event["credential_present"] or event["operation"] in {"start", "bootstrap"}
+                                    for event in settled_events),
+                        "retry exhaustion dispatched another attempt or authorized startup during retirement")
+                require(not await captures.syn.packets(started, time.time_ns()), "retired create reached the target")
+                return
+
+            require(result.status == 408 and elapsed >= 29.9 and post.get("runner_request_active") is True
+                    and creates[0].get("reply_fault") == "held" and not creates[0]["reply_forwarded"]
+                    and (row["control"].get("bootstrap") or {}).get("key", {}).get("attempt_id") == attempt_id,
+                    "the public deadline was not reached with the exact Runner request still held")
             placeholder = await http(f"{lab.runner_origin}/boxes/{box_id}", headers=lab.runner_headers())
             require(placeholder.status == 200 and json.loads(placeholder.body).get("state") == "creating",
                     "authenticated Runner did not confirm the same configured, never-started placeholder")
@@ -169,9 +202,23 @@ async def test_managed_proxy_deployment_create_acknowledgement(
             if fault == "hold-first-runner-reply":
                 await control.step("finish-held-create", box_id=box_id)
                 _, finished = await control.create_evidence(name, box_id)
-                require(len(finished) == 1 and finished[0]["operation"] == "create"
-                        and finished[0].get("response_status") == 422 and not finished[0]["credential_present"],
+                resumed = [event for event in finished if event["operation"] == "create"]
+                require(len(resumed) == 1 and resumed[0].get("response_status") == 422
+                        and not any(event["credential_present"] or event["operation"] == "bootstrap" for event in finished),
                         "finishing the held placeholder caused a Runner retry or bootstrap")
+            if fault == "resume-first-runner-reply":
+                await control.step("finish-held-create", box_id=box_id, status=200)
+                async with asyncio.timeout(60):
+                    while (await deployment_box(lab, box_id))["state"] != "started":
+                        await asyncio.sleep(1)
+                _, finished = await control.create_evidence(name, box_id)
+                for operation in ("create", "bootstrap", "authorize-start", "release-gate"):
+                    exact = [event for event in finished if event["operation"] == operation]
+                    require(len(exact) == 1 and exact[0].get("attempt_id") == attempt_id,
+                            f"resumed create did not produce one exact {operation} for the original Box")
+                box = await rt.get(box_id)
+                require(box is not None, "resumed create lost its admitted Box")
+                await lab.readback(box, binding)
 
 
 async def test_managed_proxy_deployment_refuses_bound_v2_restart(
@@ -275,13 +322,15 @@ async def test_managed_proxy_deployment_retains_binding_after_ordinary_runner_40
             await control.step("arm-delete-404", box_id=box.id, epoch=epoch)
             requested = await registry_request(isolated_org, "DELETE", f"boxes/{box.id}")
             require(requested.status == 204, "public delete was not admitted")
+            ordinary = await http(f"{lab.runner_origin}/boxes/{box.id}", headers=lab.runner_headers())
+            require(ordinary.status == 404, "ordinary Runner status did not return the faulted 404")
             await control.step("await-delete-404", box_id=box.id, epoch=epoch)
             events = await control.evidence("delete-unresolved", box.id)
-            require(any(event["runner_id"] == lab.runner_id and event["operation"] == "stop"
+            require(any(event["runner_id"] == lab.runner_id and event["operation"] == "info"
                         and event.get("response_status") == 404 and event["reply_forwarded"] for event in events)
                     and any(event["operation"] == "retire" and not event["reply_forwarded"] for event in events)
                     and all(event["runner_id"] == lab.runner_id and not event["credential_present"]
-                            and event["operation"] != "remove-retired" for event in events),
+                            and (event["operation"] != "retire" or not event["reply_forwarded"]) for event in events),
                     "delete fixture did not observe an ordinary 404 without retirement proof")
             after = await deployment_box(lab, box.id)
             managed = after["control"].get("managed", {})
@@ -326,9 +375,10 @@ async def test_managed_proxy_deployment_bypasses_matching_warm_box(
             events = await control.evidence("warm-create", box.id)
             creates = [event for event in events if event["operation"] == "create" and event["delivered"]]
             boots = [event for event in events if event["operation"] == "bootstrap" and event["delivered"]]
-            require(len(creates) == len(boots) == 1 and not creates[0]["credential_present"]
-                    and boots[0]["credential_present"],
-                    "expected one fresh stopped placeholder followed by one credential-bearing bootstrap")
+            grants = [event for event in events if event["operation"] == "authorize-start" and event["delivered"]]
+            require(len(creates) == len(boots) == len(grants) == 1 and not creates[0]["credential_present"]
+                    and not boots[0]["credential_present"] and grants[0]["credential_present"],
+                    "expected one fresh stopped placeholder and one credential-bearing start authorization")
             require(not await control.evidence("warm-create", warm_id), "the warm Box received managed dispatch")
 
             control_name = e2e_box_name()

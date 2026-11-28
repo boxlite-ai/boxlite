@@ -208,6 +208,8 @@ const DEPLOYER_ROLES = [
   'roles/iam.roleAdmin',
   // The OS policy assignment that upgrades the runner fleet in place.
   'roles/osconfig.osPolicyAssignmentAdmin',
+  // First proxy enablement verifies the installed assignment on each Runner.
+  'roles/osconfig.osPolicyAssignmentReportViewer',
   // The log-based metrics the alert policies are built on, and the policies.
   'roles/logging.configWriter',
   'roles/monitoring.editor',

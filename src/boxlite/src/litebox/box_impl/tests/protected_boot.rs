@@ -64,6 +64,7 @@ async fn protected_boot_removal_keeps_exact_retry_proof_across_runtime_reopen() 
     let retired = ProtectedBootReceipt {
         key: key.clone(),
         epoch: Some(epoch.clone()),
+        generation: None,
         outcome: ProtectedBootOutcome::Retired,
     };
     runtime
@@ -72,7 +73,8 @@ async fn protected_boot_removal_keeps_exact_retry_proof_across_runtime_reopen() 
             &id,
             &ProtectedBootState {
                 retired: vec![retired.clone()],
-                removable_attempt: Some(key.attempt_id.clone()),
+                // A v10 record already contains exact retirement evidence
+                // when Runner still owes native removal.
                 ..Default::default()
             },
         )
@@ -276,6 +278,111 @@ async fn protected_boot_gate_retirement_requires_durable_seal() {
     assert!(saved.outbound.pending.is_none());
     assert!(saved.outbound.unbind_settlement.is_none());
     assert_eq!(saved.retired, vec![retired]);
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn protected_boot_gate_retirement_recovers_after_owner_exit_before_seal() {
+    check_protected_owner_exit_before_seal(false).await;
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn protected_boot_authorized_retirement_recovers_when_cloud_missed_the_epoch() {
+    check_protected_owner_exit_before_seal(true).await;
+}
+
+#[allow(deprecated)]
+async fn check_protected_owner_exit_before_seal(retire_directly: bool) {
+    use std::os::unix::process::CommandExt;
+
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_path_buf(),
+        image_registries: vec![],
+        ..Default::default()
+    })
+    .unwrap();
+    let bx = runtime
+        .create(
+            BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:latest".into()),
+                network: NetworkSpec::Disabled,
+                auto_remove: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let key = ProtectedBootKey {
+        runner_id: OutboundRevision::fresh(),
+        attempt_id: OutboundRevision::fresh(),
+        registration_id: None,
+        registration_revision: None,
+        policy: bx.network().outbound_snapshot().await.unwrap(),
+    };
+    let epoch = OutboundRevision::fresh();
+    let generation = OutboundRevision::fresh();
+    let mut owner = std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = owner.id();
+    let start_time = crate::util::process_start_time(pid);
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    let start_time = start_time.expect("identify the owner before termination");
+    runtime
+        .box_manager
+        .save_protected_boot(
+            bx.id(),
+            &ProtectedBootState {
+                active: Some(ProtectedBootAttempt {
+                    key: key.clone(),
+                    epoch: epoch.clone(),
+                    spawning: false,
+                    owner: Some(crate::util::PidRecord {
+                        pid,
+                        start_time: Some(start_time),
+                    }),
+                    confirmed: true,
+                    recovery_gate: Some(BootRecoveryGate {
+                        generation: generation.clone(),
+                        seal_requested: false,
+                        seal_confirmed: false,
+                        released: true,
+                        evidence: None,
+                    }),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let gate = || ProtectedGateRequest {
+        key: key.clone(),
+        epoch: epoch.clone(),
+        generation: generation.clone(),
+        outbound: None,
+    };
+    let retired = if retire_directly {
+        bx.stop_and_retire_protected(key.clone()).await.unwrap()
+    } else {
+        let fenced = bx.change_protected_boot_gate(gate(), true).await.unwrap();
+        assert!(fenced.closed);
+        assert!(
+            bx.change_protected_boot_gate(gate(), false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("gate is retired")
+        );
+        bx.retire_protected_boot(key.clone()).await.unwrap()
+    };
+    assert_eq!(retired.epoch, Some(epoch));
+    assert_eq!(retired.outcome, ProtectedBootOutcome::Retired);
+    assert_eq!(bx.retire_protected_boot(key).await.unwrap(), retired);
 }
 
 #[tokio::test]

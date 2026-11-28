@@ -277,7 +277,7 @@ func WithName(name string) BoxOption {
 }
 
 // WithRunnerProtectedAllocation marks a stopped allocation with its exact attempt.
-// It is used by the enrolled local Runner before protected boot.
+// An ordinary HTTPS V0 Runner sets it before requesting protected boot.
 func WithRunnerProtectedAllocation(attemptID string) BoxOption {
 	return func(c *boxConfig) {
 		c.checkpointOverride = true

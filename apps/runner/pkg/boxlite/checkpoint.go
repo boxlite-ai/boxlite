@@ -25,7 +25,7 @@ func (c *Client) lockCheckpointTarget(ctx context.Context, target string) (*chec
 		lease.Close()
 		return nil, err
 	}
-	if err := c.ordinaryAllocationAllowed(target); err != nil {
+	if err := c.requireOrdinaryLifecycle(ctx, lease, target); err != nil {
 		lease.Close()
 		return nil, err
 	}
