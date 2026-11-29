@@ -6,11 +6,13 @@
 
 import {
   Body,
+  BadRequestException,
   Controller,
   Delete,
   Get,
   HttpCode,
   NotFoundException,
+  Optional,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -18,7 +20,16 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common'
-import { ApiBearerAuth, ApiOAuth2, ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger'
+import {
+  ApiBearerAuth,
+  ApiExcludeEndpoint,
+  ApiOAuth2,
+  ApiOperation,
+  ApiParam,
+  ApiQuery,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger'
 import { AdminCreateRunnerDto } from '../dto/create-runner.dto'
 import { AdminRunnerDto } from '../dto/admin-runner.dto'
 import { Audit, MASKED_AUDIT_VALUE, TypedRequest } from '../../audit/decorators/audit.decorator'
@@ -32,6 +43,7 @@ import { CreateRunnerResponseDto } from '../../box/dto/create-runner-response.dt
 import { RunnerDto } from '../../box/dto/runner.dto'
 import { RunnerService } from '../../box/services/runner.service'
 import { SystemRole } from '../../user/enums/system-role.enum'
+import { ProtectedJobQueue } from '../../box/services/protected-job-queue.service'
 
 @ApiTags('admin')
 @Controller('admin/runners')
@@ -43,7 +55,31 @@ export class AdminRunnerController {
   constructor(
     private readonly runnerService: RunnerService,
     private readonly regionService: RegionService,
+    @Optional() private readonly protectedJobs?: ProtectedJobQueue,
   ) {}
+
+  @Post('proxy-rollout-readiness')
+  @ApiExcludeEndpoint()
+  @HttpCode(200)
+  async proxyRolloutReadiness(@Body('runners') names: unknown) {
+    if (
+      !Array.isArray(names) ||
+      !names.length ||
+      names.length > 100 ||
+      new Set(names).size !== names.length ||
+      names.some((name) => typeof name !== 'string' || !/^[A-Za-z0-9_.-]{2,255}$/.test(name))
+    ) {
+      throw new BadRequestException('Invalid expected V2 Runner names')
+    }
+    return { runners: await this.protectedJobs.probeFleet(names) }
+  }
+
+  @Get('proxy-downgrade-readiness')
+  @ApiExcludeEndpoint()
+  @HttpCode(204)
+  async proxyDowngradeReadiness() {
+    await this.protectedJobs.ensureDowngradeReady()
+  }
 
   @Post()
   @HttpCode(201)

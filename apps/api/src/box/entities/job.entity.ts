@@ -16,6 +16,7 @@ import {
 import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
+import { PROTECTED_JOB_TYPE } from '../constants/protected-job'
 import { v4 } from 'uuid'
 
 @Entity()
@@ -43,7 +44,7 @@ export class Job {
   @Column({
     type: 'character varying',
   })
-  type: JobType
+  type: JobType | typeof PROTECTED_JOB_TYPE
 
   @Column({
     type: 'enum',
@@ -110,7 +111,7 @@ export class Job {
 
   constructor(params: {
     id?: string
-    type: JobType
+    type: Job['type']
     status?: JobStatus
     runnerId: string
     resourceType: ResourceType

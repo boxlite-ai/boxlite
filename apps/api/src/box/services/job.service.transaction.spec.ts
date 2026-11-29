@@ -4,6 +4,7 @@
  */
 
 import { ConflictException } from '@nestjs/common'
+import { In } from 'typeorm'
 import { Job } from '../entities/job.entity'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { JobService } from './job.service'
@@ -57,7 +58,7 @@ describe('JobService.updateJobStatus transaction boundary', () => {
 
     expect(jobRepository.manager.transaction).toHaveBeenCalledTimes(1)
     expect(entityManager.findOne).toHaveBeenCalledWith(Job, {
-      where: { id: job.id },
+      where: { id: job.id, type: In(Object.values(JobType)) },
       lock: { mode: 'pessimistic_write' },
     })
     expect(entityManager.save).toHaveBeenCalledWith(Job, job)

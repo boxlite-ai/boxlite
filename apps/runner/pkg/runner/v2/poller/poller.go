@@ -21,6 +21,7 @@ type PollerServiceConfig struct {
 	PollLimit   int
 	Logger      *slog.Logger
 	Executor    *executor.Executor
+	AfterPoll   func()
 }
 
 // Service handles job polling from the API
@@ -30,6 +31,7 @@ type Service struct {
 	pollLimit   int
 	executor    *executor.Executor
 	client      *apiclient.APIClient
+	afterPoll   func()
 }
 
 // NewService creates a new poller service
@@ -45,6 +47,7 @@ func NewService(cfg *PollerServiceConfig) (*Service, error) {
 		pollLimit:   cfg.PollLimit,
 		executor:    cfg.Executor,
 		client:      apiClient,
+		afterPoll:   cfg.AfterPoll,
 	}, nil
 }
 
@@ -80,6 +83,9 @@ func (s *Service) Start(ctx context.Context) {
 				// Wait a bit before retrying on error
 				time.Sleep(5 * time.Second)
 				continue
+			}
+			if s.afterPoll != nil {
+				s.afterPoll()
 			}
 
 			// Process jobs

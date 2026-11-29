@@ -66,14 +66,29 @@ export class ProxyRegistryStore implements OnModuleInit {
   }
 
   async onModuleInit(): Promise<void> {
-    if (!this.enabled) return
-    await this.transaction(async (tx) => {
-      const ids: { key_id: string }[] = await tx.query(`
+    if (!this.enabled && !this.cipher.keyIds.length) return
+    await this.transaction(
+      async (tx) => {
+        const [selected] = await tx.query('SELECT key_id FROM outbound_proxy_key_selector FOR UPDATE')
+        const ids: { key_id: string }[] = await tx.query(`
         SELECT key_id FROM outbound_proxy_key_selector WHERE key_id IS NOT NULL
         UNION SELECT key_id FROM outbound_proxy_revision WHERE key_id IS NOT NULL
       `)
-      for (const { key_id } of ids) this.cipher.requireKey(key_id)
-    })
+        for (const { key_id } of ids) this.cipher.requireKey(key_id)
+        if (selected?.key_id || !this.cipher.keyIds.length) return
+        const [keyId, ...additionalKeys] = this.cipher.keyIds
+        if (ids.length || additionalKeys.length) {
+          if (this.enabled) throw unavailable()
+          return
+        }
+        await tx.query('INSERT INTO outbound_proxy_key (id) VALUES ($1) ON CONFLICT (id) DO NOTHING', [keyId])
+        const [key] = await tx.query('SELECT retired FROM outbound_proxy_key WHERE id = $1', [keyId])
+        if (key.retired) throw unavailable()
+        await tx.query('UPDATE outbound_proxy_key_selector SET key_id = $1', [keyId])
+      },
+      undefined,
+      true,
+    )
   }
 
   async list(organizationId: string): Promise<PublicProxy[]> {
@@ -759,8 +774,9 @@ export class ProxyRegistryStore implements OnModuleInit {
   private async transaction<T>(
     operation: (tx: QueryRunner) => Promise<T>,
     uncertain?: () => ProxyReservation<string | null> | undefined,
+    validateWhileClosed = false,
   ): Promise<T> {
-    if (!this.enabled) throw unavailable()
+    if (!this.enabled && !validateWhileClosed) throw unavailable()
     const tx = this.source.createQueryRunner('master')
     let committing = false
     try {

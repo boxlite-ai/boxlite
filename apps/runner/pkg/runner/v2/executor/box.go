@@ -22,7 +22,18 @@ func (e *Executor) createBox(ctx context.Context, job *apiclient.Job) (any, erro
 		return nil, fmt.Errorf("failed to unmarshal payload: %w", err)
 	}
 
-	_, daemonVersion, err := e.backend.Create(ctx, createBoxDto)
+	create := e.backend.Create
+	if backend, ok := e.backend.(*backend.BoxliteAdapter); ok && e.authorizeCreate != nil {
+		create = func(ctx context.Context, payload dto.CreateBoxDTO) (string, string, error) {
+			if payload.Id != job.ResourceId {
+				return "", "", fmt.Errorf("create payload does not match its assigned Box")
+			}
+			return backend.BoxliteClient().CreateWithAuthority(ctx, payload, func(ctx context.Context, id string) error {
+				return e.authorizeCreate(ctx, job.GetId(), id)
+			})
+		}
+	}
+	_, daemonVersion, err := create(ctx, createBoxDto)
 	if err != nil {
 		common.ContainerOperationCount.WithLabelValues("create", string(common.PrometheusOperationStatusFailure)).Inc()
 		return nil, common.FormatRecoverableError(err)

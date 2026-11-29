@@ -75,7 +75,7 @@ export type DeployTarget = {
    */
   environmentGroups: (intent: Intent, config: Pick<MstageConfig, 'envSelectGroup'>) => readonly string[]
   run: (request: DeployRequest) => Promise<number>
-  verifyProxyRollout?: (request: DeployRequest) => Promise<void>
+  verifyProxyRollout?: (request: DeployRequest) => Promise<readonly string[] | void>
 }
 
 export type DeployTargetInput = {

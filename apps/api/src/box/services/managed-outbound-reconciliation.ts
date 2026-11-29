@@ -1,4 +1,6 @@
 import { ConflictException } from '@nestjs/common'
+import { randomUUID } from 'node:crypto'
+import type { ProxyRegistryStore } from '../outbound-proxy/proxy-registry.store'
 import {
   authenticatedRollback,
   ManagedBinding,
@@ -25,6 +27,53 @@ export function confirmsManagedApply(receipt: ManagedReceipt, update: ManagedUpd
     sameManagedSnapshot(receipt.durable, update.candidate) &&
     sameManagedSnapshot(receipt.installed, update.candidate)
   )
+}
+
+export async function recoverManagedPublication(
+  locked: LockedOutboundBox,
+  registry: ProxyRegistryStore,
+  { update: failed, runnerId, epoch }: ConfirmedManagedUpdate,
+  verify?: () => Promise<boolean>,
+) {
+  const { box, manager } = locked
+  const record = outboundRecord(box)
+  const managed = record.managed
+  if (
+    managed?.runnerId !== runnerId ||
+    managed.epoch !== epoch ||
+    runnerId !== box.runnerId ||
+    box.prevRunnerId ||
+    record.bootstrap
+  )
+    return undefined
+  const current = { snapshot: persistedOutbound(box), binding: managed.binding }
+  if (!managed.pending && sameManagedSnapshot(current, failed.candidate)) return { box, committed: true }
+  const pending = managed.pending
+  if (
+    managed.retirement ||
+    managed.restoration ||
+    pending?.attempt_id !== failed.attempt_id ||
+    !sameManagedSnapshot(current, failed.predecessor) ||
+    !sameManagedSnapshot(pending.predecessor, failed.predecessor) ||
+    !sameManagedSnapshot(pending.candidate, failed.candidate)
+  )
+    return undefined
+  const owner = {
+    organizationId: box.organizationId,
+    boxId: box.id,
+    runnerId,
+    runtimeEpoch: epoch,
+    attemptId: failed.attempt_id,
+  }
+  const restoration = {
+    attempt_id: randomUUID(),
+    predecessor: failed.candidate,
+    candidate: { ...failed.predecessor, snapshot: { ...failed.predecessor.snapshot, revision: randomUUID() } },
+  }
+  await registry.reserveRestoration(manager, owner, failed, restoration)
+  if (verify && !(await verify())) throw new ConflictException('Managed outbound state is unavailable or unresolved')
+  await locked.write({ ...record, managed: { ...managed, restoration, claim: undefined } }, undefined, new Date())
+  return { box, committed: false }
 }
 
 type Pin = {

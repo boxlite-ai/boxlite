@@ -333,7 +333,7 @@ export class BoxService {
       boxClass: this.getValidatedOrDefaultClass(),
       requiresProtectedProxyBootstrap: true,
     })
-    if (!eligible.length) throw new ServiceUnavailableException('No compatible HTTPS V0 Runner is ready')
+    if (!eligible.length) throw new ServiceUnavailableException('No compatible proxy Runner is ready')
   }
 
   async create(
@@ -524,7 +524,7 @@ export class BoxService {
           : { regions: [region.id], boxClass, requiresProtectedProxyBootstrap: true }
       const insertedBox = await this.persistOnAvailableRunner(box, runnerOptions, async (runner) => {
         let managed = proxyName !== null
-        if (!managed && proxyEnabled && this.outboundBootstrap && runner.apiVersion === '0') {
+        if (!managed && proxyEnabled && this.outboundBootstrap) {
           managed = await this.runnerAdapterFactory
             .create(runner)
             .then((adapter) => adapter.supportsProtectedBootstrap?.(true))
@@ -1161,7 +1161,7 @@ export class BoxService {
     }
     if (this.outboundBootstrap && box.runnerId && process.env.OUTBOUND_PROXY_REGISTRY_ENABLED === 'true') {
       const runner = await this.runnerService.findOne(box.runnerId)
-      if (runner?.apiVersion === '0') {
+      if (runner) {
         const ready = await this.runnerAdapterFactory
           .create(runner)
           .then((adapter) => adapter.supportsProtectedBootstrap?.(true, !!box.volumes?.length))
@@ -1673,6 +1673,8 @@ export class BoxService {
       }
     }
 
+    if (await this.outboundBootstrap?.isProtected(box)) return
+
     if (box.state === newState) {
       this.logger.debug(`Box ${boxId} is already in state ${newState}`)
       return
@@ -1739,6 +1741,7 @@ export class BoxService {
     await this.boxRepository.updateWhere(box.id, {
       updateData,
       whereCondition: { pending: false, state: oldState, desiredState: oldDesiredState },
+      ...(box.runnerId && { ordinaryJobRunnerId: box.runnerId }),
     })
   }
 

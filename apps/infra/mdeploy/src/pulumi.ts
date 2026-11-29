@@ -19,7 +19,7 @@
 
 import { gcpProgram, type ProgramOutputs } from '../pulumi/program.ts'
 import { publicHostsFor } from '../stack/api.ts'
-import { userDomainFrom } from './stack-env.ts'
+import { fleetFrom, userDomainFrom } from './stack-env.ts'
 import {
   assertAuthorizationsConverge,
   authorizationsThroughGcloud,
@@ -345,6 +345,9 @@ export const gcpTarget = ({
       run: spawnWith({ ...process.env, ...env }),
       log,
     })
+    return fleetFrom({ app, stage, environment: stageEnvironment }).map(
+      ({ controlPlaneRunnerName }) => controlPlaneRunnerName,
+    )
   },
 
   async run({ intent, stageEnvironment, log }: DeployRequest): Promise<number> {

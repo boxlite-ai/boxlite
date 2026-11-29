@@ -39,28 +39,34 @@ Use [mbuild](../mbuild/README.md) and the [runner runbook](../docs/runners.md) t
 
 ## First managed proxy release
 
-When the stage sets `OUTBOUND_PROXY_REGISTRY_ENABLED=true`, the first compatible
-release applies the selected API and Runner artifacts with admission closed.
-mdeploy waits for the current Runner rollout and previous API retirement. It
-then uses the existing stage E2E key to verify a compatible HTTPS V0 Runner
-for the smoke create's default placement before opening the same flag.
+Configure `OUTBOUND_PROXY_REGISTRY_KEYS` as a fixed-version secret reference.
+The first V2 release applies the selected API and Runner artifacts with
+admission closed, including when the stage previously enabled V0 proxies.
+It verifies rollout completion and sends a fresh queue challenge to every
+expected V2 Runner using the existing stage admin key.
 
-The workflow uses the existing stage E2E key for a managed create and removes
-its test Box and registration through the API. If the invocation that opens
-admission fails its managed create check, it reapplies the same artifacts with
-admission closed.
+mdeploy opens admission in the same invocation and verifies the serving
+configuration. If opening fails, it reapplies the same artifacts with
+admission closed. Subsequent releases keep V2 admission open.
 
-CI runs the managed create check when admission is already open, including
-when retrying a release interrupted after it opened the flag. These invocations
-keep the configured flag and report a failed check as a failed release.
+After deploying dev, run [managed outbound acceptance](../../e2e/README.md#managed-outbound-proxy-acceptance)
+with its controlled proxy fixture. The release itself uses deployment credentials
+and completes without creating a test registration or Box.
 On GCP, the existing deployment service account reads Runner compliance
 reports through the OS Policy Assignment Report Viewer role provisioned by
 bootstrap.
 
-Keep the existing proxy keyring reference when closing admission for rollback.
+On AWS, mdeploy checks the selected ECS task definition and waits for prior
+tasks and load balancer targets to retire before it challenges the V2 fleet.
+
+For rollback, set `OUTBOUND_PROXY_REGISTRY_ENABLED=false` and keep the keyring reference.
 The current API continues exact retirement and pin reconciliation while closed.
-Follow the [deployed rollback checks](../../e2e/README.md#https-v0-rollout-and-rollback)
-before replacing either binary.
+Finish reconciliation for protected V2 Jobs and for live and stopped Boxes
+before replacing these binaries with a release that uses the ordinary queue
+without protected commands.
+With admission closed, the existing admin identity can verify the downgrade
+through `GET /api/admin/runners/proxy-downgrade-readiness`. It returns 204
+when protected V2 work and ownership have cleared.
 
 ## Hosted GitHub CI Listener
 

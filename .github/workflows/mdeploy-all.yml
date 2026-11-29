@@ -771,8 +771,6 @@ jobs:
       # `npm run mstage state unlock -- --stage <stage>`.
       - name: Apply
         working-directory: apps/infra
-        env:
-          BOXLITE_ROLLOUT_TEST_API_KEY: ${{ (inputs.stage == 'dev' && secrets.BOXLITE_DEV_API_KEY) || (inputs.stage == 'stage' && secrets.BOXLITE_STAGE_API_KEY) || (inputs.stage == 'prod' && secrets.BOXLITE_PROD_API_KEY) || '' }}
         run: |
           set -Eeuo pipefail
           if [ "${{ inputs.apply }}" = "true" ]; then

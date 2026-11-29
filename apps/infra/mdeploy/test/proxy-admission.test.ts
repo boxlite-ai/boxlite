@@ -3,11 +3,14 @@ import { test } from 'node:test'
 import type { DeployRequest, DeployTarget } from '../src/deploy.ts'
 import { deployWithProxyAdmission } from '../src/proxy-admission.ts'
 import { verifyGcpProxyRollout } from '../src/gcp-proxy-rollout.ts'
+import { verifyAwsProxyRollout } from '../src/aws-proxy-rollout.ts'
+import { awsTarget } from '../src/sst.ts'
 
 const flag = 'OUTBOUND_PROXY_REGISTRY_ENABLED'
 
-function fixture(initial: boolean, readiness = 204) {
+function fixture(initial: boolean, initialQueueV1 = true) {
   let enabled = initial
+  let queueV1 = initialQueueV1
   const actions: string[] = []
   const request: DeployRequest = {
     intent: 'deploy',
@@ -17,6 +20,7 @@ function fixture(initial: boolean, readiness = 204) {
   const target = {
     async run(input: DeployRequest) {
       enabled = input.stageEnvironment?.[flag] === 'true'
+      queueV1 = true
       actions.push(enabled ? 'apply-open' : 'apply-closed')
       return 0
     },
@@ -25,70 +29,191 @@ function fixture(initial: boolean, readiness = 204) {
       actions.push('verify-rollout')
     },
   } as unknown as DeployTarget
-  const read: typeof fetch = async (url, options) => {
-    if (String(url) === 'https://api.stage.example.com/api/v1/proxies/_/rollout-readiness') {
-      assert.equal(enabled, false)
-      assert.equal(new Headers(options?.headers).get('authorization'), 'Bearer fixture')
-      actions.push('verify-runner')
-      return new Response(null, { status: readiness })
-    }
+  const read: typeof fetch = async (url) => {
     assert.equal(String(url), 'https://api.stage.example.com/api/v1/config')
-    return Response.json({ capabilities: { outbound_proxy_registry_enabled: enabled } })
+    return Response.json(
+      { capabilities: { outbound_proxy_registry_enabled: enabled } },
+      { headers: queueV1 ? { 'x-boxlite-protected-job-protocol': 'v1' } : {} },
+    )
   }
-  const smoke = async () => {
-    assert.equal(enabled, true)
-    actions.push('managed-create')
-  }
-  return { actions, request, target, read, smoke }
+  return { actions, request, target, read }
 }
 
-test('first managed proxy release opens after the existing rollout and verifies a managed create', async () => {
-  const { actions, request, target, read, smoke } = fixture(false)
-  assert.equal(await deployWithProxyAdmission(target, request, 'fixture', read, smoke), 0)
-  assert.deepEqual(actions, ['apply-closed', 'verify-rollout', 'verify-runner', 'apply-open', 'managed-create'])
+test('first V2 release opens with only deployment identities and no tenant workload', async () => {
+  const { actions, request, target, read } = fixture(false)
+  assert.equal(await deployWithProxyAdmission(target, request, read), 0)
+  assert.deepEqual(actions, ['apply-closed', 'verify-rollout', 'apply-open'])
   assert.equal(request.stageEnvironment?.[flag], 'true')
 })
 
-test('subsequent releases use the regular deploy path', async () => {
-  const { actions, request, target, read, smoke } = fixture(true)
-  assert.equal(await deployWithProxyAdmission(target, request, undefined, read, smoke), 0)
+test('subsequent releases keep V2 admission open with one apply', async () => {
+  const { actions, request, target, read } = fixture(true)
+  assert.equal(await deployWithProxyAdmission(target, request, read), 0)
   assert.deepEqual(actions, ['apply-open'])
 })
 
-test('a CI retry of an open release still requires the managed create', async () => {
-  const { actions, request, target, read, smoke } = fixture(true)
-  assert.equal(await deployWithProxyAdmission(target, request, 'fixture', read, smoke), 0)
-  assert.deepEqual(actions, ['apply-open', 'managed-create'])
+test('an API with only legacy V0 admission upgrades with protected dispatch closed', async () => {
+  const { actions, request, target, read } = fixture(true, false)
+  assert.equal(await deployWithProxyAdmission(target, request, read), 0)
+  assert.deepEqual(actions, ['apply-closed', 'verify-rollout', 'apply-open'])
 })
 
-test('CI rejects a missing stage E2E key before applying to an open stage', async () => {
-  const { actions, request, target, read, smoke } = fixture(true)
-  await assert.rejects(deployWithProxyAdmission(target, request, '', read, smoke), /BOXLITE_ROLLOUT_TEST_API_KEY/)
-  assert.deepEqual(actions, [])
+test('an explicitly enabled flag follows the first V2 rollout even with surrounding whitespace', async () => {
+  const { actions, request, target, read } = fixture(true, false)
+  request.stageEnvironment = { ...request.stageEnvironment, [flag]: ' true ' }
+  assert.equal(await deployWithProxyAdmission(target, request, read), 0)
+  assert.deepEqual(actions, ['apply-closed', 'verify-rollout', 'apply-open'])
+})
+
+test('AWS rollout reads the image tag from the deploy invocation', async (t) => {
+  const tag = 'a'.repeat(40)
+  const priorTag = process.env.BOXLITE_IMAGE_TAG
+  process.env.BOXLITE_IMAGE_TAG = tag
+  t.after(() => {
+    if (priorTag === undefined) delete process.env.BOXLITE_IMAGE_TAG
+    else process.env.BOXLITE_IMAGE_TAG = priorTag
+  })
+  const identityReached = new Error('selected deploy tag passed validation')
+  const target = awsTarget({
+    config: { root: '.', path: '.' },
+    scope: { app: 'boxlite-app', stage: 'dev', region: 'us-east-1' } as Parameters<typeof awsTarget>[0]['scope'],
+    identity: {
+      assertUsableFor: async () => {},
+      credentials: async () => {
+        throw identityReached
+      },
+    },
+    backend: {} as Parameters<typeof awsTarget>[0]['backend'],
+  })
+  await assert.rejects(target.verifyProxyRollout!({ intent: 'deploy', log: () => {} }), identityReached)
 })
 
 test('failed rollout verification leaves proxy admission closed', async () => {
-  const { actions, request, target, read, smoke } = fixture(false)
+  const { actions, request, target, read } = fixture(false)
   target.verifyProxyRollout = async () => {
     throw new Error('old API still present')
   }
-  await assert.rejects(deployWithProxyAdmission(target, request, 'fixture', read, smoke), /old API still present/)
+  await assert.rejects(deployWithProxyAdmission(target, request, read), /old API still present/)
   assert.deepEqual(actions, ['apply-closed'])
 })
 
-test('first release stays closed when only incompatible Runners are available', async () => {
-  const { actions, request, target, read, smoke } = fixture(false, 503)
-  await assert.rejects(deployWithProxyAdmission(target, request, 'fixture', read, smoke), /compatible HTTPS V0 Runner/)
-  assert.deepEqual(actions, ['apply-closed', 'verify-rollout', 'verify-runner'])
+test('a keyring reference opens admission after the deployed V2 fleet proves readiness', async () => {
+  const { actions, request, target, read } = fixture(false)
+  const adminKey = 'local-rollout-fixture'
+  request.stageEnvironment = {
+    STACK_DOMAIN: 'stage.example.com',
+    OUTBOUND_PROXY_REGISTRY_KEYS: 'projects/local/secrets/proxy-keyring/versions/1',
+    ADMIN_API_KEY: adminKey,
+  }
+  const names = ['default', 'runner-2']
+  target.verifyProxyRollout = async () => {
+    actions.push('verify-rollout')
+    return names
+  }
+  const fetchWith: typeof fetch = async (url, options) => {
+    if (String(url).endsWith('/admin/runners/proxy-rollout-readiness')) {
+      assert.deepEqual(JSON.parse(String(options?.body)), { runners: names })
+      assert.equal(new Headers(options?.headers).get('authorization'), ['Bearer', adminKey].join(' '))
+      actions.push('verify-v2-fleet')
+      return Response.json({
+        runners: names.map((name, index) => ({ name, runner_id: `runner-id-${index}`, process: `process-${index}` })),
+      })
+    }
+    return read(url, options)
+  }
+  assert.equal(await deployWithProxyAdmission(target, request, fetchWith), 0)
+  assert.deepEqual(actions, ['apply-closed', 'verify-rollout', 'verify-v2-fleet', 'apply-open'])
 })
 
-test('failed managed smoke closes admission again using the same build', async () => {
+test('a missing V2 readiness result leaves admission closed', async () => {
   const { actions, request, target, read } = fixture(false)
-  const smoke = async () => {
-    throw new Error('managed create failed')
-  }
-  await assert.rejects(deployWithProxyAdmission(target, request, 'fixture', read, smoke), /managed create failed/)
-  assert.deepEqual(actions, ['apply-closed', 'verify-rollout', 'verify-runner', 'apply-open', 'apply-closed'])
+  request.stageEnvironment = { ...request.stageEnvironment, ADMIN_API_KEY: 'local-rollout-fixture' }
+  target.verifyProxyRollout = async () => ['default']
+  const fetchWith: typeof fetch = async (url, options) =>
+    String(url).endsWith('/admin/runners/proxy-rollout-readiness') ? Response.json({ runners: [] }) : read(url, options)
+  await assert.rejects(deployWithProxyAdmission(target, request, fetchWith), /did not cover the expected V2 fleet/)
+  assert.deepEqual(actions, ['apply-closed'])
+})
+
+test('a failed admission apply is restored closed using the same artifacts', async () => {
+  const { actions, request, target, read } = fixture(false)
+  const fetchWith: typeof fetch = (url, options) =>
+    actions.at(-1) === 'apply-open'
+      ? Promise.resolve(Response.json({ capabilities: { outbound_proxy_registry_enabled: false } }))
+      : read(url, options)
+  await assert.rejects(deployWithProxyAdmission(target, request, fetchWith), /did not open proxy admission/)
+  assert.deepEqual(actions, ['apply-closed', 'verify-rollout', 'apply-open', 'apply-closed'])
+})
+
+test('AWS waits for prior ECS tasks and load balancer targets to retire', async () => {
+  let now = 0
+  let retries = 0
+  await verifyAwsProxyRollout({
+    app: 'boxlite',
+    stage: 'dev',
+    region: 'us-east-1',
+    tag: 'selected',
+    clock: () => now,
+    sleep: async (ms) => {
+      retries++
+      now += ms
+    },
+    run: (_command, args) => {
+      let value: object
+      switch (args[1]) {
+        case 'get-resources':
+          value = { ResourceTagMappingList: [{ ResourceARN: 'stage-cluster' }] }
+          break
+        case 'describe-services':
+          value = {
+            services: [
+              {
+                serviceName: 'Api',
+                status: 'ACTIVE',
+                taskDefinition: 'selected-task',
+                desiredCount: 1,
+                runningCount: 1,
+                pendingCount: 0,
+                deployments: [{ status: 'PRIMARY', taskDefinition: 'selected-task', rolloutState: 'COMPLETED' }],
+                loadBalancers: [{ containerName: 'Api', targetGroupArn: 'api-targets' }],
+              },
+            ],
+          }
+          break
+        case 'describe-task-definition':
+          value = { taskDefinition: { containerDefinitions: [{ name: 'Api', image: 'repo/api:selected' }] } }
+          break
+        case 'list-tasks':
+          value = { taskArns: [args.includes('STOPPED') ? 'prior' : 'current'] }
+          break
+        case 'describe-tasks':
+          value = {
+            tasks: [
+              {
+                taskArn: 'current',
+                taskDefinitionArn: 'selected-task',
+                lastStatus: 'RUNNING',
+                attachments: [{ details: [{ name: 'privateIPv4Address', value: '10.0.0.1' }] }],
+              },
+              { taskArn: 'prior', taskDefinitionArn: 'prior-task', lastStatus: retries === 0 ? 'STOPPING' : 'STOPPED' },
+            ],
+          }
+          break
+        case 'describe-target-health':
+          value = {
+            TargetHealthDescriptions: [
+              { Target: { Id: '10.0.0.1' }, TargetHealth: { State: 'healthy' } },
+              ...(retries < 2 ? [{ Target: { Id: '10.0.0.2' }, TargetHealth: { State: 'draining' } }] : []),
+            ],
+          }
+          break
+        default:
+          throw new Error(`Unexpected AWS test command ${args.slice(0, 2).join(' ')}`)
+      }
+      return { ok: true, status: 0, stdout: JSON.stringify(value), stderr: '' }
+    },
+  })
+  assert.equal(retries, 2)
 })
 
 function gcpFixture(denyReports = false) {

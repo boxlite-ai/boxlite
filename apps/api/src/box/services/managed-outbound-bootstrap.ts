@@ -173,28 +173,30 @@ export class ManagedOutboundBootstrap {
       if (record.bootstrap.claim) return await this.recover(current, control)
       if (!record.bootstrap.restart && !placeholder) return 'pending'
       const claim = randomUUID()
-      const reserved = await this.store.locked(current.id, current.organizationId, async (locked) => {
-        const currentRecord = outboundRecord(locked.box)
-        const intent = currentRecord.bootstrap
-        if (
-          !intent ||
-          intent.claim ||
-          intent.epoch ||
-          !this.ownsStart(locked.box, intent) ||
-          intent.key.attempt_id !== record.bootstrap.key.attempt_id
-        )
-          return false
-        const launchDeadlineMs =
-          !intent.restart && !intent.recovery
-            ? (await primaryClockMs(locked.manager)) + PROTECTED_PREPARATION_TIMEOUT_MS
-            : undefined
-        await locked.write(
-          { ...currentRecord, bootstrap: { ...intent, claim, launchDeadlineMs } },
-          undefined,
-          launchDeadlineMs === undefined ? new Date() : new Date(launchDeadlineMs),
-        )
-        return true
-      })
+      const reserved =
+        control.queued ||
+        (await this.store.locked(current.id, current.organizationId, async (locked) => {
+          const currentRecord = outboundRecord(locked.box)
+          const intent = currentRecord.bootstrap
+          if (
+            !intent ||
+            intent.claim ||
+            intent.epoch ||
+            !this.ownsStart(locked.box, intent) ||
+            intent.key.attempt_id !== record.bootstrap.key.attempt_id
+          )
+            return false
+          const launchDeadlineMs =
+            !intent.restart && !intent.recovery
+              ? (await primaryClockMs(locked.manager)) + PROTECTED_PREPARATION_TIMEOUT_MS
+              : undefined
+          await locked.write(
+            { ...currentRecord, bootstrap: { ...intent, claim, launchDeadlineMs } },
+            undefined,
+            launchDeadlineMs === undefined ? new Date() : new Date(launchDeadlineMs),
+          )
+          return true
+        }))
       if (!reserved) return 'pending'
       const { key, generation, restart } = record.bootstrap
       const restartVolumes =
@@ -208,6 +210,7 @@ export class ManagedOutboundBootstrap {
         restart,
         restartVolumes,
         !restart && placeholder ? { ...placeholder, box: current } : undefined,
+        ...(control.queued ? ([claim] as const) : []),
       )
       await this.store.locked(current.id, current.organizationId, async (locked) => {
         const intent = outboundRecord(locked.box).bootstrap
@@ -225,10 +228,16 @@ export class ManagedOutboundBootstrap {
     const current = await this.store.read(box.id, box.organizationId)
     let previous = outboundRecord(current).bootstrap
     if (!previous?.claim || previous.epoch || !this.ownsStart(current, previous)) return 'pending'
-    const receipt =
-      previous.nativeId || previous.launchDeadlineMs === undefined || previous.phase === 'retiring'
-        ? await control.readProtectedBoot(box.id, previous.key).catch(() => undefined)
+    const queued =
+      previous.launchJobId && previous.phase !== 'retiring'
+        ? await control.recoverProtectedStart?.(box.id, previous.key, previous.launchJobId, previous.launchDeadlineMs)
         : undefined
+    if (queued === 'pending') return 'pending'
+    const receipt =
+      queued ??
+      (previous.nativeId || previous.launchDeadlineMs === undefined || previous.phase === 'retiring'
+        ? await control.readProtectedBoot(box.id, previous.key).catch(() => undefined)
+        : undefined)
     const installed = receipt?.outcome === 'confirmed' ? receipt : undefined
     if (previous.launchDeadlineMs !== undefined && previous.phase !== 'retiring') {
       const claim = previous.claim
@@ -352,29 +361,44 @@ export class ManagedOutboundBootstrap {
   }
 
   private async release(box: Box, control: ProtectedBootControl): Promise<StartResult> {
+    const target = (current: Box) => {
+      const { bootstrap, managed } = outboundRecord(current)
+      if (
+        !bootstrap ||
+        bootstrap.phase === 'retiring' ||
+        !bootstrap.epoch ||
+        !managed ||
+        bootstrap.epoch !== managed.epoch ||
+        !this.ownsStart(current, bootstrap) ||
+        bootstrap.recovery?.epoch === bootstrap.epoch
+      )
+        return
+      return {
+        bootstrap,
+        outbound: { snapshot: persistedOutbound(current), binding: managed.binding },
+      }
+    }
+    const send = (request: NonNullable<ReturnType<typeof target>>) =>
+      control.changeProtectedBootGate(
+        box.id,
+        request.bootstrap.key,
+        request.bootstrap.epoch,
+        request.bootstrap.generation,
+        'release',
+        request.outbound,
+      )
+    // Queue authorization and completion acquire the Box lock in their own transactions.
+    const queuedTarget = control.queued ? target(await this.store.read(box.id, box.organizationId)) : undefined
+    if (control.queued && !queuedTarget) return 'pending'
+    const queuedNative = queuedTarget ? await send(queuedTarget) : undefined
     let notification: Parameters<BoxRepository['publishCommittedUpdate']> | undefined
     const release = () =>
       this.store.locked<StartResult>(box.id, box.organizationId, async (locked) => {
         const record = outboundRecord(locked.box)
-        const { bootstrap, managed } = record
-        if (
-          !bootstrap ||
-          bootstrap.phase === 'retiring' ||
-          !bootstrap.epoch ||
-          !managed ||
-          bootstrap.epoch !== managed.epoch ||
-          !this.ownsStart(locked.box, bootstrap)
-        )
-          return 'pending'
-        if (bootstrap.recovery && bootstrap.recovery.epoch === bootstrap.epoch) return 'pending'
-        const nativeId = await control.changeProtectedBootGate(
-          box.id,
-          bootstrap.key,
-          bootstrap.epoch,
-          bootstrap.generation,
-          'release',
-          { snapshot: persistedOutbound(locked.box), binding: managed.binding },
-        )
+        const current = target(locked.box)
+        if (!current || (queuedTarget && !isDeepStrictEqual(queuedTarget, current))) return 'pending'
+        const { bootstrap } = current
+        const nativeId = queuedTarget ? queuedNative : await send(current)
         if (!bootstrap.nativeId || nativeId !== bootstrap.nativeId) return 'pending'
         const previous = { ...locked.box }
         await locked.write(
@@ -418,13 +442,23 @@ export class ManagedOutboundBootstrap {
         if (settled !== undefined) return settled
       }
       const cancelled = purpose !== 'previous' && (await this.abandonUnconfirmed(box, control, purpose))
+      const seal = (managed: NonNullable<ReturnType<typeof outboundRecord>['managed']>) =>
+        control.sealProtectedEpoch(box.id, managed.launch.key, managed.epoch, managed.launch.generation)
+      const queuedBox = control.queued ? await this.store.read(box.id, box.organizationId) : undefined
+      const queuedManaged = queuedBox && outboundRecord(queuedBox).managed
+      const queuedEvidence =
+        queuedManaged?.launch &&
+        !queuedManaged.retirement &&
+        this.ownsRetirement(queuedBox, queuedManaged.runnerId, purpose)
+          ? await seal(queuedManaged)
+          : undefined
       const sealed = await this.store.locked(box.id, box.organizationId, async (locked) => {
         const record = outboundRecord(locked.box)
         const managed = record.managed
         if (!managed?.launch || !this.ownsRetirement(locked.box, managed.runnerId, purpose)) return false
         if (managed.retirement) return true
-        const { key, generation } = managed.launch
-        const evidence = await control.sealProtectedEpoch(box.id, key, managed.epoch, generation)
+        if (control.queued && (!queuedEvidence || !isDeepStrictEqual(queuedManaged, managed))) return false
+        const evidence = queuedEvidence ?? (await seal(managed))
         await locked.write(
           { ...record, managed: { ...managed, retirement: { evidence, terminated: false } } },
           undefined,

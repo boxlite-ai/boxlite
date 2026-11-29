@@ -551,6 +551,8 @@ The column is private storage, separate from the public Box DTO.
 Dedicated policy and status resources expose revision and completion state through the [outbound durability contract](../outbound-contract.md#cloud-durable-intent).
 
 The same column stores the active protected startup attempt, command fingerprints, prepared native identity and settlement phase.
+For V2 it also points at the current launch Job, so an API replacement can
+recover the result from the same attempt.
 The primary Box row lock commits `STARTED` and its epoch after checking the exact release receipt.
 The retirement receipt and last attempt identity remain after the active record clears, fencing late lifecycle updates.
 
@@ -962,7 +964,7 @@ A unit of work handed to exactly one runner. Optimistic-locked through
 | ------------------------- | ------------------- | ----------------------------------------------------- |
 | `id`                      | `uuid`              | primary key                                           |
 | `version`                 | `integer`           | TypeORM `@VersionColumn`                              |
-| `type`                    | `character varying` | 9 values; see below                                   |
+| `type`                    | `character varying` | Ordinary and versioned internal job types; see below |
 | `status`                  | `enum`              | `PENDING` \| `IN_PROGRESS` \| `COMPLETED` \| `FAILED` |
 | `runnerId`                | `character varying` |                                                       |
 | `resourceType`            | `enum`              | `BOX` \| `ARTIFACT` \| `BACKUP`                       |
@@ -978,6 +980,14 @@ A unit of work handed to exactly one runner. Optimistic-locked through
 Job types: `CREATE_BOX`, `START_BOX`, `STOP_BOX`, `DESTROY_BOX`, `EXPORT_BOX`,
 `IMPORT_BOX`, `ROLLBACK_EXPORT_BOX`, `ROLLBACK_IMPORT_BOX`,
 `DISCARD_EXPORTED_BOX`.
+
+The internal `PROTECTED_OUTBOUND_V1` type uses the same table. Its payload
+contains commands and references, and its result contains checked, redacted
+evidence. Completing a prepare Job commits the prepared native identity and
+its successor start Job together under the Box row lock.
+
+Readiness challenges expire 25 seconds after creation. They use the artifact
+resource namespace and leave Box ownership and downgrade eligibility unchanged.
 
 **Partial unique:** `(resourceType, resourceId, runnerId)` where
 `completedAt IS NULL` — history accumulates freely, but at most one job per

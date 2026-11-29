@@ -1,5 +1,6 @@
-import { ConflictException, HttpException, Injectable } from '@nestjs/common'
+import { ConflictException, HttpException, Injectable, Optional } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { DataSource, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -8,6 +9,7 @@ import { ProxyRegistryStore } from '../outbound-proxy/proxy-registry.store'
 import { OutboundControl, OutboundSnapshot, validOutboundSnapshot } from '../runner-adapter/outbound-control'
 import {
   ManagedBinding,
+  checkedManagedReceipt,
   ManagedReceipt,
   ManagedSnapshot,
   ManagedUpdate,
@@ -25,8 +27,10 @@ import {
   managedUnbindMarker,
   ManagedRunnerControl,
   reconcileManagedOutbound,
+  recoverManagedPublication,
 } from './managed-outbound-reconciliation'
 import type { OutboundPrecondition } from './outbound-policy.coordinator'
+import { ProtectedJobQueue } from './protected-job-queue.service'
 
 type Control = (box: Box, manager?: EntityManager) => Promise<OutboundControl>
 type RegistrationInfo = { id: string; name: string; current_revision: number }
@@ -44,6 +48,7 @@ export class ManagedOutboundCoordinator {
   constructor(
     source: DataSource,
     private readonly registry: ProxyRegistryStore,
+    @Optional() private readonly protectedJobs?: ProtectedJobQueue,
   ) {
     this.store = new OutboundPolicyStore(source)
   }
@@ -223,8 +228,17 @@ export class ManagedOutboundCoordinator {
     const snapshot = { revision: randomUUID(), policy }
     if (!validOutboundSnapshot(snapshot)) throw blocked('Invalid managed outbound policy')
     const attemptId = randomUUID()
+    const queued = await this.queuedControl(id, org, control)
+    const queuedStatus = queued
+      ? await queued.run(queued.record.managed.epoch, { operation: 'inspect' }).catch(() => undefined)
+      : undefined
     const disposition = await this.store.locked(id, org, async (locked) => {
       let record = outboundRecord(locked.box)
+      if (
+        queued &&
+        (!isDeepStrictEqual(queued.record, record) || record.managed.pending || record.managed.unbindRelease)
+      )
+        return 'busy'
       const runner = await this.runner(locked, control).catch((error: unknown) => {
         if (error instanceof ConflictException) throw blocked(error.message)
         throw error
@@ -241,7 +255,7 @@ export class ManagedOutboundCoordinator {
           Number(current.binding.registration_revision) >= rollout.revision)
       )
         return 'busy'
-      const status = await runner({ operation: 'inspect' }).catch(() => undefined)
+      const status = queued ? queuedStatus : await runner({ operation: 'inspect' }).catch(() => undefined)
       if (status?.pending_attempt !== null || !this.confirms(status, current) || status.unbind_settlement !== null)
         return 'busy'
       const binding = await this.registry.reserveUpdateInTransaction(
@@ -316,6 +330,8 @@ export class ManagedOutboundCoordinator {
   }
 
   async advance(id: string, org: string, control: Control, expectedAttempt?: string): Promise<Box> {
+    const queued = await this.queuedControl(id, org, control)
+    if (queued) return this.advanceQueued(id, org, queued, expectedAttempt)
     let confirmed: ConfirmedManagedUpdate | undefined
     try {
       return await this.advanceAttempt(
@@ -337,45 +353,101 @@ export class ManagedOutboundCoordinator {
     }
   }
 
-  private async recoverFailedPublication(id: string, org: string, control: Control, confirmed: ConfirmedManagedUpdate) {
-    const { update: failed, runnerId, epoch } = confirmed
-    return this.store.locked(id, org, async (locked) => {
-      const record = outboundRecord(locked.box)
-      const managed = record.managed
-      if (
-        managed?.runnerId !== runnerId ||
-        managed.epoch !== epoch ||
-        runnerId !== locked.box.runnerId ||
-        locked.box.prevRunnerId ||
-        record.bootstrap
+  private async queuedControl(id: string, org: string, control: Control) {
+    if (!this.protectedJobs) return undefined
+    const box = await this.store.read(id, org)
+    const record = outboundRecord(box)
+    if (!record.managed || record.bootstrap || record.managed.retirement) return undefined
+    const adapter = await control(box)
+    if (!adapter.usesProtectedQueue || !adapter.managed) return undefined
+    return { box, record, run: adapter.managed }
+  }
+
+  private async advanceQueued(
+    id: string,
+    org: string,
+    queued: NonNullable<Awaited<ReturnType<ManagedOutboundCoordinator['queuedControl']>>>,
+    expectedAttempt?: string,
+  ): Promise<Box> {
+    const { box, record, run } = queued
+    const { managed } = record
+    const { epoch, runnerId, pending, restoration, unbindRelease } = managed
+    if (expectedAttempt && pending?.attempt_id !== expectedAttempt) return box
+    if (!pending && !unbindRelease) return box
+    const readOnly = async () => {
+      throw conflict()
+    }
+    const settle = (observed: ManagedReceipt, expected = managed) =>
+      this.store.locked(id, org, async (locked) => {
+        const current = outboundRecord(locked.box).managed
+        if (!isDeepStrictEqual(current, expected)) return { box: locked.box, advanced: true }
+        const advanced = await reconcileManagedOutbound(locked, readOnly, observed)
+        return { box: locked.box, advanced }
+      })
+
+    if (unbindRelease) {
+      const receipt = await run(epoch, {
+        operation: 'settle_unbind',
+        attempt_id: unbindRelease.attemptId,
+        revision: unbindRelease.revision,
+      })
+      return (await settle(receipt)).box
+    }
+    const update = restoration ?? pending
+    if (!managed.claim) {
+      const inspected = await run(epoch, { operation: 'inspect' })
+      const settled = await settle(inspected)
+      if (settled.advanced) return settled.box
+      const marker = await run(
+        epoch,
+        restoration ? { operation: 'prepare_restore', failed: pending, update } : { operation: 'prepare', update },
       )
-        return undefined
-      const current = { snapshot: persistedOutbound(locked.box), binding: managed.binding }
-      if (!managed.pending && sameManagedSnapshot(current, failed.candidate)) {
-        return { box: locked.box, committed: true }
-      }
-      const pending = managed.pending
       if (
-        managed.retirement ||
-        managed.restoration ||
-        pending?.attempt_id !== failed.attempt_id ||
-        !sameManagedSnapshot(current, failed.predecessor) ||
-        !sameManagedSnapshot(pending.predecessor, failed.predecessor) ||
-        !sameManagedSnapshot(pending.candidate, failed.candidate)
+        marker.pending_attempt !== update.attempt_id ||
+        !this.confirms(marker, update.predecessor) ||
+        marker.unbind_settlement !== (restoration ? managedUnbindMarker(pending) : null)
       )
-        return undefined
-      const runner = await this.runner(locked, control)
-      const owner = this.owner(locked.box, managed.epoch, failed.attempt_id)
-      const restoration = {
-        attempt_id: randomUUID(),
-        predecessor: failed.candidate,
-        candidate: { ...failed.predecessor, snapshot: { ...failed.predecessor.snapshot, revision: randomUUID() } },
+        return settled.box
+    }
+
+    const claim = managed.claim ?? randomUUID()
+    const staged = await this.store.locked(id, org, async (locked) => {
+      if (!isDeepStrictEqual(outboundRecord(locked.box), record)) return undefined
+      if (!(await this.lockUpdate(locked, pending, restoration))) {
+        const { claim: _revokedClaim, ...revoked } = managed
+        if (managed.claim) await locked.write({ ...record, managed: revoked }, undefined, retryAfter())
+        const job = await this.protectedJobs.enqueue(locked, runnerId, {
+          operation: 'managed-route',
+          epoch,
+          command: { operation: 'retire_prepared', attempt_id: pending.attempt_id, predecessor: pending.predecessor },
+        })
+        return { job, authority: revoked }
       }
-      await this.registry.reserveRestoration(locked.manager, owner, failed, restoration)
-      if (!confirmsManagedApply(await runner({ operation: 'inspect' }), failed)) throw conflict()
-      await locked.write({ ...record, managed: { ...managed, restoration, claim: undefined } }, undefined, new Date())
-      return { box: locked.box, committed: false }
+      const authority = { ...managed, claim }
+      if (!managed.claim) {
+        await locked.write({ ...record, managed: authority }, undefined, retryAfter())
+      }
+      const job = await this.protectedJobs.enqueue(locked, runnerId, {
+        operation: 'managed-route',
+        epoch,
+        claim,
+        command: { operation: 'apply', attempt_id: update.attempt_id },
+      })
+      return { job, authority }
     })
+    if (!staged) return this.store.read(id, org)
+    const evidence = await this.protectedJobs.wait(staged.job, Date.now() + 10_000)
+    const observed = checkedManagedReceipt(evidence, id, runnerId, epoch)
+    return (await settle(observed, staged.authority)).box
+  }
+
+  private async recoverFailedPublication(id: string, org: string, control: Control, confirmed: ConfirmedManagedUpdate) {
+    return this.store.locked(id, org, (locked) =>
+      recoverManagedPublication(locked, this.registry, confirmed, async () => {
+        const runner = await this.runner(locked, control)
+        return confirmsManagedApply(await runner({ operation: 'inspect' }), confirmed.update)
+      }),
+    )
   }
 
   private async advanceAttempt(

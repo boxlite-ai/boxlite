@@ -145,9 +145,5 @@ export const run = async ({
   // into a CI log.
   log(`environment from ${stageEnvironment.source}${names.length > 0 ? `: ${names.join(', ')}` : ''}`)
 
-  return deployWithProxyAdmission(
-    target,
-    { intent, stageEnvironment: stageEnvironment.values, log },
-    environment.BOXLITE_ROLLOUT_TEST_API_KEY,
-  )
+  return deployWithProxyAdmission(target, { intent, stageEnvironment: stageEnvironment.values, log })
 }

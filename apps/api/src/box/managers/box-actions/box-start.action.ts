@@ -22,6 +22,7 @@ import { boxImageIsOrgOwned } from '../../utils/image-ownership.util'
 
 import { resolveNestedVirtualization } from '../../runner-adapter/nested-virtualization-policy'
 import { ManagedOutboundBootstrap } from '../../services/managed-outbound-bootstrap'
+import type { EntityManager } from 'typeorm'
 
 @Injectable()
 export class BoxStartAction extends BoxAction {
@@ -105,7 +106,7 @@ export class BoxStartAction extends BoxAction {
     const protectedStart = await this.outboundBootstrap?.start(box, runnerAdapter, { image, metadata, nested })
     if (protectedStart === 'pending' || protectedStart === 'managed-stopped') return DONT_SYNC_AGAIN
     if (protectedStart === 'ready') return DONT_SYNC_AGAIN
-    await runnerAdapter.createBox(box, image, metadata, nested)
+    await runnerAdapter.createBox(box, image, metadata, nested, lockCode)
 
     await this.updateBoxState(box, BoxState.CREATING, lockCode)
     return SYNC_AGAIN
@@ -138,7 +139,7 @@ export class BoxStartAction extends BoxAction {
       )
     }
 
-    await runnerAdapter.startBox(box.id, box.authToken, metadata)
+    await runnerAdapter.startBox(box.id, box.authToken, metadata, undefined, lockCode)
 
     await this.updateBoxState(box, BoxState.STARTING, lockCode)
     return SYNC_AGAIN
@@ -164,8 +165,8 @@ export class BoxStartAction extends BoxAction {
         await this.updateBoxState(box, BoxState.STARTED, lockCode, undefined, undefined, boxInfo.daemonVersion)
 
         if (box.prevRunnerId) {
-          await this.boxRepository.cleanupPreviousRunner(box, (runnerId) =>
-            this.removeBoxFromPreviousRunner(box.id, runnerId),
+          await this.boxRepository.cleanupPreviousRunner(box, (runnerId, manager) =>
+            this.removeBoxFromPreviousRunner(box.id, runnerId, manager),
           )
         }
 
@@ -239,7 +240,7 @@ export class BoxStartAction extends BoxAction {
     return false
   }
 
-  private async removeBoxFromPreviousRunner(boxId: string, runnerId: string): Promise<void> {
+  private async removeBoxFromPreviousRunner(boxId: string, runnerId: string, manager: EntityManager): Promise<void> {
     const runner = await this.runnerService.findOne(runnerId)
     if (!runner) {
       this.logger.warn(`Previously assigned runner ${runnerId} for box ${boxId} not found`)
@@ -249,7 +250,7 @@ export class BoxStartAction extends BoxAction {
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
 
     try {
-      await runnerAdapter.destroyBox(boxId)
+      await runnerAdapter.destroyBox(boxId, undefined, manager)
     } catch (error) {
       if (error.response?.status !== 404 && error.statusCode !== 404) {
         this.logger.error(`Failed to cleanup box ${boxId} on previous runner ${runner.id}:`, error)

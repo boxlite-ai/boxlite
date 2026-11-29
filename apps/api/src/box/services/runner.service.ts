@@ -332,9 +332,14 @@ export class RunnerService {
   private async proxyBootstrapCapability(
     runner: Runner,
   ): Promise<'supported' | 'unverified' | ProxyPlacementDiagnostic> {
-    if (runner.apiVersion === '2') return 'runner_proxy_unsupported'
-    if (runner.apiVersion !== '0' || !runner.apiUrl) return 'unverified'
     try {
+      if (runner.apiVersion === '2') {
+        const adapter = await this.runnerAdapterFactory.create(runner)
+        return (await adapter.protectedBootstrapCapability?.(true)) === 'supported'
+          ? 'supported'
+          : 'runner_proxy_unsupported'
+      }
+      if (runner.apiVersion !== '0' || !runner.apiUrl) return 'unverified'
       const protocol = new URL(runner.apiUrl).protocol
       if (protocol === 'http:') return 'runner_proxy_tls_unsupported'
       if (protocol !== 'https:') return 'unverified'

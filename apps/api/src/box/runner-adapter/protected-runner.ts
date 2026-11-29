@@ -3,9 +3,16 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { createHmac, randomBytes } from 'node:crypto'
 import type { Box } from '../entities/box.entity'
 import type { BoxVolume } from '../dto/box.dto'
-import type { ManagedSnapshot, SealedEvidence } from './protected-outbound'
+import {
+  checkedManagedSnapshot,
+  checkedSealedEvidence,
+  ManagedSnapshot,
+  sameManagedSnapshot,
+  SealedEvidence,
+} from './protected-outbound'
 import { validOutboundRevision, validOutboundSnapshot } from './outbound-control'
 
 export type ProtectedBootKey = {
@@ -44,6 +51,7 @@ export type ProtectedBootCapability = 'supported' | 'unsupported' | 'unverified'
 export const PROTECTED_PREPARATION_TIMEOUT_MS = 120_000
 
 export interface ProtectedBootControl {
+  readonly queued?: true
   supportsProtectedBootstrap(recovery?: boolean, volumeRestart?: boolean): Promise<boolean>
   startProtectedBox(
     boxId: string,
@@ -52,7 +60,14 @@ export interface ProtectedBootControl {
     restart?: boolean,
     restartVolumes?: BoxVolume[],
     placement?: ProtectedBootPlacement,
+    queuedClaim?: string,
   ): Promise<ProtectedBootReceipt>
+  recoverProtectedStart?(
+    boxId: string,
+    key: ProtectedBootKey,
+    jobId: string,
+    launchDeadlineMs?: number,
+  ): Promise<ProtectedBootReceipt | 'pending' | undefined>
   readProtectedBoot(boxId: string, key: ProtectedBootKey, expectedEpoch?: string): Promise<ProtectedBootReceipt>
   retireProtectedBoot(
     boxId: string,
@@ -72,6 +87,53 @@ export interface ProtectedBootControl {
   ): Promise<string>
 }
 
+export function protectedCommand(payload: unknown) {
+  const body = JSON.stringify(payload)
+  const requestKey = randomBytes(32)
+  const fingerprint = createHmac('sha256', requestKey).update(body).digest('hex')
+  const nonce = requestKey.toString('base64url')
+  return { body, fingerprint, nonce, headers: { 'X-BoxLite-Bootstrap-Key': nonce } }
+}
+
+export function checkedGateChange(
+  value: unknown,
+  boxId: string,
+  key: ProtectedBootKey,
+  epoch: string,
+  generation: string,
+  action: 'release' | 'seal',
+  outbound?: ManagedSnapshot,
+) {
+  const response = value as {
+    box_id?: unknown
+    native_id?: unknown
+    receipt?: {
+      boot?: unknown
+      generation?: unknown
+      closed?: unknown
+      sealed?: unknown
+      outbound?: unknown
+      evidence?: unknown
+    }
+  } | null
+  const receipt = response?.receipt
+  const boot = checkedBootReceipt({ box_id: response?.box_id, receipt: receipt?.boot }, boxId, key, epoch)
+  const sealing = action === 'seal'
+  const terminated = sealing && receipt?.sealed === false && checkedSealedEvidence(receipt.evidence, epoch).terminated
+  if (
+    boot.outcome !== 'confirmed' ||
+    typeof response?.native_id !== 'string' ||
+    !response.native_id ||
+    receipt?.generation !== generation ||
+    receipt.closed !== sealing ||
+    (receipt.sealed !== sealing && !terminated) ||
+    (outbound && !sameManagedSnapshot(checkedManagedSnapshot(receipt.outbound, epoch), outbound))
+  ) {
+    throw new Error('Runner did not confirm the exact protected recovery gate change')
+  }
+  return { receipt, nativeId: response.native_id }
+}
+
 export function validBootstrapIntent(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false
   const input = value as Record<string, unknown>
@@ -83,6 +145,7 @@ export function validBootstrapIntent(value: unknown): boolean {
     (input.generation !== undefined && !validOutboundRevision(input.generation)) ||
     !validOutboundSnapshot(key.policy) ||
     (input.claim !== undefined && !validOutboundRevision(input.claim)) ||
+    (input.launchJobId !== undefined && !validOutboundRevision(input.launchJobId)) ||
     (input.launchDeadlineMs !== undefined &&
       (typeof input.launchDeadlineMs !== 'number' ||
         !Number.isSafeInteger(input.launchDeadlineMs) ||

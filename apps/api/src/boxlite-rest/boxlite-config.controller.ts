@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Controller, Get, Optional } from '@nestjs/common'
+import { Controller, Get, Header, Optional } from '@nestjs/common'
 import { ConfigService } from '@nestjs/config'
 import { ApiTags, ApiExcludeController } from '@nestjs/swagger'
 
@@ -16,6 +16,7 @@ export class BoxliteConfigController {
   constructor(@Optional() private readonly config?: ConfigService) {}
 
   @Get('config')
+  @Header('X-BoxLite-Protected-Job-Protocol', 'v1')
   getConfig() {
     return {
       capabilities: {

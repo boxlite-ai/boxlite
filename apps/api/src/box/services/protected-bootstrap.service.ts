@@ -1,16 +1,25 @@
 import { ConflictException, ForbiddenException, Injectable, Optional } from '@nestjs/common'
 import { timingSafeEqual } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { DataSource, EntityManager } from 'typeorm'
+import { DataSource } from 'typeorm'
 import { validate as isUuid } from 'uuid'
 import { Box } from '../entities/box.entity'
 import { BootstrapIntent } from '../entities/outbound-control-record'
-import { Runner } from '../entities/runner.entity'
+import { Job } from '../entities/job.entity'
+import { JobType } from '../enums/job-type.enum'
+import { JobStatus } from '../enums/job-status.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { ProxyRegistryStore } from '../outbound-proxy/proxy-registry.store'
 import { BoxRepository } from '../repositories/box.repository'
-import { checkedBootReceipt, ProtectedBootKey, ProtectedBootRoute } from '../runner-adapter/protected-runner'
+import {
+  checkedBootReceipt,
+  PROTECTED_PREPARATION_TIMEOUT_MS,
+  ProtectedBootKey,
+  ProtectedBootRoute,
+} from '../runner-adapter/protected-runner'
+import type { ManagedBinding } from '../runner-adapter/protected-outbound'
+import { requireCommandAuthority, requireProtectedJob, requireProtectedRunner } from './protected-job-queue.service'
 import {
   LockedOutboundBox,
   outboundRecord,
@@ -62,16 +71,28 @@ export class ProtectedBootstrapService {
   async identity(runnerId: string, authorization: string | undefined) {
     const connection = this.source.createQueryRunner('master')
     try {
-      await this.requireUniqueRunner(connection.manager, runnerId, authorization)
+      await requireProtectedRunner(connection.manager, runnerId, authorization, '0')
       return { runner_id: runnerId, ordinary_create: true }
     } finally {
       await connection.release()
     }
   }
 
-  async authorizeOrdinaryCreate(runnerId: string, authorization: string | undefined, boxId: string) {
+  async authorizeOrdinaryCreate(runnerId: string, authorization: string | undefined, boxId: string, jobId?: string) {
     return this.store.locked(boxId, undefined, async ({ box, manager }) => {
-      await this.requireUniqueRunner(manager, runnerId, authorization)
+      await requireProtectedRunner(manager, runnerId, authorization, jobId ? '2' : '0')
+      if (
+        jobId &&
+        !(await manager.existsBy(Job, {
+          id: jobId,
+          runnerId,
+          resourceId: boxId,
+          type: JobType.CREATE_BOX,
+          status: JobStatus.IN_PROGRESS,
+        }))
+      ) {
+        throw new ForbiddenException('Ordinary create is no longer assigned')
+      }
       const { bootstrap, bootstrapGeneration, bootstrapRetirement, managed } = outboundRecord(box)
       if (
         box.runnerId !== runnerId ||
@@ -94,82 +115,165 @@ export class ProtectedBootstrapService {
 
   async authorize(runnerId: string, authorization: string | undefined, request: Authorization) {
     return this.store.locked(request.box_id, undefined, async (locked) => {
-      await this.requireUniqueRunner(locked.manager, runnerId, authorization)
-      const intent = exactIntent(locked, request.key)
-      if (intent.key.runner_id !== runnerId) throw new ForbiddenException('Protected bootstrap owner differs')
-      let nativeId = intent.nativeId
-      let route: ProtectedBootRoute | undefined
-
-      switch (request.operation) {
-        case 'prepare':
-          if (this.proxyRegistry && !this.proxyRegistry.acceptsNewWork) {
-            throw new ForbiddenException('Managed outbound proxy is unavailable')
-          }
-          await this.requireCurrentReservation(locked, intent)
-          if (!matchesFingerprint(intent.prepareFingerprint, request.fingerprint)) {
-            throw new ForbiddenException('Protected preparation does not match its reservation')
-          }
-          break
-        case 'start':
-          if (this.proxyRegistry && !this.proxyRegistry.acceptsNewWork) {
-            throw new ForbiddenException('Managed outbound proxy is unavailable')
-          }
-          await this.requireCurrentReservation(locked, intent)
-          if (intent.restart && !nativeId) nativeId = request.native_id
-          if (
-            !nativeId ||
-            nativeId !== request.native_id ||
-            !matchesFingerprint(intent.startFingerprint, request.fingerprint)
-          ) {
-            throw new ForbiddenException('Protected start does not match its reservation')
-          }
-          if (intent.generation && intent.key.registration_id !== null) {
-            if (!this.proxyRegistry) throw new ForbiddenException('Protected proxy registry is unavailable')
-            route = await this.proxyRegistry.loadBootstrapRoute(
-              locked.manager,
-              {
-                organizationId: locked.box.organizationId,
-                boxId: locked.box.id,
-                runnerId,
-                attemptId: intent.key.attempt_id,
-                runtimeEpoch: null,
-                registrationId: intent.key.registration_id,
-                revision: Number(intent.key.registration_revision),
-              },
-              intent.recovery?.binding
-                ? { runnerId: intent.recovery.runnerId, binding: intent.recovery.binding }
-                : undefined,
-              intent.retainedProxyRevision,
-            )
-          }
-          await this.requireCurrentReservation(locked, intent)
-          await locked.writeBootstrap({ ...intent, nativeId, phase: 'claimed', startClaimed: true })
-          break
-        case 'receipt':
-          break
-        case 'retire':
-          if (intent.phase !== 'retiring') throw new ForbiddenException('Protected bootstrap is not retiring')
-          break
-        default:
-          throw new ForbiddenException('Unknown protected bootstrap operation')
-      }
-      return {
-        runner_id: runnerId,
-        native_id: nativeId,
-        start_claimed: request.operation === 'start' || !!intent.startClaimed,
-        epoch: intent.epoch,
-        ...(route ? { route } : {}),
-        ...(request.operation === 'retire' &&
-        intent.generation &&
-        locked.box.runnerId === runnerId &&
-        !locked.box.prevRunnerId &&
-        ((intent.restart && locked.box.desiredState !== BoxDesiredState.DESTROYED) ||
-          (locked.box.desiredState === BoxDesiredState.STOPPED &&
-            outboundRecord(locked.box).managed?.launch?.key.attempt_id === intent.key.attempt_id))
-          ? { preserve_allocation: true }
-          : {}),
-      }
+      await requireProtectedRunner(locked.manager, runnerId, authorization, '0')
+      return this.grantBootstrap(locked, runnerId, request)
     })
+  }
+
+  async authorizeQueued(
+    runnerId: string,
+    authorization: string | undefined,
+    jobId: string,
+    boxId: string,
+    fingerprint?: string,
+    nativeId?: string,
+    replay = false,
+  ) {
+    return this.store.locked(boxId, undefined, async (locked) => {
+      await requireProtectedRunner(locked.manager, runnerId, authorization, '2')
+      const command = await requireProtectedJob(locked.manager, jobId, runnerId, boxId)
+      requireCommandAuthority(locked, runnerId, command)
+      if (
+        (command.operation === 'prepare' || command.operation === 'start') &&
+        outboundRecord(locked.box).bootstrap?.launchJobId !== jobId
+      ) {
+        throw new ForbiddenException('Protected launch Job does not own the current attempt')
+      }
+      switch (command.operation) {
+        case 'prepare':
+        case 'start':
+        case 'receipt':
+        case 'retire':
+          return this.grantBootstrap(
+            locked,
+            runnerId,
+            {
+              operation: replay && command.operation === 'start' ? 'receipt' : command.operation,
+              box_id: boxId,
+              key: command.key,
+              fingerprint,
+              native_id: nativeId,
+            },
+            true,
+          )
+        case 'managed-route':
+          if (command.command.operation === 'apply') {
+            const managed = outboundRecord(locked.box).managed
+            const update = managed.restoration ?? managed.pending
+            if (!this.proxyRegistry) throw new ForbiddenException('Protected proxy registry is unavailable')
+            const owner = {
+              organizationId: locked.box.organizationId,
+              boxId,
+              runnerId,
+              runtimeEpoch: managed.epoch,
+              attemptId: managed.pending.attempt_id,
+            }
+            if (managed.restoration) {
+              await this.proxyRegistry.lockRestorationVersions(
+                locked.manager,
+                owner,
+                managed.pending,
+                managed.restoration,
+              )
+            } else if (!(await this.proxyRegistry.lockUpdateVersions(locked.manager, owner, update))) {
+              throw new ForbiddenException('Protected proxy update was superseded by a newer revision')
+            }
+            const load = async (binding: ManagedBinding | null) => {
+              if (!binding) return null
+              const route = await this.proxyRegistry.loadPinnedRoute(
+                locked.manager,
+                locked.box.organizationId,
+                binding.registration_id,
+                Number(binding.registration_revision),
+              )
+              return { ...route, binding }
+            }
+            return {
+              runner_id: runnerId,
+              candidate_route: await load(update.candidate.binding),
+              predecessor_route: await load(update.predecessor.binding),
+            }
+          }
+      }
+      return { runner_id: runnerId }
+    })
+  }
+
+  private async grantBootstrap(locked: LockedOutboundBox, runnerId: string, request: Authorization, queued = false) {
+    const intent = exactIntent(locked, request.key)
+    if (intent.key.runner_id !== runnerId) throw new ForbiddenException('Protected bootstrap owner differs')
+    let nativeId = intent.nativeId
+    let route: ProtectedBootRoute | undefined
+
+    switch (request.operation) {
+      case 'prepare':
+        if (!queued && this.proxyRegistry && !this.proxyRegistry.acceptsNewWork) {
+          throw new ForbiddenException('Managed outbound proxy is unavailable')
+        }
+        await this.requireCurrentReservation(locked, intent)
+        if (!matchesFingerprint(intent.prepareFingerprint, request.fingerprint)) {
+          throw new ForbiddenException('Protected preparation does not match its reservation')
+        }
+        break
+      case 'start':
+        if (!queued && this.proxyRegistry && !this.proxyRegistry.acceptsNewWork) {
+          throw new ForbiddenException('Managed outbound proxy is unavailable')
+        }
+        await this.requireCurrentReservation(locked, intent)
+        if (intent.restart && !nativeId) nativeId = request.native_id
+        if (
+          !nativeId ||
+          nativeId !== request.native_id ||
+          !matchesFingerprint(intent.startFingerprint, request.fingerprint)
+        ) {
+          throw new ForbiddenException('Protected start does not match its reservation')
+        }
+        if (intent.generation && intent.key.registration_id !== null) {
+          if (!this.proxyRegistry) throw new ForbiddenException('Protected proxy registry is unavailable')
+          route = await this.proxyRegistry.loadBootstrapRoute(
+            locked.manager,
+            {
+              organizationId: locked.box.organizationId,
+              boxId: locked.box.id,
+              runnerId,
+              attemptId: intent.key.attempt_id,
+              runtimeEpoch: null,
+              registrationId: intent.key.registration_id,
+              revision: Number(intent.key.registration_revision),
+            },
+            intent.recovery?.binding
+              ? { runnerId: intent.recovery.runnerId, binding: intent.recovery.binding }
+              : undefined,
+            intent.retainedProxyRevision,
+          )
+        }
+        await this.requireCurrentReservation(locked, intent)
+        await locked.writeBootstrap({ ...intent, nativeId, phase: 'claimed', startClaimed: true })
+        break
+      case 'receipt':
+        break
+      case 'retire':
+        if (intent.phase !== 'retiring') throw new ForbiddenException('Protected bootstrap is not retiring')
+        break
+      default:
+        throw new ForbiddenException('Unknown protected bootstrap operation')
+    }
+    return {
+      runner_id: runnerId,
+      native_id: nativeId,
+      start_claimed: request.operation === 'start' || !!intent.startClaimed,
+      epoch: intent.epoch,
+      ...(route ? { route } : {}),
+      ...(request.operation === 'retire' &&
+      intent.generation &&
+      locked.box.runnerId === runnerId &&
+      !locked.box.prevRunnerId &&
+      ((intent.restart && locked.box.desiredState !== BoxDesiredState.DESTROYED) ||
+        (locked.box.desiredState === BoxDesiredState.STOPPED &&
+          outboundRecord(locked.box).managed?.launch?.key.attempt_id === intent.key.attempt_id))
+        ? { preserve_allocation: true }
+        : {}),
+    }
   }
 
   async armManagedAttempt(
@@ -177,22 +281,42 @@ export class ProtectedBootstrapService {
     key: ProtectedBootKey,
     startFingerprint: string,
     prepareFingerprint?: string,
+    schedule?: (locked: LockedOutboundBox) => Promise<Job>,
+    queuedClaim?: string,
   ): Promise<number | undefined> {
     return this.store.locked(boxId, undefined, async (locked) => {
       const intent = exactIntent(locked, key)
-      if (!intent.generation || !intent.claim || intent.phase || intent.epoch) {
+      const claim = queuedClaim ?? intent.claim
+      if (!intent.generation || !claim || (queuedClaim && intent.claim) || intent.phase || intent.epoch) {
         throw new ForbiddenException('Protected launch is already armed')
       }
+      const launchDeadlineMs =
+        queuedClaim && !intent.restart && !intent.recovery
+          ? (await primaryClockMs(locked.manager)) + PROTECTED_PREPARATION_TIMEOUT_MS
+          : intent.launchDeadlineMs
       const armed: BootstrapIntent = {
         ...intent,
+        claim,
+        launchDeadlineMs,
         phase: 'reserved',
         startClaimed: false,
         startFingerprint,
         prepareFingerprint,
       }
       await this.requireCurrentReservation(locked, armed)
-      await locked.writeBootstrap(armed)
-      return armed.launchDeadlineMs
+      if (schedule) {
+        const record = outboundRecord(locked.box)
+        await locked.write(
+          { ...record, bootstrap: armed },
+          undefined,
+          launchDeadlineMs === undefined ? new Date() : new Date(launchDeadlineMs),
+        )
+        const job = await schedule(locked)
+        await locked.writeBootstrap({ ...armed, launchJobId: job.id })
+      } else {
+        await locked.writeBootstrap(armed)
+      }
+      return launchDeadlineMs
     })
   }
 
@@ -322,15 +446,6 @@ export class ProtectedBootstrapService {
       (intent.launchDeadlineMs !== undefined && (await primaryClockMs(locked.manager)) >= intent.launchDeadlineMs)
     ) {
       throw new ForbiddenException('Protected bootstrap reservation is unavailable')
-    }
-  }
-
-  private async requireUniqueRunner(manager: EntityManager, runnerId: string, authorization: string | undefined) {
-    const token = authorization?.match(/^Bearer (\S+)$/i)?.[1]
-    if (!token) throw new ForbiddenException('Runner identity is unavailable')
-    const candidates = await manager.find(Runner, { where: { apiKey: token }, select: ['id', 'apiVersion'], take: 2 })
-    if (candidates.length !== 1 || candidates[0].id !== runnerId || candidates[0].apiVersion !== '0') {
-      throw new ForbiddenException('Runner identity is unavailable or ambiguous')
     }
   }
 }

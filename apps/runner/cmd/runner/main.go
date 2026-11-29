@@ -210,7 +210,12 @@ func run() int {
 
 	boxBackend := backend.NewBoxliteAdapter(boxliteClient)
 
+	protectedBoot := api.NewProtectedBootConfig(cfg.BoxliteApiUrl, cfg.ApiToken)
+	protectedCtx, stopProtectedJobs := context.WithCancel(ctx)
+	defer stopProtectedJobs()
 	if cfg.ApiVersion == 2 {
+		protectedWake := make(chan struct{}, 1)
+		go protectedBoot.RunProtectedJobs(protectedCtx, boxliteClient, protectedWake)
 		healthcheckService, err := healthcheck.NewService(&healthcheck.HealthcheckServiceConfig{
 			Interval:           cfg.HealthcheckInterval,
 			Timeout:            cfg.HealthcheckTimeout,
@@ -243,6 +248,7 @@ func run() int {
 			ArchiveStore:      archiveStore(cfg, logger),
 			MigrateWorkDir:    migrationWorkDir(cfg, boxliteClient.HomeDir()),
 			CheckpointWorkDir: filepath.Join(boxliteClient.HomeDir(), "work", "checkpoints"),
+			AuthorizeCreate:   protectedBoot.AuthorizeOrdinaryCreateJob,
 		})
 		if err != nil {
 			logger.Error("Failed to create executor service", "error", err)
@@ -254,6 +260,12 @@ func run() int {
 			PollLimit:   cfg.PollLimit,
 			Logger:      logger,
 			Executor:    executorService,
+			AfterPoll: func() {
+				select {
+				case protectedWake <- struct{}{}:
+				default:
+				}
+			},
 		})
 		if err != nil {
 			logger.Error("Failed to create poller service", "error", err)
@@ -275,7 +287,7 @@ func run() int {
 		EnableTLS:     cfg.EnableTLS,
 		LogRequests:   cfg.ApiLogRequests,
 		ApiVersion:    cfg.ApiVersion,
-		ProtectedBoot: api.NewProtectedBootConfig(cfg.BoxliteApiUrl, cfg.ApiToken),
+		ProtectedBoot: protectedBoot,
 	})
 
 	apiServerErrChan := make(chan error)
@@ -294,6 +306,7 @@ func run() int {
 		return 1
 	case <-interruptChannel:
 		logger.Info("Signal received, shutting down")
+		stopProtectedJobs()
 
 		// Gracefully stop all running boxes BEFORE freeing the runtime / killing
 		// the API server. Without this step, the systemd SIGTERM that restarts

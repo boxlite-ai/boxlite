@@ -19,7 +19,7 @@ import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidati
 import { getMigrateJobLockKey } from '../utils/lock-key.util'
 
 /** The jobs a migration hands out, and the only ones this receiver answers for. */
-const MIGRATION_JOB_TYPES: ReadonlySet<JobType> = new Set([
+const MIGRATION_JOB_TYPES: ReadonlySet<Job['type']> = new Set([
   JobType.EXPORT_BOX,
   JobType.IMPORT_BOX,
   JobType.ROLLBACK_EXPORT_BOX,
@@ -27,7 +27,7 @@ const MIGRATION_JOB_TYPES: ReadonlySet<JobType> = new Set([
   JobType.DISCARD_EXPORTED_BOX,
 ])
 
-export function isMigrationJobType(jobType: JobType): boolean {
+export function isMigrationJobType(jobType: Job['type']): jobType is JobType {
   return MIGRATION_JOB_TYPES.has(jobType)
 }
 
@@ -425,6 +425,7 @@ export class BoxMigrationJobReceiver {
   }
 
   private async releaseJobLock(job: Job): Promise<void> {
+    if (!isMigrationJobType(job.type)) return
     const lockKey = getMigrateJobLockKey(job.resourceId, job.type)
     try {
       await this.redisLockProvider.unlock(lockKey)

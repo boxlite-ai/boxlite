@@ -20,7 +20,7 @@ import pytest
 from conftest import bound_box_lifetime, collect_stream, drain, e2e_box_name, wait_until_unlisted
 from e2e_auth import api_key_permissions, discover_path_prefix, load_profile
 from managed_outbound import (
-    ManagedOutboundLab, checked_url, observation_rows, public_proxy_diagnostics, read_credential,
+    ManagedOutboundLab, checked_url, observation_rows, public_proxy_diagnostics, query_box_json, read_credential,
     read_workload_secret, require_bridge_message, require_redacted, verify_guest_inspection,
 )
 from managed_outbound_deployment import controlled_run, load_deployment
@@ -217,10 +217,14 @@ print(json.dumps({'marker': received, 'elapsed': time.monotonic() - started}))
 
 
 @pytest.fixture(scope="session")
-async def managed_lab(pytestconfig):
-    lab = ManagedOutboundLab.load(pytestconfig.getoption("--managed-outbound-config"))
-    await lab.preflight()
-    return lab
+def managed_lab_settings(pytestconfig):
+    return ManagedOutboundLab.load(pytestconfig.getoption("--managed-outbound-config"))
+
+
+@pytest.fixture(scope="session")
+async def managed_lab(managed_lab_settings):
+    await managed_lab_settings.preflight()
+    return managed_lab_settings
 
 
 @pytest.fixture(scope="session")
@@ -232,9 +236,9 @@ async def deployment_runners(pytestconfig, managed_lab):
 
 
 @pytest.fixture
-def isolated_org(managed_lab, e2e_auth):
-    require(e2e_auth.url.rstrip("/") == managed_lab.api_origin
-            and e2e_auth.path_prefix == managed_lab.organization_prefix and e2e_auth.auth == "api-key",
+def isolated_org(managed_lab_settings, e2e_auth):
+    require(e2e_auth.url.rstrip("/") == managed_lab_settings.api_origin
+            and e2e_auth.path_prefix == managed_lab_settings.organization_prefix and e2e_auth.auth == "api-key",
             "SDK identity does not target the isolated Cloud acceptance organization")
     return e2e_auth
 
@@ -280,9 +284,9 @@ async def cleanup_box(rt, name):
     require(not remaining, f"managed acceptance Box {name} remains after cleanup")
 
 
-async def managed_box(cleanup, rt, image, proxy, *, secrets=None, network=None, name=None):
+async def managed_box(cleanup, rt, image, proxy, *, secrets=None, network=None, name=None, volumes=None):
     name = name or e2e_box_name()
-    options = boxlite.BoxOptions(image=image, secrets=secrets, network=network)
+    options = boxlite.BoxOptions(image=image, secrets=secrets, network=network, volumes=volumes)
     bound_box_lifetime(options)
     cleanup.push_async_callback(cleanup_box, rt, name)
     return await rt.create_with_outbound_proxy(options, proxy, name)
@@ -355,6 +359,59 @@ async def wait_for_confirmed_proxy(box, expected_proxy):
         if installed.get("proxy") == expected_proxy and status.get("application_state") == "confirmed":
             return
         await asyncio.sleep(0.5)
+
+
+async def test_v2_managed_proxy_update_and_restart_keep_volume_and_route(managed_lab_settings, rt, image, isolated_org):
+    from test_volumes import _exec_ok
+
+    lab = managed_lab_settings
+    registry, proxy, replacement, name = rt.outbound_proxies(), e2e_box_name(), e2e_box_name(), e2e_box_name()
+    created = await registry_request(isolated_org, "POST", "volumes", {"name": name})
+    require(created.status in (200, 201), f"managed volume create failed with HTTP {created.status}")
+    volume = json.loads(created.body)
+
+    async def v2_epoch(box):
+        runner, version, epoch = await query_box_json(lab.postgres_service, box.id, '''
+            SELECT json_build_array(r.id, r."apiVersion", b."outboundControl" #>> '{managed,epoch}')
+            FROM box b JOIN runner r ON r.id = b."runnerId" WHERE b.id = :'box_id';
+        ''')
+        require(str(version) == "2" and isinstance(epoch, str) and bool(epoch),
+                "expected an attested launch on a V2 Runner")
+        return runner, epoch
+
+    async with AsyncExitStack() as cleanup:
+        cleanup.push_async_callback(registry_request, isolated_org, "DELETE", f"volumes/{volume['id']}?force=true")
+        initial = lab.variants["https-anonymous"]
+        updated = lab.variants["http-anonymous"]
+        for registration in (proxy, replacement):
+            cleanup.push_async_callback(remove_registration, registry, registration)
+        await register_proxy(isolated_org, registry, proxy, initial)
+        binding = await register_proxy(isolated_org, registry, replacement, updated)
+        box = await managed_box(
+            cleanup, rt, image, proxy,
+            volumes=[{"managed_volume": volume["id"], "guest_path": "/managed-probe"}],
+        )
+        runner, original = await v2_epoch(box)
+        await literal_https_probe(box, lab, initial)
+        result = await box.network.set_managed_proxy(replacement)
+        require(result.get("state") == "accepted", "V2 Runner did not confirm the live proxy update")
+        async with asyncio.timeout(60):
+            await wait_for_confirmed_proxy(box, binding)
+        require(await v2_epoch(box) == (runner, original), "V2 live update changed the allocation or epoch")
+        await literal_https_probe(box, lab, updated)
+
+        sentinel = uuid4().hex
+        await _exec_ok(box, f"printf %s {sentinel} > /managed-probe/sentinel")
+        await box.stop()
+        await box.start()
+        async with asyncio.timeout(60):
+            await wait_for_confirmed_proxy(box, binding)
+        restarted_runner, restarted = await v2_epoch(box)
+        require(restarted_runner == runner and restarted != original, "volume-backed restart did not attest a new epoch")
+        require((await _exec_ok(box, "cat /managed-probe/sentinel")).strip() == sentinel,
+                "restart did not preserve the managed volume contents")
+        await observe_request(box, lab, "python", updated)
+        await literal_https_probe(box, lab, updated)
 
 
 async def require_bracketed_capture(capture, before, fault, after):

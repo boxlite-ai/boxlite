@@ -1,6 +1,7 @@
 import { ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
 import { DataSource, EntityManager, Raw } from 'typeorm'
 import { Box } from '../entities/box.entity'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { BootstrapIntent, OutboundControlRecord } from '../entities/outbound-control-record'
 import { BoxState } from '../enums/box-state.enum'
 import { OutboundSnapshot, validOutboundRevision, validOutboundSnapshot } from '../runner-adapter/outbound-control'
@@ -57,6 +58,30 @@ export function persistedOutbound(box: Box): OutboundSnapshot {
   }
   if (!validOutboundSnapshot(result)) throw new ServiceUnavailableException('Stored outbound policy is invalid')
   return result
+}
+
+/** Check ordinary and protected ownership under the same Box row lock. */
+export async function lockOrdinaryBox(
+  manager: EntityManager,
+  id: string,
+  runnerId: string,
+  allowPreviousRunner = false,
+): Promise<void> {
+  const box = await manager.findOne(Box, {
+    where: { id },
+    select: ['id', 'organizationId', 'runnerId', 'prevRunnerId', 'outboundControl'],
+    lock: { mode: 'pessimistic_write' },
+  })
+  if (!box || (box.runnerId !== runnerId && !(allowPreviousRunner && box.prevRunnerId === runnerId))) {
+    throw new BoxConflictError()
+  }
+  const { bootstrap, managed } = outboundRecord(box)
+  if (bootstrap || managed) throw new BoxConflictError()
+  const [pin] = await manager.query(
+    'SELECT 1 FROM outbound_proxy_reference WHERE organization_id = $1 AND box_id = $2 LIMIT 1',
+    [box.organizationId, id],
+  )
+  if (pin) throw new BoxConflictError()
 }
 
 export type LockedOutboundBox = {

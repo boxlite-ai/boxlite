@@ -8,13 +8,16 @@ import { DataSource, IsNull, Repository } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { JobType, ResourceType } from '../dto/job.dto'
 import { Job } from '../entities/job.entity'
+import { Box } from '../entities/box.entity'
+import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { JobConflictError } from '../errors/job-conflict.error'
 import { JobService } from './job.service'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 const schemaName = `job_namespace_${process.pid}_${randomUUID().replaceAll('-', '')}`
-const boxId = 'box-migration-namespace'
-const runnerId = 'runner-migration-namespace'
+const boxId = 'Boxnamespace'
+const runnerId = '00000000-0000-4000-8000-000000000021'
+const organizationId = '00000000-0000-4000-8000-000000000022'
 const lifecycleJobId = '00000000-0000-4000-8000-000000000011'
 
 /**
@@ -45,14 +48,25 @@ describeIfDatabase('JobService.createJob resource namespaces (integration, real 
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
       schema: schemaName,
-      entities: [Job],
+      entities: [Job, Box, BoxLastActivity],
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
       synchronize: false,
+      extra: { options: `-c search_path=${schemaName},public` },
     }).initialize()
 
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
     await dataSource.synchronize()
+    await dataSource.query('CREATE TABLE outbound_proxy_reference (organization_id uuid, box_id varchar)')
+    await dataSource.getRepository(Box).insert(
+      Object.assign(new Box('local', 'namespace-box'), {
+        id: boxId,
+        runnerId,
+        organizationId,
+        osUser: 'boxlite',
+        labels: {},
+      }),
+    )
     repository = dataSource.getRepository(Job)
     // Redis only carries the "new job" nudge, and createJob already treats a
     // failed nudge as harmless: the runner polls for what it missed.

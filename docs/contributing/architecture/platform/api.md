@@ -1268,6 +1268,29 @@ The Runner rejects malformed `restart_volumes` arrays before admitting the boot 
 
 A confirmed startup or readback queues its resolved image digest and size for BoxSync.
 
+### V2 protected outbound queue
+
+V2 Runners submit their existing Runner Bearer token over HTTPS to the control
+plane. Protected operations use versioned internal routes under
+`/api/runners/protected-bootstrap/jobs/v1`. Ordinary jobs keep their existing
+polling and result endpoints.
+
+| Method | Suffix | Contract |
+| --- | --- | --- |
+| `GET` | `/poll` | Claim pending V2 protected jobs and recover the assigned active set. |
+| `GET` | `/recover` | Return the assigned active set without claiming pending jobs. |
+| `POST` | `/{jobId}/authorize` | Check the authenticated Runner, Box, Job and current attempt before granting exact operation authority. |
+| `POST` | `/{jobId}/result` | Validate and commit redacted evidence. Repeating an accepted result requires the same evidence. |
+| `POST` | `/{jobId}/ordinary-create` | Check that the claimed ordinary create still owns the assignment before native startup. |
+
+The stage admin can challenge named V2 Runners through
+`POST /api/admin/runners/proxy-rollout-readiness`. Closing admission makes
+`GET /api/admin/runners/proxy-downgrade-readiness` available to verify that
+outstanding protected work and retained V2 ownership have settled.
+
+The serving `GET /api/v1/config` reports the compatible Job protocol in its
+`X-BoxLite-Protected-Job-Protocol` header so CI can distinguish legacy admission.
+
 ## Preview proxy API
 
 **Service:** `apps/proxy` · **Base host:** `proxy.<domain>` and
