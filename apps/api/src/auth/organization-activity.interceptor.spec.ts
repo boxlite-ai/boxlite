@@ -22,19 +22,21 @@ const member = {
   organizationUser: { organizationId: 'org-1', userId: 'user-1' },
 }
 
-function httpContext(user: unknown): ExecutionContext {
+function httpContext(user: unknown, handler: () => undefined = () => undefined): ExecutionContext {
   const request = { user, get: () => undefined }
   return {
     getType: () => 'http',
+    getHandler: () => handler,
+    getClass: () => Object,
     switchToHttp: () => ({ getRequest: () => request }),
   } as unknown as ExecutionContext
 }
 
 /** Runs one request through the interceptor and waits for its detached recording. */
-async function intercept(user: unknown, set: jest.Mock): Promise<unknown> {
+async function intercept(user: unknown, set: jest.Mock, route: () => undefined = () => undefined): Promise<unknown> {
   const interceptor = new OrganizationActivityInterceptor({ set } as unknown as Redis)
   const handler: CallHandler = { handle: () => of('response') }
-  const response = await lastValueFrom(interceptor.intercept(httpContext(user), handler))
+  const response = await lastValueFrom(interceptor.intercept(httpContext(user, route), handler))
   await new Promise((resolve) => setImmediate(resolve))
   return response
 }
@@ -66,6 +68,17 @@ describe('OrganizationActivityInterceptor', () => {
   afterEach(() => {
     jest.useRealTimers()
     jest.restoreAllMocks()
+  })
+
+  it('skips business activity writes for routes marked as read-only simulations', async () => {
+    const route = () => undefined
+    Reflect.defineMetadata('organization-activity:skip', true, route)
+    const set = jest.fn().mockResolvedValue('OK')
+
+    await expect(intercept(member, set, route)).resolves.toBe('response')
+
+    expect(set).not.toHaveBeenCalled()
+    expect(recordBusinessEvent).not.toHaveBeenCalled()
   })
 
   it('records org.active for the first request of a person in an organization in a UTC hour', async () => {

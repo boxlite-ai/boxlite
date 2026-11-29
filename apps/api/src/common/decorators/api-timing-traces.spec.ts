@@ -154,6 +154,61 @@ describe('API timing trace relationships', () => {
     expectSpanParent('box.runner_select', 'box.persist_available_runner')
   })
 
+  it('times create simulation and nests its read orchestration', async () => {
+    const service = {
+      simulateCreate: (BoxService.prototype as any).simulateCreate,
+      organizationService: { isNestedVirtualizationEnabled: async () => false },
+      getValidatedOrDefaultRegion: async () => {
+        throw new Error('stop after simulation starts')
+      },
+    }
+    const controller = new (BoxliteBoxController as any)(
+      service,
+      {},
+      { resolveMaxCreatedBoxes: async () => undefined },
+      {},
+      { get: async () => '203.0.113.10' },
+    )
+
+    await expect(
+      controller.createSimulate(
+        {
+          organizationId: 'org-1',
+          organization: { id: 'org-1', boxLimitedNetworkEgress: false },
+          userId: 'user-1',
+        },
+        { image: 'base' },
+        Context.user(),
+      ),
+    ).rejects.toThrow('stop after simulation starts')
+
+    await expect(histogramNames()).resolves.toEqual(
+      expect.arrayContaining(['box_create_simulate_http_duration', 'box_service_create_simulate_duration']),
+    )
+    expectSpanParent('box.service_create_simulate', 'box.create_simulate_http')
+  })
+
+  it('times empty create simulation without executing its service', async () => {
+    const service = { simulateCreate: jest.fn() }
+    const controller = new (BoxliteBoxController as any)(service, {}, {}, {}, { get: async () => '203.0.113.10' })
+
+    await expect(
+      controller.createSimulate(
+        { organizationId: 'org-1', organization: { id: 'org-1' }, userId: 'user-1' },
+        { emtpy_exec: true },
+        Context.user(),
+      ),
+    ).resolves.toEqual({
+      emtpy_exec: true,
+      latency_us: expect.any(Number),
+      host_for_stat: '203.0.113.10',
+    })
+
+    expect(service.simulateCreate).not.toHaveBeenCalled()
+    await expect(histogramNames()).resolves.toContain('box_create_simulate_http_duration')
+    expect(finishedSpans().some((span) => span.name === 'box.create_simulate_http')).toBe(true)
+  })
+
   it('keeps waiter, notification and job children attached to their operations', async () => {
     const subscriber = new EventEmitter() as any
     subscriber.subscribe = jest.fn().mockResolvedValue(1)
