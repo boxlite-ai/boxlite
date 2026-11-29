@@ -23,10 +23,12 @@ import {
   BadRequestException,
   ForbiddenException,
   HttpException,
+  Optional,
 } from '@nestjs/common'
 import { SkipThrottle } from '@nestjs/throttler'
 import { ApiTags, ApiBearerAuth, ApiResponse, ApiExcludeController } from '@nestjs/swagger'
 import { Request, Response } from 'express'
+import { performance } from 'node:perf_hooks'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import {
   OrganizationResourceActionGuard,
@@ -63,6 +65,9 @@ import { BoxPageQuery } from './dto/box-page-query.dto'
 import { ObserveBoxReadiness, ON_BOX_STARTED } from '../box/interceptors/box-readiness.interceptor'
 import { WithInstrumentation } from '../common/decorators/otel.decorator'
 import { withCommerceOrganizationPlanScope } from '../common/utils/commerce-organization-plan.util'
+import { SkipOrganizationActivity } from '../auth/organization-activity.interceptor'
+import { CreateSimulateDto } from './dto/create-simulate.dto'
+import { HostForStatService } from './host-for-stat.service'
 
 const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
@@ -98,7 +103,34 @@ export class BoxliteBoxController {
     private readonly commerceBoxLimitService: CommerceBoxLimitService,
     private readonly checkpointRecoverService: CheckpointRecoverService,
     private readonly boxUsageService: BoxUsageService,
+    @Optional() private readonly hostForStatService?: HostForStatService,
   ) {}
+
+  @Post('create-simulate')
+  @SkipOrganizationActivity()
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  @HttpCode(200)
+  @WithInstrumentation('box.create_simulate_http')
+  async createSimulate(
+    @AuthContext() authContext: OrganizationAuthContext,
+    @Body() dto: CreateSimulateDto,
+  ): Promise<{ emtpy_exec: boolean; latency_us: number; host_for_stat: string }> {
+    const startedAt = performance.now()
+    const emtpyExec = dto.emtpy_exec === true
+    if (!emtpyExec) {
+      await withCommerceOrganizationPlanScope(async () => {
+        if (dto.volumes?.length) this.assertCanAttachVolumes(authContext)
+        await this.commerceBoxLimitService.resolveMaxCreatedBoxes(authContext.organization.id)
+        await this.boxService.simulateCreate(createBoxToCreateBox(dto), authContext.organization)
+      })
+    }
+    const hostForStat = (await this.hostForStatService?.get()) ?? '127.0.0.1'
+    return {
+      emtpy_exec: emtpyExec,
+      latency_us: Math.round((performance.now() - startedAt) * 1000),
+      host_for_stat: hostForStat,
+    }
+  }
 
   @Post()
   @ObserveBoxReadiness('create')

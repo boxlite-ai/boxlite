@@ -45,6 +45,7 @@ import { AuditModule } from '../audit/audit.module'
 import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
 import { BoxReadinessInterceptor } from '../box/interceptors/box-readiness.interceptor'
 import { RunnerProxyAgents } from './runner-proxy-agents'
+import { HostForStatService } from './host-for-stat.service'
 
 @Module({
   imports: [
@@ -83,6 +84,7 @@ import { RunnerProxyAgents } from './runner-proxy-agents'
     BoxReadinessInterceptor,
     RunnerProxyAgents,
     BoxliteWsProxyService,
+    HostForStatService,
     CommerceBoxLimitService,
     CiConnectService,
     CiSettingsService,
