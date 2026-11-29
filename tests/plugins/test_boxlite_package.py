@@ -21,7 +21,7 @@ def commit_claude_fixture(repo, *extra_files):
     repository = ['git', '-C', str(repo)]
     subprocess.run([*repository, 'init', '--quiet'], check=True)
     sources = package.SHARED_SOURCE | package.CLAUDE_SOURCE | set(extra_files)
-    paths = [f'plugins/boxlite-claude/{name}' for name in sorted(sources)]
+    paths = [f'plugins/boxlite/{name}' for name in sorted(sources)]
     subprocess.run([*repository, 'add', '--force', '--', *paths], check=True)
     subprocess.run([*repository, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
                     '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false',
@@ -34,8 +34,8 @@ class PackageTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / 'plugin'
-        self.claude = self.root.with_name('boxlite-claude')
-        shutil.copytree(package.PLUGIN.with_name('boxlite-claude'), self.claude)
+        self.claude = self.root.with_name('boxlite')
+        shutil.copytree(package.PLUGIN.with_name('boxlite'), self.claude)
         for source in package.package_files(package.PLUGIN):
             target = self.root / source.relative_to(package.PLUGIN)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -65,7 +65,7 @@ class PackageTests(unittest.TestCase):
         self.assertTrue((target / 'plugin.json').exists())
         claude_catalog = json.loads((output / 'boxlite-marketplace/.claude-plugin/marketplace.json').read_text())
         claude_target = output / 'boxlite-marketplace' / claude_catalog['plugins'][0]['source']
-        self.assertEqual(claude_target.name, "boxlite-claude")
+        self.assertEqual(claude_target.name, "boxlite")
         self.assertFalse((claude_target / "plugin.json").exists())
         self.assertTrue((claude_target / '.claude-plugin/plugin.json').exists())
         self.assertEqual(archive.read_bytes(), package.build(output, self.root).read_bytes())
@@ -89,7 +89,7 @@ class PackageTests(unittest.TestCase):
         plugin = marketplace / catalog['plugins'][0]['source']
         guide = (plugin / 'skills/boxlite-setup/references/cloud-auth.md').read_text()
         self.assertNotIn('BOXLITE_API_KEY', guide)
-        codex = marketplace / 'plugins/boxlite'
+        codex = marketplace / 'plugins/boxlite-codex'
         for name in ('skills/boxlite-setup/references/cloud-auth.md', 'skills/boxlite/references/cloud.md'):
             self.assertEqual((codex / name).read_bytes(), (plugin / name).read_bytes())
         config = json.loads((plugin / '.claude-plugin/plugin.json').read_text())
@@ -105,7 +105,7 @@ class PackageTests(unittest.TestCase):
 
     def test_check_compares_claude_inventory_with_committed_files(self):
         repo = Path(self.temp.name) / 'checkout'
-        claude = repo / 'plugins/boxlite-claude'
+        claude = repo / 'plugins/boxlite'
         shutil.copytree(self.claude, claude)
         shutil.copytree(self.root, repo / 'plugins/boxlite-codex')
         script = repo / 'scripts/plugins/boxlite.py'
@@ -198,7 +198,7 @@ class PackageTests(unittest.TestCase):
             zipped.extractall(extracted)
         catalog = json.loads((extracted / '.claude-plugin/marketplace.json').read_text())
         self.assertTrue(package.validate_claude(extracted / catalog['plugins'][0]['source'],
-                                               extracted / 'plugins/boxlite'))
+                                               extracted / 'plugins/boxlite-codex'))
 
     def test_inventory_rejects_undeclared_and_missing_resources(self):
         unknown = self.root / 'unexpected.txt'
@@ -265,7 +265,7 @@ class PackageTests(unittest.TestCase):
         for path in stale:
             self.assertFalse(path.exists(), str(path))
         self.assertTrue((marketplace / '.agents/plugins/marketplace.json').exists())
-        self.assertTrue((marketplace / 'plugins/boxlite/plugin.json').exists())
+        self.assertTrue((marketplace / 'plugins/boxlite-codex/plugin.json').exists())
         self.assertEqual(original, rebuilt.read_bytes())
 
     def test_rejects_private_deployment_state(self):
@@ -330,7 +330,7 @@ class PackageTests(unittest.TestCase):
         """Select the same interpreter across real and recursive plugin recipes."""
         root = Path(self.temp.name) / 'make-python'
         shutil.copytree(self.root, root / 'plugins/boxlite-codex')
-        shutil.copytree(self.claude, root / 'plugins/boxlite-claude')
+        shutil.copytree(self.claude, root / 'plugins/boxlite')
         commit_claude_fixture(root)
         (root / 'scripts/plugins').mkdir(parents=True)
         shutil.copyfile(REPO / 'scripts/plugins/boxlite.py', root / 'scripts/plugins/boxlite.py')
@@ -389,7 +389,7 @@ class PackageTests(unittest.TestCase):
         """Reach both CLI boundaries with real packaging, stopping on source failure."""
         root = Path(self.temp.name) / 'make-claude'
         shutil.copytree(self.root, root / 'plugins/boxlite-codex')
-        shutil.copytree(self.claude, root / 'plugins/boxlite-claude')
+        shutil.copytree(self.claude, root / 'plugins/boxlite')
         commit_claude_fixture(root)
         (root / 'scripts/plugins').mkdir(parents=True)
         shutil.copyfile(REPO / 'scripts/plugins/boxlite.py', root / 'scripts/plugins/boxlite.py')
@@ -407,7 +407,7 @@ class PackageTests(unittest.TestCase):
         executable.write_text(
             '#!/bin/sh\n'
             f'printf \'%s\\n\' "$*" >> {shlex.quote(str(log))}\n'
-            'if [ "$4" = "plugins/boxlite-claude" ]; then\n'
+            'if [ "$4" = "plugins/boxlite" ]; then\n'
             '    exit "$CLAUDE_TEST_SOURCE_STATUS"\n'
             'fi\nexit 0\n')
         executable.chmod(0o755)
@@ -416,7 +416,7 @@ class PackageTests(unittest.TestCase):
                     'PLUGIN_COVERAGE_PYTHON'):
             environment.pop(key, None)
         environment['PATH'] = str(root) + os.pathsep + environment.get('PATH', '')
-        expected = ['plugin validate --strict plugins/boxlite-claude',
+        expected = ['plugin validate --strict plugins/boxlite',
                     'plugin validate --strict target/plugins/boxlite-marketplace']
         for source_status in (0, 7):
             with self.subTest(source_status=source_status):
@@ -438,7 +438,7 @@ class PackageTests(unittest.TestCase):
         """Run real Make recipes despite target-name collisions in the filesystem."""
         root = Path(self.temp.name) / 'make-work'
         shutil.copytree(self.root, root / 'plugins/boxlite-codex')
-        shutil.copytree(self.claude, root / 'plugins/boxlite-claude')
+        shutil.copytree(self.claude, root / 'plugins/boxlite')
         commit_claude_fixture(root)
         (root / 'scripts/plugins').mkdir(parents=True)
         shutil.copyfile(REPO / 'scripts/plugins/boxlite.py', root / 'scripts/plugins/boxlite.py')

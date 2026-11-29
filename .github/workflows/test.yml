@@ -72,7 +72,7 @@ on:
       - 'codecov.yml'
       - '!**/*.md'
       - 'plugins/boxlite-codex/**'
-      - 'plugins/boxlite-claude/**'
+      - 'plugins/boxlite/**'
       - '.agents/plugins/marketplace.json'
       - 'scripts/plugins/**'
       - 'tests/plugins/**'
@@ -301,7 +301,7 @@ jobs:
             plugins:
               - '.agents/plugins/marketplace.json'
               - 'plugins/boxlite-codex/**'
-              - 'plugins/boxlite-claude/**'
+              - 'plugins/boxlite/**'
               - 'scripts/plugins/**'
               - 'tests/plugins/**'
               - 'Makefile'

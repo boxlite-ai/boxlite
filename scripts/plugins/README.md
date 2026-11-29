@@ -1,7 +1,7 @@
 # BoxLite plugin distribution and review
 
 The plugin offers Cloud OAuth and Cloud API key over one hosted MCP service, plus an independent local runtime.
-Its design is [issue #2535](https://github.com/boxlite-ai/boxlite/issues/2535); user instructions live in [the plugin README](../../plugins/boxlite-claude/README.md).
+Its design is [issue #2535](https://github.com/boxlite-ai/boxlite/issues/2535); user instructions live in [the plugin README](../../plugins/boxlite/README.md).
 
 ## Build and validate
 
@@ -26,7 +26,7 @@ They do not prove host OAuth login, a running VM, or directory approval.
 Archive names follow the synchronized manifest version.
 The packager uses an exact inventory, fixed ZIP metadata and ordering, and excludes private state and caches.
 
-Claude Directory reads `plugins/boxlite-claude` at the published Git ref.
+Claude Directory reads `plugins/boxlite` at the published Git ref.
 Run the package checks from a Git checkout of the candidate commit.
 
 Each packaging command compares that commit's Claude file list against the allowlist before staging files.
@@ -36,9 +36,9 @@ Claude bundles OAuth at `https://api.boxlite.ai/mcp` for interactive sign-in.
 The optional API-key connection uses `https://api.boxlite.ai/mcp?connection=api-key` so Claude can distinguish the two connections.
 Only the API-key connection sends the sensitive `userConfig.api_key` value in its Authorization header.
 
-See the [Claude setup skill](../../plugins/boxlite-claude/skills/boxlite-setup/SKILL.md#cloud-api-key) for configuration and switching.
+See the [Claude setup skill](../../plugins/boxlite/skills/boxlite-setup/SKILL.md#cloud-api-key) for configuration and switching.
 
-The release build assembles the Codex ZIP from `plugins/boxlite-codex` and shared files in `plugins/boxlite-claude`. Edit cloud operations and authentication checks once in the Claude source. Each host's setup skill supplies its own connection names and credential configuration.
+The release build assembles the Codex ZIP from `plugins/boxlite-codex` and shared files in `plugins/boxlite`. Edit cloud operations and authentication checks once in the Claude source. Each host's setup skill supplies its own connection names and credential configuration.
 
 Only the Codex submission ZIP is uploaded by Actions. The marketplace and archive checksums are optional local outputs. Run `make plugin:boxlite:dist` to generate the local marketplace at `target/plugins/boxlite-marketplace`.
 
@@ -152,7 +152,7 @@ The Codex helper and the current Claude session’s BoxLite tools supply the tra
 
 The helper handles archive base64 inside the program and prints completion metadata. It adds no checksum or upload readback.
 
-The [design](https://github.com/boxlite-ai/boxlite/issues/2928) and [usage contract](../../plugins/boxlite-claude/skills/boxlite/references/cloud.md#files) describe both host adapters.
+The [design](https://github.com/boxlite-ai/boxlite/issues/2928) and [usage contract](../../plugins/boxlite/skills/boxlite/references/cloud.md#files) describe both host adapters.
 `make test:unit:plugins` exercises local filesystem and host subprocess boundaries; its peers are fixtures.
 Native-host and deployed-server acceptance are separate from those tests.
 
@@ -190,7 +190,7 @@ Image downloads use the selected registry; no cloud account or API credential is
 Run each Codex review prompt in a fresh conversation with the review workspace's OAuth connection.
 The list case is read-only. Each other positive case creates its own Box and uses the returned ID for its operations and cleanup.
 
-Submit the standalone Codex ZIP to OpenAI and the repository path `plugins/boxlite-claude` to Claude Directory.
+Submit the standalone Codex ZIP to OpenAI and the repository path `plugins/boxlite` to Claude Directory.
 Keep reviewer credentials in each portal's private access fields; do not include credentials, private organization IDs, or raw host transcripts in the ZIP.
 
 OpenAI's portal currently supports OAuth connection setup, not API-key onboarding; native hosts configure API keys separately.

@@ -133,7 +133,7 @@ def validate_payload(root):
 def validate_claude_commit():
     """Check the Git tree Claude Directory receives, including worktree cache paths."""
     tree = subprocess.check_output(
-        ['git', 'ls-tree', '-rz', '--name-only', 'HEAD:plugins/boxlite-claude'], cwd=REPO)
+        ['git', 'ls-tree', '-rz', '--name-only', 'HEAD:plugins/boxlite'], cwd=REPO)
     committed = {os.fsdecode(name) for name in tree.split(b'\0') if name}
     expected = SHARED_SOURCE | CLAUDE_SOURCE
     if committed != expected:
@@ -160,7 +160,7 @@ def validate_claude(root, portable):
 @contextmanager
 def codex_payload(root):
     """Materialize shared files at their archive paths for host-level validation."""
-    claude = root.with_name('boxlite-claude')
+    claude = root.with_name('boxlite')
     validate_claude(claude, root)
     with tempfile.TemporaryDirectory() as temporary:
         stage = Path(temporary)
@@ -206,16 +206,16 @@ def build(output, root=PLUGIN, *, marketplace_bundle=True):
         marketplace = output / 'boxlite-marketplace'
         if marketplace.exists():
             shutil.rmtree(marketplace)
-        shutil.copytree(stage, marketplace / 'plugins/boxlite')
-    claude = root.with_name('boxlite-claude')
+        shutil.copytree(stage, marketplace / 'plugins/boxlite-codex')
+    claude = root.with_name('boxlite')
     for path in package_files(claude):
-        target = marketplace / 'plugins/boxlite-claude' / path.relative_to(claude)
+        target = marketplace / 'plugins/boxlite' / path.relative_to(claude)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, target)
     catalog = marketplace / '.agents/plugins/marketplace.json'
     catalog.parent.mkdir(parents=True, exist_ok=True)
     catalog.write_text(json.dumps({'name': 'boxlite', 'interface': {'displayName': 'BoxLite'}, 'plugins': [{
-        'name': 'boxlite', 'source': {'source': 'local', 'path': './plugins/boxlite'},
+        'name': 'boxlite', 'source': {'source': 'local', 'path': './plugins/boxlite-codex'},
         'policy': {'installation': 'AVAILABLE', 'authentication': 'ON_USE'}, 'category': 'Developer Tools',
     }]}, indent=2) + '\n')
     claude_catalog = marketplace / '.claude-plugin/marketplace.json'
@@ -223,7 +223,7 @@ def build(output, root=PLUGIN, *, marketplace_bundle=True):
     claude_catalog.write_text(json.dumps({
         'name': 'boxlite', 'description': 'BoxLite cloud MCP and independent local runtime.',
         'owner': {'name': 'BoxLite'}, 'plugins': [{
-            'name': 'boxlite', 'source': './plugins/boxlite-claude',
+            'name': 'boxlite', 'source': './plugins/boxlite',
             'description': load_manifest(root, 'plugin.json')['description'],
         }],
     }, indent=2) + '\n')
