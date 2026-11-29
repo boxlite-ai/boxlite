@@ -2115,6 +2115,20 @@ mod tests {
         let _ = stream.shutdown().await;
     }
 
+    /// Complete the close handshake so unread client pings cannot turn the
+    /// server's final frames into a TCP reset.
+    async fn close_ws(ws: &mut tokio_tungstenite::WebSocketStream<ChainedStream>) {
+        let _ = ws.close(None).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(Ok(frame)) = ws.next().await {
+                if matches!(frame, Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+
     /// Stream wrapper that replays a buffered prefix before delegating to the
     /// underlying TcpStream. Lets us peek at the HTTP request line for
     /// routing while still letting `accept_async` re-parse it.
@@ -2590,7 +2604,7 @@ mod tests {
                 ws.send(Message::Text(r#"{"type":"exit","exit_code":7}"#.into()))
                     .await
                     .unwrap();
-                let _ = ws.close(None).await;
+                close_ws(&mut ws).await;
             })
             .await;
         });
@@ -2660,7 +2674,7 @@ mod tests {
                 Some(status_body),
                 |mut ws, _state| async move {
                     ws.send(Message::Binary(vec![0x01, b'x'])).await.unwrap();
-                    let _ = ws.close(None).await;
+                    close_ws(&mut ws).await;
                 },
             )
             .await;
@@ -2802,7 +2816,7 @@ mod tests {
                     }
                 })
                 .await;
-                let _ = ws.close(None).await;
+                close_ws(&mut ws).await;
             })
             .await;
         });
@@ -2875,7 +2889,7 @@ mod tests {
                 ws.send(Message::Text(r#"{"type":"exit","exit_code":7}"#.into()))
                     .await
                     .unwrap();
-                let _ = ws.close(None).await;
+                close_ws(&mut ws).await;
             })
             .await;
         });
@@ -2943,7 +2957,7 @@ mod tests {
                 ws.send(Message::Text(r#"{"type":"exit","exit_code":0}"#.into()))
                     .await
                     .unwrap();
-                let _ = ws.close(None).await;
+                close_ws(&mut ws).await;
             })
             .await;
         });
@@ -3118,7 +3132,7 @@ mod tests {
                         let _ = ws
                             .send(Message::Text(r#"{"type":"exit","exit_code":0}"#.into()))
                             .await;
-                        let _ = ws.close(None).await;
+                        close_ws(&mut ws).await;
                         return;
                     }
                 }
@@ -3290,7 +3304,7 @@ mod tests {
                             let _ = ws
                                 .send(Message::Text(r#"{"type":"exit","exit_code":0}"#.into()))
                                 .await;
-                            let _ = ws.close(None).await;
+                            close_ws(&mut ws).await;
                             return;
                         }
                         let silent = tokio::time::sleep(silent_for);
@@ -3310,7 +3324,7 @@ mod tests {
                         let _ = ws
                             .send(Message::Text(r#"{"type":"exit","exit_code":0}"#.into()))
                             .await;
-                        let _ = ws.close(None).await;
+                        close_ws(&mut ws).await;
                     })
                 }),
             )
@@ -3448,7 +3462,7 @@ mod tests {
                             let mut ws = tokio_tungstenite::accept_async(chained).await.unwrap();
                             ws.send(Message::Binary(vec![0x01, b'o', b'k'])).await.unwrap();
                             ws.send(Message::Text(r#"{"type":"exit","exit_code":0}"#.into())).await.unwrap();
-                            let _ = ws.close(None).await;
+                            close_ws(&mut ws).await;
                             break;
                         }
                         events.push("status probe".to_string());
@@ -3555,7 +3569,7 @@ mod tests {
                     ws.send(Message::Text(r#"{"type":"exit","exit_code":0}"#.into()))
                         .await
                         .unwrap();
-                    let _ = ws.close(None).await;
+                    close_ws(&mut ws).await;
                     break;
                 }
                 write_status_response(&mut stream, &status_body).await;
@@ -3635,7 +3649,7 @@ mod tests {
                                 ws.send(Message::Text(r#"{"type":"exit","exit_code":5}"#.into()))
                                     .await
                                     .unwrap();
-                                let _ = ws.close(None).await;
+                                close_ws(&mut ws).await;
                             }
                         }
                     })
@@ -3972,7 +3986,7 @@ mod tests {
                 ws.send(Message::Text(r#"{"type":"exit","exit_code":0}"#.into()))
                     .await
                     .unwrap();
-                let _ = ws.close(None).await;
+                close_ws(&mut ws).await;
             })
             .await;
         });
