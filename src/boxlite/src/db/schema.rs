@@ -7,8 +7,9 @@
 //! Each table has queryable columns for efficient filtering + JSON blob for full data.
 
 /// Current schema version.
-pub const SCHEMA_VERSION: i32 = 11;
+pub const SCHEMA_VERSION: i32 = 10;
 
+/// Additive retirement evidence that prior v10 readers can ignore.
 pub const PROTECTED_BOOT_RETIREMENT_TABLE: &str = r#"
 CREATE TABLE IF NOT EXISTS protected_boot_retirement (
     box_id TEXT PRIMARY KEY NOT NULL,
@@ -159,13 +160,12 @@ CREATE TABLE IF NOT EXISTS snapshot (
 CREATE INDEX IF NOT EXISTS idx_snapshot_box ON snapshot(box_id);
 "#;
 
-/// Get all schema creation statements.
-pub fn all_schemas() -> Vec<&'static str> {
+/// Get the creation statements covered by the core schema version.
+pub fn core_schemas() -> Vec<&'static str> {
     vec![
         SCHEMA_VERSION_TABLE,
         BOX_CONFIG_TABLE,
         BOX_STATE_TABLE,
-        PROTECTED_BOOT_RETIREMENT_TABLE,
         ALIVE_TABLE,
         IMAGE_INDEX_TABLE,
         BASE_DISK_TABLE,
