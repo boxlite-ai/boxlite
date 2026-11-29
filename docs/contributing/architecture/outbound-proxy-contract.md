@@ -466,6 +466,15 @@ The Registry integration pins the exact registration revision to the Box, assign
 
 Once known, the epoch also has to match readback or retirement evidence. An exact retirement receipt can omit the epoch when Runtime retired the attempt before allocation. Any uncertain result keeps the pending reference in place.
 
+The Runner keeps SQLite's core schema at v10. On database open it ensures the
+retirement receipt table and index exist in the same `boxlite.db`. Box deletion
+and its receipt commit together, so exact cleanup evidence can be replayed after
+reopening the database.
+
+A prior v10 Runner can reopen the same database during binary rollback. A
+database stamped v11 by an earlier build requires a separate verified recovery
+before the v10 Runner can reopen it.
+
 On a disposable Linux KVM host, add loopback aliases `11.23.0.1` through `11.23.0.5` as `/32` addresses. Set `BOXLITE_TEST_PROTECTED_BOOT_TLS` to the directory containing `host.pem` and `host.key`. Trust the certificate issuer on the host and include `cloudflare-dns.com`, `protected.test`, and the IP SAN `127.0.0.1` in the fixture certificate.
 
 Run `make test:integration:runner FILTER=TestIntegrationProtectedBootTCPPaths`. The fixture proxy forwards the pinned DoH CONNECT to the local fixture resolver.
