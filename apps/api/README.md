@@ -729,6 +729,50 @@ seconds, the four 30-second waits `ensureReady` can make before the runner
 answers. On expiry the client receives `504 Gateway Timeout` and both
 connections close; the deadline ends as soon as the runner answers.
 
+## Box create load simulation
+
+`POST /api/v1/boxes/create-simulate` and its organization-prefix alias accept the
+same body and require the same Box/volume permissions as REST creation, plus an
+optional `emtpy_exec` boolean. The internal routes are excluded from OpenAPI and
+generated clients.
+
+`emtpy_exec` defaults to `false`. In that mode the API reads the current
+organization policy, region, Commerce limits, image admission/resolution, requested
+volumes and Filestore placement, the warm-pool skip flag, and available runners. It
+skips warm-pool candidate claims and their queries, checkpoint admission, quota
+locking, cold-pull accounting, Secret transfer, Box/Job persistence, lifecycle
+events, mutation auditing, organization activity, and runner readiness waits. No
+create operation is sent to a runner.
+
+Billing, organization nested-virtualization, and Region reads use the same caches
+and singleflight paths as real creation. Billing cache misses backfill the existing
+Redis entries, and both Billing resolvers share an organization-plan response within
+one simulation request. These cache writes do not modify Box or other business
+state. Outer authentication caches and request rate limiting retain their normal
+behavior.
+
+Set `emtpy_exec: true` in the POST body to measure the request-handling baseline.
+The handler then skips the simulation service and Commerce resolvers after normal
+authentication, authorization, and DTO validation. Responses contain the selected
+mode, handler latency in whole microseconds, and the instance address:
+
+```json
+{ "emtpy_exec": true, "latency_us": 123, "host_for_stat": "203.0.113.10" }
+```
+
+The public egress or instance-metadata address is cached once per process. Failed
+lookups fall back to a non-internal local IPv4 address. Latency includes the first
+address lookup when it occurs during a request. Both modes record
+`box_create_simulate_http_duration`; full simulation also records
+`box_service_create_simulate_duration` and the existing child stage timings.
+
+Run the read/write boundary, real HTTP route, and trace checks with:
+
+```bash
+make test:apps:api \
+  TEST_FILES='box-create-simulate|host-for-stat|boxlite-rest-routing|api-timing-traces'
+```
+
 ## Box startup timeouts
 
 REST creation persists the Box before waiting up to 30 seconds for `STARTED`.

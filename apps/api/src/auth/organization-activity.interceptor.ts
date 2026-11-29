@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { CallHandler, ExecutionContext, Injectable, Logger, NestInterceptor } from '@nestjs/common'
+import { CallHandler, ExecutionContext, Injectable, Logger, NestInterceptor, SetMetadata } from '@nestjs/common'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
 import { Request } from 'express'
@@ -19,6 +19,9 @@ type RequestWithUser = Request & {
 
 // Longer than an hour, so a key outlives the hour it names.
 const DEDUPLICATION_SECONDS = 2 * 60 * 60
+const SKIP_ORGANIZATION_ACTIVITY_KEY = 'organization-activity:skip'
+
+export const SkipOrganizationActivity = () => SetMetadata(SKIP_ORGANIZATION_ACTIVITY_KEY, true)
 
 /**
  * Records `org.active` the first time each UTC hour that a member makes a request
@@ -36,7 +39,10 @@ export class OrganizationActivityInterceptor implements NestInterceptor {
   constructor(@InjectRedis() private readonly redis: Redis) {}
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
-    if (context.getType() === 'http') {
+    const skipped =
+      Reflect.getMetadata(SKIP_ORGANIZATION_ACTIVITY_KEY, context.getHandler()) === true ||
+      Reflect.getMetadata(SKIP_ORGANIZATION_ACTIVITY_KEY, context.getClass()) === true
+    if (context.getType() === 'http' && !skipped) {
       const request = context.switchToHttp().getRequest<RequestWithUser>()
       void this.record(request)
     }

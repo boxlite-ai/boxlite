@@ -21,6 +21,7 @@ import { BoxService } from '../box/services/box.service'
 import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
 import { CheckpointRecoverService } from '../box/services/checkpoint-recover.service'
 import { BoxliteBoxController } from './boxlite-box.controller'
+import { HostForStatService } from './host-for-stat.service'
 import { BoxliteDomainController } from './boxlite-domain.controller'
 import { DomainService } from '../box/services/domain.service'
 import { BoxliteConfigController } from './boxlite-config.controller'
@@ -241,6 +242,7 @@ describe('BoxLite REST routing', () => {
     expect(await legacy.json()).toEqual({ boxes: [] })
   })
 
+<<<<<<< HEAD
   it.each(['/api/v1/boxes/aB3cD4eF5gH6/usage', '/api/v1/default/boxes/aB3cD4eF5gH6/usage'])(
     'GET %s reads the usage for the authenticated organization',
     async (path) => {
@@ -248,6 +250,38 @@ describe('BoxLite REST routing', () => {
       const response = await get(path)
       expect(response.status).toBe(200)
       expect(await response.json()).toEqual(['aB3cD4eF5gH6', 'org-123'])
+=======
+  it.each(['/api/v1/boxes/create-simulate', '/api/v1/default/boxes/create-simulate'])(
+    'POST %s runs simulation without creating a Box',
+    async (path) => {
+      const simulateCreate = jest.fn().mockResolvedValue(undefined)
+      const resolveMaxCreatedBoxes = jest.fn().mockResolvedValue(undefined)
+      await startApp(
+        [BoxliteBoxController],
+        [
+          { provide: BoxService, useValue: { simulateCreate, create: jest.fn() } },
+          { provide: BoxStateWaiterService, useValue: { waitForStarted: jest.fn() } },
+          { provide: CommerceBoxLimitService, useValue: { resolveMaxCreatedBoxes } },
+          { provide: CheckpointRecoverService, useValue: { createBox: jest.fn() } },
+          { provide: HostForStatService, useValue: { get: jest.fn().mockResolvedValue('203.0.113.10') } },
+        ],
+      )
+      const address = app.getHttpServer().address() as AddressInfo
+
+      const response = await fetch(`http://127.0.0.1:${address.port}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ image: 'base', emtpy_exec: false }),
+      })
+
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({
+        emtpy_exec: false,
+        latency_us: expect.any(Number),
+        host_for_stat: expect.any(String),
+      })
+      expect(simulateCreate).toHaveBeenCalledWith(expect.objectContaining({ image: 'base' }), { id: 'org-123' })
+>>>>>>> 270b1b8e3 (feat(api): add read-only create simulation endpoint)
     },
   )
 
