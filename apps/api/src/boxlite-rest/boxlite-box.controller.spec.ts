@@ -62,6 +62,7 @@ describe('BoxliteBoxController request validation', () => {
     ['a sandbox security object', { advanced: { security: { jailer_enabled: false } } }],
     ['privileged mode', { privileged: true }],
     ['an unrecognised field', { totally_made_up: 1 }],
+    ['the simulation-only switch on real creation', { emtpy_exec: true }],
   ])('rejects %s', async (_label, extra) => {
     await expect(pipe!.transform({ image: 'alpine:latest', ...extra }, meta)).rejects.toThrow()
   })
@@ -93,6 +94,15 @@ describe('BoxliteBoxController request validation', () => {
   // (openapi/box.openapi.yaml), so a client may send it explicitly even though
   // no in-repo one does — rest/types.rs sends tty via then_some(true), which
   // omits the key entirely when it is false.
+  it('accepts a boolean emtpy_exec only on the simulation route', async () => {
+    const parameterTypes = Reflect.getMetadata('design:paramtypes', BoxliteBoxController.prototype, 'createSimulate')
+    const simulationMeta = { type: 'body' as const, metatype: parameterTypes[1] }
+    const dto = await pipe!.transform({ image: 'base', emtpy_exec: true }, simulationMeta)
+
+    expect(dto.emtpy_exec).toBe(true)
+    await expect(pipe!.transform({ image: 'base', emtpy_exec: 'true' }, simulationMeta)).rejects.toThrow()
+  })
+
   it('accepts tty: false as a no-op', async () => {
     const dto: CreateBoxDto = await pipe!.transform({ image: 'alpine:latest', tty: false }, meta)
 

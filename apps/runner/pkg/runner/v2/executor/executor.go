@@ -115,10 +115,13 @@ func (e *Executor) Recover(ctx context.Context, job *apiclient.Job) {
 	e.Execute(context.WithValue(ctx, startupRecoveryKey{}, true), job)
 }
 
-// Execute processes a job and updates its status.
-
-		jobcache:          newJobCache(defaultJobCacheTTL, defaultJobCacheCapacity, time.Now),
-	}, nil
+func (e *Executor) directJobCache() *jobCache {
+	e.operationMu.Lock()
+	defer e.operationMu.Unlock()
+	if e.jobcache == nil {
+		e.jobcache = newJobCache(defaultJobCacheTTL, defaultJobCacheCapacity, time.Now)
+	}
+	return e.jobcache
 }
 
 func (e *Executor) directJobCache() *jobCache {

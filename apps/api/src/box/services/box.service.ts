@@ -324,6 +324,57 @@ export class BoxService {
     )
   }
 
+  @WithInstrumentation('box.service_create_simulate')
+  async simulateCreate(createBoxDto: CreateBoxDto, organization: Organization): Promise<void> {
+    const nestedVirtualizationEnabled = await this.organizationService.isNestedVirtualizationEnabled(organization.id)
+    organization = Object.assign(Object.create(Object.getPrototypeOf(organization)) as Organization, organization, {
+      nestedVirtualizationEnabled,
+    })
+    validateSecrets(createBoxDto.secrets)
+    const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
+    if (hasDisabledOutboundRules(outboundEnabled ? 'enabled' : 'disabled', createBoxDto.outboundAllowNet)) {
+      throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
+    }
+    const region = await this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
+    const boxClass = this.getValidatedOrDefaultClass(createBoxDto.class)
+    const cpu = createBoxDto.cpu ?? DEFAULT_BOX_CPU
+    const mem = createBoxDto.memory ?? DEFAULT_BOX_MEM
+    const disk = createBoxDto.disk ?? DEFAULT_BOX_DISK
+    requestedMemoryMib(mem)
+    const limits = await this.organizationBoxLimits.resolve(organization)
+    assertWithinPerBoxLimits(cpu, mem, disk, limits)
+    this.organizationService.assertOrganizationIsNotSuspended(organization)
+    await this.imageAdmissionService.assert(organization, createBoxDto.image)
+    const resolvedImage = await this.imageResolverService.resolve(organization, createBoxDto.image)
+
+    if (createBoxDto.volumes?.length) {
+      const volumes = await this.volumeService.validateVolumes(
+        organization.id,
+        createBoxDto.volumes.map((volume) => volume.volumeId),
+      )
+      for (const requested of createBoxDto.volumes) {
+        const volume = volumes.get(requested.volumeId)
+        if (!volume) throw new BadRequestError(`Volume '${requested.volumeId}' could not be resolved`)
+        if (isFilestoreVolume(volume)) await this.filestoreInstanceResolver.resolve(volume.instance, 'configured')
+      }
+      this.resolveVolumes(createBoxDto.volumes)
+    } else if (resolvedImage.ref && !requiresFreshBox(createBoxDto, organization, resolvedImage)) {
+      await this.redis.exists(`warm-pool:skip:${resolvedImage.ref}`)
+    }
+
+    if (createBoxDto.outboundAllowNet !== undefined) this.resolveOutboundAllowNet(createBoxDto.outboundAllowNet)
+    this.resolveLifecyclePolicy({
+      autoStop: createBoxDto.autoStop,
+      autoDelete: createBoxDto.autoDelete,
+      autoResume: createBoxDto.autoResume,
+    })
+
+    const runnerParams: GetRunnerParams = { regions: [region.id], boxClass }
+    await this.runnerService.getRandomAvailableRunner(
+      createBoxDto.privileged ? { ...runnerParams, requiresPrivileged: true } : runnerParams,
+    )
+  }
+
   @WithInstrumentation('box.service_create')
   async create(
     createBoxDto: CreateBoxDto,
