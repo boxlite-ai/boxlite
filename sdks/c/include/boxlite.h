@@ -366,7 +366,8 @@ typedef struct ExecutionHandle CExecutionHandle;
 // C-compatible command descriptor with all BoxCommand options.
 //
 // All string fields are nullable — NULL means "use default".
-// `timeout_secs` of 0.0 means no timeout.
+// `timeout_secs` of 0.0 means no timeout for streaming exec (`boxlite_box_exec`),
+// or the default 30.0s timeout for sync exec (`boxlite_box_exec_sync` / `boxlite_simple_exec_sync`).
 typedef struct BoxliteCommand {
   // Command to execute (required, must not be NULL).
   const char *command;
@@ -382,7 +383,7 @@ typedef struct BoxliteCommand {
   const char *workdir;
   // User spec (e.g., "nobody", "1000:1000"). NULL = container default.
   const char *user;
-  // Timeout in seconds. 0.0 = no timeout.
+  // Timeout in seconds (0.0 = no timeout for streaming exec; default 30.0s for sync exec).
   double timeout_secs;
   // Enable TTY mode for interactive programs.
   int tty;
