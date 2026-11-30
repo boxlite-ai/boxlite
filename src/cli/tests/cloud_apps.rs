@@ -22,14 +22,14 @@ fn cloud_app_reports_the_installed_boxlite_version() {
         .args(["app", "--version"])
         .assert()
         .success()
-        .stdout(format!("{version}\n"));
+        .stdout(format!("boxlite app {version}\n"));
 }
 
 #[test]
 fn cloud_app_help_and_reference_work_without_a_context() {
     let dir = tempdir().unwrap();
     for (args, expected) in [
-        (vec!["--help"], "Usage: boxlite app [options]"),
+        (vec!["--help"], "Usage: boxlite app [OPTIONS]"),
         (vec!["db", "proxy", "--help"], "Usage: boxlite app db proxy"),
         (vec!["docs", "reference", "deploy"], "boxlite app deploy"),
     ] {
@@ -57,7 +57,24 @@ fn cloud_app_preserves_a_leading_option_terminator() {
         .args(["app", "--", "--version"])
         .assert()
         .code(1)
-        .stderr(contains("unknown command '--version'"));
+        .stderr(contains("unrecognized subcommand '--version'"));
+}
+
+#[test]
+fn app_parse_errors_use_the_json_error_contract() {
+    let result = cli()
+        .args(["app", "--json", "does-not-exist"])
+        .assert()
+        .code(1)
+        .stdout("");
+    let body: Value = serde_json::from_slice(&result.get_output().stderr).unwrap();
+    assert_eq!(body["error"]["code"], "usage");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("does-not-exist")
+    );
 }
 
 #[test]

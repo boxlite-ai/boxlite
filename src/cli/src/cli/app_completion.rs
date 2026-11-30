@@ -1,60 +1,6 @@
-//! Shell completion for the command tree published with the App engine.
+//! Fish completions for nested hosted App commands.
 
 use std::io;
-
-#[derive(serde::Deserialize)]
-struct AppCommand<'a> {
-    name: &'a str,
-    about: String,
-    aliases: Vec<&'a str>,
-    options: Vec<AppOption<'a>>,
-    commands: Vec<AppCommand<'a>>,
-}
-
-#[derive(serde::Deserialize)]
-struct AppOption<'a> {
-    long: &'a str,
-    short: Option<char>,
-    value: bool,
-    help: String,
-}
-
-impl AppCommand<'static> {
-    fn into_clap(self, app_root: bool) -> clap::Command {
-        let options = self.options.into_iter().map(|o| {
-            let action = if o.value {
-                clap::ArgAction::Set
-            } else {
-                clap::ArgAction::SetTrue
-            };
-            clap::Arg::new(o.long)
-                .long(o.long)
-                .short(o.short)
-                .help(o.help)
-                .action(action)
-                .global(app_root && o.long != "version")
-        });
-        clap::Command::new(self.name)
-            .about(self.about)
-            .visible_aliases(self.aliases)
-            .args(options)
-            .subcommands(self.commands.into_iter().map(|cmd| cmd.into_clap(false)))
-    }
-}
-
-/// Complete the public Commander tree without invoking Node from the shell.
-pub(super) fn command(native: clap::Command) -> clap::Command {
-    let app: AppCommand<'static> =
-        serde_json::from_str(include_str!("../../assets/app-completion.json"))
-            .expect("generated Cloud App command definitions");
-    app.into_clap(true).args(
-        native
-            .get_arguments()
-            .filter(|a| a.get_id() != "args")
-            .cloned()
-            .map(|a| a.global(false)),
-    )
-}
 
 // clap_complete's Fish generator stops at two subcommands. App groups such
 // as "db migration new" need the full path, including option values before it.

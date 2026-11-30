@@ -137,17 +137,13 @@ fn completion_invalid_shell_fails() {
 }
 
 #[rstest]
-#[case("bash", "boxlite__subcmd__app__subcmd__db__subcmd__rows)", "--search")]
+#[case("bash", "boxlite__subcmd__app__subcmd__vars__subcmd__set)", "--secret")]
 #[case(
     "zsh",
-    "boxlite app db rows commands",
-    "--search=[match text anywhere in a row"
+    "boxlite app vars set commands",
+    "--secret[Read a new App secret from stdin"
 )]
-#[case(
-    "fish",
-    "leaf app db rows' -l search",
-    "group app db migration' -f -a new"
-)]
+#[case("fish", "leaf app vars set' -l secret", "group app vars' -f -a set")]
 fn completion_includes_cloud_app_tree(
     #[case] shell: &str,
     #[case] nested: &str,

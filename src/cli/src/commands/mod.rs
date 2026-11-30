@@ -1,6 +1,5 @@
 pub mod agent;
-pub(crate) mod app_connection;
-pub(crate) mod app_engine;
+pub mod app;
 pub mod attach;
 pub mod auth;
 pub mod checkpoint;

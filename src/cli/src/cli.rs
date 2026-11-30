@@ -539,39 +539,41 @@ fn apply_command_scopes(
                     .expect("scoped argument must be a declared global option");
                 argument.global(option.propagates_value())
             });
-        apply_command_scopes(subcommand.args(scoped_args), scope.children, global_args)
+        let subcommand = subcommand.args(scoped_args);
+        if scope.name == "app" {
+            // All hosted App commands share one platform context.
+            subcommand
+        } else {
+            apply_command_scopes(subcommand, scope.children, global_args)
+        }
     })
 }
 
 /// Parse through [`command`] so the runtime parser and rendered help use the
 /// same command-capability policy.
 pub fn parse() -> Cli {
-    let argv: Vec<_> = std::env::args_os().collect();
-    // Clap owns the platform tree. The bundled App parser owns leaf help.
-    if let Some(i) = argv
-        .windows(2)
-        .position(|w| w[0] == "help" && w[1] == "app")
-    {
-        let prefix = argv[..i].iter().cloned().chain([OsString::from("app")]);
-        if let Ok(mut cli) = try_parse_from(prefix)
-            && let Commands::App { args } = &mut cli.command
-            && args.is_empty()
+    let args: Vec<_> = std::env::args_os().collect();
+    try_parse_from(&args).unwrap_or_else(|error| {
+        if error.use_stderr()
+            && error
+                .get(clap::error::ContextKind::Usage)
+                .is_some_and(|usage| usage.to_string().contains("Usage: boxlite app "))
         {
-            args.extend_from_slice(&argv[i + 2..]);
-            args.push("--help".into());
-            return cli;
+            let diagnostic = error.to_string();
+            if args.iter().any(|arg| arg == "--json") {
+                let message = diagnostic.lines().next().unwrap_or("invalid App command");
+                let body = serde_json::json!({"error": {
+                    "code": "usage", "message": message.trim_start_matches("error: "),
+                    "next": "see boxlite app --help"
+                }});
+                eprintln!("{body}");
+            } else {
+                eprint!("{diagnostic}");
+            }
+            std::process::exit(1);
         }
-    }
-    let mut cli = try_parse_from(&argv).unwrap_or_else(|error| error.exit());
-    if let Commands::App { args } = &mut cli.command {
-        // Clap consumes an option terminator immediately before a trailing
-        // positional. Forward it so Commander can recognize literal operands.
-        let start = argv.len() - args.len();
-        if start > 0 && argv[start - 1] == "--" {
-            args.insert(0, "--".into());
-        }
-    }
-    cli
+        error.exit()
+    })
 }
 
 pub(crate) fn try_parse_from<I, T>(args: I) -> Result<Cli, clap::Error>
@@ -739,6 +741,9 @@ fn command_scope(path: &[&str]) -> Option<&'static CommandScope> {
     let mut selected = None;
     for name in path {
         let scope = scopes.iter().find(|scope| scope.name == *name)?;
+        if scope.name == "app" {
+            return Some(scope);
+        }
         selected = Some(scope);
         scopes = scope.children;
     }
@@ -797,15 +802,8 @@ fn normalize_empty_urls(cli: &mut Cli) {
 #[non_exhaustive]
 pub enum Commands {
     /// Deploy and operate hosted Apps. Use `boxlite app --help` for commands.
-    #[command(disable_help_flag = true)]
-    App {
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "ARG"
-        )]
-        args: Vec<OsString>,
-    },
+    #[command(version, display_name = "boxlite app")]
+    App(crate::commands::app::AppArgs),
     /// Connect GitHub Actions to BoxLite.
     Ci(crate::commands::ci::CiArgs),
     /// Manage the current local or remote target.
@@ -994,7 +992,6 @@ fn completion_command() -> Command {
     // help, and scoped globals already share `command()`; this final projection
     // removes only experimental arguments from completion discovery.
     command()
-        .mut_subcommand("app", app_completion::command)
         .mut_subcommand("run", without_hidden_arguments)
         .mut_subcommand("create", without_hidden_arguments)
 }

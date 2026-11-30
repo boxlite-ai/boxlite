@@ -1,0 +1,196 @@
+//! HTTP requests scoped to the active platform organization.
+use anyhow::{Context as _, Result, bail};
+use boxlite::BoxliteRuntime;
+use reqwest::{Client, Method, RequestBuilder, Response};
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::Value;
+use url::Url;
+
+use super::{Link, detailed_failure, failure};
+use crate::{
+    cli::GlobalFlags,
+    commands::auth::oidc,
+    credentials::{AuthMethod, EMBEDDED_CONTEXT},
+};
+
+pub struct Api {
+    pub base: Url,
+    pub token: SecretString,
+    http: Client,
+}
+
+impl Api {
+    pub async fn connect(global: &GlobalFlags, link: Option<&Link>) -> Result<Self> {
+        let selected = global.selected_context.as_ref();
+        let profile = selected.and_then(|s| s.profile.clone());
+        if selected.is_some_and(|s| s.name == EMBEDDED_CONTEXT) && profile.is_none() {
+            bail!("the embedded context has no App Hosting endpoint");
+        }
+        let env_key = std::env::var("BOXLITE_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty());
+        let explicit_url = std::env::var("BOXLITE_API_URL")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let linked_url = link.map(|l| l.api_url.as_str()).filter(|s| !s.is_empty());
+        let missing = || {
+            failure(
+                "unauthenticated",
+                "a platform credential is required",
+                "run `boxlite auth login`",
+            )
+        };
+        let (base, token) = if let Some(mut options) =
+            global.resolve_rest_options(profile.clone(), env_key.clone())
+        {
+            if let Some(mut profile) = profile.filter(|_| env_key.is_none()) {
+                if Url::parse(&profile.url)?.origin() != Url::parse(&options.url)?.origin() {
+                    bail!("the selected endpoint differs from the credential's server");
+                }
+                if profile.auth_method == AuthMethod::Oidc
+                    && oidc::refresh::refresh_needed(&profile)
+                {
+                    oidc::refresh::refresh(&mut profile, &oidc::discovery::http_client()?).await?;
+                    global
+                        .credential_store()
+                        .save_named(&global.resolved_context(), &profile)?;
+                    options.credential = crate::credentials::into_rest_options(profile).credential;
+                }
+            }
+            let token = options
+                .credential
+                .as_ref()
+                .ok_or_else(missing)?
+                .get_token()
+                .await?
+                .token;
+            let mut base = Url::parse(&options.url)?;
+            let org = match options.path_prefix.as_deref().filter(|s| !s.is_empty()) {
+                Some(org) => org.to_owned(),
+                None if global.path_prefix.is_none() => BoxliteRuntime::rest(options)?
+                    .auth()?
+                    .whoami()
+                    .await?
+                    .path_prefix
+                    .context("select an organization with --path-prefix")?,
+                None => bail!("select an organization with --path-prefix"),
+            };
+            Self::append(&mut base, &["v1", &org])?;
+            (base, token)
+        } else {
+            if global.path_prefix.is_some() {
+                bail!("--path-prefix requires a platform endpoint");
+            }
+            let url = explicit_url
+                .as_deref()
+                .or(linked_url)
+                .context("select an organization using boxlite auth login")?;
+            (Url::parse(url)?, env_key.ok_or_else(missing)?)
+        };
+        for target in explicit_url.as_deref().into_iter().chain(linked_url) {
+            let url = Url::parse(target)?;
+            let normalized = |url: &Url| {
+                url.path()
+                    .trim_end_matches('/')
+                    .replacen("/api/v1/", "/v1/", 1)
+            };
+            if url.origin() != base.origin() || normalized(&url) != normalized(&base) {
+                return Err(failure(
+                    "invalid_link",
+                    "the selected organization and project link disagree",
+                    "select the matching context or project",
+                ));
+            }
+        }
+        Ok(Self {
+            base,
+            token: token.into(),
+            http: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+        })
+    }
+
+    fn append(url: &mut Url, segments: &[&str]) -> Result<()> {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("invalid API base URL"))?;
+        path.pop_if_empty();
+        for segment in segments {
+            if segment.is_empty() || *segment == "." || *segment == ".." {
+                bail!("expected a non-empty path segment");
+            }
+            path.push(segment);
+        }
+        Ok(())
+    }
+
+    pub fn request(&self, method: Method, segments: &[&str]) -> Result<RequestBuilder> {
+        let mut url = self.base.clone();
+        Self::append(&mut url, segments)?;
+        Ok(self
+            .http
+            .request(method, url)
+            .bearer_auth(self.token.expose_secret()))
+    }
+}
+
+pub async fn send(builder: RequestBuilder) -> Result<Response> {
+    let retryable = builder
+        .try_clone()
+        .and_then(|b| b.build().ok())
+        .is_some_and(|r| {
+            matches!(
+                *r.method(),
+                Method::GET | Method::HEAD | Method::PUT | Method::DELETE
+            ) || r.headers().contains_key("idempotency-key")
+        });
+    let mut next = builder;
+    for attempt in 0..=3 {
+        let retry = next.try_clone();
+        let response = next.send().await.map_err(|e| {
+            failure(
+                "unavailable",
+                e.without_url().to_string(),
+                "check the connection and retry",
+            )
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        if attempt < 3
+            && let Some(builder) = retry
+            && (status.as_u16() == 429 || (retryable && matches!(status.as_u16(), 502 | 503 | 504)))
+        {
+            let seconds = response
+                .headers()
+                .get("retry-after")
+                .and_then(|s| s.to_str().ok()?.parse::<u64>().ok())
+                .unwrap_or(1)
+                .min(30);
+            tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+            next = builder;
+            continue;
+        }
+        if let Ok(body) = response.json::<Value>().await
+            && body["error"]["code"].is_string()
+        {
+            return Err(detailed_failure(body["error"].clone()));
+        }
+        let code = match status.as_u16() {
+            401 => "unauthenticated",
+            403 => "forbidden",
+            404 => "not_found",
+            429 => "rate_limited",
+            500..=599 => "unavailable",
+            _ => "invalid_request",
+        };
+        return Err(failure(
+            code,
+            format!("platform returned {status}"),
+            "check the App, organization and request",
+        ));
+    }
+    unreachable!()
+}
