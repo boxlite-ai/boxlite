@@ -1,8 +1,0 @@
-{
-  "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "paths": {
-      "@boxlite-ai/cloud-app-shared": ["./dist/shared.mjs"]
-    }
-  }
-}

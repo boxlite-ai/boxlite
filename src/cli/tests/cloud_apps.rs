@@ -18,7 +18,6 @@ fn cloud_app_reports_the_installed_boxlite_version() {
         .success()
         .stdout(format!("boxlite {version}\n"));
     cli()
-        .env("BOXLITE_CLI_VERSION", "0.0.0")
         .args(["app", "--version"])
         .assert()
         .success()

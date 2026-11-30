@@ -105,13 +105,7 @@ skillbox-image:
 	@docker build $(if $(APT_SOURCE),--build-arg APT_SOURCE=$(APT_SOURCE)) -t boxlite-skillbox:latest src/boxlite/resources/images/skillbox/
 	@echo "✅ SkillBox image built: boxlite-skillbox:latest"
 
-PHONY_TARGETS += build\:apps\:cloud-app-supervisor build\:apps\:cloud-app-artifacts generate\:app-engine
-
-src/cli/app/node_modules/.package-lock.json: src/cli/app/package-lock.json src/cli/app/package.json
-	@cd src/cli/app && npm ci
-
-generate\:app-engine: src/cli/app/node_modules/.package-lock.json
-	@cd src/cli/app && BOXLITE_CLI_VERSION=dev npm run build && node scripts/embed.mjs
+PHONY_TARGETS += build\:apps\:cloud-app-supervisor build\:apps\:cloud-app-artifacts
 
 build\:apps\:cloud-app-supervisor:
 	@$(MAKE) -C apps/cloud-app-supervisor build

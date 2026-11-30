@@ -241,7 +241,6 @@ async fn run_process(
     let mut child = command
         .envs(vars)
         .env_remove("BOXLITE_API_KEY")
-        .env_remove("BOXLITE_APP_PLATFORM_CONNECTION")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

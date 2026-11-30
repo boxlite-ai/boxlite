@@ -1030,12 +1030,7 @@ test\:integration\:vmm\:m2\:list test\:integration\:vmm\:m3\:list:
 test\:integration\:vmm\:m2\:run test\:integration\:vmm\:m3\:run:
 	@cargo nextest run $(MATRIX_TEST_ARGS) --no-fail-fast --retries 0 --success-output final
 
-PHONY_TARGETS += test\:cli\:app test\:apps\:cloud-app-supervisor
-
-test\:cli\:app: src/cli/app/node_modules/.package-lock.json
-	@cd src/cli/app && BOXLITE_CLI_VERSION=dev npm run gen:reference -- --check && node scripts/bundle.mjs && node scripts/embed.mjs --check
-	@cd src/cli/app && npm run typecheck
-	@cd src/cli/app && BOXLITE_CLI_VERSION=dev TSX_TSCONFIG_PATH=tsconfig.test.json npm test
+PHONY_TARGETS += test\:apps\:cloud-app-supervisor
 
 test\:apps\:cloud-app-supervisor:
 	@$(MAKE) -C apps/cloud-app-supervisor test

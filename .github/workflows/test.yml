@@ -287,11 +287,8 @@ jobs:
               - 'make/dev.mk'
               - 'apps/api/**/!(*.md)'
               - 'apps/shared/**/!(*.md)'
-              - 'src/cli/app/**'
               - 'apps/api/src/cloud-app/agent/**'
-              - 'docs/reference/cli/app.md'
               - 'apps/libs/cloud-app-shared/**'
-              - 'src/cli/assets/**'
               - 'apps/libs/ci-listener/**/!(*.md)'
               - 'apps/github-ci-runner/**/!(*.md)'
               - 'openapi/box.openapi.yaml'
@@ -997,9 +994,6 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y redis-server
       - name: Run API unit tests
         run: "yarn nx run api:test --coverage --skip-nx-cache"
-      - name: Test Cloud App commands and verify the embedded engine
-        working-directory: .
-        run: make test:cli:app
       - name: Run shared and standalone CI Listener tests
         working-directory: .
         run: make coverage:ci-listener coverage:github-ci-runner

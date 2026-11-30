@@ -47,7 +47,6 @@ node_modules/
 package-lock.json
 yarn.lock
 !/apps/yarn.lock
-!/src/cli/app/package-lock.json
 !/apps/infra/package-lock.json
 !/sdks/node/package-lock.json
 npm-debug.log*
