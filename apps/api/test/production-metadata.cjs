@@ -4,6 +4,7 @@
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
 const { Socket } = require('node:net')
+const { join } = require('node:path')
 const { NestFactory } = require('@nestjs/core')
 const { DataSource, getMetadataArgsStorage } = require('typeorm')
 
@@ -29,4 +30,15 @@ test('production API bundle has valid PostgreSQL entity metadata', { timeout: 15
   assert.ok(sourceState, 'The checkpoint source state column must be present')
   assert.equal(dataSource.driver.normalizeType(sourceState), 'character varying')
   console.log(`Validated PostgreSQL metadata for ${dataSource.entityMetadatas.length} production entities`)
+})
+
+test('production API discovers the organization permission and Box cleanup migrations', async () => {
+  const dataSource = new DataSource({
+    type: 'postgres',
+    migrations: [join(__dirname, '../../dist/apps/api/migrations/*-migration.js')],
+  })
+  await dataSource.buildMetadatas()
+  const names = dataSource.migrations.map((migration) => migration.constructor.name)
+  assert.ok(names.includes('AddSecretScope1795996800000'), 'missing permission migration')
+  assert.ok(names.includes('BoxSecretCleanup1796083200000'), 'missing cleanup migration')
 })

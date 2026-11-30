@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { createServer, Server } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { DataSource } from 'typeorm'
-import { BoxSecretCleanup1796083200000 } from '../../migrations/pre-deploy/1796083200000-box-secret-cleanup'
+import { BoxSecretCleanup1796083200000 } from '../../migrations/pre-deploy/1796083200000-box-secret-cleanup-migration'
 import { SecretServerClient } from './secret-server-client'
 import { BoxSecretCleanupService, reserveBoxSecretTransfer } from './box-secret-cleanup.service'
 

@@ -4661,6 +4661,7 @@ components:
             - write:images
             - read:members
             - write:members
+            - write:secrets
             type: string
           type: array
         expiresAt:
@@ -4722,6 +4723,7 @@ components:
             - write:images
             - read:members
             - write:members
+            - write:secrets
             type: string
           type: array
         expiresAt:
@@ -4788,6 +4790,7 @@ components:
             - write:images
             - read:members
             - write:members
+            - write:secrets
             type: string
           type: array
         lastUsedAt:
@@ -4996,6 +4999,7 @@ components:
             - write:images
             - read:members
             - write:members
+            - write:secrets
             type: string
           type: array
         isGlobal:
@@ -5392,6 +5396,7 @@ components:
             - write:images
             - read:members
             - write:members
+            - write:secrets
             type: string
           type: array
       required:
@@ -5440,6 +5445,7 @@ components:
             - write:images
             - read:members
             - write:members
+            - write:secrets
             type: string
           type: array
       required:
