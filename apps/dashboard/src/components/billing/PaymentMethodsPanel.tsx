@@ -82,11 +82,17 @@ export function PaymentMethodsPanel({
   onRemove,
 }: PaymentMethodsPanelProps) {
   const [pendingRemovalId, setPendingRemovalId] = useState<string | null>(null)
-  // Resolved against the current list: a card that became the default or
-  // disappeared while the dialog was open closes it for good.
-  const pendingRemoval = paymentMethods.find((method) => method.id === pendingRemovalId && !method.isDefault) ?? null
+  // Resolved against the current list: a card that disappeared while the
+  // dialog was open closes it for good.
+  const pendingRemoval = paymentMethods.find((method) => method.id === pendingRemovalId) ?? null
   if (pendingRemovalId && !pendingRemoval) setPendingRemovalId(null)
   const removalDisplay = pendingRemoval ? paymentMethodDisplay(pendingRemoval.details) : null
+  // The API promotes another saved card when the default goes, or leaves none.
+  const removalDescription = !pendingRemoval?.isDefault
+    ? 'The card will no longer be available for charges.'
+    : paymentMethods.length > 1
+      ? 'This is your default card. Another saved card becomes the default for subscription renewals and top-ups.'
+      : 'This is your only card. Subscription renewals and top-ups will fail until you add another payment method.'
   // The default card leads; the rest keep the API's order (sort is stable).
   const orderedMethods = [...paymentMethods].sort((a, b) => Number(b.isDefault) - Number(a.isDefault))
 
@@ -131,30 +137,30 @@ export function PaymentMethodsPanel({
                       </p>
                     )}
                   </div>
-                  {!method.isDefault && (
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <AsciiButton
-                          variant="quiet"
-                          size="icon"
-                          aria-label={`Actions for ${display.brand} ${display.cardNumber}`}
-                        >
-                          <MoreHorizontal className="h-4 w-4" />
-                        </AsciiButton>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end">
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <AsciiButton
+                        variant="quiet"
+                        size="icon"
+                        aria-label={`Actions for ${display.brand} ${display.cardNumber}`}
+                      >
+                        <MoreHorizontal className="h-4 w-4" />
+                      </AsciiButton>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      {!method.isDefault && (
                         <DropdownMenuItem className="cursor-pointer" onSelect={() => onSetDefault(method.id)}>
                           Set as default
                         </DropdownMenuItem>
-                        <DropdownMenuItem
-                          className="cursor-pointer text-red-600 dark:text-red-400"
-                          onSelect={() => setPendingRemovalId(method.id)}
-                        >
-                          Remove
-                        </DropdownMenuItem>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  )}
+                      )}
+                      <DropdownMenuItem
+                        className="cursor-pointer text-red-600 dark:text-red-400"
+                        onSelect={() => setPendingRemovalId(method.id)}
+                      >
+                        Remove
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
                 </li>
               )
             })}
@@ -180,7 +186,7 @@ export function PaymentMethodsPanel({
             <AlertDialogTitle>
               Remove {removalDisplay?.brand} {removalDisplay?.cardNumber}?
             </AlertDialogTitle>
-            <AlertDialogDescription>The card will no longer be available for charges.</AlertDialogDescription>
+            <AlertDialogDescription>{removalDescription}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>

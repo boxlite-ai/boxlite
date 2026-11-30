@@ -621,8 +621,8 @@ describe('WalletSection top-up checkout', () => {
     expect(rows[0].textContent).toContain('Default')
     expect(rows[0].textContent).toContain('Your default card is used for subscription renewals and top-ups.')
     expect(rows[1].textContent).not.toContain('Default')
-    // Only non-default cards carry actions; Update card is gone.
-    expect(rows[0].querySelector('button')).toBeNull()
+    // Every card carries actions; Update card is gone.
+    expect(rows[0].querySelector('button[aria-label^="Actions for"]')).not.toBeNull()
     expect(rows[1].querySelector('button[aria-label^="Actions for"]')).not.toBeNull()
     expect(rows[2].querySelector('button[aria-label^="Actions for"]')).not.toBeNull()
     expect([...document.querySelectorAll('button')].some((button) => button.textContent?.includes('Update card'))).toBe(
@@ -1112,7 +1112,7 @@ describe('WalletSection top-up checkout', () => {
       expect(toast.error).not.toHaveBeenCalled()
     })
 
-    it('closes the removal confirmation when its card becomes the default', async () => {
+    it('closes the removal confirmation when its card disappears', async () => {
       mocks.paymentMethods = [card('card-default', true, '4242'), card('card-other', false, '1111')]
       await renderWallet()
 
@@ -1120,13 +1120,13 @@ describe('WalletSection top-up checkout', () => {
       await flush()
       expect(document.querySelector('[role="alertdialog"]')).not.toBeNull()
 
-      // A set-default request for the same card lands while the dialog is open.
-      mocks.paymentMethods = [card('card-default', false, '4242'), card('card-other', true, '1111')]
+      // Another tab removes the same card while the dialog is open.
+      mocks.paymentMethods = [card('card-default', true, '4242')]
       await act(async () => root!.render(<WalletSection />))
       await flush()
       expect(document.querySelector('[role="alertdialog"]')).toBeNull()
 
-      // Losing the default again must not reopen the abandoned confirmation.
+      // The card coming back must not reopen the abandoned confirmation.
       mocks.paymentMethods = [card('card-default', true, '4242'), card('card-other', false, '1111')]
       await act(async () => root!.render(<WalletSection />))
       await flush()
@@ -1134,11 +1134,37 @@ describe('WalletSection top-up checkout', () => {
       expect(mocks.removePaymentMethod).not.toHaveBeenCalled()
     })
 
-    it('offers no action on the default card', async () => {
+    it('removes the default card after saying another card takes over', async () => {
+      mocks.paymentMethods = [card('card-default', true, '4242'), card('card-other', false, '1111')]
+      await renderWallet()
+
+      const items = await openMenu('4242')
+      expect(items.map((item) => item.textContent)).toEqual(['Remove'])
+      await act(async () => menuItem(items, 'Remove')!.click())
+      await flush()
+
+      const dialog = document.querySelector('[role="alertdialog"]')
+      expect(dialog?.textContent).toContain('Another saved card becomes the default')
+      const confirm = [...dialog!.querySelectorAll('button')].find((button) => button.textContent === 'Remove')
+      await act(async () => confirm!.click())
+      await flush()
+
+      expect(mocks.removePaymentMethod).toHaveBeenCalledExactlyOnceWith({
+        organizationId: 'org-without-card',
+        paymentMethodId: 'card-default',
+      })
+    })
+
+    it('warns that renewals fail when removing the only card', async () => {
       mocks.paymentMethods = [card('card-default', true, '4242')]
       await renderWallet()
 
-      expect(document.querySelector('button[aria-label^="Actions for"]')).toBeNull()
+      await act(async () => menuItem(await openMenu('4242'), 'Remove')!.click())
+      await flush()
+
+      expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(
+        'Subscription renewals and top-ups will fail until you add another payment method.',
+      )
     })
 
     it('reports a failed action and leaves the list as it was', async () => {

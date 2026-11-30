@@ -421,15 +421,16 @@ Payment Method panel, next to **Add payment method**.
 ### Managing saved cards
 
 The Wallet's Payment Method panel lists every saved card. The default card is
-listed first with a **Default** badge and has no actions; the other cards keep
-the API's order. Each other card has a `⋯` menu with **Set as default** and
-**Remove**; removal asks for confirmation first. The last row of the panel holds
-**Add payment method**, which runs the card setup flow above. A newly added
-card becomes the default.
+listed first with a **Default** badge; the other cards keep the API's order.
+Every card has a `⋯` menu with **Remove**, and the other cards also offer
+**Set as default**. Removal asks for confirmation first. The last row of the
+panel holds **Add payment method**, which runs the card setup flow above. A
+newly added card becomes the default.
 
-Renewals and top-ups always need a default card, so the panel offers no way to
-remove it; the billing API itself would accept the removal. With one saved
-card, that card is the default, so it cannot be removed either.
+Removing the default card is allowed. The billing API promotes another saved
+card, and the confirmation says so. Removing the only card leaves renewals and
+top-ups without a payment method, and the confirmation warns that they will
+fail until a card is added.
 
 Both actions go through `useSetDefaultPaymentMethodMutation` and
 `useRemovePaymentMethodMutation`. Success refreshes the payment methods, wallet
