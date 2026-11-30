@@ -1,5 +1,7 @@
 # Hosted App commands
 
+The [hosted Apps OpenAPI contract](../../../openapi/apps.openapi.yaml) describes these management requests. On your API server, open `/api` and select **Hosted Apps**, or download the YAML from `/api/apps.openapi.yaml`.
+
 `boxlite app` deploys a local project to BoxLite Cloud and manages its environments.
 The installed BoxLite executable contains these commands. Use `boxlite app --help`
 for the command list or `boxlite app deploy --help` for the options on a specific command.
@@ -50,6 +52,7 @@ boxlite app logs --follow --json
 | Download deployed source | `boxlite app init --clone shop` |
 | List release history or revert to a previous release | `boxlite app status --deployments`, `boxlite app rollback 7` |
 | Inspect environment findings as Markdown | `boxlite app status --details --format markdown` |
+| Diagnose local project and hosted environment issues | `boxlite app status --diagnostics` |
 | Inspect the environment, Dashboard view or services | `boxlite app status --details --json`, `boxlite app status --view`, `boxlite app status --services` |
 | Restore a database without rolling back application code | `boxlite app rollback --snapshot ID --yes` or `boxlite app rollback --to TIMESTAMP --yes` |
 | Delete a selected environment | `boxlite app delete shop --env qa --yes` |

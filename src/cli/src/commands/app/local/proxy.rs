@@ -38,10 +38,7 @@ impl Proxy {
     ) -> Result<Self> {
         let api = ctx.api().await?;
         let endpoint = api
-            .request(
-                reqwest::Method::GET,
-                &["apps", ctx.app()?, "envs", &ctx.env, "db", "connect"],
-            )?
+            .connect_database(ctx.app()?, &ctx.env)?
             .build()?
             .url()
             .clone();

@@ -4,7 +4,6 @@ use super::super::{Link, failure, send};
 use super::{Context, response};
 use anyhow::{Context as _, Result, ensure};
 use flate2::read::GzDecoder;
-use reqwest::Method;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -39,11 +38,7 @@ fn file_text(path: &Path) -> Result<Option<String>> {
 async fn app_info(ctx: &Context<'_>, name: &str) -> Result<Value> {
     let api = ctx.api().await?;
     let app = if name == "deleted" {
-        let view = response(
-            api.request(Method::GET, &["apps", name, "view"])?
-                .query(&[("env", "main")]),
-        )
-        .await?;
+        let view = response(api.get_app_view(name)?.query(&[("env", "main")])).await?;
         view["appId"]
             .as_str()
             .context("the platform returned no App ID")?
@@ -51,7 +46,7 @@ async fn app_info(ctx: &Context<'_>, name: &str) -> Result<Value> {
     } else {
         name.to_owned()
     };
-    response(api.request(Method::GET, &["apps", &app])?).await
+    response(api.get_app(&app)?).await
 }
 pub(super) async fn init(
     ctx: &Context<'_>,
@@ -64,7 +59,7 @@ pub(super) async fn init(
         response(
             ctx.api()
                 .await?
-                .request(Method::POST, &["apps"])?
+                .create_app()?
                 .json(&json!({"name":requested})),
         )
         .await?;
@@ -255,10 +250,7 @@ pub(super) async fn pull(
     version: Option<u64>,
 ) -> Result<()> {
     let name = ctx.target(target)?;
-    let builder = ctx
-        .api()
-        .await?
-        .request(Method::GET, &["apps", name, "envs", &ctx.env, "spec"])?;
+    let builder = ctx.api().await?.get_environment_spec(name, &ctx.env)?;
     let spec = response(if let Some(v) = version {
         builder.query(&[("version", v)])
     } else {
@@ -304,15 +296,15 @@ pub(super) async fn clone(
         "clone requires a single App name or ID"
     );
     let api = ctx.api().await?;
-    let path = ["apps", name, "envs", &ctx.env];
-    let env = response(api.request(Method::GET, &path)?).await?;
-    let mut deps = path.to_vec();
-    deps.push("deployments");
+    let env = response(api.get_environment(name, &ctx.env)?).await?;
     let number = match deployment {
         Some(n) => n,
         None => {
-            let deployments =
-                response(api.request(Method::GET, &deps)?.query(&[("limit", 100)])).await?;
+            let deployments = response(
+                api.list_deployments(name, &ctx.env)?
+                    .query(&[("limit", 100)]),
+            )
+            .await?;
             let live = env["live_deployment"]["release"]
                 .as_u64()
                 .or_else(|| env["live_deployment"]["number"].as_u64());
@@ -352,12 +344,9 @@ pub(super) async fn clone(
         ));
     }
     let temp = tempfile::tempdir_in(".")?;
-    let n = number.to_string();
-    deps.push(&n);
-    let mut source = deps.clone();
-    source.push("source");
+
     let mut body = send(
-        api.request(Method::GET, &source)?
+        api.get_deployment_source(name, &ctx.env, number)?
             .header("accept", "application/gzip"),
     )
     .await?;
@@ -367,7 +356,7 @@ pub(super) async fn clone(
     }
     archive.rewind()?;
     tar::Archive::new(GzDecoder::new(archive)).unpack(temp.path())?;
-    let deployment = response(api.request(Method::GET, &deps)?).await?;
+    let deployment = response(api.get_deployment(name, &ctx.env, number)?).await?;
     let link = Link {
         app: name.to_string(),
         env: ctx.env.clone(),

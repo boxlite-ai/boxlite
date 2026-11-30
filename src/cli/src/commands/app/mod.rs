@@ -7,6 +7,7 @@ mod diagnostics;
 mod inspect;
 mod local;
 mod manage;
+mod operations;
 mod project;
 mod workload;
 

@@ -2,7 +2,7 @@
 
 use super::{Api, Context, project, send};
 use anyhow::Result;
-use reqwest::{Method, RequestBuilder};
+use reqwest::RequestBuilder;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -109,17 +109,12 @@ async fn online(
     r: &mut Report,
     migrations: &[Value],
 ) -> Result<()> {
-    let environment =
-        json_response(api.request(Method::GET, &["apps", name, "envs", &ctx.env, "context"])?)
-            .await?;
+    let environment = json_response(api.get_environment_context(name, &ctx.env)?).await?;
     r.check("environment", "ok", format!("read {name}/{}", ctx.env));
     let ready = environment["database"]["status"] == "ready" && !migrations.is_empty();
     let mut compared = false;
     if ready {
-        let request = api.request(
-            Method::GET,
-            &["apps", name, "envs", &ctx.env, "db", "applied"],
-        )?;
+        let request = api.get_applied_migrations(name, &ctx.env)?;
         match json_response(request).await {
             Ok(applied) if applied.is_array() => {
                 let applied = applied.as_array().unwrap();
@@ -175,7 +170,7 @@ async fn online(
     if environment["live"].is_null() {
         r.check("reachable", "skipped", "no live deployment");
     } else {
-        let request = api.request(Method::GET, &["apps", name, "envs", &ctx.env, "probe"])?;
+        let request = api.probe_environment(name, &ctx.env)?;
         match json_response(request).await {
             Ok(p) if p["reason"] == "not_deployed" => {
                 r.check("reachable", "skipped", "no published URL")

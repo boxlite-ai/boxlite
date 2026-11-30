@@ -1,3 +1,11 @@
+PHONY_TARGETS += generate\:app-operations check\:app-operations
+
+generate\:app-operations: _ensure-apps-deps
+	@node apps/hack/app-operations.mjs
+
+check\:app-operations: _ensure-apps-deps
+	@node apps/hack/app-operations.mjs --check
+
 PHONY_TARGETS += generate\:runner-client
 
 # Regenerate the client from the committed runner schema without starting the API.

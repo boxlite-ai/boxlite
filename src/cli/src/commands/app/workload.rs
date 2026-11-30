@@ -113,12 +113,7 @@ fn target(base: &str, path: &str) -> Result<Url> {
     Ok(url)
 }
 async fn ticket(ctx: &Context<'_>, api: &Api, body: &Value) -> Result<Value> {
-    let request = api
-        .request(
-            Method::POST,
-            &["apps", ctx.app()?, "envs", &ctx.env, "open-ticket"],
-        )?
-        .json(body);
+    let request = api.create_open_ticket(ctx.app()?, &ctx.env)?.json(body);
     Ok(send(request).await?.json().await?)
 }
 pub(super) async fn open(ctx: &Context<'_>, options: Open) -> Result<()> {
@@ -272,11 +267,10 @@ pub(super) async fn request(ctx: &Context<'_>, options: Request) -> Result<()> {
     let address = match cached {
         Some(url) => url,
         None => {
-            let environment =
-                send(api.request(Method::GET, &["apps", ctx.app()?, "envs", &ctx.env])?)
-                    .await?
-                    .json::<Value>()
-                    .await?;
+            let environment = send(api.get_environment(ctx.app()?, &ctx.env)?)
+                .await?
+                .json::<Value>()
+                .await?;
             let url = environment["url"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -343,23 +337,10 @@ pub(super) async fn request(ctx: &Context<'_>, options: Request) -> Result<()> {
             if options.role.is_some() {
                 body["role"] = json!(role);
             }
-            let response = send(
-                api.request(
-                    Method::POST,
-                    &[
-                        "apps",
-                        ctx.app()?,
-                        "envs",
-                        &ctx.env,
-                        "auth",
-                        "test-sessions",
-                    ],
-                )?
-                .json(&body),
-            )
-            .await?
-            .json::<Value>()
-            .await?;
+            let response = send(api.create_test_session(ctx.app()?, &ctx.env)?.json(&body))
+                .await?
+                .json::<Value>()
+                .await?;
             let session = cache::Session {
                 email: response["user"]["email"]
                     .as_str()

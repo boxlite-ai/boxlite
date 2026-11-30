@@ -4,10 +4,11 @@ mod manifest;
 mod source;
 mod stream;
 
+use super::operations::{Deployment, Plan};
 use super::{Context, detailed_failure, failure, send};
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand};
-use reqwest::{Method, RequestBuilder};
+use reqwest::RequestBuilder;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -176,12 +177,6 @@ fn base_version(ctx: &Context<'_>) -> u64 {
     })
 }
 
-async fn env_request(ctx: &Context<'_>, method: Method, path: &[&str]) -> Result<RequestBuilder> {
-    let mut segments = vec!["apps", ctx.app()?, "envs", &ctx.env];
-    segments.extend_from_slice(path);
-    ctx.api().await?.request(method, &segments)
-}
-
 async fn response(builder: RequestBuilder) -> Result<Value> {
     Ok(send(builder).await?.json().await?)
 }
@@ -209,20 +204,15 @@ fn json_input(file: &str) -> Result<Value> {
     Ok(serde_json::from_slice(&input(file)?).context("expected JSON in the request file")?)
 }
 
-async fn upload_call(ctx: &Context<'_>, method: Method, tail: &[&str]) -> Result<RequestBuilder> {
-    let mut path = vec!["apps", ctx.app()?, "uploads"];
-    path.extend_from_slice(tail);
-    ctx.api().await?.request(method, &path)
-}
-
 async fn start(ctx: &Context<'_>, files: Value) -> Result<Value> {
     anyhow::ensure!(
         files.is_array(),
         "upload manifest must contain an array of files"
     );
     response(
-        upload_call(ctx, Method::POST, &[])
+        ctx.api()
             .await?
+            .create_upload(ctx.app()?)?
             .json(&json!({"manifest":files})),
     )
     .await
@@ -237,8 +227,9 @@ async fn put(ctx: &Context<'_>, id: &str, digest: &str, bytes: Vec<u8>) -> Resul
         "expected a SHA-256 from upload start"
     );
     response(
-        upload_call(ctx, Method::PUT, &[id, "files", digest])
+        ctx.api()
             .await?
+            .put_upload_file(ctx.app()?, id, digest)?
             .header("content-type", "application/octet-stream")
             .body(bytes),
     )
@@ -247,8 +238,9 @@ async fn put(ctx: &Context<'_>, id: &str, digest: &str, bytes: Vec<u8>) -> Resul
 
 async fn complete(ctx: &Context<'_>, id: &str) -> Result<Value> {
     response(
-        upload_call(ctx, Method::POST, &[id, "complete"])
+        ctx.api()
             .await?
+            .complete_upload(ctx.app()?, id)?
             .json(&json!({})),
     )
     .await
@@ -305,41 +297,45 @@ async fn compare(ctx: &Context<'_>, project: &Project) -> Result<Value> {
     )
 }
 async fn plan(ctx: &Context<'_>, project: &Project, force: bool) -> Result<Value> {
-    let mut plan = response(
-        env_request(ctx, Method::POST, &["plan"])
+    let mut plan: Plan = send(
+        ctx.api()
             .await?
+            .plan_deployment(ctx.app()?, &ctx.env)?
             .json(&project.plan(ctx, force)),
     )
+    .await?
+    .json()
     .await?;
     let mut warnings = project.warnings.clone();
-    warnings.extend(plan["warnings"].as_array().into_iter().flatten().cloned());
-    if let Some(errors) = plan["errors"]
-        .as_array()
-        .filter(|errors| !errors.is_empty())
-    {
-        return Err(invalid(errors, &warnings));
+    warnings.append(&mut plan.warnings);
+    if !plan.errors.is_empty() {
+        return Err(invalid(&plan.errors, &warnings));
     }
-    if !force && plan["stale"] == true {
+    if !force && plan.stale {
         return Err(detailed_failure(
             json!({"code":"stale_base","message":"the environment changed after this project was linked",
-        "next":"run boxlite app init --pull to merge the online changes before deploying","base_version":base_version(ctx),"latest_version":plan["latest_version"],"changes":plan["changes"]}),
+        "next":"run boxlite app init --pull to merge the online changes before deploying","base_version":base_version(ctx),"latest_version":plan.latest_version,"changes":plan.changes}),
         ));
     }
-    plan["warnings"] = json!(warnings);
+    plan.warnings = warnings;
+    let mut plan = serde_json::to_value(plan)?;
     plan["app"] = json!(ctx.app()?);
     plan["environment"] = json!(ctx.env);
     plan["base_version"] = json!(base_version(ctx));
     Ok(plan)
 }
-async fn queue(ctx: &Context<'_>, body: &Value, key: Option<String>) -> Result<Value> {
+async fn queue(ctx: &Context<'_>, body: &Value, key: Option<String>) -> Result<Deployment> {
     let key = key.unwrap_or_else(|| ulid::Ulid::new().to_string());
-    response(
-        env_request(ctx, Method::POST, &["deployments"])
+    Ok(send(
+        ctx.api()
             .await?
+            .submit_deployment(ctx.app()?, &ctx.env)?
             .header("idempotency-key", key)
             .json(body),
     )
-    .await
+    .await?
+    .json()
+    .await?)
 }
 pub(super) fn diagnostic_project(ctx: &Context<'_>) -> Result<(Vec<Value>, Vec<Value>)> {
     let project = Project::read(ctx)?;
@@ -363,7 +359,13 @@ async fn public_change(ctx: &Context<'_>, body: &Value) -> Result<bool> {
     if !public {
         return Ok(false);
     }
-    let plan = response(env_request(ctx, Method::POST, &["plan"]).await?.json(body)).await?;
+    let plan = response(
+        ctx.api()
+            .await?
+            .plan_deployment(ctx.app()?, &ctx.env)?
+            .json(body),
+    )
+    .await?;
     Ok(plan["changes"]
         .as_array()
         .is_some_and(|changes| widens_access(changes)))
@@ -450,11 +452,9 @@ async fn deploy(ctx: &Context<'_>, opts: Deploy) -> Result<()> {
     }
     let queued = queue(ctx, &body, opts.apply.idempotency_key).await?;
     if opts.detach {
-        return ctx.print(&queued);
+        return ctx.print(&json!(queued));
     }
-    let number = queued["number"]
-        .as_u64()
-        .context("platform did not return a deployment number")?;
+    let number = queued.number;
     if !ctx.json {
         println!("Deployment #{number} started");
     }
@@ -462,7 +462,7 @@ async fn deploy(ctx: &Context<'_>, opts: Deploy) -> Result<()> {
         if opts.config_only {
             finished["applied"] = json!(true);
             finished["serving"] = if finished["status"] == "live" {
-                match response(env_request(ctx, Method::GET, &[]).await?).await {
+                match response(ctx.api().await?.get_environment(ctx.app()?, &ctx.env)?).await {
                     Ok(env) => json!(!env["live_deployment"]["release"].is_null()),
                     Err(_) => Value::Null,
                 }
@@ -471,9 +471,12 @@ async fn deploy(ctx: &Context<'_>, opts: Deploy) -> Result<()> {
             };
         } else {
             if finished["status"] == "live" && finished["build_warnings"].is_null() {
-                let n = number.to_string();
-                if let Ok(details) =
-                    response(env_request(ctx, Method::GET, &["deployments", &n]).await?).await
+                if let Ok(details) = response(ctx.api().await?.get_deployment(
+                    ctx.app()?,
+                    &ctx.env,
+                    number,
+                )?)
+                .await
                 {
                     finished["build_warnings"] = details["build_warnings"].clone();
                 }
@@ -512,8 +515,9 @@ pub async fn execute(cmd: ProjectCommand, ctx: &Context<'_>) -> Result<()> {
             let mut warnings = checked.warnings.clone();
             if online {
                 let plan = response(
-                    env_request(ctx, Method::POST, &["plan"])
+                    ctx.api()
                         .await?
+                        .plan_deployment(ctx.app()?, &ctx.env)?
                         .json(&checked.plan(ctx, false)),
                 )
                 .await?;
@@ -533,7 +537,13 @@ pub async fn execute(cmd: ProjectCommand, ctx: &Context<'_>) -> Result<()> {
                     "a plan request must contain a manifest"
                 );
                 return ctx.print(
-                    &response(env_request(ctx, Method::POST, &["plan"]).await?.json(&body)).await?,
+                    &response(
+                        ctx.api()
+                            .await?
+                            .plan_deployment(ctx.app()?, &ctx.env)?
+                            .json(&body),
+                    )
+                    .await?,
                 );
             }
             let project = Project::read(ctx)?;
@@ -559,7 +569,7 @@ pub async fn execute(cmd: ProjectCommand, ctx: &Context<'_>) -> Result<()> {
             if (body["kind"] == "apply" || public) && !confirm(ctx, public)? {
                 return Ok(());
             }
-            ctx.print(&queue(ctx, &body, idempotency_key).await?)
+            ctx.print(&json!(queue(ctx, &body, idempotency_key).await?))
         }
         ProjectCommand::Deploy(opts) => deploy(ctx, opts).await,
     }

@@ -3,10 +3,9 @@
 use anyhow::{Context as _, Result};
 use clap::{Args, ValueEnum};
 use regex::{Regex, RegexBuilder};
-use reqwest::Method;
 use serde_json::Value;
 
-use super::{Context, dashboard_request, env_request, request_json, send};
+use super::{Context, request_json, send};
 use crate::commands::app::failure;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -95,14 +94,14 @@ pub async fn run(ctx: &Context<'_>, args: Logs) -> Result<()> {
             || args.deployment.is_some()
             || regex.is_some());
     let mut request = if args.dashboard {
-        dashboard_request(ctx, Method::GET, "logs").await?
+        ctx.api()
+            .await?
+            .get_dashboard_logs(ctx.app()?)?
+            .query(&[("env", &ctx.env)])
     } else if search {
-        ctx.api().await?.request(
-            Method::GET,
-            &["apps", ctx.app()?, "envs", &ctx.env, "logs", "search"],
-        )?
+        ctx.api().await?.search_logs(ctx.app()?, &ctx.env)?
     } else {
-        env_request(ctx, Method::GET, "logs").await?
+        ctx.api().await?.get_logs(ctx.app()?, &ctx.env)?
     };
     let limit = args.limit.unwrap_or(200);
     let fetch = if search && regex.is_some() {

@@ -167,6 +167,16 @@ The [removal-release notes](../../../../apps/api/README.md#retired-cloud-operati
 
 ### Cloud Apps
 
+The [hosted Apps OpenAPI document](../../../../openapi/apps.openapi.yaml) describes the
+organization-scoped HTTP operations, deployment and log event streams, and PostgreSQL
+WebSocket used by `boxlite app`. Each API server serves the contract at
+`/api/apps.openapi.yaml`. Select **Hosted Apps** in the Swagger UI at `/api` to browse it.
+The Rust CLI’s private request builders travel with the
+crate. Run `make generate:app-operations` after changing the contract. CI compares the
+builders with the document and checks each operation against its mounted API route and
+permission. The Dashboard also uses internal projections such as
+`GET /apps/{app}/envs/{env}/db/view`.
+
 Cloud Apps share the platform login, selected organization and API-key system. The dashboard
 entry is `/dashboard/apps`, in Applications after CI and at the same level. Management requests use
 `Authorization: Bearer <platform JWT or API key>` with `read:apps`, `write:apps`, or
@@ -531,7 +541,7 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 </details>
 
 <details>
-<summary><b>Health and API documentation</b> · 5 routes</summary>
+<summary><b>Health and API documentation</b> · 6 routes</summary>
 
 | Method | Path                | What it does                                                  |
 | ------ | ------------------- | ------------------------------------------------------------- |
@@ -540,6 +550,7 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 | `GET`  | `/api`              | Serves the interactive Swagger UI.                            |
 | `GET`  | `/api-json`         | Returns the generated product OpenAPI document as JSON.       |
 | `GET`  | `/api-yaml`         | Returns the generated product OpenAPI document as YAML.       |
+| `GET`  | `/api/apps.openapi.yaml` | Downloads the hosted Apps OpenAPI contract as YAML. |
 
 </details>
 

@@ -62,10 +62,7 @@ struct Service {
 pub(super) async fn execute(args: DevArgs, ctx: &Context<'_>) -> Result<()> {
     let shutdown = Shutdown::new()?;
     let spec = serde_json::from_value(super::super::project::manifest(&ctx.env)?)?;
-    let req = ctx.api().await?.request(
-        reqwest::Method::GET,
-        &["apps", ctx.app()?, "envs", &ctx.env, "dev-env"],
-    )?;
+    let req = ctx.api().await?.get_dev_environment(ctx.app()?, &ctx.env)?;
     let DevEnv { mut env, database } = send(req).await?.json().await?;
     let proxy = if let Some(db) = database {
         let proxy = Proxy::start(ctx, &db.name, args.db_port, true).await?;

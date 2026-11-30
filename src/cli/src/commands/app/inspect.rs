@@ -2,7 +2,6 @@
 use super::{Context, send};
 use anyhow::Result;
 use clap::Args;
-use reqwest::Method;
 use serde_json::Value;
 
 #[derive(Debug, Args)]
@@ -35,17 +34,13 @@ impl Views {
         let app = ctx.app()?;
         let api = ctx.api().await?;
         let request = if self.view {
-            api.request(Method::GET, &["apps", app, "view"])?
-                .query(&[("env", &ctx.env)])
+            api.get_app_view(app)?.query(&[("env", &ctx.env)])
+        } else if self.details {
+            api.get_environment_context(app, &ctx.env)?
+        } else if self.services {
+            api.list_services(app, &ctx.env)?
         } else {
-            let leaf = if self.details {
-                "context"
-            } else if self.services {
-                "services"
-            } else {
-                "deployments"
-            };
-            api.request(Method::GET, &["apps", app, "envs", &ctx.env, leaf])?
+            api.list_deployments(app, &ctx.env)?
                 .query(&[("limit", self.limit)])
         };
         let doc: Value = send(request).await?.json().await?;

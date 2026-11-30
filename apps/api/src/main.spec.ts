@@ -5,6 +5,9 @@
  */
 
 import type { NestFactory } from '@nestjs/core'
+import express from 'express'
+import type { AddressInfo } from 'node:net'
+import { join } from 'node:path'
 
 jest.mock('./tracing', () => ({ otelSdk: { start: jest.fn() } }))
 jest.mock('./app.module', () => ({ AppModule: class {} }))
@@ -77,6 +80,11 @@ describe('API bootstrap listener', () => {
     process.argv = ['node', 'main.js']
     const listen = jest.fn().mockResolvedValue(undefined)
     const httpServer = { on: jest.fn(), requestTimeout: -1 }
+    const router = express()
+    const fs = jest.requireActual<typeof import('node:fs')>('node:fs')
+    const expected = fs.readFileSync(join(__dirname, '../../../openapi/apps.openapi.yaml'), 'utf8')
+    const { readFileSync } = require('node:fs')
+    readFileSync.mockImplementation((path: string) => (path.endsWith('/apps.openapi.yaml') ? expected : '{}'))
     const service = {
       get: (key: string) => (key === 'port' ? 3300 : undefined),
       register: jest.fn(),
@@ -98,7 +106,7 @@ describe('API bootstrap listener', () => {
       setGlobalPrefix: jest.fn(),
       enableShutdownHooks: jest.fn(),
       init: jest.fn().mockResolvedValue(undefined),
-      getHttpAdapter: () => ({ getInstance: () => ({}) }),
+      getHttpAdapter: () => ({ getInstance: () => router }),
       connectMicroservice: () => ({ listen: jest.fn().mockResolvedValue(undefined) }),
       getHttpServer: () => httpServer,
       listen,
@@ -115,13 +123,23 @@ describe('API bootstrap listener', () => {
     expect(httpServer.requestTimeout).toBe(0)
     expect(service.start).toHaveBeenCalledTimes(1)
     expect(listen.mock.invocationCallOrder[0]).toBeLessThan(service.start.mock.invocationCallOrder[0])
-    const { readFileSync } = require('node:fs')
     expect(readFileSync).toHaveBeenCalledWith(expect.stringContaining('/openapi/box.openapi.yaml'), 'utf8')
     if (specs) {
       expect(readFileSync).toHaveBeenCalledWith('/repo/openapi/box.openapi.yaml', 'utf8')
       expect(readFileSync).not.toHaveBeenCalledWith(expect.stringContaining('/src/assets/openapi/'), 'utf8')
     } else {
       expect(readFileSync).toHaveBeenCalledWith(expect.stringContaining('/assets/openapi/box.openapi.yaml'), 'utf8')
+    }
+    const server = router.listen(0, '127.0.0.1')
+    try {
+      await new Promise<void>((resolve, reject) => server.once('listening', resolve).once('error', reject))
+      const { port } = server.address() as AddressInfo
+      const response = await fetch(`http://127.0.0.1:${port}/api/apps.openapi.yaml`)
+      expect(response.status).toBe(200)
+      expect(response.headers.get('content-type')).toContain('application/yaml')
+      expect(await response.text()).toBe(expected)
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())))
     }
   })
 })

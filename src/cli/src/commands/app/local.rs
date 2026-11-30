@@ -13,7 +13,6 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use clap::{Args, Subcommand};
-use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -101,14 +100,10 @@ async fn database_proxy(ctx: &Context<'_>, port: u16, write: bool) -> Result<Pro
     struct Info {
         database: Option<String>,
     }
-    let info = send(
-        ctx.api()
-            .await?
-            .request(Method::GET, &["apps", ctx.app()?, "envs", &ctx.env, "db"])?,
-    )
-    .await?
-    .json::<Info>()
-    .await?;
+    let info = send(ctx.api().await?.get_database(ctx.app()?, &ctx.env)?)
+        .await?
+        .json::<Info>()
+        .await?;
     let name = info.database.ok_or_else(|| {
         failure(
             "not_found",
@@ -176,10 +171,7 @@ async fn sql(mut query: String, write: bool, explain: bool, ctx: &Context<'_>) -
         std::io::stdin().read_to_string(&mut query)?;
     }
     ensure!(!query.trim().is_empty(), "SQL query is empty");
-    let req = ctx.api().await?.request(
-        Method::POST,
-        &["apps", ctx.app()?, "envs", &ctx.env, "db", "sql"],
-    )?;
+    let req = ctx.api().await?.run_sql(ctx.app()?, &ctx.env)?;
     let result: Value = send(req.json(&json!({"query":query,"write":write,"explain":explain})))
         .await?
         .json()

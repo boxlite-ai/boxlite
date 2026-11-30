@@ -4,9 +4,10 @@ use std::io::{self, IsTerminal, Write};
 
 use anyhow::{Context as _, Result};
 use clap::Subcommand;
-use reqwest::{Method, RequestBuilder};
+use reqwest::RequestBuilder;
 use serde_json::{Value, json};
 
+use super::operations::Deployment;
 use super::{Context, detailed_failure, send};
 
 mod logs;
@@ -90,9 +91,9 @@ pub async fn execute(cmd: ManageCommand, ctx: &Context<'_>) -> Result<()> {
         ManageCommand::List { deleted } => {
             let api = ctx.api().await?;
             let entries = request_json(if deleted {
-                api.request(Method::GET, &["apps", "deleted"])?
+                api.list_deleted_apps()?
             } else {
-                api.request(Method::GET, &["apps"])?
+                api.list_apps()?
             })
             .await?;
             if ctx.json {
@@ -165,10 +166,7 @@ pub async fn execute(cmd: ManageCommand, ctx: &Context<'_>) -> Result<()> {
                 "row and schema changes after the restore target are replaced",
                 "the platform preserves the current database as a backup branch",
             )? {
-                let request = ctx.api().await?.request(
-                    Method::POST,
-                    &["apps", ctx.app()?, "envs", &ctx.env, "db", "restore"],
-                )?;
+                let request = ctx.api().await?.restore_database(ctx.app()?, &ctx.env)?;
                 ctx.print(&request_json(request.json(&body)).await?)?;
             }
         }
@@ -192,10 +190,7 @@ pub async fn execute(cmd: ManageCommand, ctx: &Context<'_>) -> Result<()> {
                     "its boxes, volumes and database branch are deleted",
                     "create a new environment and deploy again",
                 )? {
-                    let request = ctx
-                        .api()
-                        .await?
-                        .request(Method::DELETE, &["apps", app, "envs", &ctx.env])?;
+                    let request = ctx.api().await?.delete_environment(app, &ctx.env)?;
                     ctx.print(&request_json(request).await?)?;
                 }
                 return Ok(());
@@ -218,9 +213,9 @@ pub async fn execute(cmd: ManageCommand, ctx: &Context<'_>) -> Result<()> {
             }
             let api = ctx.api().await?;
             let request = if permanent {
-                api.request(Method::DELETE, &["apps", "deleted", app])?
+                api.purge_app(app)?
             } else {
-                api.request(Method::DELETE, &["apps", app])?
+                api.delete_app(app)?
             };
             send(request).await?;
             if ctx.json {
@@ -238,12 +233,7 @@ pub async fn execute(cmd: ManageCommand, ctx: &Context<'_>) -> Result<()> {
         }
         ManageCommand::Restore { name } => {
             let app = ctx.target(name.as_deref())?;
-            let result = request_json(
-                ctx.api()
-                    .await?
-                    .request(Method::POST, &["apps", "deleted", app, "restore"])?,
-            )
-            .await?;
+            let result = request_json(ctx.api().await?.restore_app(app)?).await?;
             if ctx.json {
                 ctx.print(&result)?
             } else {
@@ -259,46 +249,20 @@ async fn request_json(builder: RequestBuilder) -> Result<Value> {
     Ok(send(builder).await?.json().await?)
 }
 
-async fn env_request(ctx: &Context<'_>, method: Method, tail: &str) -> Result<RequestBuilder> {
-    ctx.api()
-        .await?
-        .request(method, &["apps", ctx.app()?, "envs", &ctx.env, tail])
-}
-
-async fn dashboard_request(
-    ctx: &Context<'_>,
-    method: Method,
-    tail: &str,
-) -> Result<RequestBuilder> {
-    let request = ctx
-        .api()
-        .await?
-        .request(method, &["apps", ctx.app()?, tail])?;
-    Ok(if ctx.env == "main" {
-        request
-    } else {
-        request.query(&[("env", &ctx.env)])
-    })
-}
-
 async fn status(ctx: &Context<'_>) -> Result<()> {
     let app = ctx.app()?;
     let api = ctx.api().await?;
     // The API reserves GET /apps/deleted for the recycle bin. Resolve this App by its ID.
     let view;
     let id = if app == "deleted" {
-        view = request_json(
-            api.request(Method::GET, &["apps", app, "view"])?
-                .query(&[("env", "main")]),
-        )
-        .await?;
+        view = request_json(api.get_app_view(app)?.query(&[("env", "main")])).await?;
         view["appId"]
             .as_str()
             .context("App overview is missing its ID")?
     } else {
         app
     };
-    let mut info = request_json(api.request(Method::GET, &["apps", id])?).await?;
+    let mut info = request_json(api.get_app(id)?).await?;
     let envs = info["envs"]
         .as_array()
         .context("App status is missing its environments")?;
@@ -397,16 +361,16 @@ async fn rollback(
     if with_database {
         body["with_database"] = true.into();
     }
-    let mut request = env_request(ctx, Method::POST, "deployments")
+    let mut request = ctx
+        .api()
         .await?
+        .submit_deployment(ctx.app()?, &ctx.env)?
         .json(&body);
     if let Some(key) = key {
         request = request.header("idempotency-key", key);
     }
-    let deployment = request_json(request).await?;
-    let queued = deployment["number"]
-        .as_u64()
-        .context("rollback response is missing its deployment number")?;
+    let deployment: Deployment = send(request).await?.json().await?;
+    let queued = deployment.number;
     if !ctx.json {
         println!("Rollback #{queued} → release of #{number} started");
     }

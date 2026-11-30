@@ -5,14 +5,16 @@ use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use clap::Subcommand;
-use reqwest::Method;
 use serde_json::{Value, json};
 use toml_edit::{DocumentMut, Item, Table, TableLike, value};
 
-use super::{Context, dashboard_request, env_request, request_json, send};
-use crate::commands::app::failure;
+use super::{Context, request_json, send};
+use crate::commands::app::{
+    failure,
+    operations::{Variable, VariableChange},
+};
 
 const MANIFEST: &str = "boxlite.toml";
 type Variables = BTreeMap<String, String>;
@@ -215,10 +217,12 @@ impl Manifest {
     }
 }
 
-async fn apply(ctx: &Context<'_>, body: Value) -> Result<()> {
+async fn apply(ctx: &Context<'_>, body: VariableChange) -> Result<()> {
     let result = request_json(
-        dashboard_request(ctx, Method::POST, "actions")
+        ctx.api()
             .await?
+            .update_variables(ctx.app()?)?
+            .query(&[("env", &ctx.env)])
             .json(&body),
     )
     .await?;
@@ -283,9 +287,9 @@ pub async fn run(ctx: &Context<'_>, args: Vars) -> Result<()> {
             if online {
                 let body = if values.len() == 1 {
                     let (name, val) = values.into_iter().next().expect("one variable");
-                    json!({"type":"setVariable", "name":name, "value":val})
+                    VariableChange::SetVariable { name, value: val }
                 } else {
-                    json!({"type":"importVariables", "values":values})
+                    VariableChange::ImportVariables { values }
                 };
                 return apply(ctx, body).await;
             }
@@ -308,7 +312,15 @@ pub async fn run(ctx: &Context<'_>, args: Vars) -> Result<()> {
                 let [name] = names.as_slice() else {
                     return Err(usage("online removal applies one variable at a time"));
                 };
-                return apply(ctx, json!({"type": if secret {"removeSecret"} else {"removeVariable"}, "name":name})).await;
+                return apply(
+                    ctx,
+                    if secret {
+                        VariableChange::RemoveSecret { name: name.clone() }
+                    } else {
+                        VariableChange::RemoveVariable { name: name.clone() }
+                    },
+                )
+                .await;
             }
             let mut manifest = Manifest::load()?;
             let table = manifest.table(&ctx.env, if secret { "secrets" } else { "variables" })?;
@@ -328,8 +340,14 @@ async fn bind(ctx: &Context<'_>, name: &str, from: Option<&str>, online: bool) -
     }
     if online {
         let body = match from {
-            Some(reference) => json!({"type":"referenceSecret", "name":name,"from":reference}),
-            None => json!({"type":"addSecret","name":name, "value":read_secret()?}),
+            Some(reference) => VariableChange::ReferenceSecret {
+                name: name.into(),
+                from: reference.into(),
+            },
+            None => VariableChange::AddSecret {
+                name: name.into(),
+                value: read_secret()?,
+            },
         };
         return apply(ctx, body).await;
     }
@@ -342,10 +360,7 @@ async fn bind(ctx: &Context<'_>, name: &str, from: Option<&str>, online: bool) -
     // Validate the local edit before storing anything remotely. Only its reference goes on disk.
     manifest.set(&ctx.env, name, &reference, true)?;
     if from.is_none() {
-        let request = ctx
-            .api()
-            .await?
-            .request(Method::PUT, &["apps", ctx.app()?, "secrets", &stored])?;
+        let request = ctx.api().await?.set_secret(ctx.app()?, &stored)?;
         send(request.json(&json!({"value": read_secret()?}))).await?;
     }
     manifest.save()?;
@@ -353,10 +368,11 @@ async fn bind(ctx: &Context<'_>, name: &str, from: Option<&str>, online: bool) -
 }
 
 async fn list(ctx: &Context<'_>) -> Result<()> {
-    let live = request_json(env_request(ctx, Method::GET, "vars").await?).await?;
-    let Value::Array(mut rows) = live else {
-        bail!("expected a list of environment variables")
-    };
+    let live: Vec<Variable> = send(ctx.api().await?.list_variables(ctx.app()?, &ctx.env)?)
+        .await?
+        .json()
+        .await?;
+    let mut rows = Vec::with_capacity(live.len());
     let local = Manifest::load().ok();
     let variables = local
         .as_ref()
@@ -367,35 +383,32 @@ async fn list(ctx: &Context<'_>) -> Result<()> {
         .map(|m| m.values(&ctx.env, "secrets"))
         .unwrap_or_default();
     let mut names = HashSet::new();
-    for row in &mut rows {
-        let name = row["name"]
-            .as_str()
-            .context("variable is missing its name")?
-            .to_owned();
-        names.insert(name.clone());
-        let secret = row["secret"] == true;
-        if secret {
-            row["value"] = Value::Null;
+    for mut row in live {
+        let name = &row.name;
+        names.insert(name.to_owned());
+        if row.secret {
+            row.value = None;
         }
-        let source = row["source"].as_str().unwrap_or("");
+        let source = row.source.as_str();
         let change = if local.is_none() {
             None
-        } else if secret && source.starts_with("secret ") {
-            match secrets.get(&name) {
+        } else if row.secret && source.starts_with("secret ") {
+            match secrets.get(name) {
                 None => Some("removed"),
                 Some(v) if v != &source[7..] => Some("changed"),
                 _ => None,
             }
         } else if source == MANIFEST {
-            match variables.get(&name) {
+            match variables.get(name) {
                 None => Some("removed"),
-                Some(v) if row["value"].as_str() != Some(v) => Some("changed"),
+                Some(v) if row.value.as_deref() != Some(v) => Some("changed"),
                 _ => None,
             }
         } else {
             None
         };
-        row["local_change"] = json!(change);
+        row.extra.insert("local_change".into(), json!(change));
+        rows.push(serde_json::to_value(row)?);
     }
     for (k, v) in variables {
         if !names.contains(&k) {

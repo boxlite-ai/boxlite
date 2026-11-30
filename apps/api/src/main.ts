@@ -155,8 +155,14 @@ async function bootstrap() {
 
   // Built once: the Swagger UI serves it, and the MCP catalog reads the dashboard routes from it.
   const document = SwaggerModule.createDocument(app, getOpenApiConfig(configService.get('oidc.issuer')))
+  const appsDocumentUrl = '/api/apps.openapi.yaml'
   SwaggerModule.setup('api', app, () => document, {
+    explorer: true,
     swaggerOptions: {
+      urls: [
+        { name: 'BoxLite platform', url: '/api-json' },
+        { name: 'Hosted Apps', url: appsDocumentUrl },
+      ],
       initOAuth: {
         clientId: configService.get('oidc.clientId'),
         appName: 'BoxLite AI',
@@ -201,10 +207,15 @@ async function bootstrap() {
   const port = configService.get('port')
 
   if (isApiEnabled()) {
+    const specDirectory = process.env.BOXLITE_OPENAPI_DIR || join(__dirname, 'assets', 'openapi')
+    const appsDocument = readFileSync(join(specDirectory, 'apps.openapi.yaml'), 'utf8')
+    app
+      .getHttpAdapter()
+      .getInstance()
+      .get(appsDocumentUrl, (_req, res) => res.type('application/yaml').send(appsDocument))
     // MCP tools come from the v1 specs (bundled as assets) and the dashboard document,
     // limited to the routes this app registered, so init() runs first.
     await app.init()
-    const specDirectory = process.env.BOXLITE_OPENAPI_DIR || join(__dirname, 'assets', 'openapi')
     const openapi = (name: string) => parseYaml(readFileSync(join(specDirectory, name), 'utf8'))
     const wsProxy = app.get(BoxliteWsProxyService)
     app.get(McpTools).register({

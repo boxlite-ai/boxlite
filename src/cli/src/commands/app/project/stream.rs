@@ -1,9 +1,9 @@
 //! Watch deployment events, resume from the last received event, and record the serving spec.
 
 use super::super::{Failure, Link, detailed_failure, send};
-use super::{Context, env_request, response};
+use super::{Context, response};
 use anyhow::Result;
-use reqwest::{Method, Response};
+use reqwest::Response;
 use serde_json::{Value, json};
 use std::{fs, io, path::Path, time::Duration};
 
@@ -81,12 +81,13 @@ fn terminal(status: &Value) -> bool {
     )
 }
 async fn wait(ctx: &Context<'_>, number: u64, verbose: bool) -> Result<Value> {
-    let number = number.to_string();
     let mut cursor = None;
     for attempt in 0.. {
         if attempt <= 10 {
-            let mut request = env_request(ctx, Method::GET, &["deployments", &number, "events"])
+            let mut request = ctx
+                .api()
                 .await?
+                .follow_deployment(ctx.app()?, &ctx.env, number)?
                 .header("accept", "text/event-stream");
             if let Some(id) = &cursor {
                 request = request.header("last-event-id", id);
@@ -137,14 +138,22 @@ async fn wait(ctx: &Context<'_>, number: u64, verbose: bool) -> Result<Value> {
             if let Some(done) = done {
                 return Ok(done);
             }
-            let state =
-                response(env_request(ctx, Method::GET, &["deployments", &number]).await?).await?;
+            let state = response(
+                ctx.api()
+                    .await?
+                    .get_deployment(ctx.app()?, &ctx.env, number)?,
+            )
+            .await?;
             if end || terminal(&state["status"]) {
                 return Ok(state);
             }
         } else {
-            let state =
-                response(env_request(ctx, Method::GET, &["deployments", &number]).await?).await?;
+            let state = response(
+                ctx.api()
+                    .await?
+                    .get_deployment(ctx.app()?, &ctx.env, number)?,
+            )
+            .await?;
             if terminal(&state["status"]) {
                 return Ok(state);
             }
@@ -181,10 +190,13 @@ pub(in super::super) async fn follow(
         signal=tokio::signal::ctrl_c()=>{signal?;if !ctx.json{println!("Stopped following deployment #{number}; it continues on the platform.");}return Ok(None)}
     };
     if result["status"] == "failed" {
-        let n = number.to_string();
-        let detail = response(env_request(ctx, Method::GET, &["deployments", &n]).await?)
-            .await
-            .unwrap_or_else(|_| result.clone());
+        let detail = response(
+            ctx.api()
+                .await?
+                .get_deployment(ctx.app()?, &ctx.env, number)?,
+        )
+        .await
+        .unwrap_or_else(|_| result.clone());
         let error = detail
             .get("error")
             .filter(|v| v.is_object())
@@ -205,7 +217,7 @@ pub(in super::super) async fn follow(
         let details = ctx
             .api()
             .await?
-            .request(Method::GET, &["apps", ctx.app()?, "deployments", &n])?
+            .get_deployment_view(ctx.app()?, number)?
             .query(&[("env", &ctx.env)]);
         let report = response(details).await.unwrap_or(Value::Null);
         let cause = &report["failure"];
