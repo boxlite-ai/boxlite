@@ -145,7 +145,7 @@ async fn cloud_outbound_replacement_refuses_a_flat_legacy_server() {
     )
     .await;
     let result = handle
-        .update_outbound_policy(CompleteOutboundPolicy::default())
+        .update_outbound_policy(crate::net::CompleteOutboundPolicy::default())
         .await;
     assert!(matches!(result, Err(BoxliteError::Unsupported(_))));
     let (head, _) = server.await.unwrap();
@@ -265,6 +265,56 @@ async fn outbound_rest_unconditional_legacy_put_omits_if_match() {
         serde_json::from_str::<OutboundNetworkConfig>(&body).unwrap(),
         policy
     );
+}
+
+#[tokio::test]
+async fn outbound_rest_projects_only_typed_legacy_cloud_snapshots() {
+    for policy_type in ["legacy", "complete"] {
+        let snapshot = serde_json::json!({
+            "revision": "rev-a",
+            "admission": "legacy",
+            "policy": {"mode":"enabled","allow_net":[],"deny_net":[]}
+        });
+        let mut committed = snapshot.clone();
+        committed["policy_type"] = policy_type.into();
+        let (handle, request) = peer(200, "", &committed.to_string()).await;
+        let reply = handle.outbound_snapshot().await;
+        if policy_type == "legacy" {
+            assert_eq!(reply.unwrap().revision.as_str(), "rev-a");
+        } else {
+            assert!(matches!(reply, Err(BoxliteError::Unsupported(_))));
+        }
+        assert!(
+            request
+                .await
+                .unwrap()
+                .0
+                .starts_with("GET /v1/boxes/policy-box/network/outbound ")
+        );
+
+        let status = serde_json::json!({
+            "persisted": committed,
+            "runtime_persisted": snapshot,
+            "observed": {"snapshot": snapshot, "application_state": "confirmed"},
+            "application_state": "confirmed"
+        });
+        let (handle, request) = peer(200, "", &status.to_string()).await;
+        let reply = handle.outbound_status().await;
+        if policy_type == "legacy" {
+            let status = reply.unwrap();
+            assert_eq!(status.persisted.revision.as_str(), "rev-a");
+            assert_eq!(status.observed.unwrap().snapshot, status.persisted);
+        } else {
+            assert!(matches!(reply, Err(BoxliteError::Unsupported(_))));
+        }
+        assert!(
+            request
+                .await
+                .unwrap()
+                .0
+                .starts_with("GET /v1/boxes/policy-box/network/outbound/status ")
+        );
+    }
 }
 
 #[tokio::test]
@@ -536,7 +586,9 @@ async fn outbound_rest_status_preserves_uncertainty_and_validates_confirmation()
     ] {
         let body = serde_json::json!({
             "persisted":{"policy":policy,"revision":"rev-a"},
+            "runtime_persisted":{"policy":policy,"revision":"rev-a"},
             "observed":{"policy":policy,"revision":observed_revision,"application_state":observed_phase},
+            "capabilities":["revision-v1"],
             "application_state":phase,"pending_revision":pending
         }).to_string();
         let (handle, server) = peer(200, "", &body).await;

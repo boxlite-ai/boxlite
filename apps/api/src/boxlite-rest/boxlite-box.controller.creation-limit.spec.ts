@@ -4,7 +4,7 @@
  */
 
 import { BoxliteBoxController } from './boxlite-box.controller'
-import { ConflictException, RequestTimeoutException } from '@nestjs/common'
+import { ConflictException, HttpException, RequestTimeoutException } from '@nestjs/common'
 import { BoxState } from '../box/enums/box-state.enum'
 import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
 import { BoxCreationLimitExceededError } from '../box/errors/box-creation-limit.error'
@@ -13,6 +13,8 @@ import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { BoxService } from '../box/services/box.service'
 import { Context } from '../common/context/context'
 import { BoxReadinessError } from '../box/errors/box-readiness.error'
+import { plainToInstance } from 'class-transformer'
+import { CreateBoxDto } from './dto/create-box.dto'
 
 const organization = { id: '11111111-1111-4111-8111-111111111111' }
 const authContext = { organization, organizationId: organization.id, userId: 'authenticated-user' }
@@ -55,6 +57,39 @@ function makeController(speculativeAdmission?: any) {
 }
 
 describe('BoxliteBoxController creation limit', () => {
+  it('keeps the allocated Box ID when complete outbound startup returns unsupported', async () => {
+    const { controller, boxService, boxStateWaiter } = makeController()
+    boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING })
+    boxStateWaiter.waitForStarted.mockRejectedValue(
+      new HttpException({ code: 'unsupported', message: 'Runner refused policy' }, 501),
+    )
+    const dto = plainToInstance(CreateBoxDto, {
+      image: 'boxlite/base',
+      network: { outbound: { mode: 'enabled', deny_net: [] } },
+    })
+
+    await expect(controller.createBox(authContext as never, dto, Context.user())).rejects.toMatchObject({
+      status: 501,
+      response: { code: 'unsupported', creation_effect: 'allocated', boxId: 'box-1' },
+    })
+    expect(boxService.create).toHaveBeenCalledWith(expect.anything(), organization, expect.anything(), {
+      maxCreatedBoxesPromise: expect.any(Promise),
+      createdBy: authContext.userId,
+      onStarted: undefined,
+      completeOutbound: { mode: 'enabled', allow_net: [], deny_net: [] },
+    })
+    await expect(boxService.create.mock.calls[0][3].maxCreatedBoxesPromise).resolves.toBe(3)
+    expect(boxStateWaiter.waitForStarted).toHaveBeenCalledWith(
+      'box-1',
+      organization.id,
+      30,
+      undefined,
+      { id: 'box-1', state: BoxState.CREATING, errorReason: undefined },
+      undefined,
+      true,
+    )
+  })
+
   it('resolves the organization limit and passes it only to create', async () => {
     const { controller, boxService, boxStateWaiter, commerceBoxLimitService } = makeController()
 

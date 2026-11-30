@@ -35,6 +35,8 @@ export type {
   CheckpointInfo,
   CheckpointKind,
   CheckpointOptions,
+  CompleteOutboundPolicy,
+  CompleteOutboundSnapshot,
   Domain,
   DomainHandle,
   DomainList,
@@ -52,6 +54,8 @@ export type {
   MountOptions,
   MountState,
   NewRegistryCredential,
+  OutboundPolicyReplacement,
+  OutboundPolicyStatus,
   RegistryCredential,
   RegistryHandle,
   VolumeHandle,
@@ -151,7 +155,9 @@ export {
   TimeoutError,
   ParseError,
   errorCode,
+  outboundPolicyFailure,
   type BoxliteErrorCode,
+  type OutboundPolicyFailure,
 } from "./errors.js";
 export * from "./constants.js";
 
