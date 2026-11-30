@@ -515,9 +515,9 @@ fn check_handles(state: &FsState, nodes: &Nodes) -> Result<BTreeMap<u64, u64>, S
             refuse!("two handles share the number {} or it is zero", handle.fh);
         }
         if handle.node == ROOT_ID {
-            if !handle.directory {
+            if !handle.directory || handle.local != 0 {
                 refuse!(
-                    "handle {} is a file handle on the aggregate root",
+                    "handle {} is not a valid directory handle on the aggregate root",
                     handle.fh
                 );
             }
