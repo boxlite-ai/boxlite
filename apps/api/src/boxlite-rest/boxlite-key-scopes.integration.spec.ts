@@ -30,19 +30,9 @@ describe('Hosted API key scope discovery and Box deletion', () => {
   const organizationId = 'scope-test-org'
   const userId = 'scope-test-owner'
   const boxName = 'cleanup-target'
-  const keyPermissions = new Map([
+  const keyPermissions = new Map<string, Permission[]>([
     ['operations-key', [Permission.WRITE_BOXES]],
     ['delete-key', [Permission.DELETE_BOXES]],
-    [
-      'image-volume-key',
-      [
-        Permission.READ_IMAGES,
-        Permission.WRITE_IMAGES,
-        Permission.READ_VOLUMES,
-        Permission.WRITE_VOLUMES,
-        Permission.DELETE_VOLUMES,
-      ],
-    ],
   ])
   let app: INestApplication
   let base: string
@@ -88,7 +78,7 @@ describe('Hosted API key scope discovery and Box deletion', () => {
         { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
         {
           provide: OrganizationUserService,
-          useValue: { findOne: async () => ({ organizationId, userId, role: OrganizationMemberRole.OWNER }) },
+          useValue: { findOneCached: async () => ({ organizationId, userId, role: OrganizationMemberRole.OWNER }) },
         },
         {
           provide: ApiKeyStrategy,
@@ -154,17 +144,17 @@ describe('Hosted API key scope discovery and Box deletion', () => {
     expect((await principal.json()).scopes).toEqual(['box:read', 'box:delete', 'me:read'])
   })
 
-  it('reports image and volume permissions without adding Box mutation scopes', async () => {
-    const principal = await request('me', 'image-volume-key')
+  it.each([
+    [Permission.READ_IMAGES, 'image:read'],
+    [Permission.WRITE_IMAGES, 'image:write'],
+    [Permission.READ_VOLUMES, 'volume:read'],
+    [Permission.WRITE_VOLUMES, 'volume:write'],
+    [Permission.DELETE_VOLUMES, 'volume:delete'],
+  ])('reports the scope for the individual grant %s', async (permission, scope) => {
+    const token = 'resource-scope-key'
+    keyPermissions.set(token, [permission])
+    const principal = await request('me', token)
     expect(principal.status).toBe(200)
-    expect((await principal.json()).scopes).toEqual([
-      'box:read',
-      'image:read',
-      'image:write',
-      'volume:read',
-      'volume:write',
-      'volume:delete',
-      'me:read',
-    ])
+    expect((await principal.json()).scopes).toEqual(['box:read', scope, 'me:read'])
   })
 })

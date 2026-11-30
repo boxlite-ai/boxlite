@@ -54,7 +54,7 @@ export class BoxliteMeController {
     const pathPrefix = await this.resolvePathPrefix(ctx)
     const organizationUser =
       pathPrefix && ctx.role !== SystemRole.ADMIN
-        ? ((await this.organizationUserService.findOne(pathPrefix, ctx.userId)) ?? undefined)
+        ? ((await this.organizationUserService.findOneCached(pathPrefix, ctx.userId)) ?? undefined)
         : undefined
     const subject = { role: ctx.role, apiKey: ctx.apiKey, organizationUser }
     const scopes = Object.entries(ORGANIZATION_SCOPE_PERMISSIONS)

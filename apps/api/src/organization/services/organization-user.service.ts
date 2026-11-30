@@ -39,7 +39,7 @@ export class OrganizationUserService {
     @InjectRedis() private readonly redis: Redis,
   ) {}
 
-  /** Redis key under which OrganizationAccessGuard caches a membership. */
+  /** Redis key for the membership snapshot used by resource authorization. */
   static membershipCacheKey(organizationId: string, userId: string): string {
     return `organization-user:${organizationId}:${userId}`
   }
@@ -91,6 +91,29 @@ export class OrganizationUserService {
         assignedRoles: true,
       },
     })
+  }
+
+  async findOneCached(organizationId: string, userId: string): Promise<OrganizationUser | null> {
+    if (!organizationId || !userId) {
+      return null
+    }
+
+    const cacheKey = OrganizationUserService.membershipCacheKey(organizationId, userId)
+    try {
+      const cached = await this.redis.get(cacheKey)
+      if (cached) {
+        return JSON.parse(cached)
+      }
+
+      const membership = await this.findOne(organizationId, userId)
+      if (membership) {
+        await this.redis.set(cacheKey, JSON.stringify(membership), 'EX', 10)
+      }
+      return membership
+    } catch (error) {
+      this.logger.error('Error getting cached organization user:', error)
+      return null
+    }
   }
 
   /** The membership a user marked as their default, with the permissions it holds. */

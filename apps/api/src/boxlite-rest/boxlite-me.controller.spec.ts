@@ -19,13 +19,13 @@ describe('BoxliteMeController', () => {
 
   async function makeController(
     findByUserWithDefaultFlag = jest.fn().mockResolvedValue([]),
-    findOne = jest.fn().mockResolvedValue(null),
+    findOneCached = jest.fn().mockResolvedValue(null),
   ): Promise<BoxliteMeController> {
     const module = await Test.createTestingModule({
       controllers: [BoxliteMeController],
       providers: [
         { provide: OrganizationService, useValue: { findByUserWithDefaultFlag } },
-        { provide: OrganizationUserService, useValue: { findOne } },
+        { provide: OrganizationUserService, useValue: { findOneCached } },
       ],
     }).compile()
     return module.get(BoxliteMeController)

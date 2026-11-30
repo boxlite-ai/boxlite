@@ -28,7 +28,7 @@ describe('custom domain HTTP authorization', () => {
   beforeAll(async () => {
     const guard = new OrganizationResourceActionGuard(
       { findOne: async () => ({ id: org }) } as never,
-      { findOne: async () => (member ? { role: 'member', assignedRoles: [{ permissions }] } : null) } as never,
+      { findOneCached: async () => (member ? { role: 'member', assignedRoles: [{ permissions }] } : null) } as never,
       new Reflector(),
     )
     Object.assign(guard, { redis: { get: async () => null, set: async () => undefined } })

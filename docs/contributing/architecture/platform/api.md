@@ -694,12 +694,14 @@ registry login routes `read:registries`, `write:registries`, or
 `delete:registries`. Attaching a managed volume while creating a box is authorized
 independently of `write:boxes`: the caller must also hold `read:volumes` and
 `write:volumes`, so a box-only credential cannot reach another's volume data
-(GHSA-2qqv-7cwv-mj8h). A system admin and an interactive owner without an API key
-are not permission-bounded; every API key is bounded by the permissions it
-carries. The WebSocket `/attach` upgrade enforces `write:boxes` inline — an
-upgrade never passes through the organization guard — using the same admin and
-owner exemptions, so it resolves the caller's system role just as the HTTP path
-does. A browser, which cannot set `Authorization` on a WebSocket, instead sends a
+(GHSA-2qqv-7cwv-mj8h). Resource permission checks exempt system administrators,
+including their API keys. Organization owners have all organization resource
+permissions in an interactive session. API keys issued to ordinary users are
+bounded by their stored permissions. The WebSocket `/attach` upgrade enforces
+`write:boxes` inline — an upgrade never passes through the organization guard —
+using the same administrator and owner exemptions. It resolves the caller's
+system role as the HTTP path does. A browser, which cannot set `Authorization`
+on a WebSocket, instead sends a
 `?ticket=` bought from `POST /box/{boxIdOrName}/attach-tickets`. Spending it
 re-checks the ticket's credential the same way:
 the API key that bought it, which must still exist and be unexpired, or else
@@ -707,12 +709,13 @@ its user. The attach URL may omit `{prefix}`; the ticket already names the organ
 `GET /v1/me` can return `path_prefix: null` for an authenticated user with no
 organization membership.
 
-`GET /v1/me` reports scopes using the hosted resource permission policy in the
-organization resolved by `path_prefix`. An API key with `write:boxes` alone
-receives `box:read`, `box:write`, `box:exec`, and `me:read`. The Box and volume
-deletion scopes are `box:delete` and `volume:delete`, corresponding to
-`delete:boxes` and `delete:volumes`. Ordinary users without organization access
-receive `me:read` alone.
+`GET /v1/me` evaluates scopes in the organization resolved by `path_prefix`,
+using the same ten-second membership cache and permission policy as the HTTP
+resource guards. An ordinary user's API key with `write:boxes` alone receives
+`box:read`, `box:write`, `box:exec`, and `me:read`. The Box and volume deletion
+scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
+`delete:volumes`. Ordinary users without organization access receive
+`me:read` alone.
 
 <details>
 <summary><b>Discovery</b> · 2 routes</summary>

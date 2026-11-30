@@ -115,7 +115,7 @@ describe('Checkpoint REST authentication and request admission', () => {
         {
           provide: OrganizationUserService,
           useValue: {
-            findOne: async (org: string, userId: string) =>
+            findOneCached: async (org: string, userId: string) =>
               org === organizationId ? { organizationId: org, userId, role: OrganizationMemberRole.OWNER } : null,
           },
         },
