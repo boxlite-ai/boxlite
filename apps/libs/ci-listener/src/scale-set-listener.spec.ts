@@ -427,13 +427,18 @@ for (const storage of ['sqlite', 'postgres'])
           fixture.labels = ['boxlite-1vcpu-1gbmem-10gbdisk']
           fixture.discoverCustom = true
         }
+        const checksBackoff = scenario.startsWith('backs off')
+        const checksJitRecovery = scenario === 'recovers an acknowledged JIT upload'
         const boxes = new Map<string, WorkerState>()
         const delivered = new Set<string>()
-        const recoverJit = jest.fn(async (name: string) =>
-          delivered.has(name) ? ('delivered' as const) : ('unknown' as const),
-        )
+        const confirmed = new Set<string>()
+        let canConfirmJit = !checksJitRecovery
         const workers: WorkerExecutor = {
-          recoverJit,
+          recoverJit: async (name) => {
+            if (!canConfirmJit || !delivered.has(name)) return 'unknown'
+            confirmed.add(name)
+            return 'delivered'
+          },
           create: jest.fn(async (launch) => {
             const box = { box_id: randomUUID(), status: 'running', recoverableJit: true }
             boxes.set(launch.name, box)
@@ -453,7 +458,7 @@ for (const storage of ['sqlite', 'postgres'])
           deliverJit: jest.fn(async (name, jit) => {
             expect(Buffer.from(jit, 'base64').toString()).toBe(name)
             delivered.add(name)
-            if (scenario === 'recovers an acknowledged JIT upload') throw Error('Lost Box upload reply')
+            if (checksJitRecovery) throw Error('Lost Box upload reply')
           }),
         }
         const errors: string[] = []
@@ -499,6 +504,11 @@ for (const storage of ['sqlite', 'postgres'])
         const retryWithSameOwner =
           scenario === 'retries an offline assignment after a statless cancellation releases the other candidate' ||
           scenario === 'requires spare quota to reacquire one of several ambiguous requests'
+        const useDefaultLease =
+          retryWithSameOwner ||
+          checksBackoff ||
+          checksJitRecovery ||
+          scenario === 'rejects a charged retry against a stale quota record'
         const start = (queued = true) => {
           const controller = new AbortController()
           listener = new Listener({
@@ -511,7 +521,7 @@ for (const storage of ['sqlite', 'postgres'])
                 return { limits: [{ maximum, domain: 'organization' }], checks: policyChecks }
               },
             },
-            timing: retryWithSameOwner ? { tickMs: 5 } : { tickMs: 5, leaseMs: 450 },
+            timing: useDefaultLease ? { tickMs: 5 } : { tickMs: 5, leaseMs: 450 },
           })
           const initial = !started
           started = true
@@ -525,9 +535,9 @@ for (const storage of ['sqlite', 'postgres'])
           }
         }
         const until = async (predicate: () => boolean | Promise<boolean>) => {
-          const deadline = Date.now() + 4500
+          const deadline = performance.now() + 4500
           while (!(await predicate())) {
-            if (Date.now() > deadline)
+            if (performance.now() > deadline)
               throw new Error(
                 'Listener deadline: ' +
                   JSON.stringify({ errors: errors.slice(-4), requests: fixture.requests.slice(-8) }),
@@ -1921,24 +1931,33 @@ for (const storage of ['sqlite', 'postgres'])
             for (const [launch] of (workers.create as jest.Mock).mock.calls)
               expect(launch).toMatchObject({ cpus: 1, memoryMiB: 1024, diskGiB: 10 })
           }
-          if (scenario.startsWith('backs off')) {
-            for (const box of boxes.values()) {
-              if (scenario === 'backs off failed Box startup') {
-                box.status = 'error'
-                box.exit_code = 1
-              } else box.status = 'stopped'
+          if (checksBackoff) {
+            const startedAt = Date.now()
+            const clock = jest.spyOn(Date, 'now').mockReturnValue(startedAt)
+            try {
+              for (const box of boxes.values()) {
+                if (scenario === 'backs off failed Box startup') {
+                  box.status = 'error'
+                  box.exit_code = 1
+                } else box.status = 'stopped'
+              }
+              await until(() => boxes.size === 0 || (workers.create as jest.Mock).mock.calls.length > 2)
+              expect(workers.create).toHaveBeenCalledTimes(2)
+              fixture.publish(2, 0, [126])
+              await until(() => fixture.acknowledged.includes(2))
+              expect(fixture.acquired).toEqual([[123, 124]])
+              clock.mockReturnValue(startedAt + 1999)
+              fixture.publish(3, 1)
+              await until(() => fixture.acknowledged.includes(3))
+              await fixture.completeIdlePoll(until)
+              expect(workers.create).toHaveBeenCalledTimes(2)
+              clock.mockReturnValue(startedAt + 2000)
+              fixture.idle()
+              await until(() => (workers.create as jest.Mock).mock.calls.length >= 3)
+              expect(workers.create).toHaveBeenCalledTimes(3)
+            } finally {
+              clock.mockRestore()
             }
-            await until(() => (workers.create as jest.Mock).mock.calls.length > 2 || boxes.size === 0)
-            await delay(300)
-            expect(workers.create).toHaveBeenCalledTimes(2)
-            fixture.publish(2, 0, [126])
-            await until(() => fixture.acknowledged.includes(2))
-            expect(fixture.acquired).toEqual([[123, 124]])
-            fixture.publish(3, 1)
-            await until(() => fixture.acknowledged.includes(3))
-            await delay(200)
-            expect(workers.create).toHaveBeenCalledTimes(2)
-            await until(() => (workers.create as jest.Mock).mock.calls.length === 3)
             return
           }
           if (scenario === 'checks an organization runner group') {
@@ -1947,15 +1966,22 @@ for (const storage of ['sqlite', 'postgres'])
             expect(fixture.requests).toContain('GET /orgs/owner/actions/runner-groups/5/repositories')
           }
           await stop()
+          if (checksJitRecovery) {
+            canConfirmJit = true
+            await database.transaction('test', async (tx) => {
+              const lease = (await tx.get('@lease', true))!
+              expect(await tx.put({ ...lease, version: randomUUID(), payload: { until: 0 } }, lease.version)).toBe(true)
+            })
+          }
           stop = start()
           await until(() => fixture.sessions.length === 2)
           fixture.publish(1, 2)
           await until(() => fixture.acknowledged.filter((id) => id === 1).length === 2)
           expect(workers.create).toHaveBeenCalledTimes(2)
           expect(workers.deliverJit).toHaveBeenCalledTimes(2)
-          if (scenario === 'recovers an acknowledged JIT upload') {
-            await until(() => recoverJit.mock.calls.length >= 2)
-            expect(new Set(recoverJit.mock.calls.map(([name]) => name))).toEqual(delivered)
+          if (checksJitRecovery) {
+            await until(() => confirmed.size === 2)
+            expect(confirmed).toEqual(delivered)
           }
           fixture.publish(2, 0)
           await until(() => fixture.acknowledged.includes(2))
