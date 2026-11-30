@@ -95,8 +95,8 @@ test('the manifest this host verifies against is the one it fetched beside the t
   // uppercase-digest cases. What matters here is that a boot script renders it
   // at all, and against the file it just downloaded rather than some other one.
   const script = render()
-  assert.match(script, /EXPECTED=\$\(awk .* "\/tmp\/boxlite-runner\.sha256"\)/)
-  assert.match(script, /ACTUAL=\$\(sha256sum "\/tmp\/boxlite-runner\.tar\.gz"/)
+  assert.match(script, /EXPECTED=\$\(awk '[^']*' < \/tmp\/boxlite-runner\.sha256\)/)
+  assert.match(script, /ACTUAL=\$\(sha256sum < \/tmp\/boxlite-runner\.tar\.gz \|/)
 })
 
 test('the manifest is fetched beside the tarball, not derived on the host', () => {

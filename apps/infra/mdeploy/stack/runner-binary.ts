@@ -26,6 +26,7 @@
  */
 
 import { releaseRunner, runnerRegistry, registryDownload, type ReleaseRunner } from './runner-registry.ts'
+import { quote } from 'shell-quote'
 import { readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
@@ -333,20 +334,11 @@ export const artifactFetchCommand = ({
   return `aws --cli-connect-timeout 10 --cli-read-timeout 300 s3 cp --region ${region} "${url}" "${destination}"`
 }
 
-/**
- * The bytes are what the manifest beside them says, or nothing is installed.
- *
- * Fail-closed on all three counts, and each is a real failure mode:
- *
- *   - a manifest that does not name this tarball is a valid checksum for
- *     another file, which a digest comparison alone would not catch. The name is
- *     matched as an awk ERE, so its dots are escaped — unescaped they are
- *     wildcards, and a differently-named asset could satisfy the check.
- *   - a first field that is not a lowercase digest means the manifest was not
- *     the format assumed, and the comparison below would be garbage against
- *     garbage.
- *   - a mismatch is fatal rather than a warning: this binary runs as root.
- */
+// Upgrades unpack under a private directory created by the host. Expand only that prefix.
+const checksumPath = (path: string): string =>
+  path.startsWith('$WORK/') ? '"$WORK"/' + quote([path.slice('$WORK/'.length)]) : quote([String(path)])
+
+/** Match the literal archive name, then verify its lowercase SHA-256 before installation. */
 export const verifyAgainstManifest = ({
   tarballName,
   tarball,
@@ -358,14 +350,18 @@ export const verifyAgainstManifest = ({
   /** Shell path of the downloaded `.sha256` sidecar. */
   manifest: string
 }): string => {
-  const pattern = tarballName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return `EXPECTED=$(awk '$2 ~ /^\\*?${pattern}$/ {print $1}' "${manifest}")
-[ -n "$EXPECTED" ] || { echo "FATAL: the checksum manifest does not name ${tarballName}" >&2; exit 1; }
+  return `export RUNNER_TARBALL_NAME=${quote([String(tarballName)])}
+EXPECTED=$(awk '{
+  digest = $1
+  sub(/^[^[:space:]]+[[:space:]]+/, "")
+  if ($0 == ENVIRON["RUNNER_TARBALL_NAME"] || $0 == "*" ENVIRON["RUNNER_TARBALL_NAME"]) print digest
+}' < ${checksumPath(manifest)})
+[ -n "$EXPECTED" ] || { echo "FATAL: the checksum manifest does not name $RUNNER_TARBALL_NAME" >&2; exit 1; }
 case "$EXPECTED" in
-  *[!0-9a-f]* | "") echo "FATAL: the checksum manifest names no lowercase sha256 for ${tarballName}" >&2; exit 1 ;;
+  *[!0-9a-f]* | "") echo "FATAL: the checksum manifest names no lowercase sha256 for $RUNNER_TARBALL_NAME" >&2; exit 1 ;;
 esac
 [ \${#EXPECTED} -eq 64 ] || { echo "FATAL: the checksum manifest digest is not 64 hex characters" >&2; exit 1; }
-ACTUAL=$(sha256sum "${tarball}" | awk '{print $1}')
+ACTUAL=$(sha256sum < ${checksumPath(tarball)} | awk '{print $1}')
 [ "$EXPECTED" = "$ACTUAL" ] || {
   echo "FATAL: runner checksum mismatch (want $EXPECTED got $ACTUAL)" >&2
   exit 1
