@@ -230,8 +230,8 @@ async def main():
 
 #### Checking a hosted box after a start timeout
 
-Keep the box ID when requesting a start. If a runner restarts while claiming
-the start job, its replacement can pick up the job during startup.
+Keep the box ID when requesting a start. If a runner restarts before reporting
+the result, its replacement can pick up the same in-progress job during startup.
 
 Read `GET /v1/boxes/{box_id}` relative to your hosted API base URL to check
 the same box. For example, if the start request timed out and the box now

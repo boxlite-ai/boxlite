@@ -109,7 +109,7 @@ func TestPollDrainHandsClaimToReplacement(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	start := func(owner string, intake context.Context) <-chan struct{} {
 		t.Helper()
-		exec, err := executor.NewExecutor(&executor.ExecutorConfig{Logger: log, Backend: startRecorder{owner: owner, calls: starts}})
+		exec, err := executor.NewExecutor(intake, &executor.ExecutorConfig{Logger: log, Backend: startRecorder{owner: owner, calls: starts}})
 		if err != nil {
 			t.Fatal(err)
 		}

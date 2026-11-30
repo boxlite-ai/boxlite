@@ -185,7 +185,7 @@ the in-process TTL caches under `pkg/cache/`.
 4. **`api.ApiServer.Start`** registers routes and binds the HTTP
    listener. Synchronous; blocks the main goroutine until SIGTERM.
 
-On `SIGTERM` or interrupt, the runner closes v2 job intake, requests a
+On `SIGTERM` or interrupt, the runner stops v2 job intake and status reporting, requests a
 graceful VM shutdown and gives the HTTP server 5 s to drain. The outstanding
 job poll can finish during that shutdown. At process exit the root context is
 canceled and the BoxLite client closes the runtime.
@@ -913,7 +913,10 @@ other error backs off 5 s and retries.
 A long poll commits a claim before returning its response. During an orderly
 restart, the retiring runner lets an outstanding poll finish and leaves any
 batch received after intake closed in `IN_PROGRESS` for the replacement's
-startup scan. Jobs admitted before intake closed retain their process context.
+startup scan. Jobs already running can finish locally, but the runner stops
+sending both `COMPLETED` and `FAILED` and cancels status requests and retries.
+The API keeps any result it already accepted. A job still in `IN_PROGRESS`
+can run again, even if its earlier attempt completed the local operation.
 
 With the default 30 s poll, an idle restart may wait for the remainder of that
 poll. The wait ends 45 s after the stop signal and overlaps VM and HTTP shutdown.

@@ -60,10 +60,16 @@ func testRunnerShutdown(t *testing.T, apiVersion int, stallPoll bool) {
 	job.SetPayload("{}")
 	pollPending, releasePoll := make(chan struct{}), make(chan struct{})
 	reported := make(chan api.JobStatus, 1)
-	var polls atomic.Int32
+	reportCanceled := make(chan struct{})
+	var scans, polls atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /jobs", func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "recovery scan unavailable", http.StatusServiceUnavailable)
+		if scans.Add(1) == 1 {
+			http.Error(w, "recovery scan unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(api.NewPaginatedJobs([]api.Job{}, 0, 1, 1))
 	})
 	mux.HandleFunc("GET /jobs/poll", func(w http.ResponseWriter, r *http.Request) {
 		poll := polls.Add(1)
@@ -96,9 +102,9 @@ func testRunnerShutdown(t *testing.T, apiVersion int, stallPoll bool) {
 		if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
 			t.Error(err)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(job)
 		reported <- update.Status
+		<-r.Context().Done()
+		close(reportCanceled)
 	})
 	controlPlane := httptest.NewServer(mux)
 	defer controlPlane.Close()
@@ -169,6 +175,13 @@ func testRunnerShutdown(t *testing.T, apiVersion int, stallPoll bool) {
 		t.Fatal(err)
 	}
 	waitForListener(t, ctx, address.String(), false)
+	if apiVersion == 2 && !stallPoll {
+		select {
+		case <-reportCanceled:
+		case <-ctx.Done():
+			t.Fatal("retiring runner kept the terminal status request open during poll drain")
+		}
+	}
 	if !stallPoll {
 		close(releasePoll)
 	}

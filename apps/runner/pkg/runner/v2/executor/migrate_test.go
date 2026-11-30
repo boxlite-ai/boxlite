@@ -126,6 +126,7 @@ type fakeArchiveStore struct {
 	calls *callLog
 
 	uploadErr   error
+	onUpload    func()
 	downloadErr error
 	removeErr   error
 
@@ -137,6 +138,9 @@ type fakeArchiveStore struct {
 
 func (f *fakeArchiveStore) Upload(_ context.Context, key, localPath string) error {
 	f.calls.record("upload:%s", key)
+	if f.onUpload != nil {
+		f.onUpload()
+	}
 	if f.uploadErr != nil {
 		return f.uploadErr
 	}
@@ -180,11 +184,12 @@ type reportedStatus struct {
 }
 
 type harness struct {
-	executor *Executor
-	backend  *fakeBackend
-	store    *fakeArchiveStore
-	calls    *callLog
-	workDir  string
+	executor      *Executor
+	stopReporting context.CancelFunc
+	backend       *fakeBackend
+	store         *fakeArchiveStore
+	calls         *callLog
+	workDir       string
 
 	mu       sync.Mutex
 	reported []reportedStatus
@@ -194,11 +199,14 @@ func newHarness(t *testing.T, configure func(*harness)) *harness {
 	t.Helper()
 
 	calls := &callLog{}
+	reportCtx, stopReporting := context.WithCancel(t.Context())
+	t.Cleanup(stopReporting)
 	h := &harness{
-		backend: &fakeBackend{calls: calls, exportedArchiveName: testBoxId + ".boxlite"},
-		store:   &fakeArchiveStore{calls: calls},
-		calls:   calls,
-		workDir: t.TempDir(),
+		stopReporting: stopReporting,
+		backend:       &fakeBackend{calls: calls, exportedArchiveName: testBoxId + ".boxlite"},
+		store:         &fakeArchiveStore{calls: calls},
+		calls:         calls,
+		workDir:       t.TempDir(),
 	}
 	if configure != nil {
 		configure(h)
@@ -229,6 +237,7 @@ func newHarness(t *testing.T, configure func(*harness)) *harness {
 	clientConfig.Servers = apiclient.ServerConfigurations{{URL: server.URL}}
 
 	h.executor = &Executor{
+		reportCtx:      reportCtx,
 		log:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 		client:         apiclient.NewAPIClient(clientConfig),
 		backend:        h.backend,

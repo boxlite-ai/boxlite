@@ -125,7 +125,7 @@ func TestStartupRecoveryListsAllJobs(t *testing.T) {
 				}
 			}}
 			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-			e, err := executor.NewExecutor(&executor.ExecutorConfig{Backend: b, Logger: logger})
+			e, err := executor.NewExecutor(t.Context(), &executor.ExecutorConfig{Backend: b, Logger: logger})
 			if err != nil {
 				t.Fatal(err)
 			}

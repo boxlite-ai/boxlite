@@ -245,7 +245,7 @@ func run() int {
 			healthcheckService.Start(ctx)
 		}()
 
-		executorService, err := executor.NewExecutor(&executor.ExecutorConfig{
+		executorService, err := executor.NewExecutor(intake, &executor.ExecutorConfig{
 			Logger:            logger,
 			Backend:           boxBackend,
 			Collector:         metricsCollector,

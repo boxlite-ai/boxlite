@@ -74,7 +74,7 @@ func returnedSecrets() []dto.SecretDTO {
 }
 
 func secretExecutor(b *secretBackend, f *secretFetcher) *Executor {
-	return &Executor{backend: b, secretFetcher: f, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	return &Executor{reportCtx: context.Background(), backend: b, secretFetcher: f, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 }
 
 func TestSecretCredentialFetchAndReplay(t *testing.T) {
@@ -269,7 +269,7 @@ func TestSecretCredentialExecutorConfiguration(t *testing.T) {
 	t.Setenv("SECRET_SERVER_URL", "http://127.0.0.1")
 	t.Setenv("BOXLITE_RUNNER_ATTESTOR", "dev")
 	b := &secretBackend{}
-	e, err := NewExecutor(&ExecutorConfig{Backend: b, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	e, err := NewExecutor(t.Context(), &ExecutorConfig{Backend: b, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}

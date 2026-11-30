@@ -111,7 +111,7 @@ func TestCredentialStartupRecovery(t *testing.T) {
 	t.Setenv("BOXLITE_RUNNER_ATTESTOR", "gcp_iit")
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	b := &recoveryBackend{creates: make(chan dto.CreateBoxDTO, 4)}
-	e, err := executor.NewExecutor(&executor.ExecutorConfig{Backend: b, Logger: logger})
+	e, err := executor.NewExecutor(ctx, &executor.ExecutorConfig{Backend: b, Logger: logger})
 	if err != nil {
 		t.Fatal(err)
 	}
