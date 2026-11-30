@@ -131,6 +131,13 @@ Queries and dialogs stay scoped to the selected organization, so old results can
 API, SDK and CLI recovery remain separate. The mock preview supports capture, restoration and deletion.
 See [Checkpoint controls and recovery](#checkpoint-controls-and-recovery) for request states.
 
+## Managed volumes
+
+**Volumes → New Volume** selects Standard storage by default. Performance storage is offered only when the
+API advertises `filestore_enabled`; unsupported deployments keep the option disabled. The API
+assigns the underlying Filestore instance. Creation and Box failures retain the server reason plus non-sensitive
+HTTP status, error code and Box ID when available.
+
 ## SSH access
 
 **Connect via SSH**, beside start/stop, opens a static local-terminal guide.
@@ -625,13 +632,20 @@ duplicates, updates with fixed scope, write permissions, and refusals named by b
 ## Console API key permissions and expiration
 
 **New API key** defaults to **Operate boxes** (`write:boxes`) and **30 days**.
-The Access selector offers Operate boxes, Manage box lifecycle (adds Box deletion),
+The Access preset selector offers Operate boxes, Manage box lifecycle (adds Box deletion),
 and Use boxes with volumes (adds Volume read and write). A preset requires every
 scope in its bundle; unavailable presets explain the missing capabilities.
+Each named option shows its permission count. Selecting a valid preset displays
+**This preset includes N permissions** and its constituent permission labels without
+opening advanced settings. For example, **Use boxes with volumes · 3 permissions**
+includes Operate boxes, View volumes, and Manage volumes. Switching presets replaces
+the selected bundle; it does not accumulate permissions from earlier choices.
+Preset previews: [desktop](../../docs/contributing/investigations/assets/api-key-access-presets/desktop.png)
+and [390px viewport](../../docs/contributing/investigations/assets/api-key-access-presets/narrow.png).
 
 **All available permissions** explicitly selects every supported permission the
 current member can grant in this organization; it does not change the default.
-The overall summary and resource groups show selected/available counts, such as
+Custom access and All available permissions summaries, plus resource groups, show selected/available counts, such as
 **13/13 permissions selected** and **3/3 selected**. Implicit Box reading is excluded.
 
 Manual complete selections also show **All available permissions selected**.
@@ -1250,11 +1264,43 @@ Checkpoints belongs to the Boxes group. Primary and secondary labels align; text
 
 Hovering the compact logo temporarily expands the sidebar. Keyboard users activate Expand navigation to open it; focusing a rail link shows its tooltip. Pin keeps it open; leaving a preview restores the compact rail without changing routes. Only one compact tooltip can be visible, and tooltips clear when labels expand. Selected icon effects respect reduced motion.
 
+Compact Boxes, Images, and Management icons are disclosure buttons. Clicking
+one opens a small nonmodal popover beside that icon without navigating or
+expanding the rail. Boxes offers All Boxes and Checkpoints; Images offers Image
+library and Private registries; Management offers Billing and Organization.
+Only one group popover is open at a time. A quiet background marks the open
+trigger, while current-section emphasis remains tied to the actual route.
+
+Escape, another trigger click, outside interaction, or selecting a destination
+closes the popover. Escape restores trigger focus. Tab from the last child closes
+the popover and focuses the next rail control; Shift+Tab from the first child
+focuses the previous rail control. The sidebar handles these boundaries because
+the shared popover primitive loops Tab even in nonmodal mode.
+Destinations are ordinary links supporting modified clicks and new tabs.
+When sidebar labels are visible, Boxes/Images retain direct parent links with
+separate disclosure arrows, and Management retains inline disclosure.
+These actions preserve the saved layout preference and 64px compact reservation.
+Only explicit Expand, Pin, and Collapse controls change the saved preference;
+existing preferences are restored as-is on reload.
+
+Preview activation cancels pending dismissal. Pointer exit closes the preview
+after 150ms unless a keyboard-focused child still needs it; focus exit permits
+closing once the pointer is outside. Escape dismisses the preview and restores
+focus to its activating entry. Parent navigation does not dismiss the overlay,
+so child links remain reachable with pointer and keyboard. Group disclosure
+remains independent from the saved layout and current route.
+
+Compact navigation on the CI mock page: [automatic pinning before the fix](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-before.png), then the independent [Boxes](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-boxes.png), [Images](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-images.png), and [Management](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-management.png) popovers. Each popup preserves the CI route, compact reservation, and saved collapsed preference.
+The sidebar regression suite covers compact group disclosure, child navigation,
+modified child clicks, persistence, hover preview, and Escape focus restoration.
+The Management trigger remains mounted across compact and hover-preview layouts
+so Escape restores focus to the same gear after an inline disclosure.
+
 Desktop mock examples: [expanded navigation](../../docs/contributing/investigations/assets/console-navigation/topic02-navigation-dark.png) and [temporary hover preview](../../docs/contributing/investigations/assets/console-navigation/topic02-hover-dark.png). Captured at 1440 × 900 from the navigation topic preview; the accompanying Tab changes are delivered separately.
 
-In the compact rail, an active parent link includes its current child in its
-accessible name, such as “Boxes, current section: Checkpoints”. The parent is
-not marked as the current page when its destination differs from the current route.
+In the compact rail, an active group button describes its current child with
+`aria-description`, such as “Current section: Checkpoints”. Group buttons are
+disclosures; only the matching destination link is marked as the current page.
 
 ## Tabs and selection feedback
 

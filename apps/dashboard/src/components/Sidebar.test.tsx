@@ -345,6 +345,19 @@ describe('Sidebar primary navigation', () => {
     expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
   })
 
+  it('returns focus to the compact gear after dismissing its hover preview', () => {
+    preview()
+    const management = document.querySelector<HTMLButtonElement>('[aria-label="Toggle Management navigation"]')!
+    expect(management.hasAttribute('aria-haspopup')).toBe(false)
+    act(() => management.click())
+    act(() => management.focus())
+    act(() => management.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+    expect(document.querySelector<HTMLElement>('aside > div')?.dataset.state).toBe('compact')
+    expect(document.activeElement).toBe(document.querySelector('[aria-label="Toggle Management navigation"]'))
+    expect(management.getAttribute('aria-haspopup')).toBe('dialog')
+    expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
+  })
+
   it('retains focused preview children and returns focus to the logo on Escape', () => {
     const logo = preview()
     const child = document.querySelector<HTMLAnchorElement>('nav a[href="/dashboard/images/registries"]')!
@@ -394,9 +407,9 @@ describe('Sidebar primary navigation', () => {
 
   it('emphasizes the Boxes ancestor in the compact rail without claiming the Box list is current', () => {
     renderRoute('/dashboard/checkpoints')
-    const boxes = document.querySelector('nav[aria-label="Primary"] a[href="/dashboard/boxes"]')!
+    const boxes = document.querySelector('[aria-label="Toggle Boxes navigation"]')!
     expect(boxes.className).toContain('bg-sidebar-accent')
-    expect(boxes.getAttribute('aria-label')).toBe('Boxes, current section: Checkpoints')
+    expect(boxes.getAttribute('aria-description')).toBe('Current section: Checkpoints')
     expect(boxes.getAttribute('aria-current')).toBeNull()
     expect(document.querySelector('nav[aria-label="Primary"] a[href="/dashboard/checkpoints"]')).toBeNull()
   })
@@ -412,23 +425,49 @@ describe('Sidebar primary navigation', () => {
     expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
   })
 
-  it('reveals registry navigation when Images is opened from the compact rail', () => {
-    renderRoute('/dashboard/boxes')
-    act(() => document.querySelector<HTMLAnchorElement>('nav a[href="/dashboard/images"]')!.click())
-    expect(document.querySelector('[aria-label="Collapse navigation"]')).not.toBeNull()
-    const registry = document.querySelector<HTMLAnchorElement>('nav a[href="/dashboard/images/registries"]')!
-    act(() => registry.click())
-    expect(registry.getAttribute('aria-current')).toBe('page')
-    const disclosure = document.querySelector<HTMLButtonElement>('[aria-label="Toggle Images navigation"]')!
-    act(() => disclosure.click())
-    expect(disclosure.getAttribute('aria-expanded')).toBe('false')
-    act(() => disclosure.click())
-    expect(disclosure.getAttribute('aria-expanded')).toBe('true')
+  it.each([
+    ['Boxes', '/dashboard/boxes', '/dashboard/checkpoints'],
+    ['Images', '/dashboard/images', '/dashboard/images/registries'],
+  ])('opens %s locally without navigating, then follows a child link', async (label, parent, child) => {
+    renderRoute('/dashboard/ci')
+    const trigger =
+      document.querySelector<HTMLElement>(`[aria-label="Toggle ${label} navigation"]`) ??
+      document.querySelector<HTMLElement>(`nav a[href="${parent}"]`)!
+    await act(async () => trigger.click())
+    expect(document.querySelector<HTMLElement>('aside > div')?.dataset.state).toBe('compact')
+    expect(document.querySelector('aside a[aria-current="page"]')?.getAttribute('href')).toBe('/dashboard/ci')
+    expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
+    const popup = document.querySelector(`[role="dialog"][aria-label="${label} navigation"]`)!
+    expect(popup).not.toBeNull()
+    expect(popup.querySelector(`a[href="${parent}"]`)).not.toBeNull()
+    await act(async () => popup.querySelector<HTMLAnchorElement>(`a[href="${child}"]`)!.click())
+    expect(document.querySelector(`[role="dialog"][aria-label="${label} navigation"]`)).toBeNull()
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>(`[aria-label="Toggle ${label} navigation"]`)!.click(),
+    )
+    expect(
+      document
+        .querySelector(`[role="dialog"][aria-label="${label} navigation"] a[aria-current="page"]`)
+        ?.getAttribute('href'),
+    ).toBe(child)
+    expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
   })
 
-  it('does not treat a similar route prefix as the current feature', () => {
-    renderRoute('/dashboard/images-extra')
-    expect(document.querySelector('nav[aria-label="Primary"] a[aria-current="page"]')).toBeNull()
+  it.each(['Boxes', 'Images'])('returns focus to %s after Escape and supports reopening', async (label) => {
+    renderRoute('/dashboard/ci')
+    const trigger =
+      document.querySelector<HTMLElement>(`[aria-label="Toggle ${label} navigation"]`) ??
+      document.querySelector<HTMLElement>(`nav a[href="/dashboard/${label.toLowerCase()}"]`)!
+    await act(async () => trigger.click())
+    const popup = document.querySelector(`[role="dialog"][aria-label="${label} navigation"]`)!
+    expect(popup).not.toBeNull()
+    await act(async () => popup.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+    await vi.waitFor(() => expect(document.activeElement).toBe(trigger))
+    expect(document.querySelector(`[role="dialog"][aria-label="${label} navigation"]`)).toBeNull()
+    await act(async () => trigger.click())
+    expect(document.querySelector(`[role="dialog"][aria-label="${label} navigation"]`)).not.toBeNull()
+    await act(async () => trigger.click())
+    expect(document.querySelector(`[role="dialog"][aria-label="${label} navigation"]`)).toBeNull()
   })
 
   it('keeps navigation usable when preference storage is unavailable', () => {
@@ -448,6 +487,65 @@ describe('Sidebar primary navigation', () => {
     }
   })
 
+  it.each([
+    ['Boxes', '[aria-label="Expand navigation"]', '[aria-label="Toggle Images navigation"]'],
+    ['Images', '[aria-label="Toggle Boxes navigation"]', 'aside a[href="/dashboard/volumes"]'],
+    // SidebarBalance is omitted by this suite's mock, so onboarding is the next available control.
+    ['Management', 'aside a[href="/dashboard/ci"]', '[aria-label="Open onboarding guide"]'],
+  ])('lets Tab leave both edges of the %s popover', async (label, previous, next) => {
+    renderRoute('/dashboard/ci')
+    for (const edgeName of ['last', 'first', 'container']) {
+      const shiftKey = edgeName !== 'last'
+      await act(async () =>
+        document.querySelector<HTMLButtonElement>(`[aria-label="Toggle ${label} navigation"]`)!.click(),
+      )
+      const popup = document.querySelector<HTMLElement>(`[role="dialog"][aria-label="${label} navigation"]`)!
+      const links = popup.querySelectorAll<HTMLAnchorElement>('a[href]')
+      if (!shiftKey) {
+        await act(async () => links[0].focus())
+        const interiorTab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+        await act(async () => links[0].dispatchEvent(interiorTab))
+        expect(interiorTab.defaultPrevented).toBe(false)
+        expect(popup.isConnected).toBe(true)
+      }
+      const edge = edgeName === 'container' ? popup : links[shiftKey ? 0 : links.length - 1]
+      await act(async () => edge.focus())
+      await act(async () =>
+        edge.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true })),
+      )
+      expect(document.querySelector(`[role="dialog"][aria-label="${label} navigation"]`)).toBeNull()
+      await vi.waitFor(() => expect(document.activeElement).toBe(document.querySelector(shiftKey ? previous : next)))
+      expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
+    }
+  })
+
+  it.each([
+    ['Boxes', '/dashboard/checkpoints'],
+    ['Images', '/dashboard/images/registries'],
+    ['Management', '/dashboard/billing'],
+  ])('preserves native modified child clicks in the %s popover', async (label, destination) => {
+    renderRoute('/dashboard/ci')
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>(`[aria-label="Toggle ${label} navigation"]`)!.click(),
+    )
+    const popup = document.querySelector(`[role="dialog"][aria-label="${label} navigation"]`)!
+    const child = popup.querySelector<HTMLAnchorElement>(`a[href="${destination}"]`)!
+    for (const modifier of [
+      { metaKey: true },
+      { ctrlKey: true },
+      { shiftKey: true },
+      { altKey: true },
+      { button: 1 },
+    ]) {
+      const event = new MouseEvent('click', { bubbles: true, cancelable: true, ...modifier })
+      await act(async () => child.dispatchEvent(event))
+      expect(event.defaultPrevented).toBe(false)
+      expect(document.querySelector(`[role="dialog"][aria-label="${label} navigation"]`)).toBe(popup)
+      expect(document.querySelector('aside a[aria-current="page"]')?.getAttribute('href')).toBe('/dashboard/ci')
+      expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
+    }
+  })
+
   it('preserves the onboarding event command', () => {
     const listener = vi.fn((event: Event) => event.preventDefault())
     window.addEventListener(ONBOARDING_OPEN_EVENT, listener)
@@ -455,6 +553,7 @@ describe('Sidebar primary navigation', () => {
       renderRoute('/dashboard/images')
       act(() => document.querySelector<HTMLButtonElement>('[aria-label="Open onboarding guide"]')!.click())
       expect(listener).toHaveBeenCalledOnce()
+      act(() => document.querySelector<HTMLButtonElement>('[aria-label="Expand navigation"]')!.click())
       expect(document.querySelector('nav a[aria-current="page"]')?.getAttribute('href')).toBe('/dashboard/images')
     } finally {
       window.removeEventListener(ONBOARDING_OPEN_EVENT, listener)
@@ -476,8 +575,6 @@ describe('Sidebar primary navigation', () => {
     renderRoute('/dashboard/boxes')
     const infrastructure = document.querySelector('[role="group"][aria-label="Infrastructure"]')!
     expect([...infrastructure.querySelectorAll('a')].map((link) => link.getAttribute('href'))).toEqual([
-      '/dashboard/boxes',
-      '/dashboard/images',
       '/dashboard/volumes',
       '/dashboard/domains',
     ])
@@ -518,17 +615,46 @@ describe('Sidebar primary navigation', () => {
     expect(document.querySelector('a[href="/dashboard/ci"]')?.textContent).toBe('CI')
   })
 
-  it('opens Management children in primary navigation from the compact rail', () => {
-    renderRoute('/dashboard/boxes')
+  it('opens a local Management popover while CI and the compact rail remain unchanged', async () => {
+    renderRoute('/dashboard/ci')
     const trigger = document.querySelector<HTMLButtonElement>('[aria-label="Toggle Management navigation"]')!
-    act(() => trigger.click())
+    await act(async () => trigger.click())
     expect(trigger.getAttribute('aria-expanded')).toBe('true')
-    expect(document.querySelector('[aria-label="Collapse navigation"]')).not.toBeNull()
-    expect(document.querySelector('#management-navigation')?.hasAttribute('hidden')).toBe(false)
-    expect(document.querySelector('nav a[href="/dashboard/billing"]')?.textContent).toBe('Billing')
-    expect(document.querySelector('nav a[href="/dashboard/settings"]')?.textContent).toBe('Organization')
-    act(() => trigger.click())
-    expect(document.querySelector('#management-navigation')?.hasAttribute('hidden')).toBe(true)
+    expect(document.querySelector<HTMLElement>('aside > div')?.dataset.state).toBe('compact')
+    expect(document.querySelector('[aria-label="Pin navigation"]')).toBeNull()
+    expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
+    expect(document.querySelector('aside a[aria-current="page"]')?.getAttribute('href')).toBe('/dashboard/ci')
+    const popup = document.querySelector('[role="dialog"][aria-label="Management navigation"]')!
+    expect(popup).not.toBeNull()
+    expect(popup.querySelector('a[href="/dashboard/billing"]')?.textContent).toBe('Billing')
+    expect(popup.querySelector('a[href="/dashboard/settings"]')?.textContent).toBe('Organization')
+    await act(async () => trigger.click())
+    expect(document.querySelector('[role="dialog"][aria-label="Management navigation"]')).toBeNull()
+  })
+
+  it('dismisses the Management popover with Escape and restores the gear focus', async () => {
+    renderRoute('/dashboard/ci')
+    const trigger = document.querySelector<HTMLButtonElement>('[aria-label="Toggle Management navigation"]')!
+    await act(async () => trigger.click())
+    const popup = document.querySelector('[role="dialog"][aria-label="Management navigation"]')!
+    expect(popup).not.toBeNull()
+    await act(async () => popup.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+    expect(document.querySelector('[role="dialog"][aria-label="Management navigation"]')).toBeNull()
+    await vi.waitFor(() => expect(document.activeElement).toBe(trigger))
+    expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
+  })
+
+  it('closes the Management popover after selecting Billing without pinning', async () => {
+    renderRoute('/dashboard/ci')
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('[aria-label="Toggle Management navigation"]')!.click(),
+    )
+    const popup = document.querySelector('[role="dialog"][aria-label="Management navigation"]')!
+    expect(popup).not.toBeNull()
+    await act(async () => popup.querySelector<HTMLAnchorElement>('a[href="/dashboard/billing"]')!.click())
+    expect(document.querySelector('[role="dialog"][aria-label="Management navigation"]')).toBeNull()
+    expect(document.querySelector<HTMLElement>('aside > div')?.dataset.state).toBe('compact')
+    expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
   })
 
   it('reveals the current management child without preventing manual collapse', () => {

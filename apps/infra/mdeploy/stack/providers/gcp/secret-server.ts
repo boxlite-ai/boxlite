@@ -29,6 +29,13 @@ export function secretServerVersion(
 
 export type SecretServerSettings = { channel?: string; registry?: string; fetchLimit?: string }
 
+/** Both callers use the destination URL as the audience of their Google ID token. */
+export function secretServerEndpoint(audience: string, uri: string, urls: readonly string[]): string {
+  const endpoint = [uri, ...urls].find((url) => url === audience)
+  if (!endpoint) throw new Error(`Cloud Run did not publish the Secret Server audience ${audience} as a serving URL`)
+  return endpoint
+}
+
 export function deploySecretServer({
   project,
   region,
@@ -106,6 +113,7 @@ export function deploySecretServer({
         project,
         location: region,
         name: serviceName,
+        customAudiences: [audience],
         ingress: 'INGRESS_TRAFFIC_INTERNAL_ONLY',
         deletionProtection: false,
         template: {
@@ -129,14 +137,17 @@ export function deploySecretServer({
       },
       { dependsOn: [...database.ready, client, ...reads] },
     )
-    new gcp.cloudrunv2.ServiceIamBinding(`${logical}Invoker`, {
+    const invoker = new gcp.cloudrunv2.ServiceIamBinding(`${logical}Invoker`, {
       project,
       location: region,
       name: revision.name,
       role: 'roles/run.invoker',
       members: [$interpolate`serviceAccount:${caller}`],
     })
-    return { name: revision.name as $util.Output<string>, url: audience }
+    const url = $resolve([audience, revision.uri, revision.urls, invoker.id]).apply(([expected, uri, urls]) =>
+      secretServerEndpoint(expected, uri, urls),
+    )
+    return { name: revision.name as $util.Output<string>, url }
   }
   const write = service('write', 'SecretServerWrite', apiAccount)
   const fetch = service('fetch', 'SecretServerFetch', runnerAccount)

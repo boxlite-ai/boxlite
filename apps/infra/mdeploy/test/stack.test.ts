@@ -85,6 +85,19 @@ const inputs = (overrides: Partial<StackInputs> = {}): StackInputs => ({
   ...overrides,
 })
 
+test('the API and Runner receive the endpoints published by their own Secret Server roles', () => {
+  const { providers, seen } = bundle()
+  const writeUrl = out('https://write.run.app')
+  const fetchUrl = out('https://fetch.run.app')
+  deployStack({
+    providers: { ...providers, secretServer: () => ({ writeUrl, fetchUrl }) },
+    config,
+    inputs: inputs(),
+  })
+  assert.equal(seen.api.request.environment.SECRET_SERVER_URL, writeUrl)
+  assert.equal(seen.runners.request.environment.SECRET_SERVER_URL, fetchUrl)
+})
+
 test('filestore projects become the final API capability', () => {
   const { providers, seen } = bundle()
   deployStack({
@@ -222,6 +235,7 @@ const bundle = ({
         proxy: out(`registry/${request.tag}-proxy`),
         'otel-collector': out(`registry/${request.tag}-otel`),
         'registry-proxy': out(`registry/${request.tag}-registry-proxy`),
+        'secret-server': out(`registry/${request.tag}-secret-server`),
       }),
     network: (request: any) => record('network', { ...network, request }),
     storage: (request: any) => record('storage', { ...storage, request }),

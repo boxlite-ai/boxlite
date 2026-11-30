@@ -589,6 +589,50 @@ test('a payload converges the collector endpoint as well as the address', () => 
   )
 })
 
+test('OS Config repairs a missing or stale fetch URL and leaves a converged Runner running', () => {
+  const secretServerUrl = 'https://boxlite-dev-secret-fetch-123.us-east5.run.app'
+  const settings = { apiUrl: 'https://api.dev.boxlite.ai', secretServerUrl }
+  const scripts = renderUnitEnvironmentPolicyScripts(settings)
+  const directory = mkdtempSync('boxlite-fetch-url-')
+  const file = `${directory}/runner.env`
+  try {
+    writeFileSync(
+      `${directory}/systemctl`,
+      `#!/bin/bash\nif [ "$1" = restart ]; then echo restart >> '${directory}/calls'; fi\n`,
+      { mode: 0o755 },
+    )
+    const run = (script: string) =>
+      spawnSync('bash', ['-c', script], {
+        env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, BOXLITE_RUNNER_ENV_FILE: file },
+        encoding: 'utf8',
+      })
+    for (const initial of ['', 'SECRET_SERVER_URL=https://old.run.app\n']) {
+      writeFileSync(file, `BOXLITE_API_URL=https://api.dev.boxlite.ai/api\nKEEP=1\n${initial}`)
+      assert.equal(run(scripts.validate).status, 101, 'a missing or stale fetch URL must be detected')
+      assert.equal(run(scripts.enforce).status, 100)
+      const lines = readFileSync(file, 'utf8').split('\n')
+      const urls = lines.filter((line) => line.startsWith('SECRET_SERVER_URL='))
+      assert.deepEqual(urls, [`SECRET_SERVER_URL=${secretServerUrl}`])
+      assert.ok(lines.includes('KEEP=1'))
+      assert.equal(run(scripts.validate).status, 100)
+      assert.equal(run(scripts.enforce).status, 100)
+    }
+    assert.deepEqual(readFileSync(`${directory}/calls`, 'utf8').trim().split('\n'), ['restart', 'restart'])
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('the managed fetch address requires HTTPS and cannot be overridden in the Runner environment', () => {
+  const settings = { apiUrl: 'https://api.dev.boxlite.ai', secretServerUrl: 'https://fetch.run.app' }
+  for (const secretServerUrl of ['', 'http://fetch.run.app', "https://fetch.run.app'"]) {
+    const invalid = { ...settings, secretServerUrl }
+    assert.throws(() => renderUnitEnvironmentPolicyScripts(invalid), /Secret Server/)
+  }
+  const conflicting = { ...settings, runnerEnv: '{"SECRET_SERVER_URL":"https://other.run.app"}' }
+  assert.throws(() => renderUnitEnvironmentPolicyScripts(conflicting), /deployment-owned key SECRET_SERVER_URL/)
+})
+
 test('an empty collector endpoint is refused rather than converged onto', () => {
   /*
    * Converging onto `` is the defect itself: every host would be rewritten to
@@ -623,7 +667,7 @@ test('the GCP policy resolves the endpoint rather than casting it', () => {
   const policy = gcp.slice(gcp.indexOf('const unitEnvPolicy'), gcp.indexOf('const scripts'))
   assert.match(
     policy,
-    /\$resolve\(\[\s*request\.apiUrl,\s*request\.otlpUrl,\s*request\.registryProxyHost \?\? '',\s*request\.environment\.BOXLITE_RUNNER_ENV \?\? '',?\s*\]\)/,
+    /\$resolve\(\[\s*request\.apiUrl,\s*request\.otlpUrl,\s*request\.registryProxyHost \?\? '',\s*request\.environment\.BOXLITE_RUNNER_ENV \?\? '',\s*request\.environment\.SECRET_SERVER_URL \?\? null,?\s*\]\)/,
     'every address and the Runner environment must be resolved together',
   )
   assert.match(policy, /otlpUrl: otlpUrl as string/, 'and the resolved one is what reaches the renderer')

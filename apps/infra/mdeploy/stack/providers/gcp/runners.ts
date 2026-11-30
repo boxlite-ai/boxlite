@@ -614,13 +614,15 @@ udevadm trigger --name-match=kvm || true`,
       request.otlpUrl,
       request.registryProxyHost ?? '',
       request.environment.BOXLITE_RUNNER_ENV ?? '',
-    ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv]) =>
+      request.environment.SECRET_SERVER_URL ?? null,
+    ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv, secretServerUrl]) =>
       renderUnitEnvironmentPolicyScripts({
         apiUrl: apiUrl as string,
         otlpUrl: otlpUrl as string,
         volumeBackend: VOLUME_BACKEND,
         registryProxyHost: (proxyHost as string) || null,
         runnerEnv: runnerEnv as string,
+        secretServerUrl,
         // The disks the control plane grows online are named here and
         // nowhere else: the policy derives each host's from the same
         // function the disk resource below creates under, so a grant or a

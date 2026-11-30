@@ -98,7 +98,7 @@ describe('execution inventory authorization', () => {
     const guard = new OrganizationResourceActionGuard(
       { findOne: async (id: string) => ({ id }) } as never,
       {
-        findOne: async (organizationId: string, userId: string) =>
+        findOneCached: async (organizationId: string, userId: string) =>
           member ? { organizationId, userId, role: 'member' } : null,
       } as never,
       reflector,

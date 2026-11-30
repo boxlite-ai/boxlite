@@ -9,6 +9,8 @@ import { PassportModule } from '@nestjs/passport'
 import { Test } from '@nestjs/testing'
 import { ApiKeyStrategy } from '../auth/api-key.strategy'
 import { JwtStrategy } from '../auth/jwt.strategy'
+import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
+import { ImageCatalogService } from '../image/services/image-catalog.service'
 import { OrganizationMemberRole } from '../organization/enums/organization-member-role.enum'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { OrganizationService } from '../organization/services/organization.service'
@@ -17,15 +19,18 @@ import { SystemRole } from '../user/enums/system-role.enum'
 import { BoxService } from '../box/services/box.service'
 import { DomainService } from '../box/services/domain.service'
 import { BoxliteDomainController } from './boxlite-domain.controller'
+import { BoxliteImageController } from './boxlite-image.controller'
+import { BoxliteMeController } from './boxlite-me.controller'
 
-// Exercise the real Passport strategies and both controller guards over HTTP.
-// Only credential/user storage, membership storage, Redis and domain persistence
-// are fixtures; no guard or permission-policy decision is replaced.
+// Exercise the Passport strategies and resource permission policy over HTTP.
+// Credential storage, membership storage, Redis, resource storage and quotas are fixtures.
 describe('Domain acquisition authorization', () => {
   let app: INestApplication
   let jwks: Server
   let issuer: string
   let claim: jest.Mock
+  let readerPermissions: OrganizationResourcePermission[]
+  const cache = new Map<string, string>()
   const keys = generateKeyPairSync('rsa', { modulusLength: 2048 })
   const audience = 'domain-authorization-test'
   const organizationId = 'org-1'
@@ -60,7 +65,6 @@ describe('Domain acquisition authorization', () => {
     await new Promise<void>((resolve) => jwks.listen(0, '127.0.0.1', resolve))
     issuer = `http://127.0.0.1:${(jwks.address() as AddressInfo).port}`
 
-    const cache = new Map<string, string>()
     const redis = {
       get: async (key: string) => cache.get(key) ?? null,
       set: async (key: string, value: string) => {
@@ -101,36 +105,43 @@ describe('Domain acquisition authorization', () => {
       updateLastUsedAt: jest.fn().mockResolvedValue(undefined),
     }
     claim = jest.fn().mockResolvedValue({ hostname: 'my-app.apps.test', url: 'https://my-app.apps.test', target: null })
+    const organizationUsers = Object.assign(Object.create(OrganizationUserService.prototype), {
+      redis,
+      organizationUserRepository: {
+        findOne: async ({ where }: { where: { organizationId: string; userId: string } }) => {
+          if (where.organizationId !== organizationId || where.userId === 'outsider') return null
+          return {
+            organizationId,
+            userId: where.userId,
+            role: where.userId === 'owner' ? OrganizationMemberRole.OWNER : OrganizationMemberRole.MEMBER,
+            assignedRoles: [
+              {
+                permissions:
+                  where.userId === 'writer' ? [OrganizationResourcePermission.WRITE_BOXES] : readerPermissions,
+              },
+            ],
+          }
+        },
+      },
+    })
     const moduleRef = await Test.createTestingModule({
       imports: [PassportModule.register({ session: false })],
-      controllers: [BoxliteDomainController],
+      controllers: [BoxliteDomainController, BoxliteImageController, BoxliteMeController],
       providers: [
         { provide: DomainService, useValue: { claim } },
         { provide: BoxService, useValue: {} },
         { provide: getRedisConnectionToken(), useValue: redis },
-        { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
+        { provide: ImageCatalogService, useValue: { listReferences: async () => [] } },
         {
-          provide: OrganizationUserService,
+          provide: OrganizationService,
           useValue: {
-            findOne: async (org: string, userId: string) => {
-              if (org !== organizationId || userId === 'outsider') return null
-              return {
-                organizationId: org,
-                userId,
-                role: userId === 'owner' ? OrganizationMemberRole.OWNER : OrganizationMemberRole.MEMBER,
-                assignedRoles: [
-                  {
-                    permissions: [
-                      userId === 'writer'
-                        ? OrganizationResourcePermission.WRITE_BOXES
-                        : OrganizationResourcePermission.READ_IMAGES,
-                    ],
-                  },
-                ],
-              }
-            },
+            findOne: async (id: string) => ({ id }),
+            findByUserWithDefaultFlag: async () => [
+              { organization: { id: organizationId }, isDefaultForAuthenticatedUser: true },
+            ],
           },
         },
+        { provide: OrganizationUserService, useValue: organizationUsers },
         {
           provide: ApiKeyStrategy,
           useFactory: () =>
@@ -154,7 +165,10 @@ describe('Domain acquisition authorization', () => {
             ),
         },
       ],
-    }).compile()
+    })
+      .overrideGuard(AuthenticatedRateLimitGuard)
+      .useValue({ canActivate: () => true })
+      .compile()
     app = moduleRef.createNestApplication()
     app.setGlobalPrefix('api')
     await app.listen(0, '127.0.0.1')
@@ -165,13 +179,17 @@ describe('Domain acquisition authorization', () => {
     if (jwks?.listening)
       await new Promise<void>((resolve, reject) => jwks.close((error) => (error ? reject(error) : resolve())))
   })
-  beforeEach(() => claim.mockClear())
+  beforeEach(() => {
+    claim.mockClear()
+    cache.clear()
+    readerPermissions = [OrganizationResourcePermission.READ_IMAGES]
+  })
 
-  async function request(path: string, token?: string): Promise<Response> {
+  async function request(path: string, token?: string, method = 'POST'): Promise<Response> {
     return fetch(`http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/api${path}`, {
-      method: 'POST',
+      method,
       headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
-      body: JSON.stringify({ name: 'my-app' }),
+      body: method === 'POST' ? JSON.stringify({ name: 'my-app' }) : undefined,
     })
   }
 
@@ -219,5 +237,27 @@ describe('Domain acquisition authorization', () => {
       expect((await request('/v1/org-other/domains', token)).status).toBe(403)
     }
     expect(claim).not.toHaveBeenCalled()
+  })
+
+  it('reports the same image permission that the resource route sees across a membership update', async () => {
+    const token = jwt('reader')
+    const images = `/v1/${organizationId}/images`
+    const cacheKey = OrganizationUserService.membershipCacheKey(organizationId, 'reader')
+    readerPermissions = []
+
+    expect((await request(images, token, 'GET')).status).toBe(403)
+    expect(cache.has(cacheKey)).toBe(true)
+
+    readerPermissions = [OrganizationResourcePermission.READ_IMAGES]
+    expect((await request(images, token, 'GET')).status).toBe(403)
+    const cachedPrincipal = await request('/v1/me', token, 'GET')
+    expect(cachedPrincipal.status).toBe(200)
+    expect((await cachedPrincipal.json()).scopes).not.toContain('image:read')
+
+    cache.delete(cacheKey)
+    const refreshedPrincipal = await request('/v1/me', token, 'GET')
+    expect(refreshedPrincipal.status).toBe(200)
+    expect((await refreshedPrincipal.json()).scopes).toContain('image:read')
+    expect((await request(images, token, 'GET')).status).toBe(200)
   })
 })

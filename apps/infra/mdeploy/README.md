@@ -301,7 +301,10 @@ numbered `SECRET_MASTER_KEY_BASE64` version across revisions. Restore the databa
 | `write` | Internal, API service account | Google token audience and API email allowlist |
 | `fetch` | Internal, Runner service account | Full instance identity, project, service account and registered machine ID |
 
-Both callers use the private `run.app` DNS zone. Each receives its own service URL.
+Both callers use the private `run.app` DNS zone. Deployment selects the Cloud Run serving URL that matches
+the role's configured Google token audience. If Cloud Run omits that address, deployment stops before distributing it.
+The API receives the write URL. New Runner hosts receive the fetch URL at boot, and the GCE OS Config policy updates
+`SECRET_SERVER_URL` on existing hosts and restarts the Runner when its environment changes.
 The deployment defaults to an empty Runner registry and the API's default `SECRET_SERVER_ENABLED=false`.
 Before enabling forwarding, populate `SECRET_SERVER_RUNNER_REGISTRY` in the stage's deploy group with
 `{"gcp_iit":{"<GCE numeric instance ID>":"<registered Runner ID>"}}` for the eligible machines.

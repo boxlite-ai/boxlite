@@ -313,7 +313,7 @@ async function startSshApp(principal?: Record<string, unknown>): Promise<SshApp>
       {
         provide: OrganizationUserService,
         useValue: {
-          findOne: async (organizationId: string, userId: string) => ({ organizationId, userId, role: 'member' }),
+          findOneCached: async (organizationId: string, userId: string) => ({ organizationId, userId, role: 'member' }),
         },
       },
       { provide: getRedisConnectionToken(), useValue: { get: async () => null, set: async () => 'OK' } },

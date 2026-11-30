@@ -8,6 +8,16 @@ import { installGlobals } from '../pulumi/program.ts'
 import type { Network } from '../stack/network.ts'
 import { gcpStackProviders } from '../stack/providers/gcp/index.ts'
 import { secretServerAlarms } from '../stack/providers/gcp/alarms.ts'
+import { secretServerEndpoint } from '../stack/providers/gcp/secret-server.ts'
+
+test('deployment refuses to publish an audience missing from the serving URLs', () => {
+  const write = 'https://write.run.app'
+  const fetch = 'https://fetch.run.app'
+  assert.equal(secretServerEndpoint(fetch, fetch, []), fetch)
+  assert.equal(secretServerEndpoint(fetch, write, [write, fetch]), fetch)
+  assert.throws(() => secretServerEndpoint(fetch, write, [write]), /did not publish/)
+  assert.throws(() => secretServerEndpoint(fetch, write, []), /did not publish/)
+})
 
 test('rejects invalid alert budgets and notification channels outside the stage', () => {
   const args = { project: 'boxlite-test', api: 'api', fetch: pulumi.output('fetch') as unknown as $util.Output<string> }
@@ -39,6 +49,12 @@ test('both production Cloud Run roles start on the separate SQL database with pi
         if (args.name === 'SecretServerMasterKey') state.base64 = Buffer.alloc(32, 1).toString('base64')
         if (args.name === 'Database') state.connectionName = connectionName
         if (args.name === 'SecretServerAccount') state.email = 'secrets@example.test'
+        if (args.type === 'gcp:cloudrunv2/service:Service') {
+          const deterministic = `https://${state.name}-12345.${region}.run.app`
+          const alias = `https://${state.name}-example.a.run.app`
+          state.uri = args.name === 'SecretServerFetch' ? alias : deterministic
+          state.urls = [alias, deterministic]
+        }
         return { id, state }
       },
       call: ({ token }) => {
@@ -63,7 +79,7 @@ test('both production Cloud Run roles start on the separate SQL database with pi
     privateServiceAccess: $util.output('peering'),
     cidr: $util.output('10.0.0.0/20'),
   }
-  await pulumi.runtime.runInPulumiStack(async () => {
+  const endpoints = await pulumi.runtime.runInPulumiStack(async () => {
     const network: Network = {
       binding,
       ready: [],
@@ -118,6 +134,8 @@ test('both production Cloud Run roles start on the separate SQL database with pi
     assert.equal(env.ENVIRONMENT, 'production')
     assert.equal(env.SECRET_SERVER_ROLE, role)
     assert.equal(env.SECRET_SERVER_AUDIENCE, `https://${args.name}-12345.${region}.run.app`)
+    assert.equal(endpoints?.[`${role}Url`], env.SECRET_SERVER_AUDIENCE)
+    assert.deepEqual(args.customAudiences, [env.SECRET_SERVER_AUDIENCE])
     assert.equal(env.SECRET_SERVER_AUTH_MODE, 'google')
     assert.equal(env.SECRET_MASTER_KEY_BASE64.version, '7')
     assert.equal(env.DATABASE_URL.version, '7')

@@ -4,12 +4,13 @@ on:
   pull_request:
     paths:
       - 'plugins/boxlite-codex/**'
-      - 'plugins/boxlite-claude/**'
+      - 'plugins/boxlite/**'
       - 'scripts/plugins/**'
       - 'tests/plugins/**'
       - 'make/plugins.mk'
       - 'make/test.mk'
       - 'Makefile'
+      - '.github/actions/setup-boxlite-runner/**'
       - '.github/actions/setup-python/**'
       - '.github/workflows/build-plugins.yml'
   push:
@@ -25,12 +26,13 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: boxlite
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-boxlite-runner
       - uses: ./.github/actions/setup-python
       - uses: actions/setup-node@v4
         with:
@@ -40,7 +42,7 @@ jobs:
       - name: Build and validate both host packages
         run: |
           make plugin:boxlite:submission
-          claude plugin validate --strict plugins/boxlite-claude
+          claude plugin validate --strict plugins/boxlite
       - name: Bind artifacts to the plugin version
         id: package
         shell: bash

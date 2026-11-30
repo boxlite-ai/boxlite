@@ -79,7 +79,7 @@ describe('Admin API HTTP contract', () => {
   let app: INestApplication
   let principal: any
   const members = {
-    findOne: jest.fn(async (org: string, user: string) =>
+    findOneCached: jest.fn(async (org: string, user: string) =>
       org === 'org-1' && ['owner', 'member'].includes(user) ? { role: user, organizationId: org, userId: user } : null,
     ),
     findPage: jest.fn(async () => [member]),
