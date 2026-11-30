@@ -43,8 +43,7 @@ export function safeEqual(a: string, b: string): boolean {
 
 export function bearer(header: string | undefined): string | null {
   if (!header) return null
-  const m = /^Bearer\s+(.+)$/i.exec(header.trim())
-  return m ? m[1]!.trim() : null
+  return /^Bearer\s+(\S+)$/i.exec(header.trim())?.[1] ?? null
 }
 
 /** Management identities are authenticated once by Nest and inherited by internal requests. */
