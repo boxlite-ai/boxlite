@@ -6,14 +6,30 @@ package controllers
 
 import (
 	"net/http"
+	"os"
 
 	"github.com/boxlite-ai/runner/internal"
 	"github.com/boxlite-ai/runner/internal/metrics"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/models"
 	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
 )
+
+func HostedOutboundReadiness(ctx *gin.Context) {
+	instance, err := runner.GetInstance(nil)
+	if err != nil {
+		ctx.Status(http.StatusServiceUnavailable)
+		return
+	}
+	proof, err := instance.Boxlite.MeasureHostedOutbound(ctx.Request.Context())
+	if err != nil {
+		ctx.Status(http.StatusServiceUnavailable)
+		return
+	}
+	ctx.JSON(http.StatusOK, proof)
+}
 
 // RunnerInfo 			godoc
 //
@@ -41,7 +57,16 @@ func RunnerInfo(ctx *gin.Context) {
 
 	response := runnerInfoResponse(metrics, servicesInfo)
 	response.NestedVirtualizationEnabled = runnerInstance.Boxlite.NestedVirtualizationEnabled()
-	ctx.JSON(http.StatusOK, response)
+	result := struct {
+		dto.RunnerInfoResponseDTO
+		Readiness *boxlite.HostedOutboundReadiness `json:"completeOutboundReadiness,omitempty"`
+	}{RunnerInfoResponseDTO: response}
+	if os.Getenv("BOXLITE_CLOUD_STAGE") != "" {
+		if proof, err := runnerInstance.Boxlite.MeasureHostedOutbound(ctx.Request.Context()); err == nil {
+			result.Readiness = &proof
+		}
+	}
+	ctx.JSON(http.StatusOK, result)
 }
 
 func runnerInfoResponse(collected *metrics.Metrics, servicesInfo []models.RunnerServiceInfo) dto.RunnerInfoResponseDTO {
