@@ -611,7 +611,8 @@ impl BoxImpl {
             components.stdin_tx.map(ExecStdin::new),
             Some(ExecStdout::new(components.stdout_rx)),
             Some(ExecStderr::new(components.stderr_rx)),
-        ))
+        )
+        .with_output_drops(components.output_drops))
     }
 
     /// The guest writes init's exit code before powering the VM off. Recover
@@ -739,7 +740,8 @@ impl BoxImpl {
             components.stdin_tx.map(ExecStdin::new),
             Some(ExecStdout::new(components.stdout_rx)),
             Some(ExecStderr::new(components.stderr_rx)),
-        ))
+        )
+        .with_output_drops(components.output_drops))
     }
 
     /// Live sessions in the box. Inactive boxes have none; paused boxes reject
@@ -1830,11 +1832,18 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         let (timeout, limit) = command.sync_exec_limits(max_output_bytes)?;
         // Let the host deadline fire first, but keep a guest fallback on cancellation.
         command.timeout = Some(timeout + Duration::from_secs(5));
-        let mut execution = self.exec(command).await?;
-        match tokio::time::timeout(timeout, collect_sync_execution(&mut execution, limit)).await {
+        let mut execution = None;
+        let result = tokio::time::timeout(timeout, async {
+            let execution = execution.insert(self.exec(command).await?);
+            collect_sync_execution(execution, limit).await
+        })
+        .await;
+        match result {
             Ok(result) => result,
             Err(_) => {
-                let _ = tokio::time::timeout(Duration::from_secs(1), execution.kill()).await;
+                if let Some(execution) = execution {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), execution.kill()).await;
+                }
                 Err(BoxliteError::Internal("execution timed out".into()))
             }
         }

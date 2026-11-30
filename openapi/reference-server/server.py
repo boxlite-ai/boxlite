@@ -31,7 +31,6 @@ import base64
 import io
 import json
 import logging
-import math
 import os
 import sys
 import tarfile
@@ -201,12 +200,13 @@ class ExecCommandRequest(BaseModel):
     command: str
     args: Optional[list[str]] = None
     env: Optional[dict[str, str]] = None
-    timeout_seconds: Optional[float] = None
+    # Validate raw sync limits below so invalid types return 400 without coercion.
+    timeout_seconds: Optional[Any] = None
+    max_output_bytes: Optional[Any] = None
     working_dir: Optional[str] = None
     tty: bool = False
     sync: bool = False
     stdin: Optional[str] = None
-    max_output_bytes: Optional[Any] = None
     user: Optional[str] = None
 
 
@@ -1029,9 +1029,8 @@ def _validate_sync_exec_request(
     timeout_seconds = 30.0 if req.timeout_seconds is None else req.timeout_seconds
     if (
         isinstance(timeout_seconds, bool)
-        or not math.isfinite(timeout_seconds)
-        or timeout_seconds < 0.1
-        or timeout_seconds > 300.0
+        or not isinstance(timeout_seconds, (int, float))
+        or not 0.1 <= timeout_seconds <= 300.0
     ):
         return error_response(
             400,

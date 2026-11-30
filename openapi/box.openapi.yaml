@@ -2725,13 +2725,6 @@ components:
             message: "Organization box creation limit reached: 2 of 2 boxes are already counted"
             code: resource_exhausted
 
-    InternalError:
-      description: Internal server error
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/ErrorResponse"
-
     ServiceUnavailableError:
       description: A required backend service is not configured or available. Hosted keyed writes return idempotency_storage_unavailable if reserving the key fails before dispatch.
       headers:
@@ -4142,7 +4135,8 @@ components:
           minimum: 0.1
           description: >-
             Execution timeout in seconds. With `sync: true`, the timeout must be 0.1 to 300 seconds
-            inclusive (default 30 seconds). Values outside that range return HTTP 400.
+            inclusive (default 30 seconds). The deadline covers starting the command, waiting for
+            exit, and collecting output. Values outside that range return HTTP 400.
         working_dir:
           type: string
           description: Working directory override for this execution
@@ -4162,7 +4156,8 @@ components:
           description: >-
             When `true`, wait synchronously for the command to complete and return `200` with
             `SyncExecResponse` instead of `201` with `ExecResponse`. Requires the server to advertise
-            `sync_exec_enabled: true`. Rejects `tty: true` and non-null inline `stdin` with HTTP 400.
+            `sync_exec_enabled: true`. The command receives EOF on standard input. Rejects
+            `tty: true` with HTTP 400.
         max_output_bytes:
           type: integer
           minimum: 1024
@@ -4196,8 +4191,10 @@ components:
           description: Captured stderr decoded as UTF-8 with invalid bytes replaced.
         stdout_truncated:
           type: boolean
+          description: Whether the capture limit or the guest output buffer discarded stdout bytes.
         stderr_truncated:
           type: boolean
+          description: Whether the capture limit or the guest output buffer discarded stderr bytes.
         error_message:
           type: string
 

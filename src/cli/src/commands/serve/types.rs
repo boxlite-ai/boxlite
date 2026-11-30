@@ -360,6 +360,7 @@ pub(super) struct ExecRequest {
     pub user: Option<String>,
     #[serde(default)]
     pub sync: bool,
+    /// Per-stream capture limit for sync exec. The handler maps type errors to 400.
     #[serde(default)]
     pub max_output_bytes: Option<usize>,
 }

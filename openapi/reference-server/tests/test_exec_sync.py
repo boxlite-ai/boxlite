@@ -183,8 +183,10 @@ class ExecSyncTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_requests_never_start_execution(self):
         for fields in (
             {"command": ""}, {"timeout_seconds": 0.09}, {"timeout_seconds": 301},
-            {"max_output_bytes": 1023}, {"max_output_bytes": 10485761},
-            {"max_output_bytes": 1024.5}, {"tty": True},
+            {"timeout_seconds": True}, {"timeout_seconds": False},
+            {"max_output_bytes": -1}, {"max_output_bytes": 1023},
+            {"max_output_bytes": 10485761}, {"max_output_bytes": 1024.5},
+            {"max_output_bytes": True}, {"max_output_bytes": False}, {"tty": True},
         ):
             with self.subTest(fields=fields):
                 status, payload = await self.post({"command": "echo", "sync": True, **fields})

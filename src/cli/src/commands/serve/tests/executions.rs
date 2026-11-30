@@ -1,5 +1,7 @@
 //! No-VM execution status and lifetime boundaries.
 
+use std::future::ready;
+
 use super::super::handlers::executions::{finish_sync_execution, get_execution, start_execution};
 use super::*;
 
@@ -24,7 +26,8 @@ async fn sync_exec_returns_output_and_truncates_each_stream_independently() {
             })
             .unwrap();
         drop((stdout, stderr, result));
-        let response = finish_sync_execution(execution, Duration::from_secs(1), 1024).await;
+        let response =
+            finish_sync_execution(ready(Ok(execution)), Duration::from_secs(1), 1024).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(stdin.recv().await.is_none());
         assert_eq!(
@@ -47,7 +50,8 @@ async fn sync_exec_times_out_and_kills_the_execution() {
         Execution::stub_with_kill_hook("sync", move || {
             killed_tx.send(()).unwrap();
         });
-    let response = finish_sync_execution(execution, Duration::from_millis(100), 1024).await;
+    let response =
+        finish_sync_execution(ready(Ok(execution)), Duration::from_millis(100), 1024).await;
     drop((stdout, stderr, result));
     assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
     killed_rx
@@ -77,6 +81,11 @@ async fn sync_exec_route_rejects_invalid_arguments() {
         r#"{"command":"","sync":true}"#,
         r#"{"command":"true","sync":true,"timeout_seconds":0.09}"#,
         r#"{"command":"true","sync":true,"timeout_seconds":301}"#,
+        r#"{"command":"true","sync":true,"timeout_seconds":true}"#,
+        r#"{"command":"true","sync":true,"timeout_seconds":false}"#,
+        r#"{"command":"true","sync":true,"max_output_bytes":true}"#,
+        r#"{"command":"true","sync":true,"max_output_bytes":false}"#,
+        r#"{"command":"true","sync":true,"max_output_bytes":-1}"#,
         r#"{"command":"true","sync":true,"max_output_bytes":1023}"#,
         r#"{"command":"true","sync":true,"max_output_bytes":10485761}"#,
         r#"{"command":"true","sync":true,"tty":true}"#,
@@ -160,6 +169,33 @@ async fn async_exec_route_returns_created_when_sync_is_false_or_omitted() {
 }
 
 #[tokio::test]
+async fn sync_exec_times_out_while_starting_execution() {
+    let upstream = stub_upstream_with_pending_exec(
+        "running",
+        true,
+        Some(Arc::new(tokio::sync::Notify::new())),
+    )
+    .await;
+    let mut state = lifecycle_state();
+    state.runtime =
+        BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(upstream.url.clone())).unwrap();
+    let (url, server) = serve_router(Arc::new(state)).await;
+    let response = reqwest::Client::new()
+        .post(format!("{url}/v1/boxes/{STUB_BOX_ID}/exec"))
+        .timeout(Duration::from_secs(5))
+        .json(&serde_json::json!({"command": "true", "sync": true, "timeout_seconds": 0.25}))
+        .send()
+        .await
+        .expect("server should time out before the client");
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "timeout");
+    assert_eq!(upstream.execs(), 1, "exec should reach upstream once");
+    server.abort();
+    upstream.task.abort();
+}
+
+#[tokio::test]
 async fn sync_exec_prevents_auto_stop_and_cancellation_restarts_the_idle_window() {
     let started = Arc::new(tokio::sync::Notify::new());
     let upstream = stub_upstream_with_pending_exec("running", true, Some(started.clone())).await;
@@ -189,7 +225,7 @@ async fn sync_exec_prevents_auto_stop_and_cancellation_restarts_the_idle_window(
         let handler = start_execution(
             axum::extract::State(state.clone()),
             axum::extract::Path(STUB_BOX_NAME.to_owned()),
-            Json(request),
+            Ok(Json(request)),
         );
         tokio::pin!(handler);
         tokio::select! {

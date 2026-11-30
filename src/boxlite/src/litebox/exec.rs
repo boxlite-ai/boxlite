@@ -4,10 +4,12 @@
 //! The actual execution logic is in BoxImpl::exec().
 
 use crate::BoxliteError;
+use crate::portal::interfaces::exec::OutputDrops;
 use crate::runtime::backend::ExecBackend;
 use boxlite_shared::errors::BoxliteResult;
 use futures::{Stream, StreamExt};
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -201,6 +203,7 @@ pub struct Execution {
     /// Result-channel state held on a separate lock so a parked `wait()`
     /// can never block `kill()`/`signal()`/`resize_tty()`.
     wait_state: std::sync::Arc<WaitState>,
+    output_drops: Option<OutputDrops>,
 }
 
 pub(crate) struct ExecutionInner {
@@ -269,7 +272,13 @@ impl Execution {
             id: execution_id,
             inner: std::sync::Arc::new(tokio::sync::Mutex::new(inner)),
             wait_state: std::sync::Arc::new(wait_state),
+            output_drops: None,
         }
+    }
+
+    pub(crate) fn with_output_drops(mut self, drops: OutputDrops) -> Self {
+        self.output_drops = Some(drops);
+        self
     }
 
     /// Get the execution ID.
@@ -456,12 +465,23 @@ pub async fn collect_sync_execution(
     };
     let (exit, ((stdout, stdout_truncated), (stderr, stderr_truncated))) =
         tokio::try_join!(execution.wait(), output)?;
+    // Read the drop markers after EOF so late gap reports are included.
+    let (stdout_dropped, stderr_dropped) =
+        execution
+            .output_drops
+            .as_ref()
+            .map_or((false, false), |drops| {
+                (
+                    drops.stdout.load(Ordering::Relaxed),
+                    drops.stderr.load(Ordering::Relaxed),
+                )
+            });
     Ok(SyncExecResult {
         exit_code: exit.exit_code,
         stdout,
         stderr,
-        stdout_truncated,
-        stderr_truncated,
+        stdout_truncated: stdout_truncated || stdout_dropped,
+        stderr_truncated: stderr_truncated || stderr_dropped,
         error_message: exit.error_message,
     })
 }
@@ -749,6 +769,44 @@ mod tests {
                     error_message,
                 }
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_exec_reports_guest_drops_below_the_capture_limit() {
+        for (stdout_dropped, stderr_dropped) in [(true, false), (false, true)] {
+            let (stdout_tx, stdout_rx) = mpsc::unbounded_channel();
+            let (stderr_tx, stderr_rx) = mpsc::unbounded_channel();
+            let (result_tx, result_rx) = mpsc::unbounded_channel();
+            let mut execution = Execution::new(
+                "sync".into(),
+                Box::new(StubExecBackend {
+                    kill_observed: StdArc::default(),
+                }),
+                result_rx,
+                None,
+                Some(ExecStdout::new(stdout_rx)),
+                Some(ExecStderr::new(stderr_rx)),
+            )
+            .with_output_drops(OutputDrops {
+                stdout: StdArc::new(AtomicBool::new(stdout_dropped)),
+                stderr: StdArc::new(AtomicBool::new(stderr_dropped)),
+            });
+            stdout_tx.send("out".into()).unwrap();
+            stderr_tx.send("err".into()).unwrap();
+            result_tx
+                .send(ExecResult {
+                    exit_code: 0,
+                    error_message: None,
+                })
+                .unwrap();
+            drop((stdout_tx, stderr_tx, result_tx));
+
+            let result = collect_sync_execution(&mut execution, 1024).await.unwrap();
+            assert_eq!(result.stdout, "out");
+            assert_eq!(result.stderr, "err");
+            assert_eq!(result.stdout_truncated, stdout_dropped);
+            assert_eq!(result.stderr_truncated, stderr_dropped);
         }
     }
 

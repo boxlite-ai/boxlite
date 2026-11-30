@@ -35,7 +35,7 @@ use super::exec::RestExecControl;
 use super::types::{
     BoxMetricsResponse, BoxResponse, CloneBoxRequest, CreateSnapshotRequest, ExecRequest,
     ExecResponse, ExecutionStatusResponse, ExportBoxRequest, ListSnapshotsResponse,
-    SnapshotResponse, SyncExecResponse,
+    SnapshotResponse,
 };
 
 /// REST-backed box handle.
@@ -407,7 +407,7 @@ impl BoxBackend for RestBox {
         req.max_output_bytes = max_output_bytes;
         let res = self
             .client
-            .post_with_timeout::<SyncExecResponse, _>(
+            .post_sync_exec(
                 &format!("/boxes/{}/exec", self.id),
                 &req,
                 // Let the server report its deadline before the transport times out.
@@ -4543,12 +4543,10 @@ mod tests {
     async fn sync_exec_request_times_out_without_a_response() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let client = client_for(listener.local_addr().unwrap().port());
-        let body = serde_json::json!({"command": "true", "sync": true});
-        let request = client.post_with_timeout::<SyncExecResponse, _>(
-            "/boxes/sync-box/exec",
-            &body,
-            Duration::from_millis(50),
-        );
+        let mut body = ExecRequest::from_command(&BoxCommand::new("true"));
+        body.sync = true;
+        let request =
+            client.post_sync_exec("/boxes/sync-box/exec", &body, Duration::from_millis(50));
         let stub = async {
             let (mut socket, _) = listener.accept().await.unwrap();
             let head = read_request_head(&mut socket).await;
@@ -4582,6 +4580,61 @@ mod tests {
             server.await.unwrap(),
             serde_json::json!({"command": "true", "tty": false, "sync": true})
         );
+    }
+
+    #[tokio::test]
+    async fn sync_exec_checks_live_user_capability_before_each_named_exec() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let bx = rest_box_for(listener.local_addr().unwrap().port(), "sync-box");
+        let server = tokio::spawn(async move {
+            for config in [
+                r#"{"capabilities":{"sync_exec_enabled":true,"exec_user_enabled":true}}"#,
+                r#"{"capabilities":{"sync_exec_enabled":true,"exec_user_enabled":false}}"#,
+                r#"{"capabilities":{"sync_exec_enabled":true,"exec_user_enabled":true}}"#,
+            ] {
+                serve_sync_exec_config(&listener, config).await;
+            }
+            let (mut socket, _) = listener.accept().await.unwrap();
+            serve_sync_exec_request(&mut socket, 200, SYNC_EXEC_RESULT).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let cmd = BoxCommand::new("id").user("1000:1000");
+            assert!(matches!(bx.exec_sync(cmd.clone(), None).await,
+                Err(BoxliteError::Unsupported(msg)) if msg.contains("per-exec user")));
+            assert_eq!(bx.exec_sync(cmd, None).await.unwrap().exit_code, 0);
+            let request = server.await.unwrap();
+            assert_eq!(request["user"], "1000:1000");
+            assert_eq!(request["sync"], true);
+        })
+        .await
+        .expect("expected cached sync support and a live user capability check per exec");
+    }
+
+    #[tokio::test]
+    async fn sync_exec_reports_unexpected_created_response() {
+        for (body, execution_id) in [
+            (r#"{"execution_id":"exec-123"}"#, Some("exec-123")),
+            ("{}", None),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let bx = rest_box_for(listener.local_addr().unwrap().port(), "sync-box");
+            let server = tokio::spawn(serve_sync_exec_once(listener, 201, body));
+            let err = bx
+                .exec_sync(BoxCommand::new("true"), None)
+                .await
+                .unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("201 Created"), "{message}");
+            assert!(
+                message.contains("started an asynchronous execution"),
+                "{message}"
+            );
+            assert!(message.contains("do not blindly retry"), "{message}");
+            if let Some(execution_id) = execution_id {
+                assert!(message.contains(execution_id), "{message}");
+            }
+            assert_eq!(server.await.unwrap()["sync"], true);
+        }
     }
 
     #[tokio::test]

@@ -14,7 +14,10 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use super::credential::{AccessToken, Credential};
 use super::error::{map_http_body, map_plain_reply};
 use super::options::BoxliteRestOptions;
-use super::types::{BoxResponse, CreateBoxRequest, ServerCapabilities, ServerConfig};
+use super::types::{
+    BoxResponse, CreateBoxRequest, ExecRequest, ExecResponse, ServerCapabilities, ServerConfig,
+    SyncExecResponse,
+};
 use crate::runtime::auth::Principal;
 use crate::runtime::cpu_count::CpuCount;
 
@@ -275,6 +278,10 @@ impl ApiClient {
         let builder = self.authorize(builder).await?;
         let resp = builder.send().await.map_err(transport_error)?;
 
+        self.decode_json(resp).await
+    }
+
+    async fn decode_json<T: DeserializeOwned>(&self, resp: reqwest::Response) -> BoxliteResult<T> {
         let status = resp.status();
         if !status.is_success() {
             return self.handle_error(status, resp).await;
@@ -366,14 +373,27 @@ impl ApiClient {
         self.send_json(builder).await
     }
 
-    pub async fn post_with_timeout<T: DeserializeOwned, B: Serialize>(
+    pub async fn post_sync_exec(
         &self,
         path: &str,
-        body: &B,
+        body: &ExecRequest,
         timeout: Duration,
-    ) -> BoxliteResult<T> {
+    ) -> BoxliteResult<SyncExecResponse> {
         let builder = self.http.post(self.url(path)).json(body).timeout(timeout);
-        self.send_json(builder).await
+        let builder = self.authorize(builder).await?;
+        let resp = builder.send().await.map_err(transport_error)?;
+        if resp.status() == StatusCode::CREATED {
+            let execution_id = resp
+                .json::<ExecResponse>()
+                .await
+                .ok()
+                .map(|result| format!(" (execution_id: {})", result.execution_id))
+                .unwrap_or_default();
+            return Err(BoxliteError::Internal(format!(
+                "sync exec received HTTP 201 Created: the server started an asynchronous execution{execution_id}; do not blindly retry"
+            )));
+        }
+        self.decode_json(resp).await
     }
 
     pub(crate) async fn post_agent<T: DeserializeOwned>(

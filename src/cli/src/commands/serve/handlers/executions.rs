@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -24,8 +25,17 @@ use super::super::{
 pub(in crate::commands::serve) async fn start_execution(
     State(state): State<Arc<AppState>>,
     Path(box_id): Path<String>,
-    Json(req): Json<ExecRequest>,
+    request: Result<Json<ExecRequest>, JsonRejection>,
 ) -> Response {
+    let req = match request {
+        Ok(Json(req)) => req,
+        // A well-formed JSON body with invalid execution arguments (e.g. a
+        // negative output limit or a boolean timeout) is a wire-level 400.
+        Err(JsonRejection::JsonDataError(err)) => {
+            return error_from_boxlite(&boxlite::BoxliteError::InvalidArgument(err.body_text()));
+        }
+        Err(err) => return err.into_response(),
+    };
     if req.sync {
         return run_sync_execution(state, box_id, req).await;
     }
@@ -112,18 +122,21 @@ async fn run_sync_execution(state: Arc<AppState>, box_id: String, req: ExecReque
     if let Some(user) = req.user {
         cmd = cmd.user(user);
     }
-    match litebox.exec(cmd).await {
-        Ok(execution) => finish_sync_execution(execution, timeout, limit).await,
-        Err(err) => error_from_boxlite(&err),
-    }
+    finish_sync_execution(litebox.exec(cmd), timeout, limit).await
 }
 
 pub(in crate::commands::serve) async fn finish_sync_execution(
-    mut execution: Execution,
+    start: impl std::future::Future<Output = boxlite::BoxliteResult<Execution>>,
     timeout: Duration,
     limit: usize,
 ) -> Response {
-    match tokio::time::timeout(timeout, collect_sync_execution(&mut execution, limit)).await {
+    let mut execution = None;
+    let result = tokio::time::timeout(timeout, async {
+        let execution = execution.insert(start.await?);
+        collect_sync_execution(execution, limit).await
+    })
+    .await;
+    match result {
         Ok(Ok(result)) => Json(SyncExecResponse {
             exit_code: result.exit_code,
             stdout: result.stdout,
@@ -135,7 +148,9 @@ pub(in crate::commands::serve) async fn finish_sync_execution(
         .into_response(),
         Ok(Err(err)) => error_from_boxlite(&err),
         Err(_) => {
-            let _ = tokio::time::timeout(Duration::from_secs(1), execution.kill()).await;
+            if let Some(execution) = execution {
+                let _ = tokio::time::timeout(Duration::from_secs(1), execution.kill()).await;
+            }
             error_response(
                 StatusCode::REQUEST_TIMEOUT,
                 "execution timed out",

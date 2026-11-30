@@ -457,15 +457,21 @@ HTTP contract, reconfiguration, disable, and generation semantics.
 `LiteBox::exec_sync(command)` waits for the command to finish and returns its
 exit code and bounded stdout/stderr. Use `exec_sync_with_limit(command, bytes)`
 to change the capture limit per stream (default 1 MiB). The timeout defaults to
-30 seconds and must be between 0.1 and 300 seconds inclusive. Sync exec does not
-support TTY or stdin input: the command receives EOF on stdin. Over HTTP, an
-out-of-range timeout or non-null inline `stdin` returns `400`.
+30 seconds and must be between 0.1 and 300 seconds inclusive. The same deadline
+covers starting the command, waiting for exit, and collecting output. Each
+stream's `*_truncated` flag reports bytes lost to either the capture limit or
+the guest output buffer. Sync exec does not support TTY or stdin input: the
+command receives EOF on stdin. Over HTTP, an out-of-range timeout or non-null
+inline `stdin` returns `400`.
 
 For REST boxes, the SDK requires `capabilities.sync_exec_enabled: true` from
 `GET /v1/config` and caches that configuration per API client. If the flag or
 capabilities object is absent, or the flag is false, the SDK returns
 `BoxliteError::Unsupported` without sending the exec request. A command that
 specifies a `user` still checks `exec_user_enabled` against the live server.
+If the server unexpectedly returns `201 Created`, it started an asynchronous
+execution. The SDK reports its execution ID when available; do not blindly
+retry the command.
 
 #### Online disk growth
 
