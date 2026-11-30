@@ -932,6 +932,9 @@ export class SimpleBox {
       user?: string;
       timeoutSecs?: number;
     }>(argsOrFirstArg, envOrSecondArg, optionsOrThirdArg, restArgs);
+    const user = options?.user;
+    const timeoutSecs = options?.timeoutSecs;
+    const cwd = options?.cwd;
 
     // Ensure box is created, then execute via Rust (returns Execution)
     const box = await this._ensureBox();
@@ -940,9 +943,9 @@ export class SimpleBox {
       args,
       envArray,
       false,
-      options?.user,
-      options?.timeoutSecs,
-      options?.cwd,
+      user,
+      timeoutSecs,
+      cwd,
     );
 
     // Collect stdout and stderr
@@ -1045,16 +1048,20 @@ export class SimpleBox {
       optionsOrThirdArg,
       restArgs,
     );
+    const user = options?.user;
+    const timeoutSecs = options?.timeoutSecs;
+    const cwd = options?.cwd;
+    const maxOutputBytes = options?.maxOutputBytes;
 
     const box = await this._ensureBox();
     return box.execSync(
       cmd,
       args,
       envArray,
-      options?.user,
-      options?.timeoutSecs,
-      options?.cwd,
-      options?.maxOutputBytes,
+      user,
+      timeoutSecs,
+      cwd,
+      maxOutputBytes,
     );
   }
 
