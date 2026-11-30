@@ -11,6 +11,9 @@ Select the App with `--app <name>`, an existing `.boxlite/link.json`, or `BOXLIT
 the selected App and environment, so the next plan or deploy uses the pulled spec version.
 `boxlite-app docs` includes the Agent guide and command reference offline.
 
+Plans, applies and deployments track the selected environment’s spec version. Switching
+environments with `--env` preserves the linked environment’s version.
+
 ## Operating one App
 
 Select the App once with `--app` or a project link. Environment commands use

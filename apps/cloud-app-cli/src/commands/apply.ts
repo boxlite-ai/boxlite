@@ -1,6 +1,6 @@
 import type { Command } from 'commander'
 import type { MakeCtx } from '../cli.js'
-import { updateLink, type Ctx } from '../context.js'
+import type { Ctx } from '../context.js'
 import { abortOnSigint, deployFailedError, followDeployment } from '../follow.js'
 import { describe } from '../meta.js'
 import { failureHints } from './deploy.js'
@@ -84,7 +84,7 @@ async function apply(ctx: Ctx, opts: { force?: boolean; message?: string; idempo
     throw deployFailedError({ ...final, ...full, error: full.error ?? final.error }, failureHints(checked))
   }
   ctx.out.data({ ...final, applied: true, serving })
-  if (final.spec_version != null) await updateLink(ctx.cwd, { base_version: final.spec_version })
+  if (result.status === 'live' && final.spec_version != null) await ctx.recordSpecVersion(final.spec_version)
   ctx.out.next(
     serving === false
       ? 'the app is not live until you `boxlite-app deploy` the code (`boxlite-app app dev` runs it locally against these resources first)'

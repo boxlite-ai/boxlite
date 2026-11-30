@@ -434,6 +434,37 @@ test('apply confirms, posts kind=apply with migrations and prints the provision 
   assert.equal(JSON.parse(await readFile(join(dir, '.boxlite/link.json'), 'utf8')).base_version, 2)
 })
 
+test('apply tracks each environment’s base version across invocations', async () => {
+  const dir = await project(root, { 'boxlite.toml': BASE_TOML, '.boxlite/link.json': linkJson(7) })
+  const { agent, pool } = mockApi()
+  const versions: number[] = []
+  const target = '/apps/crm/envs/staging'
+  function plan(env: string, changes: unknown[]) {
+    pool.intercept({ path: `/apps/crm/envs/${env}/plan`, method: 'POST' }).reply(
+      200,
+      ({ body }) => {
+        versions.push(JSON.parse(String(body)).base_version)
+        return { latest_version: 0, stale: false, changes, errors: [], warnings: [] }
+      },
+      { headers: JSON_HEADERS },
+    )
+  }
+  plan('staging', [{ kind: '+', path: 'database' }])
+  pool.intercept({ path: `${target}/deployments`, method: 'POST' }).reply(202, { number: 1 }, { headers: JSON_HEADERS })
+  pool
+    .intercept({ path: `${target}/deployments/1/events` })
+    .reply(200, sse([{ event: 'done', data: { status: 'live', deployment: { number: 1, spec_version: 2 } } }]), {
+      headers: SSE_HEADERS,
+    })
+  pool.intercept({ path: target }).reply(200, { name: 'staging' }, { headers: JSON_HEADERS })
+  for (const env of ['staging', 'staging', 'main']) {
+    if (versions.length) plan(env, [])
+    const result = await cli(['apply', '--env', env, '--yes'], { cwd: dir, dispatcher: agent })
+    assert.equal(result.code, 0, result.stderr)
+  }
+  assert.deepEqual(versions, [0, 2, 7])
+})
+
 test('app logs --follow streams SSE log events; app logs lists', async () => {
   const dir = await project(root, { '.boxlite/link.json': linkJson(1) })
   const { agent, pool } = mockApi()

@@ -2,7 +2,7 @@ import { exposedService, formatBytes, MicrocloudError } from '@boxlite-ai/cloud-
 import type { Command } from 'commander'
 import type { Api, Deployment, LogEvent, StepEvent } from '../api.js'
 import type { MakeCtx } from '../cli.js'
-import { updateLink, type Ctx } from '../context.js'
+import type { Ctx } from '../context.js'
 import {
   abortOnSigint,
   deployFailedError,
@@ -116,7 +116,7 @@ export async function finishDeployment(
       ),
     )
     for (const w of warnings) ctx.out.line(`  build warning  ${w.title}; ${w.fix}`)
-    if (final.spec_version != null) await updateLink(ctx.cwd, { base_version: final.spec_version })
+    if (final.spec_version != null) await ctx.recordSpecVersion(final.spec_version)
     const svc = checked ? exposedService(checked.manifest) : undefined
     if (final.url)
       ctx.out.next(

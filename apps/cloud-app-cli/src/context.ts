@@ -30,6 +30,8 @@ export interface Link {
   env: string
   /** Spec version the local boxlite.toml was last synced with; 0 when the env has no spec yet. */
   base_version: number
+  /** Last synchronized versions for explicit --env overrides. */
+  base_versions?: Record<string, number>
   api_url: string
 }
 
@@ -65,6 +67,7 @@ export async function readLink(cwd: string): Promise<Link | null> {
     app: link.app,
     env: link.env,
     base_version: typeof link.base_version === 'number' ? link.base_version : 0,
+    ...(link.base_versions && { base_versions: link.base_versions }),
     api_url: typeof link.api_url === 'string' ? link.api_url : '',
   }
 }
@@ -73,15 +76,6 @@ export async function writeLink(cwd: string, link: Link): Promise<void> {
   const path = join(cwd, LINK_FILE)
   await mkdir(dirname(path), { recursive: true })
   await writeFile(path, `${JSON.stringify(link, null, 2)}\n`)
-}
-
-/** Merges `patch` into the existing link.json; a no-op when the project is not linked. */
-export async function updateLink(cwd: string, patch: Partial<Link>): Promise<Link | null> {
-  const current = await readLink(cwd)
-  if (!current) return null
-  const next = { ...current, ...patch }
-  await writeLink(cwd, next)
-  return next
 }
 
 export interface GlobalOpts {
@@ -157,7 +151,19 @@ export class Ctx {
 
   /** Spec version the local manifest is based on (0 = none yet). */
   get baseVersion(): number {
-    return this.link?.base_version ?? 0
+    if (!this.link) return 0
+    if (this.envName === this.link.env) return this.link.base_version
+    const version = this.link.base_versions?.[this.envName]
+    return typeof version === 'number' ? version : 0
+  }
+
+  async recordSpecVersion(version: number): Promise<void> {
+    if (!this.link) return
+    const current = await readLink(this.cwd)
+    if (!current || current.app !== this.link.app || current.api_url !== this.link.api_url) return
+    if (this.envName === current.env) current.base_version = version
+    else current.base_versions = { ...current.base_versions, [this.envName]: version }
+    await writeLink(this.cwd, current)
   }
 
   /** The exact command line, for "rerun with" hints. */

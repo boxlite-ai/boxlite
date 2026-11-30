@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { after, before, test } from 'node:test'
-import { createCtx, readLink, updateLink, writeLink, type Io } from '../src/context.js'
+import { createCtx, readLink, writeLink, type Io } from '../src/context.js'
 import { API, cleanup, KEY, linkJson, project, tempDir } from './helpers.js'
 
 let root: string
@@ -19,13 +19,14 @@ before(async () => {
 })
 after(async () => cleanup(root))
 
-test('link.json round-trips and updateLink merges', async () => {
+test('link.json round-trips and records synchronized versions only for a linked project', async () => {
   const dir = await project(root, {})
+  const run = { cwd: dir, io, env: {} }
+  await (await createCtx(run, {})).recordSpecVersion(3)
   assert.equal(await readLink(dir), null)
-  assert.equal(await updateLink(dir, { base_version: 3 }), null)
   await writeLink(dir, { app: 'crm', env: 'main', base_version: 1, api_url: API })
   assert.deepEqual(await readLink(dir), { app: 'crm', env: 'main', base_version: 1, api_url: API })
-  await updateLink(dir, { base_version: 4 })
+  await (await createCtx(run, {})).recordSpecVersion(4)
   assert.equal((await readLink(dir))?.base_version, 4)
   assert.equal(
     await readFile(join(dir, '.boxlite/link.json'), 'utf8'),
