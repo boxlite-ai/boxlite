@@ -349,6 +349,9 @@ export class BoxService implements OnApplicationBootstrap {
     if (completeOutbound !== undefined && !validCompleteOutboundPolicy(completeOutbound)) {
       throw new BadRequestError('Invalid complete outbound policy')
     }
+    if (completeOutbound && createBoxDto.secrets?.length && this.configService.get('secretServer.enabled')) {
+      throw new BadRequestError('Complete outbound create does not support Secret Server secrets')
+    }
     // Authentication caches organizations; admission must use the current policy.
     const nestedVirtualizationEnabled = await this.organizationService.isNestedVirtualizationEnabled(organization.id)
     organization = Object.assign(Object.create(Object.getPrototypeOf(organization)) as Organization, organization, {

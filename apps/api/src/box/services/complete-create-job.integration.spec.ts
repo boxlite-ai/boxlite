@@ -122,7 +122,13 @@ describeIfDatabase('complete V2 job ownership (real PostgreSQL)', () => {
   beforeEach(async () => {
     emit.mockClear()
     jobs = new CompleteCreateJobService(db, boxRepository, ordinary, {
-      createConfiguration: async () => ({ image: 'pinned-base', metadata: { fixture: 'fixture' }, nested: false }),
+      createConfiguration: async (box: Box) => ({
+        adapter: { assertFilestoreVolumeSupport: async () => undefined },
+        dispatchBox: box,
+        image: 'pinned-base',
+        metadata: { fixture: 'fixture' },
+        nested: false,
+      }),
     } as never)
     await db.query('TRUNCATE "job", "box", "box_last_activity", "runner", complete_outbound_runner_enrollment')
     runner = await db.getRepository(Runner).save(
@@ -267,6 +273,7 @@ describeIfDatabase('complete V2 job ownership (real PostgreSQL)', () => {
     const service: BoxService = Object.assign(Object.create(BoxService.prototype), {
       boxRepository,
       completeCreateJobs: jobs,
+      secretServerClient: { storeBoxSecrets: async (_boxId, _orgId, _createdBy, secrets) => secrets },
       organizationService: {
         assertOrganizationIsNotSuspended: () => undefined,
         isNestedVirtualizationEnabled: async () => false,

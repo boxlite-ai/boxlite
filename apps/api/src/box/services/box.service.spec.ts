@@ -487,8 +487,10 @@ describe('BoxService inbound defaults', () => {
         'secretServer.url': `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
         'secretServer.devToken': 'test-token',
       }
+      const configService = { get: (key: string) => values[key] }
       const { service, boxRepository, warmPoolService } = makeCreateService({
-        secretServerClient: new SecretServerClient({ get: (key: string) => values[key] } as any),
+        configService,
+        secretServerClient: new SecretServerClient(configService as any),
       })
       const events = (service as any).eventEmitter
       return {
@@ -503,6 +505,22 @@ describe('BoxService inbound defaults', () => {
         },
       }
     }
+
+    it('rejects complete create with Secret Server secrets before transferring them', async () => {
+      const f = await fixture()
+      try {
+        await expect(
+          f.service.create({ image: 'ubuntu:22.04', secrets }, activeOrg, Context.user(), {
+            createdBy: 'creator',
+            completeOutbound: { mode: 'enabled', allow_net: [], deny_net: [] },
+          }),
+        ).rejects.toThrow('Complete outbound create does not support Secret Server secrets')
+        expect(f.transfer()).toBeUndefined()
+        expect(f.boxRepository.insert).not.toHaveBeenCalled()
+      } finally {
+        await f.close()
+      }
+    })
 
     it('forwards with the generated ID before insertion, callback, and creation event', async () => {
       const f = await fixture()

@@ -666,6 +666,8 @@ The Go SDK test crosses C and Rust against a shim that advertises no deny capabi
 
 #### Complete create and cancellation on Runner
 
+Cloud Box creation with a complete outbound policy supports inline secrets when Secret Server is disabled. When Secret Server is enabled, a request combining complete outbound and secrets is rejected before the secret transfer.
+
 On the same bearer-authenticated resource, `POST /complete/create` carries the target incarnation, attempt ID, generation, prepared policy and Box configuration.
 `POST /complete/cancel-create` carries the same attempt identity and prepared policy.
 The prepared policy always carries an explicit `deny_present` boolean.

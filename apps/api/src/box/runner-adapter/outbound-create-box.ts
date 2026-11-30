@@ -1,3 +1,4 @@
+import { BadRequestError } from '../../exceptions/bad-request.exception'
 import type { Box } from '../entities/box.entity'
 import type { Runner } from '../entities/runner.entity'
 import { memoryGiBOf } from '../utils/memory-allocation'
@@ -14,6 +15,9 @@ export function outboundCreateBoxRequest(
 ): CompleteCreateBox {
   if (box.privileged && !runner.supportsPrivileged) {
     throw new Error(`Runner ${runner.id} does not support privileged Boxes`)
+  }
+  if (box.secrets?.some(({ secretId }) => secretId !== undefined)) {
+    throw new BadRequestError('Complete outbound create does not support Secret Server secrets')
   }
   return {
     id: box.id,
