@@ -833,11 +833,12 @@ impl FileSystem for AggregateFs {
     }
 
     fn destroy(&self) {
-        // A freeze exists for the session that is ending; no later resume follows.
-        self.unfreeze();
         let exports = {
             let mut registry = self.registry.lock().unwrap();
             registry.alive = false;
+            // A freeze exists for the session that is ending; no later resume follows.
+            // Clear it only after `alive` is false so concurrent mount calls cannot slip in.
+            self.unfreeze();
             registry.exports.values().cloned().collect::<Vec<_>>()
         };
         let (handles, nodes) = {

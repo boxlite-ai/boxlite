@@ -128,15 +128,14 @@ impl AggregateFs {
         tag: &str,
         handshake: (bool, u64),
     ) -> Result<FsState, SnapshotError> {
-        if !self.is_frozen() {
-            refuse!("the device is not quiesced");
-        }
         // Lock order is `registry` before `state`.
         let listed = {
             let registry = self.registry.lock().unwrap();
+            if !self.is_frozen() {
+                refuse!("the device is not quiesced");
+            }
             let state = self.state.lock().unwrap();
             for export in registry.exports.values() {
-                // An export without a phase is not known to be mounted.
                 let phase = registry
                     .phases
                     .get(&export.root)
