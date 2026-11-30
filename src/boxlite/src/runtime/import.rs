@@ -948,9 +948,18 @@ mod tests {
         for (version, memory_checkpoint, full) in [
             (MEMORY_CHECKPOINT_ARCHIVE_VERSION, None, true),
             (7, Some(metadata), true),
-            (7, None, false),
+            (MANAGED_MOUNTS_ARCHIVE_VERSION, None, false),
         ] {
-            let mut manifest = v3_manifest(BoxOptions::default());
+            let mut options = BoxOptions::default();
+            if !full {
+                options
+                    .mounts
+                    .push(crate::runtime::options::MountSpec::volume_mount(
+                        "checkpoint-data",
+                        "/data",
+                    ));
+            }
+            let mut manifest = v3_manifest(options);
             manifest.version = version;
             manifest.memory_checkpoint = memory_checkpoint;
             let json = serde_json::to_vec(&manifest).unwrap();
