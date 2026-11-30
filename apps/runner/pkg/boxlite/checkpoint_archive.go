@@ -19,11 +19,150 @@ import (
 
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sys/unix"
 )
 
 var checkpointPlatformEnvKeys = []string{
 	"BOXLITE_BOX_ID", "BOXLITE_OTEL_ENDPOINT", "BOXLITE_ORGANIZATION_ID",
 	"BOXLITE_REGION_ID", "BOXLITE_TRACEPARENT", "BOXLITE_TRACESTATE",
+}
+
+// checkpointArchiveReader decodes the archive without taking ownership of file.
+func checkpointArchiveReader(file *os.File) (io.Reader, func(), error) {
+	reader := bufio.NewReader(file)
+	magic, err := reader.Peek(4)
+	if err != nil {
+		return nil, nil, err
+	}
+	if bytes.Equal(magic, []byte{0x28, 0xb5, 0x2f, 0xfd}) {
+		decoder, err := zstd.NewReader(reader, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return nil, nil, err
+		}
+		return decoder, decoder.Close, nil
+	}
+	return reader, func() {}, nil
+}
+
+// Read exactly the manifest member, leaving input positioned at the raw tar tail.
+func readCheckpointManifest(input io.Reader) (*tar.Header, []byte, error) {
+	headerBytes := make([]byte, 512)
+	if _, err := io.ReadFull(input, headerBytes); err != nil {
+		return nil, nil, err
+	}
+	header, err := tar.NewReader(bytes.NewReader(headerBytes)).Next()
+	if err != nil {
+		return nil, nil, err
+	}
+	if header.Name != "manifest.json" || header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > 1<<20 {
+		return nil, nil, fmt.Errorf("native checkpoint must begin with a manifest of at most 1 MiB")
+	}
+	manifest := make([]byte, header.Size)
+	if _, err := io.ReadFull(input, manifest); err != nil {
+		return nil, nil, err
+	}
+	if _, err := io.CopyN(io.Discard, input, (512-header.Size%512)%512); err != nil {
+		return nil, nil, err
+	}
+	return header, manifest, nil
+}
+
+func readExportedCheckpointMemorySizeBytes(destDir, archive string) (*int64, error) {
+	// Rel cleans its inputs; reject traversal in the original archive path too.
+	relative, err := filepath.Rel(destDir, archive)
+	if err != nil || relative == "." || relative == ".." || filepath.Dir(relative) != "." || archive != filepath.Clean(archive) {
+		return nil, fmt.Errorf("checkpoint exporter returned an archive outside its private directory")
+	}
+	// Validate the opened file itself; opening a FIFO must not wait for a writer.
+	file, err := os.OpenFile(archive, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open full checkpoint archive: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat full checkpoint archive: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("full checkpoint archive must be a regular file")
+	}
+	size, err := readCheckpointMemorySizeBytes(file)
+	if err != nil {
+		return nil, fmt.Errorf("read full checkpoint memory size: %w", err)
+	}
+	return size, nil
+}
+
+func readCheckpointMemorySizeBytes(file *os.File) (*int64, error) {
+	input, closeArchive, err := checkpointArchiveReader(file)
+	if err != nil {
+		return nil, err
+	}
+	defer closeArchive()
+	_, data, err := readCheckpointManifest(input)
+	if err != nil {
+		return nil, err
+	}
+	var manifest map[string]json.RawMessage
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return nil, err
+	}
+	return checkpointMemorySizeBytes(manifest["memory_checkpoint"])
+}
+
+func checkpointMemorySizeBytes(memory json.RawMessage) (*int64, error) {
+	var metadata map[string]json.RawMessage
+	if len(memory) != 0 {
+		if err := json.Unmarshal(memory, &metadata); err != nil {
+			return nil, fmt.Errorf("invalid checkpoint manifest memory_checkpoint: %w", err)
+		}
+	}
+	var size *int64
+	if data := metadata["memory_size_bytes"]; len(data) != 0 {
+		if err := json.Unmarshal(data, &size); err != nil {
+			return nil, fmt.Errorf("invalid checkpoint manifest memory_checkpoint.memory_size_bytes: %w", err)
+		}
+	}
+	if size == nil || *size < 0 {
+		return nil, fmt.Errorf("checkpoint manifest requires a nonnegative memory_checkpoint.memory_size_bytes")
+	}
+	return size, nil
+}
+
+func validateCheckpointImportMemory(data []byte, artifact checkpoint.Artifact) error {
+	var manifest map[string]json.RawMessage
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return err
+	}
+	memory := manifest["memory_checkpoint"]
+	switch artifact.NormalizedKind() {
+	case checkpoint.KindDisk:
+		if len(memory) != 0 && !bytes.Equal(memory, []byte("null")) {
+			return fmt.Errorf("disk checkpoint manifest must not contain a non-null memory_checkpoint")
+		}
+		var version uint32
+		if raw, ok := manifest["version"]; ok {
+			if err := json.Unmarshal(raw, &version); err != nil {
+				return fmt.Errorf("invalid checkpoint manifest version: %w", err)
+			}
+		}
+		// Match MEMORY_CHECKPOINT_ARCHIVE_VERSION in the native importer.
+		if version == 8 {
+			return fmt.Errorf("disk checkpoint manifest must not use memory checkpoint archive version %d", version)
+		}
+	case checkpoint.KindFull:
+		size, err := checkpointMemorySizeBytes(memory)
+		if err != nil {
+			return err
+		}
+		if artifact.MemorySizeBytes == nil {
+			return fmt.Errorf("full checkpoint artifact is missing memorySizeBytes")
+		}
+		if *size != *artifact.MemorySizeBytes {
+			return fmt.Errorf("checkpoint manifest memory_size_bytes %d does not match artifact memorySizeBytes %d", *size, *artifact.MemorySizeBytes)
+		}
+	}
+	return nil
 }
 
 // Native export writes manifest.json first. Replace only that member, then copy
@@ -36,36 +175,16 @@ func checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[strin
 		return "", err
 	}
 	defer file.Close()
-	reader := bufio.NewReader(file)
-	magic, err := reader.Peek(4)
+	input, closeArchive, err := checkpointArchiveReader(file)
 	if err != nil {
 		return "", err
 	}
-	var input io.Reader = reader
-	if bytes.Equal(magic, []byte{0x28, 0xb5, 0x2f, 0xfd}) {
-		decoder, err := zstd.NewReader(reader, zstd.WithDecoderConcurrency(1))
-		if err != nil {
-			return "", err
-		}
-		defer decoder.Close()
-		input = decoder
-	}
-	headerBytes := make([]byte, 512)
-	if _, err := io.ReadFull(input, headerBytes); err != nil {
-		return "", err
-	}
-	header, err := tar.NewReader(bytes.NewReader(headerBytes)).Next()
+	defer closeArchive()
+	header, manifest, err := readCheckpointManifest(input)
 	if err != nil {
 		return "", err
 	}
-	if header.Name != "manifest.json" || header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > 1<<20 {
-		return "", fmt.Errorf("native checkpoint must begin with a manifest of at most 1 MiB")
-	}
-	manifest := make([]byte, header.Size)
-	if _, err := io.ReadFull(input, manifest); err != nil {
-		return "", err
-	}
-	if _, err := io.CopyN(io.Discard, input, (512-header.Size%512)%512); err != nil {
+	if err := validateCheckpointImportMemory(manifest, source.Artifact); err != nil {
 		return "", err
 	}
 	manifest, err = checkpointImportManifest(manifest, source.Artifact.PinnedImage, env)
