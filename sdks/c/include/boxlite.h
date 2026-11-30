@@ -1572,6 +1572,13 @@ enum BoxliteErrorCode boxlite_simple_run(CBoxliteSimple *box_runner,
 // `max_output_bytes == 0` uses the runtime default (1 MiB).
 // On success, `*out_result` receives an owned `CSyncExecResult*` that must be
 // released with `boxlite_free_sync_exec_result`.
+//
+// # Safety
+//
+// - If non-NULL, `box_runner` must point to a valid `CBoxliteSimple`.
+// - If non-NULL, `cmd` must point to a valid `BoxliteCommand` whose non-NULL
+//   string and array pointers remain valid for the duration of this call.
+// - If non-NULL, `out_result` and `out_error` must point to writable storage.
 enum BoxliteErrorCode boxlite_simple_exec_sync(CBoxliteSimple *box_runner,
                                                const struct BoxliteCommand *cmd,
                                                size_t max_output_bytes,
@@ -1584,6 +1591,13 @@ void boxlite_result_free(CBoxliteExecResult *result);
 
 // Free a `CSyncExecResult` allocated by `boxlite_box_exec_sync` or
 // `boxlite_simple_exec_sync`. Passing NULL is a no-op.
+//
+// # Safety
+//
+// `result` must be either NULL or a pointer previously returned by
+// `boxlite_box_exec_sync` / `boxlite_simple_exec_sync` that has not already
+// been freed, and whose `stdout_text`/`stdout_len`/`stderr_text`/`stderr_len`/
+// `error_message` fields have not been mutated by the caller.
 void boxlite_free_sync_exec_result(struct CSyncExecResult *result);
 
 // Execute a non-interactive command synchronously to completion and deliver
@@ -1593,6 +1607,16 @@ void boxlite_free_sync_exec_result(struct CSyncExecResult *result);
 // `max_output_bytes == 0` uses the runtime default (1 MiB).
 // On success, the callback receives an owned `CSyncExecResult*` that must be
 // freed with `boxlite_free_sync_exec_result`.
+//
+// # Safety
+//
+// - If non-NULL, `handle` must point to a valid live `CBoxHandle`.
+// - If non-NULL, `cmd` must point to a valid `BoxliteCommand` whose non-NULL
+//   string and array pointers remain valid for the duration of this call
+//   (they are copied before returning and need not outlive submission).
+// - `user_data` is forwarded verbatim to `cb` on completion dispatch and must
+//   remain valid until `cb` runs (or the runtime is shut down).
+// - If non-NULL, `out_error` must point to writable `CBoxliteError` storage.
 enum BoxliteErrorCode boxlite_box_exec_sync(CBoxHandle *handle,
                                             const struct BoxliteCommand *cmd,
                                             size_t max_output_bytes,

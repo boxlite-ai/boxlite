@@ -110,6 +110,13 @@ pub(crate) unsafe fn free_sync_exec_result(result: *mut CSyncExecResult) {
 
 /// Free a `CSyncExecResult` allocated by `boxlite_box_exec_sync` or
 /// `boxlite_simple_exec_sync`. Passing NULL is a no-op.
+///
+/// # Safety
+///
+/// `result` must be either NULL or a pointer previously returned by
+/// `boxlite_box_exec_sync` / `boxlite_simple_exec_sync` that has not already
+/// been freed, and whose `stdout_text`/`stdout_len`/`stderr_text`/`stderr_len`/
+/// `error_message` fields have not been mutated by the caller.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_free_sync_exec_result(result: *mut CSyncExecResult) {
     unsafe { free_sync_exec_result(result) }
@@ -141,6 +148,16 @@ pub(super) unsafe fn parse_sync_exec_command(
 /// `max_output_bytes == 0` uses the runtime default (1 MiB).
 /// On success, the callback receives an owned `CSyncExecResult*` that must be
 /// freed with `boxlite_free_sync_exec_result`.
+///
+/// # Safety
+///
+/// - If non-NULL, `handle` must point to a valid live `CBoxHandle`.
+/// - If non-NULL, `cmd` must point to a valid `BoxliteCommand` whose non-NULL
+///   string and array pointers remain valid for the duration of this call
+///   (they are copied before returning and need not outlive submission).
+/// - `user_data` is forwarded verbatim to `cb` on completion dispatch and must
+///   remain valid until `cb` runs (or the runtime is shut down).
+/// - If non-NULL, `out_error` must point to writable `CBoxliteError` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_box_exec_sync(
     handle: *mut CBoxHandle,
