@@ -22,13 +22,18 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
-func TestConfigRejectsDevInStagingWithoutLeakingValues(t *testing.T) {
+func TestConfigRejectsDevAuthOutsideDevelopmentWithoutLeakingValues(t *testing.T) {
 	for name, value := range map[string]string{"SECRET_SERVER_ROLE": "write", "ENVIRONMENT": "staging", "DATABASE_URL": "postgres://secret-marker/db", "SECRET_MASTER_KEY_ID": "env:test", "SECRET_MASTER_KEY_BASE64": "secret-marker", "SECRET_SERVER_AUTH_MODE": "dev", "SECRET_SERVER_DEV_TOKEN": "secret-marker", "SECRET_SERVER_AUDIENCE": "", "SECRET_SERVER_ALLOWED_CALLERS": "", "PORT": "", "SHUTDOWN_TIMEOUT_SEC": ""} {
 		t.Setenv(name, value)
 	}
-	_, err := LoadConfig()
-	if err == nil || !strings.Contains(err.Error(), "SECRET_SERVER_AUTH_MODE") || strings.Contains(err.Error(), "secret-marker") {
-		t.Fatalf("unexpected error: %v", err)
+	for _, environment := range []string{"staging", "production"} {
+		t.Run(environment, func(t *testing.T) {
+			t.Setenv("ENVIRONMENT", environment)
+			_, err := LoadConfig()
+			if err == nil || !strings.Contains(err.Error(), "SECRET_SERVER_AUTH_MODE") || strings.Contains(err.Error(), "secret-marker") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
 	}
 }
 

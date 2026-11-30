@@ -289,10 +289,12 @@ Run `make test:apps:infra` from the repository root for tooling checks. A passin
 preview is not live rollout proof; follow the [deployment verification](../docs/deployment.md#verify-the-result).
 ## GCP Secret Server
 
-A full GCP `dev` or `stage` deploy creates `boxlite_secrets` on the existing Cloud SQL instance and connects through
+A full GCP `dev`, `stage` or `prod` deploy creates `boxlite_secrets` on the existing Cloud SQL instance and connects through
 the mounted Unix socket as `boxlite`. The database and generated 32-byte master key have Pulumi replacement protection.
 Write and fetch revisions receive pinned Secret Manager versions for `DATABASE_URL` and `SECRET_MASTER_KEY_BASE64`.
-The shared PostgreSQL account retains access to both databases.
+The shared PostgreSQL account retains access to both databases. Each stage generates its own key. Both production
+roles run with `ENVIRONMENT=production` and Google authentication. They use the same `SECRET_MASTER_KEY_ID` and
+numbered `SECRET_MASTER_KEY_BASE64` version across revisions. Restore the database with the matching key ID and material.
 
 | Cloud Run role | Ingress and invoker | Application checks |
 | --- | --- | --- |
@@ -313,7 +315,9 @@ The default volume threshold is 100 successful requests for one Runner in five m
 ### Verify a rollout
 
 1. For dev infrastructure changes, dispatch from an upstream task branch at the exact deployment PR head, targeting a PR based on `main`.
-   For stage, dispatch from `main` and supply a stable tag containing this deployment. The preview and apply report the resolved commit.
+   For stage, dispatch from `main` and supply a stable tag containing this deployment. For prod in Backoffice, select
+   `prod` and a published stable GitHub Release containing the production-capable Secret Server image. Use the same
+   release for preview and apply, with protected-stage confirmation on apply. Full rollbacks also need a compatible image.
 2. Preview `components=api+runner`. Check the plan for the dedicated database on the existing instance, the two internal services,
    the per-service invokers, the secret references and the incident channel on each policy. Apply the reviewed revision using the same inputs.
 3. Keep `SECRET_SERVER_ENABLED` absent or `false` on the deployed API revision. From the corresponding authorized workload in the VPC,

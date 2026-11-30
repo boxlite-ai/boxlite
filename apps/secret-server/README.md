@@ -17,8 +17,10 @@ Set `SECRET_SERVER_ROLE` to `write`, `fetch`, or `all`; set `ENVIRONMENT`,
 `DATABASE_URL`, `SECRET_MASTER_KEY_ID`, `SECRET_MASTER_KEY_BASE64`, and
 `SECRET_SERVER_AUTH_MODE`. Google mode requires `SECRET_SERVER_AUDIENCE` and,
 for write or all roles, `SECRET_SERVER_ALLOWED_CALLERS`. Dev mode requires
-`SECRET_SERVER_DEV_TOKEN` and is limited to local and dev environments. The
-environment key provider is rejected in production.
+`SECRET_SERVER_DEV_TOKEN` and is limited to local and dev environments.
+
+Production uses Google authentication. Both production roles load the same numbered
+Secret Manager version as `SECRET_MASTER_KEY_BASE64` and verify the database canary before serving.
 
 The write route group validates Google ID tokens and permits only verified emails
 on the allowlist. The fetch route checks Runner proof in `fetch` and `all` roles.
@@ -84,7 +86,7 @@ resolve to a nonzero TCP port so the service does not silently select one.
 
 ## Calling the package
 
-The future application configuration layer reads `SECRET_MASTER_KEY_ID` and
+The server reads `SECRET_MASTER_KEY_ID` and
 `SECRET_MASTER_KEY_BASE64`, then passes both strings to `NewEnvKeyProvider`.
 The package does not read process environment itself.
 
@@ -111,7 +113,7 @@ The provider requires a canonical standard Base64 encoding of exactly 32 random
 key bytes. IDs start with `env:`, followed by ASCII letters, digits, `.`, `_`, or
 `-`, with a maximum total length of 128 bytes. There is no default key.
 Construct the provider and cipher before serving requests; their zero values are
-not configured instances. Configure one master key for development/staging only.
+not configured instances. Configure one persistent master key per environment.
 
 `Encrypt` creates a new 32-byte DEK on every call, even for identical inputs.
 `Decrypt` unwraps the saved DEK and authenticates the value before returning it.

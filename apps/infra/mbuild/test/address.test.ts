@@ -12,23 +12,24 @@ import {
   releaseTagFor,
   resolveRegistry,
 } from '../src/address.ts'
-import { BuildConfigError, deploymentArtifacts, loadArtifactConfig, onlyArtifact, parseBuildConfig, registryFor } from '../src/config.ts'
+import {
+  BuildConfigError,
+  deploymentArtifacts,
+  loadArtifactConfig,
+  onlyArtifact,
+  parseBuildConfig,
+  registryFor,
+} from '../src/config.ts'
 
-test('the deployment image set requires Secret Server in dev and stage and preserves older production releases', () => {
+test('the deployment image set requires Secret Server in each deployment stage', () => {
   const config = loadArtifactConfig({ cwd: new URL('../../', import.meta.url).pathname })
-  for (const stage of ['dev', 'stage']) {
+  for (const stage of ['dev', 'stage', 'prod']) {
     assert.equal(
       deploymentArtifacts(config, stage).artifacts['secret-server']?.dockerfile,
       'apps/secret-server/Dockerfile',
     )
   }
-  assert.deepEqual(Object.keys(deploymentArtifacts(config, 'prod').artifacts).sort(), [
-    'api',
-    'otel-collector',
-    'proxy',
-    'registry-proxy',
-  ])
-  assert.ok(config.artifacts['secret-server'])
+  assert.equal(deploymentArtifacts(config, 'preview').artifacts['secret-server'], undefined)
 })
 
 const SCAN = { blockOn: ['CRITICAL', 'HIGH'], timeoutSeconds: 300 }

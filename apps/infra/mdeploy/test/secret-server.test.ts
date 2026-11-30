@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import * as pulumi from '@pulumi/pulumi'
 import * as gcp from '@pulumi/gcp'
 import * as random from '@pulumi/random'
 import { installGlobals } from '../pulumi/program.ts'
-import { gcpDatabaseProvider } from '../stack/providers/gcp/database.ts'
-import { deploySecretServer } from '../stack/providers/gcp/secret-server.ts'
+import type { Network } from '../stack/network.ts'
+import { gcpStackProviders } from '../stack/providers/gcp/index.ts'
 import { secretServerAlarms } from '../stack/providers/gcp/alarms.ts'
 
 test('rejects invalid alert budgets and notification channels outside the stage', () => {
@@ -19,7 +20,8 @@ test('rejects invalid alert budgets and notification channels outside the stage'
   )
 })
 
-test('both Cloud Run roles start on the separate SQL database with pinned secrets and distinct invokers', async () => {
+test('both production Cloud Run roles start on the separate SQL database with pinned secrets and distinct invokers', async () => {
+  process.env.MSTAGE_CONFIG ??= fileURLToPath(new URL('../../.mstage.config.example.json', import.meta.url))
   const inputs = new Map<string, Record<string, any>>()
   const project = 'boxlite-test'
   const region = 'us-east5'
@@ -45,16 +47,16 @@ test('both Cloud Run roles start on the separate SQL database with pinned secret
       },
     },
     'boxlite',
-    'dev',
+    'prod',
   )
   installGlobals({
     app: 'boxlite',
-    stage: 'dev',
+    stage: 'prod',
     modules: { pulumi, gcp, random, cloudflare: {}, command: {}, kubernetes: {} },
   })
   const apiAccount = $util.output('api@example.test')
   const runnerAccount = $util.output('runner@example.test')
-  const network = {
+  const binding = {
     cloud: 'gcp' as const,
     network: $util.output('vpc'),
     subnetwork: $util.output('private'),
@@ -62,32 +64,37 @@ test('both Cloud Run roles start on the separate SQL database with pinned secret
     cidr: $util.output('10.0.0.0/20'),
   }
   await pulumi.runtime.runInPulumiStack(async () => {
-    const database = gcpDatabaseProvider({
-      network,
+    const network: Network = {
+      binding,
+      ready: [],
+      placementFor: (role) => ({
+        cloud: 'gcp',
+        exposure: 'private',
+        subnetwork: binding.subnetwork,
+        egressSubnetwork: binding.subnetwork,
+        serviceAccount: role === 'api' ? apiAccount : runnerAccount,
+      }),
+    }
+    const providers = gcpStackProviders({
       project,
       region,
-      clientAccount: apiAccount,
-      dependsOn: [],
-      deploySecretServer: true,
-    })({
+      stage: 'prod',
+      appShort: 'bl',
+      domain: 'example.test',
+      zoneId: 'zone',
+      artifactsBucket: 'artifacts',
+      volumePrefix: 'volumes',
+      secretServer: { channel },
+    })
+    assert.ok(providers.secretServer, 'production must provision Secret Server')
+    const database = providers.database({ network })({
       name: 'boxlite',
       size: 'small',
       highlyAvailable: false,
       backupRetentionDays: 1,
       protected: true,
     })
-    return deploySecretServer({
-      project,
-      region,
-      domain: 'example.test',
-      appShort: 'bl',
-      database,
-      image: 'candidate',
-      apiAccount,
-      runnerAccount,
-      subnetwork: network.subnetwork,
-      settings: { channel },
-    })
+    return providers.secretServer({ network, database, image: 'candidate' })
   })
   await pulumi.runtime.disconnect()
   assert.equal(inputs.get('SecretServerDatabase')!.instance, inputs.get('DatabaseSchema')!.instance)
@@ -108,6 +115,7 @@ test('both Cloud Run roles start on the separate SQL database with pinned secret
     assert.equal(container.image, 'candidate')
     assert.equal(container.startupProbe.httpGet.path, '/ready')
     const env = Object.fromEntries(container.envs.map((e: any) => [e.name, e.value ?? e.valueSource?.secretKeyRef]))
+    assert.equal(env.ENVIRONMENT, 'production')
     assert.equal(env.SECRET_SERVER_ROLE, role)
     assert.equal(env.SECRET_SERVER_AUDIENCE, `https://${args.name}-12345.${region}.run.app`)
     assert.equal(env.SECRET_SERVER_AUTH_MODE, 'google')

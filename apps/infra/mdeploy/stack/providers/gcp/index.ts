@@ -120,11 +120,15 @@ export const gcpStackProviders = ({
   secretServer?: SecretServerSettings
 }): StackProviders => {
   const zone = zoneIn(region, declaredZone)
-  const secretsStage = stage === 'dev' || stage === 'stage'
+  const secretServerEnvironment = new Map([
+    ['dev', 'dev'],
+    ['stage', 'staging'],
+    ['prod', 'production'],
+  ]).get(stage)
 
   return {
     images: gcpImages({ stage, region, project }),
-    ...(secretsStage && {
+    ...(secretServerEnvironment && {
       secretServer: ({ network, database, image }) =>
         deploySecretServer({
           project,
@@ -134,6 +138,7 @@ export const gcpStackProviders = ({
           database,
           image,
           settings: secretServer,
+          environment: secretServerEnvironment,
           subnetwork: binding(network).subnetwork,
           apiAccount: placement(network, 'api').serviceAccount,
           runnerAccount: placement(network, 'runner').serviceAccount,
@@ -150,7 +155,7 @@ export const gcpStackProviders = ({
         project,
         region,
         clientAccount: placement(network, 'api').serviceAccount,
-        deploySecretServer: secretsStage,
+        deploySecretServer: secretServerEnvironment !== undefined,
         dependsOn: network.ready,
       }),
     cache: ({ network }) =>

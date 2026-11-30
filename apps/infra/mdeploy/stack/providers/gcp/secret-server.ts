@@ -40,6 +40,7 @@ export function deploySecretServer({
   runnerAccount,
   subnetwork,
   settings,
+  environment,
 }: {
   project: string
   region: string
@@ -51,6 +52,7 @@ export function deploySecretServer({
   runnerAccount: $util.Output<string>
   subnetwork: $util.Output<string>
   settings: SecretServerSettings
+  environment: string
 }) {
   if (database.binding.cloud !== 'gcp' || !database.binding.secretServerUrlRef) {
     throw new Error('Secret Server requires the GCP boxlite_secrets database')
@@ -83,7 +85,7 @@ export function deploySecretServer({
     const serviceName = name(`secret-${role}`)
     const audience = $interpolate`https://${serviceName}-${projectNumber}.${region}.run.app`
     const values: Record<string, $util.Input<string>> = {
-      ENVIRONMENT: stage === 'stage' ? 'staging' : 'dev',
+      ENVIRONMENT: environment,
       SECRET_SERVER_ROLE: role,
       SECRET_SERVER_AUTH_MODE: 'google',
       SECRET_SERVER_AUDIENCE: audience,
