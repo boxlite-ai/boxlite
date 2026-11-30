@@ -1,4 +1,7 @@
 //! HTTP requests scoped to the active platform organization.
+#[cfg(test)]
+mod tests;
+
 use anyhow::{Context as _, Result, bail};
 use boxlite::BoxliteRuntime;
 use reqwest::{Client, Method, RequestBuilder, Response};
@@ -142,31 +145,32 @@ impl Api {
 }
 
 pub async fn send(builder: RequestBuilder) -> Result<Response> {
-    let retryable = builder
-        .try_clone()
-        .and_then(|b| b.build().ok())
-        .is_some_and(|r| {
-            matches!(
-                *r.method(),
-                Method::GET | Method::HEAD | Method::PUT | Method::DELETE
-            ) || r.headers().contains_key("idempotency-key")
-        });
-    let mut next = builder;
-    for attempt in 0..=3 {
-        let retry = next.try_clone();
-        let response = next.send().await.map_err(|e| {
-            failure(
-                "unavailable",
-                e.without_url().to_string(),
-                "check the connection and retry",
-            )
-        })?;
+    let unavailable = |error: reqwest::Error| {
+        failure(
+            "unavailable",
+            error.without_url().to_string(),
+            "check the connection and retry",
+        )
+    };
+    let (client, request) = builder.build_split();
+    let mut request = request.map_err(unavailable)?;
+    let retryable = matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::PUT | Method::DELETE
+    ) || request.headers().contains_key("idempotency-key");
+    let mut retries_left = 3;
+    loop {
+        let retry = if retries_left > 0 {
+            request.try_clone()
+        } else {
+            None
+        };
+        let response = client.execute(request).await.map_err(unavailable)?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);
         }
-        if attempt < 3
-            && let Some(builder) = retry
+        if let Some(next) = retry
             && (status.as_u16() == 429 || (retryable && matches!(status.as_u16(), 502..=504)))
         {
             let seconds = response
@@ -176,7 +180,8 @@ pub async fn send(builder: RequestBuilder) -> Result<Response> {
                 .unwrap_or(1)
                 .min(30);
             tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
-            next = builder;
+            request = next;
+            retries_left -= 1;
             continue;
         }
         if let Ok(body) = response.json::<Value>().await
@@ -198,5 +203,4 @@ pub async fn send(builder: RequestBuilder) -> Result<Response> {
             "check the App, organization and request",
         ));
     }
-    unreachable!()
 }
