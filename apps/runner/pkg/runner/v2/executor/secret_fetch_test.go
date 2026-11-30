@@ -81,7 +81,7 @@ func TestSecretCredentialFetchAndReplay(t *testing.T) {
 	var fetches, identities atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fetches.Add(1)
-		if r.Method != "POST" || r.URL.Path != "/internal/v1/fetch" || r.Header.Get("Content-Type") != "application/json" ||
+		if r.Method != "POST" || r.URL.Path != "/internal/v1/secrets/fetch" || r.Header.Get("Content-Type") != "application/json" ||
 			r.Header.Get("Authorization") != "Bearer "+identityMarker || r.Header.Get("X-Boxlite-Runner-Identity") != identityMarker {
 			t.Error("incorrect fetch request")
 		}

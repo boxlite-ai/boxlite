@@ -82,7 +82,7 @@ func TestCredentialStartupRecovery(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(job)
 				}
 			}
-		case "/internal/v1/fetch":
+		case "/internal/v1/secrets/fetch":
 			fetches.Add(1)
 			_, _ = io.WriteString(w, `{"box_id":"fresh","secrets":[{"name":"A","value":"fetched","hosts":["example.com"],"headers":{"Authorization":"Bearer {value}"}}]}`)
 		default:

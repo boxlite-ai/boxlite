@@ -882,7 +882,7 @@ job execution.
 When a v2 job carries `secretCredential: {token, expiresAt}`, its secret
 definitions must omit `value` entirely. The runner obtains a GCP instance
 identity token with `format=full` and audience equal to `SECRET_SERVER_URL`,
-then posts the credential to `/internal/v1/fetch` using the identity token
+then posts the credential to `/internal/v1/secrets/fetch` using the identity token
 in both `Authorization: Bearer` and `X-Boxlite-Runner-Identity`.
 `BOXLITE_RUNNER_ATTESTOR` defaults to `gcp_iit`; other modes are unsupported.
 

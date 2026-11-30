@@ -137,7 +137,7 @@ func (f *secretFetcher) fetch(ctx context.Context, boxID, credential string, req
 		Credential string `json:"credential"`
 	}{credential})
 	// A non-rewindable POST body prevents transport-level credential replay.
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(f.baseURL, "/")+"/internal/v1/fetch", io.NopCloser(bytes.NewReader(body)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(f.baseURL, "/")+"/internal/v1/secrets/fetch", io.NopCloser(bytes.NewReader(body)))
 	if err != nil {
 		return nil, fmt.Errorf("invalid SECRET_SERVER_URL")
 	}
