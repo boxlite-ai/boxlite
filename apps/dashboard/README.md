@@ -891,17 +891,20 @@ See [Cloud sandbox sizes](../../docs/guides/resource-limits.md#cloud-sandbox-siz
 
 **Domains** is a primary navigation page alongside Images and Volumes. It lists
 the selected organization's full hostnames and Box/port, App, or unbound targets.
-The filter matches hostnames and target names/IDs. Request domain lives in the
-resource toolbar; each row can copy its full hostname with explicit clipboard
-feedback. Empty, filtered-empty, permission and load-error states are distinct.
-Associated with links Box targets to their existing details page. App targets
-remain text because the console has no App details route; unbound targets show —.
+The filter matches hostnames and target names/IDs.
+
+Request domain lives in the resource toolbar, and each row can copy its full
+hostname with explicit clipboard feedback. Empty, filtered-empty, permission
+and load-error states are distinct.
+
+Associated with links Box targets to their details page and displays the App and
+environment for App targets. Unbound targets show —.
 The page and request dialog use the shared console buttons and square surfaces.
-Use **Request domain** to enter a short name and preview the full hostname; a
-successful request holds the name without binding it. Quota and Box write
-permission apply. Bind acquired full hostnames through the CLI or SDK; binding
-does not request names, and App binding remains reserved. Unbinding retains
-ownership and consumes the same quota slot.
+
+Use **Request domain** to enter a short name and reserve the full hostname shown
+in the dialog. For an App, open the
+environment's **Domains** tab and choose **Bind domain**. Unbinding retains
+ownership and keeps the name in the organization's allowance.
 
 The request dialog explains reservation versus binding; the list has no separate
 connection-help footer. Successful requests clear filtering and show a reservation confirmation.
@@ -909,14 +912,18 @@ Late results from a previous organization invalidate that organization's cache
 without showing a success notification in the current organization.
 
 The **Managed domain** tab lists platform hostnames and the organization's allowance.
-New organizations can hold one platform hostname by default. Generated App environment URLs and names acquired with **Request domain** count toward the same allowance.
+New organizations can hold one platform hostname by default, and names acquired
+with **Request domain** count toward that allowance. BoxLite App preview URLs use
+no domain allowance.
+
 Organizations retain their stored allowances and existing names on upgrade.
 **Custom domain** includes draft and replaced configurations.
 Its separate one-domain allowance excludes replaced configurations.
 
 Both tabs use underline navigation and the same Domain, Target type, Associated with, Port and Actions columns.
-Actions copies the hostname; select a custom hostname to view DNS/HTTPS status, retry configuration or delete it.
-Binding and unbinding use the CLI or SDK.
+Actions copies the hostname. Select a custom hostname to view DNS/HTTPS status, retry configuration or delete it.
+
+Bind and unbind Box targets through the CLI or SDK.
 
 Deploy the API returning domain `kind` before this dashboard version.
 
