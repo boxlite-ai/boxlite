@@ -1905,6 +1905,25 @@ fn snapshot_reset_clears_freeze_so_mount_changes_work_again() {
 }
 
 #[test]
+fn snapshot_fuse_destroy_clears_freeze_so_mount_changes_work_again() {
+    let directory = Directory::new();
+    let second = Directory::new();
+    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
+    guest.init();
+    guest.freeze();
+    // The guest unmounts: FUSE_DESTROY ends the session without a driver
+    // reset or a resume, so ending the session must clear the freeze itself.
+    let (error, _) = guest.call(Opcode::Destroy, 0, &[]);
+    assert_eq!(error, 0);
+    guest.init();
+    guest
+        .device
+        .filesystem()
+        .register_fd("extra".into(), File::open(&second.path).unwrap(), false)
+        .expect("ending the session must clear the freeze");
+}
+
+#[test]
 fn snapshot_file_ending_in_deleted_suffix_stays_valid() {
     let directory = Directory::new();
     directory.file("keep (deleted)", b"intact");
