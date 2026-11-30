@@ -210,6 +210,7 @@ type GvproxyConfig struct {
 	CloudScope             *cloudScope `json:"cloud_scope,omitempty"`
 	guard                  platformGuard
 	cloudResolvers         []netip.AddrPort
+	ipv6Gateway            *netip.Prefix
 }
 
 // GvproxyInstance tracks a running gvisor-tap-vsock instance
@@ -512,7 +513,7 @@ func gvproxy_create(configJSON *C.char, errOut **C.char) C.longlong {
 				logrus.WithFields(logrus.Fields{"id": id, "remote": wrappedConn.RemoteAddr().String()}).Info("VFKit connection accepted")
 
 				// Handle the VFKit protocol with the wrapped connection
-				if err := runGuestLink(ctx, wrappedConn, 0, config.RateLimit, vn.AcceptVfkit); err != nil {
+				if err := policy.runGuestLink(ctx, wrappedConn, 0, config.RateLimit, vn.AcceptVfkit); err != nil {
 					if ctx.Err() == nil {
 						logrus.WithFields(logrus.Fields{"error": err, "id": id}).Error("AcceptVfkit error")
 					}
@@ -538,7 +539,7 @@ func gvproxy_create(configJSON *C.char, errOut **C.char) C.longlong {
 				listener.Close()
 
 				// Handle the Qemu protocol
-				if err := runGuestLink(ctx, acceptedConn, 4, config.RateLimit, vn.AcceptQemu); err != nil {
+				if err := policy.runGuestLink(ctx, acceptedConn, 4, config.RateLimit, vn.AcceptQemu); err != nil {
 					if ctx.Err() == nil {
 						logrus.WithFields(logrus.Fields{"error": err, "id": id}).Error("AcceptQemu error")
 					}
