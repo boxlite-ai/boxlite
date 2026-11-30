@@ -452,7 +452,6 @@ pub(crate) struct BoxResponse {
     /// The stored guest privilege mode, unknown when an older server omits it.
     #[serde(default)]
     pub privileged: Option<bool>,
-    pub effective_capabilities: Option<ContainerCapabilities>,
     #[serde(default)]
     pub labels: HashMap<String, String>,
     /// Absent while the box's main command is still running. An older server
@@ -515,7 +514,6 @@ impl BoxResponse {
             cpus: self.cpus,
             memory_mib: self.memory_mib,
             privileged: self.privileged,
-            effective_capabilities: self.effective_capabilities.clone(),
             // Local host bindings never travel over REST, so a published
             // policy arrives with `published_ports: None`; a server that
             // predates the field leaves the whole thing unknown.
@@ -1514,7 +1512,6 @@ mod tests {
             cpus: 2.0,
             memory_mib: 512,
             privileged: None,
-            effective_capabilities: None,
             labels: HashMap::new(),
             exit_code: None,
             auto_stop: 1800,
@@ -1546,7 +1543,6 @@ mod tests {
             cpus: 2.0,
             memory_mib: 512,
             privileged: None,
-            effective_capabilities: None,
             labels: HashMap::new(),
             exit_code: None,
             auto_stop: 1800,
@@ -1585,7 +1581,6 @@ mod tests {
             cpus: 1.0,
             memory_mib: 256,
             privileged: None,
-            effective_capabilities: None,
             labels: HashMap::new(),
             exit_code: None,
             auto_stop: 900,
@@ -1617,7 +1612,6 @@ mod tests {
             cpus: 1.0,
             memory_mib: 256,
             privileged: None,
-            effective_capabilities: None,
             labels: HashMap::new(),
             exit_code: None,
             auto_stop: 900,
@@ -1694,7 +1688,6 @@ mod tests {
             cpus: 2.0,
             memory_mib: 512,
             privileged: None,
-            effective_capabilities: None,
             labels: HashMap::new(),
             exit_code: None,
             auto_stop: 900,

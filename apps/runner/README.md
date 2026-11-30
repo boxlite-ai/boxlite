@@ -895,18 +895,14 @@ job makes at most one fetch request, without redirects or retries. A lost
 response may have consumed the credential. Retrieval and subsequent create
 failures are non-recoverable, and this MVP has no credential reissue.
 
-On startup, an in-progress credential job can only adopt an existing local
+On startup, an in-progress credential job can only reopen an existing local
 box, skipping identity and secret retrieval. If the box is absent, the runner
 reports failure and asks the caller to submit a new create request. This
 also applies if the previous process exited before dispatch. If the target
-disappears before adoption, creation fails. The runtime checks the saved box's
-policy against the request before returning its handle. A privilege mismatch
-fails before start, and adoption cannot create a replacement. Adoption returns
-a handle without starting a configured or stopped box. The create job's
-`skipStart` option controls the subsequent start. REST adoption requires both
-the persisted privileged flag and effective Linux capability policy. Older
-servers that omit the policy cannot verify adoption. Checkpoint sources require
-an explicit create because adoption cannot verify an existing box's origin.
+disappears before the runner opens it, the job fails without creating a
+replacement. The original create job's `skipStart` option controls whether
+the existing box is started. Replay uses the box's persisted runtime configuration
+without comparing its privilege mode to the job payload.
 
 Deploy the Jobs API with `afterId` support before upgrading the Runner.
 Startup scans `GET /jobs?status=IN_PROGRESS` in ascending UUID order,
@@ -924,7 +920,7 @@ Credential-free v2 jobs pass inline secrets to backend validation without extra
 name or value restrictions. Empty names, duplicate names and empty values retain
 their existing semantics; host and header validation remains in the backend.
 Credential-bearing jobs require unique, nonempty names to match fetched secrets.
-If replay adoption confirms the box is absent, the runner removes the volume
+If the replay lookup confirms the box is absent, the runner removes the volume
 ownership record written during preparation and reclaims Filestore mounts only
 after checking under the instance lock that no other box references them. Other lookup errors preserve
 the record because the box may still exist. The backend error wraps the lookup cause;
@@ -939,7 +935,7 @@ API terminal-state credential cleanup is owned by the API credential lifecycle.
 This releases references and does not promise memory zeroization.
 
 `make test:apps:runner FILTER='Secret|Credential|RequireExisting'` exercises fake
-metadata/Secret Server boundaries and the real SDK REST adoption path without a VM.
+metadata/Secret Server boundaries and the existing-box lookup through the Go SDK without a VM.
 The credential tests also verify that missing lookup capability, missing fetch
 configuration, empty instance identity and unsupported configured attestors stop
 creation before dispatching a credential. Collect runner coverage with
