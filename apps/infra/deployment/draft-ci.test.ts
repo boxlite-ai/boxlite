@@ -29,7 +29,7 @@ function context(event: string, draft = false, selected = true) {
     String(evaluate(spec[suite], { github, steps: { filter: { outputs: filter } } }))]))
   outputs['sdk-tests-enabled'] = String(evaluate(spec['sdk-tests-enabled'] ?? 'true', { github }))
   outputs.infra = String(selected)
-  return { github, needs: { changes: { result: 'success', outputs } } }
+  return { github, cancelled: () => false, needs: { changes: { result: 'success', outputs }, 'build-test-runtime': { result: 'success' } } }
 }
 
 test('joining a native stack starts the required Test workflow', () => {
@@ -59,6 +59,21 @@ for (const [event, draft, expected] of [
     }
   })
 }
+
+test('Go-only changes run without the optional artifact and failed shared builds block consumers', () => {
+  const jobs = workflow().jobs
+  const ctx = context('pull_request')
+  ctx.needs.changes.outputs.rust = 'false'
+  ctx.needs['build-test-runtime'].result = 'skipped'
+  assert.equal(evaluate(jobs['build-test-runtime'].if, ctx), false)
+  assert.equal(evaluate(jobs.go.if, ctx), true)
+  ctx.needs.changes.outputs.rust = 'true'
+  assert.equal(evaluate(jobs.go.if, ctx), false)
+  assert.equal(evaluate(jobs['build-test-runtime'].if, ctx), true)
+  assert.equal(evaluate(jobs['build-test-runtime'].if, context('pull_request', true)), false)
+  ctx.needs['build-test-runtime'].result = 'failure'
+  assert.equal(evaluate(jobs.go.if, ctx), false)
+})
 
 test('returning to draft cancels the same PR run instead of leaving the SDK matrix active', () => {
   const concurrency = workflow().concurrency

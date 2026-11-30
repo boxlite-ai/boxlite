@@ -161,11 +161,22 @@ jobs:
             npx --no-install napi create-npm-dirs --npm-dir npm
             npm run build
             npm pack --pack-destination "$dest"
+            echo "dist=$PWD/dist" >> "$GITHUB_OUTPUT"
           fi
           test -s "npm/$TARGET/boxlite.$TARGET.node"
           npm pack "./npm/$TARGET" --ignore-scripts --pack-destination "$dest"
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{sha:$sha,run:$run,attempt:$attempt}' > "$dest/producer.json"
+
+      - name: Upload the compiled SDK for smoke tests
+        if: matrix.target == 'linux-x64-gnu'
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-sdk-dist
+          path: ${{ steps.pack.outputs.dist }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: ${{ needs.config.outputs.artifact-retention-days }}
 
       - name: Stage platform npm packages
         uses: actions/upload-artifact@v4
@@ -244,11 +255,15 @@ jobs:
       - name: Extract artifacts
         run: tar -xvf sdks/node/artifacts-${{ matrix.platform.target }}.tar -C sdks/node
 
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: node-sdk-dist
+          path: sdks/node/dist
+
       - name: Test package
         run: |
           cd sdks/node
           npm install --ignore-scripts
-          npm run build
           node -e "import('./dist/index.js').then(m => console.log('BoxLite loaded:', Object.keys(m)))"
 
   # ============================================================================

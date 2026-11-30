@@ -105,6 +105,7 @@ jobs:
     outputs:
       platforms: ${{ steps.config.outputs.platforms }}
       rust-toolchain: ${{ steps.config.outputs.rust-toolchain }}
+      artifact-retention-days: ${{ steps.config.outputs.artifact-retention-days }}
       python-test-matrix: ${{ steps.config.outputs.python-test-matrix }}
       node-test-matrix: ${{ steps.config.outputs.node-test-matrix }}
       # Keep file selection separate: deferred SDK coverage is not an empty diff.
@@ -164,6 +165,7 @@ jobs:
               - 'sdks/python/tests/**/!(*.md)'
               - 'sdks/go/**/!(*.md)'
               - 'scripts/test/coverage-bindings.sh'
+              - '.github/actions/restore-debug-runtime/**/!(*.md)'
               - 'tests/scripts/**/!(*.md)'
               - 'sdks/node/src/**/!(*.md)'
               - 'sdks/node/build.rs'
@@ -254,6 +256,7 @@ jobs:
               - '.github/actions/ci-config/**/!(*.md)'
               - '.github/workflows/test.yml'
             go:
+              - '.github/actions/restore-debug-runtime/**/!(*.md)'
               - '.github/actions/setup-boxlite-runner/**/!(*.md)'
               - 'sdks/go/**/!(*.md)'
               - 'src/deps/libgvproxy-sys/**/!(*.md)'
@@ -377,11 +380,50 @@ jobs:
       - name: Test CI and coverage scripts against fake tools
         run: make test:unit:scripts
 
+  build-test-runtime:
+    name: Build debug runtime (Linux x64)
+    needs: changes
+    if: ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.rust == 'true' }}
+    runs-on: boxlite-4vcpu-16gbmem-64gbdisk
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.pack.outputs.name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-boxlite-runner
+        with:
+          native-build: 'true'
+      - uses: ./.github/actions/setup-go
+      - run: make setup:submodules
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: ${{ needs.changes.outputs.rust-toolchain }}
+      - run: make setup:build
+      - uses: ./.github/actions/sccache
+      - run: make runtime:debug
+      - name: Pack standalone runtime files
+        id: pack
+        run: |
+          # The stable runtime directory links into multiple Cargo target trees.
+          tar --zstd -chf "$RUNNER_TEMP/runtime.tar.zst" -C target/debug/runtime .
+          echo "name=test-runtime-linux-x64-debug-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name }}
+          path: ${{ runner.temp }}/runtime.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ needs.changes.outputs.artifact-retention-days }}
+
   # Merge core, shared, REST, CLI, native VMM and Linux guest coverage.
   # Codecov gates changed lines at 90% and reports total coverage separately.
   rust:
     name: Rust Tests (${{ matrix.platform.target }})
-    needs: changes
+    needs: [changes, build-test-runtime]
     if: ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.rust == 'true' }}
     runs-on: ${{ matrix.platform.os }}
     strategy:
@@ -491,6 +533,11 @@ jobs:
           BOXLITE_DEPS_STUB: '1'
         run: make coverage:bindings:external
 
+      - uses: ./.github/actions/restore-debug-runtime
+        if: matrix.platform.target == 'linux-x64-gnu'
+        with:
+          name: ${{ needs.build-test-runtime.outputs.artifact }}
+
       - name: Measure file-copy workflows with a real guest
         if: matrix.platform.target == 'linux-x64-gnu' && needs.changes.outputs.rust == 'true'
         timeout-minutes: 20
@@ -532,7 +579,7 @@ jobs:
   # artifacts, but not a VM or persistent E2E runner.
   serve-rest-e2e:
     name: REST Server E2E (Linux)
-    needs: changes
+    needs: [changes, build-test-runtime]
     if: ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.rust == 'true' }}
     runs-on: boxlite-4vcpu-16gbmem-64gbdisk
     timeout-minutes: 45
@@ -574,6 +621,10 @@ jobs:
         run: |
           make setup:submodules
           make setup:build
+
+      - uses: ./.github/actions/restore-debug-runtime
+        with:
+          name: ${{ needs.build-test-runtime.outputs.artifact }}
 
       - name: Run volume REST lifecycle E2E
         timeout-minutes: 20
@@ -722,8 +773,13 @@ jobs:
   # Go SDK unit tests
   go:
     name: Go Tests (${{ matrix.platform.target }})
-    needs: changes
-    if: ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.go == 'true' }}
+    needs: [changes, build-test-runtime]
+    # Go-only changes have one x64 consumer, which builds its own runtime.
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success' &&
+          needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.go == 'true' &&
+          (needs.build-test-runtime.result == 'success' ||
+           (needs.changes.outputs.rust == 'false' && needs.build-test-runtime.result == 'skipped')) }}
     runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
@@ -756,35 +812,23 @@ jobs:
 
       - uses: ./.github/actions/sccache
 
-      - name: Run Go SDK, networking and app tests with coverage
-        run: make coverage:go
+      - uses: ./.github/actions/restore-debug-runtime
+        if: matrix.platform.target == 'linux-x64-gnu' && needs.build-test-runtime.result == 'success'
+        with:
+          name: ${{ needs.build-test-runtime.outputs.artifact }}
 
-      - name: Qualify native runtime metadata, SSH usage, and runner shutdown with KVM coverage
-        id: nested-runtime-coverage
+      - name: Enable KVM for native Go coverage
         if: matrix.platform.target == 'linux-x64-gnu'
-        timeout-minutes: 5
-        env:
-          BOXLITE_REQUIRE_NESTED_RUNTIME_TESTS: '1'
-          BOXLITE_REQUIRE_RUNNER_SHUTDOWN_TEST: '1'
         run: |
-          mkdir -p target/coverage/full-go
-          for module in go-sdk gvproxy runner image-service secret-server; do
-            cp "target/coverage/$module.out" "target/coverage/full-go/$module.out"
-          done
           sudo chmod a+rw /dev/kvm
           make _ensure-kvm
-          make coverage:go GO_SDK_COVERAGE_TAGS=boxlite_runner,boxlite_integration GOTEST_FILTER="-count=1 -run 'NestedVirtualization|SSHUsageConfiguredLocal|TestRunnerDrainsPollOnSIGTERM'"
-          # Both passes instrument this checkout with the same atomic mode.
-          # Keep the complete suite's blocks as well as the hardware pass.
-          for module in go-sdk gvproxy runner image-service secret-server; do
-            report="target/coverage/$module.out"
-            full="target/coverage/full-go/$module.out"
-            if [[ "$(head -n 1 "$report")" != 'mode: atomic' || "$(head -n 1 "$full")" != 'mode: atomic' ]]; then
-              echo "Expected atomic coverage profiles for $module" >&2
-              exit 1
-            fi
-            tail -n +2 "$full" >> "$report"
-          done
+
+      - name: Run Go SDK, networking and app tests with coverage
+        env:
+          GO_SDK_COVERAGE_TAGS: ${{ matrix.platform.target == 'linux-x64-gnu' && 'boxlite_runner,boxlite_ssh_usage_test' || 'boxlite_runner' }}
+          BOXLITE_REQUIRE_NESTED_RUNTIME_TESTS: ${{ matrix.platform.target == 'linux-x64-gnu' && '1' || '' }}
+          BOXLITE_REQUIRE_RUNNER_SHUTDOWN_TEST: ${{ matrix.platform.target == 'linux-x64-gnu' && '1' || '' }}
+        run: make coverage:go
 
       # coverage:go has already built the native library needed by both analyzers.
       - name: Run Go vet
@@ -1121,7 +1165,7 @@ jobs:
   # NOTE: keep `needs` in sync with the jobs above when adding/removing jobs.
   test-conclusion:
     name: Test (conclusion)
-    needs: [changes, infra, rust, serve-rest-e2e, python, node, go, secret-server-postgres, setup, api, dashboard, plugins, guest_artifacts, coverage-empty]
+    needs: [changes, infra, build-test-runtime, rust, serve-rest-e2e, python, node, go, secret-server-postgres, setup, api, dashboard, plugins, guest_artifacts, coverage-empty]
     if: ${{ !cancelled() }}
     runs-on: boxlite
     permissions: {}
