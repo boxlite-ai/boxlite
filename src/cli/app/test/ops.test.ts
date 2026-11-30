@@ -230,7 +230,7 @@ test('app vars list shows live values, masks secrets, and flags unpublished loca
     'LOG_LEVEL       info      boxlite.toml       local: changed, not published',
     'OPENAI_API_KEY  ********  secret org/openai',
     'NEW_FLAG        1         boxlite.toml       local: added, not published',
-    'next: `boxlite app plan`, then `boxlite app apply --yes` (or `deploy`) to publish',
+    'next: `boxlite app plan`, then `boxlite app apply --yes` (or `boxlite app deploy`) to publish',
   ])
   const json = JSON.parse((await cli(['vars', 'list', '--json'], { cwd: dir, dispatcher: agent })).stdout)
   assert.deepEqual(json.find((v: { name: string }) => v.name === 'LOG_LEVEL').local_change, 'changed')

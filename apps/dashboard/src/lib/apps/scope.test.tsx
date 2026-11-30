@@ -3,6 +3,7 @@
 
 import { AgentHandoffPanel } from '@/components/apps/AgentHandoffPanel'
 import { OrganizationScope } from '@/components/apps/OrganizationScope'
+import { DatabaseTab } from '@/components/apps/tabs/DatabaseTab'
 import { DomainsTab } from '@/components/apps/tabs/DomainsTab'
 import type { AppDetail } from './types'
 import { ApiClient } from '@/api/apiClient'
@@ -189,6 +190,7 @@ describe('cloud App organization isolation', () => {
     }
     render(<Detail />, '/dashboard/apps/app-1?env=staging')
     await settled()
+    expect(host.textContent).toContain('boxlite auth login')
     expect(host.querySelector('a[href="/dashboard/keys"]')?.textContent).toBe('API Keys')
     const copy = [...host.querySelectorAll('button')].find((button) => button.textContent === 'Copy')
     expect(copy).toBeDefined()
@@ -209,6 +211,24 @@ describe('cloud App organization isolation', () => {
     render(<List />)
     await settled()
     expect(requests).toHaveLength(0)
+  })
+
+  it('copies database instructions for the displayed App and environment', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    respond = async (request) => response(request, { status: 'ready', host: 'db.local', name: 'demo', user: 'reader' })
+    const app = { id: 'app-1', name: 'demo', environment: 'staging', database: { injectedInto: ['web'] } } as AppDetail
+    render(
+      <DatabaseTab app={app} section="connection" onSection={vi.fn()} onOpenDeployment={vi.fn()} />,
+      '/dashboard/apps/app-1?env=staging',
+    )
+    await settled()
+    const copy = [...host.querySelectorAll('button')].find((button) => button.textContent?.includes('for your agent'))!
+    act(() => copy.click())
+    const [instructions] = writeText.mock.calls[0]!
+    expect(instructions).toContain('`boxlite app dev --app demo --env staging`')
+    expect(instructions).toContain('`boxlite app db proxy --app demo --env staging`')
+    expect(instructions).toContain('`boxlite app sql --app demo --env staging "select 1"`')
   })
 
   it('refuses creating an App without write permission before sending the request', async () => {

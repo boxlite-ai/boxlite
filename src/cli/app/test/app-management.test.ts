@@ -37,6 +37,18 @@ test('secrets list reads the flat array served for the selected App', async () =
   assert.match(result.stdout, /app\/mail\s+this App/)
 })
 
+test('secret removal explains how to restore the named value through stdin in the selected App', async () => {
+  const result = await cli(['--app', 'crm', 'secrets', 'rm', 'app/mail', '--json'], {
+    cwd: dir,
+    prefix: ['--context', 'my team'],
+  })
+  assert.equal(result.code, 10)
+  assert.equal(
+    JSON.parse(result.stderr).error.undo,
+    'store it again with `printf %s "$VALUE" | boxlite --context \'my team\' app --app crm secrets set mail`',
+  )
+})
+
 test('SMTP set and removal acknowledge a successful write with a console auth view', async () => {
   const { agent, pool } = mockApi()
   for (const method of ['PUT', 'DELETE']) {

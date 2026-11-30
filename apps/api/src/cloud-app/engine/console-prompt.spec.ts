@@ -13,8 +13,9 @@ describe('App handoff', () => {
     }
     const prompt = handoffPrompt({ config }, 'shop', 'staging')
     expect(prompt).toContain('boxlite auth login --url https://api.example.test/api')
+    expect(prompt).toContain('boxlite auth login --url https://api.example.test/api --method api-key')
     expect(prompt).toContain('export BOXLITE_API_URL=https://api.example.test/api/v1/org-a')
     expect(prompt).toContain('boxlite app init --app shop --env staging')
-    if (source === 'packaged') expect(prompt).toContain('Node.js 20.18.1')
+    expect(prompt).toContain('Node.js 20.18.1')
   })
 })

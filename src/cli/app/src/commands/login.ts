@@ -7,6 +7,8 @@ import { forgetKey, saveKey } from '../credentials.js'
 import { describe } from '../meta.js'
 import { readStdin } from './common.js'
 
+const LOGIN_STDIN = `printf '%s\\n' "$BOXLITE_API_KEY" | boxlite app login --stdin`
+
 /**
  * Saves the organization key once, so later shells need no BOXLITE_API_KEY and the raw key
  * stops showing up in command text. The key comes from BOXLITE_API_KEY or, with --stdin, from a
@@ -18,7 +20,7 @@ async function login(ctx: Ctx, opts: { stdin?: boolean }): Promise<void> {
     throw new MicrocloudError(
       'usage',
       'no key to save: set BOXLITE_API_KEY, or pipe it in with --stdin',
-      'save your organization API key with `BOXLITE_API_URL=<url> BOXLITE_API_KEY=<key> boxlite app login`',
+      `set BOXLITE_API_URL to the organization URL from the App prompt, then pipe your key with \`${LOGIN_STDIN}\``,
     )
   }
   const url = ctx.apiUrl
@@ -26,7 +28,7 @@ async function login(ctx: Ctx, opts: { stdin?: boolean }): Promise<void> {
     throw new MicrocloudError(
       'missing_api_url',
       'BOXLITE_API_URL is not set',
-      'set it to the URL in the App prompt and rerun `boxlite app login`',
+      `set it to the organization URL from the App prompt, then run \`${LOGIN_STDIN}\``,
     )
   const api = new Api({ baseUrl: url, key, dispatcher: ctx.dispatcher })
   const me = await api.whoami()
@@ -62,9 +64,7 @@ export function registerLogin(program: Command, make: MakeCtx): void {
       json: '{ organization_id, api_url, key_last4, saved_to }',
       exits: [2, 5, 6],
       online: true,
-      examples: [
-        'BOXLITE_API_URL=https://api.example.test/api/v1/<organization-id> BOXLITE_API_KEY=<organization-key> boxlite app login',
-      ],
+      examples: ['export BOXLITE_API_URL="https://api.example.test/api/v1/<organization-id>"', LOGIN_STDIN],
     },
   )
   describe(

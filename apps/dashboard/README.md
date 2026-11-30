@@ -118,11 +118,13 @@ before the retention period ends. Enter the App name to confirm. Permanent delet
 removes the App's Boxes, volumes, database project and stored source. Its name
 becomes available again when cleanup finishes.
 
-The App overview provides setup instructions for the CLI and coding agents.
-Use an organization key from **API Keys** to sign in to the CLI, then link the
-project to the App named in the instructions. Key permissions apply across the
-organization. In **New API key**, open **Adjust permissions** and select Apps
-read and write access for the CLI. Create and revoke credentials from **API Keys**.
+The App overview gives your coding agent the organization URL, App name and
+environment. Use the [BoxLite CLI](../../docs/reference/cli/README.md#installation--verification)
+with Node.js 20.18.1 or newer. Run the `boxlite auth login` command in the
+instructions to sign in with your account or an organization key. Then run
+`boxlite app init --app <name> --env <environment>` in the project directory.
+To create an organization key for deployments, open **API Keys → New API key →
+Adjust permissions** and select Apps read and write access.
 
 App query keys include the organization. Switching organizations resets open
 forms and takes the user back from App details to the App list.
@@ -778,9 +780,10 @@ and [390px viewport](../../docs/contributing/investigations/assets/api-key-all-p
 Box reading is implicit and cannot be disabled in this form. Managing image aliases
 includes alias deletion; using an image does not automatically require catalog access.
 
-The Apps group offers independent read, write and delete access. App CLI setup uses
-read and write access. Permission labels and the key inventory summarize these grants
-with the same Apps group.
+The Apps group offers independent read, write and delete access. For example,
+`boxlite app status` needs read access and `boxlite app deploy` also needs write
+access. Permission labels and the key inventory summarize these grants with the
+same Apps group.
 
 Users can explicitly select **No expiration**, 90 days or one year. Existing keys
 and Quickstart defaults are unchanged. A successful creation displays the returned

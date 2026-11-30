@@ -400,7 +400,7 @@ export function registerCurl(app: Command, make: MakeCtx): void {
       .option('--print-url', 'print the link instead of opening a browser')
       .option(
         '--as <email>',
-        'open it signed in as this test user (a 15-minute test session, like app curl --as): for checking signed-in pages in a browser',
+        'open it signed in as this test user (a 15-minute test session, as with boxlite app curl / --as <email>): for checking signed-in pages in a browser',
       )
       .option('--role <role>', 'with --as: owner or user (default)')
       .option('--path <path>', 'where the link lands, e.g. /app/select (default /)')

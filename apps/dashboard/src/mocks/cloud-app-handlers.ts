@@ -7,6 +7,7 @@ import { MOCK_ORGANIZATION_ID } from './fixtures'
 
 function draftApp(name: string): AppDetail {
   const url = `https://app-${crypto.randomUUID().replaceAll('-', '')}.apps.example`
+  const server = 'https://api.example.test/api'
   return {
     id: name,
     appId: `app_mock_${name}`,
@@ -39,7 +40,10 @@ function draftApp(name: string): AppDetail {
     metrics: null,
     preview: null,
     previewAttempt: null,
-    handoffPrompt: `Build ${name} with BoxLite Apps. Sign in with boxlite auth login using an organization API key, then run boxlite app init --app ${name}.`,
+    handoffPrompt: `Build ${name} with the BoxLite CLI and Node.js 20.18.1 or newer.
+Sign in with your account using boxlite auth login --url ${server}.
+To use an organization key, run boxlite auth login --url ${server} --method api-key and enter the key at the prompt.
+In the project directory, run BOXLITE_API_URL=${server}/v1/${MOCK_ORGANIZATION_ID} boxlite app init --app ${name} --env main.`,
     accessSource: 'manifest',
     specVersion: null,
     auth: {

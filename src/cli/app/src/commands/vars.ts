@@ -30,7 +30,7 @@ function assertName(name: string): void {
     )
 }
 
-const PUBLISH = '`boxlite app plan`, then `boxlite app apply --yes` (or `deploy`) to publish'
+const PUBLISH = '`boxlite app plan`, then `boxlite app apply --yes` (or `boxlite app deploy`) to publish'
 
 /** Live values from the environment's current spec; secrets masked; local edits not yet published are flagged. */
 async function varsList(ctx: Ctx): Promise<void> {
@@ -240,7 +240,7 @@ async function secretsRm(ctx: Ctx, name: string): Promise<void> {
     !(await ctx.confirmDestructive({
       action: `delete the App secret app/${short}`,
       destroys: [`its value`, `[secrets] that reference app/${short} stop resolving on the next deploy`],
-      undo: 'store it again with `app secrets set`',
+      undo: `store it again with \`printf %s "$VALUE" | ${ctx.commandForApp(['secrets', 'set', short])}\``,
     }))
   )
     return

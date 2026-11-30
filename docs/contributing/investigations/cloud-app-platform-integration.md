@@ -76,12 +76,13 @@ request a permitted subset. Explicit permission arrays, including an empty array
 meaning, and existing keys are not widened. The dashboard continues to select the permissions its
 current user can delegate. The added Apps permission enum values remain available for explicit grants.
 
-The CLI stores credentials by organization API URL. Login verifies the organization independently
-of an App; project operations select an App explicitly or through the project link. A credential can
-operate on multiple Apps in its organization. Management and application ingress reject credentials
-from another organization, and application forwarding removes recognized platform credentials.
+`boxlite auth login` stores credentials in the selected platform context. `boxlite app whoami`
+shows the organization and selected App. Project operations select an App with `--app` or through
+the project link. A credential can operate on multiple Apps in its organization. Management and
+application ingress reject credentials from another organization, and application forwarding removes
+recognized platform credentials.
 Agent prompts include the organization API URL, App name and environment. Users sign in with
-`boxlite auth login` and link the project with `boxlite app init`.
+`boxlite auth login` and link the project with `boxlite app init --app <name>`.
 
 Validation covers unchanged API-key table columns, permission defaults and explicit restrictions,
 same-organization multi-App access, cross-organization rejection, credential-free App creation and
@@ -91,7 +92,12 @@ PostgreSQL repositories replace synchronous SQLite access. Platform migrations c
 
 Neon project creation locks the owning App row and rechecks the project reference, so environments first provisioned by different workers share one project. Project references commit before branch provisioning. Supervisor callbacks, deployment events and screenshots are persisted in PostgreSQL; workers and API replicas can read each other's results. Runtime replacement deletes the old Box, and final App purge removes the source namespace before deleting its database records.
 
-An environment has a stable hostname bound through the platform Domain model. The proxy resolves an App target and forwards HTTP and WebSocket traffic to the API's AppGateway. The gateway retains App access, OAuth/session and identity behavior and forwards to a private Box tunnel. Proxy service credentials and application Authorization remain separate. Tunnel credentials and Supervisor secrets remain server-side.
+The first healthy deployment publishes a stable preview URL for the environment. To bind an
+organization-owned hostname, claim it in the Dashboard and run `boxlite app domains add <host>`
+for that environment. The proxy forwards HTTP and WebSocket traffic for either hostname to the
+API's AppGateway. The gateway retains App access, OAuth/session and identity behavior and forwards
+to a private Box tunnel. Proxy service credentials and application Authorization remain separate.
+Tunnel credentials and Supervisor secrets remain server-side.
 
 Neon keys, organization and region, platform/app OAuth, SMTP, signing/session secrets, runtime images and artifact URLs come from typed configuration. Dynamically created App credentials are persisted using platform encryption and injected into the relevant runtime. Frontend configuration contains only public values.
 
@@ -145,7 +151,7 @@ labels, and environment cleanup preserving another environment's volumes.
 2. PostgreSQL integration tests use an isolated schema in the provided test database; resource/provider tests keep network effects explicit.
 3. Dashboard checks cover navigation, selected-organization requests and late responses after organization switching.
 4. API and proxy checks cover App domain routing, access decisions, application Authorization preservation and WebSocket upgrades.
-5. Production builds include the shared engine, CLI and Supervisor artifacts. Stage configuration checks verify required secrets and object permissions without printing secret values.
+5. The BoxLite executable bundles the App commands. The API image includes the agent instructions and Supervisor binaries. Stage configuration checks verify required secrets and object permissions without printing secret values.
 6. Dev smoke creates an App, deploys a database-backed example, opens it, deploys an update, restarts the control plane, and removes its resources. Existing Box operations remain available.
 
 An existing-data import is separate from feature integration. Migration and deployment failures retain their actual status; successful local builds do not establish a successful cloud deployment.

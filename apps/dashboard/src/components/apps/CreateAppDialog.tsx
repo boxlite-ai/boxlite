@@ -72,14 +72,13 @@ export function CreateAppDialog({
           {problem ? (
             <div className="text-meta text-destructive">{problem}</div>
           ) : (
-            // Each environment gets its own address when it is created, so there is none to preview yet.
             <div className="text-body text-muted-foreground">
               Lowercase letters, digits and dashes. This name does not set your app’s address.
             </div>
           )}
           <p className="mt-2 text-body text-muted-foreground">
-            BoxLite assigns an address with a generated ID. Create the app, then use your coding agent to deploy it.
-            Nothing runs until the first deployment.
+            From the linked project directory, run <code>boxlite app deploy</code>. Your preview URL appears after the
+            first healthy deployment.
           </p>
         </div>
 

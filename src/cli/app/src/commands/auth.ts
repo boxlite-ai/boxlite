@@ -20,7 +20,7 @@ async function status(ctx: Ctx): Promise<void> {
     return
   }
   ctx.out.line(
-    `sign-in on · ${s.providers.map((p) => `${p.name} ${p.status === 'ready' ? 'ready' : p.name === 'email' ? 'needs a mail sender (`app auth email set`)' : 'not configured on this platform yet'}`).join(' · ')}`,
+    `sign-in on · ${s.providers.map((p) => `${p.name} ${p.status === 'ready' ? 'ready' : p.name === 'email' ? 'needs a mail sender (run `boxlite app auth email` for setup)' : 'not configured on this platform yet'}`).join(' · ')}`,
   )
   ctx.out.line(`  protect  ${s.protect.length ? s.protect.join(' ') : '(none: pages decide themselves)'}`)
   if (s.login_url) ctx.out.line(`  login    ${s.login_url}`)
@@ -151,8 +151,8 @@ async function users(
       )
     ctx.out.next(
       r.mirror.startsWith('kept')
-        ? "delete the app's own rows that point at them first (`boxlite app sql --write`), then rerun; or test in a separate environment next time"
-        : 'the rows your app wrote for them are its own data: delete those with `boxlite app sql --write`, or test in a separate environment (`boxlite app env create qa`) and delete it afterwards',
+        ? "delete the app's own rows that point at them first (`boxlite app sql --write --file <cleanup.sql>`), then rerun; or test in a separate environment next time"
+        : 'the rows your app wrote for them are its own data: delete those with `boxlite app sql --write --file <cleanup.sql>`, or test in a separate environment (`boxlite app env create qa`) and delete it afterwards',
     )
     return
   }
@@ -160,7 +160,7 @@ async function users(
     throw new MicrocloudError(
       'usage',
       `unknown action "${action}"`,
-      '`boxlite app auth users`, `users signout|block|unblock <email>`, `users purge-test`, `users export`, or `users --search <text>`',
+      'see `boxlite app auth users --help` for actions and options',
     )
   }
   if (!target)
@@ -273,7 +273,7 @@ async function email(
   throw new MicrocloudError(
     'usage',
     `unknown action "${action}"`,
-    'use `app auth email`, `email set`, `email test` or `email rm`',
+    'see `boxlite app auth email --help` for sender setup, testing and removal',
   )
 }
 
@@ -320,7 +320,7 @@ export function registerAuth(app: Command, make: MakeCtx): void {
     auth
       .command('users [action] [email]')
       .description(
-        'list users; or: users signout|block|unblock <email>, users purge-test (remove the test users --as made), users export (CSV)',
+        'list users, use signout, block or unblock with an email, run purge-test to remove test users, or export for CSV',
       )
       .option('--search <text>', 'filter by email or name')
       .option('-y, --yes', 'skip the confirmation (purge-test)')

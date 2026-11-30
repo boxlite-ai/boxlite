@@ -13,11 +13,11 @@ export const EMBED_PATH = join(root, 'src', 'generated', 'docs.ts')
 export const SKILL_PATH = join(root, '../../../apps/api/src/cloud-app/agent/agent.md')
 
 const EXIT_MEANING: Record<string, string> = {
-  unauthenticated: 'BOXLITE_API_KEY missing or not accepted',
+  unauthenticated: 'the platform session or organization API key is missing or was rejected',
   not_found_app: 'the App does not exist',
   not_found_env: 'the environment does not exist',
   not_found: 'a deployment, table, file, schedule… does not exist',
-  forbidden: 'outside the key’s scope, or not allowed here (e.g. DDL on main)',
+  forbidden: 'the account or organization key lacks permission, or the operation is restricted (e.g. DDL on main)',
   write_requires_flag: 'the SQL changes data and ran without --write; nothing ran: rerun with `--write`',
   unavailable: 'control plane or platform unreachable; wait 30 s and rerun (max 3 times)',
   rate_limited: 'too many requests; the CLI already waited Retry-After and retried 3 times: wait 30 s and rerun',
@@ -25,7 +25,7 @@ const EXIT_MEANING: Record<string, string> = {
   deploy_failed: 'the deployment failed; the body carries deployment, step, cause, fix, log_tail',
   stale_base: 'someone changed the environment online since your last sync; `boxlite app pull`',
   confirmation_required:
-    'a command that asks first ran without --yes and without a terminal. Destructive ones (the body carries destroys[]): ask the user, then rerun with --yes; `apply`: just rerun with --yes',
+    'a command that asks first ran without --yes and without a terminal. Destructive ones (the body carries destroys[]): ask the user, then rerun with --yes; for configuration changes, run `boxlite app apply --yes`',
 }
 
 function usageOf(cmd: Command): string {

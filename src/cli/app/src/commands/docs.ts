@@ -106,7 +106,7 @@ export function registerDocs(program: Command, make: MakeCtx): void {
     program
       .command('docs [topic...]')
       .description(
-        'the agent guide and the CLI reference, offline: docs | docs <topic> | docs reference [command…] | docs all',
+        'read the offline agent guide by topic, use reference to look up a command, or all for the entire guide',
       )
       .action(async (topic: string[], _o: unknown, cmd: Command) => docs(await make(cmd), topic ?? [])),
     {

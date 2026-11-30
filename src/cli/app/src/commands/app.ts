@@ -109,7 +109,7 @@ async function domains(ctx: Ctx, action: string | undefined, host: string | unde
     return
   }
   if (!host)
-    throw new MicrocloudError('usage', `${action} needs a domain`, `\`boxlite app domains ${action} shop.example.com\``)
+    throw new MicrocloudError('usage', `${action} needs a domain`, 'see `boxlite app docs reference domains` for examples')
   if (action === 'add') {
     const d = await api.addDomain(host)
     ctx.out.data(d)
@@ -138,11 +138,7 @@ async function domains(ctx: Ctx, action: string | undefined, host: string | unde
     ctx.out.line(`removed ${r.removed}; it no longer serves the app`)
     return
   }
-  throw new MicrocloudError(
-    'usage',
-    `unknown action "${action}"`,
-    'use `app domains`, `domains add <host>`, `domains verify <host>` or `domains rm <host>`',
-  )
+  throw new MicrocloudError('usage', `unknown action "${action}"`, 'see `boxlite app docs reference domains`')
 }
 
 async function ack(ctx: Ctx, id: string, reason: string[]): Promise<void> {
@@ -226,7 +222,7 @@ async function access(ctx: Ctx, action?: string, value?: string): Promise<void> 
   if (action !== 'set' || !value)
     throw new MicrocloudError(
       'usage',
-      'expected `app access`, `app access set private|org|public` or `app access clear`',
+      'expected an access level (private, org or public) after set, or clear to use boxlite.toml',
       'show it with `boxlite app access`',
     )
   if (!(ACCESS_LEVELS as readonly string[]).includes(value))
@@ -426,7 +422,7 @@ export function registerApp(app: Command, make: MakeCtx): void {
     app
       .command('access [action] [value]')
       .description(
-        'show or set who can reach the app: access | access set private|org|public | access clear (back to boxlite.toml)',
+        'show who can reach the App, set the level (private, org or public), or clear the override to use boxlite.toml',
       )
       .option('-y, --yes', 'required to set public')
       .action(async (action: string | undefined, value: string | undefined, _o: unknown, cmd: Command) =>
@@ -443,7 +439,7 @@ export function registerApp(app: Command, make: MakeCtx): void {
   describe(
     app
       .command('domains [action] [host]')
-      .description('list, bind, verify or remove an additional domain on the selected environment')
+      .description('list the environment’s domains, add a hostname the organization holds, verify a binding, or remove it with rm')
       .action(async (action: string | undefined, host: string | undefined, _o: unknown, cmd: Command) =>
         domains(await make(cmd), action, host),
       ),

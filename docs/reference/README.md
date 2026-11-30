@@ -27,6 +27,7 @@ Complete API documentation for each SDK:
 | Surface | Documentation | Description |
 |---------|---------------|-------------|
 | **`boxlite`** | [CLI Reference](cli/README.md) | All subcommands, global flags, volume/port grammar, installation & verification, exit codes |
+| **`boxlite app`** | [Hosted App commands](cli/app.md) | Project setup, deployments, environments, databases and site authentication |
 
 ## HTTP API reference
 

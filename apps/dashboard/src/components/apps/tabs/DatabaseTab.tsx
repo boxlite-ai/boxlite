@@ -197,12 +197,12 @@ function Label({ children }: { children: string }) {
 
 /** For the agent, not the page: how to work against this database from the user's laptop. */
 function localDevPrompt(app: AppDetail): string {
-  const env = app.environment === 'main' ? '' : ` --env ${app.environment}`
+  const target = `--app ${app.name} --env ${app.environment}`
   return [
-    `To work on BoxLite app "${app.name}" (${app.environment}) from this laptop:`,
-    `- \`boxlite app dev${env}\` runs the services locally with DATABASE_URL pointing at a local proxy, so no password is written anywhere.`,
-    `- \`boxlite app db proxy${env}\` gives psql or an ORM a local port (read-only unless --write).`,
-    `- \`boxlite app sql${env} "select …"\` runs one query.`,
+    `From the project directory for ${app.name}:`,
+    `- \`boxlite app dev ${target}\` runs the services locally with DATABASE_URL pointing at a local proxy.`,
+    `- \`boxlite app db proxy ${target}\` gives psql or an ORM a read-only local port. Add --write for write access.`,
+    `- \`boxlite app sql ${target} "select 1"\` runs a test query.`,
   ].join('\n')
 }
 

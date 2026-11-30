@@ -311,7 +311,7 @@ export function contextFindings(c: Omit<AgentContext, 'next_actions'>): Finding[
     out.push({
       id: 'plain_credential',
       severity: 'info',
-      title: `${names.join(', ')} ${names.length === 1 ? 'looks like a credential but is a plain variable' : 'look like credentials but are plain variables'}, readable in the console and \`app vars list\``,
+      title: `${names.join(', ')} ${names.length === 1 ? 'looks like a credential but is a plain variable' : 'look like credentials but are plain variables'}, readable in the console and \`boxlite app vars list\``,
       fix: names.map((n) => `${n}: ${secretRefFix(n)}`).join('; '),
     })
   }

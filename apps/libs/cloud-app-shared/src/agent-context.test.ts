@@ -168,6 +168,7 @@ test('a credential kept as a plain variable is pointed out, with the secret-stor
     [['plain_credential', 'info']],
   )
   assert.match(f[0]!.title, /SLACK_TOKEN/)
+  assert.match(f[0]!.title, /`boxlite app vars list`/)
   assert.doesNotMatch(f[0]!.title, /LOG_LEVEL|OPENAI/)
   assert.match(f[0]!.fix, /secrets set slack-token`, then `boxlite app secrets ref SLACK_TOKEN app\/slack-token/)
 })

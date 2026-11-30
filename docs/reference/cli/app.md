@@ -18,18 +18,18 @@ Use `boxlite app docs reference [command…]` to read this reference offline.
 |---|---|---|
 | 0 | | success |
 | 1 | `usage`, `invalid_request`, `conflict`, `sql_error`, … | any other error; `next` says what to do |
-| 2 | `unauthenticated` | BOXLITE_API_KEY missing or not accepted |
+| 2 | `unauthenticated` | the platform session or organization API key is missing or was rejected |
 | 3 | `not_found_app` | the App does not exist |
 | 3 | `not_found_env` | the environment does not exist |
 | 4 | `not_found` | a deployment, table, file, schedule… does not exist |
-| 5 | `forbidden` | outside the key’s scope, or not allowed here (e.g. DDL on main) |
+| 5 | `forbidden` | the account or organization key lacks permission, or the operation is restricted (e.g. DDL on main) |
 | 5 | `write_requires_flag` | the SQL changes data and ran without --write; nothing ran: rerun with `--write` |
 | 6 | `unavailable` | control plane or platform unreachable; wait 30 s and rerun (max 3 times) |
 | 6 | `rate_limited` | too many requests; the CLI already waited Retry-After and retried 3 times: wait 30 s and rerun |
 | 7 | `invalid_manifest` | boxlite.toml / project check failed; the body carries errors[] |
 | 8 | `deploy_failed` | the deployment failed; the body carries deployment, step, cause, fix, log_tail |
 | 9 | `stale_base` | someone changed the environment online since your last sync; `boxlite app pull` |
-| 10 | `confirmation_required` | a command that asks first ran without --yes and without a terminal. Destructive ones (the body carries destroys[]): ask the user, then rerun with --yes; `apply`: just rerun with --yes |
+| 10 | `confirmation_required` | a command that asks first ran without --yes and without a terminal. Destructive ones (the body carries destroys[]): ask the user, then rerun with --yes; for configuration changes, run `boxlite app apply --yes` |
 
 ## Types
 
@@ -147,7 +147,8 @@ Usage: `boxlite app login [options]`
 - Exit codes: 0, 1, 2, 5, 6
 
 ```sh
-BOXLITE_API_URL=https://api.example.test/api/v1/<organization-id> BOXLITE_API_KEY=<organization-key> boxlite app login
+export BOXLITE_API_URL="https://api.example.test/api/v1/<organization-id>"
+printf '%s\n' "$BOXLITE_API_KEY" | boxlite app login --stdin
 ```
 
 ### `boxlite app logout`
@@ -191,7 +192,7 @@ boxlite app doctor --json | jq ".problems[0].fix"
 
 ### `boxlite app docs`
 
-the agent guide and the CLI reference, offline: docs | docs <topic> | docs reference [command…] | docs all
+read the offline agent guide by topic, use reference to look up a command, or all for the entire guide
 
 Usage: `boxlite app docs [topic...]`
 
@@ -395,7 +396,7 @@ Usage: `boxlite app open [options]`
 | option | description | default |
 |---|---|---|
 | `--print-url` | print the link instead of opening a browser |  |
-| `--as <email>` | open it signed in as this test user (a 15-minute test session, like app curl --as): for checking signed-in pages in a browser |  |
+| `--as <email>` | open it signed in as this test user (a 15-minute test session, as with boxlite app curl / --as <email>): for checking signed-in pages in a browser |  |
 | `--role <role>` | with --as: owner or user (default) |  |
 | `--path <path>` | where the link lands, e.g. /app/select (default /) |  |
 
@@ -429,7 +430,7 @@ Usage: `boxlite app restart [service]`
 
 ### `boxlite app access`
 
-show or set who can reach the app: access | access set private|org|public | access clear (back to boxlite.toml)
+show who can reach the App, set the level (private, org or public), or clear the override to use boxlite.toml
 
 Usage: `boxlite app access [action] [value] [options]`
 
@@ -449,7 +450,7 @@ boxlite app access set public --yes
 
 ### `boxlite app domains`
 
-list, bind, verify or remove an additional domain on the selected environment
+list the environment’s domains, add a hostname the organization holds, verify a binding, or remove it with rm
 
 Usage: `boxlite app domains [action] [host]`
 
@@ -817,7 +818,7 @@ cat q.sql | boxlite app sql -
 
 ### `boxlite app db sql`
 
-the same as `app sql`: run SQL (read-only unless --write); query, --file, or stdin (`-`)
+run SQL from a query, --file or stdin (-), as in `boxlite app sql --file query.sql`; read-only unless --write
 
 Usage: `boxlite app db sql [query] [options]`
 
@@ -1295,7 +1296,7 @@ Usage: `boxlite app auth redirect-uris`
 
 ### `boxlite app auth users`
 
-list users; or: users signout|block|unblock <email>, users purge-test (remove the test users --as made), users export (CSV)
+list users, use signout, block or unblock with an email, run purge-test to remove test users, or export for CSV
 
 Usage: `boxlite app auth users [action] [email] [options]`
 

@@ -560,7 +560,7 @@ export function registerDb(app: Command, make: MakeCtx): void {
     db
       .command('sql [query]')
       .alias('query')
-      .description('the same as `app sql`: run SQL (read-only unless --write); query, --file, or stdin (`-`)')
+      .description('run SQL from a query, --file or stdin (-), as in `boxlite app sql --file query.sql`; read-only unless --write')
       .option('-f, --file <path>', 'read the SQL from a file')
       .option('--write', 'allow statements that modify data (DDL only on non-main environments)')
       .option('--explain', 'return the query plan instead of rows')

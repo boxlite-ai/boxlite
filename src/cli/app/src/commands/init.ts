@@ -24,7 +24,7 @@ providers = [${list}]
 }
 
 export function manifestSkeleton(app: string, providers?: readonly string[]): string {
-  return `# boxlite.toml — manifest for the BoxLite Micro-cloud App "${app}".
+  return `# boxlite.toml — manifest for the hosted App "${app}".
 # Edit, then run \`boxlite app check\`; \`boxlite app docs manifest\` explains every field.
 [app]
 name = "${app}"
@@ -68,7 +68,7 @@ export function agentsBlock(app: string): string {
     AGENTS_START,
     '## BoxLite App',
     '',
-    `This project is the BoxLite App **${app}**. Talk to the platform only through \`boxlite app\` (key in \`BOXLITE_API_KEY\`, never printed or committed).`,
+    `Use \`boxlite app\` to manage the BoxLite App **${app}**. Sign in with \`boxlite auth login\` or set \`BOXLITE_API_KEY\` locally. Keep credentials out of logs and Git.`,
     '',
     '- Start of a session: `boxlite app whoami`, then `boxlite app context` (services, schema, variables, recent errors, next actions).',
     '- Something wrong: `boxlite app doctor` lists the problems with a fix each.',

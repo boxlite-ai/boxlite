@@ -43,7 +43,7 @@ function defaultNext(err: MicrocloudError, c: ErrorContext): string {
     case 'forbidden':
       return /main/.test(err.message)
         ? 'put DDL in a new migration with `boxlite app db migration new <name>`'
-        : 'check that the organization API key has permission for this operation'
+        : 'check that the signed-in account or organization key has permission for this operation'
     case 'unavailable':
       return `wait 30 s and rerun \`${c.commandLine}\` (at most 3 times); \`boxlite app doctor\` checks the connection`
     case 'conflict':

@@ -228,6 +228,12 @@ export class Ctx {
     return commandLine(this.prefix, [...this.argv, ...extra])
   }
 
+  /** Render an App-wide command with the same platform selectors and explicit App name. */
+  commandForApp(argv: readonly string[]): string {
+    const app = this.requestedApp ? ['--app', this.requestedApp] : []
+    return commandLine(this.prefix, [...app, ...argv])
+  }
+
   /** Organization API client with the locally selected App, when present. */
   api(): Api {
     if (this.apiInstance) return this.apiInstance

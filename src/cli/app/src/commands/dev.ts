@@ -122,7 +122,7 @@ async function dev(ctx: Ctx, opts: { as?: string; build?: boolean; dbPort?: stri
     db = opened.bridge
     devEnv.DATABASE_URL = opened.url
     ctx.out.line(
-      `${pad('db', 3)} | DATABASE_URL=${opened.url} (local proxy to ${ctx.envName}'s database, as its owner; runs while app dev runs)`,
+      `${pad('db', 3)} | DATABASE_URL=${opened.url} (local proxy to ${ctx.envName}'s database, as its owner; runs while boxlite app dev runs)`,
     )
   }
   if (opts.as) devEnv.BOXLITE_DEV_USER = opts.as

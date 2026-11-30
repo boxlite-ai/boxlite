@@ -26,9 +26,9 @@ preview region. Card links open details; open-app and menu actions are independe
 
 ## Create an app
 
-The name identifies the application, not its hostname. The platform assigns an
-address using a generated identifier. Creating an app does not start its runtime;
-the coding agent supplies the first deployment.
+After creating an app, copy the instructions from its overview into your coding
+agent. The instructions select the App and environment for `boxlite app deploy`.
+The first healthy deployment publishes a stable preview URL with a generated hostname.
 
 ![Create application dialog](review-assets/app-hosting/create-app.png)
 

@@ -39,9 +39,8 @@ for commands, grouped options and error behavior.
 
 ## Hosted Apps
 
-`boxlite app` deploys a project and operates its hosted environments. The
-executable includes the App commands. They require Node.js 20.18.1 or newer
-on PATH.
+`boxlite app` deploys a project and manages its hosted environments. Install the
+[BoxLite CLI](#installation) and put Node.js 20.18.1 or newer on PATH.
 
 ```sh
 boxlite auth login

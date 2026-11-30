@@ -583,7 +583,7 @@ test('app vars/secrets edit boxlite.toml locally, honour --env, and never call t
   assert.equal(set.code, 0, set.stderr)
   assert.deepEqual(set.lines, [
     'set LOG_LEVEL=info',
-    'next: `boxlite app plan`, then `boxlite app apply --yes` (or `deploy`) to publish',
+    'next: `boxlite app plan`, then `boxlite app apply --yes` (or `boxlite app deploy`) to publish',
   ])
   assert.equal(set.stderr, 'note: boxlite.toml was rewritten; its comments were dropped\n')
 

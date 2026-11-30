@@ -34,7 +34,8 @@ describe('Apps mock preview', () => {
   it('creates a draft and returns it in the list without issuing credentials', async () => {
     const { data } = await client.post<CreatedApp>('/apps', { name: 'preview-created' })
     expect(data.app.status).toBe('draft')
-    expect(data.app.handoffPrompt).toContain('preview-created')
+    expect(data.app.handoffPrompt).toContain('boxlite auth login --url https://api.example.test/api --method api-key')
+    expect(data.app.handoffPrompt).toContain('boxlite app init --app preview-created --env main')
     expect(data).not.toHaveProperty('key')
     const { data: apps } = await client.get<AppSummary[]>('/apps')
     expect(apps.some((app) => app.id === data.app.id)).toBe(true)

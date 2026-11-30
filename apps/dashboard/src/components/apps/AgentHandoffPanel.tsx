@@ -33,11 +33,12 @@ export function AgentHandoffPanel({ app }: { app: AppDetail }) {
           </p>
           <PromptBlock text={app.handoffPrompt} compact={!draft} />
           <p className="font-sans text-meta text-muted-foreground">
-            Use an organization key from{' '}
+            Sign in to the BoxLite CLI with your account using <code>boxlite auth login</code>. For an organization key,
+            use <code>--method api-key</code> and choose a key with Apps permissions from{' '}
             <Link to={RoutePath.KEYS} className="underline">
               API Keys
-            </Link>{' '}
-            to sign in to the CLI. Its permissions apply across the organization.
+            </Link>
+            .
           </p>
         </div>
       )}

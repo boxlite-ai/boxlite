@@ -33,7 +33,7 @@ export function buildProgram(
 ): Command {
   const program = new Command('boxlite app')
     .configureHelp({ showGlobalOptions: true })
-    .description('BoxLite Micro-cloud: deploy and operate an App from its project directory')
+    .description('Deploy and operate hosted Apps from the command line.')
     .version(VERSION)
     .option('--json', 'one JSON document on stdout on success; {"error":{code,message,next,…}} on stderr on failure')
     .option('--app <name>', 'App to operate on (default: project link, else BOXLITE_APP)')
