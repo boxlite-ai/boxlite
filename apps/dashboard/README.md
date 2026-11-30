@@ -1257,6 +1257,27 @@ Checkpoints belongs to the Boxes group. Primary and secondary labels align; text
 
 Hovering the compact logo temporarily expands the sidebar. Keyboard users activate Expand navigation to open it; focusing a rail link shows its tooltip. Pin keeps it open; leaving a preview restores the compact rail without changing routes. Only one compact tooltip can be visible, and tooltips clear when labels expand. Selected icon effects respect reduced motion.
 
+Clicking Boxes or Images from the compact rail navigates to that section and
+temporarily reveals its children, including when the current route is unchanged.
+Management reveals its children without navigating. These actions keep the saved
+layout preference and 64px content reservation; the 224px preview overlays content.
+Only explicit Expand, Pin, and Collapse controls change the saved preference.
+Modified parent-link clicks retain native browser behavior without changing the
+current sidebar. Existing saved preferences are restored as-is on reload.
+
+Preview activation cancels pending dismissal. Pointer exit closes the preview
+after 150ms unless a keyboard-focused child still needs it; focus exit permits
+closing once the pointer is outside. Escape dismisses the preview and restores
+focus to its activating entry. Parent navigation does not dismiss the overlay,
+so child links remain reachable with pointer and keyboard. Group disclosure
+remains independent from the saved layout and current route.
+
+Grouped-navigation comparison on the CI mock page:
+[automatic pinning before the fix](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-before.png)
+and [temporary preview with unchanged content width](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-preview.png).
+The sidebar regression suite covers persistence, same-route activation, timer
+cancellation, modified links, and Escape focus restoration.
+
 Desktop mock examples: [expanded navigation](../../docs/contributing/investigations/assets/console-navigation/topic02-navigation-dark.png) and [temporary hover preview](../../docs/contributing/investigations/assets/console-navigation/topic02-hover-dark.png). Captured at 1440 × 900 from the navigation topic preview; the accompanying Tab changes are delivered separately.
 
 In the compact rail, an active parent link includes its current child in its

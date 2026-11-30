@@ -211,8 +211,16 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
   const openTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const navigationToggleRef = useRef<HTMLButtonElement>(null)
+  const previewTriggerRef = useRef<HTMLElement | null>(null)
   const restoreToggleFocus = useRef(false)
-  /** Explicit toggles persist; a hover preview never changes the saved layout. */
+  /** Navigation previews share timer ownership and never change the saved layout. */
+  const openPreview = (trigger: HTMLElement) => {
+    clearTimeout(openTimer.current)
+    clearTimeout(closeTimer.current)
+    previewTriggerRef.current = trigger
+    setPeeking(true)
+  }
+  /** Only explicit layout controls persist expansion. */
   const toggleNavigation = () => {
     clearTimeout(openTimer.current)
     clearTimeout(closeTimer.current)
@@ -225,7 +233,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
     clearTimeout(openTimer.current)
     clearTimeout(closeTimer.current)
     setPeeking(false)
-    navigationToggleRef.current?.focus()
+    const trigger = previewTriggerRef.current
+    const focusTarget = trigger?.isConnected ? trigger : navigationToggleRef.current
+    focusTarget?.focus()
   }
   /** Keep keyboard-operated children mounted until focus leaves the preview. */
   const schedulePreviewClose = () => {
@@ -411,7 +421,8 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                   onPointerEnter={(event) => {
                     if (event.pointerType !== 'mouse') return
                     clearTimeout(openTimer.current)
-                    openTimer.current = setTimeout(() => setPeeking(true), 350)
+                    const trigger = event.currentTarget
+                    openTimer.current = setTimeout(() => openPreview(trigger), 350)
                   }}
                   onPointerLeave={() => clearTimeout(openTimer.current)}
                   onClick={toggleNavigation}
@@ -464,8 +475,21 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                           <TooltipTrigger asChild>
                             <Link
                               to={item.path}
-                              onClick={() => {
-                                if (!showLabels && item.children) setExpanded(true)
+                              onClick={(event) => {
+                                if (
+                                  expanded ||
+                                  !item.children ||
+                                  event.button !== 0 ||
+                                  event.metaKey ||
+                                  event.ctrlKey ||
+                                  event.shiftKey ||
+                                  event.altKey
+                                )
+                                  return
+                                setOpenGroups((groups) =>
+                                  groups.includes(item.path) ? groups : [...groups, item.path],
+                                )
+                                openPreview(event.currentTarget)
                               }}
                               aria-label={
                                 !showLabels && currentChild
@@ -551,8 +575,8 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                     aria-label="Toggle Management navigation"
                     aria-expanded={showLabels && managementOpen}
                     aria-controls="management-navigation"
-                    onClick={() => {
-                      if (!showLabels) setExpanded(true)
+                    onClick={(event) => {
+                      if (!expanded) openPreview(event.currentTarget)
                       setManagementOpen(showLabels ? !managementOpen : true)
                     }}
                     className={cn(
