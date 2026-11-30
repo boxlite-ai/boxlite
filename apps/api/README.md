@@ -1190,7 +1190,15 @@ Only requested outcomes contribute to operation totals. Preview presence remains
 
 ### Signup attribution
 
-The Console retains an incoming campaign or external referring hostname in the current tab for up to 24 hours. On a signup entry, the Console uses the first available source in this order: `utm_source`, `ref`, a valid hostname forwarded by the website, then the browser’s external HTTP(S) referrer hostname. An untagged link from X can therefore produce `x.com` or `t.co`, depending on the hostname the browser supplies. Paths, query strings, internal BoxLite hosts and login callback referrers are excluded from browser attribution. A saved product analytics grant allows a background `POST /analytics/signup-source` for that signup. The API checks the account creation window and its creator-owned default organization and dispatches a stable `signup_attributed` event. Filter by `signup.source` and `signup.source_type`. A missing attribution event leaves the acquisition channel unknown. Declining, switching accounts or expiry discards the pending source. A grant does not replay earlier page views or clicks.
+The Console keeps the first eligible source in the current tab for up to 24 hours. At a signup entry it checks `utm_source`, `ref`, the hostname forwarded by the website, then the browser’s external HTTP(S) referrer. An untagged link from X can produce `x.com` or `t.co`, depending on the hostname the browser supplies.
+
+Use public campaign labels for `utm_source`, `ref`, `utm_medium`, `utm_campaign` and `utm_content`. Each label may contain 1–64 ASCII letters, digits, underscores or hyphens and must start with a letter or digit. For example, `spring_26` is valid.
+
+An identifier that fits the same format can also pass, so keep personal identifiers and secrets out of campaign links. For browser referrers, the Console keeps only the external hostname and skips login callbacks.
+
+Signup attribution uses the same **Product analytics** choice as Console page visits and clicks. After a saved grant, the Console may submit the pending source to `POST /analytics/signup-source`. The API verifies the grant, the account creation window and the creator-owned default organization.
+
+The resulting `signup_attributed` event carries `signup.source` and `signup.source_type`. A refusal, account switch or expiry discards the pending source. Earlier page visits and clicks are never replayed.
 
 ### Who asked: the operation context
 
