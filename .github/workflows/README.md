@@ -32,7 +32,7 @@ Each Node build packs its platform archive. The Node packaging job collects thos
 Runtime, wheel and Node jobs load the BoxLite worker setup from the workflow commit before checking out the requested SDK or runtime source.
 
 The C SDK workflow installs the BoxLite worker toolchain before source checkout.
-A caller-selected commit or an x64-only recovery build runs on GitHub-hosted Ubuntu.
+A full `mbuild-release` builds its pinned Linux x64 C SDK on `boxlite-4vcpu-16gbmem-64gbdisk`. Standalone builds pinned to a commit and x64-only Runner recovery use GitHub-hosted Ubuntu.
 Linux ARM64 and macOS matrix jobs use their native platforms. Building an ARM64
 container image with Buildx exercises a different path from native ARM64 SDK tests.
 

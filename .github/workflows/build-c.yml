@@ -9,6 +9,10 @@ on:
         required: false
         default: ''
         type: string
+      full_release:
+        description: 'Build the verified product release on the release matrix runners.'
+        type: boolean
+        default: false
       linux_x64_only:
         description: 'Build only the C archive the Linux AMD64 Runner consumes.'
         required: false
@@ -73,8 +77,9 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     needs: resolve-ref
-    # Selected commits and runner recovery must build independently of the BoxLite fleet.
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && !inputs.ref && !inputs.linux_x64_only && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.os }}
+    runs-on: >-
+      ${{ matrix.os == 'ubuntu-latest' && !inputs.linux_x64_only && (inputs.full_release || !inputs.ref)
+      && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:

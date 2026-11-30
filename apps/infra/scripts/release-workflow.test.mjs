@@ -5,6 +5,7 @@ import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
+import { data, Evaluator, Lexer, Parser } from '@actions/expressions'
 import { load } from 'js-yaml'
 import { selectRelease } from './release-selection.mjs'
 
@@ -38,6 +39,34 @@ test('release dev approval uses only the release webhook', () => {
 })
 
 const expression = (value) => value.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+
+test('release caller routes the pinned C SDK build to its qualified runner', () => {
+  const sha = 'a'.repeat(40)
+  const caller = release.jobs['build-c']
+  const callee = readWorkflow('build-c').jobs.build
+  const platforms = JSON.parse(readFileSync(new URL('../../../.github/ci-config.json', import.meta.url))).platforms
+  function evaluate(value, context) {
+    const tokens = new Lexer(expression(value)).lex().tokens
+    const ast = new Parser(tokens, Object.keys(context), []).parse()
+    return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().value
+  }
+  for (const [command, buildOnly, source, linuxX64] of [
+    ['publish', false, '', 'boxlite-4vcpu-16gbmem-64gbdisk'],
+    ['publish', true, '', 'ubuntu-latest'],
+    ['publish-c', true, 'topic', 'ubuntu-latest'],
+    ['publish-c', false, '', 'ubuntu-latest'],
+    ['publish-runner', false, '', 'ubuntu-latest'],
+  ]) {
+    const { mode } = selectRelease(command, buildOnly, '', source)
+    const context = { inputs: { command, 'build-only': buildOnly }, needs: { resolve: { outputs: { sha, mode } } } }
+    const inputs = Object.fromEntries(Object.entries(caller.with).map(([key, value]) => [key, evaluate(value, context)]))
+    assert.equal(inputs.ref, sha, 'runner selection must preserve the resolved source commit')
+    for (const { os, target } of platforms) {
+      const actual = evaluate(callee['runs-on'], { inputs, matrix: { os } })
+      assert.equal(actual, target === 'linux-x64-gnu' ? linuxX64 : os, command + ' ' + mode + ' ' + target)
+    }
+  }
+})
 
 test('standalone and release applies choose exactly one channel, including an unset release webhook', () => {
   const job = rollout.jobs.result

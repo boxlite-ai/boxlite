@@ -207,6 +207,7 @@ jobs:
     uses: ./.github/workflows/build-c.yml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
+      full_release: ${{ needs.resolve.outputs.mode == 'release' }}
       linux_x64_only: ${{ inputs.command == 'publish-runner' }}
 
   build-go:
