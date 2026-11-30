@@ -103,7 +103,8 @@ export class JobController {
   })
   @ApiResponse({
     status: 200,
-    description: 'List of jobs for the runner',
+    description:
+      'Returned jobs have been claimed as IN_PROGRESS. A replacement runner can find them at startup with GET /jobs?status=IN_PROGRESS.',
     type: PollJobsResponseDto,
   })
   async pollJobs(
