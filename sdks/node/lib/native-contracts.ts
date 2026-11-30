@@ -531,6 +531,15 @@ export interface JsExecResult {
   errorMessage?: string;
 }
 
+export interface JsSyncExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  errorMessage?: string;
+}
+
 export interface JsExecStdout {
   next(): Promise<string | null>;
 }
@@ -791,6 +800,15 @@ export interface JsBox {
     timeoutSecs?: number | null,
     workingDir?: string | null,
   ): Promise<JsExecution>;
+  execSync(
+    command: string,
+    args?: string[] | null,
+    env?: Array<[string, string]> | null,
+    user?: string | null,
+    timeoutSecs?: number | null,
+    workingDir?: string | null,
+    maxOutputBytes?: number | null,
+  ): Promise<JsSyncExecResult>;
   readonly snapshot: JsSnapshotHandle;
   readonly network: JsNetworkHandle;
   readonly ssh: JsSshHandle;

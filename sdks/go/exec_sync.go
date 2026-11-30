@@ -1,0 +1,248 @@
+package boxlite
+
+/*
+#include "bridge.h"
+#include <stdlib.h>
+*/
+import "C"
+import (
+	"context"
+	"runtime/cgo"
+	"strings"
+	"sync/atomic"
+	"time"
+	"unsafe"
+)
+
+// SyncExecOptions configures a synchronous non-interactive command execution.
+// Zero values select defaults (no extra env, container default workdir/user,
+// 30s timeout, 1 MiB per-stream capture limit).
+type SyncExecOptions struct {
+	Env            map[string]string
+	WorkingDir     string
+	User           string
+	Timeout        time.Duration
+	MaxOutputBytes int
+}
+
+// SyncExecResult contains the exit status and bounded output of a
+// synchronous non-interactive execution.
+type SyncExecResult struct {
+	ExitCode        int
+	Stdout          string
+	Stderr          string
+	StdoutTruncated bool
+	StderrTruncated bool
+	ErrorMessage    string
+}
+
+type syncExecResultMsg struct {
+	value *SyncExecResult
+	err   error
+}
+
+var syncExecFreeHook atomic.Pointer[func()]
+
+func freeSyncExecResult(res *C.CSyncExecResult) {
+	if res == nil {
+		return
+	}
+	C.boxlite_free_sync_exec_result(res)
+	if hook := syncExecFreeHook.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
+}
+
+func freeSyncExecResultPayload(res **C.CSyncExecResult) {
+	if res != nil && *res != nil {
+		freeSyncExecResult(*res)
+	}
+}
+
+func validateSyncExecArgs(name string, args []string, opts *SyncExecOptions) (SyncExecOptions, error) {
+	if name == "" || strings.IndexByte(name, 0) >= 0 {
+		return SyncExecOptions{}, &Error{
+			Code:    ErrInvalidArgument,
+			Message: "command must be nonempty and NUL-free",
+		}
+	}
+	for _, arg := range args {
+		if strings.IndexByte(arg, 0) >= 0 {
+			return SyncExecOptions{}, &Error{
+				Code:    ErrInvalidArgument,
+				Message: "args must not contain NUL bytes",
+			}
+		}
+	}
+	cfg := SyncExecOptions{}
+	if opts != nil {
+		cfg = *opts
+	}
+	for k, v := range cfg.Env {
+		if strings.IndexByte(k, 0) >= 0 || strings.IndexByte(v, 0) >= 0 {
+			return SyncExecOptions{}, &Error{
+				Code:    ErrInvalidArgument,
+				Message: "env keys and values must not contain NUL bytes",
+			}
+		}
+	}
+	if strings.IndexByte(cfg.WorkingDir, 0) >= 0 {
+		return SyncExecOptions{}, &Error{
+			Code:    ErrInvalidArgument,
+			Message: "working_dir must not contain NUL bytes",
+		}
+	}
+	if strings.IndexByte(cfg.User, 0) >= 0 {
+		return SyncExecOptions{}, &Error{
+			Code:    ErrInvalidArgument,
+			Message: "user must not contain NUL bytes",
+		}
+	}
+	if cfg.Timeout < 0 {
+		return SyncExecOptions{}, &Error{
+			Code:    ErrInvalidArgument,
+			Message: "timeout must be non-negative",
+		}
+	}
+	if cfg.MaxOutputBytes < 0 {
+		return SyncExecOptions{}, &Error{
+			Code:    ErrInvalidArgument,
+			Message: "max_output_bytes must be non-negative",
+		}
+	}
+	return cfg, nil
+}
+
+// ExecSync executes a non-interactive command synchronously to completion and
+// returns bounded stdout/stderr output.
+func (b *Box) ExecSync(
+	ctx context.Context,
+	name string,
+	args []string,
+	opts *SyncExecOptions,
+) (*SyncExecResult, error) {
+	if b == nil || b.runtime == nil {
+		return nil, errBoxClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cfg, err := validateSyncExecArgs(name, args, opts)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-b.runtime.closing:
+		return nil, ErrRuntimeClosed
+	default:
+	}
+
+	handle, unlock, err := b.acquire()
+	if err != nil {
+		return nil, err
+	}
+	b.runtime.ensureDrainRunning()
+
+	cCmd := toCString(name)
+	defer C.free(unsafe.Pointer(cCmd))
+
+	cArgs, argc := toCStringArray(args)
+	defer freeCStringArray(cArgs, argc)
+
+	envPairs, envCount := envMapToCStringArray(cfg.Env)
+	defer freeCStringArray(envPairs, envCount)
+
+	var cWorkdir *C.char
+	if cfg.WorkingDir != "" {
+		cWorkdir = toCString(cfg.WorkingDir)
+		defer C.free(unsafe.Pointer(cWorkdir))
+	}
+
+	var cUser *C.char
+	if cfg.User != "" {
+		cUser = toCString(cfg.User)
+		defer C.free(unsafe.Pointer(cUser))
+	}
+
+	cCommand := C.BoxliteCommand{
+		command:      cCmd,
+		args:         cArgs,
+		argc:         C.int(argc),
+		env_pairs:    envPairs,
+		env_count:    C.int(envCount),
+		workdir:      cWorkdir,
+		user:         cUser,
+		timeout_secs: C.double(cfg.Timeout.Seconds()),
+		tty:          0,
+	}
+
+	ch := make(chan syncExecResultMsg, 1)
+	h := registerHandleForDispatch(cgo.NewHandle(ch))
+	var cerr C.CBoxliteError
+	if code := C.boxlite_box_exec_sync(
+		handle,
+		&cCommand,
+		C.size_t(cfg.MaxOutputBytes),
+		C.cbBoxSyncExec(),
+		handleToPtr(h),
+		&cerr,
+	); code != C.Ok {
+		unlock()
+		deleteHandleForDispatch(h)
+		return nil, freeError(&cerr)
+	}
+	unlock()
+
+	select {
+	case res := <-ch:
+		return res.value, res.err
+	case <-ctx.Done():
+		drainAndDelete(ch, h, b.runtime.closing)
+		return nil, ctx.Err()
+	case <-b.runtime.closing:
+		drainAndDelete(ch, h, b.runtime.closing)
+		return nil, ErrRuntimeClosed
+	}
+}
+
+func cBytesString(ptr *C.char, length C.size_t) string {
+	if ptr == nil || length == 0 {
+		return ""
+	}
+	return C.GoStringN(ptr, C.int(length))
+}
+
+func syncExecResultFromC(res *C.CSyncExecResult) SyncExecResult {
+	return SyncExecResult{
+		ExitCode:        int(res.exit_code),
+		Stdout:          cBytesString(res.stdout_text, res.stdout_len),
+		Stderr:          cBytesString(res.stderr_text, res.stderr_len),
+		StdoutTruncated: bool(res.stdout_truncated),
+		StderrTruncated: bool(res.stderr_truncated),
+		ErrorMessage:    cString(res.error_message),
+	}
+}
+
+//export goBoxliteOnBoxSyncExec
+func goBoxliteOnBoxSyncExec(res *C.CSyncExecResult, errPtr *C.CBoxliteError, userData unsafe.Pointer) {
+	h := ptrToHandle(userData)
+	if h == 0 {
+		freeSyncExecResultPayload(&res)
+		return
+	}
+	if !claimOrFreePayload(h, &res, freeSyncExecResultPayload) {
+		return
+	}
+	defer h.Delete()
+	result := syncExecResultMsg{err: errorFromCError(errPtr)}
+	if res != nil {
+		if result.err == nil {
+			value := syncExecResultFromC(res)
+			result.value = &value
+		}
+		freeSyncExecResult(res)
+	}
+	if ch, ok := h.Value().(chan syncExecResultMsg); ok {
+		ch <- result
+	}
+}

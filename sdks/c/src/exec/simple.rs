@@ -14,7 +14,7 @@ use boxlite::{BoxID, BoxliteError, RootfsSpec};
 use crate::error::{BoxliteErrorCode, FFIError, error_to_code, null_pointer_error, write_error};
 use crate::runtime::create_tokio_runtime;
 use crate::util::c_str_to_string;
-use crate::{CBoxliteError, CBoxliteExecResult, CBoxliteSimple};
+use crate::{BoxliteCommand, CBoxliteError, CBoxliteExecResult, CBoxliteSimple, CSyncExecResult};
 
 /// Opaque handle for Runner API (auto-manages runtime)
 pub struct BoxRunner {
@@ -69,6 +69,23 @@ pub unsafe extern "C" fn boxlite_simple_run(
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
     runner_exec(box_runner, command, args, argc, out_result, out_error)
+}
+
+/// Run a non-interactive command synchronously to completion on a simple box.
+///
+/// `cmd->timeout_secs == 0.0` uses the default 30-second timeout (not no timeout).
+/// `max_output_bytes == 0` uses the runtime default (1 MiB).
+/// On success, `*out_result` receives an owned `CSyncExecResult*` that must be
+/// released with `boxlite_free_sync_exec_result`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_simple_exec_sync(
+    box_runner: *mut CBoxliteSimple,
+    cmd: *const BoxliteCommand,
+    max_output_bytes: usize,
+    out_result: *mut *mut CSyncExecResult,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    runner_exec_sync(box_runner, cmd, max_output_bytes, out_result, out_error)
 }
 
 #[unsafe(no_mangle)]
@@ -278,6 +295,67 @@ unsafe fn runner_exec(
                     stderr_text: stderr_c,
                 });
                 *out_result = Box::into_raw(exec_result);
+                BoxliteErrorCode::Ok
+            }
+            Err(e) => {
+                let code = error_to_code(&e);
+                write_error(out_error, e);
+                code
+            }
+        }
+    }
+}
+
+unsafe fn runner_exec_sync(
+    runner: *mut BoxRunner,
+    cmd: *const BoxliteCommand,
+    max_output_bytes: usize,
+    out_result: *mut *mut CSyncExecResult,
+    out_error: *mut FFIError,
+) -> BoxliteErrorCode {
+    unsafe {
+        if runner.is_null() {
+            write_error(out_error, null_pointer_error("box_runner"));
+            return BoxliteErrorCode::InvalidArgument;
+        }
+        if out_result.is_null() {
+            write_error(out_error, null_pointer_error("out_result"));
+            return BoxliteErrorCode::InvalidArgument;
+        }
+        *out_result = ptr::null_mut();
+
+        let (box_cmd, max_output_opt) =
+            match super::sync::parse_sync_exec_command(cmd, max_output_bytes) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    let code = error_to_code(&e);
+                    write_error(out_error, e);
+                    return code;
+                }
+            };
+
+        let runner_ref = &*runner;
+        let handle = match &runner_ref.handle {
+            Some(h) => h,
+            None => {
+                write_error(
+                    out_error,
+                    BoxliteError::InvalidState("Box not initialized".to_string()),
+                );
+                return BoxliteErrorCode::InvalidState;
+            }
+        };
+
+        let res = runner_ref.tokio_rt.block_on(async {
+            match max_output_opt {
+                Some(limit) => handle.exec_sync_with_limit(box_cmd, limit).await,
+                None => handle.exec_sync(box_cmd).await,
+            }
+        });
+
+        match res {
+            Ok(sync_res) => {
+                *out_result = Box::into_raw(Box::new(CSyncExecResult::from_result(sync_res)));
                 BoxliteErrorCode::Ok
             }
             Err(e) => {

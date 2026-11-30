@@ -31,3 +31,43 @@ export interface ExecResult {
    */
   stderr: string;
 }
+
+/**
+ * Result of a synchronous command execution (`execSync`).
+ */
+export interface SyncExecResult {
+  /** Process exit code (0 = success, non-zero = error) */
+  exitCode: number;
+
+  /** Standard output (stdout) as a string (may be truncated if maxOutputBytes exceeded) */
+  stdout: string;
+
+  /** Standard error (stderr) as a string (may be truncated if maxOutputBytes exceeded) */
+  stderr: string;
+
+  /** True if stdout exceeded maxOutputBytes and was truncated */
+  stdoutTruncated: boolean;
+
+  /** True if stderr exceeded maxOutputBytes and was truncated */
+  stderrTruncated: boolean;
+
+  /** Diagnostic error message when process died unexpectedly */
+  errorMessage?: string;
+}
+
+/**
+ * Options for synchronous command execution (`SimpleBox.execSync`).
+ */
+export interface SyncExecOptions {
+  /** Working directory inside the container */
+  cwd?: string;
+
+  /** Run as specified user */
+  user?: string;
+
+  /** Execution timeout in seconds (0.1..=300.0, default 30.0) */
+  timeoutSecs?: number;
+
+  /** Maximum bytes to capture for stdout/stderr (1024..=10485760, default 1048576) */
+  maxOutputBytes?: number;
+}
