@@ -57,7 +57,7 @@ describe('ApiClient cloud Apps', () => {
     await apps.get('/apps')
     api.setAccessToken('renewed-token')
     await apps.post('/apps/demo/restart', {}, { params: { env: 'staging' } })
-    await apps.get('/apps/demo/database/export', { responseType: 'blob' })
+    await apps.get('/apps/demo/envs/main/db/export', { responseType: 'blob' })
     expect(
       requests.map(({ method, url, baseURL, headers, responseType }) => ({
         method,
@@ -83,7 +83,7 @@ describe('ApiClient cloud Apps', () => {
       },
       {
         method: 'get',
-        url: '/v1/org%2Fone/apps/demo/database/export',
+        url: '/v1/org%2Fone/apps/demo/envs/main/db/export',
         baseURL: 'http://api.test/api',
         auth: 'Bearer renewed-token',
         responseType: 'blob',

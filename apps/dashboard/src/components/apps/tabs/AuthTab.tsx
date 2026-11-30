@@ -109,7 +109,7 @@ function UserActions({ app, user }: { app: AppDetail; user: AppEndUser }) {
   const action = useEndUserAction()
   const [busy, setBusy] = useState<string | null>(null)
   const who = user.email ?? user.name ?? user.id
-  const run = async (op: 'sign-out' | 'block' | 'unblock', success: string, undo?: 'block' | 'unblock') => {
+  const run = async (op: 'signout' | 'block' | 'unblock', success: string, undo?: 'block' | 'unblock') => {
     setBusy(op)
     try {
       await action.mutateAsync({ appId: app.id, userId: user.id, op })
@@ -136,8 +136,8 @@ function UserActions({ app, user }: { app: AppDetail; user: AppEndUser }) {
           <ToolButton
             requiresWrite
             title="Sign this user out everywhere"
-            loading={busy === 'sign-out'}
-            onClick={() => void run('sign-out', `${who} is signed out everywhere`)}
+            loading={busy === 'signout'}
+            onClick={() => void run('signout', `${who} is signed out everywhere`)}
           >
             Sign out
           </ToolButton>

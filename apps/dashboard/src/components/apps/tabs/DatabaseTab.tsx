@@ -53,7 +53,7 @@ const asText = (rows: QueryResult['rows']) => rows.map((row) => row.map((cell) =
 
 /** A download streamed by the control plane (whole table as CSV, or the database as a SQL dump). */
 const exportUrl = (app: AppDetail, query: Record<string, string>) =>
-  `/apps/${encodeURIComponent(app.id)}/database/export?${new URLSearchParams({ env: app.environment, ...query })}`
+  `/apps/${encodeURIComponent(app.id)}/envs/${encodeURIComponent(app.environment)}/db/export?${new URLSearchParams(query)}`
 
 /** An anchor that looks like a ToolButton, for downloads the browser saves itself. */
 const DOWNLOAD_LINK =

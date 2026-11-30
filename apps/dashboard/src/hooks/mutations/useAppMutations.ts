@@ -66,14 +66,14 @@ export function useAppMutation() {
         case 'copyVariables':
           return (await appsClient.post<AppDetail>(`${base}/variables/copy`, { from: action.from }, scoped)).data
         case 'createEnvironment':
-          await appsClient.post(`${base}/environments`, {
+          await appsClient.post(`${base}/envs`, {
             name: action.name,
-            from: action.from,
-            withData: action.withData,
+            from: action.from ?? undefined,
+            with_data: action.withData,
           })
           return null
         case 'deleteEnvironment':
-          await appsClient.delete(`${base}/environments/${encodeURIComponent(action.name)}`)
+          await appsClient.delete(`${base}/envs/${encodeURIComponent(action.name)}`)
           return null
         case 'delete':
           await appsClient.delete(base)
@@ -108,6 +108,8 @@ export function useCreateApp() {
   })
 }
 
+type DatabaseQueryResult = Omit<QueryResult, 'rows'> & { rows: (QueryResult['rows'][number][number] | object)[][] }
+
 export function useAppSql() {
   const { client: appsClient, organizationId, canWrite } = useAppsScope()
   const env = useAppEnv()
@@ -126,14 +128,18 @@ export function useAppSql() {
       query: string
       write?: boolean
       explain?: boolean
-    }) =>
-      (
-        await appsClient.post<QueryResult>(
-          `/apps/${encodeURIComponent(appId)}/sql`,
-          { query, write, explain },
-          { params: { env } },
-        )
-      ).data,
+    }) => {
+      const { data } = await appsClient.post<DatabaseQueryResult>(
+        `/apps/${encodeURIComponent(appId)}/envs/${encodeURIComponent(env)}/db/sql`,
+        { query, write, explain },
+      )
+      return {
+        ...data,
+        rows: data.rows.map((row) =>
+          row.map((cell) => (cell !== null && typeof cell === 'object' ? JSON.stringify(cell) : cell)),
+        ),
+      }
+    },
   })
 }
 
@@ -149,9 +155,8 @@ export function useRestoreDatabase() {
     mutationFn: async ({ appId, snapshot }: { appId: string; snapshot: string }) =>
       (
         await appsClient.post<{ restored_to: string; preserved_as: string }>(
-          `/apps/${encodeURIComponent(appId)}/database/restore`,
+          `/apps/${encodeURIComponent(appId)}/envs/${encodeURIComponent(env)}/db/restore`,
           { snapshot },
-          { params: { env } },
         )
       ).data,
     onSuccess: (_d, { appId }, scope) =>
@@ -176,17 +181,16 @@ export function useEndUserAction() {
     }: {
       appId: string
       userId: string
-      op: 'sign-out' | 'block' | 'unblock'
-    }) =>
-      (
-        await appsClient.post<AppAuthDetail>(
-          `/apps/${encodeURIComponent(appId)}/users/${encodeURIComponent(userId)}/${op}`,
-          undefined,
-          { params: { env } },
-        )
-      ).data,
-    onSuccess: (data, { appId }, scope) =>
-      queryClient.setQueryData([...queryKeys.apps.detail(scope.organizationId, appId, scope.env), 'auth'], data),
+      op: 'signout' | 'block' | 'unblock'
+    }) => {
+      await appsClient.post(
+        `/apps/${encodeURIComponent(appId)}/envs/${encodeURIComponent(env)}/auth/users/${encodeURIComponent(userId)}/${op}`,
+      )
+    },
+    onSuccess: (_result, { appId }, scope) =>
+      queryClient.invalidateQueries({
+        queryKey: [...queryKeys.apps.detail(scope.organizationId, appId, scope.env), 'auth'],
+      }),
   })
 }
 

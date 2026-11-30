@@ -6,6 +6,7 @@ import type { Ctx } from '../ctx'
 import { fail } from '../errors'
 import { nameProblem } from '../platform'
 import { dropPreview } from '../preview'
+import { environmentViews } from '../console-views'
 import { envSummary } from '../views'
 import { body, envOf } from './util'
 
@@ -15,6 +16,7 @@ export function envRoutes(ctx: Ctx) {
 
   r.get('/envs', async (c) => {
     const app = c.get('app')
+    if (c.req.query('view') === 'dashboard') return c.json(await environmentViews(ctx, app))
     return c.json(await Promise.all((await store.envs(app.id)).map(async (e) => await envSummary(ctx, app, e))))
   })
 

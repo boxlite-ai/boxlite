@@ -94,7 +94,11 @@ export function useAppEnvironments(appId: string) {
   return useQuery<EnvironmentSummary[]>({
     queryKey: queryKeys.apps.environments(organizationId, appId),
     queryFn: async () =>
-      (await appsClient.get<EnvironmentSummary[]>(`/apps/${encodeURIComponent(appId)}/environments`)).data,
+      (
+        await appsClient.get<EnvironmentSummary[]>(`/apps/${encodeURIComponent(appId)}/envs`, {
+          params: { view: 'dashboard' },
+        })
+      ).data,
     enabled: !!appId && !!organizationId && canRead,
   })
 }
@@ -159,8 +163,11 @@ export function useAppDatabase(appId: string, enabled = true) {
   return useQuery<AppDatabaseDetail>({
     queryKey: [...queryKeys.apps.detail(organizationId, appId, env), 'database'],
     queryFn: async () =>
-      (await appsClient.get<AppDatabaseDetail>(`/apps/${encodeURIComponent(appId)}/database`, { params: { env } }))
-        .data,
+      (
+        await appsClient.get<AppDatabaseDetail>(
+          `/apps/${encodeURIComponent(appId)}/envs/${encodeURIComponent(env)}/db/view`,
+        )
+      ).data,
     enabled: enabled && !!organizationId && canRead,
     retry: false,
   })
@@ -175,8 +182,8 @@ export function useTableRows(appId: string, table: string, search: string, limit
     queryFn: async () =>
       (
         await appsClient.get<QueryResult>(
-          `/apps/${encodeURIComponent(appId)}/database/rows/${encodeURIComponent(table)}`,
-          { params: { env, search, limit, offset } },
+          `/apps/${encodeURIComponent(appId)}/envs/${encodeURIComponent(env)}/db/rows/${encodeURIComponent(table)}/view`,
+          { params: { search, limit, offset } },
         )
       ).data,
     placeholderData: keepPreviousData,

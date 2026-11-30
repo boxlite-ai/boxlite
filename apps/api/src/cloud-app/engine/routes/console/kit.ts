@@ -75,7 +75,7 @@ export interface ConsoleKit {
   appOf(c: Context): Promise<AppRow>
   /** Who is using the console (requireConsoleApi has checked there is someone). */
   viewer(c: Context): Viewer
-  /** The env named by `?env=` (default main), or not_found_env. */
+  /** The environment named in the path, or by `?env=` (default main), or not_found_env. */
   envOf(c: Context, app: AppRow): Promise<EnvRow>
   /** `/v1/apps/<app>[/envs/<env>]`. */
   v1(app: AppRow, env?: EnvRow): string
@@ -101,7 +101,7 @@ export function consoleKit(root: Hono, ctx: Ctx): ConsoleKit {
     return app
   }
   const envOf = async (c: Context, app: AppRow): Promise<EnvRow> => {
-    const name = c.req.query('env') || 'main'
+    const name = c.req.param('env') || c.req.query('env') || 'main'
     const env = await store.envByName(app.id, name)
     if (!env) throw fail('not_found_env', `no environment "${name}" in app "${app.name}"`)
     return env

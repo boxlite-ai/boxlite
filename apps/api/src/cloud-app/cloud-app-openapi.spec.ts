@@ -50,6 +50,18 @@ describe('Apps public contract', () => {
   })
 
   it.each([
+    ['GET', '/apps/example/environments'],
+    ['POST', '/apps/example/environments'],
+    ['DELETE', '/apps/example/environments/qa'],
+    ['GET', '/apps/example/database'],
+    ['GET', '/apps/example/database/export'],
+    ['POST', '/apps/example/database/restore'],
+    ['POST', '/apps/example/users/test/sign-out'],
+  ])('withdraws the redundant %s %s route', (method, path) => {
+    expect(appRoutePermissions(method, path)).toEqual([])
+  })
+
+  it.each([
     ['listVariables', '/apps/example/envs/test/vars'],
     ['getDevEnvironment', '/apps/example/envs/test/dev-env'],
     ['getDatabase', '/apps/example/envs/test/db'],
@@ -86,6 +98,22 @@ describe('Apps public contract', () => {
     const task = await deployment.json()
     expect(task).toMatchObject({ number: 4, kind: 'deploy', status: 'queued' })
     expect(ajv.validate({ $ref: 'apps#/components/schemas/Deployment' }, task)).toBe(true)
+  })
+
+  it('uses the environment in the Dashboard database path to build its view', async () => {
+    const lookup = jest.spyOn(ctx.store, 'envByName')
+    try {
+      const response = await server.request(
+        '/v1/apps/example/envs/test/db/view?env=main',
+        {},
+        { platformPrincipal: principal },
+      )
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({ status: 'none' })
+      expect(lookup).toHaveBeenCalledWith('app-1', 'test')
+    } finally {
+      lookup.mockRestore()
+    }
   })
 
   it('rejects an unauthenticated call with the documented error body', async () => {

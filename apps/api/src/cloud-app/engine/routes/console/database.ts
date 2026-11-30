@@ -1,11 +1,8 @@
 /** Console API: the Database tab, overview with table counts, the row browser, the SQL console, restore. */
 import type { Hono } from 'hono'
-import { z } from 'zod'
 import { actorLabel } from '../../console-activity'
 import type { AppRow, EnvRow } from '../../db'
 import { quoteIdent, quoteLiteral, TABLES_QUERY } from '../../services/db'
-import { HttpError } from '../../errors'
-import { requireAppScope } from '../../platform-principal'
 import type { ConsoleKit } from './kit'
 
 /** Exact row counts of the given tables in one statement (the SQL guard refuses dynamic SQL, so it is built here). */
@@ -23,7 +20,7 @@ function cells(rows: unknown[][]): unknown[][] {
 }
 
 export function consoleDatabaseRoutes(api: Hono, k: ConsoleKit): void {
-  const { cp, raw, appOf, envOf, v1, json } = k
+  const { cp, appOf, envOf, v1 } = k
 
   // ---- database -------------------------------------------------------------------
 
@@ -37,7 +34,7 @@ export function consoleDatabaseRoutes(api: Hono, k: ConsoleKit): void {
     return names.map((name) => ({ schema: 'public', name, rows: byName.get(name) ?? 0 }))
   }
 
-  api.get('/apps/:id/database', async (c) => {
+  api.get('/apps/:id/envs/:env/db/view', async (c) => {
     const app = await appOf(c)
     const env = await envOf(c, app)
     if (!env.db_url) return c.json({ status: 'none' })
@@ -79,7 +76,7 @@ export function consoleDatabaseRoutes(api: Hono, k: ConsoleKit): void {
     })
   })
 
-  api.get('/apps/:id/database/rows/:table', async (c) => {
+  api.get('/apps/:id/envs/:env/db/rows/:table/view', async (c) => {
     const app = await appOf(c)
     const env = await envOf(c, app)
     const table = c.req.param('table')
@@ -110,57 +107,5 @@ export function consoleDatabaseRoutes(api: Hono, k: ConsoleKit): void {
       limit,
       offset,
     })
-  })
-
-  api.post('/apps/:id/sql', async (c) => {
-    const b = await json(
-      c,
-      z.object({ query: z.string().min(1), write: z.boolean().optional(), explain: z.boolean().optional() }),
-    )
-    requireAppScope(b.write ? 'write:apps' : 'read:apps')
-    const app = await appOf(c)
-    const env = await envOf(c, app)
-    const res = await cp<{
-      columns: string[]
-      rows: unknown[][]
-      row_count: number
-      elapsed_ms: number
-      truncated: boolean
-    }>('POST', `${v1(app, env)}/db/sql`, b)
-    return c.json({ ...res, rows: cells(res.rows) })
-  })
-
-  /**
-   * Downloads, streamed from the CLI's /v1 export (activity `db.export`, actor console): Tables →
-   * Export CSV (`?table=`), Connection → Download dump (`?format=sql`).
-   */
-  api.get('/apps/:id/database/export', async (c) => {
-    const app = await appOf(c)
-    const env = await envOf(c, app)
-    const q = new URLSearchParams()
-    for (const key of ['table', 'format']) {
-      const v = c.req.query(key)
-      if (v) q.set(key, v)
-    }
-    const res = await raw('GET', `${v1(app, env)}/db/export?${q}`)
-    if (!res.ok) {
-      const e =
-        ((await res.json().catch(() => ({}))) as { error?: { code?: string; message?: string; next?: string } })
-          .error ?? {}
-      throw new HttpError(res.status, e.code ?? 'error', e.message ?? res.statusText, e.next)
-    }
-    const headers: Record<string, string> = { 'cache-control': 'no-store' }
-    for (const h of ['content-type', 'content-disposition']) {
-      const v = res.headers.get(h)
-      if (v) headers[h] = v
-    }
-    return new Response(res.body, { headers })
-  })
-
-  api.post('/apps/:id/database/restore', async (c) => {
-    const app = await appOf(c)
-    const env = await envOf(c, app)
-    const b = await json(c, z.object({ snapshot: z.string().optional(), to: z.string().optional() }))
-    return c.json(await cp('POST', `${v1(app, env)}/db/restore`, b))
   })
 }

@@ -1,7 +1,7 @@
 /** Console API: App lifecycle, agent handoff, environments and runtime operations. */
 import type { Hono } from 'hono'
 import { z } from 'zod'
-import { environmentViews, summaryView } from '../../console-views'
+import { summaryView } from '../../console-views'
 import { handoffPrompt } from '../../console-prompt'
 import { fail } from '../../errors'
 import { deleteApp, purgeApp, restoreApp } from '../../lifecycle'
@@ -123,32 +123,6 @@ export function consoleAppRoutes(api: Hono, k: ConsoleKit): void {
       : {}
     const { url } = await createOpenTicket(ctx, app, env, b.next ?? c.req.query('next'), actorOf(viewer(c)))
     return c.json({ url })
-  })
-
-  // ---- environments --------------------------------------------------------
-
-  api.get('/apps/:id/environments', async (c) => c.json(await environmentViews(ctx, await appOf(c))))
-
-  api.post('/apps/:id/environments', async (c) => {
-    const app = await appOf(c)
-    const b = await json(
-      c,
-      z.object({ name: z.string(), from: z.string().nullable().optional(), withData: z.boolean().optional() }),
-    )
-    await cp('POST', `${v1(app)}/envs`, { name: b.name, from: b.from ?? 'main', with_data: b.withData ?? false })
-    const views = await environmentViews(ctx, (await store.appById(app.id))!)
-    return c.json(
-      views.find((e) => e.name === b.name),
-      201,
-    )
-  })
-
-  api.delete('/apps/:id/environments/:env', async (c) => {
-    const app = await appOf(c)
-    const env = await store.envByName(app.id, c.req.param('env'))
-    if (!env) throw fail('not_found_env', `no environment "${c.req.param('env')}"`)
-    await cp('DELETE', v1(app, env))
-    return c.body(null, 204)
   })
 
   // ---- env operations ------------------------------------------------------

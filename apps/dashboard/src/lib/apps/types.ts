@@ -218,7 +218,7 @@ export interface AppBackup {
   by: string
 }
 
-/** GET /apps/:id/database: connection (never the password), tables, migrations, backups. */
+/** GET /apps/:id/envs/:env/db/view: connection (never the password), tables, migrations, backups. */
 export interface AppDatabaseDetail {
   status: 'ready' | 'unknown' | 'none'
   engine?: string

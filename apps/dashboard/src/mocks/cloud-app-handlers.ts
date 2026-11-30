@@ -180,13 +180,30 @@ export function cloudAppHandlers() {
       deleted.delete(retained.app.name)
       return HttpResponse.json({ ...retained.app, environments: 1 })
     }),
+    http.get(`${base}/:app/envs/:env/db/view`, ({ params }) => {
+      const app = apps.get(String(params.app))
+      if (!app) return missing()
+      return HttpResponse.json(
+        app.database
+          ? {
+              ...app.database,
+              sizeBytes: 65_536,
+              tables: [],
+              migrations: [],
+              backups: [],
+              restoreWindowHours: 24,
+              errors: [],
+            }
+          : { status: 'none' },
+      )
+    }),
     http.get(`${base}/:app/:section`, ({ params }) => {
       const app = apps.get(String(params.app))
       if (!app) return missing()
       switch (params.section) {
         case 'view':
           return HttpResponse.json(app)
-        case 'environments':
+        case 'envs':
           return HttpResponse.json([
             {
               name: 'main',
@@ -199,20 +216,6 @@ export function cloudAppHandlers() {
           ])
         case 'auth':
           return HttpResponse.json({ status: app.auth, users: [], events: [] })
-        case 'database':
-          return HttpResponse.json(
-            app.database
-              ? {
-                  ...app.database,
-                  sizeBytes: 65_536,
-                  tables: [],
-                  migrations: [],
-                  backups: [],
-                  restoreWindowHours: 24,
-                  errors: [],
-                }
-              : { status: 'none' },
-          )
         case 'logs':
           return HttpResponse.json(
             app.status === 'live'

@@ -24,12 +24,8 @@ allow(app, 'GET', read, [
   '/auth',
   '/auth/email',
   '/context',
-  '/database',
-  '/database/export',
-  '/database/rows/:table',
   '/deployments/:n',
   '/deployments/:n/source',
-  '/environments',
   '/envs',
   '/handoff',
   '/logs',
@@ -43,10 +39,8 @@ allow(app, 'GET', read, [
 allow(app, 'POST', write, [
   '/actions',
   '/auth/email/test',
-  '/database/restore',
   '/domains',
   '/domains/:host/verify',
-  '/environments',
   '/envs',
   '/feedback',
   '/notes',
@@ -59,11 +53,9 @@ allow(app, 'POST', write, [
   '/sleep',
   '/uploads',
   '/uploads/:id/complete',
-  '/users/:uid/:op{sign-out|block|unblock}',
   '/variables/copy',
 ])
 allow(app, 'POST', read, ['/open-ticket'])
-allow(app, 'POST', byMode, ['/sql'])
 allow(app, 'PUT', write, [
   '/auth/email',
   '/auth/methods/:provider',
@@ -74,7 +66,6 @@ allow(app, 'PUT', write, [
 allow(app, 'DELETE', write, [
   '/auth/email',
   '/domains/:host',
-  '/environments/:env',
   '/notes/:id{[0-9]+}',
   '/secrets/:name{.+}',
   '/volumes/:name/files',
@@ -89,6 +80,8 @@ allow(env, 'GET', read, [
   '/auth/users/export',
   '/context',
   '/db',
+  '/db/view',
+  '/db/rows/:table/view',
   '/db/applied',
   '/db/export',
   '/db/migrations',

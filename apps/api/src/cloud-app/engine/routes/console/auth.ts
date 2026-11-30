@@ -148,17 +148,6 @@ export function consoleAuthRoutes(api: Hono, k: ConsoleKit): void {
       'content-disposition': `attachment; filename="${app.name}-${env.name}-users.csv"`,
     })
   })
-
-  api.post('/apps/:id/users/:uid/:op{sign-out|block|unblock}', async (c) => {
-    const app = await appOf(c)
-    const env = await envOf(c, app)
-    const uid = c.req.param('uid')
-    const op = c.req.param('op')
-    if (op === 'sign-out') await endUserAuth.signOutUser(ctx, app, env, uid)
-    else if (op === 'block') await endUserAuth.blockUser(ctx, app, env, uid)
-    else await endUserAuth.unblockUser(ctx, app, env, uid)
-    return c.json(await authView(app, env))
-  })
 }
 
 /** Apple's three values, stored as one secret; any left out keeps its saved value. */

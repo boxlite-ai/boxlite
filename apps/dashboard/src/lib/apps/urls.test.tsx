@@ -139,7 +139,7 @@ describe('cloud App URL availability', () => {
       if (request.url === '/v1/org-a/apps') data = [{ ...app, environments: 1 }]
       else if (request.url === '/v1/org-a/apps/deleted') data = []
       else if (request.url?.endsWith('/view')) data = app
-      else if (request.url?.endsWith('/environments'))
+      else if (request.url?.endsWith('/envs') && request.params?.view === 'dashboard')
         data = [
           { name: 'main', status: app.status, url: app.url, box: null, lastDeploy: app.lastDeploy, from: null },
         ] satisfies EnvironmentSummary[]
@@ -185,7 +185,7 @@ describe('cloud App URL availability', () => {
     expect(requests.map(({ method, url }) => `${method} ${url}`).sort()).toEqual([
       'get /v1/org-a/apps',
       'get /v1/org-a/apps/deleted',
-      'get /v1/org-a/apps/demo/environments',
+      'get /v1/org-a/apps/demo/envs',
       'get /v1/org-a/apps/demo/view',
     ])
   })
@@ -200,7 +200,7 @@ describe('cloud App URL availability', () => {
   it('keeps Domains management available without a primary URL or copy/open controls', async () => {
     render('/dashboard/apps/demo?tab=domains')
     await settled()
-    expect(host.textContent).toContain('URL unavailable')
+    expect(host.textContent).toContain('Available after the first deploy')
     expect([...host.querySelectorAll('button')].some((button) => button.textContent === 'Bind domain')).toBe(true)
     expect(host.querySelector('button[title="Copy URL"]')).toBeNull()
     expect([...host.querySelectorAll('button')].some((button) => button.textContent?.includes('Open app'))).toBe(false)

@@ -383,7 +383,7 @@ describeDatabase('Cloud App management routes with PostgreSQL', () => {
     const detail = await request('/v1/apps/route-app/view')
     expect(detail.status).toBe(200)
     expect(await detail.json()).toEqual(expect.objectContaining({ name: 'route-app' }))
-    const env = await request('/v1/apps/route-app/environments', 'POST', { name: 'staging' })
+    const env = await request('/v1/apps/route-app/envs', 'POST', { name: 'staging' })
     expect(env.status).toBe(201)
     const handoff = await request('/v1/apps/route-app/handoff?env=staging')
     expect(handoff.status).toBe(200)
@@ -611,7 +611,7 @@ describeDatabase('Cloud App management routes with PostgreSQL', () => {
       const created = await request('/v1/apps', 'POST', { name: 'preview-without-domain' })
       expect(created.status).toBe(201)
       expect(await created.json()).toMatchObject({ app: { url: null } })
-      const environment = await request('/v1/apps/preview-without-domain/environments', 'POST', { name: 'staging' })
+      const environment = await request('/v1/apps/preview-without-domain/envs', 'POST', { name: 'staging' })
       expect(environment.status).toBe(201)
       expect(await environment.json()).toMatchObject({ url: null })
       expect(origin).not.toHaveBeenCalled()
@@ -628,7 +628,7 @@ describeDatabase('Cloud App management routes with PostgreSQL', () => {
     const draft = (await store.envByName(unassigned.id, 'main'))!
     const url = 'https://already-assigned.apps.example.test'
     await store.updateEnv(main.id, { public_url: url })
-    expect((await request('/v1/apps/domain-assigned/environments', 'POST', { name: 'staging' })).status).toBe(201)
+    expect((await request('/v1/apps/domain-assigned/envs', 'POST', { name: 'staging' })).status).toBe(201)
     const allocate = jest.fn(async () => {
       throw new DomainCountLimitReachedError(1, 1)
     })
@@ -657,7 +657,7 @@ describeDatabase('Cloud App management routes with PostgreSQL', () => {
       const probe = await request(`/v1/apps/${unassigned.name}/envs/main/probe`)
       expect(probe.status).toBe(200)
       expect(await probe.json()).toMatchObject({ reason: 'not_deployed', url: null })
-      const environments = await request(`/v1/apps/${assigned.name}/environments`)
+      const environments = await request(`/v1/apps/${assigned.name}/envs?view=dashboard`)
       expect(environments.status).toBe(200)
       expect(await environments.json()).toEqual(
         expect.arrayContaining([
