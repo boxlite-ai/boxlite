@@ -24,6 +24,23 @@ cargo build -p boxlite-cli --release
 
 The release binary is at `./target/release/boxlite`.
 
+### Hosted App commands
+
+The handlers for `boxlite app` live in `src/cli/app`. After editing a handler,
+the App agent guide, or the command definitions, run these targets from the
+repository root.
+
+```sh
+make generate:app-engine
+make test:cli:app
+make cli
+```
+
+Generation updates the embedded module, shell completion data and
+[App command reference](../../reference/cli/app.md). The test target checks that
+the committed assets match the sources. Cargo includes the generated assets in
+the BoxLite binary. Running hosted App commands requires Node.js 20.18.1 or newer.
+
 ## Testing
 
 ### `make test` vs `make test:integration:cli`

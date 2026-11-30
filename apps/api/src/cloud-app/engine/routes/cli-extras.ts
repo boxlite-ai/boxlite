@@ -4,7 +4,6 @@ import type { SQLInputValue } from '../db'
 import { buildAgentContext, schedulesOf, variablesOf } from '../agent-context'
 import { ackFinding, unackFinding } from '../services/acks'
 import { newId, requireApp, type Vars } from '../auth'
-import { cliPackage } from '../cli-version'
 import type { Ctx } from '../ctx'
 import { now, type LogLine } from '../db'
 import { fail } from '../errors'
@@ -17,15 +16,12 @@ import { forward } from '../proxy/forward'
 import { body, envOf, intParam, type C } from './util'
 
 /**
- * Endpoints for the agent-facing CLI (contracts §4.1 "CLI extras"): discovery (context,
- * CLI version), diagnosis (probe, log search, deployment timeline), data (applied migrations,
+ * Endpoints for the agent-facing CLI (contracts §4.1 "CLI extras"): App context,
+ * diagnosis (probe, log search, deployment timeline), data (applied migrations,
  * reset) and runtime views (variables, schedules, volume files).
  */
 
 const MAX_LOG_LINES = 5000
-
-const latestCli = async (ctx: Ctx): Promise<string | null> =>
-  (await cliPackage(ctx.config.cliTgzPath).catch(() => null))?.version ?? null
 
 async function dbUrl(c: C, ctx: Ctx): Promise<string> {
   const env = await envOf(ctx, c)
@@ -33,7 +29,7 @@ async function dbUrl(c: C, ctx: Ctx): Promise<string> {
     throw fail(
       'not_found',
       `env "${env.name}" has no database`,
-      'add [database] to boxlite.toml and run `boxlite-app apply --yes`',
+      'add [database] to boxlite.toml and run `boxlite app apply --yes`',
     )
   return env.db_url
 }
@@ -60,26 +56,10 @@ async function stepTimes(
 }
 
 export function mountCliExtras(app: Hono, ctx: Ctx): void {
-  app.get('/cli/version', async (c) => {
-    const pkg = await cliPackage(ctx.config.cliTgzPath).catch(() => null)
-    if (!pkg)
-      return c.json(
-        {
-          error: {
-            code: 'not_found',
-            message: 'this control plane has no CLI package',
-            next: 'publish the CLI artifact and configure CLOUD_APP_CLI_TGZ_PATH',
-          },
-        },
-        404,
-      )
-    return c.json({ ...pkg, url: `${ctx.config.artifactUrl}/boxlite-app.tgz` })
-  })
-
   const r = new Hono<{ Variables: Vars }>()
   r.use('*', requireApp(ctx.store))
 
-  /** boxlite-app feedback "<message>": the agent reports something the platform got wrong, then carries on. */
+  /** boxlite app feedback "<message>": the agent reports something the platform got wrong, then carries on. */
   r.post('/feedback', async (c) => {
     const b = await body(
       c,
@@ -97,21 +77,19 @@ export function mountCliExtras(app: Hono, ctx: Ctx): void {
     )
   })
 
-  r.get('/envs/:env/context', async (c) =>
-    c.json(await buildAgentContext(ctx, c.get('app'), await envOf(ctx, c), await latestCli(ctx))),
-  )
+  r.get('/envs/:env/context', async (c) => c.json(await buildAgentContext(ctx, c.get('app'), await envOf(ctx, c))))
   r.post('/envs/:env/findings/:id/ack', async (c) => {
     const app = c.get('app')
     const env = await envOf(ctx, c)
     const b = await body(c, z.object({ reason: z.string().max(1000) }))
-    const current = await buildAgentContext(ctx, app, env, await latestCli(ctx))
+    const current = await buildAgentContext(ctx, app, env)
     return c.json(await ackFinding(ctx, app, env, current, c.req.param('id'), b.reason, c.get('actor')))
   })
   r.delete('/envs/:env/findings/:id/ack', async (c) =>
     c.json(await unackFinding(ctx, c.get('app'), await envOf(ctx, c), c.req.param('id'), c.get('actor'))),
   )
   // The app-level context is the main env's: one AgentContext shape, rendered as markdown by the
-  // CLI only (`boxlite-app app context`). Its old markdown renderer here still described path prefixes.
+  // CLI only (`boxlite app context`). Its old markdown renderer here still described path prefixes.
   r.get('/context', async (c) => {
     const a = c.get('app')
     const main = await ctx.store.envByName(a.id, 'main')
@@ -119,9 +97,9 @@ export function mountCliExtras(app: Hono, ctx: Ctx): void {
       throw fail(
         'not_found_env',
         `app "${a.name}" has no main environment`,
-        '`boxlite-app app status` lists the environments',
+        '`boxlite app status` lists the environments',
       )
-    return c.json(await buildAgentContext(ctx, a, main, await latestCli(ctx)))
+    return c.json(await buildAgentContext(ctx, a, main))
   })
 
   /** GET the health path (or `?path=`) through the same proxy path visitors use; wakes a sleeping Box. */
@@ -227,8 +205,7 @@ export function mountCliExtras(app: Hono, ctx: Ctx): void {
     const env = await envOf(ctx, c)
     const n = intParam(c.req.param('n'), 'deployment number')
     const d = await ctx.store.deployment(env.id, n)
-    if (!d)
-      throw fail('not_found', `no deployment #${n} in env "${env.name}"`, '`boxlite-app app deployments` lists them')
+    if (!d) throw fail('not_found', `no deployment #${n} in env "${env.name}"`, '`boxlite app deployments` lists them')
     const times = await stepTimes(ctx, env.id, n)
     const steps = d.steps.map((s) => ({
       ...s,
@@ -261,7 +238,7 @@ export function mountCliExtras(app: Hono, ctx: Ctx): void {
       throw fail(
         'forbidden',
         'db reset is not available on main',
-        'on main use `boxlite-app app db restore --to <iso8601> --yes`',
+        'on main use `boxlite app db restore --to <iso8601> --yes`',
       )
     const url = await dbUrl(c, ctx)
     const tables = await ctx.appdb.query(url, [TABLES_QUERY], { write: false })
@@ -310,7 +287,7 @@ export function mountCliExtras(app: Hono, ctx: Ctx): void {
       throw fail(
         'not_found',
         `nothing is deployed in ${env.name} yet, so its volumes are not mounted`,
-        '`boxlite-app deploy` first',
+        '`boxlite app deploy` first',
       )
     try {
       await ctx.resources.ensureRunning(env.id, () => undefined)
@@ -318,7 +295,7 @@ export function mountCliExtras(app: Hono, ctx: Ctx): void {
       throw fail(
         'unavailable',
         `the Box of ${env.name} is not answering: ${(err as Error).message}`,
-        'rerun in 30 s; `boxlite-app doctor` checks the Box',
+        'rerun in 30 s; `boxlite app doctor` checks the Box',
       )
     }
     return { env, ...target, boxUrl: env.box_url, controlSecret: env.control_secret }
@@ -345,7 +322,7 @@ export function mountCliExtras(app: Hono, ctx: Ctx): void {
       throw fail(
         'invalid_request',
         'give a file path inside the volume',
-        `\`boxlite-app app volume cp <file> ${volume.name}:/<name>\``,
+        `\`boxlite app volume cp <file> ${volume.name}:/<name>\``,
       )
     const declared = Number(c.req.header('content-length') ?? 0)
     if (declared > VOLUME_FILE_MAX)
@@ -372,7 +349,7 @@ export function mountCliExtras(app: Hono, ctx: Ctx): void {
       throw fail(
         'invalid_request',
         `refusing to delete the volume ${volume.name} itself`,
-        `name what is inside it: \`boxlite-app app volume ls ${volume.name}\``,
+        `name what is inside it: \`boxlite app volume ls ${volume.name}\``,
       )
     const out = await removeVolume(target, c.req.query('recursive') === '1', ctx.tunnelHeaders)
     await ctx.store.recordActivity(c.get('app').id, env.name, c.get('actor'), 'volume.delete', {

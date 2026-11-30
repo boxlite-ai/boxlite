@@ -77,7 +77,7 @@ automatic registration. Ordinary access by existing accounts does not run a new 
 ### Deploy the example App
 
 The local API serves App management requests and polls the deployment queue. Starting the API
-builds the CLI and Linux Supervisor artifacts. The host CLI uses `http://localhost:3001`, and the
+builds the Linux Supervisor artifacts. The host CLI uses `http://localhost:3001`, and the
 Supervisor inside the Box uses `http://host.boxlite.internal:3001` to download its binary and
 source snapshot and report deployment status. The API saves its generated App signing credentials
 in `.apps-local/cloud-app-credentials.json` across restarts.
@@ -99,22 +99,24 @@ request that Box calls `GET /api/version` on the `backend` environment through t
    `{"appHostingPermissions":["read:apps","write:apps"]}`. The example uses one
    platform domain slot for the API alias.
 2. In the Dashboard, create the `local-hello` App and an organization key with
-   `read:apps` and `write:apps`. Export that key as `BOXLITE_API_KEY` and set
-   `BOXLITE_API_URL=http://localhost:3001/api/v1/<organization-id>`.
-3. From the repository root, create the backend environment once:
+   `read:apps` and `write:apps`. Set the shell variable `LOCAL_APP_KEY` to that key.
+3. From the repository root, build the CLI, sign in to the local API and create
+   the backend environment once:
 
    ```sh
-   cli="$PWD/apps/cloud-app-cli/dist/boxlite-app.cjs"
-   node "$cli" --app local-hello app env create backend
+   make cli
+   cli="$PWD/target/debug/boxlite"
+   printf '%s\n' "$LOCAL_APP_KEY" | "$cli" --context local auth login --url http://localhost:3001/api --api-key-stdin
+   "$cli" --context local app --app local-hello env create backend
    ```
 
 4. In Dashboard → Domains, claim `local-hello-api`. Bind it to the backend environment
    and deploy each component from its own source directory:
 
    ```sh
-   node "$cli" --app local-hello --env backend app domains add local-hello-api.app.localhost
-   (cd apps/infra-local/examples/hello/backend && node "$cli" --app local-hello --env backend deploy)
-   (cd apps/infra-local/examples/hello/frontend && node "$cli" --app local-hello --env main deploy)
+   "$cli" --context local app --app local-hello --env backend domains add local-hello-api.app.localhost
+   (cd apps/infra-local/examples/hello/backend && "$cli" --context local app --app local-hello --env backend deploy)
+   (cd apps/infra-local/examples/hello/frontend && "$cli" --context local app --app local-hello --env main deploy)
    ```
 
 5. Open `http://local-hello-api.app.localhost:4000/api/version` to see `{"version":"v3"}`.

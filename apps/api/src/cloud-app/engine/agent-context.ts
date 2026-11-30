@@ -194,13 +194,7 @@ async function recentErrors(ctx: Ctx, env: EnvRow, at: number): Promise<AgentCon
 }
 
 /** `GET /v1/apps/{app}/envs/{env}/context`: one round trip with everything an agent needs. */
-export async function buildAgentContext(
-  ctx: Ctx,
-  app: AppRow,
-  env: EnvRow,
-  latestCli: string | null,
-  at = new Date(),
-): Promise<AgentContext> {
+export async function buildAgentContext(ctx: Ctx, app: AppRow, env: EnvRow, at = new Date()): Promise<AgentContext> {
   const spec = await ctx.resources.currentSpec(env)
   // Live, so a service that started crashing after go-live is in the context (and its next actions).
   const { box: boxState, services: reported, usage } = await ctx.resources.liveServices(env)
@@ -253,7 +247,6 @@ export async function buildAgentContext(
     notes: await listNotes(ctx, app, { limit: 20 }),
     // The build that produced what is live: the release's deploy, which may be older than a later apply.
     build_warnings: liveBuild ? await deploymentBuildWarnings(ctx, env, liveBuild) : [],
-    cli: { latest_version: latestCli },
   }
   return { ...base, ...(await applyAcks(ctx, env, contextFindings(base))) }
 }

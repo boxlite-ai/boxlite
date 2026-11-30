@@ -94,7 +94,7 @@ export function envRoutes(ctx: Ctx) {
       throw fail(
         'not_found',
         v ? `no spec version ${v}` : 'no spec yet',
-        'run `boxlite-app apply --yes` or `boxlite-app deploy` first',
+        'run `boxlite app apply --yes` or `boxlite app deploy` first',
       )
     return c.json(env.public_url ? spec : { ...spec, assigned: { ...spec.assigned, app_url: null } })
   })

@@ -91,7 +91,6 @@ export class CloudAppService implements OnModuleInit {
         oauth: settings.oauth,
         domainsEnabled: true,
         svBinDir: this.artifactDirectory,
-        cliTgzPath: join(this.artifactDirectory, 'boxlite-app.tgz'),
         agentMdPath: join(this.artifactDirectory, 'agent.md'),
         promptTemplatePath: join(this.artifactDirectory, 'prompt-template.md'),
       },

@@ -53,11 +53,10 @@ export class CloudAppInternalController {
     await this.engineRequest(request, response, organizationId)
   }
 
-  @Get(['artifacts/:version/:file', 'sv/bin/:file', 'cli/:file'])
+  @Get(['artifacts/:version/:file', 'sv/bin/:file'])
   async artifact(@Param('file') file: string, @Res() response: Response, @Param('version') version?: string) {
     if (
       ![
-        'boxlite-app.tgz',
         'agent.md',
         'prompt-template.md',
         'supervisor-linux-amd64',

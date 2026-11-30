@@ -146,7 +146,7 @@ export async function createTestSession(
     throw fail(
       'conflict',
       `sign-in is not enabled for ${app.name}/${env.name}`,
-      'add [auth] to boxlite.toml, then `boxlite-app apply --yes`',
+      'add [auth] to boxlite.toml, then `boxlite app apply --yes`',
     )
   const normal = email.trim().toLowerCase()
   const user = await upsertUser(ctx, app, env, 'test', {
@@ -159,7 +159,7 @@ export async function createTestSession(
     throw fail(
       'forbidden',
       `${normal} is blocked in ${env.name}`,
-      'unblock it with `boxlite-app app auth users unblock <email>`',
+      'unblock it with `boxlite app auth users unblock <email>`',
     )
   const { token, expiresAt } = await createSession(ctx, user, 'test', TEST_SESSION_TTL_S, role)
   await mirrorUser(ctx, env.id, user)

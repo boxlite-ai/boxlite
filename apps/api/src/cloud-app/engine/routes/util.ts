@@ -15,7 +15,7 @@ export async function envOf(ctx: Ctx, c: C): Promise<EnvRow> {
     throw fail(
       'not_found_env',
       `no environment "${name}" in app "${c.get('app').name}"`,
-      '`boxlite-app app status` lists the environments',
+      '`boxlite app status` lists the environments',
     )
   return env
 }
@@ -99,7 +99,7 @@ function manifestAsToml(obj: Record<string, unknown>): { toml: string; errors: C
 /**
  * `manifest` in plan/apply/deploy bodies is either the boxlite.toml text or an already-resolved
  * Manifest object for that env. Both go through the shared parser for this env, so a manifest
- * `boxlite-app check` rejects is rejected here too, whichever form it arrives in.
+ * `boxlite app check` rejects is rejected here too, whichever form it arrives in.
  */
 export function readManifest(
   input: unknown,

@@ -242,10 +242,9 @@ for the target environment.
 
 Organization keys carry `read:apps`, `write:apps` and `delete:apps` permissions.
 `--app` and `.boxlite/link.json` select the resource. The API enforces the
-caller's permissions. Existing organization-key scripts can use `boxlite app
-login --stdin`, `boxlite app whoami --json` and `boxlite app logout` with the
-same App credential store as `boxlite-app`. Follow the login method's matching
-logout command. See the [full App command reference](../../../apps/cloud-app-cli/docs/cli-reference.md).
+caller's permissions. Use `boxlite app whoami --json` to inspect the selected
+organization, App and environment. Use `boxlite auth logout` to sign out of
+the platform context. See the [full App command reference](app.md).
 
 ### `boxlite context`
 

@@ -14,7 +14,7 @@ function allow(prefix: string, method: string, scopes: readonly Permission[], pa
   for (const path of paths) routes.add(method, prefix + path, scopes)
 }
 
-allow('', 'GET', read, ['/apps', '/apps/deleted', '/cli/version'])
+allow('', 'GET', read, ['/apps', '/apps/deleted'])
 allow('', 'POST', write, ['/apps', '/apps/deleted/:name/restore'])
 allow('', 'DELETE', remove, [app, '/apps/deleted/:name'])
 

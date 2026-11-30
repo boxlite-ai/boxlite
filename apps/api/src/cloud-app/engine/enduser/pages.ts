@@ -15,7 +15,7 @@ export const wantsHtml = (method: string, headers: Headers) =>
 
 export function unauthenticated(): Response {
   const next =
-    'send users to /.boxlite/auth/login?next=<path>; agents verify a protected path with `boxlite-app app curl <path> --as <email>`'
+    'send users to /.boxlite/auth/login?next=<path>; agents verify a protected path with `boxlite app curl <path> --as <email>`'
   return new Response(JSON.stringify({ error: { code: 'unauthenticated', message: 'sign in required', next } }), {
     status: 401,
     headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },

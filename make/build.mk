@@ -105,18 +105,13 @@ skillbox-image:
 	@docker build $(if $(APT_SOURCE),--build-arg APT_SOURCE=$(APT_SOURCE)) -t boxlite-skillbox:latest src/boxlite/resources/images/skillbox/
 	@echo "✅ SkillBox image built: boxlite-skillbox:latest"
 
-PHONY_TARGETS += build\:apps\:cloud-app-cli build\:apps\:cloud-app-supervisor build\:apps\:cloud-app-artifacts generate\:app-engine
+PHONY_TARGETS += build\:apps\:cloud-app-supervisor build\:apps\:cloud-app-artifacts generate\:app-engine
 
-apps/cloud-app-cli/node_modules/.package-lock.json: apps/cloud-app-cli/package-lock.json apps/cloud-app-cli/package.json
-	@cd apps/cloud-app-cli && npm ci
+src/cli/app/node_modules/.package-lock.json: src/cli/app/package-lock.json src/cli/app/package.json
+	@cd src/cli/app && npm ci
 
-build\:apps\:cloud-app-cli: apps/cloud-app-cli/node_modules/.package-lock.json
-	@cd apps/cloud-app-cli && npm run build
-	@node apps/cloud-app-cli/scripts/package.mjs
-
-generate\:app-engine:
-	@$(MAKE) build:apps:cloud-app-cli
-	@node apps/cloud-app-cli/scripts/embed.mjs
+generate\:app-engine: src/cli/app/node_modules/.package-lock.json
+	@cd src/cli/app && BOXLITE_CLI_VERSION=dev npm run build && node scripts/embed.mjs
 
 build\:apps\:cloud-app-supervisor:
 	@$(MAKE) -C apps/cloud-app-supervisor build
@@ -124,5 +119,5 @@ build\:apps\:cloud-app-supervisor:
 	@cp apps/cloud-app-supervisor/bin/supervisor-linux-* apps/dist/apps/cloud-app-artifacts/
 
 build\:apps\:cloud-app-artifacts:
-	@$(MAKE) build:apps:cloud-app-cli
 	@$(MAKE) build:apps:cloud-app-supervisor
+	@cp apps/api/src/cloud-app/agent/*.md apps/dist/apps/cloud-app-artifacts/

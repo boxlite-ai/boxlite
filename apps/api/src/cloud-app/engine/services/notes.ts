@@ -18,7 +18,7 @@ export async function addNote(ctx: Ctx, app: AppRow, text: string, actor: string
     throw fail(
       'invalid_request',
       'the note is empty',
-      'write the fact or decision the next session needs, e.g. `boxlite-app app remember "the owner wants prices in CNY with no decimals"`',
+      'write the fact or decision the next session needs, e.g. `boxlite app remember "the owner wants prices in CNY with no decimals"`',
     )
   if (t.length > MAX_NOTE_CHARS)
     throw fail(
@@ -31,7 +31,7 @@ export async function addNote(ctx: Ctx, app: AppRow, text: string, actor: string
     throw fail(
       'invalid_request',
       `the note contains ${secret}; notes are plain text that every session reads`,
-      'store the value as a secret (`boxlite-app app secrets set <name>`) and note only its name',
+      'store the value as a secret (`boxlite app secrets set <name>`) and note only its name',
     )
   const count =
     (await ctx.store.get<{ n: number }>('SELECT COUNT(*) AS n FROM app_notes WHERE app_id = ?', app.id))?.n ?? 0
@@ -39,7 +39,7 @@ export async function addNote(ctx: Ctx, app: AppRow, text: string, actor: string
     throw fail(
       'conflict',
       `this App already has ${MAX_NOTES} notes`,
-      'forget the ones that no longer hold: `boxlite-app app recall`, then `boxlite-app app forget <id>`',
+      'forget the ones that no longer hold: `boxlite app recall`, then `boxlite app forget <id>`',
     )
   const r = await ctx.store.run(
     'INSERT INTO app_notes (app_id, text, by, created_at) VALUES (?, ?, ?, ?)',
@@ -69,7 +69,7 @@ export async function listNotes(
 
 export async function forgetNote(ctx: Ctx, app: AppRow, id: number, actor: string): Promise<{ forgotten: number }> {
   if (!Number((await ctx.store.run('DELETE FROM app_notes WHERE app_id = ? AND id = ?', app.id, id)).changes)) {
-    throw fail('not_found', `no note ${id} on this App`, '`boxlite-app app recall` lists them with their ids')
+    throw fail('not_found', `no note ${id} on this App`, '`boxlite app recall` lists them with their ids')
   }
   await ctx.store.recordActivity(app.id, null, actor, 'note.forget', { id })
   return { forgotten: id }

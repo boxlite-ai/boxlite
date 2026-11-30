@@ -36,7 +36,7 @@ export function legacyRedirect(ctx: Ctx) {
           error: {
             code: 'not_found',
             message: `nothing at ${url.pathname} on the API origin`,
-            next: 'apps live at their own URL; `boxlite-app app status` shows it',
+            next: 'apps live at their own URL; `boxlite app status` shows it',
           },
         },
         404,

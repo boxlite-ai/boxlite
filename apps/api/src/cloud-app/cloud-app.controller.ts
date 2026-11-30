@@ -1,4 +1,4 @@
-import { All, Controller, Get, Param, Req, Res, UseGuards } from '@nestjs/common'
+import { All, Controller, Param, Req, Res, UseGuards } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
 import type { Request, Response } from 'express'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
@@ -22,15 +22,5 @@ export class CloudAppController {
     const principal = this.apps.principal(request.user as OrganizationAuthContext, request.method, path)
     const incoming = cloudAppRequest(request, `http://platform.local/v1${path}${original.search}`)
     await sendCloudAppResponse(await this.apps.management(incoming, principal), response)
-  }
-
-  @Get('cli/version')
-  async cliVersion(@Req() request: Request, @Res() response: Response) {
-    const auth = request.user as OrganizationAuthContext
-    const principal = this.apps.principal(auth, 'GET', '/cli/version')
-    await sendCloudAppResponse(
-      await this.apps.management(cloudAppRequest(request, 'http://platform.local/cli/version'), principal),
-      response,
-    )
   }
 }

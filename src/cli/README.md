@@ -46,7 +46,8 @@ on PATH.
 ```sh
 boxlite auth login
 boxlite app list
-boxlite app init --app shop --env staging
+boxlite app create shop
+boxlite app init --app shop
 boxlite app check
 boxlite app deploy -m "Publish storefront"
 boxlite app logs --follow
@@ -55,7 +56,7 @@ boxlite app logs --follow
 In CI, pass an organization key to `boxlite auth login --api-key-stdin` on
 stdin. Use `boxlite --context NAME app …` to select a platform login.
 `boxlite app auth` manages sign-in providers and visitors of the hosted site.
-See the [App command reference](../../apps/cloud-app-cli/docs/cli-reference.md).
+See the [App command reference](../../docs/reference/cli/app.md).
 
 ## GitHub CI connect (in development)
 

@@ -80,8 +80,8 @@ The CLI stores credentials by organization API URL. Login verifies the organizat
 of an App; project operations select an App explicitly or through the project link. A credential can
 operate on multiple Apps in its organization. Management and application ingress reject credentials
 from another organization, and application forwarding removes recognized platform credentials.
-Agent prompts contain the organization API URL, CLI package URL and App name; users supply their
-organization key through the existing login workflow.
+Agent prompts include the organization API URL, App name and environment. Users sign in with
+`boxlite auth login` and link the project with `boxlite app init`.
 
 Validation covers unchanged API-key table columns, permission defaults and explicit restrictions,
 same-organization multi-App access, cross-organization rejection, credential-free App creation and

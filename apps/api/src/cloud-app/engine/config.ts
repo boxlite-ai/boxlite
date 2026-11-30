@@ -11,7 +11,6 @@ export interface Config {
   autoStopSeconds: number
   domainsEnabled: boolean
   agentMdPath: string
-  cliTgzPath: string
   svBinDir: string
   promptTemplatePath?: string
   chromiumPath?: string

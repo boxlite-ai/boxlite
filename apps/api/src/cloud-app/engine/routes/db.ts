@@ -20,7 +20,7 @@ function dbUrl(env: EnvRow): string {
     throw fail(
       'not_found',
       `env "${env.name}" has no database`,
-      'add [database] to boxlite.toml and run `boxlite-app apply --yes`',
+      'add [database] to boxlite.toml and run `boxlite app apply --yes`',
     )
   return env.db_url
 }
@@ -45,7 +45,7 @@ async function publicTables(appdb: AppDatabase, url: string, table?: string): Pr
       `no table public.${table}`,
       names.length
         ? `tables: ${names.join(', ')}`
-        : 'this database has no tables yet: add a migration (`boxlite-app app db migration new <name>`)',
+        : 'this database has no tables yet: add a migration (`boxlite app db migration new <name>`)',
     )
   }
   return names
@@ -187,7 +187,7 @@ export function dbRoutes(ctx: Ctx) {
         throw fail(
           'forbidden',
           `schema changes (DDL: ${kw}) are not allowed on main through SQL`,
-          'add a file under migrations/ (`boxlite-app app db migration new <name>`), then `boxlite-app apply --yes`',
+          'add a file under migrations/ (`boxlite app db migration new <name>`), then `boxlite app apply --yes`',
         )
       }
       if (!b.write)
@@ -205,7 +205,7 @@ export function dbRoutes(ctx: Ctx) {
       throw fail(
         'write_requires_flag',
         `${kw} changes data, and queries run read-only unless you ask to write`,
-        `rerun the same SQL with --write: \`boxlite-app app sql --write "…"\` (the console asks for confirmation instead)`,
+        `rerun the same SQL with --write: \`boxlite app sql --write "…"\` (the console asks for confirmation instead)`,
         { statements: writes.map((s) => s.keyword) },
       )
     }
@@ -237,7 +237,7 @@ export function dbRoutes(ctx: Ctx) {
       throw fail(
         'invalid_request',
         'a CSV export is one table: pass `table`',
-        '`boxlite-app app db export --table <table>`, or `--format sql` for the whole database',
+        '`boxlite app db export --table <table>`, or `--format sql` for the whole database',
       )
     const t = transfers(appdb)
     await publicTables(appdb, url, table)
@@ -270,7 +270,7 @@ export function dbRoutes(ctx: Ctx) {
       throw fail(
         'invalid_request',
         'pass `table`: the table the rows go into',
-        '`boxlite-app app db import <file.csv> --table <table> --yes`',
+        '`boxlite app db import <file.csv> --table <table> --yes`',
       )
     if (!c.req.raw.body) throw fail('invalid_request', 'the request body must be the CSV')
     const t = transfers(appdb)

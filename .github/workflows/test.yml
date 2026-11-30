@@ -287,7 +287,9 @@ jobs:
               - 'make/dev.mk'
               - 'apps/api/**/!(*.md)'
               - 'apps/shared/**/!(*.md)'
-              - 'apps/cloud-app-cli/**'
+              - 'src/cli/app/**'
+              - 'apps/api/src/cloud-app/agent/**'
+              - 'docs/reference/cli/app.md'
               - 'apps/libs/cloud-app-shared/**'
               - 'src/cli/assets/**'
               - 'apps/libs/ci-listener/**/!(*.md)'
@@ -997,7 +999,7 @@ jobs:
         run: "yarn nx run api:test --coverage --skip-nx-cache"
       - name: Test Cloud App commands and verify the embedded engine
         working-directory: .
-        run: make test:apps:cloud-app-cli
+        run: make test:cli:app
       - name: Run shared and standalone CI Listener tests
         working-directory: .
         run: make coverage:ci-listener coverage:github-ci-runner

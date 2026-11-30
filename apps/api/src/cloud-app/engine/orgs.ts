@@ -66,11 +66,7 @@ export async function setAppSecret(
 export async function deleteAppSecret(ctx: Pick<Ctx, 'store'>, app: AppRow, raw: string, actor: string): Promise<void> {
   const name = appSecretName(raw)
   if (!(await ctx.store.run('DELETE FROM app_secrets WHERE app_id = ? AND name = ?', app.id, name)).changes) {
-    throw fail(
-      'not_found',
-      `no App secret ${APP_SECRET_SCOPE}${name}`,
-      '`boxlite-app app secrets list` shows the names',
-    )
+    throw fail('not_found', `no App secret ${APP_SECRET_SCOPE}${name}`, '`boxlite app secrets list` shows the names')
   }
   await ctx.store.recordActivity(app.id, null, actor, 'secret.delete', { name: APP_SECRET_SCOPE + name })
 }

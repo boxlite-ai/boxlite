@@ -220,11 +220,10 @@ and permanent deletion of the entire App require `delete:apps`.
 | `GET` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes` | List the environment's volume declarations. |
 | `GET`, `PUT`, `DELETE` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes/{name}/files` | List or stream a mounted path with `read:apps`. Upload and delete require `write:apps`. |
 | `GET` / WebSocket | `/v1/{organizationId}/apps/{app}/envs/{env}/db/connect` | PostgreSQL proxy; read-only unless `write=1` and the principal holds write permission. |
-| `GET` | `/v1/{organizationId}/cli/version` | Version and download URL of the packaged CLI. |
 | HTTP / WebSocket | `/internal/apps/ingress/{environmentId}/...` | Proxy-authenticated App ingress. Validates the preview or bound hostname, then applies App access and end-user authentication. |
 | HTTP | `/internal/apps/sv/v1/...` | Environment-token-authenticated Supervisor callbacks and release data. |
 | HTTP | `/internal/apps/auth/...` | Organization-aware App OAuth flow; independent of the dashboard's OIDC session. |
-| `GET` | `/internal/apps/artifacts/{version}/{file}` | Public CLI, Agent instructions and Supervisor binaries bundled with the API image. |
+| `GET` | `/internal/apps/artifacts/{version}/{file}` | Agent instructions and Supervisor binaries bundled with the API image. |
 
 An early purge closes the restore window before resource cleanup starts. If cleanup
 fails partway through, retry the same request or let the App worker retry on its
@@ -263,8 +262,8 @@ sequenceDiagram
     SV->>SV: Verify control credential and access mounted path
 ```
 
-A bare `boxlite-app app volume ls` reads the App spec without contacting the Box.
-Use `boxlite-app app volume ls uploads:/avatars` to list a directory on the mount.
+A bare `boxlite app volume ls` reads the App spec without contacting the Box.
+Use `boxlite app volume ls uploads:/avatars` to list a directory on the mount.
 
 API replicas only enqueue publications. A separate worker uses renewable Redis environment locks
 and persisted PostgreSQL state. Interrupted publications become failed when the next worker recovers

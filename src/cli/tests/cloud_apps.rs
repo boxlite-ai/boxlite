@@ -10,6 +10,22 @@ fn cli() -> Command {
 }
 
 #[test]
+fn cloud_app_reports_the_installed_boxlite_version() {
+    let version = env!("CARGO_PKG_VERSION");
+    cli()
+        .arg("--version")
+        .assert()
+        .success()
+        .stdout(format!("boxlite {version}\n"));
+    cli()
+        .env("BOXLITE_CLI_VERSION", "0.0.0")
+        .args(["app", "--version"])
+        .assert()
+        .success()
+        .stdout(format!("{version}\n"));
+}
+
+#[test]
 fn cloud_app_help_and_reference_work_without_a_context() {
     let dir = tempdir().unwrap();
     for (args, expected) in [

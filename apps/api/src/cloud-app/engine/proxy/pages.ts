@@ -88,7 +88,7 @@ export function notRunningPage(
     {
       code: 'unavailable',
       message: `${labelOf(app, env)} is not running (${reason === 'wake_failed' ? 'it could not be woken' : 'its Box is gone'})`,
-      next: 'retry in a minute; `boxlite-app app status` and `boxlite-app app logs --source system --since 10m` say why',
+      next: 'retry in a minute; `boxlite app status` and `boxlite app logs --source system --since 10m` say why',
     },
     { 'retry-after': '60' },
   )
@@ -110,7 +110,7 @@ export function notDeployedPage(ctx: Ctx, app: AppRow, env: EnvRow, headers: Hea
     {
       code: 'not_deployed',
       message: `${labelOf(app, env)} has no live deployment`,
-      next: 'deploy it: `boxlite-app deploy`',
+      next: 'deploy it: `boxlite app deploy`',
     },
   )
 }
@@ -132,7 +132,7 @@ export function timeoutPage(ctx: Ctx, app: AppRow, env: EnvRow, seconds: number,
     {
       code: 'timeout',
       message: `${labelOf(app, env)} did not start its response within ${seconds} s`,
-      next: 'find the slow handler: `boxlite-app app logs --level warn --since 10m`',
+      next: 'find the slow handler: `boxlite app logs --level warn --since 10m`',
     },
   )
 }
@@ -154,7 +154,7 @@ export function badGatewayPage(ctx: Ctx, app: AppRow, env: EnvRow, detail: strin
     {
       code: 'bad_gateway',
       message: `${labelOf(app, env)} did not accept the request: ${detail}`,
-      next: 'see why: `boxlite-app app logs --level error --since 10m` and `boxlite-app app services`',
+      next: 'see why: `boxlite app logs --level error --since 10m` and `boxlite app services`',
     },
   )
 }

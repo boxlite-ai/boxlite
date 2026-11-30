@@ -32,7 +32,7 @@ pub(crate) fn set_target_prefix(command: &mut Command, global: &GlobalFlags) {
 /// Replace the CLI process so Node owns its terminal, signals and exit status.
 pub fn exec(mut command: Command, argv: &[OsString]) -> Result<i32> {
     let mut script = tempfile::Builder::new()
-        .prefix("boxlite-app-")
+        .prefix("boxlite-hosted-")
         .suffix(".cjs")
         .tempfile()
         .context("create temporary App command engine")?;

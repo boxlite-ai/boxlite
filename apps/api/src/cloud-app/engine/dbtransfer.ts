@@ -1,10 +1,10 @@
 /**
- * Bulk transfer for `boxlite-app app db export|import` and the console's downloads. Each runs on
+ * Bulk transfer for `boxlite app db export|import` and the console's downloads. Each runs on
  * its own connection (not the query pools: a transfer can take minutes) in one transaction:
  *  - CSV export: `COPY public.t TO STDOUT (FORMAT csv, HEADER)` as the reader, READ ONLY.
  *  - SQL export: schema and data of the public schema as plain SQL (no pg_dump in the CP Box),
  *    read in one REPEATABLE READ snapshot as the reader. Restores with psql into an empty
- *    database (through `boxlite-app app db proxy --write` on a non-main env).
+ *    database (through `boxlite app db proxy --write` on a non-main env).
  *  - CSV import: `COPY public.t (cols) FROM STDIN (FORMAT csv, HEADER MATCH)` as the owner; the
  *    header names the columns, all rows land or none do.
  */

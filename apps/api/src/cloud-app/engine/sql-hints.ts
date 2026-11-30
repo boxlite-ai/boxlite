@@ -15,13 +15,13 @@ export interface PgErrorFields {
 const quoted = (message: string | undefined) => message?.match(/"([^"]+)"/)?.[1]
 
 export function sqlErrorNext(e: PgErrorFields): string | undefined {
-  const schema = '`boxlite-app app db schema`'
+  const schema = '`boxlite app db schema`'
   switch (e.code) {
     case '25006': // read_only_sql_transaction: the guard misses functions that write and writable CTEs
       return 'this statement writes; rerun it with --write'
     case '42P01': {
       const table = quoted(e.message)
-      return `${table ? `there is no table ${table}` : 'that table does not exist'}: ${schema} lists the tables; a new table comes from a migration (\`boxlite-app app db migration new <name>\`, then \`boxlite-app deploy\`)`
+      return `${table ? `there is no table ${table}` : 'that table does not exist'}: ${schema} lists the tables; a new table comes from a migration (\`boxlite app db migration new <name>\`, then \`boxlite app deploy\`)`
     }
     case '42703': {
       const column = quoted(e.message)

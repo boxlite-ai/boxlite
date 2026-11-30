@@ -84,7 +84,7 @@ function migrationDiagnosis(input: FailureInput, message: string): Diagnosis | n
     return {
       cause: 'migration_changed',
       summary: `${file} was edited after it was applied`,
-      fix: `restore ${dir}${file} to the applied version (\`boxlite-app app clone <app>\` has it), then put the change in a new file: \`boxlite-app app db migration new <name>\``,
+      fix: `restore ${dir}${file} to the applied version (\`boxlite app clone <app>\` has it), then put the change in a new file: \`boxlite app db migration new <name>\``,
       file: `${dir}${file}`,
       evidence: [message],
     }
@@ -107,7 +107,7 @@ function migrationDiagnosis(input: FailureInput, message: string): Diagnosis | n
   return {
     cause: 'migration_sql_error',
     summary: `${where}: ${pgMessage}`,
-    fix: `fix the SQL in ${where} (it did not apply, so editing it is safe); to try it first, \`boxlite-app app env create try\` (once), then \`boxlite-app app sql --write --env try --file ${dir}${file}\`; then \`boxlite-app deploy\``,
+    fix: `fix the SQL in ${where} (it did not apply, so editing it is safe); to try it first, \`boxlite app env create try\` (once), then \`boxlite app sql --write --env try --file ${dir}${file}\`; then \`boxlite app deploy\``,
     file: `${dir}${file}`,
     ...(line !== undefined ? { line } : {}),
     evidence: [message],
@@ -121,7 +121,7 @@ function buildDiagnosis(input: FailureInput, message: string, tail: readonly str
     return {
       cause: 'build_timeout',
       summary: 'the build did not finish within the 20 minute build budget',
-      fix: 'make runtime.build faster: drop work that is not needed to start (tests, linting), keep the lockfile so installs are cached, then `boxlite-app deploy`',
+      fix: 'make runtime.build faster: drop work that is not needed to start (tests, linting), keep the lockfile so installs are cached, then `boxlite app deploy`',
       evidence: grab(all, /./, 4),
     }
   }
@@ -132,7 +132,7 @@ function buildDiagnosis(input: FailureInput, message: string, tail: readonly str
     return {
       cause: 'missing_lockfile',
       summary: '`npm ci` needs package-lock.json, and the upload has none',
-      fix: 'run `npm install` in the project, make sure package-lock.json is not listed in .gitignore or .boxliteignore, then `boxlite-app deploy`',
+      fix: 'run `npm install` in the project, make sure package-lock.json is not listed in .gitignore or .boxliteignore, then `boxlite app deploy`',
       file: 'package-lock.json',
       evidence: grab(all, /npm ci|package-lock|shrinkwrap|EUSAGE/i),
     }
@@ -142,7 +142,7 @@ function buildDiagnosis(input: FailureInput, message: string, tail: readonly str
     return {
       cause: 'npm_script_missing',
       summary: `package.json has no "${script[1]}" script`,
-      fix: `add "${script[1]}" to "scripts" in package.json, or change [runtime].build in boxlite.toml, then \`boxlite-app deploy\``,
+      fix: `add "${script[1]}" to "scripts" in package.json, or change [runtime].build in boxlite.toml, then \`boxlite app deploy\``,
       file: 'package.json',
       evidence: grab(all, /Missing script/i),
     }
@@ -156,7 +156,7 @@ function buildDiagnosis(input: FailureInput, message: string, tail: readonly str
   return {
     cause: 'build_command_failed',
     summary: cmd ? `build command \`${cmd[1]}\` exited with code ${cmd[2]}` : message,
-    fix: `run \`${buildCmd}\` locally, fix the first error shown in the log lines, then \`boxlite-app deploy\``,
+    fix: `run \`${buildCmd}\` locally, fix the first error shown in the log lines, then \`boxlite app deploy\``,
     evidence: grab(tail, /error|ERR!|failed|fatal/i).length
       ? grab(tail, /error|ERR!|failed|fatal/i)
       : tail.slice(-MAX_EVIDENCE),
@@ -175,7 +175,7 @@ function commandNotFound(lines: readonly string[]): Diagnosis | null {
     return {
       cause: 'command_not_found',
       summary: `\`${name}\` is not installed in the Box (exit 127)`,
-      fix: `add the package that provides \`${name}\` to the app's dependencies (package.json for npm, requirements.txt for pip) and make sure [runtime].build installs them; what the build installs runs by its bare name (node_modules/.bin and ~/.local/bin are on PATH). Then \`boxlite-app deploy\``,
+      fix: `add the package that provides \`${name}\` to the app's dependencies (package.json for npm, requirements.txt for pip) and make sure [runtime].build installs them; what the build installs runs by its bare name (node_modules/.bin and ~/.local/bin are on PATH). Then \`boxlite app deploy\``,
       evidence: grab(lines, /not found|exited with code 127/),
     }
   }
@@ -192,8 +192,8 @@ function moduleNotFound(lines: readonly string[]): Diagnosis | null {
         cause: 'module_not_found',
         summary: `module '${name}' cannot be found at runtime`,
         fix: local
-          ? `the file '${name}' is not in the upload or not produced by [runtime].build; check the path, .boxliteignore, and that the build writes it, then \`boxlite-app deploy\``
-          : `add it to dependencies (not devDependencies): \`npm install ${name}\` so package.json and package-lock.json include it, then \`boxlite-app deploy\``,
+          ? `the file '${name}' is not in the upload or not produced by [runtime].build; check the path, .boxliteignore, and that the build writes it, then \`boxlite app deploy\``
+          : `add it to dependencies (not devDependencies): \`npm install ${name}\` so package.json and package-lock.json include it, then \`boxlite app deploy\``,
         file: local ? undefined : 'package.json',
         evidence: grab(lines, /Cannot find|ERR_MODULE_NOT_FOUND|Require stack/),
       }
@@ -203,7 +203,7 @@ function moduleNotFound(lines: readonly string[]): Diagnosis | null {
       return {
         cause: 'module_not_found',
         summary: `Python module '${py[1]}' is not installed`,
-        fix: `add ${py[1]} to requirements.txt (or pyproject.toml + lockfile) and make sure [runtime].build installs it, then \`boxlite-app deploy\``,
+        fix: `add ${py[1]} to requirements.txt (or pyproject.toml + lockfile) and make sure [runtime].build installs it, then \`boxlite app deploy\``,
         file: 'requirements.txt',
         evidence: grab(lines, /ModuleNotFoundError|Traceback/),
       }
@@ -240,7 +240,7 @@ function startDiagnosis(input: FailureInput, message: string, tail: readonly str
     return {
       cause: 'health_404',
       summary: `${svcName} answers 404 on its health path ${healthPath}`,
-      fix: `add a route GET ${healthPath} that returns 200 to ${svcName}, or set health = "<a path that returns 200>" on [[service]] "${svcName}" in boxlite.toml, then \`boxlite-app deploy\``,
+      fix: `add a route GET ${healthPath} that returns 200 to ${svcName}, or set health = "<a path that returns 200>" on [[service]] "${svcName}" in boxlite.toml, then \`boxlite app deploy\``,
       file: 'boxlite.toml',
       evidence: grab(all, /health check|404/),
     }
@@ -266,7 +266,7 @@ function startDiagnosis(input: FailureInput, message: string, tail: readonly str
     return {
       cause: 'port_binding',
       summary: `${svcName} never became reachable: ${why}`,
-      fix: `listen on process.env.PORT and host 0.0.0.0 (Node: \`app.listen(Number(process.env.PORT), "0.0.0.0")\`; Python: \`--host 0.0.0.0 --port $PORT\`), never a fixed port or localhost, then \`boxlite-app deploy\``,
+      fix: `listen on process.env.PORT and host 0.0.0.0 (Node: \`app.listen(Number(process.env.PORT), "0.0.0.0")\`; Python: \`--host 0.0.0.0 --port $PORT\`), never a fixed port or localhost, then \`boxlite app deploy\``,
       evidence: [...grab(appLines, /listen|localhost|127\.0\.0\.1|PORT/i, 4), ...grab(all, /health check/, 2)],
     }
   }
@@ -279,7 +279,7 @@ function startDiagnosis(input: FailureInput, message: string, tail: readonly str
     return {
       cause: 'port_binding',
       summary: `${exited[1]} tried to listen on ${inUse ? `port ${inUse}` : 'a fixed port'}, which is already taken${probePort ? `; the platform gave it PORT=${probePort}` : ''}`,
-      fix: 'listen on process.env.PORT (Node: `app.listen(Number(process.env.PORT), "0.0.0.0")`; Python: `--port $PORT`), never a fixed port, then `boxlite-app deploy`',
+      fix: 'listen on process.env.PORT (Node: `app.listen(Number(process.env.PORT), "0.0.0.0")`; Python: `--port $PORT`), never a fixed port, then `boxlite app deploy`',
       evidence: grab(appLines, /EADDRINUSE|address already in use|listen/i, 4),
     }
   }
@@ -303,7 +303,7 @@ function startDiagnosis(input: FailureInput, message: string, tail: readonly str
     return {
       cause: 'crash_on_start',
       summary: `${exited[1]} ${code !== undefined ? `exited with code ${code}` : `failed to start: ${exited[3]}`} before it became healthy`,
-      fix: `run \`${input.service?.command ?? 'the service command'}\` locally with PORT=3000 (\`boxlite-app app dev\` uses the cloud env), fix the error in its stderr shown above, then \`boxlite-app deploy\``,
+      fix: `run \`${input.service?.command ?? 'the service command'}\` locally with PORT=3000 (\`boxlite app dev\` uses the cloud env), fix the error in its stderr shown above, then \`boxlite app deploy\``,
       evidence: stderr.length ? stderr : grab(all, /exited|error|Error/),
     }
   }
@@ -312,7 +312,7 @@ function startDiagnosis(input: FailureInput, message: string, tail: readonly str
     return {
       cause: 'health_failed',
       summary: `${svcName} answers HTTP ${statusMatch[1]} on ${healthPath}; the platform needs 2xx within 60 s`,
-      fix: `make GET ${healthPath} return 200 quickly without calling the database or other services, then \`boxlite-app deploy\``,
+      fix: `make GET ${healthPath} return 200 quickly without calling the database or other services, then \`boxlite app deploy\``,
       evidence: [...grab(all, /health check/, 2), ...stderr.slice(-4)],
     }
   }
@@ -363,20 +363,20 @@ export function secretNameFor(variable: string): string {
 /** How to keep credential `name` as an App secret and reference it: the steps an agent can take. */
 export function secretRefFix(name: string): string {
   const secret = secretNameFor(name)
-  return `store the value the user gave you: \`printf %s "$VALUE" | boxlite-app app secrets set ${secret}\`, then \`boxlite-app app secrets ref ${name} app/${secret}\` and \`boxlite-app deploy\`; if you do not have the value, ask the user for it; never invent it or write it into a file`
+  return `store the value the user gave you: \`printf %s "$VALUE" | boxlite app secrets set ${secret}\`, then \`boxlite app secrets ref ${name} app/${secret}\` and \`boxlite app deploy\`; if you do not have the value, ask the user for it; never invent it or write it into a file`
 }
 
 /** How to give a service the variable it lacks: a credential comes from the org's secret store, anything else is a plain variable. */
 function variableFix(name: string): string {
   if (looksLikeCredential(name)) return `${name} is a credential: ${secretRefFix(name)}`
-  return `\`boxlite-app app vars set ${name}=<value>\` with the value the app expects (ask the user if you do not know it), then \`boxlite-app deploy\``
+  return `\`boxlite app vars set ${name}=<value>\` with the value the app expects (ask the user if you do not know it), then \`boxlite app deploy\``
 }
 
 function unknownDiagnosis(input: FailureInput, message: string, tail: readonly string[]): Diagnosis {
   return {
     cause: 'unknown',
     summary: message || 'the deployment failed',
-    fix: `read the full timeline with \`boxlite-app app deployment ${input.deployment ?? '<N>'} --logs\`, fix the first error, then \`boxlite-app deploy\``,
+    fix: `read the full timeline with \`boxlite app deployment ${input.deployment ?? '<N>'} --logs\`, fix the first error, then \`boxlite app deploy\``,
     evidence: grab(tail, /error|failed|fatal|ERR/i).length
       ? grab(tail, /error|failed|fatal|ERR/i)
       : tail.slice(-MAX_EVIDENCE),
@@ -395,7 +395,7 @@ export function classifyFailure(input: FailureInput): Diagnosis {
     return {
       cause: 'invalid_manifest',
       summary: message,
-      fix: 'run `boxlite-app check`, fix every error it lists, then `boxlite-app deploy`',
+      fix: 'run `boxlite app check`, fix every error it lists, then `boxlite app deploy`',
       file: 'boxlite.toml',
       evidence: [message],
     }
@@ -404,7 +404,7 @@ export function classifyFailure(input: FailureInput): Diagnosis {
     return {
       cause: 'supervisor_unreachable',
       summary: message,
-      fix: 'run `boxlite-app app logs --source system --since 30m` to see the Box boot, then `boxlite-app deploy` again; if it repeats, `boxlite-app doctor`',
+      fix: 'run `boxlite app logs --source system --since 30m` to see the Box boot, then `boxlite app deploy` again; if it repeats, `boxlite app doctor`',
       evidence: grab(tail, /./, 4),
     }
   }

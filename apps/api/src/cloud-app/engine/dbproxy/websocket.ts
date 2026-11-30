@@ -161,7 +161,7 @@ export function acceptWebSocket(req: IncomingMessage, socket: Duplex, head: Buff
       error: {
         code: 'invalid_request',
         message: 'expected a WebSocket upgrade (version 13)',
-        next: 'connect with `boxlite-app app db proxy`',
+        next: 'connect with `boxlite app db proxy`',
       },
     })
     return null

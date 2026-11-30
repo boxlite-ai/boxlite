@@ -39,7 +39,7 @@ export function serviceRoutes(ctx: Ctx) {
 
   r.post('/envs/:env/services/:name/restart', async (c) => {
     const env = await envOf(ctx, c)
-    if (!env.box_url) throw fail('not_found', 'this environment has no Box yet', 'run `boxlite-app deploy` first')
+    if (!env.box_url) throw fail('not_found', 'this environment has no Box yet', 'run `boxlite app deploy` first')
     const name = c.req.param('name')
     const spec = await ctx.resources.currentSpec(env)
     if (name !== 'all' && !spec?.services.some((s) => s.name === name)) throw fail('not_found', `no service "${name}"`)
@@ -83,7 +83,7 @@ export function serviceRoutes(ctx: Ctx) {
       await ctx.resources.ensureDatabase(app.id, env.id)
       env = (await ctx.store.envById(env.id))!
     }
-    // No database password leaves the CP: `boxlite-app app dev` points DATABASE_URL at its local
+    // No database password leaves the CP: `boxlite app dev` points DATABASE_URL at its local
     // `db proxy` (owner login, through an organization API key) only needs the database name here.
     const { DATABASE_URL: _password, ...vars } = await ctx.resources.runtimeEnv(app, env, spec)
     if (!env.public_url) delete vars.BOXLITE_APP_URL

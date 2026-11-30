@@ -1,7 +1,7 @@
 import { principalStorage } from '../platform-principal'
 /**
  * `GET /v1/apps/{app}/envs/{env}/db/connect` (WebSocket, API origin only): the CP end of
- * `boxlite-app app db proxy`. The platform authenticates organization credentials. `?write=1`
+ * `boxlite app db proxy`. The platform authenticates organization credentials. `?write=1`
  * logs in as the database owner, otherwise as boxlite_reader. One WebSocket carries one Postgres
  * connection (session.ts). The database password never leaves the CP.
  *
@@ -131,7 +131,7 @@ export function handleDbConnect(ctx: Ctx, req: IncomingMessage, socket: Duplex, 
         error(
           'not_found_env',
           `no environment "${envName}" in app "${app.name}"`,
-          '`boxlite-app app status` lists the environments',
+          '`boxlite app status` lists the environments',
         ),
       )
     const ownerUrl = env.db_url
@@ -142,7 +142,7 @@ export function handleDbConnect(ctx: Ctx, req: IncomingMessage, socket: Duplex, 
         error(
           'not_found',
           `env "${env.name}" has no database`,
-          'add [database] to boxlite.toml and run `boxlite-app apply --yes`',
+          'add [database] to boxlite.toml and run `boxlite app apply --yes`',
         ),
       )
     const appdb = ctx.appdb

@@ -209,7 +209,7 @@ export class BoxProvisioner {
     throw fail(
       'deploy_failed',
       `the supervisor in Box ${env.active_box_id} did not answer within ${Math.round(timing.supervisorReadyMs / 1000)} s (${lastErr})`,
-      'read the Box boot with `boxlite-app app logs --source system --since 30m`, then `boxlite-app deploy` again',
+      'read the Box boot with `boxlite app logs --source system --since 30m`, then `boxlite app deploy` again',
       { reason: SUPERVISOR_TIMEOUT },
     )
   }
@@ -219,13 +219,13 @@ export class BoxProvisioner {
     const { store, boxlite } = this.ctx
     const env = (await store.envById(envId))!
     if (!env.active_box_id || !env.box_url)
-      throw fail('deploy_failed', 'this environment has no Box yet', 'run `boxlite-app deploy` first')
+      throw fail('deploy_failed', 'this environment has no Box yet', 'run `boxlite app deploy` first')
     const box = await boxlite.getBox(env.active_box_id)
     if (!box)
       throw fail(
         'deploy_failed',
         `Box ${env.active_box_id} no longer exists`,
-        'run `boxlite-app deploy` to create a new one',
+        'run `boxlite app deploy` to create a new one',
       )
     if (box.status === 'stopped') {
       log(`starting Box ${box.id}`)

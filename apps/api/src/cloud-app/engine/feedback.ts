@@ -1,4 +1,4 @@
-/** Reports from agents about the platform itself (boxlite-app feedback "<message>"): stored redacted, read by the platform admin. */
+/** Reports from agents about the platform itself (boxlite app feedback "<message>"): stored redacted, read by the platform admin. */
 import { redact } from '@boxlite-ai/cloud-app-shared'
 import { newId } from './auth'
 import type { Ctx } from './ctx'

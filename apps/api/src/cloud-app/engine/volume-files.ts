@@ -22,13 +22,13 @@ export function volumePath(
       `no volume "${name}" in the live spec`,
       volumes.length
         ? `volumes here: ${volumes.map((v) => v.name).join(', ')}`
-        : 'add a [[volume]] to boxlite.toml and `boxlite-app apply --yes`',
+        : 'add a [[volume]] to boxlite.toml and `boxlite app apply --yes`',
     )
   }
   const raw = (path ?? '/').replace(/\\/g, '/')
   if (raw.includes('\0')) throw fail('invalid_request', 'path must not contain NUL bytes')
   if (raw.split('/').includes('..'))
-    throw fail('forbidden', 'path must stay inside the volume (no ..)', `\`boxlite-app app volume ls ${name}\``)
+    throw fail('forbidden', 'path must stay inside the volume (no ..)', `\`boxlite app volume ls ${name}\``)
   const rel = posix.normalize(`/${raw}`).replace(/\/+$/, '') || '/'
   const abs = rel === '/' ? volume.mount : posix.join(volume.mount, rel)
   return { volume, rel, abs }
@@ -90,16 +90,16 @@ async function gatewayError(
     throw fail(
       'not_found',
       `${volume}:${rel} does not exist`,
-      `\`boxlite-app app volume ls ${volume}:${posix.dirname(rel)}\` lists what is there`,
+      `\`boxlite app volume ls ${volume}:${posix.dirname(rel)}\` lists what is there`,
     )
   if (code === 'exists')
     throw fail(
       'conflict',
       `${volume}:${rel} already exists`,
-      'pass --force to replace it: `boxlite-app app volume cp <file> <volume>:<path> --force`',
+      'pass --force to replace it: `boxlite app volume cp <file> <volume>:<path> --force`',
     )
   if (code === 'outside_volume')
-    throw fail('forbidden', `${volume}:${rel} is outside the volume`, `\`boxlite-app app volume ls ${volume}\``)
+    throw fail('forbidden', `${volume}:${rel} is outside the volume`, `\`boxlite app volume ls ${volume}\``)
   if (code === 'too_large')
     throw fail(
       'invalid_request',
@@ -110,15 +110,15 @@ async function gatewayError(
     throw fail(
       'invalid_request',
       `${volume}:${rel} is a folder`,
-      `delete it and everything in it: \`boxlite-app app volume rm ${volume}:${rel} --recursive\``,
+      `delete it and everything in it: \`boxlite app volume rm ${volume}:${rel} --recursive\``,
     )
   if (code === 'is_directory')
-    throw fail('invalid_request', `${volume}:${rel} is a directory`, `\`boxlite-app app volume ls ${volume}:${rel}\``)
+    throw fail('invalid_request', `${volume}:${rel} is a directory`, `\`boxlite app volume ls ${volume}:${rel}\``)
   if (code === 'is_volume')
     throw fail(
       'invalid_request',
       `refusing to delete the volume ${volume} itself`,
-      `name what is inside it: \`boxlite-app app volume ls ${volume}\``,
+      `name what is inside it: \`boxlite app volume ls ${volume}\``,
     )
   // An older supervisor has no DELETE (405) or no file access at all (404).
   if (!tunnelRejected && (code === 'not_found' || res.status === 404 || res.status === 405))
@@ -130,7 +130,7 @@ async function gatewayError(
   throw fail(
     'unavailable',
     `the Box answered ${res.status}${message ? `: ${message}` : ''}`,
-    'rerun in 30 s; `boxlite-app doctor` checks the Box',
+    'rerun in 30 s; `boxlite app doctor` checks the Box',
   )
 }
 

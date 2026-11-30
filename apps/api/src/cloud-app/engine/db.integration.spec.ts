@@ -282,7 +282,6 @@ describeDatabase('Cloud App management routes with PostgreSQL', () => {
         autoStopSeconds: 900,
         domainsEnabled: true,
         agentMdPath: '/unused/agent.md',
-        cliTgzPath: '/unused/boxlite-app.tgz',
         svBinDir: '/unused/sv',
       },
       {

@@ -237,14 +237,14 @@ function usageProblems(app: AppRow, env: EnvRow, usage: BoxUsage | null, service
     out.push({
       summary: 'Running low on memory',
       detail: `${formatBytes(usage.memory_available_bytes)} free of ${formatBytes(usage.memory_total_bytes)}${uses}. A service that runs out of memory is stopped and restarted.`,
-      fixPrompt: `${where} is nearly out of memory: ${formatBytes(usage.memory_available_bytes)} free of ${formatBytes(usage.memory_total_bytes)}${uses}.\nRead \`boxlite-app app context\` (next_actions names the fix), then either lower the memory use or choose a larger [runtime].size in boxlite.toml, and deploy again.`,
+      fixPrompt: `${where} is nearly out of memory: ${formatBytes(usage.memory_available_bytes)} free of ${formatBytes(usage.memory_total_bytes)}${uses}.\nRead \`boxlite app context\` (next_actions names the fix), then either lower the memory use or choose a larger [runtime].size in boxlite.toml, and deploy again.`,
     })
   }
   if (usage.disk_total_bytes > 0 && usage.disk_free_bytes < usage.disk_total_bytes * LOW_FREE_SHARE) {
     out.push({
       summary: 'The disk is nearly full',
       detail: `${formatBytes(usage.disk_free_bytes)} free of ${formatBytes(usage.disk_total_bytes)}. Saving files fails once it is full.`,
-      fixPrompt: `${where} has ${formatBytes(usage.disk_free_bytes)} of disk left of ${formatBytes(usage.disk_total_bytes)}.\nFind large files with \`boxlite-app app volume ls <volume>\`, delete what is not needed with \`boxlite-app app volume rm <volume>:<path> --yes\`, and stop the code that keeps filling the disk.`,
+      fixPrompt: `${where} has ${formatBytes(usage.disk_free_bytes)} of disk left of ${formatBytes(usage.disk_total_bytes)}.\nFind large files with \`boxlite app volume ls <volume>\`, delete what is not needed with \`boxlite app volume rm <volume>:<path> --yes\`, and stop the code that keeps filling the disk.`,
     })
   }
   return out
@@ -288,7 +288,7 @@ async function problemsOf(
           s.health === 'unhealthy' && !looping && s.state !== 'failed'
             ? `It answers ${s.healthPath ?? 'its health check'} with an error${said ? `: "${said}"` : ''}.`
             : `It ${exits}${said ? `: "${said}"` : ''}. Restarted ${s.restarts} time${s.restarts === 1 ? '' : 's'} so far.`,
-        fixPrompt: `The service "${s.name}" of the BoxLite app "${app.name}" (environment ${env.name}) is ${s.state === 'failed' || looping ? 'crashing' : 'failing its health check'}.\nRead \`boxlite-app app logs --source ${s.name} --since 30m\` and \`boxlite-app app services\`, fix the cause, then deploy again.`,
+        fixPrompt: `The service "${s.name}" of the BoxLite app "${app.name}" (environment ${env.name}) is ${s.state === 'failed' || looping ? 'crashing' : 'failing its health check'}.\nRead \`boxlite app logs --source ${s.name} --since 30m\` and \`boxlite app services\`, fix the cause, then deploy again.`,
         ...(said && missingVariableIn(said) ? { missingVariable: missingVariableIn(said) } : {}),
       })
     }

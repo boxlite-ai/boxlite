@@ -87,7 +87,7 @@ describe('App management organization permissions', () => {
     const server = createServer({ config: {}, store: {} } as Ctx)
     const missing: string[] = []
     for (const { method, path } of server.routes) {
-      if (method === 'ALL' || !(path.startsWith('/v1/apps') || path === '/cli/version')) continue
+      if (method === 'ALL' || !path.startsWith('/v1/apps')) continue
       const sample = path
         .replace(/^\/v1/, '')
         .replace(/:(\w+)(?:\{[^}]+\})?/g, (_, name: string) => (name === 'op' ? 'block' : '1'))

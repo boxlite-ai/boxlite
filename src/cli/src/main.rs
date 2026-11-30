@@ -70,7 +70,7 @@ async fn run_cli(mut cli: Cli) -> i32 {
     let initialization = contexts::initialize(&mut cli);
     if let cli::Commands::App { args } = &cli.command {
         let mut command = process::Command::new("node");
-        command.env("BOXLITE_APP_CLI_MODE", "unified");
+        command.env("BOXLITE_CLI_VERSION", env!("CARGO_PKG_VERSION"));
         if cli.global.debug {
             command.env("BOXLITE_DEBUG", "1");
         }

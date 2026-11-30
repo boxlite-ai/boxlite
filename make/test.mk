@@ -1030,13 +1030,12 @@ test\:integration\:vmm\:m2\:list test\:integration\:vmm\:m3\:list:
 test\:integration\:vmm\:m2\:run test\:integration\:vmm\:m3\:run:
 	@cargo nextest run $(MATRIX_TEST_ARGS) --no-fail-fast --retries 0 --success-output final
 
-PHONY_TARGETS += test\:apps\:cloud-app-cli test\:apps\:cloud-app-supervisor
+PHONY_TARGETS += test\:cli\:app test\:apps\:cloud-app-supervisor
 
-test\:apps\:cloud-app-cli:
-	@$(MAKE) build:apps:cloud-app-cli
-	@node apps/cloud-app-cli/scripts/embed.mjs --check
-	@cd apps/cloud-app-cli && node_modules/.bin/tsc -p tsconfig.json --noEmit
-	@cd apps/cloud-app-cli && TSX_TSCONFIG_PATH=tsconfig.test.json node --test --import tsx test/*.test.ts
+test\:cli\:app: src/cli/app/node_modules/.package-lock.json
+	@cd src/cli/app && BOXLITE_CLI_VERSION=dev npm run gen:reference -- --check && node scripts/bundle.mjs && node scripts/embed.mjs --check
+	@cd src/cli/app && npm run typecheck
+	@cd src/cli/app && BOXLITE_CLI_VERSION=dev TSX_TSCONFIG_PATH=tsconfig.test.json npm test
 
 test\:apps\:cloud-app-supervisor:
 	@$(MAKE) -C apps/cloud-app-supervisor test

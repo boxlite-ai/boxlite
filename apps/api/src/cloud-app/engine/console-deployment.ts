@@ -195,7 +195,7 @@ function fixPrompt(app: AppRow, env: EnvRow, d: Deployment, step: string, diagno
   if (diagnosis.file) lines.push(`File: ${diagnosis.file}${diagnosis.line !== undefined ? `:${diagnosis.line}` : ''}`)
   if (diagnosis.evidence.length) lines.push('Log lines:', ...diagnosis.evidence.map((l) => `  ${l}`))
   lines.push(
-    `Full timeline: \`boxlite-app app deployment ${d.number} --logs${env.name === 'main' ? '' : ` --env ${env.name}`}\`.`,
+    `Full timeline: \`boxlite app deployment ${d.number} --logs${env.name === 'main' ? '' : ` --env ${env.name}`}\`.`,
   )
   return lines.join('\n')
 }

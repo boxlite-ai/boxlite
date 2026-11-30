@@ -23,7 +23,7 @@ export function buildWarnings(lines: readonly string[]): BuildWarning[] {
     out.push({
       id: 'npm_audit',
       title: `npm reports vulnerable dependencies: ${(serious ?? audit[0]!).replace(/^.*?(\d+\s+\w+\s+severity vulnerabilit\w*|found \d+ vulnerabilit\w*.*)$/i, '$1').trim()}`,
-      fix: 'run `npm audit` locally to see which package and whether the app uses the vulnerable part; `npm audit fix` or upgrade it, then `boxlite-app deploy`',
+      fix: 'run `npm audit` locally to see which package and whether the app uses the vulnerable part; `npm audit fix` or upgrade it, then `boxlite app deploy`',
       evidence: audit.slice(0, 3),
     })
   }
@@ -34,7 +34,7 @@ export function buildWarnings(lines: readonly string[]): BuildWarning[] {
     out.push({
       id: 'large_bundle',
       title: 'the frontend bundle has chunks over the size limit, so first loads are slow',
-      fix: 'split it: load heavy screens with dynamic import(), or set build.rollupOptions.output.manualChunks (Vite); then `boxlite-app deploy`',
+      fix: 'split it: load heavy screens with dynamic import(), or set build.rollupOptions.output.manualChunks (Vite); then `boxlite app deploy`',
       evidence: bundle.slice(0, 2),
     })
   }

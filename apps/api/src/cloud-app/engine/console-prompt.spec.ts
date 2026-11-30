@@ -4,9 +4,7 @@ import { handoffPrompt } from './console-prompt'
 describe('App handoff', () => {
   it.each(['packaged', 'fallback'])('selects the platform and organization in the %s prompt', (source) => {
     const template =
-      source === 'packaged'
-        ? join(__dirname, '../../../../cloud-app-cli/agent/prompt-template.md')
-        : join(__dirname, 'absent-template.md')
+      source === 'packaged' ? join(__dirname, '../agent/prompt-template.md') : join(__dirname, 'absent-template.md')
     const config = {
       agentMdPath: join(__dirname, 'agent.md'),
       promptTemplatePath: template,

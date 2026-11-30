@@ -28,7 +28,6 @@ export function handoffPrompt(ctx: PromptContext, app: string, env = 'main'): st
       .replaceAll('{{API_URL}}', ctx.config.managementUrl)
       .replaceAll('{{SERVER_URL}}', new URL('..', ctx.config.managementUrl).href.replace(/\/$/, ''))
       .replaceAll('{{AGENT_URL}}', ctx.config.artifactUrl + '/agent.md')
-      .replaceAll('{{CLI_URL}}', ctx.config.artifactUrl + '/boxlite-app.tgz')
       .replaceAll('{{APP}}', app)
       .replaceAll('{{ENV}}', env)
       .replace(/^.*\{\{REQUEST\}\}.*$/m, 'What I want: (tell your agent here)')

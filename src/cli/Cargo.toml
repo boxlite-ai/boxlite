@@ -9,6 +9,7 @@ repository = "https://github.com/boxlite-ai/boxlite"
 keywords = ["vm", "sandbox", "cli", "container", "security"]
 categories = ["command-line-utilities"]
 readme = "README.md"
+exclude = ["/app/"]
 
 [[bin]]
 name = "boxlite"

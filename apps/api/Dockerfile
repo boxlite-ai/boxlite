@@ -48,9 +48,8 @@ COPY apps/libs/analytics-api-client/ libs/analytics-api-client/
 # The MCP endpoint builds its tools from these specs; the API build bundles them as assets.
 COPY openapi/box.openapi.yaml openapi/admin.openapi.yaml ../openapi/
 COPY apps/libs/cloud-app-shared/ libs/cloud-app-shared/
-COPY apps/cloud-app-cli/ cloud-app-cli/
 
-RUN cd cloud-app-cli && npm ci && npm run build && node scripts/package.mjs
+COPY apps/api/src/cloud-app/agent/ dist/apps/cloud-app-artifacts/
 COPY --from=cloud-app-supervisor /src/supervisor/bin/ dist/apps/cloud-app-artifacts/
 
 RUN yarn nx build api --configuration=production --nxBail=true --output-style=stream && \

@@ -49,7 +49,6 @@ function base(): Omit<AgentContext, 'next_actions'> {
       },
     ],
     recent_errors: [],
-    cli: { latest_version: null },
   }
 }
 
@@ -170,7 +169,7 @@ test('a credential kept as a plain variable is pointed out, with the secret-stor
   )
   assert.match(f[0]!.title, /SLACK_TOKEN/)
   assert.doesNotMatch(f[0]!.title, /LOG_LEVEL|OPENAI/)
-  assert.match(f[0]!.fix, /secrets set slack-token`, then `boxlite-app app secrets ref SLACK_TOKEN app\/slack-token/)
+  assert.match(f[0]!.fix, /secrets set slack-token`, then `boxlite app secrets ref SLACK_TOKEN app\/slack-token/)
 })
 
 test('build warnings of the live deployment are findings next to a healthy app, not failures', () => {

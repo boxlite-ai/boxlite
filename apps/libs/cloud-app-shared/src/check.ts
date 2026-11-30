@@ -160,7 +160,7 @@ export async function checkProject(projectDir: string, env: string): Promise<Pro
     const result: CheckResult = {
       ok: false,
       errors: [
-        { file: MANIFEST_FILE, rule: 'missing_manifest', message: 'boxlite.toml not found; run `boxlite-app init`' },
+        { file: MANIFEST_FILE, rule: 'missing_manifest', message: 'boxlite.toml not found; run `boxlite app init`' },
       ],
       warnings: [],
     }

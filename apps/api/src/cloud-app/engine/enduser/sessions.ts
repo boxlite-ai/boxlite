@@ -143,7 +143,7 @@ export async function sessionUser(ctx: Ctx, env: EnvRow, token: string | undefin
 
 export async function userById(ctx: Ctx, env: EnvRow, id: string): Promise<AppUser> {
   const u = await ctx.store.get<AppUser>('SELECT * FROM app_users WHERE id = ? AND env_id = ?', id, env.id)
-  if (!u) throw fail('not_found', `no user ${id} in ${env.name}`, 'list users with `boxlite-app app auth users`')
+  if (!u) throw fail('not_found', `no user ${id} in ${env.name}`, 'list users with `boxlite app auth users`')
   return u
 }
 

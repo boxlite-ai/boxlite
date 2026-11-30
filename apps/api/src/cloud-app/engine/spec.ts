@@ -235,7 +235,7 @@ export async function onlineChecks(
         rule: 'auth_provider_not_configured',
         message:
           p === 'email'
-            ? 'email: the App has no mail sender yet; ask the user for an SMTP account and run `boxlite-app app auth email set`'
+            ? 'email: the App has no mail sender yet; ask the user for an SMTP account and run `boxlite app auth email set`'
             : `${p}: not configured on this platform yet`,
       })
   }
@@ -252,12 +252,12 @@ export async function onlineChecks(
   if (m.domains.custom.length && ctx.customDomains) {
     err(
       'not_supported_yet',
-      `[domains] custom = ${JSON.stringify(m.domains.custom)}: custom domains are managed online, not in boxlite.toml yet; remove [domains] and run \`boxlite-app app domains add <host>\` for each, then add the DNS records it prints`,
+      `[domains] custom = ${JSON.stringify(m.domains.custom)}: custom domains are managed online, not in boxlite.toml yet; remove [domains] and run \`boxlite app domains add <host>\` for each, then add the DNS records it prints`,
     )
   } else if (m.domains.custom.length) {
     err(
       'not_supported_yet',
-      `[domains] custom = ${JSON.stringify(m.domains.custom)}: bringing your own domain is not available on this platform yet; remove [domains] and give the user the app's BoxLite URL (\`boxlite-app app status --json\`)`,
+      `[domains] custom = ${JSON.stringify(m.domains.custom)}: bringing your own domain is not available on this platform yet; remove [domains] and give the user the app's BoxLite URL (\`boxlite app status --json\`)`,
     )
   }
   for (const [name, ref] of Object.entries(m.secrets)) {
@@ -265,7 +265,7 @@ export async function onlineChecks(
       err(
         'secret_not_found',
         ref.startsWith('app/')
-          ? `[secrets] ${name} = "${ref}": no such App secret; store it with \`printf %s "$VALUE" | boxlite-app app secrets set ${ref.slice(4)}\``
+          ? `[secrets] ${name} = "${ref}": no such App secret; store it with \`printf %s "$VALUE" | boxlite app secrets set ${ref.slice(4)}\``
           : `[secrets] ${name} = "${ref}": no such org secret; an org admin must set it first, or store it as an App secret and reference app/<name>`,
       )
   }
