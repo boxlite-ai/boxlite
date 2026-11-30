@@ -70,21 +70,20 @@ On a local runtime nothing is published, so it does nothing.
 
 A hosted deployment can give a box port a name of its own instead of the
 generated `<port>-<box>` hostname. Domains are the organization's, not a
-box's, so they live under `/v1/domains` and a box port is only what one routes
-to:
+box's, so they live under `/v1/domains` and route to a Box port or an App environment:
 
 ```bash
 boxlite domain bind demo1.apps.example --type box --box web-a --port 3000   # PUT /v1/domains/demo1.apps.example/target
+boxlite domain bind shop.apps.example --type app --app shop --env staging
 boxlite domain ls                                             # GET /v1/domains
 boxlite domain unbind demo1.apps.example                      # DELETE /v1/domains/demo1.apps.example/target
 ```
 
 The SDKs expose the same three calls as `runtime.domains`: `list()`,
 `bind(domain, target)` and `unbind(domain)`. A target is
-`{"type": "box", "box": <id or name>, "port": 3000}`; `type` leaves room for
-other kinds of target without changing the call. The CLI requires the same
-explicit choice as `--type box`, with `--box` and `--port` required for that
-type; no other CLI target types are currently supported. Bind and unbind require
+`{"type": "box", "box": <id or name>, "port": 3000}` for a Box port.
+The CLI uses `--type box --box BOX --port PORT` for a Box and
+`--type app --app NAME --env ENV` for a hosted App environment. Bind and unbind require
 an owned full hostname, such as `demo1.apps.example`; short labels and URLs are
 rejected. Request names separately in **Dashboard → Domains**, alongside Images
 and Volumes: enter a short name (`demo1`), preview its full hostname, then submit.
@@ -193,10 +192,10 @@ Moving a name from one target kind to the other also requires permission for its
 existing target. Organization domain lists accept App read/write or Box write
 permission.
 
-Each App environment receives a stable default platform URL using the same domain
-allowance. Additional platform names can be requested in Domains and bound in the
-App's Domains tab. Platform wildcard DNS serves these names without a TXT check.
-Bringing an external domain is unavailable. Removing an alias retains its
+The first healthy deployment publishes a stable preview URL for the environment.
+The preview hostname consumes no platform-domain slot. To serve another hostname,
+request it in Domains and bind it to the environment. Platform wildcard DNS
+serves platform hostnames without a TXT check. Removing an alias retains its
 ownership and quota slot. Default App hostnames are managed by their environment
 and cannot be moved or unbound (`400 app_domain_managed`). Deleting an environment
 releases its generated default name; user-requested aliases become unbound and

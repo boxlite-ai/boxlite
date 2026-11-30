@@ -54,7 +54,7 @@ fn api_streams_preview_bytes_for_the_selected_environment() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn raw_requests_use_the_selected_platform_context() {
+async fn raw_requests_and_domain_binding_use_the_selected_platform_context() {
     use axum::{
         Json, Router,
         extract::Request,
@@ -72,6 +72,10 @@ async fn raw_requests_use_the_selected_platform_context() {
                 assert_eq!(head.headers["idempotency-key"],"run-42");
                 assert_eq!(doc,json!({"type":"publish"}));
                 Json(json!({"ok":true}))
+            }
+            (Method::PUT, "/v1/team/domains/shop.example.test/target") => {
+                assert_eq!(doc,json!({"type":"app","app":"shop","environment":"qa"}));
+                Json(json!({"hostname":"shop.example.test","url":"https://shop.example.test","target":doc}))
             }
             _ => panic!("unexpected route {}",head.uri),
         }
@@ -103,6 +107,20 @@ async fn raw_requests_use_the_selected_platform_context() {
     .assert()
     .success()
     .stdout(r#"{"ok":true}"#);
+    call(&[
+        "domain",
+        "bind",
+        "shop.example.test",
+        "--type",
+        "app",
+        "--app",
+        "shop",
+        "--env",
+        "qa",
+    ])
+    .assert()
+    .success()
+    .stdout("shop.example.test → shop/qa\nhttps://shop.example.test\n");
     for path in [
         "https://example.test",
         "//example.test/steal",
