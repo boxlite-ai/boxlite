@@ -882,6 +882,24 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     },
   )
 
+  it('returns 503 when PostgreSQL reports an idle timeout to an outstanding query', async () => {
+    const stalls = proxy.stalls
+    const failure = await store
+      .locked(box.id, org, async ({ manager, write }) => {
+        await write(reserved)
+        await manager.query("SET LOCAL idle_in_transaction_session_timeout = '250ms'")
+        // Leave PostgreSQL idle while the driver waits for a reply, forwarding the server error.
+        proxy.stallNext('SELECT 1')
+        await manager.query('SELECT 1')
+      })
+      .catch((error: unknown) => error)
+
+    expect(proxy.stalls).toBe(stalls + 1)
+    expect(failure).toMatchObject({ status: 503, cause: { driverError: { code: '25P03' } } })
+    const recovered = await store.locked(box.id, org, async ({ box }) => outboundRecord(box))
+    expect(recovered).toEqual({ version: 1, revision: 'initial' })
+  })
+
   it('releases the Box row through PostgreSQL idle timeout while the completed UPDATE reply is withheld', async () => {
     const replyHeld = proxy.holdNextUpdateReply()
     const candidateWrite = store.locked(box.id, org, ({ write }) => write(reserved)).catch((error) => error)

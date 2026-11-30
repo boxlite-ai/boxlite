@@ -44,7 +44,7 @@ import {
   recordInstalledRunnerVersion,
   writeInstalledRunnerVersion,
 } from './runner-registry.ts'
-import { fetchVerifiedRunner } from './runner-binary.ts'
+import { fetchVerifiedRunner, runnerArtifactProof, writeRunnerArtifactProof } from './runner-binary.ts'
 import { runnerDataDiskNameFor, type RunnerBinary, type RunnerSlot } from './runners.ts'
 
 /** Stable X.Y.Z, optionally carrying the commit a build was produced from. */
@@ -409,6 +409,18 @@ probe_identity() {
 
 `
 
+const verifyRunnerArtifactProof = `runner_artifact_matches() {
+  [ -f ${runnerArtifactProof} ] || return 1
+  local pid expected live installed
+  pid=$(systemctl show -p MainPID --value boxlite-runner) || return 1
+  [ "$pid" -gt 0 ] || return 1
+  expected=$(cat ${runnerArtifactProof}) || return 1
+  live=$(sha256sum -- "/proc/$pid/exe" | cut -d ' ' -f 1) || return 1
+  installed=$(sha256sum -- /usr/local/bin/boxlite-runner | cut -d ' ' -f 1) || return 1
+  [ "$live" = "$expected" ] && [ "$installed" = "$expected" ]
+}
+`
+
 /**
  * Steps 1 and 2: the two checks that mean there is nothing to do, ended however
  * the caller grades that.
@@ -424,6 +436,7 @@ const guards = (
   target: UpgradeTarget,
   satisfied: string,
   validatePolicy = false,
+  requireArtifactProof = false,
 ): string => `if [ ! -x /usr/local/bin/boxlite-runner ] ||
   [ ! -f /etc/systemd/system/boxlite-runner.service ] ||
   { ! systemctl is-enabled --quiet boxlite-runner 2>/dev/null &&
@@ -459,10 +472,16 @@ fi
 }echo "current identity: \${CURRENT:-<not serving>}"
 if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${validatePolicy ? ' && runner_kernel_matches' : ''}; then
   ${
-    target.requireServingVersion
-      ? `if [[ ! -f ${installedRunnerVersionFile} ]] ||
+    target.requireServingVersion || requireArtifactProof
+      ? `if ${[
+          target.requireServingVersion &&
+            `[[ ! -f ${installedRunnerVersionFile} ]] ||
      ! installed_binary_hash=$(sha256sum /usr/local/bin/boxlite-runner) ||
-     [[ "$(cat ${installedRunnerVersionFile} 2>/dev/null)" != "$CURRENT \${installed_binary_hash%% *}" ]]; then
+     [[ "$(cat ${installedRunnerVersionFile} 2>/dev/null)" != "$CURRENT \${installed_binary_hash%% *}" ]]`,
+          requireArtifactProof && '! runner_artifact_matches',
+        ]
+          .filter(Boolean)
+          .join(' ||\n     ')}; then
     ${
       validatePolicy
         ? 'exit 101'
@@ -482,8 +501,8 @@ if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDig
       echo "Cannot verify the serving Runner executable for installation record" >&2
       exit 1
     fi
-    installed_identity="$TARGET"
-    ${writeInstalledRunnerVersion}
+    ${target.requireServingVersion ? `installed_identity="$TARGET"\n    ${writeInstalledRunnerVersion}` : ''}
+    ${requireArtifactProof ? writeRunnerArtifactProof('$WORK/boxlite-runner') : ''}
     )`
     }
   fi`
@@ -496,7 +515,7 @@ fi
 `
 
 /** Steps 3 to 5, in the shell's own grading: fall off the end, or exit 1. */
-const swapSequence = (target: UpgradeTarget, refused = 'exit 0'): string => {
+const swapSequence = (target: UpgradeTarget, refused = 'exit 0', recordArtifact = false): string => {
   const region = target.region ?? null
   return `${downgradeGuard(target.binary.source, refused)}
 WORK=$(mktemp -d)
@@ -512,7 +531,7 @@ if [ -x /usr/local/bin/boxlite-runner ]; then
   HAD_PREVIOUS=true
 fi
 rm -f ${runnerDigestFile}
-systemctl stop boxlite-runner || true
+${recordArtifact ? `rm -f -- ${runnerArtifactProof}\n` : ''}systemctl stop boxlite-runner || true
 
 wait_for_target() {
   for _ in $(seq 1 30); do
@@ -528,6 +547,7 @@ if install -m 0755 "$WORK/boxlite-runner" /usr/local/bin/boxlite-runner \\
   && systemctl is-active --quiet boxlite-runner \\
   && wait_for_target; then
   ${target.binary.release ? recordRunnerDigest : `installed_identity="$TARGET"\n${recordInstalledRunnerVersion}`}
+${recordArtifact ? writeRunnerArtifactProof('$WORK/boxlite-runner') : ''}
   if [ "$HAD_PREVIOUS" = true ]; then rm -f /usr/local/bin/boxlite-runner.bak; fi
   echo "systemd unit: active"
   echo "new identity: $(probe_identity)"
@@ -543,12 +563,12 @@ fi
 `
 }
 
-export const renderUpgradePayload = (target: UpgradeTarget): string => {
+export const renderUpgradePayload = (target: UpgradeTarget, recordArtifact = false): string => {
   assertUpgradeTarget(target)
   return `set -euo pipefail
 (
 ${runnerInstallLock}
-${preamble(target)}${guards(target, 'exit 0')}${swapSequence(target)}
+${preamble(target)}${recordArtifact ? verifyRunnerArtifactProof : ''}${guards(target, 'exit 0', false, recordArtifact)}${swapSequence(target, 'exit 0', recordArtifact)}
 )
 ${kernelDeployment(target.kernel, target.port).enforce}`
 }
@@ -577,7 +597,7 @@ const SHEBANG = '#!/bin/bash\n'
 export const renderPolicyScripts = (target: UpgradeTarget): UpgradePolicyScripts => {
   assertUpgradeTarget(target)
   return {
-    validate: `${SHEBANG}${preamble(target)}${kernelDeployment(target.kernel, target.port).setup}${guards(target, 'exit 100', true)}echo "runner binary or kernel needs updating"
+    validate: `${SHEBANG}${preamble(target)}${verifyRunnerArtifactProof}${kernelDeployment(target.kernel, target.port).setup}${guards(target, 'exit 100', true, true)}echo "runner binary or kernel needs updating"
 exit 101
 `,
     /*
@@ -591,7 +611,7 @@ exit 101
      */
     enforce: `${SHEBANG}set -u
 bash <<'BOXLITE_RUNNER_UPGRADE'
-${renderUpgradePayload(target)}
+${renderUpgradePayload(target, true)}
 BOXLITE_RUNNER_UPGRADE
 status=$?
 if [ "$status" -eq 0 ]; then exit 100; fi

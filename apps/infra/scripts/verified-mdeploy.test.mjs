@@ -56,6 +56,7 @@ for (const components of ['api', 'runner']) {
 function snapshot(version, corrupt) {
   const values = Object.fromEntries(Object.values(config.envSelectGroup).flat().map(k => [k, version]))
   values.STACK_DOMAIN = '' // DNS preflight has no domain to look up in this simulation.
+  values.RUNNERS = version === 'V2' ? '2' : '3'
   const { group, key: digestKey } = config.envDigest
   values[digestKey] = corrupt ? 'bad' : digestOfGroup({
     values: valuesOfGroup({ group, groups: config.envSelectGroup, values, where: 'fixture' }), digestKey,
@@ -100,6 +101,7 @@ for (const intent of ['preview', 'up']) {
           targetWith: async ({ config, scope }) => gcpTarget({ config, scope, backend,
             identity: { assertUsableFor: async () => {}, childEnvironment: async () => ({ env: {} }) },
             stateBucket: async () => 'fixture', createStackWith: async input => ({
+              exportStack: async () => ({ deployment: { resources: [] } }),
               setAllConfig: async () => {},
               preview: async () => engine.push(['preview', input.envVars]),
               up: async () => engine.push(['up', input.envVars]),
@@ -113,10 +115,11 @@ for (const intent of ['preview', 'up']) {
         assert.equal(engine.length, 0)
       } else {
         await deploy()
-        assert.equal(engine.length, 1)
+        assert.equal(engine.length, 1, logs.join('\n'))
         const [method, env] = engine[0]
         assert.equal(method, intent)
         assert.equal(env.PULUMI_CONFIG_PASSPHRASE, scenario === 'pinned' ? 'V2' : 'V3')
+        assert.equal(env.RUNNERS, scenario === 'pinned' ? '2' : '3')
         assert.equal(env.ADMIN_API_KEY, env.PULUMI_CONFIG_PASSPHRASE)
         assert.equal(env.UNSELECTED, undefined)
       }

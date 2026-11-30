@@ -1,7 +1,7 @@
 import type { Cloud } from 'mstage/config'
 import type { Intent } from './deploy.ts'
 import { runnerFleetFrom } from './stack-env.ts'
-import { runnerPolicyBatches } from '../stack/runners.ts'
+import { runnerPolicyBatches, type RunnerSlot } from '../stack/runners.ts'
 import { runnerLabelValue } from '../stack/providers/gcp/runners.ts'
 
 export type Components = 'api+runner' | 'api' | 'runner'
@@ -47,6 +47,7 @@ export type DeployedResource = {
 const API = 'gcp:cloudrunv2/service:Service'
 const POLICY = 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment'
 const INSTANCE = 'gcp:compute/instance:Instance'
+const COMMAND = 'command:local:Command'
 const labelsKey = (labels: Record<string, string> = {}) => JSON.stringify(Object.entries(labels).sort())
 
 /** Require an existing workload; permission patterns also cover grants first declared by this update. */
@@ -56,12 +57,14 @@ export const componentTargets = ({
   stage,
   resources,
   environment,
+  runnerPlan,
 }: {
   components: Exclude<Components, 'api+runner'>
   app: string
   stage: string
   resources: DeployedResource[]
   environment: NodeJS.ProcessEnv
+  runnerPlan?: { fleet: RunnerSlot[]; stopped: ReadonlySet<string> }
 }): string[] => {
   const prefix = `urn:pulumi:${stage}::${app}::`
   const existing = (type: string, name: string) =>
@@ -80,7 +83,8 @@ export const componentTargets = ({
       return [api.urn, worker.urn, `${prefix}gcp:secretmanager/secretIamMember:SecretIamMember::ApiSecretAccess-*`]
     }
     case 'runner': {
-      const fleet = runnerFleetFrom({ environment, app, stage })
+      const fleet = runnerPlan?.fleet ?? runnerFleetFrom({ environment, app, stage })
+      const active = (slot: RunnerSlot) => !runnerPlan?.stopped.has(slot.resourceName)
       const instances = resources.filter(
         (resource) =>
           !resource.delete &&
@@ -99,10 +103,15 @@ export const componentTargets = ({
           throw fullDeployment()
       }
       const batches = runnerPolicyBatches({ app, stage }, fleet, slot => existing(INSTANCE, slot.resourceName)!.inputs!.zone!)
-      const targets = batches.map((batch) => {
+      const targets = batches.flatMap((batch) => {
         const policy = existing(POLICY, batch.resourceName)
+        const hosts = batch.hosts.filter(active)
+        if (hosts.length === 0) {
+          if (policy) throw fullDeployment()
+          return []
+        }
         const filter = policy?.inputs?.instanceFilter
-        const expected = batch.hosts
+        const expected = hosts
           .map((slot) =>
             labelsKey({ 'boxlite-runner': runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': stage }),
           )
@@ -117,10 +126,20 @@ export const componentTargets = ({
           JSON.stringify(recorded) !== JSON.stringify(expected)
         )
           throw fullDeployment()
-        return policy.urn
+        return [policy.urn]
       })
-      // A release-to-build transition needs this grant even when it was absent from the old state.
-      return [...targets, `${prefix}gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead*`]
+      const rolloutCommands = targets.flatMap((policy) => {
+        const name = policy.split('::').at(-1)
+        return [`${name}OutboundRolloutId`, `${name}FenceOutbound`]
+      })
+      const qualificationCommands = fleet.filter(active).map(({ resourceName }) => `${resourceName}QualifyOutbound`)
+      return [
+        ...targets,
+        ...[...rolloutCommands, ...qualificationCommands, 'PauseStoppedRunnerScheduling', 'VerifyCompleteOutboundReady'].map(
+          (name) => `${prefix}${COMMAND}::${name}*`,
+        ),
+        `${prefix}gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead*`,
+      ]
     }
     default: {
       const unsupported: never = components

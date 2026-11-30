@@ -6,7 +6,7 @@ export class PostgresCommitProxy {
   private readonly sockets = new Set<Socket>()
   private readonly stalled = new Set<() => void>()
   private fault?: 'before' | 'after'
-  private stall?: 'COMMIT' | 'ROLLBACK'
+  private stall?: 'COMMIT' | 'ROLLBACK' | 'SELECT 1'
   private holdUpdate?: () => void
   private readonly heldUpdates = new Set<() => void>()
   rejectConnections = false
@@ -105,7 +105,7 @@ export class PostgresCommitProxy {
     this.fault = fault
   }
 
-  stallNext(command: 'COMMIT' | 'ROLLBACK') {
+  stallNext(command: 'COMMIT' | 'ROLLBACK' | 'SELECT 1') {
     this.stall = command
   }
 
