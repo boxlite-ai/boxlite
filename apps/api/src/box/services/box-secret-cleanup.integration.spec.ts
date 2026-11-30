@@ -3,12 +3,20 @@
 import { randomUUID } from 'node:crypto'
 import { createServer, Server } from 'node:http'
 import { AddressInfo } from 'node:net'
+import { CronExpression } from '@nestjs/schedule'
+import { SCHEDULE_CRON_OPTIONS } from '@nestjs/schedule/dist/schedule.constants'
 import { DataSource } from 'typeorm'
 import { BoxSecretCleanup1796083200000 } from '../../migrations/pre-deploy/1796083200000-box-secret-cleanup-migration'
 import { SecretServerClient } from './secret-server-client'
 import { BoxSecretCleanupService, reserveBoxSecretTransfer } from './box-secret-cleanup.service'
 
 const suite = process.env.DB_HOST ? describe : describe.skip
+
+it('polls for Box secret cleanup every 30 seconds without overlapping callbacks', () => {
+  expect(Reflect.getMetadata(SCHEDULE_CRON_OPTIONS, BoxSecretCleanupService.prototype.deliver)).toEqual(
+    expect.objectContaining({ cronTime: CronExpression.EVERY_30_SECONDS, waitForCompletion: true }),
+  )
+})
 
 suite('Box secret cleanup with PostgreSQL and the write HTTP client', () => {
   const org = randomUUID()

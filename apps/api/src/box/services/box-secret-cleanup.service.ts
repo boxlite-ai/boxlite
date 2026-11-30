@@ -31,7 +31,7 @@ export class BoxSecretCleanupService {
     private readonly store: SecretServerClient,
   ) {}
 
-  @Cron(CronExpression.EVERY_SECOND, { waitForCompletion: true })
+  @Cron(CronExpression.EVERY_30_SECONDS, { waitForCompletion: true })
   async deliver(): Promise<void> {
     if (!this.store.enabled) return
     await this.db.transaction(async (manager) => {

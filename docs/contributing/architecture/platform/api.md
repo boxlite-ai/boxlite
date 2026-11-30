@@ -606,11 +606,17 @@ Named references require a hosted runtime.
 
 An inline transfer reserves the Box ID in the API database before writing the
 encrypted values. Box insertion consumes that reservation in its transaction.
-A rolled-back creation leaves a reservation for recovery. Stop and restart keep
-the Box's secrets. Confirmed destruction or permanent deletion of the API Box row
-queues cleanup in the same transaction, including when the seven-day error sweep
-removes a Box. Secret Server retires the Box's private records and the API retries
-failed delivery. Shared organization secrets remain usable by other Boxes.
+A rolled-back creation leaves a reservation for recovery.
+
+Stop and restart keep the Box's secrets. Confirmed destruction or permanent
+deletion of the API Box row queues cleanup in the same transaction, including
+when the seven-day error sweep removes a Box.
+
+Each API instance checks for cleanup every 30 seconds and claims
+at most one due task per check. Secret Server retires the Box's private records.
+The API retries failed deliveries.
+
+Shared organization secrets remain usable by other Boxes.
 
 Enable only on staging after the BUI-1385 credential handoff is deployed in an
 all-v2 environment. Flipping this flag does not migrate existing inline boxes or
