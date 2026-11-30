@@ -5,7 +5,7 @@ import { SIZES, type Size } from './types'
 
 /**
  * Everything an agent needs about one environment, as returned by
- * `GET /v1/apps/{app}/envs/{env}/context` and printed by `boxlite app context`.
+ * `GET /v1/apps/{app}/envs/{env}/context` and printed by `boxlite app status --details`.
  * Secret values never appear: variables that come from `[secrets]` carry `value: null`.
  */
 export interface AgentContext {
@@ -56,7 +56,7 @@ export interface BoxUsage {
   disk_free_bytes: number
 }
 
-/** A fact or decision an agent kept for the next session (`boxlite app remember "<fact>"`). */
+/** A fact or decision an agent kept for the next session (App notes). */
 export interface AppNote {
   id: number
   text: string
@@ -167,7 +167,7 @@ export function contextFindings(c: Omit<AgentContext, 'next_actions'>): Finding[
       id: 'not_deployed',
       severity: 'info',
       title: `${c.env} has never been deployed`,
-      fix: 'run `boxlite app check`, then `boxlite app deploy -m "first version"`',
+      fix: 'run `boxlite app deploy --check`, then `boxlite app deploy -m "first version"`',
     })
   } else if (latest.status === 'failed' && latest.error) {
     const d = classifyFailure({
@@ -192,7 +192,7 @@ export function contextFindings(c: Omit<AgentContext, 'next_actions'>): Finding[
       id: 'deploy_in_progress',
       severity: 'info',
       title: `deployment #${latest.number} is ${latest.status}`,
-      fix: `follow it: \`boxlite app deployment ${latest.number} --follow\``,
+      fix: `follow it: \`boxlite app logs --deployment ${latest.number} --follow\``,
     })
   }
 
@@ -230,7 +230,7 @@ export function contextFindings(c: Omit<AgentContext, 'next_actions'>): Finding[
         id: 'service_down',
         severity: 'error',
         title: `service ${s.name} is ${s.state}`,
-        fix: `\`boxlite app restart ${s.name}\`; if it stops again, \`boxlite app logs --source ${s.name} --since 1h\``,
+        fix: `\`boxlite api POST /apps/${c.app}/envs/${c.env}/services/${s.name}/restart\`; if it stops again, \`boxlite app logs --source ${s.name} --since 1h\``,
         evidence: errs,
       })
     }
@@ -242,7 +242,7 @@ export function contextFindings(c: Omit<AgentContext, 'next_actions'>): Finding[
         id: 'db_unreachable',
         severity: 'error',
         title: 'the database does not answer',
-        fix: 'retry `boxlite app db info` in a minute; if it persists, `boxlite app doctor` and report the error',
+        fix: `retry \`boxlite api GET /apps/${c.app}/envs/${c.env}/db\` in a minute and report any persistent error`,
         detail: c.database.error,
       })
     }
@@ -252,7 +252,7 @@ export function contextFindings(c: Omit<AgentContext, 'next_actions'>): Finding[
         id: 'migration_changed',
         severity: 'error',
         title: `${m.file} differs from the version applied in #${m.deployment ?? '?'}`,
-        fix: `restore the applied contents of ${m.file} and add the change as a new file: \`boxlite app db migration new <name>\``,
+        fix: `restore the applied contents of ${m.file} and add the change as a new file: \`boxlite app psql --migration <name>\``,
       })
     }
     const pending = c.database.migrations.filter((m) => m.status === 'pending')
@@ -261,7 +261,7 @@ export function contextFindings(c: Omit<AgentContext, 'next_actions'>): Finding[
         id: 'pending_migrations',
         severity: 'warn',
         title: `${pending.length} migration(s) not applied: ${pending.map((m) => m.file).join(', ')}`,
-        fix: '`boxlite app apply --yes` (or `boxlite app deploy`) runs them',
+        fix: '`boxlite app deploy --config-only --yes` (or `boxlite app deploy`) runs them',
       })
     }
   }
@@ -274,7 +274,7 @@ export function contextFindings(c: Omit<AgentContext, 'next_actions'>): Finding[
         id: 'email_sender_missing',
         severity: ready.length ? 'warn' : 'error',
         title: 'email sign-in has no mail sender: visitors cannot get codes',
-        fix: 'ask the user for an SMTP account (host, port, username, password, from address), then `printf %s "$SMTP_PASSWORD" | boxlite app auth email set --host <host> --port 587 --username <user> --from "<App> <no-reply@domain>" --password-stdin` and `boxlite app auth email test --to <their address>`',
+        fix: 'ask the user for the SMTP account and configure and test the mail sender in the Dashboard’s Authentication tab',
       })
     }
     const missing = c.auth.providers.filter((p) => p.status !== 'ready' && p.name !== 'email').map((p) => p.name)
@@ -283,7 +283,7 @@ export function contextFindings(c: Omit<AgentContext, 'next_actions'>): Finding[
         id: 'auth_not_ready',
         severity: 'error',
         title: `sign-in is on but no provider is configured on this platform (${missing.join(', ')})`,
-        fix: 'nothing to do in the app: the platform admin adds the OAuth credentials; meanwhile test with `boxlite app auth test-session --email qa@example.com`',
+        fix: 'ask the platform admin to configure the OAuth credentials; test the sign-in flow in the verification environment',
       })
     else if (missing.length)
       out.push({
@@ -300,7 +300,7 @@ export function contextFindings(c: Omit<AgentContext, 'next_actions'>): Finding[
       id: 'secret_missing',
       severity: 'error',
       title: `secret(s) not set on the platform: ${unresolved.map((v) => `${v.name} (${v.source})`).join(', ')}`,
-      fix: 'for an app/<name> reference, store the value the user gave you with `printf %s "$VALUE" | boxlite app secrets set <name>` (ask the user if you do not have it); an org/<name> reference needs an org admin; then `boxlite app deploy`; never put the value in boxlite.toml or the code',
+      fix: 'for a missing App secret, pipe the value into `boxlite app vars set VARIABLE --secret` and deploy the new reference; ask an org admin to create a missing org secret',
     })
   }
 
@@ -353,7 +353,7 @@ export function contextFindings(c: Omit<AgentContext, 'next_actions'>): Finding[
       id: 'public_anonymous',
       severity: 'info',
       title: 'the app is public and has no sign-in: anyone with the URL can use it',
-      fix: 'keep it only if the user asked for a public site; otherwise `boxlite app access set private`',
+      fix: 'keep it only if the user asked for a public site; otherwise select private access in the Dashboard',
     })
   return rankFindings(out)
 }
@@ -388,7 +388,7 @@ function usageFindings(c: Omit<AgentContext, 'next_actions'>): Finding[] {
       id: 'disk_low',
       severity: 'warn',
       title: `the Box disk is nearly full: ${formatBytes(u.disk_free_bytes)} free of ${formatBytes(u.disk_total_bytes)}`,
-      fix: '`boxlite app volume ls <volume>` lists the files with their sizes; delete what is not needed with `boxlite app volume rm <volume>:<path> --yes`, and stop the code that fills it (temporary files, logs written to disk)',
+      fix: 'open the Volumes tab in the Dashboard, inspect large files and remove unneeded data; check which service writes it',
       detail: 'writes fail once it is full; volumes and the last 3 releases share this disk',
     })
   }

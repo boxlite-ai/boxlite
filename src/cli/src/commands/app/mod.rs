@@ -1,9 +1,11 @@
 //! Hosted applications in the selected BoxLite organization.
 mod client;
+mod diagnostics;
 mod inspect;
 mod local;
 mod manage;
 mod project;
+mod workload;
 
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand};
@@ -33,14 +35,18 @@ pub struct AppArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum AppCommand {
+    /// Send an HTTP request to the selected environment's running App.
+    #[command(visible_alias = "curl")]
+    Request(workload::Request),
+    /// Open the App with a one-time sign-in link.
+    #[command(hide = true)]
+    Open(workload::Open),
     #[command(flatten)]
     Project(project::ProjectCommand),
     #[command(flatten)]
     Manage(manage::ManageCommand),
     #[command(flatten)]
     Local(local::LocalCommand),
-    #[command(flatten)]
-    Inspect(inspect::InspectCommand),
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -61,6 +67,7 @@ pub struct Context<'a> {
     selected: Option<String>,
     fallback_app: Option<String>,
     pub env: String,
+    pub explicit_env: bool,
     pub json: bool,
     pub yes: bool,
     api: OnceCell<Api>,
@@ -80,6 +87,7 @@ impl<'a> Context<'a> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        let explicit_env = env.is_some();
         let env = env
             .or_else(|| link.as_ref().map(|l| l.env.clone()))
             .unwrap_or_else(|| "main".to_owned());
@@ -87,6 +95,7 @@ impl<'a> Context<'a> {
             global,
             link,
             env,
+            explicit_env,
             json,
             yes,
             selected: app,
@@ -175,28 +184,19 @@ pub async fn execute(args: AppArgs, global: &crate::cli::GlobalFlags) -> Result<
     match args.command {
         AppCommand::Project(cmd) => project::execute(cmd, &ctx).await,
         AppCommand::Manage(cmd) => manage::execute(cmd, &ctx).await,
+        AppCommand::Request(request) => workload::request(&ctx, request).await,
+        AppCommand::Open(open) => workload::open(&ctx, open).await,
         AppCommand::Local(cmd) => local::execute(cmd, &ctx).await,
-        AppCommand::Inspect(cmd) => inspect::execute(cmd, &ctx).await,
     }
 }
 
 impl AppArgs {
     pub fn local_only(&self) -> bool {
-        matches!(
-            &self.command,
-            AppCommand::Inspect(inspect::InspectCommand::Docs { .. })
-        ) || self.command.local_project_command()
-    }
-}
-impl AppCommand {
-    fn local_project_command(&self) -> bool {
-        matches!(
-            self,
-            Self::Project(project::ProjectCommand::Check { online: false })
-                | Self::Local(local::LocalCommand::Db(local::DatabaseCommand::Migration(
-                    _
-                )))
-        ) || matches!(self,Self::Manage(cmd) if cmd.local_only())
-            || matches!(self,Self::Project(project::ProjectCommand::Deploy(opts)) if opts.local_only())
+        match &self.command {
+            AppCommand::Project(project::ProjectCommand::Deploy(opts)) => opts.local_only(),
+            AppCommand::Local(local::LocalCommand::Psql(opts)) => opts.migration.is_some(),
+            AppCommand::Manage(cmd) => cmd.local_only(),
+            _ => false,
+        }
     }
 }

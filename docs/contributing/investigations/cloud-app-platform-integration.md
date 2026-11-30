@@ -93,7 +93,7 @@ PostgreSQL repositories replace synchronous SQLite access. Platform migrations c
 Neon project creation locks the owning App row and rechecks the project reference, so environments first provisioned by different workers share one project. Project references commit before branch provisioning. Supervisor callbacks, deployment events and screenshots are persisted in PostgreSQL; workers and API replicas can read each other's results. Runtime replacement deletes the old Box, and final App purge removes the source namespace before deleting its database records.
 
 The first healthy deployment publishes a stable preview URL for the environment. To bind an
-organization-owned hostname, claim it in the Dashboard and run `boxlite app domains add <host>`
+organization-owned hostname, claim it in the Dashboard and run `boxlite domain bind HOST --type app --app NAME --env ENV`
 for that environment. The proxy forwards HTTP and WebSocket traffic for either hostname to the
 API's AppGateway. The gateway retains App access, OAuth/session and identity behavior and forwards
 to a private Box tunnel. Proxy service credentials and application Authorization remain separate.

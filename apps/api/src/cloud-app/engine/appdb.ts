@@ -168,7 +168,7 @@ function wrap(
           fail(
             'unavailable',
             `the app database did not answer within ${WIRE_TIMEOUT_MS / 1000} s (${what})`,
-            'wait 30 s and rerun (at most 3 times); `boxlite app doctor` checks the database',
+            'wait 30 s and rerun (at most 3 times); `boxlite app status --details` reports database status',
           ),
         )
       }, WIRE_TIMEOUT_MS)
@@ -343,7 +343,7 @@ function sqlError(err: unknown): never {
     throw fail(
       'unavailable',
       `the connection to the app database failed: ${e.message ?? String(err)}`,
-      'wait 30 s and rerun (the database starts on first connection); `boxlite app doctor` checks it',
+      'wait 30 s and rerun (the database starts on first connection); `boxlite app status --details` reports database status',
     )
   }
   throw fail('sql_error', e.message ?? String(err), sqlErrorNext(e), {
@@ -418,7 +418,7 @@ export class PgAppDatabase implements AppDatabase {
         throw fail(
           'unavailable',
           `cannot reach the app database: ${(err as Error).message}`,
-          'wait 30 s and rerun (the database starts on first connection); `boxlite app doctor` checks it',
+          'wait 30 s and rerun (the database starts on first connection); `boxlite app status --details` reports database status',
         )
       }
       try {

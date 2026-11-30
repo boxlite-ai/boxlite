@@ -33,7 +33,7 @@ the executable from the repository root.
 ```sh
 make cli
 make test:integration:cli CLI_INTEGRATION_TESTS=app_manage
-./target/debug/boxlite app docs reference deploy
+./target/debug/boxlite app deploy --help
 ```
 
 The [App command reference](../../reference/cli/app.md) describes the local

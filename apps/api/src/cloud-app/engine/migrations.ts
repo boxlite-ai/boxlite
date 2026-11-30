@@ -30,7 +30,7 @@ export function validateMigrationFiles(files: MigrationFile[]): MigrationFile[] 
     throw fail(
       'invalid_manifest',
       `invalid migrations: ${errors.map((e) => e.message).join('; ')}`,
-      'run `boxlite app check`',
+      'run `boxlite app deploy --check`',
       { errors },
     )
   return [...files].sort((a, b) => a.file.localeCompare(b.file))

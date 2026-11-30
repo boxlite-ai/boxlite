@@ -201,8 +201,8 @@ function localDevPrompt(app: AppDetail): string {
   return [
     `From the project directory for ${app.name}:`,
     `- \`boxlite app dev ${target}\` runs the services locally with DATABASE_URL pointing at a local proxy.`,
-    `- \`boxlite app db proxy ${target}\` gives psql or an ORM a read-only local port. Add --write for write access.`,
-    `- \`boxlite app sql ${target} "select 1"\` runs a test query.`,
+    `- \`boxlite app psql --proxy ${target}\` gives psql or an ORM a read-only local port. Add --write for write access.`,
+    `- \`boxlite app psql ${target} --query "select 1"\` runs a test query.`,
   ].join('\n')
 }
 

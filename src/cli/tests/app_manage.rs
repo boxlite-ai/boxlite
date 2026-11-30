@@ -66,6 +66,7 @@ async fn app_lifecycle_uses_selected_target_and_requires_confirmation() {
                 assert_eq!(uri.query(),Some("env=main"));
                 json!({"appId":"id1"})
             }
+            ("GET","apps/shop") => json!({"name":"shop","envs":[{"name":"main"}]}),
             ("GET","apps/id1") => json!({"name":"deleted","envs":[{"name":"stage","url":null,"status":"not_deployed","access":"private"}]}),
             ("GET","apps/deleted") => json!([{"name":"shop","deletedAt":"today"}]),
             ("GET","apps") => json!([{"name":"shop"}]),
@@ -76,7 +77,10 @@ async fn app_lifecycle_uses_selected_target_and_requires_confirmation() {
         ("application/json",doc.to_string())
     }).await;
     let call = |args: &[&str]| cli(&dir, Some(&url), args);
-    assert_eq!(output(call(&["create", "shop"]))["app"], "shop");
+    let project = tempfile::tempdir().unwrap();
+    let linked = output(cli(&project, Some(&url), &["init", "shop", "--create"]));
+    assert_eq!(linked["app"], "shop");
+    assert!(project.path().join(".boxlite/link.json").is_file());
     assert_eq!(output(call(&["ls"]))[0]["name"], "shop");
     assert_eq!(
         output(call(&["--app", "deleted", "--env", "stage", "status"]))["status"],
@@ -241,7 +245,7 @@ async fn app_rollback_waits_for_the_new_release_and_updates_only_its_environment
         ("POST","/v1/org/apps/shop/envs/qa/deployments") => {
             assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(),
                 json!({"kind":"rollback","to":2,"with_database":true,"message":"previous release"}));
-            ("application/json", json!({"number":8,"status":"queued"}).to_string())
+            ("application/json", json!({"number":8,"kind":"rollback","status":"queued"}).to_string())
         }
         ("GET","/v1/org/apps/shop/envs/qa/deployments/8/events") => ("text/event-stream",
             format!("id: 1\nevent: done\ndata: {}\n\n",json!({"status":"live","deployment":{"kind":"rollback","number":8,"status":"live","spec_version":9}}))),
@@ -275,4 +279,48 @@ async fn app_rollback_waits_for_the_new_release_and_updates_only_its_environment
     let saved: Value = serde_json::from_slice(&fs::read(link).unwrap()).unwrap();
     assert_eq!(saved["base_version"], 4);
     assert_eq!(saved["base_versions"]["qa"], 9);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_environment_deletion_and_database_only_restore_stay_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = server(|method, uri, body| {
+        let doc = match (method.as_str(), uri.path()) {
+            ("DELETE", "/v1/org/apps/shop/envs/staging") => json!({"deleted":"staging"}),
+            ("POST", "/v1/org/apps/shop/envs/staging/db/restore") => {
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body, json!({"snapshot":"backup-1"}));
+                json!({"restored_to":"backup-1", "preserved_as":"before-restore"})
+            }
+            _ => panic!("unexpected {method} {uri}"),
+        };
+        ("application/json", doc.to_string())
+    })
+    .await;
+    let call = |args: &[&str]| cli(&dir, Some(&url), args);
+    call(&["delete", "shop", "--env", "main", "--yes"])
+        .assert()
+        .code(5);
+    call(&["delete", "shop", "--env", "staging"])
+        .assert()
+        .code(10);
+    call(&["delete", "shop", "--env", "staging", "--permanent", "--yes"])
+        .assert()
+        .failure();
+    assert_eq!(
+        output(call(&["delete", "shop", "--env", "staging", "--yes"]))["deleted"],
+        "staging"
+    );
+    let mut rollback = vec![
+        "--app",
+        "shop",
+        "--env",
+        "staging",
+        "rollback",
+        "--snapshot",
+        "backup-1",
+    ];
+    call(&rollback).assert().code(10);
+    rollback.push("--yes");
+    assert_eq!(output(call(&rollback))["preserved_as"], "before-restore");
 }

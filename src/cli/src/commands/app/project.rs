@@ -26,11 +26,17 @@ pub enum ProjectCommand {
     Init {
         name: Option<String>,
         /// Create the hosted App before linking this project.
-        #[arg(long, conflicts_with = "pull")]
+        #[arg(long, conflicts_with_all = ["pull", "clone"])]
         create: bool,
         /// Fetch the published manifest and back up the local one.
         #[arg(long, conflicts_with = "no_agents_md")]
         pull: bool,
+        /// Download the deployed source into a new project directory.
+        #[arg(long, conflicts_with_all = ["pull", "no_agents_md"])]
+        clone: bool,
+        /// Select a deployment number to clone.
+        #[arg(long, requires = "clone")]
+        deployment: Option<u64>,
         /// Retrieve a particular published spec with --pull.
         #[arg(long, requires = "pull")]
         spec_version: Option<u64>,
@@ -38,44 +44,8 @@ pub enum ProjectCommand {
         #[arg(long)]
         no_agents_md: bool,
     },
-    /// Validate the manifest, referenced files and migrations.
-    Check {
-        #[arg(long)]
-        online: bool,
-    },
-    /// Preview config and source changes against the selected environment.
-    Plan {
-        #[arg(long, conflicts_with = "request")]
-        force: bool,
-        #[arg(long)]
-        request: Option<String>,
-    },
-    /// Apply configuration and resource changes without publishing source.
-    Apply(Apply),
     /// Upload, build and publish the current project.
     Deploy(Deploy),
-    /// Queue a prepared deployment request from JSON on disk or stdin.
-    Submit {
-        file: String,
-        #[arg(long)]
-        idempotency_key: Option<String>,
-    },
-    /// Manage content-addressed source uploads.
-    Upload {
-        #[command(subcommand)]
-        command: Upload,
-    },
-    /// Retrieve an environment's manifest, keeping the previous file in boxlite.toml.bak.
-    Pull {
-        #[arg(long)]
-        spec_version: Option<u64>,
-    },
-    /// Download a deployment's source into a linked project directory.
-    Clone {
-        app: Option<String>,
-        #[arg(long)]
-        deployment: Option<u64>,
-    },
 }
 #[derive(Debug, Args, Default)]
 pub struct Apply {
@@ -129,23 +99,6 @@ impl Deploy {
         self.check && !self.online
     }
 }
-#[derive(Debug, Subcommand)]
-pub enum Upload {
-    /// Discover the files missing from the platform.
-    Start {
-        #[arg(long)]
-        manifest: Option<String>,
-    },
-    /// Send a file identified by a SHA-256 from upload start.
-    Put {
-        id: String,
-        sha256: String,
-        file: String,
-    },
-    /// Finish an upload and create a reusable snapshot.
-    Complete { id: String },
-}
-
 fn invalid(errors: &[Value], warnings: &[Value]) -> anyhow::Error {
     let first = errors.first().cloned().unwrap_or_default();
     let file = first["file"].as_str().unwrap_or("boxlite.toml");
@@ -153,7 +106,7 @@ fn invalid(errors: &[Value], warnings: &[Value]) -> anyhow::Error {
     let message = first["message"].as_str().unwrap_or("invalid project");
     detailed_failure(
         json!({"code":"invalid_manifest","message":format!("{} project error(s): {file}: {message} ({rule})",errors.len()),
-        "next":"fix the reported errors, then run boxlite app check","errors":errors,"warnings":warnings}),
+        "next":"fix the reported errors, then run boxlite app deploy --check","errors":errors,"warnings":warnings}),
     )
 }
 
@@ -369,7 +322,7 @@ async fn plan(ctx: &Context<'_>, project: &Project, force: bool) -> Result<Value
     if !force && plan["stale"] == true {
         return Err(detailed_failure(
             json!({"code":"stale_base","message":"the environment changed after this project was linked",
-        "next":"run boxlite app pull to merge the online changes before deploying","base_version":base_version(ctx),"latest_version":plan["latest_version"],"changes":plan["changes"]}),
+        "next":"run boxlite app init --pull to merge the online changes before deploying","base_version":base_version(ctx),"latest_version":plan["latest_version"],"changes":plan["changes"]}),
         ));
     }
     plan["warnings"] = json!(warnings);
@@ -388,18 +341,50 @@ async fn queue(ctx: &Context<'_>, body: &Value, key: Option<String>) -> Result<V
     )
     .await
 }
-fn confirm(ctx: &Context<'_>) -> Result<bool> {
+pub(super) fn diagnostic_project(ctx: &Context<'_>) -> Result<(Vec<Value>, Vec<Value>)> {
+    let project = Project::read(ctx)?;
+    Ok((project.warnings, project.source.migrations))
+}
+fn widens_access(changes: &[Value]) -> bool {
+    changes
+        .iter()
+        .any(|c| c["kind"] != "online_only" && c["path"] == "access" && c["to"] == "public")
+}
+async fn public_change(ctx: &Context<'_>, body: &Value) -> Result<bool> {
+    if ctx.yes {
+        return Ok(false);
+    }
+    let public = if let Some(toml) = body["manifest"].as_str() {
+        manifest::parse(toml, &ctx.env, &mut Diagnostics::default())
+            .is_some_and(|spec| spec["access"] == "public")
+    } else {
+        body["manifest"]["access"] == "public"
+    };
+    if !public {
+        return Ok(false);
+    }
+    let plan = response(env_request(ctx, Method::POST, &["plan"]).await?.json(body)).await?;
+    Ok(plan["changes"]
+        .as_array()
+        .is_some_and(|changes| widens_access(changes)))
+}
+fn confirm(ctx: &Context<'_>, public: bool) -> Result<bool> {
     if ctx.yes {
         return Ok(true);
     }
+    let action = if public {
+        "make the App publicly accessible"
+    } else {
+        "apply configuration"
+    };
     if ctx.json || !io::stdin().is_terminal() {
         return Err(failure(
             "confirmation_required",
-            "applying configuration needs confirmation",
+            format!("confirmation required to {action}"),
             "rerun the same command with --yes",
         ));
     }
-    eprint!("Apply configuration to {}/{}? [y/N] ", ctx.app()?, ctx.env);
+    eprint!("{action} for {}/{}? [y/N] ", ctx.app()?, ctx.env);
     io::stderr().flush()?;
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
@@ -431,7 +416,10 @@ async fn deploy(ctx: &Context<'_>, opts: Deploy) -> Result<()> {
         if changes.is_empty() {
             return ctx.print(&json!({"applied":false,"changes":[]}));
         }
-        if !confirm(ctx)? {
+        if !confirm(
+            ctx,
+            plan["changes"].as_array().is_some_and(|c| widens_access(c)),
+        )? {
             return Ok(());
         }
         body["kind"] = json!("apply");
@@ -445,6 +433,9 @@ async fn deploy(ctx: &Context<'_>, opts: Deploy) -> Result<()> {
         }
         body["message"] = json!(format!("Apply {}", paths.join(", ")));
     } else {
+        if public_change(ctx, &body).await? && !confirm(ctx, true)? {
+            return Ok(());
+        }
         body["kind"] = json!("deploy");
         body["snapshot_id"] = json!(match opts.snapshot {
             Some(id) => id,
@@ -497,24 +488,6 @@ async fn deploy(ctx: &Context<'_>, opts: Deploy) -> Result<()> {
 }
 
 pub async fn execute(cmd: ProjectCommand, ctx: &Context<'_>) -> Result<()> {
-    let cmd = match cmd {
-        ProjectCommand::Deploy(opts) if opts.check => ProjectCommand::Check {
-            online: opts.online,
-        },
-        ProjectCommand::Deploy(opts) if opts.plan => ProjectCommand::Plan {
-            force: opts.apply.force,
-            request: opts.request,
-        },
-        ProjectCommand::Deploy(Deploy {
-            request: Some(file),
-            apply,
-            ..
-        }) => ProjectCommand::Submit {
-            file,
-            idempotency_key: apply.idempotency_key,
-        },
-        other => other,
-    };
     match cmd {
         ProjectCommand::Init {
             name,
@@ -522,18 +495,19 @@ pub async fn execute(cmd: ProjectCommand, ctx: &Context<'_>) -> Result<()> {
             pull,
             spec_version,
             no_agents_md,
+            clone,
+            deployment,
         } => {
-            if pull {
+            if clone {
+                checkout::clone(ctx, name.as_deref(), deployment).await
+            } else if pull {
                 checkout::pull(ctx, name.as_deref(), spec_version).await
             } else {
                 checkout::init(ctx, name.as_deref(), create, !no_agents_md).await
             }
         }
-        ProjectCommand::Pull { spec_version } => checkout::pull(ctx, None, spec_version).await,
-        ProjectCommand::Clone { app, deployment } => {
-            checkout::clone(ctx, app.as_deref(), deployment).await
-        }
-        ProjectCommand::Check { online } => {
+        ProjectCommand::Deploy(opts) if opts.check => {
+            let online = opts.online;
             let checked = Project::read(ctx)?;
             let mut warnings = checked.warnings.clone();
             if online {
@@ -550,8 +524,9 @@ pub async fn execute(cmd: ProjectCommand, ctx: &Context<'_>) -> Result<()> {
             }
             ctx.print(&json!({"ok":true,"errors":[],"warnings":warnings}))
         }
-        ProjectCommand::Plan { force, request } => {
-            if let Some(file) = request {
+        ProjectCommand::Deploy(opts) if opts.plan => {
+            let force = opts.apply.force;
+            if let Some(file) = opts.request {
                 let body = json_input(&file)?;
                 anyhow::ensure!(
                     body.get("manifest").is_some(),
@@ -568,46 +543,24 @@ pub async fn execute(cmd: ProjectCommand, ctx: &Context<'_>) -> Result<()> {
                 json!({"files":project.source.files.len(),"bytes":project.source.bytes});
             ctx.print(&plan)
         }
-        ProjectCommand::Apply(apply) => {
-            deploy(
-                ctx,
-                Deploy {
-                    apply,
-                    config_only: true,
-                    ..Default::default()
-                },
-            )
-            .await
-        }
-        ProjectCommand::Deploy(opts) => deploy(ctx, opts).await,
-        ProjectCommand::Submit {
-            file,
-            idempotency_key,
-        } => {
+        ProjectCommand::Deploy(Deploy {
+            request: Some(file),
+            apply,
+            ..
+        }) => {
+            let idempotency_key = apply.idempotency_key;
             let body = json_input(&file)?;
             anyhow::ensure!(
                 matches!(body["kind"].as_str(), Some("deploy" | "apply"))
                     && body.get("manifest").is_some(),
                 "provide a deploy or apply request with its manifest"
             );
-            if body["kind"] == "apply" && !confirm(ctx)? {
+            let public = public_change(ctx, &body).await?;
+            if (body["kind"] == "apply" || public) && !confirm(ctx, public)? {
                 return Ok(());
             }
             ctx.print(&queue(ctx, &body, idempotency_key).await?)
         }
-        ProjectCommand::Upload { command } => {
-            let result = match command {
-                Upload::Start { manifest } => {
-                    let files = match manifest {
-                        Some(file) => json_input(&file)?,
-                        None => json!(Project::read(ctx)?.source.files),
-                    };
-                    start(ctx, files).await?
-                }
-                Upload::Put { id, sha256, file } => put(ctx, &id, &sha256, input(&file)?).await?,
-                Upload::Complete { id } => complete(ctx, &id).await?,
-            };
-            ctx.print(&result)
-        }
+        ProjectCommand::Deploy(opts) => deploy(ctx, opts).await,
     }
 }

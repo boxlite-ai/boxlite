@@ -110,7 +110,7 @@ export function authRoutes(ctx: Ctx) {
       throw fail(
         'not_found',
         'this App has no mail sender yet',
-        'set one: `printf %s "$PASSWORD" | boxlite app auth email set --host <smtp host> --port 587 --username <user> --from <address> --password-stdin`',
+        'configure the SMTP sender in the Dashboard’s Authentication tab, then send a test message',
       )
     const out = await sendMail(ctx, sender, {
       to: b.to,

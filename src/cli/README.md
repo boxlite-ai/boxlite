@@ -45,9 +45,8 @@ for commands, grouped options and error behavior.
 ```sh
 boxlite auth login
 boxlite app list
-boxlite app create shop
-boxlite app init --app shop
-boxlite app check
+boxlite app init shop --create
+boxlite app deploy --check
 boxlite app deploy -m "Publish storefront"
 boxlite app logs --follow
 ```
@@ -56,7 +55,8 @@ In CI, pass an organization key to `boxlite auth login --api-key-stdin` on
 stdin. Use `boxlite --context NAME app …` to select a platform login.
 `boxlite auth whoami` checks that credential. `boxlite app status --json` shows
 the selected environment, its URL and the App’s available sign-in providers.
-`boxlite app auth` manages sign-in providers and visitors of the hosted site.
+The App’s **Authentication** tab manages site sign-in providers and visitors.
+For example, `boxlite api GET /apps/shop/envs/main/auth` reads their configuration.
 See the [App command reference](../../docs/reference/cli/app.md).
 
 ## GitHub CI connect (in development)

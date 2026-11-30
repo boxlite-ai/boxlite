@@ -84,7 +84,7 @@ export class DbReaders implements ReaderSource {
       throw fail(
         'unavailable',
         'this database has no branch on record',
-        'run `boxlite app apply --yes` so the platform provisions it',
+        'run `boxlite app deploy --config-only --yes` so the platform provisions it',
       )
     return { projectId: row.project_id, branchId: row.branch_id }
   }

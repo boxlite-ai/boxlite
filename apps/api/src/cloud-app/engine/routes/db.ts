@@ -20,7 +20,7 @@ function dbUrl(env: EnvRow): string {
     throw fail(
       'not_found',
       `env "${env.name}" has no database`,
-      'add [database] to boxlite.toml and run `boxlite app apply --yes`',
+      'add [database] to boxlite.toml and run `boxlite app deploy --config-only --yes`',
     )
   return env.db_url
 }
@@ -45,7 +45,7 @@ async function publicTables(appdb: AppDatabase, url: string, table?: string): Pr
       `no table public.${table}`,
       names.length
         ? `tables: ${names.join(', ')}`
-        : 'this database has no tables yet: add a migration (`boxlite app db migration new <name>`)',
+        : 'this database has no tables yet: add a migration (`boxlite app psql --migration <name>`)',
     )
   }
   return names
@@ -187,14 +187,14 @@ export function dbRoutes(ctx: Ctx) {
         throw fail(
           'forbidden',
           `schema changes (DDL: ${kw}) are not allowed on main through SQL`,
-          'add a file under migrations/ (`boxlite app db migration new <name>`), then `boxlite app apply --yes`',
+          'add a file under migrations/ (`boxlite app psql --migration <name>`), then `boxlite app deploy --config-only --yes`',
         )
       }
       if (!b.write)
         throw fail(
           'forbidden',
           'DDL (including DO, CALL and functions) needs write:true',
-          'pass --write (allowed on non-main environments only)',
+          'set write to true in the SQL request (allowed on non-main environments only)',
         )
     }
     // Say so before Postgres does: "cannot execute DELETE in a read-only transaction" reads like a
@@ -205,7 +205,7 @@ export function dbRoutes(ctx: Ctx) {
       throw fail(
         'write_requires_flag',
         `${kw} changes data, and queries run read-only unless you ask to write`,
-        `rerun the same SQL with --write: \`boxlite app sql --write "…"\` (the console asks for confirmation instead)`,
+        `rerun the same SQL with --write: \`boxlite app psql --write --query "…"\` (the console asks for confirmation instead)`,
         { statements: writes.map((s) => s.keyword) },
       )
     }
@@ -237,7 +237,7 @@ export function dbRoutes(ctx: Ctx) {
       throw fail(
         'invalid_request',
         'a CSV export is one table: pass `table`',
-        '`boxlite app db export --table <table>`, or `--format sql` for the whole database',
+        'add ?table=TABLE for a CSV export, or ?format=sql for the whole database',
       )
     const t = transfers(appdb)
     await publicTables(appdb, url, table)
@@ -259,7 +259,7 @@ export function dbRoutes(ctx: Ctx) {
   /**
    * POST …/db/import?table=t, body: CSV whose header names the columns. COPY FROM STDIN as the
    * owner in one transaction (every row or none). A db snapshot (restore point) is recorded first.
-   * Activity `db.import`. The CLI asks for --yes; on main it always does.
+   * Activity `db.import` records the operation.
    */
   r.post('/envs/:env/db/import', async (c) => {
     const app = c.get('app')
@@ -270,7 +270,7 @@ export function dbRoutes(ctx: Ctx) {
       throw fail(
         'invalid_request',
         'pass `table`: the table the rows go into',
-        '`boxlite app db import <file.csv> --table <table> --yes`',
+        'send the CSV to the import endpoint with ?table=TABLE',
       )
     if (!c.req.raw.body) throw fail('invalid_request', 'the request body must be the CSV')
     const t = transfers(appdb)

@@ -1,4 +1,4 @@
-/** `POST /v1/apps/:app/envs/:env/open-ticket`: a one-time link into the env's origin (what `boxlite app open` uses). */
+/** `POST /v1/apps/:app/envs/:env/open-ticket`: a one-time link into the env's origin (what `boxlite app status --open` uses). */
 import { Hono } from 'hono'
 import { z } from 'zod'
 import type { Vars } from '../auth'
@@ -7,7 +7,7 @@ import { createOpenTicket } from '../proxy/gate'
 import { requireAppScope } from '../platform-principal'
 import { body, envOf } from './util'
 
-/** `/v1/apps/:app/envs/:env/open-ticket` is used by `boxlite app open`. */
+/** `/v1/apps/:app/envs/:env/open-ticket` is used by `boxlite app status --open`. */
 export function openTicketRoutes(ctx: Ctx) {
   const r = new Hono<{ Variables: Vars }>()
   r.post('/envs/:env/open-ticket', async (c) => {

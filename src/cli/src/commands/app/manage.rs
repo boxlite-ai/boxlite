@@ -22,16 +22,31 @@ pub enum ManageCommand {
         #[arg(long)]
         deleted: bool,
     },
-    /// Create an App and its main environment.
-    Create { name: Option<String> },
     /// Show environments, URLs and latest deployments.
-    Status,
+    Status {
+        /// Open the App through a short-lived, one-time sign-in link.
+        #[arg(long)]
+        open: bool,
+        #[command(flatten)]
+        browser: super::workload::Open,
+        #[command(flatten)]
+        views: super::inspect::Views,
+        /// Diagnose the local project and deployed environment.
+        #[arg(long, conflicts_with_all=["view","services","details","deployments","open","print_url","email","path"])]
+        diagnostics: bool,
+    },
     /// Show or follow environment logs.
     Logs(logs::Logs),
     /// Switch back to a previous deployment's release.
     Rollback {
-        #[arg(value_name = "DEPLOYMENT", value_parser = clap::value_parser!(u64).range(1..))]
-        number: u64,
+        #[arg(value_name = "DEPLOYMENT", required_unless_present_any = ["snapshot", "to"], value_parser = clap::value_parser!(u64).range(1..))]
+        number: Option<u64>,
+        /// Restore only the environment's database to a saved snapshot.
+        #[arg(long, conflicts_with_all = ["number","to","with_database","message","idempotency_key"])]
+        snapshot: Option<String>,
+        /// Restore only the database to this RFC 3339 timestamp.
+        #[arg(long, conflicts_with_all = ["number","with_database","message","idempotency_key"])]
+        to: Option<chrono::DateTime<chrono::FixedOffset>>,
         #[arg(short, long)]
         message: Option<String>,
         /// Reuse a previous rollback request.
@@ -41,7 +56,7 @@ pub enum ManageCommand {
         #[arg(long)]
         with_database: bool,
     },
-    /// Move an App to the recycle bin.
+    /// Move an App to the recycle bin, or delete one environment with --env.
     Delete {
         name: Option<String>,
         /// Permanently purge an App already in the recycle bin.
@@ -73,12 +88,13 @@ impl ManageCommand {
 pub async fn execute(cmd: ManageCommand, ctx: &Context<'_>) -> Result<()> {
     match cmd {
         ManageCommand::List { deleted } => {
-            let path = if deleted {
-                &["apps", "deleted"][..]
+            let api = ctx.api().await?;
+            let entries = request_json(if deleted {
+                api.request(Method::GET, &["apps", "deleted"])?
             } else {
-                &["apps"][..]
-            };
-            let entries = request_json(ctx.api().await?.request(Method::GET, path)?).await?;
+                api.request(Method::GET, &["apps"])?
+            })
+            .await?;
             if ctx.json {
                 return ctx.print(&entries);
             }
@@ -102,33 +118,88 @@ pub async fn execute(cmd: ManageCommand, ctx: &Context<'_>) -> Result<()> {
                 println!("{}", fields.join("  "));
             }
         }
-        ManageCommand::Create { name } => {
-            let app = ctx.target(name.as_deref())?;
-            let result = request_json(
-                ctx.api()
-                    .await?
-                    .request(Method::POST, &["apps"])?
-                    .json(&json!({ "name": app })),
-            )
-            .await?;
-            if ctx.json {
-                ctx.print(&result)?
-            } else {
-                println!("created App {app}")
+        ManageCommand::Status {
+            open,
+            browser,
+            views,
+            diagnostics,
+        } => {
+            if diagnostics {
+                return super::diagnostics::run(ctx).await;
             }
+            if views.show(ctx).await? {
+                return Ok(());
+            }
+            if open || browser.requested() {
+                return super::workload::open(ctx, browser).await;
+            }
+            return status(ctx).await;
         }
-        ManageCommand::Status => return status(ctx).await,
         ManageCommand::Logs(args) => return logs::run(ctx, args).await,
         ManageCommand::Rollback {
             number,
             message,
             idempotency_key,
             with_database,
+            snapshot,
+            to,
         } => {
-            return rollback(ctx, number, message, idempotency_key, with_database).await;
+            if let Some(number) = number {
+                return rollback(ctx, number, message, idempotency_key, with_database).await;
+            }
+            let (target, body) = if let Some(id) = snapshot {
+                (format!("snapshot {id}"), json!({"snapshot":id}))
+            } else {
+                let time = to
+                    .context("supply a deployment, --snapshot or --to")?
+                    .to_rfc3339();
+                (time.clone(), json!({"to":time}))
+            };
+            if confirm(
+                ctx,
+                &format!(
+                    "restore the database of {}/{} to {target}",
+                    ctx.app()?,
+                    ctx.env
+                ),
+                "row and schema changes after the restore target are replaced",
+                "the platform preserves the current database as a backup branch",
+            )? {
+                let request = ctx.api().await?.request(
+                    Method::POST,
+                    &["apps", ctx.app()?, "envs", &ctx.env, "db", "restore"],
+                )?;
+                ctx.print(&request_json(request.json(&body)).await?)?;
+            }
         }
         ManageCommand::Delete { name, permanent } => {
             let app = ctx.target(name.as_deref())?;
+            if ctx.explicit_env {
+                anyhow::ensure!(
+                    !permanent,
+                    "--permanent applies only to an App in the recycle bin"
+                );
+                if ctx.env == "main" {
+                    return Err(super::failure(
+                        "forbidden",
+                        "the main environment cannot be deleted",
+                        "select a different environment",
+                    ));
+                }
+                if confirm(
+                    ctx,
+                    &format!("delete environment {app}/{}", ctx.env),
+                    "its boxes, volumes and database branch are deleted",
+                    "create a new environment and deploy again",
+                )? {
+                    let request = ctx
+                        .api()
+                        .await?
+                        .request(Method::DELETE, &["apps", app, "envs", &ctx.env])?;
+                    ctx.print(&request_json(request).await?)?;
+                }
+                return Ok(());
+            }
             let (action, destroys, undo) = if permanent {
                 (
                     format!("permanently delete App {app}"),
@@ -146,12 +217,12 @@ pub async fn execute(cmd: ManageCommand, ctx: &Context<'_>) -> Result<()> {
                 return Ok(());
             }
             let api = ctx.api().await?;
-            let path = if permanent {
-                vec!["apps", "deleted", app]
+            let request = if permanent {
+                api.request(Method::DELETE, &["apps", "deleted", app])?
             } else {
-                vec!["apps", app]
+                api.request(Method::DELETE, &["apps", app])?
             };
-            send(api.request(Method::DELETE, &path)?).await?;
+            send(request).await?;
             if ctx.json {
                 ctx.print(&json!({"app": app, "deleted": true, "permanent": permanent}))?
             } else {

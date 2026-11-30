@@ -72,7 +72,7 @@ export function deploymentRoutes(ctx: Ctx) {
       throw fail(
         'conflict',
         `${waiting.length} deployments are already queued in "${env.name}" (at most ${max})`,
-        `wait for #${first.number} to finish (\`boxlite app deployment ${first.number} --follow\`), then rerun`,
+        `wait for #${first.number} to finish (\`boxlite app logs --deployment ${first.number} --follow\`), then rerun`,
         {
           queued: waiting.map((w) => w.number),
           wait_for: first.number,
@@ -89,7 +89,11 @@ export function deploymentRoutes(ctx: Ctx) {
     if (b.kind === 'rollback') {
       const problem = await ctx.orchestrator.rollbackProblem(env, b.to)
       if (problem)
-        throw fail('not_found', problem, 'pick a release listed by `boxlite app deployments` that is still on the Box')
+        throw fail(
+          'not_found',
+          problem,
+          'pick a release listed by `boxlite app status --deployments` that is still on the Box',
+        )
       const live = env.live_deployment ? await store.deployment(env.id, env.live_deployment) : undefined
       request = { kind: 'rollback', to: b.to, with_database: b.with_database ?? false }
       changes = [
@@ -139,7 +143,7 @@ export function deploymentRoutes(ctx: Ctx) {
         throw fail(
           'stale_base',
           `environment "${env.name}" is at spec v${p.latest}, you planned against v${b.base_version ?? 0}`,
-          '`boxlite app pull` writes the online state into boxlite.toml (your file is kept as boxlite.toml.bak); review the diff, re-apply your edits, then rerun. Do not pass --force: it overwrites the changes made online',
+          '`boxlite app init --pull` writes the online state into boxlite.toml (your file is kept as boxlite.toml.bak); review the diff, re-apply your edits, then rerun. Do not pass --force: it overwrites the changes made online',
           { latest_version: p.latest },
         )
       }
@@ -284,7 +288,7 @@ export function deploymentRoutes(ctx: Ctx) {
       throw fail(
         'not_found',
         `deployment #${d.number} has no source snapshot`,
-        'applies and rollbacks upload no source: pick a deploy from `boxlite app deployments`, or clone without --deployment to get the live code',
+        'applies and rollbacks upload no source: pick a deploy from `boxlite app status --deployments`, or clone without --deployment to get the live code',
       )
     const snap = await store.snapshot(c.get('app').id, d.snapshot_id)
     if (!snap) throw fail('not_found', `snapshot ${d.snapshot_id} is gone`)

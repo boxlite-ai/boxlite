@@ -84,7 +84,7 @@ function migrationDiagnosis(input: FailureInput, message: string): Diagnosis | n
     return {
       cause: 'migration_changed',
       summary: `${file} was edited after it was applied`,
-      fix: `restore ${dir}${file} to the applied version (\`boxlite app clone <app>\` has it), then put the change in a new file: \`boxlite app db migration new <name>\``,
+      fix: `restore ${dir}${file} to the applied version (\`boxlite app init --clone <app>\` has it), then put the change in a new file: \`boxlite app psql --migration <name>\``,
       file: `${dir}${file}`,
       evidence: [message],
     }
@@ -107,7 +107,7 @@ function migrationDiagnosis(input: FailureInput, message: string): Diagnosis | n
   return {
     cause: 'migration_sql_error',
     summary: `${where}: ${pgMessage}`,
-    fix: `fix the SQL in ${where} (it did not apply, so editing it is safe); to try it first, \`boxlite app env create try\` (once), then \`boxlite app sql --write --env try --file ${dir}${file}\`; then \`boxlite app deploy\``,
+    fix: `fix the SQL in ${where} (it did not apply, so editing it is safe); to try it first, create a throwaway try environment in the Dashboard, then \`boxlite app psql --write --env try --file ${dir}${file}\`; then \`boxlite app deploy\``,
     file: `${dir}${file}`,
     ...(line !== undefined ? { line } : {}),
     evidence: [message],
@@ -362,8 +362,7 @@ export function secretNameFor(variable: string): string {
 
 /** How to keep credential `name` as an App secret and reference it: the steps an agent can take. */
 export function secretRefFix(name: string): string {
-  const secret = secretNameFor(name)
-  return `store the value the user gave you: \`printf %s "$VALUE" | boxlite app secrets set ${secret}\`, then \`boxlite app secrets ref ${name} app/${secret}\` and \`boxlite app deploy\`; if you do not have the value, ask the user for it; never invent it or write it into a file`
+  return `store the value the user gave you: \`printf %s "$VALUE" | boxlite app vars set ${name} --secret\` and \`boxlite app deploy\`; if you do not have the value, ask the user for it; never invent it or write it into a file`
 }
 
 /** How to give a service the variable it lacks: a credential comes from the org's secret store, anything else is a plain variable. */
@@ -376,7 +375,7 @@ function unknownDiagnosis(input: FailureInput, message: string, tail: readonly s
   return {
     cause: 'unknown',
     summary: message || 'the deployment failed',
-    fix: `read the full timeline with \`boxlite app deployment ${input.deployment ?? '<N>'} --logs\`, fix the first error, then \`boxlite app deploy\``,
+    fix: `read deployment logs with \`boxlite app logs --deployment ${input.deployment ?? '<N>'}\`, fix the first error, then \`boxlite app deploy\``,
     evidence: grab(tail, /error|failed|fatal|ERR/i).length
       ? grab(tail, /error|failed|fatal|ERR/i)
       : tail.slice(-MAX_EVIDENCE),
@@ -395,7 +394,7 @@ export function classifyFailure(input: FailureInput): Diagnosis {
     return {
       cause: 'invalid_manifest',
       summary: message,
-      fix: 'run `boxlite app check`, fix every error it lists, then `boxlite app deploy`',
+      fix: 'run `boxlite app deploy --check`, fix every error it lists, then `boxlite app deploy`',
       file: 'boxlite.toml',
       evidence: [message],
     }
@@ -404,7 +403,7 @@ export function classifyFailure(input: FailureInput): Diagnosis {
     return {
       cause: 'supervisor_unreachable',
       summary: message,
-      fix: 'run `boxlite app logs --source system --since 30m` to see the Box boot, then `boxlite app deploy` again; if it repeats, `boxlite app doctor`',
+      fix: 'run `boxlite app logs --source system --since 30m` to see the Box boot, then `boxlite app deploy` again; if it repeats, inspect `boxlite app status --details`',
       evidence: grab(tail, /./, 4),
     }
   }

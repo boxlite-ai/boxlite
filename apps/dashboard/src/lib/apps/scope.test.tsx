@@ -227,8 +227,8 @@ describe('cloud App organization isolation', () => {
     act(() => copy.click())
     const [instructions] = writeText.mock.calls[0]!
     expect(instructions).toContain('`boxlite app dev --app demo --env staging`')
-    expect(instructions).toContain('`boxlite app db proxy --app demo --env staging`')
-    expect(instructions).toContain('`boxlite app sql --app demo --env staging "select 1"`')
+    expect(instructions).toContain('`boxlite app psql --proxy --app demo --env staging`')
+    expect(instructions).toContain('`boxlite app psql --app demo --env staging --query "select 1"`')
   })
 
   it('refuses creating an App without write permission before sending the request', async () => {

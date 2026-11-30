@@ -70,7 +70,7 @@ export async function prepare(
   if (stale)
     warnings.push({
       rule: 'stale_base',
-      message: `the environment is at spec v${latest} but you planned against v${input.base_version ?? 0}; \`boxlite app pull\` brings boxlite.toml up to date before you apply or deploy`,
+      message: `the environment is at spec v${latest} but you planned against v${input.base_version ?? 0}; \`boxlite app init --pull\` brings boxlite.toml up to date before you apply or deploy`,
     })
   return { manifest, errors, warnings, migrations, changes, latest, stale }
 }

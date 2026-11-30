@@ -135,7 +135,7 @@ test('a crash loop names its cause and shows the error line, not the end of a st
   })
   const loop = contextFindings(c).find((f) => f.id === 'crash_loop')!
   assert.match(loop.title, /web needs STRIPE_KEY/)
-  assert.match(loop.fix, /secrets ref STRIPE_KEY/)
+  assert.match(loop.fix, /vars set STRIPE_KEY --secret/)
   assert.equal(loop.evidence![0], 'Error: STRIPE_KEY is not set')
 
   // An error the classifier has no rule for still leads with its error line.
@@ -170,7 +170,7 @@ test('a credential kept as a plain variable is pointed out, with the secret-stor
   assert.match(f[0]!.title, /SLACK_TOKEN/)
   assert.match(f[0]!.title, /`boxlite app vars list`/)
   assert.doesNotMatch(f[0]!.title, /LOG_LEVEL|OPENAI/)
-  assert.match(f[0]!.fix, /secrets set slack-token`, then `boxlite app secrets ref SLACK_TOKEN app\/slack-token/)
+  assert.match(f[0]!.fix, /vars set SLACK_TOKEN --secret/)
 })
 
 test('build warnings of the live deployment are findings next to a healthy app, not failures', () => {
@@ -254,7 +254,7 @@ test('email sign-in without a mail sender asks the agent for SMTP details, not t
     f.map((x) => [x.id, x.severity]),
     [['email_sender_missing', 'error']],
   )
-  assert.match(f[0]!.fix, /app auth email set .*--password-stdin/)
+  assert.match(f[0]!.fix, /configure and test the mail sender/)
   c.auth.providers.push({ name: 'github', status: 'ready' })
   assert.deepEqual(
     contextFindings(c).map((x) => [x.id, x.severity]),

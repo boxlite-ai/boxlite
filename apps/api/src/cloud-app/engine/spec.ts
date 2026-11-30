@@ -197,7 +197,7 @@ export interface OnlineCheckContext {
   envName: string
   secretExists: (ref: string) => Promise<boolean>
   uploadBytes?: number
-  /** This CP routes custom domains (`app domains add`). */
+  /** Whether this platform can route custom domains to hosted Apps. */
   customDomains?: boolean
   /** Sign-in providers with OAuth credentials on this CP; the others are skipped at runtime. */
   configuredProviders?: string[]
@@ -235,7 +235,7 @@ export async function onlineChecks(
         rule: 'auth_provider_not_configured',
         message:
           p === 'email'
-            ? 'email: the App has no mail sender yet; ask the user for an SMTP account and run `boxlite app auth email set`'
+            ? 'email: the App has no mail sender yet; ask the user for an SMTP account and configure the sender in the Dashboard’s Authentication tab'
             : `${p}: not configured on this platform yet`,
       })
   }
@@ -252,7 +252,7 @@ export async function onlineChecks(
   if (m.domains.custom.length && ctx.customDomains) {
     err(
       'not_supported_yet',
-      `[domains] custom = ${JSON.stringify(m.domains.custom)}: custom domains are managed online, not in boxlite.toml yet; remove [domains] and run \`boxlite app domains add <host>\` for each, then add the DNS records it prints`,
+      `[domains] custom = ${JSON.stringify(m.domains.custom)}: custom domains are managed online, not in boxlite.toml yet; remove [domains] and bind each organization-owned hostname with \`boxlite domain bind HOST --type app --app ${ctx.appName} --env ${m.environment}\``,
     )
   } else if (m.domains.custom.length) {
     err(
@@ -265,7 +265,7 @@ export async function onlineChecks(
       err(
         'secret_not_found',
         ref.startsWith('app/')
-          ? `[secrets] ${name} = "${ref}": no such App secret; store it with \`printf %s "$VALUE" | boxlite app secrets set ${ref.slice(4)}\``
+          ? `[secrets] ${name} = "${ref}": no such App secret; pipe its value into \`boxlite app vars set ${name} --secret\`, then deploy the updated reference`
           : `[secrets] ${name} = "${ref}": no such org secret; an org admin must set it first, or store it as an App secret and reference app/<name>`,
       )
   }

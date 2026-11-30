@@ -6,7 +6,7 @@ mod proxy;
 use std::{
     ffi::OsString,
     fs,
-    io::{IsTerminal, Read, Write},
+    io::{Read, Write},
     path::PathBuf,
     process::Stdio,
 };
@@ -28,43 +28,19 @@ pub enum LocalCommand {
     Dev(dev::DevArgs),
     /// Open psql or a local PostgreSQL port for an ORM.
     Psql(PsqlArgs),
-    /// Query the selected environment's database.
-    Sql(SqlArgs),
-    /// Work with the App database.
-    #[command(subcommand)]
-    Db(DatabaseCommand),
-}
-
-#[derive(Debug, Subcommand)]
-pub enum DatabaseCommand {
-    /// Open a PostgreSQL port for local clients.
-    Proxy(ProxyArgs),
-    /// Execute a SQL query, file, or stdin.
-    #[command(alias = "query")]
-    Sql(SqlArgs),
-    /// Manage local migration files.
-    #[command(subcommand)]
-    Migration(MigrationCommand),
-}
-
-#[derive(Debug, Subcommand)]
-pub enum MigrationCommand {
-    /// Create the next numbered SQL migration.
-    New { name: String },
-}
-
-#[derive(Debug, Args)]
-pub struct ProxyArgs {
-    /// Local PostgreSQL port (0 chooses a free port).
-    #[arg(long, default_value_t = 5432)]
-    port: u16,
-    /// Connect as the database owner.
-    #[arg(long)]
-    write: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct PsqlArgs {
+    /// Create the next numbered SQL migration locally.
+    #[arg(long, value_name="NAME", conflicts_with_all=["proxy","args","command","query","file","port","write"])]
+    pub(super) migration: Option<String>,
+    /// Execute SQL through the hosted API. Use - to read stdin.
+    #[arg(long, conflicts_with_all=["proxy","args","command","file","port"])]
+    query: Option<String>,
+    /// Show the execution plan for --query.
+    #[arg(long, requires = "query")]
+    explain: bool,
     /// Print the local database URL and serve connections from ORMs and other clients.
     #[arg(long, conflicts_with_all = ["args", "command", "file"])]
     proxy: bool,
@@ -85,37 +61,20 @@ pub struct PsqlArgs {
     args: Vec<OsString>,
 }
 
-#[derive(Debug, Args)]
-pub struct SqlArgs {
-    /// SQL to execute, or - for stdin.
-    #[arg(conflicts_with = "file")]
-    query: Option<String>,
-    /// Read SQL from this file.
-    #[arg(short, long)]
-    file: Option<PathBuf>,
-    /// Allow changes to data.
-    #[arg(long)]
-    write: bool,
-    /// Return the query plan.
-    #[arg(long)]
-    explain: bool,
-}
-
 pub async fn execute(cmd: LocalCommand, ctx: &Context<'_>) -> Result<()> {
     match cmd {
         LocalCommand::Dev(args) => dev::execute(args, ctx).await,
+        LocalCommand::Psql(PsqlArgs {
+            migration: Some(name),
+            ..
+        }) => migration(&name, ctx),
+        LocalCommand::Psql(PsqlArgs {
+            query: Some(query),
+            write,
+            explain,
+            ..
+        }) => sql(query, write, explain, ctx).await,
         LocalCommand::Psql(args) => psql(args, ctx).await,
-        LocalCommand::Sql(args) | LocalCommand::Db(DatabaseCommand::Sql(args)) => {
-            sql(args, ctx).await
-        }
-        LocalCommand::Db(DatabaseCommand::Proxy(args)) => {
-            let shutdown = Shutdown::new()?;
-            let proxy = database_proxy(ctx, args.port, args.write).await?;
-            serve(proxy, ctx, args.write, shutdown).await
-        }
-        LocalCommand::Db(DatabaseCommand::Migration(MigrationCommand::New { name })) => {
-            migration(&name, ctx)
-        }
     }
 }
 
@@ -211,32 +170,20 @@ async fn psql(args: PsqlArgs, ctx: &Context<'_>) -> Result<()> {
         .await
 }
 
-async fn sql(args: SqlArgs, ctx: &Context<'_>) -> Result<()> {
-    let query = match (args.query, args.file) {
-        (_, Some(file)) => {
-            fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?
-        }
-        (Some(query), None) if query != "-" => query,
-        (query, _) => {
-            ensure!(
-                query.is_some() || !std::io::stdin().is_terminal(),
-                "supply a query, --file, or - for stdin"
-            );
-            let mut text = String::new();
-            std::io::stdin().read_to_string(&mut text)?;
-            text
-        }
-    };
+async fn sql(mut query: String, write: bool, explain: bool, ctx: &Context<'_>) -> Result<()> {
+    if query == "-" {
+        query.clear();
+        std::io::stdin().read_to_string(&mut query)?;
+    }
     ensure!(!query.trim().is_empty(), "SQL query is empty");
     let req = ctx.api().await?.request(
         Method::POST,
         &["apps", ctx.app()?, "envs", &ctx.env, "db", "sql"],
     )?;
-    let result: Value =
-        send(req.json(&json!({"query":query,"write":args.write,"explain":args.explain})))
-            .await?
-            .json()
-            .await?;
+    let result: Value = send(req.json(&json!({"query":query,"write":write,"explain":explain})))
+        .await?
+        .json()
+        .await?;
     if ctx.json {
         return ctx.print(&result);
     }

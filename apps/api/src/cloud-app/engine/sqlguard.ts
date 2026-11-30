@@ -56,7 +56,7 @@ export interface Classification {
 
 /**
  * `endpoint`: POST /db/sql and the table browser (each query is its own transaction).
- * `proxy`: a Postgres session through `boxlite app db proxy`, where the client drives the
+ * `proxy`: a Postgres session through `boxlite app psql --proxy`, where the client drives the
  * transaction: transaction control, PREPARE/EXECUTE, LISTEN, DISCARD, timeouts and COPY to/from
  * the client are allowed; everything that changes who the session is or reaches the server's
  * files, programs or other sessions is refused exactly as on the endpoint.
@@ -459,7 +459,7 @@ export function proxyRefusal(
   if (ddl.length && session.main) {
     return {
       message: `schema changes (DDL: ${kws(ddl)}) are not allowed on main`,
-      hint: 'add a file under migrations/ (`boxlite app db migration new <name>`), then `boxlite app apply --yes`',
+      hint: 'add a file under migrations/ (`boxlite app psql --migration <name>`), then `boxlite app deploy --config-only --yes`',
       params: cls.params,
     }
   }
@@ -468,7 +468,7 @@ export function proxyRefusal(
     if (writes.length)
       return {
         message: `${kws(writes)} would change data, and this connection is read-only`,
-        hint: 'restart the proxy with --write: `boxlite app db proxy --write`',
+        hint: 'restart the proxy with --write: `boxlite app psql --proxy --write`',
         params: cls.params,
       }
   }

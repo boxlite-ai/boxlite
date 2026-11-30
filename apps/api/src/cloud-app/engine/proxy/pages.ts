@@ -154,7 +154,7 @@ export function badGatewayPage(ctx: Ctx, app: AppRow, env: EnvRow, detail: strin
     {
       code: 'bad_gateway',
       message: `${labelOf(app, env)} did not accept the request: ${detail}`,
-      next: 'see why: `boxlite app logs --level error --since 10m` and `boxlite app services`',
+      next: 'see why: `boxlite app logs --level error --since 10m` and `boxlite app status --services`',
     },
   )
 }

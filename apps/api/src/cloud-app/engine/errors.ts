@@ -25,27 +25,27 @@ export class HttpError extends Error {
  * one with a hint that names the exact command line.
  */
 const NEXT_BY_CODE: Record<string, string> = {
-  unauthenticated:
-    'check the active platform credential with `boxlite auth whoami`',
+  unauthenticated: 'check the active platform credential with `boxlite auth whoami`',
   not_found_app: 'check the App name and organization; `boxlite app init --app <name>` links the project',
   not_found_env: '`boxlite app status` lists the environments',
   not_found: '`boxlite app status` shows what this App has',
   forbidden: 'check the required App permissions on the organization API key',
   write_requires_flag: 'rerun with --write once you have checked the statement',
-  unavailable: 'wait 30 s and rerun (at most 3 times); `boxlite app doctor` checks the connection',
-  invalid_manifest: '`boxlite app check` lists every problem in boxlite.toml with its line',
+  unavailable: 'wait 30 s and rerun (at most 3 times); `boxlite app status` checks the connection',
+  invalid_manifest: '`boxlite app deploy --check` lists every problem in boxlite.toml with its line',
   deploy_failed:
-    '`boxlite app deployments` lists the deployments; `boxlite app deployment <N> --logs` shows why one failed',
-  stale_base: '`boxlite app pull` brings boxlite.toml up to date; review the diff, then rerun',
-  not_supported_yet: 'remove that setting; `boxlite app docs manifest` lists what is supported',
-  conflict: '`boxlite app deployments` shows what is running; wait for it with `boxlite app deployment <N> --follow`',
+    '`boxlite app status --deployments` lists the deployments; `boxlite app logs --deployment N` shows why one failed',
+  stale_base: '`boxlite app init --pull` brings boxlite.toml up to date; review the diff, then rerun',
+  not_supported_yet: 'remove the unsupported setting and run `boxlite app deploy --check`',
+  conflict:
+    '`boxlite app status --deployments` shows what is running; check its progress with `boxlite app logs --deployment N --follow`',
   rate_limited: 'wait the Retry-After seconds, then rerun',
-  sql_error: 'fix the SQL and rerun; `boxlite app db schema` lists tables and columns',
-  invalid_request: '`boxlite app docs reference` lists every command and what it sends',
+  sql_error: 'fix the SQL and rerun; `boxlite api GET /apps/APP/envs/ENV/db/schema` lists tables and columns',
+  invalid_request: '`boxlite app --help` lists the App commands',
 }
 
 export function defaultNext(code: string): string {
-  return NEXT_BY_CODE[code] ?? '`boxlite app doctor` checks the app and the platform'
+  return NEXT_BY_CODE[code] ?? '`boxlite app status --details` shows the environment and recent errors'
 }
 
 const STATUS_BY_CODE: Record<string, number> = {

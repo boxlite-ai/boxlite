@@ -127,7 +127,7 @@ test('a migration SQL error points at file and line', () => {
 test('unknown failures still give a runnable next step', () => {
   const d = classifyFailure({ step: 'box', message: 'boxlite: POST /boxes → 500', deployment: 4 })
   assert.equal(d.cause, 'unknown')
-  assert.match(d.fix, /boxlite app deployment 4 --logs/)
+  assert.match(d.fix, /boxlite app logs --deployment 4/)
 })
 
 test('redact masks App keys, box tokens and database passwords', () => {
@@ -155,10 +155,7 @@ test('a service that exits because a variable is missing names it, with the comm
   assert.equal(token.cause, 'missing_variable')
   assert.match(token.summary, /web needs SLACK_TOKEN/)
   // A credential comes from the org's secret store, never from a value the agent makes up.
-  assert.match(
-    token.fix,
-    /boxlite app secrets set slack-token`, then `boxlite app secrets ref SLACK_TOKEN app\/slack-token/,
-  )
+  assert.match(token.fix, /boxlite app vars set SLACK_TOKEN --secret/)
   assert.match(token.fix, /ask the user/)
   const plain = classifyFailure({
     step: 'start',

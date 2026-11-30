@@ -1,5 +1,5 @@
 /**
- * Acknowledging an info finding of `app context` on purpose (`boxlite app ack <id> "<reason>"`):
+ * Acknowledging an info finding of `app context` on purpose through the environment’s findings API:
  * a public site the user asked for, a variable that only looks like a credential. Only `info`
  * findings qualify (warnings and errors need a fix), and an acknowledgement covers that exact
  * finding: when its title changes (another variable, another provider), it comes back.
@@ -57,12 +57,16 @@ export async function ackFinding(
     throw fail(
       'invalid_request',
       'say why it is fine as it is',
-      '`boxlite app ack public_anonymous "the user asked for a public site"`',
+      'send a JSON reason, for example {"reason":"the user asked for a public site"}',
     )
   const f = current.next_actions.find((x) => x.id === id)
   if (!f) {
     const ids = current.next_actions.map((x) => x.id).join(', ') || 'none'
-    throw fail('not_found', `no finding "${id}" in ${env.name} now`, `\`boxlite app context\` lists them (now: ${ids})`)
+    throw fail(
+      'not_found',
+      `no finding "${id}" in ${env.name} now`,
+      `\`boxlite app status --details\` lists them (now: ${ids})`,
+    )
   }
   if (f.severity !== 'info')
     throw fail(
@@ -98,7 +102,7 @@ export async function unackFinding(
     throw fail(
       'not_found',
       `"${id}" is not acknowledged in ${env.name}`,
-      '`boxlite app context` lists the acknowledged findings',
+      '`boxlite app status --details` lists the acknowledged findings',
     )
   }
   await ctx.store.recordActivity(app.id, env.name, actor, 'finding.unack', { id })
