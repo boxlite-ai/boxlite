@@ -10,6 +10,7 @@
 extern CBoxStdoutCb cbStdout(void);
 extern CBoxStderrCb cbStderr(void);
 extern CBoxExitCb cbExit(void);
+extern CBoxSyncExecCb cbBoxSyncExec(void);
 
 extern CBoxCreateBoxCb cbCreateBox(void);
 extern CBoxExportCb cbBoxExport(void);

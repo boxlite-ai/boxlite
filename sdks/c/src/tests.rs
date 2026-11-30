@@ -249,6 +249,7 @@ fn test_free_functions_null_safe() {
         boxlite_free_string(ptr::null_mut());
         boxlite_error_free(ptr::null_mut());
         boxlite_result_free(ptr::null_mut());
+        boxlite_free_sync_exec_result(ptr::null_mut());
         boxlite_simple_free(ptr::null_mut());
         boxlite_execution_free(ptr::null_mut());
     }

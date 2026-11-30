@@ -464,6 +464,17 @@ BoxliteErrorCode boxlite_simple_run(
 // Free result (stdout, stderr, exit code)
 void boxlite_result_free(CBoxliteExecResult* result);
 
+// Run non-interactive command synchronously with bounded output and full BoxliteCommand options
+// (max_output_bytes == 0 uses the 1 MiB default)
+BoxliteErrorCode boxlite_simple_exec_sync(
+    CBoxliteSimple* box_runner,
+    const BoxliteCommand* cmd,
+    size_t max_output_bytes,
+    CSyncExecResult** out_result,
+    CBoxliteError* out_error
+);
+void boxlite_free_sync_exec_result(CSyncExecResult* result);
+
 // Auto-cleanup (stop + remove)
 void boxlite_simple_free(CBoxliteSimple* box);
 ```
@@ -652,6 +663,20 @@ if (boxlite_execute(box, &cmd, my_callback, NULL, &execution, &error) == Ok) {
     boxlite_execution_free(execution);
 }
 ```
+
+#### Synchronous Non-Interactive Execution
+
+`boxlite_box_exec_sync(box, &cmd, max_output_bytes, cb, user_data, &error)` runs a
+non-interactive command to completion and delivers a `CSyncExecResult*` via the
+runtime event queue (`boxlite_runtime_drain`). Pass `0` for `max_output_bytes`
+to use the 1 MiB default (valid non-zero range: `1024..=10485760`, timeout
+`0.1..=300.0` seconds, `cmd->tty` must be `0`).
+
+`stdout_text` and `stderr_text` are always non-NULL and NUL-terminated
+(`len + 1` bytes allocated), while `stdout_len` and `stderr_len` store exact
+byte lengths so interior NULs are preserved. Check `stdout_truncated` /
+`stderr_truncated` and `error_message` (NULL when absent), and release the
+result with `boxlite_free_sync_exec_result`.
 
 #### Live Execution Discovery and Recovery
 

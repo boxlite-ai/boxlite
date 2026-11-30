@@ -126,6 +126,29 @@ func main() {
 }
 ```
 
+### Synchronous Execution
+
+`box.ExecSync(ctx, name, args, opts)` runs a non-interactive command to
+completion and returns a `*SyncExecResult` with bounded `Stdout`/`Stderr`
+(preserving interior NUL bytes), `ExitCode`, `StdoutTruncated`,
+`StderrTruncated`, and `ErrorMessage`. Passing `nil` for `opts` or zero values in
+`SyncExecOptions` (`Env`, `WorkingDir`, `User`, `Timeout`, `MaxOutputBytes`)
+selects the runtime defaults (30s timeout, 1 MiB per-stream capture limit).
+`SyncExecOptions` omits `TTY` because synchronous execution is strictly
+non-interactive; existing `Box.Exec`, `Box.StartExecution`, and `Box.Command`
+remain unchanged.
+
+```go
+res, err := box.ExecSync(ctx, "sh", []string{"-c", "echo hello"}, &boxlite.SyncExecOptions{
+	Timeout:        10 * time.Second,
+	MaxOutputBytes: 64 * 1024,
+})
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(res.ExitCode, res.Stdout, res.StdoutTruncated)
+```
+
 ### Live Execution Discovery and Recovery
 
 `box.Executions().List(ctx)` returns `[]ExecutionInfo` from the live guest,

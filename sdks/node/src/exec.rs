@@ -47,6 +47,38 @@ pub struct JsExecResult {
     pub error_message: Option<String>,
 }
 
+/// Result of a synchronous command execution.
+#[napi(object)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JsSyncExecResult {
+    /// Process exit code (0 = success, non-zero = error)
+    pub exit_code: i32,
+    /// Collected standard output
+    pub stdout: String,
+    /// Collected standard error
+    pub stderr: String,
+    /// Whether stdout was truncated due to maxOutputBytes limit
+    pub stdout_truncated: bool,
+    /// Whether stderr was truncated due to maxOutputBytes limit
+    pub stderr_truncated: bool,
+    /// Diagnostic error message when process died unexpectedly.
+    /// Undefined if the process exited normally.
+    pub error_message: Option<String>,
+}
+
+impl From<boxlite::SyncExecResult> for JsSyncExecResult {
+    fn from(res: boxlite::SyncExecResult) -> Self {
+        Self {
+            exit_code: res.exit_code,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            stdout_truncated: res.stdout_truncated,
+            stderr_truncated: res.stderr_truncated,
+            error_message: res.error_message,
+        }
+    }
+}
+
 /// Stdout stream for reading command output.
 ///
 /// Provides line-by-line access to stdout via async iteration.
@@ -304,5 +336,53 @@ impl JsExecution {
     pub async fn signal(&self, signal: i32) -> Result<()> {
         let exec = self.execution.lock().await.clone();
         exec.signal(signal).await.map_err(map_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn js_sync_exec_result_from_core_preserves_all_fields() {
+        let core = boxlite::SyncExecResult {
+            exit_code: 42,
+            stdout: "out".to_string(),
+            stderr: "err".to_string(),
+            stdout_truncated: true,
+            stderr_truncated: false,
+            error_message: Some("terminated by signal".to_string()),
+        };
+
+        let js = JsSyncExecResult::from(core);
+        assert_eq!(
+            js,
+            JsSyncExecResult {
+                exit_code: 42,
+                stdout: "out".to_string(),
+                stderr: "err".to_string(),
+                stdout_truncated: true,
+                stderr_truncated: false,
+                error_message: Some("terminated by signal".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn js_sync_exec_result_from_core_handles_none_error_message() {
+        let core = boxlite::SyncExecResult {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: true,
+            error_message: None,
+        };
+
+        let js = JsSyncExecResult::from(core);
+        assert_eq!(js.exit_code, 0);
+        assert!(!js.stdout_truncated);
+        assert!(js.stderr_truncated);
+        assert_eq!(js.error_message, None);
     }
 }

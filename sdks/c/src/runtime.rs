@@ -794,6 +794,11 @@ unsafe fn dispatch_event(event: RuntimeEvent) {
                 user_data,
                 result,
             } => dispatch_handle_event::<crate::CExecutionInfoList>(result, user_data, cb),
+            RuntimeEvent::SyncExec {
+                cb,
+                user_data,
+                result,
+            } => dispatch_handle_event::<crate::CSyncExecResult>(result, user_data, cb),
             RuntimeEvent::Metrics {
                 cb,
                 user_data,

@@ -1,0 +1,389 @@
+"""Unit and loopback REST wire tests for Python SDK sync exec."""
+
+import importlib.util
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from boxlite.errors import InternalError, InvalidArgumentError, UnsupportedError
+from boxlite.simplebox import SimpleBox
+from boxlite.sync_api._box import SyncBox
+from boxlite.sync_api._simplebox import SyncSimpleBox
+
+NATIVE_MODULE_ABSENT = importlib.util.find_spec("boxlite.boxlite") is None
+
+if not NATIVE_MODULE_ABSENT:
+    import boxlite
+    from boxlite import SyncExecResult
+
+requires_native = pytest.mark.skipif(
+    NATIVE_MODULE_ABSENT, reason="native extension module not built"
+)
+
+BOX_ID = "box-sync-exec-1"
+BOX = {
+    "box_id": BOX_ID,
+    "name": "sync-exec-rest",
+    "status": "running",
+    "created_at": "2026-10-01T00:00:00Z",
+    "updated_at": "2026-10-01T00:00:00Z",
+    "pid": None,
+    "image": "alpine:latest",
+    "cpus": 1,
+    "memory_mib": 256,
+}
+
+
+@pytest.fixture
+def rest_server():
+    """Loopback HTTP stub for /v1/config, /v1/boxes/{id}, and /v1/boxes/{id}/exec."""
+    replies: dict = {
+        ("GET", "/v1/config"): (
+            200,
+            {
+                "capabilities": {
+                    "sync_exec_enabled": True,
+                    "exec_user_enabled": True,
+                }
+            },
+        ),
+        ("GET", f"/v1/boxes/{BOX_ID}"): (200, BOX),
+    }
+    requests: list[tuple[str, str, str]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def _answer(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length).decode() if length else ""
+            requests.append((self.command, self.path, body))
+            status, reply = replies.get(
+                (self.command, self.path), (404, {"message": "no route"})
+            )
+            payload = b"" if reply is None else json.dumps(reply).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        do_GET = do_POST = _answer
+
+        def log_message(self, *args):
+            pass
+
+    http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=http.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{http.server_address[1]}", replies, requests
+    finally:
+        http.shutdown()
+        http.server_close()
+
+
+class TestWrapperForwardingAndGuards:
+    @pytest.mark.asyncio
+    async def test_simplebox_exec_sync_requires_started(self):
+        box = SimpleBox.__new__(SimpleBox)
+        box._started = False
+        with pytest.raises(RuntimeError, match="Box not started"):
+            await box.exec_sync("echo", "hello")
+
+    @pytest.mark.asyncio
+    async def test_simplebox_exec_sync_forwards_arguments(self):
+        expected = MagicMock()
+        native_box = MagicMock()
+        native_box.exec_sync = AsyncMock(return_value=expected)
+
+        box = SimpleBox.__new__(SimpleBox)
+        box._started = True
+        box._box = native_box
+
+        res = await box.exec_sync(
+            "echo",
+            "hello",
+            "world",
+            env={"FOO": "bar"},
+            user="1000:1000",
+            timeout=12.5,
+            cwd="/tmp",
+            max_output_bytes=4096,
+        )
+
+        assert res is expected
+        native_box.exec_sync.assert_awaited_once_with(
+            "echo",
+            args=["hello", "world"],
+            env=[("FOO", "bar")],
+            user="1000:1000",
+            timeout_secs=12.5,
+            cwd="/tmp",
+            max_output_bytes=4096,
+        )
+
+    def test_sync_box_exec_sync_forwards_arguments(self):
+        expected = MagicMock()
+        coro = object()
+        async_box = MagicMock()
+        async_box.exec_sync.return_value = coro
+        runtime = MagicMock()
+
+        sync_box = SyncBox(runtime, async_box)
+        sync_box._sync_helper = MagicMock()
+        sync_box._sync_helper._sync.return_value = expected
+        res = sync_box.exec_sync(
+            "ls",
+            args=["-la"],
+            env=[("A", "1")],
+            user="nobody",
+            timeout_secs=5.0,
+            cwd="/var",
+            max_output_bytes=2048,
+        )
+
+        assert res is expected
+        async_box.exec_sync.assert_called_once_with(
+            "ls",
+            args=["-la"],
+            env=[("A", "1")],
+            user="nobody",
+            timeout_secs=5.0,
+            cwd="/var",
+            max_output_bytes=2048,
+        )
+        sync_box._sync_helper._sync.assert_called_once_with(coro)
+
+    def test_sync_simplebox_exec_sync_requires_running(self):
+        box = SyncSimpleBox.__new__(SyncSimpleBox)
+        box._box = None
+        with pytest.raises(RuntimeError, match="not running"):
+            box.exec_sync("echo", "hello")
+
+    def test_sync_simplebox_exec_sync_forwards_arguments(self):
+        expected = MagicMock()
+        coro = object()
+        async_box = MagicMock()
+        async_box.exec_sync.return_value = coro
+        sync_box = MagicMock()
+        sync_box._box = async_box
+        runtime = MagicMock()
+        runtime._sync.return_value = expected
+
+        box = SyncSimpleBox.__new__(SyncSimpleBox)
+        box._box = sync_box
+        box._runtime = runtime
+
+        res = box.exec_sync(
+            "cat",
+            "/etc/hosts",
+            env={"K": "V"},
+            user="root",
+            timeout=10.0,
+            cwd="/",
+            max_output_bytes=8192,
+        )
+
+        assert res is expected
+        async_box.exec_sync.assert_called_once_with(
+            "cat",
+            args=["/etc/hosts"],
+            env=[("K", "V")],
+            user="root",
+            timeout_secs=10.0,
+            cwd="/",
+            max_output_bytes=8192,
+        )
+        runtime._sync.assert_called_once_with(coro)
+
+
+@requires_native
+class TestSyncExecResultType:
+    def test_constructor_defaults_and_equality(self):
+        a = SyncExecResult(0, "out", "err")
+        b = SyncExecResult(0, "out", "err", False, False, None)
+        c = SyncExecResult(
+            1,
+            "out",
+            "err",
+            stdout_truncated=True,
+            stderr_truncated=False,
+            error_message="failed",
+        )
+
+        assert a == b
+        assert a != c
+        assert a.exit_code == 0
+        assert a.stdout == "out"
+        assert a.stderr == "err"
+        assert a.stdout_truncated is False
+        assert a.stderr_truncated is False
+        assert a.error_message is None
+        assert "SyncExecResult" in repr(a)
+        assert c.stdout_truncated is True
+        assert c.error_message == "failed"
+
+        with pytest.raises(AttributeError):
+            a.exit_code = 2  # type: ignore[misc]
+
+
+@requires_native
+class TestSyncExecOverRest:
+    @pytest.mark.asyncio
+    async def test_exec_sync_success_and_wire_payload(self, rest_server):
+        url, replies, requests = rest_server
+        replies[("POST", f"/v1/boxes/{BOX_ID}/exec")] = (
+            200,
+            {
+                "exit_code": 0,
+                "stdout": "hello\n",
+                "stderr": "",
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+                "error_message": None,
+            },
+        )
+
+        runtime = boxlite.Boxlite.rest(boxlite.BoxliteRestOptions(url=url))
+        box = await runtime.get(BOX_ID)
+        res = await box.exec_sync(
+            "echo",
+            args=["hello"],
+            env=[("K", "V")],
+            user="1000:1000",
+            timeout_secs=1.5,
+            cwd="/tmp",
+            max_output_bytes=2048,
+        )
+
+        assert res == SyncExecResult(0, "hello\n", "", False, False, None)
+        post_bodies = [
+            json.loads(body)
+            for method, path, body in requests
+            if method == "POST" and path == f"/v1/boxes/{BOX_ID}/exec"
+        ]
+        assert len(post_bodies) == 1
+        assert post_bodies[0] == {
+            "command": "echo",
+            "args": ["hello"],
+            "env": {"K": "V"},
+            "user": "1000:1000",
+            "working_dir": "/tmp",
+            "timeout_seconds": 1.5,
+            "tty": False,
+            "sync": True,
+            "max_output_bytes": 2048,
+        }
+
+    @pytest.mark.asyncio
+    async def test_exec_sync_nonzero_truncation_and_error_message(self, rest_server):
+        url, replies, _ = rest_server
+        replies[("POST", f"/v1/boxes/{BOX_ID}/exec")] = (
+            200,
+            {
+                "exit_code": 42,
+                "stdout": "partial",
+                "stderr": "err",
+                "stdout_truncated": True,
+                "stderr_truncated": True,
+                "error_message": "output truncated",
+            },
+        )
+
+        runtime = boxlite.Boxlite.rest(boxlite.BoxliteRestOptions(url=url))
+        box = await runtime.get(BOX_ID)
+        res = await box.exec_sync("sh", args=["-c", "exit 42"])
+
+        assert res.exit_code == 42
+        assert res.stdout == "partial"
+        assert res.stderr == "err"
+        assert res.stdout_truncated is True
+        assert res.stderr_truncated is True
+        assert res.error_message == "output truncated"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"command": ""},
+            {"command": "true", "max_output_bytes": -1},
+            {"command": "true", "max_output_bytes": 0},
+            {"command": "true", "max_output_bytes": 1023},
+            {"command": "true", "max_output_bytes": 10_485_761},
+            {"command": "true", "timeout_secs": 0.05},
+            {"command": "true", "timeout_secs": 300.1},
+        ],
+    )
+    async def test_exec_sync_rejects_invalid_arguments(self, rest_server, kwargs):
+        url, _, _ = rest_server
+        runtime = boxlite.Boxlite.rest(boxlite.BoxliteRestOptions(url=url))
+        box = await runtime.get(BOX_ID)
+        with pytest.raises(InvalidArgumentError):
+            await box.exec_sync(**kwargs)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("limit", [1024, 10_485_760])
+    async def test_exec_sync_accepts_output_limit_boundaries(self, rest_server, limit):
+        url, replies, _ = rest_server
+        replies[("POST", f"/v1/boxes/{BOX_ID}/exec")] = (
+            200,
+            {
+                "exit_code": 0,
+                "stdout": "",
+                "stderr": "",
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+                "error_message": None,
+            },
+        )
+        runtime = boxlite.Boxlite.rest(boxlite.BoxliteRestOptions(url=url))
+        box = await runtime.get(BOX_ID)
+        res = await box.exec_sync("true", max_output_bytes=limit)
+        assert res.exit_code == 0
+
+    @pytest.mark.asyncio
+    async def test_exec_sync_unsupported_when_capability_disabled(self, rest_server):
+        url, replies, _ = rest_server
+        replies[("GET", "/v1/config")] = (
+            200,
+            {"capabilities": {"sync_exec_enabled": False}},
+        )
+
+        runtime = boxlite.Boxlite.rest(boxlite.BoxliteRestOptions(url=url))
+        box = await runtime.get(BOX_ID)
+        with pytest.raises(UnsupportedError):
+            await box.exec_sync("true")
+
+    @pytest.mark.asyncio
+    async def test_exec_sync_maps_http_408_to_internal_error(self, rest_server):
+        url, replies, _ = rest_server
+        replies[("POST", f"/v1/boxes/{BOX_ID}/exec")] = (
+            408,
+            {
+                "error": {
+                    "message": "execution timed out",
+                    "type": "TimeoutError",
+                    "code": "timeout",
+                }
+            },
+        )
+
+        runtime = boxlite.Boxlite.rest(boxlite.BoxliteRestOptions(url=url))
+        box = await runtime.get(BOX_ID)
+        with pytest.raises(InternalError, match="execution timed out"):
+            await box.exec_sync("sleep", args=["10"])
+
+    @pytest.mark.asyncio
+    async def test_exec_sync_maps_http_201_to_internal_error(self, rest_server):
+        url, replies, _ = rest_server
+        replies[("POST", f"/v1/boxes/{BOX_ID}/exec")] = (
+            201,
+            {"execution_id": "exec-legacy-1"},
+        )
+
+        runtime = boxlite.Boxlite.rest(boxlite.BoxliteRestOptions(url=url))
+        box = await runtime.get(BOX_ID)
+        with pytest.raises(InternalError, match="201 Created"):
+            await box.exec_sync("true")
