@@ -55,7 +55,11 @@ function printResult(ctx: Ctx, result: SqlResult & { truncated?: boolean }): voi
 /** The SQL text from the argument, `--file`, or stdin when the query is `-` (never implicitly: a silent pipe would hang). */
 async function sqlText(ctx: Ctx, query: string | undefined, file: string | undefined): Promise<string> {
   if (query !== undefined && file !== undefined)
-    throw new MicrocloudError('usage', 'pass either a query or --file, not both', '`boxlite-app app sql --file q.sql`')
+    throw new MicrocloudError(
+      'usage',
+      'pass either a query or --file, not both',
+      ctx.hint('`boxlite-app app sql --file q.sql`'),
+    )
   let text: string | undefined
   if (file !== undefined) {
     try {
@@ -73,7 +77,9 @@ async function sqlText(ctx: Ctx, query: string | undefined, file: string | undef
     throw new MicrocloudError(
       'usage',
       'no SQL given',
-      '`boxlite-app app sql "select count(*) from deals"`, `--file q.sql`, or pipe it: `cat q.sql | boxlite-app app sql -`',
+      ctx.hint(
+        '`boxlite-app app sql "select count(*) from deals"`, `--file q.sql`, or pipe it: `cat q.sql | boxlite-app app sql -`',
+      ),
     )
   return text
 }
@@ -92,7 +98,7 @@ async function info(ctx: Ctx): Promise<void> {
   ctx.out.data(db)
   if (db.status === 'none') {
     ctx.out.line('no database')
-    ctx.out.next('add [database] to boxlite.toml, then `boxlite-app apply --yes`')
+    ctx.out.next(ctx.hint('add [database] to boxlite.toml, then `boxlite-app apply --yes`'))
     return
   }
   ctx.out.line(
@@ -101,7 +107,7 @@ async function info(ctx: Ctx): Promise<void> {
   if (db.host) ctx.out.line(`  host      ${db.host}`)
   if (db.database) ctx.out.line(`  database  ${db.database}`)
   if (db.user) ctx.out.line(`  user      ${db.user}`)
-  ctx.out.next('`boxlite-app app db schema`, or `boxlite-app app dev` for a local DATABASE_URL in .env.local')
+  ctx.out.next(ctx.hint('`boxlite-app app db schema`, or `boxlite-app app dev` for a local DATABASE_URL in .env.local'))
 }
 
 async function schema(ctx: Ctx, tableName?: string): Promise<void> {
@@ -117,7 +123,9 @@ async function schema(ctx: Ctx, tableName?: string): Promise<void> {
   }[]
   if (!tables.length) {
     ctx.out.line('no tables yet')
-    ctx.out.next('`boxlite-app app db migration new init`, write CREATE TABLE there, then `boxlite-app apply --yes`')
+    ctx.out.next(
+      ctx.hint('`boxlite-app app db migration new init`, write CREATE TABLE there, then `boxlite-app apply --yes`'),
+    )
   }
   for (const t of tables) {
     ctx.out.line(t.row_estimate != null ? `${t.name}  (~${t.row_estimate} rows)` : t.name)
@@ -219,13 +227,14 @@ function printDiff(ctx: Ctx, list: MigrationDiff[], dir: string): void {
   const missing = list.filter((m) => m.status === 'missing_locally')
   if (changed.length)
     ctx.out.next(
-      `restore ${changed.map((m) => `${dir}${m.file}`).join(', ')} to the applied contents (\`boxlite-app app clone <app>\` has them) and add the change as a new file: \`boxlite-app app db migration new <name>\``,
+      ctx.hint`restore ${changed.map((m) => `${dir}${m.file}`).join(', ')} to the applied contents (\`boxlite-app app clone <app>\` has them) and add the change as a new file: \`boxlite-app app db migration new <name>\``,
     )
   else if (missing.length)
     ctx.out.next(
-      `the database has ${missing.map((m) => m.file).join(', ')} but ${dir} does not: \`boxlite-app app clone <app>\` into an empty directory and copy them back`,
+      ctx.hint`the database has ${missing.map((m) => m.file).join(', ')} but ${dir} does not: \`boxlite-app app clone <app>\` into an empty directory and copy them back`,
     )
-  else if (pending.length) ctx.out.next('`boxlite-app apply --yes` (or `boxlite-app deploy`) applies the pending files')
+  else if (pending.length)
+    ctx.out.next(ctx.hint('`boxlite-app apply --yes` (or `boxlite-app deploy`) applies the pending files'))
 }
 
 /** Online status per file, merged with the local directory when the project is here. */
@@ -243,7 +252,7 @@ async function migrations(ctx: Ctx, online: boolean): Promise<void> {
   ctx.out.data(list)
   if (list.length === 0) {
     ctx.out.line('no migrations')
-    ctx.out.next('`boxlite-app app db migration new init`')
+    ctx.out.next(ctx.hint('`boxlite-app app db migration new init`'))
   }
   for (const line of table(list.map((m) => [m.file, m.status, m.deployment != null ? `#${m.deployment}` : ''])))
     ctx.out.line(line)
@@ -264,7 +273,7 @@ async function diff(ctx: Ctx): Promise<void> {
     throw new MicrocloudError(
       'invalid_manifest',
       `${changed.length} applied migration(s) were edited locally: ${changed.map((m) => m.file).join(', ')}`,
-      `restore ${changed.map((m) => `${local.dir}${m.file}`).join(', ')} and put the change in a new file (\`boxlite-app app db migration new <name>\`)`,
+      ctx.hint`restore ${changed.map((m) => `${local.dir}${m.file}`).join(', ')} and put the change in a new file (\`boxlite-app app db migration new <name>\`)`,
       {
         migrations: list,
         errors: changed.map((m) => ({
@@ -285,7 +294,11 @@ async function diff(ctx: Ctx): Promise<void> {
 async function migrationNew(ctx: Ctx, name: string): Promise<void> {
   const local = await localMigrations(ctx)
   if (!local)
-    throw new MicrocloudError('missing_manifest', 'boxlite.toml not found', 'run `boxlite-app init --app <name>` first')
+    throw new MicrocloudError(
+      'missing_manifest',
+      'boxlite.toml not found',
+      ctx.hint('run `boxlite-app init --app <name>` first'),
+    )
   if (!local.hasDatabase)
     ctx.out.note(`note: boxlite.toml has no [database] section; add it so ${local.dir} runs on deploy`)
   const file = nextMigrationName(local.files, name)
@@ -294,14 +307,16 @@ async function migrationNew(ctx: Ctx, name: string): Promise<void> {
   const sha256 = createHash('sha256').update(`-- ${name}\n`).digest('hex')
   ctx.out.data({ file: `${local.dir}${file}`, sha256 })
   ctx.out.line(`created ${local.dir}${file}`)
-  ctx.out.next(`write the SQL in ${local.dir}${file}, then \`boxlite-app check\` and \`boxlite-app apply --yes\``)
+  ctx.out.next(
+    ctx.hint`write the SQL in ${local.dir}${file}, then \`boxlite-app check\` and \`boxlite-app apply --yes\``,
+  )
 }
 
 async function snapshot(ctx: Ctx, opts: { message?: string }): Promise<void> {
   const snap = await (await ctx.appApi()).createDbSnapshot(opts.message)
   ctx.out.data(snap)
   ctx.out.line(`snapshot ${snap.id} created`)
-  ctx.out.next(`restore it later with \`boxlite-app app db restore --snapshot ${snap.id} --yes\``)
+  ctx.out.next(ctx.hint`restore it later with \`boxlite-app app db restore --snapshot ${snap.id} --yes\``)
 }
 
 async function snapshots(ctx: Ctx): Promise<void> {
@@ -316,7 +331,7 @@ async function restore(ctx: Ctx, opts: { to?: string; snapshot?: string }): Prom
     throw new MicrocloudError(
       'usage',
       'pass --to <iso8601> or --snapshot <id>',
-      '`boxlite-app app db snapshots` lists snapshot ids',
+      ctx.hint('`boxlite-app app db snapshots` lists snapshot ids'),
     )
   const target = opts.snapshot ? `snapshot ${opts.snapshot}` : `point in time ${opts.to}`
   const app = await ctx.appName()
@@ -332,7 +347,7 @@ async function restore(ctx: Ctx, opts: { to?: string; snapshot?: string }): Prom
   const result = await (await ctx.appApi()).dbRestore({ to: opts.to, snapshot: opts.snapshot })
   ctx.out.data(result ?? { restored: target })
   ctx.out.line(`restored to ${target}`)
-  ctx.out.next('`boxlite-app app db migrations` to check which migrations the restored database has')
+  ctx.out.next(ctx.hint('`boxlite-app app db migrations` to check which migrations the restored database has'))
 }
 
 async function reset(ctx: Ctx): Promise<void> {
@@ -341,7 +356,9 @@ async function reset(ctx: Ctx): Promise<void> {
     throw new MicrocloudError(
       'forbidden',
       'db reset is not available on main',
-      'on main use `boxlite-app app db restore --to <iso8601> --yes`; reset works on other environments (`--env <name>`)',
+      ctx.hint(
+        'on main use `boxlite-app app db restore --to <iso8601> --yes`; reset works on other environments (`--env <name>`)',
+      ),
     )
   const api = await ctx.appApi()
   const schemaInfo = (await api.dbSchema().catch(() => ({ tables: [] }))) as { tables?: { name: string }[] }
@@ -352,7 +369,7 @@ async function reset(ctx: Ctx): Promise<void> {
       tables.length ? `tables ${tables.join(', ')} and every row in them` : 'the public schema (no tables yet)',
       'the record of applied migrations (they run again on the next apply/deploy)',
     ],
-    undo: 'a snapshot is taken first; `boxlite-app app db restore --snapshot <id> --yes` brings it back',
+    undo: ctx.hint('a snapshot is taken first; `boxlite-app app db restore --snapshot <id> --yes` brings it back'),
   })
   if (!ok) {
     ctx.out.line('cancelled')
@@ -363,7 +380,7 @@ async function reset(ctx: Ctx): Promise<void> {
   ctx.out.line(
     `reset ${result.reset}: dropped ${result.dropped_tables.length} table(s); snapshot ${result.snapshot} keeps the old data`,
   )
-  ctx.out.next(`\`boxlite-app apply --yes --env ${ctx.envName}\` re-runs the migrations`)
+  ctx.out.next(ctx.hint`\`boxlite-app apply --yes --env ${ctx.envName}\` re-runs the migrations`)
 }
 
 /**
@@ -380,7 +397,7 @@ export async function openDbProxy(
     throw new MicrocloudError(
       'not_found',
       `${ctx.envName} has no database`,
-      'add [database] to boxlite.toml, then `boxlite-app apply --yes`',
+      ctx.hint('add [database] to boxlite.toml, then `boxlite-app apply --yes`'),
     )
   const session = randomUUID()
   let bridge: DbBridge
@@ -393,7 +410,7 @@ export async function openDbProxy(
       throw new MicrocloudError(
         'conflict',
         `127.0.0.1:${opts.port} is already in use (a local Postgres?)`,
-        `pick another port: \`boxlite-app app db proxy --port ${opts.port === 5432 ? 15432 : opts.port + 1}\``,
+        ctx.hint`pick another port: \`boxlite-app app db proxy --port ${opts.port === 5432 ? 15432 : opts.port + 1}\``,
       )
     }
     throw err
@@ -440,19 +457,21 @@ async function exportDb(ctx: Ctx, opts: { table?: string; format?: string; outpu
     throw new MicrocloudError(
       'usage',
       '--format must be csv or sql',
-      '`boxlite-app app db export --table deals --format csv`',
+      ctx.hint('`boxlite-app app db export --table deals --format csv`'),
     )
   if (format === 'csv' && !opts.table)
     throw new MicrocloudError(
       'usage',
       'a CSV export is one table: pass --table',
-      '`boxlite-app app db export --table <table>`, or `boxlite-app app db export --format sql` for the whole database',
+      ctx.hint(
+        '`boxlite-app app db export --table <table>`, or `boxlite-app app db export --format sql` for the whole database',
+      ),
     )
   if (ctx.json && !opts.output)
     throw new MicrocloudError(
       'usage',
       'with --json the export needs -o <file> (stdout carries the JSON result)',
-      '`boxlite-app app db export --format sql -o dump.sql --json`',
+      ctx.hint('`boxlite-app app db export --format sql -o dump.sql --json`'),
     )
   const res = await (await ctx.appApi()).dbExport({ table: opts.table, format })
   if (!res.body) throw new MicrocloudError('unavailable', 'the control plane sent no data', 'rerun the export')
@@ -501,7 +520,9 @@ async function importDb(ctx: Ctx, file: string, opts: { table: string }): Promis
     destroys: [
       `nothing is replaced: the rows are added to ${opts.table}; if one row fails (constraint, type), none are added`,
     ],
-    undo: 'a snapshot is taken first; `boxlite-app app db restore --snapshot <id> --yes` brings the table back',
+    undo: ctx.hint(
+      'a snapshot is taken first; `boxlite-app app db restore --snapshot <id> --yes` brings the table back',
+    ),
   }
   // On main an import always needs an explicit --yes, even on a terminal.
   if (ctx.envName === 'main' && !ctx.yes) {
@@ -524,7 +545,7 @@ async function importDb(ctx: Ctx, file: string, opts: { table: string }): Promis
     `imported ${result.rows} row${result.rows === 1 ? '' : 's'} into ${result.table} (${result.columns.join(', ')})`,
   )
   ctx.out.next(
-    `\`boxlite-app app db rows ${result.table}\`; undo with \`boxlite-app app db restore --snapshot ${result.snapshot} --yes\``,
+    ctx.hint`\`boxlite-app app db rows ${result.table}\`; undo with \`boxlite-app app db restore --snapshot ${result.snapshot} --yes\``,
   )
 }
 

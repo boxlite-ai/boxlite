@@ -200,9 +200,9 @@ function localDevPrompt(app: AppDetail): string {
   const env = app.environment === 'main' ? '' : ` --env ${app.environment}`
   return [
     `To work on BoxLite app "${app.name}" (${app.environment}) from this laptop:`,
-    `- \`boxlite-app app dev${env}\` runs the services locally with DATABASE_URL pointing at a local proxy, so no password is written anywhere.`,
-    `- \`boxlite-app app db proxy${env}\` gives psql or an ORM a local port (read-only unless --write).`,
-    `- \`boxlite-app app sql${env} "select …"\` runs one query.`,
+    `- \`boxlite app dev${env}\` runs the services locally with DATABASE_URL pointing at a local proxy, so no password is written anywhere.`,
+    `- \`boxlite app db proxy${env}\` gives psql or an ORM a local port (read-only unless --write).`,
+    `- \`boxlite app sql${env} "select …"\` runs one query.`,
   ].join('\n')
 }
 

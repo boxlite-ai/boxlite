@@ -18,7 +18,7 @@ async function login(ctx: Ctx, opts: { stdin?: boolean }): Promise<void> {
     throw new MicrocloudError(
       'usage',
       'no key to save: set BOXLITE_API_KEY, or pipe it in with --stdin',
-      'save your organization API key with `BOXLITE_API_URL=<url> BOXLITE_API_KEY=<key> boxlite-app login`',
+      ctx.hint('save your organization API key with `BOXLITE_API_URL=<url> BOXLITE_API_KEY=<key> boxlite-app login`'),
     )
   }
   const url = ctx.apiUrl
@@ -26,7 +26,7 @@ async function login(ctx: Ctx, opts: { stdin?: boolean }): Promise<void> {
     throw new MicrocloudError(
       'missing_api_url',
       'BOXLITE_API_URL is not set',
-      'set it to the URL in the App prompt and rerun `boxlite-app login`',
+      ctx.hint('set it to the URL in the App prompt and rerun `boxlite-app login`'),
     )
   const api = new Api({ baseUrl: url, key, dispatcher: ctx.dispatcher })
   const me = await api.whoami()
@@ -35,7 +35,7 @@ async function login(ctx: Ctx, opts: { stdin?: boolean }): Promise<void> {
   ctx.out.line(
     `saved the key …${me.key_last4} for organization ${me.organization_id} on ${api.baseUrl} (${path}, readable by you only)`,
   )
-  ctx.out.next('in the project folder, run `boxlite-app init --app <name>` with the App name from the prompt')
+  ctx.out.next(ctx.hint('in the project folder, run `boxlite-app init --app <name>` with the App name from the prompt'))
 }
 
 async function logout(ctx: Ctx, opts: { all?: boolean }): Promise<void> {

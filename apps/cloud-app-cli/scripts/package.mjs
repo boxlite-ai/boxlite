@@ -18,7 +18,7 @@ try {
       name: 'boxlite-app',
       version,
       bin: { 'boxlite-app': './dist/boxlite-app.cjs' },
-      engines: { node: '>=20' },
+      engines: { node: '>=20.18.1' },
     }) + '\n',
   )
   await create({ gzip: true, portable: true, cwd: staging, file: join(output, 'boxlite-app.tgz') }, ['package'])

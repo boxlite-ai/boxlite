@@ -20,14 +20,14 @@ export interface CheckedProject {
   source: string
 }
 
-export function invalidManifestError(result: CheckResult, printed = false): MicrocloudError {
+export function invalidManifestError(ctx: Ctx, result: CheckResult, printed = false): MicrocloudError {
   const n = result.errors.length
   const first = result.errors[0]
   const where = first ? `${first.file}${first.line !== undefined ? `:${first.line}` : ''}` : 'boxlite.toml'
   return new MicrocloudError(
     'invalid_manifest',
     `${n} error${n === 1 ? '' : 's'} in the project${first ? ` (first: ${where} ${first.rule})` : ''}`,
-    `fix ${where}: ${first?.message ?? 'see errors'}; then \`boxlite-app check\``,
+    ctx.hint`fix ${where}: ${first?.message ?? 'see errors'}; then \`boxlite-app check\``,
     {
       errors: result.errors,
       warnings: result.warnings,
@@ -41,7 +41,7 @@ export async function requireCheck(ctx: Ctx): Promise<CheckedProject> {
   const checked = await checkProject(ctx.cwd, ctx.envName)
   if (!checked.result.ok || !checked.manifest || !checked.upload || checked.source === null) {
     if (!ctx.json) for (const line of checkLines(checked.result)) ctx.out.line(line)
-    throw invalidManifestError(checked.result, !ctx.json)
+    throw invalidManifestError(ctx, checked.result, !ctx.json)
   }
   for (const w of checked.result.warnings) ctx.out.note(`warning  ${w.rule}  ${w.message}`)
   return {

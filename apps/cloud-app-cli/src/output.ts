@@ -1,4 +1,5 @@
 import { formatBytes, type CheckResult } from '@boxlite-ai/cloud-app-shared'
+import { commandExamples, type CliMode } from './invocation.js'
 import type { Io } from './context.js'
 
 export { formatBytes }
@@ -152,7 +153,8 @@ export interface PlanChange {
  *   ~ variables       LOG_LEVEL: (none) → info
  *   ! online only     domains.custom: crm.acme.com   (run `boxlite-app app pull`)
  */
-export function formatChange(c: PlanChange): string {
+export function formatChange(c: PlanChange, mode: CliMode = 'standalone'): string {
+  const hint = commandExamples(mode)
   // File paths (migrations/0001_init.sql) contain dots that are not key separators.
   const [head, ...rest] = c.path.includes('/') ? [c.path] : c.path.split('.')
   const sub = rest.length ? `${rest.join('.')}: ` : ''
@@ -164,7 +166,7 @@ export function formatChange(c: PlanChange): string {
     case '~':
       return `  ~ ${pad(head ?? '', Math.max(16, (head ?? '').length + 1))}${sub}${formatValue(c.from)} → ${formatValue(c.to)}`
     case 'online_only':
-      return `  ! ${pad('online only', 16)}${c.path}: ${formatValue(c.to ?? c.from)}   (run \`boxlite-app app pull\`)`
+      return hint`  ! ${pad('online only', 16)}${c.path}: ${formatValue(c.to ?? c.from)}   (run \`boxlite-app app pull\`)`
     default:
       return `  ${c.kind} ${pad(head ?? '', 16)}${sub}${formatValue(c.to)}`
   }

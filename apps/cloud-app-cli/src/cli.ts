@@ -1,5 +1,7 @@
 import { MicrocloudError, type CheckResult } from '@boxlite-ai/cloud-app-shared'
 import { Command, CommanderError } from 'commander'
+import { registerList } from './commands/management.js'
+import { commandLine, commandName, commandText } from './invocation.js'
 import { registerApp } from './commands/app.js'
 import { registerApply } from './commands/apply.js'
 import { registerAuth } from './commands/auth.js'
@@ -19,7 +21,7 @@ import { redacting } from './redact-stream.js'
 import { VERSION } from './version.js'
 import { registerLogin } from './commands/login.js'
 
-export type MakeCtx = (cmd: Command) => Promise<Ctx>
+export type MakeCtx = (cmd: Command, app?: string) => Promise<Ctx>
 
 export { VERSION }
 
@@ -29,7 +31,7 @@ export function buildProgram(
   argv: readonly string[] = [],
   out: Output = new Output(run.io, argv.includes('--json')),
 ): Command {
-  const program = new Command('boxlite-app')
+  const program = new Command(commandName(run.mode))
     .description('BoxLite Micro-cloud: deploy and operate an App from its project directory')
     .version(VERSION)
     .option('--json', 'one JSON document on stdout on success; {"error":{code,message,next,…}} on stderr on failure')
@@ -43,7 +45,12 @@ export function buildProgram(
       outputError: () => undefined,
     })
 
-  const make: MakeCtx = (cmd) => createCtx(run, cmd.optsWithGlobals() as GlobalOpts, argv, out)
+  const make: MakeCtx = (cmd, name) => {
+    const opts = cmd.optsWithGlobals() as GlobalOpts
+    if (name && opts.app && opts.app !== name)
+      throw new MicrocloudError('usage', `App name "${name}" conflicts with --app "${opts.app}"`)
+    return createCtx(run, { ...opts, app: name ?? opts.app }, argv, out)
+  }
   registerInit(program, make)
   registerCheck(program, make)
   registerPlan(program, make)
@@ -55,7 +62,23 @@ export function buildProgram(
   registerDoctor(program, make)
   registerDocs(program, make)
   registerFeedback(program, make)
-  registerAuth(registerApp(program, make), make)
+  const app =
+    run.mode === 'unified'
+      ? program
+      : program
+          .command('app')
+          .description('inspect and operate the App selected by --app, the project link or BOXLITE_APP')
+  registerApp(app, make)
+  registerAuth(app, make)
+  if (run.mode === 'unified') {
+    registerList(app, make)
+    const help = (cmd: Command): void => {
+      cmd.description(commandText(cmd.description(), run.mode))
+      cmd.configureHelp({ showGlobalOptions: true })
+      cmd.commands.forEach(help)
+    }
+    help(program)
+  }
   return program
 }
 
@@ -102,13 +125,14 @@ export async function run(argv: string[], options: RunOptions): Promise<number> 
       if (e.code === 'commander.helpDisplayed' || e.code === 'commander.version' || e.code === 'commander.help')
         return 0
       const appCommands = program.commands.find((c) => c.name() === 'app')?.commands.map((c) => c.name()) ?? []
-      printError(opts, json, usageError(e.message, command, appCommands))
+      printError(opts, json, usageError(e.message, command, appCommands, program.name()))
       return e.exitCode || 1
     }
     const base = e instanceof MicrocloudError ? e : new MicrocloudError('internal', (e as Error)?.message ?? String(e))
     const err = refineError(base, {
       command,
-      commandLine: ['boxlite-app', ...argv].join(' '),
+      commandLine: commandLine(opts.mode, opts.prefix ?? [], argv),
+      mode: opts.mode,
       env: envFromArgv(argv),
       clientSide: !(e instanceof MicrocloudError),
     })

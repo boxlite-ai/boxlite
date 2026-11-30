@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
 import type { Dispatcher } from 'undici'
 import { Api } from './api.js'
+import { commandExamples, commandLine, commandName, type CliMode } from './invocation.js'
 import { Output } from './output.js'
 import { savedKey } from './credentials.js'
 
@@ -18,6 +19,9 @@ export interface Io {
 }
 
 export interface RunOptions {
+  mode?: CliMode
+  prefix?: readonly string[]
+  platform?: PlatformConnection
   cwd: string
   env: NodeJS.ProcessEnv
   io: Io
@@ -25,17 +29,37 @@ export interface RunOptions {
   dispatcher?: Dispatcher
 }
 
+export type PlatformConnection =
+  | { base: string; organization: string | null; token: string | null; oidc: boolean }
+  | { error: string }
+
+/** Consume the native launcher's credential before project commands can inherit it. */
+export function takePlatformConnection(env: NodeJS.ProcessEnv): PlatformConnection | undefined {
+  const value = env.BOXLITE_APP_PLATFORM_CONNECTION
+  delete env.BOXLITE_APP_PLATFORM_CONNECTION
+  return value ? (JSON.parse(value) as PlatformConnection) : undefined
+}
+
+/** The hosted API serves both /v1 and /api/v1. Preserve other reverse-proxy prefixes. */
+function organizationTarget(value: string): string {
+  const url = new URL(value)
+  url.pathname = url.pathname.replace(/^\/api\/v1\//, '/v1/').replace(/\/+$/, '')
+  return url.href
+}
+
 export interface Link {
   app: string
   env: string
   /** Spec version the local boxlite.toml was last synced with; 0 when the env has no spec yet. */
   base_version: number
+  /** Last synchronized versions for explicit --env overrides. */
+  base_versions?: Record<string, number>
   api_url: string
 }
 
 export const LINK_FILE = join('.boxlite', 'link.json')
 
-export async function readLink(cwd: string): Promise<Link | null> {
+export async function readLink(cwd: string, mode: CliMode = 'standalone'): Promise<Link | null> {
   let text: string
   try {
     text = await readFile(join(cwd, LINK_FILE), 'utf8')
@@ -50,7 +74,7 @@ export async function readLink(cwd: string): Promise<Link | null> {
     throw new MicrocloudError(
       'invalid_link',
       `${LINK_FILE} is not valid JSON`,
-      `delete ${LINK_FILE} and run \`boxlite-app init\``,
+      `delete ${LINK_FILE} and run \`${commandName(mode)} init --app <name>\``,
     )
   }
   const link = data as Partial<Link>
@@ -58,13 +82,14 @@ export async function readLink(cwd: string): Promise<Link | null> {
     throw new MicrocloudError(
       'invalid_link',
       `${LINK_FILE} must contain app and env`,
-      `delete ${LINK_FILE} and run \`boxlite-app init\``,
+      `delete ${LINK_FILE} and run \`${commandName(mode)} init --app <name>\``,
     )
   }
   return {
     app: link.app,
     env: link.env,
     base_version: typeof link.base_version === 'number' ? link.base_version : 0,
+    ...(link.base_versions && { base_versions: link.base_versions }),
     api_url: typeof link.api_url === 'string' ? link.api_url : '',
   }
 }
@@ -73,15 +98,6 @@ export async function writeLink(cwd: string, link: Link): Promise<void> {
   const path = join(cwd, LINK_FILE)
   await mkdir(dirname(path), { recursive: true })
   await writeFile(path, `${JSON.stringify(link, null, 2)}\n`)
-}
-
-/** Merges `patch` into the existing link.json; a no-op when the project is not linked. */
-export async function updateLink(cwd: string, patch: Partial<Link>): Promise<Link | null> {
-  const current = await readLink(cwd)
-  if (!current) return null
-  const next = { ...current, ...patch }
-  await writeLink(cwd, next)
-  return next
 }
 
 export interface GlobalOpts {
@@ -101,11 +117,11 @@ export interface DestructiveBrief {
   undo: string
 }
 
-function shellQuote(arg: string): string {
-  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`
-}
-
 export class Ctx {
+  readonly hint: ReturnType<typeof commandExamples>
+  readonly mode: CliMode
+  readonly commandName: string
+  private readonly prefix: readonly string[]
   readonly cwd: string
   readonly env: NodeJS.ProcessEnv
   readonly io: Io
@@ -118,9 +134,15 @@ export class Ctx {
   /** The argv this command was invoked with (without node/script), for "rerun with" hints. */
   readonly argv: readonly string[]
   private apiInstance: Api | undefined
+  private readonly platform?: PlatformConnection
   private readonly requestedApp: string | undefined
 
   constructor(run: RunOptions, opts: GlobalOpts, link: Link | null, argv: readonly string[] = [], out?: Output) {
+    this.prefix = run.prefix ?? []
+    this.mode = run.mode ?? 'standalone'
+    this.platform = run.platform
+    this.commandName = commandName(this.mode)
+    this.hint = commandExamples(this.mode)
     this.cwd = run.cwd
     this.env = run.env
     this.io = run.io
@@ -134,12 +156,48 @@ export class Ctx {
     this.argv = argv
   }
 
-  /** BOXLITE_API_KEY, else the key saved for the organization. */
+  private get connection() {
+    if (this.platform && 'error' in this.platform)
+      throw new MicrocloudError(
+        'unauthenticated',
+        this.platform.error,
+        'run `boxlite auth login` for this platform context',
+      )
+    return this.platform
+  }
+
+  /** The bearer accepted by the management API for this invocation. */
   get apiKey(): string | undefined {
+    const connection = this.connection
+    if (connection) return connection.token ?? undefined
     return this.env.BOXLITE_API_KEY || savedKey(this.env, this.apiUrl)?.key
   }
 
+  get oidc(): boolean {
+    return this.connection?.oidc === true
+  }
+
   get apiUrl(): string | undefined {
+    const connection = this.connection
+    if (connection) {
+      const { base, organization } = connection
+      if (!organization || /[/\\]/.test(organization) || organization === '.' || organization === '..')
+        throw new MicrocloudError(
+          'missing_api_url',
+          'the platform context needs an organization',
+          'select one with `boxlite --path-prefix <organization-id> app …`',
+        )
+      const url = base.replace(/\/+$/, '') + '/v1/' + encodeURIComponent(organization)
+      for (const target of [this.env.BOXLITE_API_URL, this.link?.api_url]) {
+        if (target && organizationTarget(target) !== organizationTarget(url))
+          throw new MicrocloudError(
+            'invalid_link',
+            'the selected platform context and App target have different servers or organizations',
+            'use the matching platform context and project directory',
+          )
+      }
+      return url
+    }
     return this.env.BOXLITE_API_URL || this.link?.api_url || savedKey(this.env)?.api_url
   }
 
@@ -157,12 +215,24 @@ export class Ctx {
 
   /** Spec version the local manifest is based on (0 = none yet). */
   get baseVersion(): number {
-    return this.link?.base_version ?? 0
+    if (!this.link) return 0
+    if (this.envName === this.link.env) return this.link.base_version
+    const version = this.link.base_versions?.[this.envName]
+    return typeof version === 'number' ? version : 0
+  }
+
+  async recordSpecVersion(version: number): Promise<void> {
+    if (!this.link) return
+    const current = await readLink(this.cwd, this.mode)
+    if (!current || current.app !== this.link.app || current.api_url !== this.link.api_url) return
+    if (this.envName === current.env) current.base_version = version
+    else current.base_versions = { ...current.base_versions, [this.envName]: version }
+    await writeLink(this.cwd, current)
   }
 
   /** The exact command line, for "rerun with" hints. */
   commandLine(extra: string[] = []): string {
-    return ['boxlite-app', ...[...this.argv, ...extra].map(shellQuote)].join(' ')
+    return commandLine(this.mode, this.prefix, [...this.argv, ...extra])
   }
 
   /** Organization API client with the locally selected App, when present. */
@@ -173,16 +243,29 @@ export class Ctx {
       throw new MicrocloudError(
         'missing_api_url',
         'no organization API URL is selected',
-        'set BOXLITE_API_URL to the organization URL from the App prompt, then `boxlite-app whoami`',
+        this.mode === 'unified'
+          ? 'run `boxlite auth login` to select a platform organization'
+          : 'set BOXLITE_API_URL to the organization URL from the App prompt, then `boxlite-app whoami`',
       )
     const key = this.apiKey
     if (!key)
       throw new MicrocloudError(
         'unauthenticated',
-        'no API key for this organization: BOXLITE_API_KEY is not set and none is saved',
-        'save your organization API key with `BOXLITE_API_URL=<url> BOXLITE_API_KEY=<key> boxlite-app login`',
+        this.mode === 'unified'
+          ? 'no platform credential for this organization'
+          : 'no API key for this organization: BOXLITE_API_KEY is not set and none is saved',
+        this.mode === 'unified'
+          ? 'run `boxlite auth login` for this platform context'
+          : 'save your organization API key with `BOXLITE_API_URL=<url> BOXLITE_API_KEY=<key> boxlite-app login`',
       )
-    this.apiInstance = new Api({ baseUrl: url, key, app: this.app, env: this.envName, dispatcher: this.dispatcher })
+    this.apiInstance = new Api({
+      baseUrl: url,
+      key,
+      oidc: this.oidc,
+      app: this.app,
+      env: this.envName,
+      dispatcher: this.dispatcher,
+    })
     return this.apiInstance
   }
 
@@ -192,7 +275,7 @@ export class Ctx {
       throw new MicrocloudError(
         'not_linked',
         'no App is selected',
-        'pass --app <name> or link the project with `boxlite-app init --app <name>`',
+        this.hint('pass --app <name> or link the project with `boxlite-app init --app <name>`'),
       )
     return app
   }
@@ -261,5 +344,5 @@ export async function createCtx(
   argv: readonly string[] = [],
   out?: Output,
 ): Promise<Ctx> {
-  return new Ctx(run, opts, await readLink(run.cwd), argv, out)
+  return new Ctx(run, opts, await readLink(run.cwd, run.mode), argv, out)
 }

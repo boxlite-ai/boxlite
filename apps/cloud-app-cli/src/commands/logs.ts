@@ -47,7 +47,7 @@ async function logs(ctx: Ctx, opts: LogsOptions): Promise<void> {
     throw new MicrocloudError(
       'usage',
       `--level must be error, warn or info (got "${opts.level}")`,
-      '`boxlite-app app logs --level error`',
+      ctx.hint('`boxlite-app app logs --level error`'),
     )
   const grep = compileGrep(opts.grep)
   const limit = opts.limit !== undefined ? parseInteger(opts.limit, '--limit') : 200
@@ -106,7 +106,7 @@ async function logs(ctx: Ctx, opts: LogsOptions): Promise<void> {
       ctx.out.next(
         opts.since || opts.level || grep
           ? 'widen the window (`--since 24h`) or drop --level/--grep'
-          : 'nothing logged yet; `boxlite-app app services` shows whether the app is running',
+          : ctx.hint('nothing logged yet; `boxlite-app app services` shows whether the app is running'),
       )
     }
     return

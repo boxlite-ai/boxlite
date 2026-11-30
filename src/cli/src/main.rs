@@ -33,13 +33,15 @@ fn main() {
         process::exit(0);
     }
 
-    cli.global.experimental_features = match cli::experimental_features_from_env() {
-        Ok(features) => features,
-        Err(error) => {
-            eprintln!("Error: {error}");
-            process::exit(1);
-        }
-    };
+    if !matches!(cli.command, cli::Commands::App { .. }) {
+        cli.global.experimental_features = match cli::experimental_features_from_env() {
+            Ok(features) => features,
+            Err(error) => {
+                eprintln!("Error: {error}");
+                process::exit(1);
+            }
+        };
+    }
 
     // Start tokio runtime manually to ensure environment is set up safely
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -65,7 +67,31 @@ fn main() {
 /// Unit-success commands map to zero; shell/session commands retain their exit
 /// status. Errors print their cause chain and return one without exiting early.
 async fn run_cli(mut cli: Cli) -> i32 {
-    if let Err(error) = contexts::initialize(&mut cli) {
+    let initialization = contexts::initialize(&mut cli);
+    if let cli::Commands::App { args } = &cli.command {
+        let mut command = process::Command::new("node");
+        command.env("BOXLITE_APP_CLI_MODE", "unified");
+        if cli.global.debug {
+            command.env("BOXLITE_DEBUG", "1");
+        }
+        commands::app_engine::set_target_prefix(&mut command, &cli.global);
+        let connection = match initialization {
+            Ok(()) => commands::app_connection::configure(&mut command, &cli.global, args).await,
+            Err(error) => {
+                let failure = serde_json::json!({ "error": format!("{error:#}") });
+                command.env("BOXLITE_APP_PLATFORM_CONNECTION", failure.to_string());
+                Ok(())
+            }
+        };
+        return match connection.and_then(|()| commands::app_engine::exec(command, args)) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("Error: {error:#}");
+                1
+            }
+        };
+    }
+    if let Err(error) = initialization {
         eprintln!("Error: {error:#}");
         return 1;
     }
@@ -115,6 +141,7 @@ async fn run_cli(mut cli: Cli) -> i32 {
     // Session commands return their own exit codes; adapt unit-success commands
     // at the call site without adding an exit-code concept to their APIs.
     let result: anyhow::Result<i32> = match cli.command {
+        cli::Commands::App { .. } => unreachable!("hosted App commands run in the App CLI engine"),
         cli::Commands::Ci(args) => commands::ci::execute(args, &global).await.map(|_| 0),
         cli::Commands::Run(args) => commands::run::execute(args, &global).await,
         cli::Commands::Exec(args) => commands::exec::execute(args, &global).await,

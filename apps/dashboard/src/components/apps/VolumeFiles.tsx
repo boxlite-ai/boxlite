@@ -20,7 +20,7 @@ import { EmptyNote, HoverActions } from './spec'
 import { ToolButton } from './SubNav'
 
 // The files of one volume in a side panel, read through the environment's Box (the same route
-// `boxlite-app app volume ls|cp|rm` uses). Folders open in place, files download, uploads land
+// `boxlite app volume ls|cp|rm` uses). Folders open in place, files download, uploads land
 // in the open folder, and a file or folder can be deleted after a confirmation.
 
 const MAX_UPLOAD = 50 * 1024 * 1024

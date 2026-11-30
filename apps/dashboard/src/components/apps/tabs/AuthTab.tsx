@@ -76,7 +76,7 @@ function turnOnPrompt(app: AppDetail, status: AppAuthStatus): string {
     `providers = [${ready.length ? ready.join(', ') : '"github"'}]`,
     'protect = ["/*"]',
     '',
-    'Narrow protect to the paths that need a signed-in user (or leave it empty if the app sends people to /.boxlite/auth/login itself), then run `boxlite-app deploy` and give me the sign-in page URL.',
+    'Narrow protect to the paths that need a signed-in user (or leave it empty if the app sends people to /.boxlite/auth/login itself), then run `boxlite app deploy` and give me the sign-in page URL.',
   ].join('\n')
 }
 
@@ -84,7 +84,7 @@ function turnOnPrompt(app: AppDetail, status: AppAuthStatus): string {
 const addMethodPrompt = (app: AppDetail, status: AppAuthStatus, provider: string) =>
   [
     `Add ${providerLabel(provider)} sign-in to the BoxLite app "${app.name}" (environment ${app.environment}).`,
-    `In boxlite.toml set [auth] providers = [${[...status.providers, provider].map((p) => `"${p}"`).join(', ')}], then run \`boxlite-app deploy\`.`,
+    `In boxlite.toml set [auth] providers = [${[...status.providers, provider].map((p) => `"${p}"`).join(', ')}], then run \`boxlite app deploy\`.`,
   ].join('\n')
 
 function GearButton({ onClick }: { onClick: () => void }) {

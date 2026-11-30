@@ -61,7 +61,7 @@ function detail(url: string | null = null): AppDetail {
     metrics: null,
     preview: null,
     previewAttempt: null,
-    handoffPrompt: 'boxlite-app init --app demo',
+    handoffPrompt: 'boxlite app init --app demo',
     accessSource: 'manifest',
     specVersion: null,
     auth: {

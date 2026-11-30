@@ -304,6 +304,38 @@ test('doctor runs local and online checks and ranks the problems with fixes', as
   assert.match(human.lines.at(-1) ?? '', /^next: add a route GET \/healthz/)
 })
 
+test('doctor skips reachability after an apply when the preview has not been published', async () => {
+  const dir = await project(root, { '.boxlite/link.json': orgLink(), 'boxlite.toml': BASE_TOML })
+  const { agent, pool } = mockApi()
+  try {
+    organizationIdentity(pool)
+    orgCliVersion(pool)
+    pool.intercept({ path: `${ORG_PATH}/apps/crm` }).reply(200, { name: 'crm', envs: [] })
+    const current = context({ urls: { app: null, health: null, login: null }, box: null })
+    const path = `${ORG_PATH}/apps/crm/envs/main`
+    pool.intercept({ path: `${path}/context` }).reply(200, current)
+    pool.intercept({ path: `${path}/probe` }).reply(200, {
+      url: null,
+      path: '/',
+      status: null,
+      ok: false,
+      ms: 0,
+      starting: false,
+      reason: 'not_deployed',
+      content_type: null,
+      body_head: '',
+    })
+
+    const result = await cli(['doctor', '--json'], { mode: 'unified', cwd: dir, dispatcher: agent, env: ORG_ENV })
+    assert.equal(result.code, 0, result.stderr)
+    const report = JSON.parse(result.stdout)
+    assert.equal(report.checks.find((check: { id: string }) => check.id === 'reachable')?.status, 'skipped')
+    agent.assertNoPendingInterceptors()
+  } finally {
+    await agent.close()
+  }
+})
+
 test('doctor with a rejected key reports it first and skips the online checks', async () => {
   const dir = await project(root, { 'boxlite.toml': BASE_TOML, 'package-lock.json': '{}', 'package.json': '{}' })
   const { agent, pool } = mockApi()
@@ -520,4 +552,27 @@ test('app domains add prints the DNS records the user adds; verify says when the
   const v = await cli(['app', 'domains', 'verify', 'shop.acme.com'], { cwd: dir, dispatcher: agent })
   assert.match(v.stdout, /shop\.acme\.com verified: it serves main/)
   assert.match(v.stdout, /CNAME does not point at domains\.proxy\.test yet/)
+})
+
+test('whoami and doctor check the App engine version for both installation methods', async () => {
+  for (const mode of ['unified', 'standalone'] as const) {
+    const { agent, pool } = mockApi()
+    organizationIdentity(pool, 2)
+    orgCliVersion(pool, 2)
+    const opts = { mode, cwd: await project(root, {}), env: ORG_ENV, dispatcher: agent }
+    const result = await cli(['whoami', '--json'], opts)
+    assert.equal(result.code, 0, result.stderr)
+    const { cli: version } = JSON.parse(result.stdout)
+    assert.equal(version.latest_version, CLI_RELEASE.version)
+    assert.equal(version.update_available, true)
+    assert.equal(version.update_command, mode === 'standalone' ? `npm install -g ${CLI_RELEASE.url}` : null)
+    const health = await cli(['doctor', '--json'], opts)
+    assert.equal(health.code, 0, health.stderr)
+    const report = JSON.parse(health.stdout)
+    const update = report.problems.find((p: { id: string }) => p.id === 'cli_version')
+    assert.equal(report.cli.latest_version, CLI_RELEASE.version)
+    if (mode === 'unified') assert.deepEqual(report.cli, version)
+    assert.match(update.fix, mode === 'unified' ? /upgrade BoxLite/ : /npm install -g/)
+    agent.assertNoPendingInterceptors()
+  }
 })

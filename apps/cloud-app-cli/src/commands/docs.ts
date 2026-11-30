@@ -2,7 +2,8 @@ import { MicrocloudError } from '@boxlite-ai/cloud-app-shared'
 import type { Command } from 'commander'
 import type { MakeCtx } from '../cli.js'
 import type { Ctx } from '../context.js'
-import { REFERENCE_MD, SKILL_MD } from '../generated/docs.js'
+import { commandName, type CliMode } from '../invocation.js'
+import { REFERENCE_MD, SKILL_MD, UNIFIED_REFERENCE_MD, UNIFIED_SKILL_MD } from '../generated/docs.js'
 import { describe } from '../meta.js'
 
 export interface DocSection {
@@ -41,17 +42,20 @@ export function skillSections(md: string = SKILL_MD): DocSection[] {
 }
 
 /** `### boxlite-app app logs` sections of the reference whose command starts with `words`. */
-export function referenceSections(words: string[], md: string = REFERENCE_MD): string[] {
+export function referenceSections(words: string[], md: string = REFERENCE_MD, mode: CliMode = 'standalone'): string[] {
   const parts = md.split(/^(?=### )/m).filter((p) => p.startsWith('### '))
-  const want = `boxlite-app ${words.join(' ')}`.trim()
+  const want = `${commandName(mode)} ${words.join(' ')}`.trim()
   return parts
     .filter((p) => p.slice(4, p.indexOf('\n')).replace(/`/g, '').trim().startsWith(want))
     .map((p) => p.trimEnd())
 }
 
 async function docs(ctx: Ctx, words: string[]): Promise<void> {
-  const sections = skillSections()
-  const [topic, ...rest] = words.map((w) => w.toLowerCase())
+  const guide = ctx.mode === 'unified' ? UNIFIED_SKILL_MD : SKILL_MD
+  const reference = ctx.mode === 'unified' ? UNIFIED_REFERENCE_MD : REFERENCE_MD
+  const sections = skillSections(guide)
+  const [topic, ...lookup] = words.map((w) => w.toLowerCase())
+  const rest = ctx.mode === 'unified' && lookup[0] === 'app' ? lookup.slice(1) : lookup
   if (!topic) {
     const list = [
       ...sections.map((s) => ({ topic: s.topic, title: s.title })),
@@ -59,28 +63,30 @@ async function docs(ctx: Ctx, words: string[]): Promise<void> {
       { topic: 'all', title: 'The whole agent guide' },
     ]
     ctx.out.data({ topics: list })
-    ctx.out.line('Topics (boxlite-app docs <topic>):')
+    ctx.out.line(`Topics (${ctx.commandName} docs <topic>):`)
     for (const t of list) ctx.out.line(`  ${t.topic.padEnd(12)} ${t.title}`)
-    ctx.out.next('`boxlite-app docs install` to start, or `boxlite-app docs reference deploy` for one command')
+    ctx.out.next(
+      ctx.hint('`boxlite-app docs install` to start, or `boxlite-app docs reference deploy` for one command'),
+    )
     return
   }
   if (topic === 'all') {
-    ctx.out.data({ topic: 'all', title: 'BoxLite App agent guide', markdown: SKILL_MD })
-    if (!ctx.json) ctx.out.raw(SKILL_MD)
+    ctx.out.data({ topic: 'all', title: 'BoxLite App agent guide', markdown: guide })
+    if (!ctx.json) ctx.out.raw(guide)
     return
   }
   if (topic === 'reference') {
-    const parts = rest.length ? referenceSections(rest) : [REFERENCE_MD]
+    const parts = rest.length ? referenceSections(rest, reference, ctx.mode) : [reference]
     if (!parts.length)
       throw new MicrocloudError(
         'not_found',
-        `no command "boxlite-app ${rest.join(' ')}" in the reference`,
-        '`boxlite-app docs reference` prints all of it; `boxlite-app --help` lists commands',
+        `no command "${ctx.commandName} ${rest.join(' ')}" in the reference`,
+        ctx.hint('`boxlite-app docs reference` prints all of it; `boxlite-app --help` lists commands'),
       )
     const markdown = parts.join('\n\n')
     ctx.out.data({
       topic: 'reference',
-      title: rest.length ? `boxlite-app ${rest.join(' ')}` : 'CLI reference',
+      title: rest.length ? `${ctx.commandName} ${rest.join(' ')}` : 'CLI reference',
       markdown,
     })
     if (!ctx.json) ctx.out.raw(markdown)
@@ -92,7 +98,7 @@ async function docs(ctx: Ctx, words: string[]): Promise<void> {
     throw new MicrocloudError(
       'not_found',
       `no docs topic "${topic}"`,
-      `\`boxlite-app docs\` lists the topics: ${sections.map((s) => s.topic).join(', ')}, reference, all`,
+      ctx.hint`\`boxlite-app docs\` lists the topics: ${sections.map((s) => s.topic).join(', ')}, reference, all`,
     )
   ctx.out.data(section)
   if (!ctx.json) ctx.out.raw(section.markdown)

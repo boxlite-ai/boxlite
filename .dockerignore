@@ -5,6 +5,7 @@ apps/infra/.sst
 # Node modules (installed fresh inside Docker)
 node_modules
 apps/node_modules
+apps/cloud-app-cli/node_modules
 
 # NX cache
 .nx

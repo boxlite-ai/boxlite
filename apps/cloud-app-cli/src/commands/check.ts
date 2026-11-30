@@ -28,10 +28,12 @@ async function check(ctx: Ctx, opts: { online?: boolean }): Promise<void> {
 
   for (const line of checkLines(result)) ctx.out.line(line)
   ctx.out.line(checkSummary(result))
-  if (!result.ok) throw invalidManifestError(result, !ctx.json)
+  if (!result.ok) throw invalidManifestError(ctx, result, !ctx.json)
   ctx.out.data(result)
   ctx.out.next(
-    opts.online ? '`boxlite-app deploy -m "<what changed>"`' : '`boxlite-app plan` shows what changes online',
+    opts.online
+      ? ctx.hint('`boxlite-app deploy -m "<what changed>"`')
+      : ctx.hint('`boxlite-app plan` shows what changes online'),
   )
 }
 

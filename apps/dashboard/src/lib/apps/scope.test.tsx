@@ -140,7 +140,7 @@ describe('cloud App organization isolation', () => {
   it('invalidates only the organization which began a create even if the hook switches before completion', async () => {
     let create!: ReturnType<typeof useCreateApp>
     let release: (() => void) | undefined
-    const created = { app: { id: 'new-app' }, prompt: 'boxlite-app init --app demo' }
+    const created = { app: { id: 'new-app' }, prompt: 'boxlite app init --app demo' }
     respond = (request) =>
       new Promise((resolve) => {
         release = () => resolve(response(request, created))
@@ -173,7 +173,7 @@ describe('cloud App organization isolation', () => {
   it.each(['draft', 'live'])('copies the %s App environment setup without issuing a key', async (status) => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
-    const prompt = 'boxlite-app init --app demo --env staging'
+    const prompt = 'boxlite app init --app demo --env staging'
     respond = async (request) =>
       response(request, {
         id: 'app-1',

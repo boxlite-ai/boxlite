@@ -1,6 +1,6 @@
 import type { Command } from 'commander'
 import type { MakeCtx } from '../cli.js'
-import { updateLink, type Ctx } from '../context.js'
+import type { Ctx } from '../context.js'
 import { abortOnSigint, deployFailedError, followDeployment } from '../follow.js'
 import { describe } from '../meta.js'
 import { failureHints } from './deploy.js'
@@ -14,7 +14,7 @@ async function apply(ctx: Ctx, opts: { force?: boolean; message?: string; idempo
   if (applicable.length === 0) {
     ctx.out.data({ applied: false, changes: [] })
     ctx.out.line('nothing to apply')
-    ctx.out.next('`boxlite-app deploy` ships code changes')
+    ctx.out.next(ctx.hint('`boxlite-app deploy` ships code changes'))
     return
   }
   if (
@@ -55,7 +55,7 @@ async function apply(ctx: Ctx, opts: { force?: boolean; message?: string; idempo
   }
   if (result.aborted) {
     ctx.out.line(`stopped following; apply #${deployment.number} continues`)
-    ctx.out.next(`\`boxlite-app app deployment ${deployment.number} --follow\``)
+    ctx.out.next(ctx.hint`\`boxlite-app app deployment ${deployment.number} --follow\``)
     return
   }
 
@@ -73,10 +73,10 @@ async function apply(ctx: Ctx, opts: { force?: boolean; message?: string; idempo
   if (result.status === 'live') {
     ctx.out.line(
       serving === null
-        ? 'applied; could not check whether code is serving (`boxlite-app app status` shows it)'
+        ? ctx.hint('applied; could not check whether code is serving (`boxlite-app app status` shows it)')
         : serving
           ? `serving: ${final.url ?? 'the app URL'} (the code deployed before keeps running)`
-          : 'not serving yet: resources are ready, but no code is deployed, so the URL shows "not live yet"',
+          : 'not serving yet: the first healthy deployment will publish the preview URL',
     )
   }
   if (result.status === 'failed') {
@@ -84,11 +84,13 @@ async function apply(ctx: Ctx, opts: { force?: boolean; message?: string; idempo
     throw deployFailedError({ ...final, ...full, error: full.error ?? final.error }, failureHints(checked))
   }
   ctx.out.data({ ...final, applied: true, serving })
-  if (final.spec_version != null) await updateLink(ctx.cwd, { base_version: final.spec_version })
+  if (result.status === 'live' && final.spec_version != null) await ctx.recordSpecVersion(final.spec_version)
   ctx.out.next(
     serving === false
-      ? 'the app is not live until you `boxlite-app deploy` the code (`boxlite-app app dev` runs it locally against these resources first)'
-      : '`boxlite-app deploy` ships code changes',
+      ? ctx.hint(
+          'the app is not live until you `boxlite-app deploy` the code (`boxlite-app app dev` runs it locally against these resources first)',
+        )
+      : ctx.hint('`boxlite-app deploy` ships code changes'),
   )
 }
 

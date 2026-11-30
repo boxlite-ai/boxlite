@@ -638,6 +638,7 @@ dependencies = [
  "comfy-table",
  "dialoguer",
  "dirs 6.0.0",
+ "flate2",
  "futures",
  "gtmpl",
  "gtmpl_value",
