@@ -478,14 +478,15 @@ paths:
       operationId: getBoxUsage
       summary: Get what resources one box used
       description: |
-        Returns the box's archived usage periods in every box state, including
-        after the box is deleted. A period that is still running, or ended in
-        the last minute or so, is not listed yet. Accepts a box ID only: a name
-        can be reused by another box. Served by the hosted service only.
+        Returns the total of the box's archived usage periods per resource, in
+        every box state, including after the box is deleted. A period that is
+        still running, or ended in the last minute or so, is not counted yet.
+        Accepts a box ID only: a name can be reused by another box. Served by
+        the hosted service only.
       tags: [Boxes]
       responses:
         "200":
-          description: Usage of the box's archived periods
+          description: Usage totals of the box's archived periods
           content:
             application/json:
               schema:
@@ -4147,30 +4148,26 @@ components:
         lines:
           type: array
           description: |
-            One line per archived period and resource used in it, ordered by
-            `end`. Empty when no period of the box is archived yet.
+            One line per resource used, in the order cpu, gpu, memory, disk.
+            Empty when no archived period of the box used any resource.
           items:
             $ref: "#/components/schemas/BoxUsageLine"
 
     BoxUsageLine:
       type: object
-      required: [item, quantity, unit, start, end]
+      required: [item, quantity, unit]
       properties:
         item:
           type: string
           enum: [cpu, gpu, memory, disk]
         quantity:
           type: string
-          description: Allocation times the period's seconds, as a decimal string in `unit`.
+          description: |
+            Sum over the archived periods of the allocation times the period's
+            seconds, as an exact decimal string in `unit`.
         unit:
           type: string
           enum: [vcpu_second, gpu_second, gib_second]
-        start:
-          type: string
-          format: date-time
-        end:
-          type: string
-          format: date-time
 
     ListBoxesResponse:
       type: object

@@ -77,56 +77,33 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
   })
   const read = (organization = organizationId) => service.getUsage(boxId, organization)
 
-  it('lists each archived period by resource used, in end order, with exact quantities', async () => {
+  it('totals the archived periods per item used, in item order, with exact quantities', async () => {
     await addBox()
     await archive.save([
       period(at('10:00:15'), at('10:01:15'), { disk: 10 }),
       period(at('10:00:00'), at('10:00:15'), { cpu: 1, mem: 0.5, disk: 10 }),
+      period(at('10:01:15'), new Date('2026-11-25T10:01:16.500Z'), { cpu: 0.5, mem: 0.5, disk: 10 }),
     ])
 
     expect(await read()).toEqual({
       box_id: boxId,
       lines: [
-        {
-          item: 'cpu',
-          quantity: '15',
-          unit: 'vcpu_second',
-          start: at('10:00:00').toISOString(),
-          end: at('10:00:15').toISOString(),
-        },
-        {
-          item: 'memory',
-          quantity: '7.5',
-          unit: 'gib_second',
-          start: at('10:00:00').toISOString(),
-          end: at('10:00:15').toISOString(),
-        },
-        {
-          item: 'disk',
-          quantity: '150',
-          unit: 'gib_second',
-          start: at('10:00:00').toISOString(),
-          end: at('10:00:15').toISOString(),
-        },
-        {
-          item: 'disk',
-          quantity: '600',
-          unit: 'gib_second',
-          start: at('10:00:15').toISOString(),
-          end: at('10:01:15').toISOString(),
-        },
+        { item: 'cpu', quantity: '15.75', unit: 'vcpu_second' },
+        { item: 'memory', quantity: '8.25', unit: 'gib_second' },
+        { item: 'disk', quantity: '765', unit: 'gib_second' },
       ],
     })
   })
 
-  it('multiplies the exported allocation, so memory is rounded to 0.01 GiB first', async () => {
-    await archive.save(
+  it('multiplies the exported allocation per period, so memory is rounded to 0.01 GiB before the sum', async () => {
+    await archive.save([
       period(new Date('2026-11-25T10:00:00.000Z'), new Date('2026-11-25T10:00:01.001Z'), { cpu: 0.1, mem: 0.333 }),
-    )
+      period(new Date('2026-11-25T10:00:01.001Z'), new Date('2026-11-25T10:00:02.002Z'), { cpu: 0.1, mem: 0.333 }),
+    ])
 
     expect((await read()).lines.map(({ item, quantity }) => [item, quantity])).toEqual([
-      ['cpu', '0.1001'],
-      ['memory', '0.33033'],
+      ['cpu', '0.2002'],
+      ['memory', '0.66066'],
     ])
   })
 
@@ -179,9 +156,7 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
     )
     await archive.save(period(at('10:00:15'), at('10:00:30'), { cpu: 1 }))
 
-    expect((await read()).lines).toEqual([
-      expect.objectContaining({ item: 'cpu', quantity: '15', start: at('10:00:15').toISOString() }),
-    ])
+    expect((await read()).lines).toEqual([{ item: 'cpu', quantity: '15', unit: 'vcpu_second' }])
   })
 
   it('reads through the box index instead of scanning the archive', async () => {

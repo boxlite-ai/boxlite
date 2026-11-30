@@ -29,7 +29,14 @@ const LINE_DEFINITIONS: [
 
 /** Exported so the integration suite EXPLAINs the query the read runs. */
 export const ARCHIVED_PERIODS_SQL = `SELECT "startAt", "endAt", cpu, gpu, mem, disk FROM box_usage_periods_archive
-  WHERE "boxId" = $1 AND "organizationId" = $2 ORDER BY "endAt", "startAt"`
+  WHERE "boxId" = $1 AND "organizationId" = $2`
+
+/** `units` / 10^`scale` as decimal text, without trailing zeros. */
+function decimalText(units: bigint, scale: number): string {
+  if (scale === 0) return units.toString()
+  const digits = units.toString().padStart(scale + 1, '0')
+  return `${digits.slice(0, -scale)}.${digits.slice(-scale)}`.replace(/0+$/, '').replace(/\.$/, '')
+}
 
 /**
  * `quantity` × milliseconds / 1000 as exact decimal text.
@@ -38,13 +45,23 @@ export const ARCHIVED_PERIODS_SQL = `SELECT "startAt", "endAt", cpu, gpu, mem, d
  */
 export function unitSeconds(quantity: string, milliseconds: number): string {
   const [whole, fraction = ''] = quantity.split('.')
-  const scale = fraction.length + 3
-  const digits = (BigInt(whole + fraction) * BigInt(milliseconds)).toString().padStart(scale + 1, '0')
-  const text = `${digits.slice(0, -scale)}.${digits.slice(-scale)}`
-  return text.replace(/0+$/, '').replace(/\.$/, '')
+  return decimalText(BigInt(whole + fraction) * BigInt(milliseconds), fraction.length + 3)
 }
 
-/** Reads one Box's archived usage periods. A period appears once the archive job has moved it. */
+/**
+ * The exact sum of two non-negative decimal texts.
+ *
+ * @example addDecimals('0.75', '15') === '15.75'
+ */
+export function addDecimals(left: string, right: string): string {
+  const [leftWhole, leftFraction = ''] = left.split('.')
+  const [rightWhole, rightFraction = ''] = right.split('.')
+  const scale = Math.max(leftFraction.length, rightFraction.length)
+  const units = (whole: string, fraction: string) => BigInt(whole + fraction.padEnd(scale, '0'))
+  return decimalText(units(leftWhole, leftFraction) + units(rightWhole, rightFraction), scale)
+}
+
+/** Totals one Box's archived usage periods per item. A period counts once the archive job has moved it. */
 @Injectable()
 export class BoxUsageService {
   private readonly logger = new Logger(BoxUsageService.name)
@@ -61,18 +78,29 @@ export class BoxUsageService {
     // Archived periods outlive the Box row, so the row is only asked when there are none.
     if (periods.length === 0 && !(await this.ownsBox(boxId, organizationId))) throw this.notFound(boxId)
 
-    return { box_id: boxId, lines: periods.flatMap((period) => this.lines(boxId, period)) }
+    const totals = new Map<BoxUsageLineDto['item'], string>()
+    for (const period of periods) {
+      for (const [item, quantity] of this.quantities(boxId, period)) {
+        totals.set(item, addDecimals(totals.get(item) ?? '0', quantity))
+      }
+    }
+    return {
+      box_id: boxId,
+      lines: LINE_DEFINITIONS.flatMap(([, item, unit]) => {
+        const quantity = totals.get(item)
+        return quantity ? [{ item, quantity, unit }] : []
+      }),
+    }
   }
 
-  private lines(boxId: string, period: ArchivedPeriod): BoxUsageLineDto[] {
+  /** Each item's quantity in one period, leaving out zeros; none when the export would refuse the period. */
+  private quantities(boxId: string, period: ArchivedPeriod): [BoxUsageLineDto['item'], string][] {
     const milliseconds = period.endAt.getTime() - period.startAt.getTime()
     if (!(milliseconds > 0)) return []
     try {
-      return LINE_DEFINITIONS.flatMap(([column, item, unit, encode]) => {
+      return LINE_DEFINITIONS.flatMap(([column, item, , encode]) => {
         const quantity = unitSeconds(encode(period[column] as number, column), milliseconds)
-        return quantity === '0'
-          ? []
-          : [{ item, quantity, unit, start: period.startAt.toISOString(), end: period.endAt.toISOString() }]
+        return quantity === '0' ? [] : [[item, quantity] as [BoxUsageLineDto['item'], string]]
       })
     } catch (error) {
       if (!(error instanceof InvalidUsagePeriodError)) throw error

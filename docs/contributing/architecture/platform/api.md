@@ -1040,12 +1040,16 @@ sign-in. See [invitation link lifetime](../../../../apps/infra/docs/configuratio
 [`BoxUsageService`](../../../../apps/api/src/usage/services/box-usage.service.ts) reads one box's
 usage from `box_usage_periods_archive`, the same periods the usage export sends for billing.
 
-1. It reads the archived periods of the box in the caller's organization, ordered by `endAt`.
+1. It reads the archived periods of the box in the caller's organization.
 2. With none, it reads the box row by ID and organization: a row answers an empty list, no row
    answers 404. Archived periods outlive the row, so a deleted box stays readable.
-3. Each period becomes one line per resource with a quantity above zero. `quantity` is the
-   allocation times the period's seconds, as exact decimal text. Allocations use the export's
-   encoding, so memory is rounded to 0.01 GiB before it is multiplied.
+3. For each period it multiplies the allocation by the period's seconds. Allocations use the
+   export's encoding, so memory is rounded to 0.01 GiB before it is multiplied.
+4. It adds those quantities per resource, exactly, and returns one line per resource whose total
+   is above zero, in the order of the table below. The total matches the quantity billing prices.
+
+The read returns totals, not periods, so the response stays at most four lines however often a
+box stops, starts or rolls over.
 
 | `item` | `unit` |
 | --- | --- |
@@ -1054,12 +1058,13 @@ usage from `box_usage_periods_archive`, the same periods the usage export sends 
 | `memory` | `gib_second` |
 | `disk` | `gib_second` |
 
-Example: a box with 1 vCPU and 0.5 GiB memory archives a period from 10:00:00 to 10:00:15. The read
-returns a `cpu` line of `"15"` and a `memory` line of `"7.5"`, both from 10:00:00 to 10:00:15.
+Example: a box with 1 vCPU and 0.5 GiB memory runs from 10:00:00 to 10:00:15, stops, then runs
+again from 10:01:15 to 10:01:30. The read returns a `cpu` line of `"30"` and a `memory` line of
+`"15"`.
 
-- A running period is not listed. The roll-over closes a running period after a day, so a box that
-  runs without stopping can show no line for up to a day.
-- A closed period is listed once the archive job moves it, within about a minute.
+- A running period is not counted. The roll-over closes a running period after a day, so a box
+  that runs without stopping can show no usage for up to a day.
+- A closed period is counted once the archive job moves it, within about a minute.
 - A period the export refuses as malformed is skipped with a warning; it is never billed either.
 - The route uses its own `box-usage` throttle, not the `authenticated` one. Set
   `RATE_LIMIT_BOX_USAGE_TTL` (seconds) and `RATE_LIMIT_BOX_USAGE_LIMIT`; with either unset it is

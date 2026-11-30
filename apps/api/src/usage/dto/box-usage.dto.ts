@@ -7,8 +7,6 @@ export type BoxUsageLineDto = {
   item: 'cpu' | 'gpu' | 'memory' | 'disk'
   quantity: string
   unit: 'vcpu_second' | 'gpu_second' | 'gib_second'
-  start: string
-  end: string
 }
 
 export type BoxUsageDto = {
