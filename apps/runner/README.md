@@ -1071,6 +1071,11 @@ for exporting memory. The runner checks the state under the source operation
 lease; it does not start or stop the source to make it eligible. The runner does
 not yet advertise the `memory_checkpoint` capability.
 
+For V2 Boxes with complete outbound policy, managed capture and restore use the
+native backend's policy-aware disk operations. Restore applies the captured
+policy before the Box can start. Cleanup preserves the managed operation
+identity so redelivery can finish cleanup against the same checkpoint.
+
 Checkpoint capture separates native export from upload. `EXPORT_CHECKPOINT`
 owns the source `BOX` job slot; it reports an immutable archive record and never
 uploads. The API then releases the source and submits `UPLOAD_CHECKPOINT` in

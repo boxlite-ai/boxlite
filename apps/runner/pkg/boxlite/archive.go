@@ -5,6 +5,7 @@ package boxlite
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 
@@ -13,6 +14,17 @@ import (
 )
 
 func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind string) (checkpoint.CaptureResult, error) {
+	return c.exportCheckpoint(ctx, boxId, destDir, kind, nil)
+}
+
+func (c *Client) ExportManagedCheckpoint(ctx context.Context, boxId, destDir string, snapshot json.RawMessage) (checkpoint.CaptureResult, error) {
+	if len(snapshot) == 0 {
+		return checkpoint.CaptureResult{}, fmt.Errorf("managed capture requires an expected snapshot")
+	}
+	return c.exportCheckpoint(ctx, boxId, destDir, checkpoint.KindDisk, snapshot)
+}
+
+func (c *Client) exportCheckpoint(ctx context.Context, boxId, destDir, kind string, snapshot json.RawMessage) (checkpoint.CaptureResult, error) {
 	requiredState, options := boxlite.StateStopped, boxlite.ExportOptions{}
 	switch kind {
 	case "", checkpoint.KindDisk:
@@ -26,7 +38,12 @@ func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind stri
 		return checkpoint.CaptureResult{}, err
 	}
 	defer operation.Close()
-	if err := operation.CheckNoCompleteCreate(); err != nil {
+	if len(snapshot) == 0 {
+		err = operation.CheckNoCompleteCreate()
+	} else {
+		err = operation.CheckManagedCapture()
+	}
+	if err != nil {
 		return checkpoint.CaptureResult{}, err
 	}
 	ctx = context.WithoutCancel(ctx)
@@ -45,7 +62,7 @@ func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind stri
 	if err != nil {
 		return checkpoint.CaptureResult{}, err
 	}
-	archive, err := c.exportBoxWithOptions(ctx, boxId, destDir, options)
+	archive, err := c.exportBoxWithOptions(ctx, boxId, destDir, options, snapshot, pinned)
 	if err != nil {
 		return checkpoint.CaptureResult{}, err
 	}
@@ -71,10 +88,10 @@ func (c *Client) ExportBox(ctx context.Context, boxId, destDir string) (string, 
 	if err := operation.CheckNoCompleteCreate(); err != nil {
 		return "", err
 	}
-	return c.exportBoxWithOptions(context.WithoutCancel(ctx), boxId, destDir, boxlite.ExportOptions{})
+	return c.exportBoxWithOptions(context.WithoutCancel(ctx), boxId, destDir, boxlite.ExportOptions{}, nil, "")
 }
 
-func (c *Client) exportBoxWithOptions(ctx context.Context, boxId, destDir string, options boxlite.ExportOptions) (string, error) {
+func (c *Client) exportBoxWithOptions(ctx context.Context, boxId, destDir string, options boxlite.ExportOptions, snapshot json.RawMessage, pinned string) (string, error) {
 	if err := os.MkdirAll(destDir, 0755); err != nil {
 		return "", fmt.Errorf("failed to create export directory %s: %w", destDir, err)
 	}
@@ -84,7 +101,17 @@ func (c *Client) exportBoxWithOptions(ctx context.Context, boxId, destDir string
 		return "", err
 	}
 
-	archivePath, err := bx.ExportWithOptions(ctx, destDir, options)
+	var archivePath string
+	switch {
+	case len(snapshot) != 0:
+		archivePath, err = bx.ExportManagedCheckpoint(ctx, destDir, boxlite.CheckpointExportPolicy{
+			Snapshot: snapshot, PinnedImage: pinned,
+		})
+	case options.IncludeMemory:
+		archivePath, err = bx.ExportWithOptions(ctx, destDir, options)
+	default:
+		archivePath, err = bx.ExportLegacy(ctx, destDir)
+	}
 	if err != nil {
 		return "", fmt.Errorf("failed to export box %s: %w", boxId, err)
 	}
@@ -99,8 +126,8 @@ func (c *Client) exportBoxWithOptions(ctx context.Context, boxId, destDir string
 //
 // An IMPORT_BOX job can be redelivered — the runner can restart between the
 // import finishing and the job being marked COMPLETED — and importing twice
-// would leave a second box holding the same disk. A box that is already present
-// therefore satisfies the job.
+// would leave a second box holding the same disk. A legacy archive can satisfy
+// the replay through the existing box after its format is validated.
 func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error {
 	operation, err := c.lockCheckpointTarget(ctx, boxId)
 	if err != nil {
@@ -116,11 +143,14 @@ func (c *Client) ImportBox(ctx context.Context, boxId, archivePath string) error
 		return err
 	}
 	if present {
+		if err := boxlite.ValidateLegacyArchive(archivePath); err != nil {
+			return err
+		}
 		c.logger.InfoContext(ctx, "import skipped, box already present", "box", boxId)
 		return nil
 	}
 
-	bx, err := c.runtime.Import(ctx, archivePath, boxId)
+	bx, err := c.runtime.ImportLegacy(ctx, archivePath, boxId)
 	if err != nil {
 		return fmt.Errorf("failed to import box %s from %s: %w", boxId, archivePath, err)
 	}

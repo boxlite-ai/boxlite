@@ -67,6 +67,24 @@ func ReportCompleteCreate(ctx context.Context, client *cloud.APIClient, lease st
 	return nil
 }
 
+func ReportCompleteOutboundReadiness(ctx context.Context, client *cloud.APIClient, evidence any) error {
+	body, err := json.Marshal(struct {
+		Evidence any `json:"evidence"`
+	}{Evidence: evidence})
+	if err != nil {
+		return err
+	}
+	response, err := completeJobRequest(ctx, client, "", "/runners/complete-outbound/readiness", body)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("outbound readiness report returned HTTP %d", response.StatusCode)
+	}
+	return nil
+}
+
 func completeJobRequest(ctx context.Context, client *cloud.APIClient, lease, path string, body []byte) (*http.Response, error) {
 	config := client.GetConfig()
 	endpoint, err := config.ServerURLWithContext(ctx, "")

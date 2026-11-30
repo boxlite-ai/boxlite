@@ -64,8 +64,18 @@ func (l *TargetLease) completeCreateRecord() (*completeCreateRecord, error) {
 }
 
 func (l *TargetLease) CheckNoCompleteCreate() error {
+	return l.checkCompleteCreate(false)
+}
+
+// CheckManagedCapture lets the Runtime validate the committed snapshot of a
+// stopped Box while the journal retains provisioning for create replays.
+func (l *TargetLease) CheckManagedCapture() error {
+	return l.checkCompleteCreate(true)
+}
+
+func (l *TargetLease) checkCompleteCreate(allowProvisioning bool) error {
 	record, err := l.completeCreateRecord()
-	if err == nil && record != nil {
+	if err == nil && record != nil && !(allowProvisioning && record.Phase == CompleteCreateProvisioning) {
 		return ErrCompleteCreateConflict
 	}
 	return err

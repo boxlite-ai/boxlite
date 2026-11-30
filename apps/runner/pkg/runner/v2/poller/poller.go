@@ -77,6 +77,7 @@ func (s *Service) Start(ctx, intake context.Context) {
 		protectedIntake, stopProtected := context.WithCancel(intake)
 		var protectedPoller sync.WaitGroup
 		protectedPoller.Go(func() { s.pollCompleteCreates(ctx, protectedIntake) })
+		protectedPoller.Go(func() { s.pollProtectedCheckpoints(ctx, protectedIntake) })
 		defer func() {
 			stopProtected()
 			protectedPoller.Wait()
@@ -192,6 +193,25 @@ func readStartup[T any](ctx context.Context, log *slog.Logger, read func(context
 		}
 	}
 	return nil, ctx.Err()
+}
+
+func (s *Service) pollProtectedCheckpoints(ctx, intake context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for intake.Err() == nil {
+		job, err := runnerapiclient.ClaimProtectedCheckpoint(ctx, s.client, s.completeLease)
+		if err != nil && intake.Err() == nil {
+			s.log.WarnContext(ctx, "Failed to claim protected checkpoint", "error", err)
+		}
+		if job != nil {
+			s.executor.ExecuteProtectedCheckpoint(ctx, s.completeLease, *job)
+		}
+		select {
+		case <-intake.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func (s *Service) pollCompleteCreates(ctx, intake context.Context) {
