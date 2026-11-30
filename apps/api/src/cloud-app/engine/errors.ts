@@ -26,7 +26,7 @@ export class HttpError extends Error {
  */
 const NEXT_BY_CODE: Record<string, string> = {
   unauthenticated:
-    'send an organization API key as `Authorization: Bearer <key>`; `boxlite app whoami` checks the key you have',
+    'check the active platform credential with `boxlite auth whoami`',
   not_found_app: 'check the App name and organization; `boxlite app init --app <name>` links the project',
   not_found_env: '`boxlite app status` lists the environments',
   not_found: '`boxlite app status` shows what this App has',

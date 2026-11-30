@@ -16,6 +16,6 @@ describe('App handoff', () => {
     expect(prompt).toContain('boxlite auth login --url https://api.example.test/api --method api-key')
     expect(prompt).toContain('export BOXLITE_API_URL=https://api.example.test/api/v1/org-a')
     expect(prompt).toContain('boxlite app init --app shop --env staging')
-    expect(prompt).toContain('Node.js 20.18.1')
+    expect(prompt).toContain('Use the BoxLite CLI.')
   })
 })

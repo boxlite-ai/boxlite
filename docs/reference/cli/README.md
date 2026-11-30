@@ -222,8 +222,7 @@ and [`boxlite auth whoami`](#boxlite-auth-whoami) for the full command surface.
 ### `boxlite app`
 
 `boxlite [--context NAME] app [--app NAME] [--env ENV] COMMAND` manages hosted
-Apps. Install the [BoxLite CLI](#installation--verification) and put Node.js
-20.18.1 or newer on PATH.
+Apps with the [BoxLite CLI](#installation--verification).
 Place platform selectors before `app`. Use `boxlite app --help` for commands
 and `boxlite app docs reference` for the complete offline reference.
 
@@ -243,14 +242,12 @@ for the target environment.
 
 Organization keys carry `read:apps`, `write:apps` and `delete:apps` permissions.
 `--app` and `.boxlite/link.json` select the resource. The API enforces the
-caller's permissions. Use `boxlite app whoami --json` to inspect the selected
-organization, App and environment. Use `boxlite auth logout` to sign out of
-the platform context.
+caller's permissions. Use `boxlite auth whoami` for the active identity and
+`boxlite app status --json` for the selected App, environment and available sign-in
+providers. Use `boxlite auth logout` to sign out of the platform context.
 
-For a project that uses an organization API key without a platform context,
-set `BOXLITE_API_URL` to the organization URL from the App prompt and pipe the
-key to `boxlite app login --stdin`.
-`boxlite app logout` removes that saved key. See the [full App command reference](app.md).
+For automation, supply `BOXLITE_API_KEY` and the server and organization selectors.
+See the [App command reference](app.md).
 
 ### `boxlite context`
 

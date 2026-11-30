@@ -5,24 +5,25 @@ description: Build a web app on BoxLite Cloud with database, storage, login, dep
 
 # Build an app on BoxLite Cloud
 
-The App prompt supplies the organization API URL, App name, and environment. Use the BoxLite platform CLI with Node.js 20.18.1 or newer and an organization credential with Apps permissions.
+The App prompt supplies the organization API URL, App name, and environment. Use the BoxLite platform CLI with an organization credential with Apps permissions.
 
 Use `boxlite app` for platform operations and stay within the App named in the prompt. Finish when the App is live at its URL and you have verified it.
 
 ## 0. Install and orient (once per session)
 
-Install the BoxLite CLI with `curl -fsSL https://sh.boxlite.ai | sh` and put `$HOME/.local/bin` and Node.js 20.18.1 or newer on PATH. Run `boxlite app --help` to see the available commands.
+Install the BoxLite CLI with `curl -fsSL https://sh.boxlite.ai | sh` and put `$HOME/.local/bin` on PATH. Run `boxlite app --help` to see the available commands.
 
 Use the server URL from the App prompt to sign in with `boxlite auth login --url <server-url>`. For an organization key, use `boxlite auth login --url <server-url> --method api-key` and enter the key at the prompt, or set `BOXLITE_API_URL` and `BOXLITE_API_KEY` locally.
 
 Use the `App:` and `Environment:` values from the prompt. Before using an existing project, check that `.boxlite/link.json` matches the App and organization API URL.
 
 ```sh
-BOXLITE_API_URL="<url>" BOXLITE_APP="<app>" boxlite app whoami --env "<env>"
+boxlite auth whoami
+BOXLITE_API_URL="<url>" boxlite app status --app "<app>" --env "<env>" --json
 BOXLITE_API_URL="<url>" BOXLITE_APP="<app>" boxlite app context --env "<env>"
 ```
 
-`boxlite app whoami` shows the selected App, its environments, available sign-in methods, and the CLI version. Pass `--env <env>` when targeting an environment other than the one in the project link.
+`boxlite auth whoami` identifies the platform credential. `boxlite app status --json` reports the selected environment and its URL, all environments, and the App’s available sign-in providers. Use `boxlite --version` for the installed CLI version. Pass `--env <env>` when targeting an environment other than the one in the project link.
 
 If `boxlite app context` shows a live deployment, work in the user's existing project or clone the live code into an empty directory with `BOXLITE_API_URL="<url>" boxlite app clone <app> --env <env>`. Enter the cloned App directory and run `boxlite app pull` if the CLI reports newer changes online. Then go to step 3.
 
@@ -36,7 +37,7 @@ Read the user's sentence and decide, before writing code:
 |---|---|---|
 | stores anything that must survive a restart (records, accounts, settings) | `[database]` + `migrations/` | Postgres. Never install a database inside the app. |
 | stores user-uploaded files or generated files | `[[volume]]` | A directory mounted into the app. Never keep uploads on local disk. |
-| has "my", "only me", per-user data, an admin, or anything private | keep `[auth]` (it is on by default) | Use the providers `boxlite app whoami` lists as working. Remove `[auth]` only for a fully anonymous site. Private access uses **Open app** in the console or the CLI with an authorized platform session or organization key. Set `public` when the request says anyone with the URL may open the App. Otherwise ask (§6). |
+| has "my", "only me", per-user data, an admin, or anything private | keep `[auth]` (it is on by default) | Use the providers `boxlite app status --json` lists under `sign_in_providers`. Remove `[auth]` only for a fully anonymous site. Private access uses **Open app** in the console or the CLI with an authorized platform session or organization key. Set `public` when the request says anyone with the URL may open the App. Otherwise ask (§6). |
 | runs something on a timer ("every morning", "daily digest") | `[[schedule]]` | Sends `POST <path>` (header `X-BoxLite-Schedule: <name>`) to your web service, so the handler must accept POST; it wakes the app. |
 | is only a frontend (no server logic, no database) | one `[[service]]` with `static = "dist/"` | No server needed; the platform serves the files. |
 | receives webhooks (Stripe, GitHub, …) | `public_paths = ["/webhooks/*"]` at the top of `boxlite.toml` | The app stays private; only those paths are open. Check the provider's signature in the handler; never open `/` or `/*` this way (that is `access = "public"`, which needs the user's say-so). |
@@ -87,7 +88,7 @@ name  = "uploads"
 mount = "/data/uploads"
 
 [auth]                            # on by default; delete it for a fully anonymous site. Sign-in only: who may reach the app at all is the access level (private by default)
-providers = ["github"]          # only providers `boxlite app whoami` lists as working here
+providers = ["github"]          # only providers `boxlite app status --json` lists under `sign_in_providers` here
 protect   = ["/app/*"]            # optional: paths that require login
 
 [[schedule]]
@@ -111,7 +112,7 @@ These are hard requirements. Most failed deploys break one of them.
 6. **Persistent data only in the database or a volume path.** Local disk is wiped on every deploy and rebuild.
 7. **Database:** connect with `process.env.DATABASE_URL` (SSL is in the URL; with `pg` use `new Pool({ connectionString: process.env.DATABASE_URL })`). Change tables only by adding a new numbered file in `migrations/`; never edit an applied migration. `boxlite app sql "SELECT 1"` runs read-only unless you pass `--write`, and on `main` it refuses DDL even then.
 8. **Login** (`[auth]`, on by default): link to `/.boxlite/auth/login?next=/app` and `/.boxlite/auth/logout?next=/` (`next` is a path inside the app). The platform handles OAuth: the browser briefly leaves your origin for the provider and comes back to `next` signed in. Never implement callbacks or sessions yourself, and never set cookies whose name starts with `bxl_` or that carry a `Domain` attribute (the platform drops them).
-   - Build login buttons for the providers that `boxlite app whoami` shows as ready. To configure this App’s own OAuth client, use `boxlite app auth provider <name> --client-id <id> --secret-stdin` or the Dashboard’s sign-in methods. Identify signed-in users by ID because providers can withhold email addresses.
+   - Build login buttons for the providers that `boxlite app status --json` lists under `sign_in_providers`. To configure this App’s own OAuth client, use `boxlite app auth provider <name> --client-id <id> --secret-stdin` or the Dashboard’s sign-in methods. Identify signed-in users by ID because providers can withhold email addresses.
    - `email` (a 6-digit code mailed to the visitor, no OAuth app) sends through the App's own SMTP account. Use it when the user wants email login or has no GitHub/Google users. Ask the user for the account (host, port, username, password, from address), then `printf %s "$SMTP_PASSWORD" | boxlite app auth email set --host <host> --port 587 --username <user> --from "<App> <no-reply@domain>" --password-stdin`, check it with `boxlite app auth email test --to <their address>`, and add `"email"` to `providers`. The login page then shows the address form itself; `--as` test sessions work as for any provider.
    - Signed-in requests carry `X-BoxLite-User-Id` (uuid), `X-BoxLite-User-Email` (URI-encoded when it is not plain ASCII), `X-BoxLite-User-Name` (always URI-encoded) and `X-BoxLite-User-Provider`; read the email and name with `decodeURIComponent`. No header = anonymous. The platform strips these from what browsers send, so trust them. Scope every per-user query by the user id.
    - `X-BoxLite-User-Role` is `owner` when the visitor manages this App in the BoxLite console (the user who asked you for the app, and their teammates), else `user`; `/.boxlite/auth/me` returns it as `role`. Gate an admin or back-office area on it: never ask the user for their account name, never hardcode an email or id. Check both sides with `boxlite app curl /admin --as owner@example.com --role owner` and `boxlite app curl /admin --as someone@example.com`.

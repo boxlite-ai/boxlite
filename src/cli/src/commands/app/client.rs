@@ -16,6 +16,7 @@ use crate::{
 pub struct Api {
     pub base: Url,
     pub token: SecretString,
+    pub oidc: bool,
     http: Client,
 }
 
@@ -40,6 +41,10 @@ impl Api {
                 "run `boxlite auth login`",
             )
         };
+        let oidc = env_key.is_none()
+            && profile
+                .as_ref()
+                .is_some_and(|p| p.auth_method == AuthMethod::Oidc);
         let (base, token) = if let Some(mut options) =
             global.resolve_rest_options(profile.clone(), env_key.clone())
         {
@@ -81,20 +86,20 @@ impl Api {
             if global.path_prefix.is_some() {
                 bail!("--path-prefix requires a platform endpoint");
             }
-            let url = explicit_url
-                .as_deref()
-                .or(linked_url)
-                .context("select an organization using boxlite auth login")?;
+            let url = explicit_url.as_deref().ok_or_else(missing)?;
             (Url::parse(url)?, env_key.ok_or_else(missing)?)
         };
         for target in explicit_url.as_deref().into_iter().chain(linked_url) {
             let url = Url::parse(target)?;
-            let normalized = |url: &Url| {
-                url.path()
-                    .trim_end_matches('/')
-                    .replacen("/api/v1/", "/v1/", 1)
-            };
-            if url.origin() != base.origin() || normalized(&url) != normalized(&base) {
+            fn org_path(url: &Url) -> &str {
+                let path = url.path().trim_end_matches('/');
+                if path.starts_with("/api/v1/") {
+                    &path[4..]
+                } else {
+                    path
+                }
+            }
+            if url.origin() != base.origin() || org_path(&url) != org_path(&base) {
                 return Err(failure(
                     "invalid_link",
                     "the selected organization and project link disagree",
@@ -105,6 +110,7 @@ impl Api {
         Ok(Self {
             base,
             token: token.into(),
+            oidc,
             http: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,

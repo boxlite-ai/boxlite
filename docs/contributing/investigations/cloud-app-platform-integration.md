@@ -76,8 +76,8 @@ request a permitted subset. Explicit permission arrays, including an empty array
 meaning, and existing keys are not widened. The dashboard continues to select the permissions its
 current user can delegate. The added Apps permission enum values remain available for explicit grants.
 
-`boxlite auth login` stores credentials in the selected platform context. `boxlite app whoami`
-shows the organization and selected App. Project operations select an App with `--app` or through
+`boxlite auth login` stores credentials in the selected platform context. `boxlite auth whoami`
+shows its identity, and `boxlite app status --json` shows the selected App and environment. Project operations select an App with `--app` or through
 the project link. A credential can operate on multiple Apps in its organization. Management and
 application ingress reject credentials from another organization, and application forwarding removes
 recognized platform credentials.

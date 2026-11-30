@@ -454,6 +454,7 @@ fn device_stub_with_refresh(
                     }
                 }
                 ("GET", "/v1/me") => (200, PRINCIPAL_JSON.into()),
+                ("GET", "/v1/acme/apps") => (200, "[]".into()),
                 _ => (404, "wrong device endpoint".into()),
             }
         }
@@ -618,7 +619,7 @@ fn device_session_refreshes_and_persists_rotated_tokens() {
 }
 
 #[test]
-fn app_whoami_uses_the_selected_oidc_context_and_refreshes_its_session() {
+fn app_list_refreshes_the_login_of_the_active_platform_context() {
     let stub = device_stub_with_refresh(true, None, None, true);
     let home = TempDir::new().unwrap();
     auth_cmd(&home)
@@ -641,19 +642,16 @@ fn app_whoami_uses_the_selected_oidc_context_and_refreshes_its_session() {
     let output = auth_cmd(&home)
         .current_dir(home.path())
         .env_remove("BOXLITE_API_URL")
-        .args(["app", "whoami", "--json"])
+        .args(["app", "list", "--json"])
         .assert()
         .success()
         .get_output()
         .stdout
         .clone();
-    let identity: serde_json::Value = serde_json::from_slice(&output).unwrap();
-    assert_eq!(identity["actor"], "usr_1");
-    assert_eq!(identity["organization_id"], "acme");
-    assert!(identity["key"].is_null());
+    assert_eq!(output, b"[]\n");
     let requests = stub.requests.lock().unwrap();
-    let whoami = requests.iter().rev().find(|r| r.path == "/v1/me").unwrap();
-    assert_eq!(whoami.authorization, "Bearer ROTATED_ACCESS_TOKEN");
+    let apps = requests.iter().find(|r| r.path == "/v1/acme/apps").unwrap();
+    assert_eq!(apps.authorization, "Bearer ROTATED_ACCESS_TOKEN");
     let store = std::fs::read_to_string(creds_path(&home)).unwrap();
     assert!(store.contains("ROTATED_REFRESH_TOKEN"));
 }
@@ -692,4 +690,30 @@ fn app_list_keeps_the_context_organization_when_an_environment_key_overrides_oid
     let requests = stub.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].authorization, "Bearer override-key");
+}
+
+#[test]
+fn app_project_link_cannot_choose_the_server_for_a_platform_key() {
+    let server = Stub::start(|_, _| (200, "[]".into()));
+    let home = TempDir::new().unwrap();
+    let link_dir = home.path().join(".boxlite");
+    std::fs::create_dir(&link_dir).unwrap();
+    std::fs::write(
+        link_dir.join("link.json"),
+        serde_json::json!({
+            "app":"shop", "env":"main", "api_url":format!("{}/v1/team", server.url())
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = auth_cmd(&home)
+        .current_dir(home.path())
+        .env_remove("BOXLITE_API_URL")
+        .env("BOXLITE_API_KEY", "ambient-key")
+        .args(["app", "list", "--json"])
+        .assert()
+        .code(2);
+    let failure: serde_json::Value = serde_json::from_slice(&output.get_output().stderr).unwrap();
+    assert_eq!(failure["error"]["code"], "unauthenticated");
+    assert!(server.requests.lock().unwrap().is_empty());
 }

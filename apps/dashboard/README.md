@@ -119,8 +119,7 @@ removes the App's Boxes, volumes, database project and stored source. Its name
 becomes available again when cleanup finishes.
 
 The App overview gives your coding agent the organization URL, App name and
-environment. Use the [BoxLite CLI](../../docs/reference/cli/README.md#installation--verification)
-with Node.js 20.18.1 or newer. Run the `boxlite auth login` command in the
+environment. Install the [BoxLite CLI](../../docs/reference/cli/README.md#installation--verification). Run the `boxlite auth login` command in the
 instructions to sign in with your account or an organization key. Then run
 `boxlite app init --app <name> --env <environment>` in the project directory.
 To create an organization key for deployments, open **API Keys → New API key →

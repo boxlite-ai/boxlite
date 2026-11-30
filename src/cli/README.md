@@ -39,8 +39,8 @@ for commands, grouped options and error behavior.
 
 ## Hosted Apps
 
-`boxlite app` deploys a project and manages its hosted environments. Install the
-[BoxLite CLI](#installation) and put Node.js 20.18.1 or newer on PATH.
+`boxlite app` deploys a project and manages its hosted environments. These commands ship in the
+[BoxLite CLI](#installation).
 
 ```sh
 boxlite auth login
@@ -54,6 +54,8 @@ boxlite app logs --follow
 
 In CI, pass an organization key to `boxlite auth login --api-key-stdin` on
 stdin. Use `boxlite --context NAME app …` to select a platform login.
+`boxlite auth whoami` checks that credential. `boxlite app status --json` shows
+the selected environment, its URL and the App’s available sign-in providers.
 `boxlite app auth` manages sign-in providers and visitors of the hosted site.
 See the [App command reference](../../docs/reference/cli/app.md).
 

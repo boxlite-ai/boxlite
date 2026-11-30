@@ -117,7 +117,7 @@ Installs to `$HOME/.local/bin/boxlite`, runtime embedded — no extra setup. Alt
 
 For an organization with App Hosting enabled, the same CLI can deploy a linked project
 with `boxlite app deploy` and follow its logs with `boxlite app logs --follow`.
-Hosted App commands require Node.js 20.18.1 or newer. [Sign in and link a project](./src/cli/README.md#hosted-apps).
+[Sign in and link a project](./src/cli/README.md#hosted-apps).
 
 ### 3 · Deploy it — a standalone server
 
