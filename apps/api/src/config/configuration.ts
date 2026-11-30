@@ -42,6 +42,25 @@ function databaseAcquisitionTimeout(): number {
   return timeout
 }
 
+function clusterWorkerCount(): number {
+  // Set by the cluster primary on fork; absent in a single process.
+  return Math.max(1, parseInt(process.env.WORKER_COUNT ?? '1', 10) || 1)
+}
+
+/**
+ * `DB_POOL_MAX` / `DB_POOL_MIN` size the PostgreSQL pool for the whole instance.
+ * Every cluster worker gets an even share (rounded down, `max` never below 1);
+ * unset values keep node-postgres' own default in a single process.
+ */
+function perWorkerPoolSize(raw: string | undefined, singleProcessDefault?: number, minimum = 0): number | undefined {
+  const configured = raw ? parseInt(raw, 10) : undefined
+  const workers = clusterWorkerCount()
+  if (workers <= 1) return configured
+  const instanceTotal = configured ?? singleProcessDefault
+  if (instanceTotal === undefined) return undefined
+  return Math.max(minimum, Math.floor(instanceTotal / workers))
+}
+
 function organizationInvitationTtlSeconds(): number {
   const name = 'ORGANIZATION_INVITATION_TTL_SECONDS'
   const seconds = requiredCount(process.env[name], 604800, name)
@@ -641,8 +660,10 @@ const configuration = {
       rejectUnauthorized: process.env.DB_TLS_REJECT_UNAUTHORIZED !== 'false',
     },
     pool: {
-      max: process.env.DB_POOL_MAX && parseInt(process.env.DB_POOL_MAX, 10),
-      min: process.env.DB_POOL_MIN && parseInt(process.env.DB_POOL_MIN, 10),
+      // An instance-wide budget: under cluster each worker runs its own pool, so
+      // the instance holds the same connections however many workers it runs.
+      max: perWorkerPoolSize(process.env.DB_POOL_MAX, 10, 1),
+      min: perWorkerPoolSize(process.env.DB_POOL_MIN),
       idleTimeoutMillis: process.env.DB_POOL_IDLE_TIMEOUT_MS && parseInt(process.env.DB_POOL_IDLE_TIMEOUT_MS, 10),
       connectionTimeoutMillis: databaseAcquisitionTimeout(),
     },

@@ -33,7 +33,7 @@ The PostgreSQL worker takeover test expires the stored lease at the pre-persiste
 hook, then acquires a replacement through the real lease store. Preparation keeps
 the normal lease duration, so CI scheduling cannot expire it before the tested boundary.
 
-### Listener configuration tests
+### Listener and process-model configuration tests
 
 `BOXLITE_LISTEN_HOST` selects the API listener address; unset or empty retains
 `0.0.0.0`, while the managed local E2E launcher supplies `127.0.0.1`.
@@ -44,6 +44,33 @@ The CI Listener service is mocked at the service boundary, so bootstrap tests do
 not load its runtime and archive dependencies through the partial filesystem mock.
 They also check that Listener startup occurs once, after HTTP starts listening;
 the Listener's own suites exercise its implementation.
+
+`API_CLUSTER_WORKERS` selects the process model so a multi-vCPU Cloud Run instance
+is not served by a single event loop. Unset (or `auto`, the default) sizes the
+pool from the container's cgroup CPU limit (`cpu.max`, then the CFS quota/period),
+because `os.cpus()` reports host cores and would oversubscribe the instance. When
+no limit is readable it logs a warning and stays single-process. A whole number
+forces that many `node:cluster` workers (`1` disables them); any other value warns
+and stays single-process. The primary only
+supervises: it never creates the Nest application, forwards SIGTERM to every
+worker, and exits once all workers are gone. A worker that dies on its own, or a
+process error on a worker, takes the whole container down (`exit 1`) so the
+platform restarts it at full capacity, the same as a single-process crash. Each worker runs the full
+bootstrap on the shared listening handle, with `NODE_APP_INSTANCE` set to the same
+index so OpenTelemetry attributes its spans separately. CLI modes
+(`--migration-*`, `--create-admin-api-key`) never fork, so a migration job runs once.
+Only worker 0 rewrites the dashboard placeholders; on a cold start another worker
+may serve the bundle for the moment before that rewrite completes. Every lifecycle
+line (`Detected`, `Forked worker <i> pid=…`, `exited … restarting container`, `process error`, the `auto` warning,
+and the worker's own `BoxLite API is running`) ends with `host=<os.hostname()>`, which
+on Cloud Run is the instance ID, so lines from one instance group by that suffix.
+`DB_POOL_MAX` and `DB_POOL_MIN` size the instance's PostgreSQL pool rather than one
+process's: the primary passes `WORKER_COUNT`, and each worker's pool is an even share
+(rounded down, never below one for `max`), so an instance holds the same number of
+connections however many workers it runs. The worker's startup line reports `dbPool=<max>`.
+`main.spec.ts` covers these branches with `node:cluster` mocked and calls the
+SIGTERM handler directly, since Jest's `process` facade does not dispatch signal
+events through `emit()`. `cpu-quota.util.spec.ts` covers the cgroup parsing.
 
 ### Hosted CI lease storage
 

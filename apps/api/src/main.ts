@@ -31,7 +31,9 @@ import { OrganizationService } from './organization/services/organization.servic
 import { MicroserviceOptions, Transport } from '@nestjs/microservices'
 import { Partitioners } from 'kafkajs'
 import { isApiEnabled, isWorkerEnabled } from './common/utils/app-mode'
-import cluster from 'node:cluster'
+import { detectCpuQuota } from './common/utils/cpu-quota.util'
+import cluster, { type Worker } from 'node:cluster'
+import { hostname } from 'node:os'
 import type { IncomingMessage } from 'http'
 import type { Socket } from 'net'
 import { Logger as PinoLogger, LoggerErrorInterceptor } from 'nestjs-pino'
@@ -50,6 +52,9 @@ import { captureRequestTiming } from './common/utils/request-timing.util'
 import { CloudAppService } from './cloud-app/cloud-app.service'
 import { CloudAppWebsocket } from './cloud-app/cloud-app-websocket'
 import { withRequestInstrumentation } from './common/decorators/otel.decorator'
+
+// Every lifecycle log ends with this so lines from different instances group in a plain grep.
+const instanceHost = hostname()
 
 // https options
 const httpsEnabled = process.env.CERT_PATH && process.env.CERT_KEY_PATH
@@ -174,7 +179,10 @@ async function bootstrap() {
   })
 
   // Replace dashboard api url before serving
-  if (configService.get('production')) {
+  // Every cluster worker runs this bootstrap; only worker 0 rewrites the files so
+  // two processes never write the same bundle concurrently.
+  const dashboardWriter = process.env.WORKER_INDEX === undefined || process.env.WORKER_INDEX === '0'
+  if (configService.get('production') && dashboardWriter) {
     const dashboardDir = join(__dirname, '..', 'dashboard')
     const dashboardTextExtensions = new Set(['.html', '.js', '.css'])
     const replaceInDirectory = (dir: string) => {
@@ -229,7 +237,9 @@ async function bootstrap() {
     await app.connectMicroservice({ strategy: mcpStrategy }).listen()
 
     await app.listen(port, host)
-    Logger.log(`🚀 BoxLite API is running on: http://${host}:${port}/${globalPrefix}`)
+    Logger.log(
+      `🚀 BoxLite API is running on: http://${host}:${port}/${globalPrefix} host=${instanceHost} dbPool=${configService.get('database.pool.max') ?? 'default'}`,
+    )
 
     // Node's http.Server keep-alive must outlast the ALB's idle_timeout. Per
     // AWS ALB User Guide HTTP 502 troubleshooting: "Check whether the keep-alive
@@ -343,4 +353,97 @@ Admin API key created: ${value}
   )
 }
 
-bootstrap()
+/**
+ * `API_CLUSTER_WORKERS` is a whole number of workers, or `auto` (the default when
+ * unset) for the container's cgroup CPU limit. Anything else means a single process.
+ */
+function resolveClusterWorkerCount(raw: string | undefined): number {
+  const value = raw?.trim()
+  if (!value || value === 'auto') {
+    const quota = detectCpuQuota()
+    if (!quota) {
+      Logger.warn(
+        `API_CLUSTER_WORKERS=${value || 'auto'}: no cgroup CPU limit is readable; running a single process host=${instanceHost}`,
+        'ClusterPrimary',
+      )
+      return 1
+    }
+    Logger.log(`Detected ${quota.cpus} CPU from ${quota.source} host=${instanceHost}`, 'ClusterPrimary')
+    return quota.cpus
+  }
+  if (/^\d+$/.test(value)) return Number(value)
+  Logger.warn(
+    `API_CLUSTER_WORKERS=${value} is not a whole number or auto; running a single process host=${instanceHost}`,
+    'ClusterPrimary',
+  )
+  return 1
+}
+
+// The primary never runs bootstrap(): it holds no DB pool, Kafka consumer or
+// OTEL exporter. Workers are the same entry point with WORKER_INDEX set, and
+// each runs the full application on the shared listening handle.
+function startApi(): void {
+  // CLI modes (migrations, admin key) run once, in this process, never per worker.
+  if (!cluster.isPrimary || process.argv.length > 2) {
+    void bootstrap()
+    return
+  }
+  const count = resolveClusterWorkerCount(process.env.API_CLUSTER_WORKERS)
+  if (count < 2) {
+    void bootstrap()
+    return
+  }
+  runClusterPrimary(count)
+}
+
+// A worker that dies on its own is a bug or resource exhaustion. The primary
+// takes the whole container down with it, exactly as a single-process
+// deployment would, so the platform restarts at full capacity; a respawn loop
+// would serve at reduced capacity under a liveness probe that never notices.
+function runClusterPrimary(count: number): void {
+  const workers = new Map<number, Worker>()
+  let shuttingDown = false
+
+  const forkWorker = (index: number) => {
+    const worker = cluster.fork({
+      WORKER_INDEX: String(index),
+      NODE_APP_INSTANCE: String(index),
+      WORKER_COUNT: String(count),
+    })
+    workers.set(index, worker)
+    // cluster forwards the child process's own 'error' events (spawn, IPC) to the Worker.
+    worker.on('error', (err) => {
+      Logger.error(`Worker ${index} process error host=${instanceHost}`, err.stack, 'ClusterPrimary')
+      process.exit(1)
+    })
+    Logger.log(`Forked worker ${index} pid=${worker.process.pid} host=${instanceHost}`, 'ClusterPrimary')
+  }
+
+  cluster.setupPrimary()
+  for (let index = 0; index < count; index++) forkWorker(index)
+
+  // Cloud Run delivers SIGTERM to PID 1, which is this process. Workers exit on
+  // their own through Nest's shutdown hooks once they receive it.
+  process.on('SIGTERM', () => {
+    shuttingDown = true
+    for (const worker of workers.values()) worker.process.kill('SIGTERM')
+  })
+
+  cluster.on('exit', (worker: Worker, code: number, signal: string) => {
+    const entry = [...workers].find(([, w]) => w === worker)
+    if (!entry) return
+    const [index] = entry
+    workers.delete(index)
+    if (shuttingDown) {
+      if (workers.size === 0) process.exit(0)
+      return
+    }
+    Logger.error(
+      `Worker ${index} exited code=${code} signal=${signal}; restarting container host=${instanceHost}`,
+      'ClusterPrimary',
+    )
+    process.exit(1)
+  })
+}
+
+startApi()

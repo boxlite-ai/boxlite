@@ -25,3 +25,50 @@ describe('database connection acquisition budget', () => {
     expect(() => timeout(value)).toThrow('DB_POOL_CONNECTION_TIMEOUT_MS')
   })
 })
+
+describe('instance-wide pool budget under cluster', () => {
+  const names = ['DB_POOL_MAX', 'DB_POOL_MIN', 'WORKER_COUNT']
+  const original = Object.fromEntries(names.map((name) => [name, process.env[name]]))
+
+  afterEach(() => {
+    for (const name of names) {
+      if (original[name] === undefined) delete process.env[name]
+      else process.env[name] = original[name]
+    }
+    jest.resetModules()
+  })
+
+  function pool(env: Record<string, string | undefined>): { max: number | undefined; min: number | undefined } {
+    for (const name of names) {
+      if (env[name] === undefined) delete process.env[name]
+      else process.env[name] = env[name]
+    }
+    jest.resetModules()
+    return require('./configuration').configuration.database.pool
+  }
+
+  it('leaves a single process exactly as before', () => {
+    expect(pool({})).toMatchObject({ max: undefined, min: undefined })
+    expect(pool({ DB_POOL_MAX: '50', DB_POOL_MIN: '4' })).toMatchObject({ max: 50, min: 4 })
+    expect(pool({ WORKER_COUNT: '1', DB_POOL_MAX: '50' })).toMatchObject({ max: 50 })
+  })
+
+  it('splits the configured budget evenly across workers', () => {
+    expect(pool({ WORKER_COUNT: '2', DB_POOL_MAX: '50', DB_POOL_MIN: '4' })).toMatchObject({ max: 25, min: 2 })
+    expect(pool({ WORKER_COUNT: '4', DB_POOL_MAX: '50', DB_POOL_MIN: '1' })).toMatchObject({ max: 12, min: 0 })
+  })
+
+  it('splits the node-postgres default of ten when nothing is configured', () => {
+    expect(pool({ WORKER_COUNT: '2' })).toMatchObject({ max: 5, min: undefined })
+    expect(pool({ WORKER_COUNT: '4' })).toMatchObject({ max: 2 })
+  })
+
+  it('never hands a worker less than one connection', () => {
+    expect(pool({ WORKER_COUNT: '8', DB_POOL_MAX: '3' })).toMatchObject({ max: 1 })
+  })
+
+  it('treats a malformed worker count as a single process', () => {
+    expect(pool({ WORKER_COUNT: 'abc', DB_POOL_MAX: '50' })).toMatchObject({ max: 50 })
+    expect(pool({ WORKER_COUNT: '0', DB_POOL_MAX: '50' })).toMatchObject({ max: 50 })
+  })
+})
