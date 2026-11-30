@@ -7,14 +7,17 @@ import (
 	"archive/tar"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sys/unix"
 )
 
 func TestCheckpointImportManifestReplacesOnlyCloudIdentity(t *testing.T) {
@@ -102,7 +105,7 @@ func TestCheckpointImportCopiesTheOriginalTarTail(t *testing.T) {
 			if err := os.WriteFile(path, data, 0600); err != nil {
 				t.Fatal(err)
 			}
-			size, err := readCheckpointMemorySizeBytes(path)
+			size, err := readExportedCheckpointMemorySizeBytes(filepath.Dir(path), path)
 			if err != nil || size == nil || *size != 4096 {
 				t.Fatalf("memory size: %v %v", size, err)
 			}
@@ -165,6 +168,7 @@ func TestCheckpointImportArchiveValidatesMemoryMetadata(t *testing.T) {
 	}{
 		{"legacy disk", "", "", nil, ""},
 		{"explicit disk with null memory", nullMemory, checkpoint.KindDisk, nil, ""},
+		{"disk with invalid version", `,"version":"8"`, checkpoint.KindDisk, nil, "invalid checkpoint manifest version"},
 		{"v8 without memory declared legacy disk", version8, "", nil, "disk checkpoint manifest must not use memory checkpoint archive version 8"},
 		{"v8 without memory declared explicit disk", version8, checkpoint.KindDisk, nil, "disk checkpoint manifest must not use memory checkpoint archive version 8"},
 		{"full with zero size", zeroMemory, checkpoint.KindFull, &zero, ""},
@@ -258,7 +262,9 @@ func TestCheckpointExportMemorySizeValidatesArchivePath(t *testing.T) {
 		{"nested", nested, "outside its private directory"},
 		{"traversal back inside", subDir + "/../archive.boxlite", "outside its private directory"},
 		{"directory", subDir, "must be a regular file"},
-		{"symlink", link, "must be a regular file"},
+		{"destination itself", destDir, "outside its private directory"},
+		{"mixed path types", "relative.boxlite", "outside its private directory"},
+		{"missing", filepath.Join(destDir, "missing.boxlite"), "checkpoint archive"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if size, err := readExportedCheckpointMemorySizeBytes(destDir, tc.path); err == nil || !strings.Contains(err.Error(), tc.wantError) || size != nil {
@@ -266,28 +272,58 @@ func TestCheckpointExportMemorySizeValidatesArchivePath(t *testing.T) {
 			}
 		})
 	}
+	if size, err := readExportedCheckpointMemorySizeBytes(destDir, link); !errors.Is(err, unix.ELOOP) || size != nil {
+		t.Errorf("expected no-follow open to reject a symlink, got %v, %v", size, err)
+	}
 	if retained, err := os.ReadFile(outside); err != nil || !bytes.Equal(retained, archive.Bytes()) {
 		t.Fatalf("outside archive removed or changed: %v", err)
 	}
 }
 
+func TestCheckpointExportMemorySizeRejectsFIFOWithoutWriter(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "export.boxlite")
+	if err := unix.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		size *int64
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		size, err := readExportedCheckpointMemorySizeBytes(dir, path)
+		done <- result{size, err}
+	}()
+	select {
+	case got := <-done:
+		if got.err == nil || !strings.Contains(got.err.Error(), "must be a regular file") || got.size != nil {
+			t.Fatalf("expected FIFO rejection, got %v, %v", got.size, got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reading exported checkpoint blocked on a FIFO with no writer")
+	}
+}
+
 func TestReadCheckpointMemorySizeBytesRejectsInvalidMetadata(t *testing.T) {
-	for _, data := range []string{
-		`{}`,
-		`{"memory_checkpoint":{}}`,
-		`{"memory_checkpoint":{"memory_size_bytes":null}}`,
-		`{"memory_checkpoint":{"memory_size_bytes":-1}}`,
-		`{"memory_checkpoint":{"memory_size_bytes":"1"}}`,
-		`{"memory_checkpoint":{"memory_size_bytes":1.5}}`,
-		`{"memory_checkpoint":{"memory_size_bytes":9223372036854775808}}`,
+	for _, tc := range []struct{ name, data, wantError string }{
+		{"invalid JSON", `{`, "unexpected end of JSON input"},
+		{"missing metadata", `{}`, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
+		{"invalid metadata", `{"memory_checkpoint":false}`, "invalid checkpoint manifest memory_checkpoint:"},
+		{"missing size", `{"memory_checkpoint":{}}`, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
+		{"null size", `{"memory_checkpoint":{"memory_size_bytes":null}}`, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
+		{"negative size", `{"memory_checkpoint":{"memory_size_bytes":-1}}`, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
+		{"string size", `{"memory_checkpoint":{"memory_size_bytes":"1"}}`, "invalid checkpoint manifest memory_checkpoint.memory_size_bytes:"},
+		{"fractional size", `{"memory_checkpoint":{"memory_size_bytes":1.5}}`, "invalid checkpoint manifest memory_checkpoint.memory_size_bytes:"},
+		{"size overflow", `{"memory_checkpoint":{"memory_size_bytes":9223372036854775808}}`, "invalid checkpoint manifest memory_checkpoint.memory_size_bytes:"},
 	} {
-		t.Run(data, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			var archive bytes.Buffer
 			writer := tar.NewWriter(&archive)
-			if err := writer.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0600, Size: int64(len(data))}); err != nil {
+			if err := writer.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0600, Size: int64(len(tc.data))}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := io.WriteString(writer, data); err != nil {
+			if _, err := io.WriteString(writer, tc.data); err != nil {
 				t.Fatal(err)
 			}
 			if err := writer.Close(); err != nil {
@@ -297,8 +333,8 @@ func TestReadCheckpointMemorySizeBytesRejectsInvalidMetadata(t *testing.T) {
 			if err := os.WriteFile(path, archive.Bytes(), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if size, err := readCheckpointMemorySizeBytes(path); err == nil || size != nil {
-				t.Fatalf("accepted invalid memory metadata: %v %v", size, err)
+			if size, err := readExportedCheckpointMemorySizeBytes(filepath.Dir(path), path); err == nil || !strings.Contains(err.Error(), tc.wantError) || size != nil {
+				t.Fatalf("want error containing %q, got %v, %v", tc.wantError, size, err)
 			}
 		})
 	}
@@ -348,6 +384,11 @@ func TestCheckpointImportArchiveRejectsDamagedPrefixAndCleansPartialOutput(t *te
 			path := filepath.Join(dir, "source.boxlite")
 			if err := os.WriteFile(path, data, 0600); err != nil {
 				t.Fatal(err)
+			}
+			if name == "short magic" || name == "short header" {
+				if size, err := readExportedCheckpointMemorySizeBytes(dir, path); size != nil || !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+					t.Fatalf("expected truncated export error, got %v, %v", size, err)
+				}
 			}
 			source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
 			if output, err := checkpointImportArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"}); err == nil || output != "" {

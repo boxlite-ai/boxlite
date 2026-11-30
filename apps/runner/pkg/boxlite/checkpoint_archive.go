@@ -19,6 +19,7 @@ import (
 
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sys/unix"
 )
 
 var checkpointPlatformEnvKeys = []string{
@@ -26,26 +27,21 @@ var checkpointPlatformEnvKeys = []string{
 	"BOXLITE_REGION_ID", "BOXLITE_TRACEPARENT", "BOXLITE_TRACESTATE",
 }
 
-func openCheckpointArchive(path string) (io.Reader, func(), error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, nil, err
-	}
+// checkpointArchiveReader decodes the archive without taking ownership of file.
+func checkpointArchiveReader(file *os.File) (io.Reader, func(), error) {
 	reader := bufio.NewReader(file)
 	magic, err := reader.Peek(4)
 	if err != nil {
-		file.Close()
 		return nil, nil, err
 	}
 	if bytes.Equal(magic, []byte{0x28, 0xb5, 0x2f, 0xfd}) {
 		decoder, err := zstd.NewReader(reader, zstd.WithDecoderConcurrency(1))
 		if err != nil {
-			file.Close()
 			return nil, nil, err
 		}
-		return decoder, func() { decoder.Close(); _ = file.Close() }, nil
+		return decoder, decoder.Close, nil
 	}
-	return reader, func() { _ = file.Close() }, nil
+	return reader, func() {}, nil
 }
 
 // Read exactly the manifest member, leaving input positioned at the raw tar tail.
@@ -77,22 +73,28 @@ func readExportedCheckpointMemorySizeBytes(destDir, archive string) (*int64, err
 	if err != nil || relative == "." || relative == ".." || filepath.Dir(relative) != "." || archive != filepath.Clean(archive) {
 		return nil, fmt.Errorf("checkpoint exporter returned an archive outside its private directory")
 	}
-	info, err := os.Lstat(archive)
+	// Validate the opened file itself; opening a FIFO must not wait for a writer.
+	file, err := os.OpenFile(archive, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open full checkpoint archive: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat full checkpoint archive: %w", err)
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("full checkpoint archive must be a regular file")
 	}
-	size, err := readCheckpointMemorySizeBytes(archive)
+	size, err := readCheckpointMemorySizeBytes(file)
 	if err != nil {
 		return nil, fmt.Errorf("read full checkpoint memory size: %w", err)
 	}
 	return size, nil
 }
 
-func readCheckpointMemorySizeBytes(path string) (*int64, error) {
-	input, closeArchive, err := openCheckpointArchive(path)
+func readCheckpointMemorySizeBytes(file *os.File) (*int64, error) {
+	input, closeArchive, err := checkpointArchiveReader(file)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +170,12 @@ func validateCheckpointImportMemory(data []byte, artifact checkpoint.Artifact) e
 // writer would lose GNU sparse metadata. Native import owns all disk validation.
 // The plain tar stays beside the download until the restore worker releases it.
 func checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[string]string) (_ string, err error) {
-	input, closeArchive, err := openCheckpointArchive(source.Path)
+	file, err := os.Open(source.Path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	input, closeArchive, err := checkpointArchiveReader(file)
 	if err != nil {
 		return "", err
 	}
