@@ -77,6 +77,13 @@ pub unsafe extern "C" fn boxlite_simple_run(
 /// `max_output_bytes == 0` uses the runtime default (1 MiB).
 /// On success, `*out_result` receives an owned `CSyncExecResult*` that must be
 /// released with `boxlite_free_sync_exec_result`.
+///
+/// # Safety
+///
+/// - If non-NULL, `box_runner` must point to a valid `CBoxliteSimple`.
+/// - If non-NULL, `cmd` must point to a valid `BoxliteCommand` whose non-NULL
+///   string and array pointers remain valid for the duration of this call.
+/// - If non-NULL, `out_result` and `out_error` must point to writable storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_simple_exec_sync(
     box_runner: *mut CBoxliteSimple,
