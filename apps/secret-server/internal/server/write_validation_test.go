@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestInspectJSONRejectsNestedScalarEarly(t *testing.T) {
@@ -23,6 +25,7 @@ func TestDecodeTransfer(t *testing.T) {
 		`{0:"invalid"}`,
 		`{"org_id":"o"`,
 		`{"secrets":{}}`,
+		`{"secrets":[{}`,
 		`{"secrets":[{"hosts":["example.com",`,
 		`{"secrets":[{"value":"\u`,
 		`{"secrets":[{"value":"\uXYZ0"}]}`,
@@ -37,6 +40,21 @@ func TestDecodeTransfer(t *testing.T) {
 		if _, err := decodeTransfer([]byte(input)); err == nil || err.code != "malformed_json" {
 			t.Errorf("decode %q: %v", input, err)
 		}
+	}
+}
+
+func TestValidateTransferHonorsDeadline(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	req := transferRequest{
+		OrgID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", CreatedBy: "user",
+		Secrets: []transferSecret{{Name: "key", Value: "v", Hosts: []string{"host"}, Headers: map[string]string{"X-Key": "{value}"}, Placeholder: "p"}},
+	}
+	if err := validateTransfer(ctx, "Box123456789", &req); err == nil || err.status != 503 || err.code != "request_timeout" {
+		t.Fatalf("validation error = %v, want request_timeout", err)
+	}
+	if req.Secrets[0].Normalized != "" {
+		t.Fatal("validation processed a secret after the deadline")
 	}
 }
 

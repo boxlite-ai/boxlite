@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/boxlite-ai/secret-server/internal/database"
@@ -250,6 +251,9 @@ func TestIntegration(t *testing.T) {
 		func(s *wireSecret) { s.Name = "API_KEY" },
 		func(s *wireSecret) { s.Hosts = []string{"different.example"} },
 		func(s *wireSecret) { s.Headers = map[string]string{"Authorization": "changed {value}"} },
+		func(s *wireSecret) {
+			s.Headers = map[string]string{"Authorization": "template-marker {value}", "X-Extra": "{value}"}
+		},
 		func(s *wireSecret) { s.Placeholder = "changed" },
 	} {
 		changed := first
@@ -400,6 +404,37 @@ func TestIntegration(t *testing.T) {
 		t.Fatalf("fetch role exposed write route: %d", w.Code)
 	}
 
+	t.Run("retry cannot unwrap the stored data key", func(t *testing.T) {
+		if _, err := pool.Exec(ctx, "UPDATE secret SET key_id=$1 WHERE id=$2", "env:unavailable-test-key", firstID); err != nil {
+			t.Fatal(err)
+		}
+		w := post(validBody)
+		var problem struct{ Code string }
+		if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil || w.Code != 503 || problem.Code != "encryption_unavailable" {
+			t.Errorf("retry: status=%d code=%q decode error=%v", w.Code, problem.Code, err)
+		}
+		var gotID string
+		if err := pool.QueryRow(ctx, "SELECT id::text FROM secret WHERE box_id=$1 AND name_normalized='API_KEY'", "Box123456789").Scan(&gotID); err != nil || gotID != firstID {
+			t.Errorf("stored ID after failed retry = %q, %v", gotID, err)
+		}
+	})
+
+	t.Run("metadata masks database errors", func(t *testing.T) {
+		closed, err := pgxpool.NewWithConfig(ctx, pool.Config())
+		if err != nil {
+			t.Fatal(err)
+		}
+		closed.Close()
+		r := httptest.NewRequest(http.MethodGet, "/internal/v1/secrets/"+firstID, nil)
+		r.Header.Set("Authorization", "Bearer token")
+		w := httptest.NewRecorder()
+		routes(config, closed.Ping, nil, nil, writeRoutes(closed, cipher)).ServeHTTP(w, r)
+		var problem struct{ Code, Title string }
+		if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil || w.Code != 500 || problem.Code != "internal_error" || problem.Title != http.StatusText(500) {
+			t.Fatalf("metadata: status=%d problem=%+v decode error=%v", w.Code, problem, err)
+		}
+	})
+
 	for _, marker := range []string{"private-value-marker", "template-marker", "placeholder-marker"} {
 		if strings.Contains(logs.String(), marker) {
 			t.Fatalf("log contained %q", marker)
@@ -423,6 +458,33 @@ func waitForPoolConnections(t *testing.T, pool *pgxpool.Pool, want int32) {
 }
 
 type unavailableKeys struct{}
+
+type failedReadDeadline struct{ *httptest.ResponseRecorder }
+
+func (failedReadDeadline) SetReadDeadline(time.Time) error { return io.ErrClosedPipe }
+
+func TestWriteBodyTransportErrors(t *testing.T) {
+	handler := writeRoutes(nil, nil)
+	for _, tc := range []struct {
+		name, code string
+		status     int
+		writer     func(*httptest.ResponseRecorder) http.ResponseWriter
+	}{
+		{"body truncated", "malformed_json", 400, func(w *httptest.ResponseRecorder) http.ResponseWriter { return w }},
+		{"read deadline failed", "internal_error", 500, func(w *httptest.ResponseRecorder) http.ResponseWriter { return failedReadDeadline{w} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/internal/v1/boxes/Box123456789/secrets", iotest.ErrReader(io.ErrUnexpectedEOF))
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(tc.writer(w), r)
+			var problem struct{ Code string }
+			if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil || w.Code != tc.status || problem.Code != tc.code {
+				t.Fatalf("status=%d code=%q decode error=%v", w.Code, problem.Code, err)
+			}
+		})
+	}
+}
 
 func (unavailableKeys) Wrap(context.Context, []byte, []byte) (encryption.WrappedDEK, error) {
 	return encryption.WrappedDEK{}, encryption.ErrProviderUnavailable

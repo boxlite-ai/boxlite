@@ -3,6 +3,7 @@ package secretstore
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
@@ -164,4 +165,86 @@ func TestIntegration(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT count(*) FROM secret WHERE box_id=$1", lockedBox).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("timed-out transfer left %d rows: %v", count, err)
 	}
+
+	t.Run("canceled transfer cannot begin", func(t *testing.T) {
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		results, err := InsertBoxSecrets(canceled, pool, org, lockedBox, []Secret{a}, reject)
+		if results != nil || !errors.Is(err, context.Canceled) || !strings.HasPrefix(err.Error(), "begin transfer:") {
+			t.Fatalf("canceled transfer = %v, %v", results, err)
+		}
+	})
+
+	t.Run("unavailable schema fails before inserting", func(t *testing.T) {
+		config := pool.Config()
+		config.ConnConfig.RuntimeParams["search_path"] = "pg_catalog"
+		unavailable, err := pgxpool.NewWithConfig(ctx, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unavailable.Close()
+		results, err := InsertBoxSecrets(ctx, unavailable, org, lockedBox, []Secret{a}, reject)
+		var pgErr *pgconn.PgError
+		if results != nil || !errors.As(err, &pgErr) || pgErr.Code != "42P01" || !strings.HasPrefix(err.Error(), "read box secrets:") {
+			t.Fatalf("unavailable schema = %v, %v, want undefined table", results, err)
+		}
+	})
+
+	t.Run("malformed stored headers fail lookup and retry", func(t *testing.T) {
+		const badBox = "Box666666666"
+		const badID = "10000000-0000-4000-8000-000000000010"
+		_, err := pool.Exec(ctx, `INSERT INTO secret
+			(id, organization_id, scope, box_id, name, name_normalized, ciphertext, encrypted_dek, key_id, hosts, headers, placeholder, created_by)
+			VALUES ($1, $2, 'box', $3, 'FIRST', 'FIRST', $4, $5, $6, ARRAY['example.com'], '{"Authorization":123}', 'placeholder', 'user')`,
+			badID, org, badBox, first.Envelope.Ciphertext, first.Envelope.WrappedDEK.Ciphertext, first.Envelope.WrappedDEK.KeyID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var invalidHeaders *json.UnmarshalTypeError
+		if _, err := ReadMetadata(ctx, pool, badID); !errors.As(err, &invalidHeaders) {
+			t.Fatalf("metadata error = %v, want malformed stored headers", err)
+		}
+		results, err := InsertBoxSecrets(ctx, pool, org, badBox, []Secret{retry}, reject)
+		if results != nil || !errors.As(err, &invalidHeaders) {
+			t.Fatalf("retry = %v, %v, want malformed stored headers", results, err)
+		}
+		var gotID string
+		if err := pool.QueryRow(ctx, "SELECT id::text FROM secret WHERE box_id=$1", badBox).Scan(&gotID); err != nil || gotID != badID {
+			t.Fatalf("original secret after rejected retry = %q, %v", gotID, err)
+		}
+	})
+
+	t.Run("retry lookup preserves the missing row error", func(t *testing.T) {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err := readExisting(ctx, tx, box, "MISSING"); !errors.Is(err, pgx.ErrNoRows) || !strings.HasPrefix(err.Error(), "read existing secret:") {
+			t.Fatalf("retry lookup error = %v, want wrapped missing row error", err)
+		}
+	})
+
+	t.Run("deferred validation failure rolls back the batch", func(t *testing.T) {
+		const commitBox = "Box777777777"
+		if _, err := pool.Exec(ctx, `CREATE FUNCTION reject_secret_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN RAISE check_violation USING MESSAGE = 'deferred validation failed'; END $$;
+			CREATE CONSTRAINT TRIGGER reject_secret_commit AFTER INSERT ON secret DEFERRABLE INITIALLY DEFERRED
+			FOR EACH ROW WHEN (NEW.box_id = 'Box777777777') EXECUTE FUNCTION reject_secret_commit()`); err != nil {
+			t.Fatal(err)
+		}
+		batch := []Secret{
+			secret("10000000-0000-4000-8000-000000000011", "FIRST", "one"),
+			secret("10000000-0000-4000-8000-000000000012", "SECOND", "two"),
+		}
+		results, err := InsertBoxSecrets(ctx, pool, org, commitBox, batch, reject)
+		var pgErr *pgconn.PgError
+		if results != nil || !errors.As(err, &pgErr) || pgErr.Code != "23514" || !strings.HasPrefix(err.Error(), "commit transfer:") {
+			t.Fatalf("deferred failure = %v, %v, want commit check violation", results, err)
+		}
+		var count int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM secret WHERE box_id=$1", commitBox).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("failed commit persisted %d rows: %v", count, err)
+		}
+	})
 }
