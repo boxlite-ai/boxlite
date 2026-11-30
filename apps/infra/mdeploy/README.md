@@ -287,3 +287,54 @@ so moving the helper preserves its check against the shared store's allowlist.
 
 Run `make test:apps:infra` from the repository root for tooling checks. A passing local test or
 preview is not live rollout proof; follow the [deployment verification](../docs/deployment.md#verify-the-result).
+## GCP Secret Server
+
+A full GCP `dev` or `stage` deploy creates `boxlite_secrets` on the existing Cloud SQL instance and connects through
+the mounted Unix socket as `boxlite`. The database and generated 32-byte master key have Pulumi replacement protection.
+Write and fetch revisions receive pinned Secret Manager versions for `DATABASE_URL` and `SECRET_MASTER_KEY_BASE64`.
+The shared PostgreSQL account retains access to both databases.
+
+| Cloud Run role | Ingress and invoker | Application checks |
+| --- | --- | --- |
+| `write` | Internal, API service account | Google token audience and API email allowlist |
+| `fetch` | Internal, Runner service account | Full instance identity, project, service account and registered machine ID |
+
+Both callers use the private `run.app` DNS zone. Each receives its own service URL.
+The deployment defaults to an empty Runner registry and the API's default `SECRET_SERVER_ENABLED=false`.
+Before enabling forwarding, populate `SECRET_SERVER_RUNNER_REGISTRY` in the stage's deploy group with
+`{"gcp_iit":{"<GCE numeric instance ID>":"<registered Runner ID>"}}` for the eligible machines.
+
+Cloud Monitoring sends decryption failures, API-confirmed replays and high successful fetch counts to the stage's
+incident.io Google Cloud alert source. Configure a Monitoring webhook channel named `incident.io` or set
+`SECRET_SERVER_INCIDENT_CHANNEL` in the deploy group to its `projects/<stage-project-id>/notificationChannels/<id>`.
+The default volume threshold is 100 successful requests for one Runner in five minutes, summed across revisions.
+`SECRET_SERVER_FETCH_LIMIT` overrides that count. Fetch-side metrics start receiving events when the fetch handler is deployed.
+
+### Verify a rollout
+
+1. For dev infrastructure changes, dispatch from an upstream task branch at the exact deployment PR head, targeting a PR based on `main`.
+   For stage, dispatch from `main` and supply a stable tag containing this deployment. The preview and apply report the resolved commit.
+2. Preview `components=api+runner`. Check the plan for the dedicated database on the existing instance, the two internal services,
+   the per-service invokers, the secret references and the incident channel on each policy. Apply the reviewed revision using the same inputs.
+3. Keep `SECRET_SERVER_ENABLED` absent or `false` on the deployed API revision. From the corresponding authorized workload in the VPC,
+   request each service's `/ready` with a Google ID token for that service URL. Record only the status and revision.
+   Cross-call using the other workload's identity and a fresh token for the destination to verify IAM denial.
+4. Inspect the schema from an authorized SQL session with the query below. Both revisions complete startup only after running migrations
+   and reading back the encrypted canary. A second successful startup with the pinned key checks persistence.
+
+```sh
+gh workflow run mdeploy-all.yml --repo boxlite-ai/boxlite --ref "$DEPLOY_BRANCH" \
+  -f stage=dev -f ref="#$PR_NUMBER" -f components=api+runner -f apply=false
+gh workflow run mdeploy-all.yml --repo boxlite-ai/boxlite --ref main \
+  -f stage=stage -f ref="$RELEASE_TAG" -f components=api+runner -f apply=false
+```
+
+```sql
+SELECT current_database(), current_user,
+       (SELECT max(version_id) FROM goose_db_version WHERE is_applied) AS migration_version,
+       EXISTS (SELECT FROM key_verification_canary WHERE id = 1) AS canary_present;
+```
+
+Expect `boxlite_secrets`, `boxlite`, the image's migration version and `true`. Both authorized readiness requests return HTTP 200.
+Keep the Actions run, resolved SHA, revision names and status codes with the acceptance result.
+Run Box E2E after the write handler, fetch handler and v2 Runner are deployed to dev.

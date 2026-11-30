@@ -52,8 +52,8 @@ Publish all declared images to GHCR
   → write the GitHub job summary and optionally send the release report to #release
 ```
 
-The publisher reads the tagged commit's artifact declaration and builds its current four images:
-`api`, `proxy`, `otel-collector`, and `registry-proxy`.
+The publisher reads the tagged commit's artifact declaration to select its images.
+`api`, `proxy`, `otel-collector`, `registry-proxy`, and (for tags containing its declaration) `secret-server`.
 Their address is `ghcr.io/boxlite-ai/boxlite/<artifact>:vX.Y.Z-<full-commit-sha>`.
 Publication logs manifest digests and reuses existing images without overwriting them.
 Dependency audit failures stop publication; receiving cloud registries enforce image scans after import.

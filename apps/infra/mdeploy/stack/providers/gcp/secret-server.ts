@@ -1,0 +1,149 @@
+import { identityFor, instanceFor } from 'naming'
+import type { Database } from '../../database.ts'
+import { publicHostsFor } from '../../hosts.ts'
+import { containerEnvironment, secretIdOf } from './secret-env.ts'
+import { secretServerAlarms } from './alarms.ts'
+
+/** The pinned version is the only part of either credential passed to the service graph. */
+export function secretServerVersion(
+  project: string,
+  resource: string,
+  artifact: string,
+  data: $util.Input<string>,
+): $util.Output<string> {
+  const secret = new gcp.secretmanager.Secret(
+    `SecretServer${resource}`,
+    {
+      project,
+      secretId: instanceFor({ app: $app.name, stage: $app.stage, artifact }),
+      replication: { auto: {} },
+    },
+    { protect: true },
+  )
+  return new gcp.secretmanager.SecretVersion(`SecretServer${resource}Value`, {
+    secret: secret.id,
+    secretData: $util.secret(data),
+    deletionPolicy: 'ABANDON',
+  }).name
+}
+
+export type SecretServerSettings = { channel?: string; registry?: string; fetchLimit?: string }
+
+export function deploySecretServer({
+  project,
+  region,
+  appShort,
+  domain,
+  database,
+  image,
+  apiAccount,
+  runnerAccount,
+  subnetwork,
+  settings,
+}: {
+  project: string
+  region: string
+  appShort: string
+  domain: string
+  database: Database
+  image: $util.Input<string>
+  apiAccount: $util.Output<string>
+  runnerAccount: $util.Output<string>
+  subnetwork: $util.Output<string>
+  settings: SecretServerSettings
+}) {
+  if (database.binding.cloud !== 'gcp' || !database.binding.secretServerUrlRef) {
+    throw new Error('Secret Server requires the GCP boxlite_secrets database')
+  }
+  const connectionName = database.binding.connectionName
+  const urlRef = database.binding.secretServerUrlRef
+  const stage = $app.stage
+  const name = (artifact: string) => instanceFor({ app: $app.name, stage, artifact })
+  const runtime = new gcp.serviceaccount.Account('SecretServerAccount', {
+    project,
+    accountId: identityFor({ appShort, stage, artifact: 'secrets', action: 'run' }),
+    displayName: `BoxLite Secret Server (${stage})`,
+  })
+  const member = $interpolate`serviceAccount:${runtime.email}`
+  const client = new gcp.projects.IAMMember('SecretServerSqlClient', { project, role: 'roles/cloudsql.client', member })
+  const masterKey = new random.RandomBytes('SecretServerMasterKey', { length: 32 }, { protect: true })
+  const keyRef = secretServerVersion(project, 'Key', 'secret-master-key', masterKey.base64)
+  const reads = Object.entries({ Key: keyRef, DatabaseUrl: urlRef }).map(
+    ([id, ref]) =>
+      new gcp.secretmanager.SecretIamMember(`SecretServerRead${id}`, {
+        project,
+        secretId: ref.apply(secretIdOf),
+        role: 'roles/secretmanager.secretAccessor',
+        member,
+      }),
+  )
+
+  const projectNumber = gcp.organizations.getProjectOutput({ projectId: project }).number
+  const service = (role: 'write' | 'fetch', logical: string, caller: $util.Output<string>) => {
+    const serviceName = name(`secret-${role}`)
+    const audience = $interpolate`https://${serviceName}-${projectNumber}.${region}.run.app`
+    const values: Record<string, $util.Input<string>> = {
+      ENVIRONMENT: stage === 'stage' ? 'staging' : 'dev',
+      SECRET_SERVER_ROLE: role,
+      SECRET_SERVER_AUTH_MODE: 'google',
+      SECRET_SERVER_AUDIENCE: audience,
+      SECRET_MASTER_KEY_ID: 'env:v1',
+    }
+    if (role === 'write') values.SECRET_SERVER_ALLOWED_CALLERS = apiAccount
+    else
+      Object.assign(values, {
+        SECRET_SERVER_ATTESTORS: 'gcp_iit',
+        SECRET_SERVER_GCP_PROJECT: project,
+        SECRET_SERVER_RUNNER_SERVICE_ACCOUNT: runnerAccount,
+        SECRET_SERVER_RUNNER_REGISTRY: settings.registry ?? '{}',
+        SECRET_SERVER_INTROSPECTION_URL: `https://${publicHostsFor({ domain }).api}/internal/v1/credentials/introspect`,
+      })
+    const revision = new gcp.cloudrunv2.Service(
+      logical,
+      {
+        project,
+        location: region,
+        name: serviceName,
+        ingress: 'INGRESS_TRAFFIC_INTERNAL_ONLY',
+        deletionProtection: false,
+        template: {
+          serviceAccount: runtime.email,
+          scaling: { maxInstanceCount: 2 },
+          vpcAccess: { egress: 'PRIVATE_RANGES_ONLY', networkInterfaces: [{ subnetwork }] },
+          volumes: [{ name: 'sql', cloudSqlInstance: { instances: [connectionName] } }],
+          containers: [
+            {
+              image,
+              ports: { containerPort: 8080 },
+              envs: containerEnvironment({
+                values,
+                addresses: { DATABASE_URL: urlRef, SECRET_MASTER_KEY_BASE64: keyRef },
+              }),
+              volumeMounts: [{ name: 'sql', mountPath: '/cloudsql' }],
+              startupProbe: { httpGet: { path: '/ready', port: 8080 }, periodSeconds: 5, failureThreshold: 36 },
+            },
+          ],
+        },
+      },
+      { dependsOn: [...database.ready, client, ...reads] },
+    )
+    new gcp.cloudrunv2.ServiceIamBinding(`${logical}Invoker`, {
+      project,
+      location: region,
+      name: revision.name,
+      role: 'roles/run.invoker',
+      members: [$interpolate`serviceAccount:${caller}`],
+    })
+    return { name: revision.name as $util.Output<string>, url: audience }
+  }
+  const write = service('write', 'SecretServerWrite', apiAccount)
+  const fetch = service('fetch', 'SecretServerFetch', runnerAccount)
+  secretServerAlarms({
+    project,
+    api: name('api'),
+    fetch: fetch.name,
+    channel: settings.channel,
+    limit: settings.fetchLimit,
+  })
+  return { writeUrl: write.url, fetchUrl: fetch.url }
+}

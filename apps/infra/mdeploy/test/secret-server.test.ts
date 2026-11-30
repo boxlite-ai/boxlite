@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import * as pulumi from '@pulumi/pulumi'
+import * as gcp from '@pulumi/gcp'
+import * as random from '@pulumi/random'
+import { installGlobals } from '../pulumi/program.ts'
+import { gcpDatabaseProvider } from '../stack/providers/gcp/database.ts'
+import { deploySecretServer } from '../stack/providers/gcp/secret-server.ts'
+import { secretServerAlarms } from '../stack/providers/gcp/alarms.ts'
+
+test('rejects invalid alert budgets and notification channels outside the stage', () => {
+  const args = { project: 'boxlite-test', api: 'api', fetch: pulumi.output('fetch') as unknown as $util.Output<string> }
+  for (const limit of ['0', '1.5', 'Infinity', '9007199254740992']) {
+    assert.throws(() => secretServerAlarms({ ...args, limit }), /SECRET_SERVER_FETCH_LIMIT/)
+  }
+  assert.throws(
+    () => secretServerAlarms({ ...args, channel: 'projects/other/notificationChannels/1' }),
+    /SECRET_SERVER_INCIDENT_CHANNEL/,
+  )
+})
+
+test('both Cloud Run roles start on the separate SQL database with pinned secrets and distinct invokers', async () => {
+  const inputs = new Map<string, Record<string, any>>()
+  const project = 'boxlite-test'
+  const region = 'us-east5'
+  const channel = `projects/${project}/notificationChannels/123`
+  const connectionName = `${project}:${region}:existing-instance`
+  await pulumi.runtime.setMocks(
+    {
+      newResource(args) {
+        inputs.set(args.name, args.inputs)
+        const state = { ...args.inputs }
+        let id = args.name
+        if (args.type === 'gcp:secretmanager/secret:Secret') id = `projects/${project}/secrets/${state.secretId}`
+        if (args.type === 'gcp:secretmanager/secretVersion:SecretVersion') state.name = `${state.secret}/versions/7`
+        if (args.name === 'DatabasePassword') state.result = 'test/password'
+        if (args.name === 'SecretServerMasterKey') state.base64 = Buffer.alloc(32, 1).toString('base64')
+        if (args.name === 'Database') state.connectionName = connectionName
+        if (args.name === 'SecretServerAccount') state.email = 'secrets@example.test'
+        return { id, state }
+      },
+      call: ({ token }) => {
+        assert.match(token, /getProject/)
+        return { number: '12345' }
+      },
+    },
+    'boxlite',
+    'dev',
+  )
+  installGlobals({
+    app: 'boxlite',
+    stage: 'dev',
+    modules: { pulumi, gcp, random, cloudflare: {}, command: {}, kubernetes: {} },
+  })
+  const apiAccount = $util.output('api@example.test')
+  const runnerAccount = $util.output('runner@example.test')
+  const network = {
+    cloud: 'gcp' as const,
+    network: $util.output('vpc'),
+    subnetwork: $util.output('private'),
+    privateServiceAccess: $util.output('peering'),
+    cidr: $util.output('10.0.0.0/20'),
+  }
+  await pulumi.runtime.runInPulumiStack(async () => {
+    const database = gcpDatabaseProvider({
+      network,
+      project,
+      region,
+      clientAccount: apiAccount,
+      dependsOn: [],
+      deploySecretServer: true,
+    })({
+      name: 'boxlite',
+      size: 'small',
+      highlyAvailable: false,
+      backupRetentionDays: 1,
+      protected: true,
+    })
+    return deploySecretServer({
+      project,
+      region,
+      domain: 'example.test',
+      appShort: 'bl',
+      database,
+      image: 'candidate',
+      apiAccount,
+      runnerAccount,
+      subnetwork: network.subnetwork,
+      settings: { channel },
+    })
+  })
+  await pulumi.runtime.disconnect()
+  assert.equal(inputs.get('SecretServerDatabase')!.instance, inputs.get('DatabaseSchema')!.instance)
+  const urlValue = inputs.get('SecretServerDatabaseUrlValue')!.secretData
+  const url = new URL(typeof urlValue === 'string' ? urlValue : urlValue.value)
+  assert.equal(url.searchParams.get('user'), inputs.get('DatabaseUser')!.name)
+  assert.equal(url.pathname, '/boxlite_secrets')
+  assert.equal(url.searchParams.get('host'), `/cloudsql/${connectionName}`)
+  assert.equal(url.searchParams.get('password'), 'test/password')
+  assert.equal(inputs.get('SecretServerMasterKey')!.length, 32)
+  for (const [name, role, caller] of [
+    ['Write', 'write', 'api'],
+    ['Fetch', 'fetch', 'runner'],
+  ]) {
+    const args = inputs.get(`SecretServer${name}`)!
+    assert.equal(args.ingress, 'INGRESS_TRAFFIC_INTERNAL_ONLY')
+    const container = args.template.containers[0]
+    assert.equal(container.image, 'candidate')
+    assert.equal(container.startupProbe.httpGet.path, '/ready')
+    const env = Object.fromEntries(container.envs.map((e: any) => [e.name, e.value ?? e.valueSource?.secretKeyRef]))
+    assert.equal(env.SECRET_SERVER_ROLE, role)
+    assert.equal(env.SECRET_SERVER_AUDIENCE, `https://${args.name}-12345.${region}.run.app`)
+    assert.equal(env.SECRET_SERVER_AUTH_MODE, 'google')
+    assert.equal(env.SECRET_MASTER_KEY_BASE64.version, '7')
+    assert.equal(env.DATABASE_URL.version, '7')
+    assert.deepEqual(inputs.get(`SecretServer${name}Invoker`)!.members, [`serviceAccount:${caller}@example.test`])
+    if (role === 'fetch') assert.equal(env.SECRET_SERVER_RUNNER_REGISTRY, '{}')
+    else assert.equal(env.SECRET_SERVER_ALLOWED_CALLERS, 'api@example.test')
+  }
+  for (const name of ['SecretServerDecryptFailure', 'SecretServerReplay', 'SecretServerRunnerVolume']) {
+    assert.deepEqual(inputs.get(name)!.notificationChannels, [channel])
+  }
+  const policy = inputs.get('SecretServerRunnerVolume')!.conditions[0].conditionThreshold
+  assert.deepEqual(policy.aggregations[0].groupByFields, ['metric.label.runner_id'])
+  assert.equal(policy.aggregations[0].alignmentPeriod, '300s')
+  assert.equal(policy.thresholdValue, 99)
+  assert.match(inputs.get('SecretServerReplayMetric')!.filter, /Secret credential replay/)
+  assert.match(inputs.get('SecretServerDecryptFailureMetric')!.filter, /result=decrypt_failed/)
+})

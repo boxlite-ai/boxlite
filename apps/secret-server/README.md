@@ -7,7 +7,8 @@ The internal encryption package protects secret values and routing policy with p
 This Go module contains `internal/encryption`, `internal/server`,
 `internal/attest` ([runner attestation](#runner-attestation)), and a Secret
 Server skeleton with database initialization and a migration command. Write and
-fetch business endpoints and deployment resources are not yet implemented.
+fetch business endpoints are under development. GCP deployment and stage verification are described in
+[the mdeploy runbook](../infra/mdeploy/README.md#gcp-secret-server).
 The existing API encryption service and stored values remain unchanged.
 
 ## Server skeleton

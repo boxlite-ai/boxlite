@@ -35,6 +35,7 @@ import { gcpRegistryCredentialStoreProvider } from './registry-credentials.ts'
 import { gcpRegistryProxyProvider } from './registry-proxy.ts'
 import { gcpRunnerProvider } from './runners.ts'
 import { gcpStorageProvider } from './storage.ts'
+import { deploySecretServer, type SecretServerSettings } from './secret-server.ts'
 
 const onGcp = <T extends { cloud: string }>(value: T, what: string): Extract<T, { cloud: 'gcp' }> => {
   if (value.cloud !== 'gcp') throw new Error(`The GCP stack was handed ${value.cloud} ${what}`)
@@ -83,6 +84,7 @@ export const gcpStackProviders = ({
   otelOpenapiEnabled = false,
   clickStackConsumer = null,
   notificationChannels = [],
+  secretServer = {},
 }: {
   stage: string
   region: string
@@ -115,11 +117,28 @@ export const gcpStackProviders = ({
   /** Who may read the ClickHouse reader password; see `clickstack.ts`. */
   clickStackConsumer?: string | null
   notificationChannels?: string[]
+  secretServer?: SecretServerSettings
 }): StackProviders => {
   const zone = zoneIn(region, declaredZone)
+  const secretsStage = stage === 'dev' || stage === 'stage'
 
   return {
     images: gcpImages({ stage, region, project }),
+    ...(secretsStage && {
+      secretServer: ({ network, database, image }) =>
+        deploySecretServer({
+          project,
+          region,
+          appShort,
+          domain,
+          database,
+          image,
+          settings: secretServer,
+          subnetwork: binding(network).subnetwork,
+          apiAccount: placement(network, 'api').serviceAccount,
+          runnerAccount: placement(network, 'runner').serviceAccount,
+        }),
+    }),
     network: gcpNetworkProvider({ project, region, appShort }),
     storage: gcpStorageProvider({ project, region, appShort }),
     // Cloud Run hosts the API, the collector and the registry proxy; GKE exists
@@ -131,6 +150,7 @@ export const gcpStackProviders = ({
         project,
         region,
         clientAccount: placement(network, 'api').serviceAccount,
+        deploySecretServer: secretsStage,
         dependsOn: network.ready,
       }),
     cache: ({ network }) =>
