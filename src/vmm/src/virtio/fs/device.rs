@@ -131,7 +131,6 @@ impl VirtioDevice for Fs {
 
     fn reset(&mut self) -> Result<(), DeviceError> {
         self.server.reset();
-        self.server.filesystem().unfreeze();
         self.activation = None;
         self.features = 0;
         Ok(())
