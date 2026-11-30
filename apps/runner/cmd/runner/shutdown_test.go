@@ -42,7 +42,18 @@ func TestRunnerDrainsPollOnSIGTERM(t *testing.T) {
 	if err := probe.Close(); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	t.Run("final response", func(t *testing.T) { testRunnerShutdown(t, 2, false) })
+	t.Run("unresponsive API", func(t *testing.T) { testRunnerShutdown(t, 2, true) })
+	t.Run("v1 without a poller", func(t *testing.T) { testRunnerShutdown(t, 1, false) })
+}
+
+func testRunnerShutdown(t *testing.T, apiVersion int, stallPoll bool) {
+	const drainDeadline = 45 * time.Second
+	timeout := 30 * time.Second
+	if stallPoll {
+		timeout += drainDeadline
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 
 	job := api.NewJob("start-1", api.JOBTYPE_START_BOX, api.JOBSTATUS_IN_PROGRESS, "BOX", "missing-box", "2026-01-01T00:00:00Z")
@@ -55,7 +66,15 @@ func TestRunnerDrainsPollOnSIGTERM(t *testing.T) {
 		http.Error(w, "recovery scan unavailable", http.StatusServiceUnavailable)
 	})
 	mux.HandleFunc("GET /jobs/poll", func(w http.ResponseWriter, r *http.Request) {
-		switch polls.Add(1) {
+		poll := polls.Add(1)
+		if stallPoll {
+			if poll == 1 {
+				close(pollPending)
+			}
+			<-r.Context().Done()
+			return
+		}
+		switch poll {
 		case 1:
 			http.Error(w, "retry this poll", http.StatusServiceUnavailable)
 		case 2:
@@ -97,7 +116,7 @@ func TestRunnerDrainsPollOnSIGTERM(t *testing.T) {
 	cmd.Dir = runnerHome
 	cmd.Env = []string{
 		"BOXLITE_TEST_RUNNER_CHILD=1", "BOXLITE_LISTEN_HOST=127.0.0.1",
-		"API_PORT=" + strconv.Itoa(address.Port), "RUNNER_DOMAIN=localhost",
+		"API_PORT=" + strconv.Itoa(address.Port), "API_VERSION=" + strconv.Itoa(apiVersion), "RUNNER_DOMAIN=localhost",
 		"BOXLITE_API_URL=" + controlPlane.URL, "BOXLITE_RUNNER_TOKEN=local-test",
 		"HOME=" + runnerHome, "BOXLITE_HOME_DIR=" + filepath.Join(runnerHome, "boxes"),
 		"BOXLITE_RUNTIME_DIR=" + os.Getenv("BOXLITE_RUNTIME_DIR"), "PATH=" + os.Getenv("PATH"),
@@ -122,36 +141,53 @@ func TestRunnerDrainsPollOnSIGTERM(t *testing.T) {
 		}
 	}()
 
-	select {
-	case status := <-reported:
-		if status != api.JOBSTATUS_FAILED {
-			t.Fatalf("start on missing box reported %s", status)
+	if apiVersion == 2 && !stallPoll {
+		select {
+		case status := <-reported:
+			if status != api.JOBSTATUS_FAILED {
+				t.Fatalf("start on missing box reported %s", status)
+			}
+		case <-exited:
+			t.Fatal("runner exited before reporting the job")
+		case <-ctx.Done():
+			t.Fatal("runner did not report the job")
 		}
-	case <-exited:
-		t.Fatal("runner exited before reporting the job")
-	case <-ctx.Done():
-		t.Fatal("runner did not report the job")
 	}
-	select {
-	case <-pollPending:
-	case <-exited:
-		t.Fatal("runner exited before the final poll")
-	case <-ctx.Done():
-		t.Fatal("runner did not open the final poll")
+	if apiVersion == 2 {
+		select {
+		case <-pollPending:
+		case <-exited:
+			t.Fatal("runner exited before the final poll")
+		case <-ctx.Done():
+			t.Fatal("runner did not open the final poll")
+		}
 	}
 	// The runner stops its listener after closing intake and before joining the poll.
 	waitForListener(t, ctx, address.String(), true)
+	signalTime := time.Now()
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
 	waitForListener(t, ctx, address.String(), false)
-	close(releasePoll)
+	if !stallPoll {
+		close(releasePoll)
+	}
 	<-exited
 	var status *exec.ExitError
 	if !errors.As(exitErr, &status) || status.ExitCode() != 143 {
 		t.Fatalf("runner exit = %v, want 143", exitErr)
 	}
-	if polls.Load() != 3 || !strings.Contains(output.String(), "Final job poll failed during shutdown") {
+	deadlineReached := strings.Contains(output.String(), "Job poller did not drain before the shutdown deadline")
+	switch {
+	case stallPoll:
+		if !deadlineReached || time.Since(signalTime) < drainDeadline || polls.Load() != 1 {
+			t.Fatalf("stalled poll: deadline reached=%t, polls=%d, elapsed=%s", deadlineReached, polls.Load(), time.Since(signalTime))
+		}
+	case apiVersion == 1:
+		if deadlineReached || polls.Load() != 0 {
+			t.Fatalf("v1 shutdown: deadline reached=%t, polls=%d", deadlineReached, polls.Load())
+		}
+	case deadlineReached || polls.Load() != 3 || !strings.Contains(output.String(), "Final job poll failed during shutdown"):
 		t.Fatalf("runner failed to consume its final error before exit (poll count %d)", polls.Load())
 	}
 }
