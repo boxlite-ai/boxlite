@@ -353,6 +353,7 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
     <button
       type="button"
       aria-label="Toggle Management navigation"
+      aria-haspopup={showLabels ? undefined : 'dialog'}
       aria-expanded={showLabels ? managementOpen : managementPopoverOpen}
       aria-controls={showLabels ? 'management-navigation' : 'management-popover'}
       onClick={(event) => {
@@ -697,11 +698,13 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
             <div className={cn('shrink-0', showLabels && 'w-full')}>
               <Popover
                 open={!showLabels && managementPopoverOpen}
-                onOpenChange={(open) => changeNavigationPopover('Management', open)}
+                onOpenChange={(open) => {
+                  if (!showLabels) changeNavigationPopover('Management', open)
+                }}
               >
                 <Tooltip {...navigationTooltipProps('Management')}>
                   <TooltipTrigger asChild>
-                    {showLabels ? managementButton : <PopoverTrigger asChild>{managementButton}</PopoverTrigger>}
+                    <PopoverTrigger asChild>{managementButton}</PopoverTrigger>
                   </TooltipTrigger>
                   {!showLabels && <TooltipContent side="right">Management</TooltipContent>}
                 </Tooltip>

@@ -1282,7 +1282,9 @@ remains independent from the saved layout and current route.
 
 Compact navigation on the CI mock page: [automatic pinning before the fix](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-before.png), then the independent [Boxes](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-boxes.png), [Images](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-images.png), and [Management](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-management.png) popovers. Each popup preserves the CI route, compact reservation, and saved collapsed preference.
 The sidebar regression suite covers compact group disclosure, child navigation,
-persistence, hover preview, and Escape focus restoration.
+modified child clicks, persistence, hover preview, and Escape focus restoration.
+The Management trigger remains mounted across compact and hover-preview layouts
+so Escape restores focus to the same gear after an inline disclosure.
 
 Desktop mock examples: [expanded navigation](../../docs/contributing/investigations/assets/console-navigation/topic02-navigation-dark.png) and [temporary hover preview](../../docs/contributing/investigations/assets/console-navigation/topic02-hover-dark.png). Captured at 1440 × 900 from the navigation topic preview; the accompanying Tab changes are delivered separately.
 

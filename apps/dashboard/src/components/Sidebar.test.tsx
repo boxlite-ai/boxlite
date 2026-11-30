@@ -345,6 +345,19 @@ describe('Sidebar primary navigation', () => {
     expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
   })
 
+  it('returns focus to the compact gear after dismissing its hover preview', () => {
+    preview()
+    const management = document.querySelector<HTMLButtonElement>('[aria-label="Toggle Management navigation"]')!
+    expect(management.hasAttribute('aria-haspopup')).toBe(false)
+    act(() => management.click())
+    act(() => management.focus())
+    act(() => management.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+    expect(document.querySelector<HTMLElement>('aside > div')?.dataset.state).toBe('compact')
+    expect(document.activeElement).toBe(document.querySelector('[aria-label="Toggle Management navigation"]'))
+    expect(management.getAttribute('aria-haspopup')).toBe('dialog')
+    expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
+  })
+
   it('retains focused preview children and returns focus to the logo on Escape', () => {
     const logo = preview()
     const child = document.querySelector<HTMLAnchorElement>('nav a[href="/dashboard/images/registries"]')!
@@ -471,6 +484,33 @@ describe('Sidebar primary navigation', () => {
     } finally {
       read.mockRestore()
       write.mockRestore()
+    }
+  })
+
+  it.each([
+    ['Boxes', '/dashboard/checkpoints'],
+    ['Images', '/dashboard/images/registries'],
+    ['Management', '/dashboard/billing'],
+  ])('preserves native modified child clicks in the %s popover', async (label, destination) => {
+    renderRoute('/dashboard/ci')
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>(`[aria-label="Toggle ${label} navigation"]`)!.click(),
+    )
+    const popup = document.querySelector(`[role="dialog"][aria-label="${label} navigation"]`)!
+    const child = popup.querySelector<HTMLAnchorElement>(`a[href="${destination}"]`)!
+    for (const modifier of [
+      { metaKey: true },
+      { ctrlKey: true },
+      { shiftKey: true },
+      { altKey: true },
+      { button: 1 },
+    ]) {
+      const event = new MouseEvent('click', { bubbles: true, cancelable: true, ...modifier })
+      await act(async () => child.dispatchEvent(event))
+      expect(event.defaultPrevented).toBe(false)
+      expect(document.querySelector(`[role="dialog"][aria-label="${label} navigation"]`)).toBe(popup)
+      expect(document.querySelector('aside a[aria-current="page"]')?.getAttribute('href')).toBe('/dashboard/ci')
+      expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
     }
   })
 
