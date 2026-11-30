@@ -147,7 +147,11 @@ fn fd_path(proc_self_fd: &File, file: &File) -> io::Result<Vec<u8>> {
     if length < 0 {
         return Err(io::Error::last_os_error());
     }
-    path.truncate(length as usize);
+    let length = length as usize;
+    if length >= path.len() {
+        return Err(errno(libc::ENAMETOOLONG));
+    }
+    path.truncate(length);
     Ok(path)
 }
 
