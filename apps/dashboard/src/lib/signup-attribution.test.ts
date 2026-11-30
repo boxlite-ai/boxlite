@@ -10,6 +10,7 @@ beforeEach(() => {
   vi.setSystemTime(new Date('2026-01-02T01:00:00Z'))
 })
 afterEach(() => {
+  vi.restoreAllMocks()
   history.replaceState(null, '', '/')
   vi.useRealTimers()
 })
@@ -51,6 +52,43 @@ it('drops expired evidence, a refused grant, and a candidate bound to a differen
   visit('/?ref=docs')
   expect(takeSignupSource('a', null)).toBeUndefined()
   expect(takeSignupSource('b', true)).toBeUndefined()
+})
+
+it('keeps only the direct browser referrer hostname until saved consent', () => {
+  const referrer = vi.spyOn(document, 'referrer', 'get').mockReturnValue('https://x.com/post/123?click=private')
+  visit('/dashboard/boxes')
+  expect(takeSignupSource('user', null)).toBeUndefined()
+  referrer.mockReturnValue('https://search.example/')
+  visit('/')
+  expect(takeSignupSource('user', true)).toEqual({
+    source: 'x.com',
+    kind: 'referrer',
+    enteredAt: '2026-01-02T01:00:00.000Z',
+  })
+  expect(takeSignupSource('user', true)).toBeUndefined()
+})
+
+it.each([
+  ['/?utm_source=campaign&ref=partner#bl_referrer=search.example', 'campaign', 'utm'],
+  ['/?ref=partner#bl_referrer=search.example', 'partner', 'ref'],
+  ['/#bl_referrer=search.example', 'search.example', 'referrer'],
+  ['/#bl_referrer=app.boxlite.ai', 't.co', 'referrer'],
+])('resolves %s before using the direct browser referrer', (path, source, kind) => {
+  vi.spyOn(document, 'referrer', 'get').mockReturnValue('https://t.co/short')
+  visit(path)
+  expect(takeSignupSource('user', true)).toMatchObject({ source, kind })
+})
+
+it.each([
+  ['/', ''],
+  ['/', 'https://boxlite.ai/'],
+  ['/', 'https://auth.dev.boxlite.ai/login'],
+  ['/', 'chrome-extension://external.example/index'],
+  ['/?code=oidc&state=opaque', 'https://login.example/'],
+])('ignores an ineligible browser referrer on %s from %s', (path, referrer) => {
+  vi.spyOn(document, 'referrer', 'get').mockReturnValue(referrer)
+  visit(path)
+  expect(takeSignupSource('user', true)).toBeUndefined()
 })
 
 it('leaves unrelated app routes intact and excludes URL-shaped or internal sources', () => {

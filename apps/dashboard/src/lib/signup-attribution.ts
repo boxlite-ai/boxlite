@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
+import { hasAuthParams } from 'react-oidc-context'
 import {
   campaignLabel,
   signupSourceLifetimeMs,
@@ -41,6 +42,18 @@ function readEntry(): Entry | undefined {
   return entry
 }
 
+function referrerHostname(forwarded?: string): string | undefined {
+  if (forwarded && validSource(forwarded, 'referrer')) return forwarded
+  if (!document.referrer || hasAuthParams()) return
+  try {
+    const { protocol, hostname } = new URL(document.referrer)
+    if (protocol !== 'https:' && protocol !== 'http:') return
+    if (hostname !== window.location.hostname && validSource(hostname, 'referrer')) return hostname
+  } catch {
+    // An unparseable referrer provides no signup source.
+  }
+}
+
 // Called before auth or the router reads the URL. Keep OAuth parameters and unrelated anchors intact.
 export function captureSignupEntry() {
   const url = new URL(window.location.href)
@@ -52,9 +65,8 @@ export function captureSignupEntry() {
   const utm = label('utm_source')
   const ref = label('ref')
   const fragment = /^#bl_referrer=([a-z0-9.-]+)$/.exec(url.hash)
-  const host = fragment?.[1]
   const kind = utm ? 'utm' : ref ? 'ref' : 'referrer'
-  const source = utm || ref || host
+  const source = utm || ref || referrerHostname(fragment?.[1])
   const medium = label('utm_medium')
   const campaign = label('utm_campaign')
   const content = label('utm_content')
@@ -77,7 +89,7 @@ export function captureSignupEntry() {
   if (url.hash.startsWith('#bl_referrer=')) url.hash = ''
   try {
     if (before !== url.href) window.history.replaceState(window.history.state, '', url)
-    if (readEntry() || !source || !validSource(source, kind)) return
+    if (readEntry() || !source) return
     const value: SignupSource = { source, kind, enteredAt: new Date().toISOString(), medium, campaign, content }
     window.sessionStorage.setItem(key, JSON.stringify({ value }))
     expiryTimer = setTimeout(clearSignupSource, signupSourceLifetimeMs)
