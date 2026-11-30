@@ -168,7 +168,8 @@ async function reachability(api: Api, c: AgentContext, r: Report): Promise<void>
   }
   try {
     const p = await api.probe()
-    if (p.ok) r.ok('reachable', `GET ${p.path} → ${p.status} in ${p.ms} ms`)
+    if (p.reason === 'not_deployed') r.skip('reachable', 'nothing is live yet')
+    else if (p.ok) r.ok('reachable', `GET ${p.path} → ${p.status} in ${p.ms} ms`)
     else if (p.starting)
       r.problem('reachable', {
         severity: 'info',

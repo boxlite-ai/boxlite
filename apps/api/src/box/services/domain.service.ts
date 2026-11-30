@@ -54,6 +54,7 @@ export const RESERVED_PLATFORM_SUBDOMAINS: ReadonlySet<string> = new Set([
 ])
 const SUBDOMAIN_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/
 const LEGACY_PORT_PREFIX = /^\d+-/
+const APP_PREVIEW_LABEL = /^0-preview-([a-z2-7]{16})$/
 
 /** A hostname the organization holds and its target, if any. */
 export type HeldDomain = {
@@ -104,6 +105,32 @@ export class DomainService {
     const appDomain = this.configService.get('domain.appDomain')
     const appHost = this.configService.get('domain.appHost')
     return appDomain && appHost ? { appDomain, appHost } : undefined
+  }
+
+  appPreviewUrl(environmentId: string): string {
+    const platform = this.appDomain()
+    if (!platform) throw new PlatformDomainNotConfiguredError()
+    // Numeric prefixes are reserved against platform claims. Port zero is not a Box tunnel.
+    const hostname = this.fullHostname(`0-preview-${environmentId.slice('env_'.length)}.${platform.appHost}`, 'Preview')
+    return this.urlFor(hostname)
+  }
+
+  async resolveAppPreview(hostname: string): Promise<{ environmentId: string; organizationId: string } | null> {
+    const platform = this.appDomain()
+    if (!platform) return null
+    const suffix = `.${platform.appHost}`
+    if (!hostname.endsWith(suffix)) return null
+    const label = APP_PREVIEW_LABEL.exec(hostname.slice(0, -suffix.length))
+    if (!label) return null
+    const environmentId = `env_${label[1]}`
+    const [match] = await this.dataSource.query(
+      `SELECT a.org_id AS "organizationId" FROM cloud_app.envs e
+       JOIN cloud_app.apps a ON a.id = e.app_id
+       WHERE e.id = $1 AND e.public_url = $2 AND a.deleted_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM domain d WHERE d.hostname = $3)`,
+      [environmentId, this.urlFor(hostname), hostname],
+    )
+    return match ? { environmentId, organizationId: match.organizationId } : null
   }
 
   /**

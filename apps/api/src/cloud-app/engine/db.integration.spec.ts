@@ -414,6 +414,12 @@ describeDatabase('Cloud App management routes with PostgreSQL', () => {
     await context.orchestrator.runQueued(main!.id)
     expect((await store.deployment(main!.id, 1))?.status).toBe('live')
     expect((await store.spec(main!.id))?.runtime.image).toBe('node')
+    expect((await store.envById(main!.id))?.public_url).toBeNull()
+    const spec = await request('/v1/apps/route-app/envs/main/spec')
+    expect(await spec.json()).toMatchObject({ assigned: { app_url: null } })
+    const dev = await request('/v1/apps/route-app/envs/main/dev-env')
+    expect(dev.status).toBe(200)
+    expect((await dev.json()).env).not.toHaveProperty('BOXLITE_APP_URL')
   })
 
   test('a callback received by another context wakes a waiter through persisted status', async () => {
@@ -599,6 +605,21 @@ describeDatabase('Cloud App management routes with PostgreSQL', () => {
     expect((await request('/v1/apps/deleted/retention-ended/restore', 'POST')).status).toBe(409)
   })
 
+  test('creates an App and environment while its organization has no domain slots left', async () => {
+    const origin = jest.spyOn(context.origins, 'envUrl').mockRejectedValue(new DomainCountLimitReachedError(1, 1))
+    try {
+      const created = await request('/v1/apps', 'POST', { name: 'preview-without-domain' })
+      expect(created.status).toBe(201)
+      expect(await created.json()).toMatchObject({ app: { url: null } })
+      const environment = await request('/v1/apps/preview-without-domain/environments', 'POST', { name: 'staging' })
+      expect(environment.status).toBe(201)
+      expect(await environment.json()).toMatchObject({ url: null })
+      expect(origin).not.toHaveBeenCalled()
+    } finally {
+      origin.mockRestore()
+    }
+  })
+
   test('reads App projections at full domain quota without allocating missing URLs', async () => {
     const { createApp } = await import('./services/apps')
     const assigned = await createApp(context, 'domain-assigned', 'test')
@@ -633,7 +654,9 @@ describeDatabase('Cloud App management routes with PostgreSQL', () => {
       const unassignedDetail = await request(`/v1/apps/${unassigned.name}/view`)
       expect(unassignedDetail.status).toBe(200)
       expect(await unassignedDetail.json()).toMatchObject({ url: null, auth: { loginUrl: null } })
-      expect((await request(`/v1/apps/${unassigned.name}/envs/main/probe`)).status).toBe(409)
+      const probe = await request(`/v1/apps/${unassigned.name}/envs/main/probe`)
+      expect(probe.status).toBe(200)
+      expect(await probe.json()).toMatchObject({ reason: 'not_deployed', url: null })
       const environments = await request(`/v1/apps/${assigned.name}/environments`)
       expect(environments.status).toBe(200)
       expect(await environments.json()).toEqual(

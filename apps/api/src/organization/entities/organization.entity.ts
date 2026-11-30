@@ -156,8 +156,7 @@ export class Organization {
   })
   imageCountLimit: number
 
-  // Generated App URLs and requested platform names share this allowance.
-  // A requested name still counts after it is unbound.
+  // Requested platform names count even when they are unbound.
   @Column({
     type: 'int',
     default: 1,

@@ -18,6 +18,7 @@ describe('App proxy credentials', () => {
       name: 'main',
       active_box_id: 'box1',
       box_url: 'https://box.example.test',
+      public_url: 'https://app.example.test',
       live_deployment: 1,
       forward_secret: 'gateway-token',
     } as EnvRow

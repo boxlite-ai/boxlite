@@ -21,8 +21,6 @@ import { CopyIconButton, DIALOG_FRAME, FlatButton, HoverActions, SectionTitle } 
 import { ToolButton } from '../SubNav'
 import { Tag } from '../viz'
 
-// Show the assigned default URL; additional platform domains reuse organization ownership.
-
 export function DomainsTab({ app }: { app: AppDetail }) {
   const openApp = useOpenApp()
   const host = app.url?.replace(/^https?:\/\//, '').replace(/\/$/, '')
@@ -30,7 +28,7 @@ export function DomainsTab({ app }: { app: AppDetail }) {
   return (
     <div className="flex flex-col gap-10">
       <section>
-        <SectionTitle title="BoxLite domain" />
+        <SectionTitle title="App URL" />
         <div className="flex min-h-[48px] items-center gap-3 border-b border-border/60 px-2 font-mono text-body">
           <span className="inline-flex min-w-0 items-center gap-2">
             {app.url && app.activeRelease ? (
@@ -38,7 +36,9 @@ export function DomainsTab({ app }: { app: AppDetail }) {
                 {host}
               </button>
             ) : (
-              <span className="truncate font-semibold text-foreground">{host ?? 'URL unavailable'}</span>
+              <span className="truncate font-semibold text-foreground">
+                {host ?? 'Available after the first deploy'}
+              </span>
             )}
             {app.url && <CopyIconButton text={app.url} title="Copy URL" />}
             {app.url && app.activeRelease && (
@@ -159,7 +159,7 @@ function YourDomains({ app }: { app: AppDetail }) {
   return (
     <section>
       <SectionTitle
-        title="Additional platform domains"
+        title="Bound platform domains"
         right={
           <ToolButton requiresWrite primary={supported} disabled={!supported} onClick={() => setAdding(true)}>
             Bind domain
@@ -176,7 +176,7 @@ function YourDomains({ app }: { app: AppDetail }) {
             . Bringing your own domain is not available.
           </>
         ) : (
-          'Additional platform domains are unavailable on this deployment.'
+          'Domain binding is unavailable on this deployment.'
         )}
       </p>
       {list.length > 0 && (

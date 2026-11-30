@@ -12,17 +12,12 @@ export class CloudAppDomains implements AppDomains {
     private readonly database: DataSource,
   ) {}
 
-  async ensureEnvironment(app: AppRow, env: EnvRow): Promise<string> {
-    if (env.public_url) return env.public_url
-    const held = await this.domains.claim(app.org_id, `app-${env.id.replaceAll('_', '')}`)
-    const bound = await this.domains.bindApp(app.org_id, app.id, env.id, held.hostname)
-    await this.database.query('UPDATE cloud_app.envs SET public_url = $1 WHERE id = $2 AND app_id = $3', [
-      bound.url,
-      env.id,
-      app.id,
-    ])
-    env.public_url = bound.url
-    return bound.url
+  environmentUrl(env: EnvRow): string {
+    return env.public_url ?? this.domains.appPreviewUrl(env.id)
+  }
+
+  resolvePreview(host: string) {
+    return this.domains.resolveAppPreview(host)
   }
 
   async releaseEnvironment(app: AppRow, env: EnvRow): Promise<void> {

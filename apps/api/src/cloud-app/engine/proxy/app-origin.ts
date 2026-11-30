@@ -9,7 +9,7 @@ import { isResponse } from '../http/response'
 import { RETENTION_DAYS } from '../lifecycle'
 import { forward } from './forward'
 import { accessGate, openWithTicket } from './gate'
-import { gatePage, page } from './pages'
+import { gatePage, notDeployedPage, page } from './pages'
 
 /**
  * End-user traffic. Every app env has its own origin (origins.ts) and the app lives at its `/`:
@@ -67,6 +67,7 @@ export async function serveAppOrigin(ctx: Ctx, c: Context, env: EnvRow): Promise
   const headers = new Headers(c.req.raw.headers)
   const gate = await accessGate(ctx, app, env, headers, path)
   if (gate.ok === false) return gate.refusal ?? gatePage(ctx, app, env, gate.access, headers)
+  if (!env.public_url) return notDeployedPage(ctx, app, env, headers)
   if (gate.stripAuthorization) headers.delete('authorization')
 
   const identity = await identityFor(

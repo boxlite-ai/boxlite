@@ -111,11 +111,7 @@ export class CloudAppService implements OnModuleInit {
         origins: {
           apiUrl: settings.publicUrl,
           consoleUrl: () => this.config.get('dashboardUrl') || new URL(settings.publicUrl!).origin,
-          envUrl: async (env) => {
-            const app = await store.appById(env.app_id)
-            if (!app) throw new NotFoundException('App not found')
-            return this.domains.ensureEnvironment(app, env)
-          },
+          envUrl: (env) => this.domains.environmentUrl(env),
         },
         organizationMember: async (org, provider, id) => {
           const rows = await this.database.query(
@@ -191,14 +187,17 @@ export class CloudAppService implements OnModuleInit {
     const expected = this.config.get('proxy.apiKey')
     if (!expected || !token || !safeEqual(expected, token))
       throw new ForbiddenException('Proxy authentication required')
+    const hostname = host?.toLowerCase().split(':')[0]?.replace(/\.$/, '')
     const [row] = await this.database.query(
       'SELECT a.org_id FROM domain d JOIN cloud_app.envs e ON e.id = d.environment_id JOIN cloud_app.apps a ON a.id = e.app_id WHERE d.environment_id = $1 AND d.hostname = $2 AND a.deleted_at IS NULL',
-      [environmentId, host?.toLowerCase().split(':')[0]],
+      [environmentId, hostname],
     )
-    if (!row) throw new NotFoundException('App domain not found')
-    const organization = await this.organizations.findOne(row.org_id)
+    const preview = !row && hostname ? await this.domains.resolvePreview(hostname) : null
+    const organizationId = row?.org_id ?? (preview?.environmentId === environmentId ? preview?.organizationId : null)
+    if (!organizationId) throw new NotFoundException('App domain not found')
+    const organization = await this.organizations.findOne(organizationId)
     this.organizations.assertOrganizationIsNotSuspended(organization)
-    return this.context(row.org_id)
+    return this.context(organizationId)
   }
 
   async ingress(request: Request, environmentId: string, incoming: IncomingMessage): Promise<Response> {

@@ -922,7 +922,7 @@ export interface CliVersion {
 }
 
 export interface Probe {
-  url: string
+  url: string | null
   path: string
   status: number | null
   ok: boolean

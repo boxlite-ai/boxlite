@@ -112,7 +112,7 @@ const RESPONSE_TIMEOUT_MS = 100_000
  * scheduler and the CLI probe, so they wake a sleeping Box the same way a visitor does.
  */
 export async function forward(ctx: Ctx, app: AppRow, env: EnvRow, req: ForwardRequest): Promise<Response> {
-  if (!env.active_box_id || !env.box_url || !env.live_deployment) {
+  if (!env.public_url || !env.active_box_id || !env.box_url || !env.live_deployment) {
     return notDeployedPage(ctx, app, env, req.headers)
   }
   let status = 'unknown'

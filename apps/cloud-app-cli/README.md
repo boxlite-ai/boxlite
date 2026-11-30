@@ -34,6 +34,13 @@ boxlite-app --app shop app export --env staging --spec-version 3
 | Inspect database backups or search rows with column types and total count | `app db view`, `app db rows orders --search cart` |
 | Configure the App's own OAuth client | `app auth provider github --client-id <id> --secret-stdin` |
 
+A new App or environment has no URL until its first healthy deployment. `deploy` then
+prints the stable BoxLite preview URL, and `app view --json` reports it in `url`.
+The preview URL uses none of the organization's platform-domain allowance.
+
+To use a named domain, claim it in the Dashboard's **Domains** page and run
+`boxlite-app app domains add <host>` for the selected App and environment.
+
 In scripts, pass `--yes` to confirm deletion. `app delete --permanent` accepts an App
 already in the recycle bin. `app restore` addresses that App by name.
 

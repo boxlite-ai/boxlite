@@ -6,7 +6,7 @@ export function assignedAppUrl(env: EnvRow): string {
   return env.public_url
 }
 
-/** URLs are assigned by platform Domain services; the engine opens no listeners or tunnels. */
+/** The platform supplies the environment origin for builds and live traffic. */
 export interface Origins {
   readonly apiUrl: string
   consoleUrl(): string

@@ -1,5 +1,5 @@
 /** The deployment queue and runner: one queue per env, cancellation, CP-restart recovery, finishing a deployment as live or failed. */
-import type { Deployment, DeploymentError, EnvRow, LogLine, Step } from './db'
+import type { AppRow, Deployment, DeploymentError, EnvRow, LogLine, Step } from './db'
 import { ACTIVE_STATUSES, now } from './db'
 import type { Ctx } from './ctx'
 import { HttpError, fail } from './errors'
@@ -118,10 +118,11 @@ export class Orchestrator implements JobHost {
     const d = (await store.deployment(envId, number))!
     const env = (await store.envById(envId))!
     const app = (await store.appById(env.app_id))!
-    await this.emit(envId, number, 'done', {
-      status: d.status,
-      deployment: await deploymentView(this.ctx, app, env, d),
-    })
+    await this.emit(envId, number, 'done', await this.doneData(app, env, d))
+  }
+
+  private async doneData(app: AppRow, env: EnvRow, deployment: Deployment) {
+    return { status: deployment.status, deployment: await deploymentView(this.ctx, app, env, deployment) }
   }
 
   // ---- job ---------------------------------------------------------------------
@@ -135,25 +136,27 @@ export class Orchestrator implements JobHost {
     if (!env || !app) return
     this.active.set(envId, { number, release: null, activating: false })
     const job = new Job(this.ctx, this, app, envId, dep, signal)
+    let completion: Awaited<ReturnType<Orchestrator['finishLive']>>
     try {
       await store.updateDeployment(envId, number, {
         status: dep.kind === 'rollback' ? 'starting' : 'building',
         started_at: now(),
       })
       let release: number | null
-      if (!env.public_url) await this.ctx.origins.envUrl(env)
       if (dep.kind === 'deploy') release = await runDeploy(job, this.sv)
       else if (dep.kind === 'apply') release = await runApply(job, this.sv)
       else release = await runRollback(job, this.sv)
-      const url = await this.ctx.resources.appUrl(app.name, env.name)
-      await job.step('live', async () => undefined, { detail: url })
-      await this.finishLive(job, release)
+      await job.step('live', async () => undefined)
+      completion = await this.finishLive(job, release)
     } catch (err) {
       if (signal?.aborted) throw err
       await this.finishFailed(job, err)
+      return
     } finally {
       this.active.delete(envId)
     }
+    this.ctx.bus.publish(depTopic(envId, number), completion)
+    if (completion.data.deployment.url) capturePreview(this.ctx, app.id, envId, number)
   }
 
   async isCancelled(envId: string, number: number): Promise<boolean> {
@@ -173,27 +176,32 @@ export class Orchestrator implements JobHost {
     }
   }
 
-  private async finishLive(job: Job, release: number | null): Promise<void> {
+  private async finishLive(job: Job, release: number | null) {
     job.signal?.throwIfAborted()
     const { store } = this.ctx
     const env = (await store.envById(job.envId))!
+    const url = env.public_url ?? (release === null ? null : await this.ctx.origins.envUrl(env))
     const replaced = job.dep.kind === 'rollback' ? 'rolled_back' : 'superseded'
-    await store.tx(async () => {
+    return store.tx(async () => {
       if (env.live_deployment && env.live_deployment !== job.dep.number) {
         await store.updateDeployment(env.id, env.live_deployment, { status: replaced })
       }
-      await store.updateDeployment(env.id, job.dep.number, {
+      const deployment = await store.updateDeployment(env.id, job.dep.number, {
         status: 'live',
         finished_at: now(),
         live_at: now(),
         release,
         box_id: env.active_box_id,
       })
-      await store.updateEnv(env.id, { live_deployment: job.dep.number, requested_deployment: job.dep.number })
+      await store.updateEnv(env.id, {
+        live_deployment: job.dep.number,
+        requested_deployment: job.dep.number,
+        public_url: url,
+      })
+      const data = await this.doneData(job.app, { ...env, public_url: url }, deployment)
+      const seq = await store.insertEvent(env.id, job.dep.number, 'done', data)
+      return { seq, event: 'done', data }
     })
-    await job.log(`deployment #${job.dep.number} is live at ${await this.ctx.resources.appUrl(job.app.name, env.name)}`)
-    await this.emitDone(env.id, job.dep.number)
-    capturePreview(this.ctx, job.app.id, env.id, job.dep.number)
   }
 
   private async finishFailed(job: Job, err: unknown): Promise<void> {

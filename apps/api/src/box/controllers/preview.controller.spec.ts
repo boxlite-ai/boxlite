@@ -70,7 +70,7 @@ describe('PreviewController public tunnel check', () => {
     null as never,
     null as never,
     null as never,
-    { resolve, resolveAppEnvironment } as never,
+    { resolve, resolveAppEnvironment, resolveAppPreview: async () => null } as never,
   )
 
   beforeEach(() => {

@@ -204,7 +204,7 @@ and permanent deletion of the entire App require `delete:apps`.
 
 | Method | Path | Behavior |
 | --- | --- | --- |
-| `GET`, `POST` | `/v1/{organizationId}/apps` | List or create Apps in the selected organization. Creation returns the App and an initialization prompt without credentials. |
+| `GET`, `POST` | `/v1/{organizationId}/apps` | List or create Apps in the selected organization. Creation returns an App with `url: null` and an initialization prompt. |
 | `GET` | `/v1/{organizationId}/apps/{app}/view` | Dashboard projection, including environments, deployment, services, data and configuration. |
 | `DELETE` | `/v1/{organizationId}/apps/{app}` | Soft-delete the App and start its seven-day retention period. |
 | `GET` | `/v1/{organizationId}/apps/deleted` | List retained Apps and their purge dates. |
@@ -216,11 +216,12 @@ and permanent deletion of the entire App require `delete:apps`.
 | `POST`, `PUT` | `/v1/{organizationId}/apps/{app}/uploads/...` | Upload a source manifest and missing source objects to platform object storage. |
 | `POST` | `/v1/{organizationId}/apps/{app}/envs/{env}/plan` | Compare desired manifest with current environment. |
 | `POST` | `/v1/{organizationId}/apps/{app}/envs/{env}/deployments` | Queue `deploy`, `apply` or `rollback` in PostgreSQL for the App worker. |
+| `POST` | `/v1/{organizationId}/apps/{app}/envs/{env}/domains` | Bind a platform hostname already held by the organization. |
 | `GET` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes` | List the environment's volume declarations. |
 | `GET`, `PUT`, `DELETE` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes/{name}/files` | List or stream a mounted path with `read:apps`. Upload and delete require `write:apps`. |
 | `GET` / WebSocket | `/v1/{organizationId}/apps/{app}/envs/{env}/db/connect` | PostgreSQL proxy; read-only unless `write=1` and the principal holds write permission. |
 | `GET` | `/v1/{organizationId}/cli/version` | Version and download URL of the packaged CLI. |
-| HTTP / WebSocket | `/internal/apps/ingress/{environmentId}/...` | Proxy-authenticated App ingress. Validates the hostname binding, then applies App access and end-user authentication. |
+| HTTP / WebSocket | `/internal/apps/ingress/{environmentId}/...` | Proxy-authenticated App ingress. Validates the preview or bound hostname, then applies App access and end-user authentication. |
 | HTTP | `/internal/apps/sv/v1/...` | Environment-token-authenticated Supervisor callbacks and release data. |
 | HTTP | `/internal/apps/auth/...` | Organization-aware App OAuth flow; independent of the dashboard's OIDC session. |
 | `GET` | `/internal/apps/artifacts/{version}/{file}` | Public CLI, Agent instructions and Supervisor binaries bundled with the API image. |
@@ -229,12 +230,14 @@ An early purge closes the restore window before resource cleanup starts. If clea
 fails partway through, retry the same request or let the App worker retry on its
 next maintenance pass. The App name stays reserved until cleanup succeeds.
 
-Environment domains are platform Domain resources. Both the default hostname and aliases resolve
-to an environment, which routes through the API to a private Box tunnel. The Dashboard App list,
-App detail and environment list read the assigned default URL. For an environment without a
-default domain, `url` and its sign-in link (`auth.loginUrl` in App detail) are `null`.
-Box creation and volume
-allocation use the platform services and organization limits. App metadata, deployment state,
+App and environment creation leave the organization's platform-domain allowance available.
+The first healthy release publishes a stable BoxLite preview URL outside that allowance.
+Before then, the App, environment, and deployment views return `url: null`.
+
+The App gateway uses the preview hostname or a manually bound domain to route requests to the
+environment's private Box tunnel. A manually bound domain serves the same release as the preview URL.
+
+Box creation and volume allocation use the platform services and organization limits. App metadata, deployment state,
 logs and callback status live in the platform PostgreSQL schema `cloud_app`; source content lives
 in the configured GCS/S3 bucket. Neon remains the application database provider, through its official API.
 

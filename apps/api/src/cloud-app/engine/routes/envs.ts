@@ -53,7 +53,6 @@ export function envRoutes(ctx: Ctx) {
       }
     }
     const env = (await store.envById(id))!
-    await ctx.origins.envUrl(env)
     return c.json(await envSummary(ctx, app, env), 201)
   })
 
@@ -97,7 +96,7 @@ export function envRoutes(ctx: Ctx) {
         v ? `no spec version ${v}` : 'no spec yet',
         'run `boxlite-app apply --yes` or `boxlite-app deploy` first',
       )
-    return c.json(spec)
+    return c.json(env.public_url ? spec : { ...spec, assigned: { ...spec.assigned, app_url: null } })
   })
 
   return r

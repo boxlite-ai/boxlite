@@ -96,8 +96,8 @@ request that Box calls `GET /api/version` on the `backend` environment through t
 1. Run `make -C apps/infra-local up`. Select your organization at `http://localhost:3000`.
    Use a local system administrator to `PUT`
    `/api/admin/organizations/{organizationId}/app-hosting-permissions` with
-   `{"appHostingPermissions":["read:apps","write:apps"]}`. The example needs three
-   platform domain slots for two default domains and one API alias.
+   `{"appHostingPermissions":["read:apps","write:apps"]}`. The example uses one
+   platform domain slot for the API alias.
 2. In the Dashboard, create the `local-hello` App and an organization key with
    `read:apps` and `write:apps`. Export that key as `BOXLITE_API_KEY` and set
    `BOXLITE_API_URL=http://localhost:3001/api/v1/<organization-id>`.
@@ -121,6 +121,10 @@ request that Box calls `GET /api/version` on the `backend` environment through t
    Open the `main` URL on the Apps page to see **Version: v3**. In the frontend manifest,
    `BACKEND_URL` selects the API domain and `LOCAL_PROXY_HOST=host.boxlite.internal`
    directs the Box's connection to the local proxy while preserving the API hostname for routing.
+
+Creating an App or environment does not reserve a platform domain. Its first healthy deployment
+publishes a stable BoxLite preview URL in the Dashboard and CLI, outside the organization's domain
+allowance. To use a named domain, claim it in Domains and bind it explicitly to the environment.
 
 ### Stack commands
 

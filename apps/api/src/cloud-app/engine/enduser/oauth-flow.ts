@@ -75,7 +75,7 @@ async function start(ctx: Ctx, req: Request): Promise<Response> {
   if (q.get('organization') !== ctx.store.organizationId) return htmlPage('Not found', '<h1>Not found</h1>', 404)
   const app = await ctx.store.appByName(q.get('app') ?? '')
   const env = app ? await ctx.store.envByName(app.id, q.get('env') || 'main') : undefined
-  if (!app || !env) return htmlPage('Not found', '<h1>There is no site here</h1>', 404)
+  if (!app || !env?.public_url) return htmlPage('Not found', '<h1>There is no site here</h1>', 404)
   const auth = (await ctx.resources.currentSpec(env))?.auth
   const providerName = q.get('provider') ?? ''
   const provider = OAUTH_PROVIDERS[providerName]
@@ -141,10 +141,10 @@ async function callback(ctx: Ctx, providerName: string, req: Request): Promise<R
   if (st.organization !== ctx.store.organizationId) return htmlPage('Not found', '<h1>Not found</h1>', 404)
   const app = await ctx.store.appByName(st.app)
   const env = app ? await ctx.store.envByName(app.id, st.env) : undefined
-  if (!app || !env) return htmlPage('Not found', '<h1>This site no longer exists</h1>', 404)
+  if (!app || !env?.public_url) return htmlPage('Not found', '<h1>This site is not available</h1>', 404)
   // Back to the custom domain the sign-in began on, if it is still a verified domain of this env.
   const custom = st.host ? await verifiedDomainOf(ctx, env, st.host) : null
-  const appUrl = custom ? `https://${custom}` : await ctx.resources.appUrl(app.name, env.name)
+  const appUrl = custom ? `https://${custom}` : env.public_url
   const retry = `<p><a href="${escapeHtml(`${appUrl}/.boxlite/auth/login?next=${encodeURIComponent(st.next)}`)}">Try again</a></p>`
   const headers = new Headers({ 'cache-control': 'no-store' })
   const verifierName = verifierCookieName(env.id)

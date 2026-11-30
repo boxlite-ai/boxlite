@@ -1,5 +1,4 @@
 import { Hono } from 'hono'
-import { assignedAppUrl } from '../origins'
 import { z } from 'zod'
 import type { SQLInputValue } from '../db'
 import { buildAgentContext, schedulesOf, variablesOf } from '../agent-context'
@@ -132,8 +131,10 @@ export function mountCliExtras(app: Hono, ctx: Ctx): void {
     const spec = await ctx.resources.currentSpec(env)
     const exposed = spec?.services.find((s) => s.port !== undefined || s.static !== undefined)
     const path = c.req.query('path') || (exposed?.command ? (exposed.health ?? '/') : '/')
-    const url = `${assignedAppUrl(env).replace(/\/+$/, '')}${path.startsWith('/') ? path : `/${path}`}`
-    if (!env.live_deployment || !env.active_box_id)
+    const url = env.public_url
+      ? `${env.public_url.replace(/\/+$/, '')}${path.startsWith('/') ? path : `/${path}`}`
+      : null
+    if (!url || !env.live_deployment || !env.active_box_id)
       return c.json({
         url,
         path,

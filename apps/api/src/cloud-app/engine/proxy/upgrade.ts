@@ -28,7 +28,7 @@ export async function handleUpgrade(
   const env = await ctx.store.envById(envId)
   if (!env) return reject(404, 'Not Found')
   const app = await ctx.store.appById(env.app_id)
-  if (!app || app.deleted_at || !env.box_url) return reject(404, 'Not Found')
+  if (!app || app.deleted_at || !env.public_url || !env.live_deployment || !env.box_url) return reject(404, 'Not Found')
   const url = new URL(req.url ?? '/', 'http://app.local')
   const incoming = new Headers(
     Object.entries(req.headers).flatMap(([k, v]): [string, string][] =>

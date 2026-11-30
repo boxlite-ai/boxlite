@@ -17,7 +17,7 @@ import { handleUpgrade } from './upgrade'
 
 type Key = Pick<ApiKey, 'organizationId' | 'userId' | 'permissions' | 'expiresAt'>
 
-function gateway() {
+function gateway(published = true) {
   const keys = new Map<string, Key>()
   const enabled = [Permission.READ_APPS]
   const credentials = new CloudAppCredentials(
@@ -42,12 +42,14 @@ function gateway() {
         name: 'main',
         active_box_id: `box_${app.name}`,
         box_url: 'https://box.example.test',
+        public_url: published ? `https://${app.name}.apps.example.test` : null,
         live_deployment: 1,
         forward_secret: 'test-forwarding-secret',
       }) as EnvRow,
   )
   const ctx = {
     credentials,
+    origins: { consoleUrl: () => 'https://console.example.test' },
     store: {
       appById: async (id: string) => apps.find((app) => app.id === id),
       envById: async (id: string) => envs.find((env) => env.id === id),
@@ -81,6 +83,13 @@ function gateway() {
 
 describe('Organization API keys at the App gateway', () => {
   afterEach(() => jest.restoreAllMocks())
+
+  it('shows the not-deployed response before App sign-in on an early-bound domain', async () => {
+    const app = gateway(false)
+    const response = await app.request('docs', app.key(), '/.boxlite/auth/login')
+    expect(response.status).toBe(503)
+    expect(await response.json()).toMatchObject({ error: { code: 'not_deployed' } })
+  })
 
   it('denies the same organization key after the organization disables reading', async () => {
     const app = gateway()

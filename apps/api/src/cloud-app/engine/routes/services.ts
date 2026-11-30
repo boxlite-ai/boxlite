@@ -1,6 +1,5 @@
 import { Hono } from 'hono'
 import { requireAppScope } from '../platform-principal'
-import { assignedAppUrl } from '../origins'
 import { dbCoordinates } from '../services/db'
 import type { Vars } from '../auth'
 import type { Ctx } from '../ctx'
@@ -79,7 +78,6 @@ export function serviceRoutes(ctx: Ctx) {
     requireAppScope('write:apps')
     const app = c.get('app')
     let env = await envOf(ctx, c)
-    assignedAppUrl(env)
     const spec = await ctx.store.spec(env.id)
     if (spec?.database && !env.db_url) {
       await ctx.resources.ensureDatabase(app.id, env.id)
@@ -88,6 +86,7 @@ export function serviceRoutes(ctx: Ctx) {
     // No database password leaves the CP: `boxlite-app app dev` points DATABASE_URL at its local
     // `db proxy` (owner login, through an organization API key) only needs the database name here.
     const { DATABASE_URL: _password, ...vars } = await ctx.resources.runtimeEnv(app, env, spec)
+    if (!env.public_url) delete vars.BOXLITE_APP_URL
     return c.json({ env: vars, database: env.db_url ? { name: dbCoordinates(env.db_url).database } : null })
   })
 

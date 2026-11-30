@@ -142,6 +142,10 @@ export class PreviewController {
         environmentId: await this.domainService.resolveAppEnvironment(target.app, target.environment),
       }
     }
+    if (!target) {
+      const preview = await this.domainService.resolveAppPreview(hostname)
+      if (preview) return { type: 'app', environmentId: preview.environmentId }
+    }
     if (
       !target ||
       target.type !== 'box' ||

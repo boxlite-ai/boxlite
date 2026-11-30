@@ -151,8 +151,16 @@ describeWithDatabase('Cloud App platform domains (real PostgreSQL)', () => {
     )
   }
 
-  it('allocates one stable default hostname through the platform quota and persists its App environment target', async () => {
-    const url = await adapter.ensureEnvironment(app, env)
+  async function bindLegacyOrigin(environment: EnvRow): Promise<string> {
+    const held = await domains.claim(app.org_id, `app-${environment.id.replaceAll('_', '')}`)
+    const bound = await domains.bindApp(app.org_id, app.id, environment.id, held.hostname)
+    await database.query('UPDATE cloud_app.envs SET public_url = $1 WHERE id = $2', [bound.url, environment.id])
+    environment.public_url = bound.url
+    return bound.url
+  }
+
+  it('preserves an already assigned platform hostname and its quota', async () => {
+    const url = await bindLegacyOrigin(env)
     expect(url).toBe(`https://app-envamain.${suffix}`)
     const [stored] = await database.query('SELECT public_url FROM cloud_app.envs WHERE id = $1', [env.id])
     expect(stored.public_url).toBe(url)
@@ -165,13 +173,13 @@ describeWithDatabase('Cloud App platform domains (real PostgreSQL)', () => {
       type: 'app',
       environmentId: env.id,
     })
-    await expect(adapter.ensureEnvironment(app, { ...env })).resolves.toBe(url)
+    expect(adapter.environmentUrl(env)).toBe(url)
     expect((await domains.listHeld(ORG)).used).toBe(1)
     await expect(adapter.list(app, env)).resolves.toEqual([])
   })
 
   it('binds an owned platform alias immediately and keeps ownership when it is removed', async () => {
-    await adapter.ensureEnvironment(app, env)
+    await bindLegacyOrigin(env)
     const held = await domains.claim(ORG, 'friendly')
     await expect(adapter.add(app, env, held.hostname, 'user')).resolves.toMatchObject({
       host: held.hostname,
@@ -257,24 +265,34 @@ describeWithDatabase('Cloud App platform domains (real PostgreSQL)', () => {
     await expect(domains.resolve(held.hostname)).resolves.toMatchObject({ type: 'app', environment: 'env_a_stage' })
   })
 
-  it('serializes default hostname admission against the existing organization domain limit', async () => {
+  it('routes a published preview without consuming a domain slot', async () => {
     await source.query(`UPDATE "${schema}".organization SET domain_count_limit = 1 WHERE id = $1`, [ORG])
-    const [staging] = await database.query('SELECT * FROM cloud_app.envs WHERE id = $1', ['env_a_stage'])
-    const results = await Promise.allSettled([
-      adapter.ensureEnvironment(app, env),
-      adapter.ensureEnvironment(app, staging),
-    ])
-    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1)
-    expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1)
+    const held = await domains.claim(ORG, 'friendly')
+    const [draft] = await database.query(
+      "INSERT INTO cloud_app.envs (id, app_id, name) VALUES ($1, $2, 'preview') RETURNING *",
+      ['env_abcdefghijklmnop', app.id],
+    )
+    const url = adapter.environmentUrl(draft)
+    const host = new URL(url).hostname
+    await expect(preview().resolveDomain(host)).rejects.toMatchObject({ status: 404 })
+    await expect(domains.claim(ORG, host.split('.')[0]!)).rejects.toMatchObject({ status: 400 })
+    await database.query('UPDATE cloud_app.envs SET public_url = $1 WHERE id = $2', [url, draft.id])
+    await expect(preview().resolveDomain(host)).resolves.toEqual({ type: 'app', environmentId: draft.id })
+    await expect(adapter.resolvePreview(host)).resolves.toEqual({ environmentId: draft.id, organizationId: ORG })
+    await expect(adapter.resolvePreview(`0-preview-abcdefghijklmnop.other.example.test`)).resolves.toBeNull()
+    await expect(domains.resolve(host)).resolves.toBeNull()
+    await expect(adapter.list(app, draft)).resolves.toEqual([])
+    await adapter.add(app, draft, held.hostname, 'user')
+    await expect(preview().resolveDomain(held.hostname)).resolves.toEqual({ type: 'app', environmentId: draft.id })
     expect((await domains.listHeld(ORG)).used).toBe(1)
-    const exposed = await database.query('SELECT id FROM cloud_app.envs WHERE public_url IS NOT NULL')
-    expect(exposed).toHaveLength(1)
+    await database.query('UPDATE cloud_app.apps SET deleted_at = now() WHERE id = $1', [app.id])
+    await expect(preview().resolveDomain(host)).rejects.toMatchObject({ status: 404 })
   })
 
   it('releases only an environment’s generated default name and retains aliases as unbound organization names', async () => {
-    await adapter.ensureEnvironment(app, env)
+    await bindLegacyOrigin(env)
     const [staging] = await database.query('SELECT * FROM cloud_app.envs WHERE id = $1', ['env_a_stage'])
-    const stageUrl = await adapter.ensureEnvironment(app, staging)
+    const stageUrl = await bindLegacyOrigin(staging)
     const alias = await domains.claim(ORG, 'stage-alias')
     await adapter.add(app, staging, alias.hostname, 'user')
     await adapter.releaseEnvironment(app, staging)
@@ -289,7 +307,7 @@ describeWithDatabase('Cloud App platform domains (real PostgreSQL)', () => {
   })
 
   it('refuses BYOD and removal of the default URL and stops routing a deleted App', async () => {
-    const url = await adapter.ensureEnvironment(app, env)
+    const url = await bindLegacyOrigin(env)
     await expect(adapter.add(app, env, 'customer.example.net', 'user')).rejects.toMatchObject({ status: 400 })
     await expect(adapter.remove(app, env, new URL(url).hostname, 'user')).rejects.toMatchObject({ status: 400 })
     await expect(domains.unbind(ORG, new URL(url).hostname)).rejects.toMatchObject({
