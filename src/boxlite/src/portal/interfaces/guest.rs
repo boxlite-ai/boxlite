@@ -1,6 +1,7 @@
 //! Guest service interface.
 
 use super::container::{ContainerInterface, map_container_init_status};
+use boxlite_shared::generated::GuestIpv6Check;
 use boxlite_shared::{
     BlockDeviceSource, BoxliteError, BoxliteResult, Filesystem, GuestBootstrapRequest,
     GuestBootstrapResponse, GuestClient, GuestInitRequest, NetworkInit, PingRequest,
@@ -37,10 +38,19 @@ impl GuestInterface {
     /// Sets up volumes (virtiofs + block devices) and network.
     pub async fn init(&mut self, request: GuestInitRequest) -> BoxliteResult<()> {
         tracing::debug!("Sending GuestInit request");
+        let expected_ipv6 = request
+            .network
+            .as_ref()
+            .and_then(|network| network.ipv6.clone());
         let response = self.client.init(request).await?.into_inner();
 
         match response.result {
-            Some(guest_init_response::Result::Success(_)) => {
+            Some(guest_init_response::Result::Success(confirmation)) => {
+                if confirmation.ipv6 != expected_ipv6 {
+                    return Err(BoxliteError::Network(
+                        "Guest did not confirm the IPv6 launch plan".into(),
+                    ));
+                }
                 tracing::debug!("Guest initialized");
                 Ok(())
             }
@@ -101,6 +111,16 @@ impl GuestInterface {
             return Err(BoxliteError::Internal(response.error));
         }
         Ok(response.started)
+    }
+
+    pub(crate) async fn confirm_ipv6(&mut self, expected: GuestIpv6Check) -> BoxliteResult<()> {
+        let response = self.client.check_ipv6(expected.clone()).await?.into_inner();
+        if response != expected {
+            return Err(BoxliteError::Network(
+                "Guest did not confirm the IPv6 readiness epoch".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Ping the guest (health check).
@@ -250,6 +270,7 @@ impl From<GuestInitConfig> for GuestInitRequest {
                 interface: n.interface,
                 ip: n.ip,
                 gateway: n.gateway,
+                ipv6: n.ipv6,
             }),
         }
     }
@@ -476,4 +497,5 @@ pub struct NetworkInitConfig {
     pub ip: Option<String>,
     /// Gateway address (e.g., "192.168.127.1")
     pub gateway: Option<String>,
+    pub(crate) ipv6: Option<GuestIpv6Check>,
 }

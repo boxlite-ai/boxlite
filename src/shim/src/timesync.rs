@@ -221,6 +221,13 @@ mod tests {
             Err(tonic::Status::unimplemented("test fake"))
         }
 
+        async fn check_ipv6(
+            &self,
+            _: tonic::Request<boxlite_shared::GuestIpv6Check>,
+        ) -> Result<tonic::Response<boxlite_shared::GuestIpv6Check>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test fake"))
+        }
+
         async fn shutdown(
             &self,
             _: tonic::Request<boxlite_shared::ShutdownRequest>,

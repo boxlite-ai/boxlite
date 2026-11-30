@@ -45,6 +45,8 @@ pub use instance::GvproxyInstance;
 #[cfg(feature = "gvproxy")]
 pub use logging::init_logging;
 pub use platform::CloudScope;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use platform::tests::start_peer as start_cloud_scope_test_peer;
 pub use services::GvproxyBackend;
 pub use stats::{NetworkStats, TcpStats};
 

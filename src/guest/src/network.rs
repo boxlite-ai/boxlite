@@ -8,6 +8,9 @@ use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 
+mod ipv6;
+pub(crate) use ipv6::confirm_ipv6;
+
 /// Localhost is required even when Guest.Init has no external network config.
 pub(crate) async fn configure_loopback() -> BoxliteResult<()> {
     let fd = ipv4_socket()?;

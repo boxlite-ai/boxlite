@@ -12,7 +12,7 @@ use crate::util::ProcessIdentity;
 const PEER_SOCKET: &str = "BOXLITE_TEST_CLOUD_SCOPE_SOCKET";
 const PEER_SCOPE: &str = "BOXLITE_TEST_CLOUD_SCOPE_RESPONSE";
 
-struct Peer(Child);
+pub(crate) struct Peer(pub(crate) Child);
 
 impl Drop for Peer {
     fn drop(&mut self) {
@@ -21,7 +21,7 @@ impl Drop for Peer {
     }
 }
 
-fn start_peer(data_socket: &Path, scope: &CloudScope) -> Peer {
+pub(crate) fn start_peer(data_socket: &Path, scope: &CloudScope) -> Peer {
     let control = super::super::control_socket_path(data_socket);
     let (_, module) = module_path!().split_once("::").unwrap();
     let test_name = format!("{module}::cloud_scope_control_peer");
@@ -92,11 +92,11 @@ async fn cloud_scope_adoption_checks_the_real_unix_peer_and_cgroup() {
     let launcher = ProcessIdentity::Verified(live.0.id());
 
     scope
-        .verify_existing(&id, &live_socket, launcher)
+        .verify_existing(&id, &live_socket, launcher, None)
         .await
         .unwrap();
     let error = scope
-        .verify_existing(&id, &other_socket, launcher)
+        .verify_existing(&id, &other_socket, launcher, None)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("outside its cgroup"), "{error}");
@@ -104,7 +104,7 @@ async fn cloud_scope_adoption_checks_the_real_unix_peer_and_cgroup() {
     let mut changed = scope.clone();
     changed.stage = "stage".into();
     let error = changed
-        .verify_existing(&id, &live_socket, launcher)
+        .verify_existing(&id, &live_socket, launcher, None)
         .await
         .unwrap_err();
     assert!(

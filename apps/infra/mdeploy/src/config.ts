@@ -45,7 +45,9 @@ export class DeployConfigError extends Error {
 }
 
 /** The runner settings a config file decides. The fleet and the binary do not. */
-export type RunnerSettings = Pick<RunnerRequest, 'size' | 'rootDiskGb' | 'dataDiskGb' | 'machineTypes'>
+export type RunnerSettings = Pick<RunnerRequest, 'size' | 'rootDiskGb' | 'dataDiskGb' | 'machineTypes'> & {
+  externalIpv6?: boolean
+}
 
 export type DeployConfig = {
   /** The stage file the block was read out of. */
@@ -250,7 +252,7 @@ const parseClickHouse = (
 
 const parseRunners = (raw: unknown, where: string, { partial }: { partial: boolean }): Partial<RunnerSettings> => {
   const block = assertObject(raw, where)
-  assertKeys(block, ['size', 'rootDiskGb', 'dataDiskGb', 'machineTypes'], where, { partial: true })
+  assertKeys(block, ['size', 'rootDiskGb', 'dataDiskGb', 'machineTypes', 'externalIpv6'], where, { partial: true })
   const missing = ['size', 'rootDiskGb'].filter((key) => !(key in block))
   if (!partial && missing.length) throw new DeployConfigError(`${where} must set ${missing.join(', ')}`)
   const parsed: Partial<RunnerSettings> = {}
@@ -266,6 +268,7 @@ const parseRunners = (raw: unknown, where: string, { partial }: { partial: boole
       if (size in types) parsed.machineTypes[size] = assertPattern(types[size], /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/, `${path}.${size}`)
     }
   }
+  if ('externalIpv6' in block) parsed.externalIpv6 = assertBoolean(block.externalIpv6, `${where}.externalIpv6`)
   return parsed
 }
 

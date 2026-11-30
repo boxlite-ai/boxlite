@@ -71,6 +71,12 @@ impl Guest for ResizeGuest {
     ) -> Result<Response<GuestInitResponse>, Status> {
         Err(Status::unimplemented("fixture is already initialized"))
     }
+    async fn check_ipv6(
+        &self,
+        _: Request<boxlite_shared::GuestIpv6Check>,
+    ) -> Result<Response<boxlite_shared::GuestIpv6Check>, Status> {
+        Err(Status::unimplemented("fixture has no IPv6 link"))
+    }
     async fn ping(&self, _: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
         Ok(Response::new(PingResponse {
             version: "0.13.1".into(),

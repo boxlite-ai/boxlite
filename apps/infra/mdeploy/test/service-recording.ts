@@ -27,6 +27,7 @@ export const recordServices = (app: string, stage: string, build: () => void) =>
         if (kind === 'gcp.compute.Subnetwork') {
           fields.ipCidrRange = output(args.ipCidrRange)
           fields.secondaryIpRanges = output(args.secondaryIpRanges ?? [])
+          fields.externalIpv6Prefix = output(args.ipv6AccessType === 'EXTERNAL' ? '2600:1900:4000::/64' : '')
         }
         if (kind === 'gcp.compute.GlobalAddress') {
           fields.address = output('10.40.0.0')

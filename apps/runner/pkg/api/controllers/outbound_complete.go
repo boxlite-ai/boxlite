@@ -78,7 +78,11 @@ func (h CompleteOutboundHandlers) PrepareCreate(ctx *gin.Context) {
 	if err != nil {
 		var sdkErr *sdk.Error
 		if errors.As(err, &sdkErr) && sdkErr.Code == sdk.ErrUnsupported {
-			respondError(ctx, http.StatusNotImplemented, "backend lacks required outbound capabilities", "UnsupportedError", "unsupported")
+			message := "backend lacks required outbound capabilities"
+			if sdkErr.Message == "unsupported: native IPv6 outbound rules are unavailable" {
+				message = "backend lacks native IPv6 outbound support"
+			}
+			respondError(ctx, http.StatusNotImplemented, message, "UnsupportedError", "unsupported")
 			return
 		}
 		respondCopyError(ctx, err)
