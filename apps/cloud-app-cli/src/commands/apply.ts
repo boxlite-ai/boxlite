@@ -7,7 +7,7 @@ import { failureHints } from './deploy.js'
 import { pad } from '../output.js'
 import { runPlan } from './plan.js'
 
-async function apply(ctx: Ctx, opts: { force?: boolean; message?: string }): Promise<void> {
+async function apply(ctx: Ctx, opts: { force?: boolean; message?: string; idempotencyKey?: string }): Promise<void> {
   const { checked, plan } = await runPlan(ctx, opts.force === true)
   const changes = plan.changes ?? []
   const applicable = changes.filter((c) => c.kind !== 'online_only')
@@ -28,20 +28,23 @@ async function apply(ctx: Ctx, opts: { force?: boolean; message?: string }): Pro
   }
 
   const api = await ctx.appApi()
-  const deployment = await api.createDeployment({
-    kind: 'apply',
-    // The deployment list shows this text, so an apply always says what it changes.
-    message:
-      opts.message ??
-      `Apply ${applicable
-        .map((c) => c.path.split('.')[0])
-        .filter((v, i, a) => a.indexOf(v) === i)
-        .join(', ')}`,
-    manifest: checked.manifest,
-    migrations: checked.migrations,
-    base_version: ctx.baseVersion,
-    ...(opts.force ? { force: true } : {}),
-  })
+  const deployment = await api.createDeployment(
+    {
+      kind: 'apply',
+      // The deployment list shows this text, so an apply always says what it changes.
+      message:
+        opts.message ??
+        `Apply ${applicable
+          .map((c) => c.path.split('.')[0])
+          .filter((v, i, a) => a.indexOf(v) === i)
+          .join(', ')}`,
+      manifest: checked.manifest,
+      migrations: checked.migrations,
+      base_version: ctx.baseVersion,
+      ...(opts.force ? { force: true } : {}),
+    },
+    opts.idempotencyKey,
+  )
 
   const { signal, dispose } = abortOnSigint()
   let result
@@ -102,7 +105,10 @@ export function registerApply(program: Command, make: MakeCtx): void {
         'apply even when the local base version is behind the environment: overwrites changes made online; only when the user asks',
       )
       .option('-m, --message <text>', 'description shown in the deployment list')
-      .action(async (opts: { force?: boolean; message?: string }, cmd: Command) => apply(await make(cmd), opts)),
+      .option('--idempotency-key <key>', 'reuse a deployment request key')
+      .action(async (opts: { force?: boolean; message?: string; idempotencyKey?: string }, cmd: Command) =>
+        apply(await make(cmd), opts),
+      ),
     {
       json: 'Deployment (kind "apply", status "live" = applied) & { applied: true, serving: boolean | null (false until a deploy has shipped code; null when it could not be checked) }; nothing to do: { applied: false, changes: [] }',
       exits: [2, 3, 6, 7, 8, 9, 10],

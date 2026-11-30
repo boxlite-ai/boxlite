@@ -1,4 +1,4 @@
-import { exposedService, formatBytes } from '@boxlite-ai/cloud-app-shared'
+import { exposedService, formatBytes, MicrocloudError } from '@boxlite-ai/cloud-app-shared'
 import type { Command } from 'commander'
 import type { Api, Deployment, LogEvent, StepEvent } from '../api.js'
 import type { MakeCtx } from '../cli.js'
@@ -14,7 +14,7 @@ import {
 import { describe } from '../meta.js'
 import { stepLabel, stepLine } from '../output.js'
 import { uploadSnapshot } from '../upload.js'
-import { requireCheck, type CheckedProject, codeDiff } from './common.js'
+import { requireCheck, type CheckedProject, codeDiff, parseInteger } from './common.js'
 import { runPlan } from './plan.js'
 
 /** Human detail for a step when the event carries none; derived from the local manifest. */
@@ -148,32 +148,51 @@ async function dryRun(ctx: Ctx, opts: { force?: boolean }): Promise<void> {
   ctx.out.next('`boxlite-app deploy -m "<what changed>"`')
 }
 
-async function deploy(
-  ctx: Ctx,
-  opts: { message?: string; detach?: boolean; force?: boolean; dryRun?: boolean; verbose?: boolean },
-): Promise<void> {
-  if (opts.dryRun) return dryRun(ctx, opts)
+interface DeployOptions {
+  message?: string
+  detach?: boolean
+  force?: boolean
+  dryRun?: boolean
+  verbose?: boolean
+  snapshot?: string
+  baseVersion?: string
+  idempotencyKey?: string
+}
+
+async function deploy(ctx: Ctx, opts: DeployOptions): Promise<void> {
+  if (opts.dryRun) {
+    if (opts.snapshot || opts.baseVersion !== undefined || opts.idempotencyKey)
+      throw new MicrocloudError('usage', '--dry-run plans the linked project. Use plan --request for a prepared plan.')
+    return dryRun(ctx, opts)
+  }
+  const baseVersion =
+    opts.baseVersion === undefined ? ctx.baseVersion : parseInteger(opts.baseVersion, '--base-version')
   const checked = await requireCheck(ctx)
   const api = await ctx.appApi()
 
-  const upload = await uploadSnapshot(api, ctx.cwd, checked.upload, (p) => {
-    if (p.done === 0)
-      ctx.out.line(
-        p.total === 0 ? 'Nothing new to upload' : `Uploading ${p.total} files changed (${formatBytes(p.bytes)})`,
-      )
-    else ctx.out.progress(`  ${p.done}/${p.total} uploaded`)
-  })
+  const upload = opts.snapshot
+    ? { snapshot_id: opts.snapshot, uploaded: 0 }
+    : await uploadSnapshot(api, ctx.cwd, checked.upload, (p) => {
+        if (p.done === 0)
+          ctx.out.line(
+            p.total === 0 ? 'Nothing new to upload' : `Uploading ${p.total} files changed (${formatBytes(p.bytes)})`,
+          )
+        else ctx.out.progress(`  ${p.done}/${p.total} uploaded`)
+      })
   ctx.out.clearProgress()
 
-  const deployment = await api.createDeployment({
-    kind: 'deploy',
-    snapshot_id: upload.snapshot_id,
-    manifest: checked.manifest,
-    migrations: checked.migrations,
-    base_version: ctx.baseVersion,
-    ...(opts.message ? { message: opts.message } : {}),
-    ...(opts.force ? { force: true } : {}),
-  })
+  const deployment = await api.createDeployment(
+    {
+      kind: 'deploy',
+      snapshot_id: upload.snapshot_id,
+      manifest: checked.manifest,
+      migrations: checked.migrations,
+      base_version: baseVersion,
+      ...(opts.message ? { message: opts.message } : {}),
+      ...(opts.force ? { force: true } : {}),
+    },
+    opts.idempotencyKey,
+  )
   const number = deployment.number
 
   if (opts.detach) {
@@ -203,6 +222,9 @@ export function registerDeploy(program: Command, make: MakeCtx): void {
         'upload the project, build and start it on the environment, and follow the deployment until it is live or failed',
       )
       .option('-m, --message <text>', 'deployment message')
+      .option('--snapshot <id>', 'deploy an existing source snapshot with the local manifest')
+      .option('--base-version <n>', 'base spec version (default: project link)')
+      .option('--idempotency-key <key>', 'reuse a deployment request key')
       .option('--detach', 'return as soon as the deployment is queued')
       .option(
         '--force',
@@ -211,12 +233,7 @@ export function registerDeploy(program: Command, make: MakeCtx): void {
       .option('--dry-run', 'check + plan + upload size; upload and deploy nothing')
       .option('-v, --verbose', 'stream build and start log lines as they arrive')
       .option('-y, --yes', 'accepted for symmetry with apply; deploy never prompts')
-      .action(
-        async (
-          opts: { message?: string; detach?: boolean; force?: boolean; dryRun?: boolean; verbose?: boolean },
-          cmd: Command,
-        ) => deploy(await make(cmd), opts),
-      ),
+      .action(async (opts: DeployOptions, cmd: Command) => deploy(await make(cmd), opts)),
     {
       json: 'Deployment (status "live") & { build_warnings: { id, title, fix, evidence }[] }; --dry-run: { dry_run: true, app, environment, base_version, latest_version, stale, changes, errors, warnings, upload: { files, bytes, new_files, new_bytes } }; failure (exit 8, stderr): { error: { code: "deploy_failed", deployment, step, cause, fix, file?, line?, evidence, log_tail } }',
       exits: [2, 3, 6, 7, 8, 9],

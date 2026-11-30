@@ -10,6 +10,8 @@ import { savedKey } from './credentials.js'
 
 export interface Io {
   stdout: Writable
+  /** Original stream for byte-preserving file downloads. */
+  binaryStdout?: Writable
   stderr: Writable
   stdin: Readable
   isTTY: boolean

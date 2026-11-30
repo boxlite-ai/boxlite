@@ -89,36 +89,32 @@ async function cp(ctx: Ctx, src: string, dst: string, opts: { force?: boolean })
   }
   const api = await ctx.appApi()
   if (to) {
-    const local = resolve(ctx.cwd, src)
-    let st
-    try {
-      st = await stat(local)
-    } catch {
-      throw new MicrocloudError(
-        'not_found',
-        `local file ${src} does not exist`,
-        'check the path; only single files can be copied',
-      )
+    const local = src === '-' ? '-' : resolve(ctx.cwd, src)
+    if (src === '-' && to.path.endsWith('/')) throw new MicrocloudError('usage', 'give stdin a destination filename')
+    if (src !== '-') {
+      const st = await stat(local).catch(() => {
+        throw new MicrocloudError('not_found', `local file ${src} does not exist`)
+      })
+      if (!st.isFile()) throw new MicrocloudError('usage', `${src} is not a file; copy files one at a time`)
+      if (st.size > VOLUME_FILE_MAX)
+        throw new MicrocloudError(
+          'usage',
+          `${src} is ${formatBytes(st.size)}; the limit is ${formatBytes(VOLUME_FILE_MAX)}`,
+        )
     }
-    if (!st.isFile())
-      throw new MicrocloudError(
-        'usage',
-        `${src} is not a file; copy files one at a time`,
-        `\`boxlite-app app volume cp <file> ${dst}\``,
-      )
-    if (st.size > VOLUME_FILE_MAX)
-      throw new MicrocloudError(
-        'usage',
-        `${src} is ${formatBytes(st.size)}; the limit is ${formatBytes(VOLUME_FILE_MAX)}`,
-        'split the file or let the app write it',
-      )
     const path = to.path.endsWith('/') ? `${to.path}${basename(local)}` : to.path
-    const res = await api.volumePut(to.volume, path, await readFile(local), opts.force === true)
+    const res = await api.volumePut(
+      to.volume,
+      path,
+      src === '-' ? ctx.io.stdin : await readFile(local),
+      opts.force === true,
+    )
     ctx.out.data({ direction: 'upload', local, ...res })
     ctx.out.line(`${src} → ${res.volume}:${res.path} (${formatBytes(res.bytes)}${res.replaced ? ', replaced' : ''})`)
     return
   }
   const remote = from!
+  if (dst === '-' && ctx.json) throw new MicrocloudError('usage', 'choose a file destination when using --json')
   const got = await api.volumeGet(remote.volume, remote.path)
   if ('listing' in got)
     throw new MicrocloudError(
@@ -126,6 +122,15 @@ async function cp(ctx: Ctx, src: string, dst: string, opts: { force?: boolean })
       `${src} is a directory; copy files one at a time`,
       `\`boxlite-app app volume ls ${src}\` lists them`,
     )
+  if (!got.file.body) throw new MicrocloudError('unavailable', 'empty file response')
+  if (dst === '-') {
+    await pipeline(
+      Readable.fromWeb(got.file.body as import('node:stream/web').ReadableStream),
+      ctx.io.binaryStdout ?? ctx.io.stdout,
+      { end: false },
+    )
+    return
+  }
   const target =
     (await isDir(resolve(ctx.cwd, dst))) || dst.endsWith('/')
       ? join(resolve(ctx.cwd, dst), basename(remote.path))
@@ -144,8 +149,6 @@ async function cp(ctx: Ctx, src: string, dst: string, opts: { force?: boolean })
       `rerun with --force to overwrite: \`${ctx.commandLine(['--force'])}\``,
     )
   }
-  if (!got.file.body)
-    throw new MicrocloudError('unavailable', 'empty response from the control plane', `rerun \`${ctx.commandLine()}\``)
   await pipeline(Readable.fromWeb(got.file.body as import('node:stream/web').ReadableStream), createWriteStream(target))
   const bytes = (await stat(target)).size
   ctx.out.data({ direction: 'download', volume: remote.volume, path: remote.path, local: target, bytes })
@@ -197,9 +200,7 @@ export function registerVolume(app: Command, make: MakeCtx): void {
   describe(
     volume
       .command('cp <src> <dst>')
-      .description(
-        'copy one file between this machine and a volume: cp <local> <volume>:<path> | cp <volume>:<path> <local>',
-      )
+      .description('copy one file between this machine and a volume. Use - for stdin on upload or stdout on download.')
       .option('--force', 'overwrite an existing file at the destination')
       .action(async (src: string, dst: string, opts: { force?: boolean }, cmd: Command) =>
         cp(await make(cmd), src, dst, opts),

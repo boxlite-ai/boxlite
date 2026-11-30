@@ -108,9 +108,29 @@ async function rewrite(ctx: Ctx, mutate: (doc: TomlDoc) => void): Promise<boolea
   return edit.droppedComments
 }
 
-async function varsSet(ctx: Ctx, pairs: string[]): Promise<void> {
+type ConfigAction =
+  | { type: 'setVariable' | 'addSecret'; name: string; value: string }
+  | { type: 'removeVariable' | 'removeSecret'; name: string }
+  | { type: 'importVariables'; values: Record<string, string> }
+  | { type: 'referenceSecret'; name: string; from: string }
+
+async function applyAction(ctx: Ctx, body: ConfigAction): Promise<void> {
+  const result = await (await ctx.appApi()).appJson('POST', '/actions', { body })
+  ctx.out.data(result)
+  ctx.out.line(`submitted configuration change for ${ctx.appName()}/${ctx.envName}`)
+}
+
+async function varsSet(ctx: Ctx, pairs: string[], online: boolean): Promise<void> {
   const values = Object.fromEntries(pairs.map(parsePair))
   for (const k of Object.keys(values)) assertName(k)
+  if (online) {
+    const entries = Object.entries(values)
+    if (entries.length === 1) {
+      const [name, value] = entries[0]!
+      return applyAction(ctx, { type: 'setVariable', name, value })
+    }
+    return applyAction(ctx, { type: 'importVariables', values })
+  }
   const dropped = await rewrite(ctx, (doc) => Object.assign(ensureTable(doc, tablePath(ctx, 'variables')), values))
   for (const [k, v] of Object.entries(values))
     ctx.out.line(`set ${k}=${v}${ctx.envName === 'main' ? '' : ` (env ${ctx.envName})`}`)
@@ -118,7 +138,11 @@ async function varsSet(ctx: Ctx, pairs: string[]): Promise<void> {
   ctx.out.next(PUBLISH)
 }
 
-async function varsUnset(ctx: Ctx, names: string[]): Promise<void> {
+async function varsUnset(ctx: Ctx, names: string[], online: boolean): Promise<void> {
+  if (online) {
+    if (names.length !== 1) throw new MicrocloudError('usage', 'online removal applies one variable at a time')
+    return applyAction(ctx, { type: 'removeVariable', name: names[0]! })
+  }
   const removed: string[] = []
   const dropped = await rewrite(ctx, (doc) => {
     const table = ensureTable(doc, tablePath(ctx, 'variables'))
@@ -129,22 +153,24 @@ async function varsUnset(ctx: Ctx, names: string[]): Promise<void> {
   if (removed.length) ctx.out.next(PUBLISH)
 }
 
-async function varsImport(ctx: Ctx, file: string, opts: { dryRun?: boolean }): Promise<void> {
+async function varsImport(ctx: Ctx, file: string, opts: { dryRun?: boolean; online?: boolean }): Promise<void> {
   const values = parseDotenv(await readFile(join(ctx.cwd, file), 'utf8'))
   for (const k of Object.keys(values)) assertName(k)
   const n = Object.keys(values).length
   if (opts.dryRun) {
     for (const [k, v] of Object.entries(values)) ctx.out.line(`would set ${k}=${v}`)
-    ctx.out.data({ file: MANIFEST_FILE, env: ctx.envName, would_set: values })
+    const target = opts.online ? { app: ctx.appName() } : { file: MANIFEST_FILE }
+    ctx.out.data({ ...target, env: ctx.envName, would_set: values })
     return
   }
+  if (opts.online) return applyAction(ctx, { type: 'importVariables', values })
   const dropped = await rewrite(ctx, (doc) => Object.assign(ensureTable(doc, tablePath(ctx, 'variables')), values))
   ctx.out.line(`imported ${n} variable${n === 1 ? '' : 's'} from ${file}`)
   ctx.out.data({ file: MANIFEST_FILE, env: ctx.envName, set: values, comments_dropped: dropped })
   ctx.out.next(PUBLISH)
 }
 
-async function secretsRef(ctx: Ctx, name: string, ref: string): Promise<void> {
+async function secretsRef(ctx: Ctx, name: string, ref: string, online: boolean): Promise<void> {
   assertName(name)
   if (!SECRET_REF_RE.test(ref))
     throw new MicrocloudError(
@@ -152,6 +178,7 @@ async function secretsRef(ctx: Ctx, name: string, ref: string): Promise<void> {
       `"${ref}" must look like app/<name> or org/<name>`,
       `\`boxlite-app app secrets ref ${name} app/${ref.replace(/^\/+/, '') || 'name'}\``,
     )
+  if (online) return applyAction(ctx, { type: 'referenceSecret', name, from: ref })
   const dropped = await rewrite(ctx, (doc) => {
     ensureTable(doc, tablePath(ctx, 'secrets'))[name] = ref
   })
@@ -165,7 +192,7 @@ async function secretsRef(ctx: Ctx, name: string, ref: string): Promise<void> {
 }
 
 /** Stores an App secret from stdin: a value never travels as an argument (shell history, process list). */
-async function secretsSet(ctx: Ctx, name: string): Promise<void> {
+async function secretsSet(ctx: Ctx, name: string, bind = false): Promise<void> {
   const short = name.replace(/^app\//, '')
   if ((ctx.io.stdin as { isTTY?: boolean }).isTTY) {
     throw new MicrocloudError(
@@ -182,6 +209,10 @@ async function secretsSet(ctx: Ctx, name: string): Promise<void> {
       'nothing came in on stdin',
       `\`printf %s "$VALUE" | boxlite-app app secrets set ${short}\``,
     )
+  if (bind) {
+    assertName(name)
+    return applyAction(ctx, { type: 'addSecret', name, value })
+  }
   const r = await (await ctx.appApi()).setSecret(short, value)
   ctx.out.line(
     `${r.created ? 'stored' : 'updated'} ${r.name} (${value.length} characters; the value is never shown again)`,
@@ -195,10 +226,7 @@ async function secretsSet(ctx: Ctx, name: string): Promise<void> {
 async function secretsList(ctx: Ctx): Promise<void> {
   const s = await (await ctx.appApi()).secrets()
   ctx.out.data(s)
-  const rows = [
-    ...s.app.map((x) => [x.name, 'this App', x.updated_at]),
-    ...s.org.map((x) => [x.name, 'organization', x.updated_at]),
-  ]
+  const rows = s.map((x) => [x.name, x.name.startsWith('app/') ? 'this App' : 'organization', x.updated_at])
   if (!rows.length) ctx.out.line('no secrets yet')
   else for (const l of table([['NAME', 'SCOPE', 'UPDATED'], ...rows])) ctx.out.line(l)
   ctx.out.next(
@@ -222,11 +250,7 @@ async function secretsRm(ctx: Ctx, name: string): Promise<void> {
 }
 
 export function registerVars(app: Command, make: MakeCtx): void {
-  const vars = app
-    .command('vars')
-    .description(
-      'variables: `list` shows the live values; set/unset/import edit [variables] in boxlite.toml (publish with apply or deploy)',
-    )
+  const vars = app.command('vars').description('read live variables, edit boxlite.toml or apply changes online')
   describe(
     vars
       .command('list')
@@ -244,32 +268,51 @@ export function registerVars(app: Command, make: MakeCtx): void {
     vars
       .command('set <pairs...>')
       .description('set KEY=VALUE pairs in boxlite.toml')
-      .action(async (pairs: string[], _o: unknown, cmd: Command) => varsSet(await make(cmd), pairs)),
-    { json: '{ file, env, set: Record<string, string>, comments_dropped: boolean }', online: false },
+      .option('--online', 'apply the values directly to the selected environment')
+      .action(async (pairs: string[], opts, cmd: Command) => varsSet(await make(cmd), pairs, !!opts.online)),
+    { json: 'Local manifest edit, or App overview with --online' },
   )
   describe(
     vars
       .command('unset <names...>')
       .description('remove variables from boxlite.toml')
-      .action(async (names: string[], _o: unknown, cmd: Command) => varsUnset(await make(cmd), names)),
-    { json: '{ file, env, unset: string[], comments_dropped: boolean }', online: false },
+      .option('--online', 'remove one variable directly from the selected environment')
+      .action(async (names: string[], opts, cmd: Command) => varsUnset(await make(cmd), names, !!opts.online)),
+    { json: 'Local manifest edit, or App overview with --online' },
   )
   describe(
     vars
       .command('import <file>')
       .description('import KEY=VALUE lines from a dotenv-style file into boxlite.toml')
+      .option('--online', 'apply the imported values directly to the selected environment')
       .option('--dry-run', 'print what would change without writing')
-      .action(async (file: string, opts: { dryRun?: boolean }, cmd: Command) =>
+      .action(async (file: string, opts: { dryRun?: boolean; online?: boolean }, cmd: Command) =>
         varsImport(await make(cmd), file, opts),
       ),
-    { json: '{ file, env, set | would_set: Record<string, string>, comments_dropped?: boolean }', online: false },
+    { json: 'Local manifest edit or dry run, or App overview with --online' },
+  )
+  describe(
+    vars
+      .command('copy <from-env>')
+      .description('replace online variables and secret references with those of another environment of this App')
+      .option('-y, --yes', 'confirm replacement')
+      .action(async (from: string, _opts, cmd: Command) => {
+        const ctx = await make(cmd)
+        if (
+          !(await ctx.confirmDestructive({
+            action: `replace variables and secret references in ${ctx.appName()}/${ctx.envName} from ${from}`,
+            destroys: ['the current environment variable and secret reference configuration'],
+            undo: 'reapply the previous configuration',
+          }))
+        )
+          return
+        ctx.out.data(await (await ctx.appApi()).appJson('POST', '/variables/copy', { body: { from } }))
+        ctx.out.line(`submitted configuration from ${from} for ${ctx.envName}`)
+      }),
+    { json: 'App overview', destructive: true, exits: [2, 3, 4, 10] },
   )
 
-  const secrets = app
-    .command('secrets')
-    .description(
-      'App secrets (values stored on the platform, never shown again) and [secrets] references in boxlite.toml',
-    )
+  const secrets = app.command('secrets').description('manage stored App secrets and their environment references')
   describe(
     secrets
       .command('set <name>')
@@ -291,7 +334,7 @@ export function registerVars(app: Command, make: MakeCtx): void {
         "secret names usable as references: the App's own (app/…) and its organization's (org/…); never values",
       )
       .action(async (_o: unknown, cmd: Command) => secretsList(await make(cmd))),
-    { json: '{ app: { name, updated_at }[], org: { name, updated_at }[] }', exits: [2, 3], online: true },
+    { json: '{ name, updated_at }[]', exits: [2, 3], online: true },
   )
   describe(
     secrets
@@ -305,7 +348,26 @@ export function registerVars(app: Command, make: MakeCtx): void {
     secrets
       .command('ref <name> <ref>')
       .description('map NAME to a secret in boxlite.toml, e.g. STRIPE_SECRET_KEY app/stripe (or org/openai)')
-      .action(async (name: string, ref: string, _o: unknown, cmd: Command) => secretsRef(await make(cmd), name, ref)),
-    { json: '{ file, env, secrets: Record<string, string>, comments_dropped: boolean }', online: false },
+      .option('--online', 'apply this reference directly to the selected environment')
+      .action(async (name: string, ref: string, opts, cmd: Command) =>
+        secretsRef(await make(cmd), name, ref, !!opts.online),
+      ),
+    { json: 'Local manifest edit, or App overview with --online' },
+  )
+  describe(
+    secrets
+      .command('add <name>')
+      .description('store a new secret from stdin and apply its reference to this environment')
+      .action(async (name: string, _opts, cmd: Command) => secretsSet(await make(cmd), name, true)),
+    { json: 'App overview', exits: [2, 3, 4] },
+  )
+  describe(
+    secrets
+      .command('unref <name>')
+      .description('remove only this environment’s online reference and keep the stored secret')
+      .action(async (name: string, _opts, cmd: Command) =>
+        applyAction(await make(cmd), { type: 'removeSecret', name }),
+      ),
+    { json: 'App overview', exits: [2, 3, 4] },
   )
 }

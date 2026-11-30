@@ -32,6 +32,12 @@ export class Output {
     this.result = { value: obj }
   }
 
+  /** A structured view, pretty-printed on a terminal and machine-readable with --json. */
+  document(value: unknown): void {
+    if (this.json) this.data(value)
+    else this.raw(JSON.stringify(value, null, 2))
+  }
+
   /** Adds fields to the object already given to data() (a command that learns more after it). */
   extend(fields: Record<string, unknown>): void {
     if (!this.json) return
