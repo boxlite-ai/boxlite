@@ -40,7 +40,9 @@ describe('API key authorization', () => {
         { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
         {
           provide: OrganizationUserService,
-          useValue: { findOne: async (organizationId: string) => (organizationId === 'org-1' ? membership : null) },
+          useValue: {
+            findOneCached: async (organizationId: string) => (organizationId === 'org-1' ? membership : null),
+          },
         },
         { provide: getRedisConnectionToken(), useValue: { get: async () => null, set: async () => 'OK' } },
       ],

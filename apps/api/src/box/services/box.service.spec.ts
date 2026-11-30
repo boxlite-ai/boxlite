@@ -10,6 +10,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
+import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { BoxEvents } from '../constants/box-events.constants'
 import Redis from 'ioredis'
 import { Repository } from 'typeorm'
@@ -22,9 +23,13 @@ import { CreateBoxDto as RestCreateBoxDto } from '../../boxlite-rest/dto/create-
 import { createBoxToCreateBox } from '../../boxlite-rest/mappers/box-to-box.mapper'
 import { Context } from '../../common/context/context'
 import { OrganizationService } from '../../organization/services/organization.service'
+import { CreateBoxDto } from '../dto/create-box.dto'
+import { Organization } from '../../organization/entities/organization.entity'
 import { SecretServerClient } from './secret-server-client'
 import { createServer } from 'node:http'
 import { AddressInfo } from 'node:net'
+import { Volume } from '../entities/volume.entity'
+import { VolumeState } from '../enums/volume-state.enum'
 
 const disabledSecretServer = () => new SecretServerClient({ get: () => false } as any)
 
@@ -37,6 +42,7 @@ function makeService() {
   const boxRepository = {
     findOneByIdOrName: jest.fn(),
     conditionalStartForProxy: jest.fn(),
+    insert: jest.fn(),
   } as any
   const eventEmitter = { emit: jest.fn(), emitAsync: jest.fn() } as any
   // assertOrganizationIsNotSuspended mirrors the real implementation: throw
@@ -73,6 +79,7 @@ function makeService() {
     passThroughPullFailures(), // imagePullFailureService
     {} as any, // organizationBoxLimits (unused by these lifecycle tests)
     disabledSecretServer(),
+    noop,
   )
   return { service, boxRepository, eventEmitter, organizationService }
 }
@@ -214,6 +221,7 @@ function makeNetworkTunnelService() {
     passThroughPullFailures(), // imagePullFailureService
     {} as any, // organizationBoxLimits (unused by these lifecycle tests)
     disabledSecretServer(),
+    noop,
   )
   jest.spyOn(service, 'findOneByIdOrName').mockResolvedValue({
     id: 'MixedCaseBox',
@@ -403,6 +411,17 @@ describe('BoxService inbound defaults', () => {
         resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: true }),
       },
       secretServerClient: disabledSecretServer(),
+      configService: {
+        getOrThrow: jest.fn((key: string) => {
+          if (key === 'volume.filestoreInstances') {
+            return { instances: [{ instance: 'ml-scratch', projectId: 'boxlite-dev', zone: 'asia-southeast1-b' }] }
+          }
+          throw new Error(`unexpected config key ${key}`)
+        }),
+      },
+      filestoreInstanceResolver: {
+        resolve: jest.fn().mockResolvedValue({ server: '10.0.0.7', export: '/vol1' }),
+      },
       ...overrides,
     })
     return { service, boxRepository, runnerService, warmPoolService }
@@ -718,6 +737,32 @@ describe('BoxService inbound defaults', () => {
     )
   })
 
+  it('persists the resolved volume id when a ready volume is selected by name', async () => {
+    const volume = Object.assign(new Volume(), {
+      id: '09f81aef-69a3-488b-b872-e193831549f3',
+      name: 'shared-data',
+      state: VolumeState.READY,
+    })
+    const validateVolumes = jest.fn().mockResolvedValue(new Map([['shared-data', volume]]))
+    const { service, boxRepository } = makeCreateService({ volumeService: { validateVolumes } })
+
+    await service.create(
+      {
+        name: 'volume-box',
+        image: 'quay.io/acme/app:v1',
+        volumes: [{ volumeId: 'shared-data', mountPath: '/data' }],
+      } as any,
+      { id: 'org-1' } as any,
+      Context.user(),
+    )
+
+    expect(validateVolumes).toHaveBeenCalledWith('org-1', ['shared-data'])
+    expect(boxRepository.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ volumes: [{ volumeId: volume.id, mountPath: '/data' }] }),
+      undefined,
+    )
+  })
+
   /**
    * The one path every existing caller takes, and the only one asserted through
    * the real resolver: a mocked one would make this a test of the mock. The
@@ -857,9 +902,9 @@ describe('BoxService inbound defaults', () => {
    */
   describe('cold-pull budget', () => {
     function withRealAdmission(resolved: object, overrides: Record<string, unknown> = {}) {
-      const redis = { incr: jest.fn().mockResolvedValue(1), expire: jest.fn(), ttl: jest.fn() }
+      const redis = { eval: jest.fn().mockResolvedValue([1, 'gen-1', 60000]) }
       const images = { exists: jest.fn().mockResolvedValue(true), count: jest.fn().mockResolvedValue(0) }
-      const { service } = makeCreateService({
+      const { service, boxRepository } = makeCreateService({
         imageAdmissionService: new ImageAdmissionService(
           redis as unknown as Redis,
           images as unknown as Repository<Image>,
@@ -868,7 +913,7 @@ describe('BoxService inbound defaults', () => {
         imageResolverService: { resolve: jest.fn().mockResolvedValue(resolved) },
         ...overrides,
       })
-      return { service, redis }
+      return { service, redis, boxRepository }
     }
 
     let allowlistBefore: string | undefined
@@ -895,7 +940,7 @@ describe('BoxService inbound defaults', () => {
         Context.user(),
       )
 
-      expect(redis.incr).not.toHaveBeenCalled()
+      expect(redis.eval).not.toHaveBeenCalled()
     })
 
     /**
@@ -917,7 +962,7 @@ describe('BoxService inbound defaults', () => {
         ),
       ).rejects.toThrow(/limit of 20 images/)
 
-      expect(redis.incr).not.toHaveBeenCalled()
+      expect(redis.eval).not.toHaveBeenCalled()
     })
 
     /** A volume the create names but cannot have refuses it after resolution. */
@@ -939,7 +984,7 @@ describe('BoxService inbound defaults', () => {
         ),
       ).rejects.toThrow(/no such volume/)
 
-      expect(redis.incr).not.toHaveBeenCalled()
+      expect(redis.eval).not.toHaveBeenCalled()
     })
 
     it.each([
@@ -956,7 +1001,7 @@ describe('BoxService inbound defaults', () => {
         ),
       ).rejects.toThrow(BadRequestError)
 
-      expect(redis.incr).not.toHaveBeenCalled()
+      expect(redis.eval).not.toHaveBeenCalled()
     })
 
     it('spends none on a create no runner can take', async () => {
@@ -973,13 +1018,12 @@ describe('BoxService inbound defaults', () => {
         ),
       ).rejects.toThrow(/no runner/)
 
-      expect(redis.incr).not.toHaveBeenCalled()
+      expect(redis.eval).not.toHaveBeenCalled()
     })
 
     it('inserts no box when the budget refuses the create', async () => {
-      const { service, redis } = withRealAdmission({ ref: 'quay.io/acme/app:v1', isOrgOwned: true })
-      redis.incr.mockResolvedValue(7)
-      redis.ttl.mockResolvedValue(30)
+      const { service, redis, boxRepository } = withRealAdmission({ ref: 'quay.io/acme/app:v1', isOrgOwned: true })
+      redis.eval.mockResolvedValue([7, 'gen-1', 30000])
 
       await expect(
         service.create(
@@ -989,7 +1033,44 @@ describe('BoxService inbound defaults', () => {
         ),
       ).rejects.toThrow(/Too many image pulls/)
 
-      expect((service as any).boxRepository.insert).not.toHaveBeenCalled()
+      expect(boxRepository.insert).not.toHaveBeenCalled()
+    })
+
+    it('refunds the charged generation when the box limit refuses insertion', async () => {
+      const { service, redis, boxRepository } = withRealAdmission({ ref: 'quay.io/acme/app:v1', isOrgOwned: true })
+      redis.eval.mockResolvedValueOnce([1, 'gen-7', 60000]).mockResolvedValueOnce(0)
+      boxRepository.insert.mockRejectedValue(new BoxCreationLimitExceededError(3, 3))
+
+      await expect(
+        service.create(
+          plainToInstance(CreateBoxDto, { name: 'over-limit-box', image: 'quay.io/acme/app:v1' }),
+          plainToInstance(Organization, { id: 'org-1' }),
+          Context.user(),
+        ),
+      ).rejects.toThrow(BoxCreationLimitExceededError)
+
+      expect(redis.eval.mock.calls[1].slice(1)).toEqual([
+        2,
+        'image:coldpull:org-1',
+        'image:coldpull:org-1:gen',
+        'gen-7',
+        1,
+      ])
+    })
+
+    it('does not refund when spending fails before returning a ticket', async () => {
+      const { service, redis, boxRepository } = withRealAdmission({ ref: 'quay.io/acme/app:v1', isOrgOwned: true })
+      redis.eval.mockRejectedValueOnce(new Error('connection dropped'))
+
+      await expect(
+        service.create(
+          plainToInstance(CreateBoxDto, { name: 'broken-pipe-box', image: 'quay.io/acme/app:v1' }),
+          plainToInstance(Organization, { id: 'org-1' }),
+          Context.user(),
+        ),
+      ).rejects.toThrow('connection dropped')
+      expect(redis.eval).toHaveBeenCalledTimes(1)
+      expect(boxRepository.insert).not.toHaveBeenCalled()
     })
 
     it('spends one on a ref the catalog has not seen', async () => {
@@ -1001,7 +1082,7 @@ describe('BoxService inbound defaults', () => {
         Context.user(),
       )
 
-      expect(redis.incr).toHaveBeenCalledTimes(1)
+      expect(redis.eval).toHaveBeenCalledTimes(1)
     })
   })
 
@@ -1424,5 +1505,141 @@ describe('BoxService runner assignment', () => {
     // left to mistake it for, there is no retryable reading of this failure.
     await expect(assign()).rejects.toMatchObject({ status: 400, message: 'No available runners' })
     expect(boxRepository.insert).not.toHaveBeenCalled()
+  })
+})
+
+// A box's persisted volume entry must carry the resolved entity id — and,
+// for a filestore volume, the entity's instance, which is what the runner's
+// mount dispatch (create now, start-after-reboot metadata later) hands over.
+// Persisting the caller's selector or dropping the instance would leave the
+// runner unable to mount the volume.
+describe('BoxService volume reference resolution', () => {
+  function makeService(overrides: Record<string, unknown> = {}) {
+    const boxRepository = { insert: jest.fn(async (box: any) => box) } as any
+    const service = Object.create(BoxService.prototype) as BoxService
+    Object.assign(service as any, {
+      getValidatedOrDefaultRegion: jest.fn().mockResolvedValue({ id: 'region-1' }),
+      getValidatedOrDefaultClass: jest.fn().mockReturnValue('small'),
+      organizationService: {
+        assertOrganizationIsNotSuspended: jest.fn(),
+        isNestedVirtualizationEnabled: jest.fn().mockResolvedValue(false),
+      },
+      organizationBoxLimits: { resolve: jest.fn(async (organization) => organization) },
+      redis: { exists: jest.fn().mockResolvedValue(1) },
+      logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
+      warmPoolService: { fetchWarmPoolBox: jest.fn().mockResolvedValue(undefined) },
+      runnerService: {
+        getRandomAvailableRunner: jest
+          .fn()
+          .mockResolvedValue({ id: 'runner-1', draining: false, state: RunnerState.READY }),
+      },
+      boxRepository,
+      eventEmitter: { emitAsync: jest.fn().mockResolvedValue(undefined) },
+      toBoxDto: jest.fn((box) => box),
+      imageAdmissionService: {
+        assert: jest.fn().mockResolvedValue(undefined),
+        spendColdPullBudget: jest.fn().mockResolvedValue(undefined),
+      },
+      imageResolverService: {
+        resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: true }),
+      },
+      secretServerClient: disabledSecretServer(),
+      configService: {
+        getOrThrow: jest.fn((key: string) => {
+          if (key === 'volume.filestoreInstances') {
+            return { instances: [{ instance: 'ml-scratch', projectId: 'boxlite-dev', zone: 'asia-southeast1-b' }] }
+          }
+          throw new Error(`unexpected config key ${key}`)
+        }),
+      },
+      filestoreInstanceResolver: {
+        resolve: jest.fn().mockResolvedValue({ server: '10.0.0.7', export: '/vol1' }),
+      },
+      ...overrides,
+    })
+    return { service, boxRepository }
+  }
+
+  it('stamps the resolved id and the filestore instance into the persisted volume entry', async () => {
+    const { service, boxRepository } = makeService({
+      volumeService: {
+        validateVolumes: jest
+          .fn()
+          .mockResolvedValue(new Map([['my-data', { id: 'vol-uuid-1', instance: 'ml-scratch' }]])),
+      },
+    })
+
+    await service.create(
+      {
+        name: 'nfs-box',
+        image: 'quay.io/acme/app:v1',
+        volumes: [{ volumeId: 'my-data', mountPath: '/data' }],
+      } as any,
+      { id: 'org-1' } as any,
+      Context.user(),
+    )
+
+    expect(boxRepository.insert.mock.calls[0][0]).toEqual(
+      expect.objectContaining({
+        volumes: [
+          {
+            volumeId: 'vol-uuid-1',
+            mountPath: '/data',
+            filestore: { instance: 'ml-scratch', server: '10.0.0.7', export: '/vol1' },
+          },
+        ],
+      }),
+    )
+  })
+
+  it('fails the dispatch loudly when the instance left the configuration after the volume was created', async () => {
+    const { service, boxRepository } = makeService({
+      volumeService: {
+        validateVolumes: jest
+          .fn()
+          .mockResolvedValue(new Map([['my-data', { id: 'vol-uuid-1', instance: 'ml-scratch' }]])),
+      },
+      filestoreInstanceResolver: {
+        resolve: jest.fn().mockRejectedValue(new BadRequestError("unknown Filestore instance 'ml-scratch'")),
+      },
+    })
+
+    await expect(
+      service.create(
+        {
+          name: 'nfs-box',
+          image: 'quay.io/acme/app:v1',
+          volumes: [{ volumeId: 'my-data', mountPath: '/data' }],
+        } as any,
+        { id: 'org-1' } as any,
+        Context.user(),
+      ),
+    ).rejects.toThrow("unknown Filestore instance 'ml-scratch'")
+    // A failed dispatch must not leave a persisted box row behind.
+    expect(boxRepository.insert).not.toHaveBeenCalled()
+  })
+
+  it('keeps a bucket-backed volume entry free of any filestore key', async () => {
+    const { service, boxRepository } = makeService({
+      volumeService: {
+        validateVolumes: jest.fn().mockResolvedValue(new Map([['my-data', { id: 'vol-uuid-2', instance: undefined }]])),
+      },
+    })
+
+    await service.create(
+      {
+        name: 'bucket-box',
+        image: 'quay.io/acme/app:v1',
+        volumes: [{ volumeId: 'my-data', mountPath: '/data' }],
+      } as any,
+      { id: 'org-1' } as any,
+      Context.user(),
+    )
+
+    expect(boxRepository.insert.mock.calls[0][0]).toEqual(
+      expect.objectContaining({
+        volumes: [{ volumeId: 'vol-uuid-2', mountPath: '/data' }],
+      }),
+    )
   })
 })

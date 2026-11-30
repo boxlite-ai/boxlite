@@ -34,6 +34,16 @@ The workflow provides:
 - explicit skips for commands or SDK entry points that are not REST-backed yet;
 - shared output artifacts under `target/rest-test-report`.
 
+## WebSocket attach unit servers
+
+The REST client tests in `src/boxlite/src/rest/litebox.rs` use in-process
+Tungstenite servers. After sending a Close frame, a handler must use `close_ws`
+to keep reading until the peer closes or the bounded wait expires; dropping the
+socket immediately can reset TCP while client pings remain unread and discard
+pending output or exit frames. This race can intermittently replace the real
+exit code with the disconnect fallback. Preserve the original result and output
+assertions rather than accepting the fallback to hide it.
+
 ## Where to run
 
 Run heavy verification on the dev machine or in CI. Do not run full REST E2E,

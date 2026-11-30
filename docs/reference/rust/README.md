@@ -444,11 +444,96 @@ HTTP contract, reconfiguration, disable, and generation semantics.
 | `ssh` | `fn ssh(&self) -> SshHandle` | Control SSH (local or REST-backed); only configure may implicitly start or resume the box |
 | `network` | `fn network(&self) -> NetworkHandle` | Get box-scoped policy and tunnel operations |
 | `start` | `async fn start(&self) -> BoxliteResult<()>` | Start the box |
+| `resize` | `async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources>` | Query or grow a running native Linux box's root disk |
 | `run` | `async fn run(&self, command: BoxCommand) -> BoxliteResult<Execution>` | Run command |
 | `metrics` | `async fn metrics(&self) -> BoxliteResult<BoxMetrics>` | Get box metrics |
 | `stop` | `async fn stop(&self) -> BoxliteResult<()>` | Stop the box |
 | `executions` | `fn executions(&self) -> ExecutionsHandle` | Live session inventory and control recovery; never boots a box |
+| `mount` | `fn mount(&self) -> MountHandle` | Manage persistent host directory mounts on a local native box |
 | `attach` | `async fn attach(&self, options: AttachOptions) -> BoxliteResult<Execution>` | Attach to init or a named live session; only one output reader is allowed |
+
+#### Synchronous exec
+
+`LiteBox::exec_sync(command)` waits for the command to finish and returns its
+exit code and bounded stdout/stderr. Use `exec_sync_with_limit(command, bytes)`
+to change the capture limit per stream (default 1 MiB). The timeout defaults to
+30 seconds and must be between 0.1 and 300 seconds inclusive. The same deadline
+covers starting the command, waiting for exit, and collecting output. Each
+stream's `*_truncated` flag reports bytes lost to either the capture limit or
+the guest output buffer. Sync exec does not support TTY or stdin input: the
+command receives EOF on stdin. Over HTTP, an out-of-range timeout or non-null
+inline `stdin` returns `400`.
+
+For REST boxes, the SDK requires `capabilities.sync_exec_enabled: true` from
+`GET /v1/config` and caches that configuration per API client. If the flag or
+capabilities object is absent, or the flag is false, the SDK returns
+`BoxliteError::Unsupported` without sending the exec request. A command that
+specifies a `user` still checks `exec_user_enabled` against the live server.
+If the server unexpectedly returns `201 Created`, it started an asynchronous
+execution. The SDK reports its execution ID when available; do not blindly
+retry the command.
+
+#### Online disk growth
+
+`ResizeOptions::disk_size_gb` is an absolute capacity in binary GiB, from 1 through 1024.
+On Linux x86_64, the default Rust build supports this operation for boxes running on the native VMM.
+Shrinking is rejected.
+
+Its kernel needs `CONFIG_BLK_DEV_WRITE_MOUNTED=y` for the guest's `resize2fs`; the [native kernel build](../../../src/vmm/boot/README.md#how-it-works) includes it.
+
+```rust,no_run
+use boxlite::ResizeOptions;
+
+# async fn example(bx: &boxlite::LiteBox) -> boxlite::BoxliteResult<()> {
+let current = bx.resize(ResizeOptions::default()).await?;
+let grown = bx.resize(ResizeOptions { disk_size_gb: Some(20) }).await?;
+assert_eq!(grown.disk_size_gb, 20);
+# Ok(())
+# }
+```
+
+An empty request reads the current virtual capacity from the image.
+For an explicit request, the shim confirms the requested capacity and the guest runs `resize2fs`.
+The guest reaps the resize command alongside other executions, so their exit results remain available during filesystem growth.
+
+The runtime saves the target in box state after both steps succeed. The creation option keeps its original value.
+
+The operation continues in the runtime if the caller drops its waiting future.
+Resize serializes with stop and disk-copy operations; a handle from an earlier VM run is rejected.
+
+If the device reply is lost or times out, the result is unknown and the previously saved target is retained. Retry the same absolute target or query the current image capacity.
+
+After shim confirmation, a filesystem or state write failure reports partial completion and retains the prior saved target.
+Retrying the same target repeats device confirmation and filesystem growth before saving the target.
+An older guest without the RPC returns `Unsupported` with the partial-completion context.
+
+Restarting with an existing root disk preserves its filesystem and saved target.
+Retry an interrupted grow with the same target after the box is running.
+
+A fresh overlay uses the larger of the effective target and the base image capacity.
+The effective target is the saved resize target when present, or the creation option otherwise.
+
+Clone options and export manifests carry the latest saved disk target.
+Their copied images retain the virtual capacity captured by each operation.
+
+The shim's configured or inherited `RLIMIT_FSIZE` soft limit can restrict growth.
+
+Other engines and remote backends return `Unsupported`; this API is not exposed through REST, CLI or other SDKs.
+
+#### ExportOptions
+
+`ExportOptions::default()` exports disks only. Set `include_memory: true` or
+use `ExportOptions::full()` to request a full checkpoint. Local full export
+requires a running box and reconnects to a detached VM if needed. It does not
+start an inactive box. The current VMM checkpoint hook is a placeholder and
+returns `Unsupported`. REST export also returns `Unsupported` for full
+checkpoints without sending a request. Import rejects v8 archives and manifests
+carrying memory checkpoint metadata with `Unsupported` as soon as it reads the
+manifest; disk-only archives remain supported through v7.
+
+Rust source migration: replace `ExportOptions {}` with `ExportOptions::default()`
+for disk-only export. If you construct a disk-only `ArchiveManifest` directly,
+set `memory_checkpoint: None`.
 
 #### ExecutionsHandle
 
@@ -478,6 +563,95 @@ owns output.
 To recover streams after a client process exits, call
 `attach(AttachOptions::execution(id))`; an existing reader is reported as a
 conflict rather than silently returning no output.
+
+#### MountHandle
+
+`LiteBox::mount()` returns an owned, cloneable `MountHandle`. Directory mounts
+require the `native-vmm` experimental feature and the local Linux x86_64 native
+engine. Changes require a container configured without `CAP_SYS_ADMIN`.
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `add` | `async fn add(&self, request: MountRequest) -> BoxliteResult<MountInfo>` | Save a directory and deliver it immediately if the container is running |
+| `remove` | `async fn remove(&self, target: impl AsRef<Path>) -> BoxliteResult<()>` | Remove a declaration and lazily detach its live mount |
+| `list` | `async fn list(&self) -> BoxliteResult<Vec<MountInfo>>` | Read saved directories and current delivery progress |
+| `get` | `async fn get(&self, target: impl AsRef<Path>) -> BoxliteResult<Option<MountInfo>>` | Read one entry by normalized container path, or `None` if absent |
+
+A `MountRequest` takes an absolute host directory, a UTF-8 target below `/`,
+and `read_only`. The target may omit intermediate directories and must exclude
+`..`. A directory added at runtime, and a saved one at its next start, lands
+on a target the guest creates when missing; a target with entries, or one
+reached through a symbolic link, is refused. Adding at an occupied target
+returns `InvalidState`, and so does a target with another mount below it: the
+new mount would cover that one. A target below an existing mount is allowed.
+A target at, below or above `/proc`, `/dev`, `/sys` or `/tmp` returns
+`InvalidArgument`: the container mounts those itself. A source that is, holds
+or lies inside a delivered directory returns `InvalidState`: the next start
+delivers each directory as its own share, and refuses overlapping ones.
+
+On a stopped or newly created box, `add` returns `Configured` and leaves the
+box idle. The next start delivers each saved directory before the first user
+process runs. A delivery failure identifies the target, and so does a start
+that finds a saved directory which would cover a mount applied before it or
+which a mount applied after it would cover, or which shares a mount with
+another directory through an image link or two spellings of one target. You
+can remove its declaration even if the host directory has disappeared; the
+target is then free for good. Directory binds from either creation format,
+`BoxOptions.volumes` or `BoxOptions.mounts`, can also be queried and removed on
+a supported box. A clone or an export carries every committed `add` and
+`remove`.
+
+A guest agent or kernel that cannot record mounts still starts a box whose
+directories were all created with it: they stay plain binds, so `remove` asks
+for a stop. A box with a directory added at runtime does not start there
+until that declaration is removed while the box is stopped.
+
+On a running box, `add` returns `Mounted` after guest confirmation and the
+SQLite commit. `remove` returns `()` after the guest detaches the mount, the
+shim retires its export and the runtime commits the removal. Open file and
+directory descriptors stay usable. Remove nested mounts deepest first: while
+one sits below the target, `remove` returns `InvalidState` and the entry is
+again what the removal found: `Mounted`, or `Preparing` for an interrupted
+add. A mount the box was created with below the target, such as a file bind,
+keeps the directory mounted until the box stops. After success `get(target)`
+returns `None` and a second `remove(target)` returns `NotFound`.
+
+`list` and `get` read the last SQLite commit while delivery is in flight.
+`Preparing` identifies a pending add and `Detaching` identifies pending cleanup.
+You can retry incomplete cleanup by target while the same VM is running.
+
+An admitted running change finishes independently of its caller's wait.
+Dropping its future neither undoes a commit nor proves that an unconfirmed
+guest operation was cancelled.
+
+Once that VM stops, only committed declarations determine the next boot. If a
+reply was lost, a fresh handle's `get` returns `Configured` for a committed
+add or an uncommitted removal. It returns `None` for an uncommitted add or a
+committed removal. Each new VM confirms the mounts it actually delivered.
+
+A running change starts the container first, as any live operation does. A
+paused box returns `InvalidState` on a change.
+
+#### Example
+
+With an existing host directory `/srv/project` and a newly created native box
+configured with `auto_delete: Some(0)`, save a read-only workspace and start it.
+
+```rust
+let mounts = litebox.mount();
+let info = mounts
+    .add(MountRequest {
+        source: "/srv/project".into(),
+        target: "/workspace".into(),
+        read_only: true,
+    })
+    .await?;
+assert_eq!(info.state, MountState::Configured);
+litebox.start().await?;
+assert_eq!(mounts.get("/workspace").await?.unwrap().state, MountState::Mounted);
+mounts.remove("/workspace").await?;
+assert!(mounts.get("/workspace").await?.is_none());
+```
 
 #### Lifecycle
 
@@ -868,7 +1042,8 @@ pub struct BoxOptions {
     /// Memory in MiB (default: 512)
     pub memory_mib: Option<u32>,
 
-    /// Disk size in GB for rootfs (sparse, grows as needed)
+    /// Requested virtual root disk capacity in GiB at creation.
+    /// The copy-on-write disk is sparsely allocated.
     pub disk_size_gb: Option<u64>,
 
     /// Working directory inside box

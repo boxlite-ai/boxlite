@@ -18,7 +18,10 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::attach::AttachOptions;
 use super::config::BoxConfig;
-use super::exec::{BoxCommand, ExecStderr, ExecStdin, ExecStdout, Execution};
+use super::exec::{
+    BoxCommand, ExecStderr, ExecStdin, ExecStdout, Execution, SyncExecResult,
+    collect_sync_execution,
+};
 use super::state::BoxState;
 use crate::disk::Disk;
 use crate::event_listener::EventListener;
@@ -36,6 +39,8 @@ use crate::runtime::types::BoxStatus;
 use crate::vmm::controller::VmmHandler;
 use crate::{BoxID, BoxInfo};
 
+#[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+pub(super) mod mounts;
 mod operations;
 pub(crate) use operations::{BoxEvent, BoxRun};
 use operations::{StopCommit, StopReason};
@@ -46,6 +51,10 @@ use operations::{StopCommit, StopReason};
 
 /// Shared reference to BoxImpl.
 pub type SharedBoxImpl = Arc<BoxImpl>;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "box_impl/tests/resize.rs"]
+mod resize_tests;
 
 // ============================================================================
 // LIVE STATE
@@ -58,7 +67,7 @@ pub type SharedBoxImpl = Arc<BoxImpl>;
 pub(crate) struct LiveState {
     // VM process control
     handler: std::sync::Mutex<Box<dyn VmmHandler>>,
-    guest_session: GuestSession,
+    pub(super) guest_session: GuestSession,
 
     /// Host-side network control backend (gvproxy ServicesMux client), owned
     /// beside `guest_session`. `None` when the box was created network-disabled.
@@ -602,7 +611,8 @@ impl BoxImpl {
             components.stdin_tx.map(ExecStdin::new),
             Some(ExecStdout::new(components.stdout_rx)),
             Some(ExecStderr::new(components.stderr_rx)),
-        ))
+        )
+        .with_output_drops(components.output_drops))
     }
 
     /// The guest writes init's exit code before powering the VM off. Recover
@@ -730,7 +740,8 @@ impl BoxImpl {
             components.stdin_tx.map(ExecStdin::new),
             Some(ExecStdout::new(components.stdout_rx)),
             Some(ExecStderr::new(components.stderr_rx)),
-        ))
+        )
+        .with_output_drops(components.output_drops))
     }
 
     /// Live sessions in the box. Inactive boxes have none; paused boxes reject
@@ -786,19 +797,33 @@ impl BoxImpl {
                 self.config.id
             )));
         }
-        self.with_operation(async {
-            if self.shutdown_token.is_cancelled() || self.state.read().status != BoxStatus::Running
-            {
-                return Err(BoxliteError::InvalidState(format!(
-                    "Box {} is not running",
-                    self.id()
-                )));
-            }
-            self.live
-                .get_or_try_init(|| self.init_live_state(false))
-                .await
-        })
-        .await
+        self.with_operation(self.existing_live_state_locked()).await
+    }
+
+    /// Caller holds lifecycle admission; attaching here must never boot a new VM.
+    pub(super) async fn existing_live_state_locked(&self) -> BoxliteResult<&LiveState> {
+        if self.shutdown_token.is_cancelled() || self.state.read().status != BoxStatus::Running {
+            return Err(BoxliteError::InvalidState(format!(
+                "Box {} is not running",
+                self.id()
+            )));
+        }
+        self.live
+            .get_or_try_init(|| self.init_live_state(false))
+            .await
+    }
+
+    /// Caller holds lifecycle admission. Reattach to a running VM if needed, never boot one.
+    pub(super) async fn capture_memory_checkpoint(
+        &self,
+        dest_dir: &std::path::Path,
+    ) -> BoxliteResult<()> {
+        let live = self.existing_live_state_locked().await?;
+        let handler = live
+            .handler
+            .lock()
+            .map_err(|e| BoxliteError::Internal(format!("handler lock poisoned: {e}")))?;
+        handler.capture_memory_checkpoint(dest_dir)
     }
 
     pub(crate) async fn metrics(&self) -> BoxliteResult<BoxMetrics> {
@@ -1448,16 +1473,16 @@ impl BoxImpl {
         // New and restarted VMs remain guarded until DB persistence succeeds.
         // Running adoption disarms cleanup before reconnecting to the live VM.
         let mut state = state;
-        state.outbound_policy = self
-            .runtime
-            .box_manager
-            .update_box(&self.config.id)?
-            .outbound_policy;
-        let builder = BoxBuilder::new(Arc::clone(&self.runtime), self.config.clone(), state)?;
+        let persisted = self.runtime.box_manager.update_box(self.id())?;
+        state.outbound_policy = persisted.outbound_policy;
+        let mut config = self.config.clone();
+        config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
+        let builder = BoxBuilder::new(Arc::clone(&self.runtime), config, state)?;
         let crate::litebox::init::BuiltBox {
             live: live_state,
             guard: mut cleanup_guard,
             resolved_image,
+            mounts,
         } = builder.build().await?;
 
         // The box is up. If we adopted one whose init was already running, that
@@ -1536,8 +1561,21 @@ impl BoxImpl {
                 state.init_health_status();
             }
 
-            // Save to DB (cache for queries and recovery)
-            self.runtime.box_manager.save_box(&self.config.id, &state)?;
+            // Save to DB (cache for queries and recovery). A new native VM
+            // writes the mounts its start confirmed in the same transaction;
+            // every other start only saves the state.
+            if adopting_running || self.config.engine_kind != crate::vmm::VmmKind::Native {
+                self.runtime.box_manager.save_box(&self.config.id, &state)?;
+            } else {
+                self.runtime.box_manager.store().update_mounts(
+                    self.config.id.as_str(),
+                    |recorded| {
+                        recorded.state = state.clone();
+                        recorded.progress = mounts;
+                        Ok(())
+                    },
+                )?;
+            }
 
             // Arm the watcher under the *same* lock that publishes Running+pid.
             // A concurrent handout runs `arm_watcher(None)`, which reads the state
@@ -1782,6 +1820,35 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         self.start().await
     }
 
+    async fn resize(&self, options: crate::ResizeOptions) -> BoxliteResult<crate::BoxResources> {
+        self.resize(options).await
+    }
+
+    async fn exec_sync(
+        &self,
+        mut command: BoxCommand,
+        max_output_bytes: Option<usize>,
+    ) -> BoxliteResult<SyncExecResult> {
+        let (timeout, limit) = command.sync_exec_limits(max_output_bytes)?;
+        // Let the host deadline fire first, but keep a guest fallback on cancellation.
+        command.timeout = Some(timeout + Duration::from_secs(5));
+        let mut execution = None;
+        let result = tokio::time::timeout(timeout, async {
+            let execution = execution.insert(self.exec(command).await?);
+            collect_sync_execution(execution, limit).await
+        })
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(execution) = execution {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), execution.kill()).await;
+                }
+                Err(BoxliteError::Internal("execution timed out".into()))
+            }
+        }
+    }
+
     async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution> {
         self.exec(command).await
     }
@@ -1796,6 +1863,32 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
 
     async fn attach(&self, options: AttachOptions) -> BoxliteResult<Execution> {
         self.attach(options).await
+    }
+
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    async fn mount_add(
+        &self,
+        request: crate::litebox::mounts::MountRequest,
+    ) -> BoxliteResult<crate::litebox::mounts::MountInfo> {
+        BoxImpl::mount_add(self, request).await
+    }
+
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    async fn mount_remove(&self, target: &std::path::Path) -> BoxliteResult<()> {
+        BoxImpl::mount_remove(self, target).await
+    }
+
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    async fn mount_list(&self) -> BoxliteResult<Vec<crate::litebox::mounts::MountInfo>> {
+        BoxImpl::mount_list(self).await
+    }
+
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    async fn mount_get(
+        &self,
+        target: &std::path::Path,
+    ) -> BoxliteResult<Option<crate::litebox::mounts::MountInfo>> {
+        BoxImpl::mount_get(self, target).await
     }
 
     async fn metrics(&self) -> BoxliteResult<BoxMetrics> {
@@ -1945,7 +2038,9 @@ mod tests {
     use crate::litebox::config::ContainerRuntimeConfig;
     use crate::net::{NetworkBackendConfig, NetworkBackendFactory};
     use crate::runtime::id::BoxIDMint;
-    use crate::runtime::options::{BoxOptions, BoxliteOptions, PortProtocol, PortSpec, RootfsSpec};
+    use crate::runtime::options::{
+        BoxOptions, BoxliteOptions, ExportOptions, PortProtocol, PortSpec, RootfsSpec,
+    };
     use crate::runtime::rt_impl::RuntimeImpl;
     use crate::runtime::types::{ContainerID, PublishedPort};
     use crate::util::{PidFileWriter, PidRecord, ShimPidRecord, is_process_alive};
@@ -2010,6 +2105,136 @@ mod tests {
         fn pid(&self) -> u32 {
             self.0
         }
+    }
+
+    #[test]
+    fn default_vmm_memory_checkpoint_is_unsupported() {
+        let error = InfoTestHandler(0)
+            .capture_memory_checkpoint(std::path::Path::new("unused"))
+            .unwrap_err();
+        assert!(matches!(error, BoxliteError::Unsupported(message)
+            if message == "full memory checkpoint capture is not supported by this VMM backend"));
+    }
+
+    struct CheckpointTestHandler {
+        expected_temp_root: std::path::PathBuf,
+        captured_dir: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+        succeeds: bool,
+    }
+
+    impl CheckpointTestHandler {
+        fn install(
+            fixture: &mut StartFixture,
+            succeeds: bool,
+        ) -> Arc<std::sync::Mutex<Option<std::path::PathBuf>>> {
+            let box_impl = Arc::get_mut(&mut fixture.box_impl).unwrap();
+            let captured_dir = Arc::new(std::sync::Mutex::new(None));
+            *box_impl.live.get_mut().unwrap().handler.get_mut().unwrap() = Box::new(Self {
+                expected_temp_root: box_impl.runtime.layout.temp_dir(),
+                captured_dir: Arc::clone(&captured_dir),
+                succeeds,
+            });
+            captured_dir
+        }
+    }
+
+    impl VmmHandler for CheckpointTestHandler {
+        fn stop(&mut self) -> BoxliteResult<()> {
+            Ok(())
+        }
+
+        fn metrics(&self) -> BoxliteResult<VmmMetrics> {
+            Ok(VmmMetrics::default())
+        }
+
+        fn is_running(&self) -> bool {
+            true
+        }
+
+        fn pid(&self) -> u32 {
+            0
+        }
+
+        fn capture_memory_checkpoint(&self, dest_dir: &std::path::Path) -> BoxliteResult<()> {
+            assert!(dest_dir.is_dir());
+            assert!(dest_dir.starts_with(&self.expected_temp_root));
+            *self.captured_dir.lock().unwrap() = Some(dest_dir.to_path_buf());
+            if self.succeeds {
+                std::fs::write(dest_dir.join("memory"), b"checkpoint").unwrap();
+                Ok(())
+            } else {
+                Err(BoxliteError::Unsupported("checkpoint test handler".into()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn full_checkpoint_export_requires_running_box() {
+        let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+        let mut state = fixture.box_impl.state.read().clone();
+        state.status = BoxStatus::Stopped;
+        fixture
+            .box_impl
+            .runtime
+            .box_manager
+            .save_box(fixture.box_impl.id(), &state)
+            .unwrap();
+        let error = fixture
+            .box_impl
+            .export_box(ExportOptions::full(), fixture._temp_dir.path())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BoxliteError::InvalidState(message)
+            if message == "full checkpoint export requires a running box"));
+    }
+
+    #[tokio::test]
+    async fn full_checkpoint_export_routes_to_vmm_handler() {
+        let mut fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+        CheckpointTestHandler::install(&mut fixture, false);
+        let dest = fixture._temp_dir.path().join("checkpoint.boxlite");
+        let error = fixture
+            .box_impl
+            .export_box(ExportOptions::full(), &dest)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BoxliteError::Unsupported(message)
+            if message == "checkpoint test handler"));
+    }
+
+    #[tokio::test]
+    async fn full_checkpoint_export_rejects_cancelled_shutdown_token() {
+        let mut fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+        let captured_dir = CheckpointTestHandler::install(&mut fixture, false);
+        fixture.box_impl.shutdown_token.cancel();
+        let dest = fixture.box_impl.runtime.layout.temp_dir();
+        let error = fixture
+            .box_impl
+            .export_box(ExportOptions::full(), &dest)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, BoxliteError::Stopped(message)
+                if message == "Handle invalidated after stop(). Use runtime.get() to get a new handle."),
+            "unexpected error: {error:?}"
+        );
+        assert!(captured_dir.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn full_checkpoint_export_fails_closed_when_handler_succeeds() {
+        let mut fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+        let captured_dir = CheckpointTestHandler::install(&mut fixture, true);
+        let dest = fixture._temp_dir.path().join("checkpoint.boxlite");
+        let error = fixture
+            .box_impl
+            .export_box(ExportOptions::full(), &dest)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BoxliteError::Unsupported(message)
+            if message == "full memory checkpoint archive creation is not supported"));
+        let captured_dir = captured_dir.lock().unwrap().take().expect("handler called");
+        assert!(!captured_dir.exists());
     }
 
     struct StartGate {

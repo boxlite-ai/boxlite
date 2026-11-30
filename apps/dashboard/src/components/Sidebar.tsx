@@ -17,6 +17,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { BOXLITE_DOCS_URL, BOXLITE_SLACK_URL } from '@/constants/ExternalLinks'
 import { Theme, useTheme } from '@/contexts/ThemeContext'
@@ -194,12 +195,21 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
   const navigate = useNavigate()
   const [expanded, setExpanded] = useState(readExpandedPreference)
   const [peeking, setPeeking] = useState(false)
+  const [activeNavigationPopover, setActiveNavigationPopover] = useState<string | null>(null)
+  const managementPopoverOpen = activeNavigationPopover === 'Management'
+  const changeNavigationPopover = (label: string, open: boolean) => {
+    setActiveTooltip(null)
+    setActiveNavigationPopover((current) => (open ? label : current === label ? null : current))
+  }
   const showLabels = expanded || peeking
   const [activeTooltip, setActiveTooltip] = useState<string | null>(null)
-  useEffect(() => setActiveTooltip(null), [showLabels, pathname])
+  useEffect(() => {
+    setActiveTooltip(null)
+    setActiveNavigationPopover(null)
+  }, [showLabels, pathname])
   /** Only compact navigation needs labels; stale close events cannot dismiss another item. */
   const navigationTooltipProps = (label: string) => ({
-    open: !showLabels && activeTooltip === label,
+    open: !showLabels && !activeNavigationPopover && activeTooltip === label,
     delayDuration: 300,
     disableHoverableContent: true,
     onOpenChange: (open: boolean) => {
@@ -207,12 +217,39 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
     },
   })
   const panelRef = useRef<HTMLDivElement>(null)
+  /** Radix loops Tab even in nonmodal popovers; continue the compact rail's tab order at either edge. */
+  const handleNavigationTab = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Tab' || event.altKey || event.ctrlKey || event.metaKey) return
+    const links = event.currentTarget.querySelectorAll<HTMLAnchorElement>('a[href]')
+    const edge = links[event.shiftKey ? 0 : links.length - 1]
+    if (document.activeElement !== edge && !(event.shiftKey && document.activeElement === event.currentTarget)) return
+    const controls = Array.from(
+      panelRef.current?.querySelectorAll<HTMLElement>('a[href], button:not([disabled])') ?? [],
+    ).filter((element) => element.tabIndex >= 0 && !element.closest('[hidden]'))
+    const triggerIndex = controls.findIndex(
+      (element) => element.getAttribute('aria-controls') === event.currentTarget.id,
+    )
+    const target = controls[triggerIndex + (event.shiftKey ? -1 : 1)]
+    if (triggerIndex < 0 || !target) return
+    event.preventDefault()
+    event.stopPropagation()
+    target.focus()
+    setActiveNavigationPopover(null)
+  }
   const pointerInside = useRef(false)
   const openTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const navigationToggleRef = useRef<HTMLButtonElement>(null)
+  const previewTriggerRef = useRef<HTMLElement | null>(null)
   const restoreToggleFocus = useRef(false)
-  /** Explicit toggles persist; a hover preview never changes the saved layout. */
+  /** Navigation previews share timer ownership and never change the saved layout. */
+  const openPreview = (trigger: HTMLElement) => {
+    clearTimeout(openTimer.current)
+    clearTimeout(closeTimer.current)
+    previewTriggerRef.current = trigger
+    setPeeking(true)
+  }
+  /** Only explicit layout controls persist expansion. */
   const toggleNavigation = () => {
     clearTimeout(openTimer.current)
     clearTimeout(closeTimer.current)
@@ -225,7 +262,9 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
     clearTimeout(openTimer.current)
     clearTimeout(closeTimer.current)
     setPeeking(false)
-    navigationToggleRef.current?.focus()
+    const trigger = previewTriggerRef.current
+    const focusTarget = trigger?.isConnected ? trigger : navigationToggleRef.current
+    focusTarget?.focus()
   }
   /** Keep keyboard-operated children mounted until focus leaves the preview. */
   const schedulePreviewClose = () => {
@@ -297,6 +336,70 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
     )
 
   const managementActive = isActive(RoutePath.BILLING) || isActive(RoutePath.SETTINGS)
+  const managementLinks = [
+    {
+      label: 'Billing',
+      path: RoutePath.BILLING,
+      icon: 'billing' as const,
+    },
+    ...(selectedOrganization
+      ? [
+          {
+            label: 'Organization',
+            path: RoutePath.SETTINGS,
+            icon: 'organization' as const,
+          },
+        ]
+      : []),
+  ].map((item) => (
+    <Link
+      key={item.path}
+      to={item.path}
+      aria-current={isActive(item.path) ? 'page' : undefined}
+      className={childItemClass(isActive(item.path))}
+      onClick={(event) => {
+        if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey)
+          setActiveNavigationPopover(null)
+      }}
+    >
+      <span className="inline-flex size-[18px] shrink-0 items-center justify-center">
+        <NavigationIcon name={item.icon} selected={isActive(item.path)} className="size-4" />
+      </span>
+      <span className="truncate">{item.label}</span>
+    </Link>
+  ))
+  const managementButton = (
+    <button
+      type="button"
+      aria-label="Toggle Management navigation"
+      aria-haspopup={showLabels ? undefined : 'dialog'}
+      aria-expanded={showLabels ? managementOpen : managementPopoverOpen}
+      aria-controls={showLabels ? 'management-navigation' : 'management-popover'}
+      onClick={(event) => {
+        if (showLabels) {
+          if (!expanded) openPreview(event.currentTarget)
+          setManagementOpen(!managementOpen)
+        }
+      }}
+      className={cn(
+        railItemClass(managementActive && !(showLabels && managementOpen)),
+        managementActive && 'text-foreground',
+        managementPopoverOpen && 'bg-control-hover text-foreground',
+      )}
+    >
+      <NavigationIcon name="management" selected={managementActive && !(showLabels && managementOpen)} />
+      {showLabels && (
+        <>
+          <span>Management</span>
+          <ChevronDown
+            className={cn('ml-auto size-3.5 shrink-0', !managementOpen && '-rotate-90')}
+            aria-hidden="true"
+          />
+        </>
+      )}
+    </button>
+  )
+
   const managementEntries = (
     <>
       <DropdownMenuItem asChild>
@@ -411,7 +514,8 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                   onPointerEnter={(event) => {
                     if (event.pointerType !== 'mouse') return
                     clearTimeout(openTimer.current)
-                    openTimer.current = setTimeout(() => setPeeking(true), 350)
+                    const trigger = event.currentTarget
+                    openTimer.current = setTimeout(() => openPreview(trigger), 350)
                   }}
                   onPointerLeave={() => clearTimeout(openTimer.current)}
                   onClick={toggleNavigation}
@@ -451,6 +555,77 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                   const groupActive = matchesNavItem(pathname, item)
                   const selected = groupActive && !(expandedGroup && groupOpen)
                   const currentChild = item.children?.filter((child) => isActive(child.path)).at(-1)
+                  if (!showLabels && item.children) {
+                    const popupOpen = activeNavigationPopover === item.label
+                    return (
+                      <Popover
+                        key={item.path}
+                        open={popupOpen}
+                        onOpenChange={(open) => changeNavigationPopover(item.label, open)}
+                      >
+                        <Tooltip {...navigationTooltipProps(item.label)}>
+                          <TooltipTrigger asChild>
+                            <PopoverTrigger asChild>
+                              <button
+                                type="button"
+                                aria-label={`Toggle ${item.label} navigation`}
+                                aria-description={currentChild ? `Current section: ${currentChild.label}` : undefined}
+                                className={cn(
+                                  railItemClass(groupActive),
+                                  popupOpen && 'bg-control-hover text-foreground',
+                                )}
+                              >
+                                <NavigationIcon name={item.icon} selected={groupActive} />
+                              </button>
+                            </PopoverTrigger>
+                          </TooltipTrigger>
+                          <TooltipContent side="right" sideOffset={12}>
+                            {item.label}
+                          </TooltipContent>
+                        </Tooltip>
+                        <PopoverContent
+                          aria-label={`${item.label} navigation`}
+                          onKeyDownCapture={handleNavigationTab}
+                          side="right"
+                          align="start"
+                          sideOffset={12}
+                          collisionPadding={12}
+                          className="w-52 p-2"
+                        >
+                          <div className="px-3 pb-2 pt-1 text-body font-medium">{item.label}</div>
+                          <nav aria-label={item.label} className="space-y-0.5">
+                            {item.children.map((child) => (
+                              <Link
+                                key={child.path}
+                                to={child.path}
+                                aria-current={currentChild === child ? 'page' : undefined}
+                                className={childItemClass(currentChild === child)}
+                                onClick={(event) => {
+                                  if (
+                                    event.button === 0 &&
+                                    !event.metaKey &&
+                                    !event.ctrlKey &&
+                                    !event.shiftKey &&
+                                    !event.altKey
+                                  )
+                                    setActiveNavigationPopover(null)
+                                }}
+                              >
+                                <span className="inline-flex size-[18px] shrink-0 items-center justify-center">
+                                  <NavigationIcon
+                                    name={child.icon}
+                                    selected={currentChild === child}
+                                    className="size-4"
+                                  />
+                                </span>
+                                <span className="truncate">{child.label}</span>
+                              </Link>
+                            ))}
+                          </nav>
+                        </PopoverContent>
+                      </Popover>
+                    )
+                  }
                   return (
                     <div key={item.path} className={cn('shrink-0', showLabels && 'w-full')}>
                       <div
@@ -464,9 +639,6 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                           <TooltipTrigger asChild>
                             <Link
                               to={item.path}
-                              onClick={() => {
-                                if (!showLabels && item.children) setExpanded(true)
-                              }}
                               aria-label={
                                 !showLabels && currentChild
                                   ? `${item.label}, current section: ${currentChild.label}`
@@ -544,70 +716,40 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
             ))}
             <div className="h-px w-full shrink-0 bg-border" />
             <div className={cn('shrink-0', showLabels && 'w-full')}>
-              <Tooltip {...navigationTooltipProps('Management')}>
-                <TooltipTrigger asChild>
-                  <button
-                    type="button"
-                    aria-label="Toggle Management navigation"
-                    aria-expanded={showLabels && managementOpen}
-                    aria-controls="management-navigation"
-                    onClick={() => {
-                      if (!showLabels) setExpanded(true)
-                      setManagementOpen(showLabels ? !managementOpen : true)
-                    }}
-                    className={cn(
-                      railItemClass(managementActive && !(showLabels && managementOpen)),
-                      managementActive && 'text-foreground',
-                    )}
-                  >
-                    <NavigationIcon name="management" selected={managementActive && !(showLabels && managementOpen)} />
-                    {showLabels && (
-                      <>
-                        <span>Management</span>
-                        <ChevronDown
-                          className={cn('ml-auto size-3.5 shrink-0', !managementOpen && '-rotate-90')}
-                          aria-hidden="true"
-                        />
-                      </>
-                    )}
-                  </button>
-                </TooltipTrigger>
-                {!showLabels && <TooltipContent side="right">Management</TooltipContent>}
-              </Tooltip>
-              <div
-                id="management-navigation"
-                hidden={!showLabels || !managementOpen}
-                className="mt-0.5 space-y-0.5 pb-2"
+              <Popover
+                open={!showLabels && managementPopoverOpen}
+                onOpenChange={(open) => {
+                  if (!showLabels) changeNavigationPopover('Management', open)
+                }}
               >
-                {[
-                  {
-                    label: 'Billing',
-                    path: RoutePath.BILLING,
-                    icon: 'billing' as const,
-                  },
-                  ...(selectedOrganization
-                    ? [
-                        {
-                          label: 'Organization',
-                          path: RoutePath.SETTINGS,
-                          icon: 'organization' as const,
-                        },
-                      ]
-                    : []),
-                ].map((item) => (
-                  <Link
-                    key={item.path}
-                    to={item.path}
-                    aria-current={isActive(item.path) ? 'page' : undefined}
-                    className={childItemClass(isActive(item.path))}
+                <Tooltip {...navigationTooltipProps('Management')}>
+                  <TooltipTrigger asChild>
+                    <PopoverTrigger asChild>{managementButton}</PopoverTrigger>
+                  </TooltipTrigger>
+                  {!showLabels && <TooltipContent side="right">Management</TooltipContent>}
+                </Tooltip>
+                {showLabels ? (
+                  <div id="management-navigation" hidden={!managementOpen} className="mt-0.5 space-y-0.5 pb-2">
+                    {managementLinks}
+                  </div>
+                ) : (
+                  <PopoverContent
+                    id="management-popover"
+                    aria-label="Management navigation"
+                    onKeyDownCapture={handleNavigationTab}
+                    side="right"
+                    align="start"
+                    sideOffset={12}
+                    collisionPadding={12}
+                    className="w-52 p-2"
                   >
-                    <span className="inline-flex size-[18px] shrink-0 items-center justify-center">
-                      <NavigationIcon name={item.icon} selected={isActive(item.path)} className="size-4" />
-                    </span>
-                    <span className="truncate">{item.label}</span>
-                  </Link>
-                ))}
-              </div>
+                    <div className="px-3 pb-2 pt-1 text-body font-medium">Management</div>
+                    <nav aria-label="Management" className="space-y-0.5">
+                      {managementLinks}
+                    </nav>
+                  </PopoverContent>
+                )}
+              </Popover>
             </div>
           </nav>
           <div className="flex w-full shrink-0 flex-col items-center gap-2 px-2 pt-2">

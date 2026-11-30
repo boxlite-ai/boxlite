@@ -3,7 +3,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { ListenerState } from './state/store'
 import { Json, StateConflict, StateCorrupt } from './state/database'
 import { parseResourceLabels } from './resource-labels'
-import { JobIdentityConflict, JobObservation, recordJobObservation } from './job-observation'
+import { JobIdentityConflict, JobObservation, jobObservationChanges } from './job-observation'
 
 export interface WakeHint {
   installationId: number
@@ -197,7 +197,10 @@ export class ListenerInbox {
       wake = `wake/${hint.installationId}/${hint.repositoryId}`,
       notice = hint.job ? `notice/${hint.installationId}/${hint.job.id}` : undefined
     return this.state.ingress(`${hint.installationId}/${hint.repositoryId}`, async (tx) => {
-      const rows = new Map((await tx.read([receipt, wake, ...(notice ? [notice] : [])])).map((row) => [row.key, row]))
+      const fact = hint.job ? `job-fact/${hint.installationId}/${hint.job.id}` : undefined
+      const rows = new Map(
+        (await tx.read([receipt, wake, ...(notice && fact ? [notice, fact] : [])])).map((row) => [row.key, row]),
+      )
       const previous = rows.get(receipt)
       if (previous) {
         if (
@@ -233,7 +236,7 @@ export class ListenerInbox {
         throw new WebhookError(409, 'Job identity conflicts with a previous notification')
       let changes
       try {
-        changes = observation && hint.job ? await recordJobObservation(tx, hint, observation) : []
+        changes = observation && fact ? jobObservationChanges(rows.get(fact), hint, observation) : []
       } catch (error) {
         if (error instanceof JobIdentityConflict) throw new WebhookError(409, error.message)
         throw error

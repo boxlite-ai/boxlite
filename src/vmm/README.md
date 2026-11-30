@@ -2,19 +2,26 @@
 
 BoxLite's native VMM. On Linux x86_64, `Vm::new` validates the machine
 configuration, creates the KVM VM with legacy devices and a reporting balloon,
-registers guest RAM and loads the kernel and boot data; `Vm::run` runs every vCPU until the guest powers off or resets, or a
-`StopHandle` stops it, and returns how the VM ended (see [Lifecycle](#lifecycle)).
+registers guest RAM, and loads the kernel and boot data. `Vm::run` runs the
+vCPUs until the guest powers off, resets, or a `VmControl` requests a stop.
+It returns how the VM ended (see [Lifecycle](#lifecycle)).
 `Error` wraps `boxlite_hypervisor::Error` with its cause chain intact. The
 [VMM design](../../docs/contributing/architecture/vmm/README.md) specifies the
 lifecycle API, memory layout, buses, interrupts, and threads.
 
-`Vm`, `VmConfig`, `ReclaimPolicy`, `VmExit`, `StopHandle`, `VmControl`, `Error`
-and `Result` are public, as are `BusKind` and `Conflict`, which `Error::ChipsetConflicts`
-carries; M2's engine adapter consumes that API and inspects the error's host
-cause.
+`Vm`, `VmConfig`, `ReclaimPolicy`, `VmExit`, `VmControl`, `VmStatus`,
+`StopHandle`, `ControlReason`, `Error`, and `Result` are public. So are
+`BusKind` and `Conflict`, which `Error::ChipsetConflicts` carries.
 `Vm::new(config, console)` adds COM1, the CMOS RTC, the i8042 and virtio-balloon; COM1
 output reaches `console` through the
 [console queue](#legacy-devices-and-the-console).
+
+On Linux x86_64, the crate-internal `#[cfg(test)]` helper
+`Vm::new_device_less(config)` loads the kernel and optional initramfs into a
+KVM VM with an empty userspace chipset and no console worker. KVM still creates
+the in-kernel irqchip and PIT. Configuring disks, filesystem, vsock, network,
+virtio console, or `hotplug_mib` (virtio-mem) returns `Error::Control` with
+`ControlReason::UnsupportedDevice` before KVM opens.
 
 ```text
 boxlite-vmm
@@ -27,14 +34,17 @@ boxlite-vmm
 
 | Module | Responsibility |
 | --- | --- |
-| `vm` | `Vm<H>`: validate the configuration, allocate and register RAM on host backend `H`, compose the devices through `build` and `devices::add_all`, load the boot data, and run the vCPUs until the first event; `with_backend` is the test seam; `StopHandle`, `control` and `VmExit` |
+| `vm` | `Vm<H>`: validate the configuration, allocate and register RAM on host backend `H`, compose the devices through `build` and `devices::add_all`, load the boot data, and run the vCPUs until the first event; `with_backend` is the test seam |
+| `control` | `VmControl` provides runtime controls for VM status, pause, resume, export, stop, and `resize_disk` by configured ID |
+| `lifecycle` | `Lifecycle` coordinates the one-shot run, pause epochs, the control mailbox, and the shared stop latch |
+| `snapshot` | Captures and exports machine state and raw guest RAM for paused device-less VMs on Linux x86_64 |
 | `boot` | Linux x86_64 boot: `prepare` loads the pinned ELF kernel through linux-loader, places an optional initramfs at the top of low RAM, writes the zero page, E820 map, command line and MP table, and sets up the 64-bit entry state (GDT, identity page tables, registers) |
 | `config` | `VmConfig`: CPU, RAM, kernel and initramfs, disks, optional filesystem/vsock/network, and virtio console; 1..=64 vCPUs, nonzero `u32` MiB of RAM whose layout must pass host and boot address checks, a printable-ASCII command line under 2048 bytes, and at most 8 disks |
 | `error` | VMM errors that keep the hypervisor's cause chain, including a virtio device that cannot continue |
 | `memory` | `GuestRam`: owned guest RAM, the RAM layout, and the registration lifetime rules |
 | `hotplug` | `HotplugMemory` places a window after boot RAM, plugs 2 MiB blocks and maps 128 MiB slots |
 | `cpu_features` | x86_64 guest-memory capability preflight, CPUID for each vCPU, and the boot MSRs |
-| `vcpu` | x86_64 vCPU workers: create and configure each vCPU, hold them at a start gate, run the guest and dispatch its exits until the VM ends |
+| `vcpu` | x86_64 vCPU workers create and configure each vCPU, hold them at a start gate, check for pause or stop before guest entry, and dispatch guest exits |
 | `chipset` | `ChipsetBuilder`, the one registry of ranges and interrupt lines, and `Chipset`, the read-only machine it builds |
 | `bus` | `Bus`, `BusRange` and `BusDevice`, and `Buses::dispatch`, which serves the MMIO and port exits of a vCPU |
 | `virtio` | The virtio common infrastructure: the synchronous device contract (`VirtioDevice`, `DeviceSpec`, `DeviceEvent`, `ActivationContext`, `EventRegistrar`, `Waker`, `WorkerControl`), the `VirtQueues` facade (dense preparation and validation, EVENT_IDX, exactly-once deferred completion, notification drain, the stored guest-memory view and negotiated indirect flag, and `save`/`restore` stubs that report snapshots unsupported until M8), the 4 KiB virtio-mmio transport (register file, feature negotiation, queue configuration and activation, Status=0 reset, post-activation queue-write rejection), `mmio::add_device`, which attaches any device through that transport, the MMIO interrupt handle, the default snapshot methods, and the virtio workers (`VirtioWorkers` over a `WorkerRuntime`; `SharedRuntime` runs every device's events on one thread) |
@@ -42,7 +52,7 @@ boxlite-vmm
 | `devices` | `devices::add_all`, the one composition helper (add a device type as one `add_slot_device` line), the console queue, internal virtio-net device, output-only virtio console device, and on x86_64 the 8250 UART at COM1, the CMOS RTC and the i8042 reset, with `add_legacy_devices` |
 | `devices::balloon` | Reporting-only `VirtioBalloon`: configuration, negotiation, whole-chain prevalidation and a `ReclaimPolicy` chosen when the device is constructed; `devices::add_all` composes it after the disks, so it never renumbers them |
 | `virtio::worker` | One lazy shared poller/thread, coalesced generation-bound queue kicks, backend readiness, stop barriers and VM shutdown |
-| `events` | `Event`, which ends the VM, `EventSender`, which also latches the stop, and `EventLoop`, the poller that waits for the first event |
+| `events` | `Event`, which ends the VM, `EventSender`, which queues terminal events or wakes the driver for control work, and `EventLoop`, which polls for both |
 
 The Linux x86_64 native engine composes disks, reporting balloon, aggregate
 virtio-fs, Unix-backed vsock, gvproxy stream networking and virtio-console.
@@ -82,9 +92,11 @@ adapter depends on `boxlite-vmm`.
 
 On Linux x86_64 native Boxes, the host delivers directory descriptors to the
 shim on `vmm.sock`. The host-only socket uses mode `0600`. Mount requests also
-check the peer UID. Each connection carries one version 1 request and reply,
-with a four-byte little-endian length and up to 64 KiB of JSON. Registration
-accepts one directory FD via `SCM_RIGHTS`. Guest RPCs use `box.sock`.
+check the peer UID. Each connection carries one `POST /v1/mount-control`
+request and reply over HTTP/1.1, with JSON bodies capped at 64 KiB.
+
+Registration attaches one directory FD to the first request byte via `SCM_RIGHTS`.
+Guest RPCs use `box.sock`.
 
 ```mermaid
 sequenceDiagram
@@ -94,20 +106,21 @@ sequenceDiagram
     participant Guest as Guest agent on box.sock
     Host->>Shim: Register with directory FD
     Shim->>FS: Publish directory export
-    Shim-->>Host: Preparing record
+    Shim-->>Host: Export identity
     Host->>Guest: Mount(export key, device tag, destination, mode)
     Guest-->>Host: Mount complete
-    Host->>Shim: Set state Mounted
 ```
 
-Registration reserves a target, allocates an export identity, and publishes a
-`Preparing` record before replying. A new connection can query the record if
-the reply is lost. List admission accounts for serialized JSON bytes,
-including escaping and later state changes.
+Registration allocates an export identity and publishes the export before
+replying. The shim keeps no state beyond that table: delivery progress is the
+caller's. A new connection can find the export by request ID if the reply is
+lost. A request ID, like a target, names at most one export: a repeated
+request, or a second export for one target, is refused with `EBUSY`. List
+admission accounts for serialized JSON bytes, including escaping.
 
 The kernel queues connections for the serial control thread. The client has
 one deadline for connect, queue wait, and I/O, including time behind a disk
-resize. The frame reader owns received descriptors before validating the
+resize. The shim owns received descriptors before validating the
 request, so rejection releases them.
 
 Aggregate Mount and Detach reject containers whose capability bounding set
@@ -121,15 +134,15 @@ directory references survive detach; repeating an old detach does not remove a
 replacement. Descendant mounts must be detached first. A detach received before
 its corresponding mount retains a tombstone that rejects that delayed mount.
 
-Run `make test:unit:rust FILTER=vmm_socket` for frame and record checks.
+Run `make test:unit:rust FILTER=vmm_socket` for HTTP and record checks.
 Run `make test:integration:vmm:mount-delivery` with a compatible `VMM_KERNEL`
 to register, attach, and retire a directory through the native shim and guest.
 
 The host control client is blocking and belongs in `spawn_blocking` when used
-from async code. Its caller must mark an incarnation `Detaching` before requesting
-guest detach, acknowledge that detach before retiring the export, and retain recovery ownership when outcomes
-are uncertain. The public `box.mounts()` facade and runtime transaction
-coordinator are a separate layer above these delivery primitives.
+from async code. Its caller owns the delivery state: it asks the guest to
+detach before retiring the export, and keeps recovery ownership when outcomes
+are uncertain. `BoxImpl` coordinates these steps for the public `bx.mount()`
+handle.
 
 ## Virtio network device
 
@@ -277,8 +290,28 @@ Design: [#2882](https://github.com/boxlite-ai/boxlite/issues/2882).
   block unplugged. A failed unmap keeps the slot mapped and visible; `Drop`
   leaks a slot whose unmap fails.
 
-The virtio-mem device and host control handle that drive it arrive next; the
-`hotplug` tests use the recording backend.
+### Virtio-mem device and control
+
+On Linux x86_64, set `VmConfig.hotplug_mib` to the extra capacity above boot
+RAM (`0` disables virtio-mem). `Vm::new` checks the window before building the VM.
+
+BoxLite prepends `memhp_default_state=online` and
+`memory_hotplug.online_policy=auto-movable` to the caller's command line.
+Caller kernel parameters can override these defaults. Arguments after
+`--` go to init.
+
+`vm.control().set_memory_target_mib(256, timeout)` publishes a target of 256 MiB
+above boot RAM and notifies the guest, which plugs or unplugs blocks afterward.
+Targets are multiples of 128 MiB up to the configured capacity.
+
+Use `memory_status(timeout)` to read the capacity, target, plugged and mapped
+MiB. Shrinking is best effort, so the plugged size may stay above the target.
+
+`WouldBlock` means the device is inactive or the control queue is full. An
+accepted command can still run after the caller times out.
+
+Reset discards queued commands. After VM exit, both operations return
+`BrokenPipe` for an enabled device.
 
 ## Kernel loading
 
@@ -614,6 +647,43 @@ socket and guest-memory tests; real-guest qualification remains separate.
 
 ## Lifecycle
 
+`Vm::run(&mut self)` blocks on the thread that owns the VM. Call
+`vm.control()` before the run and pass clones of the `VmControl` to threads
+that observe or control execution or call [`resize_disk()`](#virtio-block-device).
+Dropping the clones has no effect on execution. A VM created with the
+device-less test helper returns
+`InvalidInput` for disk resize because its registry is empty.
+
+| `VmStatus` | Meaning |
+| --- | --- |
+| `Created` | The VM is ready for its first run, with or without an initial pause reservation. |
+| `Running` | The driver has started the run, including vCPU setup. |
+| `Pausing` | Guest entry is closing and the driver is collecting vCPU acknowledgements. |
+| `Paused` | Every vCPU is parked outside the guest. |
+| `Stopping` | A stop was requested or the driver is handling a terminal event. |
+| `Exited` | The run finished teardown, or the owner dropped the VM. |
+
+`request_pause()` requires an empty userspace chipset. If the VM has devices,
+it returns `Error::Control` with `ControlReason::UnsupportedDevice`. In
+`Created`, the first `request_pause()` reserves the initial pause and returns immediately.
+The driver enters `Pausing` before releasing the vCPU start gate, so every
+vCPU parks before its first guest entry. The VM reports `Created` until `run`
+starts. A second reservation or a `resume()` in `Created` returns `InvalidState`.
+
+In `Running`, `request_pause()` enqueues `Running → Pausing → Paused`, wakes the
+driver, and returns immediately without waiting. `wait_paused(timeout)` waits
+for the reserved, queued, or active pause epoch and leaves the pause in place on
+`DeadlineTimeout`. A zero timeout checks the current state immediately. With no
+reserved, queued, or active pause, the operation returns `InvalidState`.
+
+`resume()` returns once the driver reopens the guest entry gate and the VM
+returns to `Running`. It requires `Paused`. Pause and resume share a
+single-slot mailbox, so a pending request blocks other clones from submitting
+another request. Stop and terminal events release parked vCPUs. Pending
+resume calls and `wait_paused` return `TerminalOutcome` when the VM is
+stopping or has exited. New `request_pause()` and `resume()` calls in those states return
+`InvalidState`.
+
 `Vm::run` runs on x86_64, against any backend that implements
 `boxlite_hypervisor::X86Vm`; unit tests drive it on the mock backend. Before
 it registers any RAM, `Vm::with_backend` builds the `Chipset` from the
@@ -626,18 +696,27 @@ nothing mapped.
    vCPU that fails setup sends `VcpuFailed` before it arrives, so the latch
    keeps every vCPU out of the guest, and a thread that fails to start aborts
    the gate, so no worker waits forever.
-2. Each worker then loops: check the stop latch, run, and hand the exit to
-   `Chipset::dispatch`. `Shutdown` sends `GuestShutdown` and `Reset` sends
-   `GuestReset`; a run error, any other exit, such as `Halted`, which KVM never
-   returns with its in-kernel irqchip, or a panic caught around the worker
-   sends `VcpuFailed`. A worker that sees the latch completes the pending
-   access and returns without sending.
+2. Before each guest entry, the worker calls `checkpoint` and checks the stop
+   latch. To park, it calls `complete_pending_io` and dispatches each
+   `Ok(IoCompletion::Exit(exit))` until completion returns `Ok(IoCompletion::Done)`.
+   It then calls `notify_guest_stopped` and acknowledges the pause epoch if the
+   VM is still live. A terminal exit, error, or concurrent stop skips the
+   acknowledgement.
+   During normal entry and I/O completion, the worker uses `Chipset::dispatch`
+   to serve device accesses. `Shutdown` sends `GuestShutdown` and `Reset` sends
+   `GuestReset`. An error, unexpected exit such as `Halted`, or a panic caught
+   around the worker sends `VcpuFailed`. A worker that sees the stop latch
+   drains pending I/O and preserves the latched outcome.
 3. `EventSender::send` sets the stop latch before it queues, so the vCPU
    that sends, such as the one whose `0xFE` reached the i8042, never enters
-   the guest again. `run` takes the first event from the `EventLoop`, kicks
-   every vCPU, and joins them all before it returns: `StopRequested`,
-   `GuestShutdown` and `GuestReset` become `VmExit`, and `VcpuFailed` or
-   `DeviceFailed` its error. Later events are dropped.
+   the guest again. `run` takes the first event from the `EventLoop`, opens
+   the start gate for teardown, releases and kicks the vCPUs, and joins them
+   all before it returns. Before joining, shutdown retries kicks that fail
+   with `WouldBlock` or `Interrupted`, including when the terminal event
+   interrupts a pause. Kicking an exited vCPU is a successful no-op; other
+   kick errors and panics are logged without retrying that kick.
+   `StopRequested`, `GuestShutdown` and `GuestReset` become `VmExit`, and
+   `VcpuFailed` or `DeviceFailed` its error. Later events are dropped.
 
 4. Once every vCPU joins, `run` shuts down the [virtio workers](#virtio-workers),
    which join dispatch and quiesce every device: console drains published TX,
@@ -651,9 +730,60 @@ becomes `Error::VirtioDevice`, while an error that ended the VM stays the result
 `Drop` retries an incomplete join and keeps RAM registered while workers still
 run; a quiesce failure after joining still permits RAM unmapping.
 
-`Vm::stop_handle` returns a `StopHandle` that sends `StopRequested` from any
-thread, even before `run` starts. A VM runs once: a second `run` fails with
-`AlreadyRan`, since its latch stays set and its vCPUs already exist.
+`VmControl::stop` and `StopHandle::stop` share the stop latch and return
+without waiting. A stop requested before the first run skips vCPU creation,
+performs cleanup, and returns `Ok(VmExit::StopRequested)` on successful cleanup.
+A second run returns `Error::AlreadyRan`.
+
+`run` publishes `Exited` after joining the vCPUs, shutting down the virtio
+workers, and finishing the console. A worker join timeout leaves the status at
+`Stopping` until the VM is dropped. RAM stays mapped after `run`.
+Dropping the VM handles RAM teardown and publishes `Exited` to surviving
+controls, including when the VM never ran.
+
+### Exporting a paused VM
+
+On Linux x86_64, call `control.export(state_path, memory_path)` from a
+control thread while a device-less VM is paused. `Vm` currently has no public
+device-less constructor (`Vm::new_device_less` is crate-internal for tests).
+Other hosts return `ControlReason::Unsupported`. Other handles can observe the
+pause during capture and I/O. A competing `request_pause`, `resume`, or
+`export` returns `InvalidState`. Relative paths are resolved against the current
+working directory when the export is admitted.
+
+The driver saves platform state first. If it succeeds, each parked vCPU
+saves its state on its owning thread. The driver collects all replies
+and sorts the vCPU records by ID before writing either file. Following
+`boxlite-hypervisor`'s capture exclusions, x86 machine state excludes nested
+virtualization, Hyper-V SynIC, and guest-debug state. Pausing stops vCPUs but
+not KVM's in-kernel timers, so platform capture is non-atomic; PIT restore
+loses sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
+
+Export creates both files exclusively with `create_new` and mode `0600`
+(subject to the process `umask`). It skips `fsync`, and dropping the files
+ignores delayed `close(2)` errors. `Ok(())` provides no guarantee of power-loss
+durability. An existing target, including reuse of the state path for memory,
+returns `Error::Snapshot` with `AlreadyExists` without changing its contents.
+
+Callers must have exclusive use of both target paths during export. If export
+fails after creating a file, `boxlite-vmm` leaves it in place, even if partially
+written. The caller (runtime or runner) is responsible for cleanup, for example
+by exporting into a temporary directory and atomically renaming it on success.
+
+Capture and I/O failures leave a live VM paused. File writeout is synchronous
+and is not interrupted by a stop request. The driver handles the stop after
+an in-flight platform `save_state` or file writeout finishes. If stop is
+requested during a vCPU's `save_state`, the driver abandons the capture request
+so `export()` returns `TerminalOutcome` without waiting, but `run()` still waits
+for the vCPU thread to exit. If the VM is terminal at the final lifecycle check,
+`finish_export` returns `TerminalOutcome`.
+
+The state file starts with a 32-byte little-endian header with the magic
+`BXLVMST1`, followed by Postcard machine state with vCPU records in ID order.
+The memory file contains exactly the header's declared RAM byte count.
+Raw RAM starts at offset zero and follows guest physical address order,
+skipping the `[3 GiB, 4 GiB)` PCI hole. Machine state targets the same host
+and KVM environment.
 
 ## Long-mode entry
 
@@ -737,11 +867,11 @@ are built from. `Vm` owns the chipset they form.
 - **Events.** A device ends the VM by sending `Event::GuestReset` or
   `Event::DeviceFailed` through an `EventSender`, which never blocks or
   panics, latches the stop for every vCPU, and wakes the `EventLoop`'s `mio`
-  poller. vCPU workers and `StopHandle` send the other events. An event sent
-  after the loop is gone is logged at debug level and discarded. `EventLoop::wait` returns
-  the oldest event, or `None` at its timeout, and rechecks the queue every
-  second in case a wake-up was lost. Every event ends the VM; the VMM never
-  restarts a guest.
+  poller. vCPU workers and lifecycle controls send the other events. An event
+  sent after the loop is gone is logged at debug level and discarded.
+  `EventLoop::wait` returns the oldest terminal event or `None` after a
+  control wake or timeout. The driver uses `RECHECK` to revisit the mailbox
+  and terminal queue every second while idle in case a wake-up was lost.
 
 ## Virtio-mmio transport
 
@@ -1294,6 +1424,10 @@ at the top of RAM, and stores RFLAGS, CR0, CR3, CR4, EFER, CPUID leaves 1 and
 sparse anonymous `mmap`: the host needs virtual address space for the full
 mapping, and accessed pages still depend on available memory and host memory
 pressure.
+
+The `lifecycle::tests::kvm` tests exercise pause, resume, and stop on device-less
+guests. The split MMIO case pauses after the first read or write fragment and
+checks that the second fragment is handled before the vCPU parks.
 
 The [bus](#buses-lines-and-events) and [chipset](#chipset) tests in `tests::kvm`
 modules need 2 MiB: a flat 32-bit guest writes and reads a test device on the

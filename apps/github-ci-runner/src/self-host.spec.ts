@@ -314,17 +314,59 @@ describe('Standalone App binding and HTTP ingress', () => {
     await expect(host.scan(claim, AbortSignal.timeout(3000))).rejects.toThrow('account type denied')
     expect(global.fetch).not.toHaveBeenCalled()
   })
-  it.each(['valid', 'owner', 'repository', 'public', 'changed'])(
-    'discovers and fences an independent PAT repository: %s',
+  const patScenarios = [
+    'valid',
+    'owner',
+    'repository',
+    'public',
+    'changed',
+    'cancelled notice',
+    'replacement notice',
+    'unconfirmed notice',
+  ]
+  it.each(patScenarios)(
+    'discovers and fences an independent PAT repository and its job notices: %s',
     async (scenario) => {
       const patDb = new SqliteStateDatabase(join(directory, 'pat-state'))
       const patState = new ListenerState(patDb, 'pat')
       let changed = false
+      let scannedEmpty = false
+      let emptyPasses = 0
+      let confirmJob: (() => Promise<void>) | undefined
+      let jobChecks = 0
       const previousFetch = global.fetch
       global.fetch = jest.fn(async (input, options) => {
         const url = new URL(String(input))
         if (url.origin === 'https://box.test') return previousFetch(input, options)
         expect(new Headers(options?.headers).get('authorization')).toBe('Bearer private-pat')
+        if (url.pathname.endsWith('/actions/jobs/55')) {
+          jobChecks++
+          await confirmJob?.()
+          if (scenario === 'replacement notice' && jobChecks > 1)
+            return Response.json({
+              id: 55,
+              run_id: 99,
+              status: 'queued',
+              conclusion: null,
+              completed_at: null,
+              labels: ['boxlite'],
+              runner_id: null,
+            })
+          if (scenario === 'unconfirmed notice') return new Response(null, { status: 404 })
+          return Response.json({
+            id: 55,
+            run_id: 99,
+            status: 'completed',
+            conclusion: 'cancelled',
+            completed_at: '2026-01-01T00:00:00Z',
+            labels: ['boxlite'],
+            runner_id: null,
+          })
+        }
+        if (scannedEmpty && url.pathname.endsWith('/actions/runs')) {
+          if (url.searchParams.get('status') === 'queued') emptyPasses++
+          return Response.json({ total_count: 0, workflow_runs: [] })
+        }
         if (url.pathname.endsWith('/actions/runs'))
           return new Response(
             JSON.stringify({
@@ -386,7 +428,7 @@ describe('Standalone App binding and HTTP ingress', () => {
           } finally {
             await backend.close()
           }
-          if (scenario === 'valid') {
+          if (scenario === 'valid' || scenario.endsWith('notice')) {
             const claim = (await patState.scans().claim('pat-follower'))!
             const scanner = await patHost.scan(claim, AbortSignal.timeout(3000))
             try {
@@ -394,6 +436,43 @@ describe('Standalone App binding and HTTP ingress', () => {
               expect(jobs).toHaveLength(1)
               await scanner.publish(jobs, AbortSignal.timeout(3000))
               expect((await patState.read(['notice/0/55']))[0].payload).toMatchObject({ repositoryId: 21 })
+              if (scenario.endsWith('notice')) {
+                await scanner.close()
+                await patState.scans().finish(claim, { success: true, intervalMs: 1 })
+                scannedEmpty = true
+                const [original] = await patState.read(['notice/0/55'])
+                if (scenario === 'replacement notice')
+                  confirmJob = async () => {
+                    await patState.commit(lease, [
+                      { key: original.key, expected: original.version, payload: original.payload },
+                    ])
+                    confirmJob = undefined
+                  }
+                const controller = new AbortController()
+                const follower = new Listener({
+                  state: patState,
+                  host: patHost,
+                  worker: config.worker,
+                  capacity: { resolve: async () => testCapacity({ account: 0, tenant: 0 }) },
+                  timing: { tickMs: 5, compensationMs: 50 },
+                })
+                const task = follower.run(controller.signal)
+                try {
+                  const deadline = Date.now() + 3000
+                  while (emptyPasses < 2 && Date.now() < deadline) await new Promise((done) => setTimeout(done, 5))
+                  const rows = await patState.read([original.key])
+                  if (scenario === 'cancelled notice') expect(rows).toHaveLength(0)
+                  else if (scenario === 'replacement notice') {
+                    expect(rows).toHaveLength(1)
+                    expect(rows[0].version).not.toBe(original.version)
+                  } else expect(rows[0]?.version).toBe(original.version)
+                  expect(jobChecks).toBeGreaterThan(0)
+                } finally {
+                  controller.abort()
+                  await task
+                }
+                return
+              }
               const [root] = await patState.read(['backend/github'])
               await patState.commit(lease, [
                 {

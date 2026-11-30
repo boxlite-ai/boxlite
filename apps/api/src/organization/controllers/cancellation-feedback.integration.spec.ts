@@ -92,10 +92,13 @@ integration('organization cancellation feedback (Postgres and authenticated HTTP
     await startApp()
   })
   async function startApp() {
-    const membership = {
-      findOne: (org: string, user: string) =>
-        org === organizationId && roles.has(user) ? { role: roles.get(user) } : null,
-    }
+    const membership = Object.assign(Object.create(OrganizationUserService.prototype), {
+      redis: cache,
+      organizationUserRepository: {
+        findOne: ({ where }: { where: { organizationId: string; userId: string } }) =>
+          where.organizationId === organizationId && roles.has(where.userId) ? { role: roles.get(where.userId) } : null,
+      },
+    })
     const module = await Test.createTestingModule({
       controllers: [CancellationFeedbackController],
       providers: [
@@ -194,6 +197,7 @@ integration('organization cancellation feedback (Postgres and authenticated HTTP
   })
   it('checks current ownership even when the access guard cached an owner', async () => {
     expect((await put()).status).toBe(204)
+    expect(cache.has(OrganizationUserService.membershipCacheKey(organizationId, 'owner'))).toBe(true)
     roles.set('owner', OrganizationMemberRole.MEMBER)
     expect((await put({ reasons: ['completed'] })).status).toBe(403)
     expect((await stored()).reasons).toEqual(['other', 'pricing'])

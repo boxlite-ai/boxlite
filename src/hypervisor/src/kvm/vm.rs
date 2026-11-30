@@ -15,7 +15,7 @@ use kvm_ioctls::{Cap, Kvm, VmFd};
 
 use super::KvmVcpu;
 use super::features::{build_snapshot_msr_indices, kvm_msr_index_list};
-use super::memory::{MAX_PAGES_PER_SLOT, MemorySlots};
+use super::memory::{MAX_PAGES_PER_SLOT, MemorySlots, slot_bytes};
 use super::vcpu::{CachedIoError, VcpuSnapshotShared};
 use crate::{Error, MemoryRegion, Result};
 
@@ -63,6 +63,8 @@ pub struct PreparedKvm {
     kvm: Kvm,
     kick_signal: i32,
     cpuid: Vec<crate::X86CpuidEntry>,
+    page_size: usize,
+    memory_slots: usize,
 }
 
 impl PreparedKvm {
@@ -100,10 +102,18 @@ impl PreparedKvm {
             }
         }
         let cpuid = super::features::supported_cpuid(&kvm)?;
+        // SAFETY: sysconf has no pointer arguments and does not modify memory.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page_size <= 0 {
+            return Err(io::Error::other("cannot determine the host page size"));
+        }
+        let memory_slots = kvm.get_nr_memslots();
         Ok(Self {
             kvm,
             kick_signal,
             cpuid,
+            page_size: page_size as usize,
+            memory_slots,
         })
     }
 
@@ -112,17 +122,24 @@ impl PreparedKvm {
         &self.cpuid
     }
 
+    /// Slots left after registering the supplied page-aligned RAM regions.
+    pub fn memory_slots_after(&self, region_sizes: impl IntoIterator<Item = usize>) -> usize {
+        let bytes_per_slot = slot_bytes(self.page_size, MAX_PAGES_PER_SLOT);
+        region_sizes
+            .into_iter()
+            .fold(self.memory_slots, |free, size| {
+                free.saturating_sub(size.div_ceil(bytes_per_slot))
+            })
+    }
+
     fn create(self) -> io::Result<KvmVm> {
         let Self {
             kvm,
             kick_signal,
             cpuid,
+            page_size,
+            memory_slots,
         } = self;
-        // SAFETY: sysconf has no pointer arguments and does not modify memory.
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page_size <= 0 {
-            return Err(io::Error::other("cannot determine the host page size"));
-        }
         let fd = kvm.create_vm().map_err(io::Error::from)?;
         // Intel KVM reserves three pages below 4 GiB for real-mode emulation.
         // Keep them in the architecture's MMIO hole, clear of RAM and devices.
@@ -141,7 +158,7 @@ impl PreparedKvm {
         let vcpu_snapshot = Arc::new(VcpuSnapshotShared::new(Arc::clone(&fd), msr_indices));
         Ok(KvmVm {
             fd,
-            slots: Mutex::new(MemorySlots::new(kvm.get_nr_memslots(), page_size as usize)),
+            slots: Mutex::new(MemorySlots::new(memory_slots, page_size)),
             run_size: kvm.get_vcpu_mmap_size().map_err(io::Error::from)?,
             kick_signal,
             cpuid,
@@ -612,7 +629,7 @@ mod tests {
             cpu.run().unwrap(),
             VcpuExit::IoOut { port: 0x80, .. }
         ));
-        cpu.complete_pending_io().unwrap();
+        assert!(cpu.complete_pending_io().unwrap().is_done());
         vm.save_state().unwrap();
         let error = cpu.save_state().unwrap_err();
         assert!(
@@ -718,7 +735,7 @@ mod tests {
                     ready.send(()).unwrap();
                     if wait_for_capture.recv().is_ok() {
                         if matches!(order, CaptureOrder::NoopIoCompletion) {
-                            second.complete_pending_io().unwrap();
+                            assert!(second.complete_pending_io().unwrap().is_done());
                         }
                         saved.send(second.save_state().unwrap()).unwrap();
                     }
@@ -1351,7 +1368,7 @@ mod tests {
             VcpuExit::IoOut { port: 0x81, bytes } => assert_eq!(bytes, &[VECTOR]),
             exit => panic!("expected output after LAPIC EOI, got {exit:?}"),
         }
-        cpu.complete_pending_io().unwrap();
+        assert!(cpu.complete_pending_io().unwrap().is_done());
         // SAFETY: GET_IRQCHIP initialized the redirection entries as raw bits.
         assert_eq!(
             unsafe { read_ioapic(&vm).redirtbl[PIN].bits } & REMOTE_IRR,
@@ -1557,7 +1574,7 @@ mod tests {
             source.save_state().unwrap_err(),
             "complete pending I/O before saving",
         );
-        source.complete_pending_io().unwrap();
+        assert!(source.complete_pending_io().unwrap().is_done());
         let platform = vm.save_state().unwrap();
         let mut state = crate::X86Vcpu::save_state(&mut source).unwrap();
         assert_eq!(state.regs.rip, 0x104c);
@@ -1695,7 +1712,7 @@ mod tests {
                     bsp.run().unwrap(),
                     VcpuExit::IoOut { port: 0x81, .. }
                 ));
-                bsp.complete_pending_io().unwrap();
+                assert!(bsp.complete_pending_io().unwrap().is_done());
             });
 
             let mut ap = vm.create_vcpu(1).unwrap();
@@ -1756,7 +1773,7 @@ mod tests {
             VcpuExit::IoOut { port: 0x80, bytes } => assert_eq!(bytes, b"S"),
             exit => panic!("expected AP output at the SIPI vector, got {exit:?}"),
         }
-        ap_dst.complete_pending_io().unwrap();
+        assert!(ap_dst.complete_pending_io().unwrap().is_done());
     }
 
     #[test]
@@ -1817,7 +1834,7 @@ mod tests {
             source.run().unwrap(),
             VcpuExit::IoOut { port: 0x80, .. }
         ));
-        source.complete_pending_io().unwrap();
+        assert!(source.complete_pending_io().unwrap().is_done());
         let platform = vm.save_state().unwrap();
         let state = source.save_state().unwrap();
         // The standard XSAVE layout starts YMM_Hi128 at byte 576.
@@ -1914,7 +1931,11 @@ mod tests {
             VcpuExit::Interrupted
         ));
         assert_eq!(vcpu.fd.get_regs().unwrap().rip, before.rip);
-        crate::Vcpu::complete_pending_io(&mut vcpu).unwrap();
+        assert!(
+            crate::Vcpu::complete_pending_io(&mut vcpu)
+                .unwrap()
+                .is_done()
+        );
         drop(vcpu);
         handle.kick().unwrap();
     }
@@ -2108,7 +2129,7 @@ mod tests {
             vm.create_vcpu(0),
             Err(Error::CreateVcpu { id: 0, .. })
         ));
-        vcpu.complete_pending_io().unwrap();
+        assert!(vcpu.complete_pending_io().unwrap().is_done());
         let mut segments = vcpu.fd.get_sregs().unwrap();
         segments.cs.base = 0;
         segments.cs.selector = 0;
@@ -2129,9 +2150,9 @@ mod tests {
         }
         // The I/O exit leaves instruction completion pending until KVM_RUN.
         // Complete it without reaching HLT, which can wait in the kernel.
-        vcpu.complete_pending_io().unwrap();
+        assert!(vcpu.complete_pending_io().unwrap().is_done());
         assert_eq!(vcpu.fd.get_regs().unwrap().rip, 0x1006);
-        vcpu.complete_pending_io().unwrap();
+        assert!(vcpu.complete_pending_io().unwrap().is_done());
         assert_eq!(vcpu.fd.get_regs().unwrap().rip, 0x1006);
         assert_eq!(vcpu.fd.get_kvm_run().immediate_exit, 0);
         crate::VcpuHandle::kick(&vcpu.handle()).unwrap();

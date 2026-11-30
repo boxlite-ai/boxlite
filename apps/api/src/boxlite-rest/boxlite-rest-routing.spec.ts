@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Reflector } from '@nestjs/core'
 import { ConfigService } from '@nestjs/config'
+import { TypedConfigService } from '../config/typed-config.service'
 import { Test } from '@nestjs/testing'
 import { ValidationPipe, type INestApplication } from '@nestjs/common'
 import type { AddressInfo } from 'net'
@@ -31,6 +32,7 @@ import { BoxliteRegistryController } from './boxlite-registry.controller'
 import { RegistriesService } from '../registry/services/registries.service'
 import { CommerceBoxLimitService } from './commerce-box-limit.service'
 import { AUDIT_CONTEXT_KEY, AuditContext } from '../audit/decorators/audit.decorator'
+import { RequestReplayPolicy } from './request-replay-policy'
 
 jest.mock('http-proxy-middleware', () => ({
   createProxyMiddleware: jest.fn(),
@@ -60,8 +62,13 @@ describe('BoxLite REST routing', () => {
       [BoxliteConfigController, BoxliteBoxController, BoxliteProxyController],
       [
         {
-          provide: ConfigService,
-          useValue: new ConfigService({ checkpoint: { archivePrefix: 'gs://checkpoint-test/', enabled: true } }),
+          provide: TypedConfigService,
+          useValue: new TypedConfigService(
+            new ConfigService({
+              checkpoint: { archivePrefix: 'gs://checkpoint-test/', enabled: true },
+              volume: { filestoreInstances: { instances: [] } },
+            }),
+          ),
         },
         {
           provide: BoxService,
@@ -89,7 +96,7 @@ describe('BoxLite REST routing', () => {
   }
 
   async function startApp(controllers: any[], providers: any[]) {
-    const moduleRef = await Test.createTestingModule({ controllers, providers })
+    const moduleRef = await Test.createTestingModule({ controllers, providers: [RequestReplayPolicy, ...providers] })
       // The proxy controller is here only for its routes. Mock whatever it
       // injects, so a constructor dependency added later (#1723 added
       // TunnelService) cannot stop these routing tests from building.

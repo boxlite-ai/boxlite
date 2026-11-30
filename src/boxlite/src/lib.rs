@@ -39,8 +39,8 @@ mod default_runtime_dir;
 
 pub use agents::{Agent, AgentTurn, Agents};
 pub use litebox::{
-    BoxConnection, BoxReader, BoxTunnel, BoxWriter, LiteBox, SocketAddress, TunnelForwarder,
-    TunnelOptions,
+    BoxConnection, BoxReader, BoxResources, BoxTunnel, BoxWriter, LiteBox, ResizeOptions,
+    SocketAddress, TunnelForwarder, TunnelOptions,
 };
 pub use portal::GuestSession;
 pub use runtime::{
@@ -55,11 +55,13 @@ pub use disk::DiskInfo;
 pub use event_listener::{AuditEvent, AuditEventKind, AuditEventListener, EventListener};
 pub use images::ResolvedImage;
 pub use litebox::SnapshotHandle;
-pub use litebox::archive::ArchiveManifest;
+pub use litebox::archive::{ArchiveManifest, MemoryCheckpointMetadata};
 pub use litebox::snapshot_mgr::SnapshotInfo;
 pub use litebox::{
     AttachOptions, BoxCommand, CopyOptions, ExecResult, ExecStderr, ExecStdin, ExecStdout,
     Execution, ExecutionId, ExecutionInfo, ExecutionsHandle, HealthState, HealthStatus,
+    MountHandle, MountInfo, MountRequest, MountState, SyncExecResult, collect_sync_execution,
+    validate_sync_exec,
 };
 pub use litebox::{SshAccount, SshCaConfig, SshConfig, SshHandle, SshStatus};
 pub use metrics::{BoxMetrics, RuntimeMetrics};

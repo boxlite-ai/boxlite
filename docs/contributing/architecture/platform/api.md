@@ -226,7 +226,6 @@ organization boundaries.
 | `GET`    | `/organizations`                                                     | Lists organizations available to the caller.             |
 | `POST`   | `/organizations`                                                     | Creates an organization.                                 |
 | `GET`    | `/organizations/{organizationId}`                                    | Gets an organization by ID.                              |
-| `GET`    | `/organizations/{organizationId}/referral-code`                      | Gets or initializes the organization's invitation code.  |
 | `GET`    | `/organizations/{organizationId}/concurrency`                        | Gets a bounded concurrency timeline from usage periods.  |
 | `DELETE` | `/organizations/{organizationId}`                                    | Deletes an organization.                                 |
 | `PATCH`  | `/organizations/{organizationId}/name`                               | Changes an organization's name.                          |
@@ -695,18 +694,28 @@ registry login routes `read:registries`, `write:registries`, or
 `delete:registries`. Attaching a managed volume while creating a box is authorized
 independently of `write:boxes`: the caller must also hold `read:volumes` and
 `write:volumes`, so a box-only credential cannot reach another's volume data
-(GHSA-2qqv-7cwv-mj8h). A system admin and an interactive owner without an API key
-are not permission-bounded; every API key is bounded by the permissions it
-carries. The WebSocket `/attach` upgrade enforces `write:boxes` inline — an
-upgrade never passes through the organization guard — using the same admin and
-owner exemptions, so it resolves the caller's system role just as the HTTP path
-does. A browser, which cannot set `Authorization` on a WebSocket, instead sends a
+(GHSA-2qqv-7cwv-mj8h). Resource permission checks exempt system administrators,
+including their API keys. Organization owners have all organization resource
+permissions in an interactive session. API keys issued to ordinary users are
+bounded by their stored permissions. The WebSocket `/attach` upgrade enforces
+`write:boxes` inline — an upgrade never passes through the organization guard —
+using the same administrator and owner exemptions. It resolves the caller's
+system role as the HTTP path does. A browser, which cannot set `Authorization`
+on a WebSocket, instead sends a
 `?ticket=` bought from `POST /box/{boxIdOrName}/attach-tickets`. Spending it
 re-checks the ticket's credential the same way:
 the API key that bought it, which must still exist and be unexpired, or else
 its user. The attach URL may omit `{prefix}`; the ticket already names the organization.
 `GET /v1/me` can return `path_prefix: null` for an authenticated user with no
 organization membership.
+
+`GET /v1/me` evaluates scopes in the organization resolved by `path_prefix`,
+using the same ten-second membership cache and permission policy as the HTTP
+resource guards. An ordinary user's API key with `write:boxes` alone receives
+`box:read`, `box:write`, `box:exec`, and `me:read`. The Box and volume deletion
+scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
+`delete:volumes`. Ordinary users without organization access receive
+`me:read` alone.
 
 <details>
 <summary><b>Discovery</b> · 2 routes</summary>
@@ -717,6 +726,54 @@ organization membership.
 | `GET`  | `/v1/me`     | Returns the calling principal, path prefix, scopes, and credential expiry. |
 
 </details>
+
+### Hosted write request replay
+
+`GET /api/v1/config` advertises `capabilities.idempotency_key_lifetime: "PT24H"`
+and `capabilities.idempotency_operations`, generated from registered routes and
+the shared replay policy. Check both on the target deployment before retrying.
+The shared OpenAPI header does not promise support in `boxlite serve` or the
+reference server. Unserved snapshot, clone, export and import operations are
+absent from discovery.
+
+Finite JSON and empty-response hosted writes use the global replay interceptor.
+New writes receive protection without a per-operation opt-in. Supported writes
+include Box lifecycle, execution control, volumes, checkpoints, image aliases,
+registry credentials, domains, network updates, tunnel revocation and SSH.
+Omitting `Idempotency-Key` preserves ordinary behavior and adds no replay-store
+dependency. Clients and SDKs do not add a key or retry automatically.
+
+For example, retry `POST /api/v1/boxes/box-1/exec` with the same UUID and JSON
+command to receive the original execution ID. MCP forwards that header to the
+same REST route; `wait` and `wait_timeout_seconds` control collection afterward
+and are excluded from the delegated business request.
+
+| Outcome | Same-key retry behavior |
+| --- | --- |
+| Original success recorded | Replays original status, bytes, Content-Type and Location, including empty 204 responses |
+| Original execution active | `409 idempotency_in_progress`; no second dispatch |
+| Business input changed | `409 idempotency_request_mismatch` |
+| Outcome cannot be confirmed | `422 idempotency_outcome_unknown`; never automatically bypass with a new key |
+| Proven rejection before effects | Allows another attempt with the same key and input |
+
+Every attempt checks current authentication and permissions. Keys are scoped to
+organization, user and operation; targets, business query and JSON values bind
+the request. File transfers, tunnel preparation and WebSocket upgrades reject
+a supplied key before side effects. Reads retain their ordinary behavior, and
+organization invitations retain their separate transaction replay contract.
+SSH configuration without a key can restart the listener on every call; retry
+only with the same input and key when the deployment advertises the operation.
+
+Retention starts at first use and lasts 24 hours without extension. Expiry,
+record loss or manual removal ends the deduplication guarantee. Redis must not
+evict valid records; this mechanism does not make business effects and Redis
+completion one atomic transaction.
+
+For deployment, drain or pause keyed writes, replace every API replica, then
+reopen traffic. Preserve the Redis namespace and records. Never mix replicas
+that silently ignore newly supported keys with replicas enforcing them.
+Rollback must retain the public replay reader and fences, or stop affected
+writes; returning to a version that ignores valid keys can duplicate effects.
 
 <details>
 <summary><b>Box lifecycle</b> · 7 routes</summary>

@@ -7,30 +7,57 @@ import { OrganizationUserService } from './organization-user.service'
 import { OrganizationMemberRole } from '../enums/organization-member-role.enum'
 
 describe('OrganizationUserService membership lookups', () => {
+  const organizationId = 'org-1'
+  const userId = 'user-1'
+
   // TypeORM drops a where condition whose value is undefined, so the repository
   // answers with the organization's member whatever user is asked for.
   function serviceOverOneMember() {
-    const member = { organizationId: 'org-1', userId: 'user-1', role: OrganizationMemberRole.OWNER }
+    const member = { organizationId, userId, role: OrganizationMemberRole.OWNER }
     const repository = {
       findOne: jest.fn(async () => member),
       exists: jest.fn(async () => true),
     }
-    return new OrganizationUserService(
+    const redis = { get: jest.fn().mockResolvedValue(null) }
+    const service = new OrganizationUserService(
       repository as never,
       {} as never,
       {} as never,
       {} as never,
       {} as never,
-      {} as never,
+      redis as never,
     )
+    return { service, repository, redis }
   }
 
   // Machine credentials (runner, proxy, ...) carry no user, and callers such as the
   // preview access check pass their missing user id straight through.
   it('finds no membership for a caller without a user', async () => {
-    const service = serviceOverOneMember()
+    const { service } = serviceOverOneMember()
 
-    await expect(service.findOne('org-1', undefined as never)).resolves.toBeNull()
-    await expect(service.exists('org-1', undefined as never)).resolves.toBe(false)
+    await expect(service.findOne(organizationId, undefined as never)).resolves.toBeNull()
+    await expect(service.exists(organizationId, undefined as never)).resolves.toBe(false)
+  })
+
+  it.each([
+    ['organization', undefined as never, userId],
+    ['user', organizationId, undefined as never],
+  ] as const)('skips membership reads when the %s ID is missing', async (_identifier, orgId, memberId) => {
+    const { service, repository, redis } = serviceOverOneMember()
+
+    await expect(service.findOneCached(orgId, memberId)).resolves.toBeNull()
+
+    expect(redis.get).not.toHaveBeenCalled()
+    expect(repository.findOne).not.toHaveBeenCalled()
+  })
+
+  it('returns no membership when Redis cannot read the cached membership', async () => {
+    const { service, repository, redis } = serviceOverOneMember()
+    redis.get.mockRejectedValueOnce(new Error('Redis unavailable'))
+
+    await expect(service.findOneCached(organizationId, userId)).resolves.toBeNull()
+
+    expect(redis.get).toHaveBeenCalled()
+    expect(repository.findOne).not.toHaveBeenCalled()
   })
 })

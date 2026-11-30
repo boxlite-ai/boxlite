@@ -91,7 +91,7 @@ need no hypervisor.
 | Create a vCPU | `Vm::create_vcpu`, on the thread that will run it | `hv_vcpu_create`, which also returns the `hv_vcpu_exit_t` the vCPU reports its exits in | `KVM_CREATE_VCPU`, then `mmap` of its `kvm_run`; `KVM_ARM_VCPU_INIT` on arm64, with secondaries powered off (`KVM_ARM_VCPU_POWER_OFF`) | `WHvCreateVirtualProcessor` |
 | Set boot registers | x86_64: `X86Vcpu::set_cpu_features`, then `X86Vcpu::set_boot_registers`; arm64 adds its own extension trait | `hv_vcpu_set_reg`, `hv_vcpu_set_sys_reg` | `KVM_SET_ONE_REG` on arm64; on x86_64 `KVM_SET_CPUID2`, then `KVM_SET_MSRS`, `KVM_SET_REGS`, `KVM_SET_FPU` and `KVM_SET_SREGS`, in Firecracker's order ([Firecracker `src/vmm/src/arch/x86_64/vcpu.rs:222–301`](https://github.com/firecracker-microvm/firecracker/blob/68698adfee9b252df130b7a98e3ba04eb81f0f54/src/vmm/src/arch/x86_64/vcpu.rs#L222-L301)); unlike Firecracker, the VMM leaves the local APIC LINT pins in their KVM reset state, ExtINT on the boot vCPU LINT0, and Linux programs LINT1 itself | `WHvSetVirtualProcessorRegisters` |
 | Run to the next exit | `Vcpu::run` → `VcpuExit` | `hv_vcpu_run` | `KVM_RUN` | `WHvRunVirtualProcessor` |
-| Complete pending I/O before stop or state capture | `Vcpu::complete_pending_io`; no further guest instruction executes | write the read result and advance PC without `hv_vcpu_run` | `KVM_RUN` with `immediate_exit` set; KVM completes the access before checking it | finish emulation and update registers/RIP without `WHvRunVirtualProcessor` |
+| Complete pending I/O before stop or state capture | Dispatch exits from `Vcpu::complete_pending_io` until `Ok(IoCompletion::Done)` | Write the read result and advance PC without `hv_vcpu_run` | `KVM_RUN` with `immediate_exit` set may return more exits from the same instruction | Finish emulation and update registers/RIP without `WHvRunVirtualProcessor` |
 | Read the exit | the backend decodes it into a `VcpuExit` | `hv_vcpu_exit_t`: the reason and, for an exception, the syndrome and guest address | `kvm_run.exit_reason` and its union | the `WHV_RUN_VP_EXIT_CONTEXT` that `WHvRunVirtualProcessor` fills |
 | Kick from another thread | `VcpuHandle::kick` | `hv_vcpus_exit` | set `immediate_exit`, then signal the vCPU thread | `WHvCancelRunVirtualProcessor` |
 | Set an interrupt line | `Vm::set_irq_line` | `hv_gic_set_spi` | `KVM_IRQ_LINE` | a userspace IOAPIC, in a crate M10 picks, then `WHvRequestInterrupt` |
@@ -191,11 +191,15 @@ inside the guest; only the exits below reach the VMM.
 
 `VcpuExit` (`src/hypervisor/src/exit.rs`) is what `run` returns. MMIO and port
 data borrow a per-vCPU buffer inside the backend, as in libkrun and kvm-ioctls.
-The VMM therefore handles an exit before it runs that vCPU again, and the next
-`run` completes the guest's instruction. Before stopping or saving state, the
-VMM releases the borrowed exit and calls `complete_pending_io` instead. That
-operation succeeds without guest execution when nothing is pending, and a
-successfully completed access is not completed again.
+The VMM handles each exit before it runs that vCPU again. The next `run`
+continues the guest's instruction. Before stopping or saving state, the
+VMM releases the borrowed exit and calls `complete_pending_io`. If it receives
+`Ok(IoCompletion::Exit(exit))`, it handles that exit and releases its borrow
+before calling again. For example, KVM can return a second MMIO fragment or the
+write phase of a read-modify-write instruction. `Ok(IoCompletion::Done)` confirms
+completion without executing another guest instruction. With no pending I/O,
+completion is a no-op. `IoCompletion` is `#[must_use]` even after the caller
+unwraps the `Result`.
 
 | Exit | Meaning | HVF | KVM | WHP (M10) |
 | --- | --- | --- | --- | --- |
@@ -434,8 +438,9 @@ worker slot synchronously.
   - `run()` spawns one per vCPU, named `vcpuN`. Each creates and configures its
     vCPU and waits at a start gate until every vCPU is configured; a thread
     that fails to start aborts the gate.
-  - It then loops: run, dispatch the exit through the chipset, run again.
-  - An idle vCPU waits inside the host, never in a VMM thread. KVM's in-kernel
+  - Before each guest entry, a vCPU checks the pause and stop state. It waits
+    on a condition variable while parked.
+  - When the VM is running, idle vCPUs wait inside the host. KVM's in-kernel
     irqchip waits out `HLT`; with the in-kernel GIC, HVF waits out `WFI` inside
     `hv_vcpu_run` and wakes the vCPU for its vtimer and for SPIs set from any
     thread, as an M5 Pro on macOS 27 showed
@@ -465,8 +470,9 @@ worker slot synchronously.
     cleanup; quiesce success does not imply snapshot support or delivery of
     buffered network traffic.
 - **The `run()` thread.**
-  - It waits on one poller for stop requests, vCPU outcomes and device
-    failures.
+  - It waits on one `EventLoop` poller for control wakeups, stop requests,
+    vCPU outcomes and device failures. The `RECHECK` interval is one second,
+    so the mailbox and terminal queue are revisited even if a wakeup is lost.
   - The poller is `mio`, which uses epoll on Linux and kqueue on macOS and is
     already in `Cargo.lock` through tokio. rust-vmm's event-manager and crosvm's
     `WaitContext` are epoll-only.
@@ -486,9 +492,9 @@ engine adapter calls it from
 `VmmInstance::enter`:
 
 ```rust
-let mut vm = Vm::new(config, console)?; // validate, create the host VM, map RAM, load the kernel, build devices
-let stop = vm.stop_handle();   // Clone + Send; the shim's SIGTERM path calls stop.stop()
-let exit = vm.run()?;          // VmExit::GuestShutdown, GuestReset or StopRequested
+let mut vm = Vm::new(config, console)?;
+let control = vm.control(); // Clone for runtime control.
+let exit = vm.run()?;       // Blocks on the thread that owns the VM.
 ```
 
 `run` returns once: a second call fails with `AlreadyRan`, since a VM never
@@ -496,6 +502,51 @@ restarts. `console` is a `Box<dyn Write + Send>` that receives the guest's
 serial output through a bounded queue; `run` waits up to one second for the
 sink to take the rest, and bytes it never takes are counted as dropped and
 logged.
+
+The driver holds exclusive access to `Vm` throughout `run`. `VmControl`
+provides backend-independent runtime controls. External threads use
+`status()`, `stop()`, `request_pause()`, `wait_paused(timeout)`, `resume()`, and
+`resize_disk()` without holding the VM itself. `StopHandle::stop` uses the
+same stop latch.
+
+`VmStatus` normally moves from `Created` to `Running`. A device-less VM
+can reserve its first pause in `Created`. It keeps that status until
+`run` claims the reservation and enters `Pausing` before releasing the
+vCPU start gate. Every vCPU parks before its first guest entry.
+
+During execution, `request_pause()` posts a command in a single-slot mailbox.
+The driver accepts it in `Running`, enters `Pausing`, and kicks the vCPUs.
+At `checkpoint`, each vCPU owner dispatches exits from `complete_pending_io`
+until it returns `Ok(IoCompletion::Done)`, then calls `notify_guest_stopped`. A
+terminal exit or error returns immediately without acknowledging the pause. The
+checkpoint also skips acknowledgement if a stop arrived during completion.
+The driver publishes `Paused` after one acknowledgement from each vCPU.
+`resume()` uses the same slot and epoch to reopen guest entry and return to
+`Running`. The mailbox lock serializes admission against concurrent clones. A
+pure poller wake prompts the driver to check the mailbox. Terminal events use
+the same poller and keep their queue priority.
+
+`request_pause()` posts the request and wakes the driver without waiting.
+`wait_paused(timeout)` observes the reserved, queued, or active epoch and its
+timeout leaves the pause in place.
+
+A stop or terminal event moves the VM to `Stopping`, releases parked vCPUs,
+and wakes pending control calls with `TerminalOutcome`. A stop in `Created`
+lets the first `run` skip vCPU creation and take the usual cleanup path.
+The first terminal event determines the outcome of an active run.
+
+On teardown, the driver joins all scoped vCPUs, shuts down virtio workers,
+finishes the console, and publishes `Exited`. A worker join timeout leaves
+the VM in `Stopping` until drop. The VM owns the RAM mappings until drop,
+which also publishes `Exited` if the VM was never run.
+
+On Linux x86_64, the crate-internal `#[cfg(test)]` helper
+`Vm::new_device_less(config)` shares KVM preflight, RAM registration, and
+kernel and initramfs loading with `Vm::new`.
+It builds an empty chipset and starts no console worker. Configuring disks,
+filesystem, vsock, network, virtio console, or `hotplug_mib` (virtio-mem)
+returns `Error::Control` with `ControlReason::UnsupportedDevice` before KVM
+setup. Its empty disk registry makes `resize_disk()` return `InvalidInput`.
 
 - **`run` reports how the VM ended, not the box's exit code.**
   - The guest agent writes the box's exit code to `exit.json` on the SHARED
@@ -531,10 +582,49 @@ logged.
   - `create_engine` reports an engine missing from the build as
     `BoxliteError::Unsupported`, so a shim built without the `native` feature
     fails a native box the same typed way.
-- **The stop handle is not wired to SIGTERM yet.** The shim's SIGTERM handler
-  asks the guest to shut down over gRPC and re-raises the signal, which ends the
-  process with the VM inside it; `StopHandle::stop` joins that path once the
-  guest agent can answer.
+- **SIGTERM.** The shim asks the guest to shut down over gRPC and re-raises
+  the signal to end the process.
+
+### Snapshot export
+
+`VmControl::export(state_path, memory_path)` reserves the control slot for a
+paused device-less VM on Linux x86_64. While export is pending or active,
+`request_pause`, `resume`, and another `export` are rejected. `Vm` currently has
+no public device-less constructor (`Vm::new_device_less` is crate-internal for
+tests). Once all vCPUs have completed pending I/O and parked, the driver saves
+the VM platform state.
+If this fails, the driver releases the slot and returns the error without
+dispatching vCPU capture. On success, each vCPU saves its state on its owning
+thread. The driver collects all replies, including failures, and writes the
+platform state and ID-ordered vCPU records only if every capture succeeds.
+Following `boxlite-hypervisor`'s capture exclusions, x86 machine state excludes
+nested virtualization, Hyper-V SynIC, and guest-debug state. Pausing stops
+vCPUs but not KVM's in-kernel timers, so platform capture is non-atomic; PIT
+restore loses sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
+
+The state file has a 32-byte little-endian header containing the eight-byte
+magic `BXLVMST1`, `u32` version `1`, `u32` vCPU count, `u64` RAM length, and
+`u64` machine-state length. Postcard encodes the following vCPU and platform
+state. The memory file contains raw RAM from offset zero in `ram.ranges()`
+order, skipping `[3 GiB, 4 GiB)`. Its length equals the header's RAM length.
+
+The driver creates both files exclusively with `create_new` and mode `0600`
+(subject to the process `umask`) and writes them synchronously without
+interruption by stop requests. Relative paths are resolved against the current
+working directory when the export is admitted. The driver handles a stop after
+an in-flight platform `save_state` or file writeout finishes. If stop is requested
+during a vCPU's `save_state`, the driver abandons the capture request so
+`export()` returns `TerminalOutcome` without waiting, but `run()` still waits
+for the vCPU thread to exit. `finish_export` releases the control slot and
+returns `TerminalOutcome` if the VM is terminal. The driver skips `fsync`, and
+dropping the files ignores delayed `close(2)` errors. `Ok(())` provides no
+guarantee of power-loss durability.
+
+Callers must have exclusive use of both target paths during export. Existing
+targets return `AlreadyExists` and retain their contents. If export fails
+after creating a file, `boxlite-vmm` leaves it in place, even if partially
+written. The caller (runtime or runner) is responsible for cleanup, for example
+by exporting into a temporary directory and atomically renaming it on success.
 
 ### Where the engine plugs in (M2)
 
@@ -554,21 +644,42 @@ logged.
   attach order (`vda` container, `vdb` guest root), and defaults to `console=hvc0`.
   The single filesystem device exports logical shares below its aggregate root;
   matching mount instructions are sent only for the native engine.
-- **Runtime control.** The host-only `vmm.sock` handles disk resize and
-  [directory delivery](../../../../src/vmm/README.md#host-directory-delivery)
-  through a serial control thread. The shim routes resize requests by `block_id`
-  through [`VmControl`](../../../../src/vmm/README.md#virtio-block-device).
+- **Runtime control.** The host-only `vmm.sock` serves HTTP/1.1 over a serial
+  control thread. `POST /v1/resize-disk` routes a target size by `block_id`
+  through [`VmControl::resize_disk`](../../../../src/vmm/README.md#virtio-block-device).
+  `POST /v1/mount-control` accepts [directory delivery](../../../../src/vmm/README.md#host-directory-delivery)
+  operations, with a directory descriptor attached when registering a mount.
+
   The `box.sock` listener forwards guest RPCs, including Mount and Detach.
+- **Runtime resize.** `LiteBox::resize` confirms the requested device size,
+  runs `resize2fs` in the guest, and saves the completed target in box state.
+  Queries read the image capacity, and callers can retry the same target
+  after an uncertain or partial result.
 - **File size limits.** The VMM bounds guest I/O by virtual disk capacity.
   The host kernel enforces the shim's configured or inherited
   [`RLIMIT_FSIZE` soft limit](../../../../src/boxlite/src/jailer/README.md#layer-3-resource-limits).
 - **libkrun assumptions outside `krun/`.**
-  - The jailer copies libkrunfw into every box
-    (`src/boxlite/src/jailer/shim_copy.rs:103-105`).
+  - The jailer stages the shim and its adjacent libkrunfw files together under
+    `<home>/shims/<digest>/`. The sandbox receives read-only access to that
+    directory, and libkrun loads the firmware from beside the shim.
   - The network socket name derives from libkrun's `-krun.sock` suffix
     (`src/boxlite/src/net/socket_path.rs:51-59`).
   - The Linux seccomp filter is written for libkrun's threads
     (`src/boxlite/src/jailer/seccomp.rs:239-243`).
+
+### Shared shim cache
+
+```text
+Installed shim + libkrunfw → content digest → <home>/shims/<digest>/
+                                                  ├─ read-only → Box A shim
+                                                  └─ read-only → Box B shim
+```
+
+The cache hashes filenames, lengths, and contents in filename order. The
+runtime can reuse a digest in-process when source file metadata matches and the
+timestamps were stable before hashing. A cold start copies into a staging
+directory and renames it into place after writing the completion stamp. Boxes
+using the same shim and firmware share one published directory.
 
 ## Guest boot contract
 

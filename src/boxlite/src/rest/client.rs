@@ -14,7 +14,10 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use super::credential::{AccessToken, Credential};
 use super::error::{map_http_body, map_plain_reply};
 use super::options::BoxliteRestOptions;
-use super::types::{BoxResponse, CreateBoxRequest, ServerConfig};
+use super::types::{
+    BoxResponse, CreateBoxRequest, ExecRequest, ExecResponse, ServerCapabilities, ServerConfig,
+    SyncExecResponse,
+};
 use crate::runtime::auth::Principal;
 use crate::runtime::cpu_count::CpuCount;
 
@@ -196,6 +199,22 @@ impl ApiClient {
     /// (`https://api.example.com/v1/boxes`) — the single-tenant
     /// `boxlite serve` shape. Multi-segment prefixes like
     /// `us-east/team-42` are substituted verbatim.
+    /// The server's `host[:port]`, for logs. Scheme, path, routing prefix
+    /// and any `user:pass@` are dropped, so a credential embedded in the
+    /// base URL cannot reach a log line.
+    pub(crate) fn server_authority(&self) -> &str {
+        let rest = self
+            .base_url
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(&self.base_url);
+        let authority = rest.split('/').next().unwrap_or(rest);
+        authority
+            .rsplit_once('@')
+            .map(|(_, host)| host)
+            .unwrap_or(authority)
+    }
+
     fn url(&self, path: &str) -> String {
         match self.path_prefix.as_deref().filter(|s| !s.is_empty()) {
             Some(p) => format!("{}/v1/{}{}", self.base_url, p, path),
@@ -259,6 +278,10 @@ impl ApiClient {
         let builder = self.authorize(builder).await?;
         let resp = builder.send().await.map_err(transport_error)?;
 
+        self.decode_json(resp).await
+    }
+
+    async fn decode_json<T: DeserializeOwned>(&self, resp: reqwest::Response) -> BoxliteResult<T> {
         let status = resp.status();
         if !status.is_success() {
             return self.handle_error(status, resp).await;
@@ -348,6 +371,29 @@ impl ApiClient {
     ) -> BoxliteResult<T> {
         let builder = self.http.post(self.url(path)).json(body);
         self.send_json(builder).await
+    }
+
+    pub async fn post_sync_exec(
+        &self,
+        path: &str,
+        body: &ExecRequest,
+        timeout: Duration,
+    ) -> BoxliteResult<SyncExecResponse> {
+        let builder = self.http.post(self.url(path)).json(body).timeout(timeout);
+        let builder = self.authorize(builder).await?;
+        let resp = builder.send().await.map_err(transport_error)?;
+        if resp.status() == StatusCode::CREATED {
+            let execution_id = resp
+                .json::<ExecResponse>()
+                .await
+                .ok()
+                .map(|result| format!(" (execution_id: {})", result.execution_id))
+                .unwrap_or_default();
+            return Err(BoxliteError::Internal(format!(
+                "sync exec received HTTP 201 Created: the server started an asynchronous execution{execution_id}; do not blindly retry"
+            )));
+        }
+        self.decode_json(resp).await
     }
 
     pub(crate) async fn post_agent<T: DeserializeOwned>(
@@ -753,14 +799,18 @@ impl ApiClient {
         self.get_root("/me").await
     }
 
+    async fn capabilities(&self) -> BoxliteResult<ServerCapabilities> {
+        Ok(self.get_config().await?.capabilities.unwrap_or_default())
+    }
+
     pub async fn require_snapshots_enabled(&self) -> BoxliteResult<()> {
-        let config = self.get_config().await?;
-        let capabilities = config.capabilities.ok_or_else(|| {
-            BoxliteError::Unsupported(
-                "Remote server did not advertise snapshots capability".to_string(),
-            )
-        })?;
+        let capabilities = self.capabilities().await?;
         ensure_capability("snapshots", capabilities.snapshots_enabled)
+    }
+
+    pub async fn require_sync_exec_enabled(&self) -> BoxliteResult<()> {
+        let capabilities = self.capabilities().await?;
+        ensure_capability("sync exec", capabilities.sync_exec_enabled)
     }
 
     pub async fn require_linux_capabilities_enabled(&self) -> BoxliteResult<()> {

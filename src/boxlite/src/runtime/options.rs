@@ -385,11 +385,9 @@ pub struct BoxOptions {
     #[serde(serialize_with = "super::cpu_count::serialize_optional")]
     pub cpus: Option<f64>,
     pub memory_mib: Option<u32>,
-    /// Disk size in GB for the container rootfs (sparse, grows as needed).
+    /// Requested virtual capacity of the container rootfs at creation, in GiB.
     ///
-    /// The actual disk will be at least as large as the base image.
-    /// If set, the COW overlay will have this virtual size, allowing
-    /// the container to write more data than the base image size.
+    /// A new sparse COW disk is at least as large as the base image.
     pub disk_size_gb: Option<u64>,
 
     pub working_dir: Option<String>,
@@ -1668,9 +1666,21 @@ impl BoxArchive {
 #[derive(Debug, Clone, Default)]
 pub struct SnapshotOptions {}
 
-/// Forward-compatible options for exporting a box archive.
-#[derive(Debug, Clone, Default)]
-pub struct ExportOptions {}
+/// Options for exporting a box archive. The default exports disks only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// Request a full checkpoint including VM memory. Currently unsupported.
+    pub include_memory: bool,
+}
+
+impl ExportOptions {
+    /// Request a full checkpoint instead of a disk-only archive.
+    pub fn full() -> Self {
+        Self {
+            include_memory: true,
+        }
+    }
+}
 
 /// Forward-compatible options for cloning a box.
 #[derive(Debug, Clone, Default)]
@@ -1683,6 +1693,12 @@ mod tests {
     use crate::runtime::advanced_options::{
         ContainerCapabilities, NetworkRateLimit, SecurityOptions, SecurityOptionsBuilder,
     };
+
+    #[test]
+    fn export_options_default_to_disk_only() {
+        assert!(!ExportOptions::default().include_memory);
+        assert!(ExportOptions::full().include_memory);
+    }
 
     /// The type decides whose storage `source` names, so only the two exact
     /// spellings parse; a near miss is an error naming what is accepted.
