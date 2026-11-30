@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
 import type { Dispatcher } from 'undici'
 import { Api } from './api.js'
+import { commandExamples, commandLine, commandName, type CliMode } from './invocation.js'
 import { Output } from './output.js'
 import { savedKey } from './credentials.js'
 
@@ -18,6 +19,8 @@ export interface Io {
 }
 
 export interface RunOptions {
+  mode?: CliMode
+  prefix?: readonly string[]
   cwd: string
   env: NodeJS.ProcessEnv
   io: Io
@@ -37,7 +40,7 @@ export interface Link {
 
 export const LINK_FILE = join('.boxlite', 'link.json')
 
-export async function readLink(cwd: string): Promise<Link | null> {
+export async function readLink(cwd: string, mode: CliMode = 'standalone'): Promise<Link | null> {
   let text: string
   try {
     text = await readFile(join(cwd, LINK_FILE), 'utf8')
@@ -52,7 +55,7 @@ export async function readLink(cwd: string): Promise<Link | null> {
     throw new MicrocloudError(
       'invalid_link',
       `${LINK_FILE} is not valid JSON`,
-      `delete ${LINK_FILE} and run \`boxlite-app init\``,
+      `delete ${LINK_FILE} and run \`${commandName(mode)} init --app <name>\``,
     )
   }
   const link = data as Partial<Link>
@@ -60,7 +63,7 @@ export async function readLink(cwd: string): Promise<Link | null> {
     throw new MicrocloudError(
       'invalid_link',
       `${LINK_FILE} must contain app and env`,
-      `delete ${LINK_FILE} and run \`boxlite-app init\``,
+      `delete ${LINK_FILE} and run \`${commandName(mode)} init --app <name>\``,
     )
   }
   return {
@@ -95,11 +98,11 @@ export interface DestructiveBrief {
   undo: string
 }
 
-function shellQuote(arg: string): string {
-  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`
-}
-
 export class Ctx {
+  readonly hint: ReturnType<typeof commandExamples>
+  readonly mode: CliMode
+  readonly commandName: string
+  private readonly prefix: readonly string[]
   readonly cwd: string
   readonly env: NodeJS.ProcessEnv
   readonly io: Io
@@ -115,6 +118,10 @@ export class Ctx {
   private readonly requestedApp: string | undefined
 
   constructor(run: RunOptions, opts: GlobalOpts, link: Link | null, argv: readonly string[] = [], out?: Output) {
+    this.prefix = run.prefix ?? []
+    this.mode = run.mode ?? 'standalone'
+    this.commandName = commandName(this.mode)
+    this.hint = commandExamples(this.mode)
     this.cwd = run.cwd
     this.env = run.env
     this.io = run.io
@@ -159,7 +166,7 @@ export class Ctx {
 
   async recordSpecVersion(version: number): Promise<void> {
     if (!this.link) return
-    const current = await readLink(this.cwd)
+    const current = await readLink(this.cwd, this.mode)
     if (!current || current.app !== this.link.app || current.api_url !== this.link.api_url) return
     if (this.envName === current.env) current.base_version = version
     else current.base_versions = { ...current.base_versions, [this.envName]: version }
@@ -168,7 +175,7 @@ export class Ctx {
 
   /** The exact command line, for "rerun with" hints. */
   commandLine(extra: string[] = []): string {
-    return ['boxlite-app', ...[...this.argv, ...extra].map(shellQuote)].join(' ')
+    return commandLine(this.mode, this.prefix, [...this.argv, ...extra])
   }
 
   /** Organization API client with the locally selected App, when present. */
@@ -267,5 +274,5 @@ export async function createCtx(
   argv: readonly string[] = [],
   out?: Output,
 ): Promise<Ctx> {
-  return new Ctx(run, opts, await readLink(run.cwd), argv, out)
+  return new Ctx(run, opts, await readLink(run.cwd, run.mode), argv, out)
 }

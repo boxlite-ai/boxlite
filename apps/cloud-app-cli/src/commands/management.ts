@@ -14,7 +14,7 @@ async function deleteApp(ctx: Ctx, permanent: boolean): Promise<void> {
     destroys: permanent
       ? ['all environments, databases, volumes, stored secrets, deployments and source of this deleted App']
       : ['the running environments and URLs go offline while the App is in the recycle bin'],
-    undo: permanent ? 'none' : `restore before retention ends with boxlite-app --app ${name} app restore`,
+    undo: permanent ? 'none' : ctx.hint`restore before retention ends with boxlite-app app restore ${name}`,
   })
   if (!ok) return
   const api = await ctx.appApi()
@@ -24,13 +24,31 @@ async function deleteApp(ctx: Ctx, permanent: boolean): Promise<void> {
   ctx.out.line(`${name} ${permanent ? 'permanently deleted' : 'moved to the recycle bin'}`)
 }
 
+export function registerList(app: Command, make: MakeCtx): void {
+  describe(
+    app
+      .command('list')
+      .alias('ls')
+      .description('list Apps in the organization')
+      .option('--deleted', 'list Apps in the recycle bin')
+      .action(async (opts, cmd: Command) => {
+        const ctx = await make(cmd)
+        const apps = await ctx.api().listApps(!!opts.deleted)
+        ctx.out.data(apps)
+        if (!apps.length) ctx.out.line(opts.deleted ? 'no deleted Apps' : 'no Apps')
+        for (const entry of apps) ctx.out.line([entry.name, entry.status, entry.url].filter(Boolean).join('  '))
+      }),
+    { json: 'App summary[], or { name, deletedAt, purgeAfter, environments }[] with --deleted', exits: [2, 5, 6] },
+  )
+}
+
 export function registerManagement(app: Command, make: MakeCtx): void {
   describe(
     app
-      .command('create')
+      .command('create [name]')
       .description('create the selected App and its main environment')
-      .action(async (_opts, cmd: Command) => {
-        const ctx = await make(cmd)
+      .action(async (name: string | undefined, _opts, cmd: Command) => {
+        const ctx = await make(cmd, name)
         const result = await (await ctx.appApi()).createApp()
         ctx.out.data(result)
         ctx.out.line(`created App ${ctx.appName()}`)
@@ -39,19 +57,21 @@ export function registerManagement(app: Command, make: MakeCtx): void {
   )
   describe(
     app
-      .command('delete')
+      .command('delete [name]')
       .description('move the selected App to the recycle bin')
       .option('--permanent', 'permanently purge this previously deleted App')
       .option('-y, --yes', 'confirm deletion')
-      .action(async (opts, cmd: Command) => deleteApp(await make(cmd), !!opts.permanent)),
+      .action(async (name: string | undefined, opts, cmd: Command) =>
+        deleteApp(await make(cmd, name), !!opts.permanent),
+      ),
     { json: '{ app, deleted, permanent }', exits: [2, 3, 4, 10], destructive: true },
   )
   describe(
     app
-      .command('restore')
+      .command('restore [name]')
       .description('restore the selected App from the recycle bin')
-      .action(async (_opts, cmd: Command) => {
-        const ctx = await make(cmd)
+      .action(async (name: string | undefined, _opts, cmd: Command) => {
+        const ctx = await make(cmd, name)
         ctx.out.data(await (await ctx.appApi()).restoreApp())
         ctx.out.line(`restored App ${ctx.appName()}`)
       }),

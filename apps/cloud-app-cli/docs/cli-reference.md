@@ -638,7 +638,7 @@ Usage: `boxlite-app app env delete <name> [options]`
 
 create the selected App and its main environment
 
-Usage: `boxlite-app app create`
+Usage: `boxlite-app app create [name]`
 
 - Network: talks to the control plane
 - `--json`: `{ app, prompt }`
@@ -648,7 +648,7 @@ Usage: `boxlite-app app create`
 
 move the selected App to the recycle bin
 
-Usage: `boxlite-app app delete [options]`
+Usage: `boxlite-app app delete [name] [options]`
 
 | option | description | default |
 |---|---|---|
@@ -664,7 +664,7 @@ Usage: `boxlite-app app delete [options]`
 
 restore the selected App from the recycle bin
 
-Usage: `boxlite-app app restore`
+Usage: `boxlite-app app restore [name]`
 
 - Network: talks to the control plane
 - `--json`: `App summary`

@@ -37,6 +37,9 @@ boxlite-app --app shop app export --env staging --spec-version 3
 | Inspect database backups or search rows with column types and total count | `app db view`, `app db rows orders --search cart` |
 | Configure the App's own OAuth client | `app auth provider github --client-id <id> --secret-stdin` |
 
+App lifecycle commands also accept a positional App name. For example,
+`boxlite-app app delete shop --yes` selects `shop` in an unlinked directory.
+
 In scripts, pass `--yes` to confirm deletion. `app delete --permanent` accepts an App
 already in the recycle bin. `app restore` addresses that App by name.
 

@@ -378,11 +378,7 @@ async function clone(ctx: Ctx, target: string | undefined, opts: { deployment?: 
   )
 }
 
-export function registerApp(program: Command, make: MakeCtx): Command {
-  const app = program
-    .command('app')
-    .description('inspect and operate the App selected by --app, the project link or BOXLITE_APP')
-
+export function registerApp(app: Command, make: MakeCtx): void {
   describe(
     app
       .command('status')
@@ -565,5 +561,4 @@ export function registerApp(program: Command, make: MakeCtx): Command {
   registerVars(app, make)
   registerVolume(app, make)
   registerDev(app, make)
-  return app
 }

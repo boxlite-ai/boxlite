@@ -398,6 +398,10 @@ export class Api {
     })
   }
 
+  listApps(deleted: boolean): Promise<{ name: string; status?: string; url?: string }[]> {
+    return this.json('GET', deleted ? '/apps/deleted' : '/apps')
+  }
+
   createApp(): Promise<unknown> {
     return this.json('POST', '/apps', { body: { name: this.appName } })
   }

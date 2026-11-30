@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { MockAgent, type Dispatcher } from 'undici'
 import { run } from '../src/cli.js'
+import type { RunOptions } from '../src/context.js'
 
 export const API = 'http://cp.test'
 export const KEY = 'blk_test_' + 'a'.repeat(32)
@@ -18,7 +19,7 @@ export interface CliResult {
   lines: string[]
 }
 
-export interface RunOpts {
+export interface RunOpts extends Pick<RunOptions, 'mode' | 'prefix'> {
   cwd: string
   env?: NodeJS.ProcessEnv
   dispatcher?: Dispatcher
@@ -42,6 +43,8 @@ export async function cli(argv: string[], opts: RunOpts): Promise<CliResult> {
   if (opts.stdin !== undefined) stdin.end(opts.stdin)
   const env = opts.env ?? { BOXLITE_API_KEY: KEY, BOXLITE_API_URL: API }
   const code = await run(argv, {
+    mode: opts.mode,
+    prefix: opts.prefix,
     cwd: opts.cwd,
     env,
     io: { stdout, stderr, stdin, isTTY: opts.isTTY ?? false },
