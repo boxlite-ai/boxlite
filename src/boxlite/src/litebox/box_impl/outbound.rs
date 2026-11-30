@@ -483,14 +483,18 @@ impl BoxImpl {
                 if let Some(pending) = &mut reserved.pending {
                     pending.restoration = Some(restoration.clone());
                 }
-                store.save_complete_outbound(&self.config.id, &reserved).await?;
+                store.save_complete_outbound(&self.config.id, &reserved).await.map_err(|restore_error| {
+                    restoration_write_error("restoration intent write", &error, restore_error)
+                })?;
                 let restored = apply_complete(backend, &candidate.revision, &restoration, false, true, versioned).await;
                 if !matches!(restored, Ok(OutboundReplaceOutcome::Applied))
                     && !backend_confirms(backend, &restoration).await
                 {
                     return Err(BoxliteError::InvalidState(format!("outbound persistence failed ({error}); restoration is uncertain ({restored:?})")));
                 }
-                self.confirm_complete_outbound(&restoration).await?;
+                self.confirm_complete_outbound(&restoration).await.map_err(|restore_error| {
+                    restoration_write_error("restored snapshot commit", &error, restore_error)
+                })?;
                 return Err(error);
             }
             Ok(OutboundReplaceOutcome::Applied)
@@ -1100,6 +1104,19 @@ fn outbound_fence_policy(
     // If the installed policy cannot be written back, the same CAS can
     // advance the revision with the caller's authorized replacement.
     Ok(requested.clone())
+}
+
+fn restoration_write_error(
+    step: &str,
+    publication_error: &BoxliteError,
+    restore_error: BoxliteError,
+) -> BoxliteError {
+    match restore_error {
+        BoxliteError::Database(details) => BoxliteError::Database(format!(
+            "outbound persistence failed ({publication_error}); {step} failed ({details}); application is uncertain"
+        )),
+        other => other,
+    }
 }
 
 pub(super) fn confirms(
