@@ -3,6 +3,9 @@
 //! High-level API for execution operations (unary Exec + output-only Attach +
 //! blocking Wait).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::litebox::{BoxCommand, ExecResult};
 use boxlite_shared::{
     AttachRequest, BoxliteError, BoxliteResult, ExecOutput, ExecRequest, ExecStdin,
@@ -28,6 +31,13 @@ pub struct ExecComponents {
     pub stdout_rx: mpsc::UnboundedReceiver<String>,
     pub stderr_rx: mpsc::UnboundedReceiver<String>,
     pub result_rx: mpsc::UnboundedReceiver<ExecResult>,
+    pub(crate) output_drops: OutputDrops,
+}
+
+#[derive(Clone)]
+pub(crate) struct OutputDrops {
+    pub stdout: Arc<AtomicBool>,
+    pub stderr: Arc<AtomicBool>,
 }
 
 impl ExecutionInterface {
@@ -125,7 +135,7 @@ impl ExecutionInterface {
         );
 
         // Spawn attach fanout (cancellable)
-        ExecProtocol::spawn_attach(
+        let output_drops = ExecProtocol::spawn_attach(
             self.client.clone(),
             execution_id.clone(),
             stdout_tx,
@@ -148,6 +158,7 @@ impl ExecutionInterface {
             stdout_rx,
             stderr_rx,
             result_rx,
+            output_drops,
         })
     }
 
@@ -203,7 +214,7 @@ impl ExecutionInterface {
             None
         };
 
-        ExecProtocol::spawn_attach(
+        let output_drops = ExecProtocol::spawn_attach(
             self.client.clone(),
             execution_id.clone(),
             stdout_tx,
@@ -224,6 +235,7 @@ impl ExecutionInterface {
             stdout_rx,
             stderr_rx,
             result_rx,
+            output_drops,
         })
     }
 
@@ -385,7 +397,15 @@ impl ExecProtocol {
         stderr_tx: mpsc::UnboundedSender<String>,
         shutdown_token: CancellationToken,
         connected: Option<tonic::Streaming<ExecOutput>>,
-    ) {
+    ) -> OutputDrops {
+        let stdout_closed = stdout_tx.clone();
+        let stderr_closed = stderr_tx.clone();
+        let mut stdout = OutputTracker::new(stdout_tx);
+        let mut stderr = OutputTracker::new(stderr_tx);
+        let output_drops = OutputDrops {
+            stdout: Arc::clone(&stdout.dropped),
+            stderr: Arc::clone(&stderr.dropped),
+        };
         tokio::spawn(async move {
             let request = AttachRequest {
                 execution_id: execution_id.clone(),
@@ -417,11 +437,6 @@ impl ExecProtocol {
                     // cut, doubling visible columns and desyncing TUI cursor
                     // math (see https://github.com/.../issues/...). Holding
                     // the trailing partial across chunks fixes this.
-                    let stdout_closed = stdout_tx.clone();
-                    let stderr_closed = stderr_tx.clone();
-                    let mut stdout = OutputTracker::new(stdout_tx);
-                    let mut stderr = OutputTracker::new(stderr_tx);
-
                     loop {
                         // Use select! to handle cancellation while streaming
                         let output = tokio::select! {
@@ -490,10 +505,11 @@ impl ExecProtocol {
                 }
                 Err(e) => {
                     tracing::debug!(execution_id = %execution_id, error = %e, "Attach failed");
-                    let _ = stderr_tx.send(format!("Attach failed: {}", e));
+                    let _ = stderr.stream.tx.send(format!("Attach failed: {}", e));
                 }
             }
         });
+        output_drops
     }
 
     fn route_output(output: ExecOutput, stdout: &mut OutputTracker, stderr: &mut OutputTracker) {
@@ -546,6 +562,7 @@ impl ExecProtocol {
     }
 
     fn report_gap(output: &mut OutputTracker, source: &str, lost_bytes: u64) {
+        output.dropped.store(true, Ordering::Relaxed);
         tracing::warn!(
             source,
             lost_bytes,
@@ -860,6 +877,7 @@ impl DecodedStream {
 struct OutputTracker {
     expected_offset: u64,
     stream: DecodedStream,
+    dropped: Arc<AtomicBool>,
 }
 
 enum ReceivedOutput {
@@ -878,6 +896,7 @@ impl OutputTracker {
         Self {
             expected_offset: 0,
             stream: DecodedStream::new(tx),
+            dropped: Arc::default(),
         }
     }
 
@@ -1436,6 +1455,8 @@ mod tests {
         );
         assert_eq!(stdout_rx.try_recv().ok(), Some("after-gap".to_string()));
         assert_eq!(stderr_rx.try_recv().ok(), Some("─".to_string()));
+        assert!(stdout.dropped.load(Ordering::Relaxed));
+        assert!(!stderr.dropped.load(Ordering::Relaxed));
     }
 
     #[test]
