@@ -3,6 +3,7 @@
   "$schema": "../node_modules/nx/schemas/project-schema.json",
   "sourceRoot": "dashboard/src",
   "projectType": "application",
+  "implicitDependencies": ["shared-contracts"],
   "tags": [],
   "targets": {
     "build": {

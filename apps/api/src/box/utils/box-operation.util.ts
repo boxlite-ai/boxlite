@@ -59,7 +59,12 @@ export function beginBoxOperation(options: {
 }
 
 function failureResult(error: unknown): 'service_error' | 'timeout' | 'user_error' {
-  if (error instanceof BoxReadinessError) return 'service_error'
+  if (
+    error instanceof BoxReadinessError ||
+    (error instanceof HttpException && error.cause instanceof BoxReadinessError)
+  ) {
+    return 'service_error'
+  }
   const status = error instanceof HttpException ? error.getStatus() : 500
   if (status === 408 || status === 504) return 'timeout'
   return status >= 400 && status < 500 ? 'user_error' : 'service_error'

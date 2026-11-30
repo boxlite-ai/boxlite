@@ -966,7 +966,7 @@ WebSocket timing starts at upgrade dispatch. A successful duration ends when the
 For this event family, `correlation.id` identifies the operation; use `box.id` for the resource.
 Requested and terminal occurrences have different `event.id` values. A terminal observation is recorded once per invocation.
 
-Runtime transition failures count as `service_error` while preserving their existing HTTP 400 response.
+Runtime transition failures count as `service_error` while preserving their existing HTTP 400 response. This includes a Box created from a checkpoint that fails to start; its response includes the admitted Box ID.
 HTTP 408/504 count as `timeout`; other 4xx responses count as `user_error`.
 Unexpected errors and 5xx responses count as `service_error`; observable cancellation is separate.
 
@@ -1198,7 +1198,9 @@ An identifier that fits the same format can also pass, so keep personal identifi
 
 Signup attribution uses the same **Product analytics** choice as Console page visits and clicks. After a saved grant, the Console may submit the pending source to `POST /analytics/signup-source`. The API verifies the grant, the account creation window and the creator-owned default organization.
 
-The resulting `signup_attributed` event carries `signup.source` and `signup.source_type`. A refusal, account switch or expiry discards the pending source. Earlier page visits and clicks are never replayed.
+The API accepts one eligible claim per account, including across UTC midnight and concurrent tabs. It marks the claim in the existing consent row and submits `signup_attributed` with `signup.source` and `signup.source_type` for best-effort delivery. A delivery failure after the claim can therefore leave the signup unattributed.
+
+A refusal, account switch or expiry discards the pending source. Earlier page visits and clicks are never replayed.
 
 ### Who asked: the operation context
 

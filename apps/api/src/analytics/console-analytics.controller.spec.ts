@@ -14,7 +14,7 @@ describe('Console analytics HTTP boundary', () => {
   const capture = jest.fn()
   const decide = jest.fn(async (_id: string, allowed: boolean) => ({ allowed }))
   const consent = {
-    signupOrganization: jest.fn(async (): Promise<string | undefined> => org),
+    claimSignupOrganization: jest.fn(async (): Promise<string | undefined> => undefined),
     decide,
     preference: jest.fn(async () => ({ allowed: true })),
     consolePreference: jest.fn(async () => ({ allowed: true, enabledFrom: null })),
@@ -77,15 +77,24 @@ describe('Console analytics HTTP boundary', () => {
     expect((await request(path, 'POST', undefined, input)).status).toBe(401)
     expect((await request(path, 'POST', bearer, { ...input, source: 'https://t.co/private' })).status).toBe(400)
     expect((await request(path, 'POST', bearer, { ...input, enteredAt: '2000-01-01T00:00:00Z' })).status).toBe(204)
-    expect(consent.signupOrganization).not.toHaveBeenCalled()
-    consent.signupOrganization.mockResolvedValueOnce(undefined)
+    expect(consent.claimSignupOrganization).not.toHaveBeenCalled()
     expect((await request(path, 'POST', bearer, input)).status).toBe(204)
     expect(capture).not.toHaveBeenCalled()
-    for (let attempt = 0; attempt < 2; attempt++) {
-      expect((await request(path, 'POST', bearer, input)).status).toBe(204)
+    consent.claimSignupOrganization.mockResolvedValueOnce(org)
+    const midnight = new Date().setUTCHours(0, 0, 0, 0)
+    const source = { ...input, enteredAt: new Date(midnight - 60_000).toISOString() }
+    const clock = jest.spyOn(Date, 'now')
+    try {
+      for (const receivedAt of [midnight - 1, midnight + 1]) {
+        clock.mockReturnValue(receivedAt)
+        expect((await request(path, 'POST', bearer, source)).status).toBe(204)
+      }
+    } finally {
+      clock.mockRestore()
     }
+    expect(consent.claimSignupOrganization).toHaveBeenCalledTimes(3)
     const entries = capture.mock.calls.splice(0)
-    expect(entries).toHaveLength(2)
+    expect(entries).toHaveLength(1)
     const event = entries[0][0]
     expect(event).toMatchObject({
       event: 'signup_attributed',
@@ -94,7 +103,6 @@ describe('Console analytics HTTP boundary', () => {
       uuid: expect.any(String),
       properties: { 'signup.source': 't.co', 'signup.source_type': 'referrer' },
     })
-    expect(entries[1][0].uuid).toBe(event.uuid)
     expect(entries[0][1]).toEqual({ users: ['member'], organizations: [org] })
   })
 

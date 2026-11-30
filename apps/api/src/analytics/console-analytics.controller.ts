@@ -92,7 +92,7 @@ export class ConsoleAnalyticsController {
     const enteredAt = new Date(input.enteredAt)
     const age = Date.now() - enteredAt.getTime()
     if (!Number.isFinite(age) || age < 0 || age >= signupSourceLifetimeMs || !this.analytics.enabled) return
-    const organizationId = await this.consent.signupOrganization(actor.userId, enteredAt)
+    const organizationId = await this.consent.claimSignupOrganization(actor.userId, enteredAt)
     if (!organizationId) return
     this.analytics.capture(
       {

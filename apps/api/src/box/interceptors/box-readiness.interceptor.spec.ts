@@ -63,7 +63,7 @@ describe('Cloud readiness metrics at actual REST routes', () => {
         { provide: BoxService, useValue: boxService },
         { provide: BoxStateWaiterService, useValue: waiter },
         { provide: CommerceBoxLimitService, useValue: { resolveMaxCreatedBoxes: async () => undefined } },
-        { provide: CheckpointRecoverService, useValue: {} },
+        { provide: CheckpointRecoverService, useValue: { createBox: async () => started } },
       ],
     })
       .overrideGuard(CombinedAuthGuard)
@@ -123,6 +123,14 @@ describe('Cloud readiness metrics at actual REST routes', () => {
       expect(Number(observed[1]['operation.duration_ms'])).toBeGreaterThanOrEqual(0)
     },
   )
+
+  it('includes a checkpoint readiness failure in service failures while returning the admitted Box ID', async () => {
+    waiter.waitForStarted.mockRejectedValue(new BoxReadinessError('restore failed'))
+    const response = await post('/api/v1/boxes', { checkpoint_id: 'checkpoint-1' })
+    expect(response.status).toBe(400)
+    expect(await response.json()).toMatchObject({ boxId: started.id })
+    expect(observed[1]).toMatchObject({ 'event.name': 'cloud.box.create', 'operation.result': 'service_error' })
+  })
 
   it('waits for readiness before recording terminal success', async () => {
     let release!: (box: typeof started) => void

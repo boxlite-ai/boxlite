@@ -47,6 +47,7 @@ on:
       - 'rust-toolchain.toml'
       - 'sdks/**'
       - 'apps/api/**'
+      - 'apps/shared/**'
       - 'apps/libs/ci-listener/**'
       - 'apps/github-ci-runner/**'
       - 'apps/image-service/**'
@@ -284,6 +285,7 @@ jobs:
               - 'make/coverage.mk'
               - 'make/dev.mk'
               - 'apps/api/**/!(*.md)'
+              - 'apps/shared/**/!(*.md)'
               - 'apps/libs/ci-listener/**/!(*.md)'
               - 'apps/github-ci-runner/**/!(*.md)'
               - 'openapi/box.openapi.yaml'
@@ -297,6 +299,7 @@ jobs:
             dashboard:
               - '.github/actions/setup-boxlite-runner/**/!(*.md)'
               - 'apps/dashboard/**/!(*.md)'
+              - 'apps/shared/**/!(*.md)'
               - 'apps/libs/api-client/**/!(*.md)'
               - 'apps/package.json'
               - 'apps/yarn.lock'

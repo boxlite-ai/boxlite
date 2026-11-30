@@ -12,6 +12,7 @@ import Redis from 'ioredis'
 import { DataSource } from 'typeorm'
 import { metrics } from '@opentelemetry/api'
 import { ProductAnalyticsConsent1795420800000 } from '../../migrations/pre-deploy/1795420800000-product-analytics-consent-migration'
+import { AddSignupClaim1795996800000 } from '../../migrations/pre-deploy/1795996800000-add-signup-claim-migration'
 import { analyticsConsentCacheKey, AnalyticsConsentService } from './analytics-consent.service'
 
 const databaseSuite = process.env.DB_HOST ? describe : describe.skip
@@ -48,6 +49,7 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     const runner = db.createQueryRunner()
     try {
       await new ProductAnalyticsConsent1795420800000().up(runner)
+      await new AddSignupClaim1795996800000().up(runner)
     } finally {
       await runner.release()
     }
@@ -86,13 +88,20 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     await db.query('INSERT INTO organization_user VALUES ($1,$2,true)', [org, 'creator'])
     try {
       await consent.decide('creator', false)
-      expect(await consent.signupOrganization('creator', enteredAt)).toBeUndefined()
+      expect(await consent.claimSignupOrganization('creator', enteredAt)).toBeUndefined()
       await consent.decide('creator', true)
-      expect(await consent.signupOrganization('creator', enteredAt)).toBe(org)
-      expect(await consent.signupOrganization('creator', new Date(Date.now() - 86_400_100))).toBeUndefined()
-      expect(await consent.signupOrganization('creator', new Date(Date.now() + 60_000))).toBeUndefined()
+      expect(await consent.claimSignupOrganization('creator', new Date(Date.now() - 86_400_100))).toBeUndefined()
+      expect(await consent.claimSignupOrganization('creator', new Date(Date.now() + 60_000))).toBeUndefined()
+      const claims = await Promise.all([
+        consent.claimSignupOrganization('creator', enteredAt),
+        consent.claimSignupOrganization('creator', enteredAt),
+      ])
+      expect(claims.filter((id) => id !== undefined)).toEqual([org])
+      await consent.decide('creator', false)
+      await consent.decide('creator', true)
+      expect(await consent.claimSignupOrganization('creator', enteredAt)).toBeUndefined()
       await consent.decide('member', true)
-      expect(await consent.signupOrganization('member', enteredAt)).toBeUndefined()
+      expect(await consent.claimSignupOrganization('member', enteredAt)).toBeUndefined()
     } finally {
       await db.query('DELETE FROM organization_user WHERE "userId" = $1', ['creator'])
     }
