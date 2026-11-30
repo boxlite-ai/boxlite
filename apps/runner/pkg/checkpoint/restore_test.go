@@ -175,6 +175,42 @@ func TestCheckpointRestoreAcceptsConfiguredCandidate(t *testing.T) {
 	}
 }
 
+func TestCheckpointRestoreRetryNormalizesDiskKinds(t *testing.T) {
+	for _, tc := range []struct {
+		name, firstKind, retryKind string
+	}{
+		{"legacy to explicit disk", "", KindDisk},
+		{"explicit disk to legacy", KindDisk, ""},
+		{"disk to full", KindDisk, KindFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, request, native, _ := recoveryHarness(t)
+			request.Kind, request.Archive.Kind = tc.firstKind, tc.firstKind
+			first, err := r.Restore(t.Context(), request, uuid.NewString())
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := request
+			retry.Kind, retry.Archive.Kind = tc.retryKind, tc.retryKind
+			if tc.retryKind == KindFull {
+				zero := int64(0)
+				retry.Archive.MemorySizeBytes = &zero
+			}
+			got, err := r.Restore(t.Context(), retry, uuid.NewString())
+			if tc.retryKind == KindFull {
+				if err == nil || err.Error() != "checkpoint operation changed or was invalidated" {
+					t.Fatalf("retry changing disk to full: got %+v, %v", got, err)
+				}
+			} else if err != nil || got != first {
+				t.Fatalf("retry: got %+v, %v; want original result %+v", got, err, first)
+			}
+			if native.imports != 1 || native.removes != 1 {
+				t.Fatalf("retry repeated native work: %d imports, %d removals", native.imports, native.removes)
+			}
+		})
+	}
+}
+
 func TestCheckpointRestoreFullRetryComparesMemorySizeByValue(t *testing.T) {
 	r, request, native, _ := recoveryHarness(t)
 	size := int64(4096)

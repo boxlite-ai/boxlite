@@ -26,6 +26,14 @@ type RestoreRequest struct {
 	PlatformEnv map[string]string `json:"platformEnv"`
 }
 
+func (r RestoreRequest) withNormalizedKinds() RestoreRequest {
+	r.Archive.Kind = r.Archive.NormalizedKind()
+	if r.Kind == "" {
+		r.Kind = r.Archive.Kind
+	}
+	return r
+}
+
 func (r RestoreRequest) validate() error {
 	id, err := uuid.Parse(r.OperationID)
 	if err != nil || id.String() != r.OperationID || r.Sequence <= 0 || r.Sequence > 1<<53-1 || r.Target == "" {
@@ -142,7 +150,7 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 			return RestoreResult{}, fmt.Errorf("stale checkpoint operation")
 		}
 		if request.OperationID == previous.OperationID {
-			if !reflect.DeepEqual(request, previous) || record.Stage == "invalidated" {
+			if !reflect.DeepEqual(request.withNormalizedKinds(), previous.withNormalizedKinds()) || record.Stage == "invalidated" {
 				return RestoreResult{}, fmt.Errorf("checkpoint operation changed or was invalidated")
 			}
 		} else {

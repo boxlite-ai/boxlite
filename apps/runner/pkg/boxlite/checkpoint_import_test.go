@@ -106,7 +106,11 @@ func TestCheckpointImportCopiesTheOriginalTarTail(t *testing.T) {
 			if err != nil || size == nil || *size != 4096 {
 				t.Fatalf("memory size: %v %v", size, err)
 			}
-			source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{PinnedImage: "alpine@sha256:" + strings.Repeat("a", 64)}}
+			source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{
+				Reference:       checkpoint.Reference{Kind: checkpoint.KindFull},
+				PinnedImage:     "alpine@sha256:" + strings.Repeat("a", 64),
+				MemorySizeBytes: size,
+			}}
 			adapted, err := checkpointImportArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"})
 			if err != nil {
 				t.Fatal(err)
@@ -141,6 +145,71 @@ func TestCheckpointImportCopiesTheOriginalTarTail(t *testing.T) {
 			retained, err := os.ReadFile(path)
 			if err != nil || !bytes.Equal(retained, data) {
 				t.Fatal("source archive changed")
+			}
+		})
+	}
+}
+
+func TestCheckpointImportArchiveValidatesMemoryMetadata(t *testing.T) {
+	const (
+		zeroMemory = `,"memory_checkpoint":{"memory_size_bytes":0}`
+		fullMemory = `,"memory_checkpoint":{"memory_size_bytes":4096}`
+		nullMemory = `,"memory_checkpoint": null`
+	)
+	zero, full := int64(0), int64(4096)
+	for _, tc := range []struct {
+		name, memory, kind string
+		size               *int64
+		wantError          string
+	}{
+		{"legacy disk", "", "", nil, ""},
+		{"explicit disk with null memory", nullMemory, checkpoint.KindDisk, nil, ""},
+		{"full with zero size", zeroMemory, checkpoint.KindFull, &zero, ""},
+		{"full with positive size", fullMemory, checkpoint.KindFull, &full, ""},
+		{"disk declared full", "", checkpoint.KindFull, &zero, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
+		{"null memory declared full", nullMemory, checkpoint.KindFull, &zero, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
+		{"full declared legacy disk", fullMemory, "", nil, "disk checkpoint manifest must not contain a non-null memory_checkpoint"},
+		{"full declared explicit disk", zeroMemory, checkpoint.KindDisk, nil, "disk checkpoint manifest must not contain a non-null memory_checkpoint"},
+		{"full with mismatched size", fullMemory, checkpoint.KindFull, &zero, "memory_size_bytes 4096 does not match artifact memorySizeBytes 0"},
+		{"full with missing declared size", fullMemory, checkpoint.KindFull, nil, "artifact is missing memorySizeBytes"},
+		{"full with negative manifest size", `,"memory_checkpoint":{"memory_size_bytes":-1}`, checkpoint.KindFull, &zero, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manifest := `{"box_options":{"env":[]}` + tc.memory + `}`
+			var archive bytes.Buffer
+			writer := tar.NewWriter(&archive)
+			if err := writer.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0600, Size: int64(len(manifest))}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(writer, manifest); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, "source.boxlite")
+			if err := os.WriteFile(path, archive.Bytes(), 0600); err != nil {
+				t.Fatal(err)
+			}
+			source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{
+				Reference:       checkpoint.Reference{Kind: tc.kind},
+				PinnedImage:     "alpine@sha256:" + strings.Repeat("a", 64),
+				MemorySizeBytes: tc.size,
+			}}
+			output, err := checkpointImportArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"})
+			if tc.wantError == "" {
+				if err != nil || output == "" {
+					t.Fatalf("valid archive rejected: %q %v", output, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) || output != "" {
+				t.Errorf("want error containing %q and no output, got %q %v", tc.wantError, output, err)
+			}
+			files, err := filepath.Glob(filepath.Join(dir, "import-*.tar"))
+			if err != nil || len(files) != 0 {
+				t.Fatalf("unexpected temporary import files: %v %v", files, err)
 			}
 		})
 	}

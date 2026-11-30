@@ -195,17 +195,17 @@ Path prefix: `/boxes`. Every endpoint here is a thin controller that
 calls into `r.Boxlite` (the Go SDK / Rust core). State transitions and
 crash handling live in the runtime, not the runner.
 
-| Method | Path                          | Controller              | Purpose                                                          |
-| ------ | ----------------------------- | ----------------------- | ---------------------------------------------------------------- |
-| `POST` | `/boxes`                      | `Create`                | Allocate box, pull/use artifact, return runtime version          |
-| `POST` | `/boxes/:id/start`            | `Start`                 | Boot a stopped box (optional auth token + metadata)              |
-| `POST` | `/boxes/:id/stop`             | `Stop`                  | Graceful or `force` shutdown                                     |
-| `POST` | `/boxes/:id/destroy`          | `Destroy`               | Tear down completely                                             |
-| `POST` | `/boxes/:id/recover`          | `Recover`               | Bring an `error` box back via a named strategy                   |
-| `POST` | `/boxes/:id/is-recoverable`   | `IsRecoverable`         | Static check against `common.IsRecoverable(reason)`              |
+| Method | Path | Controller | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `/boxes` | `Create` | Allocate box, pull/use artifact, return runtime version |
+| `POST` | `/boxes/:id/start` | `Start` | Boot a stopped box (optional auth token + metadata) |
+| `POST` | `/boxes/:id/stop` | `Stop` | Graceful or `force` shutdown |
+| `POST` | `/boxes/:id/destroy` | `Destroy` | Tear down completely |
+| `POST` | `/boxes/:id/recover` | `Recover` | Bring an `error` box back via a named strategy |
+| `POST` | `/boxes/:id/is-recoverable` | `IsRecoverable` | Static check against `common.IsRecoverable(reason)` |
 | `POST` | `/boxes/:id/network-settings` | `UpdateNetworkSettings` | Set the outbound policy (`outboundEnabled` / `outboundAllowNet`) |
-| `POST` | `/boxes/:id/backup`           | `CreateBackup`          | Kick off async backup; updates `BackupInfoCache`                 |
-| `GET`  | `/boxes/:id`                  | `Info`                  | Combined state + backup state + runtime version                  |
+| `POST` | `/boxes/:id/backup` | `CreateBackup` | Kick off async backup; updates `BackupInfoCache` |
+| `GET` | `/boxes/:id` | `Info` | Combined state + backup state + runtime version |
 
 `Create` and `Recover` take the outbound network policy as
 `outboundEnabled` and an `outboundAllowNet` entry list. `outboundEnabled` is
@@ -234,16 +234,16 @@ sidecar**: the controller returns `202`, a goroutine runs the operation,
 and the result is recorded in `ArtifactErrorCache` keyed by artifact ref
 (or destination ref if pull is mirroring).
 
-| Method | Path                 | Controller                  | Purpose                                                     |
-| ------ | -------------------- | --------------------------- | ----------------------------------------------------------- |
-| `POST` | `/artifacts/pull`    | `PullArtifact`              | Mirror image; optional push to destination registry         |
-| `POST` | `/artifacts/build`   | `BuildArtifact`             | Build from Dockerfile + context hashes                      |
-| `GET`  | `/artifacts/exists`  | `ArtifactExists`            | Yes/no local cache check                                    |
-| `GET`  | `/artifacts/info`    | `GetArtifactInfo`           | Size, entrypoint, hash — `422` if error cached              |
-| `POST` | `/artifacts/remove`  | `RemoveArtifact`            | Delete local image + clear error cache                      |
-| `POST` | `/artifacts/tag`     | `TagImage`                  | Re-tag existing local image (deprecated)                    |
-| `POST` | `/artifacts/inspect` | `InspectArtifactInRegistry` | Remote digest + size lookup                                 |
-| `GET`  | `/artifacts/logs`    | `GetBuildLogs`              | Tail build log file; `follow=true` polls until image exists |
+| Method | Path | Controller | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `/artifacts/pull` | `PullArtifact` | Mirror image; optional push to destination registry |
+| `POST` | `/artifacts/build` | `BuildArtifact` | Build from Dockerfile + context hashes |
+| `GET` | `/artifacts/exists` | `ArtifactExists` | Yes/no local cache check |
+| `GET` | `/artifacts/info` | `GetArtifactInfo` | Size, entrypoint, hash — `422` if error cached |
+| `POST` | `/artifacts/remove` | `RemoveArtifact` | Delete local image + clear error cache |
+| `POST` | `/artifacts/tag` | `TagImage` | Re-tag existing local image (deprecated) |
+| `POST` | `/artifacts/inspect` | `InspectArtifactInRegistry` | Remote digest + size lookup |
+| `GET` | `/artifacts/logs` | `GetBuildLogs` | Tail build log file; `follow=true` polls until image exists |
 
 **Why a separate error cache.** Pull/build are decoupled from the
 request, so clients can't see failures via the HTTP response. They poll
@@ -265,15 +265,15 @@ a long-lived bidirectional stdio channel between an SDK client and a
 process inside a VM. The endpoints below split create / status / kill
 (REST, idempotent) from stdio (`/attach` WebSocket, stateful).
 
-| Method   | Path                    | Controller              | Purpose                                                         |
-| -------- | ----------------------- | ----------------------- | --------------------------------------------------------------- |
-| `POST`   | `exec`                  | `BoxliteExec`           | Create execution; returns `{execution_id}`                      |
-| `GET`    | `executions`            | `BoxliteListExecutions` | Live guest inventory, including main; never boots a stopped box |
-| `GET`    | `executions/:id/attach` | `BoxliteExecAttach`     | WebSocket upgrade; bidirectional stdio + control                |
-| `GET`    | `executions/:id`        | `BoxliteGetExecution`   | Status (`running` / `completed`, `exit_code` when done)         |
-| `POST`   | `executions/:id/signal` | `BoxliteExecSignal`     | Send a cooperative signal (whitelist)                           |
-| `POST`   | `executions/:id/resize` | `BoxliteExecResize`     | Resize TTY (cols, rows) — TTY-only                              |
-| `DELETE` | `executions/:id`        | `BoxliteExecKill`       | Atomic kill + evict                                             |
+| Method | Path | Controller | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `exec` | `BoxliteExec` | Create execution; returns `{execution_id}` |
+| `GET` | `executions` | `BoxliteListExecutions` | Live guest inventory, including main; never boots a stopped box |
+| `GET` | `executions/:id/attach` | `BoxliteExecAttach` | WebSocket upgrade; bidirectional stdio + control |
+| `GET` | `executions/:id` | `BoxliteGetExecution` | Status (`running` / `completed`, `exit_code` when done) |
+| `POST` | `executions/:id/signal` | `BoxliteExecSignal` | Send a cooperative signal (whitelist) |
+| `POST` | `executions/:id/resize` | `BoxliteExecResize` | Resize TTY (cols, rows) — TTY-only |
+| `DELETE` | `executions/:id` | `BoxliteExecKill` | Atomic kill + evict |
 
 Inventory returns the guest's real `execution_id`, `argv`, `started_at` (Unix
 milliseconds), `tty`, and `is_main_session`. Status, signal, resize, kill, and
@@ -308,15 +308,16 @@ pkg/api/controllers/boxlite_exec.go
 pkg/api/controllers/boxlite_exec_attach.go
 └─ BoxliteExecAttach(ctx)                     GET /attach   (WebSocket upgrade)
    ├─ ManagedExec.MarkConnected()             409 if slot already taken
-   └─ runAttachLoop(parentCtx, conn, exec)    4 goroutines, fail-fast cancel
+   └─ runAttachLoop(parentCtx, conn, exec, boxId, execId)  4 goroutines, fail-fast cancel
       ├─ conn.SetReadDeadline(now + 45s)      45s = 3 × Ping interval; trips ReadMessage on dead peer
       ├─ conn.SetPongHandler(reset deadline)  each Pong pushes it out — until the loop is cancelled
-      ├─ pumpSubscriberChannel() × {1,2}      stdout 0x01 / stderr 0x02 frames (subscribed to ManagedExec broadcaster)
+      ├─ attachOutput.pump() × {1,2}          stdout 0x01 / stderr 0x02 frames (subscribed to ManagedExec broadcaster)
       ├─ readClientFrames()                   binary → stdin; text JSON → control; drains past cancel
       │  └─ handleControlFrame()              resize | signal (whitelist) | stdin_eof
       ├─ runKeepalive()                       WS Ping every 15s
       ├─ (on exec.Done) writeJSONFrame()      sends {"type":"exit",...} + Close
-      └─ awaitPeerClose(conn, readerDone)     RFC 6455 §5.5.1: hold TCP for the peer's Close, ≤ 5 s
+      ├─ awaitPeerClose(conn, readerDone)     RFC 6455 §5.5.1: hold TCP for the peer's Close, ≤ 5 s
+      └─ logAttachSessionEnd()                one line per session + exec_attach_sessions_total
 
 pkg/boxlite/exec_manager.go
 ├─ ExecManager (struct)                       map[id]*ManagedExec + cleanupLoop
@@ -429,16 +430,59 @@ Notable properties:
   intermediary's idle timeout (CloudFront default 30 s, ALB 60 s,
   Heroku 55 s).
 - **The close is a handshake.** RFC 6455 §5.5.1 lets an endpoint drop the
-  TCP connection only once a Close has been both sent _and received_, so
+  TCP connection only once a Close has been both sent *and received*, so
   after its own the server waits for the client's — or for the client to
   drop the socket — bounded at 5 s. Dropping it unilaterally strands any
   intermediary still relaying the `101`, which an external load balancer
   reports as a failed upgrade rather than as the clean exit it was.
 - **Single-attach.** A second `/attach` to an already-attached exec
-  returns HTTP 409 _before_ the WS upgrade. The client should respect
-  this and surface a "session busy" error rather than retry. The slot is
-  held until the close handshake above finishes, so it can outlive the
-  exit frame by up to that bound.
+  returns HTTP 409 _before_ the WS upgrade. The slot is held until the
+  close handshake above finishes, so it can outlive the exit frame by up
+  to that bound, and a client that gives a connection up on its own has
+  to close it — Close frame, then the socket — before it reconnects, or
+  its first reconnect lands on a slot the old session still holds. The
+  server only notices a silent client when its Pings go unanswered for
+  45 s; a client that reads but never answers is told apart from a dead
+  one by the `pong_timeout` reason below. The SDK does both (it Pings on
+  connect and closes before reconnecting); a client that gets a 409
+  should surface it as "session busy" rather than retry in a tight loop.
+
+#### Attach session logs and metrics
+
+Every attach session leaves exactly one log line when it ends, and every
+refused attach one more. They are what lets two sides of a disconnect be
+matched: the SDK logs its side of the same event (see the Rust SDK's
+`attach_ws_pump`), and the timestamps and reasons line up. Only byte
+counts are logged — never headers, the request URL, stdin or output.
+
+| Line | Level | When |
+| --- | --- | --- |
+| `boxlite exec attach session ended` | DEBUG for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once |
+| `boxlite exec attach refused` | WARN | Every 409 |
+| `boxlite exec attach upgrade failed` | WARN | Upgrade rejected after the slot was claimed |
+
+The session-end line carries `boxId`, `execId`, `reason`, the first
+error's text, the client's Close status code when there was one, how long
+the socket was up, per-stream replayed / sent / dropped bytes, whether the
+exit frame was sent, whether the exec had finished, and how many sessions
+the exec has had. `reason` is one of:
+
+| Reason | Meaning |
+| --- | --- |
+| `exec_done` | The exec finished; the exit frame was sent (or its drain timed out). |
+| `client_close` | The client sent a WebSocket Close frame. |
+| `pong_timeout` | No frame from the client for 45 s (3 × keepalive). On a still-running exec this means the client stopped reading. |
+| `read_error` | Any other read failure: a dropped socket, a reset, a killed client process. These cannot be told apart from a network cut. |
+| `write_failed` | An output frame or a keepalive Ping could not be written. |
+| `upgrade_failed` | The WebSocket upgrade itself failed. |
+| `panic` | A goroutine of the attach loop panicked. The slot is still released. |
+| `server_shutdown` | The server shut the connection down with no error reported and the exec still running. |
+
+Two counters expose the same on `/metrics`: `exec_attach_sessions_total{reason}`
+and `exec_attach_refusals_total{reason}` (`slot_occupied` or `reaping`). A
+healthy runner only adds to `exec_done` and `client_close`; a steady
+`pong_timeout` rate on its own is a client that stopped reading, not a
+network problem.
 
 #### Reaping policy
 
@@ -450,13 +494,13 @@ Completed recovered sessions still use the same retention period. All three
 timers for manager-started executions are independently configurable via
 environment variables.
 
-| Trigger                              | Action              | Default | Env var                        |
-| ------------------------------------ | ------------------- | ------- | ------------------------------ |
-| Age since `created` > cap            | atomic kill + evict | 24 h    | `BOXLITE_MAX_SESSION_LIFETIME` |
-| `Done` fired ≥ 5 min ago             | evict (no signal)   | 5 min   | (not configurable)             |
-| `!Connected` and idle > grace        | SIGHUP              | 5 min   | `BOXLITE_RECONNECT_GRACE`      |
-| After SIGHUP, idle > shutdown grace  | SIGTERM             | 30 s    | `BOXLITE_SHUTDOWN_GRACE`       |
-| After SIGTERM, idle > shutdown grace | SIGKILL + evict     | 30 s    | `BOXLITE_SHUTDOWN_GRACE`       |
+| Trigger | Action | Default | Env var |
+| --- | --- | --- | --- |
+| Age since `created` > cap | atomic kill + evict | 24 h | `BOXLITE_MAX_SESSION_LIFETIME` |
+| `Done` fired ≥ 5 min ago | evict (no signal) | 5 min | (not configurable) |
+| `!Connected` and idle > grace | SIGHUP | 5 min | `BOXLITE_RECONNECT_GRACE` |
+| After SIGHUP, idle > shutdown grace | SIGTERM | 30 s | `BOXLITE_SHUTDOWN_GRACE` |
+| After SIGTERM, idle > shutdown grace | SIGKILL + evict | 30 s | `BOXLITE_SHUTDOWN_GRACE` |
 
 Reattaching inside the reconnect grace resets `SignaledHUP` and
 `SignaledTERM` so a subsequent disconnect starts a fresh clock.
@@ -474,8 +518,8 @@ warning and falls through to `Kill()` immediately. Exercised in
 `DELETE /executions/:id` instead; the signal endpoint _needs_ the
 atomic kill+evict that DELETE provides.
 
-| Allowed                                                                           | Rejected with 400                                            |
-| --------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| Allowed | Rejected with 400 |
+| --- | --- |
 | 1 (HUP), 2 (INT), 3 (QUIT), 6 (ABRT), 10 (USR1), 12 (USR2), 15 (TERM), 28 (WINCH) | 9 (KILL), 17/19/23 (STOP variants), 18 (CONT), anything else |
 
 STOP/CONT are rejected because they bypass PTY line discipline (so a
@@ -485,10 +529,10 @@ a feature.
 
 ### 4. File I/O
 
-| Method | Path                                                 | Controller            | Purpose                                     |
-| ------ | ---------------------------------------------------- | --------------------- | ------------------------------------------- |
-| `PUT`  | `/v1/boxes/:boxId/files?path=<dest>&overwrite=false` | `BoxliteFileUpload`   | Stream tar through Go/C to guest extraction |
-| `GET`  | `/v1/boxes/:boxId/files?path=<src>`                  | `BoxliteFileDownload` | Stream guest tar as `application/x-tar`     |
+| Method | Path | Controller | Purpose |
+| --- | --- | --- | --- |
+| `PUT` | `/v1/boxes/:boxId/files?path=<dest>&overwrite=false` | `BoxliteFileUpload` | Stream tar through Go/C to guest extraction |
+| `GET` | `/v1/boxes/:boxId/files?path=<src>` | `BoxliteFileDownload` | Stream guest tar as `application/x-tar` |
 
 Uploads default to `overwrite=true`. With `overwrite=false`, existing directories
 can receive new files, but an occupied file, symlink or incompatible directory
@@ -513,11 +557,11 @@ durations, and network counters. All values come from
 
 ### 6. Runner info + Prometheus
 
-| Method | Path       | Controller    | Purpose                                 |
-| ------ | ---------- | ------------- | --------------------------------------- |
-| `GET`  | `/`        | `HealthCheck` | Liveness + version (public)             |
-| `GET`  | `/info`    | `RunnerInfo`  | Host metrics + service health + version |
-| `GET`  | `/metrics` | promhttp      | Prometheus scrape endpoint              |
+| Method | Path | Controller | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/` | `HealthCheck` | Liveness + version (public) |
+| `GET` | `/info` | `RunnerInfo` | Host metrics + service health + version |
+| `GET` | `/metrics` | promhttp | Prometheus scrape endpoint |
 
 `/info` combines:
 
@@ -533,12 +577,12 @@ the counters maintained in `pkg/common/` (operation counts, etc.).
 
 ### 7. Guest SSH
 
-| Method   | Path                          | Controller            | Purpose                                                                          |
-| -------- | ----------------------------- | --------------------- | -------------------------------------------------------------------------------- |
-| `POST`   | `/v1/boxes/:boxId/ssh`        | `BoxliteSSHConfigure` | Strict `SshConfig` parse → one `SSH().Configure` on a running box                |
-| `POST`   | `/v1/boxes/:boxId/ssh/enable` | `BoxliteSSHEnable`    | Enable saved configuration on a running box; otherwise `409`                     |
-| `GET`    | `/v1/boxes/:boxId/ssh`        | `BoxliteSSHStatus`    | `SshStatus`; stopped boxes answer disabled from persisted state                  |
-| `DELETE` | `/v1/boxes/:boxId/ssh`        | `BoxliteSSHDisable`   | Disable on a running box; otherwise `409`. Repeatable while running; never boots |
+| Method | Path | Controller | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `/v1/boxes/:boxId/ssh` | `BoxliteSSHConfigure` | Strict `SshConfig` parse → one `SSH().Configure` on a running box |
+| `POST` | `/v1/boxes/:boxId/ssh/enable` | `BoxliteSSHEnable` | Enable saved configuration on a running box; otherwise `409` |
+| `GET` | `/v1/boxes/:boxId/ssh` | `BoxliteSSHStatus` | `SshStatus`; stopped boxes answer disabled from persisted state |
+| `DELETE` | `/v1/boxes/:boxId/ssh` | `BoxliteSSHDisable` | Disable on a running box; otherwise `409`. Repeatable while running; never boots |
 
 - **Running-state checks.** Configure on a box observed as not running answers
   `409 invalid_state`; the API resumes a box first when its policy allows. The
@@ -1012,42 +1056,42 @@ the API, which matches everything infra provisions today.
 All routes are gated by `Bearer <BOXLITE_RUNNER_TOKEN>` except `/` and
 the Swagger UI (development only).
 
-| Method   | Path                                         | Purpose                                                                             |
-| -------- | -------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `GET`    | `/`                                          | Health check (public)                                                               |
-| `GET`    | `/info`                                      | Runner metrics + service health                                                     |
-| `GET`    | `/metrics`                                   | Prometheus scrape                                                                   |
-| `POST`   | `/boxes`                                     | Create box                                                                          |
-| `GET`    | `/boxes/:id`                                 | Box info (state + backup state + runtime version)                                   |
-| `POST`   | `/boxes/:id/start`                           | Start                                                                               |
-| `POST`   | `/boxes/:id/stop`                            | Stop (graceful or `force`)                                                          |
-| `POST`   | `/boxes/:id/destroy`                         | Destroy                                                                             |
-| `POST`   | `/boxes/:id/backup`                          | Async backup                                                                        |
-| `POST`   | `/boxes/:id/recover`                         | Recover from error state                                                            |
-| `POST`   | `/boxes/:id/is-recoverable`                  | Check whether an error reason is recoverable                                        |
-| `POST`   | `/boxes/:id/network-settings`                | Update the outbound policy                                                          |
-| `POST`   | `/artifacts/pull`                            | Async pull (mirror + optional push)                                                 |
-| `POST`   | `/artifacts/build`                           | Async build                                                                         |
-| `GET`    | `/artifacts/exists`                          | Local existence check                                                               |
-| `GET`    | `/artifacts/info`                            | Image info; `422` if cached error                                                   |
-| `POST`   | `/artifacts/remove`                          | Delete image + clear error cache                                                    |
-| `POST`   | `/artifacts/tag`                             | Re-tag (deprecated)                                                                 |
-| `POST`   | `/artifacts/inspect`                         | Remote digest + size                                                                |
-| `GET`    | `/artifacts/logs`                            | Stream build log (`follow=true` polls until image exists)                           |
-| `POST`   | `/v1/boxes/:boxId/exec`                      | Create execution                                                                    |
-| `GET`    | `/v1/boxes/:boxId/executions`                | Live guest inventory (including main), without booting                              |
-| `GET`    | `/v1/boxes/:boxId/executions/:execId`        | Execution status                                                                    |
-| `DELETE` | `/v1/boxes/:boxId/executions/:execId`        | Kill + evict                                                                        |
-| `GET`    | `/v1/boxes/:boxId/executions/:execId/attach` | WebSocket stdio + control                                                           |
-| `POST`   | `/v1/boxes/:boxId/executions/:execId/signal` | Cooperative signal (whitelist)                                                      |
-| `POST`   | `/v1/boxes/:boxId/executions/:execId/resize` | Resize TTY                                                                          |
-| `PUT`    | `/v1/boxes/:boxId/files?path=<dest>`         | Upload tar                                                                          |
-| `GET`    | `/v1/boxes/:boxId/files?path=<src>`          | Download tar                                                                        |
-| `GET`    | `/v1/boxes/:boxId/metrics`                   | Per-box metrics                                                                     |
-| `POST`   | `/v1/boxes/:boxId/ssh`                       | Configure guest SSH once; running boxes only                                        |
-| `POST`   | `/v1/boxes/:boxId/ssh/enable`                | Enable saved guest SSH configuration on a running box; otherwise `409`; never boots |
-| `GET`    | `/v1/boxes/:boxId/ssh`                       | Guest SSH status; never boots                                                       |
-| `DELETE` | `/v1/boxes/:boxId/ssh`                       | Disable guest SSH on a running box; otherwise `409`; never boots                    |
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/` | Health check (public) |
+| `GET` | `/info` | Runner metrics + service health |
+| `GET` | `/metrics` | Prometheus scrape |
+| `POST` | `/boxes` | Create box |
+| `GET` | `/boxes/:id` | Box info (state + backup state + runtime version) |
+| `POST` | `/boxes/:id/start` | Start |
+| `POST` | `/boxes/:id/stop` | Stop (graceful or `force`) |
+| `POST` | `/boxes/:id/destroy` | Destroy |
+| `POST` | `/boxes/:id/backup` | Async backup |
+| `POST` | `/boxes/:id/recover` | Recover from error state |
+| `POST` | `/boxes/:id/is-recoverable` | Check whether an error reason is recoverable |
+| `POST` | `/boxes/:id/network-settings` | Update the outbound policy |
+| `POST` | `/artifacts/pull` | Async pull (mirror + optional push) |
+| `POST` | `/artifacts/build` | Async build |
+| `GET` | `/artifacts/exists` | Local existence check |
+| `GET` | `/artifacts/info` | Image info; `422` if cached error |
+| `POST` | `/artifacts/remove` | Delete image + clear error cache |
+| `POST` | `/artifacts/tag` | Re-tag (deprecated) |
+| `POST` | `/artifacts/inspect` | Remote digest + size |
+| `GET` | `/artifacts/logs` | Stream build log (`follow=true` polls until image exists) |
+| `POST` | `/v1/boxes/:boxId/exec` | Create execution |
+| `GET` | `/v1/boxes/:boxId/executions` | Live guest inventory (including main), without booting |
+| `GET` | `/v1/boxes/:boxId/executions/:execId` | Execution status |
+| `DELETE` | `/v1/boxes/:boxId/executions/:execId` | Kill + evict |
+| `GET` | `/v1/boxes/:boxId/executions/:execId/attach` | WebSocket stdio + control |
+| `POST` | `/v1/boxes/:boxId/executions/:execId/signal` | Cooperative signal (whitelist) |
+| `POST` | `/v1/boxes/:boxId/executions/:execId/resize` | Resize TTY |
+| `PUT` | `/v1/boxes/:boxId/files?path=<dest>` | Upload tar |
+| `GET` | `/v1/boxes/:boxId/files?path=<src>` | Download tar |
+| `GET` | `/v1/boxes/:boxId/metrics` | Per-box metrics |
+| `POST` | `/v1/boxes/:boxId/ssh` | Configure guest SSH once; running boxes only |
+| `POST` | `/v1/boxes/:boxId/ssh/enable` | Enable saved guest SSH configuration on a running box; otherwise `409`; never boots |
+| `GET` | `/v1/boxes/:boxId/ssh` | Guest SSH status; never boots |
+| `DELETE` | `/v1/boxes/:boxId/ssh` | Disable guest SSH on a running box; otherwise `409`; never boots |
 
 ---
 

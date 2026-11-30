@@ -81,19 +81,63 @@ func readCheckpointMemorySizeBytes(path string) (*int64, error) {
 	if err != nil {
 		return nil, err
 	}
-	var manifest struct {
-		MemoryCheckpoint struct {
-			MemorySizeBytes *int64 `json:"memory_size_bytes"`
-		} `json:"memory_checkpoint"`
+	memory, err := checkpointManifestMemory(data)
+	if err != nil {
+		return nil, err
 	}
+	return checkpointMemorySizeBytes(memory)
+}
+
+func checkpointManifestMemory(data []byte) (json.RawMessage, error) {
+	var manifest map[string]json.RawMessage
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return nil, err
 	}
-	size := manifest.MemoryCheckpoint.MemorySizeBytes
+	return manifest["memory_checkpoint"], nil
+}
+
+func checkpointMemorySizeBytes(memory json.RawMessage) (*int64, error) {
+	var metadata map[string]json.RawMessage
+	if len(memory) != 0 {
+		if err := json.Unmarshal(memory, &metadata); err != nil {
+			return nil, fmt.Errorf("invalid checkpoint manifest memory_checkpoint: %w", err)
+		}
+	}
+	var size *int64
+	if data := metadata["memory_size_bytes"]; len(data) != 0 {
+		if err := json.Unmarshal(data, &size); err != nil {
+			return nil, fmt.Errorf("invalid checkpoint manifest memory_checkpoint.memory_size_bytes: %w", err)
+		}
+	}
 	if size == nil || *size < 0 {
 		return nil, fmt.Errorf("checkpoint manifest requires a nonnegative memory_checkpoint.memory_size_bytes")
 	}
 	return size, nil
+}
+
+func validateCheckpointImportMemory(data []byte, artifact checkpoint.Artifact) error {
+	memory, err := checkpointManifestMemory(data)
+	if err != nil {
+		return err
+	}
+	switch artifact.NormalizedKind() {
+	case checkpoint.KindDisk:
+		if len(memory) != 0 && !bytes.Equal(memory, []byte("null")) {
+			return fmt.Errorf("disk checkpoint manifest must not contain a non-null memory_checkpoint")
+		}
+	case checkpoint.KindFull:
+		size, err := checkpointMemorySizeBytes(memory)
+		if err != nil {
+			return err
+		}
+		if artifact.MemorySizeBytes == nil {
+			return fmt.Errorf("full checkpoint artifact is missing memorySizeBytes")
+		}
+		if *size != *artifact.MemorySizeBytes {
+			return fmt.Errorf("checkpoint manifest memory_size_bytes %d does not match artifact memorySizeBytes %d", *size, *artifact.MemorySizeBytes)
+		}
+	}
+	return nil
 }
 
 // Native export writes manifest.json first. Replace only that member, then copy
@@ -108,6 +152,9 @@ func checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[strin
 	defer closeArchive()
 	header, manifest, err := readCheckpointManifest(input)
 	if err != nil {
+		return "", err
+	}
+	if err := validateCheckpointImportMemory(manifest, source.Artifact); err != nil {
 		return "", err
 	}
 	manifest, err = checkpointImportManifest(manifest, source.Artifact.PinnedImage, env)
