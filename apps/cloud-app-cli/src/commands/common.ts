@@ -8,6 +8,8 @@ import {
 } from '@boxlite-ai/cloud-app-shared'
 import type { PlanRequest } from '../api.js'
 import type { Ctx } from '../context.js'
+import { readFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { checkLines, formatBytes } from '../output.js'
 
 export interface CheckedProject {
@@ -126,4 +128,19 @@ export async function readStdin(ctx: Ctx): Promise<string> {
   const chunks: Buffer[] = []
   for await (const c of ctx.io.stdin) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(String(c)))
   return Buffer.concat(chunks).toString('utf8')
+}
+
+export async function readJsonInput(ctx: Ctx, file: string): Promise<unknown> {
+  const source =
+    file === '-'
+      ? await readStdin(ctx)
+      : await readFile(resolve(ctx.cwd, file), 'utf8').catch((e: NodeJS.ErrnoException) => {
+          if (e.code === 'ENOENT') throw new MicrocloudError('not_found', `no such file: ${file}`)
+          throw e
+        })
+  try {
+    return JSON.parse(source) as unknown
+  } catch {
+    throw new MicrocloudError('usage', `expected JSON in ${file === '-' ? 'stdin' : file}`)
+  }
 }

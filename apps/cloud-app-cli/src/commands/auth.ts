@@ -35,7 +35,49 @@ async function redirectUris(ctx: Ctx): Promise<void> {
     list.map((u) => [u.provider, u.redirect_uri, u.status === 'ready' ? 'ready' : 'not configured']),
   ))
     ctx.out.line(line)
-  ctx.out.line('The platform owns these OAuth apps; there is nothing to register.')
+  ctx.out.line('Register the provider’s redirect URI when using your own OAuth client.')
+}
+
+interface ProviderOptions {
+  shared?: boolean
+  clientId?: string
+  secretStdin?: boolean
+  privateKeyStdin?: boolean
+  teamId?: string
+  keyId?: string
+}
+
+async function provider(ctx: Ctx, name: string, opts: ProviderOptions): Promise<void> {
+  const api = await ctx.appApi()
+  const own = opts.clientId !== undefined || opts.secretStdin || opts.privateKeyStdin || opts.teamId || opts.keyId
+  if (!/^[a-z][a-z0-9_-]*$/.test(name)) throw new MicrocloudError('usage', 'give a sign-in provider name')
+  if ((opts.shared && own) || (own && !opts.clientId) || (opts.secretStdin && opts.privateKeyStdin))
+    throw new MicrocloudError('usage', 'choose --shared or --client-id. Supply one secret on stdin.')
+  if (name !== 'apple' && (opts.privateKeyStdin || opts.teamId || opts.keyId))
+    throw new MicrocloudError('usage', '--private-key-stdin, --team-id and --key-id apply to Apple')
+  if ((opts.secretStdin || opts.privateKeyStdin) && (ctx.io.stdin as { isTTY?: boolean }).isTTY)
+    throw new MicrocloudError('usage', 'pipe the provider credential on stdin or redirect it from a file')
+
+  type MethodsView = { status: { methods: { provider: string; keys: string; clientId: string | null }[] } }
+  let result: MethodsView
+  if (opts.shared || own) {
+    const body = opts.shared
+      ? { keys: 'shared' }
+      : {
+          keys: 'own',
+          clientId: opts.clientId,
+          teamId: opts.teamId,
+          keyId: opts.keyId,
+          clientSecret: opts.secretStdin ? (await readStdin(ctx)).trimEnd() : undefined,
+          privateKey: opts.privateKeyStdin ? await readStdin(ctx) : undefined,
+        }
+    result = await api.appJson('PUT', `/auth/methods/${encodeURIComponent(name)}`, { body })
+  } else {
+    result = await api.appJson('GET', '/auth')
+  }
+  const method = result.status.methods.find((m) => m.provider === name)
+  if (!method) throw new MicrocloudError('not_found', `unknown sign-in provider ${name}`)
+  ctx.out.document(method)
 }
 
 function userRows(users: AuthUser[]): string[] {
@@ -223,9 +265,9 @@ async function email(
       }))
     )
       return
-    const r = await api.removeEmailSender()
-    ctx.out.data(r)
-    ctx.out.line(r.removed ? 'removed the sender' : 'there was no sender')
+    await api.removeEmailSender()
+    ctx.out.data({ configured: false })
+    ctx.out.line('SMTP sender cleared')
     return
   }
   throw new MicrocloudError(
@@ -236,7 +278,22 @@ async function email(
 }
 
 export function registerAuth(app: Command, make: MakeCtx): void {
-  const auth = app.command('auth').description('end-user sign-in: status, users, test sessions, the email sender')
+  const auth = app
+    .command('auth')
+    .description('end-user sign-in, OAuth providers, test sessions, users and the email sender')
+  describe(
+    auth
+      .command('provider <name>')
+      .description('show or configure the App’s OAuth client for a sign-in provider')
+      .option('--shared', 'use the shared platform client')
+      .option('--client-id <id>', 'use this App’s own OAuth client')
+      .option('--secret-stdin', 'read the client secret from stdin (omit to retain its existing value)')
+      .option('--team-id <id>', 'Apple developer team ID')
+      .option('--key-id <id>', 'Apple signing key ID')
+      .option('--private-key-stdin', 'read the Apple .p8 private key from stdin')
+      .action(async (name: string, opts: ProviderOptions, cmd: Command) => provider(await make(cmd), name, opts)),
+    { json: 'Sign-in provider, key source, client ID and redirect URI', exits: [2, 3, 4] },
+  )
   describe(
     auth
       .command('status')
@@ -304,7 +361,7 @@ export function registerAuth(app: Command, make: MakeCtx): void {
         ) => email(await make(cmd), action, opts),
       ),
     {
-      json: '{ configured, host, port, username, from, password_set } (show, set) · { sent, to, ms } (test) · { removed } (rm)',
+      json: '{ configured, host, port, username, from, password_set } (show, set) · { sent, to, ms } (test) · { configured: false } (rm)',
       exits: [1, 2, 3, 10],
       online: true,
       examples: [

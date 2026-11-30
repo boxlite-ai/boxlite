@@ -3,6 +3,7 @@ import { after, before, test } from 'node:test'
 import type { AgentContext } from '@boxlite-ai/cloud-app-shared'
 import { readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
+import { VERSION } from '../src/version.js'
 import { API, BASE_TOML, cleanup, cli, JSON_HEADERS, KEY, linkJson, mockApi, project, tempDir } from './helpers.js'
 
 let root: string
@@ -111,12 +112,12 @@ test('whoami reports the organization and the linked App independently', async (
     `Control plane ${ORG_API}`,
     'App crm · environment main',
     'Environments main live',
-    'CLI 0.3.14 (latest 0.9.0)',
+    `CLI ${VERSION} (latest 0.9.0)`,
     `next: update the CLI: \`npm install -g ${CLI_RELEASE.url}\``,
   ])
   const json = JSON.parse((await cli(['whoami', '--json'], opts)).stdout)
   assert.deepEqual(json.cli, {
-    version: '0.3.14',
+    version: VERSION,
     latest_version: '0.9.0',
     update_available: true,
     update_command: `npm install -g ${CLI_RELEASE.url}`,
@@ -295,7 +296,7 @@ test('doctor runs local and online checks and ranks the problems with fixes', as
   assert.equal(checks.database, 'ok')
 
   const human = await cli(['doctor'], opts)
-  assert.equal(human.lines[0], 'Doctor · crm/main · CLI 0.3.14')
+  assert.equal(human.lines[0], `Doctor · crm/main · CLI ${VERSION}`)
   assert.match(
     human.lines[1] ?? '',
     /^x error deployment #3 failed at start: web answers 404 on its health path \/healthz/,

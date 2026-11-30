@@ -9,6 +9,8 @@ import { pad } from '../output.js'
 import { parseInteger } from './common.js'
 
 export interface LogsOptions {
+  dashboard?: boolean
+  box?: boolean
   source?: string
   level?: string
   since?: string
@@ -56,6 +58,28 @@ async function logs(ctx: Ctx, opts: LogsOptions): Promise<void> {
     (!grep || grep.test(l.line)) &&
     (deployment === undefined || l.deployment === deployment)
   const api = await ctx.appApi()
+
+  if (opts.dashboard || opts.box) {
+    if (
+      opts.follow ||
+      opts.grep ||
+      opts.until ||
+      opts.level ||
+      (opts.dashboard && (opts.box || opts.source)) ||
+      (opts.box && (opts.since || deployment !== undefined))
+    ) {
+      throw new MicrocloudError(
+        'usage',
+        '--dashboard accepts --since, --deployment and --limit. --box accepts --source and --limit.',
+      )
+    }
+    const count = opts.limit === undefined ? undefined : limit
+    const lines = opts.dashboard
+      ? await api.appJson('GET', '/logs', { query: { since: opts.since, deployment, limit: count } })
+      : await api.boxLogs(opts.source, count)
+    ctx.out.document(lines)
+    return
+  }
 
   if (!opts.follow) {
     // The plain endpoint covers source/since/limit; level, deployment, until and grep need the search endpoint.
@@ -111,6 +135,8 @@ export function registerLogs(app: Command, make: MakeCtx): void {
   describe(
     app
       .command('logs')
+      .option('--dashboard', 'Dashboard log history including visitor HTTP requests')
+      .option('--box', 'read the supervisor log buffer directly from the environment')
       .description('service, build, schedule and system logs, filtered')
       .option('--source <name>', 'a service name, or build | system | schedule')
       .option('--level <level>', 'error (stderr and failures) | warn (warnings and errors) | info (everything)')
@@ -122,7 +148,7 @@ export function registerLogs(app: Command, make: MakeCtx): void {
       .option('--follow', 'stream new lines until Ctrl-C (NDJSON with --json)')
       .action(async (opts: LogsOptions, cmd: Command) => logs(await make(cmd), opts)),
     {
-      json: '{ id, ts, source, level, line, deployment }[] (oldest first); with --follow one such object per line (NDJSON)',
+      json: 'LogLine[] in time order, or NDJSON with --follow. --dashboard returns Dashboard history including HTTP requests. --box returns the supervisor log buffer.',
       exits: [2, 3],
       online: true,
       examples: [

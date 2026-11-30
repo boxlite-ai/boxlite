@@ -1,6 +1,6 @@
 {
   "name": "@boxlite-ai/cloud-app-cli",
-  "version": "0.3.14",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "bin": {

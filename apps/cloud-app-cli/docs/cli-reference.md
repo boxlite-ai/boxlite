@@ -1,6 +1,6 @@
 # boxlite-app CLI reference
 
-Generated from the command definitions by `cli/scripts/gen-reference.ts` (CLI 0.3.14); do not edit by hand. Offline: `boxlite-app docs reference [command…]`.
+Generated from the command definitions by `cli/scripts/gen-reference.ts` (CLI 0.4.0); do not edit by hand. Offline: `boxlite-app docs reference [command…]`.
 
 ## Conventions
 
@@ -81,9 +81,10 @@ Usage: `boxlite-app plan [options]`
 | option | description | default |
 |---|---|---|
 | `--force` | plan even when the local base version is behind the environment (the online changes would be overwritten) |  |
+| `--request <file>` | plan a prepared REST JSON request from a file or stdin (-) |  |
 
 - Network: talks to the control plane
-- `--json`: `{ app, environment, base_version, latest_version, stale, changes (configuration): { kind: "+"|"~"|"-"|"online_only", path, from?, to? }[], errors: CheckError[], warnings: CheckWarning[], upload: { files, bytes } (the whole snapshot), code: { files, bytes, new_files, new_bytes } (what a deploy would upload) }`
+- `--json`: `The server plan includes latest_version, stale, changes, errors and warnings. A local plan also includes the App, environment, base_version and upload/code statistics. --request returns the server plan directly.`
 - Exit codes: 0, 1, 2, 3, 6, 7, 9
 
 ### `boxlite-app apply`
@@ -97,6 +98,7 @@ Usage: `boxlite-app apply [options]`
 | `-y, --yes` | do not ask for confirmation |  |
 | `--force` | apply even when the local base version is behind the environment: overwrites changes made online; only when the user asks |  |
 | `-m, --message <text>` | description shown in the deployment list |  |
+| `--idempotency-key <key>` | reuse a deployment request key |  |
 
 - Network: talks to the control plane
 - `--json`: `Deployment (kind "apply", status "live" = applied) & { applied: true, serving: boolean | null (false until a deploy has shipped code; null when it could not be checked) }; nothing to do: { applied: false, changes: [] }`
@@ -111,6 +113,9 @@ Usage: `boxlite-app deploy [options]`
 | option | description | default |
 |---|---|---|
 | `-m, --message <text>` | deployment message |  |
+| `--snapshot <id>` | deploy an existing source snapshot with the local manifest |  |
+| `--base-version <n>` | base spec version (default: project link) |  |
+| `--idempotency-key <key>` | reuse a deployment request key |  |
 | `--detach` | return as soon as the deployment is queued |  |
 | `--force` | deploy even when the local base version is behind the environment: overwrites changes made online; only when the user asks |  |
 | `--dry-run` | check + plan + upload size; upload and deploy nothing |  |
@@ -247,6 +252,21 @@ boxlite-app app context
 boxlite-app app context --json | jq .next_actions
 ```
 
+### `boxlite-app app submit`
+
+queue a deploy or apply from its REST request JSON (use - for stdin)
+
+Usage: `boxlite-app app submit <file> [options]`
+
+| option | description | default |
+|---|---|---|
+| `--idempotency-key <key>` | reuse the same key to replay this deployment request |  |
+| `-y, --yes` | confirm an apply request |  |
+
+- Network: talks to the control plane
+- `--json`: `Deployment`
+- Exit codes: 0, 1, 2, 3, 4, 7, 9, 10
+
 ### `boxlite-app app deployments`
 
 recent deployments of the environment
@@ -269,13 +289,17 @@ Usage: `boxlite-app app deployment <n> [options]`
 
 | option | description | default |
 |---|---|---|
+| `--details` | show the Dashboard release details, complete change set and failure remedy |  |
+| `--source <file>` | save the source tar.gz, or use - for stdout |  |
+| `--events` | stream stored and live deployment events, including their IDs |  |
+| `--after <id>` | start the event stream after this event ID |  |
 | `--follow` | follow a running deployment until it finishes (exit 8 if it fails) |  |
 | `--logs` | full timeline: steps with timestamps and durations, build and start log, final status |  |
 | `-v, --verbose` | with --follow: stream log lines |  |
 | `--cancel` | cancel a queued or building deployment |  |
 
 - Network: talks to the control plane
-- `--json`: `Deployment & { diagnosis: Diagnosis | null }; --logs: { deployment, steps: { name, status, detail, ms, started_at, finished_at }[], logs: LogLine[], truncated, diagnosis }`
+- `--json`: `Deployment and diagnosis by default. --logs returns the timeline, logs and diagnosis. --details returns release details including changeSet and failure. --source returns { file, bytes }. --events streams { id, event, data } as NDJSON.`
 - Exit codes: 0, 1, 2, 3, 4, 8
 
 ```sh
@@ -291,6 +315,8 @@ Usage: `boxlite-app app rollback <n> [options]`
 
 | option | description | default |
 |---|---|---|
+| `-m, --message <text>` | rollback message |  |
+| `--idempotency-key <key>` | reuse the same key when submitting a rollback again |  |
 | `--with-database` | also restore the database to its state before the first later migration (destructive) |  |
 | `-y, --yes` | confirm --with-database |  |
 
@@ -307,6 +333,8 @@ Usage: `boxlite-app app logs [options]`
 
 | option | description | default |
 |---|---|---|
+| `--dashboard` | Dashboard log history including visitor HTTP requests |  |
+| `--box` | read the supervisor log buffer directly from the environment |  |
 | `--source <name>` | a service name, or build \| system \| schedule |  |
 | `--level <level>` | error (stderr and failures) \| warn (warnings and errors) \| info (everything) |  |
 | `--since <when>` | duration back from now (90s, 10m, 2h, 2d) or an ISO timestamp |  |
@@ -317,7 +345,7 @@ Usage: `boxlite-app app logs [options]`
 | `--follow` | stream new lines until Ctrl-C (NDJSON with --json) |  |
 
 - Network: talks to the control plane
-- `--json`: `{ id, ts, source, level, line, deployment }[] (oldest first); with --follow one such object per line (NDJSON)`
+- `--json`: `LogLine[] in time order, or NDJSON with --follow. --dashboard returns Dashboard history including HTTP requests. --box returns the supervisor log buffer.`
 - Exit codes: 0, 1, 2, 3
 
 ```sh
@@ -421,17 +449,17 @@ boxlite-app app access set public --yes
 
 ### `boxlite-app app domains`
 
-custom domains of the environment: list; add <host> (prints the DNS records); verify <host>; rm <host>
+list, bind, verify or remove an additional domain on the selected environment
 
 Usage: `boxlite-app app domains [action] [host]`
 
 - Network: talks to the control plane
-- `--json`: `DomainView[] (list) · DomainView (add) · DomainView & { cname, cname_ok } (verify) · { removed } (rm)`
+- `--json`: `DomainView[] (list) · DomainView (add, verify) · { removed } (rm)`
 - Exit codes: 0, 1, 2, 3, 4
 
 ```sh
-boxlite-app app domains add shop.example.com
-boxlite-app app domains verify shop.example.com
+boxlite-app app domains add shop.apps.example.test
+boxlite-app app domains verify shop.apps.example.test
 ```
 
 ### `boxlite-app app ack`
@@ -476,7 +504,11 @@ boxlite-app app remember "the owner wants prices in CNY with no decimals"
 
 the notes earlier sessions kept, newest first; words filter them
 
-Usage: `boxlite-app app recall [query...]`
+Usage: `boxlite-app app recall [query...] [options]`
+
+| option | description | default |
+|---|---|---|
+| `--limit <n>` | maximum number of notes |  |
 
 - Network: talks to the control plane
 - `--json`: `{ id, text, by, created_at }[]`
@@ -496,7 +528,11 @@ Usage: `boxlite-app app forget <id>`
 
 rewrite boxlite.toml from the environment spec (old file kept as boxlite.toml.bak)
 
-Usage: `boxlite-app app pull`
+Usage: `boxlite-app app pull [options]`
+
+| option | description | default |
+|---|---|---|
+| `--spec-version <n>` | spec version (default: latest) |  |
 
 - Network: talks to the control plane
 - `--json`: `{ file: "boxlite.toml", version: number, backup: string | null }`
@@ -506,7 +542,11 @@ Usage: `boxlite-app app pull`
 
 print the environment spec as JSON
 
-Usage: `boxlite-app app export`
+Usage: `boxlite-app app export [options]`
+
+| option | description | default |
+|---|---|---|
+| `--spec-version <n>` | spec version (default: latest) |  |
 
 - Network: talks to the control plane
 - `--json`: `Spec (contracts §0)`
@@ -516,7 +556,7 @@ Usage: `boxlite-app app export`
 
 download the source of a deployment into ./<app>/ and link it
 
-Usage: `boxlite-app app clone <app> [options]`
+Usage: `boxlite-app app clone [app] [options]`
 
 | option | description | default |
 |---|---|---|
@@ -525,6 +565,44 @@ Usage: `boxlite-app app clone <app> [options]`
 - Network: talks to the control plane
 - `--json`: `{ app: string, env: string, deployment: number, dir: string }`
 - Exit codes: 0, 1, 2, 3, 4, 5
+
+### `boxlite-app app env list`
+
+list the environments of this App
+
+Usage: `boxlite-app app env list [options]`
+
+| option | description | default |
+|---|---|---|
+| `--dashboard` | show the Dashboard environment summaries, including the latest deployment actor |  |
+
+- Network: talks to the control plane
+- `--json`: `EnvSummary[], or Dashboard summaries with lastDeploy and box with --dashboard`
+- Exit codes: 0, 1
+
+### `boxlite-app app env show`
+
+show the selected environment
+
+Usage: `boxlite-app app env show`
+
+- Network: talks to the control plane
+- `--json`: `EnvSummary`
+- Exit codes: 0, 1
+
+### `boxlite-app app env dev-config`
+
+save development variables, including resolved secrets, to a private JSON file
+
+Usage: `boxlite-app app env dev-config [options]`
+
+| option | description | default |
+|---|---|---|
+| `-o, --output <file>` | destination file for this environment |  |
+
+- Network: talks to the control plane
+- `--json`: `{ file, bytes }`
+- Exit codes: 0, 1
 
 ### `boxlite-app app env create`
 
@@ -555,6 +633,145 @@ Usage: `boxlite-app app env delete <name> [options]`
 - Destructive: prints what it destroys; needs `--yes` (without it: exit 10 `confirmation_required` in `--json` mode or without a terminal)
 - `--json`: `{ deleted: string }`
 - Exit codes: 0, 1, 2, 3, 5, 10
+
+### `boxlite-app app create`
+
+create the selected App and its main environment
+
+Usage: `boxlite-app app create`
+
+- Network: talks to the control plane
+- `--json`: `{ app, prompt }`
+- Exit codes: 0, 1, 2, 3, 4
+
+### `boxlite-app app delete`
+
+move the selected App to the recycle bin
+
+Usage: `boxlite-app app delete [options]`
+
+| option | description | default |
+|---|---|---|
+| `--permanent` | permanently purge this previously deleted App |  |
+| `-y, --yes` | confirm deletion |  |
+
+- Network: talks to the control plane
+- Destructive: prints what it destroys; needs `--yes` (without it: exit 10 `confirmation_required` in `--json` mode or without a terminal)
+- `--json`: `{ app, deleted, permanent }`
+- Exit codes: 0, 1, 2, 3, 4, 10
+
+### `boxlite-app app restore`
+
+restore the selected App from the recycle bin
+
+Usage: `boxlite-app app restore`
+
+- Network: talks to the control plane
+- `--json`: `App summary`
+- Exit codes: 0, 1, 2, 3, 4
+
+### `boxlite-app app view`
+
+show the Dashboard overview, traffic metrics and runtime of this environment
+
+Usage: `boxlite-app app view`
+
+- Network: talks to the control plane
+- `--json`: `App overview`
+- Exit codes: 0, 1
+
+### `boxlite-app app activity`
+
+show operations on this App, newest first
+
+Usage: `boxlite-app app activity [options]`
+
+| option | description | default |
+|---|---|---|
+| `--limit <n>` | maximum entries to return |  |
+
+- Network: talks to the control plane
+- `--json`: `{ id, ts, actor, action, env, detail }[]`
+- Exit codes: 0, 1
+
+### `boxlite-app app handoff`
+
+print the handoff prompt for this App and environment
+
+Usage: `boxlite-app app handoff`
+
+- Network: talks to the control plane
+- `--json`: `{ prompt }`
+- Exit codes: 0, 1
+
+### `boxlite-app app sleep`
+
+put the selected environment to sleep
+
+Usage: `boxlite-app app sleep`
+
+- Network: talks to the control plane
+- `--json`: `App overview`
+- Exit codes: 0, 1, 2, 3, 4
+
+### `boxlite-app app preview`
+
+download the latest preview JPEG or request a fresh capture
+
+Usage: `boxlite-app app preview [options]`
+
+| option | description | default |
+|---|---|---|
+| `-o, --output <file>` | JPEG destination, or - for stdout |  |
+| `--refresh` | queue a new screenshot |  |
+
+- Network: talks to the control plane
+- `--json`: `{ file, bytes } with -o, or { capturing } with --refresh`
+- Exit codes: 0, 1
+
+### `boxlite-app app probe`
+
+probe the health path or a specific path through the App proxy
+
+Usage: `boxlite-app app probe [path]`
+
+- Network: talks to the control plane
+- `--json`: `{ url, path, ok, status, ms, starting, reason, content_type, body_head }`
+- Exit codes: 0, 1
+
+### `boxlite-app app upload start`
+
+create an upload session and return the missing file hashes
+
+Usage: `boxlite-app app upload start [options]`
+
+| option | description | default |
+|---|---|---|
+| `--manifest <file>` | JSON array of source files, or - for stdin (default: local project) |  |
+
+- Network: talks to the control plane
+- `--json`: `{ upload_id, missing: string[] }`
+- Exit codes: 0, 1, 2, 3, 4, 7
+
+### `boxlite-app app upload put`
+
+upload one missing file from disk or stdin (-)
+
+Usage: `boxlite-app app upload put <id> <sha256> <file>`
+
+- Network: talks to the control plane
+- `--json`: `{ sha256, bytes, deduped }`
+- Exit codes: 0, 1, 2, 3, 4
+
+### `boxlite-app app upload complete`
+
+finish this App’s upload and return the reusable source snapshot
+
+Usage: `boxlite-app app upload complete <id>`
+
+- Network: talks to the control plane
+- `--json`: `{ snapshot_id, files, bytes }`
+- Exit codes: 0, 1, 2, 3, 4
 
 ### `boxlite-app app schedule list`
 
@@ -628,6 +845,26 @@ Usage: `boxlite-app app db info`
 - `--json`: `{ status: "ready" | "unknown" | "none", host?, database?, user?, branch?, size_bytes? }`
 - Exit codes: 0, 1, 2, 3
 
+### `boxlite-app app db view`
+
+show database metadata, tables, migrations, backups and restore window
+
+Usage: `boxlite-app app db view`
+
+- Network: talks to the control plane
+- `--json`: `Database overview`
+- Exit codes: 0, 1
+
+### `boxlite-app app db applied`
+
+list migration records from the selected database
+
+Usage: `boxlite-app app db applied`
+
+- Network: talks to the control plane
+- `--json`: `AppliedMigration[]`
+- Exit codes: 0, 1
+
 ### `boxlite-app app db schema`
 
 tables and columns; with a table also indexes, constraints and a row estimate
@@ -646,12 +883,14 @@ Usage: `boxlite-app app db rows <table> [options]`
 
 | option | description | default |
 |---|---|---|
+| `--search <text>` | match text anywhere in a row and return the total and column types |  |
+| `--browse` | include the total and column types for an unfiltered page |  |
 | `--where <expr>` | SQL filter expression |  |
-| `--limit <n>` | max rows | `50` |
+| `--limit <n>` | max rows (default: 50, or 20 for the Dashboard row browser) |  |
 | `--offset <n>` | skip rows |  |
 
 - Network: talks to the control plane
-- `--json`: `{ columns, rows, row_count, elapsed_ms, truncated, limit, offset }`
+- `--json`: `{ columns, rows, row_count, elapsed_ms, truncated, limit, offset }, or { columns, types, rows, total, limit, offset } with --search or --browse`
 - Exit codes: 0, 1, 2, 3, 4
 
 ### `boxlite-app app db proxy`
@@ -697,7 +936,7 @@ boxlite-app app db export --format sql -o dump.sql
 
 ### `boxlite-app app db import`
 
-append the rows of a CSV file (header = column names) to a table, all or nothing; snapshot first
+import CSV from a file or stdin (-) into one table, with a snapshot before the import
 
 Usage: `boxlite-app app db import <file> [options]`
 
@@ -719,7 +958,11 @@ boxlite-app app db import deals.csv --table deals --yes
 
 applied / pending / changed per migration file (local files vs the database when run in the project)
 
-Usage: `boxlite-app app db migrations`
+Usage: `boxlite-app app db migrations [options]`
+
+| option | description | default |
+|---|---|---|
+| `--online` | compare deployed migration files with the database, ignoring local edits |  |
 
 - Network: talks to the control plane
 - `--json`: `{ file, status: "applied" | "pending" | "changed" | "missing_locally", deployment, applied_at }[]`
@@ -815,20 +1058,28 @@ Usage: `boxlite-app app vars list`
 
 set KEY=VALUE pairs in boxlite.toml
 
-Usage: `boxlite-app app vars set <pairs...>`
+Usage: `boxlite-app app vars set <pairs...> [options]`
 
-- Network: local only
-- `--json`: `{ file, env, set: Record<string, string>, comments_dropped: boolean }`
+| option | description | default |
+|---|---|---|
+| `--online` | apply the values directly to the selected environment |  |
+
+- Network: talks to the control plane
+- `--json`: `Local manifest edit, or App overview with --online`
 - Exit codes: 0, 1
 
 ### `boxlite-app app vars unset`
 
 remove variables from boxlite.toml
 
-Usage: `boxlite-app app vars unset <names...>`
+Usage: `boxlite-app app vars unset <names...> [options]`
 
-- Network: local only
-- `--json`: `{ file, env, unset: string[], comments_dropped: boolean }`
+| option | description | default |
+|---|---|---|
+| `--online` | remove one variable directly from the selected environment |  |
+
+- Network: talks to the control plane
+- `--json`: `Local manifest edit, or App overview with --online`
 - Exit codes: 0, 1
 
 ### `boxlite-app app vars import`
@@ -839,11 +1090,27 @@ Usage: `boxlite-app app vars import <file> [options]`
 
 | option | description | default |
 |---|---|---|
+| `--online` | apply the imported values directly to the selected environment |  |
 | `--dry-run` | print what would change without writing |  |
 
-- Network: local only
-- `--json`: `{ file, env, set | would_set: Record<string, string>, comments_dropped?: boolean }`
+- Network: talks to the control plane
+- `--json`: `Local manifest edit or dry run, or App overview with --online`
 - Exit codes: 0, 1
+
+### `boxlite-app app vars copy`
+
+replace online variables and secret references with those of another environment of this App
+
+Usage: `boxlite-app app vars copy <from-env> [options]`
+
+| option | description | default |
+|---|---|---|
+| `-y, --yes` | confirm replacement |  |
+
+- Network: talks to the control plane
+- Destructive: prints what it destroys; needs `--yes` (without it: exit 10 `confirmation_required` in `--json` mode or without a terminal)
+- `--json`: `App overview`
+- Exit codes: 0, 1, 2, 3, 4, 10
 
 ### `boxlite-app app secrets set`
 
@@ -866,7 +1133,7 @@ secret names usable as references: the App's own (app/…) and its organization'
 Usage: `boxlite-app app secrets list`
 
 - Network: talks to the control plane
-- `--json`: `{ app: { name, updated_at }[], org: { name, updated_at }[] }`
+- `--json`: `{ name, updated_at }[]`
 - Exit codes: 0, 1, 2, 3
 
 ### `boxlite-app app secrets rm`
@@ -887,11 +1154,35 @@ Usage: `boxlite-app app secrets rm <name> [options]`
 
 map NAME to a secret in boxlite.toml, e.g. STRIPE_SECRET_KEY app/stripe (or org/openai)
 
-Usage: `boxlite-app app secrets ref <name> <ref>`
+Usage: `boxlite-app app secrets ref <name> <ref> [options]`
 
-- Network: local only
-- `--json`: `{ file, env, secrets: Record<string, string>, comments_dropped: boolean }`
+| option | description | default |
+|---|---|---|
+| `--online` | apply this reference directly to the selected environment |  |
+
+- Network: talks to the control plane
+- `--json`: `Local manifest edit, or App overview with --online`
 - Exit codes: 0, 1
+
+### `boxlite-app app secrets add`
+
+store a new secret from stdin and apply its reference to this environment
+
+Usage: `boxlite-app app secrets add <name>`
+
+- Network: talks to the control plane
+- `--json`: `App overview`
+- Exit codes: 0, 1, 2, 3, 4
+
+### `boxlite-app app secrets unref`
+
+remove only this environment’s online reference and keep the stored secret
+
+Usage: `boxlite-app app secrets unref <name>`
+
+- Network: talks to the control plane
+- `--json`: `App overview`
+- Exit codes: 0, 1, 2, 3, 4
 
 ### `boxlite-app app volume ls`
 
@@ -910,7 +1201,7 @@ boxlite-app app volume ls uploads:/avatars
 
 ### `boxlite-app app volume cp`
 
-copy one file between this machine and a volume: cp <local> <volume>:<path> | cp <volume>:<path> <local>
+copy one file between this machine and a volume. Use - for stdin on upload or stdout on download.
 
 Usage: `boxlite-app app volume cp <src> <dst> [options]`
 
@@ -962,6 +1253,25 @@ Usage: `boxlite-app app dev [options]`
 - Network: talks to the control plane
 - `--json`: `NDJSON stream: { source: string, line: string } per output line`
 - Exit codes: 0, 1, 2, 3, 7
+
+### `boxlite-app app auth provider`
+
+show or configure the App’s OAuth client for a sign-in provider
+
+Usage: `boxlite-app app auth provider <name> [options]`
+
+| option | description | default |
+|---|---|---|
+| `--shared` | use the shared platform client |  |
+| `--client-id <id>` | use this App’s own OAuth client |  |
+| `--secret-stdin` | read the client secret from stdin (omit to retain its existing value) |  |
+| `--team-id <id>` | Apple developer team ID |  |
+| `--key-id <id>` | Apple signing key ID |  |
+| `--private-key-stdin` | read the Apple .p8 private key from stdin |  |
+
+- Network: talks to the control plane
+- `--json`: `Sign-in provider, key source, client ID and redirect URI`
+- Exit codes: 0, 1, 2, 3, 4
 
 ### `boxlite-app app auth status`
 
@@ -1015,7 +1325,7 @@ Usage: `boxlite-app app auth email [action] [options]`
 | `-y, --yes` | skip the confirmation (rm) |  |
 
 - Network: talks to the control plane
-- `--json`: `{ configured, host, port, username, from, password_set } (show, set) · { sent, to, ms } (test) · { removed } (rm)`
+- `--json`: `{ configured, host, port, username, from, password_set } (show, set) · { sent, to, ms } (test) · { configured: false } (rm)`
 - Exit codes: 0, 1, 2, 3, 10
 
 ```sh

@@ -92,7 +92,7 @@ export type DeploymentRequest =
       message?: string
       force?: boolean
     }
-  | { kind: 'rollback'; to: number; with_database?: boolean }
+  | { kind: 'rollback'; to: number; with_database?: boolean; message?: string }
 
 export interface StepEvent {
   name: string
@@ -281,6 +281,8 @@ export class Api {
   }
 
   async request(method: string, path: string, opts: RequestOptions = {}): Promise<Response> {
+    if (path.split('/').some((part) => part === '.' || part === '..'))
+      throw new MicrocloudError('usage', 'a resource name must be a single path segment')
     const url = new URL(this.baseUrl + path)
     for (const [k, v] of Object.entries(opts.query ?? {}))
       if (v !== undefined && v !== '') url.searchParams.set(k, String(v))
@@ -310,7 +312,7 @@ export class Api {
       !!headers['idempotency-key'] ||
       opts.idempotent === true
     const attempts = repeatable && !opts.noRetry && !stream ? RETRIES + 1 : 1
-    // A 429 is refused before the control plane does anything, so every method may wait and retry.
+    // A 429 is refused before the control plane acts. Retry it when the request body can be sent again.
     let rateLimited = 0
     // After a dropped connection the first attempt may have done its work: a DELETE that then finds
     // nothing is done, not failed.
@@ -340,7 +342,7 @@ export class Api {
         await res.body?.cancel().catch(() => undefined)
         return new Response(null, { status: 204 })
       }
-      if (res.status === 429 && rateLimited < RATE_LIMIT_RETRIES) {
+      if (res.status === 429 && !stream && rateLimited < RATE_LIMIT_RETRIES) {
         rateLimited++
         attempt--
         const wait = Math.min(Number(res.headers.get('retry-after')) || 1, 30)
@@ -388,6 +390,38 @@ export class Api {
     return (await res.json()) as T
   }
 
+  /** Dashboard routes select the environment in the query rather than in the path. */
+  appJson<T = unknown>(method: string, suffix: string, opts: RequestOptions = {}): Promise<T> {
+    return this.json(method, `/apps/${this.app}${suffix}`, {
+      ...opts,
+      query: { env: this.envName === 'main' ? undefined : this.envName, ...opts.query },
+    })
+  }
+
+  createApp(): Promise<unknown> {
+    return this.json('POST', '/apps', { body: { name: this.appName } })
+  }
+
+  deleteApp(): Promise<void> {
+    return this.json('DELETE', `/apps/${this.app}`)
+  }
+
+  activity(limit?: number): Promise<unknown> {
+    return this.json('GET', `/apps/${this.app}/activity`, { query: { limit } })
+  }
+
+  restoreApp(): Promise<unknown> {
+    return this.json('POST', `/apps/deleted/${this.app}/restore`)
+  }
+
+  purgeApp(): Promise<void> {
+    return this.json('DELETE', `/apps/deleted/${this.app}`)
+  }
+
+  preview(): Promise<Response> {
+    return this.request('GET', `/apps/${this.app}/preview`, { query: { env: this.envName }, accept: 'image/jpeg' })
+  }
+
   private async *sse(path: string, opts: RequestOptions = {}): AsyncGenerator<SseEvent> {
     const res = await this.request('GET', path, { ...opts, accept: 'text/event-stream' })
     if (!res.body) return
@@ -396,8 +430,11 @@ export class Api {
 
   // Apps
 
-  getApp(name?: string): Promise<AppInfo> {
-    return this.json('GET', `/apps/${name ? encodeURIComponent(name) : this.app}`)
+  async getApp(): Promise<AppInfo> {
+    if (this.app !== 'deleted') return this.json('GET', `/apps/${this.app}`)
+    // The literal GET /apps/deleted is the organization's recycle bin. A real App can also have this name.
+    const view = await this.appJson<{ appId: string }>('GET', '/view', { query: { env: 'main' } })
+    return this.json('GET', `/apps/${encodeURIComponent(view.appId)}`)
   }
 
   /** Everything about one environment (cli-extras); `app context` renders it. */
@@ -462,12 +499,16 @@ export class Api {
     return this.json('GET', `/apps/${this.app}/envs`)
   }
 
+  dashboardEnvs(): Promise<unknown[]> {
+    return this.json('GET', `/apps/${this.app}/environments`)
+  }
+
   createEnv(body: { name: string; from?: string; with_data?: boolean }): Promise<EnvSummary> {
     return this.json('POST', `/apps/${this.app}/envs`, { body })
   }
 
   /** The App's own secret names (`app/…`) and its organization's; never values. */
-  secrets(): Promise<{ app: SecretName[]; org: SecretName[] }> {
+  secrets(): Promise<SecretName[]> {
     return this.json('GET', `/apps/${this.app}/secrets`)
   }
 
@@ -493,7 +534,7 @@ export class Api {
     return this.json('GET', `${this.envPath}/spec`, { query: { version } })
   }
 
-  plan(body: PlanRequest): Promise<PlanResponse> {
+  plan(body: PlanRequest | Record<string, unknown>): Promise<PlanResponse> {
     return this.json('POST', `${this.envPath}/plan`, { body, idempotent: true })
   }
 
@@ -502,18 +543,26 @@ export class Api {
     return this.json('POST', `/apps/${this.app}/uploads`, { body: { manifest }, idempotent: true })
   }
 
-  async putFile(uploadId: string, sha256: string, bytes: Buffer): Promise<void> {
-    await this.request('PUT', `/apps/${this.app}/uploads/${encodeURIComponent(uploadId)}/files/${sha256}`, {
-      raw: bytes,
-    })
+  putFile(
+    uploadId: string,
+    sha256: string,
+    bytes: Buffer | Readable,
+  ): Promise<{ sha256: string; bytes: number; deduped: boolean }> {
+    const options = Buffer.isBuffer(bytes)
+      ? { raw: bytes }
+      : { stream: { body: bytes, type: 'application/octet-stream' } }
+    return this.json('PUT', `/apps/${this.app}/uploads/${encodeURIComponent(uploadId)}/files/${sha256}`, options)
   }
 
   completeUpload(uploadId: string): Promise<{ snapshot_id: string; files: number; bytes: number }> {
     return this.json('POST', `/apps/${this.app}/uploads/${encodeURIComponent(uploadId)}/complete`, { body: {} })
   }
 
-  createDeployment(body: DeploymentRequest): Promise<Deployment> {
-    return this.json('POST', `${this.envPath}/deployments`, { body, headers: { 'idempotency-key': randomUUID() } })
+  createDeployment(
+    body: DeploymentRequest | { kind: 'deploy' | 'apply'; manifest: unknown; [field: string]: unknown },
+    idempotencyKey: string = randomUUID(),
+  ): Promise<Deployment> {
+    return this.json('POST', `${this.envPath}/deployments`, { body, headers: { 'idempotency-key': idempotencyKey } })
   }
 
   listDeployments(limit?: number): Promise<Deployment[]> {
@@ -551,6 +600,10 @@ export class Api {
 
   runSchedule(name: string): Promise<unknown> {
     return this.json('POST', `${this.envPath}/schedules/${encodeURIComponent(name)}/run`, { body: {} })
+  }
+
+  boxLogs(source?: string, limit?: number): Promise<unknown> {
+    return this.json('GET', `${this.envPath}/logs`, { query: { box: 1, source, limit } })
   }
 
   async getLogs(q: LogsQuery): Promise<LogEvent[]> {
@@ -604,11 +657,11 @@ export class Api {
     })
   }
 
-  async volumePut(volume: string, path: string, bytes: Buffer, overwrite: boolean): Promise<VolumeWrite> {
+  async volumePut(volume: string, path: string, bytes: Buffer | Readable, overwrite: boolean): Promise<VolumeWrite> {
     // Without overwrite, a repeat after a dropped connection would answer "exists" for its own write: not retried.
     const res = await this.request('PUT', `${this.envPath}/volumes/${encodeURIComponent(volume)}/files`, {
       query: { path, overwrite: overwrite ? 1 : undefined },
-      raw: bytes,
+      ...(Buffer.isBuffer(bytes) ? { raw: bytes } : { stream: { body: bytes, type: 'application/octet-stream' } }),
       noRetry: !overwrite,
     })
     return (await res.json()) as VolumeWrite
@@ -664,7 +717,7 @@ export class Api {
     return this.json('GET', `${this.envPath}/db/snapshots`)
   }
 
-  createDbSnapshot(message: string): Promise<DbSnapshot> {
+  createDbSnapshot(message?: string): Promise<DbSnapshot> {
     return this.json('POST', `${this.envPath}/db/snapshots`, { body: { message } })
   }
 
@@ -736,7 +789,7 @@ export class Api {
     return this.json('POST', `${this.envPath}/domains`, { body: { host } })
   }
 
-  verifyDomain(host: string): Promise<DomainView & { cname: string | null; cname_ok: boolean }> {
+  verifyDomain(host: string): Promise<DomainView & { cname?: string | null; cname_ok?: boolean }> {
     return this.json('POST', `${this.envPath}/domains/${encodeURIComponent(host)}/verify`, { body: {}, noRetry: true })
   }
 
@@ -754,8 +807,8 @@ export class Api {
   }
 
   /** Notes for the next session on this App (App-wide). */
-  notes(query?: string): Promise<AppNote[]> {
-    return this.json('GET', `/apps/${this.app}/notes`, { query: { q: query } })
+  notes(query?: string, limit?: number): Promise<AppNote[]> {
+    return this.json('GET', `/apps/${this.app}/notes`, { query: { q: query, limit } })
   }
 
   addNote(text: string): Promise<AppNote> {
@@ -771,18 +824,20 @@ export class Api {
     return this.json('GET', `/apps/${this.app}/auth/email`)
   }
 
-  setEmailSender(body: {
+  async setEmailSender(body: {
     host: string
     port: number
     username?: string | null
     password?: string
     from: string
   }): Promise<EmailSender> {
-    return this.json('PUT', `/apps/${this.app}/auth/email`, { body })
+    const view = await this.appJson<SenderResponse>('PUT', '/auth/email', { body })
+    const { passwordSet, ...sender } = view.status.emailSender
+    return { ...sender, password_set: passwordSet }
   }
 
-  removeEmailSender(): Promise<{ removed: boolean }> {
-    return this.json('DELETE', `/apps/${this.app}/auth/email`)
+  async removeEmailSender(): Promise<void> {
+    await this.appJson('DELETE', '/auth/email')
   }
 
   testEmailSender(to: string): Promise<{ sent: boolean; to: string; ms: number }> {
@@ -809,6 +864,10 @@ export interface EmailSender {
   username: string | null
   from: string | null
   password_set: boolean
+}
+
+interface SenderResponse {
+  status: { emailSender: Omit<EmailSender, 'password_set'> & { passwordSet: boolean } }
 }
 
 export interface AuthStatus {

@@ -156,12 +156,18 @@ test('app auth email set takes the password from stdin only and never prints it'
     (opts) => {
       sent = JSON.parse(String(opts.body))
       return {
-        configured: true,
-        host: 'smtp.acme.com',
-        port: 587,
-        username: 'apikey',
-        from: 'Acme <no-reply@acme.com>',
-        password_set: true,
+        status: {
+          emailSender: {
+            configured: true,
+            host: 'smtp.acme.com',
+            port: 587,
+            username: 'apikey',
+            from: 'Acme <no-reply@acme.com>',
+            passwordSet: true,
+          },
+        },
+        users: [],
+        events: [],
       }
     },
     { headers: JSON_HEADERS },

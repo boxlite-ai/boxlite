@@ -135,15 +135,22 @@ async function schema(ctx: Ctx, tableName?: string): Promise<void> {
 async function rows(
   ctx: Ctx,
   tableName: string,
-  opts: { where?: string; limit?: string; offset?: string },
+  opts: { where?: string; limit?: string; offset?: string; search?: string; browse?: boolean },
 ): Promise<void> {
-  const data = await (
-    await ctx.appApi()
-  ).dbRows(tableName, {
-    where: opts.where,
+  const api = await ctx.appApi()
+  const page = {
     limit: opts.limit !== undefined ? parseInteger(opts.limit, '--limit') : undefined,
     offset: opts.offset !== undefined ? parseInteger(opts.offset, '--offset') : undefined,
-  })
+  }
+  if (opts.search !== undefined || opts.browse) {
+    if (opts.where) throw new MicrocloudError('usage', '--where cannot be combined with --search or --browse')
+    const result = await api.appJson('GET', `/database/rows/${encodeURIComponent(tableName)}`, {
+      query: { ...page, search: opts.search },
+    })
+    ctx.out.document(result)
+    return
+  }
+  const data = await api.dbRows(tableName, { ...page, limit: page.limit ?? 50, where: opts.where })
   if ('columns' in data) {
     printResult(ctx, data)
     return
@@ -222,9 +229,9 @@ function printDiff(ctx: Ctx, list: MigrationDiff[], dir: string): void {
 }
 
 /** Online status per file, merged with the local directory when the project is here. */
-async function migrations(ctx: Ctx): Promise<void> {
+async function migrations(ctx: Ctx, online: boolean): Promise<void> {
   const api = await ctx.appApi()
-  const local = await localMigrations(ctx)
+  const local = online ? null : await localMigrations(ctx)
   if (local?.files.length) {
     const list = diffMigrations(local.files, await api.dbApplied())
     ctx.out.data(list)
@@ -291,8 +298,6 @@ async function migrationNew(ctx: Ctx, name: string): Promise<void> {
 }
 
 async function snapshot(ctx: Ctx, opts: { message?: string }): Promise<void> {
-  if (!opts.message)
-    throw new MicrocloudError('usage', 'a message is required', '`boxlite-app app db snapshot -m "before import"`')
   const snap = await (await ctx.appApi()).createDbSnapshot(opts.message)
   ctx.out.data(snap)
   ctx.out.line(`snapshot ${snap.id} created`)
@@ -478,15 +483,21 @@ async function exportDb(ctx: Ctx, opts: { table?: string; format?: string; outpu
 
 async function importDb(ctx: Ctx, file: string, opts: { table: string }): Promise<void> {
   const path = resolve(ctx.cwd, file)
-  let size: number
-  try {
-    size = (await stat(path)).size
-  } catch {
-    throw new MicrocloudError('not_found', `cannot read ${file}`, 'check the path (relative to the current directory)')
+  let source = 'CSV from stdin'
+  if (file !== '-') {
+    try {
+      source = `${file} (${formatBytes((await stat(path)).size)} of CSV)`
+    } catch {
+      throw new MicrocloudError(
+        'not_found',
+        `cannot read ${file}`,
+        'check the path (relative to the current directory)',
+      )
+    }
   }
   const app = await ctx.appName()
   const brief = {
-    action: `import ${file} (${formatBytes(size)} of CSV) into table ${opts.table} of ${app}/${ctx.envName}`,
+    action: `import ${source} into table ${opts.table} of ${app}/${ctx.envName}`,
     destroys: [
       `nothing is replaced: the rows are added to ${opts.table}; if one row fails (constraint, type), none are added`,
     ],
@@ -507,7 +518,7 @@ async function importDb(ctx: Ctx, file: string, opts: { table: string }): Promis
     ctx.out.line('cancelled')
     return
   }
-  const result = await (await ctx.appApi()).dbImport(opts.table, createReadStream(path))
+  const result = await (await ctx.appApi()).dbImport(opts.table, file === '-' ? ctx.io.stdin : createReadStream(path))
   ctx.out.data(result)
   ctx.out.line(
     `imported ${result.rows} row${result.rows === 1 ? '' : 's'} into ${result.table} (${result.columns.join(', ')})`,
@@ -577,6 +588,26 @@ export function registerDb(app: Command, make: MakeCtx): void {
   )
   describe(
     db
+      .command('view')
+      .description('show database metadata, tables, migrations, backups and restore window')
+      .action(async (_opts, cmd: Command) => {
+        const ctx = await make(cmd)
+        ctx.out.document(await (await ctx.appApi()).appJson('GET', '/database'))
+      }),
+    { json: 'Database overview' },
+  )
+  describe(
+    db
+      .command('applied')
+      .description('list migration records from the selected database')
+      .action(async (_opts, cmd: Command) => {
+        const ctx = await make(cmd)
+        ctx.out.document(await (await ctx.appApi()).dbApplied())
+      }),
+    { json: 'AppliedMigration[]' },
+  )
+  describe(
+    db
       .command('schema [table]')
       .description('tables and columns; with a table also indexes, constraints and a row estimate')
       .action(async (tableName: string | undefined, _o: unknown, cmd: Command) => schema(await make(cmd), tableName)),
@@ -589,14 +620,18 @@ export function registerDb(app: Command, make: MakeCtx): void {
   describe(
     db
       .command('rows <table>')
+      .option('--search <text>', 'match text anywhere in a row and return the total and column types')
+      .option('--browse', 'include the total and column types for an unfiltered page')
       .description('print rows of a table as a table')
       .option('--where <expr>', 'SQL filter expression')
-      .option('--limit <n>', 'max rows', '50')
+      .option('--limit <n>', 'max rows (default: 50, or 20 for the Dashboard row browser)')
       .option('--offset <n>', 'skip rows')
-      .action(async (tableName: string, opts: { where?: string; limit?: string; offset?: string }, cmd: Command) =>
-        rows(await make(cmd), tableName, opts),
-      ),
-    { json: '{ columns, rows, row_count, elapsed_ms, truncated, limit, offset }', exits: [2, 3, 4], online: true },
+      .action(async (tableName: string, opts, cmd: Command) => rows(await make(cmd), tableName, opts)),
+    {
+      json: '{ columns, rows, row_count, elapsed_ms, truncated, limit, offset }, or { columns, types, rows, total, limit, offset } with --search or --browse',
+      exits: [2, 3, 4],
+      online: true,
+    },
   )
   describe(
     db
@@ -637,7 +672,7 @@ export function registerDb(app: Command, make: MakeCtx): void {
   describe(
     db
       .command('import <file>')
-      .description('append the rows of a CSV file (header = column names) to a table, all or nothing; snapshot first')
+      .description('import CSV from a file or stdin (-) into one table, with a snapshot before the import')
       .requiredOption('--table <name>', 'the table the rows go into')
       .option('-y, --yes', 'confirm (always required on main)')
       .action(async (file: string, opts: { table: string }, cmd: Command) => importDb(await make(cmd), file, opts)),
@@ -652,10 +687,11 @@ export function registerDb(app: Command, make: MakeCtx): void {
   describe(
     db
       .command('migrations')
+      .option('--online', 'compare deployed migration files with the database, ignoring local edits')
       .description(
         'applied / pending / changed per migration file (local files vs the database when run in the project)',
       )
-      .action(async (_o: unknown, cmd: Command) => migrations(await make(cmd))),
+      .action(async (opts: { online?: boolean }, cmd: Command) => migrations(await make(cmd), !!opts.online)),
     {
       json: '{ file, status: "applied" | "pending" | "changed" | "missing_locally", deployment, applied_at }[]',
       exits: [2, 3],
@@ -686,7 +722,7 @@ export function registerDb(app: Command, make: MakeCtx): void {
     db
       .command('snapshot')
       .description('take a database snapshot (a named, restorable point in time)')
-      .requiredOption('-m, --message <text>', 'what this snapshot is for')
+      .option('-m, --message <text>', 'what this snapshot is for')
       .action(async (opts: { message?: string }, cmd: Command) => snapshot(await make(cmd), opts)),
     { json: '{ id, message, ts, created_at, by }', exits: [2, 3, 4], online: true },
   )

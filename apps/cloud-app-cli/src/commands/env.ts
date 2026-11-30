@@ -1,8 +1,10 @@
 import { MicrocloudError } from '@boxlite-ai/cloud-app-shared'
 import type { Command } from 'commander'
+import { Readable } from 'node:stream'
 import type { MakeCtx } from '../cli.js'
 import type { Ctx } from '../context.js'
 import { describe } from '../meta.js'
+import { download } from './download.js'
 
 async function envCreate(ctx: Ctx, name: string, opts: { from?: string; withData?: boolean }): Promise<void> {
   const env = await (
@@ -57,6 +59,43 @@ async function envDelete(ctx: Ctx, name: string): Promise<void> {
 
 export function registerEnv(app: Command, make: MakeCtx): void {
   const env = app.command('env').description('environments (each has its own Box, database branch and volumes)')
+  describe(
+    env
+      .command('list')
+      .description('list the environments of this App')
+      .option('--dashboard', 'show the Dashboard environment summaries, including the latest deployment actor')
+      .action(async (opts: { dashboard?: boolean }, cmd: Command) => {
+        const ctx = await make(cmd)
+        const api = await ctx.appApi()
+        ctx.out.document(opts.dashboard ? await api.dashboardEnvs() : await api.listEnvs())
+      }),
+    { json: 'EnvSummary[], or Dashboard summaries with lastDeploy and box with --dashboard' },
+  )
+  describe(
+    env
+      .command('show')
+      .description('show the selected environment')
+      .action(async (_opts, cmd: Command) => {
+        const ctx = await make(cmd)
+        ctx.out.document(await (await ctx.appApi()).getEnv())
+      }),
+    { json: 'EnvSummary' },
+  )
+  describe(
+    env
+      .command('dev-config')
+      .description('save development variables, including resolved secrets, to a private JSON file')
+      .requiredOption('-o, --output <file>', 'destination file for this environment')
+      .action(async (opts, cmd: Command) => {
+        if (opts.output === '-') throw new MicrocloudError('usage', 'choose a file for the development credentials')
+        const ctx = await make(cmd)
+        const api = await ctx.appApi()
+        await download(ctx, opts.output, async () =>
+          Readable.from([Buffer.from(JSON.stringify(await api.devEnv()) + '\n')]),
+        )
+      }),
+    { json: '{ file, bytes }' },
+  )
   describe(
     env
       .command('create <name>')

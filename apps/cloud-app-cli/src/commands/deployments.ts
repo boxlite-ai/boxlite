@@ -1,12 +1,13 @@
-import { classifyFailure } from '@boxlite-ai/cloud-app-shared'
+import { classifyFailure, MicrocloudError } from '@boxlite-ai/cloud-app-shared'
 import type { Command } from 'commander'
+import { download } from './download.js'
 import type { Deployment, Timeline } from '../api.js'
 import type { MakeCtx } from '../cli.js'
 import type { Ctx } from '../context.js'
 import { abortOnSigint, followDeployment, TERMINAL_STATUSES } from '../follow.js'
 import { describe } from '../meta.js'
 import { formatAgo, formatMs, pad, stepLine, table } from '../output.js'
-import { parseInteger, readLocalProject } from './common.js'
+import { parseInteger, readJsonInput, readLocalProject } from './common.js'
 import { failureHints, finishDeployment, followPrinter } from './deploy.js'
 
 async function deployments(ctx: Ctx, opts: { limit?: string }): Promise<void> {
@@ -70,13 +71,39 @@ function printTimeline(ctx: Ctx, t: Timeline): void {
   )
 }
 
-async function deployment(
-  ctx: Ctx,
-  nText: string,
-  opts: { follow?: boolean; logs?: boolean; cancel?: boolean; verbose?: boolean },
-): Promise<void> {
+async function deployment(ctx: Ctx, nText: string, opts: InspectionOptions): Promise<void> {
   const n = parseInteger(nText, 'deployment number')
   const api = await ctx.appApi()
+  const exclusive = [
+    opts.source !== undefined,
+    opts.details,
+    opts.events || opts.after !== undefined,
+    opts.cancel,
+    !!opts.follow || !!opts.logs,
+  ].filter(Boolean)
+  if (exclusive.length > 1)
+    throw new MicrocloudError('usage', 'choose one inspection mode, download, event stream or cancellation')
+  if (opts.source !== undefined) return download(ctx, opts.source, () => api.deploymentSource(n))
+  if (opts.details) {
+    ctx.out.document(await api.appJson('GET', `/deployments/${n}`))
+    return
+  }
+  if (opts.events || opts.after !== undefined) {
+    const lastEventId = opts.after === undefined ? undefined : String(parseInteger(opts.after, '--after'))
+    const { signal, dispose } = abortOnSigint()
+    try {
+      for await (const ev of api.deploymentEvents(n, { signal, lastEventId })) {
+        const event = { ...ev, data: JSON.parse(ev.data) }
+        ctx.out.stream(event)
+        ctx.out.line(JSON.stringify(event))
+      }
+    } catch (err) {
+      if (!signal.aborted) throw err
+    } finally {
+      dispose()
+    }
+    return
+  }
   if (opts.cancel) {
     const d = await api.cancelDeployment(n)
     ctx.out.data(d)
@@ -135,7 +162,24 @@ async function deployment(
   else ctx.out.next(`\`boxlite-app app deployment ${n} --logs\` for the full timeline`)
 }
 
-async function rollback(ctx: Ctx, nText: string, opts: { withDatabase?: boolean }): Promise<void> {
+interface InspectionOptions {
+  follow?: boolean
+  logs?: boolean
+  cancel?: boolean
+  verbose?: boolean
+  details?: boolean
+  source?: string
+  events?: boolean
+  after?: string
+}
+
+interface RollbackOptions {
+  withDatabase?: boolean
+  message?: string
+  idempotencyKey?: string
+}
+
+async function rollback(ctx: Ctx, nText: string, opts: RollbackOptions): Promise<void> {
   const to = parseInteger(nText, 'deployment number')
   const app = await ctx.appName()
   if (opts.withDatabase) {
@@ -153,7 +197,10 @@ async function rollback(ctx: Ctx, nText: string, opts: { withDatabase?: boolean 
     }
   }
   const api = await ctx.appApi()
-  const d = await api.createDeployment({ kind: 'rollback', to, ...(opts.withDatabase ? { with_database: true } : {}) })
+  const d = await api.createDeployment(
+    { kind: 'rollback', to, message: opts.message, ...(opts.withDatabase ? { with_database: true } : {}) },
+    opts.idempotencyKey,
+  )
   ctx.out.line(`Rollback #${d.number} → release of #${to} started`)
   const printer = followPrinter(ctx, d.number, null)
   const { signal, dispose } = abortOnSigint()
@@ -167,6 +214,38 @@ async function rollback(ctx: Ctx, nText: string, opts: { withDatabase?: boolean 
 export function registerDeployments(app: Command, make: MakeCtx): void {
   describe(
     app
+      .command('submit <file>')
+      .description('queue a deploy or apply from its REST request JSON (use - for stdin)')
+      .option('--idempotency-key <key>', 'reuse the same key to replay this deployment request')
+      .option('-y, --yes', 'confirm an apply request')
+      .action(async (file: string, opts: { idempotencyKey?: string }, cmd: Command) => {
+        const ctx = await make(cmd)
+        const api = await ctx.appApi()
+        const body = await readJsonInput(ctx, file)
+        if (
+          !body ||
+          typeof body !== 'object' ||
+          !('manifest' in body) ||
+          !('kind' in body) ||
+          (body.kind !== 'deploy' && body.kind !== 'apply')
+        ) {
+          throw new MicrocloudError('usage', 'provide a deploy or apply request with its manifest')
+        }
+        if (
+          body.kind === 'apply' &&
+          !(await ctx.confirm(`Apply the prepared configuration to ${ctx.appName()}/${ctx.envName}?`, 'apply'))
+        )
+          return
+        const result = await api.createDeployment(
+          { ...body, kind: body.kind, manifest: body.manifest },
+          opts.idempotencyKey,
+        )
+        ctx.out.document(result)
+      }),
+    { json: 'Deployment', exits: [2, 3, 4, 7, 9, 10] },
+  )
+  describe(
+    app
       .command('deployments')
       .description('recent deployments of the environment')
       .option('--limit <n>', 'how many (default 20)')
@@ -176,6 +255,10 @@ export function registerDeployments(app: Command, make: MakeCtx): void {
   describe(
     app
       .command('deployment <n>')
+      .option('--details', 'show the Dashboard release details, complete change set and failure remedy')
+      .option('--source <file>', 'save the source tar.gz, or use - for stdout')
+      .option('--events', 'stream stored and live deployment events, including their IDs')
+      .option('--after <id>', 'start the event stream after this event ID')
       .description(
         'one deployment: steps, error with classified cause; --logs: full timeline with step timestamps and every log line',
       )
@@ -183,15 +266,9 @@ export function registerDeployments(app: Command, make: MakeCtx): void {
       .option('--logs', 'full timeline: steps with timestamps and durations, build and start log, final status')
       .option('-v, --verbose', 'with --follow: stream log lines')
       .option('--cancel', 'cancel a queued or building deployment')
-      .action(
-        async (
-          n: string,
-          opts: { follow?: boolean; logs?: boolean; cancel?: boolean; verbose?: boolean },
-          cmd: Command,
-        ) => deployment(await make(cmd), n, opts),
-      ),
+      .action(async (n: string, opts: InspectionOptions, cmd: Command) => deployment(await make(cmd), n, opts)),
     {
-      json: 'Deployment & { diagnosis: Diagnosis | null }; --logs: { deployment, steps: { name, status, detail, ms, started_at, finished_at }[], logs: LogLine[], truncated, diagnosis }',
+      json: 'Deployment and diagnosis by default. --logs returns the timeline, logs and diagnosis. --details returns release details including changeSet and failure. --source returns { file, bytes }. --events streams { id, event, data } as NDJSON.',
       exits: [2, 3, 4, 8],
       online: true,
       examples: ['boxlite-app app deployment 7 --logs', 'boxlite-app app deployment 7 --follow'],
@@ -200,13 +277,15 @@ export function registerDeployments(app: Command, make: MakeCtx): void {
   describe(
     app
       .command('rollback <n>')
+      .option('-m, --message <text>', 'rollback message')
+      .option('--idempotency-key <key>', 'reuse the same key when submitting a rollback again')
       .description('switch the environment back to the release of deployment N (one of the last 3 on the Box)')
       .option(
         '--with-database',
         'also restore the database to its state before the first later migration (destructive)',
       )
       .option('-y, --yes', 'confirm --with-database')
-      .action(async (n: string, opts: { withDatabase?: boolean }, cmd: Command) => rollback(await make(cmd), n, opts)),
+      .action(async (n: string, opts: RollbackOptions, cmd: Command) => rollback(await make(cmd), n, opts)),
     { json: 'Deployment (kind "rollback")', exits: [2, 3, 4, 8, 10], destructive: true, online: true },
   )
 }

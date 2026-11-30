@@ -82,7 +82,12 @@ export async function run(argv: string[], options: RunOptions): Promise<number> 
   const json = argv.includes('--json')
   const opts: RunOptions = {
     ...options,
-    io: { ...options.io, stdout: redacting(options.io.stdout), stderr: redacting(options.io.stderr) },
+    io: {
+      ...options.io,
+      binaryStdout: options.io.stdout,
+      stdout: redacting(options.io.stdout),
+      stderr: redacting(options.io.stderr),
+    },
   }
   const out = new Output(opts.io, json)
   const program = buildProgram(opts, argv, out)

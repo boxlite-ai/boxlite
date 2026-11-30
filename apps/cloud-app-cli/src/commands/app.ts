@@ -1,7 +1,7 @@
 import { ACCESS_LEVELS, MANIFEST_FILE, MicrocloudError } from '@boxlite-ai/cloud-app-shared'
 import type { Command } from 'commander'
 import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import * as tar from 'tar'
@@ -22,10 +22,12 @@ import { registerLogs } from './logs.js'
 import { registerSchedule } from './schedule.js'
 import { registerVars } from './vars.js'
 import { registerVolume } from './volume.js'
+import { registerManagement } from './management.js'
+import { registerUploads } from './uploads.js'
 
 async function status(ctx: Ctx): Promise<void> {
   const api = await ctx.appApi()
-  const info = await api.getApp(await ctx.appName())
+  const info = await api.getApp()
   const envs = info.envs ?? []
   const current = envs.find((e) => e.name === ctx.envName)
   // `url`, `status` and `access` are the selected environment's (--env, main by default): `url` is the one to hand to the user.
@@ -69,8 +71,10 @@ async function remember(ctx: Ctx, words: string[]): Promise<void> {
   ctx.out.next('the next session sees it in `boxlite-app app context`; `boxlite-app app recall` lists them all')
 }
 
-async function recall(ctx: Ctx, query: string[]): Promise<void> {
-  const notes = await (await ctx.appApi()).notes(query.join(' ') || undefined)
+async function recall(ctx: Ctx, query: string[], limit?: string): Promise<void> {
+  const notes = await (
+    await ctx.appApi()
+  ).notes(query.join(' ') || undefined, limit === undefined ? undefined : parseInteger(limit, '--limit'))
   ctx.out.data(notes)
   if (!notes.length) {
     ctx.out.line(query.length ? `no note mentions "${query.join(' ')}"` : 'no notes yet')
@@ -100,7 +104,7 @@ async function domains(ctx: Ctx, action: string | undefined, host: string | unde
   if (!action) {
     const list = await api.domains()
     ctx.out.data(list)
-    if (!list.length) ctx.out.line(`no custom domains on ${ctx.envName}`)
+    if (!list.length) ctx.out.line(`no additional domains on ${ctx.envName}`)
     for (const d of list) ctx.out.line(`${d.host}  ${d.status === 'active' ? 'active' : 'waiting for DNS'}`)
     return
   }
@@ -113,6 +117,10 @@ async function domains(ctx: Ctx, action: string | undefined, host: string | unde
   if (action === 'add') {
     const d = await api.addDomain(host)
     ctx.out.data(d)
+    if (d.records.length === 0) {
+      ctx.out.line(`${d.host} bound to ${d.env}`)
+      return
+    }
     ctx.out.line(`${d.host} added to ${d.env}; the user adds these records at their DNS provider:`)
     for (const l of records(d)) ctx.out.line(l)
     ctx.out.next(`once they are in, \`boxlite-app app domains verify ${d.host}\``)
@@ -122,7 +130,7 @@ async function domains(ctx: Ctx, action: string | undefined, host: string | unde
     const d = await api.verifyDomain(host)
     ctx.out.data(d)
     ctx.out.line(`${d.host} verified: it serves ${d.env}`)
-    if (!d.cname_ok)
+    if (d.cname_ok === false)
       ctx.out.next(
         `the CNAME does not point at ${d.records.find((r) => r.type === 'CNAME')?.value ?? 'the platform'} yet${d.cname ? ` (it points at ${d.cname})` : ''}: visitors arrive once it does`,
       )
@@ -272,9 +280,11 @@ async function syncAccessToToml(ctx: Ctx, value: string): Promise<boolean> {
   return true
 }
 
-async function pull(ctx: Ctx): Promise<void> {
+async function pull(ctx: Ctx, requestedVersion?: string): Promise<void> {
   const api = await ctx.appApi()
-  const spec = await api.getSpec()
+  const spec = await api.getSpec(
+    requestedVersion === undefined ? undefined : parseInteger(requestedVersion, '--spec-version'),
+  )
   const path = join(ctx.cwd, MANIFEST_FILE)
   let backedUp = false
   try {
@@ -300,8 +310,10 @@ async function pull(ctx: Ctx): Promise<void> {
   )
 }
 
-async function exportSpec(ctx: Ctx): Promise<void> {
-  const spec = await (await ctx.appApi()).getSpec()
+async function exportSpec(ctx: Ctx, version?: string): Promise<void> {
+  const spec = await (
+    await ctx.appApi()
+  ).getSpec(version === undefined ? undefined : parseInteger(version, '--spec-version'))
   if (ctx.json) ctx.out.data(spec)
   else ctx.out.raw(JSON.stringify(spec, null, 2))
 }
@@ -323,7 +335,12 @@ export function defaultCloneSource(env: EnvSummary, deployments: readonly Deploy
   )
 }
 
-async function clone(ctx: Ctx, appName: string, opts: { deployment?: string }): Promise<void> {
+async function clone(ctx: Ctx, target: string | undefined, opts: { deployment?: string }): Promise<void> {
+  const appName = target ?? ctx.appName()
+  if (basename(appName) !== appName || ['', '.', '..'].includes(appName))
+    throw new MicrocloudError('usage', 'clone requires one App name or ID')
+  if (ctx.app && ctx.app !== appName)
+    throw new MicrocloudError('invalid_link', `this command selects ${ctx.app}, but clone names ${appName}`)
   const api = ctx.api().scoped(appName, ctx.envName)
   let number = opts.deployment !== undefined ? parseInteger(opts.deployment, '--deployment') : undefined
   const env = await api.getEnv()
@@ -434,17 +451,18 @@ export function registerApp(program: Command, make: MakeCtx): Command {
   describe(
     app
       .command('domains [action] [host]')
-      .description(
-        'custom domains of the environment: list; add <host> (prints the DNS records); verify <host>; rm <host>',
-      )
+      .description('list, bind, verify or remove an additional domain on the selected environment')
       .action(async (action: string | undefined, host: string | undefined, _o: unknown, cmd: Command) =>
         domains(await make(cmd), action, host),
       ),
     {
-      json: 'DomainView[] (list) · DomainView (add) · DomainView & { cname, cname_ok } (verify) · { removed } (rm)',
+      json: 'DomainView[] (list) · DomainView (add, verify) · { removed } (rm)',
       exits: [1, 2, 3, 4],
       online: true,
-      examples: ['boxlite-app app domains add shop.example.com', 'boxlite-app app domains verify shop.example.com'],
+      examples: [
+        'boxlite-app app domains add shop.apps.example.test',
+        'boxlite-app app domains verify shop.apps.example.test',
+      ],
     },
   )
   describe(
@@ -488,7 +506,10 @@ export function registerApp(program: Command, make: MakeCtx): Command {
     app
       .command('recall [query...]')
       .description('the notes earlier sessions kept, newest first; words filter them')
-      .action(async (query: string[], _o: unknown, cmd: Command) => recall(await make(cmd), query ?? [])),
+      .option('--limit <n>', 'maximum number of notes')
+      .action(async (query: string[], opts: { limit?: string }, cmd: Command) =>
+        recall(await make(cmd), query ?? [], opts.limit),
+      ),
     { json: '{ id, text, by, created_at }[]', exits: [2, 3], online: true },
   )
   describe(
@@ -502,7 +523,8 @@ export function registerApp(program: Command, make: MakeCtx): Command {
     app
       .command('pull')
       .description('rewrite boxlite.toml from the environment spec (old file kept as boxlite.toml.bak)')
-      .action(async (_o: unknown, cmd: Command) => pull(await make(cmd))),
+      .option('--spec-version <n>', 'spec version (default: latest)')
+      .action(async (opts: { specVersion?: string }, cmd: Command) => pull(await make(cmd), opts.specVersion)),
     {
       json: '{ file: "boxlite.toml", version: number, backup: string | null }',
       exits: [2, 3, 4],
@@ -513,7 +535,8 @@ export function registerApp(program: Command, make: MakeCtx): Command {
     app
       .command('export')
       .description('print the environment spec as JSON')
-      .action(async (_o: unknown, cmd: Command) => exportSpec(await make(cmd))),
+      .option('--spec-version <n>', 'spec version (default: latest)')
+      .action(async (opts: { specVersion?: string }, cmd: Command) => exportSpec(await make(cmd), opts.specVersion)),
     {
       json: 'Spec (contracts §0)',
       exits: [2, 3, 4],
@@ -522,17 +545,21 @@ export function registerApp(program: Command, make: MakeCtx): Command {
   )
   describe(
     app
-      .command('clone <app>')
+      .command('clone [app]')
       .description('download the source of a deployment into ./<app>/ and link it')
       .option(
         '--deployment <n>',
         'deployment number (default: the deploy whose code is live, else the newest deploy with source)',
       )
-      .action(async (name: string, opts: { deployment?: string }, cmd: Command) => clone(await make(cmd), name, opts)),
+      .action(async (name: string | undefined, opts: { deployment?: string }, cmd: Command) =>
+        clone(await make(cmd), name, opts),
+      ),
     { json: '{ app: string, env: string, deployment: number, dir: string }', exits: [2, 3, 4, 5], online: true },
   )
 
   registerEnv(app, make)
+  registerManagement(app, make)
+  registerUploads(app, make)
   registerSchedule(app, make)
   registerDb(app, make)
   registerVars(app, make)

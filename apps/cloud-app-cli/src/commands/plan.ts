@@ -10,6 +10,7 @@ import {
   codeDiff,
   invalidManifestError,
   planRequest,
+  readJsonInput,
   requireCheck,
   uploadSummary,
   type CheckedProject,
@@ -76,8 +77,21 @@ export function registerPlan(program: Command, make: MakeCtx): void {
         '--force',
         'plan even when the local base version is behind the environment (the online changes would be overwritten)',
       )
-      .action(async (opts: { force?: boolean }, cmd: Command) => {
+      .option('--request <file>', 'plan a prepared REST JSON request from a file or stdin (-)')
+      .action(async (opts: { force?: boolean; request?: string }, cmd: Command) => {
         const ctx = await make(cmd)
+        if (opts.request) {
+          if (opts.force)
+            throw new MicrocloudError(
+              'usage',
+              '--force applies to local plans. A prepared plan returns its stale field directly.',
+            )
+          const body = await readJsonInput(ctx, opts.request)
+          if (!body || typeof body !== 'object' || !('manifest' in body))
+            throw new MicrocloudError('usage', 'a plan request must contain a manifest')
+          ctx.out.document(await (await ctx.appApi()).plan(body))
+          return
+        }
         const { checked, plan } = await runPlan(ctx, opts.force === true)
         // Configuration and code are separate questions: what changes online, and what a deploy uploads.
         const code = await codeDiff(ctx, checked)
@@ -105,7 +119,7 @@ export function registerPlan(program: Command, make: MakeCtx): void {
           )
       }),
     {
-      json: '{ app, environment, base_version, latest_version, stale, changes (configuration): { kind: "+"|"~"|"-"|"online_only", path, from?, to? }[], errors: CheckError[], warnings: CheckWarning[], upload: { files, bytes } (the whole snapshot), code: { files, bytes, new_files, new_bytes } (what a deploy would upload) }',
+      json: 'The server plan includes latest_version, stale, changes, errors and warnings. A local plan also includes the App, environment, base_version and upload/code statistics. --request returns the server plan directly.',
       exits: [2, 3, 6, 7, 9],
       online: true,
     },
