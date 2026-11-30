@@ -24,11 +24,46 @@ Box                    gvproxy                  Internet
 
 **Features:**
 
-- Full outbound internet access
+- Outbound TCP and UDP with Box rules and host protection
 - Local port publication (TCP)
 - Local one-shot service tunnels
 - Built-in DHCP and DNS
 - Network metrics (bytes sent/received)
+
+### Host-protected IPv4 destinations
+
+Set `BOXLITE_PLATFORM_PROTECTED_CIDRS` in the host Runtime process environment
+to a comma-separated list of IPv4 CIDRs for newly started gvproxy backends.
+These ranges apply to TCP and UDP forwarding in both admission modes. The
+bridge checks the guest destination and the socket address selected by NAT or
+DNS.
+
+For example, a host-supplied `192.0.2.0/24` entry also denies its IPv4-mapped
+form and takes precedence over a Box allow rule. Invalid entries and shims
+without this capability fail startup. Box policy replacement leaves the
+installed host ranges in force.
+
+Restart the backend to pick up changes to the host list. A backend with these
+ranges applies the 256-flow UDP limit in legacy admission as well.
+
+### Cloud platform destination filtering
+
+A managed Cloud Runner gets protected ranges from the stage's GCP resources.
+It adds the host's interface addresses at launch.
+
+gvproxy checks the original, translated and resolved destination in both
+outbound modes. Platform protections take precedence over Box allow rules
+after policy updates and backend restarts.
+
+The guest gateway supplies DNS and DHCP. It sends upstream DNS queries only to
+the GCP resolver. TCP and UDP connections from guest workloads to the resolver
+address are subject to the platform address filter.
+
+Runner startup verifies the network scope for detached backends against the
+current deployment. It stops any backend that cannot prove its scope and
+withholds readiness when it cannot confirm the stop.
+
+See [GCP Runner network scope](../../apps/infra/docs/gcp/runners.md#cloud-network-scope).
 
 ### Secret injection certificates
 
@@ -271,4 +306,7 @@ Boxes receive network configuration via DHCP:
 
 - IP address from virtual subnet
 - Default gateway
-- DNS servers (configurable, defaults to host resolvers)
+- Gateway DNS endpoint
+
+The Local gateway uses the host resolver. On GCP, the managed Cloud gateway
+uses the provider's DNS endpoint.

@@ -600,7 +600,7 @@ test\:unit\:ffi:
 # Go bridge unit tests for the embedded gvproxy library.
 test\:unit\:gvproxy:
 	@echo "🧪 Running gvproxy bridge unit tests..."
-	@cd src/deps/libgvproxy-sys/gvproxy-bridge && go test ./... $(GOTEST_FILTER)
+	@bash src/deps/libgvproxy-sys/gvproxy-bridge/go-with-gvproxy-patch.sh test ./... $(GOTEST_FILTER)
 
 # OpenAPI reference-server unit tests: the error class the server answers with
 # must be one openapi/box.openapi.yaml declares, and must match the triple
