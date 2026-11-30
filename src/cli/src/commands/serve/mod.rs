@@ -27,8 +27,6 @@ use tokio::sync::RwLock;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 
-#[cfg(test)]
-use boxlite::experimental::ExperimentalFeatures;
 use boxlite::runtime::options::{
     InboundNetworkConfig, MountSpec, NetworkMode, OutboundNetworkConfig, VolumeSpec,
 };

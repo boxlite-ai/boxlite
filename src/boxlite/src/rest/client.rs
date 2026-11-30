@@ -927,14 +927,15 @@ impl ApiClient {
     }
 
     pub async fn require_runtime_mounts_enabled(&self) -> BoxliteResult<()> {
-        let capabilities = match self.fetch_config().await {
-            Ok(config) => config.capabilities,
-            Err(BoxliteError::NotFound(_)) => None,
-            Err(error) => return Err(error),
-        };
+        let config = self.get_config().await?;
+        let capabilities = config.capabilities.ok_or_else(|| {
+            BoxliteError::Unsupported(
+                "Remote server did not advertise runtime directory mounts capability".to_string(),
+            )
+        })?;
         ensure_capability(
             "runtime directory mounts",
-            capabilities.and_then(|caps| caps.runtime_mounts_enabled),
+            capabilities.runtime_mounts_enabled,
         )
     }
 

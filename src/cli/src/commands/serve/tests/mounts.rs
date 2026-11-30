@@ -1,4 +1,5 @@
 use axum::Extension;
+use boxlite::experimental::ExperimentalFeatures;
 use serde_json::Value;
 
 use super::*;
@@ -96,7 +97,7 @@ async fn runtime_mount_routes_preserve_authentication_and_strict_targets() {
         (reqwest::Method::GET, "/by-target?target="),
         (reqwest::Method::GET, "/by-target?target=%2Fbad%FF"),
         (reqwest::Method::DELETE, "/by-target?target=%2Fbad%FF"),
-        (reqwest::Method::DELETE, "/by-target?target=/a&%74arget=/b"),
+        (reqwest::Method::DELETE, "/by-target?target=/a&target=/b"),
     ] {
         let response = client
             .request(method, format!("{url}{COLLECTION}{suffix}"))

@@ -49,11 +49,10 @@ async fn rest_runtime_mounts_preserve_paths_and_three_distinct_outcomes() {
             r#"{"error":{"code":"not_found","message":"box missing"}}"#,
         ),
     ];
-    let mut replies = vec![(200, BOX_RESPONSE)];
+    let mut replies = vec![(200, BOX_RESPONSE), (200, config)];
     for (_, _, status, body) in operations {
-        replies.extend([(200, config), (status, body)]);
+        replies.push((status, body));
     }
-    replies.push((404, ""));
     let (port, server) = exchange_server(replies).await;
     let runtime =
         RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
@@ -78,18 +77,15 @@ async fn rest_runtime_mounts_preserve_paths_and_three_distinct_outcomes() {
             mounts.get(target).await,
             Err(BoxliteError::NotFound(_))
         ));
-        assert!(matches!(
-            mounts.get(target).await,
-            Err(BoxliteError::Unsupported(_))
-        ));
         server.await.unwrap()
     })
     .await
     .unwrap();
     let mut requests = requests.into_iter();
     assert_eq!(requests.next().unwrap().0, "GET /v1/boxes/named HTTP/1.1");
+    // A server's capabilities are static, so the client reads them once.
+    assert_eq!(requests.next().unwrap().0, "GET /v1/config HTTP/1.1");
     for (method, path, _, _) in operations {
-        assert_eq!(requests.next().unwrap().0, "GET /v1/config HTTP/1.1");
         let (line, body) = requests.next().unwrap();
         assert_eq!(line, format!("{method} {path} HTTP/1.1"));
         if method == "POST" {
@@ -101,5 +97,27 @@ async fn rest_runtime_mounts_preserve_paths_and_three_distinct_outcomes() {
             );
         }
     }
-    assert_eq!(requests.next().unwrap().0, "GET /v1/config HTTP/1.1");
+    assert_eq!(requests.next(), None);
+}
+
+#[tokio::test]
+async fn rest_runtime_mounts_refuse_a_server_without_the_capability() {
+    let (port, server) =
+        exchange_server(vec![(200, BOX_RESPONSE), (200, r#"{"capabilities":{}}"#)]).await;
+    let runtime =
+        RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        runtime
+            .get("named")
+            .await
+            .unwrap()
+            .unwrap()
+            .mount()
+            .list()
+            .await
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(BoxliteError::Unsupported(_))));
+    server.await.unwrap();
 }

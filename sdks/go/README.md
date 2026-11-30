@@ -379,8 +379,8 @@ See [fractional CPUs](../../docs/guides/resource-limits.md#fractional-cpus-linux
 
 `box.Mount()` exposes `Add`, `Remove`, `List`, and `Get` for a Linux x86_64
 native Box. For a local Box with a custom kernel, use
-`WithExperimentalFeatures("native-vmm", "custom-kernel")`. For REST, grant the
-source directory on the server host.
+`WithExperimentalFeatures("native-vmm", "custom-kernel")`. For REST, `Source` names
+a directory on the server host.
 
 ```go
 mount := box.Mount()
@@ -389,18 +389,15 @@ info, err := mount.Add(ctx, boxlite.MountRequest{
 })
 ```
 
-The four states are `MountConfigured` (`configured`), `MountPreparing` (`preparing`),
-`MountMounted` (`mounted`), and `MountDetaching` (`detaching`). `Add` returns the mount
-for that operation, confirming `MountMounted` on a running Box. A stopped Box saves
-the mount as `MountConfigured` for its next start, which `Get` and `List` expose.
-`Remove` lazily detaches a running mount or discards a saved mount; an absent target
-returns an error recognized by `IsNotFound`. `Get` returns `nil` for an absent target.
-These calls never start a Box.
+`Add` returns the mount for that operation: `MountMounted` on a running Box, or
+`MountConfigured` when a stopped Box saves it for its next start. `Get` returns `nil`
+for an absent target, and `Remove` of one fails with an error recognized by `IsNotFound`.
+These calls never start a Box; see the [CLI contract](../../docs/reference/cli/README.md#boxlite-mount)
+for the states and lazy removal.
 
-Cancelling the Go context only ends the wait. An admitted operation can still
-complete, so use `Get` or `List` to inspect its state. After `Runtime.Close`, mount
-calls return `ErrRuntimeClosed` before submission. After `Runtime.Shutdown`, they
-return an error recognized by `IsStopped`.
+Cancelling the Go context only ends the wait, so inspect with `Get` or `List` before
+retrying. After `Runtime.Close`, mount calls return `ErrRuntimeClosed` before submission;
+after `Runtime.Shutdown`, they return an error recognized by `IsStopped`.
 
 Use the C SDK library and header shipped with the matching Go SDK version.
 

@@ -199,27 +199,17 @@ BOXLITE_EXPERIMENTAL=native-vmm boxlite serve
 | GET | `/mounts/by-target?target=...` | `200` with details or `null` |
 | DELETE | `/mounts/by-target?target=...` | `204`; an absent target is `404` |
 
-POST accepts `source`, `target`, and optional `read_only` (default `false`).
-The source is a directory on the server host. For example, add
+POST accepts `source`, `target`, and optional `read_only` (default `false`); for example,
 `{"source":"/srv/projects/demo","target":"/workspace","read_only":true}`.
-All routes use the server's existing authentication and browser guard.
-`GET /v1/config` advertises `runtime_mounts_enabled` when the feature is enabled.
+All routes use the server's authentication and browser guard, never start a box, and
+answer `unsupported` until the feature is enabled. `GET /v1/config` then advertises
+`runtime_mounts_enabled`. A missing box returns `404`; a malformed body or target
+returns `400`. Mount states and lazy removal follow the [CLI contract](../../../../../docs/reference/cli/README.md#boxlite-mount).
 
-A stopped box saves the declaration and returns state `configured`; its next
-start delivers the directory. A running box returns `mounted` after guest
-confirmation and commit. Queries can also report `preparing` or `detaching`.
-Queries and changes never start a box. Removal lazily detaches a live mount,
-preserving existing open descriptors, or drops a stopped box's declaration.
-
-The server delegates to `MountHandle` with the supplied host path. Callers must
-be trusted to choose host directories readable by the server process. Saved
-declarations reopen their source on each start under the runtime's existing
-mount contract; a missing source reports its container target.
-
-The request's target identifies the mount. A missing box returns `404`, an
-absent target returns `200 null`, and a server without this capability reports
-`unsupported`. A cancelled wait does not undo an accepted mount change.
-
+The server passes the supplied host path to `MountHandle`, so callers must be trusted to
+choose host directories readable by the server process. Saved declarations reopen their
+source on each start; a missing source reports its container target. A cancelled wait does
+not undo an accepted change.
 
 ### Guest SSH
 

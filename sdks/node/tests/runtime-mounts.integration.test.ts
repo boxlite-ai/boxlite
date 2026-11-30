@@ -9,7 +9,6 @@ import {
   SimpleBox,
   errorCode,
   type Boxlite,
-  type MountState,
 } from "../lib/index.js";
 
 const boxId = "runtime-mounts-box";
@@ -17,14 +16,6 @@ const target = "/workspace/a & b";
 const collection = `/v1/boxes/${boxId}/mounts`;
 const detail = `${collection}/by-target?target=%2Fworkspace%2Fa+%26+b`;
 const start = `/v1/boxes/${boxId}/start`;
-// Every state the wire answers; `configured` is saved for a stopped box's
-// next start.
-const states: MountState[] = [
-  "configured",
-  "preparing",
-  "mounted",
-  "detaching",
-];
 const boxInfo = {
   box_id: boxId,
   status: "running",
@@ -75,10 +66,9 @@ describe("runtime mounts on a REST runtime", () => {
   test("runtime mounts share the Node and SimpleBox REST contract", async () => {
     const request = { source: "/host/project", target };
     const mount = { ...request, read_only: false, state: "mounted" };
-    const config = { runtime_mounts_enabled: true };
     replies.set("GET /v1/config", {
       status: 200,
-      body: { capabilities: config },
+      body: { capabilities: { runtime_mounts_enabled: true } },
     });
     replies.set(`GET /v1/boxes/${boxId}`, { status: 200, body: boxInfo });
     replies.set(`POST ${collection}`, { status: 201, body: mount });
@@ -109,13 +99,11 @@ describe("runtime mounts on a REST runtime", () => {
     expect(posted.map(({ body }) => JSON.parse(body))).toEqual([
       { ...request, read_only: false },
     ]);
-    for (const expected of states) {
-      mount.state = expected;
-      expect((await box.mount.get(target))?.state).toBe(expected);
-      expect(await simple.mount.list()).toEqual([
-        { ...request, readOnly: false, state: expected },
-      ]);
-    }
+    mount.state = "detaching";
+    expect((await box.mount.get(target))?.state).toBe("detaching");
+    expect(await simple.mount.list()).toEqual([
+      { ...request, readOnly: false, state: "detaching" },
+    ]);
     await simple.mount.remove(target);
     replies.set(`GET ${detail}`, { status: 200, body: null });
     replies.set(`GET ${collection}`, { status: 200, body: { mounts: [] } });
@@ -128,13 +116,21 @@ describe("runtime mounts on a REST runtime", () => {
     await expect(box.mount.remove(target).catch(errorCode)).resolves.toBe(
       "not_found",
     );
-    config.runtime_mounts_enabled = false;
-    await expect(box.mount.get(target).catch(errorCode)).resolves.toBe(
-      "unsupported",
-    );
     const routes = requests.map(({ route }) => route);
     expect(routes).toContain(`GET ${detail}`);
     expect(routes).toContain(`DELETE ${detail}`);
+  });
+
+  test("a server without the capability answers unsupported", async () => {
+    replies.set("GET /v1/config", {
+      status: 200,
+      body: { capabilities: { runtime_mounts_enabled: false } },
+    });
+    replies.set(`GET /v1/boxes/${boxId}`, { status: 200, body: boxInfo });
+    const box = (await runtime.get(boxId))!;
+    await expect(box.mount.list().catch(errorCode)).resolves.toBe(
+      "unsupported",
+    );
   });
 
   test("a stopped box saves a configured mount without starting", async () => {

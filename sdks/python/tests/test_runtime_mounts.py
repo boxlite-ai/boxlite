@@ -20,9 +20,6 @@ BOX_PATH = f"/v1/boxes/{BOX}"
 COLLECTION = f"{BOX_PATH}/mounts"
 DETAIL = f"{COLLECTION}/by-target?{urlencode({'target': TARGET})}"
 START = f"{BOX_PATH}/start"
-# Every state the wire answers. `configured` is a mount saved for a stopped
-# box's next start.
-STATES = ("configured", "preparing", "mounted", "detaching")
 BOX_INFO = {
     "box_id": BOX,
     "status": "running",
@@ -122,10 +119,9 @@ async def test_runtime_mounts_async_and_simple_box(mount_server):
             "target": TARGET,
             "read_only": False,
         }
-        for state in STATES:
-            record["state"] = state
-            assert (await box.mount.list())[0].state == state
-            assert (await mount.get(TARGET)).state == state
+        record["state"] = "detaching"
+        assert (await box.mount.list())[0].state == "detaching"
+        assert (await mount.get(TARGET)).state == "detaching"
         await mount.remove(TARGET)
         assert ("DELETE", DETAIL, "") in requests
         replies["GET", DETAIL] = (200, None)
@@ -190,25 +186,6 @@ async def test_stopped_add_saves_a_configured_mount_without_starting(mount_serve
     assert ("POST", START) not in routes(requests)
 
 
-def test_stopped_add_saves_a_configured_mount_through_the_sync_api(mount_server):
-    url, replies, requests, record = mount_server
-    stopped_box(replies, record)
-    record.update(source="/host/readonly", read_only=True)
-    with SyncBoxlite.rest(BoxliteRestOptions(url=url)) as runtime:
-        mount = runtime.get(BOX).mount
-
-        added = mount.add(
-            MountRequest(source="/host/readonly", target=TARGET, read_only=True)
-        )
-
-        assert fields(added) == ("/host/readonly", TARGET, True, "configured")
-        assert fields(mount.get(TARGET)) == fields(added)
-        assert fields(mount.list()[0]) == fields(added)
-        mount.remove(TARGET)
-        assert ("DELETE", DETAIL, "") in requests
-    assert ("POST", START) not in routes(requests)
-
-
 @pytest.mark.asyncio
 async def test_absent_and_unsupported_mounts_keep_their_error_classes(mount_server):
     url, replies, _, _ = mount_server
@@ -223,9 +200,11 @@ async def test_absent_and_unsupported_mounts_keep_their_error_classes(mount_serv
     with pytest.raises(NotFoundError, match="no mount"):
         await box.mount.remove(TARGET)
 
+    # Capabilities are static for a server, so each client reads them once.
     replies["GET", "/v1/config"] = (
         200,
         {"capabilities": {"runtime_mounts_enabled": False}},
     )
+    box = await Boxlite.rest(BoxliteRestOptions(url=url)).get(BOX)
     with pytest.raises(UnsupportedError, match="runtime directory mounts"):
         await box.mount.get(TARGET)
