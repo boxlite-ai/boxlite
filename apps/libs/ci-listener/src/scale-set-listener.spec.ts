@@ -3,6 +3,7 @@ import { DataSource } from 'typeorm'
 import { PostgresStateDatabase, postgresStateTable } from './state/postgres'
 import { CredentialSource } from './credentials'
 import { GitHubAppSource, GitHubInstallation } from './github-app'
+import { GitHubRequestError } from './github'
 import { createHmac, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -494,6 +495,10 @@ for (const storage of ['sqlite', 'postgres'])
           ])
         }
         let started = false
+        // These retries must keep the same execution owner while the GitHub session fails.
+        const retryWithSameOwner =
+          scenario === 'retries an offline assignment after a statless cancellation releases the other candidate' ||
+          scenario === 'requires spare quota to reacquire one of several ambiguous requests'
         const start = (queued = true) => {
           const controller = new AbortController()
           listener = new Listener({
@@ -506,7 +511,7 @@ for (const storage of ['sqlite', 'postgres'])
                 return { limits: [{ maximum, domain: 'organization' }], checks: policyChecks }
               },
             },
-            timing: { tickMs: 5, leaseMs: 450 },
+            timing: retryWithSameOwner ? { tickMs: 5 } : { tickMs: 5, leaseMs: 450 },
           })
           const initial = !started
           started = true
@@ -1098,7 +1103,12 @@ for (const storage of ['sqlite', 'postgres'])
               fixture.publish(2, 1, [], [{ messageType: 'JobAssigned', runnerRequestId: 123 }])
               await until(() => jest.mocked(workers.create).mock.calls.length === 1)
               fixture.publish(3, undefined, [], [{ messageType: 'JobCompleted', runnerRequestId: 124 }])
-              await until(() => report.mock.calls.some((call) => call[1] === 'scale-set-session'))
+              await until(() =>
+                report.mock.calls.some(
+                  ([error, operation]) =>
+                    operation === 'scale-set-session' && error instanceof GitHubRequestError && error.status === 429,
+                ),
+              )
               expect(await journal.used(scope.organization)).toBe(1)
               reject()
               await until(() => delivered.size === 1)
