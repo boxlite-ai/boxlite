@@ -262,8 +262,8 @@ sequenceDiagram
     SV->>SV: Verify control credential and access mounted path
 ```
 
-A bare `boxlite app volume ls` reads the App spec without contacting the Box.
-Use `boxlite app volume ls uploads:/avatars` to list a directory on the mount.
+`boxlite api GET /apps/APP/envs/ENV/volumes` lists the environment’s mounts. To read a directory from
+the running Box, use `boxlite api GET "/apps/APP/envs/ENV/volumes/uploads/files?path=/avatars"`.
 
 API replicas only enqueue publications. A separate worker uses renewable Redis environment locks
 and persisted PostgreSQL state. Interrupted publications become failed when the next worker recovers

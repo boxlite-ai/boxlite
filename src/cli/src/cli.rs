@@ -300,6 +300,11 @@ const VOLUME_SCOPES: &[CommandScope] = &[
 ];
 const COMMAND_SCOPES: &[CommandScope] = &[
     CommandScope {
+        name: "api",
+        globals: VOLUME_GLOBALS,
+        children: &[],
+    },
+    CommandScope {
         name: "app",
         globals: VOLUME_GLOBALS,
         children: &[],
@@ -801,6 +806,8 @@ fn normalize_empty_urls(cli: &mut Cli) {
 #[derive(Subcommand, Debug)]
 #[non_exhaustive]
 pub enum Commands {
+    /// Send an authenticated HTTP request to the selected organization.
+    Api(crate::commands::api::ApiArgs),
     /// Deploy and operate hosted Apps. Use `boxlite app --help` for commands.
     #[command(version, display_name = "boxlite app")]
     App(crate::commands::app::AppArgs),

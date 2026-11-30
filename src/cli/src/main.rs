@@ -33,7 +33,7 @@ fn main() {
         process::exit(0);
     }
 
-    if !matches!(cli.command, cli::Commands::App(_)) {
+    if !matches!(cli.command, cli::Commands::App(_) | cli::Commands::Api(_)) {
         cli.global.experimental_features = match cli::experimental_features_from_env() {
             Ok(features) => features,
             Err(error) => {
@@ -129,6 +129,10 @@ async fn run_cli(mut cli: Cli) -> i32 {
     // at the call site without adding an exit-code concept to their APIs.
     let result: anyhow::Result<i32> = match cli.command {
         cli::Commands::App(_) => unreachable!("hosted App commands already dispatched"),
+        cli::Commands::Api(args) => match commands::api::execute(args, &global).await {
+            Ok(()) => Ok(0),
+            Err(error) => Ok(commands::app::report(error, true)),
+        },
         cli::Commands::Ci(args) => commands::ci::execute(args, &global).await.map(|_| 0),
         cli::Commands::Run(args) => commands::run::execute(args, &global).await,
         cli::Commands::Exec(args) => commands::exec::execute(args, &global).await,
