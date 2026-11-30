@@ -488,6 +488,38 @@ describe('Sidebar primary navigation', () => {
   })
 
   it.each([
+    ['Boxes', '[aria-label="Expand navigation"]', '[aria-label="Toggle Images navigation"]'],
+    ['Images', '[aria-label="Toggle Boxes navigation"]', 'aside a[href="/dashboard/volumes"]'],
+    // SidebarBalance is omitted by this suite's mock, so onboarding is the next available control.
+    ['Management', 'aside a[href="/dashboard/ci"]', '[aria-label="Open onboarding guide"]'],
+  ])('lets Tab leave both edges of the %s popover', async (label, previous, next) => {
+    renderRoute('/dashboard/ci')
+    for (const edgeName of ['last', 'first', 'container']) {
+      const shiftKey = edgeName !== 'last'
+      await act(async () =>
+        document.querySelector<HTMLButtonElement>(`[aria-label="Toggle ${label} navigation"]`)!.click(),
+      )
+      const popup = document.querySelector<HTMLElement>(`[role="dialog"][aria-label="${label} navigation"]`)!
+      const links = popup.querySelectorAll<HTMLAnchorElement>('a[href]')
+      if (!shiftKey) {
+        await act(async () => links[0].focus())
+        const interiorTab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+        await act(async () => links[0].dispatchEvent(interiorTab))
+        expect(interiorTab.defaultPrevented).toBe(false)
+        expect(popup.isConnected).toBe(true)
+      }
+      const edge = edgeName === 'container' ? popup : links[shiftKey ? 0 : links.length - 1]
+      await act(async () => edge.focus())
+      await act(async () =>
+        edge.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true })),
+      )
+      expect(document.querySelector(`[role="dialog"][aria-label="${label} navigation"]`)).toBeNull()
+      await vi.waitFor(() => expect(document.activeElement).toBe(document.querySelector(shiftKey ? previous : next)))
+      expect(localStorage.getItem('boxlite-navigation-expanded')).toBe('false')
+    }
+  })
+
+  it.each([
     ['Boxes', '/dashboard/checkpoints'],
     ['Images', '/dashboard/images/registries'],
     ['Management', '/dashboard/billing'],

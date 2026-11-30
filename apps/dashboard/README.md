@@ -1265,8 +1265,11 @@ Only one group popover is open at a time. A quiet background marks the open
 trigger, while current-section emphasis remains tied to the actual route.
 
 Escape, another trigger click, outside interaction, or selecting a destination
-closes the popover. Escape restores trigger focus; Tab can leave without a focus
-trap. Destinations are ordinary links supporting modified clicks and new tabs.
+closes the popover. Escape restores trigger focus. Tab from the last child closes
+the popover and focuses the next rail control; Shift+Tab from the first child
+focuses the previous rail control. The sidebar handles these boundaries because
+the shared popover primitive loops Tab even in nonmodal mode.
+Destinations are ordinary links supporting modified clicks and new tabs.
 When sidebar labels are visible, Boxes/Images retain direct parent links with
 separate disclosure arrows, and Management retains inline disclosure.
 These actions preserve the saved layout preference and 64px compact reservation.

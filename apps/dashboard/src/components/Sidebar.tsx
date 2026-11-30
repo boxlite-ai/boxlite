@@ -217,6 +217,25 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
     },
   })
   const panelRef = useRef<HTMLDivElement>(null)
+  /** Radix loops Tab even in nonmodal popovers; continue the compact rail's tab order at either edge. */
+  const handleNavigationTab = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Tab' || event.altKey || event.ctrlKey || event.metaKey) return
+    const links = event.currentTarget.querySelectorAll<HTMLAnchorElement>('a[href]')
+    const edge = links[event.shiftKey ? 0 : links.length - 1]
+    if (document.activeElement !== edge && !(event.shiftKey && document.activeElement === event.currentTarget)) return
+    const controls = Array.from(
+      panelRef.current?.querySelectorAll<HTMLElement>('a[href], button:not([disabled])') ?? [],
+    ).filter((element) => element.tabIndex >= 0 && !element.closest('[hidden]'))
+    const triggerIndex = controls.findIndex(
+      (element) => element.getAttribute('aria-controls') === event.currentTarget.id,
+    )
+    const target = controls[triggerIndex + (event.shiftKey ? -1 : 1)]
+    if (triggerIndex < 0 || !target) return
+    event.preventDefault()
+    event.stopPropagation()
+    target.focus()
+    setActiveNavigationPopover(null)
+  }
   const pointerInside = useRef(false)
   const openTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -566,6 +585,7 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                         </Tooltip>
                         <PopoverContent
                           aria-label={`${item.label} navigation`}
+                          onKeyDownCapture={handleNavigationTab}
                           side="right"
                           align="start"
                           sideOffset={12}
@@ -716,6 +736,7 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
                   <PopoverContent
                     id="management-popover"
                     aria-label="Management navigation"
+                    onKeyDownCapture={handleNavigationTab}
                     side="right"
                     align="start"
                     sideOffset={12}
