@@ -96,8 +96,8 @@ test('a release resolves to the assets the publisher actually uploads', () => {
     selector: { kind: 'release', version: '0.10.0' },
   })
   assert.equal(tarballName, 'boxlite-runner-v0.10.0-linux-amd64.tar.gz')
-  assert.equal(tarballUrl, `https://github.com/boxlite-ai/boxlite/releases/download/v0.10.0/${tarballName}`)
-  assert.equal(checksumUrl, `${tarballUrl}.sha256`)
+  assert.equal(tarballUrl, 'https://ghcr.io/v2/boxlite-ai/boxlite/runner/blobs/$RUNNER_ARCHIVE')
+  assert.equal(checksumUrl, 'https://ghcr.io/v2/boxlite-ai/boxlite/runner/manifests/$RUNNER_MANIFEST')
   assert.equal(transport, 'https')
 })
 
@@ -215,11 +215,6 @@ test('the manifest is verified before the bytes are trusted', () => {
    * Ordering only. What the fragment *does* — refusing a manifest that names
    * another file, an uppercase digest, a wrong length, a mismatch — is proved
    * by running it, in `runner-payload.test.ts`.
-   *
-   * Deliberately not asserted here: the escaped awk pattern. A test that
-   * spelled it out would be this file writing the pattern and then finding it,
-   * and it would keep passing with the escaping removed — which is exactly the
-   * defect that matters, since unescaped dots are wildcards.
    */
   const script = verifyAgainstManifest({
     tarballName: 'boxlite-runner-v0.10.0-linux-amd64.tar.gz',
