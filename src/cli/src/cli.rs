@@ -2,6 +2,8 @@
 //! This module contains all CLI-related code including the main CLI structure,
 //! subcommands, and flag definitions.
 
+mod app_completion;
+
 use anyhow::Context;
 use boxlite::experimental::custom_kernel::{KernelFormat, KernelOptions, configure};
 use boxlite::experimental::{
@@ -976,8 +978,15 @@ end"
         let scoped = format!("-n \"{path_helper} {leaf}\"");
         generated = generated.replace(&condition, &scoped);
     }
-    out.write_all(generated.as_bytes())
-        .expect("write Fish completion");
+    let app_condition = format!("-n \"__fish_{escaped_name}_using_subcommand app");
+    for line in generated
+        .lines()
+        .filter(|line| !line.contains(&app_condition))
+    {
+        writeln!(out, "{line}").expect("write Fish completion");
+    }
+    app_completion::write_fish(command.find_subcommand("app").unwrap(), name, out)
+        .expect("write Fish App completions");
 }
 
 fn completion_command() -> Command {
@@ -985,6 +994,7 @@ fn completion_command() -> Command {
     // help, and scoped globals already share `command()`; this final projection
     // removes only experimental arguments from completion discovery.
     command()
+        .mut_subcommand("app", app_completion::command)
         .mut_subcommand("run", without_hidden_arguments)
         .mut_subcommand("create", without_hidden_arguments)
 }

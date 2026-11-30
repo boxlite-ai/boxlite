@@ -829,8 +829,6 @@ boxlite info --format json
 
 ## Shell completion
 
-Shell completion offers `app` at the top level. Run `boxlite app --help` to list its subcommands.
-
 Generate completion scripts for your shell:
 
 ```bash
