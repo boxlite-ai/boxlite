@@ -15,10 +15,12 @@ import { BoxState } from '../box/enums/box-state.enum'
 import { BoxService } from '../box/services/box.service'
 import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
 import { CheckpointRecoverService } from '../box/services/checkpoint-recover.service'
+import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
 import { OrganizationMemberRole } from '../organization/enums/organization-member-role.enum'
 import { OrganizationResourcePermission as Permission } from '../organization/enums/organization-resource-permission.enum'
 import { OrganizationService } from '../organization/services/organization.service'
 import { OrganizationUserService } from '../organization/services/organization-user.service'
+import { BoxUsageService } from '../usage/services/box-usage.service'
 import { SystemRole } from '../user/enums/system-role.enum'
 import { BoxliteBoxController } from './boxlite-box.controller'
 import { BoxliteMeController } from './boxlite-me.controller'
@@ -74,6 +76,7 @@ describe('Hosted API key scope discovery and Box deletion', () => {
         { provide: BoxStateWaiterService, useValue: {} },
         { provide: CheckpointRecoverService, useValue: {} },
         { provide: CommerceBoxLimitService, useValue: {} },
+        { provide: BoxUsageService, useValue: {} },
         { provide: getRedisConnectionToken(), useValue: redis },
         { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
         {
@@ -93,7 +96,10 @@ describe('Hosted API key scope discovery and Box deletion', () => {
             ),
         },
       ],
-    }).compile()
+    })
+      .overrideGuard(AuthenticatedRateLimitGuard)
+      .useValue({ canActivate: () => true })
+      .compile()
     app = module.createNestApplication({ logger: false })
     app.setGlobalPrefix('api')
     await app.listen(0, '127.0.0.1')
