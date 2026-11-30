@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     BoxliteError, BoxliteResult,
-    jailer::shim_copy::copy_shim_to_box,
+    jailer::shim_cache::resolve_runtime_files,
     net::{OutboundCapabilities, OutboundRevision},
 };
 
@@ -27,7 +27,7 @@ pub(crate) async fn pin_rebuild_shim(
     let (pin, path) = tokio::task::spawn_blocking(move || {
         fs::create_dir_all(&root).map_err(pin_io)?;
         let staging = tempfile::tempdir_in(&root).map_err(pin_io)?;
-        let copied = copy_shim_to_box(&source, staging.path())?;
+        let copied = copy_pin_bundle(&source, staging.path())?;
         let hash = hash_bundle(&copied).map_err(pin_io)?;
         sync_directory(staging.path()).map_err(pin_io)?;
         let destination = root.join(&hash);
@@ -64,7 +64,7 @@ pub(crate) async fn copy_rebuild_shim(
             ));
         }
         let destination = box_home.join(BOX_PIN_DIR);
-        let copied = copy_shim_to_box(&source, &destination)?;
+        let copied = copy_pin_bundle(&source, &destination)?;
         if hash_bundle(&copied).map_err(pin_io)? != pin.as_str() {
             return Err(BoxliteError::InvalidState(
                 "invalid rebuild shim copy".into(),
@@ -88,6 +88,22 @@ pub(crate) fn rebuild_shim_for_box(box_home: &Path) -> BoxliteResult<PathBuf> {
         return Ok(shim_in(&pin));
     }
     crate::util::find_binary(SHIM)
+}
+
+fn copy_pin_bundle(shim: &Path, root: &Path) -> BoxliteResult<PathBuf> {
+    let bundle = resolve_runtime_files(shim);
+    if bundle.files.is_empty() {
+        return Err(pin_io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "shim bundle is missing",
+        )));
+    }
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).map_err(pin_io)?;
+    for file in bundle.files {
+        fs::copy(file.canonical_source, bin.join(file.logical_name)).map_err(pin_io)?;
+    }
+    Ok(shim_in(root))
 }
 
 fn shim_in(root: &Path) -> PathBuf {
