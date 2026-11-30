@@ -22,12 +22,25 @@ import (
 	"time"
 
 	api "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 )
 
 func TestRunnerDrainsPollOnSIGTERM(t *testing.T) {
 	if os.Getenv("BOXLITE_TEST_RUNNER_CHILD") == "1" {
 		main()
 		return
+	}
+	// Runner startup requires a native runtime even when the box inventory is empty.
+	probe, err := sdk.NewRuntime(sdk.WithHomeDir(t.TempDir()))
+	if err != nil {
+		var nativeErr *sdk.Error
+		if errors.As(err, &nativeErr) && nativeErr.Code == sdk.ErrUnsupported && os.Getenv("BOXLITE_REQUIRE_RUNNER_SHUTDOWN_TEST") != "1" {
+			t.Skipf("host virtualization unavailable: %v", err)
+		}
+		t.Fatalf("initialize runtime for the shutdown test: %v", err)
+	}
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
