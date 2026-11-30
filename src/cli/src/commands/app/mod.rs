@@ -1,4 +1,7 @@
 //! Hosted applications in the selected BoxLite organization.
+#[macro_use]
+mod output;
+
 mod client;
 mod diagnostics;
 mod inspect;
@@ -7,7 +10,7 @@ mod manage;
 mod project;
 mod workload;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use clap::{Args, Subcommand};
 pub use client::{Api, send};
 use serde::{Deserialize, Serialize};
@@ -81,9 +84,13 @@ impl<'a> Context<'a> {
         yes: bool,
     ) -> Result<Self> {
         let link: Option<Link> = match fs::read(Path::new(".boxlite/link.json")) {
-            Ok(bytes) => {
-                Some(serde_json::from_slice(&bytes).context("invalid .boxlite/link.json")?)
-            }
+            Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|error| {
+                failure(
+                    "invalid_link",
+                    format!("invalid .boxlite/link.json: {error}"),
+                    "delete .boxlite/link.json and run `boxlite app init --app <name>`",
+                )
+            })?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
@@ -121,7 +128,13 @@ impl<'a> Context<'a> {
             .or(linked)
             .or(self.fallback_app.as_deref())
             .filter(|s| !s.is_empty())
-            .context("select an App with --app or link the directory with boxlite app init")
+            .ok_or_else(|| {
+                failure(
+                    "not_linked",
+                    "no App is selected",
+                    "pass --app <name> or link the project with `boxlite app init --app <name>`",
+                )
+            })
     }
     pub fn app(&self) -> Result<&str> {
         self.target(None)
@@ -154,6 +167,21 @@ pub fn detailed_failure(body: Value) -> anyhow::Error {
 }
 pub fn failure(code: &str, message: impl Into<String>, next: impl Into<String>) -> anyhow::Error {
     detailed_failure(json!({"code":code,"message":message.into(),"next":next.into()}))
+}
+pub(crate) fn report_usage(diagnostic: &str, json_output: bool) {
+    if json_output {
+        let first = diagnostic.lines().next().unwrap_or("invalid App command");
+        report(
+            failure(
+                "usage",
+                first.trim_start_matches("error: "),
+                "see boxlite app --help",
+            ),
+            true,
+        );
+    } else {
+        eprint!("{diagnostic}");
+    }
 }
 pub fn report(error: anyhow::Error, json_output: bool) -> i32 {
     let body=error.downcast_ref::<Failure>().map(|e| e.0.clone()).unwrap_or_else(||json!({"code":"usage","message":format!("{error:#}"),"next":"see boxlite app --help"}));

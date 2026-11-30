@@ -7,6 +7,45 @@ fn cli() -> Command {
     Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
 }
 
+fn project_link_error(dir: &std::path::Path) -> Value {
+    let result = cli()
+        .env_clear()
+        .env("HOME", dir)
+        .current_dir(dir)
+        .args(["app", "status", "--json"])
+        .assert()
+        .code(1)
+        .stdout("");
+    serde_json::from_slice::<Value>(&result.get_output().stderr).unwrap()["error"].clone()
+}
+
+#[test]
+fn app_link_error_identifies_an_unselected_app() {
+    let dir = tempdir().unwrap();
+    let error = project_link_error(dir.path());
+    assert_eq!(error["code"], "not_linked");
+    assert_eq!(
+        error["next"],
+        "pass --app <name> or link the project with `boxlite app init --app <name>`"
+    );
+}
+
+#[test]
+fn app_link_error_identifies_a_damaged_project_link() {
+    let dir = tempdir().unwrap();
+    let config = dir.path().join(".boxlite");
+    std::fs::create_dir(&config).unwrap();
+    for content in ["{", r#"{"app":"shop"}"#] {
+        std::fs::write(config.join("link.json"), content).unwrap();
+        let error = project_link_error(dir.path());
+        assert_eq!(error["code"], "invalid_link");
+        assert_eq!(
+            error["next"],
+            "delete .boxlite/link.json and run `boxlite app init --app <name>`"
+        );
+    }
+}
+
 #[test]
 fn cloud_app_reports_the_installed_boxlite_version() {
     let version = env!("CARGO_PKG_VERSION");

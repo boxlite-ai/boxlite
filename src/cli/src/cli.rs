@@ -560,21 +560,15 @@ pub fn parse() -> Cli {
     let args: Vec<_> = std::env::args_os().collect();
     try_parse_from(&args).unwrap_or_else(|error| {
         if error.use_stderr()
-            && error
-                .get(clap::error::ContextKind::Usage)
-                .is_some_and(|usage| usage.to_string().contains("Usage: boxlite app "))
+            && command()
+                .ignore_errors(true)
+                .try_get_matches_from(&args)
+                .is_ok_and(|m| m.subcommand_name() == Some("app"))
         {
-            let diagnostic = error.to_string();
-            if args.iter().any(|arg| arg == "--json") {
-                let message = diagnostic.lines().next().unwrap_or("invalid App command");
-                let body = serde_json::json!({"error": {
-                    "code": "usage", "message": message.trim_start_matches("error: "),
-                    "next": "see boxlite app --help"
-                }});
-                eprintln!("{body}");
-            } else {
-                eprint!("{diagnostic}");
-            }
+            crate::commands::app::report_usage(
+                &error.to_string(),
+                args.iter().any(|arg| arg == "--json"),
+            );
             std::process::exit(1);
         }
         error.exit()

@@ -140,3 +140,4 @@ boxlite app request /admin --env qa --as test-user@example.com --expect 403
 
 App commands with `--json` write documents to stdout and errors to stderr.
 `logs --follow --json` emits newline-delimited JSON. Workload checks using `request --json` include the HTTP status and response body.
+App output masks organization keys, Box tokens and passwords in PostgreSQL URLs, including when they appear in logs or API errors. The raw API command streams successful response bodies byte for byte.
