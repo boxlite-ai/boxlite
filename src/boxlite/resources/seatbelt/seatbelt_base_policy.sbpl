@@ -43,11 +43,6 @@
     (literal "/dev/null")
     (vnode-type CHARACTER-DEVICE)))
 
-; libkrun reopens verified QCOW2 disks to configure relaxed sync.
-; XNU duplicates an existing descriptor with at most its original access.
-(allow file-read-data file-read-metadata file-write-data
-  (regex #"^/dev/fd/[0-9]+$"))
-
 ; ============================================================================
 ; Sysctls required by runtime libraries
 ; ============================================================================

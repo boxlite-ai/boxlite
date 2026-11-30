@@ -445,10 +445,6 @@ impl BoxStore {
 /// On macOS: Uses kern.bootsessionuuid
 /// On Linux: Uses /proc/sys/kernel/random/boot_id
 fn get_boot_id() -> String {
-    current_boot_id().unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
-}
-
-pub(crate) fn current_boot_id() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
@@ -456,23 +452,21 @@ pub(crate) fn current_boot_id() -> Option<String> {
             .args(["-n", "kern.bootsessionuuid"])
             .output()
             .ok()
-            .filter(|output| output.status.success())
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .map(|s| s.trim().to_string())
-            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
     }
 
     #[cfg(target_os = "linux")]
     {
         std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .ok()
             .map(|s| s.trim().to_string())
-            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string())
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        None
+        uuid::Uuid::new_v4().to_string()
     }
 }
 

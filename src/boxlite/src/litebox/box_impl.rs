@@ -29,7 +29,7 @@ use crate::event_listener::EventListener;
 use crate::fs::BindMountHandle;
 use crate::litebox::copy::CopyOptions;
 use crate::litebox::{BoxConnection, BoxTunnel, SshConfig, SshStatus, TunnelOptions};
-use crate::lock::{LockGuard, OwnedLockGuard};
+use crate::lock::LockGuard;
 use crate::metrics::{BoxMetrics, BoxMetricsStorage};
 use crate::net::NetworkBackend;
 use crate::portal::GuestSession;
@@ -283,48 +283,10 @@ impl BoxImpl {
     where
         Fut: Future<Output = BoxliteResult<R>>,
     {
-        let admission = Arc::new(OwnedLockGuard::new_async(self.disk_locker()?).await);
+        let locker = self.disk_locker()?;
+        let _lock = LockGuard::new_async(locker.as_ref()).await;
         self.ensure_box_exists()?;
-        self.reconcile_live_snapshot_under_disk_lock(&admission)
-            .await?;
         fut.await
-    }
-
-    async fn reconcile_live_snapshot_if_pending(&self) -> BoxliteResult<()> {
-        if super::local_snapshot::has_live_snapshot_journal(&self.config.box_home) {
-            self.with_disk_admission(async { Ok(()) }).await?;
-        }
-        Ok(())
-    }
-
-    pub(super) async fn reconcile_live_snapshot_under_disk_lock(
-        &self,
-        disk_admission: &Arc<OwnedLockGuard>,
-    ) -> BoxliteResult<()> {
-        let home = &self.config.box_home;
-        if !super::local_snapshot::has_live_snapshot_journal(home) {
-            return super::local_snapshot::require_resolved_snapshot_for_disk_access(home);
-        }
-        let lock_id = self.state.read().lock_id.ok_or_else(|| {
-            BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
-        })?;
-        let lifecycle = self.runtime.lock_manager.retrieve(lock_id)?;
-        let disk_admission = Arc::clone(disk_admission);
-        let runtime = Arc::clone(&self.runtime);
-        let id = self.id().clone();
-        let home = home.clone();
-        tokio::spawn(async move {
-            let _disk_admission = disk_admission;
-            let _lifecycle = OwnedLockGuard::new_async(lifecycle).await;
-            runtime.box_manager.update_box(&id)?;
-            let database = runtime.layout.db_dir().join("boxlite.db");
-            super::live_snapshot::recover(&home, id.as_str(), &database).await?;
-            super::local_snapshot::require_resolved_snapshot_for_disk_access(&home)
-        })
-        .await
-        .map_err(|error| {
-            BoxliteError::Internal(format!("snapshot recovery task failed: {error}"))
-        })?
     }
 
     /// Confirm the box row still exists after acquiring disk admission, so waiters
@@ -406,7 +368,6 @@ impl BoxImpl {
     ///
     /// A Running VM may still have an unstarted container; this starts its main command once.
     pub(crate) async fn start(&self) -> BoxliteResult<()> {
-        self.reconcile_live_snapshot_if_pending().await?;
         match self.with_operation(self.start_inner()).await {
             Err(BoxliteError::NotFound(_)) if self.shutdown_token.is_cancelled() => {
                 Err(BoxliteError::Stopped(
@@ -830,7 +791,6 @@ impl BoxImpl {
     /// Recover a running VM only. Unlike ensure_booted, this path can never
     /// select a create/restart pipeline, even if status changes during attach.
     async fn existing_live_state(&self) -> BoxliteResult<&LiveState> {
-        self.reconcile_live_snapshot_if_pending().await?;
         if self.shutdown_token.is_cancelled() || self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::InvalidState(format!(
                 "Box {} is not running",
@@ -842,7 +802,6 @@ impl BoxImpl {
 
     /// Caller holds lifecycle admission; attaching here must never boot a new VM.
     pub(super) async fn existing_live_state_locked(&self) -> BoxliteResult<&LiveState> {
-        super::local_snapshot::require_resolved_snapshot(&self.config.box_home)?;
         if self.shutdown_token.is_cancelled() || self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::InvalidState(format!(
                 "Box {} is not running",
@@ -895,7 +854,6 @@ impl BoxImpl {
     }
 
     pub(crate) async fn stop(&self) -> BoxliteResult<()> {
-        self.reconcile_live_snapshot_if_pending().await?;
         match self.with_operation(self.stop_inner()).await {
             Err(BoxliteError::NotFound(_))
                 if (self.auto_removed.load(Ordering::Acquire)
@@ -923,9 +881,6 @@ impl BoxImpl {
             return Ok(());
         }
 
-        // Snapshot replay may need the live shim and its original PID record.
-        super::local_snapshot::require_resolved_snapshot(&self.config.box_home)?;
-
         // Abort the box watcher (if armed) so it does not run past stop().
         // `stop()` also cancels the shutdown token the watcher selects on, but the
         // abort stops it immediately even if it is mid-probe. `abort` takes `&self`,
@@ -952,37 +907,7 @@ impl BoxImpl {
         // through the restart pipeline and spawn a new VM — exactly what
         // stop() must NOT do.
         let should_attach = self.state.read().status == BoxStatus::Running;
-        let live = if should_attach {
-            match self.ensure_booted_locked().await {
-                Ok(live) => Some(live),
-                Err(error) => {
-                    let file = crate::util::PidFileReader::at(self.layout.pid_file_path());
-                    let state_pid = self.state.read().pid;
-                    let record = file.read().ok();
-                    let Some(pid) = record.map(|record| record.pid).or(state_pid) else {
-                        return Err(error);
-                    };
-                    if state_pid.is_some_and(|expected| expected != pid) {
-                        return Err(error);
-                    }
-                    let start_time = record.and_then(|record| record.start_time);
-                    if file
-                        .verified_shim()
-                        .is_some_and(|shim| Some(shim.identity()) == record)
-                    {
-                        crate::vmm::controller::ShimHandler::from_pid(pid, self.id().clone())
-                            .stop()?;
-                    }
-                    if !crate::util::process::recorded_process_exited(pid, start_time)? {
-                        return Err(error);
-                    }
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        if let Some(live) = live {
+        if should_attach && let Ok(live) = self.ensure_booted_locked().await {
             // Recovered boxes lazy-attach here via vmm_attach (now
             // ProcessIdentity-gated). Live boxes hit the cached LiveState.
             // Either way the teardown is identical:
@@ -1003,6 +928,9 @@ impl BoxImpl {
                 handler.stop()?;
             }
         }
+        // If live_state() failed (vmm_attach said Absent — shim is gone),
+        // or status wasn't Running, fall through to cleanup.
+
         // Clean up PID file (single source of truth)
         let pid_path = self.layout.pid_file_path();
         match std::fs::remove_file(&pid_path) {
@@ -1355,7 +1283,6 @@ impl BoxImpl {
     /// `start()`). `attach` deliberately does *not* use this: it boots without
     /// running init, so a client can attach before `start()`.
     async fn live_state(&self) -> BoxliteResult<&LiveState> {
-        self.reconcile_live_snapshot_if_pending().await?;
         let live = self
             .with_operation(async {
                 if self.shutdown_token.is_cancelled() {
@@ -1383,7 +1310,6 @@ impl BoxImpl {
     /// booting it is the restart. Only an *initialized* cell on a box that is no
     /// longer Running means the VM behind it is dead.
     async fn ensure_booted(&self) -> BoxliteResult<&LiveState> {
-        self.reconcile_live_snapshot_if_pending().await?;
         self.with_operation(async {
             if self.shutdown_token.is_cancelled() {
                 return Err(BoxliteError::Stopped("Box handle has been stopped".into()));
@@ -1394,9 +1320,8 @@ impl BoxImpl {
     }
 
     /// Caller owns lifecycle admission, including when stop attaches for teardown.
-    async fn ensure_booted_locked(&self) -> BoxliteResult<&LiveState> {
-        let running = self.state.read().status == BoxStatus::Running;
-        if self.live.initialized() && !running {
+    pub(super) async fn ensure_booted_locked(&self) -> BoxliteResult<&LiveState> {
+        if self.live.initialized() && self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::Stopped(format!(
                 "Box {} is no longer running and this handle is spent — it still holds the \
                  stopped VM, and cannot boot another. Drop it and call runtime.get() for a \
@@ -1404,13 +1329,6 @@ impl BoxImpl {
                  is alive.",
                 self.config.id
             )));
-        }
-        if running {
-            super::local_snapshot::require_resolved_snapshot(&self.config.box_home)?;
-        } else {
-            super::local_snapshot::require_resolved_snapshot_for_disk_access(
-                &self.config.box_home,
-            )?;
         }
 
         self.live

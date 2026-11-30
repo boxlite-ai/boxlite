@@ -9,9 +9,8 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 ├── boxes/                     # Per-Box runtime data
 │   └── {box-id}/
 │       ├── disks/             # disk.qcow2 (container disk), guest-rootfs.qcow2
-│       ├── snapshots/         # {name}/disk.qcow2 for each snapshot
-│       ├── .snapshot_pending  # Crash-recovery marker for stopped disk snapshots
-│       ├── .live-snapshot.json # Durable decision for an in-progress online pivot
+│       ├── snapshots/         # Named stopped snapshots and .copies/ online snapshots
+│       ├── .snapshot_pending  # Crash-recovery marker for stopped snapshot disk moves
 │       ├── sockets/           # Unix sockets: control, guest ready, network
 │       ├── shared/            # Files shared with the guest over virtio-fs
 │       ├── mounts/            # Host side of shared/ (isolate_mounts, Linux)
@@ -79,8 +78,9 @@ BoxLite uses QCOW2 (QEMU Copy-On-Write version 2) for box disks.
 **Locations:**
 - `~/.boxlite/boxes/{box-id}/disks/disk.qcow2`: the container disk
 - `~/.boxlite/boxes/{box-id}/disks/guest-rootfs.qcow2`: the guest root filesystem
-- `~/.boxlite/boxes/{box-id}/snapshots/{name}/disk.qcow2`: a snapshot of the container disk,
-  recorded in the snapshot table
+- `~/.boxlite/boxes/{box-id}/snapshots/{name}/disk.qcow2`: a stopped snapshot of the container disk
+- `~/.boxlite/boxes/{box-id}/snapshots/.copies/{id}/disk.qcow2`: an online copy of the writable disk
+  layer. The snapshot table records the path and name.
 - `~/.boxlite/bases/{id}.qcow2`: an immutable clone base, tracked in the `base_disk` table
 
 **Format:** QCOW2, a copy-on-write image format with thin provisioning
@@ -117,26 +117,6 @@ BoxLite keeps box configuration and state (`box_config`, `box_state`), the image
 per-box configuration files.
 
 **Location:** `~/.boxlite/db/boxlite.db`
-
-Database compatibility version 11 prevents version 10 runtimes from opening a home
-that can contain a live disk snapshot journal. Restore a pre-upgrade backup or
-use a separate runtime home to run an older version.
-
-If you ran a development build with framed snapshot control, settle its
-journals using that build before upgrading to the HTTP shim. Restart an older
-shim before using online disk snapshots.
-
-If snapshot registration reports a persistent conflict, preserve the box's
-`.live-snapshot.json` journal, disks and database together. Collect the box,
-snapshot and transaction IDs from the error for recovery. Keep the committed
-overlay and the existing snapshot row intact while the conflict is unresolved.
-
-After the disk and database decisions settle, the runtime records completion
-before removing the journal. If the completed journal reappears after a crash,
-recovery removes the marker without changing disk layers or snapshot rows.
-
-The journal directory must sync before another disk operation can proceed.
-Recovery preserves a staged overlay whose inode was never recorded.
 
 **Tools:**
 ```bash

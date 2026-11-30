@@ -75,6 +75,24 @@ impl Guest for ResizeGuest {
     ) -> Result<Response<ShutdownResponse>, Status> {
         Ok(Response::new(ShutdownResponse {}))
     }
+    async fn freeze_snapshot(
+        &self,
+        _: tonic::Request<boxlite_shared::FreezeSnapshotRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::FreezeSnapshotResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "snapshot freeze is not used by this test",
+        ))
+    }
+
+    async fn thaw_snapshot(
+        &self,
+        _: tonic::Request<boxlite_shared::ThawSnapshotRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::ThawSnapshotResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "snapshot freeze is not used by this test",
+        ))
+    }
+
     async fn quiesce(
         &self,
         _: Request<QuiesceRequest>,
@@ -226,6 +244,7 @@ async fn fixture(gate: Arc<GuestGate>, kind: VmmKind) -> Fixture {
         assert!(directory.is_none());
         let (block_id, bytes) = match op {
             ControlOp::ResizeDisk { block_id, bytes } => (block_id, bytes),
+            #[cfg(feature = "native")]
             _ => panic!("expected a disk resize request"),
         };
         assert_eq!(block_id, "vda");

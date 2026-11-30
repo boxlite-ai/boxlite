@@ -8,8 +8,9 @@
 
 use std::fs::File;
 use std::io;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nix::libc;
 use tracing::{debug, info, warn};
@@ -134,21 +135,41 @@ pub fn thaw_filesystems(frozen: &[PathBuf]) -> u32 {
 
 /// FIFREEZE ioctl — flush dirty pages and block new writes.
 fn do_fsfreeze(mount_point: &str) -> io::Result<()> {
-    let file = File::open(mount_point)?;
-    // SAFETY: FIFREEZE ioctl on a valid file descriptor for a mount point.
-    // The data argument (0) is ignored by the kernel for FIFREEZE.
-    let ret = unsafe { libc::ioctl(file.as_raw_fd(), FIFREEZE as _, 0) };
-    if ret != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    filesystem_ioctl(&File::open(mount_point)?, FIFREEZE)
 }
 
 /// FITHAW ioctl — unblock writes on a frozen filesystem.
 fn do_fsthaw(mount_point: &str) -> io::Result<()> {
-    let file = File::open(mount_point)?;
-    // SAFETY: FITHAW ioctl on a valid file descriptor for a mount point.
-    let ret = unsafe { libc::ioctl(file.as_raw_fd(), FITHAW as _, 0) };
+    thaw_snapshot(&File::open(mount_point)?)
+}
+
+pub(crate) fn freeze_snapshot(mount_point: &Path) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(mount_point)?;
+    let parent = mount_point
+        .parent()
+        .ok_or_else(|| io::Error::other("snapshot rootfs has no parent"))?;
+    let fs = nix::sys::statfs::fstatfs(&file)?;
+    if fs.filesystem_type() != nix::sys::statfs::EXT4_SUPER_MAGIC
+        || file.metadata()?.dev() == std::fs::metadata(parent)?.dev()
+    {
+        return Err(io::Error::other(
+            "snapshot rootfs must be a mounted ext4 device",
+        ));
+    }
+    filesystem_ioctl(&file, FIFREEZE)?;
+    Ok(file)
+}
+
+pub(crate) fn thaw_snapshot(file: &File) -> io::Result<()> {
+    filesystem_ioctl(file, FITHAW)
+}
+
+fn filesystem_ioctl(file: &File, command: libc::c_ulong) -> io::Result<()> {
+    // SAFETY: Both filesystem ioctls take a live file descriptor and ignore the third argument.
+    let ret = unsafe { libc::ioctl(file.as_raw_fd(), command as _, 0) };
     if ret != 0 {
         return Err(io::Error::last_os_error());
     }

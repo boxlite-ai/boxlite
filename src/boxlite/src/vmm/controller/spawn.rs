@@ -48,7 +48,6 @@ pub struct ShimSpawner<'a> {
     options: &'a BoxOptions,
     nested_virtualization: bool,
     volume_access: Vec<PathAccess>,
-    live_disk_snapshot: bool,
 }
 
 impl<'a> ShimSpawner<'a> {
@@ -66,7 +65,6 @@ impl<'a> ShimSpawner<'a> {
             options,
             nested_virtualization: false,
             volume_access: Vec::new(),
-            live_disk_snapshot: false,
         }
     }
 
@@ -112,11 +110,6 @@ impl<'a> ShimSpawner<'a> {
         self
     }
 
-    pub(crate) fn with_live_disk_snapshot(mut self, enabled: bool) -> Self {
-        self.live_disk_snapshot = enabled;
-        self
-    }
-
     /// Host files this shim's VM request needs to read. Empty unless the box
     /// asked for nesting, so an ordinary box widens its sandbox by nothing.
     fn required_probe_paths(&self) -> &'static [&'static str] {
@@ -150,7 +143,6 @@ impl<'a> ShimSpawner<'a> {
             .with_volumes(self.options.volumes.clone())
             .with_mounts(self.options.mounts.clone())
             .with_additional_path_access(self.additional_path_access())
-            .with_live_disk_snapshot(self.live_disk_snapshot)
             .with_network_backend_enabled(matches!(
                 &self.options.network,
                 NetworkSpec::Enabled { .. }

@@ -5,43 +5,16 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use crate::disk::constants::filenames as disk_filenames;
 use crate::litebox::box_impl::BoxImpl;
-use crate::litebox::snapshot_mgr::{SnapshotInfo, validate_snapshot_name};
+use crate::litebox::snapshot_mgr::{SnapshotInfo, SnapshotManager, validate_snapshot_name};
 use crate::litebox::state::BoxStatus;
 use crate::runtime::options::SnapshotOptions;
-
-pub(crate) const LIVE_SNAPSHOT_JOURNAL: &str = ".live-snapshot.json";
-
-pub(crate) fn has_live_snapshot_journal(home: &Path) -> bool {
-    match std::fs::symlink_metadata(home.join(LIVE_SNAPSHOT_JOURNAL)) {
-        Ok(_) => true,
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-    }
-}
-
-pub(crate) fn require_resolved_snapshot(home: &Path) -> BoxliteResult<()> {
-    if has_live_snapshot_journal(home) {
-        return Err(BoxliteError::InvalidState(
-            "live disk snapshot recovery must finish before this operation".into(),
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn require_resolved_snapshot_for_disk_access(home: &Path) -> BoxliteResult<()> {
-    // An unlink can be visible even while its parent directory has yet to sync.
-    match super::live_snapshot::sync_dir(home) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    require_resolved_snapshot(home)
-}
 
 pub(crate) struct LocalSnapshotBackend {
     inner: Arc<BoxImpl>,
@@ -60,31 +33,17 @@ impl LocalSnapshotBackend {
         validate_snapshot_name(name)?;
         let backend = Self::new(self.inner.clone());
         let name = name.to_owned();
-        // Once admitted, the transaction owns its guards independently of the API caller.
-        let (deadline, watch_deadline) = tokio::sync::oneshot::channel();
-        let mut transaction =
-            tokio::spawn(async move { backend.create_admitted(&name, deadline).await });
-        let result = tokio::select! {
-            result = &mut transaction => result,
-            deadline = watch_deadline => {
-                if let Ok(deadline) = deadline {
-                    tokio::time::timeout_at(deadline, &mut transaction).await.map_err(|_| {
-                        BoxliteError::Storage("live snapshot deadline expired; any pending transaction will be recovered".into())
-                    })?
-                } else {
-                    transaction.await
-                }
-            }
-        };
-        result.map_err(|error| {
-            BoxliteError::Internal(format!("snapshot transaction task failed: {error}"))
-        })?
+        let cancelled = CancellationToken::new();
+        let _cancel_on_drop = cancelled.clone().drop_guard();
+        tokio::spawn(async move { backend.create_admitted(&name, cancelled).await })
+            .await
+            .map_err(|error| BoxliteError::Internal(format!("snapshot task exited: {error}")))?
     }
 
     async fn create_admitted(
         &self,
         name: &str,
-        deadline: tokio::sync::oneshot::Sender<tokio::time::Instant>,
+        cancelled: CancellationToken,
     ) -> BoxliteResult<SnapshotInfo> {
         let t0 = Instant::now();
         self.inner
@@ -101,32 +60,28 @@ impl LocalSnapshotBackend {
                 }
 
                 let status = self.inner.state.read().status;
+                if cancelled.is_cancelled() {
+                    return Err(BoxliteError::InvalidState(
+                        "snapshot request cancelled".into(),
+                    ));
+                }
                 let info = match status {
                     BoxStatus::Running
                         if self.inner.config.engine_kind == crate::vmm::VmmKind::Libkrun =>
                     {
-                        super::live_snapshot::create(&self.inner, name, deadline).await?
+                        self.create_online(name, cancelled).await?
                     }
                     BoxStatus::Running
                     | BoxStatus::Paused
                     | BoxStatus::Stopping
                     | BoxStatus::Unknown => {
                         return Err(BoxliteError::InvalidState(format!(
-                            "cannot create a disk snapshot while the box is {status}"
+                            "cannot snapshot a box in state {status}; stop the box first"
                         )));
                     }
-                    _ => {
-                        let home = &self.inner.config.box_home;
-                        if crate::util::PidFileReader::at(home.join("shim.pid")).process_identity()
-                            != crate::util::ProcessIdentity::Absent
-                        {
-                            return Err(BoxliteError::InvalidState(
-                                "disk snapshot requires a stopped shim".into(),
-                            ));
-                        }
-                        self.create_offline(name, box_id)?
-                    }
+                    _ => self.create_offline(name)?,
                 };
+
                 tracing::info!(
                     box_id = %self.inner.id(),
                     snapshot = %name,
@@ -139,9 +94,69 @@ impl LocalSnapshotBackend {
             .await
     }
 
-    fn create_offline(&self, name: &str, box_id: &str) -> BoxliteResult<SnapshotInfo> {
-        // Write crash-recovery marker before moving disks (point of no return).
+    async fn create_online(
+        &self,
+        name: &str,
+        cancelled: CancellationToken,
+    ) -> BoxliteResult<SnapshotInfo> {
+        const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+        let runtime = self.inner.runtime.clone();
+        let copy = runtime.snapshot_mgr.prepare_copy(
+            &self.inner.config.box_home,
+            name,
+            self.inner.id().as_str(),
+        )?;
+        let operation_id = copy.id().to_owned();
+        let live = self.inner.ensure_booted_locked().await?;
+        let mut guest = live.guest_session.guest().await?;
+        let frozen = tokio::time::timeout(
+            RPC_TIMEOUT,
+            guest.freeze_snapshot(self.inner.container_id(), &operation_id),
+        )
+        .await;
+        match frozen {
+            Ok(result) => result?,
+            Err(_) => {
+                // The guest may still finish the freeze after the response deadline.
+                let _ = tokio::time::timeout(RPC_TIMEOUT, guest.thaw_snapshot(&operation_id)).await;
+                return Err(BoxliteError::Storage(
+                    "guest did not confirm snapshot freeze".into(),
+                ));
+            }
+        }
+        let started = Instant::now();
+
+        let copied = tokio::task::spawn_blocking(move || SnapshotManager::copy_disk(copy)).await;
+        let thawed = tokio::time::timeout(RPC_TIMEOUT, guest.thaw_snapshot(&operation_id)).await;
+        let copy = copied.map_err(|error| {
+            BoxliteError::Internal(format!("snapshot copy task exited: {error}"))
+        })??;
+        thawed
+            .map_err(|_| BoxliteError::Storage("guest did not confirm snapshot thaw".into()))??;
+        tracing::debug!(
+            freeze_ms = started.elapsed().as_millis(),
+            "Released snapshot freeze"
+        );
+        tokio::task::spawn_blocking(move || runtime.snapshot_mgr.publish_copy(copy, &cancelled))
+            .await
+            .map_err(|error| {
+                BoxliteError::Internal(format!("snapshot publish task exited: {error}"))
+            })?
+    }
+
+    fn create_offline(&self, name: &str) -> BoxliteResult<SnapshotInfo> {
+        let box_id = self.inner.id().as_str();
+        let snap_mgr = &self.inner.runtime.snapshot_mgr;
         let box_home = &self.inner.config.box_home;
+        if crate::util::PidFileReader::at(box_home.join("shim.pid")).process_identity()
+            != crate::util::ProcessIdentity::Absent
+        {
+            return Err(BoxliteError::InvalidState(
+                "disk snapshot requires a stopped shim".into(),
+            ));
+        }
+
+        // Write crash-recovery marker before moving disks (point of no return).
         let disks_dir = box_home.join("disks");
         let container_disk = disks_dir.join(disk_filenames::CONTAINER_DISK);
         let pending_marker = box_home.join(".snapshot_pending");
@@ -154,12 +169,11 @@ impl LocalSnapshotBackend {
             BoxliteError::Storage(format!("Failed to write snapshot marker: {}", e))
         })?;
 
-        let result = self
-            .inner
-            .runtime
-            .snapshot_mgr
-            .create(box_home, name, box_id);
+        let result = snap_mgr.create(box_home, name, box_id);
+
+        // The stopped snapshot call has returned.
         let _ = std::fs::remove_file(&pending_marker);
+
         result
     }
 
@@ -275,14 +289,6 @@ impl crate::runtime::backend::SnapshotBackend for LocalSnapshotBackend {
 pub(crate) fn recover_pending_snapshot(box_home: &Path) {
     let marker_path = box_home.join(".snapshot_pending");
     if !marker_path.exists() {
-        return;
-    }
-    if let Err(error) = require_resolved_snapshot_for_disk_access(box_home) {
-        tracing::warn!(
-            box_home = %box_home.display(),
-            %error,
-            "Stopped snapshot recovery deferred"
-        );
         return;
     }
 

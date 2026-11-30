@@ -19,10 +19,7 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
-use super::live_snapshot;
-use crate::util::PidRecord;
-
-#[cfg(any(test, feature = "native", feature = "krun"))]
+#[cfg(any(test, feature = "native"))]
 use {
     http_body_util::LengthLimitError,
     hyper::{
@@ -49,7 +46,6 @@ use super::controller::mount_control::{ControlMount, MountRequestId};
 mod transport;
 
 const RESIZE_PATH: &str = "/v1/resize-disk";
-const SNAPSHOT_PATH: &str = "/v1/disk-snapshot";
 const MAX_BODY: usize = 4096;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 const MOUNT_PATH: &str = "/v1/mount-control";
@@ -58,21 +54,16 @@ pub(super) const MAX_MOUNT_BODY: usize = 64 * 1024;
 const HTTP_BUFFER: usize = 8192;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
-#[cfg(any(test, feature = "native", feature = "krun"))]
+#[cfg(any(test, feature = "native"))]
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 // Allow the request read, ten-second device reply wait, and reply write.
 #[cfg(any(test, feature = "native"))]
 const SERVER_TIMEOUT: Duration = Duration::from_secs(14);
-#[cfg(any(test, feature = "native", feature = "krun"))]
+#[cfg(any(test, feature = "native"))]
 const ACCEPT_RETRY_INITIAL: Duration = Duration::from_millis(5);
-#[cfg(any(test, feature = "native", feature = "krun"))]
+#[cfg(any(test, feature = "native"))]
 const ACCEPT_RETRY_MAX: Duration = Duration::from_millis(50);
 
-#[cfg(any(
-    test,
-    all(target_os = "linux", target_arch = "x86_64"),
-    feature = "krun"
-))]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResizeDiskRequest {
@@ -81,16 +72,12 @@ struct ResizeDiskRequest {
 }
 
 /// The operations a shim may serve.
-#[cfg(any(test, feature = "native", feature = "krun"))]
+#[cfg(any(test, feature = "native"))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum ControlOp {
     /// Grows the disk with the configured `block_id` to `bytes`.
-    ResizeDisk {
-        block_id: String,
-        bytes: u64,
-    },
-    DiskSnapshot(live_snapshot::Request),
+    ResizeDisk { block_id: String, bytes: u64 },
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     RegisterMount {
         source: String,
@@ -101,13 +88,9 @@ pub(crate) enum ControlOp {
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     ListMounts,
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
-    FindRegisteredMount {
-        request_id: MountRequestId,
-    },
+    FindRegisteredMount { request_id: MountRequestId },
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
-    RemoveMount {
-        export: String,
-    },
+    RemoveMount { export: String },
 }
 
 /// The shim's answer.
@@ -119,7 +102,6 @@ pub(crate) type ControlResponse = Result<ControlReply, ControlError>;
 pub(crate) enum ControlReply {
     /// The disk's size in bytes after the operation.
     DiskSize(u64),
-    DiskSnapshot(live_snapshot::Phase),
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     MountRegistered(ControlMount),
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
@@ -152,88 +134,47 @@ pub(crate) fn serve(
     path: &Path,
     handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
 ) -> io::Result<()> {
-    ControlServer::bind(path, SERVER_TIMEOUT)?
-        .start()?
-        .attach(handle)
-}
-
-/// Prepare the listener and HTTP I/O driver before installing a shim's syscall filter.
-#[cfg(any(test, feature = "native", feature = "krun"))]
-pub(super) struct ControlServer {
-    listener: UnixListener,
-    runtime: Runtime,
-    owner: libc::uid_t,
-    connection_timeout: Duration,
-}
-
-#[cfg(any(test, feature = "native", feature = "krun"))]
-type ControlHandler = Box<dyn FnMut(ControlOp, Option<File>) -> ControlResponse + Send>;
-
-#[cfg(any(test, feature = "native", feature = "krun"))]
-pub(super) struct ControlStartup(std::sync::mpsc::Sender<ControlHandler>);
-
-#[cfg(any(test, feature = "native", feature = "krun"))]
-impl ControlStartup {
-    pub(super) fn attach(
-        self,
-        handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse + Send + 'static,
-    ) -> io::Result<()> {
-        self.0
-            .send(Box::new(handle))
-            .map_err(|_| io::Error::other("VMM control thread exited before startup"))
+    if std::fs::symlink_metadata(path).is_ok() {
+        std::fs::remove_file(path)?;
     }
-}
-
-#[cfg(any(test, feature = "native", feature = "krun"))]
-impl ControlServer {
-    pub(super) fn bind(path: &Path, connection_timeout: Duration) -> io::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()?;
-        if std::fs::symlink_metadata(path).is_ok() {
-            std::fs::remove_file(path)?;
-        }
-        let listener = UnixListener::bind(path)?;
-        restrict_to_owner(path)?;
-        // SAFETY: `geteuid` has no preconditions.
-        let owner = unsafe { libc::geteuid() };
-        Ok(Self {
-            listener,
-            runtime,
-            owner,
-            connection_timeout,
-        })
-    }
-
-    pub(super) fn start(self) -> io::Result<ControlStartup> {
-        let (handler, startup) = std::sync::mpsc::channel::<ControlHandler>();
-        std::thread::Builder::new()
-            .name("vmm-control".into())
-            .spawn(move || {
-                if let Ok(handle) = startup.recv() {
+    let listener = UnixListener::bind(path)?;
+    restrict_to_owner(path)?;
+    // SAFETY: `geteuid` has no preconditions.
+    let owner = unsafe { libc::geteuid() };
+    let (ready, started) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("vmm-control".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build();
+            match runtime {
+                Ok(runtime) => {
+                    let _ = ready.send(Ok(()));
                     serve_connections(
-                        &self.runtime,
-                        self.listener.incoming(),
-                        self.owner,
+                        &runtime,
+                        listener.incoming(),
+                        owner,
                         handle,
                         std::thread::sleep,
-                        self.connection_timeout,
                     );
                 }
-            })?;
-        Ok(ControlStartup(handler))
-    }
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                }
+            }
+        })?;
+    started.recv().map_err(io::Error::other)?
 }
 
-#[cfg(any(test, feature = "native", feature = "krun"))]
+#[cfg(any(test, feature = "native"))]
 fn serve_connections(
     runtime: &Runtime,
     incoming: impl Iterator<Item = io::Result<UnixStream>>,
     owner: libc::uid_t,
     mut handle: impl FnMut(ControlOp, Option<File>) -> ControlResponse,
     mut sleep: impl FnMut(Duration),
-    connection_timeout: Duration,
 ) {
     use io::ErrorKind::{ConnectionAborted, Interrupted};
 
@@ -263,19 +204,18 @@ fn serve_connections(
                 continue;
             }
         };
-        if let Err(error) = answer(runtime, stream, owner, &mut handle, connection_timeout) {
+        if let Err(error) = answer(runtime, stream, owner, &mut handle) {
             tracing::debug!(%error, "control connection ended");
         }
     }
 }
 
-#[cfg(any(test, feature = "native", feature = "krun"))]
+#[cfg(any(test, feature = "native"))]
 fn answer(
     runtime: &Runtime,
     stream: UnixStream,
     owner: libc::uid_t,
     handle: &mut impl FnMut(ControlOp, Option<File>) -> ControlResponse,
-    connection_timeout: Duration,
 ) -> io::Result<()> {
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     let same_user = transport::same_user(&stream, owner)
@@ -325,10 +265,9 @@ fn answer(
                     Ok::<_, Infallible>(reply)
                 }),
             );
-        timeout(connection_timeout, connection.without_shutdown())
+        timeout(SERVER_TIMEOUT, connection)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control connection timed out"))?
-            .map(|_| ())
             .map_err(io::Error::other)
     })
 }
@@ -349,7 +288,7 @@ fn check_request(
     Ok(())
 }
 
-#[cfg(any(test, feature = "native", feature = "krun"))]
+#[cfg(any(test, feature = "native"))]
 async fn handle_http(
     request: Request<Incoming>,
     read_deadline: Instant,
@@ -358,7 +297,6 @@ async fn handle_http(
     type ParseControlOp = fn(&[u8]) -> Result<ControlOp, ControlError>;
     let (parse, max_body): (ParseControlOp, _) = match request.uri().path() {
         RESIZE_PATH => (parse_resize, MAX_BODY),
-        SNAPSHOT_PATH => (parse_snapshot, MAX_BODY),
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         MOUNT_PATH => (parse_mount, MAX_MOUNT_BODY),
         _ => return invalid_request(StatusCode::NOT_FOUND, "unknown control path"),
@@ -386,7 +324,7 @@ async fn handle_http(
     json_reply(reply_status(&reply), &reply, max_body)
 }
 
-#[cfg(any(test, feature = "native", feature = "krun"))]
+#[cfg(any(test, feature = "native"))]
 fn parse_resize(body: &[u8]) -> Result<ControlOp, ControlError> {
     let request: ResizeDiskRequest = serde_json::from_slice(body)
         .map_err(|error| ControlError::InvalidInput(error.to_string()))?;
@@ -396,21 +334,11 @@ fn parse_resize(body: &[u8]) -> Result<ControlOp, ControlError> {
     })
 }
 
-#[cfg(any(test, feature = "native", feature = "krun"))]
-fn parse_snapshot(body: &[u8]) -> Result<ControlOp, ControlError> {
-    serde_json::from_slice(body)
-        .map(ControlOp::DiskSnapshot)
-        .map_err(|error| ControlError::InvalidInput(error.to_string()))
-}
-
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 fn parse_mount(body: &[u8]) -> Result<ControlOp, ControlError> {
     let op = serde_json::from_slice(body)
         .map_err(|error| ControlError::InvalidInput(error.to_string()))?;
-    if matches!(
-        op,
-        ControlOp::ResizeDisk { .. } | ControlOp::DiskSnapshot(_)
-    ) {
+    if matches!(op, ControlOp::ResizeDisk { .. }) {
         return Err(ControlError::InvalidInput(
             "expected a mount operation".into(),
         ));
@@ -418,7 +346,7 @@ fn parse_mount(body: &[u8]) -> Result<ControlOp, ControlError> {
     Ok(op)
 }
 
-#[cfg(any(test, feature = "native", feature = "krun"))]
+#[cfg(any(test, feature = "native"))]
 fn invalid_request(status: StatusCode, message: impl Into<String>) -> Response<Full<Bytes>> {
     json_reply(
         status,
@@ -445,7 +373,7 @@ fn reply_status(reply: &ControlResponse) -> StatusCode {
     }
 }
 
-#[cfg(any(test, feature = "native", feature = "krun"))]
+#[cfg(any(test, feature = "native"))]
 fn json_reply(
     status: StatusCode,
     reply: &ControlResponse,
@@ -466,7 +394,6 @@ fn json_reply(
     response
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 async fn request(path: &Path, block_id: &str, bytes: u64) -> io::Result<ControlResponse> {
     let body = serde_json::to_vec(&ResizeDiskRequest {
         block_id: block_id.into(),
@@ -474,81 +401,6 @@ async fn request(path: &Path, block_id: &str, bytes: u64) -> io::Result<ControlR
     })?;
     let stream = tokio::net::UnixStream::connect(path).await?;
     exchange_http(TokioIo::new(stream), RESIZE_PATH, body, MAX_BODY).await
-}
-
-/// The launcher may be a Bubblewrap ancestor. Once discovered, only the writer
-/// recorded in the journal can receive subsequent requests.
-#[derive(Clone, Copy)]
-pub(crate) enum SnapshotPeer {
-    Launcher(PidRecord),
-    Writer(PidRecord),
-}
-
-pub(crate) async fn request_disk_snapshot(
-    path: &Path,
-    request: &live_snapshot::Request,
-    expected: SnapshotPeer,
-    deadline: Duration,
-) -> io::Result<(ControlResponse, PidRecord)> {
-    timeout(deadline, async {
-        let stream = tokio::net::UnixStream::connect(path).await?;
-        let peer = stream
-            .peer_cred()?
-            .pid()
-            .and_then(|pid| u32::try_from(pid).ok())
-            .and_then(|pid| snapshot_peer(pid, expected))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "unexpected VMM socket peer",
-                )
-            })?;
-        let body = serde_json::to_vec(request)?;
-        let reply = exchange_http(TokioIo::new(stream), SNAPSHOT_PATH, body, MAX_BODY).await?;
-        Ok((reply, peer))
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "VMM control request timed out"))?
-}
-
-fn snapshot_peer(pid: u32, expected: SnapshotPeer) -> Option<PidRecord> {
-    let peer = PidRecord {
-        pid,
-        start_time: Some(crate::util::process_start_time(pid)?),
-    };
-    let matches = match expected {
-        SnapshotPeer::Launcher(launcher) => peer == launcher || is_shim_descendant(pid, launcher),
-        SnapshotPeer::Writer(writer) => peer == writer,
-    };
-    matches.then_some(peer)
-}
-
-#[cfg(target_os = "linux")]
-fn is_shim_descendant(mut peer: u32, launcher: PidRecord) -> bool {
-    for _ in 0..8 {
-        let parent = std::fs::read_to_string(format!("/proc/{peer}/status"))
-            .ok()
-            .and_then(|status| {
-                status
-                    .lines()
-                    .find_map(|line| line.strip_prefix("PPid:"))
-                    .and_then(|pid| pid.trim().parse::<u32>().ok())
-            });
-        let Some(parent) = parent.filter(|&pid| pid > 1 && pid != peer) else {
-            return false;
-        };
-        if parent == launcher.pid {
-            return launcher.start_time.is_some()
-                && crate::util::process_start_time(parent) == launcher.start_time;
-        }
-        peer = parent;
-    }
-    false
-}
-
-#[cfg(not(target_os = "linux"))]
-fn is_shim_descendant(_peer: u32, _launcher: PidRecord) -> bool {
-    false
 }
 
 async fn exchange_http(
@@ -584,11 +436,6 @@ async fn exchange_http(
             .collect()
             .await
             .map_err(io::Error::other)?;
-        if route == SNAPSHOT_PATH && status == StatusCode::NOT_FOUND {
-            return Ok(Err(ControlError::Unsupported(
-                "shim does not support live snapshots; stop the box first".into(),
-            )));
-        }
         let reply: ControlResponse = serde_json::from_slice(&body.to_bytes())?;
         if status != reply_status(&reply) {
             return Err(io::Error::new(
@@ -626,12 +473,6 @@ pub(crate) fn exchange(
             serde_json::to_vec(&ResizeDiskRequest { block_id, bytes })?,
             MAX_BODY,
         ),
-        ControlOp::DiskSnapshot(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "disk snapshot requests require an authenticated writer",
-            ));
-        }
         op => (MOUNT_PATH, serde_json::to_vec(&op)?, MAX_MOUNT_BODY),
     };
     // A blocking Unix connect waits on a full listen backlog until the deadline.
@@ -699,6 +540,7 @@ pub(crate) async fn grow_disk(
         Err(ControlError::Failed(message)) => Err(BoxliteError::Engine(format!(
             "disk resize completion is unknown: {message}; query allocation or retry the target"
         ))),
+        #[cfg(feature = "native")]
         _ => Err(BoxliteError::Engine(
             "disk resize completion is unknown: unexpected shim reply; retry the target".into(),
         )),
@@ -706,7 +548,7 @@ pub(crate) async fn grow_disk(
 }
 
 /// `fchmodat`, which the shim's seccomp profile allows, rather than `chmod`.
-#[cfg(any(test, feature = "native", feature = "krun"))]
+#[cfg(any(test, feature = "native"))]
 fn restrict_to_owner(path: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;

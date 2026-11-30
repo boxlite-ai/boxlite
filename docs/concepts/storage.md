@@ -42,24 +42,22 @@ configuration references that id. See [Mounting volumes](../guides/volumes.md).
 - Snapshot support
 - Shared base images across Boxes
 
-## Disk snapshots
+## Online disk snapshots
 
-On a running local libkrun box, snapshot creation drains and flushes the container disk
-and switches future writes to a new QCOW2 layer. The guest keeps running in the same VM
-with its RAM. The snapshot captures the disk at a crash-consistent point.
+A local libkrun box can take a snapshot of its managed ext4 container disk while it runs.
+The guest agent freezes that filesystem while BoxLite copies the writable QCOW2 layer.
+The box continues to write its original disk after thawing.
 
-For example, write and sync a file, create a snapshot, then overwrite the file. Stop
-the box before restoring the snapshot. The next boot reads the original contents.
+Online copies share the source disk's existing backing images. Administrators must
+keep those images available and read-only for the lifetime of the snapshot.
 
-Online creation requires a supported shim and a single filesystem with exclusive
-renames. If a backing chain may have another writer or the layout is unsupported,
-stop the box before creating the snapshot.
+Use a stopped snapshot for a guest without timed freeze support or a workload
+with direct disk access. Online snapshots require dropping the default `MKNOD`
+capability and running without `SYS_ADMIN` or `SYS_RAWIO`.
 
-The runtime journal records which layer to use if creation is interrupted. If
-recovery cannot finish, the runtime rejects execution access and stop requests
-before altering the VM lifecycle. Preserve the box directory and its snapshot files.
-
-For database compatibility and journal locations, see [File formats](../reference/file-formats.md#home-directory).
+The freeze expires after 60 seconds. BoxLite publishes a copy only after the guest
+confirms the freeze covered the copy and the new image and its directory have been
+synced. Snapshot restore requires a stopped box.
 
 ## File copy conflicts
 

@@ -91,9 +91,6 @@ fn handle_control_op(
                 }
                 _ => ControlError::Failed(error.to_string()),
             }),
-        ControlOp::DiskSnapshot(_) => Err(ControlError::Unsupported(
-            "live disk snapshots require the libkrun engine".into(),
-        )),
         op => mounts
             .ok_or_else(|| ControlError::Unsupported("guest transport is unavailable".into()))?
             .request(

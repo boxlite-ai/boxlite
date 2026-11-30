@@ -57,6 +57,12 @@ service Guest {
   // Must be called after SIGCONT to unblock writes.
   rpc Thaw(ThawRequest) returns (ThawResponse);
 
+  // Freeze the managed container root filesystem for a bounded disk copy.
+  rpc FreezeSnapshot(FreezeSnapshotRequest) returns (FreezeSnapshotResponse);
+
+  // Release the matching freeze. Success means the lease was still active.
+  rpc ThawSnapshot(ThawSnapshotRequest) returns (ThawSnapshotResponse);
+
   // Correct CLOCK_REALTIME from host UTC only when absolute drift exceeds 100ms.
   // Linux/native shim: initial push, then checks every 2s; pushes on a >=6s
   // check gap, >=60s since success, no prior success, or host clock rollback.
@@ -260,6 +266,19 @@ message ThawResponse {
   // Number of filesystems successfully thawed
   uint32 thawed_count = 1;
 }
+
+message FreezeSnapshotRequest {
+  string container_id = 1;
+  string operation_id = 2;
+}
+
+message FreezeSnapshotResponse {}
+
+message ThawSnapshotRequest {
+  string operation_id = 1;
+}
+
+message ThawSnapshotResponse {}
 
 message SyncClockRequest {
   // Seconds since the Unix epoch (UTC), sampled on the host.

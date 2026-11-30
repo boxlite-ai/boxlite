@@ -12,6 +12,7 @@
 //! │   ├── disk.qcow2              # Live container disk (COW child)
 //! │   └── guest-rootfs.qcow2
 //! └── snapshots/
+//!     ├── .copies/{snapshot_id}/disk.qcow2 # Online snapshot copy
 //!     ├── snap-1/
 //!     │   └── disk.qcow2          # Snapshot container disk (immutable)
 //!     └── snap-2/
@@ -25,7 +26,8 @@
 //! The only interaction is that snapshot files may reference clone bases in
 //! `bases/` via qcow2 backing chains, which index-find GC accounts for.
 
-use std::path::Path;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +36,35 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use crate::db::snapshot::SnapshotStore;
 use crate::disk::constants::filenames as disk_filenames;
 use crate::disk::{BackingFormat, Qcow2Helper};
+
+const COPY_DIRECTORY: &str = "snapshots/.copies";
+const COPY_ID_LENGTH: usize = 12;
+
+pub(crate) struct SnapshotCopy {
+    source: PathBuf,
+    backing: Option<PathBuf>,
+    directory: tempfile::TempDir,
+    info: SnapshotInfo,
+}
+
+impl SnapshotCopy {
+    pub(crate) fn id(&self) -> &str {
+        &self.info.id
+    }
+}
+
+fn copy_backing(path: &Path) -> BoxliteResult<Option<PathBuf>> {
+    let Some(backing) = crate::disk::read_backing_file_path(path)? else {
+        return Ok(None);
+    };
+    let backing = PathBuf::from(backing);
+    if !backing.is_absolute() {
+        return Err(BoxliteError::Unsupported(
+            "online snapshot requires an absolute QCOW2 backing path".into(),
+        ));
+    }
+    Ok(Some(backing.canonicalize()?))
+}
 
 // ============================================================================
 // Domain Type
@@ -136,12 +167,136 @@ impl SnapshotManager {
         self.store.find(box_id, name)
     }
 
-    /// Create a disk snapshot with the box's shim stopped.
+    pub(crate) fn prepare_copy(
+        &self,
+        box_home: &Path,
+        name: &str,
+        box_id: &str,
+    ) -> BoxliteResult<SnapshotCopy> {
+        let source = box_home.join("disks").join(disk_filenames::CONTAINER_DISK);
+        let disk_size = Qcow2Helper::snapshot_copy_size(&source)?;
+        let backing = copy_backing(&source)?;
+        let copies = box_home.join(COPY_DIRECTORY);
+        fs::create_dir_all(&copies)?;
+        let directory = tempfile::Builder::new()
+            .prefix("")
+            .rand_bytes(COPY_ID_LENGTH)
+            .tempdir_in(&copies)?;
+        let path = directory.path().join(disk_filenames::CONTAINER_DISK);
+        let id = directory
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let info = SnapshotInfo {
+            id,
+            box_id: box_id.to_owned(),
+            name: name.to_owned(),
+            created_at: chrono::Utc::now().timestamp(),
+            disk_info: crate::disk::DiskInfo {
+                base_path: path.to_string_lossy().into_owned(),
+                container_disk_bytes: disk_size,
+                size_bytes: 0,
+            },
+        };
+        Ok(SnapshotCopy {
+            source,
+            backing,
+            directory,
+            info,
+        })
+    }
+
+    // The guest holds its filesystem freeze for this copy only.
+    pub(crate) fn copy_disk(mut copy: SnapshotCopy) -> BoxliteResult<SnapshotCopy> {
+        let path = copy.info.disk_info.as_path();
+        copy.info.disk_info.size_bytes = fs::copy(&copy.source, path)?;
+        Ok(copy)
+    }
+
+    pub(crate) fn publish_copy(
+        &self,
+        copy: SnapshotCopy,
+        cancelled: &tokio_util::sync::CancellationToken,
+    ) -> BoxliteResult<SnapshotInfo> {
+        let path = copy.info.disk_info.as_path();
+        if copy_backing(path)? != copy.backing {
+            return Err(BoxliteError::Storage(
+                "snapshot copy has a different backing path".into(),
+            ));
+        }
+
+        File::open(path)?.sync_all()?;
+        // Persist the entry at each level up to the already-created box directory.
+        for dir in copy.directory.path().ancestors().take(4) {
+            File::open(dir)?.sync_all()?;
+        }
+        if cancelled.is_cancelled() {
+            return Err(BoxliteError::InvalidState(
+                "snapshot request cancelled".into(),
+            ));
+        }
+
+        let directory = copy.directory.keep();
+        let info = copy.info;
+        if let Err(error) = self.store.save(&info) {
+            if let Ok(existing) = self.get(&info.box_id, &info.name)
+                && existing.is_none_or(|existing| existing.id != info.id)
+            {
+                let _ = fs::remove_dir_all(&directory);
+            }
+            return Err(error);
+        }
+        Ok(info)
+    }
+
+    /// Caller owns disk admission. Only this manager creates directories here.
+    pub(crate) fn clean_unpublished_copies(&self, home: &Path, box_id: &str) -> BoxliteResult<()> {
+        let copies = home.join(COPY_DIRECTORY);
+        for directory in copies.ancestors().take(2) {
+            match fs::symlink_metadata(directory) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    return Err(BoxliteError::Storage(
+                        "invalid snapshot copy directory".into(),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let entries = fs::read_dir(copies)?;
+        let published = self.list(box_id)?;
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str() else { continue };
+            if id.len() == COPY_ID_LENGTH
+                && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                && entry.file_type()?.is_dir()
+                && !published.iter().any(|snapshot| snapshot.id == id)
+            {
+                let path = entry.path();
+                let disk = path.join(disk_filenames::CONTAINER_DISK);
+                match fs::symlink_metadata(&disk) {
+                    Ok(metadata) if metadata.is_file() => fs::remove_file(&disk)?,
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                fs::remove_dir(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Create a snapshot from a box's live container disk.
     ///
     /// 1. Create `box_home/snapshots/{name}/` directory
     /// 2. Read virtual size from container disk
     /// 3. Rename container disk → `snapshots/{name}/disk.qcow2`
-    /// 4. Create a COW child at the original path for the next boot
+    /// 4. Create COW child at original path (box keeps running)
     /// 5. Insert DB record via `SnapshotStore`
     pub(crate) fn create(
         &self,
@@ -362,6 +517,67 @@ impl SnapshotManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_snapshot_copy_publication_and_cleanup() {
+        let home = tempfile::tempdir().unwrap();
+        let manager = SnapshotManager::new(SnapshotStore::new(
+            crate::db::Database::open(&home.path().join("boxlite.db")).unwrap(),
+        ));
+        let source = home
+            .path()
+            .join("disks")
+            .join(disk_filenames::CONTAINER_DISK);
+        Qcow2Helper::create_disk(&source, true).unwrap();
+
+        let copy = manager
+            .prepare_copy(home.path(), "published", "box")
+            .unwrap();
+        let copy = SnapshotManager::copy_disk(copy).unwrap();
+        assert!(manager.get("box", "published").unwrap().is_none());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let published = manager.publish_copy(copy, &cancel).unwrap();
+        assert_eq!(
+            manager.get("box", "published").unwrap().unwrap().id,
+            published.id
+        );
+
+        let orphan = manager.prepare_copy(home.path(), "orphan", "box").unwrap();
+        let orphan_dir = SnapshotManager::copy_disk(orphan).unwrap().directory.keep();
+        manager
+            .clean_unpublished_copies(home.path(), "box")
+            .unwrap();
+        assert!(!orphan_dir.exists());
+        assert!(published.disk_info.as_path().exists());
+
+        let copy = manager
+            .prepare_copy(home.path(), "published", "box")
+            .unwrap();
+        let copy = SnapshotManager::copy_disk(copy).unwrap();
+        let duplicate_path = copy.info.disk_info.to_path_buf();
+        assert!(manager.publish_copy(copy, &cancel).is_err());
+        assert!(!duplicate_path.exists());
+
+        let copy = manager
+            .prepare_copy(home.path(), "copy-error", "box")
+            .unwrap();
+        let obstructed_path = copy.info.disk_info.to_path_buf();
+        fs::create_dir(&obstructed_path).unwrap();
+        assert!(SnapshotManager::copy_disk(copy).is_err());
+        assert!(!obstructed_path.exists());
+        assert!(manager.get("box", "copy-error").unwrap().is_none());
+
+        let copy = manager
+            .prepare_copy(home.path(), "cancelled", "box")
+            .unwrap();
+        let copy = SnapshotManager::copy_disk(copy).unwrap();
+        let cancelled_path = copy.info.disk_info.to_path_buf();
+        cancel.cancel();
+        assert!(manager.publish_copy(copy, &cancel).is_err());
+        assert!(manager.get("box", "cancelled").unwrap().is_none());
+        assert!(!cancelled_path.exists());
+        assert!(source.exists());
+    }
 
     // ── validate_snapshot_name tests ──────────────────────────────────
 

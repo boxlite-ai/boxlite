@@ -4,14 +4,54 @@
 //! Quiesce, Thaw, SyncClock and ResizeFilesystem RPCs).
 
 use crate::service::server::GuestServer;
+use crate::storage::fsfreeze;
 use boxlite_shared::{
     guest_init_response, Guest as GuestService, GuestInitError, GuestInitRequest,
     GuestInitResponse, GuestInitSuccess, PingRequest, PingResponse, QuiesceRequest,
     QuiesceResponse, ResizeFilesystemRequest, ResizeFilesystemResponse, ShutdownRequest,
     ShutdownResponse, SyncClockRequest, SyncClockResponse, ThawRequest, ThawResponse,
 };
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
+
+const SNAPSHOT_FREEZE_TIME: Duration = Duration::from_secs(60);
+
+pub(super) struct SnapshotFreeze {
+    operation: String,
+    expires: Instant,
+    root: std::fs::File,
+}
+
+async fn expire_snapshot_freeze(
+    state: Arc<Mutex<Option<SnapshotFreeze>>>,
+    operation: String,
+    expires: Instant,
+) {
+    tokio::time::sleep_until(expires).await;
+    loop {
+        {
+            let mut guard = state.lock().await;
+            let Some(freeze) = guard
+                .as_ref()
+                .filter(|freeze| freeze.operation == operation && freeze.expires == expires)
+            else {
+                return;
+            };
+            match fsfreeze::thaw_snapshot(&freeze.root) {
+                Ok(()) => {
+                    *guard = None;
+                    return;
+                }
+                Err(error) => warn!(%operation, %error, "Retrying expired snapshot thaw"),
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
 
 #[tonic::async_trait]
 impl GuestService for GuestServer {
@@ -195,7 +235,11 @@ impl GuestService for GuestServer {
     ) -> Result<Response<QuiesceResponse>, Status> {
         info!("Received quiesce request — freezing filesystems");
 
-        let frozen = crate::storage::fsfreeze::freeze_filesystems();
+        let snapshot = self.snapshot_freeze.lock().await;
+        if snapshot.is_some() {
+            return Err(Status::failed_precondition("snapshot freeze is active"));
+        }
+        let frozen = fsfreeze::freeze_filesystems();
         let frozen_count = frozen.len() as u32;
 
         // Store frozen mount points for the subsequent Thaw call
@@ -211,11 +255,105 @@ impl GuestService for GuestServer {
     async fn thaw(&self, _request: Request<ThawRequest>) -> Result<Response<ThawResponse>, Status> {
         info!("Received thaw request — thawing filesystems");
 
+        let snapshot = self.snapshot_freeze.lock().await;
+        if snapshot.is_some() {
+            return Err(Status::failed_precondition("snapshot freeze is active"));
+        }
         let mut stored = self.frozen_mounts.lock().await;
         let thawed_count = crate::storage::fsfreeze::thaw_filesystems(&stored);
         stored.clear();
 
         Ok(Response::new(ThawResponse { thawed_count }))
+    }
+
+    async fn freeze_snapshot(
+        &self,
+        request: Request<boxlite_shared::FreezeSnapshotRequest>,
+    ) -> Result<Response<boxlite_shared::FreezeSnapshotResponse>, Status> {
+        if !self.allow_clock_sync {
+            return Err(Status::permission_denied(
+                "snapshot freeze requires host vsock",
+            ));
+        }
+        let request = request.into_inner();
+        if request.operation_id.len() != 12
+            || !request
+                .operation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric())
+        {
+            return Err(Status::invalid_argument("invalid snapshot operation ID"));
+        }
+        let container = self
+            .containers
+            .lock()
+            .await
+            .get(&request.container_id)
+            .cloned()
+            .ok_or_else(|| Status::not_found("snapshot container not found"))?;
+        container
+            .lock()
+            .await
+            .ensure_snapshot_freeze_supported()
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let mount = self
+            .layout
+            .shared()
+            .container(&request.container_id)
+            .rootfs_dir();
+        let state = self.snapshot_freeze.clone();
+        let mut guard = state.clone().lock_owned().await;
+        if guard.is_some() || !self.frozen_mounts.lock().await.is_empty() {
+            return Err(Status::failed_precondition("a filesystem freeze is active"));
+        }
+        // The worker owns the freeze even if the caller disconnects while FIFREEZE runs.
+        let expires = Instant::now() + SNAPSHOT_FREEZE_TIME;
+        tokio::spawn(async move {
+            let root = tokio::task::spawn_blocking(move || fsfreeze::freeze_snapshot(&mount))
+                .await
+                .map_err(|error| Status::internal(error.to_string()))?
+                .map_err(|error| Status::failed_precondition(error.to_string()))?;
+            let operation = request.operation_id;
+            *guard = Some(SnapshotFreeze {
+                operation: operation.clone(),
+                expires,
+                root,
+            });
+            tokio::spawn(expire_snapshot_freeze(state, operation, expires));
+            if Instant::now() >= expires {
+                return Err(Status::deadline_exceeded(
+                    "snapshot freeze expired during setup",
+                ));
+            }
+            Ok(Response::new(boxlite_shared::FreezeSnapshotResponse {}))
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+    }
+
+    async fn thaw_snapshot(
+        &self,
+        request: Request<boxlite_shared::ThawSnapshotRequest>,
+    ) -> Result<Response<boxlite_shared::ThawSnapshotResponse>, Status> {
+        if !self.allow_clock_sync {
+            return Err(Status::permission_denied(
+                "snapshot thaw requires host vsock",
+            ));
+        }
+        let operation = request.into_inner().operation_id;
+        let mut state = self.snapshot_freeze.lock().await;
+        let freeze = state
+            .as_ref()
+            .filter(|freeze| freeze.operation == operation)
+            .ok_or_else(|| Status::failed_precondition("snapshot freeze is absent or expired"))?;
+        let expired = Instant::now() >= freeze.expires;
+        fsfreeze::thaw_snapshot(&freeze.root)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        *state = None;
+        if expired {
+            return Err(Status::deadline_exceeded("snapshot freeze expired"));
+        }
+        Ok(Response::new(boxlite_shared::ThawSnapshotResponse {}))
     }
 
     /// Correct CLOCK_REALTIME from host-sampled UTC when drift exceeds 100ms.
