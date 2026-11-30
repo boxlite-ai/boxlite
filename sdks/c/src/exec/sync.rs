@@ -38,7 +38,7 @@ fn alloc_bytes_with_nul(bytes: &[u8]) -> (*mut c_char, usize) {
     buf.extend_from_slice(bytes);
     buf.push(0);
     let boxed = buf.into_boxed_slice();
-    (Box::into_raw(boxed) as *mut c_char, len)
+    (Box::into_raw(boxed).cast::<c_char>(), len)
 }
 
 unsafe fn free_bytes_with_nul(ptr: *mut c_char, len: usize) {
@@ -46,7 +46,7 @@ unsafe fn free_bytes_with_nul(ptr: *mut c_char, len: usize) {
         #[cfg(test)]
         crate::FREE_STR_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         unsafe {
-            let slice_ptr = ptr::slice_from_raw_parts_mut(ptr as *mut u8, len + 1);
+            let slice_ptr = ptr::slice_from_raw_parts_mut(ptr.cast::<u8>(), len + 1);
             drop(Box::from_raw(slice_ptr));
         }
     }
@@ -227,9 +227,9 @@ mod tests {
         assert!(!c_res.error_message.is_null());
 
         unsafe {
-            let stdout_slice = std::slice::from_raw_parts(c_res.stdout_text as *const u8, 6);
+            let stdout_slice = std::slice::from_raw_parts(c_res.stdout_text.cast::<u8>(), 6);
             assert_eq!(stdout_slice, b"ab\0cd\0");
-            let stderr_slice = std::slice::from_raw_parts(c_res.stderr_text as *const u8, 1);
+            let stderr_slice = std::slice::from_raw_parts(c_res.stderr_text.cast::<u8>(), 1);
             assert_eq!(stderr_slice, b"\0");
             let err_cstr = CStr::from_ptr(c_res.error_message)
                 .to_str()

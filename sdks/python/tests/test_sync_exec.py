@@ -17,7 +17,6 @@ NATIVE_MODULE_ABSENT = importlib.util.find_spec("boxlite.boxlite") is None
 
 if not NATIVE_MODULE_ABSENT:
     import boxlite
-    from boxlite import SyncExecResult
 
 requires_native = pytest.mark.skipif(
     NATIVE_MODULE_ABSENT, reason="native extension module not built"
@@ -202,9 +201,9 @@ class TestWrapperForwardingAndGuards:
 @requires_native
 class TestSyncExecResultType:
     def test_constructor_defaults_and_equality(self):
-        a = SyncExecResult(0, "out", "err")
-        b = SyncExecResult(0, "out", "err", False, False, None)
-        c = SyncExecResult(
+        a = boxlite.SyncExecResult(0, "out", "err")
+        b = boxlite.SyncExecResult(0, "out", "err", False, False, None)
+        c = boxlite.SyncExecResult(
             1,
             "out",
             "err",
@@ -258,7 +257,7 @@ class TestSyncExecOverRest:
             max_output_bytes=2048,
         )
 
-        assert res == SyncExecResult(0, "hello\n", "", False, False, None)
+        assert res == boxlite.SyncExecResult(0, "hello\n", "", False, False, None)
         post_bodies = [
             json.loads(body)
             for method, path, body in requests
