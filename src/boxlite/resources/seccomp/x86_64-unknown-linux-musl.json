@@ -544,7 +544,7 @@
       },
       {
         "syscall": "readlinkat",
-        "comment": "libkrun: modern readlink (glibc uses readlinkat). virtio-fs snapshots also read it at steady state to locate a node below its export."
+        "comment": "libkrun: modern readlink (glibc uses readlinkat)"
       },
       {
         "syscall": "unlinkat",
