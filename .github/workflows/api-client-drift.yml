@@ -28,6 +28,7 @@ on:
       - 'make/build.mk'
       - '.github/actions/setup-boxlite-runner/**'
       - '.github/actions/setup-go/**'
+      - '.github/actions/setup-rust/**'
       - '.github/workflows/api-client-drift.yml'
       - '!**/*.md'
 
@@ -66,6 +67,10 @@ jobs:
           node-version: '22'
       - uses: ./.github/actions/setup-go
         with:
+          cache: 'false'
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: rustfmt
           cache: 'false'
 
       # corepack must be enabled before setup-node's yarn cache probe runs
