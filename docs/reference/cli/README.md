@@ -14,6 +14,7 @@ For a quick start, see [`src/cli/README.md`](../../../src/cli/README.md).
 - [Environment Variables](#environment-variables)
 - [Connecting to the cloud](#connecting-to-the-cloud)
 - [Commands](#commands)
+  - [`boxlite app`](#boxlite-app)
   - [`boxlite context`](#boxlite-context)
   - [`boxlite auth login`](#boxlite-auth-login)
   - [`boxlite auth logout`](#boxlite-auth-logout)
@@ -217,6 +218,29 @@ and [`boxlite auth whoami`](#boxlite-auth-whoami) for the full command surface.
 ---
 
 ## Commands
+
+### `boxlite app`
+
+`boxlite [--context NAME] app [--app NAME] [--env ENV] COMMAND` runs the Cloud
+Apps CLI bundled with BoxLite. Node.js 20.18.1 or newer must be on PATH.
+Place platform selectors before `app`. Use `boxlite app --help` for commands
+and `boxlite app docs reference` for the complete offline reference.
+
+| Task | Example |
+|------|---------|
+| Sign in to the platform in CI | `printf '%s\n' "$KEY" \| boxlite auth login --api-key-stdin` |
+| Discover Apps in this organization | `boxlite app list --json` |
+| Link an existing App to the working directory | `boxlite app init --app shop --env staging` |
+| Validate, preview changes and publish | `boxlite app check`, `boxlite app plan`, `boxlite app deploy -m "First release"` |
+| Forward a local Postgres port | `boxlite app db proxy --env staging` |
+| Inspect the hosted site's sign-in configuration | `boxlite app auth status` |
+
+Organization keys carry `read:apps`, `write:apps` and `delete:apps` permissions.
+`--app` and `.boxlite/link.json` select the resource. The API enforces the
+caller's permissions. Existing organization-key scripts can use `boxlite app
+login --stdin`, `boxlite app whoami --json` and `boxlite app logout` with the
+same App credential store as `boxlite-app`. Follow the login method's matching
+logout command. See the [full App command reference](../../../apps/cloud-app-cli/docs/cli-reference.md).
 
 ### `boxlite context`
 

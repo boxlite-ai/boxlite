@@ -37,6 +37,26 @@ Other commands use `--agent ID` and `--turn TURN` to select existing work.
 See the [agent CLI reference](../../docs/reference/cli/README.md#boxlite-agent)
 for commands, grouped options and error behavior.
 
+## Hosted Apps
+
+`boxlite app` deploys a project and operates its hosted environments. The
+executable includes the App commands. They require Node.js 20.18.1 or newer
+on PATH.
+
+```sh
+boxlite auth login
+boxlite app list
+boxlite app init --app shop --env staging
+boxlite app check
+boxlite app deploy -m "Publish storefront"
+boxlite app logs --follow
+```
+
+In CI, pass an organization key to `boxlite auth login --api-key-stdin` on
+stdin. Use `boxlite --context NAME app …` to select a platform login.
+`boxlite app auth` manages sign-in providers and visitors of the hosted site.
+See the [App command reference](../../apps/cloud-app-cli/docs/cli-reference.md).
+
 ## GitHub CI connect (in development)
 
 `boxlite --context dev ci connect GITHUB_ACCOUNT` binds a GitHub App installation
@@ -808,6 +828,8 @@ boxlite info --format json
 ```
 
 ## Shell completion
+
+Shell completion offers `app` at the top level. Run `boxlite app --help` to list its subcommands.
 
 Generate completion scripts for your shell:
 

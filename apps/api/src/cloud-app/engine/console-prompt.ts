@@ -1,30 +1,32 @@
 /** The App handoff prompt with its organization API URL and project selection. */
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { Ctx } from './ctx'
+import type { Config } from './config'
+
+type PromptContext = { config: Pick<Config, 'promptTemplatePath' | 'agentMdPath' | 'managementUrl' | 'artifactUrl'> }
 
 const FALLBACK_TEMPLATE = `You are building an app on BoxLite Cloud. First read {{AGENT_URL}} and follow it exactly.
 
-BOXLITE_API_URL={{API_URL}}
-BOXLITE_CLI_URL={{CLI_URL}}
+export BOXLITE_API_URL={{API_URL}}
 App: {{APP}}
 Environment: {{ENV}}
 
-Use an organization API key from Dashboard > API Keys with boxlite-app login.
-Then run boxlite-app init --app {{APP}} --env {{ENV}} in the project directory.
+Sign in with boxlite auth login --url {{SERVER_URL}} using an account or organization key with Apps permissions.
+Then run boxlite app init --app {{APP}} --env {{ENV}} in the project directory.
 
 What I want: {{REQUEST}}
 `
 
-function promptTemplate(ctx: Pick<Ctx, 'config'>): string {
+function promptTemplate(ctx: PromptContext): string {
   const path = ctx.config.promptTemplatePath ?? join(dirname(ctx.config.agentMdPath), 'prompt-template.md')
   return existsSync(path) ? readFileSync(path, 'utf8') : FALLBACK_TEMPLATE
 }
 
-export function handoffPrompt(ctx: Pick<Ctx, 'config'>, app: string, env = 'main'): string {
+export function handoffPrompt(ctx: PromptContext, app: string, env = 'main'): string {
   return (
     promptTemplate(ctx)
       .replaceAll('{{API_URL}}', ctx.config.managementUrl)
+      .replaceAll('{{SERVER_URL}}', new URL('..', ctx.config.managementUrl).href.replace(/\/$/, ''))
       .replaceAll('{{AGENT_URL}}', ctx.config.artifactUrl + '/agent.md')
       .replaceAll('{{CLI_URL}}', ctx.config.artifactUrl + '/boxlite-app.tgz')
       .replaceAll('{{APP}}', app)

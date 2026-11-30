@@ -377,6 +377,7 @@ describeDatabase('Cloud App management routes with PostgreSQL', () => {
     expect(value.app).not.toHaveProperty('key')
     expect(value.app.handoffPrompt).toBe(value.prompt)
     expect(value.prompt).toContain(`https://api.example.test/api/v1/${orgA}`)
+    expect(value.prompt).toContain('boxlite auth login --url https://api.example.test/api')
     const list = await request('/v1/apps')
     expect(list.status).toBe(200)
     expect(await list.json()).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'route-app' })]))
@@ -388,7 +389,7 @@ describeDatabase('Cloud App management routes with PostgreSQL', () => {
     const handoff = await request('/v1/apps/route-app/handoff?env=staging')
     expect(handoff.status).toBe(200)
     expect(await handoff.json()).toEqual({
-      prompt: expect.stringContaining('boxlite-app init --app route-app --env staging'),
+      prompt: expect.stringContaining('boxlite app init --app route-app --env staging'),
     })
     const removedKeyRoute = await request('/v1/apps/route-app/key/issue', 'POST')
     expect(removedKeyRoute.status).toBe(404)

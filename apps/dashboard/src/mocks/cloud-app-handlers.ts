@@ -39,7 +39,7 @@ function draftApp(name: string): AppDetail {
     metrics: null,
     preview: null,
     previewAttempt: null,
-    handoffPrompt: `Build ${name} with BoxLite Apps. Sign in to boxlite-app with an organization API key, then run boxlite-app init --app ${name}.`,
+    handoffPrompt: `Build ${name} with BoxLite Apps. Sign in with boxlite auth login using an organization API key, then run boxlite app init --app ${name}.`,
     accessSource: 'manifest',
     specVersion: null,
     auth: {

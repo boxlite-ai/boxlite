@@ -298,6 +298,11 @@ const VOLUME_SCOPES: &[CommandScope] = &[
 ];
 const COMMAND_SCOPES: &[CommandScope] = &[
     CommandScope {
+        name: "app",
+        globals: VOLUME_GLOBALS,
+        children: &[],
+    },
+    CommandScope {
         name: "ci",
         globals: VOLUME_GLOBALS,
         children: &[CommandScope {
@@ -539,7 +544,32 @@ fn apply_command_scopes(
 /// Parse through [`command`] so the runtime parser and rendered help use the
 /// same command-capability policy.
 pub fn parse() -> Cli {
-    try_parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+    let argv: Vec<_> = std::env::args_os().collect();
+    // Clap owns the platform tree. The bundled App parser owns leaf help.
+    if let Some(i) = argv
+        .windows(2)
+        .position(|w| w[0] == "help" && w[1] == "app")
+    {
+        let prefix = argv[..i].iter().cloned().chain([OsString::from("app")]);
+        if let Ok(mut cli) = try_parse_from(prefix)
+            && let Commands::App { args } = &mut cli.command
+            && args.is_empty()
+        {
+            args.extend_from_slice(&argv[i + 2..]);
+            args.push("--help".into());
+            return cli;
+        }
+    }
+    let mut cli = try_parse_from(&argv).unwrap_or_else(|error| error.exit());
+    if let Commands::App { args } = &mut cli.command {
+        // Clap consumes an option terminator immediately before a trailing
+        // positional. Forward it so Commander can recognize literal operands.
+        let start = argv.len() - args.len();
+        if start > 0 && argv[start - 1] == "--" {
+            args.insert(0, "--".into());
+        }
+    }
+    cli
 }
 
 pub(crate) fn try_parse_from<I, T>(args: I) -> Result<Cli, clap::Error>
@@ -764,6 +794,16 @@ fn normalize_empty_urls(cli: &mut Cli) {
 #[derive(Subcommand, Debug)]
 #[non_exhaustive]
 pub enum Commands {
+    /// Deploy and operate hosted Apps. Use `boxlite app --help` for commands.
+    #[command(disable_help_flag = true)]
+    App {
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARG"
+        )]
+        args: Vec<OsString>,
+    },
     /// Connect GitHub Actions to BoxLite.
     Ci(crate::commands::ci::CiArgs),
     /// Manage the current local or remote target.
