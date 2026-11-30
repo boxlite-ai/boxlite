@@ -777,7 +777,7 @@ Rollback must retain the public replay reader and fences, or stop affected
 writes; returning to a version that ignores valid keys can duplicate effects.
 
 <details>
-<summary><b>Box lifecycle</b> · 7 routes</summary>
+<summary><b>Box lifecycle</b> · 8 routes</summary>
 
 | Method   | Path                                     | What it does                                |
 | -------- | ---------------------------------------- | ------------------------------------------- |
@@ -785,6 +785,7 @@ writes; returning to a version that ignores valid keys can duplicate effects.
 | `GET`    | `/v1[/{prefix}]/boxes`               | Lists boxes in the organization.            |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}`       | Gets a box by ID or name.                   |
 | `HEAD`   | `/v1[/{prefix}]/boxes/{boxId}`       | Checks whether a box exists.                |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/usage` | Gets one box's [usage](#box-usage) by ID.   |
 | `DELETE` | `/v1[/{prefix}]/boxes/{boxId}`       | Destroys a box.                             |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/start` | Starts a box and waits until it is running. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/stop`  | Stops a box.                                |
@@ -1033,6 +1034,38 @@ resolve `/dashboard/user/invitations` against `DASHBOARD_URL` and accept after
 sign-in. See [invitation link lifetime](../../../../apps/infra/docs/configuration.md#invitation-link-lifetime).
 
 </details>
+
+### Box usage
+
+[`BoxUsageService`](../../../../apps/api/src/usage/services/box-usage.service.ts) reads one box's
+usage from `box_usage_periods_archive`, the same periods the usage export sends for billing.
+
+1. It reads the archived periods of the box in the caller's organization, ordered by `endAt`.
+2. With none, it reads the box row by ID and organization: a row answers an empty list, no row
+   answers 404. Archived periods outlive the row, so a deleted box stays readable.
+3. Each period becomes one line per resource with a quantity above zero. `quantity` is the
+   allocation times the period's seconds, as exact decimal text. Allocations use the export's
+   encoding, so memory is rounded to 0.01 GiB before it is multiplied.
+
+| `item` | `unit` |
+| --- | --- |
+| `cpu` | `vcpu_second` |
+| `gpu` | `gpu_second` |
+| `memory` | `gib_second` |
+| `disk` | `gib_second` |
+
+Example: a box with 1 vCPU and 0.5 GiB memory archives a period from 10:00:00 to 10:00:15. The read
+returns a `cpu` line of `"15"` and a `memory` line of `"7.5"`, both from 10:00:00 to 10:00:15.
+
+- A running period is not listed. The roll-over closes a running period after a day, so a box that
+  runs without stopping can show no line for up to a day.
+- A closed period is listed once the archive job moves it, within about a minute.
+- A period the export refuses as malformed is skipped with a warning; it is never billed either.
+- The route uses its own `box-usage` throttle, not the `authenticated` one. Set
+  `RATE_LIMIT_BOX_USAGE_TTL` (seconds) and `RATE_LIMIT_BOX_USAGE_LIMIT`; with either unset it is
+  unlimited. A limited response carries `Retry-After`.
+- The index `("boxId", "organizationId", "endAt")` on the archive keeps the read off a scan of the
+  organization's history.
 
 ### Runner CPU incidents
 

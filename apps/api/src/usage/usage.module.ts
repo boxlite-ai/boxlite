@@ -21,12 +21,14 @@ import { BoxLookupCacheInvalidationService } from '../box/services/box-lookup-ca
 import { Box } from '../box/entities/box.entity'
 import { Runner } from '../box/entities/runner.entity'
 import { UsageConcurrencyService } from './services/usage-concurrency.service'
+import { BoxUsageService } from './services/box-usage.service'
 
 @Module({
   imports: [TypeOrmModule.forFeature([BoxUsagePeriod, Box, Runner, BoxUsagePeriodArchive, BoxUsageExportOutbox])],
   providers: [
     UsageService,
     UsageConcurrencyService,
+    BoxUsageService,
     UsageExportOutboxService,
     UsageExportPublisherService,
     UsageAllocationSnapshotService,
@@ -42,6 +44,6 @@ import { UsageConcurrencyService } from './services/usage-concurrency.service'
       ) => new BoxRepository(dataSource, eventEmitter, boxLookupCacheInvalidationService),
     },
   ],
-  exports: [UsageService, UsageConcurrencyService],
+  exports: [UsageService, UsageConcurrencyService, BoxUsageService],
 })
 export class UsageModule {}

@@ -12,6 +12,7 @@ import { parse } from 'yaml'
 import { AllExceptionsFilter } from '../filters/all-exceptions.filter'
 import { ImageCatalogService } from '../image/services/image-catalog.service'
 import { RegistriesService } from '../registry/services/registries.service'
+import { BoxUsageService } from '../usage/services/box-usage.service'
 import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
 import { BoxliteConfigController } from './boxlite-config.controller'
 import { BoxliteDomainController } from './boxlite-domain.controller'
@@ -78,6 +79,28 @@ describe('Box API checkpoint schemas', () => {
     const page = JSON.parse(JSON.stringify(await controller.list(auth)))
     expect(validator('CheckpointList')(page)).toBe(true)
     expect(validator('ServerConfig')(new BoxliteConfigController().getConfig())).toBe(true)
+  })
+})
+
+describe('Box API usage schema', () => {
+  it('validates actual usage responses, with and without lines', async () => {
+    const period = {
+      startAt: new Date('2026-11-25T10:00:00.000Z'),
+      endAt: new Date('2026-11-25T10:00:15.000Z'),
+      cpu: 1,
+      gpu: 0,
+      mem: 0.5,
+      disk: 10,
+    }
+    const read = (periods: unknown[]) => {
+      const query = jest.fn().mockResolvedValueOnce(periods).mockResolvedValueOnce([{}])
+      return new BoxUsageService({ query } as never).getUsage('aB3cD4eF5gH6', 'org-1')
+    }
+    const usage = await read([period])
+    expect(usage.lines).toHaveLength(3)
+    expect(validator('BoxUsage')(usage)).toBe(true)
+    expect(validator('BoxUsage')(await read([]))).toBe(true)
+    expect(validator('BoxUsage')({ ...usage, lines: [{ ...usage.lines[0], quantity: 15 }] })).toBe(false)
   })
 })
 

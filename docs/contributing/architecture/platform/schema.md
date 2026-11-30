@@ -1129,8 +1129,9 @@ periods, so the live table stays small. `endAt` is `NOT NULL` here.
 | `cpu` / `gpu` / `mem` / `disk` | `double precision`  |               |
 | `region`                       | `character varying` |               |
 
-**Index:** `(organizationId, endAt) INCLUDE (boxId, startAt)` for
-compute-bearing periods.
+**Indexes:** `(organizationId, endAt) INCLUDE (boxId, startAt)` for
+compute-bearing periods; `(boxId, organizationId, endAt)`, which the
+[box usage](api.md#box-usage) read uses.
 
 ### `box_usage_export_outbox`
 

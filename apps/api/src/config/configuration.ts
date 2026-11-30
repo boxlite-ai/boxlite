@@ -904,6 +904,10 @@ const configuration = {
         ? parseInt(process.env.RATE_LIMIT_BOX_LIFECYCLE_LIMIT, 10)
         : undefined,
     },
+    boxUsage: {
+      ttl: process.env.RATE_LIMIT_BOX_USAGE_TTL ? parseInt(process.env.RATE_LIMIT_BOX_USAGE_TTL, 10) : undefined,
+      limit: process.env.RATE_LIMIT_BOX_USAGE_LIMIT ? parseInt(process.env.RATE_LIMIT_BOX_USAGE_LIMIT, 10) : undefined,
+    },
   },
   log: {
     console: {
