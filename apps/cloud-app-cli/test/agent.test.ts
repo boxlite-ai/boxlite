@@ -521,3 +521,26 @@ test('app domains add prints the DNS records the user adds; verify says when the
   assert.match(v.stdout, /shop\.acme\.com verified: it serves main/)
   assert.match(v.stdout, /CNAME does not point at domains\.proxy\.test yet/)
 })
+
+test('whoami and doctor check the App engine version for both installation methods', async () => {
+  for (const mode of ['unified', 'standalone'] as const) {
+    const { agent, pool } = mockApi()
+    organizationIdentity(pool, 2)
+    orgCliVersion(pool, 2)
+    const opts = { mode, cwd: await project(root, {}), env: ORG_ENV, dispatcher: agent }
+    const result = await cli(['whoami', '--json'], opts)
+    assert.equal(result.code, 0, result.stderr)
+    const { cli: version } = JSON.parse(result.stdout)
+    assert.equal(version.latest_version, CLI_RELEASE.version)
+    assert.equal(version.update_available, true)
+    assert.equal(version.update_command, mode === 'standalone' ? `npm install -g ${CLI_RELEASE.url}` : null)
+    const health = await cli(['doctor', '--json'], opts)
+    assert.equal(health.code, 0, health.stderr)
+    const report = JSON.parse(health.stdout)
+    const update = report.problems.find((p: { id: string }) => p.id === 'cli_version')
+    assert.equal(report.cli.latest_version, CLI_RELEASE.version)
+    if (mode === 'unified') assert.deepEqual(report.cli, version)
+    assert.match(update.fix, mode === 'unified' ? /upgrade BoxLite/ : /npm install -g/)
+    agent.assertNoPendingInterceptors()
+  }
+})

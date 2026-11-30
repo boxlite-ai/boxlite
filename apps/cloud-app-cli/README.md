@@ -14,6 +14,18 @@ the selected App and environment, so the next plan or deploy uses the pulled spe
 Plans, applies and deployments track the selected environment’s spec version. Switching
 environments with `--env` preserves the linked environment’s version.
 
+## Platform sessions
+
+Use `boxlite --context team app whoami` to check the organization and selected App.
+An OIDC login refreshes through the platform credential store. To use another
+organization you belong to, pass `--path-prefix <organization-id>` before `app`.
+In a linked directory, the selected server and organization must match the project.
+`boxlite app curl` exchanges an OIDC session for an environment-specific access cookie.
+
+`whoami` and `doctor` report the published App engine version. Upgrade the native
+CLI through your original BoxLite installation method. Standalone `boxlite-app`
+prints the npm command for the published package.
+
 ## Operating one App
 
 Select the App once with `--app` or a project link. Environment commands use

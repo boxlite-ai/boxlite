@@ -184,6 +184,7 @@ export interface LogLine {
 export interface ApiOptions {
   baseUrl: string
   key: string
+  oidc?: boolean
   app?: string
   env?: string
   dispatcher?: Dispatcher
@@ -248,6 +249,7 @@ const STATUS_CODES: Record<number, string> = {
 export class Api {
   readonly baseUrl: string
   private readonly key: string
+  private readonly oidc: boolean
   private readonly appName: string | undefined
   private readonly envName: string | undefined
   private readonly dispatcher: Dispatcher | undefined
@@ -255,6 +257,7 @@ export class Api {
   constructor(opts: ApiOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, '')
     this.key = opts.key
+    this.oidc = opts.oidc === true
     this.appName = opts.app
     this.envName = opts.env
     this.dispatcher = opts.dispatcher
@@ -262,7 +265,14 @@ export class Api {
 
   /** Same credentials, scoped to another App or environment. */
   scoped(app: string, env?: string): Api {
-    return new Api({ baseUrl: this.baseUrl, key: this.key, app, env: env ?? this.envName, dispatcher: this.dispatcher })
+    return new Api({
+      baseUrl: this.baseUrl,
+      key: this.key,
+      oidc: this.oidc,
+      app,
+      env: env ?? this.envName,
+      dispatcher: this.dispatcher,
+    })
   }
 
   private get app(): string {
@@ -468,14 +478,21 @@ export class Api {
     url.pathname = match[1]!
     const api = new Api({ baseUrl: url.href, key: this.key, dispatcher: this.dispatcher })
     const me = await api.json<{ sub: string; path_prefix: string | null }>('GET', '/me')
-    if (!me?.sub || me.path_prefix !== match[2]) {
+    const organization = decodeURIComponent(match[2]!)
+    if (!me?.sub || (!this.oidc && me.path_prefix !== organization)) {
       throw new MicrocloudError(
         'forbidden',
         'the credential belongs to a different organization than BOXLITE_API_URL',
-        'use the organization API key that matches the URL, then run `boxlite-app login`',
+        'use the organization API key that matches the selected URL',
       )
     }
-    return { organization_id: me.path_prefix, actor: me.sub, key_last4: this.key.slice(-4) }
+    if (this.oidc && me.path_prefix !== organization) {
+      // /me reports an OIDC user's default membership. Validate an explicitly selected organization.
+      url.pathname = url.pathname.replace(/\/v1$/, '')
+      const platform = new Api({ baseUrl: url.href, key: this.key, dispatcher: this.dispatcher })
+      await platform.json('GET', `/organizations/${encodeURIComponent(organization)}`)
+    }
+    return { organization_id: organization, actor: me.sub, key_last4: this.oidc ? null : this.key.slice(-4) }
   }
 
   /** A missing CLI artifact answers 404, which callers treat as an unknown version. */
@@ -914,7 +931,7 @@ export interface TestSession {
 export interface OrganizationIdentity {
   organization_id: string
   actor: string
-  key_last4: string
+  key_last4: string | null
 }
 
 export interface CliVersion {

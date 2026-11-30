@@ -166,12 +166,12 @@ Usage: `boxlite app logout [options]`
 
 ### `boxlite app whoami`
 
-the organization, selected App and environment, and whether a newer CLI exists
+the organization, selected App and environment, and CLI version
 
 Usage: `boxlite app whoami`
 
 - Network: talks to the control plane
-- `--json`: `{ organization_id, app: string | null, env, actor, key: { last4 }, scope, control_plane, api_url, environments: { name, status, url }[], sign_in_providers, linked: { link_file, app }, cli: { version, latest_version, update_available, update_command } }`
+- `--json`: `{ organization_id, app: string | null, env, actor, key: { last4 } | null (OIDC session), scope, control_plane, api_url, environments: { name, status, url }[], sign_in_providers, linked: { link_file, app }, cli: { version, latest_version, update_available, update_command } }`
 - Exit codes: 0, 1, 2, 3, 5, 6
 
 ### `boxlite app doctor`
@@ -181,7 +181,7 @@ run every local and online check and list the problems, worst first, each with a
 Usage: `boxlite app doctor`
 
 - Network: talks to the control plane
-- `--json`: `{ ok: boolean (no error-severity problems), app, env, cli: { version, latest_version }, problems: { id, severity: "error"|"warn"|"info", title, fix, detail?, evidence? }[], checks: { id, status: "ok"|"problem"|"skipped", detail }[] }`
+- `--json`: `{ ok: boolean (no error-severity problems), app, env, cli: { version, latest_version, update_available?, update_command? }, problems: { id, severity: "error"|"warn"|"info", title, fix, detail?, evidence? }[], checks: { id, status: "ok"|"problem"|"skipped", detail }[] }`
 - Exit codes: 0, 1
 
 ```sh

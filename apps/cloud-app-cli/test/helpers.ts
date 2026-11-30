@@ -19,7 +19,7 @@ export interface CliResult {
   lines: string[]
 }
 
-export interface RunOpts extends Pick<RunOptions, 'mode' | 'prefix'> {
+export interface RunOpts extends Pick<RunOptions, 'mode' | 'platform' | 'prefix'> {
   cwd: string
   env?: NodeJS.ProcessEnv
   dispatcher?: Dispatcher
@@ -45,6 +45,7 @@ export async function cli(argv: string[], opts: RunOpts): Promise<CliResult> {
   const code = await run(argv, {
     mode: opts.mode,
     prefix: opts.prefix,
+    platform: opts.platform,
     cwd: opts.cwd,
     env,
     io: { stdout, stderr, stdin, isTTY: opts.isTTY ?? false },

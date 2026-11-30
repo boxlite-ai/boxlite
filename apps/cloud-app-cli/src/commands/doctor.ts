@@ -13,7 +13,7 @@ import type { Ctx } from '../context.js'
 import { describe } from '../meta.js'
 import { VERSION } from '../version.js'
 import { diffMigrations } from './db.js'
-import { whoamiData, type WhoAmIResult } from './whoami.js'
+import { UPGRADE_BOXLITE, whoamiData, type WhoAmIResult } from './whoami.js'
 
 export interface Check {
   id: string
@@ -25,7 +25,7 @@ export interface DoctorReport {
   ok: boolean
   app: string | null
   env: string
-  cli: { version: string; latest_version: string | null }
+  cli: { version: string; latest_version: string | null; update_available?: boolean; update_command?: null }
   /** Worst first; each has a fix. */
   problems: Finding[]
   checks: Check[]
@@ -54,20 +54,42 @@ class Report {
 const describeError = (e: unknown): string =>
   e instanceof MicrocloudError ? `${e.code}: ${e.message}` : (e as Error).message
 
-/** link.json, boxlite.toml, lockfile and secret files: everything that needs no network. */
-async function localChecks(ctx: Ctx, r: Report): Promise<Awaited<ReturnType<typeof checkProject>> | null> {
-  if (!ctx.apiKey)
+function connectionReady(ctx: Ctx, r: Report): boolean {
+  let key: string | undefined
+  let url: string | undefined
+  try {
+    key = ctx.apiKey
+    url = ctx.apiUrl
+  } catch (e) {
+    r.problem('key', {
+      severity: 'error',
+      title: describeError(e),
+      fix: e instanceof MicrocloudError && e.next ? e.next : 'check the selected platform context',
+    })
+    return false
+  }
+  if (!key)
     r.problem('api_key', {
       severity: 'error',
       title: 'no API key for this organization',
-      fix: 'save your organization API key with `BOXLITE_API_URL=<url> BOXLITE_API_KEY=<key> boxlite-app login`',
+      fix:
+        ctx.mode === 'unified'
+          ? 'run `boxlite auth login` for this platform context'
+          : ctx.hint(
+              'save your organization API key with `BOXLITE_API_URL=<url> BOXLITE_API_KEY=<key> boxlite-app login`',
+            ),
     })
-  if (!ctx.apiUrl)
+  if (!url)
     r.problem('api_url', {
       severity: 'error',
       title: 'BOXLITE_API_URL is not set and .boxlite/link.json has no api_url',
       fix: 'export BOXLITE_API_URL=https://<control plane> from the App prompt',
     })
+  return !!key && !!url
+}
+
+/** link.json, boxlite.toml, lockfile and secret files: everything that needs no network. */
+async function localChecks(ctx: Ctx, r: Report): Promise<Awaited<ReturnType<typeof checkProject>> | null> {
   if (ctx.link) {
     if (
       ctx.env.BOXLITE_API_URL &&
@@ -199,23 +221,36 @@ async function reachability(api: Api, c: AgentContext, r: Report): Promise<void>
 /** Runs every local and online check; never throws for a failed check, only reports it. */
 export async function runDoctor(ctx: Ctx): Promise<DoctorReport> {
   const r = new Report(ctx.hint)
+  const ready = connectionReady(ctx, r)
   const checked = await localChecks(ctx, r)
   let who: WhoAmIResult | null = null
   let latest: string | null = null
 
-  if (ctx.apiKey && ctx.apiUrl) {
+  if (ready) {
     try {
       who = await whoamiData(ctx)
       latest = who.cli.latest_version
-      r.ok('key', `key …${who.key.last4} belongs to organization ${who.organization_id}`)
+      r.ok(
+        'key',
+        who.key
+          ? `key …${who.key.last4} belongs to organization ${who.organization_id}`
+          : `${who.actor} has access to organization ${who.organization_id}`,
+      )
     } catch (e) {
       const code = e instanceof MicrocloudError ? e.code : 'internal'
       r.problem('key', {
         severity: 'error',
-        title: code === 'unauthenticated' ? 'the control plane does not accept BOXLITE_API_KEY' : describeError(e),
+        title:
+          code === 'unauthenticated' && ctx.mode === 'standalone'
+            ? 'the control plane does not accept BOXLITE_API_KEY'
+            : describeError(e),
         fix:
           code === 'unauthenticated'
-            ? 'save a working organization API key with `BOXLITE_API_URL=<url> BOXLITE_API_KEY=<key> boxlite-app login`'
+            ? ctx.mode === 'unified'
+              ? 'run `boxlite auth login` for this platform context'
+              : ctx.hint(
+                  'save a working organization API key with `BOXLITE_API_URL=<url> BOXLITE_API_KEY=<key> boxlite-app login`',
+                )
             : (e instanceof MicrocloudError && e.next) || 'check BOXLITE_API_URL',
       })
     }
@@ -226,7 +261,7 @@ export async function runDoctor(ctx: Ctx): Promise<DoctorReport> {
       r.problem('cli_version', {
         severity: 'warn',
         title: `CLI ${VERSION} is older than ${who.cli.latest_version}`,
-        fix: `\`${who.cli.update_command}\``,
+        fix: who.cli.update_command ? `\`${who.cli.update_command}\`` : UPGRADE_BOXLITE,
       })
     else r.ok('cli_version', `CLI ${VERSION}${latest ? ` (latest ${latest})` : ''}`)
   }
@@ -268,7 +303,8 @@ export async function runDoctor(ctx: Ctx): Promise<DoctorReport> {
       await reachability(api, c, r)
     }
   } else if (who) r.skip('online', 'no App is selected; pass --app <name> or link the project')
-  else if (ctx.apiKey && ctx.apiUrl) r.skip('online', 'online checks skipped: the control plane did not accept the key')
+  else if (ctx.mode === 'unified') r.skip('online', 'online checks require a working platform connection')
+  else if (ready) r.skip('online', 'online checks skipped: the control plane did not accept the key')
   else r.skip('online', 'online checks skipped: BOXLITE_API_KEY / BOXLITE_API_URL missing')
 
   const problems = rankFindings(r.problems)
@@ -276,7 +312,11 @@ export async function runDoctor(ctx: Ctx): Promise<DoctorReport> {
     ok: !problems.some((p) => p.severity === 'error'),
     app: who?.app ?? ctx.app ?? null,
     env: ctx.envName,
-    cli: { version: VERSION, latest_version: latest },
+    cli: {
+      version: VERSION,
+      latest_version: latest,
+      ...(ctx.mode === 'unified' && { update_available: who?.cli.update_available ?? false, update_command: null }),
+    },
     problems,
     checks: r.checks,
   }
@@ -311,7 +351,7 @@ export function registerDoctor(program: Command, make: MakeCtx): void {
       .description('run every local and online check and list the problems, worst first, each with a fix')
       .action(async (_o: unknown, cmd: Command) => doctor(await make(cmd))),
     {
-      json: '{ ok: boolean (no error-severity problems), app, env, cli: { version, latest_version }, problems: { id, severity: "error"|"warn"|"info", title, fix, detail?, evidence? }[], checks: { id, status: "ok"|"problem"|"skipped", detail }[] }',
+      json: '{ ok: boolean (no error-severity problems), app, env, cli: { version, latest_version, update_available?, update_command? }, problems: { id, severity: "error"|"warn"|"info", title, fix, detail?, evidence? }[], checks: { id, status: "ok"|"problem"|"skipped", detail }[] }',
       exits: [],
       online: true,
       examples: ['boxlite-app doctor', 'boxlite-app doctor --json | jq ".problems[0].fix"'],

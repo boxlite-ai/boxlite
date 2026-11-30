@@ -21,11 +21,30 @@ export interface Io {
 export interface RunOptions {
   mode?: CliMode
   prefix?: readonly string[]
+  platform?: PlatformConnection
   cwd: string
   env: NodeJS.ProcessEnv
   io: Io
   /** undici dispatcher; tests inject a MockAgent. */
   dispatcher?: Dispatcher
+}
+
+export type PlatformConnection =
+  | { base: string; organization: string | null; token: string | null; oidc: boolean }
+  | { error: string }
+
+/** Consume the native launcher's credential before project commands can inherit it. */
+export function takePlatformConnection(env: NodeJS.ProcessEnv): PlatformConnection | undefined {
+  const value = env.BOXLITE_APP_PLATFORM_CONNECTION
+  delete env.BOXLITE_APP_PLATFORM_CONNECTION
+  return value ? (JSON.parse(value) as PlatformConnection) : undefined
+}
+
+/** The hosted API serves both /v1 and /api/v1. Preserve other reverse-proxy prefixes. */
+function organizationTarget(value: string): string {
+  const url = new URL(value)
+  url.pathname = url.pathname.replace(/^\/api\/v1\//, '/v1/').replace(/\/+$/, '')
+  return url.href
 }
 
 export interface Link {
@@ -115,11 +134,13 @@ export class Ctx {
   /** The argv this command was invoked with (without node/script), for "rerun with" hints. */
   readonly argv: readonly string[]
   private apiInstance: Api | undefined
+  private readonly platform?: PlatformConnection
   private readonly requestedApp: string | undefined
 
   constructor(run: RunOptions, opts: GlobalOpts, link: Link | null, argv: readonly string[] = [], out?: Output) {
     this.prefix = run.prefix ?? []
     this.mode = run.mode ?? 'standalone'
+    this.platform = run.platform
     this.commandName = commandName(this.mode)
     this.hint = commandExamples(this.mode)
     this.cwd = run.cwd
@@ -135,12 +156,48 @@ export class Ctx {
     this.argv = argv
   }
 
-  /** BOXLITE_API_KEY, else the key saved for the organization. */
+  private get connection() {
+    if (this.platform && 'error' in this.platform)
+      throw new MicrocloudError(
+        'unauthenticated',
+        this.platform.error,
+        'run `boxlite auth login` for this platform context',
+      )
+    return this.platform
+  }
+
+  /** The bearer accepted by the management API for this invocation. */
   get apiKey(): string | undefined {
+    const connection = this.connection
+    if (connection) return connection.token ?? undefined
     return this.env.BOXLITE_API_KEY || savedKey(this.env, this.apiUrl)?.key
   }
 
+  get oidc(): boolean {
+    return this.connection?.oidc === true
+  }
+
   get apiUrl(): string | undefined {
+    const connection = this.connection
+    if (connection) {
+      const { base, organization } = connection
+      if (!organization || /[/\\]/.test(organization) || organization === '.' || organization === '..')
+        throw new MicrocloudError(
+          'missing_api_url',
+          'the platform context needs an organization',
+          'select one with `boxlite --path-prefix <organization-id> app …`',
+        )
+      const url = base.replace(/\/+$/, '') + '/v1/' + encodeURIComponent(organization)
+      for (const target of [this.env.BOXLITE_API_URL, this.link?.api_url]) {
+        if (target && organizationTarget(target) !== organizationTarget(url))
+          throw new MicrocloudError(
+            'invalid_link',
+            'the selected platform context and App target have different servers or organizations',
+            'use the matching platform context and project directory',
+          )
+      }
+      return url
+    }
     return this.env.BOXLITE_API_URL || this.link?.api_url || savedKey(this.env)?.api_url
   }
 
@@ -186,16 +243,29 @@ export class Ctx {
       throw new MicrocloudError(
         'missing_api_url',
         'no organization API URL is selected',
-        'set BOXLITE_API_URL to the organization URL from the App prompt, then `boxlite-app whoami`',
+        this.mode === 'unified'
+          ? 'run `boxlite auth login` to select a platform organization'
+          : 'set BOXLITE_API_URL to the organization URL from the App prompt, then `boxlite-app whoami`',
       )
     const key = this.apiKey
     if (!key)
       throw new MicrocloudError(
         'unauthenticated',
-        'no API key for this organization: BOXLITE_API_KEY is not set and none is saved',
-        'save your organization API key with `BOXLITE_API_URL=<url> BOXLITE_API_KEY=<key> boxlite-app login`',
+        this.mode === 'unified'
+          ? 'no platform credential for this organization'
+          : 'no API key for this organization: BOXLITE_API_KEY is not set and none is saved',
+        this.mode === 'unified'
+          ? 'run `boxlite auth login` for this platform context'
+          : 'save your organization API key with `BOXLITE_API_URL=<url> BOXLITE_API_KEY=<key> boxlite-app login`',
       )
-    this.apiInstance = new Api({ baseUrl: url, key, app: this.app, env: this.envName, dispatcher: this.dispatcher })
+    this.apiInstance = new Api({
+      baseUrl: url,
+      key,
+      oidc: this.oidc,
+      app: this.app,
+      env: this.envName,
+      dispatcher: this.dispatcher,
+    })
     return this.apiInstance
   }
 
@@ -205,7 +275,7 @@ export class Ctx {
       throw new MicrocloudError(
         'not_linked',
         'no App is selected',
-        'pass --app <name> or link the project with `boxlite-app init --app <name>`',
+        this.hint('pass --app <name> or link the project with `boxlite-app init --app <name>`'),
       )
     return app
   }

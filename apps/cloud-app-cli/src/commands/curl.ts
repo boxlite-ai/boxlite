@@ -78,7 +78,7 @@ function parseHeaders(list: string[] = []): Record<string, string> {
   if (out.authorization)
     throw new MicrocloudError(
       'usage',
-      'the CLI sets Authorization itself (the organization API key)',
+      'the CLI manages access to the App',
       'drop -H "Authorization: …"; use --as <email> to act as a signed-in user',
     )
   return out
@@ -95,8 +95,8 @@ async function bodyOf(ctx: Ctx, data: string | undefined): Promise<string | unde
 }
 
 /**
- * Requests a path of the deployed app, authenticated with the organization API key (the platform's proxy
- * accepts `Authorization: Bearer <organization API key>` and strips it). `--as` adds a signed-in test user.
+ * The proxy accepts organization keys directly. A platform OIDC session obtains an App-scoped
+ * cookie through the management API, so its access token stays on the control plane.
  * Its Accept header is the wildcard, so an anonymous request to an `[auth].protect` path gets the API answer,
  * 401 JSON; with `-H 'Accept: text/html'` it gets what a browser gets, a 302 to
  * `/.boxlite/auth/login`. Redirects are shown, never followed.
@@ -158,12 +158,30 @@ async function curl(ctx: Ctx, path: string, opts: CurlOptions): Promise<void> {
     as = { email, role: fresh.role ?? role ?? 'user', expires_at: s.expires_at }
   }
   const sessionMs = as ? Date.now() - sessionStarted : 0
+  if (ctx.oidc) {
+    const ticket = await api.openTicket()
+    if (new URL(ticket.url).origin !== url.origin)
+      throw new MicrocloudError('invalid_request', 'the open ticket and request target belong to different App origins')
+    const opened = await fetch(ticket.url, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(30_000),
+      dispatcher: ctx.dispatcher,
+    })
+    const cookie = opened.headers
+      .getSetCookie()
+      .find((value) => /^(?:__Host-)?bxl_access=/.test(value))
+      ?.split(';')[0]
+    await opened.body?.cancel()
+    if (opened.status !== 302 || !cookie)
+      throw new MicrocloudError('unauthenticated', 'the App did not accept its open ticket')
+    headers.cookie = headers.cookie ? `${headers.cookie}; ${cookie}` : cookie
+  } else headers.authorization = `Bearer ${ctx.apiKey}`
   const method = (opts.request ?? (body !== undefined ? 'POST' : 'GET')).toUpperCase()
   const started = Date.now()
   const send = () =>
     fetch(url, {
       method,
-      headers: { ...headers, authorization: `Bearer ${ctx.apiKey}` },
+      headers,
       body,
       redirect: 'manual',
       signal: AbortSignal.timeout(30_000),
