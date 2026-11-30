@@ -4,14 +4,16 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { CredentialSource, ListenerCredentials } from '../credentials'
 import { GitHubRequestError } from '../github'
 import { readRepositoryJobs } from '../job-reader'
-import { WorkflowJob } from '../jobs'
+import { GitHubJobs, WorkflowJob } from '../jobs'
+import { parallelReads } from '../parallel-reads'
 import { LeaseLost, StateConflict } from '../state/database'
 import type { ListenerState } from '../state/store'
-import { RepositoryScanQueue, ScanClaim } from './queue'
+import { RepositoryScanQueue, ScanClaim, ScannedJob } from './queue'
 
 export interface RepositoryScanSession {
   queued(signal: AbortSignal): Promise<WorkflowJob[]>
   publish(jobs: readonly WorkflowJob[], signal: AbortSignal): Promise<void>
+  reconcile?(queued: readonly WorkflowJob[], signal: AbortSignal): Promise<void>
   close(): Promise<void>
 }
 export interface RepositoryScannerOptions {
@@ -20,7 +22,7 @@ export interface RepositoryScannerOptions {
   source: CredentialSource
   credentials?: Pick<ListenerState, 'commit'>
   authorize(signal?: AbortSignal): Promise<void>
-  publish(jobs: readonly WorkflowJob[], signal: AbortSignal): Promise<void>
+  publish(jobs: readonly ScannedJob[], signal: AbortSignal): Promise<void>
 }
 
 /** GitHub jobs only: no worker, runner-registration or capacity capability. */
@@ -37,6 +39,37 @@ export class GitHubRepositoryScanner implements RepositoryScanSession {
     )
   }
   queued(signal: AbortSignal): Promise<WorkflowJob[]> {
+    return this.read((jobs) => jobs.queued(signal), signal)
+  }
+  async reconcile(queued: readonly WorkflowJob[], signal: AbortSignal): Promise<void> {
+    const present = new Set(queued.map((job) => job.job))
+    const missing = this.claim.notices.filter((notice) => !present.has(notice.job))
+    if (missing.length) {
+      const results = await this.read(
+        (jobs) =>
+          parallelReads(
+            missing,
+            async (notice, signal) => {
+              try {
+                const current = await jobs.job(notice, signal)
+                if (current.status === 'completed' || current.status === 'in_progress')
+                  return { ...current, noticeVersion: notice.version }
+              } catch (error) {
+                // A hidden or missing job supplies no positive evidence of completion.
+                if (!(error instanceof GitHubRequestError && error.status === 404)) throw error
+              }
+              return undefined
+            },
+            signal,
+          ),
+        signal,
+      )
+      const departed = results.filter((job) => job !== undefined)
+      signal.throwIfAborted()
+      if (departed.length) await this.options.publish(departed, signal)
+    }
+  }
+  private read<T>(read: (jobs: GitHubJobs) => Promise<T>, signal: AbortSignal): Promise<T> {
     return readRepositoryJobs(
       this.claim.scope,
       this.credentials,
@@ -47,7 +80,7 @@ export class GitHubRepositoryScanner implements RepositoryScanSession {
         signal?.throwIfAborted()
       },
       this.claim.repository,
-      (jobs) => jobs.queued(signal),
+      read,
       signal,
     )
   }
@@ -124,6 +157,7 @@ export class RepositoryCompensation {
         this.options.wake()
       }
       signal.throwIfAborted()
+      await reader.reconcile?.(jobs, signal)
       success = true
     } catch (error) {
       failure = error
