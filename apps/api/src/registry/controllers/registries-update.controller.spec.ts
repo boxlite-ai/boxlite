@@ -31,14 +31,14 @@ describe('Registry credential update HTTP boundary', () => {
   const audit = { createLog: jest.fn(), updateLog: jest.fn() }
 
   beforeAll(async () => {
-    // Exercise the real resource guard with cached organization/membership
-    // data; only authentication and the rate limiter are outside this test.
-    const guard = Object.assign(new OrganizationResourceActionGuard({} as never, {} as never, new Reflector()), {
-      redis: {
-        get: async (key: string) =>
-          JSON.stringify(key === `organization:${ORG}` ? { id: ORG } : { role: OrganizationMemberRole.OWNER }),
-      },
-    })
+    const guard = Object.assign(
+      new OrganizationResourceActionGuard(
+        {} as never,
+        { findOneCached: async () => ({ role: OrganizationMemberRole.OWNER }) } as never,
+        new Reflector(),
+      ),
+      { redis: { get: async () => JSON.stringify({ id: ORG }) } },
+    )
     const moduleRef = await Test.createTestingModule({
       controllers: [RegistriesController],
       providers: [{ provide: RegistriesService, useValue: service }],

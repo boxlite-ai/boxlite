@@ -40,7 +40,7 @@ function httpContext(request: Record<string, unknown>, handler = function handle
 function createGuard() {
   const reflector = new Reflector()
   const organizationService = { findOne: jest.fn() }
-  const organizationUserService = { findOne: jest.fn() }
+  const organizationUserService = { findOneCached: jest.fn() }
   const guard = new OrganizationResourceActionGuard(
     organizationService as never,
     organizationUserService as never,
@@ -76,7 +76,7 @@ describe('OrganizationResourceActionGuard', () => {
     await expect(guard.canActivate(httpContext(request, handler))).resolves.toBe(true)
 
     expect(organizationService.findOne).not.toHaveBeenCalled()
-    expect(organizationUserService.findOne).not.toHaveBeenCalled()
+    expect(organizationUserService.findOneCached).not.toHaveBeenCalled()
   })
 
   it('lets runner-authenticated box resource routes defer access checks to BoxAccessGuard', async () => {
@@ -96,7 +96,7 @@ describe('OrganizationResourceActionGuard', () => {
     await expect(guard.canActivate(httpContext(request, handler))).resolves.toBe(true)
 
     expect(organizationService.findOne).not.toHaveBeenCalled()
-    expect(organizationUserService.findOne).not.toHaveBeenCalled()
+    expect(organizationUserService.findOneCached).not.toHaveBeenCalled()
   })
 
   // The exemption is keyed on the role first, the guard second. A human context
@@ -141,7 +141,7 @@ describe('OrganizationResourceActionGuard', () => {
     await expect(guard.canActivate(httpContext(request, handler))).resolves.toBe(true)
 
     expect(organizationService.findOne).not.toHaveBeenCalled()
-    expect(organizationUserService.findOne).not.toHaveBeenCalled()
+    expect(organizationUserService.findOneCached).not.toHaveBeenCalled()
   })
 
   it('does not bypass organization context for runner users on non-runner routes', async () => {
@@ -166,7 +166,7 @@ describe('OrganizationResourceActionGuard', () => {
     await expect(guard.canActivate(httpContext({ params: {} }))).resolves.toBe(false)
 
     expect(organizationService.findOne).not.toHaveBeenCalled()
-    expect(organizationUserService.findOne).not.toHaveBeenCalled()
+    expect(organizationUserService.findOneCached).not.toHaveBeenCalled()
   })
 })
 
@@ -194,7 +194,7 @@ describe('OrganizationResourceActionGuard resource permissions', () => {
   function memberOf(role: 'owner' | 'member') {
     const { guard, organizationService, organizationUserService } = createGuard()
     organizationService.findOne.mockResolvedValue({ id: 'org-1' })
-    organizationUserService.findOne.mockResolvedValue({ role, assignedRoles: [] })
+    organizationUserService.findOneCached.mockResolvedValue({ role, assignedRoles: [] })
     return guard
   }
 
