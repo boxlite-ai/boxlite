@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - 'plugins/boxlite-codex/**'
-      - 'plugins/boxlite-claude/**'
+      - 'plugins/boxlite/**'
       - 'scripts/plugins/**'
       - 'tests/plugins/**'
       - 'make/plugins.mk'
@@ -40,7 +40,7 @@ jobs:
       - name: Build and validate both host packages
         run: |
           make plugin:boxlite:submission
-          claude plugin validate --strict plugins/boxlite-claude
+          claude plugin validate --strict plugins/boxlite
       - name: Bind artifacts to the plugin version
         id: package
         shell: bash
