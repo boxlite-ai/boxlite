@@ -120,7 +120,7 @@ export function deploySecretServer({
           serviceAccount: runtime.email,
           scaling: { maxInstanceCount: 2 },
           vpcAccess: { egress: 'PRIVATE_RANGES_ONLY', networkInterfaces: [{ subnetwork }] },
-          volumes: [{ name: 'sql', cloudSqlInstance: { instances: [connectionName] } }],
+          volumes: [{ name: 'cloudsql', cloudSqlInstance: { instances: [connectionName] } }],
           containers: [
             {
               image,
@@ -129,7 +129,7 @@ export function deploySecretServer({
                 values,
                 addresses: { DATABASE_URL: urlRef, SECRET_MASTER_KEY_BASE64: keyRef },
               }),
-              volumeMounts: [{ name: 'sql', mountPath: '/cloudsql' }],
+              volumeMounts: [{ name: 'cloudsql', mountPath: '/cloudsql' }],
               startupProbe: { httpGet: { path: '/ready', port: 8080 }, periodSeconds: 5, failureThreshold: 36 },
             },
           ],

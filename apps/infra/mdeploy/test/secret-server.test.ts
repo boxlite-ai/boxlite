@@ -128,6 +128,8 @@ test('both production Cloud Run roles start on the separate SQL database with pi
     const args = inputs.get(`SecretServer${name}`)!
     assert.equal(args.ingress, 'INGRESS_TRAFFIC_INTERNAL_ONLY')
     const container = args.template.containers[0]
+    assert.deepEqual(args.template.volumes, [{ name: 'cloudsql', cloudSqlInstance: { instances: [connectionName] } }])
+    assert.deepEqual(container.volumeMounts, [{ name: 'cloudsql', mountPath: '/cloudsql' }])
     assert.equal(container.image, 'candidate')
     assert.equal(container.startupProbe.httpGet.path, '/ready')
     const env = Object.fromEntries(container.envs.map((e: any) => [e.name, e.value ?? e.valueSource?.secretKeyRef]))
