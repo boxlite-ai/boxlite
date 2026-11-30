@@ -19,6 +19,7 @@ jest.mock('@nestjs/common', () => ({
 }))
 jest.mock('@nestjs/microservices', () => ({ Transport: {} }))
 jest.mock('typeorm', () => ({ DataSource: class {} }))
+jest.mock('./migrations/bundled-migrations', () => ({ runBundledMigrationCommand: jest.fn() }))
 jest.mock('kafkajs', () => ({ Partitioners: {} }))
 jest.mock('nestjs-pino', () => ({ Logger: class {}, LoggerErrorInterceptor: jest.fn() }))
 jest.mock('@nestjs/swagger', () => ({

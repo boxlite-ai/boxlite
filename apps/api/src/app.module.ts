@@ -51,6 +51,7 @@ import { BoxliteRestModule } from './boxlite-rest/boxlite-rest.module'
 import { McpModule } from './mcp/mcp.module'
 import { MigrationDataSource } from './migrations/migration-data-source'
 import { CloudAppModule } from './cloud-app/cloud-app.module'
+import { bundledStartupMigrations } from './migrations/bundled-migrations'
 
 @Module({
   imports: [
@@ -90,7 +91,14 @@ import { CloudAppModule } from './cloud-app/cloud-app.module'
           database: configService.getOrThrow('database.database'),
           autoLoadEntities: true,
           installExtensions: false,
-          migrations: [join(__dirname, 'migrations/**/*-migration.{ts,js}')],
+          migrations: configService.getOrThrow('production')
+            ? __filename.endsWith('.ts')
+              ? [
+                  join(__dirname, 'migrations/*-migration.{ts,js}'),
+                  join(__dirname, 'migrations/pre-deploy/*-migration.{ts,js}'),
+                ]
+              : bundledStartupMigrations()
+            : [join(__dirname, 'migrations/**/*-migration.{ts,js}')],
           migrationsTransactionMode: 'each',
           migrationsRun: configService.get('runMigrations') || !configService.getOrThrow('production'),
           namingStrategy: new CustomNamingStrategy(),

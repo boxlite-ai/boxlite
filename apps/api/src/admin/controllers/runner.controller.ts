@@ -5,6 +5,7 @@
  */
 
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -15,10 +16,21 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Put,
   Query,
   UseGuards,
 } from '@nestjs/common'
-import { ApiBearerAuth, ApiOAuth2, ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger'
+import {
+  ApiBearerAuth,
+  ApiExcludeEndpoint,
+  ApiOAuth2,
+  ApiOperation,
+  ApiParam,
+  ApiQuery,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger'
+import { z } from 'zod'
 import { AdminCreateRunnerDto } from '../dto/create-runner.dto'
 import { AdminRunnerDto } from '../dto/admin-runner.dto'
 import { Audit, MASKED_AUDIT_VALUE, TypedRequest } from '../../audit/decorators/audit.decorator'
@@ -33,6 +45,8 @@ import { RunnerDto } from '../../box/dto/runner.dto'
 import { RunnerService } from '../../box/services/runner.service'
 import { SystemRole } from '../../user/enums/system-role.enum'
 
+const runnerFenceRequest = z.strictObject({ runnerIds: z.array(z.uuid()).min(1).max(1024) })
+
 @ApiTags('admin')
 @Controller('admin/runners')
 @UseGuards(CombinedAuthGuard, SystemActionGuard)
@@ -44,6 +58,27 @@ export class AdminRunnerController {
     private readonly runnerService: RunnerService,
     private readonly regionService: RegionService,
   ) {}
+
+  @Put(':id/complete-outbound/installation')
+  @HttpCode(204)
+  @ApiExcludeEndpoint()
+  async recordOutboundInstallation(@Param('id', ParseUUIDPipe) runnerId: string, @Body() evidence: unknown) {
+    await this.runnerService.recordOutboundInstallation(runnerId, evidence)
+  }
+
+  @Put('complete-outbound/fence/:fence')
+  @ApiExcludeEndpoint()
+  async fenceOutboundInstallation(@Param('fence', ParseUUIDPipe) fence: string, @Body() input: unknown) {
+    const parsed = runnerFenceRequest.safeParse(input)
+    if (!parsed.success) throw new BadRequestException('Invalid Runner rollout fence request')
+    return this.runnerService.fenceOutboundInstallation(parsed.data.runnerIds, fence)
+  }
+
+  @Get(':id/complete-outbound/installation')
+  @ApiExcludeEndpoint()
+  async outboundInstallationStatus(@Param('id', ParseUUIDPipe) runnerId: string) {
+    return this.runnerService.outboundInstallationStatus(runnerId)
+  }
 
   @Post()
   @HttpCode(201)

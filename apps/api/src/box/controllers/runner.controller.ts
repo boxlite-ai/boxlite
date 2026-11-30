@@ -17,7 +17,16 @@ import {
   UnauthorizedException,
 } from '@nestjs/common'
 import { RunnerService } from '../services/runner.service'
-import { ApiOAuth2, ApiTags, ApiOperation, ApiBearerAuth, ApiResponse, ApiParam } from '@nestjs/swagger'
+import {
+  ApiOAuth2,
+  ApiTags,
+  ApiOperation,
+  ApiBearerAuth,
+  ApiResponse,
+  ApiParam,
+  ApiHeader,
+  ApiExcludeEndpoint,
+} from '@nestjs/swagger'
 import { SystemActionGuard } from '../../auth/system-action.guard'
 import { RequiredApiRole } from '../../common/decorators/required-role.decorator'
 import { SystemRole } from '../../user/enums/system-role.enum'
@@ -137,5 +146,13 @@ export class RunnerController {
       },
       healthcheck.dataDiskRef,
     )
+  }
+
+  @Post('complete-outbound/readiness')
+  @HttpCode(204)
+  @ApiExcludeEndpoint()
+  @UseGuards(RunnerAuthGuard)
+  async reportOutboundReadiness(@RunnerContextDecorator() runner: RunnerContext, @Body('evidence') evidence: unknown) {
+    await this.runnerService.observeOutboundReadiness(runner, evidence)
   }
 }

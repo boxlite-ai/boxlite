@@ -358,7 +358,10 @@ export class CheckpointJobReceiver {
   }
 }
 
-function validateArchive(value: Record<string, unknown> | null, checkpoint: Checkpoint): CheckpointArchive | null {
+export function validateArchive(
+  value: Record<string, unknown> | null,
+  checkpoint: Checkpoint,
+): CheckpointArchive | null {
   const kind = checkpoint.kind ?? 'disk'
   const reportedKind = value?.kind === undefined ? 'disk' : value.kind
   const memorySizeBytes = value?.memorySizeBytes

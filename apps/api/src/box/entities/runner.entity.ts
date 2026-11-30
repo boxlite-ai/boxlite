@@ -193,6 +193,12 @@ export class Runner {
   })
   draining: boolean
 
+  @Column({ type: 'uuid', nullable: true })
+  completeOutboundFence: string | null
+
+  @Column({ type: 'jsonb', nullable: true })
+  completeOutboundInstallation: unknown
+
   @Column({
     type: 'jsonb',
     nullable: true,

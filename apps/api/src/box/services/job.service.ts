@@ -4,13 +4,21 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common'
+import {
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleDestroy,
+  ServiceUnavailableException,
+} from '@nestjs/common'
 import { JobConflictError } from '../errors/job-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, LessThan, MoreThan, In, Not, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
+import { LEASE_BOUND_JOB_TYPES, PROTECTED_CHECKPOINT_JOB_TYPES } from '../enums/job-type.enum'
 import { ResourceTypeForJobType } from '../dto/job-type-map.dto'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
@@ -109,14 +117,19 @@ export class JobService implements OnModuleDestroy {
         traceContext,
       })
 
-      await repo.insert(job)
+      if (PROTECTED_CHECKPOINT_JOB_TYPES.includes(type)) {
+        // Claims order by this timestamp, so insertion and retry use the same database clock.
+        await repo.insert({ ...job, updatedAt: () => 'clock_timestamp()' })
+      } else {
+        await repo.insert(job)
+      }
 
       // Log with context-specific info
       const contextInfo = resourceId ? `${resourceType} ${resourceId}` : 'N/A'
 
       this.logger.debug(`Created job ${job.id} of type ${type} for ${contextInfo} on runner ${runnerId}`)
 
-      if (!manager && type !== JobType.CREATE_COMPLETE_OUTBOUND_BOX) await this.notifyRunner(runnerId, job.id)
+      if (!manager && !LEASE_BOUND_JOB_TYPES.includes(type)) await this.notifyRunner(runnerId, job.id)
 
       return job
     } catch (error) {
@@ -304,7 +317,7 @@ export class JobService implements OnModuleDestroy {
       if (!job) {
         throw new NotFoundException(`Job with ID ${jobId} not found`)
       }
-      if (job.type === JobType.CREATE_COMPLETE_OUTBOUND_BOX) {
+      if (LEASE_BOUND_JOB_TYPES.includes(job.type)) {
         throw new ConflictException('Complete outbound jobs require a bound receipt')
       }
 
@@ -633,7 +646,7 @@ export class JobService implements OnModuleDestroy {
       where: {
         runnerId,
         status: JobStatus.PENDING,
-        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+        type: Not(In(LEASE_BOUND_JOB_TYPES)),
       },
       order: {
         createdAt: 'ASC',
@@ -652,7 +665,7 @@ export class JobService implements OnModuleDestroy {
     const [jobs, total] = await this.jobRepository.findAndCount({
       where: {
         runnerId,
-        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+        type: Not(In(LEASE_BOUND_JOB_TYPES)),
         ...(status && { status }),
         ...(afterId && { id: MoreThan(afterId) }),
       },
@@ -755,7 +768,7 @@ export class JobService implements OnModuleDestroy {
       const staleJobs = await this.jobRepository.find({
         where: {
           status: JobStatus.IN_PROGRESS,
-          type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+          type: Not(In(LEASE_BOUND_JOB_TYPES)),
           updatedAt: LessThan(threshold),
         },
         take: 500,
@@ -807,7 +820,7 @@ export class JobService implements OnModuleDestroy {
       where: {
         runnerId,
         status: JobStatus.PENDING,
-        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+        type: Not(In(LEASE_BOUND_JOB_TYPES)),
       },
       order: {
         createdAt: 'ASC',
@@ -849,7 +862,7 @@ export class JobService implements OnModuleDestroy {
       {
         id: In(claimableJobs.map((job) => job.id)),
         status: JobStatus.PENDING,
-        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+        type: Not(In(LEASE_BOUND_JOB_TYPES)),
       },
       {
         status: JobStatus.IN_PROGRESS,

@@ -22,6 +22,7 @@ import { HttpsOptions } from '@nestjs/common/interfaces/external/https-options.i
 import { TypedConfigService } from './config/typed-config.service'
 import { FailedAuthTrackerService } from './auth/failed-auth-tracker.service'
 import { DataSource } from 'typeorm'
+import { runBundledMigrationCommand } from './migrations/bundled-migrations'
 import { getOpenApiConfig } from './openapi.config'
 import { setupPlatformSwagger } from './platform-swagger'
 import { AuditInterceptor } from './audit/interceptors/audit.interceptor'
@@ -85,6 +86,14 @@ async function warmDatabasePool(app: INestApplication): Promise<void> {
 }
 
 async function bootstrap() {
+  const command = process.argv[2]
+  if (command === '--migration-run' || command === '--migration-revert') {
+    return runBundledMigrationCommand([
+      command === '--migration-run' ? 'run' : 'revert',
+      'all',
+      ...process.argv.slice(3),
+    ])
+  }
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     bufferLogs: true,
     rawBody: true,
@@ -143,24 +152,8 @@ async function bootstrap() {
     }),
   )
 
-  // Runtime flags for migrations for run and revert migrations
   if (process.argv.length > 2) {
-    if (process.argv[2].startsWith('--migration-')) {
-      const dataSource = app.get(DataSource)
-      dataSource.setOptions({ logging: true })
-
-      switch (process.argv[2]) {
-        case '--migration-run':
-          await dataSource.runMigrations()
-          break
-        case '--migration-revert':
-          await dataSource.undoLastMigration()
-          break
-        default:
-          Logger.error('Invalid migration flag')
-          process.exit(1)
-      }
-    } else if (process.argv[2] === '--create-admin-api-key') {
+    if (process.argv[2] === '--create-admin-api-key') {
       if (process.argv.length < 4) {
         Logger.error('Invalid flag. API key name is required.')
         process.exit(1)

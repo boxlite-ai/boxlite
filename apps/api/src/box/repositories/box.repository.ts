@@ -680,10 +680,14 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       checkpointState.sequence += 1
       await manager.save(BoxCheckpointState, checkpointState)
       const softDelete = Box.getSoftDeleteUpdate(box)
+      const state = operation.protectedDisposalConfirmed ? BoxState.DESTROYED : BoxState.ERROR
+      const errorReason = operation.protectedDisposalConfirmed
+        ? null
+        : 'Checkpoint operation cancelled for Box deletion'
       Object.assign(box, softDelete, {
-        state: BoxState.ERROR,
+        state,
         recoverable: false,
-        errorReason: 'Checkpoint operation cancelled for Box deletion',
+        errorReason,
       })
       box.assertValid()
       const invariantChanges = box.enforceInvariants()
@@ -695,9 +699,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       // would double-prefix it and break the CI deletion ledger lookup.
       const setValues: Record<string, unknown> = {
         ...softDelete,
-        state: BoxState.ERROR,
+        state,
         recoverable: false,
-        errorReason: 'Checkpoint operation cancelled for Box deletion',
+        errorReason,
         ...invariantChanges,
       }
       for (const key of Object.keys(setValues)) {
