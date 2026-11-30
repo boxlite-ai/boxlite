@@ -139,8 +139,7 @@ export class ScaleSetController {
   private readonly stop = new AbortController()
   private readonly lanes = new Map<string, Lane>()
   private readonly confirmed = new Map<string, ScaleTarget>()
-  private notices = new Map<string, string>()
-  private readonly polledNotices = new Set<string>()
+  private demand = new Set<string>()
   private readonly recovering = new Set<string>()
   private readonly waiting = new Map<string, number>()
   private readonly cooling = new Map<string, NodeJS.Timeout>()
@@ -210,31 +209,13 @@ export class ScaleSetController {
   async restoreWorkers(): Promise<void> {
     for (const label of (await this.workerLabels()).values()) this.restoreLabel(label)
   }
-  /** A notice survives takeover until a successful poll covers that exact version. */
-  observe(notices: readonly { row: StateRecord; label: string }[]): StateRecord[] {
-    const previous = this.notices
-    this.notices = new Map(notices.map(({ row, label }) => [row.version, label]))
-    for (const version of this.polledNotices) if (!this.notices.has(version)) this.polledNotices.delete(version)
-    const settled: StateRecord[] = []
-    const needed = new Set(this.recovering)
-    for (const { row, label } of notices) {
-      if (this.polledNotices.has(row.version)) settled.push(row)
-      else {
-        needed.add(label)
-        if (!previous.has(row.version)) this.queue(label)
-      }
-    }
-    for (const label of this.waiting.keys()) if (!needed.has(label)) this.waiting.delete(label)
-    return settled
-  }
-  private pendingNotices(label: string): string[] {
-    return [...this.notices]
-      .filter(([version, target]) => target === label && !this.polledNotices.has(version))
-      .map(([version]) => version)
-  }
-  private finishPoll(versions: string[]): void {
-    for (const version of versions) if (this.notices.has(version)) this.polledNotices.add(version)
-    if (versions.length) this.host.wake()
+  /** Workflow job observations own the durable inbox. Scale-set request IDs only identify acquisitions. */
+  observe(notices: readonly { row: StateRecord; label: string }[]): void {
+    const previous = this.demand
+    this.demand = new Set(notices.map(({ label }) => label))
+    for (const label of this.demand) if (!previous.has(label)) this.queue(label)
+    for (const label of this.waiting.keys())
+      if (!this.demand.has(label) && !this.recovering.has(label)) this.waiting.delete(label)
   }
   restoreLabel(label: string): void {
     this.recovering.add(label)
@@ -279,7 +260,7 @@ export class ScaleSetController {
         if (parked) {
           this.confirmed.delete(label)
           // A notice can arrive while the old HTTP session is closing.
-          if (!this.signal.aborted && this.pendingNotices(label).length) this.waiting.set(label, 0)
+          if (!this.signal.aborted && this.demand.has(label)) this.waiting.set(label, 0)
         }
         this.openNext()
       })
@@ -294,7 +275,7 @@ export class ScaleSetController {
           if (Date.now() < deadline) return schedule()
           this.cooling.delete(label)
           // A canceled job can disappear during backoff. Its provider cooldown still applies to a later wake.
-          if (this.recovering.has(label) || this.pendingNotices(label).length) this.queue(label, failures)
+          if (this.recovering.has(label) || this.demand.has(label)) this.queue(label, failures)
         }, wait),
       )
     }
@@ -614,11 +595,6 @@ export class ScaleSetController {
           }),
         )
         log.emit({ event: 'ci-scale-set-poll-started', capacity })
-        // A poll advertising only capacity already committed to this set cannot cover a new job.
-        const notices =
-          capacity > lane.target!.assigned + lane.target!.held && this.host.creationReady(lane.label)
-            ? this.pendingNotices(lane.label)
-            : []
         const reconciling = !!(
           lane.target!.held ||
           lane.target!.assigned ||
@@ -684,9 +660,8 @@ export class ScaleSetController {
           })
         }
         if (!message) {
-          this.finishPoll(notices)
           // A poll that reconciled outstanding work used the old capacity. Advertise the released slots once.
-          if (reconciling || (!this.waiting.size && this.pendingNotices(lane.label).length)) continue
+          if (reconciling || (!this.waiting.size && this.demand.has(lane.label))) continue
           if (!lane.target!.held && !lane.target!.assigned && !pendingRequests.size && !this.host.charged(start.id)) {
             // Local charges may be empty before a recovered or retiring worker reaches pool planning.
             const workers = await this.work.run(signal, () => this.workerLabels())
@@ -697,7 +672,6 @@ export class ScaleSetController {
           }
           continue
         }
-        let acquiredOffer = false
         await this.work.run(signal, async () => {
           // A crash after acquisition can leave a message with pre-acquisition statistics.
           // Resolve a conflicting first delivery against the current set before acquiring again.
@@ -740,7 +714,6 @@ export class ScaleSetController {
                     if (slots.available < charged || !(await permitChargedRetry(charged, slots.activity))) return []
                   }
                   const accepted = await start.session.acquire(ids, signal)
-                  if (accepted.length) acquiredOffer = true
                   log.emit({ event: 'ci-scale-set-acquired', attempted: ids.length, accepted: accepted.length })
                   return accepted
                 }, signal),
@@ -848,7 +821,6 @@ export class ScaleSetController {
           await log.during('ack', () => start.session.ack(message.id, signal))
           last = message.id
         })
-        if (acquiredOffer) this.finishPoll(notices)
       }
     } catch (error) {
       const failure = log.failure(error)

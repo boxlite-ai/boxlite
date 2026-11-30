@@ -410,7 +410,9 @@ Before a poll or charged retry, one lease-fenced read validates the journal form
 The journal computes the margin from that batch, including validation of domains with
 no configured limit. A new reservation checks current counter versions when it commits.
 
-A signed queued webhook or an authorized repository scan wakes its matching label. Its notice stays durable until a poll that saw that version advertises spare capacity and returns empty or acquires an offer. A newer notice arriving during a poll or session close gets its own poll.
+A signed queued webhook or an authorized repository scan wakes its matching label. The inbox retains one record per installation and workflow job ID while that job is queued. Empty polls and scale-set acquisitions preserve those records across takeover.
+
+A signed job lifecycle event or an authorized job-status check clears its matching job. A newer notice arriving during a poll or session close gets its own poll.
 
 ```mermaid
 sequenceDiagram
@@ -419,8 +421,9 @@ sequenceDiagram
     participant G as GitHub Actions
     Inbox->>L: Queued notice A
     L->>G: Poll for A
-    G-->>L: Empty response
-    L->>Inbox: Settle exactly version A
+    G-->>L: Empty response, keep A pending
+    G-->>Inbox: Job A completed
+    Inbox->>L: No remaining demand
     L->>G: Close idle session
     Inbox->>L: Queued notice B during close
     G-->>L: Session closed
@@ -599,7 +602,13 @@ binding record versions. A deleted connection or superseded snapshot rejects lat
 results. Repeated jobs converge with webhook ingress; repository, run, account or
 installation conflicts fail closed.
 
-Scanned jobs publish resource labels. The owner persists the specification before settling the notice. Only GitHub Scale Set messages can trigger a new quota reservation.
+Claiming a due repository scan adds one indexed read of at most eight inbox records for its installation. The existing claim transaction saves the cursor with the task so another replica can continue the sweep. An empty page adds no GitHub requests.
+
+When the queued inventory omits a job, the scanner checks its status by job ID. A confirmed in-progress or completed job clears only the version checked. Missing or inaccessible jobs keep their notices.
+
+A delayed queued snapshot cannot restore a job whose departure was confirmed.
+
+Scanned jobs publish resource labels. The owner persists the specification before opening the matching scale set. Only GitHub Scale Set messages can trigger a new quota reservation.
 
 Stopping the Listener cancels and awaits both lanes and retires their credentials;
 failed retirement retains its handle for retry and reports the cleanup failure.
@@ -698,7 +707,9 @@ commit can omit a line, while the journal still retains the recovery state.
 
 `GitHubExecutionBackend` ties the original scope, Scale Set, executor and GitHub credentials to the live execution lease. The host rechecks authority at admission and cleanup.
 
-`Listener.receive` records a verified notification before acknowledging it. A signed event or authorized repository scan discovers resource labels. The elected owner opens the corresponding Scale Set and settles each notice against the version it observed.
+`Listener.receive` records a verified notification before acknowledging it. A signed event or authorized repository scan discovers resource labels. The elected owner opens the corresponding Scale Set.
+
+A confirmed status change clears the matching job notice and preserves concurrent replacements during compensation.
 
 `InstallationCatalog` enumerates a complete, bounded installation inventory using
 a metadata-only token. Personal accounts receive one repository scope per eligible

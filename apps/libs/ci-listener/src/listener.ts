@@ -581,7 +581,7 @@ export class Listener {
         await runtime.sets.restoreWorkers()
         runtime.workersRestored = true
       }
-      for (const row of runtime.sets.observe(notices)) await this.settle(session.lease, row)
+      runtime.sets.observe(notices)
     }
     const targets = runtime.sets?.targets() ?? []
     const demand = targets.some((target) => target.assigned > 0)

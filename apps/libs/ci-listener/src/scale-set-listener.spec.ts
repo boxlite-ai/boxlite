@@ -271,6 +271,8 @@ function signedJob(job: number, status: 'queued' | 'completed' = 'queued', label
 }
 
 const scenarios = [
+  'retains both queued notices when one slot accepts only one offer',
+  'keeps a queued job across an empty poll with spare capacity',
   'keeps a queued wake when a zero-capacity poll reports another job completed',
   'keeps a replacement job awake when the original job completes during its poll',
   'parks an empty session and wakes on a new signed notice during close',
@@ -776,6 +778,39 @@ for (const storage of ['sqlite', 'postgres'])
             expect(fixture.acquired).toEqual([[903]])
             return
           }
+          if (scenario === 'keeps a queued job across an empty poll with spare capacity') {
+            await seedNotice(501, 'boxlite')
+            stop = start(false)
+            await until(() => fixture.requests.includes('GET /messages'))
+            fixture.idle()
+            await until(
+              () =>
+                fixture.requests.filter((request) => request === 'GET /messages').length > 1 ||
+                fixture.requests.some((request) => request.startsWith('DELETE ') && request.includes('/sessions/')),
+            )
+            expect((await state.read(['notice/0/501'])).map((row) => row.key)).toEqual(['notice/0/501'])
+            fixture.publish(1, 0, [901])
+            await until(() => fixture.acknowledged.includes(1))
+            expect(fixture.acquired).toEqual([[901]])
+            return
+          }
+          if (scenario === 'retains both queued notices when one slot accepts only one offer') {
+            maximum = 1
+            await seedNotice(501, 'boxlite')
+            await seedNotice(502, 'boxlite')
+            const cycles = jest.spyOn(state, 'recover')
+            stop = start(false)
+            fixture.publish(1, 0, [901, 902])
+            await until(() => fixture.acknowledged.includes(1))
+            const observed = cycles.mock.calls.length
+            await until(() => cycles.mock.calls.length >= observed + 3)
+            expect(fixture.acquired).toEqual([[901]])
+            expect((await state.read(['notice/0/501', 'notice/0/502'])).map((row) => row.key)).toEqual([
+              'notice/0/501',
+              'notice/0/502',
+            ])
+            return
+          }
           if (scenario === 'replays a queued notice after takeover interrupts its first poll') {
             await seedNotice(903, 'boxlite')
             stop = start(false)
@@ -786,7 +821,7 @@ for (const storage of ['sqlite', 'postgres'])
             await until(() => fixture.sessions.length === 2)
             fixture.publish(1, 0, [903])
             await until(() => fixture.acknowledged.includes(1))
-            await until(async () => !(await state.read(['notice/0/903'])).length)
+            expect(await state.read(['notice/0/903'])).toHaveLength(1)
             expect(fixture.acquired).toEqual([[903]])
             expect(await journal.used(scope.organization)).toBe(1)
             return
@@ -857,6 +892,13 @@ for (const storage of ['sqlite', 'postgres'])
               expect(await listener!.receive(first)).toBe('stored')
               expect(await listener!.receive(first)).toBe('duplicate')
               await until(() => fixture.requests.includes('GET /messages'))
+              const observed = jest.spyOn(ScaleSetController.prototype, 'observe')
+              try {
+                await listener!.receive(signedJob(901, 'completed'))
+                await until(() => observed.mock.calls.some(([notices]) => notices.length === 0))
+              } finally {
+                observed.mockRestore()
+              }
               fixture.idle()
               await until(() => closing || fixture.requests.filter((request) => request === 'GET /messages').length > 1)
               expect(closing).toBe(true)
