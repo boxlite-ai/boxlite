@@ -1601,6 +1601,71 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn test_seatbelt_reopens_a_snapshot_disk_descriptor() {
+        use std::fs::{File, OpenOptions};
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        const PROBE_PATH: &str = "BOXLITE_TEST_SNAPSHOT_DISK_DESCRIPTOR";
+        if let Some(path) = std::env::var_os(PROBE_PATH) {
+            let read_only = File::open(&path).unwrap();
+            let read_only_descriptor = format!("/dev/fd/{}", read_only.as_raw_fd());
+            assert!(
+                OpenOptions::new()
+                    .write(true)
+                    .open(read_only_descriptor)
+                    .is_err(),
+                "reopening a read-only descriptor must preserve its access"
+            );
+
+            let disk = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            let descriptor = format!("/dev/fd/{}", disk.as_raw_fd());
+            let mut reopened = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(descriptor)
+                .unwrap();
+            reopened.write_all(b"after!").unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = dir.path().join("disk.qcow2");
+        std::fs::write(&path, b"before").unwrap();
+        let test_binary = std::env::current_exe().unwrap();
+        let (sandbox_cmd, sandbox_args) = build_sandbox_exec_args(
+            &[PathAccess {
+                path: path.clone(),
+                writable: true,
+            }],
+            &UnixSocketAccess::default(),
+            &test_binary,
+            None,
+            false,
+            None,
+        );
+        let output = Command::new(sandbox_cmd)
+            .args(sandbox_args)
+            .arg(test_binary)
+            .arg("test_seatbelt_reopens_a_snapshot_disk_descriptor")
+            .env(PROBE_PATH, &path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"after!");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn test_seatbelt_runtime_quoted_and_backslash_files_are_readable() {
         assert!(
             is_sandbox_available(),

@@ -136,12 +136,12 @@ impl SnapshotManager {
         self.store.find(box_id, name)
     }
 
-    /// Create a snapshot from a box's live container disk.
+    /// Create a disk snapshot with the box's shim stopped.
     ///
     /// 1. Create `box_home/snapshots/{name}/` directory
     /// 2. Read virtual size from container disk
     /// 3. Rename container disk → `snapshots/{name}/disk.qcow2`
-    /// 4. Create COW child at original path (box keeps running)
+    /// 4. Create a COW child at the original path for the next boot
     /// 5. Insert DB record via `SnapshotStore`
     pub(crate) fn create(
         &self,

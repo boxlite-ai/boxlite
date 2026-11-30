@@ -1193,6 +1193,9 @@ impl RuntimeImpl {
 
         if let Some(box_impl) = box_impl {
             // Box exists in-memory only (not yet started/persisted)
+            crate::litebox::local_snapshot::require_resolved_snapshot_for_disk_access(
+                &box_impl.config.box_home,
+            )?;
             let state = box_impl.state.read();
             if state.status.is_active() && !force {
                 return Err(BoxliteError::InvalidState(format!(
@@ -1258,6 +1261,14 @@ impl RuntimeImpl {
         state: BoxState,
         lock_id: crate::lock::LockId,
     ) -> BoxliteResult<()> {
+        crate::litebox::live_snapshot::recover_if_exited(
+            &config.box_home,
+            id.as_str(),
+            &self.layout.db_dir().join("boxlite.db"),
+        )?;
+        crate::litebox::local_snapshot::require_resolved_snapshot_for_disk_access(
+            &config.box_home,
+        )?;
         let mut state = state;
         if state.status.is_active() || state.pid.is_some() {
             if force {
@@ -1571,6 +1582,16 @@ impl RuntimeImpl {
         // - Only Running boxes must have a directory
         let mut boxes_to_remove = Vec::new();
         for (config, state) in &persisted {
+            if crate::litebox::local_snapshot::has_live_snapshot_journal(&config.box_home)
+                && let Err(error) = crate::litebox::live_snapshot::recover_if_exited(
+                    &config.box_home,
+                    config.id.as_str(),
+                    &self.layout.db_dir().join("boxlite.db"),
+                )
+            {
+                tracing::warn!(box_id = %config.id, %error, "Live snapshot recovery deferred");
+                continue;
+            }
             let should_remove = if config.options.removes_on_stop() {
                 tracing::info!(
                     box_id = %config.id,
@@ -1592,6 +1613,14 @@ impl RuntimeImpl {
             };
 
             if should_remove {
+                if let Err(error) =
+                    crate::litebox::local_snapshot::require_resolved_snapshot_for_disk_access(
+                        &config.box_home,
+                    )
+                {
+                    tracing::warn!(box_id = %config.id, %error, "Startup box cleanup deferred");
+                    continue;
+                }
                 boxes_to_remove.push(config.id.clone());
             }
         }
@@ -1851,6 +1880,14 @@ impl RuntimeImpl {
 
         for orphan_id in orphaned {
             let orphan_dir = boxes_dir.join(orphan_id);
+            if let Err(error) =
+                crate::litebox::local_snapshot::require_resolved_snapshot_for_disk_access(
+                    &orphan_dir,
+                )
+            {
+                tracing::warn!(box_id = %orphan_id, %error, "Orphaned box cleanup deferred");
+                continue;
+            }
             tracing::warn!(
                 box_id = %orphan_id,
                 path = %orphan_dir.display(),
@@ -3387,6 +3424,29 @@ mod tests {
 
         child.kill().ok();
         child.wait().ok();
+    }
+
+    #[test]
+    fn test_startup_pruning_requires_the_snapshot_journal_directory_barrier() {
+        let (runtime, temp) = create_test_runtime();
+        let mut config = test_box_config_in_layout(false, &runtime);
+        config.options.auto_delete = Some(1);
+        let target = temp.path().join("box-storage");
+        std::fs::create_dir(&target).unwrap();
+        // A symlink makes the production directory-sync open fail with O_NOFOLLOW.
+        std::os::unix::fs::symlink(target, &config.box_home).unwrap();
+        runtime
+            .box_manager
+            .add_box(&config, &BoxState::new())
+            .unwrap();
+
+        runtime.recover_boxes().unwrap();
+
+        assert!(
+            runtime.box_manager.box_by_id(&config.id).unwrap().is_some(),
+            "startup pruning must preserve the box when the journal directory cannot sync"
+        );
+        assert!(config.box_home.is_symlink());
     }
 
     #[cfg(target_os = "linux")]

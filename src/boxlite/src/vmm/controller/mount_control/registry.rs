@@ -141,7 +141,9 @@ impl Registry {
                 self.list_bytes -= self.mounts.remove(index).cost;
                 Ok(ControlReply::MountUpdated)
             }
-            ControlOp::ResizeDisk { .. } => unreachable!("disk resize is dispatched by the VMM"),
+            ControlOp::ResizeDisk { .. } | ControlOp::DiskSnapshot(_) => {
+                unreachable!("disk operations are dispatched by the VMM")
+            }
         }
     }
 }

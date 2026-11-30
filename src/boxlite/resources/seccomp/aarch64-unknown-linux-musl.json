@@ -146,6 +146,15 @@
                 "comment": "Used by vsock to retrieve data from the socket"
             },
             {
+                "syscall": "sendto",
+                "comment": "Send HTTP replies on the connected VMM control socket",
+                "args": [
+                    { "index": 3, "type": "dword", "op": "eq", "val": 16384, "comment": "MSG_NOSIGNAL" },
+                    { "index": 4, "type": "qword", "op": "eq", "val": 0, "comment": "No destination address" },
+                    { "index": 5, "type": "dword", "op": "eq", "val": 0, "comment": "No destination length" }
+                ]
+            },
+            {
                 "syscall": "rt_sigprocmask",
                 "comment": "rt_sigprocmask is used by libc::abort during a panic to block and unblock signals"
             },

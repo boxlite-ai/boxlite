@@ -214,6 +214,27 @@ pub fn is_process_alive(pid: u32) -> bool {
     !is_process_zombie(pid)
 }
 
+/// Prove the recorded process is gone without treating a failed permission check as exit.
+pub(crate) fn recorded_process_exited(pid: u32, start_time: Option<u64>) -> std::io::Result<bool> {
+    let pid_number = i32::try_from(pid)
+        .ok()
+        .filter(|&pid| pid > 1)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid process ID")
+        })?;
+    // SAFETY: signal zero checks the specified process without delivering a signal.
+    if unsafe { libc::kill(pid_number, 0) } != 0 {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(true)
+        } else {
+            Err(error)
+        };
+    }
+    Ok(is_process_zombie(pid)
+        || matches!((start_time, process_start_time(pid)), (Some(recorded), Some(actual)) if actual != recorded))
+}
+
 fn is_process_zombie(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
