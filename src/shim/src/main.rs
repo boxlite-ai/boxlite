@@ -285,7 +285,11 @@ fn run_shim<Backend>(
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            runtime.block_on(guard.confirm_gvproxy(&spec.socket_path))?;
+            let plan = launch
+                .outbound
+                .as_ref()
+                .and_then(|value| value.snapshot.ipv6.as_ref());
+            runtime.block_on(guard.confirm_gvproxy(&spec.socket_path, plan))?;
             timing("Cloud gvproxy confirmed");
         }
         launch.config.network_backend_endpoint = Some(endpoint);

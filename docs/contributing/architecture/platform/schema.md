@@ -603,6 +603,43 @@ a derived availability score.
 **Unique:** `(region, name)`. **Index:**
 `(state, unschedulable, region)` — the placement query.
 
+### Complete outbound Runner enrollment
+
+The pre-deploy migration `1795096803000` creates `complete_outbound_runner_enrollment`.
+Each row represents one verified Runner lease.
+
+| Column | Type | Constraint |
+| ------ | ---- | ---------- |
+| `runner_id` | `uuid` | Primary key and foreign key to `runner.id`, with `ON DELETE CASCADE` |
+| `lease_id` | `uuid` | Required and unique |
+| `token_sha256` | `varchar(64)` | Required, 64 lowercase hexadecimal characters |
+| `runner_key_sha256` | `varchar(64)` | Required, 64 lowercase hexadecimal characters |
+| `verified_floor` | `text` | Required, verified release identity |
+| `expires_at` | `timestamptz` | Required, lease expiry |
+
+New reservations and first claims require a ready Runner with a current lease.
+During drain, V2 jobs follow the sequence for their delivery state.
+
+```text
+Undelivered  → lease rotates → reconciler closes the job with no effect
+Delivered    → terminal evidence commits → lease can rotate
+```
+
+The API startup migrator and CLI share a PostgreSQL session advisory lock.
+When the migration set includes `1795096806000`, apply and revert refuse to run
+if the journal contains `1795096802000` or its superseded admission objects are
+present. Restore that baseline with its matching release.
+
+| Down migration | Lock or operation | Blockers |
+| -------------- | ----------------- | -------- |
+| `1795096803000` | Exclusive locks on Runner, enrollment, Box and Job | Protected policy, unfinished complete-create jobs or current leases |
+| `1795096805000`, `1795096806000` | Same four exclusive locks | Same blockers plus a nonzero generation floor |
+| `1795096801000`, `1795096804000` | Drop pending-create index concurrently with `--transaction none` | PostgreSQL concurrent index rules |
+| `1795096800000` | Exclusive lock on Box | Non-null complete outbound policy or pending state |
+
+See the [outbound rollout contract](../outbound-contract.md#runner-eligibility-and-rollout)
+and [migration commands](../../../../apps/api/src/migrations/README.md).
+
 ### `runner_cpu_incident`
 
 Immutable evidence from each two-minute capture after a runner's five-minute CPU

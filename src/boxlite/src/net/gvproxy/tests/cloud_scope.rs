@@ -92,11 +92,11 @@ async fn cloud_scope_adoption_checks_the_real_unix_peer_and_cgroup() {
     let launcher = ProcessIdentity::Verified(live.0.id());
 
     scope
-        .verify_existing(&id, &live_socket, launcher)
+        .verify_existing(&id, &live_socket, launcher, None)
         .await
         .unwrap();
     let error = scope
-        .verify_existing(&id, &other_socket, launcher)
+        .verify_existing(&id, &other_socket, launcher, None)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("outside its cgroup"), "{error}");
@@ -104,7 +104,7 @@ async fn cloud_scope_adoption_checks_the_real_unix_peer_and_cgroup() {
     let mut changed = scope.clone();
     changed.stage = "stage".into();
     let error = changed
-        .verify_existing(&id, &live_socket, launcher)
+        .verify_existing(&id, &live_socket, launcher, None)
         .await
         .unwrap_err();
     assert!(

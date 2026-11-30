@@ -140,6 +140,24 @@ traffic and confirm a protected destination receives no traffic even when the
 Box allow rule matches. The private gvproxy `GET /network/cloud-scope` endpoint
 reports the applied deployment scope for the specific Box.
 
+### Qualify a dual-stack pool
+
+Set `deploy.runners.externalIpv6` to `true` for a GCP stage that supports external
+IPv6. The deploy configures the shared subnet and Runner NIC for dual-stack,
+and adds the assigned subnet prefix to the Runner's trusted network scope.
+The existing private IPv4 NIC and Cloud NAT path continue to serve IPv4.
+
+The Runtime checks the Linux route and its selected source before preparing a
+dual-stack Box. Gvproxy verifies the route in the forwarding process and binds
+native TCP and UDP sockets to that Runner NIC and source. It also blocks guest
+connections to the managed IPv6 subnet, alongside the existing IPv4 protection.
+
+Keep placement on the verified release floor. Check an allowed IPv6 endpoint,
+a denied endpoint and the same policy after restart from a real GCP Box.
+Without an IPv6 declaration or a matching live route, the Runner can still
+prepare IPv4 policies. A saved dual-stack Box requires its original Guest link
+and matching host route when it starts or is adopted.
+
 ## Verify and recover
 
 Inspect both assignments (only the first for a single-runner stage), including the binary policy and its

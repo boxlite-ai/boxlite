@@ -481,9 +481,12 @@ func gvproxy_create(configJSON *C.char, errOut **C.char) C.longlong {
 					mux.Handle("/network/outbound", policy)
 					mux.Handle(outboundStatusPath, policy)
 					mux.Handle(outboundSnapshotPath, policy)
+					mux.HandleFunc(ipv6ReadinessPath, policy.serveIPv6Readiness)
 					mux.Handle(completeOutboundStatusPath, policy)
 					if config.CloudScope != nil {
-						mux.HandleFunc(cloudScopeStatus, config.CloudScope.status)
+						mux.HandleFunc(cloudScopeStatus, func(w http.ResponseWriter, r *http.Request) {
+							config.CloudScope.status(w, r, policy)
+						})
 					}
 					if sErr := http.Serve(l, mux); sErr != nil && ctx.Err() == nil {
 						logrus.WithError(sErr).Error("gvproxy services HTTP server exited")
@@ -657,6 +660,9 @@ func gvproxy_outbound_capabilities() C.uint {
 	if runtime.GOOS == "linux" {
 		// Managed Cloud scope requires Linux process and cgroup verification.
 		bits |= 1 << 7
+	}
+	if capabilities.NativeIPv6 {
+		bits |= 1 << 6
 	}
 	return bits
 }

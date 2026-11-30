@@ -102,4 +102,19 @@ func TestCompleteOutboundRunnerHTTP(t *testing.T) {
 	if response.Code != http.StatusNotImplemented {
 		t.Fatalf("unsupported preparation: status=%d body=%s", response.Code, response.Body)
 	}
+
+	control.err = &sdk.Error{Code: sdk.ErrUnsupported, Message: "unsupported: native IPv6 outbound rules are unavailable"}
+	response = request(http.MethodPost, "/prepare-create", `{"mode":"enabled","allow_net":["[2001:db8::2]:443"]}`, "synthetic-control-key")
+	var refusal struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &refusal); err != nil {
+		t.Fatalf("decode IPv6 capability error: %v", err)
+	}
+	if response.Code != http.StatusNotImplemented || refusal.Error.Code != "unsupported" || refusal.Error.Message != "backend lacks native IPv6 outbound support" {
+		t.Fatalf("IPv6 capability error: status=%d body=%s", response.Code, response.Body)
+	}
 }
