@@ -50,11 +50,7 @@ COPY openapi/box.openapi.yaml openapi/admin.openapi.yaml ../openapi/
 COPY apps/libs/cloud-app-shared/ libs/cloud-app-shared/
 COPY apps/cloud-app-cli/ cloud-app-cli/
 
-RUN cd cloud-app-cli && \
-  ../node_modules/.bin/esbuild ../libs/cloud-app-shared/src/index.ts --bundle --platform=node --target=node20 --format=esm --packages=external --outfile=dist/shared.mjs && \
-  TSX_TSCONFIG_PATH=tsconfig.test.json node --import tsx scripts/gen-reference.ts && \
-  ../node_modules/.bin/esbuild src/bin.ts --bundle --platform=node --target=node20 --format=cjs --tsconfig=tsconfig.json --outfile=dist/boxlite-app.cjs --banner:js='#!/usr/bin/env node' && \
-  chmod +x dist/boxlite-app.cjs && node scripts/package.mjs
+RUN cd cloud-app-cli && npm ci && npm run build && node scripts/package.mjs
 COPY --from=cloud-app-supervisor /src/supervisor/bin/ dist/apps/cloud-app-artifacts/
 
 RUN yarn nx build api --configuration=production --nxBail=true --output-style=stream && \

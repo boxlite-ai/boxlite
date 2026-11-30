@@ -276,10 +276,14 @@ jobs:
               - '.github/workflows/lint.yml'
             api:
               - 'Makefile'
+              - 'make/build.mk'
               - 'make/test.mk'
               - 'make/coverage.mk'
               - 'make/dev.mk'
               - 'apps/api/**/!(*.md)'
+              - 'apps/cloud-app-cli/**'
+              - 'apps/libs/cloud-app-shared/**'
+              - 'src/cli/assets/**'
               - 'apps/libs/ci-listener/**/!(*.md)'
               - 'apps/github-ci-runner/**/!(*.md)'
               - 'openapi/box.openapi.yaml'
@@ -942,6 +946,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y redis-server
       - name: Run API unit tests
         run: "yarn nx run api:test --coverage --skip-nx-cache"
+      - name: Test Cloud App commands and verify the embedded engine
+        working-directory: .
+        run: make test:apps:cloud-app-cli
       - name: Run shared and standalone CI Listener tests
         working-directory: .
         run: make coverage:ci-listener coverage:github-ci-runner

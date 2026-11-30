@@ -91,6 +91,28 @@ function docsProgram(mode: CliMode): Command {
   return buildProgram({ cwd: root, env: {}, io, mode })
 }
 
+function completionSpec(cmd: Command, name: string): object {
+  const help = cmd.createHelp()
+  return {
+    name,
+    about: cmd.description(),
+    aliases: cmd.aliases(),
+    options: help
+      .visibleOptions(cmd)
+      .filter((o) => o.long !== '--help')
+      .map((o) => ({
+        long: o.long!.slice(2),
+        short: o.short?.slice(1),
+        value: o.required || o.optional,
+        help: o.description,
+      })),
+    commands: help
+      .visibleCommands(cmd)
+      .filter((child) => child.name() !== 'help')
+      .map((child) => completionSpec(child, child.name())),
+  }
+}
+
 export function generateReference(mode: CliMode = 'unified'): string {
   const program = docsProgram(mode)
   const commands = leaves(program).filter((c) => c !== program)
@@ -168,7 +190,7 @@ function main(): void {
     })
     if (stale.length) {
       console.error(
-        `out of date: ${stale.map(([p]) => p).join(', ')}; run \`make build:apps:cloud-app-cli\``,
+        `out of date: ${stale.map(([p]) => p).join(', ')}; run \`make generate:app-engine\``,
       )
       process.exit(1)
     }
@@ -176,7 +198,10 @@ function main(): void {
   }
   writeFileSync(REFERENCE_PATH, reference)
   writeFileSync(EMBED_PATH, embed)
-
+  writeFileSync(
+    join(root, 'dist', 'app-completion.json'),
+    JSON.stringify(completionSpec(docsProgram('unified'), 'app')) + '\n',
+  )
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) main()

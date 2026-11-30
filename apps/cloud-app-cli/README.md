@@ -68,6 +68,22 @@ queued deployment and accepts `snapshot_id`, `base_version` and the manifest.
 `deploy --snapshot <id>` can reuse it with a local manifest. The complete option
 list and JSON outputs are in the [CLI reference](docs/cli-reference.md).
 
+## Standalone npm package
+
+Existing scripts can continue using `boxlite-app`. Project commands keep the form
+`boxlite-app deploy`, and resource commands keep the form `boxlite-app app logs`.
+`boxlite-app login` saves an organization key for its API URL and `BOXLITE_API_KEY`
+overrides the saved key. Run `boxlite-app docs reference` for standalone syntax.
+
+The matching entries in the unified CLI are `boxlite app login --stdin`,
+`boxlite app whoami --json`, and `boxlite app logout`. App login and logout use
+the standalone key store. Online App commands use the selected platform context
+when configured and fall back to the standalone credentials in an unconfigured
+default context. A project linked to another platform or organization requires
+its matching context.
+
+## Development
+
 Build and test from the repository root:
 
 ```sh

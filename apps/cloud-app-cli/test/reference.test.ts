@@ -8,11 +8,11 @@ test('docs/cli-reference.md and the embedded docs are generated from the current
   const reference = generateReference()
   assert.ok(
     readFileSync(REFERENCE_PATH, 'utf8') === reference,
-    'docs/cli-reference.md is stale: run `make build:apps:cloud-app-cli`',
+    'docs/cli-reference.md is stale: run `make generate:app-engine`',
   )
   assert.ok(
     readFileSync(EMBED_PATH, 'utf8') === generateEmbed(reference, readFileSync(SKILL_PATH, 'utf8')),
-    'src/generated/docs.ts is stale: run `make build:apps:cloud-app-cli`',
+    'src/generated/docs.ts is stale: run `make generate:app-engine`',
   )
 })
 

@@ -105,14 +105,18 @@ skillbox-image:
 	@docker build $(if $(APT_SOURCE),--build-arg APT_SOURCE=$(APT_SOURCE)) -t boxlite-skillbox:latest src/boxlite/resources/images/skillbox/
 	@echo "✅ SkillBox image built: boxlite-skillbox:latest"
 
-PHONY_TARGETS += build\:apps\:cloud-app-cli build\:apps\:cloud-app-supervisor build\:apps\:cloud-app-artifacts
+PHONY_TARGETS += build\:apps\:cloud-app-cli build\:apps\:cloud-app-supervisor build\:apps\:cloud-app-artifacts generate\:app-engine
 
-build\:apps\:cloud-app-cli: _ensure-apps-deps
-	@cd apps/cloud-app-cli && ../node_modules/.bin/esbuild ../libs/cloud-app-shared/src/index.ts --bundle --platform=node --target=node20 --format=esm --packages=external --outfile=dist/shared.mjs --log-level=warning
-	@cd apps/cloud-app-cli && TSX_TSCONFIG_PATH=tsconfig.test.json node --import tsx scripts/gen-reference.ts
-	@cd apps/cloud-app-cli && ../node_modules/.bin/esbuild src/bin.ts --bundle --platform=node --target=node20 --format=cjs --tsconfig=tsconfig.json --outfile=dist/boxlite-app.cjs --banner:js='#!/usr/bin/env node' --log-level=warning
-	@chmod +x apps/cloud-app-cli/dist/boxlite-app.cjs
+apps/cloud-app-cli/node_modules/.package-lock.json: apps/cloud-app-cli/package-lock.json apps/cloud-app-cli/package.json
+	@cd apps/cloud-app-cli && npm ci
+
+build\:apps\:cloud-app-cli: apps/cloud-app-cli/node_modules/.package-lock.json
+	@cd apps/cloud-app-cli && npm run build
 	@node apps/cloud-app-cli/scripts/package.mjs
+
+generate\:app-engine:
+	@$(MAKE) build:apps:cloud-app-cli
+	@node apps/cloud-app-cli/scripts/embed.mjs
 
 build\:apps\:cloud-app-supervisor:
 	@$(MAKE) -C apps/cloud-app-supervisor build

@@ -1026,9 +1026,10 @@ test\:integration\:vmm\:m2\:run test\:integration\:vmm\:m3\:run:
 
 PHONY_TARGETS += test\:apps\:cloud-app-cli test\:apps\:cloud-app-supervisor
 
-test\:apps\:cloud-app-cli: _ensure-apps-deps
+test\:apps\:cloud-app-cli:
 	@$(MAKE) build:apps:cloud-app-cli
-	@cd apps/cloud-app-cli && ../node_modules/.bin/tsc -p tsconfig.json --noEmit
+	@node apps/cloud-app-cli/scripts/embed.mjs --check
+	@cd apps/cloud-app-cli && node_modules/.bin/tsc -p tsconfig.json --noEmit
 	@cd apps/cloud-app-cli && TSX_TSCONFIG_PATH=tsconfig.test.json node --test --import tsx test/*.test.ts
 
 test\:apps\:cloud-app-supervisor:

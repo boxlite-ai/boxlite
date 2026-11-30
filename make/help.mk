@@ -28,6 +28,7 @@ help:
 	@echo ""
 	@echo "  Build:"
 	@echo "    make cli            - Build the CLI (boxlite command)"
+	@echo "    make generate:app-engine - Refresh the Cloud App command bundle embedded in the CLI"
 	@echo "    make guest          - Build the guest binary and static filesystem tools"
 	@echo "    make runtime        - Build runtime artifacts (release)"
 	@echo "    make runtime:debug  - Build runtime artifacts (debug)"

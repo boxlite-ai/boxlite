@@ -7,10 +7,10 @@
     "boxlite-app": "./dist/boxlite-app.cjs"
   },
   "scripts": {
-    "build": "tsx scripts/gen-reference.ts && esbuild src/bin.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/boxlite-app.cjs --banner:js='#!/usr/bin/env node' --log-level=warning && chmod +x dist/boxlite-app.cjs",
+    "build": "npm run gen:reference && node scripts/bundle.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test --import tsx \"test/**/*.test.ts\"",
-    "gen:reference": "tsx scripts/gen-reference.ts"
+    "gen:reference": "esbuild ../libs/cloud-app-shared/src/index.ts --bundle --platform=node --target=node20 --format=esm --packages=external --outfile=dist/shared.mjs && TSX_TSCONFIG_PATH=tsconfig.test.json node --import tsx scripts/gen-reference.ts"
   },
   "dependencies": {
     "commander": "^14.0.0",
