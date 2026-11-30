@@ -10,8 +10,6 @@ import pytest
 
 from boxlite.errors import InternalError, InvalidArgumentError, UnsupportedError
 from boxlite.simplebox import SimpleBox
-from boxlite.sync_api._box import SyncBox
-from boxlite.sync_api._simplebox import SyncSimpleBox
 
 NATIVE_MODULE_ABSENT = importlib.util.find_spec("boxlite.boxlite") is None
 
@@ -124,6 +122,9 @@ class TestWrapperForwardingAndGuards:
         )
 
     def test_sync_box_exec_sync_forwards_arguments(self):
+        pytest.importorskip("greenlet")
+        from boxlite.sync_api._box import SyncBox
+
         expected = MagicMock()
         coro = object()
         async_box = MagicMock()
@@ -156,12 +157,18 @@ class TestWrapperForwardingAndGuards:
         sync_box._sync_helper._sync.assert_called_once_with(coro)
 
     def test_sync_simplebox_exec_sync_requires_running(self):
+        pytest.importorskip("greenlet")
+        from boxlite.sync_api._simplebox import SyncSimpleBox
+
         box = SyncSimpleBox.__new__(SyncSimpleBox)
         box._box = None
         with pytest.raises(RuntimeError, match="not running"):
             box.exec_sync("echo", "hello")
 
     def test_sync_simplebox_exec_sync_forwards_arguments(self):
+        pytest.importorskip("greenlet")
+        from boxlite.sync_api._simplebox import SyncSimpleBox
+
         expected = MagicMock()
         coro = object()
         async_box = MagicMock()

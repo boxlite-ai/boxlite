@@ -7,7 +7,8 @@ use crate::util::c_str_to_string;
 /// C-compatible command descriptor with all BoxCommand options.
 ///
 /// All string fields are nullable — NULL means "use default".
-/// `timeout_secs` of 0.0 means no timeout.
+/// `timeout_secs` of 0.0 means no timeout for streaming exec (`boxlite_box_exec`),
+/// or the default 30.0s timeout for sync exec (`boxlite_box_exec_sync` / `boxlite_simple_exec_sync`).
 #[repr(C)]
 pub struct BoxliteCommand {
     /// Command to execute (required, must not be NULL).
@@ -24,10 +25,36 @@ pub struct BoxliteCommand {
     pub workdir: *const c_char,
     /// User spec (e.g., "nobody", "1000:1000"). NULL = container default.
     pub user: *const c_char,
-    /// Timeout in seconds. 0.0 = no timeout.
+    /// Timeout in seconds (0.0 = no timeout for streaming exec; default 30.0s for sync exec).
     pub timeout_secs: f64,
     /// Enable TTY mode for interactive programs.
     pub tty: c_int,
+}
+
+unsafe fn parse_c_string_array_strict(
+    values: *const *const c_char,
+    count: c_int,
+    field: &str,
+) -> Result<Vec<String>, BoxliteError> {
+    if values.is_null() || count <= 0 {
+        return Ok(Vec::new());
+    }
+    let mut parsed = Vec::with_capacity(count as usize);
+    unsafe {
+        for idx in 0..count {
+            let value_ptr = *values.add(idx as usize);
+            if value_ptr.is_null() {
+                return Err(BoxliteError::InvalidArgument(format!(
+                    "{field}[{idx}] must not be NULL"
+                )));
+            }
+            parsed.push(
+                c_str_to_string(value_ptr)
+                    .map_err(|e| BoxliteError::InvalidArgument(format!("{field}[{idx}]: {e}")))?,
+            );
+        }
+    }
+    Ok(parsed)
 }
 
 pub(super) unsafe fn parse_boxlite_command(
@@ -35,10 +62,10 @@ pub(super) unsafe fn parse_boxlite_command(
 ) -> Result<boxlite::BoxCommand, BoxliteError> {
     unsafe {
         let cmd_str = c_str_to_string(cmd.command)?;
-        let mut box_cmd = boxlite::BoxCommand::new(cmd_str)
-            .args(crate::util::parse_c_string_array(cmd.args, cmd.argc));
+        let args = parse_c_string_array_strict(cmd.args, cmd.argc, "args")?;
+        let mut box_cmd = boxlite::BoxCommand::new(cmd_str).args(args);
 
-        let env_pairs = crate::util::parse_c_string_array(cmd.env_pairs, cmd.env_count);
+        let env_pairs = parse_c_string_array_strict(cmd.env_pairs, cmd.env_count, "env_pairs")?;
         for pair in env_pairs.chunks(2) {
             if let [key, value] = pair {
                 box_cmd = box_cmd.env(key.clone(), value.clone());
@@ -96,5 +123,53 @@ mod tests {
                 "unexpected error for {timeout_secs:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn parse_boxlite_command_rejects_invalid_utf8_in_args_and_env() {
+        let command = CString::new("true").expect("command cstring");
+        let invalid_utf8: [u8; 2] = [0xff, 0x00];
+        let valid_key = CString::new("A").expect("key cstring");
+        let valid_b = CString::new("B").expect("key b cstring");
+        let valid_ok = CString::new("ok").expect("val cstring");
+
+        // Invalid UTF-8 in args must return InvalidArgument instead of being dropped.
+        let bad_args = [invalid_utf8.as_ptr().cast::<c_char>()];
+        let cmd_bad_arg = BoxliteCommand {
+            command: command.as_ptr(),
+            args: bad_args.as_ptr(),
+            argc: 1,
+            env_pairs: ptr::null(),
+            env_count: 0,
+            workdir: ptr::null(),
+            user: ptr::null(),
+            timeout_secs: 0.0,
+            tty: 0,
+        };
+        let err = unsafe { parse_boxlite_command(&cmd_bad_arg) }
+            .expect_err("invalid UTF-8 arg should fail");
+        assert!(matches!(err, BoxliteError::InvalidArgument(_)));
+
+        // Invalid UTF-8 in env_pairs must return InvalidArgument instead of shifting pairs.
+        let bad_env = [
+            valid_key.as_ptr(),
+            invalid_utf8.as_ptr().cast::<c_char>(),
+            valid_b.as_ptr(),
+            valid_ok.as_ptr(),
+        ];
+        let cmd_bad_env = BoxliteCommand {
+            command: command.as_ptr(),
+            args: ptr::null(),
+            argc: 0,
+            env_pairs: bad_env.as_ptr(),
+            env_count: 4,
+            workdir: ptr::null(),
+            user: ptr::null(),
+            timeout_secs: 0.0,
+            tty: 0,
+        };
+        let err = unsafe { parse_boxlite_command(&cmd_bad_env) }
+            .expect_err("invalid UTF-8 env should fail");
+        assert!(matches!(err, BoxliteError::InvalidArgument(_)));
     }
 }
