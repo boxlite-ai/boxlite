@@ -16,7 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Handler is mounted at /internal/v1/fetch only for the fetch and all roles.
+// Handler is mounted at /internal/v1/secrets/fetch only for the fetch and all roles.
 // The caller owns the pool, startup key verification and verifier configuration.
 type Handler struct {
 	verifier          attest.Verifier
@@ -63,7 +63,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.record(r.Context(), a)
 		problem(w, status, code, name)
 	}
-	if r.URL.Path != "/internal/v1/fetch" {
+	if r.URL.Path != "/internal/v1/secrets/fetch" {
 		fail(404, "not_found", "credential_invalid", "")
 		return
 	}

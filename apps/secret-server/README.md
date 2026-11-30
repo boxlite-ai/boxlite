@@ -345,7 +345,7 @@ export SECRET_SERVER_INTROSPECTION_URL=https://api-internal/internal/v1/credenti
 
 For fetch-enabled roles, startup rejects a missing URL or a URL without an
 endpoint path before opening the database pool. The runtime
-mounts `POST /internal/v1/fetch` separately from write-caller authentication.
+mounts `POST /internal/v1/secrets/fetch` separately from write-caller authentication.
 The `write` role leaves fetch disabled and does not require this URL.
 
 A runner posts `{"credential":"bxsc_..."}` with its attestation proof header.

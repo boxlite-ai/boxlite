@@ -104,7 +104,7 @@ func setup(t *testing.T, serve http.HandlerFunc) (*Handler, *memoryStore, *bytes
 	return &Handler{verifier: v, cipher: c, api: client, store: s, logger: slog.New(slog.NewTextHandler(log, nil)), slots: make(chan struct{}, 16), auditSlots: make(chan struct{}, 16)}, s, log
 }
 func call(h http.Handler, body string, proof bool) *httptest.ResponseRecorder {
-	r := httptest.NewRequest("POST", "/internal/v1/fetch", strings.NewReader(body))
+	r := httptest.NewRequest("POST", "/internal/v1/secrets/fetch", strings.NewReader(body))
 	if proof {
 		r.Header.Set("X-Proof", "proof-marker")
 	}
@@ -348,7 +348,7 @@ func TestRoutesAndConstructor(t *testing.T) {
 	for _, tc := range []struct {
 		method, path string
 		status       int
-	}{{"GET", "/internal/v1/fetch", 405}, {"POST", "/other", 404}} {
+	}{{"GET", "/internal/v1/secrets/fetch", 405}, {"POST", "/other", 404}} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
 		if w.Code != tc.status {

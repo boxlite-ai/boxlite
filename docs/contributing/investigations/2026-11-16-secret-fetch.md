@@ -47,7 +47,7 @@ runner proof -> attested runner ID -> consuming introspection
              -> load and authorize all rows -> decrypt all -> response
 ```
 
-`POST /internal/v1/fetch` accepts only a credential. It takes identity from
+`POST /internal/v1/secrets/fetch` accepts only a credential. It takes identity from
 `attest.Verifier`, never a body field. Introspection receives the credential and
 attested runner ID, with a three-second timeout, no redirects and no retries.
 HTTPS is required except for literal loopback IPs in local tests.

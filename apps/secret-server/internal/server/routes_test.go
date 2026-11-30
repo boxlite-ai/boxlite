@@ -46,10 +46,10 @@ func TestRoutes(t *testing.T) {
 			if got := request("/health", ""); got != 200 {
 				t.Fatalf("liveness depends on db: %d", got)
 			}
-			if got := request("/internal/v1/fetch", ""); got != wantFetch {
+			if got := request("/internal/v1/secrets/fetch", ""); got != wantFetch {
 				t.Fatalf("fetch route: %d", got)
 			}
-			if got := request("/internal/v1/fetch/child", ""); got != http.StatusNotFound {
+			if got := request("/internal/v1/secrets/fetch/child", ""); got != http.StatusNotFound {
 				t.Fatalf("fetch subtree: %d", got)
 			}
 			want := 401

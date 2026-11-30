@@ -168,8 +168,8 @@ func routes(c Config, ping func(context.Context) error, validate validateToken, 
 	if fetchHandler == nil || (c.Role != "fetch" && c.Role != "all") {
 		fetchHandler = notFound
 	}
-	mux.Handle("/internal/v1/fetch", fetchHandler)
-	mux.Handle("/internal/v1/fetch/", notFound)
+	mux.Handle("/internal/v1/secrets/fetch", fetchHandler)
+	mux.Handle("/internal/v1/secrets/fetch/", notFound)
 	if c.Role == "write" || c.Role == "all" {
 		mux.Handle("/internal/v1/", writeAuth(c, validate, notFound))
 	}

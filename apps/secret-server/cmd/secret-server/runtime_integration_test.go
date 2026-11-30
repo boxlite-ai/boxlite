@@ -136,9 +136,9 @@ func TestFetchRuntimeRequiresAttestation(t *testing.T) {
 				path, proof string
 				status      int
 			}{
-				{"/internal/v1/fetch", "", 401},
-				{"/internal/v1/fetch", "test-runner", 401},
-				{"/internal/v1/fetch/child", "test-runner", 404},
+				{"/internal/v1/secrets/fetch", "", 401},
+				{"/internal/v1/secrets/fetch", "test-runner", 401},
+				{"/internal/v1/secrets/fetch/child", "test-runner", 404},
 			} {
 				req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+address+tc.path, nil)
 				if err != nil {

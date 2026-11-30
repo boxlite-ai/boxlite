@@ -33,7 +33,7 @@ func TestCredentialAPIIntegration(t *testing.T) {
 	}
 	t.Cleanup(pool.Close)
 	runtime := startRuntime(t, ctx)
-	fetchURL := "http://" + runtime.awaitAddress(t, ctx) + "/internal/v1/fetch"
+	fetchURL := "http://" + runtime.awaitAddress(t, ctx) + "/internal/v1/secrets/fetch"
 
 	provider, err := encryption.NewEnvKeyProvider(os.Getenv("SECRET_MASTER_KEY_ID"), os.Getenv("SECRET_MASTER_KEY_BASE64"))
 	if err != nil {

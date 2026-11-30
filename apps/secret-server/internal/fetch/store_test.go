@@ -69,7 +69,7 @@ func TestIntegration(t *testing.T) {
 	}
 	server := httptest.NewServer(h)
 	defer server.Close()
-	resp, err := http.Post(server.URL+"/internal/v1/fetch", "application/json", strings.NewReader(requestBody))
+	resp, err := http.Post(server.URL+"/internal/v1/secrets/fetch", "application/json", strings.NewReader(requestBody))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func TestIntegration(t *testing.T) {
 				server := httptest.NewServer(handler)
 				defer server.Close()
 				for _, proof := range []bool{false, true} {
-					req, err := http.NewRequest(http.MethodPost, server.URL+"/internal/v1/fetch", strings.NewReader(requestBody))
+					req, err := http.NewRequest(http.MethodPost, server.URL+"/internal/v1/secrets/fetch", strings.NewReader(requestBody))
 					if err != nil {
 						t.Fatal(err)
 					}
