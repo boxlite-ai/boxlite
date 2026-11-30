@@ -8,6 +8,7 @@ import {
   AccountLinkConsentJobs,
   AccountLinkOperation,
   AccountLinkPreparation,
+  AccountLinkRegistrationProof,
 } from './account-link-consent-jobs.service'
 import { AuditService } from '../audit/services/audit.service'
 import { AuditAction } from '../audit/enums/audit-action.enum'
@@ -22,6 +23,7 @@ export const ADOPT_AUDIENCE = 'boxlite-account-link-adopt'
 export const STATUS_AUDIENCE = 'boxlite-account-link-status'
 export const PREPARE_AUDIENCE = 'boxlite-account-link-prepare'
 export const RESULT_AUDIENCE = 'boxlite-account-link-result'
+export const REGISTRATION_PROOF_AUDIENCE = 'boxlite-account-link-registration-proof'
 
 /** Who an adopt request names. */
 export interface AdoptRequest {
@@ -59,24 +61,12 @@ export class AccountLinkService {
 
   async prepare(token: string): Promise<AccountLinkPreparation> {
     const payload = await this.readRequest(token, PREPARE_AUDIENCE)
-    const operation = this.operation(payload)
-    const result = await this.consentJobs.prepare(operation)
-    await this.audit.createLog({
-      actorId: operation.target_id,
-      actorEmail: '',
-      action: AuditAction.LINK_ACCOUNT,
-      targetType: AuditTarget.USER,
-      targetId: operation.source_id,
-      source: 'auth0-account-link',
-      statusCode: 201,
-      metadata: {
-        scope: 'link_preparation',
-        operationId: result.operationId,
-        attemptId: operation.id,
-        ready: result.ready,
-      },
-    })
-    return result
+    return this.consentJobs.prepare(this.operation(payload))
+  }
+
+  async registrationProof(token: string): Promise<AccountLinkRegistrationProof> {
+    const { sub } = await this.readRequest(token, REGISTRATION_PROOF_AUDIENCE)
+    return this.consentJobs.registrationProof(sub)
   }
 
   async result(token: string): Promise<void> {

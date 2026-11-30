@@ -187,7 +187,12 @@ describe('POST /api/auth/register', () => {
 
     const versions = { tosVersion: legal.tosVersion, privacyVersion: legal.privacyVersion }
     expect(await post({ accepted: true, ...versions })).toMatchObject({ status: 200 })
-    expect(users.acceptPendingRegistration).toHaveBeenCalledWith(storedUser.id, versions, 'platform-default-region')
+    expect(users.acceptPendingRegistration).toHaveBeenCalledWith(
+      storedUser.id,
+      versions,
+      'platform-default-region',
+      undefined,
+    )
     expect(users.create).not.toHaveBeenCalled()
   })
 

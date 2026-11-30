@@ -255,6 +255,18 @@ describe('RegistrationGate', () => {
     expect(api.register).not.toHaveBeenCalled()
   })
 
+  it('offers a fresh sign-in when the registration POST rejects an old session', async () => {
+    api.register.mockRejectedValueOnce(new RegistrationError('Please sign in again.', 'account_link_superseded'))
+    await render(async () => ({ legal }))
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click())
+    await click('Continue')
+
+    expect(document.querySelector('[role="checkbox"]')).toBeNull()
+    await click('Sign in again')
+    expect(document.body.textContent).toContain('Sign-out route')
+    expect(api.register).toHaveBeenCalledTimes(1)
+  })
+
   it.each(['reconnect', 'invalidation'])(
     'keeps admitted business mounted during %s and transient failure',
     async (trigger) => {

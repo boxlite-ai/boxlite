@@ -17,7 +17,7 @@ import { ApiExcludeController } from '@nestjs/swagger'
 import { AnonymousRateLimitGuard } from '../common/guards/anonymous-rate-limit.guard'
 import { TypedConfigService } from '../config/typed-config.service'
 import { AccountLinkService } from './account-link.service'
-import type { AccountLinkPreparation } from './account-link-consent-jobs.service'
+import type { AccountLinkPreparation, AccountLinkRegistrationProof } from './account-link-consent-jobs.service'
 
 /**
  * Called by the Post-Login Action, never by a browser: the request carries no
@@ -57,6 +57,12 @@ export class AccountLinkController {
   @UseGuards(AnonymousRateLimitGuard)
   async status(@Headers('authorization') authorization?: string): Promise<{ known: boolean }> {
     return this.accountLink.status(this.requestToken(authorization))
+  }
+
+  @Get('registration-proof')
+  @UseGuards(AnonymousRateLimitGuard)
+  async registrationProof(@Headers('authorization') authorization?: string): Promise<AccountLinkRegistrationProof> {
+    return this.accountLink.registrationProof(this.requestToken(authorization))
   }
 
   private requestToken(authorization: string | undefined): string {

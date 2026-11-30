@@ -28,6 +28,7 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
   const [token, setToken] = useState<string | null>(null)
   const [acceptedLegal, setAcceptedLegal] = useState<string | null>(null)
   const [message, setMessage] = useState('')
+  const [superseded, setSuperseded] = useState<{ identity: string | undefined; message: string } | null>(null)
   const [emailError, setEmailError] = useState<RegistrationEmailError | null>(null)
   const [challenge, setChallenge] = useState(0)
   const [submitting, setSubmitting] = useState(false)
@@ -61,7 +62,12 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
     retry: false,
     refetchOnWindowFocus: false,
   })
-  const canRegister = needsRegistration && registrationConfig.isSuccess && Boolean(legal || turnstile?.sitekey)
+  const supersededMessage = superseded?.identity === identity ? superseded?.message : undefined
+  const canRegister =
+    supersededMessage === undefined &&
+    needsRegistration &&
+    registrationConfig.isSuccess &&
+    Boolean(legal || turnstile?.sitekey)
   const canSubmit = canRegister && (!legal || accepted) && (!turnstile?.sitekey || Boolean(token))
 
   useEffect(() => {
@@ -89,7 +95,12 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
       if (error instanceof RegistrationEmailError) {
         setEmailError(error)
       } else if (error instanceof RegistrationError) {
-        setMessage(error.message)
+        if (error.code === 'account_link_superseded') {
+          setSuperseded({ identity, message: error.message })
+          setAcceptedLegal(null)
+        } else {
+          setMessage(error.message)
+        }
         if (error.code === 'consent_required' || error.code === 'legal_version_mismatch') {
           setAcceptedLegal(null)
           await registrationConfig.refetch()
@@ -136,12 +147,14 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
     (account.error.code === 'account_link_pending' || account.error.code === 'account_link_superseded')
       ? account.error.message
       : 'We couldn’t confirm your account. Try again to continue.'
-  const signInAgain = account.error instanceof RegistrationError && account.error.code === 'account_link_superseded'
+  const signInAgain =
+    supersededMessage !== undefined ||
+    (account.error instanceof RegistrationError && account.error.code === 'account_link_superseded')
 
   return (
     <SetupLayout
       title={canRegister ? title : 'Let’s try that again'}
-      description={canRegister ? description : accountRetryMessage}
+      description={canRegister ? description : (supersededMessage ?? accountRetryMessage)}
       compactFooter={canRegister && Boolean(legal)}
     >
       {message && (

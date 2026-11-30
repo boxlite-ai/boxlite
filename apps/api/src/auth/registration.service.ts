@@ -12,6 +12,7 @@ import { UserDto } from '../user/dto/user.dto'
 import { normalizeRegistrationEmail } from '../user/registration-email'
 import { UserAlreadyExistsException } from '../user/user-already-exists.exception'
 import { UserService } from '../user/user.service'
+import { jwtRegistrationGeneration } from '../user/account-link-registration'
 import { jwtUserId } from './jwt.strategy'
 import { LoginEventRecorder } from './login-event.recorder'
 import { registrationConsent, registrationToken } from './registration-request'
@@ -31,6 +32,7 @@ export class RegistrationService {
     const legal = this.legalVersions.getCurrent()
     const token = this.config.get('turnstile') || !legal ? registrationToken(body) : undefined
     const id = jwtUserId(identity)!
+    const registrationGeneration = jwtRegistrationGeneration(identity, id)
     const existing = await this.users.findOne(id)
     if (existing && (!legal || !existing.registrationConsentPending)) {
       return { user: UserDto.fromUser(existing), created: false }
@@ -45,7 +47,12 @@ export class RegistrationService {
     if (token !== undefined) await this.turnstile.verify(token)
 
     if (existing && consent) {
-      const result = await this.users.acceptPendingRegistration(id, consent, this.config.getOrThrow('defaultRegion.id'))
+      const result = await this.users.acceptPendingRegistration(
+        id,
+        consent,
+        this.config.getOrThrow('defaultRegion.id'),
+        registrationGeneration,
+      )
       if (result.accepted) await this.loginEvents.recordFirstUse(id, identity)
       return { user: UserDto.fromUser(result.user), created: false }
     }
@@ -64,7 +71,7 @@ export class RegistrationService {
         Context.user({
           userId: id,
           authMethod: 'jwt',
-          ...(identity.iat === undefined ? {} : { tokenIssuedAt: identity.iat }),
+          ...(registrationGeneration === undefined ? {} : { registrationGeneration }),
         }),
         consent,
       )
@@ -79,6 +86,7 @@ export class RegistrationService {
             id,
             consent,
             this.config.getOrThrow('defaultRegion.id'),
+            registrationGeneration,
           )
           if (result.accepted) await this.loginEvents.recordFirstUse(id, identity)
           return { user: UserDto.fromUser(result.user), created: false }

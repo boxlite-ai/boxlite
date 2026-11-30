@@ -8,7 +8,13 @@ import { SignJWT } from 'jose'
 import { TypedConfigService } from '../config/typed-config.service'
 import { LinkedIdentityService } from '../user/linked-identity.service'
 import { UserService } from '../user/user.service'
-import { ADOPT_AUDIENCE, AccountLinkService, PREPARE_AUDIENCE, STATUS_AUDIENCE } from './account-link.service'
+import {
+  ADOPT_AUDIENCE,
+  AccountLinkService,
+  PREPARE_AUDIENCE,
+  REGISTRATION_PROOF_AUDIENCE,
+  STATUS_AUDIENCE,
+} from './account-link.service'
 
 const SECRET = 's'.repeat(32)
 const PRIMARY = 'auth0|primary'
@@ -44,7 +50,7 @@ describe('AccountLinkService', () => {
     )
   })
 
-  it('does not record completed ownership migration when preparation returns ready false', async () => {
+  it('leaves preparation auditing to the jobs transaction', async () => {
     const operationId = 'a227821b-70b4-4761-8b54-52981b71b2c3'
     const attemptId = '79338e51-d810-484f-bab3-fbb72c57ff27'
     const audit = {
@@ -66,14 +72,28 @@ describe('AccountLinkService', () => {
       },
     )
     expect(await accountLink.prepare(token)).toEqual({ operationId, ready: false })
-    expect(audit.createLog).toHaveBeenCalledTimes(1)
-    expect(audit.createLog).toHaveBeenCalledWith(
-      expect.objectContaining({
-        statusCode: 201,
-        metadata: { scope: 'link_preparation', operationId, attemptId, ready: false },
-      }),
-    )
+    expect(prepare).toHaveBeenCalledWith({ id: attemptId, source_id: SOCIAL, target_id: PRIMARY })
+    expect(audit.createLog).not.toHaveBeenCalled()
     expect(audit.updateLog).not.toHaveBeenCalled()
+  })
+
+  it('issues a proof only for the Action token audience and signed subject', async () => {
+    const registrationProof = jest.fn().mockResolvedValue({ state: 'ordinary' })
+    const accountLink = new AccountLinkService(
+      { getOrThrow: () => SECRET } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      { registrationProof } as never,
+    )
+    await expect(
+      accountLink.registrationProof(await sign({ sub: SOCIAL }, { audience: STATUS_AUDIENCE })),
+    ).rejects.toBeInstanceOf(UnauthorizedException)
+    expect(registrationProof).not.toHaveBeenCalled()
+    await expect(
+      accountLink.registrationProof(await sign({ sub: SOCIAL }, { audience: REGISTRATION_PROOF_AUDIENCE })),
+    ).resolves.toEqual({ state: 'ordinary' })
+    expect(registrationProof).toHaveBeenCalledWith(SOCIAL)
   })
 
   describe('adopt', () => {

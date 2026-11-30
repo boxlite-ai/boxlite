@@ -44,6 +44,8 @@ const API_AUDIENCE = __API_AUDIENCE_JSON__
 const PREPARE_AUDIENCE = 'boxlite-account-link-prepare'
 const RESULT_AUDIENCE = 'boxlite-account-link-result'
 const STATUS_AUDIENCE = 'boxlite-account-link-status'
+const REGISTRATION_PROOF_AUDIENCE = 'boxlite-account-link-registration-proof'
+const REGISTRATION_GENERATION_CLAIM = 'https://boxlite.ai/registration_generation'
 const PASSWORD_REALM_GRANT = 'http://auth0.com/oauth/grant-type/password-realm'
 // Gmail addresses, whose mail Google itself serves.
 const GMAIL_DOMAINS = new Set(['gmail.com', 'googlemail.com'])
@@ -314,6 +316,45 @@ async function boxliteKnows(event, userId) {
   return (await response.json()).known === true
 }
 
+async function registrationProof(event) {
+  const protocol = event.transaction?.protocol
+  const forBoxLite = isBoxLiteLogin(event) || (API_AUDIENCE && event.resource_server?.identifier === API_AUDIENCE)
+  const subject = event.user?.user_id
+  if (
+    !forBoxLite ||
+    !(BROWSER_PROTOCOLS.has(protocol) || protocol === 'oauth2-device-code') ||
+    !ACCOUNT_LINK_API_ORIGIN ||
+    !event.secrets?.ACCOUNT_LINK_SECRET ||
+    !subject
+  ) {
+    return { state: 'ordinary' }
+  }
+  try {
+    const response = await fetch(`${ACCOUNT_LINK_API_ORIGIN}/api/auth/link/registration-proof`, {
+      headers: { authorization: `Bearer ${signLinkRequest(event, REGISTRATION_PROOF_AUDIENCE, { sub: subject })}` },
+      signal: AbortSignal.timeout(3000),
+    })
+    if (response.ok) {
+      const proof = await response.json()
+      if (proof.state === 'ordinary' || proof.state === 'pending') return proof
+      if (proof.state === 'standalone' && typeof proof.generation === 'string') {
+        return { state: 'standalone', subject, generation: proof.generation }
+      }
+    }
+  } catch {
+    console.log('BoxLite registration proof is unavailable')
+  }
+  return { state: 'unavailable' }
+}
+
+function addRegistrationProof(event, api, proof, emailVerified) {
+  setIdentityClaims(event, api, emailVerified)
+  api.accessToken.setCustomClaim(REGISTRATION_GENERATION_CLAIM, {
+    subject: proof.subject,
+    generation: proof.generation,
+  })
+}
+
 async function linkRequest(event, endpoint, audience, claims, signal) {
   return fetch(`${ACCOUNT_LINK_API_ORIGIN}/api/auth/link/${endpoint}`, {
     method: 'POST',
@@ -567,7 +608,15 @@ async function withAccountLink(api, step) {
 }
 
 exports.onExecutePostLogin = async (event, api) => {
-  if (needsAccountLink(event)) {
+  const proof = await registrationProof(event)
+  if (proof.state === 'standalone') {
+    if (event.user?.email_verified === true) addRegistrationProof(event, api, proof, true)
+    else if (EMAIL_VERIFICATION_FORM_ID && BROWSER_PROTOCOLS.has(event.transaction?.protocol)) {
+      api.prompt.render(EMAIL_VERIFICATION_FORM_ID)
+    } else api.access.deny('Email verification required; sign in through a browser')
+    return
+  }
+  if (proof.state !== 'unavailable' && needsAccountLink(event)) {
     await withAccountLink(api, (deadline) => startAccountLink(event, api, deadline))
     return
   }
@@ -604,6 +653,18 @@ exports.onExecutePostLogin = async (event, api) => {
 
 exports.onContinuePostLogin = async (event, api) => {
   const formId = EMAIL_VERIFICATION_FORM_ID
+
+  if (formId && event.prompt?.id === formId) {
+    const proof = await registrationProof(event)
+    if (proof.state === 'standalone') {
+      addRegistrationProof(event, api, proof, true)
+      return
+    }
+    if (proof.state === 'unavailable') {
+      api.access.deny('BoxLite could not check the account state. Please sign in again.')
+      return
+    }
+  }
 
   if (needsAccountLink(event)) {
     if (event.prompt?.id === ACCOUNT_LINK_FORM_ID) {

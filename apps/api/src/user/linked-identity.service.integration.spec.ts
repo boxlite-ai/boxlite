@@ -13,8 +13,10 @@ import axios from 'axios'
 import type Redis from 'ioredis'
 import { DataSource } from 'typeorm'
 import { AuditLog } from '../audit/entities/audit-log.entity'
+import { REGISTRATION_GENERATION_CLAIM } from './account-link-registration'
 import { AccountLinkAuth0Reader } from '../auth/account-link-auth0-reader.service'
 import { AddAccountLinkCompletionTime1795560002000 } from '../migrations/pre-deploy/1795560002000-add-account-link-completion-time-migration'
+import { AddAccountLinkSignupGeneration1795560003000 } from '../migrations/pre-deploy/1795560003000-add-account-link-signup-generation-migration'
 import { AddAccountLinkAttempts1795560001000 } from '../migrations/pre-deploy/1795560001000-add-account-link-attempts-migration'
 import { AccountLinkConsentJobs } from '../auth/account-link-consent-jobs.service'
 import { AccountLinkReconciliation } from '../auth/account-link-reconciliation.service'
@@ -45,7 +47,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
   let dataSource: DataSource
   let service: LinkedIdentityService
   let jobs: AccountLinkConsentJobs
-  const auth0 = { linkExists: jest.fn().mockResolvedValue(false) }
+  const auth0 = { linkExists: jest.fn().mockResolvedValue(false), isPrimaryIdentity: jest.fn() }
   // The API key cache, which ApiKeyStrategy fills and adopt prunes.
   const cache = new Map<string, string>()
   const redis = {
@@ -86,6 +88,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       await new AddAccountLinkConsentJobs1795560000000().up(runner)
       await new AddAccountLinkAttempts1795560001000().up(runner)
       await new AddAccountLinkCompletionTime1795560002000().up(runner)
+      await new AddAccountLinkSignupGeneration1795560003000().up(runner)
     } finally {
       await runner.release()
     }
@@ -108,6 +111,8 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
 
   beforeEach(async () => {
     auth0.linkExists.mockReset().mockResolvedValue(false)
+    auth0.isPrimaryIdentity.mockReset().mockResolvedValue(false)
+    await dataSource.query('DELETE FROM "account_link_signup_generation"')
     await dataSource.query('DELETE FROM "account_link_consent_job"')
     await dataSource.getRepository(AuditLog).deleteAll()
     await dataSource.getRepository(RegistrationConsent).deleteAll()
@@ -442,7 +447,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
         await jobs.complete(op, outcome)
       }
       await jobs.complete(op, outcome)
-      const audit = await dataSource.getRepository(AuditLog).find()
+      const audit = await dataSource.getRepository(AuditLog).findBy({ statusCode: outcome === 'done' ? 204 : 409 })
       expect(audit).toEqual([
         expect.objectContaining({
           statusCode: outcome === 'done' ? 204 : 409,
@@ -462,7 +467,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
     },
   )
 
-  it('blocks a stale registration for the source after a completed link', async () => {
+  it.each([false, true])('blocks a stale source signup when a pending user exists: %s', async (existingPending) => {
     const events = new EventEmitter2()
     const legal = { tosVersion: 'terms', privacyVersion: 'privacy' }
     const config = {
@@ -496,6 +501,10 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       email_verified: true,
       iat: Math.floor(Date.now() / 1000) - 60,
     }
+    if (existingPending) {
+      await user(SOCIAL)
+      await dataSource.getRepository(User).update(SOCIAL, { registrationConsentPending: true })
+    }
     await expect(jwt.validate({ get: () => undefined } as never, identity)).rejects.toMatchObject({
       status: 403,
       response: { code: 'registration_required' },
@@ -512,7 +521,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
     expect(Number(job.cutoff)).toBeGreaterThan(identity.iat)
 
     const body = { accepted: true, ...legal }
-    for (const iat of [identity.iat, undefined, Number(job.cutoff)]) {
+    for (const iat of [identity.iat, undefined, Number(job.cutoff) + 180]) {
       await expect(registration.register({ ...identity, iat }, body)).rejects.toMatchObject({
         status: 409,
         response: { code: 'account_link_superseded' },
@@ -525,22 +534,83 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       { get: () => undefined, getOrThrow: () => undefined } as never,
       loginEvents,
     )
-    await expect(automaticSignup.validate({ get: () => undefined } as never, identity)).rejects.toMatchObject({
-      status: 409,
-      response: { code: 'account_link_superseded' },
-    })
+    if (!existingPending) {
+      await expect(automaticSignup.validate({ get: () => undefined } as never, identity)).rejects.toMatchObject({
+        status: 409,
+        response: { code: 'account_link_superseded' },
+      })
+    }
     expect({
       userExists: Boolean(await users.findOne(SOCIAL)),
       defaultOrganizations: (await membershipsOf(SOCIAL)).filter((m) => m.isDefaultForUser).length,
       consents: await dataSource.getRepository(RegistrationConsent).countBy({ userId: SOCIAL }),
-    }).toEqual({ userExists: false, defaultOrganizations: 0, consents: 0 })
+    }).toEqual({ userExists: existingPending, defaultOrganizations: 0, consents: 0 })
 
-    // After unlink, Auth0 can issue a new token with the source as subject.
-    await expect(registration.register({ ...identity, iat: Number(job.cutoff) + 1 }, body)).resolves.toMatchObject({
-      created: true,
+    await expect(jobs.registrationProof(SOCIAL)).resolves.toEqual({ state: 'unavailable' })
+    auth0.isPrimaryIdentity.mockResolvedValue(true)
+    const proof = await jobs.registrationProof(SOCIAL)
+    expect(proof).toEqual({ state: 'standalone', generation: operation.id })
+    const claim = (subject: string, generation: string) => ({
+      ...identity,
+      [REGISTRATION_GENERATION_CLAIM]: { subject, generation },
+    })
+    await expect(registration.register(claim(PRIMARY, operation.id), body)).rejects.toMatchObject({ status: 409 })
+
+    let releaseLookup!: (standalone: boolean) => void
+    let lookupStarted!: () => void
+    const lookup = new Promise<void>((resolve) => {
+      lookupStarted = resolve
+    })
+    auth0.isPrimaryIdentity.mockImplementationOnce(() => {
+      lookupStarted()
+      return new Promise<boolean>((resolve) => {
+        releaseLookup = resolve
+      })
+    })
+    const inFlightProof = jobs.registrationProof(SOCIAL)
+    await lookup
+    const relink = { id: randomUUID(), source_id: SOCIAL, target_id: 'auth0|another-target' }
+    try {
+      await jobs.prepare(relink)
+      await expect(registration.register(claim(SOCIAL, operation.id), body)).rejects.toMatchObject({ status: 409 })
+      await jobs.complete(relink, 'done')
+    } finally {
+      releaseLookup(true)
+    }
+    await expect(inFlightProof).resolves.toEqual(proof)
+    await expect(registration.register(claim(SOCIAL, operation.id), body)).rejects.toMatchObject({ status: 409 })
+    await expect(dataSource.getRepository(RegistrationConsent).countBy({ userId: SOCIAL })).resolves.toBe(0)
+    await expect(registration.register(claim(SOCIAL, relink.id), body)).resolves.toMatchObject({
+      created: !existingPending,
       user: { id: SOCIAL },
     })
     await expect(dataSource.getRepository(RegistrationConsent).countBy({ userId: SOCIAL })).resolves.toBe(1)
+  })
+
+  it('rolls back a reservation if its preparation audit is rejected', async () => {
+    const operation = { id: randomUUID(), source_id: SOCIAL, target_id: PRIMARY }
+    await dataSource.query('ALTER TABLE "audit_log" ADD CONSTRAINT "reject_fixture_audit" CHECK (false) NOT VALID')
+    try {
+      await expect(jobs.prepare(operation)).rejects.toMatchObject({ driverError: { code: '23514' } })
+      await expect(dataSource.query('SELECT "id" FROM "account_link_consent_job"')).resolves.toEqual([])
+      await expect(dataSource.query('SELECT "id" FROM "account_link_attempt"')).resolves.toEqual([])
+    } finally {
+      await dataSource.query('ALTER TABLE "audit_log" DROP CONSTRAINT "reject_fixture_audit"')
+    }
+    await expect(jobs.prepare(operation)).resolves.toMatchObject({ ready: true })
+    await expect(jobs.prepare({ ...operation, id: randomUUID() })).resolves.toMatchObject({ ready: false })
+    const audits = await dataSource.getRepository(AuditLog).findBy({ statusCode: 201 })
+    expect(audits.map((log) => log.metadata)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          scope: 'link_preparation',
+          operationId: operation.id,
+          attemptId: operation.id,
+          ready: true,
+        }),
+        expect.objectContaining({ scope: 'link_preparation', operationId: operation.id, ready: false }),
+      ]),
+    )
   })
 
   it('does nothing for a social identity BoxLite never saw', async () => {

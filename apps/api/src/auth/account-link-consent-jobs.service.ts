@@ -13,7 +13,7 @@ import { TypedConfigService } from '../config/typed-config.service'
 import { LinkedIdentityService } from '../user/linked-identity.service'
 import { RegistrationConsent } from '../user/registration-consent.entity'
 import { User } from '../user/user.entity'
-import { lockAccountLinkIdentities } from '../user/account-link-registration'
+import { findRegistrationGeneration, lockAccountLinkIdentities } from '../user/account-link-registration'
 import { AccountLinkAuth0Reader } from './account-link-auth0-reader.service'
 
 export interface AccountLinkOperation {
@@ -29,6 +29,10 @@ export interface AccountLinkPreparation {
   ready: boolean
   dispatchUntil?: number
 }
+
+export type AccountLinkRegistrationProof =
+  | { state: 'ordinary' | 'pending' | 'unavailable' }
+  | { state: 'standalone'; generation: string }
 
 interface Attempt {
   id: string
@@ -68,57 +72,95 @@ export class AccountLinkConsentJobs {
     return this.dataSource.transaction(async (em) => {
       await lockAccountLinkIdentities(em, source, target)
 
-      const [previous]: (Attempt & LinkJob)[] = await em.query(
-        `SELECT job.*, attempt."dispatch_until", attempt."rejected" FROM "account_link_attempt" AS attempt
-         JOIN "account_link_consent_job" AS job ON job."id" = attempt."operation_id"
-         WHERE attempt."id" = $1`,
-        [id],
+      const result = await this.prepareLocked(em, request, retry)
+      await em.insert(
+        AuditLog,
+        new AuditLog({
+          actorId: target,
+          actorEmail: '',
+          action: AuditAction.LINK_ACCOUNT,
+          targetType: AuditTarget.USER,
+          targetId: source,
+          source: 'auth0-account-link',
+          statusCode: 201,
+          metadata: { scope: 'link_preparation', operationId: result.operationId, attemptId: id, ready: result.ready },
+        }),
       )
-      if (previous) {
-        if (previous.source_id !== source || previous.target_id !== target) {
-          throw new ConflictException('The account-link attempt names different accounts.')
-        }
-        const dispatchUntil = previous.dispatch_until.getTime()
-        if (previous.state === 'pending' && !previous.rejected && dispatchUntil > Date.now()) {
-          return { operationId: previous.id, ready: true, dispatchUntil }
-        }
-        return { operationId: previous.id, ready: false }
-      }
-
-      const [active]: LinkJob[] = await em.query(
-        `SELECT * FROM "account_link_consent_job" WHERE "source_id" = $1
-         AND "state" = 'pending' FOR UPDATE`,
-        [source],
-      )
-      if (active?.target_id === target) {
-        const [latest]: Attempt[] = await em.query(
-          `SELECT "id", "dispatch_until" FROM "account_link_attempt" WHERE "operation_id" = $1
-           ORDER BY "dispatch_until" DESC LIMIT 1`,
-          [active.id],
-        )
-        if (retry?.eligible && retry.id === active.id && retry.attempt_id === latest?.id) {
-          return this.reserveAttempt(em, active.id, id)
-        }
-        return { operationId: active.id, ready: false }
-      }
-      if (retry && !active) return { operationId: retry.id, ready: false }
-
-      const [overlap] = await em.query(
-        `SELECT "id" FROM "account_link_consent_job"
-         WHERE ("state" = 'pending' AND ("source_id" = $1 OR "target_id" = $1))
-            OR ("state" IN ('pending', 'done') AND "source_id" = $2)
-         LIMIT 1`,
-        [source, target],
-      )
-      if (overlap) throw new ConflictException('An overlapping account link must be resolved first.')
-
-      await em.query('INSERT INTO "account_link_consent_job" ("id", "source_id", "target_id") VALUES ($1, $2, $3)', [
-        id,
-        source,
-        target,
-      ])
-      return this.reserveAttempt(em, id, id)
+      return result
     })
+  }
+
+  async registrationProof(sourceId: string): Promise<AccountLinkRegistrationProof> {
+    const source = await findRegistrationGeneration(this.dataSource, sourceId)
+    if (!source) return { state: 'ordinary' }
+    if (source.pending) return { state: 'pending' }
+
+    try {
+      if (await this.auth0.isPrimaryIdentity(sourceId)) {
+        return { state: 'standalone', generation: source.generation }
+      }
+    } catch {
+      this.logger.warn('Could not confirm a standalone Auth0 identity for registration')
+    }
+    return { state: 'unavailable' }
+  }
+
+  private async prepareLocked(
+    em: EntityManager,
+    request: AccountLinkOperation,
+    retry: (RetryCandidate & { eligible: boolean }) | undefined,
+  ): Promise<AccountLinkPreparation> {
+    const { id, source_id: source, target_id: target } = request
+    const [previous]: (Attempt & LinkJob)[] = await em.query(
+      `SELECT job.*, attempt."dispatch_until", attempt."rejected" FROM "account_link_attempt" AS attempt
+       JOIN "account_link_consent_job" AS job ON job."id" = attempt."operation_id"
+       WHERE attempt."id" = $1`,
+      [id],
+    )
+    if (previous) {
+      if (previous.source_id !== source || previous.target_id !== target) {
+        throw new ConflictException('The account-link attempt names different accounts.')
+      }
+      const dispatchUntil = previous.dispatch_until.getTime()
+      if (previous.state === 'pending' && !previous.rejected && dispatchUntil > Date.now()) {
+        return { operationId: previous.id, ready: true, dispatchUntil }
+      }
+      return { operationId: previous.id, ready: false }
+    }
+
+    const [active]: LinkJob[] = await em.query(
+      `SELECT * FROM "account_link_consent_job" WHERE "source_id" = $1
+       AND "state" = 'pending' FOR UPDATE`,
+      [source],
+    )
+    if (active?.target_id === target) {
+      const [latest]: Attempt[] = await em.query(
+        `SELECT "id", "dispatch_until" FROM "account_link_attempt" WHERE "operation_id" = $1
+         ORDER BY "dispatch_until" DESC LIMIT 1`,
+        [active.id],
+      )
+      if (retry?.eligible && retry.id === active.id && retry.attempt_id === latest?.id) {
+        return this.reserveAttempt(em, active.id, id)
+      }
+      return { operationId: active.id, ready: false }
+    }
+    if (retry && !active) return { operationId: retry.id, ready: false }
+
+    const [overlap] = await em.query(
+      `SELECT "id" FROM "account_link_consent_job"
+       WHERE ("state" = 'pending' AND ("source_id" = $1 OR "target_id" = $1))
+          OR ("state" IN ('pending', 'done') AND "source_id" = $2)
+       LIMIT 1`,
+      [source, target],
+    )
+    if (overlap) throw new ConflictException('An overlapping account link must be resolved first.')
+
+    await em.query('INSERT INTO "account_link_consent_job" ("id", "source_id", "target_id") VALUES ($1, $2, $3)', [
+      id,
+      source,
+      target,
+    ])
+    return this.reserveAttempt(em, id, id)
   }
 
   private async checkRetry(

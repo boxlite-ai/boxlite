@@ -17,6 +17,7 @@ import { LoginEventRecorder } from './login-event.recorder'
 import { TypedConfigService } from '../config/typed-config.service'
 import { Context } from '../common/context/context'
 import { UserAlreadyExistsException } from '../user/user-already-exists.exception'
+import { jwtRegistrationGeneration } from '../user/account-link-registration'
 
 interface JwtStrategyConfig {
   jwksUri: string
@@ -84,6 +85,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     }
 
     if (!user) {
+      const registrationGeneration = jwtRegistrationGeneration(payload, userId)
       if (this.configService.get('turnstile') || this.configService.get('legal')) {
         throw new ForbiddenException({ message: 'Complete registration to continue', code: 'registration_required' })
       }
@@ -102,7 +104,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
           Context.user({
             userId,
             authMethod: 'jwt',
-            ...(payload.iat === undefined ? {} : { tokenIssuedAt: payload.iat }),
+            ...(registrationGeneration === undefined ? {} : { registrationGeneration }),
           }),
         )
       } catch (error) {

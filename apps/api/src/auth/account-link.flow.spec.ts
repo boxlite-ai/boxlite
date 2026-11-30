@@ -26,7 +26,7 @@ import { LinkedIdentityService } from '../user/linked-identity.service'
 import { UserService } from '../user/user.service'
 import { AccountLinkController } from './account-link.controller'
 import { AccountLinkService } from './account-link.service'
-import { AccountLinkConsentJobs } from './account-link-consent-jobs.service'
+import { AccountLinkConsentJobs, AccountLinkRegistrationProof } from './account-link-consent-jobs.service'
 
 const SECRET = 'a-shared-secret-of-at-least-32-chars'
 const API = 'https://api.dev.example.com'
@@ -83,6 +83,7 @@ function tenant(
     linkStatus?: number
     preparationPending?: boolean
     resumedOperationId?: string
+    proof?: AccountLinkRegistrationProof
     slowResult?: boolean
     preparationSignals?: Array<AbortSignal | undefined>
   } = {},
@@ -91,7 +92,7 @@ function tenant(
   const accounts = options.accounts ?? [account(PASSWORD_USER)]
   const adopt = options.adopt ?? jest.fn().mockResolvedValue(undefined)
   const complete = jest.fn()
-  const consentJobs: Pick<AccountLinkConsentJobs, 'prepare' | 'complete'> = {
+  const consentJobs: Pick<AccountLinkConsentJobs, 'prepare' | 'complete' | 'registrationProof'> = {
     prepare: async ({ id, source_id, target_id }) => {
       await adopt(target_id, source_id)
       return {
@@ -101,6 +102,7 @@ function tenant(
       }
     },
     complete,
+    registrationProof: async () => options.proof ?? { state: 'ordinary' },
   }
   const known = new Set(options.known ?? [])
   const config = {
@@ -138,6 +140,9 @@ function tenant(
   }
 
   async function answer(call: Call): Promise<{ status: number; body?: unknown }> {
+    if (call.url === `${API}/api/auth/link/registration-proof` && call.method === 'GET') {
+      return endpoint(() => controller.registrationProof(call.headers.authorization), 200)
+    }
     if (call.url === `${API}/api/auth/link/prepare` && call.method === 'POST') {
       return endpoint(() => controller.prepare(call.headers.authorization), 201)
     }
@@ -177,7 +182,7 @@ function tenant(
       headers: init.headers ?? {},
       body: init.body && JSON.parse(init.body),
     }
-    calls.push(call)
+    if (!url.endsWith('/registration-proof')) calls.push(call)
     if (options.preparationSignals && url.endsWith('/prepare')) {
       options.preparationSignals.push(init.signal)
       throw new Error('simulated transport stall')
@@ -192,26 +197,30 @@ function tenant(
     }
   }
 
-  const source = readFileSync(join(__dirname, '../../../infra/bootstrap/auth0/login-policy.js'), 'utf8')
-    .replace('__BOXLITE_CLIENT_ID_JSON__', JSON.stringify('spa_123'))
-    .replace('__BOXLITE_DB_CONNECTION_JSON__', JSON.stringify('boxlite-users'))
-    .replace('__EMAIL_VERIFICATION_FORM_ID_JSON__', JSON.stringify('ap_verify'))
-    .replace('__ACCOUNT_LINK_API_ORIGIN_JSON__', JSON.stringify(API))
-    .replace('__ACCOUNT_LINK_FORM_ID_JSON__', JSON.stringify('ap_link'))
-    .replace('__AUTH0_DOMAIN_JSON__', JSON.stringify(DOMAIN))
-    .replace('__MCP_RESOURCE_URL_JSON__', JSON.stringify(''))
-    .replace('__API_AUDIENCE_JSON__', JSON.stringify(''))
-  expect(source).not.toMatch(/__[A-Z_]+_JSON__/)
+  const filename = join(__dirname, '../../../infra/bootstrap/auth0/login-policy.js')
   const exports: Record<string, Handler> = {}
-  runInNewContext(source, {
-    exports,
-    require,
-    Buffer,
-    URL,
-    fetch,
-    AbortSignal: options.slowResult ? { timeout } : AbortSignal,
-    console: { log: () => undefined },
-  })
+  // Inject the template values as globals so the coverage offsets match the on-disk Action.
+  runInNewContext(
+    readFileSync(filename, 'utf8'),
+    {
+      __BOXLITE_CLIENT_ID_JSON__: 'spa_123',
+      __BOXLITE_DB_CONNECTION_JSON__: 'boxlite-users',
+      __EMAIL_VERIFICATION_FORM_ID_JSON__: 'ap_verify',
+      __ACCOUNT_LINK_API_ORIGIN_JSON__: API,
+      __ACCOUNT_LINK_FORM_ID_JSON__: 'ap_link',
+      __AUTH0_DOMAIN_JSON__: DOMAIN,
+      __MCP_RESOURCE_URL_JSON__: '',
+      __API_AUDIENCE_JSON__: '',
+      exports,
+      require,
+      Buffer,
+      URL,
+      fetch,
+      AbortSignal: options.slowResult ? { timeout } : AbortSignal,
+      console: { log: () => undefined },
+    },
+    { filename },
+  )
   return { action: exports, calls, adopt, complete, timeout }
 }
 
@@ -294,6 +303,32 @@ async function enterCode(action: Record<string, Handler>, event: Record<string, 
 }
 
 describe('login-time account link, Action and API together', () => {
+  it.each(['oidc-basic-profile', 'oauth2-device-code'])(
+    'keeps a proven standalone identity on %s',
+    async (protocol) => {
+      const generation = 'a227821b-70b4-4761-8b54-52981b71b2c3'
+      const { action, calls, adopt } = tenant({ proof: { state: 'standalone', generation } })
+      const step = transaction()
+      await action.onExecutePostLogin(gmail({ transaction: { protocol } }), step.api)
+      expect(step.api.accessToken.setCustomClaim).toHaveBeenCalledWith('https://boxlite.ai/registration_generation', {
+        subject: GOOGLE_USER,
+        generation,
+      })
+      expect(links(calls)).toEqual([])
+      expect(adopt).not.toHaveBeenCalled()
+    },
+  )
+
+  it('does not mint signup proof during refresh', async () => {
+    const { action } = tenant({ proof: { state: 'standalone', generation: 'unused' } })
+    const step = transaction()
+    await action.onExecutePostLogin(gmail({ transaction: { protocol: 'oauth2-refresh-token' } }), step.api)
+    expect(step.api.accessToken.setCustomClaim).not.toHaveBeenCalledWith(
+      'https://boxlite.ai/registration_generation',
+      expect.anything(),
+    )
+  })
+
   describe('a Google login', () => {
     it('goes straight in when no other account holds the address', async () => {
       const { action, adopt, calls } = tenant({ accounts: [] })

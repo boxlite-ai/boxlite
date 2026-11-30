@@ -59,7 +59,7 @@ export class UserService {
       () =>
         this.dataSource.transaction(async (em) => {
           if (ctx.actorKind === ActorKind.USER && ctx.actor?.authMethod === 'jwt' && ctx.actor.userId === user.id) {
-            await assertAccountLinkAllowsSignup(em, user.id, ctx.actor.tokenIssuedAt)
+            await assertAccountLinkAllowsSignup(em, user.id, ctx.actor.registrationGeneration)
           }
           try {
             await em.insert(User, user)
@@ -101,8 +101,10 @@ export class UserService {
     id: string,
     consent: AcceptedLegalVersions,
     defaultRegionId: string,
+    registrationGeneration?: string,
   ): Promise<{ user: User; accepted: boolean }> {
     return this.dataSource.transaction(async (em) => {
+      await assertAccountLinkAllowsSignup(em, id, registrationGeneration)
       const user = await em.findOneOrFail(User, { where: { id }, lock: { mode: 'pessimistic_write' } })
       if (!user.registrationConsentPending) return { user, accepted: false }
 
