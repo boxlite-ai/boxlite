@@ -71,6 +71,26 @@ func readCheckpointManifest(input io.Reader) (*tar.Header, []byte, error) {
 	return header, manifest, nil
 }
 
+func readExportedCheckpointMemorySizeBytes(destDir, archive string) (*int64, error) {
+	// Rel cleans its inputs; reject traversal in the original archive path too.
+	relative, err := filepath.Rel(destDir, archive)
+	if err != nil || relative == "." || relative == ".." || filepath.Dir(relative) != "." || archive != filepath.Clean(archive) {
+		return nil, fmt.Errorf("checkpoint exporter returned an archive outside its private directory")
+	}
+	info, err := os.Lstat(archive)
+	if err != nil {
+		return nil, fmt.Errorf("stat full checkpoint archive: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("full checkpoint archive must be a regular file")
+	}
+	size, err := readCheckpointMemorySizeBytes(archive)
+	if err != nil {
+		return nil, fmt.Errorf("read full checkpoint memory size: %w", err)
+	}
+	return size, nil
+}
+
 func readCheckpointMemorySizeBytes(path string) (*int64, error) {
 	input, closeArchive, err := openCheckpointArchive(path)
 	if err != nil {
@@ -81,19 +101,11 @@ func readCheckpointMemorySizeBytes(path string) (*int64, error) {
 	if err != nil {
 		return nil, err
 	}
-	memory, err := checkpointManifestMemory(data)
-	if err != nil {
-		return nil, err
-	}
-	return checkpointMemorySizeBytes(memory)
-}
-
-func checkpointManifestMemory(data []byte) (json.RawMessage, error) {
 	var manifest map[string]json.RawMessage
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return nil, err
 	}
-	return manifest["memory_checkpoint"], nil
+	return checkpointMemorySizeBytes(manifest["memory_checkpoint"])
 }
 
 func checkpointMemorySizeBytes(memory json.RawMessage) (*int64, error) {
@@ -116,14 +128,25 @@ func checkpointMemorySizeBytes(memory json.RawMessage) (*int64, error) {
 }
 
 func validateCheckpointImportMemory(data []byte, artifact checkpoint.Artifact) error {
-	memory, err := checkpointManifestMemory(data)
-	if err != nil {
+	var manifest map[string]json.RawMessage
+	if err := json.Unmarshal(data, &manifest); err != nil {
 		return err
 	}
+	memory := manifest["memory_checkpoint"]
 	switch artifact.NormalizedKind() {
 	case checkpoint.KindDisk:
 		if len(memory) != 0 && !bytes.Equal(memory, []byte("null")) {
 			return fmt.Errorf("disk checkpoint manifest must not contain a non-null memory_checkpoint")
+		}
+		var version uint32
+		if raw, ok := manifest["version"]; ok {
+			if err := json.Unmarshal(raw, &version); err != nil {
+				return fmt.Errorf("invalid checkpoint manifest version: %w", err)
+			}
+		}
+		// Match MEMORY_CHECKPOINT_ARCHIVE_VERSION in the native importer.
+		if version == 8 {
+			return fmt.Errorf("disk checkpoint manifest must not use memory checkpoint archive version %d", version)
 		}
 	case checkpoint.KindFull:
 		size, err := checkpointMemorySizeBytes(memory)

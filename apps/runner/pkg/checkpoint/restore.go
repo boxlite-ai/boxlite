@@ -189,8 +189,8 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 		if current.ID != record.PredecessorID {
 			return RestoreResult{}, fmt.Errorf("another native box owns the checkpoint target")
 		}
-		if current.PID != 0 || (current.State != "stopped" && current.State != "failed" && current.State != "configured") {
-			return RestoreResult{}, fmt.Errorf("checkpoint recovery requires a stopped, configured, or failed target")
+		if current.PID != 0 || (current.State != "stopped" && current.State != "failed") {
+			return RestoreResult{}, fmt.Errorf("checkpoint recovery requires a stopped or failed target")
 		}
 	}
 	if err := lease.write(*record); err != nil {
@@ -219,7 +219,7 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 		}
 		candidate = &NativeBox{ID: nativeID, State: "stopped"}
 	}
-	if candidate.ID == "" || candidate.ID == record.PredecessorID || candidate.PID != 0 || (candidate.State != "stopped" && candidate.State != "configured") {
+	if candidate.ID == "" || candidate.ID == record.PredecessorID || candidate.PID != 0 || candidate.State != "stopped" {
 		return RestoreResult{}, fmt.Errorf("checkpoint import returned an invalid native identity")
 	}
 	// Publish only a completed import. If synchronization fails after rename,

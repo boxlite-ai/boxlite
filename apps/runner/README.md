@@ -308,16 +308,15 @@ pkg/api/controllers/boxlite_exec.go
 pkg/api/controllers/boxlite_exec_attach.go
 └─ BoxliteExecAttach(ctx)                     GET /attach   (WebSocket upgrade)
    ├─ ManagedExec.MarkConnected()             409 if slot already taken
-   └─ runAttachLoop(parentCtx, conn, exec, boxId, execId)  4 goroutines, fail-fast cancel
+   └─ runAttachLoop(parentCtx, conn, exec)    4 goroutines, fail-fast cancel
       ├─ conn.SetReadDeadline(now + 45s)      45s = 3 × Ping interval; trips ReadMessage on dead peer
       ├─ conn.SetPongHandler(reset deadline)  each Pong pushes it out — until the loop is cancelled
-      ├─ attachOutput.pump() × {1,2}          stdout 0x01 / stderr 0x02 frames (subscribed to ManagedExec broadcaster)
+      ├─ pumpSubscriberChannel() × {1,2}      stdout 0x01 / stderr 0x02 frames (subscribed to ManagedExec broadcaster)
       ├─ readClientFrames()                   binary → stdin; text JSON → control; drains past cancel
       │  └─ handleControlFrame()              resize | signal (whitelist) | stdin_eof
       ├─ runKeepalive()                       WS Ping every 15s
       ├─ (on exec.Done) writeJSONFrame()      sends {"type":"exit",...} + Close
-      ├─ awaitPeerClose(conn, readerDone)     RFC 6455 §5.5.1: hold TCP for the peer's Close, ≤ 5 s
-      └─ logAttachSessionEnd()                one line per session + exec_attach_sessions_total
+      └─ awaitPeerClose(conn, readerDone)     RFC 6455 §5.5.1: hold TCP for the peer's Close, ≤ 5 s
 
 pkg/boxlite/exec_manager.go
 ├─ ExecManager (struct)                       map[id]*ManagedExec + cleanupLoop
@@ -436,53 +435,10 @@ Notable properties:
   intermediary still relaying the `101`, which an external load balancer
   reports as a failed upgrade rather than as the clean exit it was.
 - **Single-attach.** A second `/attach` to an already-attached exec
-  returns HTTP 409 _before_ the WS upgrade. The slot is held until the
-  close handshake above finishes, so it can outlive the exit frame by up
-  to that bound, and a client that gives a connection up on its own has
-  to close it — Close frame, then the socket — before it reconnects, or
-  its first reconnect lands on a slot the old session still holds. The
-  server only notices a silent client when its Pings go unanswered for
-  45 s; a client that reads but never answers is told apart from a dead
-  one by the `pong_timeout` reason below. The SDK does both (it Pings on
-  connect and closes before reconnecting); a client that gets a 409
-  should surface it as "session busy" rather than retry in a tight loop.
-
-#### Attach session logs and metrics
-
-Every attach session leaves exactly one log line when it ends, and every
-refused attach one more. They are what lets two sides of a disconnect be
-matched: the SDK logs its side of the same event (see the Rust SDK's
-`attach_ws_pump`), and the timestamps and reasons line up. Only byte
-counts are logged — never headers, the request URL, stdin or output.
-
-| Line | Level | When |
-| --- | --- | --- |
-| `boxlite exec attach session ended` | DEBUG for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once |
-| `boxlite exec attach refused` | WARN | Every 409 |
-| `boxlite exec attach upgrade failed` | WARN | Upgrade rejected after the slot was claimed |
-
-The session-end line carries `boxId`, `execId`, `reason`, the first
-error's text, the client's Close status code when there was one, how long
-the socket was up, per-stream replayed / sent / dropped bytes, whether the
-exit frame was sent, whether the exec had finished, and how many sessions
-the exec has had. `reason` is one of:
-
-| Reason | Meaning |
-| --- | --- |
-| `exec_done` | The exec finished; the exit frame was sent (or its drain timed out). |
-| `client_close` | The client sent a WebSocket Close frame. |
-| `pong_timeout` | No frame from the client for 45 s (3 × keepalive). On a still-running exec this means the client stopped reading. |
-| `read_error` | Any other read failure: a dropped socket, a reset, a killed client process. These cannot be told apart from a network cut. |
-| `write_failed` | An output frame or a keepalive Ping could not be written. |
-| `upgrade_failed` | The WebSocket upgrade itself failed. |
-| `panic` | A goroutine of the attach loop panicked. The slot is still released. |
-| `server_shutdown` | The server shut the connection down with no error reported and the exec still running. |
-
-Two counters expose the same on `/metrics`: `exec_attach_sessions_total{reason}`
-and `exec_attach_refusals_total{reason}` (`slot_occupied` or `reaping`). A
-healthy runner only adds to `exec_done` and `client_close`; a steady
-`pong_timeout` rate on its own is a client that stopped reading, not a
-network problem.
+  returns HTTP 409 _before_ the WS upgrade. The client should respect
+  this and surface a "session busy" error rather than retry. The slot is
+  held until the close handshake above finishes, so it can outlive the
+  exit frame by up to that bound.
 
 #### Reaping policy
 
@@ -966,20 +922,20 @@ policy; native runtime has no checkpoint-specific archive preparer.
 
 `IMPORT_CHECKPOINT` downloads and verifies SHA-256, imports a candidate under an
 operation-specific native name, publishes its public-to-native identity mapping,
-and only then removes the predecessor. The candidate must be `stopped` or
-`configured` with PID zero; recovery also accepts a `stopped`, `configured`, or
-`failed` predecessor with PID zero. Import failures retain the original Box. The
-request's `archive` carries the upload result, including `kind` and
-`memorySizeBytes` for a full checkpoint. An optional request-level `kind` must
-match `archive.kind` (which defaults to `disk` when omitted).
+and only then removes the predecessor. The candidate must be `stopped` with PID
+zero; recovery requires a `stopped` or `failed` predecessor with PID zero.
+Import failures retain the original Box. The request's `archive` carries the
+upload result, including `kind` and `memorySizeBytes` for a full checkpoint. An
+optional request-level `kind` must match `archive.kind` (which defaults to `disk`
+when omitted).
 
 Runner streams the archive to a temporary plain tar, changing only the first
 manifest member's pinned image and six platform environment keys. It copies
 the remaining tar bytes unchanged, preserving GNU sparse members and full
-checkpoint memory data. The manifest's `memory_checkpoint` metadata is retained. It performs
-no separate disk validation or startup preflight; the existing native import
-owns archive extraction and validation. This adds one stream read and temporary
-write, without extracting disk files or recompressing them.
+checkpoint memory data. The manifest's `memory_checkpoint` metadata is retained.
+Runner performs no separate disk validation or startup preflight; the existing
+native import owns archive extraction and validation. This adds one stream read
+and temporary write, without extracting disk files or recompressing them.
 
 The download and adapted tar stay owned until native import finishes. The
 request carries a stable operation and monotonically increasing target sequence,

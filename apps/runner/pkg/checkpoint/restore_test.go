@@ -154,25 +154,37 @@ func TestCheckpointRestoreKindValidation(t *testing.T) {
 	}
 }
 
-func TestCheckpointRestoreAcceptsConfiguredCandidate(t *testing.T) {
-	r, request, native, _ := recoveryHarness(t)
-	native.importState, native.commitThenErr = "configured", true
-	native.importErr = errors.New("lost import receipt")
-	if _, err := r.Restore(t.Context(), request, uuid.NewString()); err == nil {
-		t.Fatal("expected first attempt to lose the import receipt")
-	}
-	result, err := r.Restore(t.Context(), request, uuid.NewString())
-	if err != nil || native.imports != 1 || native.current == nil || native.current.ID != result.NativeID || native.current.State != "configured" {
-		t.Fatalf("configured candidate was not published: %+v %v", result, err)
-	}
-	// A published configured target (PID 0) remains recoverable before its first start.
-	next := request
-	next.OperationID, next.Sequence = uuid.NewString(), request.Sequence+1
-	native.commitThenErr, native.importErr = false, nil
-	recovered, err := r.Restore(t.Context(), next, uuid.NewString())
-	if err != nil || native.imports != 2 || recovered.NativeID == result.NativeID || native.current.ID != recovered.NativeID {
-		t.Fatalf("configured predecessor was not recoverable: %+v %v", recovered, err)
-	}
+func TestCheckpointRestoreRejectsConfiguredCandidateAndPredecessor(t *testing.T) {
+	t.Run("candidate after lost receipt", func(t *testing.T) {
+		r, request, native, _ := recoveryHarness(t)
+		predecessor := native.current.ID
+		native.importState, native.commitThenErr = "configured", true
+		native.importErr = errors.New("lost import receipt")
+		if _, err := r.Restore(t.Context(), request, uuid.NewString()); !errors.Is(err, native.importErr) {
+			t.Fatalf("expected first attempt to lose the import receipt, got %v", err)
+		}
+		if _, err := r.Restore(t.Context(), request, uuid.NewString()); err == nil || err.Error() != "checkpoint import returned an invalid native identity" {
+			t.Fatalf("expected retry to reject the configured candidate, got %v", err)
+		}
+		published, err := r.Operations.Resolve(request.Target)
+		if err != nil || published != request.Target {
+			t.Fatalf("retry changed the public mapping: %q, %v", published, err)
+		}
+		if native.imports != 1 || native.removes != 0 || native.current == nil || native.current.ID != predecessor {
+			t.Fatal("retry reimported the candidate or removed the predecessor")
+		}
+	})
+	t.Run("recovery predecessor", func(t *testing.T) {
+		r, request, native, _ := recoveryHarness(t)
+		predecessor := native.current
+		predecessor.State = "configured"
+		if _, err := r.Restore(t.Context(), request, uuid.NewString()); err == nil || err.Error() != "checkpoint recovery requires a stopped or failed target" {
+			t.Fatalf("expected recovery to reject the configured predecessor, got %v", err)
+		}
+		if native.imports != 0 || native.removes != 0 || native.current != predecessor {
+			t.Fatal("recovery imported a candidate or removed the predecessor")
+		}
+	})
 }
 
 func TestCheckpointRestoreRetryNormalizesDiskKinds(t *testing.T) {

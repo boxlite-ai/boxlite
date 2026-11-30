@@ -48,10 +48,9 @@ func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind stri
 	}
 	result := checkpoint.CaptureResult{ArchivePath: archive, PinnedImage: pinned}
 	if options.IncludeMemory {
-		result.MemorySizeBytes, err = readCheckpointMemorySizeBytes(archive)
+		result.MemorySizeBytes, err = readExportedCheckpointMemorySizeBytes(destDir, archive)
 		if err != nil {
-			_ = os.Remove(archive)
-			return checkpoint.CaptureResult{}, fmt.Errorf("read full checkpoint memory size: %w", err)
+			return checkpoint.CaptureResult{}, err
 		}
 	}
 	return result, nil

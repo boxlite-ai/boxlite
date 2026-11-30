@@ -155,15 +155,18 @@ func TestCheckpointImportArchiveValidatesMemoryMetadata(t *testing.T) {
 		zeroMemory = `,"memory_checkpoint":{"memory_size_bytes":0}`
 		fullMemory = `,"memory_checkpoint":{"memory_size_bytes":4096}`
 		nullMemory = `,"memory_checkpoint": null`
+		version8   = `,"version":8`
 	)
 	zero, full := int64(0), int64(4096)
 	for _, tc := range []struct {
-		name, memory, kind string
+		name, fields, kind string
 		size               *int64
 		wantError          string
 	}{
 		{"legacy disk", "", "", nil, ""},
 		{"explicit disk with null memory", nullMemory, checkpoint.KindDisk, nil, ""},
+		{"v8 without memory declared legacy disk", version8, "", nil, "disk checkpoint manifest must not use memory checkpoint archive version 8"},
+		{"v8 without memory declared explicit disk", version8, checkpoint.KindDisk, nil, "disk checkpoint manifest must not use memory checkpoint archive version 8"},
 		{"full with zero size", zeroMemory, checkpoint.KindFull, &zero, ""},
 		{"full with positive size", fullMemory, checkpoint.KindFull, &full, ""},
 		{"disk declared full", "", checkpoint.KindFull, &zero, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
@@ -175,7 +178,7 @@ func TestCheckpointImportArchiveValidatesMemoryMetadata(t *testing.T) {
 		{"full with negative manifest size", `,"memory_checkpoint":{"memory_size_bytes":-1}`, checkpoint.KindFull, &zero, "requires a nonnegative memory_checkpoint.memory_size_bytes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			manifest := `{"box_options":{"env":[]}` + tc.memory + `}`
+			manifest := `{"box_options":{"env":[]}` + tc.fields + `}`
 			var archive bytes.Buffer
 			writer := tar.NewWriter(&archive)
 			if err := writer.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0600, Size: int64(len(manifest))}); err != nil {
@@ -212,6 +215,59 @@ func TestCheckpointImportArchiveValidatesMemoryMetadata(t *testing.T) {
 				t.Fatalf("unexpected temporary import files: %v %v", files, err)
 			}
 		})
+	}
+}
+
+func TestCheckpointExportMemorySizeValidatesArchivePath(t *testing.T) {
+	root := t.TempDir()
+	destDir := filepath.Join(root, "stage")
+	subDir := filepath.Join(destDir, "nested")
+	if err := os.MkdirAll(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const manifest = `{"memory_checkpoint":{"memory_size_bytes":4096}}`
+	var archive bytes.Buffer
+	writer := tar.NewWriter(&archive)
+	if err := writer.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0600, Size: int64(len(manifest))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(writer, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	valid := filepath.Join(destDir, "archive.boxlite")
+	outside := filepath.Join(root, "outside.boxlite")
+	nested := filepath.Join(subDir, "archive.boxlite")
+	for _, path := range []string{valid, outside, nested} {
+		if err := os.WriteFile(path, archive.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(destDir, "link.boxlite")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	if size, err := readExportedCheckpointMemorySizeBytes(destDir, valid); err != nil || size == nil || *size != 4096 {
+		t.Fatalf("valid archive memory size: %v, %v", size, err)
+	}
+	for _, tc := range []struct{ name, path, wantError string }{
+		{"outside", outside, "outside its private directory"},
+		{"parent traversal", destDir + "/../outside.boxlite", "outside its private directory"},
+		{"nested", nested, "outside its private directory"},
+		{"traversal back inside", subDir + "/../archive.boxlite", "outside its private directory"},
+		{"directory", subDir, "must be a regular file"},
+		{"symlink", link, "must be a regular file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if size, err := readExportedCheckpointMemorySizeBytes(destDir, tc.path); err == nil || !strings.Contains(err.Error(), tc.wantError) || size != nil {
+				t.Fatalf("want path rejection %q before reading memory size, got %v, %v", tc.wantError, size, err)
+			}
+		})
+	}
+	if retained, err := os.ReadFile(outside); err != nil || !bytes.Equal(retained, archive.Bytes()) {
+		t.Fatalf("outside archive removed or changed: %v", err)
 	}
 }
 
