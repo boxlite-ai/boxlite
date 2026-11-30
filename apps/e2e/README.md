@@ -403,9 +403,9 @@ stage. It is dispatch-only, plus one call from `deploy-infra.yml`:
 | `prod` | `api.boxlite.ai` | `-m smoke` | no |
 
 The workflow writes the selected stage's credentials to
-`~/.boxlite/credentials.toml` with mode `0600`. Each key's organization is
-discovered through `/v1/me`; API-key permissions come from `/api-keys/current`,
-not the placeholder scopes in `/v1/me`.
+`~/.boxlite/credentials.toml` with mode `0600`. The workflow discovers each key's
+organization through `/v1/me` and reads its stored permission names through
+`/api-keys/current`.
 
 | Stage | Repository secret | Profile | Role |
 | --- | --- | --- | --- |

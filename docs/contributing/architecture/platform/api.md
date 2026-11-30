@@ -707,6 +707,13 @@ its user. The attach URL may omit `{prefix}`; the ticket already names the organ
 `GET /v1/me` can return `path_prefix: null` for an authenticated user with no
 organization membership.
 
+`GET /v1/me` reports scopes using the hosted resource permission policy in the
+organization resolved by `path_prefix`. An API key with `write:boxes` alone
+receives `box:read`, `box:write`, `box:exec`, and `me:read`. The Box and volume
+deletion scopes are `box:delete` and `volume:delete`, corresponding to
+`delete:boxes` and `delete:volumes`. Ordinary users without organization access
+receive `me:read` alone.
+
 <details>
 <summary><b>Discovery</b> · 2 routes</summary>
 

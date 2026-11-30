@@ -1,0 +1,170 @@
+/*
+ * Copyright 2026 BoxLite AI
+ * SPDX-License-Identifier: AGPL-3.0
+ */
+
+import { INestApplication, UnauthorizedException } from '@nestjs/common'
+import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
+import { PassportModule } from '@nestjs/passport'
+import { Test } from '@nestjs/testing'
+import { EventEmitter } from 'node:events'
+import { ApiKeyStrategy } from '../auth/api-key.strategy'
+import { Box } from '../box/entities/box.entity'
+import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
+import { BoxState } from '../box/enums/box-state.enum'
+import { BoxService } from '../box/services/box.service'
+import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
+import { CheckpointRecoverService } from '../box/services/checkpoint-recover.service'
+import { OrganizationMemberRole } from '../organization/enums/organization-member-role.enum'
+import { OrganizationResourcePermission as Permission } from '../organization/enums/organization-resource-permission.enum'
+import { OrganizationService } from '../organization/services/organization.service'
+import { OrganizationUserService } from '../organization/services/organization-user.service'
+import { SystemRole } from '../user/enums/system-role.enum'
+import { BoxliteBoxController } from './boxlite-box.controller'
+import { BoxliteMeController } from './boxlite-me.controller'
+import { CommerceBoxLimitService } from './commerce-box-limit.service'
+
+jest.mock('http-proxy-middleware', () => ({ createProxyMiddleware: jest.fn() }))
+
+describe('Hosted API key scope discovery and Box deletion', () => {
+  const organizationId = 'scope-test-org'
+  const userId = 'scope-test-owner'
+  const boxName = 'cleanup-target'
+  const keyPermissions = new Map([
+    ['operations-key', [Permission.WRITE_BOXES]],
+    ['delete-key', [Permission.DELETE_BOXES]],
+    [
+      'image-volume-key',
+      [
+        Permission.READ_IMAGES,
+        Permission.WRITE_IMAGES,
+        Permission.READ_VOLUMES,
+        Permission.WRITE_VOLUMES,
+        Permission.DELETE_VOLUMES,
+      ],
+    ],
+  ])
+  let app: INestApplication
+  let base: string
+  let box: Box
+  const boxRepository = {
+    findOne: jest.fn(async ({ where }: { where: Partial<Pick<Box, 'id' | 'name' | 'organizationId'>> }) =>
+      where.organizationId === box.organizationId && (where.id === box.id || where.name === box.name) ? box : null,
+    ),
+    findWithCheckpointState: async () => ({ box, checkpointState: null }),
+    updateWhere: async (_id: string, { updateData }: { updateData: Partial<Box> }) => Object.assign(box, updateData),
+  }
+
+  beforeAll(async () => {
+    const redis = {
+      get: async () => null,
+      set: async () => 'OK',
+      setex: async () => 'OK',
+    }
+    const apiKeys = {
+      async getApiKeyByValue(token: string) {
+        const permissions = keyPermissions.get(token)
+        if (!permissions) throw new UnauthorizedException()
+        return { organizationId, userId, name: token, permissions }
+      },
+      updateLastUsedAt: async () => undefined,
+    }
+    const boxService = Object.assign(Object.create(BoxService.prototype), {
+      boxRepository,
+      eventEmitter: new EventEmitter(),
+      boxActivityService: { getLastActivityAt: async () => null },
+      imagePreparationService: { preparingImage: async () => new Set() },
+      boxExitCodeService: { getExitCode: async () => undefined },
+    })
+    const module = await Test.createTestingModule({
+      imports: [PassportModule.register({ session: false })],
+      controllers: [BoxliteMeController, BoxliteBoxController],
+      providers: [
+        { provide: BoxService, useValue: boxService },
+        { provide: BoxStateWaiterService, useValue: {} },
+        { provide: CheckpointRecoverService, useValue: {} },
+        { provide: CommerceBoxLimitService, useValue: {} },
+        { provide: getRedisConnectionToken(), useValue: redis },
+        { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
+        {
+          provide: OrganizationUserService,
+          useValue: { findOne: async () => ({ organizationId, userId, role: OrganizationMemberRole.OWNER }) },
+        },
+        {
+          provide: ApiKeyStrategy,
+          useFactory: () =>
+            new ApiKeyStrategy(
+              redis as never,
+              apiKeys as never,
+              { findOne: async () => ({ id: userId, role: SystemRole.USER }) } as never,
+              { get: () => undefined } as never,
+              { findByApiKey: async () => null } as never,
+              { findOneByProxyApiKey: async () => null } as never,
+            ),
+        },
+      ],
+    }).compile()
+    app = module.createNestApplication({ logger: false })
+    app.setGlobalPrefix('api')
+    await app.listen(0, '127.0.0.1')
+    base = await app.getUrl()
+  })
+
+  afterAll(async () => {
+    await app?.close()
+  })
+
+  beforeEach(() => {
+    box = Object.assign(new Box('us', boxName), {
+      organizationId,
+      state: BoxState.STOPPED,
+      desiredState: BoxDesiredState.STOPPED,
+    })
+    boxRepository.findOne.mockClear()
+  })
+
+  function request(path: string, token: string, method = 'GET') {
+    return fetch(`${base}/api/v1/${path}`, { method, headers: { authorization: `Bearer ${token}` } })
+  }
+
+  it('reports only operation scopes and forbids deleting an existing or unknown Box', async () => {
+    const token = 'operations-key'
+    const principal = await request('me', token)
+    expect(principal.status).toBe(200)
+    expect((await request(`boxes/${box.id}`, token)).status).toBe(200)
+    boxRepository.findOne.mockClear()
+
+    expect((await request(`boxes/${box.id}`, token, 'DELETE')).status).toBe(403)
+    expect((await request('boxes/unknown-box', token, 'DELETE')).status).toBe(403)
+    expect(boxRepository.findOne).not.toHaveBeenCalled()
+    expect(box.desiredState).toBe(BoxDesiredState.STOPPED)
+    expect((await principal.json()).scopes).toEqual(['box:read', 'box:write', 'box:exec', 'me:read'])
+  })
+
+  it('reports the granted delete scope and records destruction of an existing Box', async () => {
+    const token = 'delete-key'
+    const principal = await request('me', token)
+    expect(principal.status).toBe(200)
+    expect((await request(`boxes/${boxName}`, token)).status).toBe(200)
+
+    expect((await request(`boxes/${box.id}`, token, 'DELETE')).status).toBe(204)
+    expect(box.desiredState).toBe(BoxDesiredState.DESTROYED)
+    expect(box.pending).toBe(true)
+    expect((await request(`boxes/${boxName}`, token)).status).toBe(404)
+    expect((await principal.json()).scopes).toEqual(['box:read', 'box:delete', 'me:read'])
+  })
+
+  it('reports image and volume permissions without adding Box mutation scopes', async () => {
+    const principal = await request('me', 'image-volume-key')
+    expect(principal.status).toBe(200)
+    expect((await principal.json()).scopes).toEqual([
+      'box:read',
+      'image:read',
+      'image:write',
+      'volume:read',
+      'volume:write',
+      'volume:delete',
+      'me:read',
+    ])
+  })
+})
