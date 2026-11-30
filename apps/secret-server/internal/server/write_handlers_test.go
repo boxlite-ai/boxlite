@@ -174,18 +174,6 @@ func TestIntegration(t *testing.T) {
 		if write(a).Code != 201 || write(b).Code != 201 {
 			t.Fatal("box transfer failed")
 		}
-		const scanPath = "/internal/v1/box-secret-owners"
-		assertCode(call("GET", scanPath, "", "wrong", ""), 401, "unauthorized")
-		list := call("GET", scanPath, "", "token", "")
-		var owners []map[string]string
-		if list.Code != 200 || json.Unmarshal(list.Body.Bytes(), &owners) != nil || len(owners) != 2 ||
-			len(owners[0]) != 2 || owners[0]["box_id"] != a || owners[1]["box_id"] != b || owners[1]["organization_id"] != org {
-			t.Fatal("owner scan must expose only ordered Box owner identities")
-		}
-		list = call("GET", scanPath+"?organization_id="+org+"&box_id="+a, "", "token", "")
-		if list.Code != 200 || json.Unmarshal(list.Body.Bytes(), &owners) != nil || len(owners) != 1 || owners[0]["box_id"] != b {
-			t.Fatal("cursor must exclude the previous owner")
-		}
 		if forget(a, otherOrg).Code != 204 || write(a).Code != 200 {
 			t.Fatal("foreign cleanup affected owner")
 		}

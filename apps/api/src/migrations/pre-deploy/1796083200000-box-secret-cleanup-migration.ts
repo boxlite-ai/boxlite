@@ -10,11 +10,6 @@ export class BoxSecretCleanup1796083200000 implements MigrationInterface {
       attempts integer NOT NULL DEFAULT 0,
       PRIMARY KEY (organization_id, box_id)
     )`)
-    await runner.query(`CREATE TABLE box_secret_owner_scan (
-      singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
-      organization_id uuid, box_id varchar(64), complete boolean NOT NULL DEFAULT false
-    )`)
-    await runner.query('INSERT INTO box_secret_owner_scan DEFAULT VALUES')
     await runner.query('CREATE INDEX box_secret_cleanup_due ON box_secret_cleanup (available_at)')
     await runner.query(`CREATE FUNCTION enqueue_box_secret_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
@@ -38,6 +33,6 @@ export class BoxSecretCleanup1796083200000 implements MigrationInterface {
     await runner.query('DROP TRIGGER retire_deleted_box_secrets ON box')
     await runner.query('DROP TRIGGER retire_destroyed_box_secrets ON box')
     await runner.query('DROP FUNCTION enqueue_box_secret_cleanup()')
-    await runner.query('DROP TABLE box_secret_cleanup, box_secret_owner_scan')
+    await runner.query('DROP TABLE box_secret_cleanup')
   }
 }

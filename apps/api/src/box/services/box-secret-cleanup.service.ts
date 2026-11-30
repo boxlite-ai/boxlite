@@ -31,37 +31,6 @@ export class BoxSecretCleanupService {
     private readonly store: SecretServerClient,
   ) {}
 
-  // Enable after draining every writer that can transfer without a reservation.
-  @Cron(CronExpression.EVERY_MINUTE, { waitForCompletion: true })
-  async reconcileOwners(): Promise<void> {
-    if (!this.store.reconcileOwners) return
-    await this.db.transaction(async (manager) => {
-      const [cursor] = await manager.query(
-        'SELECT organization_id, box_id FROM box_secret_owner_scan WHERE NOT complete FOR UPDATE SKIP LOCKED',
-      )
-      if (!cursor) return
-      const owners = await this.store.boxOwners(cursor.box_id ? cursor : undefined)
-      if (!owners.length) {
-        await manager.query('UPDATE box_secret_owner_scan SET complete=true')
-        return
-      }
-      // One snapshot sees either a pending create reservation or the Box it published.
-      await manager.query(
-        `INSERT INTO box_secret_cleanup (organization_id,box_id)
-        SELECT owner.organization_id, owner.box_id FROM jsonb_to_recordset($1::jsonb) AS owner(organization_id uuid,box_id text)
-        WHERE NOT EXISTS (SELECT 1 FROM box WHERE id=owner.box_id AND state <> 'destroyed')
-        AND NOT EXISTS (SELECT 1 FROM box_secret_cleanup task WHERE task.organization_id=owner.organization_id AND task.box_id=owner.box_id)
-        ON CONFLICT DO NOTHING`,
-        [JSON.stringify(owners)],
-      )
-      const last = owners[owners.length - 1]
-      await manager.query('UPDATE box_secret_owner_scan SET organization_id=$1, box_id=$2', [
-        last.organization_id,
-        last.box_id,
-      ])
-    })
-  }
-
   @Cron(CronExpression.EVERY_SECOND, { waitForCompletion: true })
   async deliver(): Promise<void> {
     if (!this.store.enabled) return

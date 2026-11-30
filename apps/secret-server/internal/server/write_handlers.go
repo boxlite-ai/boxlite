@@ -36,7 +36,6 @@ func writeRoutes(pool *pgxpool.Pool, cipher *encryption.Cipher) http.Handler {
 	const transferPath = "/internal/v1/boxes/{box_id}/secrets"
 	const metadataPath = "/internal/v1/secrets/{secret_id}"
 	const orgPath = "/internal/v1/organizations/{org_id}/secrets"
-	mux.HandleFunc("GET /internal/v1/box-secret-owners", a.listBoxOwners)
 	mux.HandleFunc("POST "+orgPath, a.createOrganizationSecret)
 	mux.HandleFunc("POST "+orgPath+"/resolve", a.resolveOrganizationSecrets)
 	mux.HandleFunc("POST "+transferPath, a.transfer)
@@ -325,24 +324,4 @@ func (a *writeAPI) retireBoxSecrets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func (a *writeAPI) listBoxOwners(w http.ResponseWriter, r *http.Request) {
-	after := secretstore.BoxOwner{Organization: r.URL.Query().Get("organization_id"), Box: r.URL.Query().Get("box_id")}
-	if after.Organization == "" && after.Box == "" {
-		after.Organization = "00000000-0000-0000-0000-000000000000"
-	} else if !isUUID(after.Organization) || validateBoxID(after.Box) != nil {
-		writeProblem(w, invalid("cursor_invalid", "cursor"))
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), metadataTimeout)
-	defer cancel()
-	owners, err := secretstore.ListBoxOwners(ctx, a.pool, after)
-	if err != nil {
-		writeProblem(w, transferError(ctx, err))
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(owners)
 }

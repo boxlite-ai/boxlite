@@ -59,7 +59,7 @@ A worker claims abandoned intents using row locks and skips locked rows. Recheck
 
 `DELETE /internal/v1/boxes/{box_id}/secrets` accepts the trusted API's organization context. In a single transaction take the Box write lock, record a durable retirement marker for that organization and Box, and delete rows matching organization, Box and Box scope. Under the same lock, inline writes must check the marker before inserting. This prevents a delayed POST from recreating records after an apparently successful DELETE. Return 204 on repeated cleanup. Organization records never qualify. The worker acknowledges cleanup and clears the destroyed Box's references only after success. Persist retry scheduling with capped backoff so an API or Secret Server restart can resume delivery.
 
-For records created before intent tracking, drain old writers before enabling orphan reconciliation. Page over distinct organization/Box owners of Box-scoped rows using an authenticated internal scan. Recheck authoritative API Box and intent state at claim time and skip every live or recoverable owner. Reconcile already-destroyed owners through the same cleanup worker. An unavailable database leaves the candidate pending. The rollout must also prevent reuse of retired Box IDs.
+The API recovers abandoned transfers by organization and Box ID from its committed creation intents. Retired Box IDs must remain unique.
 
 ### Concurrent creation and cleanup
 
@@ -109,7 +109,7 @@ sequenceDiagram
 | Secret Server and PostgreSQL | Same-org normalized collisions return 409, different organizations can use the same name, unauthorized writes fail, metadata resolution excludes encrypted and plaintext value fields. |
 | Public API and SDK | Verify actual request bodies and permissions for named and mixed inputs. A foreign name and a missing name have identical public responses. A failed mixed create publishes no Box or credential. |
 | Cleanup and concurrency | Pause the transfer and race recovery, kill the creator after the remote commit, lose the DELETE response, retry after service recovery and deliver an old write after cleanup. Observe final rows from a second connection. |
-| Existing owners | Stop, restart and failed destruction preserve both references. Exercise automatic and explicit destruction, an older orphan and cross-tenant or cross-Box cleanup attempts. |
+| Existing owners | Stop, restart and failed destruction preserve both references. Exercise automatic and explicit destruction and cross-tenant or cross-Box cleanup attempts. |
 | Two live Boxes | Use a controlled HTTPS upstream that returns only an authentication verdict. Verify both credentials on A and the shared credential on B. Check guest environment and output for placeholders and absence of values. Repeat after A restarts. Delete A, observe its private row disappear, and make a fresh authenticated request from B. |
 
 The live test depends on the [inline writer](https://github.com/boxlite-ai/boxlite/pull/3103), [fetch service](https://github.com/boxlite-ai/boxlite/pull/3024) and [Runner fetch client](https://github.com/boxlite-ai/boxlite/pull/2747). The Runner and service must use the same fetch path. The service integration test exercises mixed grants and private retirement against PostgreSQL. The two-Box case also requires a deployment of this change with an attested Runner, two organizations and a working HTTPS preview.

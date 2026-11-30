@@ -612,11 +612,6 @@ queues cleanup in the same transaction, including when the seven-day error sweep
 removes a Box. Secret Server retires the Box's private records and the API retries
 failed delivery. Shared organization secrets remain usable by other Boxes.
 
-After all API instances capable of writing without reservations have drained,
-enable `SECRET_SERVER_RECONCILE_OWNERS=true` for the one-time scan of earlier
-Box-scoped records. Scanning persists a cursor and skips active Boxes and pending
-creation attempts.
-
 Enable only on staging after the BUI-1385 credential handoff is deployed in an
 all-v2 environment. Flipping this flag does not migrate existing inline boxes or
 convert reference-only boxes back to plaintext. Runner adapters own rejection

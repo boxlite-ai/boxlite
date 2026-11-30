@@ -17,7 +17,6 @@ suite('Box secret cleanup with PostgreSQL and the write HTTP client', () => {
   let db: DataSource
   let server: Server
   let worker: BoxSecretCleanupService
-  let ownerPage: { organization_id: string; box_id: string }[]
   let status: number
   const calls: unknown[] = []
   beforeAll(async () => {
@@ -40,16 +39,11 @@ suite('Box secret cleanup with PostgreSQL and the write HTTP client', () => {
     }
     server = createServer((req, res) => {
       calls.push([req.method, req.url, req.headers['x-boxlite-organization-id'], req.headers.authorization])
-      if (req.method === 'GET') {
-        res.writeHead(200).end(JSON.stringify(ownerPage))
-        return
-      }
       res.writeHead(status).end()
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     const config = {
       'secretServer.enabled': true,
-      'secretServer.reconcileOwners': true,
       'secretServer.devToken': 'test-token',
       'secretServer.url': `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     }
@@ -110,23 +104,6 @@ suite('Box secret cleanup with PostgreSQL and the write HTTP client', () => {
     await worker.deliver()
     expect(calls).toHaveLength(1)
     await expect(db.transaction(claim)).rejects.toThrow('expired')
-  })
-
-  it('scans old owners, keeping recoverable Boxes and reservations, and resumes from the durable cursor', async () => {
-    await insert('error')
-    const pending = 'BoxPending01'
-    const orphan = 'BoxAbsent001'
-    await reserveBoxSecretTransfer(db.manager, org, pending)
-    ownerPage = [orphan, pending, box].map((box_id) => ({ organization_id: org, box_id }))
-    await worker.reconcileOwners()
-    await worker.deliver()
-    expect(calls[1]).toEqual(['DELETE', '/internal/v1/boxes/' + orphan + '/secrets', org, 'Bearer test-token'])
-    ownerPage = []
-    await worker.reconcileOwners()
-    expect(calls[2][1]).toBe('/internal/v1/box-secret-owners?organization_id=' + org + '&box_id=' + box)
-    await worker.reconcileOwners()
-    expect(calls).toHaveLength(3)
-    expect(await tasks()).toEqual([{ attempts: 0, creating: true, delayed: true }])
   })
 
   it('commits the Box and releases the reservation together when creation wins', async () => {

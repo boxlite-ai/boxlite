@@ -39,38 +39,6 @@ export class SecretServerClient {
     return this.config.get('secretServer.enabled')
   }
 
-  get reconcileOwners(): boolean {
-    return this.config.get('secretServer.reconcileOwners') === true
-  }
-
-  async boxOwners(
-    cursor: { organization_id: string; box_id: string } | undefined,
-  ): Promise<{ organization_id: string; box_id: string }[]> {
-    const query = cursor ? '?' + new URLSearchParams(cursor).toString() : ''
-    return this.withDeadline(async (signal) => {
-      const response = await this.request('/internal/v1/box-secret-owners' + query, undefined, signal, 'GET')
-      if (response.status !== 200) {
-        await response.body?.cancel()
-        throw new Error('Owner scan unavailable')
-      }
-      const owners = await response.json()
-      if (
-        !Array.isArray(owners) ||
-        owners.length > 100 ||
-        !owners.every(
-          (owner) =>
-            owner &&
-            typeof owner.organization_id === 'string' &&
-            UUID.test(owner.organization_id) &&
-            typeof owner.box_id === 'string' &&
-            /^[a-zA-Z0-9]{12}$/.test(owner.box_id),
-        )
-      )
-        throw new Error('Invalid owner list')
-      return owners
-    })
-  }
-
   async retireBoxSecrets(orgId: string, boxId: string): Promise<void> {
     await this.withDeadline(async (signal) => {
       const path = `/internal/v1/boxes/${encodeURIComponent(boxId)}/secrets`

@@ -46,18 +46,3 @@ func ResolveOrganizationSecrets(ctx context.Context, db *pgxpool.Pool, org strin
 	}
 	return refs, err
 }
-
-type BoxOwner struct {
-	Organization string `json:"organization_id"`
-	Box          string `json:"box_id"`
-}
-
-func ListBoxOwners(ctx context.Context, db *pgxpool.Pool, after BoxOwner) ([]BoxOwner, error) {
-	rows, err := db.Query(ctx, `SELECT DISTINCT organization_id, box_id FROM secret
-		WHERE scope='box' AND (organization_id,box_id) > ($1::uuid,$2)
-		ORDER BY organization_id,box_id LIMIT 100`, after.Organization, after.Box)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[BoxOwner])
-}
