@@ -65,7 +65,12 @@ pub(super) unsafe fn parse_boxlite_command(
         let args = parse_c_string_array_strict(cmd.args, cmd.argc, "args")?;
         let mut box_cmd = boxlite::BoxCommand::new(cmd_str).args(args);
 
-        let env_pairs = parse_c_string_array_strict(cmd.env_pairs, cmd.env_count, "env_pairs")?;
+        let even_env_count = if cmd.env_count > 0 {
+            cmd.env_count - (cmd.env_count % 2)
+        } else {
+            0
+        };
+        let env_pairs = parse_c_string_array_strict(cmd.env_pairs, even_env_count, "env_pairs")?;
         for pair in env_pairs.chunks(2) {
             if let [key, value] = pair {
                 box_cmd = box_cmd.env(key.clone(), value.clone());
