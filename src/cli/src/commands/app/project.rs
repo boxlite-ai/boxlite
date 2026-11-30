@@ -201,7 +201,7 @@ fn input(file: &str) -> Result<Vec<u8>> {
     }
 }
 fn json_input(file: &str) -> Result<Value> {
-    Ok(serde_json::from_slice(&input(file)?).context("expected JSON in the request file")?)
+    serde_json::from_slice(&input(file)?).context("expected JSON in the request file")
 }
 
 async fn start(ctx: &Context<'_>, files: Value) -> Result<Value> {
@@ -470,16 +470,16 @@ async fn deploy(ctx: &Context<'_>, opts: Deploy) -> Result<()> {
                 Value::Null
             };
         } else {
-            if finished["status"] == "live" && finished["build_warnings"].is_null() {
-                if let Ok(details) = response(ctx.api().await?.get_deployment(
+            if finished["status"] == "live"
+                && finished["build_warnings"].is_null()
+                && let Ok(details) = response(ctx.api().await?.get_deployment(
                     ctx.app()?,
                     &ctx.env,
                     number,
                 )?)
                 .await
-                {
-                    finished["build_warnings"] = details["build_warnings"].clone();
-                }
+            {
+                finished["build_warnings"] = details["build_warnings"].clone();
             }
             if finished["build_warnings"].is_null() {
                 finished["build_warnings"] = json!([]);

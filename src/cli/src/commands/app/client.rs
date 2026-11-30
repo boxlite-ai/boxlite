@@ -167,7 +167,7 @@ pub async fn send(builder: RequestBuilder) -> Result<Response> {
         }
         if attempt < 3
             && let Some(builder) = retry
-            && (status.as_u16() == 429 || (retryable && matches!(status.as_u16(), 502 | 503 | 504)))
+            && (status.as_u16() == 429 || (retryable && matches!(status.as_u16(), 502..=504)))
         {
             let seconds = response
                 .headers()

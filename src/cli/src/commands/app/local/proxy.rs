@@ -179,7 +179,11 @@ mod tests {
                 let (client, _) = backend.accept().await?;
                 let sessions = sessions.clone();
                 clients.spawn(async move {
-                    let mut ws = accept_hdr_async(client, |req: &Request, res: Response| {
+                    #[expect(
+                        clippy::result_large_err,
+                        reason = "tungstenite fixes the handshake callback's ErrorResponse type"
+                    )]
+                    let handshake = |req: &Request, res: Response| {
                         assert_eq!(req.headers()["authorization"], "Bearer key");
                         assert_eq!(
                             req.uri().to_string(),
@@ -190,8 +194,8 @@ mod tests {
                             .unwrap()
                             .push(req.headers()["x-boxlite-proxy-session"].clone());
                         Ok(res)
-                    })
-                    .await?;
+                    };
+                    let mut ws = accept_hdr_async(client, handshake).await?;
                     let payload = ws.next().await.context("expected PG data")??.into_data();
                     match payload[0] {
                         0 => assert_eq!(
@@ -236,7 +240,7 @@ mod tests {
         .await??;
         let sessions = seen_sessions.lock().unwrap();
         assert_eq!(sessions.len(), 3);
-        assert!(sessions.iter().all(|session| session == &sessions[0]));
+        assert!(sessions.iter().all(|session| session == sessions[0]));
         Ok(())
     }
 
@@ -297,14 +301,18 @@ mod tests {
         let port = proxy.database_url.port().unwrap();
         let reject = async {
             let (client, _) = backend.accept().await?;
-            let result = accept_hdr_async(client, |req: &Request, _: Response| {
+            #[expect(
+                clippy::result_large_err,
+                reason = "tungstenite fixes the handshake callback's ErrorResponse type"
+            )]
+            let reject_handshake = |req: &Request, _: Response| {
                 assert!(req.uri().query().is_none());
                 Err(axum::http::Response::builder()
                     .status(403)
                     .body(None)
                     .unwrap())
-            })
-            .await;
+            };
+            let result = accept_hdr_async(client, reject_handshake).await;
             assert!(result.is_err());
             Ok::<_, anyhow::Error>(())
         };
