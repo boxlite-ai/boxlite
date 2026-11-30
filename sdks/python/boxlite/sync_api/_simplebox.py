@@ -14,7 +14,7 @@ from ._agents import SyncAgents
 from ._mounts import SyncMountHandle
 
 if TYPE_CHECKING:
-    from ..boxlite import TunnelOptions
+    from ..boxlite import SyncExecResult, TunnelOptions
     from ._box import SyncBox
     from ._boxlite import SyncBoxlite
 
@@ -309,6 +309,49 @@ class SyncSimpleBox:
             )
 
         return self._runtime._sync(_exec_and_collect())
+
+    def exec_sync(
+        self,
+        cmd: str,
+        *args: str,
+        env: dict[str, str] | None = None,
+        user: str | None = None,
+        timeout: float | None = None,
+        cwd: str | None = None,
+        max_output_bytes: int | None = None,
+    ) -> "SyncExecResult":
+        """
+        Execute a non-interactive command synchronously and return bounded output.
+
+        Args:
+            cmd: Command to run (e.g., "ls", "python")
+            *args: Command arguments (e.g., "-l", "-a")
+            env: Environment variables as dict
+            user: User to run as (format: <name|uid>[:<group|gid>], like docker exec --user).
+            timeout: Execution timeout in seconds (0.1..=300.0, default: 30.0).
+            cwd: Working directory inside the container.
+            max_output_bytes: Per-stream capture limit in bytes (1024..=10485760, default: 1 MiB).
+
+        Returns:
+            SyncExecResult with exit_code, stdout, stderr, truncation flags, and error_message.
+        """
+        if self._box is None:
+            raise RuntimeError("SimpleBox is not running")
+
+        arg_list = list(args) if args else None
+        env_list = list(env.items()) if env else None
+
+        return self._runtime._sync(
+            self._box._box.exec_sync(
+                cmd,
+                args=arg_list,
+                env=env_list,
+                user=user,
+                timeout_secs=timeout,
+                cwd=cwd,
+                max_output_bytes=max_output_bytes,
+            )
+        )
 
     def tunnel(
         self,
