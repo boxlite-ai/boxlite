@@ -435,7 +435,12 @@ export class ApiClient {
         if (error instanceof AxiosError && error.message.includes('timeout of')) {
           errorMessage = 'Operation timed out'
         } else {
-          errorMessage = error.response?.data?.message || error.response?.data || error.message || String(error)
+          errorMessage =
+            error.response?.data?.message ||
+            error.response?.data?.error?.message ||
+            error.response?.data ||
+            error.message ||
+            String(error)
         }
 
         // The envelope's machine-readable `code` is what the UI branches on; the

@@ -259,6 +259,19 @@ describe('ApiClient Box API errors', () => {
       boxId: 'box-1',
     })
   })
+
+  it('preserves a nested Box API message for SSH setup classification', async () => {
+    const api = await makeClient(vi.fn(), 409, { error: { message: 'SSH configuration is required' } })
+    const { BoxliteError } = await import('./errors')
+    const { requestSsh } = await import('../lib/ssh')
+    const { sshFailureReason } = await import('../lib/ssh-connection-ui')
+
+    const error = await requestSsh(api, 'org-1', 'box-1', 'enable').catch((failure) => failure)
+
+    expect(error).toBeInstanceOf(BoxliteError)
+    expect(error).toMatchObject({ message: 'SSH configuration is required', statusCode: 409 })
+    expect(sshFailureReason(error)).toBe('missing-config')
+  })
 })
 
 describe('ApiClient registration deadline', () => {
