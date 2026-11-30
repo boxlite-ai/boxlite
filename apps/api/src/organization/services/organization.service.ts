@@ -67,7 +67,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
   activeJobs = new Set<string>()
   private readonly logger = new Logger(OrganizationService.name)
   private defaultBoxLimitedNetworkEgress: boolean
-  private readonly nestedVirtualizationCache = new TtlLruCache<string, boolean>(1_000, 60_000)
+  private readonly nestedVirtualizationCache = new TtlLruCache<string, boolean>(1_000, 6 * 60 * 60_000)
   private readonly nestedVirtualizationSingleflight = new Singleflight()
   @InjectRedis() private readonly redis: Redis
 
@@ -137,7 +137,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
 
   @WithInstrumentation('organization.nested_virtualization')
   async isNestedVirtualizationEnabled(organizationId: string): Promise<boolean> {
-    // TODO: 接受管理员修改在所有 API 实例最长 60 秒生效，优先减少热路径查询。
+    // Administrator changes are rare; a six-hour bound accepts delayed revocation on other instances.
     const cacheEnabled = isEnableApiModuleCache(this.configService.get('apiModuleCache.enabled'), organizationId)
     const cached = cacheEnabled ? this.nestedVirtualizationCache.get(organizationId) : undefined
     if (cached !== undefined) {

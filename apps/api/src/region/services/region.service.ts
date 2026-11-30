@@ -10,6 +10,7 @@ import {
   BadRequestException,
   HttpException,
   HttpStatus,
+  Logger,
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { DataSource, In, IsNull, Repository } from 'typeorm'
@@ -32,10 +33,15 @@ import { Singleflight } from '../../common/utils/singleflight.util'
 import { copyEntity } from '../../common/utils/entity-copy.util'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
+
+const REGION_CACHE_TTL_MS = 24 * 60 * 60_000
 
 @Injectable()
 export class RegionService {
+  private readonly logger = new Logger(RegionService.name)
   private readonly lookupSingleflight = new Singleflight()
+  private readonly localCache = new TtlLruCache<string, Region>(1_000, REGION_CACHE_TTL_MS)
 
   constructor(
     @InjectRepository(Region)
@@ -115,15 +121,29 @@ export class RegionService {
       return this.regionRepository.findOne({ where: { id } })
     }
 
-    const milliseconds = cache === true ? 30000 : 60000
-    const cacheKey = `region:${cache === true ? '30s' : '60s'}:${id}`
-    const region = await this.lookupSingleflight.run(cacheKey, () =>
-      this.regionRepository.findOne({
+    const cacheKey = `region:${id}`
+    const local = this.localCache.get(cacheKey)
+    recordApiModuleCacheAccess('region_local', local ? 'hit' : 'miss')
+    if (local) return copyEntity(local)
+
+    const region = await this.lookupSingleflight.run(cacheKey, async () => {
+      const loaded = await this.regionRepository.findOne({
         where: { id },
-        cache: { id: cacheKey, milliseconds },
-      }),
-    )
+        cache: { id: cacheKey, milliseconds: REGION_CACHE_TTL_MS },
+      })
+      if (loaded) this.localCache.set(cacheKey, loaded)
+      return loaded
+    })
     return region ? copyEntity(region) : null
+  }
+
+  private invalidateCache(id: string): void {
+    this.localCache.delete(`region:${id}`)
+    const cache = this.dataSource.queryResultCache
+    if (!cache) return
+    void cache.remove([`region:${id}`, `region:30s:${id}`, `region:60s:${id}`]).catch((error) => {
+      this.logger.warn(`Failed to invalidate region ${id}: ${error instanceof Error ? error.message : String(error)}`)
+    })
   }
 
   /**
@@ -245,6 +265,7 @@ export class RegionService {
       await this.eventEmitter.emitAsync(RegionEvents.DELETED, new RegionDeletedEvent(em, region))
       await em.remove(region)
     })
+    this.invalidateCache(id)
   }
 
   async update(regionId: string, updateRegion: UpdateRegionDto): Promise<void> {
@@ -261,6 +282,7 @@ export class RegionService {
 
       await em.save(region)
     })
+    this.invalidateCache(regionId)
   }
 
   /**
@@ -284,6 +306,7 @@ export class RegionService {
     region.proxyApiKeyHash = generateApiKeyHash(newApiKey)
 
     await this.regionRepository.save(region)
+    this.invalidateCache(regionId)
 
     return newApiKey
   }

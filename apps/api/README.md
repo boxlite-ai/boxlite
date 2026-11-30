@@ -115,12 +115,12 @@ JWT identity setup, rate limiting, and Redis transport use test doubles.
 
 ## Organization suspension
 
-Organization access caches organization records as JSON for 60 seconds. Suspension,
+Organization access caches organization records as JSON for one hour. Suspension,
 unsuspension, email-verification unsuspension, and deletion invalidate the entry after their
 transactions commit. Cache backfills carry a Redis generation: an in-flight query that started
 before invalidation cannot write its old result back afterward. On cache reads, organization
 timestamps are restored to `Date` values, including `suspendedUntil`; a null deadline keeps a
-suspension indefinite. Failed invalidation falls back to the 60-second TTL.
+suspension indefinite. Failed invalidation falls back to the one-hour TTL.
 
 ## Registration configuration
 
@@ -1283,28 +1283,29 @@ Run the focused checks with `make test:apps:api TEST_FILES='direct-create|creden
 ## Hot-path I/O and consistency controls
 
 `ENABLE_API_MODULE_CACHE` controls the organization nested-virtualization and region metadata
-caches and defaults to true. Set it to false to bypass their reads and writes. Both use a
-60-second TTL; the nested-policy cache is an in-process LRU, while region lookup uses the
-existing TypeORM query cache. Administrator changes can therefore take up to 60 seconds to
-reach every API instance. The switch does not disable other existing caches.
+caches and defaults to true. Set it to false to bypass their reads and writes. Nested policy uses
+a six-hour in-process LRU. Region lookup uses a 24-hour process LRU backed by the existing
+TypeORM query cache. Invalidation clears the current process and shared entry; other process-local
+copies can remain until their TTL expires. The switch does not disable other existing caches.
 `isEnableApiModuleCache` also accepts an organization ID so a future organization-specific
 override can supersede the global default.
 
-Runner bearer-token authentication has a separate in-process, 60-second LRU keyed by the
+API key and User authentication caches default to 120 seconds, with independent
+`API_KEY_VALIDATION_CACHE_TTL_SECONDS` and `API_KEY_USER_CACHE_TTL_SECONDS` overrides.
+Runner bearer-token authentication has a separate in-process, 120-second LRU keyed by the
 SHA-256 token hash. A hit bypasses both the user-key miss and Runner lookup; revocation or
-rotation can take up to 60 seconds and each API instance has its own cache. Set
+rotation can take up to 120 seconds and each API instance has its own cache. Set
 `ENABLE_RUNNER_AUTH_CACHE=false` to bypass both cache reads and writes independently of the
-metadata-cache switch. Existing explicit `findOne(id, true)` region lookups retain their
-original 30-second TTL and use cache keys separate from the switch-enabled 60-second path.
+metadata-cache switch. Explicit and default Region reads share the same 24-hour policy.
 Runner IDs, region lookups and organization policy must not be used as a substitute for the
 required organization-suspension check on proxy execution.
 
 HTTP runner proxying and WebSocket attach use `RunnerService.findProxyTarget`, which caches only
-`id`, `apiUrl`, `proxyUrl`, and `apiKey` for 60 seconds. The positive-result LRU holds 10,000
+`id`, `apiUrl`, `proxyUrl`, and `apiKey` for 10 minutes. The positive-result LRU holds 10,000
 entries per API process and has a separate TypeORM cache key from full Runner entities. CPU,
 memory, disk, Box-count, availability, and health updates do not invalidate this narrow cache;
 endpoint or key changes and Runner deletion do. Other API instances expire their local entries
-within the same 60-second bound. Full Runner lookups retain their existing cache and dynamic
+within the same 10-minute bound. Full Runner lookups retain their existing cache and dynamic
 fields for scheduling and lifecycle callers.
 
 API-key validation, nested-policy reads, Region lookups, Runner lookups, and organization or
@@ -1335,7 +1336,7 @@ WebSocket attach reads API keys and users through `ApiKeyStrategy`'s read-only l
 including key-bound ticket lookup by hash. Misses backfill the same Redis entries and TTLs as
 ordinary HTTP authentication, but attach does not update `lastUsedAt` or try Runner/Region
 credentials. Organization and membership reads use `OrganizationAccessCache`, including its
-10/60-second TTLs, singleflight, explicit invalidation and generation check that prevents an
+one-hour TTLs, singleflight, explicit invalidation and generation check that prevents an
 in-flight stale load from overwriting invalidation. Membership and organization reads are
 independent and run concurrently. JWT verification, ticket GETDEL consumption and binding,
 expiry, administrator/owner exceptions, `write:boxes`, and organization isolation are unchanged.
@@ -1353,12 +1354,38 @@ Existing proxy spans and duration metrics carry `runner.protocol`/`protocol` and
 `runner.reused_socket`/`reused_socket` from the actual socket-allocation event, together with
 the existing outcome, so new and reused connections can be compared without recording credentials.
 
-Box organization lookups use a 10,000-entry, 120-second positive-result LRU in each API process.
-ID and name entries are separate, and name keys include the organization ID. Missing Boxes are
-not cached. Rename, deletion, destruction, and warm-pool organization assignment clear the local
-and shared query-cache variants; other API instances age out local entries within 120 seconds.
-This cache does not contain `runnerId` or mutable runtime state. Complete Box lookups retain
-their separate 10-second cache.
+Box organization lookups use a 10,000-entry, seven-day positive-result LRU in each API process,
+backed by a seven-day Redis positive-result cache. ID and name entries are separate, and name keys
+include the organization ID. Missing Boxes and the warm-pool unassigned organization are not cached.
+Rename, deletion, destruction, and warm-pool organization assignment clear the local and shared
+variants. This cache does not contain `runnerId` or mutable runtime state. Complete Box lookups
+retain their separate 10-second cache.
+
+### Cache TTL decisions
+
+The values below deliberately trade bounded staleness for fewer synchronous Redis, PostgreSQL,
+and Commerce calls. A process-local L1 removes the Redis RTT; Redis remains the shared L2 where
+noted. All local result caches are bounded LRU maps, and singleflight promises still expire as soon
+as the load settles.
+
+| Value | TTL | Why this value, risk, and fallback |
+| --- | --- | --- |
+| API key and User authentication | 2 minutes | Removes repeated Redis reads on create/exec/attach. Deletion, permission or role changes can be stale for two minutes. API-key deletion actively deletes the shared entry, expiry is checked after every read, and the environment overrides can restore a shorter bound. |
+| Runner bearer authentication | 2 minutes | Poll/status traffic makes this worthwhile. A revocation or rotation on each process can lag for two minutes; `ENABLE_RUNNER_AUTH_CACHE=false` bypasses the cache and TTL remains the failure bound. |
+| Organization and membership | 1 hour | Changes are rare and normal writes actively invalidate the shared Redis entry. Generation checks block stale in-flight backfills. If invalidation itself fails, stale suspension or permissions can survive for one hour; the error is logged and expiry is the fallback. |
+| Commerce creation and per-Box limits | 5-minute L1, 10-minute Redis L2 | Plan upgrades, downgrades and entitlement changes may take several minutes to affect new creates. Only verified, cacheable resolutions are stored; temporary failures and unknown plans are not memoized. Existing fail-open/default-limit policies stay separate, and the resource-limit record retains an absolute expiry. |
+| Nested-virtualization policy | 6 hours | Ordinary organizations almost never change it. The setter deletes the current process entry, but other instances may accept a changed capability for six hours. This delayed enablement/disablement is accepted; the global cache switch bypasses it. |
+| Region | 24 hours | Region identity and routing are stable enough for a day-level cache. Update, delete and proxy-key rotation clear the current process and shared entries; other local copies still age out by TTL. Stale routing/key data can therefore survive 24 hours and create/proxy calls can fail; the global switch and expiry are the fallback. |
+| Box organization ownership | 7 days | Ownership is immutable after assignment, so a week removes nearly all repeated lookups. Only assigned positive results are cached; missing Boxes and warm-pool unassigned values always reload. Rename/delete/claim invalidate local and Redis entries, and IDs are not normally reused. |
+| Runner proxy target | 10 minutes | Endpoint data is stable, but the entry also contains the Runner API key. Endpoint/key writes and deletion actively invalidate; other processes can use an old target for ten minutes if invalidation fails. Full dynamic Runner scheduling data is deliberately not covered. |
+| Filestore instance resolution | 6 hours | Instance address/export data is stable and the previous unbounded Map is now a 1,000-entry LRU. Failed lookups are not cached. An unusual address change can cause mounts to use old data until expiry or restart; this operational exception is accepted for the reduced GCP lookup latency. |
+
+Complete Box state remains at 10 seconds and full Runner scheduling reads retain their existing
+one-minute cache because those values are dynamic. The warm-pool no-config skip marker remains at
+60 seconds so a newly configured pool is not hidden by a long negative cache. Redis quota counters,
+Box-ID ownership and ready markers have no TTL because they are admission state, not read caches.
+API-key `lastUsedAt` uses the existing ten-second Redis cooldown, but its PostgreSQL update now runs
+asynchronously and logs failure instead of delaying authentication.
 
 `BOX_SYNC_STATES_CRON` controls the compensating state scan and defaults to one minute.
 Set it to `*/10 * * * * *` to restore the previous ten-second interval. Ordinary runner

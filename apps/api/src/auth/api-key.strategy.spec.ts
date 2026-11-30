@@ -23,7 +23,7 @@ function createStrategy() {
   }
   const apiKeyService = {
     getApiKeyByValue: jest.fn().mockRejectedValue(new Error('not found')),
-    updateLastUsedAt: jest.fn(),
+    updateLastUsedAt: jest.fn().mockResolvedValue(undefined),
   }
   const userService = {
     findOne: jest.fn(),
@@ -95,13 +95,13 @@ describe('ApiKeyStrategy', () => {
     expect(mocks.regionService.findOneByProxyApiKey).not.toHaveBeenCalled()
   })
 
-  it('refreshes runner authentication after the 60-second TTL', async () => {
+  it('refreshes runner authentication after the two-minute TTL', async () => {
     const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
     const { strategy, mocks } = createStrategy()
     mocks.runnerService.findByApiKey.mockResolvedValue({ id: 'runner-1', apiKey: 'runner-token' })
     try {
       await strategy.validate('runner-token')
-      now.mockReturnValue(61_000)
+      now.mockReturnValue(121_000)
       await strategy.validate('runner-token')
 
       expect(mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledTimes(2)

@@ -6,6 +6,7 @@ import { TypedConfigService } from '../../config/typed-config.service'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { ServiceUnavailableException } from '@nestjs/common'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 
 export interface ResolvedFilestoreInstance {
   server: string
@@ -33,7 +34,7 @@ export interface FilestoreInstanceLookup {
 const IPV4_PATTERN = /^(?:\d{1,3}\.){3}\d{1,3}$/
 const READY_FILESTORE_STATE = 2
 const NFS_V4_PROTOCOL = 2
-const CACHE_TTL_MS = 60_000
+const CACHE_TTL_MS = 6 * 60 * 60_000
 const GCP_ERROR_NAMES: Record<number, string> = {
   4: 'DEADLINE_EXCEEDED',
   7: 'PERMISSION_DENIED',
@@ -46,7 +47,7 @@ const GCP_ERROR_NAMES: Record<number, string> = {
 export class FilestoreInstanceResolver {
   private readonly logger = new Logger(FilestoreInstanceResolver.name)
   private client?: FilestoreInstanceLookup
-  private readonly cache = new Map<string, { value: ResolvedFilestoreInstance; expiresAt: number }>()
+  private readonly cache = new TtlLruCache<string, ResolvedFilestoreInstance>(1_000, CACHE_TTL_MS)
 
   constructor(
     private readonly configService: TypedConfigService,
@@ -75,12 +76,10 @@ export class FilestoreInstanceResolver {
 
     const resourceName = `projects/${configured.projectId}/locations/${configured.zone}/instances/${instanceName}`
     const cached = this.cache.get(resourceName)
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.value
-    }
+    if (cached) return cached
 
     const value = await this.lookup(resourceName, source, instanceName)
-    this.cache.set(resourceName, { value, expiresAt: Date.now() + CACHE_TTL_MS })
+    this.cache.set(resourceName, value)
     return value
   }
 

@@ -72,7 +72,7 @@ export class RunnerService {
   private readonly serviceStartTime = new Date()
   private readonly scoreConfig: AvailabilityScoreConfig
   private readonly lookupSingleflight = new Singleflight()
-  private readonly proxyTargetCache = new TtlLruCache<string, RunnerProxyTarget>(10_000, 60_000)
+  private readonly proxyTargetCache = new TtlLruCache<string, RunnerProxyTarget>(10_000, 10 * 60_000)
 
   constructor(
     @InjectRepository(Runner)
@@ -239,7 +239,7 @@ export class RunnerService {
       const runner = await this.runnerRepository.findOne({
         where: { id },
         select: ['id', 'apiUrl', 'proxyUrl', 'apiKey'],
-        cache: { id: cacheKey, milliseconds: 60_000 },
+        cache: { id: cacheKey, milliseconds: 10 * 60_000 },
       })
       if (!runner) return null
       const value = {

@@ -25,7 +25,10 @@ describe('OrganizationBoxLimitsService', () => {
     )
   })
 
-  afterEach(() => jest.restoreAllMocks())
+  afterEach(() => {
+    jest.useRealTimers()
+    jest.restoreAllMocks()
+  })
 
   function response(plan: Record<string, unknown> = {}) {
     get.mockResolvedValue({
@@ -99,17 +102,22 @@ describe('OrganizationBoxLimitsService', () => {
     expect(get).not.toHaveBeenCalled()
   })
 
-  it('refreshes the current grant on cache misses and falls back when it is removed or unavailable', async () => {
+  it('refreshes the current grant after local expiry and falls back when it is removed or unavailable', async () => {
+    jest.useFakeTimers()
     response()
     expect(await service.resolve(organization)).toEqual(subscribed)
     response({ perBoxLimits: baseline })
+    await jest.advanceTimersByTimeAsync(300_000)
     expect(await service.resolve(organization)).toEqual(baseline)
     const changedLimits = { maxCpuPerBox: 8, maxMemoryPerBox: 16, maxDiskPerBox: 60 }
     response({ perBoxLimits: changedLimits })
+    await jest.advanceTimersByTimeAsync(300_000)
     expect(await service.resolve(organization)).toEqual(changedLimits)
     get.mockResolvedValue({ data: {} })
+    await jest.advanceTimersByTimeAsync(300_000)
     expect(await service.resolve(organization)).toEqual(baseline)
     get.mockRejectedValue(new Error('secret response body'))
+    await jest.advanceTimersByTimeAsync(300_000)
     expect(await service.resolve(organization)).toEqual(baseline)
     expect(Logger.prototype.warn).toHaveBeenCalledWith(expect.not.stringContaining('secret'))
     expect(get).toHaveBeenCalledTimes(5)

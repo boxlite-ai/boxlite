@@ -47,7 +47,7 @@ describe('RunnerService proxy target cache', () => {
     expect(runnerRepository.findOne).toHaveBeenCalledWith({
       where: { id: 'runner-1' },
       select: ['id', 'apiUrl', 'proxyUrl', 'apiKey'],
-      cache: { id: 'runner:proxy-target:runner-1', milliseconds: 60_000 },
+      cache: { id: 'runner:proxy-target:runner-1', milliseconds: 600_000 },
     })
     expect(first).toEqual({
       id: 'runner-1',

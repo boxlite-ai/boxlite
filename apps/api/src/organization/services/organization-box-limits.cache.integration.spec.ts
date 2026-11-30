@@ -37,7 +37,7 @@ describeWithRedis('OrganizationBoxLimitsService (integration, real Redis)', () =
     }
   })
 
-  it('shares the grant between instances for 30 seconds, then reads the revoked grant', async () => {
+  it('shares the grant between instances for 10 minutes, then reads the revoked grant', async () => {
     const makeService = (redis: Redis) =>
       new OrganizationBoxLimitsService({ get: (name: string) => config[name] } as never, redis)
     const first = makeService(firstRedis)
@@ -46,7 +46,7 @@ describeWithRedis('OrganizationBoxLimitsService (integration, real Redis)', () =
     expect(await first.resolve(organization)).toEqual(subscribed)
     const ttl = await firstRedis.pttl(key)
     expect(ttl).toBeGreaterThan(0)
-    expect(ttl).toBeLessThanOrEqual(30_000)
+    expect(ttl).toBeLessThanOrEqual(600_000)
     get.mockResolvedValue({ data: {} })
     expect(await second.resolve(organization)).toEqual(subscribed)
     expect(get).toHaveBeenCalledTimes(1)

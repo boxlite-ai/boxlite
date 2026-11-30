@@ -110,7 +110,7 @@ describe('CommerceBoxLimitService', () => {
     resolveCatalog({ data: catalog })
     resolveOrganization({ data: { plan: { planId: 'pro', entitlements: 'active' } } })
     await expect(resolving).resolves.toBe(8)
-    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org%2Fwith%20space', 'limit:8', 'EX', 30)
+    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org%2Fwith%20space', 'limit:8', 'EX', 600)
   })
 
   it.each([
@@ -121,7 +121,7 @@ describe('CommerceBoxLimitService', () => {
     const { service, redis } = makeService()
 
     await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(expected)
-    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', cached, 'EX', 30)
+    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', cached, 'EX', 600)
   })
 
   it('coalesces concurrent cache misses for the same organization', async () => {
@@ -183,7 +183,7 @@ describe('CommerceBoxLimitService', () => {
     )
 
     await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
-    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 30)
+    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 600)
   })
 
   it.each([
@@ -227,7 +227,7 @@ describe('CommerceBoxLimitService', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringMatching(/org-1.*custom.*public catalog/))
     expect(get).toHaveBeenCalledTimes(4)
     expect(redis.set).toHaveBeenCalledTimes(1)
-    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 30)
+    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 600)
   })
 
   it('rejects a configured Commerce API without the shared token before making a request', async () => {

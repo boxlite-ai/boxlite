@@ -13,14 +13,14 @@ describe('RegionService query cache', () => {
     return { service, regionRepository }
   }
 
-  it('uses a 60-second query cache when the API module cache is enabled', async () => {
+  it('uses a 24-hour query cache when the API module cache is enabled', async () => {
     const { service, regionRepository } = makeService(true)
 
     await service.findOne('region-1')
 
     expect(regionRepository.findOne).toHaveBeenCalledWith({
       where: { id: 'region-1' },
-      cache: { id: 'region:60s:region-1', milliseconds: 60_000 },
+      cache: { id: 'region:region-1', milliseconds: 86_400_000 },
     })
   })
 
@@ -31,7 +31,7 @@ describe('RegionService query cache', () => {
 
     expect(regionRepository.findOne).toHaveBeenCalledWith({
       where: { id: 'region-1' },
-      cache: { id: 'region:30s:region-1', milliseconds: 30_000 },
+      cache: { id: 'region:region-1', milliseconds: 86_400_000 },
     })
   })
 

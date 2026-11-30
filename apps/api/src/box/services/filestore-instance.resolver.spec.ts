@@ -210,7 +210,7 @@ describe('FilestoreInstanceResolver', () => {
     await expect(resolver.resolve('ml-scratch', 'configured')).rejects.toThrow('Could not look up')
 
     // A failed lookup must reach the API again: caching the failure would pin
-    // a transient outage into the 60s cache window. Request failures retain
+    // a transient outage into the six-hour cache window. Request failures retain
     // the initialized client and its gRPC channel.
     expect(getInstance).toHaveBeenCalledTimes(2)
     expect(clientFactory).toHaveBeenCalledTimes(1)

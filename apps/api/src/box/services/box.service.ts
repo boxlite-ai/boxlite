@@ -97,7 +97,6 @@ import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
 import {
   BOX_LOOKUP_CACHE_TTL_MS,
-  BOX_ORG_ID_CACHE_TTL_MS,
   boxLookupCacheKeyById,
   boxLookupCacheKeyByName,
   boxOrgIdCacheKeyById,
@@ -996,10 +995,7 @@ export class BoxService {
           ...organizationFilter,
         },
         select: ['organizationId'],
-        cache: {
-          id: idCacheKey,
-          milliseconds: BOX_ORG_ID_CACHE_TTL_MS,
-        },
+        cache: false,
       })
       return box?.organizationId ?? null
     })
@@ -1012,10 +1008,7 @@ export class BoxService {
             organizationId,
           },
           select: ['organizationId'],
-          cache: {
-            id: nameCacheKey,
-            milliseconds: BOX_ORG_ID_CACHE_TTL_MS,
-          },
+          cache: false,
         })
         return box?.organizationId ?? null
       })

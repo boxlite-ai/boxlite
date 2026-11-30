@@ -33,7 +33,7 @@ export type ApiKeyUserCache = {
 @Injectable()
 export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implements OnModuleInit {
   private readonly logger = new Logger(ApiKeyStrategy.name)
-  private readonly runnerAuthCache = new TtlLruCache<string, AuthContextType>(10_000, 60_000)
+  private readonly runnerAuthCache = new TtlLruCache<string, AuthContextType>(10_000, 120_000)
   private readonly validationSingleflight = new Singleflight()
 
   constructor(
@@ -103,7 +103,9 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
 
     try {
       const apiKey = await this.findApiKey(token)
-      await this.apiKeyService.updateLastUsedAt(apiKey.organizationId, apiKey.userId, apiKey.name, new Date())
+      void this.apiKeyService
+        .updateLastUsedAt(apiKey.organizationId, apiKey.userId, apiKey.name, new Date())
+        .catch((error) => this.logger.warn(`Failed to update API key lastUsedAt: ${error}`))
 
       const userCache = await this.findUser(apiKey.userId)
       if (!userCache) {

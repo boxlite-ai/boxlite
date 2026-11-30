@@ -36,7 +36,7 @@ class FakeRedis {
 }
 
 describe('OrganizationAccessCache', () => {
-  it('coalesces organization loads and returns independent objects with a 60-second TTL', async () => {
+  it('coalesces organization loads and returns independent objects with a one-hour TTL', async () => {
     const redis = new FakeRedis()
     const cache = new OrganizationAccessCache(redis as any)
     let release!: (value: Record<string, unknown>) => void
@@ -52,7 +52,7 @@ describe('OrganizationAccessCache', () => {
     expect(left).toEqual(right)
     expect(left).not.toBe(right)
     expect(left).toBeInstanceOf(Organization)
-    expect(redis.expirations).toContainEqual({ key: 'organization:org-1', seconds: 60 })
+    expect(redis.expirations).toContainEqual({ key: 'organization:org-1', seconds: 3600 })
   })
 
   it('does not write an old organization result after invalidation', async () => {
@@ -93,7 +93,7 @@ describe('OrganizationAccessCache', () => {
     expect(redis.values.has('organization-user:org-1:user-1')).toBe(false)
   })
 
-  it('coalesces memberships by organization and user with a 10-second TTL', async () => {
+  it('coalesces memberships by organization and user with a one-hour TTL', async () => {
     const redis = new FakeRedis()
     const cache = new OrganizationAccessCache(redis as any)
     let release!: (value: Record<string, unknown>) => void
@@ -107,6 +107,6 @@ describe('OrganizationAccessCache', () => {
 
     await Promise.all([first, second, other])
     expect(loader).toHaveBeenCalledTimes(1)
-    expect(redis.expirations).toContainEqual({ key: 'organization-user:org-1:user-1', seconds: 10 })
+    expect(redis.expirations).toContainEqual({ key: 'organization-user:org-1:user-1', seconds: 3600 })
   })
 })

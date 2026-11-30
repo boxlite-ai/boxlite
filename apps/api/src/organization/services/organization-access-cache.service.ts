@@ -11,8 +11,8 @@ import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.uti
 import { Organization } from '../entities/organization.entity'
 import { OrganizationUser } from '../entities/organization-user.entity'
 
-const ORGANIZATION_CACHE_TTL_SECONDS = 60
-const MEMBERSHIP_CACHE_TTL_SECONDS = 10
+const ORGANIZATION_CACHE_TTL_SECONDS = 3600
+const MEMBERSHIP_CACHE_TTL_SECONDS = 3600
 const logger = new Logger('OrganizationAccessCache')
 
 const SET_IF_GENERATION = `

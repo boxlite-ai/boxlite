@@ -30,7 +30,7 @@ describe('BoxService organization lookup cache', () => {
     expect(findOne).toHaveBeenCalledWith(
       expect.objectContaining({
         select: ['organizationId'],
-        cache: expect.objectContaining({ milliseconds: 120_000 }),
+        cache: false,
       }),
     )
   })

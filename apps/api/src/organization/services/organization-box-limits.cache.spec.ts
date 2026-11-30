@@ -44,7 +44,7 @@ describe('OrganizationBoxLimitsService cache', () => {
     return contents
   }
 
-  it('shares successful grants across resolver instances without renewing their 30-second lifetime', async () => {
+  it('shares successful grants across resolver instances without renewing their 10-minute lifetime', async () => {
     jest.useFakeTimers()
     shareCache()
     const startedAt = Date.now()
@@ -55,9 +55,9 @@ describe('OrganizationBoxLimitsService cache', () => {
     expect(redis.set).toHaveBeenCalledTimes(1)
     expect(redis.set).toHaveBeenCalledWith(
       'commerce:box-resource-limits:v1:org%2F1',
-      JSON.stringify({ limits: subscribed, expiresAt: startedAt + 30_000 }),
+      JSON.stringify({ limits: subscribed, expiresAt: startedAt + 600_000 }),
       'EX',
-      30,
+      600,
     )
     expect(jest.getTimerCount()).toBe(0)
   })
@@ -118,10 +118,10 @@ describe('OrganizationBoxLimitsService cache', () => {
     shareCache()
     expect(await service.resolve(organization)).toEqual(subscribed)
     get.mockResolvedValue({ data: { plan: { perBoxLimits: baseline } } })
-    await jest.advanceTimersByTimeAsync(30_000)
+    await jest.advanceTimersByTimeAsync(600_000)
     expect(await service.resolve(organization)).toEqual(baseline)
     get.mockResolvedValue({ data: { plan: { perBoxLimits: subscribed } } })
-    await jest.advanceTimersByTimeAsync(30_000)
+    await jest.advanceTimersByTimeAsync(600_000)
     expect(await service.resolve(organization)).toEqual(subscribed)
     expect(get).toHaveBeenCalledTimes(3)
     expect(redis.set).toHaveBeenCalledTimes(3)
@@ -187,7 +187,7 @@ describe('OrganizationBoxLimitsService cache', () => {
     await jest.advanceTimersByTimeAsync(1_000)
     expect(await pending).toEqual(subscribed)
     expect(redis.set).toHaveBeenCalledTimes(1)
-    await jest.advanceTimersByTimeAsync(30_000)
+    await jest.advanceTimersByTimeAsync(600_000)
     finishWrite()
     get.mockResolvedValue({ data: {} })
     expect(await service.resolve(organization)).toEqual(baseline)

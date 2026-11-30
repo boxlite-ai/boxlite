@@ -9,9 +9,11 @@ import { TypedConfigService } from '../../config/typed-config.service'
 import { PerBoxLimits } from '../../box/services/per-box-limits'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 
 const DEFAULT_LIMITS: PerBoxLimits = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
-const CACHE_TTL_SECONDS = 30
+const LOCAL_CACHE_TTL_MS = 5 * 60_000
+const CACHE_TTL_SECONDS = 600
 const CACHE_TIMEOUT_MS = 1_000
 const CACHE_KEY_PREFIX = 'commerce:box-resource-limits:v1:'
 
@@ -23,6 +25,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 @Injectable()
 export class OrganizationBoxLimitsService {
   private readonly logger = new Logger(OrganizationBoxLimitsService.name)
+  private readonly localCache = new TtlLruCache<string, PerBoxLimits>(10_000, LOCAL_CACHE_TTL_MS)
   // Redis shares completed grants; concurrent misses are coalesced within this process.
   private readonly inFlightResolutions = new Map<string, Promise<PerBoxLimits>>()
 
@@ -48,6 +51,9 @@ export class OrganizationBoxLimitsService {
         throw new Error('Invalid Commerce URL')
       }
       const cacheKey = `${CACHE_KEY_PREFIX}${encodeURIComponent(organization.id)}`
+      const local = this.localCache.get(organization.id)
+      recordApiModuleCacheAccess('commerce_box_resource_limits_local', local ? 'hit' : 'miss')
+      if (local) return { ...local }
       let resolution = this.inFlightResolutions.get(cacheKey)
       if (!resolution) {
         resolution = this.resolveFromCacheOrCommerce(organization.id, cacheKey, baseUrl, token).finally(() => {
@@ -55,7 +61,9 @@ export class OrganizationBoxLimitsService {
         })
         this.inFlightResolutions.set(cacheKey, resolution)
       }
-      return { ...(await resolution) }
+      const resolved = await resolution
+      this.localCache.set(organization.id, resolved)
+      return { ...resolved }
     } catch {
       // Never inherit the concurrency gate's fail-open policy for a paid resource grant.
       this.logger.warn(`Unable to verify subscription Box limits for organization ${organization.id}; using defaults`)

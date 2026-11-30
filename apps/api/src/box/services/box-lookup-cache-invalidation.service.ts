@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, Logger } from '@nestjs/common'
+import { Injectable, Logger, Optional } from '@nestjs/common'
+import { InjectRedis } from '@nestjs-modules/ioredis'
+import Redis from 'ioredis'
 import { DataSource } from 'typeorm'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
@@ -16,6 +18,7 @@ import {
   boxOrgIdCacheKeyById,
   boxOrgIdCacheKeyByName,
 } from '../utils/box-lookup-cache.util'
+import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 
 type InvalidateBoxLookupCacheArgs =
   | {
@@ -35,15 +38,39 @@ export class BoxLookupCacheInvalidationService {
   private readonly organizationIdCache = new TtlLruCache<string, string>(10_000, BOX_ORG_ID_CACHE_TTL_MS)
   private readonly organizationIdSingleflight = new Singleflight()
 
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(
+    private readonly dataSource: DataSource,
+    @Optional() @InjectRedis() private readonly redis?: Redis,
+  ) {}
 
   async getOrganizationId(cacheKey: string, loader: () => Promise<string | null>): Promise<string | null> {
     const cached = this.getCachedOrganizationId(cacheKey)
     if (cached !== undefined) return cached
 
     return this.organizationIdSingleflight.run(cacheKey, async () => {
+      if (this.redis) {
+        try {
+          const shared = await this.redis.get(cacheKey)
+          if (shared && shared !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+            this.organizationIdCache.set(cacheKey, shared)
+            return shared
+          }
+        } catch (error) {
+          this.logger.warn(`Failed to read shared box orgId cache: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+
       const organizationId = await loader()
-      if (organizationId) this.organizationIdCache.set(cacheKey, organizationId)
+      if (organizationId && organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+        this.organizationIdCache.set(cacheKey, organizationId)
+        if (this.redis) {
+          await this.redis
+            .set(cacheKey, organizationId, 'PX', BOX_ORG_ID_CACHE_TTL_MS)
+            .catch((error) =>
+              this.logger.warn(`Failed to write shared box orgId cache: ${error instanceof Error ? error.message : String(error)}`),
+            )
+        }
+      }
       return organizationId
     })
   }
@@ -160,6 +187,11 @@ export class BoxLookupCacheInvalidationService {
     }
 
     for (const cacheId of cacheIds) this.organizationIdCache.delete(cacheId)
+    if (this.redis) {
+      void this.redis.del(cacheIds).catch((error) => {
+        this.logger.warn(`Failed to delete shared box orgId cache: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    }
 
     const cache = this.dataSource.queryResultCache
     if (!cache) return

@@ -12,12 +12,14 @@ import { BoxCreationAdmissionUnavailableError } from '../box/errors/box-creation
 import { WithInstrumentation } from '../common/decorators/otel.decorator'
 import { fetchCommerceOrganizationPlan } from '../common/utils/commerce-organization-plan.util'
 import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
+import { TtlLruCache } from '../common/utils/ttl-lru-cache.util'
 
 export { withCommerceOrganizationPlanScope } from '../common/utils/commerce-organization-plan.util'
 
 const COMMERCE_REQUEST_TIMEOUT_MS = 2_000
 const COMMERCE_BOX_LIMIT_CACHE_KEY_PREFIX = 'commerce:box-limit:v1:'
-const COMMERCE_BOX_LIMIT_CACHE_TTL_SECONDS = 30
+const COMMERCE_BOX_LIMIT_LOCAL_CACHE_TTL_MS = 5 * 60_000
+const COMMERCE_BOX_LIMIT_CACHE_TTL_SECONDS = 600
 const UNLIMITED_CACHE_VALUE = 'unlimited'
 const LIMIT_CACHE_VALUE_PREFIX = 'limit:'
 
@@ -45,6 +47,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 @Injectable()
 export class CommerceBoxLimitService {
   private readonly logger = new Logger(CommerceBoxLimitService.name)
+  private readonly localCache = new TtlLruCache<string, { maxCreatedBoxes: number | undefined }>(
+    10_000,
+    COMMERCE_BOX_LIMIT_LOCAL_CACHE_TTL_MS,
+  )
   // Coalesces concurrent misses only within this Node process. Redis shares
   // completed resolutions, but does not provide cross-instance singleflight.
   private readonly inFlightResolutions = new Map<string, Promise<number | undefined>>()
@@ -68,6 +74,9 @@ export class CommerceBoxLimitService {
 
     const baseUrl = this.normalizeBaseUrl(rawBaseUrl)
     const cacheKey = `${COMMERCE_BOX_LIMIT_CACHE_KEY_PREFIX}${encodeURIComponent(organizationId)}`
+    const local = this.localCache.get(organizationId)
+    recordApiModuleCacheAccess('commerce_box_limit_local', local ? 'hit' : 'miss')
+    if (local) return local.maxCreatedBoxes
     const inFlightResolution = this.inFlightResolutions.get(cacheKey)
     if (inFlightResolution) {
       return inFlightResolution
@@ -89,11 +98,13 @@ export class CommerceBoxLimitService {
   ): Promise<number | undefined> {
     const cachedLimit = await this.getCachedLimit(cacheKey)
     if (cachedLimit.hit) {
+      this.localCache.set(organizationId, { maxCreatedBoxes: cachedLimit.maxCreatedBoxes })
       return cachedLimit.maxCreatedBoxes
     }
 
     const resolution = await this.fetchMaxCreatedBoxes(organizationId, baseUrl, token)
     if (resolution.isCacheable) {
+      this.localCache.set(organizationId, { maxCreatedBoxes: resolution.maxCreatedBoxes })
       await this.cacheResolvedLimit(cacheKey, resolution.maxCreatedBoxes)
     }
     return resolution.maxCreatedBoxes
