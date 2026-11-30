@@ -125,6 +125,7 @@ describe('API timing trace relationships', () => {
       boxRepository: { insert: async (box) => box },
       eventEmitter: { emitAsync: async () => [] },
       toBoxDto: async (box) => ({ ...box, state: BoxState.STARTED }),
+      getBoxNetworkProjections: async () => [],
       create: BoxService.prototype.create,
     }
     const controller = new BoxliteBoxController(

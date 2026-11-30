@@ -31,7 +31,7 @@
  * one with it would take every box running on it.
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   checkSecretFetchEnrollment,
   ENROLLED_RUNNER_POLICY,
@@ -52,6 +52,8 @@ import { thpDeployment } from '../../runner-thp.ts'
 import { REGISTRY_PROXY_HOST_VARIABLE } from '../../registry-proxy.ts'
 import { splitSecretRef } from './secret-env.ts'
 import { volumeConditionFor } from './storage.ts'
+
+const OUTBOUND_INSTALLATION_COMMAND = 'node scripts/runner-outbound-installation.mjs'
 
 /**
  * What each requested size answers to.
@@ -254,6 +256,8 @@ export const gcpRunnerProvider =
     zone,
     placement,
     artifactsBucket,
+    runnerPolicyRetries,
+    stoppedRunnerSlots,
     volumePrefix,
     adminApiKey,
     regionId,
@@ -265,6 +269,8 @@ export const gcpRunnerProvider =
     placement: Extract<Placement, { cloud: 'gcp' }>
     /** Where a build-mode binary is staged. Read-only, and only under `runner/`. */
     artifactsBucket: string
+    runnerPolicyRetries?: ReadonlyMap<string, string>
+    stoppedRunnerSlots?: ReadonlySet<string>
     /** What a volume bucket is named, which is all a host may reach. */
     volumePrefix: string
     /** What registers the hosts the API does not seed. See `runner-registration.ts`. */
@@ -467,6 +473,7 @@ udevadm trigger --name-match=kvm || true`,
 
     const assignments = request.fleet
 
+    const workDiskIds = new Map()
     const instances = assignments.map(({ slot, token }) => {
       const userData = $resolve([
         request.apiUrl,
@@ -545,6 +552,7 @@ udevadm trigger --name-match=kvm || true`,
         { ignoreChanges: ['size', 'provisionedIops', 'provisionedThroughput'], protect: true },
       )
 
+      workDiskIds.set(slot.controlPlaneRunnerName, dataDisk.diskId)
       return new gcp.compute.Instance(
         slot.resourceName,
         {
@@ -783,6 +791,7 @@ udevadm trigger --name-match=kvm || true`,
       port: RUNNER_PORT,
       requireServingVersion: Boolean(request.deploySecretFetch),
     })
+    const binaryPolicyId = request.deploySecretFetch ? ENROLLED_RUNNER_POLICY : 'runner-binary'
     const thpStep = {
       id: 'configure-thp',
       exec: {
@@ -810,7 +819,81 @@ udevadm trigger --name-match=kvm || true`,
       optIn ? [thpStep, environmentStep, swapBinaryStep] : [environmentStep, swapBinaryStep, thpStep],
     )
     let previousBatch: any
+    let previousQualifications: any[] = []
+    const qualifiedSlots: any[] = []
+    const workflowAttempt = process.env.GITHUB_RUN_ID
+      ? [`${process.env.GITHUB_RUN_ID}:${process.env.GITHUB_RUN_ATTEMPT ?? '1'}`]
+      : []
+    const adminEnvironment = {
+      API_URL: request.apiUrl,
+      ADMIN_API_KEY: $util.secret(adminApiKey),
+      REGION_ID: regionId,
+    }
+    const isStopped = ({ slot }: (typeof assignments)[number]) => stoppedRunnerSlots?.has(slot.resourceName) === true
+    const stopped = assignments.filter(isStopped).map(({ slot }) => ({ name: slot.controlPlaneRunnerName }))
+    const paused = stopped.length
+      ? new command.local.Command(
+          'PauseStoppedRunnerScheduling',
+          {
+            dir: registrationDir(),
+            create: `${OUTBOUND_INSTALLATION_COMMAND} pause`,
+            update: `${OUTBOUND_INSTALLATION_COMMAND} pause`,
+            environment: { ...adminEnvironment, RUNNER_SLOTS: JSON.stringify(stopped) },
+            triggers: [request.apiUrl, ...stopped.map(({ name }) => name), ...workflowAttempt],
+          },
+          { dependsOn: registered },
+        )
+      : undefined
+    const active = assignments.filter((assignment) => !isStopped(assignment))
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments)) {
+      const hosts = batch.hosts.filter((assignment) => !isStopped(assignment))
+      if (hosts.length === 0) continue
+      const retry = runnerPolicyRetries?.get(batch.resourceName)
+      const names = hosts.map(({ slot }) => ({ name: slot.controlPlaneRunnerName }))
+      const trigger = [
+        request.binary.identity,
+        request.apiUrl,
+        unitEnvScripts.validate,
+        unitEnvScripts.enforce,
+        scripts.validate,
+        scripts.enforce,
+        JSON.stringify(batch.rollout),
+        ...names.map(({ name }) => name),
+      ]
+      const identity = new command.local.Command(`${batch.resourceName}OutboundRolloutId`, {
+        dir: registrationDir(),
+        create: `${OUTBOUND_INSTALLATION_COMMAND} identity`,
+        update: `${OUTBOUND_INSTALLATION_COMMAND} identity`,
+        triggers: trigger,
+      })
+      const fenceId = retry
+        ? identity.stdout.apply((value: string) => {
+            // A failed recheck must leave the original rollout identity available for recovery.
+            const bytes = createHash('sha256').update(value.trim()).update(':').update(retry).digest()
+            bytes[6] = (bytes[6] & 0x0f) | 0x80
+            bytes[8] = (bytes[8] & 0x3f) | 0x80
+            const hex = bytes.subarray(0, 16).toString('hex')
+            return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
+          })
+        : identity.stdout
+      const fence = new command.local.Command(
+        `${batch.resourceName}FenceOutbound`,
+        {
+          dir: registrationDir(),
+          create: `${OUTBOUND_INSTALLATION_COMMAND} fence`,
+          update: `${OUTBOUND_INSTALLATION_COMMAND} fence`,
+          environment: { ...adminEnvironment, RUNNER_SLOTS: JSON.stringify(names), RUNNER_FENCE: fenceId },
+          triggers: [fenceId, ...(retry ? [retry] : [])],
+        },
+        {
+          dependsOn: [
+            ...registered,
+            ...(paused ? [paused] : []),
+            ...(previousBatch ? [previousBatch] : []),
+            ...previousQualifications,
+          ],
+        },
+      )
       previousBatch = new gcp.osconfig.OsPolicyAssignment(
         batch.resourceName,
         {
@@ -822,14 +905,16 @@ udevadm trigger --name-match=kvm || true`,
           instanceFilter: {
             // AND stage and runner within each entry; entries themselves are ORed.
             // Dev and stage may share a project and logical runner names.
-            inclusionLabels: batch.hosts.map(({ slot }) => ({
+            inclusionLabels: hosts.map(({ slot }) => ({
               labels: { [RUNNER_LABEL]: runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': $app.stage },
             })),
           },
           osPolicies: [
             {
-              id: request.deploySecretFetch ? ENROLLED_RUNNER_POLICY : 'runner-binary',
+              id: binaryPolicyId,
               mode: 'ENFORCEMENT',
+              // Changing a policy triggers a fresh agent evaluation of the existing scripts.
+              ...(retry ? { description: `BoxLite installation recheck ${retry}` } : {}),
               resourceGroups: [
                 {
                   // Converge the deployment scope before the binary can start.
@@ -857,11 +942,71 @@ udevadm trigger --name-match=kvm || true`,
         },
         {
           // Scoped updates skip the VM resources, so artifact access is also a direct prerequisite.
-          dependsOn: [...instances, ...dependsOn, ...staged, ...(previousBatch ? [previousBatch] : [])],
+          dependsOn: [...instances, ...dependsOn, ...staged, fence, ...(previousBatch ? [previousBatch] : [])],
           customTimeouts: { create: '40m', update: '40m' },
         },
       )
+      const policy = previousBatch
+      const assignment = policy.revisionId.apply((revision: string) =>
+        JSON.stringify({ name: batch.name, revision, project, zone, binaryPolicyId }),
+      )
+      previousQualifications = []
+      for (const { slot } of hosts) {
+        const instance =
+          instances[assignments.findIndex((entry) => entry.slot.controlPlaneRunnerName === slot.controlPlaneRunnerName)]
+        const payload = $resolve([
+          instance.networkInterfaces.apply((interfaces: { networkIp: string }[]) => interfaces[0]?.networkIp),
+          instance.instanceId,
+          workDiskIds.get(slot.controlPlaneRunnerName),
+        ]).apply(([host, instanceId, diskId]) =>
+          JSON.stringify([
+            {
+              name: slot.controlPlaneRunnerName,
+              instanceName: slot.nameTag,
+              instanceId,
+              host,
+              workDiskIds: [diskId],
+              project,
+              zone,
+            },
+          ]),
+        )
+        previousQualifications.push(
+          new command.local.Command(
+            `${slot.resourceName}QualifyOutbound`,
+            {
+              dir: registrationDir(),
+              create: `${OUTBOUND_INSTALLATION_COMMAND} qualify`,
+              update: `${OUTBOUND_INSTALLATION_COMMAND} qualify`,
+              environment: {
+                ...adminEnvironment,
+                RUNNER_TARGET: request.binary.identity,
+                RUNNER_SLOTS: payload,
+                RUNNER_FENCE: fence.stdout,
+                RUNNER_ASSIGNMENT: assignment,
+              },
+              triggers: [assignment, fence.stdout, payload, ...workflowAttempt],
+            },
+            { dependsOn: [policy, fence], customTimeouts: { create: '22m', update: '22m' } },
+          ),
+        )
+      }
+      qualifiedSlots.push(...previousQualifications)
     }
 
+    new command.local.Command(
+      'VerifyCompleteOutboundReady',
+      {
+        dir: registrationDir(),
+        create: `${OUTBOUND_INSTALLATION_COMMAND} verify`,
+        update: `${OUTBOUND_INSTALLATION_COMMAND} verify`,
+        environment: {
+          ...adminEnvironment,
+          RUNNER_SLOTS: JSON.stringify(active.map(({ slot }) => ({ name: slot.controlPlaneRunnerName }))),
+        },
+        triggers: [...qualifiedSlots.map((slot) => slot.stdout), ...workflowAttempt],
+      },
+      { dependsOn: qualifiedSlots },
+    )
     return { ids: instances.map((instance) => instance.id), ready: instances }
   }

@@ -25,6 +25,7 @@ describe('CheckpointService cache projection', () => {
     const manager = {
       query: jest.fn().mockResolvedValue(undefined),
       exists: jest.fn().mockResolvedValue(false),
+      existsBy: jest.fn().mockResolvedValue(false),
       findOne: jest.fn(async (entity) => {
         if (entity === Box) return box
         if (entity === BoxCheckpointState) return { boxId: box.id, activeJobId: null }

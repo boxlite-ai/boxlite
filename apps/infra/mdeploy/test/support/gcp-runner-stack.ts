@@ -12,6 +12,10 @@ export function mockRunnerStack(t: TestContext) {
     constructor(name: string, args: any, options: any = {}) {
       resources.set(name, { args, options, resource: this })
       Object.assign(this, args, { id: output(name), name: output(name) })
+      this.diskId = output('2001')
+      this.revisionId = output('revision-1')
+      this.networkInterfaces = output([{ networkIp: '10.0.0.10' }])
+      this.stdout = output('e5544ea7-9af5-4dd6-b7f0-c811a7f01d9b')
       if (args.metadataStartupScript) this.instanceId = output(name === 'Runner' ? '12345' : '67890')
       if (name === 'SecretServerRunnerRegistry') {
         const slots: { name: string }[] = JSON.parse(args.stdin.value)
@@ -43,21 +47,24 @@ export function mockRunnerStack(t: TestContext) {
       previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key),
     )
   }
-  const provider = gcpRunnerProvider({
-    project: 'project',
-    zone: 'us-east5-a',
-    volumePrefix: 'boxlite-volume',
-    artifactsBucket: 'artifacts',
-    adminApiKey: 'admin',
-    regionId: 'region',
-    dependsOn: [],
-    placement: {
-      cloud: 'gcp',
-      subnetwork: output('subnet'),
-      serviceAccount: output('runner@example.test'),
-      cloudScope: output('e30'),
-    } as any,
-  })
+  const providerWith = (options: Partial<Parameters<typeof gcpRunnerProvider>[0]> = {}) =>
+    gcpRunnerProvider({
+      project: 'project',
+      zone: 'us-east5-a',
+      volumePrefix: 'boxlite-volume',
+      artifactsBucket: 'artifacts',
+      adminApiKey: 'admin',
+      regionId: 'region',
+      dependsOn: [],
+      placement: {
+        cloud: 'gcp',
+        subnetwork: output('subnet'),
+        serviceAccount: output('runner@example.test'),
+        cloudScope: output('e30'),
+      } as any,
+      ...options,
+    })
+  const provider = providerWith()
   const requestFor = (count: number): RunnerRequest => ({
     size: 'small',
     rootDiskGb: 100,
@@ -78,5 +85,5 @@ export function mockRunnerStack(t: TestContext) {
     environment: {},
     secrets: {},
   })
-  return { output, globals, resources, provider, requestFor, secretInputs }
+  return { output, globals, resources, provider, providerWith, requestFor, secretInputs }
 }

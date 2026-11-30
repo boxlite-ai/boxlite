@@ -7,14 +7,18 @@ import { AddSecretCredential1794873600000 } from '../../migrations/pre-deploy/17
 
 import { createHash, randomUUID } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
+import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { ConfigService } from '@nestjs/config'
 import { PassportModule } from '@nestjs/passport'
 import { Test } from '@nestjs/testing'
+import { ThrottlerModule } from '@nestjs/throttler'
 import { DataSource, Repository } from 'typeorm'
+import { AdminRunnerController } from '../../admin/controllers/runner.controller'
 import { ApiKeyStrategy } from '../../auth/api-key.strategy'
 import { JwtStrategy } from '../../auth/jwt.strategy'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { ProtectedCheckpointJobController } from '../controllers/protected-checkpoint-job.controller'
+import { RunnerController } from '../controllers/runner.controller'
 import { CompleteOutboundSnapshot, RunnerOutboundControl } from '../runner-adapter/outbound-control'
 import { Box } from '../entities/box.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
@@ -69,6 +73,8 @@ import {
   runnerInstallationStatus,
 } from '../stores/runner-readiness.store'
 import { verifiedCompleteRunner } from '../stores/outbound-policy.store'
+import { RegionService } from '../../region/services/region.service'
+import { SystemRole } from '../../user/enums/system-role.enum'
 
 const describeWithDatabase = process.env.DB_HOST ? describe : describe.skip
 const schema = `checkpoint_api_${process.pid}_${randomUUID().replaceAll('-', '')}`
@@ -961,6 +967,114 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         status: JobStatus.FAILED,
         checkpointCleanupRequired: false,
       })
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('restricts installation and fencing to administrators and readiness to the authenticated Runner', async () => {
+    const runners = dataSource.getRepository(Runner)
+    runner.apiUrl = 'http://10.0.0.10:3003'
+    await runners.save(runner)
+    const rollout: RunnerService = Object.assign(Object.create(RunnerService.prototype), {
+      runnerRepository: runners,
+      dataSource,
+    })
+    const adminId = randomUUID()
+    const adminKey = 'checkpoint-admin-test-key'
+    const proxyKey = 'checkpoint-proxy-test-key'
+    const redis = { get: async () => null }
+    const config = { get: (name: string) => (name === 'proxy.apiKey' ? proxyKey : undefined) }
+    const regions = { findOneByProxyApiKey: async () => null }
+    const module = await Test.createTestingModule({
+      imports: [PassportModule.register({ session: false }), ThrottlerModule.forRoot([{ limit: 100, ttl: 60000 }])],
+      controllers: [AdminRunnerController, RunnerController],
+      providers: [
+        { provide: RunnerService, useValue: rollout },
+        { provide: RegionService, useValue: regions },
+        { provide: BoxService, useValue: {} },
+        {
+          provide: ApiKeyStrategy,
+          useFactory: () =>
+            new ApiKeyStrategy(
+              redis as never,
+              {
+                getApiKeyByValue: async (value: string) =>
+                  value === adminKey ? { userId: adminId, organizationId, name: 'admin-http-fixture' } : null,
+                updateLastUsedAt: async () => undefined,
+              } as never,
+              { findOne: async () => ({ id: adminId, role: SystemRole.ADMIN, email: 'admin@example.test' }) } as never,
+              config as never,
+              { findByApiKey: (apiKey: string) => runners.findOneBy({ apiKey }) } as never,
+              regions as never,
+            ),
+        },
+        {
+          provide: JwtStrategy,
+          useFactory: () =>
+            new JwtStrategy(
+              { issuer: 'http://127.0.0.1', audience: 'checkpoint-test', jwksUri: 'http://127.0.0.1/jwks' },
+              {} as never,
+              config as never,
+              {} as never,
+            ),
+        },
+        { provide: getRedisConnectionToken('throttler'), useValue: redis },
+      ],
+    }).compile()
+    const app = module.createNestApplication()
+    const requestOverLoopback = globalThis.fetch
+    try {
+      app.setGlobalPrefix('api')
+      await app.listen(0, '127.0.0.1')
+      const { port } = app.getHttpServer().address() as AddressInfo
+      const request = (method: string, path: string, bearer?: string, body?: object) =>
+        requestOverLoopback(`http://127.0.0.1:${port}/api/${path}`, {
+          method,
+          headers: {
+            'content-type': 'application/json',
+            ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+          },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        })
+      const fence = randomUUID()
+      const evidence = {
+        version: 'installed-version',
+        runner_sha256: 'a'.repeat(64),
+        runtime_sha256: 'b'.repeat(64),
+        token_sha256: 'c'.repeat(64),
+      }
+      const fenceRoute = `admin/runners/complete-outbound/fence/${fence}`
+      const installationRoute = `admin/runners/${runner.id}/complete-outbound/installation`
+      const readinessRoute = 'runners/complete-outbound/readiness'
+      const fenceBody = { runnerIds: [runner.id] }
+      const assignment = { host: '10.0.0.10', fence, version: evidence.version, writer }
+
+      expect((await request('PUT', fenceRoute, undefined, fenceBody)).status).toBe(401)
+      expect((await request('PUT', fenceRoute, runner.apiKey, fenceBody)).status).toBe(403)
+      expect(await runners.findOneByOrFail({ id: runner.id })).toMatchObject({ completeOutboundFence: null })
+      expect((await request('PUT', fenceRoute, adminKey, fenceBody)).status).toBe(200)
+
+      expect((await request('PUT', installationRoute, undefined, assignment)).status).toBe(401)
+      expect((await request('PUT', installationRoute, runner.apiKey, assignment)).status).toBe(403)
+      expect(await runners.findOneByOrFail({ id: runner.id })).toMatchObject({ completeOutboundInstallation: null })
+      expect((await request('PUT', installationRoute, adminKey, assignment)).status).toBe(204)
+      expect((await request('GET', installationRoute)).status).toBe(401)
+      expect((await request('GET', installationRoute, runner.apiKey)).status).toBe(403)
+      const installing = await request('GET', installationRoute, adminKey)
+      expect(installing.status).toBe(200)
+      expect(await installing.json()).toMatchObject({ ready: false, fence })
+
+      const measure = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(evidence))
+      for (const bearer of [undefined, proxyKey, adminKey]) {
+        expect((await request('POST', readinessRoute, bearer, { evidence })).status).toBe(401)
+      }
+      expect(measure).not.toHaveBeenCalled()
+      expect((await request('POST', readinessRoute, runner.apiKey, { evidence })).status).toBe(204)
+      expect(measure).toHaveBeenCalledTimes(1)
+      const installed = await request('GET', installationRoute, adminKey)
+      expect(installed.status).toBe(200)
+      expect(await installed.json()).toMatchObject({ ready: true, fence: null })
     } finally {
       await app.close()
     }

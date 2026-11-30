@@ -19,13 +19,16 @@
 
 import { gcpProgram, type ProgramOutputs } from '../pulumi/program.ts'
 import { publicHostsFor } from '../stack/api.ts'
-import { userDomainFrom } from './stack-env.ts'
+import { runnerNamePrefix, runnerPolicyBatches, type RunnerSlot } from '../stack/runners.ts'
+import { runnerFleetFrom, userDomainFrom } from './stack-env.ts'
 import {
   assertAuthorizationsConverge,
   authorizationsThroughGcloud,
   type LookupAuthorizations,
 } from './dns-authorization.ts'
-import { spawnWith } from './upgrade-runners.ts'
+import { spawnWith, type RunCommand } from './upgrade-runners.ts'
+import { runnerPolicyCompliant } from './runner-outbound-installation.ts'
+import { ENROLLED_RUNNER_POLICY } from '../stack/runner-enrollment.ts'
 import type { Identity } from 'mstage/identity'
 import type { MstageConfig } from 'mstage/config'
 import type { StoreBackend } from 'mstage/env'
@@ -105,7 +108,154 @@ export type PulumiStack = {
   preview: (options: OperationOptions) => Promise<unknown>
   destroy: (options: { onOutput?: (output: string) => void }) => Promise<unknown>
   refresh: (options: { onOutput?: (output: string) => void }) => Promise<unknown>
-  exportStack: () => Promise<{ deployment?: { resources?: DeployedResource[] } }>
+  exportStack: () => Promise<{ deployment?: { resources?: StackResource[] } }>
+}
+
+type StackResource = DeployedResource & {
+  inputs?: { osPolicies?: { id: string; description?: string }[]; triggers?: unknown[] }
+  outputs?: { revisionId?: string }
+}
+
+const resourceName = ({ urn }: StackResource) => urn.split('::').at(-1) ?? ''
+
+function planRunnerRollout({
+  resources,
+  environment,
+  app,
+  stage,
+  project,
+  zone,
+  run,
+  log,
+}: {
+  resources: StackResource[]
+  environment: NodeJS.ProcessEnv
+  app: string
+  stage: string
+  project: string
+  zone: string
+  run: RunCommand
+  log: (line: string) => void
+}) {
+  const desired = runnerFleetFrom({ environment, app, stage })
+  const managed = new Set(
+    resources
+      .filter(({ type }) => type === 'gcp:compute/instance:Instance')
+      .map(resourceName)
+      .filter((name) => /^Runner(?:-runner-[1-9][0-9]*)?$/.test(name)),
+  )
+  const stopped = new Set<string>()
+  if (managed.size === 0) return { fleet: desired, stopped }
+
+  const prefix = runnerNamePrefix({ app, stage })
+  const listing = run('gcloud', [
+    'compute',
+    'instances',
+    'list',
+    `--project=${project}`,
+    `--zones=${zone}`,
+    `--filter=name~^${prefix}`,
+    '--format=json(name,status)',
+  ])
+  if (!listing.ok) throw new PulumiDeployError(`Could not read GCP Runner power states in ${project}/${zone}`)
+  const states = new Map(
+    (JSON.parse(listing.stdout) as { name: string; status: string }[]).map(({ name, status }) => [name, status]),
+  )
+  const lastSlot = Math.max(desired.length, ...[...managed].map((name) => Number(name.split('-').at(-1)) || 1))
+  const fleet = runnerFleetFrom({ environment: { ...environment, RUNNERS: String(lastSlot) }, app, stage }).filter(
+    ({ resourceName }, index) => index < desired.length || managed.has(resourceName),
+  )
+  const omitted: string[] = []
+  for (const [index, slot] of fleet.entries()) {
+    if (managed.has(slot.resourceName) && states.get(slot.nameTag) === 'TERMINATED') {
+      stopped.add(slot.resourceName)
+    } else if (index >= desired.length) {
+      omitted.push(slot.resourceName)
+    }
+  }
+  if (omitted.length) {
+    throw new PulumiDeployError(
+      `RUNNERS would remove managed GCP Runner slots: ${omitted.join(', ')}. Reconcile the stage inventory before applying.`,
+    )
+  }
+  if (stopped.size === fleet.length) throw new PulumiDeployError('All managed GCP Runners are stopped')
+  if (stopped.has('Runner'))
+    throw new PulumiDeployError('Start the primary GCP Runner before Apply so it can serve as canary')
+  if (stopped.size) log(`RUNNERS retains stopped GCP Runner slots for this Apply: ${[...stopped].join(', ')}`)
+  return { fleet, stopped }
+}
+
+function runnerPolicyRetriesFor({
+  resources,
+  fleet,
+  stopped,
+  app,
+  stage,
+  project,
+  zone,
+  run,
+  log,
+}: {
+  resources: StackResource[]
+  fleet: RunnerSlot[]
+  stopped: ReadonlySet<string>
+  app: string
+  stage: string
+  project: string
+  zone: string
+  run?: RunCommand
+  log: (line: string) => void
+}) {
+  const runId = process.env.GITHUB_RUN_ID ?? ''
+  const attempt = Number(process.env.GITHUB_RUN_ATTEMPT)
+  const retry =
+    /^[1-9][0-9]*$/.test(runId) && Number.isSafeInteger(attempt) && attempt > 1 ? `${runId}:${attempt}` : undefined
+  const assignments = new Map(
+    resources
+      .filter(({ type }) => type === 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment')
+      .map((resource) => [resourceName(resource), resource]),
+  )
+  const fences = new Map(
+    resources.filter(({ type }) => type === 'command:local:Command').map((resource) => [resourceName(resource), resource]),
+  )
+  const markers = new Map<string, string>()
+  for (const batch of runnerPolicyBatches({ app, stage }, fleet)) {
+    const assignment = assignments.get(batch.resourceName)
+    const binaryPolicy = assignment?.inputs?.osPolicies?.find(
+      ({ id }) => id === 'runner-binary' || id === ENROLLED_RUNNER_POLICY,
+    )
+    const description = binaryPolicy?.description ?? ''
+    const previous = /^BoxLite installation recheck ([1-9][0-9]*:[1-9][0-9]*)$/.exec(description)?.[1]
+    const pending = fences.get(`${batch.resourceName}FenceOutbound`)?.inputs?.triggers?.[1]
+    const revision = assignment?.outputs?.revisionId
+    if (typeof pending === 'string' && /^[1-9][0-9]*:[1-9][0-9]*$/.test(pending) && pending !== previous) {
+      // The Cloud fence was recorded before Pulumi finished writing the assignment.
+      markers.set(batch.resourceName, pending)
+      continue
+    }
+    // Carry the applied marker forward so another release does not undo the recheck.
+    if (previous) markers.set(batch.resourceName, previous)
+    if (
+      retry &&
+      run &&
+      revision &&
+      batch.hosts.some(
+        ({ nameTag, resourceName }) =>
+          !stopped.has(resourceName) &&
+          runnerPolicyCompliant(run, nameTag, {
+            name: batch.name,
+            revision,
+            project,
+            zone,
+            binaryPolicyId: binaryPolicy?.id,
+          }) === false,
+      )
+    ) {
+      log(`Rechecking Runner installation through a fresh OS Config rollout for ${batch.name}`)
+      markers.set(batch.resourceName, retry)
+    }
+  }
+  return markers
 }
 
 export type StackFactory = (input: {
@@ -138,14 +288,31 @@ const createStack: StackFactory = async ({ projectName, stackName, program, envV
         `Install both, or pass a factory to pulumiDeploy. (${(error as Error).message})`,
     )
   }
-  const stack = { stackName, projectName, program }
+  const args = { stackName, projectName, program }
   const workspace = {
     envVars,
     projectSettings: { name: projectName, runtime: 'nodejs', backend: { url: backendUrl } },
   }
-  return selectOnly
-    ? automation.LocalWorkspace.selectStack(stack, workspace)
-    : automation.LocalWorkspace.createOrSelectStack(stack, workspace)
+  const stack = await (selectOnly
+    ? automation.LocalWorkspace.selectStack(args, workspace)
+    : automation.LocalWorkspace.createOrSelectStack(args, workspace))
+  return {
+    // Automation's exportStack adds --show-secrets. Inventory needs only public resource fields.
+    exportStack: async () => {
+      const workspace = stack.workspace
+      const result = await workspace.pulumiCommand.run(
+        ['stack', 'export', '--stack', stackName],
+        workspace.workDir,
+        workspace.envVars,
+      )
+      return JSON.parse(result.stdout)
+    },
+    setAllConfig: (config) => stack.setAllConfig(config),
+    up: (options) => stack.up(options),
+    preview: (options) => stack.preview(options),
+    destroy: (options) => stack.destroy(options),
+    refresh: (options) => stack.refresh(options),
+  }
 }
 
 export type PulumiDeployInput = {
@@ -167,6 +334,7 @@ export type PulumiDeployInput = {
   log: (line: string) => void
   createStackWith?: StackFactory
   programWith?: typeof gcpProgram
+  runReportCommand?: RunCommand
   /**
    * Who answers what the project already holds for this stage's API host.
    *
@@ -191,6 +359,7 @@ export const pulumiDeploy = async ({
   log,
   createStackWith = createStack,
   programWith = gcpProgram,
+  runReportCommand,
   lookupAuthorizations,
 }: PulumiDeployInput): Promise<number> => {
   deploymentComponents({ value: components, home: 'gcp', intent })
@@ -258,6 +427,9 @@ export const pulumiDeploy = async ({
     })
   }
 
+  const runnerPolicyRetries = new Map<string, string>()
+  const stoppedRunnerSlots = new Set<string>()
+  let runnerFleet: RunnerSlot[] | undefined
   const stack = await createStackWith({
     projectName: app,
     stackName: stage,
@@ -269,6 +441,9 @@ export const pulumiDeploy = async ({
       zone: scope.zone,
       components,
       environment,
+      runnerPolicyRetries,
+      stoppedRunnerSlots,
+      resolveRunnerFleet: () => runnerFleet,
       cwd: config.root,
     }),
     /*
@@ -282,27 +457,6 @@ export const pulumiDeploy = async ({
     ...(components === 'api+runner' ? {} : { selectOnly: true }),
   })
 
-  // Exported state can contain secrets: inspect identities/labels only and never log the payload.
-  const targets =
-    components === 'api+runner'
-      ? undefined
-      : componentTargets({
-          components,
-          app,
-          stage,
-          environment,
-          resources: (await stack.exportStack()).deployment?.resources ?? [],
-        })
-  if (targets) log(`pulumi targets: ${targets.join(', ')}`)
-
-  // The provider's coordinates as stack configuration rather than as
-  // environment: an inline program is not a subprocess, so what the engine is
-  // told is what it uses.
-  await stack.setAllConfig({
-    'gcp:project': { value: project },
-    'gcp:region': { value: scope.region },
-  })
-
   const onOutput = (output: string) => {
     for (const line of output.split('\n')) {
       const text = line.trim()
@@ -312,14 +466,60 @@ export const pulumiDeploy = async ({
       log(line)
     }
   }
+  const runnerRollout = components !== 'api' && (intent === 'deploy' || intent === 'diff')
+  const resources =
+    runnerRollout || components !== 'api+runner' ? ((await stack.exportStack()).deployment?.resources ?? []) : []
+  const reportFailure = (error: unknown) => {
+    log(`pulumi ${intent} failed for ${app} stage ${stage}: ${(error as Error).message}`)
+    return 1
+  }
   try {
+    if (runnerRollout) {
+      const run = runReportCommand ?? spawnWith({ ...process.env, ...credentials })
+      const zone = scope.zone ?? `${scope.region}-a`
+      const { fleet, stopped } = planRunnerRollout({ resources, environment, app, stage, project, zone, run, log })
+      runnerFleet = fleet
+      for (const name of stopped) stoppedRunnerSlots.add(name)
+      for (const [batch, marker] of runnerPolicyRetriesFor({
+        resources,
+        fleet,
+        stopped,
+        app,
+        stage,
+        project,
+        zone,
+        run: intent === 'deploy' ? run : undefined,
+        log,
+      }))
+        runnerPolicyRetries.set(batch, marker)
+    }
+  } catch (error) {
+    return reportFailure(error)
+  }
+  const targets =
+    components === 'api+runner'
+      ? undefined
+      : componentTargets({
+          components,
+          app,
+          stage,
+          environment,
+          resources,
+          runnerPlan: runnerFleet ? { fleet: runnerFleet, stopped: stoppedRunnerSlots } : undefined,
+        })
+  try {
+    // Inline programs use the engine's provider configuration.
+    await stack.setAllConfig({
+      'gcp:project': { value: project },
+      'gcp:region': { value: scope.region },
+    })
+    if (targets) log(`pulumi targets: ${targets.join(', ')}`)
     await ACT[intent](stack, { onOutput, ...(targets ? { target: targets, targetDependents: false } : {}) })
     return 0
   } catch (error) {
     // The engine already printed what failed; this says which stage it was, so
     // a workflow log that scrolled past the failure still names it.
-    log(`pulumi ${intent} failed for ${app} stage ${stage}: ${(error as Error).message}`)
-    return 1
+    return reportFailure(error)
   }
 }
 
@@ -335,6 +535,7 @@ export type GcpTargetInput = {
    */
   stateBucket: () => Promise<string>
   createStackWith?: StackFactory
+  runReportCommand?: RunCommand
 }
 
 /**
@@ -351,6 +552,7 @@ export const gcpTarget = ({
   backend,
   stateBucket,
   createStackWith,
+  runReportCommand,
 }: GcpTargetInput): DeployTarget => ({
   cloud: 'gcp',
   engine: 'pulumi',
@@ -373,6 +575,7 @@ export const gcpTarget = ({
       stageEnvironment,
       log,
       ...(createStackWith ? { createStackWith } : {}),
+      runReportCommand,
     })
   },
 })

@@ -40,7 +40,13 @@ describe('Cloud readiness metrics at actual REST routes', () => {
   let dispose: () => void
   let allow: boolean
   let arrivals: string[]
-  let boxService: { create: jest.Mock; findOneByIdOrName: jest.Mock; start: jest.Mock; toBoxDto: jest.Mock }
+  let boxService: {
+    create: jest.Mock
+    findOneByIdOrName: jest.Mock
+    getBoxNetworkProjections: jest.Mock
+    start: jest.Mock
+    toBoxDto: jest.Mock
+  }
   let waiter: { waitForStarted: jest.Mock }
 
   beforeEach(async () => {
@@ -57,6 +63,7 @@ describe('Cloud readiness metrics at actual REST routes', () => {
       findOneByIdOrName: jest
         .fn()
         .mockResolvedValue({ ...started, state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED }),
+      getBoxNetworkProjections: jest.fn().mockResolvedValue([]),
       start: jest.fn().mockResolvedValue({ ...started, state: BoxState.STARTING }),
       toBoxDto: jest.fn(async (box) => box),
     }

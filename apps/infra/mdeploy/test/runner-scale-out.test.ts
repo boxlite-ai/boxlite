@@ -38,7 +38,7 @@ const asyncOutput = (promise: Promise<any>): any => {
 }
 
 test('GCP rollout batches observe one host before updating the fleet', async (t) => {
-  const { output, globals, resources, provider, requestFor, secretInputs } = mockRunnerStack(t)
+  const { output, globals, resources, provider, providerWith, requestFor, secretInputs } = mockRunnerStack(t)
   const servingFetch = (url: string, ids: string[] = ['12345']) => ({
     url: output(url),
     enrolledInstanceIds: output(ids),
@@ -264,6 +264,56 @@ exec bash ./start`
       'legacy runner:update accepts the assignment and overwrites enrollment',
     )
   })
+  await t.test('stopped slots keep their instances and skip the rollout and qualification', () => {
+    resources.clear()
+    providerWith({
+      stoppedRunnerSlots: new Set(['Runner-runner-3', 'Runner-runner-4']),
+    })(requestFor(4))
+    for (const name of ['Runner-runner-3', 'Runner-runner-4']) {
+      assert.equal(resources.get(name)?.options.protect, true)
+      assert.equal(resources.has(`${name}QualifyOutbound`), false)
+    }
+    const paused = resources.get('PauseStoppedRunnerScheduling')!
+    assert.deepEqual(JSON.parse(paused.args.environment.RUNNER_SLOTS), [{ name: 'runner-3' }, { name: 'runner-4' }])
+    const fleet = resources.get('RunnerBinaryFleet')!
+    assert.deepEqual(fleet.args.instanceFilter.inclusionLabels, [
+      { labels: { 'boxlite-runner': 'runner-2', 'boxlite-stage': 'dev' } },
+    ])
+    assert.ok(resources.get('RunnerBinaryFenceOutbound')!.options.dependsOn.includes(paused.resource))
+    assert.deepEqual(JSON.parse(resources.get('VerifyCompleteOutboundReady')!.args.environment.RUNNER_SLOTS), [
+      { name: 'default' },
+      { name: 'runner-2' },
+    ])
+  })
+  await t.test('a retry marker changes only the affected batch OS policies', () => {
+    const policies = (batch: string) => JSON.parse(JSON.stringify(resources.get(batch)!.args.osPolicies))
+    provider(requestFor(3))
+    const baselineCanary = policies('RunnerBinary')
+    const baselineFleet = policies('RunnerBinaryFleet')
+    const normalFence = resources.get('RunnerBinaryFleetFenceOutbound')!.args.environment.RUNNER_FENCE.value
+    const retryOptions = { runnerPolicyRetries: new Map([['RunnerBinaryFleet', '27:2']]) }
+    providerWith(retryOptions)(requestFor(3))
+    assert.deepEqual(policies('RunnerBinary'), baselineCanary)
+    const fleet = policies('RunnerBinaryFleet')
+    assert.notDeepEqual(fleet, baselineFleet, 'GCP needs a policy change to produce a fresh rollout')
+    assert.equal(fleet[0].description, 'BoxLite installation recheck 27:2')
+    assert.deepEqual(fleet[0].resourceGroups, baselineFleet[0].resourceGroups)
+    assert.deepEqual(fleet[1], baselineFleet[1])
+    const retryFence = resources.get('RunnerBinaryFleetFenceOutbound')!
+    assert.notEqual(retryFence.args.environment.RUNNER_FENCE.value, normalFence)
+    assert.deepEqual(retryFence.args.triggers.map((trigger: any) => trigger?.value ?? trigger), [
+      retryFence.args.environment.RUNNER_FENCE.value,
+      '27:2',
+    ])
+    assert.deepEqual(JSON.parse(retryFence.args.environment.RUNNER_SLOTS), [{ name: 'runner-2' }, { name: 'runner-3' }])
+    assert.ok(resources.get('RunnerBinaryFleet')!.options.dependsOn.includes(retryFence.resource))
+    resources.clear()
+    providerWith(retryOptions)(requestFor(3))
+    assert.equal(
+      resources.get('RunnerBinaryFleetFenceOutbound')!.args.environment.RUNNER_FENCE.value,
+      retryFence.args.environment.RUNNER_FENCE.value,
+    )
+  })
   await t.test('GCP observes the first runner then updates every other runner in parallel', async () => {
     for (const count of [4, 1, 12]) {
       resources.clear()
@@ -295,6 +345,14 @@ exec bash ./start`
       )
       assert.deepEqual(canary.args.rollout, { disruptionBudget: { fixed: 1 }, minWaitDuration: '300s' })
       assert.equal(canary.args.skipAwaitRollout, false)
+      const fence = resources.get('RunnerBinaryFenceOutbound')!
+      const rolloutId = resources.get('RunnerBinaryOutboundRolloutId')!
+      const qualify = resources.get('RunnerQualifyOutbound')!
+      assert.equal(fence.args.environment.RUNNER_FENCE, rolloutId.resource.stdout)
+      assert.ok(canary.options.dependsOn.includes(fence.resource))
+      assert.ok(qualify.options.dependsOn.includes(canary.resource))
+      assert.equal(qualify.args.environment.RUNNER_FENCE, fence.resource.stdout)
+      assert.equal(JSON.parse(qualify.args.environment.RUNNER_SLOTS.value)[0].instanceId, '12345')
       const fleet = resources.get('RunnerBinaryFleet')
       if (count === 1) {
         assert.equal(fleet, undefined)
@@ -312,6 +370,7 @@ exec bash ./start`
       assert.deepEqual(fleet.args.rollout, { disruptionBudget: { percent: 100 }, minWaitDuration: '0s' })
       assert.equal(fleet.args.skipAwaitRollout, false)
       assert.ok(fleet.options.dependsOn.includes(canary.resource))
+      assert.ok(resources.get('RunnerBinaryFleetFenceOutbound')!.options.dependsOn.includes(qualify.resource))
       assert.deepEqual(fleet.args.osPolicies, canary.args.osPolicies)
     }
   })

@@ -26,6 +26,7 @@ import type { Components } from '../src/components.ts'
 import { readStackEnvironment } from '../src/stack-env.ts'
 import { gcpRunnerArtifactsBucket, resolveRunnerBinary } from '../stack/runner-binary.ts'
 import type { deployStack } from '../stack/index.ts'
+import type { RunnerSlot } from '../stack/runners.ts'
 
 export class PulumiProgramError extends Error {
   constructor(message: string) {
@@ -174,6 +175,9 @@ export type ProgramInput = {
    * the store is the one place a stage's configuration comes from.
    */
   environment: NodeJS.ProcessEnv
+  runnerPolicyRetries?: ReadonlyMap<string, string>
+  stoppedRunnerSlots?: ReadonlySet<string>
+  resolveRunnerFleet?: () => readonly RunnerSlot[] | undefined
   /** Where `mdeploy.config.json` is found. Defaults to the process's own directory. */
   cwd?: string
   loadModules?: ModuleLoader
@@ -203,6 +207,9 @@ export const gcpProgram =
     zone = null,
     components,
     environment,
+    runnerPolicyRetries,
+    stoppedRunnerSlots,
+    resolveRunnerFleet,
     cwd,
     loadModules: load = loadModules,
     deployStackWith,
@@ -277,6 +284,8 @@ export const gcpProgram =
         zoneId: stackEnvironment.dnsZoneId,
         relayHost: stackEnvironment.mailRelayHost,
         artifactsBucket,
+        runnerPolicyRetries,
+        stoppedRunnerSlots,
         // The hosts are bounded by the same prefix the storage module bounds
         // the API with, so it is read from the one declaration of it.
         volumePrefix: config.storage.volumePrefix,
@@ -301,7 +310,7 @@ export const gcpProgram =
         senderDomain: stackEnvironment.senderDomain,
         userDomain: stackEnvironment.userDomain,
         runnerBinary,
-        runnerFleet: stackEnvironment.runnerFleet,
+        runnerFleet: resolveRunnerFleet?.() ?? stackEnvironment.runnerFleet,
         filestoreProjects: stackEnvironment.filestoreProjects,
         apiEnvironment: stackEnvironment.apiEnvironment,
         apiSecrets: stackEnvironment.apiSecrets,

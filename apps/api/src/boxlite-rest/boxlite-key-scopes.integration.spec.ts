@@ -44,6 +44,9 @@ describe('Hosted API key scope discovery and Box deletion', () => {
       where.organizationId === box.organizationId && (where.id === box.id || where.name === box.name) ? box : null,
     ),
     findWithCheckpointState: async () => ({ box, checkpointState: null }),
+    completeOutboundCoordinator: () => ({}),
+    completeReplacementWork: async () => [],
+    readNetworkProjections: async () => [],
     requestDestroy: async (target: Box) => Object.assign(target, Box.getSoftDeleteUpdate(target)),
   }
 
