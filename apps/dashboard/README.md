@@ -1257,13 +1257,21 @@ Checkpoints belongs to the Boxes group. Primary and secondary labels align; text
 
 Hovering the compact logo temporarily expands the sidebar. Keyboard users activate Expand navigation to open it; focusing a rail link shows its tooltip. Pin keeps it open; leaving a preview restores the compact rail without changing routes. Only one compact tooltip can be visible, and tooltips clear when labels expand. Selected icon effects respect reduced motion.
 
-Clicking Boxes or Images from the compact rail navigates to that section and
-temporarily reveals its children, including when the current route is unchanged.
-Management reveals its children without navigating. These actions keep the saved
-layout preference and 64px content reservation; the 224px preview overlays content.
-Only explicit Expand, Pin, and Collapse controls change the saved preference.
-Modified parent-link clicks retain native browser behavior without changing the
-current sidebar. Existing saved preferences are restored as-is on reload.
+Compact Boxes, Images, and Management icons are disclosure buttons. Clicking
+one opens a small nonmodal popover beside that icon without navigating or
+expanding the rail. Boxes offers All Boxes and Checkpoints; Images offers Image
+library and Private registries; Management offers Billing and Organization.
+Only one group popover is open at a time. A quiet background marks the open
+trigger, while current-section emphasis remains tied to the actual route.
+
+Escape, another trigger click, outside interaction, or selecting a destination
+closes the popover. Escape restores trigger focus; Tab can leave without a focus
+trap. Destinations are ordinary links supporting modified clicks and new tabs.
+When sidebar labels are visible, Boxes/Images retain direct parent links with
+separate disclosure arrows, and Management retains inline disclosure.
+These actions preserve the saved layout preference and 64px compact reservation.
+Only explicit Expand, Pin, and Collapse controls change the saved preference;
+existing preferences are restored as-is on reload.
 
 Preview activation cancels pending dismissal. Pointer exit closes the preview
 after 150ms unless a keyboard-focused child still needs it; focus exit permits
@@ -1272,17 +1280,15 @@ focus to its activating entry. Parent navigation does not dismiss the overlay,
 so child links remain reachable with pointer and keyboard. Group disclosure
 remains independent from the saved layout and current route.
 
-Grouped-navigation comparison on the CI mock page:
-[automatic pinning before the fix](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-before.png)
-and [temporary preview with unchanged content width](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-preview.png).
-The sidebar regression suite covers persistence, same-route activation, timer
-cancellation, modified links, and Escape focus restoration.
+Compact navigation on the CI mock page: [automatic pinning before the fix](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-before.png), then the independent [Boxes](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-boxes.png), [Images](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-images.png), and [Management](../../docs/contributing/investigations/assets/console-navigation/grouped-navigation-management.png) popovers. Each popup preserves the CI route, compact reservation, and saved collapsed preference.
+The sidebar regression suite covers compact group disclosure, child navigation,
+persistence, hover preview, and Escape focus restoration.
 
 Desktop mock examples: [expanded navigation](../../docs/contributing/investigations/assets/console-navigation/topic02-navigation-dark.png) and [temporary hover preview](../../docs/contributing/investigations/assets/console-navigation/topic02-hover-dark.png). Captured at 1440 × 900 from the navigation topic preview; the accompanying Tab changes are delivered separately.
 
-In the compact rail, an active parent link includes its current child in its
-accessible name, such as “Boxes, current section: Checkpoints”. The parent is
-not marked as the current page when its destination differs from the current route.
+In the compact rail, an active group button describes its current child with
+`aria-description`, such as “Current section: Checkpoints”. Group buttons are
+disclosures; only the matching destination link is marked as the current page.
 
 ## Tabs and selection feedback
 
