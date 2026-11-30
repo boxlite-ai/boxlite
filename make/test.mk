@@ -736,8 +736,8 @@ test\:unit\:go:
 # The native runtime constructor requires host virtualization for archive and SSH usage tests.
 test\:integration\:go: dev\:go
 	@echo "🧪 Running Go SDK archive and SSH usage integration tests..."
-	@cd sdks/go && go test -count=1 -tags=boxlite_dev,boxlite_integration -v $(GOTEST_FILTER) ./integration/archive
-	@cd sdks/go && go test -count=1 -tags=boxlite_dev,boxlite_integration -v $(if $(FILTER),$(GOTEST_FILTER),-run TestSSHUsageConfiguredLocal) .
+	@cd sdks/go && $(GO_DEV_ENV) go test -count=1 -tags=$(GO_DEV_TAGS),boxlite_integration -v $(GOTEST_FILTER) ./integration/archive
+	@cd sdks/go && $(GO_DEV_ENV) go test -count=1 -tags=$(GO_DEV_TAGS),boxlite_runner,boxlite_integration -v $(if $(FILTER),$(GOTEST_FILTER),-run TestSSHUsage) .
 
 # Go SDK full suite.
 test\:all\:go:
@@ -813,11 +813,11 @@ test\:apps\:github-ci-runner: _ensure-apps-deps
 
 test\:apps\:runner: dev\:go
 	@echo "🧪 Running runner Go tests..."
-	@cd apps/runner && go test -tags boxlite_dev $(GOTEST_RACE) ./... $(GOTEST_FILTER)
+	@cd apps/runner && $(GO_DEV_ENV) go test -tags $(GO_DEV_TAGS),boxlite_runner $(GOTEST_RACE) ./... $(GOTEST_FILTER)
 
 PHONY_TARGETS += test\:integration\:runner
 test\:integration\:runner: dev\:go
-	@cd apps/runner && go test -count=1 -tags boxlite_dev,boxlite_integration ./pkg/boxlite $(GOTEST_FILTER)
+	@cd apps/runner && $(GO_DEV_ENV) go test -count=1 -tags $(GO_DEV_TAGS),boxlite_runner,boxlite_integration ./pkg/boxlite $(GOTEST_FILTER)
 
 test\:apps\:proxy:
 	@cd apps/proxy && go test ./... $(GOTEST_FILTER)

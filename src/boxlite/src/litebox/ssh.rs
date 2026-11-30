@@ -147,7 +147,8 @@ impl fmt::Debug for SshHandle {
 impl SshHandle {
     /// Drain bounded local authentication evidence without starting a Box.
     /// No network reporting is initiated; a Cloud collector owns delivery.
-    pub async fn take_usage(&self) -> BoxliteResult<SshUsageBatch> {
+    #[doc(hidden)]
+    pub async fn runner_take_usage(&self) -> BoxliteResult<SshUsageBatch> {
         self.backend.ssh_take_usage().await
     }
 

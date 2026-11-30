@@ -766,7 +766,7 @@ jobs:
           done
           sudo chmod a+rw /dev/kvm
           make _ensure-kvm
-          make coverage:go GO_SDK_COVERAGE_TAGS=boxlite_dev,boxlite_integration GOTEST_FILTER="-count=1 -run 'NestedVirtualization|SSHUsageConfiguredLocal'"
+          make coverage:go GO_SDK_COVERAGE_TAGS=boxlite_runner,boxlite_integration GOTEST_FILTER="-count=1 -run 'NestedVirtualization|SSHUsageConfiguredLocal'"
           # Both passes instrument this checkout with the same atomic mode.
           # Keep the complete suite's blocks as well as the hardware pass.
           for module in go-sdk gvproxy runner image-service secret-server; do

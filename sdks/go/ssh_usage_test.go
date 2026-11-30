@@ -1,4 +1,4 @@
-//go:build boxlite_dev
+//go:build boxlite_runner && boxlite_dev
 
 package boxlite
 
@@ -13,7 +13,7 @@ import (
 func TestSSHUsageRESTIsUnsupportedWithoutHTTPRequest(t *testing.T) {
 	server := newSSHServer(t)
 	box := server.box(t)
-	batch, err := box.SSH().TakeUsage(context.Background())
+	batch, err := box.SSH().RunnerTakeUsage(context.Background())
 	var native *Error
 	if batch != nil || !errors.As(err, &native) || native.Code != ErrUnsupported {
 		t.Fatalf("batch=%v err=%v", batch, err)
@@ -30,7 +30,7 @@ func TestSSHUsageWaitsForHandleOwnership(t *testing.T) {
 	result := make(chan error, 1)
 	go func() {
 		close(entered)
-		_, err := box.SSH().TakeUsage(context.Background())
+		_, err := box.SSH().RunnerTakeUsage(context.Background())
 		result <- err
 	}()
 	<-entered
@@ -52,15 +52,15 @@ func TestSSHUsageRejectsCanceledAndClosedHandles(t *testing.T) {
 	box := server.box(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := box.SSH().TakeUsage(ctx); !errors.Is(err, context.Canceled) {
+	if _, err := box.SSH().RunnerTakeUsage(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	box.Close()
-	if _, err := box.SSH().TakeUsage(context.Background()); !IsInvalidState(err) {
+	if _, err := box.SSH().RunnerTakeUsage(context.Background()); !IsInvalidState(err) {
 		t.Fatal(err)
 	}
 	var ssh *SSH
-	if _, err := ssh.TakeUsage(context.Background()); !IsInvalidState(err) {
+	if _, err := ssh.RunnerTakeUsage(context.Background()); !IsInvalidState(err) {
 		t.Fatal(err)
 	}
 }
@@ -90,7 +90,7 @@ func TestSSHUsagePendingDrainObservesCancellationAndShutdown(t *testing.T) {
 			defer cancel()
 			ctx := &usageWaitContext{Context: parent, waiting: make(chan struct{})}
 			done := make(chan error, 1)
-			go func() { _, err := box.SSH().TakeUsage(ctx); done <- err }()
+			go func() { _, err := box.SSH().RunnerTakeUsage(ctx); done <- err }()
 			waitForSSH(t, ctx.waiting, "native submission")
 			want := context.Canceled
 			if shutdown {
@@ -98,7 +98,7 @@ func TestSSHUsagePendingDrainObservesCancellationAndShutdown(t *testing.T) {
 					t.Fatal(err)
 				}
 				want = ErrRuntimeClosed
-				if _, err := box.SSH().TakeUsage(t.Context()); !errors.Is(err, ErrRuntimeClosed) {
+				if _, err := box.SSH().RunnerTakeUsage(t.Context()); !errors.Is(err, ErrRuntimeClosed) {
 					t.Fatalf("already closed runtime: %v", err)
 				}
 			} else {

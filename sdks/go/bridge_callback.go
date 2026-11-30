@@ -115,11 +115,6 @@ func goBoxliteOnBoxExport(archivePath *C.char, errPtr *C.CBoxliteError, userData
 	deliverOwnedString(archivePath, errPtr, userData)
 }
 
-//export goBoxliteOnSSHUsage
-func goBoxliteOnSSHUsage(json *C.char, errPtr *C.CBoxliteError, userData unsafe.Pointer) {
-	deliverOwnedString(json, errPtr, userData)
-}
-
 func deliverOwnedString(value *C.char, errPtr *C.CBoxliteError, userData unsafe.Pointer) {
 	h := ptrToHandle(userData)
 	if h == 0 {

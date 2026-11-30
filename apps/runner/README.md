@@ -43,6 +43,10 @@ Cloud stages deliver process settings through
 
 ---
 
+## SSH authentication evidence
+
+Runner builds set the Go build tag `boxlite_runner` to read accepted SSH sessions through a private native bridge. The collector polls running Cloud boxes and drains the Guest's bounded memory queue using the Runtime's existing session. Empty or stopped boxes stay stopped. Each observation contains only a stable event ID and timestamp.
+
 ## Regenerating the runner client
 
 With Java 11 or newer available, run `make generate:runner-client` from the

@@ -177,7 +177,7 @@ extern "C" fn record_unsupported_usage(
 fn ssh_usage_on_rest_reports_unsupported_via_drain() {
     let box_ = SshBox::on_rest_server(&[BOX_RUNNING]);
     let delivery = box_.deliver(|user_data, error| unsafe {
-        boxlite_box_ssh_take_usage(
+        boxlite_internal_runner_ssh_take_usage(
             box_.box_handle,
             Some(record_unsupported_usage),
             user_data,
@@ -684,7 +684,7 @@ fn null_pointers_and_callbacks_are_refused_before_queueing() {
 
     let mut error = FFIError::default();
     let code = unsafe {
-        boxlite_box_ssh_take_usage(
+        boxlite_internal_runner_ssh_take_usage(
             ptr::null_mut(),
             Some(record_unsupported_usage),
             ptr::null_mut(),
@@ -694,8 +694,9 @@ fn null_pointers_and_callbacks_are_refused_before_queueing() {
     check("usage: null handle", code, &error, "handle is null");
 
     let mut error = FFIError::default();
-    let code =
-        unsafe { boxlite_box_ssh_take_usage(ptr::null_mut(), None, ptr::null_mut(), &mut error) };
+    let code = unsafe {
+        boxlite_internal_runner_ssh_take_usage(ptr::null_mut(), None, ptr::null_mut(), &mut error)
+    };
     check("usage: null callback", code, &error, "cb is null");
 
     let mut error = FFIError::default();

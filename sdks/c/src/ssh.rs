@@ -33,7 +33,7 @@ const INVALID_CONFIG: &str = "invalid SSH configuration";
 /// The error is borrowed during the callback. `user_data` and `cb` must remain
 /// valid until dispatch or queue disposal, as for `boxlite_box_ssh_status`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_box_ssh_take_usage(
+pub unsafe extern "C" fn boxlite_internal_runner_ssh_take_usage(
     handle: *mut CBoxHandle,
     cb: CBoxSshUsageCb,
     user_data: *mut c_void,
@@ -49,7 +49,7 @@ pub unsafe extern "C" fn boxlite_box_ssh_take_usage(
     let queue = handle.queue.clone();
     let user_data = user_data as usize;
     handle.tokio_rt.spawn(async move {
-        let result = lite.ssh().take_usage().await.and_then(|batch| {
+        let result = lite.ssh().runner_take_usage().await.and_then(|batch| {
             let json = serde_json::to_string(&batch).map_err(|_| {
                 boxlite::BoxliteError::Internal("SSH usage serialization failed".into())
             })?;

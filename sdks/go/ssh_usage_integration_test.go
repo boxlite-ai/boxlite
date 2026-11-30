@@ -1,4 +1,4 @@
-//go:build boxlite_dev && boxlite_integration
+//go:build boxlite_runner && boxlite_dev && boxlite_integration
 
 package boxlite
 
@@ -18,7 +18,7 @@ func TestSSHUsageConfiguredLocalBoxReturnsOwnedEmptyBatchWithoutBoot(t *testing.
 		t.Fatal(err)
 	}
 	defer box.Close()
-	batch, err := box.SSH().TakeUsage(context.Background())
+	batch, err := box.SSH().RunnerTakeUsage(context.Background())
 	if err != nil || batch == nil || len(batch.Events) != 0 || batch.DroppedTotal != 0 {
 		t.Fatalf("batch=%v err=%v", batch, err)
 	}

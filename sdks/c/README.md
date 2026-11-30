@@ -425,14 +425,6 @@ See [Registries in the C reference](../../docs/reference/c/README.md#registries)
 
 ### Guest SSH Control
 
-`boxlite_box_ssh_take_usage()` explicitly drains a local Guest’s volatile authentication
-buffer through the existing post-and-drain queue. Its `CBoxSshUsageCb` owns JSON
-`{ "events": [{ "id": "UUID", "occurred_at_ms": 0 }], "dropped_total": 0 }`;
-release it with `boxlite_free_string`. Errors are borrowed during the callback.
-The RPC is limited to one second, never starts a Box, and returns an empty batch for an idle local Box.
-REST runtimes and older Guests report Unsupported. A failed drain can lose observations.
-The SDK sends no analytics; see [Cloud collection](../../apps/api/README.md#cloud-feature-use-evidence).
-
 `boxlite_box_ssh_configure()`, `boxlite_box_ssh_status()`,
 `boxlite_box_ssh_enable()`, and `boxlite_box_ssh_disable()` configure, query,
 enable saved configuration, and disable guest SSH through

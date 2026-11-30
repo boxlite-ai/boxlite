@@ -455,13 +455,6 @@ if err != nil { log.Fatal(err) }
 fmt.Println(enabled.Enabled) // true
 ```
 
-`box.SSH().TakeUsage(ctx)` explicitly drains accepted authentication evidence from a local Guest.
-It returns `SSHUsageBatch` (`Events` with `ID` and epoch-millisecond `OccurredAtMS`, plus `DroppedTotal`).
-The volatile buffer holds at most 128 entries and drops on contention or overflow.
-The read has a one-second RPC budget, never starts a Box and returns an empty batch for an idle local Box.
-REST runtimes and older Guests return `ErrUnsupported`. A failed or canceled drain can lose evidence.
-The SDK performs no analytics upload; Cloud Runner owns its background reporting.
-
 `SSH` has no `Close`: it refers to its `Box` and shares the box's and
 runtime's lifetime.
 

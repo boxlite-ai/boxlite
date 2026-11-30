@@ -401,7 +401,7 @@ async fn ssh_observation_does_not_start_idle_boxes() {
                 f.backend.runtime.shutdown_token.child_token(),
             ));
             let ssh = SshHandle::new(backend.clone());
-            let usage = ssh.take_usage().await;
+            let usage = ssh.runner_take_usage().await;
             if matches!(status, BoxStatus::Configured | BoxStatus::Stopped) {
                 assert!(usage.unwrap().events.is_empty());
             } else {
@@ -452,7 +452,7 @@ async fn ssh_usage_source_metadata_and_validation() {
         events: vec![event.clone()],
         dropped_total: 3,
     };
-    let batch = f.ssh.take_usage().await.unwrap();
+    let batch = f.ssh.runner_take_usage().await.unwrap();
     assert_eq!(batch.events[0].id, event.id);
     assert_eq!(batch.events[0].occurred_at_ms, event.occurred_at_ms);
     assert_eq!(batch.dropped_total, 3);
@@ -469,13 +469,13 @@ async fn ssh_usage_source_metadata_and_validation() {
     ] {
         f.mock.usage.lock().unwrap().events = events;
         assert!(matches!(
-            f.ssh.take_usage().await,
+            f.ssh.runner_take_usage().await,
             Err(BoxliteError::Rpc(_))
         ));
     }
     *f.mock.error.lock().unwrap() = Some(tonic::Code::Unimplemented);
     assert!(matches!(
-        f.ssh.take_usage().await,
+        f.ssh.runner_take_usage().await,
         Err(BoxliteError::Unsupported(_))
     ));
 }
@@ -487,7 +487,7 @@ async fn ssh_usage_timeout_and_shutdown() {
         let f = fixture().await;
         *f.mock.block.lock().unwrap() = true;
         let ssh = f.ssh.clone();
-        let call = tokio::spawn(async move { ssh.take_usage().await });
+        let call = tokio::spawn(async move { ssh.runner_take_usage().await });
         f.mock.entered.notified().await;
         if cancel {
             f.backend.shutdown_token.cancel();

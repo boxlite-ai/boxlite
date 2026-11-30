@@ -50,7 +50,7 @@ if [[ "$1" == '_ensure-kvm' ]]; then
   exit
 fi
 [[ "$1" == 'coverage:go' ]]
-[[ "$2" == 'GO_SDK_COVERAGE_TAGS=boxlite_dev,boxlite_integration' ]]
+[[ "$2" == 'GO_SDK_COVERAGE_TAGS=boxlite_runner,boxlite_integration' ]]
 [[ "$3" == "GOTEST_FILTER=-count=1 -run 'NestedVirtualization|SSHUsageConfiguredLocal'" ]]
 [[ "$BOXLITE_REQUIRE_NESTED_RUNTIME_TESTS" == '1' ]]
 for module in go-sdk gvproxy runner image-service secret-server; do

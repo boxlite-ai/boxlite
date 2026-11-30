@@ -1014,7 +1014,7 @@ func (c *Client) TakeSSHUsage(ctx context.Context, nativeID string) (*boxlite.SS
 		return nil, err
 	}
 	defer box.Close()
-	return box.SSH().TakeUsage(ctx)
+	return box.SSH().RunnerTakeUsage(ctx)
 }
 
 // GetBox retrieves a box handle from cache or fetches it from the runtime.
