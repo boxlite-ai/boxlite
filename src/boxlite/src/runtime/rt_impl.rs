@@ -3044,20 +3044,23 @@ mod tests {
             gate.await.unwrap().unwrap();
             snapshot_finished.await.unwrap();
 
-            let config = test_box_config(false);
+            let mut config = test_box_config(false);
             let mut state = BoxState::new();
             let committed = CompleteOutboundPolicy::default()
                 .prepare(OutboundAdmission::ExtendedIpv4, OutboundRevision::initial())
                 .unwrap();
             runtime
-                .persist_box_with_policy(
-                    &config,
+                .persist_box_with_locks(
+                    &mut config,
                     &mut state,
+                    crate::volumes::VolumeReferenceMode::Selector,
+                    None,
                     Some(CompleteOutboundControl {
                         committed,
                         pending: None,
                     }),
                 )
+                .await
                 .unwrap();
             let (_handle, inserted) = runtime.get_or_create_box_impl(config.clone(), state);
             assert!(inserted);

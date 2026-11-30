@@ -850,6 +850,7 @@ mod required_import_safety_tests {
             guest_disk_checksum: String::new(),
             container_disk_checksum: sha256_file(&disk).unwrap(),
             exported_at: "2026-11-19T00:00:00Z".into(),
+            memory_checkpoint: None,
         };
         let manifest_path = home.path().join("manifest.json");
         let archive_path = home.path().join("policy.boxlite");

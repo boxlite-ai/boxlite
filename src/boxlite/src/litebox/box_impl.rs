@@ -289,7 +289,9 @@ impl BoxImpl {
         fut.await
     }
 
-    pub(crate) async fn acquire_disk_admission(&self) -> BoxliteResult<crate::lock::OwnedLockGuard> {
+    pub(crate) async fn acquire_disk_admission(
+        &self,
+    ) -> BoxliteResult<crate::lock::OwnedLockGuard> {
         let lock = crate::lock::OwnedLockGuard::new_async(self.disk_locker()?).await;
         self.ensure_box_exists()?;
         Ok(lock)

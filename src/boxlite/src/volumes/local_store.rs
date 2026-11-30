@@ -316,7 +316,8 @@ impl LocalVolumeStore {
                 .iter()
                 .any(|mount| mount.mount_type == MountType::Volume);
         if !has_managed {
-            return self.box_manager
+            return self
+                .box_manager
                 .add_box_with_outbound(config, state, outbound, base_disk_id);
         }
         // Persist canonical ids, never user selectors: the stored config must
