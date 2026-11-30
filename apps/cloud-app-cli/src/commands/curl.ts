@@ -37,20 +37,20 @@ export function redactSetCookie(cookie: string): string {
 }
 
 /** `--expect 302` / `200,201`: the statuses that count as success. */
-function expected(value: string | undefined): number[] | null {
+function expected(ctx: Ctx, value: string | undefined): number[] | null {
   if (!value) return null
   const codes = value.split(',').map((s) => Number(s.trim()))
   if (codes.some((c) => !Number.isInteger(c) || c < 100 || c > 599))
     throw new MicrocloudError(
       'usage',
       `--expect takes HTTP statuses like 200 or 302,303 (got "${value}")`,
-      '`boxlite-app app curl /path --expect 200`',
+      ctx.hint('`boxlite-app app curl /path --expect 200`'),
     )
   return codes
 }
 
 /** Appends `path` to the environment URL the control plane returned, whatever its shape. */
-export function appUrlFor(base: string, path: string): URL {
+function appUrlFor(ctx: Ctx, base: string, path: string): URL {
   const root = new URL(base.endsWith('/') ? base : `${base}/`)
   if (/^https?:\/\//i.test(path)) {
     const full = new URL(path)
@@ -59,7 +59,7 @@ export function appUrlFor(base: string, path: string): URL {
       throw new MicrocloudError(
         'usage',
         `${full.origin} is not this environment's URL (${root.origin}${root.pathname})`,
-        `pass a path instead, e.g. \`boxlite-app app curl /healthz\``,
+        ctx.hint`pass a path instead, e.g. \`boxlite-app app curl /healthz\``,
       )
     }
     return full
@@ -109,10 +109,11 @@ async function curl(ctx: Ctx, path: string, opts: CurlOptions): Promise<void> {
   const urlCached = envUrl !== undefined
   if (!envUrl) {
     envUrl = (await api.getEnv()).url ?? undefined
-    if (!envUrl) throw new MicrocloudError('not_found', `${ctx.envName} has no URL yet`, '`boxlite-app deploy` first')
+    if (!envUrl)
+      throw new MicrocloudError('not_found', `${ctx.envName} has no URL yet`, ctx.hint('`boxlite-app deploy` first'))
     await rememberUrl(ctx.cwd, scope, envUrl)
   }
-  const url = appUrlFor(envUrl, path)
+  const url = appUrlFor(ctx, envUrl, path)
   const headers: Record<string, string> = {
     'user-agent': 'boxlite-app-curl',
     accept: '*/*',
@@ -129,7 +130,7 @@ async function curl(ctx: Ctx, path: string, opts: CurlOptions): Promise<void> {
     }
     headers['content-type'] = json ? 'application/json' : 'text/plain; charset=utf-8'
   }
-  const expect = expected(opts.expect)
+  const expect = expected(ctx, opts.expect)
   const sessionStarted = Date.now()
   let as: { email: string; role: EndUserRole; expires_at?: string } | null = null
   const role = roleOption(opts.role)
@@ -137,7 +138,7 @@ async function curl(ctx: Ctx, path: string, opts: CurlOptions): Promise<void> {
     throw new MicrocloudError(
       'usage',
       '--role needs --as <email>',
-      `\`boxlite-app app curl <path> --as owner@example.com --role ${role}\``,
+      ctx.hint`\`boxlite-app app curl <path> --as owner@example.com --role ${role}\``,
     )
   let sessionCached = false
   if (opts.as) {
@@ -184,7 +185,7 @@ async function curl(ctx: Ctx, path: string, opts: CurlOptions): Promise<void> {
       throw new MicrocloudError(
         'unavailable',
         `${method} ${url.href} failed: ${cause?.message ?? (e as Error).message}`,
-        '`boxlite-app app services` and `boxlite-app doctor` show whether the app is up',
+        ctx.hint('`boxlite-app app services` and `boxlite-app doctor` show whether the app is up'),
       )
     }
     try {
@@ -194,7 +195,7 @@ async function curl(ctx: Ctx, path: string, opts: CurlOptions): Promise<void> {
       throw new MicrocloudError(
         'unavailable',
         `${method} ${url.href} failed twice: ${cause?.message ?? (e2 as Error).message}`,
-        '`boxlite-app app services` and `boxlite-app doctor` show whether the app is up',
+        ctx.hint('`boxlite-app app services` and `boxlite-app doctor` show whether the app is up'),
       )
     }
   }
@@ -232,7 +233,7 @@ async function curl(ctx: Ctx, path: string, opts: CurlOptions): Promise<void> {
       'http_unexpected',
       `${method} ${url.pathname} answered ${res.status}, expected ${expect.join(' or ')}`,
       res.status >= 500
-        ? '`boxlite-app app logs --since 5m --level error` shows what the app printed'
+        ? ctx.hint('`boxlite-app app logs --since 5m --level error` shows what the app printed')
         : res.status === 401 || res.status === 403
           ? 'add `--as qa@example.com` to act as a signed-in user'
           : 'rerun without --expect to see the whole response',
@@ -243,7 +244,7 @@ async function curl(ctx: Ctx, path: string, opts: CurlOptions): Promise<void> {
     throw new MicrocloudError(
       'http_error',
       `${method} ${url.pathname} answered ${res.status}`,
-      `\`boxlite-app app logs --since 5m --level error\` shows what the app printed`,
+      ctx.hint`\`boxlite-app app logs --since 5m --level error\` shows what the app printed`,
       { status: res.status, url: url.href, body: text.slice(0, 2000) },
     )
   }
@@ -267,12 +268,12 @@ async function curl(ctx: Ctx, path: string, opts: CurlOptions): Promise<void> {
     )
   if (res.status >= 300 && res.status < 400 && res.headers.get('location'))
     ctx.out.next(
-      `follow it: \`boxlite-app app curl ${res.headers.get('location')}\`${opts.as ? '' : ', or add --as qa@example.com to act as a signed-in user'}`,
+      ctx.hint`follow it: \`boxlite-app app curl ${res.headers.get('location')}\`${opts.as ? '' : ', or add --as qa@example.com to act as a signed-in user'}`,
     )
-  else if (res.status >= 500) ctx.out.next('`boxlite-app app logs --since 5m --level error`')
+  else if (res.status >= 500) ctx.out.next(ctx.hint('`boxlite-app app logs --since 5m --level error`'))
   else if (res.status === 401 || res.status === 403)
     ctx.out.next(
-      `add \`--as qa@example.com\` to act as a signed-in user${opts.as ? '' : `; \`boxlite-app app curl ${path} -H 'Accept: text/html'\` shows the login redirect a browser gets`}`,
+      `add \`--as qa@example.com\` to act as a signed-in user${opts.as ? '' : ctx.hint`; \`boxlite-app app curl ${path} -H 'Accept: text/html'\` shows the login redirect a browser gets`}`,
     )
 }
 
@@ -290,7 +291,7 @@ async function open(ctx: Ctx, opts: { printUrl?: boolean; as?: string; role?: st
     throw new MicrocloudError(
       'usage',
       '--role needs --as <email>',
-      '`boxlite-app app open --as qa@example.com --role owner`',
+      ctx.hint('`boxlite-app app open --as qa@example.com --role owner`'),
     )
   let ticket: { url: string; expires_at?: string }
   try {
@@ -303,7 +304,7 @@ async function open(ctx: Ctx, opts: { printUrl?: boolean; as?: string; role?: st
       throw new MicrocloudError(
         'not_supported_yet',
         'this control plane cannot issue open tickets yet',
-        '`boxlite-app app status` shows the URL; open it and sign in through the console',
+        ctx.hint('`boxlite-app app status` shows the URL; open it and sign in through the console'),
       )
     }
     throw e
@@ -325,7 +326,9 @@ async function open(ctx: Ctx, opts: { printUrl?: boolean; as?: string; role?: st
   // The link works once and expires a minute after it is made: never hand it to a person in a message.
   if (!launch)
     ctx.out.next(
-      'open it yourself now if you need a browser session; for the user, report `url` from `boxlite-app app status --json` and tell them to use Open app in the BoxLite console',
+      ctx.hint(
+        'open it yourself now if you need a browser session; for the user, report `url` from `boxlite-app app status --json` and tell them to use Open app in the BoxLite console',
+      ),
     )
 }
 
@@ -334,7 +337,7 @@ export function registerCurl(app: Command, make: MakeCtx): void {
     app
       .command('curl <path>')
       .description(
-        'request a path of the deployed app with the organization API key (works for private apps); --as signs in a test user; redirects are shown, not followed',
+        'request a path of the deployed App, including private Apps; --as signs in a test user; redirects are shown, not followed',
       )
       .option('-X, --request <method>', 'HTTP method (default GET, or POST with -d)')
       .option(

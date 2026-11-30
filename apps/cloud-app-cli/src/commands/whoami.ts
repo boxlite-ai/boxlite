@@ -71,8 +71,8 @@ async function whoami(ctx: Ctx): Promise<void> {
     )
   ctx.out.line(`CLI ${w.cli.version}${w.cli.latest_version ? ` (latest ${w.cli.latest_version})` : ''}`)
   if (w.cli.update_available) ctx.out.next(`update the CLI: \`${w.cli.update_command}\``)
-  else if (w.linked.link_file) ctx.out.next('`boxlite-app app context`')
-  else ctx.out.next(`link this directory with \`boxlite-app init --app ${w.app ?? '<name>'}\``)
+  else if (w.linked.link_file) ctx.out.next(ctx.hint('`boxlite-app app context`'))
+  else ctx.out.next(ctx.hint`link this directory with \`boxlite-app init --app ${w.app ?? '<name>'}\``)
 }
 
 export function registerWhoami(program: Command, make: MakeCtx): void {

@@ -9,7 +9,9 @@ async function scheduleList(ctx: Ctx): Promise<void> {
   ctx.out.data(list)
   if (!list.length) {
     ctx.out.line('no schedules in the live spec')
-    ctx.out.next('add a [[schedule]] to boxlite.toml (name, cron, target = "web:/path"), then `boxlite-app deploy`')
+    ctx.out.next(
+      ctx.hint('add a [[schedule]] to boxlite.toml (name, cron, target = "web:/path"), then `boxlite-app deploy`'),
+    )
     return
   }
   const rows = list.map((s) => [
@@ -23,7 +25,7 @@ async function scheduleList(ctx: Ctx): Promise<void> {
   const failing = list.find((s) => (s.last_status ?? 0) >= 400)
   if (failing)
     ctx.out.next(
-      `\`boxlite-app app logs --source schedule --grep ${failing.name}\`, then \`boxlite-app app schedule run ${failing.name}\``,
+      ctx.hint`\`boxlite-app app logs --source schedule --grep ${failing.name}\`, then \`boxlite-app app schedule run ${failing.name}\``,
     )
 }
 
@@ -37,12 +39,12 @@ async function scheduleRun(ctx: Ctx, name: string): Promise<void> {
   ctx.out.data(result)
   if (result.starting) {
     ctx.out.line(`schedule ${name}: the app is waking up; the run happens on the next tick (≤30 s)`)
-    ctx.out.next(`\`boxlite-app app logs --source schedule --since 2m\``)
+    ctx.out.next(ctx.hint`\`boxlite-app app logs --source schedule --since 2m\``)
     return
   }
   ctx.out.line(`schedule ${name} → HTTP ${result.status} in ${result.ms} ms`)
   if (result.status >= 400)
-    ctx.out.next(`the target answered ${result.status}; \`boxlite-app app logs --since 5m --level error\``)
+    ctx.out.next(ctx.hint`the target answered ${result.status}; \`boxlite-app app logs --since 5m --level error\``)
 }
 
 export function registerSchedule(app: Command, make: MakeCtx): void {

@@ -1,3 +1,4 @@
+import { commandExamples, type CliMode } from './invocation.js'
 import { parse, stringify } from 'smol-toml'
 
 export type TomlDoc = Record<string, unknown>
@@ -36,7 +37,8 @@ function compact<T extends Record<string, unknown>>(obj: T): Record<string, unkn
  * Writes a Spec (as returned by `GET …/spec`) back as boxlite.toml. Platform-assigned fields
  * (`assigned`, `version`, `deployment`, `base_version`, `database.applied`, `domains.builtin`) are dropped.
  */
-export function specToToml(spec: Record<string, unknown>): string {
+export function specToToml(spec: Record<string, unknown>, mode: CliMode = 'standalone'): string {
+  const hint = commandExamples(mode)
   const runtime = (spec.runtime ?? {}) as Record<string, unknown>
   const doc: TomlDoc = {
     access: spec.access ?? 'private',
@@ -72,5 +74,5 @@ export function specToToml(spec: Record<string, unknown>): string {
   if (variables && Object.keys(variables).length) doc.variables = variables
   const secrets = spec.secrets as Record<string, string> | undefined
   if (secrets && Object.keys(secrets).length) doc.secrets = secrets
-  return `# boxlite.toml — written by \`boxlite-app app pull\` from spec v${String(spec.version ?? '?')} of environment ${String(spec.environment ?? '?')}\n${stringify(doc)}`
+  return hint`# boxlite.toml — written by \`boxlite-app app pull\` from spec v${String(spec.version ?? '?')} of environment ${String(spec.environment ?? '?')}\n${stringify(doc)}`
 }

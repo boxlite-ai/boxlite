@@ -43,15 +43,15 @@ test('unified command tree exposes standalone project and App commands, includin
   assert.ok(!unified.commands.some((c) => c.name() === 'app'))
 })
 
-test('unified help and usage errors show runnable commands', async () => {
+test('unified help, offline reference and usage errors show runnable commands', async () => {
   const cwd = await tempDir()
   try {
     const opts = { mode: 'unified' as const, cwd, env: {} }
     for (const args of [
       ['--help'],
       ['db', 'query', '--help'],
-
-
+      ['docs', 'reference', 'logs'],
+      ['docs', 'reference', 'app', 'logs'],
     ]) {
       const result = await cli(args, opts)
       assert.equal(result.code, 0, result.stderr)

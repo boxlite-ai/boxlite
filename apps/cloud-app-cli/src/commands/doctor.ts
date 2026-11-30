@@ -32,6 +32,8 @@ export interface DoctorReport {
 }
 
 class Report {
+  constructor(readonly hint: Ctx['hint']) {}
+
   readonly problems: Finding[] = []
   readonly checks: Check[] = []
 
@@ -75,10 +77,12 @@ async function localChecks(ctx: Ctx, r: Report): Promise<Awaited<ReturnType<type
       r.problem('link', {
         severity: 'warn',
         title: `.boxlite/link.json points at ${ctx.link.api_url}, BOXLITE_API_URL at ${ctx.env.BOXLITE_API_URL}`,
-        fix: 'BOXLITE_API_URL wins; if the link is stale, delete .boxlite/link.json and run `boxlite-app init --app <name>`',
+        fix: ctx.hint(
+          'BOXLITE_API_URL wins; if the link is stale, delete .boxlite/link.json and run `boxlite-app init --app <name>`',
+        ),
       })
     } else r.ok('link', `.boxlite/link.json → ${ctx.link.app}/${ctx.link.env}`)
-  } else r.skip('link', 'this directory is not linked; `boxlite-app init --app <name>` links it')
+  } else r.skip('link', ctx.hint('this directory is not linked; `boxlite-app init --app <name>` links it'))
 
   let checked: Awaited<ReturnType<typeof checkProject>> | null = null
   try {
@@ -87,7 +91,7 @@ async function localChecks(ctx: Ctx, r: Report): Promise<Awaited<ReturnType<type
     r.problem('manifest', {
       severity: 'error',
       title: `cannot read the project: ${describeError(e)}`,
-      fix: 'run `boxlite-app check` for details',
+      fix: ctx.hint('run `boxlite-app check` for details'),
     })
     return null
   }
@@ -98,7 +102,7 @@ async function localChecks(ctx: Ctx, r: Report): Promise<Awaited<ReturnType<type
     r.problem('manifest', {
       severity: 'error',
       title: `boxlite.toml has ${checked.result.errors.length} error(s); first: ${first.file}${first.line !== undefined ? `:${first.line}` : ''} ${first.message}`,
-      fix: 'run `boxlite-app check` and fix every error it lists',
+      fix: ctx.hint('run `boxlite-app check` and fix every error it lists'),
       evidence: checked.result.errors
         .slice(0, 5)
         .map((e) => `${e.file}${e.line !== undefined ? `:${e.line}` : ''}  ${e.rule}  ${e.message}`),
@@ -148,14 +152,14 @@ async function migrationChecks(
       id: 'migration_changed',
       severity: 'error',
       title: `${dir}${m.file} was edited after it was applied in #${m.deployment ?? '?'}`,
-      fix: `restore ${dir}${m.file} and put the change in a new file: \`boxlite-app app db migration new <name>\``,
+      fix: r.hint`restore ${dir}${m.file} and put the change in a new file: \`boxlite-app app db migration new <name>\``,
     })
   if (pending.length)
     r.problem('migrations', {
       id: 'pending_migrations',
       severity: 'warn',
       title: `${pending.length} local migration(s) not applied: ${pending.map((m) => m.file).join(', ')}`,
-      fix: '`boxlite-app apply --yes` (or `boxlite-app deploy`) runs them',
+      fix: r.hint('`boxlite-app apply --yes` (or `boxlite-app deploy`) runs them'),
     })
   if (!changed.length && !pending.length) r.ok('migrations', `${diff.length} migration(s) applied, none pending`)
   return true
@@ -173,7 +177,7 @@ async function reachability(api: Api, c: AgentContext, r: Report): Promise<void>
       r.problem('reachable', {
         severity: 'info',
         title: 'the app was asleep and is starting',
-        fix: 'rerun `boxlite-app doctor` in 20 s',
+        fix: r.hint('rerun `boxlite-app doctor` in 20 s'),
       })
     else
       r.problem('reachable', {
@@ -182,7 +186,9 @@ async function reachability(api: Api, c: AgentContext, r: Report): Promise<void>
         fix:
           p.status === 404
             ? `add a route for ${p.path}, or set health on the exposed [[service]] to a path that returns 200`
-            : '`boxlite-app app logs --level error --since 15m` shows what the app printed; fix it and `boxlite-app deploy`',
+            : r.hint(
+                '`boxlite-app app logs --level error --since 15m` shows what the app printed; fix it and `boxlite-app deploy`',
+              ),
         evidence: p.body_head ? [p.body_head.slice(0, 200)] : undefined,
       })
   } catch (e) {
@@ -192,7 +198,7 @@ async function reachability(api: Api, c: AgentContext, r: Report): Promise<void>
 
 /** Runs every local and online check; never throws for a failed check, only reports it. */
 export async function runDoctor(ctx: Ctx): Promise<DoctorReport> {
-  const r = new Report()
+  const r = new Report(ctx.hint)
   const checked = await localChecks(ctx, r)
   let who: WhoAmIResult | null = null
   let latest: string | null = null
@@ -233,7 +239,7 @@ export async function runDoctor(ctx: Ctx): Promise<DoctorReport> {
       r.problem('environment', {
         severity: 'error',
         title: `cannot read ${who.app}/${ctx.envName}: ${describeError(e)}`,
-        fix: e instanceof MicrocloudError && e.next ? e.next : '`boxlite-app app status`',
+        fix: e instanceof MicrocloudError && e.next ? e.next : ctx.hint('`boxlite-app app status`'),
       })
     }
     if (c) {

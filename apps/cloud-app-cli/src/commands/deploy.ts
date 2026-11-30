@@ -93,7 +93,7 @@ export async function finishDeployment(
 ): Promise<Deployment | null> {
   if (result.aborted) {
     ctx.out.line(`stopped following; deployment #${number} continues`)
-    ctx.out.next(`\`boxlite-app app deployment ${number} --follow\``)
+    ctx.out.next(ctx.hint`\`boxlite-app app deployment ${number} --follow\``)
     return null
   }
   const final = result.deployment
@@ -120,7 +120,7 @@ export async function finishDeployment(
     const svc = checked ? exposedService(checked.manifest) : undefined
     if (final.url)
       ctx.out.next(
-        `verify it: \`boxlite-app app curl ${svc?.health ?? '/'}\` and the pages the user asked for (\`--as qa@example.com\` for signed-in pages); \`boxlite-app app logs --since 5m\` shows what the app printed`,
+        ctx.hint`verify it: \`boxlite-app app curl ${svc?.health ?? '/'}\` and the pages the user asked for (\`--as qa@example.com\` for signed-in pages); \`boxlite-app app logs --since 5m\` shows what the app printed`,
       )
   } else {
     ctx.out.line(`#${number}  ${result.status}`)
@@ -145,7 +145,7 @@ async function dryRun(ctx: Ctx, opts: { force?: boolean }): Promise<void> {
     `  upload            ${upload.new_files} of ${upload.files} files are new (${formatBytes(upload.new_bytes)} of ${formatBytes(upload.bytes)})`,
   )
   ctx.out.line('dry run: nothing was uploaded or deployed')
-  ctx.out.next('`boxlite-app deploy -m "<what changed>"`')
+  ctx.out.next(ctx.hint('`boxlite-app deploy -m "<what changed>"`'))
 }
 
 interface DeployOptions {
@@ -198,7 +198,7 @@ async function deploy(ctx: Ctx, opts: DeployOptions): Promise<void> {
   if (opts.detach) {
     ctx.out.line(`Deployment #${number} started (detached)`)
     ctx.out.data(deployment)
-    ctx.out.next(`\`boxlite-app app deployment ${number} --follow\``)
+    ctx.out.next(ctx.hint`\`boxlite-app app deployment ${number} --follow\``)
     return
   }
   ctx.out.line(`Deployment #${number} started${opts.message ? ` · ${opts.message}` : ''}`)

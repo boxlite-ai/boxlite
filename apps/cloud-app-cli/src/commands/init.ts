@@ -4,12 +4,14 @@ import { appendFile, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { MakeCtx } from '../cli.js'
 import { LINK_FILE, writeLink, type Ctx } from '../context.js'
+import { commandExamples, type CliMode } from '../invocation.js'
 import { describe } from '../meta.js'
 
 const GITIGNORE_LINES = ['.boxlite/', '.env.local']
 
 /** `[auth]` with the providers that work for this App now; commented out when none does. */
-function authBlock(providers: readonly string[] | undefined): string {
+function authBlock(providers: readonly string[] | undefined, mode: CliMode): string {
+  const hint = commandExamples(mode)
   if (providers && providers.length === 0) {
     return `# No sign-in provider works for this App yet (its owner adds one in the console under Auth).
 # [auth]
@@ -17,14 +19,15 @@ function authBlock(providers: readonly string[] | undefined): string {
 # protect = ["/app/*"]`
   }
   const list = (providers ?? ['github']).map((p) => `"${p}"`).join(', ')
-  return `# Only providers that work for this App are listed (\`boxlite-app whoami\` shows them).
+  return hint`# Only providers that work for this App are listed (\`boxlite-app whoami\` shows them).
 [auth]
 providers = [${list}]
 # protect = ["/app/*"]`
 }
 
-export function manifestSkeleton(app: string, providers?: readonly string[]): string {
-  return `# boxlite.toml — manifest for the BoxLite Micro-cloud App "${app}".
+export function manifestSkeleton(app: string, providers?: readonly string[], mode: CliMode = 'standalone'): string {
+  const hint = commandExamples(mode)
+  return hint`# boxlite.toml — manifest for the BoxLite Micro-cloud App "${app}".
 # Edit, then run \`boxlite-app check\`; \`boxlite-app docs manifest\` explains every field.
 [app]
 name = "${app}"
@@ -43,7 +46,7 @@ health = "/"              # must answer 2xx within 60 s after start
 # End-user sign-in, hosted by the platform: send users to .boxlite/auth/login and read
 # X-BoxLite-User-* headers. \`protect\` paths require login. Remove [auth] for an anonymous site.
 # Sign-in does not open a private app to others: that is the access level (\`boxlite-app app access\`).
-${authBlock(providers)}
+${authBlock(providers, mode)}
 
 # Postgres. Uncomment to provision a database; files in migrations/ named
 # NNNN_name.sql run in order on every deploy. DATABASE_URL is injected.
@@ -63,26 +66,35 @@ const AGENTS_START = '<!-- BOXLITE:START -->'
 const AGENTS_END = '<!-- BOXLITE:END -->'
 
 /** The block `init` keeps in AGENTS.md so any coding agent opening the project knows the ropes. */
-export function agentsBlock(app: string): string {
+export function agentsBlock(app: string, mode: CliMode = 'standalone'): string {
+  const hint = commandExamples(mode)
   return [
     AGENTS_START,
     '## BoxLite App',
     '',
-    `This project is the BoxLite App **${app}**. Talk to the platform only through \`boxlite-app\` (key in \`BOXLITE_API_KEY\`, never printed or committed).`,
+    hint`This project is the BoxLite App **${app}**. Talk to the platform only through \`boxlite-app\` (key in \`BOXLITE_API_KEY\`, never printed or committed).`,
     '',
-    '- Start of a session: `boxlite-app whoami`, then `boxlite-app app context` (services, schema, variables, recent errors, next actions).',
-    '- Something wrong: `boxlite-app doctor` lists the problems with a fix each.',
-    '- Loop: edit → `boxlite-app check` → `boxlite-app plan` → `boxlite-app deploy -m "…"` → verify with `boxlite-app app curl <path>`.',
+    hint(
+      '- Start of a session: `boxlite-app whoami`, then `boxlite-app app context` (services, schema, variables, recent errors, next actions).',
+    ),
+    hint('- Something wrong: `boxlite-app doctor` lists the problems with a fix each.'),
+    hint(
+      '- Loop: edit → `boxlite-app check` → `boxlite-app plan` → `boxlite-app deploy -m "…"` → verify with `boxlite-app app curl <path>`.',
+    ),
     '- Runtime rules: listen on `$PORT` and `0.0.0.0`; never hardcode the app URL (use `BOXLITE_APP_URL`); data only in the database or a volume.',
-    '- Verify like a browser: `boxlite-app app curl <path>` (works for private apps; `--as qa@example.com` for signed-in pages).',
-    '- Schema changes: a new file from `boxlite-app app db migration new <name>`; never edit an applied migration.',
-    '- Full guide offline: `boxlite-app docs`; every command and JSON shape: `boxlite-app docs reference`.',
+    hint(
+      '- Verify like a browser: `boxlite-app app curl <path>` (works for private apps; `--as qa@example.com` for signed-in pages).',
+    ),
+    hint(
+      '- Schema changes: a new file from `boxlite-app app db migration new <name>`; never edit an applied migration.',
+    ),
+    hint('- Full guide offline: `boxlite-app docs`; every command and JSON shape: `boxlite-app docs reference`.'),
     AGENTS_END,
   ].join('\n')
 }
 
-export function mergeAgentsMd(existing: string | null, app: string): string {
-  const block = agentsBlock(app)
+export function mergeAgentsMd(existing: string | null, app: string, mode: CliMode = 'standalone'): string {
+  const block = agentsBlock(app, mode)
   if (existing === null || existing.trim() === '') return `# AGENTS.md\n\n${block}\n`
   const start = existing.indexOf(AGENTS_START)
   const end = existing.indexOf(AGENTS_END)
@@ -115,7 +127,7 @@ async function init(ctx: Ctx, opts: { agentsMd?: boolean }): Promise<void> {
   if (await exists(tomlPath)) unchanged.push(MANIFEST_FILE)
   else {
     const providers = info.sign_in_providers
-    await writeFile(tomlPath, manifestSkeleton(app, providers))
+    await writeFile(tomlPath, manifestSkeleton(app, providers, ctx.mode))
     created.push(MANIFEST_FILE)
   }
 
@@ -143,7 +155,7 @@ async function init(ctx: Ctx, opts: { agentsMd?: boolean }): Promise<void> {
   if (opts.agentsMd !== false) {
     const path = join(ctx.cwd, 'AGENTS.md')
     const before = (await exists(path)) ? await readFile(path, 'utf8') : null
-    const after = mergeAgentsMd(before, app)
+    const after = mergeAgentsMd(before, app, ctx.mode)
     if (after === before) unchanged.push('AGENTS.md')
     else {
       await writeFile(path, after)
@@ -156,8 +168,10 @@ async function init(ctx: Ctx, opts: { agentsMd?: boolean }): Promise<void> {
   for (const f of created) ctx.out.line(`  created    ${f}`)
   for (const f of unchanged) ctx.out.line(`  unchanged  ${f}`)
   if (created.includes(MANIFEST_FILE))
-    ctx.out.next('edit boxlite.toml (`boxlite-app docs manifest`), then `boxlite-app check` and `boxlite-app deploy`')
-  else ctx.out.next('`boxlite-app check`, then `boxlite-app plan`')
+    ctx.out.next(
+      ctx.hint('edit boxlite.toml (`boxlite-app docs manifest`), then `boxlite-app check` and `boxlite-app deploy`'),
+    )
+  else ctx.out.next(ctx.hint('`boxlite-app check`, then `boxlite-app plan`'))
 }
 
 export function registerInit(program: Command, make: MakeCtx): void {

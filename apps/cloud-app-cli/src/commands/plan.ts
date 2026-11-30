@@ -21,11 +21,13 @@ export interface PlanOutcome {
   plan: PlanResponse
 }
 
-export function staleError(plan: PlanResponse, baseVersion: number): MicrocloudError {
+function staleError(ctx: Ctx, plan: PlanResponse, baseVersion: number): MicrocloudError {
   return new MicrocloudError(
     'stale_base',
     `boxlite.toml is based on spec v${baseVersion} but the environment is at v${plan.latest_version}`,
-    'run `boxlite-app app pull` (your file is kept as boxlite.toml.bak), review `diff boxlite.toml.bak boxlite.toml`, re-apply your edits, then rerun; do not pass --force unless the user asked to discard the online changes',
+    ctx.hint(
+      'run `boxlite-app app pull` (your file is kept as boxlite.toml.bak), review `diff boxlite.toml.bak boxlite.toml`, re-apply your edits, then rerun; do not pass --force unless the user asked to discard the online changes',
+    ),
     {
       base_version: baseVersion,
       latest_version: plan.latest_version,
@@ -53,7 +55,7 @@ export async function runPlan(ctx: Ctx, force: boolean): Promise<PlanOutcome> {
   ctx.out.line(
     `App ${app} · environment ${ctx.envName} · based on v${ctx.baseVersion} (latest v${plan.latest_version})${plan.stale ? ' · stale' : ''}`,
   )
-  for (const c of plan.changes ?? []) ctx.out.line(formatChange(c))
+  for (const c of plan.changes ?? []) ctx.out.line(formatChange(c, ctx.mode))
   if ((plan.changes ?? []).length === 0) ctx.out.line('  (no changes)')
   ctx.out.line(`  ${pad('snapshot', 18)}${uploadSummary(checked, ' (everything a deploy contains)')}`)
   for (const w of plan.warnings ?? []) ctx.out.line(`  warning  ${w.rule}  ${w.message}`)
@@ -62,9 +64,9 @@ export async function runPlan(ctx: Ctx, force: boolean): Promise<PlanOutcome> {
     if (!ctx.json)
       for (const e of plan.errors)
         ctx.out.line(`${e.file}${e.line !== undefined ? `:${e.line}` : ''}  ${e.rule}  ${e.message}`)
-    throw invalidManifestError(result, !ctx.json)
+    throw invalidManifestError(ctx, result, !ctx.json)
   }
-  if (plan.stale && !force) throw staleError(plan, ctx.baseVersion)
+  if (plan.stale && !force) throw staleError(ctx, plan, ctx.baseVersion)
   return { checked, plan }
 }
 
@@ -109,13 +111,13 @@ export function registerPlan(program: Command, make: MakeCtx): void {
           ctx.out.next('nothing to deploy: the configuration and the code match what the platform has')
         else if (!real.length)
           ctx.out.next(
-            `\`boxlite-app deploy -m "<what changed>"\` ships the ${code.new_files} changed file${code.new_files === 1 ? '' : 's'}`,
+            ctx.hint`\`boxlite-app deploy -m "<what changed>"\` ships the ${code.new_files} changed file${code.new_files === 1 ? '' : 's'}`,
           )
         else
           ctx.out.next(
             resources && !code.new_files
-              ? '`boxlite-app apply --yes` makes these changes (no code to upload)'
-              : '`boxlite-app deploy -m "<what changed>"` makes these changes and ships the code',
+              ? ctx.hint('`boxlite-app apply --yes` makes these changes (no code to upload)')
+              : ctx.hint('`boxlite-app deploy -m "<what changed>"` makes these changes and ships the code'),
           )
       }),
     {

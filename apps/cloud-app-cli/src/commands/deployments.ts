@@ -17,7 +17,7 @@ async function deployments(ctx: Ctx, opts: { limit?: string }): Promise<void> {
   ctx.out.data(list)
   if (list.length === 0) {
     ctx.out.line('no deployments')
-    ctx.out.next('`boxlite-app deploy`')
+    ctx.out.next(ctx.hint('`boxlite-app deploy`'))
     return
   }
   const rows = list.map((d) => [
@@ -30,7 +30,8 @@ async function deployments(ctx: Ctx, opts: { limit?: string }): Promise<void> {
   ])
   for (const line of table(rows)) ctx.out.line(line)
   const failed = list[0]?.status === 'failed' ? list[0] : undefined
-  if (failed) ctx.out.next(`\`boxlite-app app deployment ${failed.number} --logs\` shows why #${failed.number} failed`)
+  if (failed)
+    ctx.out.next(ctx.hint`\`boxlite-app app deployment ${failed.number} --logs\` shows why #${failed.number} failed`)
 }
 
 /** Diagnosis of a failed deployment for inspection commands (they succeed: the inspection worked). */
@@ -108,7 +109,7 @@ async function deployment(ctx: Ctx, nText: string, opts: InspectionOptions): Pro
     const d = await api.cancelDeployment(n)
     ctx.out.data(d)
     ctx.out.line(`#${n}  ${d.status ?? 'cancelled'}`)
-    ctx.out.next('`boxlite-app app deployments`')
+    ctx.out.next(ctx.hint('`boxlite-app app deployments`'))
     return
   }
   if (opts.logs && !opts.follow) {
@@ -158,8 +159,8 @@ async function deployment(ctx: Ctx, nText: string, opts: InspectionOptions): Pro
     ctx.out.line(`  cause: ${diagnosis.cause} — ${diagnosis.summary}`)
     for (const e of diagnosis.evidence) ctx.out.line(`    ${e}`)
     ctx.out.next(diagnosis.fix)
-  } else if (!TERMINAL_STATUSES.has(d.status)) ctx.out.next(`\`boxlite-app app deployment ${n} --follow\``)
-  else ctx.out.next(`\`boxlite-app app deployment ${n} --logs\` for the full timeline`)
+  } else if (!TERMINAL_STATUSES.has(d.status)) ctx.out.next(ctx.hint`\`boxlite-app app deployment ${n} --follow\``)
+  else ctx.out.next(ctx.hint`\`boxlite-app app deployment ${n} --logs\` for the full timeline`)
 }
 
 interface InspectionOptions {
@@ -189,7 +190,7 @@ async function rollback(ctx: Ctx, nText: string, opts: RollbackOptions): Promise
         `every database change made after the first migration that followed #${to} (rows written since then are lost)`,
         `the release now serving ${ctx.envName}`,
       ],
-      undo: `the current database is kept as Neon branch ${ctx.envName}-before-rollback-<N>; roll forward with \`boxlite-app deploy\``,
+      undo: ctx.hint`the current database is kept as Neon branch ${ctx.envName}-before-rollback-<N>; roll forward with \`boxlite-app deploy\``,
     })
     if (!ok) {
       ctx.out.line('cancelled')

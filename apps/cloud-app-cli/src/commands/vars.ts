@@ -14,10 +14,14 @@ function tablePath(ctx: Ctx, table: 'variables' | 'secrets'): string[] {
   return ctx.envName === 'main' ? [table] : ['env', ctx.envName, table]
 }
 
-function parsePair(text: string): [string, string] {
+function parsePair(ctx: Ctx, text: string): [string, string] {
   const eq = text.indexOf('=')
   if (eq <= 0)
-    throw new MicrocloudError('usage', `expected KEY=VALUE, got "${text}"`, '`boxlite-app app vars set LOG_LEVEL=info`')
+    throw new MicrocloudError(
+      'usage',
+      `expected KEY=VALUE, got "${text}"`,
+      ctx.hint('`boxlite-app app vars set LOG_LEVEL=info`'),
+    )
   return [text.slice(0, eq), text.slice(eq + 1)]
 }
 
@@ -68,7 +72,7 @@ async function varsList(ctx: Ctx): Promise<void> {
     ctx.out.next(
       `ask the user to add ${missing.map((v) => v.source.replace(/^secret /, '')).join(', ')} in the console; never put secret values in files`,
     )
-  else if (out.some((v) => v.local_change)) ctx.out.next(PUBLISH)
+  else if (out.some((v) => v.local_change)) ctx.out.next(ctx.hint(PUBLISH))
 }
 
 /** dotenv subset: KEY=VALUE, optional `export `, quotes, `#` comments and blank lines. */
@@ -99,7 +103,7 @@ async function rewrite(ctx: Ctx, mutate: (doc: TomlDoc) => void): Promise<boolea
     throw new MicrocloudError(
       'missing_manifest',
       'boxlite.toml not found',
-      'run `boxlite-app init --app <name>` here first',
+      ctx.hint('run `boxlite-app init --app <name>` here first'),
     )
   }
   const edit = editToml(source, mutate)
@@ -121,7 +125,7 @@ async function applyAction(ctx: Ctx, body: ConfigAction): Promise<void> {
 }
 
 async function varsSet(ctx: Ctx, pairs: string[], online: boolean): Promise<void> {
-  const values = Object.fromEntries(pairs.map(parsePair))
+  const values = Object.fromEntries(pairs.map((pair) => parsePair(ctx, pair)))
   for (const k of Object.keys(values)) assertName(k)
   if (online) {
     const entries = Object.entries(values)
@@ -135,7 +139,7 @@ async function varsSet(ctx: Ctx, pairs: string[], online: boolean): Promise<void
   for (const [k, v] of Object.entries(values))
     ctx.out.line(`set ${k}=${v}${ctx.envName === 'main' ? '' : ` (env ${ctx.envName})`}`)
   ctx.out.data({ file: MANIFEST_FILE, env: ctx.envName, set: values, comments_dropped: dropped })
-  ctx.out.next(PUBLISH)
+  ctx.out.next(ctx.hint(PUBLISH))
 }
 
 async function varsUnset(ctx: Ctx, names: string[], online: boolean): Promise<void> {
@@ -150,7 +154,7 @@ async function varsUnset(ctx: Ctx, names: string[], online: boolean): Promise<vo
   })
   for (const n of names) ctx.out.line(removed.includes(n) ? `unset ${n}` : `${n} was not set`)
   ctx.out.data({ file: MANIFEST_FILE, env: ctx.envName, unset: removed, comments_dropped: dropped })
-  if (removed.length) ctx.out.next(PUBLISH)
+  if (removed.length) ctx.out.next(ctx.hint(PUBLISH))
 }
 
 async function varsImport(ctx: Ctx, file: string, opts: { dryRun?: boolean; online?: boolean }): Promise<void> {
@@ -167,7 +171,7 @@ async function varsImport(ctx: Ctx, file: string, opts: { dryRun?: boolean; onli
   const dropped = await rewrite(ctx, (doc) => Object.assign(ensureTable(doc, tablePath(ctx, 'variables')), values))
   ctx.out.line(`imported ${n} variable${n === 1 ? '' : 's'} from ${file}`)
   ctx.out.data({ file: MANIFEST_FILE, env: ctx.envName, set: values, comments_dropped: dropped })
-  ctx.out.next(PUBLISH)
+  ctx.out.next(ctx.hint(PUBLISH))
 }
 
 async function secretsRef(ctx: Ctx, name: string, ref: string, online: boolean): Promise<void> {
@@ -176,7 +180,7 @@ async function secretsRef(ctx: Ctx, name: string, ref: string, online: boolean):
     throw new MicrocloudError(
       'invalid_secret_ref',
       `"${ref}" must look like app/<name> or org/<name>`,
-      `\`boxlite-app app secrets ref ${name} app/${ref.replace(/^\/+/, '') || 'name'}\``,
+      ctx.hint`\`boxlite-app app secrets ref ${name} app/${ref.replace(/^\/+/, '') || 'name'}\``,
     )
   if (online) return applyAction(ctx, { type: 'referenceSecret', name, from: ref })
   const dropped = await rewrite(ctx, (doc) => {
@@ -186,8 +190,8 @@ async function secretsRef(ctx: Ctx, name: string, ref: string, online: boolean):
   ctx.out.data({ file: MANIFEST_FILE, env: ctx.envName, secrets: { [name]: ref }, comments_dropped: dropped })
   ctx.out.next(
     ref.startsWith('app/')
-      ? `if it is not stored yet: \`printf %s "$VALUE" | boxlite-app app secrets set ${ref.slice(4)}\`; then ${PUBLISH}`
-      : `an org admin sets ${ref}; then ${PUBLISH}`,
+      ? ctx.hint`if it is not stored yet: \`printf %s "$VALUE" | boxlite-app app secrets set ${ref.slice(4)}\`; then ${ctx.hint(PUBLISH)}`
+      : `an org admin sets ${ref}; then ${ctx.hint(PUBLISH)}`,
   )
 }
 
@@ -198,7 +202,7 @@ async function secretsSet(ctx: Ctx, name: string, bind = false): Promise<void> {
     throw new MicrocloudError(
       'usage',
       'pipe the value in on stdin; it is never taken as an argument',
-      `\`printf %s "$VALUE" | boxlite-app app secrets set ${short}\``,
+      ctx.hint`\`printf %s "$VALUE" | boxlite-app app secrets set ${short}\``,
     )
   }
   // A single trailing newline is what `echo` adds, not part of the secret.
@@ -207,7 +211,7 @@ async function secretsSet(ctx: Ctx, name: string, bind = false): Promise<void> {
     throw new MicrocloudError(
       'usage',
       'nothing came in on stdin',
-      `\`printf %s "$VALUE" | boxlite-app app secrets set ${short}\``,
+      ctx.hint`\`printf %s "$VALUE" | boxlite-app app secrets set ${short}\``,
     )
   if (bind) {
     assertName(name)
@@ -219,7 +223,7 @@ async function secretsSet(ctx: Ctx, name: string, bind = false): Promise<void> {
   )
   ctx.out.data(r)
   ctx.out.next(
-    `reference it: \`boxlite-app app secrets ref <ENV_NAME> ${r.name}\`, then ${PUBLISH}${r.created ? '' : '; running services see the new value after the next deploy'}`,
+    ctx.hint`reference it: \`boxlite-app app secrets ref <ENV_NAME> ${r.name}\`, then ${ctx.hint(PUBLISH)}${r.created ? '' : '; running services see the new value after the next deploy'}`,
   )
 }
 
@@ -230,7 +234,9 @@ async function secretsList(ctx: Ctx): Promise<void> {
   if (!rows.length) ctx.out.line('no secrets yet')
   else for (const l of table([['NAME', 'SCOPE', 'UPDATED'], ...rows])) ctx.out.line(l)
   ctx.out.next(
-    'store one: `printf %s "$VALUE" | boxlite-app app secrets set <name>`; use one: `boxlite-app app secrets ref <ENV_NAME> app/<name>`',
+    ctx.hint(
+      'store one: `printf %s "$VALUE" | boxlite-app app secrets set <name>`; use one: `boxlite-app app secrets ref <ENV_NAME> app/<name>`',
+    ),
   )
 }
 

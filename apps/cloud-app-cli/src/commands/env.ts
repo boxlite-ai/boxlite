@@ -14,7 +14,7 @@ async function envCreate(ctx: Ctx, name: string, opts: { from?: string; withData
   ctx.out.line(
     `environment ${name} created from ${opts.from ?? 'main'}${opts.withData ? ' with data' : ''}${env.url ? ` · ${env.url}` : ''}`,
   )
-  ctx.out.next(`\`boxlite-app deploy --env ${name}\``)
+  ctx.out.next(ctx.hint`\`boxlite-app deploy --env ${name}\``)
 }
 
 async function envDelete(ctx: Ctx, name: string): Promise<void> {
@@ -23,7 +23,7 @@ async function envDelete(ctx: Ctx, name: string): Promise<void> {
     throw new MicrocloudError(
       'forbidden',
       'the main environment cannot be deleted',
-      'delete another environment, or roll main back with `boxlite-app app rollback <N>`',
+      ctx.hint('delete another environment, or roll main back with `boxlite-app app rollback <N>`'),
     )
   const api = (await ctx.appApi()).scoped(app, name)
   const env = await api.getEnv()

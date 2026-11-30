@@ -7,11 +7,11 @@ export function registerBuild(program: Command, make: MakeCtx): void {
     .command('build', { hidden: true })
     .description('not available in the prototype; builds happen as part of deploy')
     .action(async (_opts: unknown, cmd: Command) => {
-      await make(cmd)
+      const ctx = await make(cmd)
       throw new MicrocloudError(
         'not_available',
         'build is not available in the prototype; use deploy',
-        'run `boxlite-app deploy` (it uploads, builds and starts in one step)',
+        ctx.hint('run `boxlite-app deploy` (it uploads, builds and starts in one step)'),
       )
     })
 }

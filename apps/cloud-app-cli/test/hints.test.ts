@@ -5,6 +5,7 @@ import { PassThrough, Writable } from 'node:stream'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { Command, CommanderError } from 'commander'
+import { commandText, type CliMode } from '../src/invocation.js'
 import { buildProgram } from '../src/cli.js'
 
 /**
@@ -86,7 +87,7 @@ function sourceHints(): Hint[] {
       const text = readFileSync(file, 'utf8')
       const rel = relative(root, file)
       // `boxlite-app …` code spans (also \`…\` inside template literals), 'boxlite-app …' strings, and `&& boxlite-app …`.
-      const re = /(\\?`|'|&& )boxlite-app /g
+      const re = /(\\?`|'|&& )(?:boxlite-app|boxlite app) /g
       for (let m = re.exec(text); m; m = re.exec(text)) {
         const start = m.index + m[1]!.length
         const quote = m[1] === "'" ? "'" : '`'
@@ -116,11 +117,11 @@ function docHints(): Hint[] {
         return
       }
       if (fenced) {
-        const m = /(?:^|&&\s*|\|\s*)(boxlite-app .*)$/.exec(line.trim())
+        const m = /(?:^|&&\s*|\|\s*)((?:boxlite-app|boxlite app) .*)$/.exec(line.trim())
         if (m) hints.push({ where, text: m[1]!.replace(/\s+#.*$/, '') })
         return
       }
-      for (const span of line.matchAll(/`(boxlite-app [^`]*)`/g)) hints.push({ where, text: span[1]! })
+      for (const span of line.matchAll(/`((?:boxlite-app|boxlite app) [^`]*)`/g)) hints.push({ where, text: span[1]! })
     })
   }
   return hints
@@ -161,9 +162,9 @@ function tokens(command: string): string[] {
 
 const sink = (): Writable => new Writable({ write: (_c, _e, cb) => cb() })
 
-function program(): Command {
+function program(mode: CliMode): Command {
   const io = { stdout: sink(), stderr: sink(), stdin: new PassThrough(), isTTY: false }
-  const p = buildProgram({ cwd: root, env: {}, io })
+  const p = buildProgram({ cwd: root, env: {}, io, mode })
   const stub = (c: Command): void => {
     if ((c as unknown as { _actionHandler: unknown })._actionHandler) c.action(() => undefined)
     c.commands.forEach(stub)
@@ -175,12 +176,13 @@ function program(): Command {
 /** null when `command` parses against the real CLI, else commander's complaint. */
 async function parseError(command: string): Promise<string | null> {
   const argv = tokens(command)
-  if (argv[0] !== 'boxlite-app') return `does not start with boxlite-app: ${command}`
-  const name = argv[1] === 'app' ? argv[2] : argv[1]
+  const unified = argv[0] === 'boxlite' && argv[1] === 'app'
+  if (!unified && argv[0] !== 'boxlite-app') return `unknown executable: ${command}`
+  const name = unified || argv[1] === 'app' ? argv[2] : argv[1]
   if (name?.includes(EXPR)) return null // `boxlite-app ${command} --help`: the command is computed
   for (let i = 0; i < argv.length; i++) argv[i] = argv[i]!.replaceAll(EXPR, 'X')
   try {
-    await program().parseAsync(argv.slice(1), { from: 'user' })
+    await program(unified ? 'unified' : 'standalone').parseAsync(argv.slice(unified ? 2 : 1), { from: 'user' })
     return null
   } catch (e) {
     if (e instanceof CommanderError) {
@@ -211,8 +213,10 @@ test('every boxlite-app command in hints, examples and the agent guide parses ag
   assert.ok(hints.length > 150, `found only ${hints.length} hints: the collector is broken`)
   const broken: string[] = []
   for (const h of hints) {
-    const problem = (await parseError(h.text)) ?? agentProblem(h.text)
-    if (problem) broken.push(`${h.where}  \`${h.text.replaceAll(EXPR, '${…}')}\`  → ${problem}`)
+    for (const example of new Set([h.text, commandText(h.text, 'unified')])) {
+      const problem = (await parseError(example)) ?? agentProblem(example)
+      if (problem) broken.push(`${h.where}  \`${example.replaceAll(EXPR, '${…}')}\`  → ${problem}`)
+    }
   }
   assert.deepEqual(broken, [], `hints naming commands or flags the CLI does not have:\n${broken.join('\n')}`)
 })
@@ -221,7 +225,12 @@ test('every boxlite-app command in hints, examples and the agent guide parses ag
 function agentProblem(command: string): string | null {
   const argv = tokens(command)
   // `apply` asks before it changes anything; without a terminal it exits 10 unless --yes is given.
-  if (argv[1] === 'apply' && !argv.includes('--yes') && !argv.includes('-y') && !argv.includes('--help'))
+  if (
+    (argv[0] === 'boxlite' ? argv[2] : argv[1]) === 'apply' &&
+    !argv.includes('--yes') &&
+    !argv.includes('-y') &&
+    !argv.includes('--help')
+  )
     return 'apply without --yes exits 10 for an agent'
   return null
 }

@@ -41,11 +41,11 @@ async function ls(ctx: Ctx, target?: string): Promise<void> {
     ctx.out.data(vols)
     if (!vols.length) {
       ctx.out.line('no volumes declared')
-      ctx.out.next('add a [[volume]] (name, mount) to boxlite.toml, then `boxlite-app apply --yes`')
+      ctx.out.next(ctx.hint('add a [[volume]] (name, mount) to boxlite.toml, then `boxlite-app apply --yes`'))
       return
     }
     for (const line of table(vols.map((v) => [v.name, v.mount, v.mode]))) ctx.out.line(line)
-    ctx.out.next(`\`boxlite-app app volume ls ${vols[0]!.name}\` lists its files`)
+    ctx.out.next(ctx.hint`\`boxlite-app app volume ls ${vols[0]!.name}\` lists its files`)
     return
   }
   const remote = parseRemote(target.includes(':') ? target : `${target}:/`)
@@ -53,7 +53,7 @@ async function ls(ctx: Ctx, target?: string): Promise<void> {
     throw new MicrocloudError(
       'usage',
       `"${target}" is not <volume>[:<path>]`,
-      '`boxlite-app app volume ls uploads:/avatars`',
+      ctx.hint('`boxlite-app app volume ls uploads:/avatars`'),
     )
   const got = await api.volumeGet(remote.volume, remote.path)
   if ('file' in got) {
@@ -62,7 +62,7 @@ async function ls(ctx: Ctx, target?: string): Promise<void> {
     const entry = { volume: remote.volume, path: remote.path, type: 'file' as const, size }
     ctx.out.data(entry)
     ctx.out.line(`${remote.volume}:${remote.path}  file  ${formatBytes(size)}`)
-    ctx.out.next(`\`boxlite-app app volume cp ${remote.volume}:${remote.path} ./${basename(remote.path)}\``)
+    ctx.out.next(ctx.hint`\`boxlite-app app volume cp ${remote.volume}:${remote.path} ./${basename(remote.path)}\``)
     return
   }
   const listing = got.listing
@@ -84,7 +84,9 @@ async function cp(ctx: Ctx, src: string, dst: string, opts: { force?: boolean })
     throw new MicrocloudError(
       'usage',
       'exactly one side must be a volume path (<volume>:<path>)',
-      '`boxlite-app app volume cp ./logo.png uploads:/logo.png` or `boxlite-app app volume cp uploads:/logo.png ./logo.png`',
+      ctx.hint(
+        '`boxlite-app app volume cp ./logo.png uploads:/logo.png` or `boxlite-app app volume cp uploads:/logo.png ./logo.png`',
+      ),
     )
   }
   const api = await ctx.appApi()
@@ -120,7 +122,7 @@ async function cp(ctx: Ctx, src: string, dst: string, opts: { force?: boolean })
     throw new MicrocloudError(
       'usage',
       `${src} is a directory; copy files one at a time`,
-      `\`boxlite-app app volume ls ${src}\` lists them`,
+      ctx.hint`\`boxlite-app app volume ls ${src}\` lists them`,
     )
   if (!got.file.body) throw new MicrocloudError('unavailable', 'empty file response')
   if (dst === '-') {
@@ -161,7 +163,7 @@ async function rm(ctx: Ctx, target: string, opts: { recursive?: boolean }): Prom
     throw new MicrocloudError(
       'usage',
       `name a file or folder inside a volume, e.g. uploads:/old.png (got "${target}")`,
-      '`boxlite-app app volume ls <volume>` lists what is there',
+      ctx.hint('`boxlite-app app volume ls <volume>` lists what is there'),
     )
   }
   const what = `${remote.volume}:${remote.path}`
@@ -169,7 +171,7 @@ async function rm(ctx: Ctx, target: string, opts: { recursive?: boolean }): Prom
     !(await ctx.confirmDestructive({
       action: `delete ${what} in ${ctx.envName}`,
       destroys: [opts.recursive ? `${what} and everything in it` : what],
-      undo: `none: copy it out first if you may need it: \`boxlite-app app volume cp ${what} ./\``,
+      undo: ctx.hint`none: copy it out first if you may need it: \`boxlite-app app volume cp ${what} ./\``,
     }))
   )
     return

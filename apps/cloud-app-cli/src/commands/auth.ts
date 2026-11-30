@@ -15,7 +15,9 @@ async function status(ctx: Ctx): Promise<void> {
   if (!s.enabled) {
     ctx.out.line('sign-in off (no [auth] in boxlite.toml)')
     ctx.out.next(
-      'add [auth] with the providers `boxlite-app whoami` lists as working, e.g. providers = ["github"], then `boxlite-app apply --yes`',
+      ctx.hint(
+        'add [auth] with the providers `boxlite-app whoami` lists as working, e.g. providers = ["github"], then `boxlite-app apply --yes`',
+      ),
     )
     return
   }
@@ -25,7 +27,9 @@ async function status(ctx: Ctx): Promise<void> {
   ctx.out.line(`  protect  ${s.protect.length ? s.protect.join(' ') : '(none: pages decide themselves)'}`)
   if (s.login_url) ctx.out.line(`  login    ${s.login_url}`)
   ctx.out.line(`  users    ${s.users}`)
-  ctx.out.next('`boxlite-app app auth test-session --email qa@example.com` signs in a test user for curl checks')
+  ctx.out.next(
+    ctx.hint('`boxlite-app app auth test-session --email qa@example.com` signs in a test user for curl checks'),
+  )
 }
 
 async function redirectUris(ctx: Ctx): Promise<void> {
@@ -102,7 +106,7 @@ async function resolveUsers(ctx: Ctx, target: string): Promise<{ id: string; lab
     throw new MicrocloudError(
       'not_found',
       `no user with email ${target} in ${ctx.envName}`,
-      '`boxlite-app app auth users` lists them',
+      ctx.hint('`boxlite-app app auth users` lists them'),
     )
   return found.map((u) => ({ id: u.id, label: `${u.email} (${u.provider})` }))
 }
@@ -151,8 +155,12 @@ async function users(
       )
     ctx.out.next(
       r.mirror.startsWith('kept')
-        ? "delete the app's own rows that point at them first (`boxlite-app app sql --write`), then rerun; or test in a separate environment next time"
-        : 'the rows your app wrote for them are its own data: delete those with `boxlite-app app sql --write`, or test in a separate environment (`boxlite-app app env create qa`) and delete it afterwards',
+        ? ctx.hint(
+            "delete the app's own rows that point at them first (`boxlite-app app sql --write`), then rerun; or test in a separate environment next time",
+          )
+        : ctx.hint(
+            'the rows your app wrote for them are its own data: delete those with `boxlite-app app sql --write`, or test in a separate environment (`boxlite-app app env create qa`) and delete it afterwards',
+          ),
     )
     return
   }
@@ -160,14 +168,16 @@ async function users(
     throw new MicrocloudError(
       'usage',
       `unknown action "${action}"`,
-      '`boxlite-app app auth users`, `users signout|block|unblock <email>`, `users purge-test`, `users export`, or `users --search <text>`',
+      ctx.hint(
+        '`boxlite-app app auth users`, `users signout|block|unblock <email>`, `users purge-test`, `users export`, or `users --search <text>`',
+      ),
     )
   }
   if (!target)
     throw new MicrocloudError(
       'usage',
       `${action} needs an email or user id`,
-      `\`boxlite-app app auth users ${action} <email>\``,
+      ctx.hint`\`boxlite-app app auth users ${action} <email>\``,
     )
   const done: AuthUser[] = []
   for (const u of await resolveUsers(ctx, target)) {
@@ -209,18 +219,19 @@ async function email(
     if (!s.configured) {
       ctx.out.line('no sender: email sign-in is not available until the App has one')
       ctx.out.next(
-        `ask the user for an SMTP account (host, port, username, password, from address), then \`${SET_EMAIL}\``,
+        `ask the user for an SMTP account (host, port, username, password, from address), then \`${ctx.hint(SET_EMAIL)}\``,
       )
       return
     }
     ctx.out.line(
       `sender ${s.host}:${s.port} · from ${s.from}${s.username ? ` · user ${s.username}` : ''} · password ${s.password_set ? 'set' : 'none'}`,
     )
-    ctx.out.next('`boxlite-app app auth email test --to <address>` sends a test email')
+    ctx.out.next(ctx.hint('`boxlite-app app auth email test --to <address>` sends a test email'))
     return
   }
   if (action === 'set') {
-    if (!opts.host || !opts.from) throw new MicrocloudError('usage', 'set needs --host and --from', `\`${SET_EMAIL}\``)
+    if (!opts.host || !opts.from)
+      throw new MicrocloudError('usage', 'set needs --host and --from', `\`${ctx.hint(SET_EMAIL)}\``)
     const port = Number(opts.port ?? 587)
     if (!Number.isInteger(port))
       throw new MicrocloudError(
@@ -239,7 +250,9 @@ async function email(
     ctx.out.data(s)
     ctx.out.line(`sender set: ${s.host}:${s.port} · from ${s.from} · password ${s.password_set ? 'set' : 'none'}`)
     ctx.out.next(
-      'check it before relying on it: `boxlite-app app auth email test --to <the user\'s address>`; then add "email" to [auth].providers',
+      ctx.hint(
+        'check it before relying on it: `boxlite-app app auth email test --to <the user\'s address>`; then add "email" to [auth].providers',
+      ),
     )
     return
   }
@@ -248,7 +261,7 @@ async function email(
       throw new MicrocloudError(
         'usage',
         'test needs --to <address>',
-        '`boxlite-app app auth email test --to you@example.com`',
+        ctx.hint('`boxlite-app app auth email test --to you@example.com`'),
       )
     const r = await api.testEmailSender(opts.to)
     ctx.out.data(r)
@@ -261,7 +274,7 @@ async function email(
       !(await ctx.confirmDestructive({
         action: 'remove the sign-in email sender',
         destroys: ['email code sign-in (visitors can no longer get codes)'],
-        undo: `set it again: \`${SET_EMAIL}\``,
+        undo: `set it again: \`${ctx.hint(SET_EMAIL)}\``,
       }))
     )
       return

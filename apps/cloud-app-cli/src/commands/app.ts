@@ -51,10 +51,10 @@ async function status(ctx: Ctx): Promise<void> {
   })
   for (const line of table(rows, '  ')) ctx.out.line(line)
   const latest = current?.latest_deployment
-  if (!latest) ctx.out.next('`boxlite-app check`, then `boxlite-app deploy -m "first version"`')
+  if (!latest) ctx.out.next(ctx.hint('`boxlite-app check`, then `boxlite-app deploy -m "first version"`'))
   else if (latest.status === 'failed')
-    ctx.out.next(`\`boxlite-app app deployment ${latest.number} --logs\` shows why #${latest.number} failed`)
-  else ctx.out.next('`boxlite-app app context` for services, schema, variables and recent errors')
+    ctx.out.next(ctx.hint`\`boxlite-app app deployment ${latest.number} --logs\` shows why #${latest.number} failed`)
+  else ctx.out.next(ctx.hint('`boxlite-app app context` for services, schema, variables and recent errors'))
 }
 
 async function remember(ctx: Ctx, words: string[]): Promise<void> {
@@ -63,12 +63,14 @@ async function remember(ctx: Ctx, words: string[]): Promise<void> {
     throw new MicrocloudError(
       'usage',
       'say what to remember',
-      '`boxlite-app app remember "the owner wants prices in CNY with no decimals"`',
+      ctx.hint('`boxlite-app app remember "the owner wants prices in CNY with no decimals"`'),
     )
   const n = await (await ctx.appApi()).addNote(text)
   ctx.out.data(n)
   ctx.out.line(`kept note ${n.id}: ${n.text}`)
-  ctx.out.next('the next session sees it in `boxlite-app app context`; `boxlite-app app recall` lists them all')
+  ctx.out.next(
+    ctx.hint('the next session sees it in `boxlite-app app context`; `boxlite-app app recall` lists them all'),
+  )
 }
 
 async function recall(ctx: Ctx, query: string[], limit?: string): Promise<void> {
@@ -79,7 +81,9 @@ async function recall(ctx: Ctx, query: string[], limit?: string): Promise<void> 
   if (!notes.length) {
     ctx.out.line(query.length ? `no note mentions "${query.join(' ')}"` : 'no notes yet')
     ctx.out.next(
-      'keep what the next session must know (owner preferences, why the code is as it is): `boxlite-app app remember "<fact>"`',
+      ctx.hint(
+        'keep what the next session must know (owner preferences, why the code is as it is): `boxlite-app app remember "<fact>"`',
+      ),
     )
     return
   }
@@ -91,7 +95,7 @@ async function forget(ctx: Ctx, id: string): Promise<void> {
     throw new MicrocloudError(
       'usage',
       `"${id}" is not a note id`,
-      '`boxlite-app app recall` lists the notes with their ids',
+      ctx.hint('`boxlite-app app recall` lists the notes with their ids'),
     )
   const r = await (await ctx.appApi()).forgetNote(Number(id))
   ctx.out.data(r)
@@ -112,7 +116,7 @@ async function domains(ctx: Ctx, action: string | undefined, host: string | unde
     throw new MicrocloudError(
       'usage',
       `${action} needs a domain`,
-      `\`boxlite-app app domains ${action} shop.example.com\``,
+      ctx.hint`\`boxlite-app app domains ${action} shop.example.com\``,
     )
   if (action === 'add') {
     const d = await api.addDomain(host)
@@ -123,7 +127,7 @@ async function domains(ctx: Ctx, action: string | undefined, host: string | unde
     }
     ctx.out.line(`${d.host} added to ${d.env}; the user adds these records at their DNS provider:`)
     for (const l of records(d)) ctx.out.line(l)
-    ctx.out.next(`once they are in, \`boxlite-app app domains verify ${d.host}\``)
+    ctx.out.next(ctx.hint`once they are in, \`boxlite-app app domains verify ${d.host}\``)
     return
   }
   if (action === 'verify') {
@@ -153,7 +157,9 @@ async function ack(ctx: Ctx, id: string, reason: string[]): Promise<void> {
   const a = await (await ctx.appApi()).ackFinding(id, reason.join(' '))
   ctx.out.data(a)
   ctx.out.line(`acknowledged ${a.id} in ${ctx.envName}: ${a.reason}`)
-  ctx.out.next(`it stays out of next_actions while it says the same; \`boxlite-app app unack ${a.id}\` brings it back`)
+  ctx.out.next(
+    ctx.hint`it stays out of next_actions while it says the same; \`boxlite-app app unack ${a.id}\` brings it back`,
+  )
 }
 
 async function unack(ctx: Ctx, id: string): Promise<void> {
@@ -167,7 +173,7 @@ async function context(ctx: Ctx, opts: { format?: string }): Promise<void> {
     throw new MicrocloudError(
       'usage',
       `--format must be markdown or json (got "${opts.format}")`,
-      'use `boxlite-app app context --format markdown` or `--json`',
+      ctx.hint('use `boxlite-app app context --format markdown` or `--json`'),
     )
   const data = await (await ctx.appApi()).envContext()
   if (ctx.json || opts.format === 'json') {
@@ -175,7 +181,7 @@ async function context(ctx: Ctx, opts: { format?: string }): Promise<void> {
     else ctx.out.raw(JSON.stringify(data, null, 2))
     return
   }
-  ctx.out.raw(contextMarkdown(data))
+  ctx.out.raw(contextMarkdown(data, ctx.mode))
 }
 
 async function services(ctx: Ctx): Promise<void> {
@@ -183,7 +189,7 @@ async function services(ctx: Ctx): Promise<void> {
   ctx.out.data(list)
   if (!list.length) {
     ctx.out.line('no services running yet')
-    ctx.out.next('`boxlite-app deploy`')
+    ctx.out.next(ctx.hint('`boxlite-app deploy`'))
     return
   }
   const rows = list.map((s) => [
@@ -197,7 +203,7 @@ async function services(ctx: Ctx): Promise<void> {
   ])
   for (const line of table(rows)) ctx.out.line(line)
   const bad = list.find((s) => s.state === 'failed' || (s.restarts ?? 0) > 3 || s.health === 'unhealthy')
-  if (bad) ctx.out.next(`\`boxlite-app app logs --source ${bad.name} --level error --since 1h\``)
+  if (bad) ctx.out.next(ctx.hint`\`boxlite-app app logs --source ${bad.name} --level error --since 1h\``)
 }
 
 async function restart(ctx: Ctx, service?: string): Promise<void> {
@@ -208,7 +214,7 @@ async function restart(ctx: Ctx, service?: string): Promise<void> {
     ctx.out.line(`restarted ${name}`)
   }
   ctx.out.data({ restarted: names })
-  if (names.length) ctx.out.next('`boxlite-app app services` to see them come back healthy')
+  if (names.length) ctx.out.next(ctx.hint('`boxlite-app app services` to see them come back healthy'))
 }
 
 async function access(ctx: Ctx, action?: string, value?: string): Promise<void> {
@@ -231,13 +237,13 @@ async function access(ctx: Ctx, action?: string, value?: string): Promise<void> 
     throw new MicrocloudError(
       'usage',
       'expected `app access`, `app access set private|org|public` or `app access clear`',
-      'show it with `boxlite-app app access`',
+      ctx.hint('show it with `boxlite-app app access`'),
     )
   if (!(ACCESS_LEVELS as readonly string[]).includes(value))
     throw new MicrocloudError(
       'usage',
       `access must be one of ${ACCESS_LEVELS.join(', ')} (got "${value}")`,
-      '`boxlite-app app access set private`',
+      ctx.hint('`boxlite-app app access set private`'),
     )
   if (value === 'public') {
     const app = await ctx.appName()
@@ -247,7 +253,7 @@ async function access(ctx: Ctx, action?: string, value?: string): Promise<void> 
         'the access gate: anyone on the internet with the URL can open the app',
         'sign-in still applies to [auth].protect paths only',
       ],
-      undo: '`boxlite-app app access set private`',
+      undo: ctx.hint('`boxlite-app app access set private`'),
     })
     if (!ok) {
       ctx.out.line('cancelled')
@@ -294,7 +300,7 @@ async function pull(ctx: Ctx, requestedVersion?: string): Promise<void> {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
   }
-  await writeFile(path, specToToml(spec))
+  await writeFile(path, specToToml(spec, ctx.mode))
   const version = typeof spec.version === 'number' ? spec.version : undefined
   if (version !== undefined) {
     await writeLink(ctx.cwd, { app: ctx.appName(), env: ctx.envName, api_url: api.baseUrl, base_version: version })
@@ -305,8 +311,8 @@ async function pull(ctx: Ctx, requestedVersion?: string): Promise<void> {
   )
   ctx.out.next(
     backedUp
-      ? 'diff boxlite.toml.bak boxlite.toml, re-apply your local edits, then `boxlite-app plan`'
-      : '`boxlite-app plan`',
+      ? ctx.hint('diff boxlite.toml.bak boxlite.toml, re-apply your local edits, then `boxlite-app plan`')
+      : ctx.hint('`boxlite-app plan`'),
   )
 }
 
@@ -350,7 +356,7 @@ async function clone(ctx: Ctx, target: string | undefined, opts: { deployment?: 
       throw new MicrocloudError(
         'not_found',
         `${appName}/${ctx.envName} has no deployed source to clone`,
-        'start a new project with `boxlite-app init --app <name>`',
+        ctx.hint('start a new project with `boxlite-app init --app <name>`'),
       )
     number = picked.number
   }
@@ -373,8 +379,8 @@ async function clone(ctx: Ctx, target: string | undefined, opts: { deployment?: 
   const behind = specVersion !== undefined && env.spec_version !== undefined && env.spec_version > specVersion
   ctx.out.next(
     behind
-      ? `\`cd ${appName}\`; the environment changed online after #${number}, so \`boxlite-app app pull\` first, then \`boxlite-app check\``
-      : `cd ${appName} && boxlite-app check`,
+      ? ctx.hint`\`cd ${appName}\`; the environment changed online after #${number}, so \`boxlite-app app pull\` first, then \`boxlite-app check\``
+      : ctx.hint`cd ${appName} && boxlite-app check`,
   )
 }
 

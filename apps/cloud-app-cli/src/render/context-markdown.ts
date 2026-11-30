@@ -1,5 +1,7 @@
 import { formatBytes, type AgentContext } from '@boxlite-ai/cloud-app-shared'
 
+import { commandExamples, type CliMode } from '../invocation.js'
+
 const cell = (v: unknown): string =>
   v === null || v === undefined || v === '' ? '—' : String(v).replace(/\|/g, '\\|').replace(/\n/g, ' ')
 
@@ -12,7 +14,8 @@ function tableMd(head: string[], rows: unknown[][]): string[] {
 }
 
 /** `app context --format markdown`: one document an agent can read top to bottom before working. */
-export function contextMarkdown(c: AgentContext): string {
+export function contextMarkdown(c: AgentContext, mode: CliMode = 'standalone'): string {
+  const hint = commandExamples(mode)
   const out: string[] = [`# ${c.app} · ${c.env}`, '']
   out.push(
     `- Status: **${c.status}**${c.live ? ` (live: #${c.live.deployment}, spec v${c.live.spec_version ?? '?'})` : ''}`,
@@ -55,7 +58,7 @@ export function contextMarkdown(c: AgentContext): string {
 
   if (c.acknowledged?.length) {
     out.push(
-      'Acknowledged on purpose (`boxlite-app app unack <id>` brings one back):',
+      hint('Acknowledged on purpose (`boxlite-app app unack <id>` brings one back):'),
       '',
       ...c.acknowledged.map((a) => `- ${a.id}: ${a.title} (${a.reason})`),
       '',
@@ -96,7 +99,7 @@ export function contextMarkdown(c: AgentContext): string {
   }
 
   out.push('## Database', '')
-  if (!c.database) out.push('None. Add `[database]` to boxlite.toml and run `boxlite-app apply --yes`.')
+  if (!c.database) out.push(hint('None. Add `[database]` to boxlite.toml and run `boxlite-app apply --yes`.'))
   else {
     out.push(
       `- Status: ${c.database.status}${c.database.branch ? ` (branch ${c.database.branch})` : ''}${c.database.error ? ` — ${c.database.error}` : ''}`,
@@ -127,7 +130,7 @@ export function contextMarkdown(c: AgentContext): string {
   out.push('## Volumes', '')
   if (!c.volumes.length) out.push('None.')
   for (const v of c.volumes)
-    out.push(`- ${v.name} at \`${v.mount}\` (${v.mode}); list it with \`boxlite-app app volume ls ${v.name}\``)
+    out.push(hint`- ${v.name} at \`${v.mount}\` (${v.mode}); list it with \`boxlite-app app volume ls ${v.name}\``)
   out.push('')
 
   out.push('## Sign-in', '')
@@ -177,13 +180,17 @@ export function contextMarkdown(c: AgentContext): string {
 
   out.push('## Reminders', '')
   out.push(
-    '- The app owns its origin (`BOXLITE_APP_URL`); never hardcode that URL. Check pages with `boxlite-app app curl <path>` (`--as <email>` for signed-in pages).',
+    hint(
+      '- The app owns its origin (`BOXLITE_APP_URL`); never hardcode that URL. Check pages with `boxlite-app app curl <path>` (`--as <email>` for signed-in pages).',
+    ),
   )
   out.push('- Listen on `process.env.PORT` and `0.0.0.0`.')
   out.push(
-    '- Schema changes only via a new `migrations/NNNN_name.sql` (`boxlite-app app db migration new <name>`); applied files are immutable.',
+    hint(
+      '- Schema changes only via a new `migrations/NNNN_name.sql` (`boxlite-app app db migration new <name>`); applied files are immutable.',
+    ),
   )
-  out.push('- Full guide offline: `boxlite-app docs`.')
+  out.push(hint('- Full guide offline: `boxlite-app docs`.'))
   out.push('')
   return out.join('\n')
 }

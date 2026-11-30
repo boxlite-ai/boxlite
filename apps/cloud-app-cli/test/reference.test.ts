@@ -8,31 +8,21 @@ test('docs/cli-reference.md and the embedded docs are generated from the current
   const reference = generateReference()
   assert.ok(
     readFileSync(REFERENCE_PATH, 'utf8') === reference,
-    'docs/cli-reference.md is stale: run `pnpm --filter @boxlite-ai/cloud-app-cli gen:reference`',
+    'docs/cli-reference.md is stale: run `make build:apps:cloud-app-cli`',
   )
   assert.ok(
     readFileSync(EMBED_PATH, 'utf8') === generateEmbed(reference, readFileSync(SKILL_PATH, 'utf8')),
-    'src/generated/docs.ts is stale: run `pnpm --filter @boxlite-ai/cloud-app-cli gen:reference`',
+    'src/generated/docs.ts is stale: run `make build:apps:cloud-app-cli`',
   )
 })
 
 test('the reference covers exit codes, JSON shapes and destructive commands', () => {
   const reference = generateReference()
   assert.match(reference, /\| 10 \| `confirmation_required` \|/)
-  for (const cmd of [
-    'whoami',
-    'doctor',
-    'docs',
-    'app context',
-    'app logs',
-    'app volume cp',
-    'app curl',
-    'app db diff',
-    'app db reset',
-  ]) {
-    assert.equal(referenceSections(cmd.split(' '), reference).length >= 1, true, cmd)
+  for (const cmd of ['whoami', 'doctor', 'docs', 'context', 'logs', 'volume cp', 'curl', 'db diff', 'db reset']) {
+    assert.equal(referenceSections(cmd.split(' '), reference, 'unified').length >= 1, true, cmd)
   }
-  const reset = referenceSections(['app', 'db', 'reset'], reference)[0]!
+  const reset = referenceSections(['db', 'reset'], reference, 'unified')[0]!
   assert.match(reset, /Destructive: prints what it destroys; needs `--yes`/)
   assert.match(reset, /- `--json`: `\{ reset: string, dropped_tables: string\[\], snapshot: string \}`/)
 })
