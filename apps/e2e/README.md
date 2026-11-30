@@ -81,6 +81,22 @@ lifetimes, and reports cleanup failures. It is outside the production smoke
 selection because it uses checkpoint storage and multiple guest lifecycles. Loopback, mock-storage and
 native stub checks do not satisfy this real VM/storage acceptance case.
 
+### Named secret lifecycle
+
+Run `cases/test_named_secret_lifecycle.py` against a disposable deployment with the
+Secret Server write and fetch roles enabled, a registered Runner, and HTTPS
+preview access. The owner API key needs Box creation and `write:secrets`.
+Set `BOXLITE_E2E_FOREIGN_PROFILE` to a Box creator in a second organization on
+the same API. Set `BOXLITE_E2E_SECRET_PGSERVICE` to a libpq service with
+read access to the Secret Server's `secret` table. The test uses this connection
+from the test host to count Box-owned records. It creates one organization
+secret per run, which persists with the disposable organization.
+
+With the checkout's Python SDK installed and the API profile configured, run
+`pytest apps/e2e/cases/test_named_secret_lifecycle.py -v` from the repository root. The case checks both
+Boxes through a verdict-only upstream, restarts Box A, deletes it, observes its
+private row disappear, then checks Box B again.
+
 ### Existing coverage
 
 CLI cases invoke detached workloads as `boxlite run -d IMAGE sleep 300`.

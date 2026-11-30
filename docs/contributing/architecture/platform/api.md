@@ -588,8 +588,34 @@ There are no automatic transfer retries or redirects. Transfer, authentication,
 timeout, and invalid-response failures return HTTP 503 with
 `code: secret_store_unavailable` before any box insertion; plaintext fallback is
 never attempted. Logs contain box ID, count, result, and latency, without bodies
-or upstream errors. A later insert failure can leave encrypted orphan secrets;
-bounded cleanup requires the separate [lifecycle contract tracked in #2865](https://github.com/boxlite-ai/boxlite/issues/2865).
+or upstream errors.
+
+Use `POST /api/v1/secrets` with the organization's `write:secrets` permission to
+save a named credential. Supply `name`, `value`, `hosts`, `headers` and optionally
+`placeholder`. The response contains the ID and name. Each entry in the Box create
+request's `secrets` array can be an inline secret or a reference such as
+`{"secret":"openai"}`. Resolution uses the authenticated organization and saves the
+ID and routing policy on the new Box. Multiple Boxes can reference the same row.
+
+Python and Node callers can put `{"secret": "openai"}` next to inline secrets in
+the existing `secrets` array. Go callers can combine `WithSecretReference("openai")`
+and `WithSecret(...)`. The C options builder provides `boxlite_options_add_secret_reference`.
+Rust callers can use `create_with_secrets(options, name, entries)` with
+`CreateSecret::Named("openai".into())` and `CreateSecret::Inline(secret)`.
+Named references require a hosted runtime.
+
+An inline transfer reserves the Box ID in the API database before writing the
+encrypted values. Box insertion consumes that reservation in its transaction.
+A rolled-back creation leaves a reservation for recovery. Stop and restart keep
+the Box's secrets. Confirmed destruction or permanent deletion of the API Box row
+queues cleanup in the same transaction, including when the seven-day error sweep
+removes a Box. Secret Server retires the Box's private records and the API retries
+failed delivery. Shared organization secrets remain usable by other Boxes.
+
+After all API instances capable of writing without reservations have drained,
+enable `SECRET_SERVER_RECONCILE_OWNERS=true` for the one-time scan of earlier
+Box-scoped records. Scanning persists a cursor and skips active Boxes and pending
+creation attempts.
 
 Enable only on staging after the BUI-1385 credential handoff is deployed in an
 all-v2 environment. Flipping this flag does not migrate existing inline boxes or

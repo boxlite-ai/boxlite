@@ -83,6 +83,25 @@ async def test_secret_headers_rest_request():
         }
         assert after["secrets"][0].pop("headers", None) == templates
         assert before == after
+
+        await runtime.create(boxlite.BoxOptions(image="alpine:latest"))
+        assert "secrets" not in requests[-1][1]
+
+        ref = {"secret": "openai"}
+        mixed = boxlite.BoxOptions(
+            image="alpine:latest", secrets=[ref, secret_with_headers(templates)]
+        )
+        assert mixed.secrets[0] == ref
+        await runtime.create(mixed)
+        assert requests[-1][1]["secrets"] == [
+            ref,
+            {**after["secrets"][0], "headers": templates},
+        ]
+
+        await runtime.create(boxlite.BoxOptions(image="alpine:latest", secrets=[ref]))
+        assert requests[-1][1]["secrets"] == [ref]
+        with pytest.raises(ValueError, match="only"):
+            boxlite.BoxOptions(secrets=[{"secret": "openai", "value": "override"}])
     finally:
         runtime.close()
         server.shutdown()
@@ -102,6 +121,18 @@ async def test_secret_headers_reject_invalid_input(tmp_path, headers):
                 boxlite.BoxOptions(
                     rootfs_path=str(rootfs), secrets=[secret_with_headers(headers)]
                 )
+            )
+    finally:
+        runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_named_secret_requires_hosted_runtime(tmp_path):
+    runtime = boxlite.Boxlite(boxlite.Options(home_dir=str(tmp_path / "runtime")))
+    try:
+        with pytest.raises(Exception, match="Named secrets require a hosted runtime"):
+            await runtime.create(
+                boxlite.BoxOptions(image="alpine", secrets=[{"secret": "shared"}])
             )
     finally:
         runtime.close()

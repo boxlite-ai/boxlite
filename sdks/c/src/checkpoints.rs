@@ -806,6 +806,7 @@ mod tests {
                 );
                 assert_eq!(drain(&mut runtime), (BoxliteErrorCode::Ok, "1".into()));
                 let options = Box::into_raw(Box::new(crate::options::OptionsHandle {
+                    secrets: Vec::new(),
                     options: boxlite::BoxOptions::default(),
                     name: None,
                     checkpoint_override: false,

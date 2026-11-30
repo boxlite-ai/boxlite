@@ -3,6 +3,7 @@
 export function secretServerConfig(env: NodeJS.ProcessEnv = process.env): {
   enabled: boolean
   url?: string
+  reconcileOwners?: boolean
   devToken?: string
 } {
   const enabled = env.SECRET_SERVER_ENABLED === 'true'
@@ -30,5 +31,10 @@ export function secretServerConfig(env: NodeJS.ProcessEnv = process.env): {
   }
   const devToken = env.SECRET_SERVER_DEV_TOKEN?.trim() || undefined
   if (devToken && !local) throw new Error('SECRET_SERVER_DEV_TOKEN is only allowed in local/dev')
-  return { enabled, url: raw.replace(/\/+$/, ''), devToken }
+  return {
+    enabled,
+    ...(env.SECRET_SERVER_RECONCILE_OWNERS === 'true' && { reconcileOwners: true }),
+    url: raw.replace(/\/+$/, ''),
+    devToken,
+  }
 }

@@ -14,6 +14,7 @@ import (
 )
 
 var (
+	ErrBoxRetired      = errors.New("box secret owner has retired")
 	ErrBoxOrgMismatch  = errors.New("box belongs to another organization")
 	ErrBoxSecretsExist = errors.New("box already has secrets")
 )
@@ -60,6 +61,13 @@ func InsertBoxSecrets(ctx context.Context, pool *pgxpool.Pool, orgID, boxID stri
 	}()
 	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, hashtext($2))", boxLockClass, boxID); err != nil {
 		return nil, fmt.Errorf("lock box: %w", err)
+	}
+	var retired bool
+	if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM retired_box_secret_owner WHERE organization_id=$1 AND box_id=$2)", orgID, boxID).Scan(&retired); err != nil {
+		return nil, fmt.Errorf("read box secrets: check retirement: %w", err)
+	}
+	if retired {
+		return nil, ErrBoxRetired
 	}
 	rows, err := tx.Query(ctx, "SELECT organization_id <> $2::uuid, name_normalized FROM secret WHERE scope='box' AND box_id=$1", boxID, orgID)
 	if err != nil {
@@ -149,4 +157,19 @@ func ReadMetadata(ctx context.Context, pool *pgxpool.Pool, id string) (Metadata,
 		return Metadata{}, fmt.Errorf("decode headers: %w", err)
 	}
 	return m, nil
+}
+
+// RetireBoxSecrets uses the transfer lock even when there are no rows yet.
+// The marker fences a write that reaches this database after cleanup succeeds.
+func RetireBoxSecrets(ctx context.Context, pool *pgxpool.Pool, orgID, boxID string) error {
+	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, hashtext($2))", boxLockClass, boxID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO retired_box_secret_owner(organization_id,box_id) VALUES ($1,$2) ON CONFLICT DO NOTHING", orgID, boxID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, "DELETE FROM secret WHERE organization_id=$1 AND box_id=$2 AND scope='box'", orgID, boxID)
+		return err
+	})
 }

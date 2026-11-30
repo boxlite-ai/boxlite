@@ -71,6 +71,56 @@ describe('SecretServerClient HTTP boundary', () => {
     await new Promise<void>((resolve) => server.close(() => resolve()))
   })
 
+  it('creates an organization secret and returns its identity', async () => {
+    respond = (response) => {
+      response.writeHead(201)
+      response.end(JSON.stringify({ id: ids[0], name: secrets[0].name }))
+    }
+    await expect(client(url).createOrganizationSecret('org-a', 'creator', secrets[0])).resolves.toEqual({
+      id: ids[0],
+      name: secrets[0].name,
+    })
+    expect(requests).toEqual([
+      {
+        path: '/internal/v1/organizations/org-a/secrets',
+        authorization: 'Bearer dev-token',
+        body: { created_by: 'creator', secret: { ...secrets[0], placeholder: '<BOXLITE_SECRET:first>' } },
+      },
+    ])
+  })
+
+  it('resolves only names and preserves mixed input order and saved policy', async () => {
+    const ref = {
+      id: ids[0],
+      name: 'Service-Key',
+      hosts: ['auth.example'],
+      headers: { 'X-Key': '{value}' },
+      placeholder: 'shared-marker',
+    }
+    respond = (response) => response.end(JSON.stringify({ secrets: [ref] }))
+    const values = await client(url).resolveForBox('org-a', [secrets[0], { secret: 'service_key' }, secrets[1]])
+    expect(requests[0]).toEqual({
+      path: '/internal/v1/organizations/org-a/secrets/resolve',
+      authorization: 'Bearer dev-token',
+      body: { names: ['service_key'] },
+    })
+    const { id, ...policy } = ref
+    expect(values).toEqual([secrets[0], { ...policy, secretId: id }, secrets[1]])
+  })
+
+  it('rejects unavailable names, colliding mixed names and caller-supplied IDs', async () => {
+    respond = (response) => {
+      response.writeHead(404)
+      response.end()
+    }
+    await expect(client(url).resolveForBox('org-b', [{ secret: 'absent' }])).rejects.toThrow('Secret not found')
+    await expect(client(url).resolveForBox('org-a', [secrets[0], { secret: 'FIRST' }])).rejects.toThrow('duplicate')
+    await expect(client(url).resolveForBox('org-a', [{ ...secrets[0], secretId: ids[0] }])).rejects.toThrow(
+      'server-assigned',
+    )
+    expect(requests).toHaveLength(1)
+  })
+
   it.each([200, 201])('matches a reordered %s response without copying values', async (status) => {
     successStatus = status
     const result = await client(url).storeBoxSecrets('Ab12Cd34Ef56', 'org-id', 'user-id', secrets)

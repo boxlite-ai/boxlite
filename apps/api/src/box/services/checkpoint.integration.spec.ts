@@ -1,3 +1,4 @@
+import { BoxSecretCleanup1796083200000 } from '../../migrations/pre-deploy/1796083200000-box-secret-cleanup'
 import { SecretCredentialService } from './secret-credential.service'
 import { AddSecretCredential1794873600000 } from '../../migrations/pre-deploy/1794873600000-add-secret-credential-migration'
 // Copyright 2026 BoxLite AI
@@ -107,6 +108,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     const migrationRunner = dataSource.createQueryRunner()
     try {
       await new AddSecretCredential1794873600000().up(migrationRunner)
+      await new BoxSecretCleanup1796083200000().up(migrationRunner)
     } finally {
       await migrationRunner.release()
     }
@@ -915,11 +917,25 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     expect(archiveStore.remove).not.toHaveBeenCalled()
     const ordinary = await source('ordinary-error')
     const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000)
-    await boxes.update(target.id, { updatedAt: old })
-    await boxes.update(ordinary.id, { state: BoxState.ERROR, desiredState: BoxDesiredState.DESTROYED, updatedAt: old })
+    const refs = [
+      { name: 'key', hosts: ['example.org'], secretId: randomUUID(), headers: { Authorization: '{value}' } },
+    ]
+    await boxes.update(target.id, { secrets: refs, updatedAt: old })
+    await boxes.update(ordinary.id, {
+      secrets: refs,
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.DESTROYED,
+      updatedAt: old,
+    })
     await lifecycleService().cleanupStaleErrorBoxes()
     expect(await boxes.findOneBy({ id: target.id })).not.toBeNull()
     expect(await boxes.findOneBy({ id: ordinary.id })).toBeNull()
+    expect(
+      await dataSource.query('SELECT organization_id, box_id FROM box_secret_cleanup WHERE box_id IN ($1, $2)', [
+        ordinary.id,
+        target.id,
+      ]),
+    ).toEqual([{ organization_id: organizationId, box_id: ordinary.id }])
   })
 
   it('protects the selected registry login through a checkpoint without blocking a shadowed prefix', async () => {

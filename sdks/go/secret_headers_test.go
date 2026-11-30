@@ -70,6 +70,18 @@ func TestSecretHeadersRestRequest(t *testing.T) {
 			if got.Name != "test" || got.Value != "token" || !reflect.DeepEqual(got.Hosts, []string{"api.example.com"}) {
 				t.Fatal("secret fields changed across REST boundary")
 			}
+			mixed, err := runtime.Create(ctx, "alpine", WithSecretReference("openai"), WithSecret(secret))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mixed.Close()
+			var entries []map[string]any
+			if err := json.Unmarshal((<-requests)["secrets"], &entries); err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 2 || !reflect.DeepEqual(entries[0], map[string]any{"secret": "openai"}) || entries[1]["value"] != secret.Value {
+				t.Fatal("mixed secret references or ordering changed")
+			}
 			if !reflect.DeepEqual(got.Headers, tc.want) {
 				t.Fatalf("REST headers = %v, want %v", got.Headers, tc.want)
 			}

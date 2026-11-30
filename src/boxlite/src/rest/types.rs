@@ -144,7 +144,7 @@ pub(crate) struct CreateBoxRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub secrets: Option<Vec<CreateBoxSecret>>,
+    pub secrets: Option<Vec<SecretEntry>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volumes: Option<Vec<CreateBoxVolumeSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -191,7 +191,13 @@ impl CreateBoxRequest {
         let secrets = if options.secrets.is_empty() {
             None
         } else {
-            Some(options.secrets.iter().map(CreateBoxSecret::from).collect())
+            Some(
+                options
+                    .secrets
+                    .iter()
+                    .map(|s| SecretEntry::Inline(CreateBoxSecret::from(s)))
+                    .collect(),
+            )
         };
         let volumes = if options.volumes.is_empty() {
             None
@@ -409,6 +415,13 @@ impl CreateBoxNetworkSpec {
             }
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum SecretEntry {
+    Inline(CreateBoxSecret),
+    Named { secret: String },
 }
 
 #[derive(Debug, Serialize)]
@@ -1119,7 +1132,7 @@ mod tests {
             ..Default::default()
         };
         let mut req = CreateBoxRequest::from_options(&opts, Some("mybox".into()));
-        req.secrets = Some(vec![CreateBoxSecret {
+        req.secrets = Some(vec![SecretEntry::Inline(CreateBoxSecret {
             name: "openai".into(),
             value: "sk-test".into(),
             hosts: vec!["api.openai.com".into()],
@@ -1128,7 +1141,7 @@ mod tests {
                 "Authorization".into(),
                 "Bearer {value}".into(),
             )])),
-        }]);
+        })]);
         req.auto_stop = Some(900);
         req.auto_delete = Some(604800);
 
@@ -1208,7 +1221,7 @@ mod tests {
         assert_eq!(req.auto_stop, Some(1800));
         assert_eq!(req.auto_delete, Some(604800));
         assert_eq!(
-            req.secrets.as_ref().unwrap()[0].placeholder,
+            serde_json::to_value(&req.secrets.as_ref().unwrap()[0]).unwrap()["placeholder"],
             "<BOXLITE_SECRET:openai>"
         );
     }

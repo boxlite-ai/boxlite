@@ -316,6 +316,40 @@ paths:
   # -------------------------------------------------------------------------
   # Boxes
   # -------------------------------------------------------------------------
+  /secrets:
+    post:
+      operationId: createOrganizationSecret
+      summary: Save a named secret for use by Boxes in the caller's organization
+      description: Requires the hosted secret store and write:secrets permission.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SecretSpec"
+      responses:
+        "201":
+          description: Secret created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, name]
+                properties:
+                  id:
+                    type: string
+                    format: uuid
+                  name:
+                    type: string
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "403":
+          description: Caller lacks permission to provision organization secrets
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+
   /{prefix}/boxes:
     parameters:
       - $ref: "#/components/parameters/prefix"
@@ -3608,9 +3642,13 @@ components:
         secrets:
           type: array
           items:
-            $ref: "#/components/schemas/SecretSpec"
+            oneOf:
+              - $ref: "#/components/schemas/SecretSpec"
+              - $ref: "#/components/schemas/OrganizationSecretReference"
           description: |
             Secrets injected into a request header on outbound HTTPS requests.
+            Hosted requests may mix inline entries with organization secret references.
+            Each reference uses the stored injection policy and is resolved at Box creation.
             Requests to a secret's hosts replace only configured headers already
             present in the request. A host that echoes the
             injected header returns the value to the guest, so bind secrets only to
@@ -3981,8 +4019,20 @@ components:
             layer enforces an inbound allowlist today, so inbound access is
             controlled by `mode` alone. Omit it, or send an empty array.
 
+    OrganizationSecretReference:
+      type: object
+      additionalProperties: false
+      required: [secret]
+      properties:
+        secret:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Name of a secret in the authenticated caller's organization.
+
     SecretSpec:
       type: object
+      additionalProperties: false
       description: Secret injected into a request header on outbound HTTPS requests to its hosts
       required: [name, value, hosts, headers]
       properties:

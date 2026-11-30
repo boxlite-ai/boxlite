@@ -339,7 +339,7 @@ export interface SimpleBoxOptions {
   network?: NetworkSpec;
 
   /** Secrets to inject into outbound HTTPS requests. */
-  secrets?: Secret[];
+  secrets?: (Secret | { secret: string })[];
 
   /**
    * Override image ENTRYPOINT directive.

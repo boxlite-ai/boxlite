@@ -35,9 +35,14 @@ func writeRoutes(pool *pgxpool.Pool, cipher *encryption.Cipher) http.Handler {
 	mux := http.NewServeMux()
 	const transferPath = "/internal/v1/boxes/{box_id}/secrets"
 	const metadataPath = "/internal/v1/secrets/{secret_id}"
+	const orgPath = "/internal/v1/organizations/{org_id}/secrets"
+	mux.HandleFunc("GET /internal/v1/box-secret-owners", a.listBoxOwners)
+	mux.HandleFunc("POST "+orgPath, a.createOrganizationSecret)
+	mux.HandleFunc("POST "+orgPath+"/resolve", a.resolveOrganizationSecrets)
 	mux.HandleFunc("POST "+transferPath, a.transfer)
 	mux.HandleFunc("GET "+metadataPath, a.metadata)
-	mux.HandleFunc(transferPath, writeMethodNotAllowed("POST"))
+	mux.HandleFunc("DELETE "+transferPath, a.retireBoxSecrets)
+	mux.HandleFunc(transferPath, writeMethodNotAllowed("POST, DELETE"))
 	mux.HandleFunc(metadataPath, writeMethodNotAllowed("GET, HEAD"))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { problem(w, http.StatusNotFound, "not_found") })
 	return mux
@@ -70,6 +75,41 @@ func newSecretID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
 }
 
+func readWriteBody(ctx context.Context, w http.ResponseWriter, r *http.Request) []byte {
+	if r.ContentLength > maxTransferBody {
+		writeProblem(w, &requestError{status: 413, code: "payload_too_large"})
+		return nil
+	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeProblem(w, &requestError{status: 415, code: "unsupported_media_type"})
+		return nil
+	}
+	// A context deadline alone cannot interrupt a blocked HTTP body read.
+	deadline, _ := ctx.Deadline()
+	if err := http.NewResponseController(w).SetReadDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		writeProblem(w, transferError(ctx, err))
+		return nil
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxTransferBody))
+	if !time.Now().Before(deadline) {
+		clear(body)
+		writeProblem(w, transferError(ctx, context.DeadlineExceeded))
+		return nil
+	}
+	if err != nil {
+		clear(body)
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeProblem(w, &requestError{status: 413, code: "payload_too_large"})
+			return nil
+		}
+		writeProblem(w, &requestError{status: 400, code: "malformed_json"})
+		return nil
+	}
+	return body
+}
+
 func (a *writeAPI) transfer(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	result := "failure"
@@ -80,35 +120,8 @@ func (a *writeAPI) transfer(w http.ResponseWriter, r *http.Request) {
 	}()
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if r.ContentLength > maxTransferBody {
-		writeProblem(w, &requestError{status: 413, code: "payload_too_large"})
-		return
-	}
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		writeProblem(w, &requestError{status: 415, code: "unsupported_media_type"})
-		return
-	}
-	// A context deadline alone cannot interrupt a blocked HTTP body read.
-	deadline, _ := ctx.Deadline()
-	if err := http.NewResponseController(w).SetReadDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		writeProblem(w, transferError(ctx, err))
-		return
-	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxTransferBody))
-	if !time.Now().Before(deadline) {
-		clear(body)
-		writeProblem(w, transferError(ctx, context.DeadlineExceeded))
-		return
-	}
-	if err != nil {
-		clear(body)
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeProblem(w, &requestError{status: 413, code: "payload_too_large"})
-			return
-		}
-		writeProblem(w, &requestError{status: 400, code: "malformed_json"})
+	body := readWriteBody(ctx, w, r)
+	if body == nil {
 		return
 	}
 	req, failure := decodeTransfer(body)
@@ -125,14 +138,12 @@ func (a *writeAPI) transfer(w http.ResponseWriter, r *http.Request) {
 	logBox, logOrg, count = boxID, req.OrgID, len(req.Secrets)
 	secrets := make([]secretstore.Secret, len(req.Secrets))
 	for i, s := range req.Secrets {
-		id := newSecretID()
-		identity := encryption.SecretContext{OrganizationID: req.OrgID, SecretID: id, Version: 1, Hosts: s.Hosts, Headers: s.Headers}
-		envelope, err := a.cipher.Encrypt(ctx, identity, []byte(s.Value))
+		prepared, err := a.encryptSecret(ctx, req.OrgID, req.CreatedBy, s)
 		if err != nil {
 			writeProblem(w, transferError(ctx, err))
 			return
 		}
-		secrets[i] = secretstore.Secret{Metadata: secretstore.Metadata{ID: id, Name: s.Name, NormalizedName: s.Normalized, Hosts: s.Hosts, Headers: s.Headers, Placeholder: s.Placeholder, CreatedBy: req.CreatedBy}, Envelope: envelope}
+		secrets[i] = prepared
 	}
 	results, err := secretstore.InsertBoxSecrets(ctx, a.pool, req.OrgID, boxID, secrets, func(ctx context.Context, i int, stored secretstore.Secret) error {
 		return a.checkRetry(ctx, i, req.Secrets[i], stored)
@@ -160,6 +171,18 @@ func (a *writeAPI) transfer(w http.ResponseWriter, r *http.Request) {
 	}{entries})
 }
 
+func (a *writeAPI) encryptSecret(ctx context.Context, org, creator string, s transferSecret) (secretstore.Secret, error) {
+	id := newSecretID()
+	identity := encryption.SecretContext{OrganizationID: org, SecretID: id, Version: 1, Hosts: s.Hosts, Headers: s.Headers}
+	value := []byte(s.Value)
+	defer clear(value)
+	envelope, err := a.cipher.Encrypt(ctx, identity, value)
+	if err != nil {
+		return secretstore.Secret{}, err
+	}
+	return secretstore.Secret{Metadata: secretstore.Metadata{ID: id, Name: s.Name, NormalizedName: s.Normalized, Hosts: s.Hosts, Headers: s.Headers, Placeholder: s.Placeholder, CreatedBy: creator}, Envelope: envelope}, nil
+}
+
 func transferError(ctx context.Context, err error) *requestError {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 		return &requestError{status: 503, code: "request_timeout"}
@@ -167,6 +190,9 @@ func transferError(ctx context.Context, err error) *requestError {
 	var requestErr *requestError
 	if errors.As(err, &requestErr) {
 		return requestErr
+	}
+	if errors.Is(err, secretstore.ErrBoxRetired) {
+		return &requestError{status: 409, code: "box_retired"}
 	}
 	if errors.Is(err, secretstore.ErrBoxOrgMismatch) {
 		return &requestError{status: 409, code: "box_org_mismatch"}
@@ -280,4 +306,43 @@ func (a *writeAPI) metadata(w http.ResponseWriter, r *http.Request) {
 		CreatedBy      string            `json:"created_by"`
 		CreatedAt      time.Time         `json:"created_at"`
 	}{m.ID, m.OrganizationID, m.Scope, m.BoxID, m.Name, m.DisabledAt != nil, m.Hosts, m.Headers, m.Placeholder, m.KeyID, m.CreatedBy, m.CreatedAt})
+}
+
+func (a *writeAPI) retireBoxSecrets(w http.ResponseWriter, r *http.Request) {
+	orgID, boxID := r.Header.Get("X-Boxlite-Organization-Id"), r.PathValue("box_id")
+	if !isUUID(orgID) {
+		writeProblem(w, invalid("org_id_invalid", "org_id"))
+		return
+	}
+	if failure := validateBoxID(boxID); failure != nil {
+		writeProblem(w, failure)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if err := secretstore.RetireBoxSecrets(ctx, a.pool, orgID, boxID); err != nil {
+		writeProblem(w, transferError(ctx, err))
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *writeAPI) listBoxOwners(w http.ResponseWriter, r *http.Request) {
+	after := secretstore.BoxOwner{Organization: r.URL.Query().Get("organization_id"), Box: r.URL.Query().Get("box_id")}
+	if after.Organization == "" && after.Box == "" {
+		after.Organization = "00000000-0000-0000-0000-000000000000"
+	} else if !isUUID(after.Organization) || validateBoxID(after.Box) != nil {
+		writeProblem(w, invalid("cursor_invalid", "cursor"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), metadataTimeout)
+	defer cancel()
+	owners, err := secretstore.ListBoxOwners(ctx, a.pool, after)
+	if err != nil {
+		writeProblem(w, transferError(ctx, err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(owners)
 }

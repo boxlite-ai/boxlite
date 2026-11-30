@@ -511,6 +511,29 @@ pub struct BoxOptions {
     pub secrets: Vec<Secret>,
 }
 
+/// An inline value or a hosted organization secret used during Box creation.
+#[derive(Clone, Debug)]
+pub enum CreateSecret {
+    Inline(Secret),
+    Named(String),
+}
+
+impl CreateSecret {
+    /// Keep values on the existing validation path. Only names and their wire positions
+    /// need to travel separately to the hosted backend.
+    pub(crate) fn append_to(options: &mut BoxOptions, entries: Vec<Self>) -> Vec<(usize, String)> {
+        let offset = options.secrets.len();
+        let mut names = Vec::new();
+        for (index, entry) in entries.into_iter().enumerate() {
+            match entry {
+                Self::Inline(secret) => options.secrets.push(secret),
+                Self::Named(name) => names.push((offset + index, name)),
+            }
+        }
+        names
+    }
+}
+
 /// A secret for MITM proxy injection.
 ///
 /// When the guest sends an HTTPS request to one of the listed hosts, the MITM

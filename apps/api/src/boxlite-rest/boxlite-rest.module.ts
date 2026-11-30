@@ -31,6 +31,7 @@ import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
 import { BoxliteVolumeController } from './boxlite-volume.controller'
 import { BoxliteImageController } from './boxlite-image.controller'
 import { ImageModule } from '../image/image.module'
+import { BoxliteSecretController } from './boxlite-secret.controller'
 import { BoxliteRegistryController } from './boxlite-registry.controller'
 import { RegistryModule } from '../registry/registry.module'
 import { BoxliteMemberController } from './boxlite-member.controller'
@@ -66,6 +67,7 @@ import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
     BoxliteBoxController,
     BoxliteProxyController,
     BoxliteVolumeController,
+    BoxliteSecretController,
     BoxliteRegistryController,
     BoxliteImageController,
     BoxliteMemberController,

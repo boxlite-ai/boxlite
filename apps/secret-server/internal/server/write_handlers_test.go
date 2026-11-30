@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -110,6 +111,104 @@ func TestIntegration(t *testing.T) {
 			t.Fatalf("status=%d body=%s, want %d %s", w.Code, w.Body.String(), status, code)
 		}
 	}
+	t.Run("organization creation and metadata-only resolution", func(t *testing.T) {
+		const otherOrg = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+		orgPath := func(id string) string { return "/internal/v1/organizations/" + id + "/secrets" }
+		request := func(id, suffix, body string) *httptest.ResponseRecorder {
+			return call(http.MethodPost, orgPath(id)+suffix, body, "token", "application/json")
+		}
+		data, err := json.Marshal(map[string]any{"created_by": "creator", "secret": first})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertCode(call(http.MethodPost, orgPath(org), string(data), "wrong", "application/json"), 401, "unauthorized")
+		created := request(org, "", string(data))
+		var reply map[string]string
+		if created.Code != 201 || json.Unmarshal(created.Body.Bytes(), &reply) != nil || len(reply) != 2 || reply["name"] != first.Name || !isUUID(reply["id"]) {
+			t.Fatalf("invalid organization secret creation response, status %d", created.Code)
+		}
+		var encrypted bool
+		if err := pool.QueryRow(ctx, "SELECT scope='org' AND box_id IS NULL AND ciphertext <> $2 AND organization_id=$3 FROM secret WHERE id=$1", reply["id"], []byte(first.Value), org).Scan(&encrypted); err != nil || !encrypted {
+			t.Fatalf("expected encrypted organization row: %v", err)
+		}
+		assertCode(request(org, "", strings.Replace(string(data), first.Name, "api_key", 1)), 409, "secret_name_conflict")
+		resolve := `{"names":["api_key"]}`
+		missing := request(otherOrg, "/resolve", resolve)
+		assertCode(missing, 404, "secret_not_found")
+		found := request(org, "/resolve", resolve)
+		var refs struct {
+			Secrets []map[string]json.RawMessage `json:"secrets"`
+		}
+		if found.Code != 200 || json.Unmarshal(found.Body.Bytes(), &refs) != nil || len(refs.Secrets) != 1 {
+			t.Fatal("expected one resolved secret")
+		}
+		metadata := refs.Secrets[0]
+		if len(metadata) != 5 || string(metadata["id"]) != strconv.Quote(reply["id"]) || string(metadata["name"]) != strconv.Quote(first.Name) || metadata["hosts"] == nil || metadata["headers"] == nil || string(metadata["placeholder"]) != strconv.Quote(first.Placeholder) || strings.Contains(found.Body.String(), first.Value) {
+			t.Fatal("resolution must return only identity and routing policy")
+		}
+		if request(otherOrg, "", string(data)).Code != 201 {
+			t.Fatal("another organization must be able to reuse the name")
+		}
+		if _, err := pool.Exec(ctx, "UPDATE secret SET disabled_at=now() WHERE id=$1", reply["id"]); err != nil {
+			t.Fatal(err)
+		}
+		disabled := request(org, "/resolve", resolve)
+		if disabled.Code != missing.Code || disabled.Body.String() != missing.Body.String() {
+			t.Fatal("unavailable names must be indistinguishable")
+		}
+	})
+	t.Run("retirement is scoped and prevents delayed transfers", func(t *testing.T) {
+		const otherOrg = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+		forget := func(boxID, orgID string) *httptest.ResponseRecorder {
+			r := httptest.NewRequest(http.MethodDelete, "/internal/v1/boxes/"+boxID+"/secrets", nil)
+			r.Header.Set("Authorization", "Bearer token")
+			r.Header.Set("X-Boxlite-Organization-Id", orgID)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			return w
+		}
+		const a, b = "BoxRetire001", "BoxRetire002"
+		write := func(id string) *httptest.ResponseRecorder {
+			return call(http.MethodPost, "/internal/v1/boxes/"+id+"/secrets", encode(org, []wireSecret{second}), "token", "application/json")
+		}
+		if write(a).Code != 201 || write(b).Code != 201 {
+			t.Fatal("box transfer failed")
+		}
+		const scanPath = "/internal/v1/box-secret-owners"
+		assertCode(call("GET", scanPath, "", "wrong", ""), 401, "unauthorized")
+		list := call("GET", scanPath, "", "token", "")
+		var owners []map[string]string
+		if list.Code != 200 || json.Unmarshal(list.Body.Bytes(), &owners) != nil || len(owners) != 2 ||
+			len(owners[0]) != 2 || owners[0]["box_id"] != a || owners[1]["box_id"] != b || owners[1]["organization_id"] != org {
+			t.Fatal("owner scan must expose only ordered Box owner identities")
+		}
+		list = call("GET", scanPath+"?organization_id="+org+"&box_id="+a, "", "token", "")
+		if list.Code != 200 || json.Unmarshal(list.Body.Bytes(), &owners) != nil || len(owners) != 1 || owners[0]["box_id"] != b {
+			t.Fatal("cursor must exclude the previous owner")
+		}
+		if forget(a, otherOrg).Code != 204 || write(a).Code != 200 {
+			t.Fatal("foreign cleanup affected owner")
+		}
+		for range 2 {
+			if forget(a, org).Code != 204 {
+				t.Fatal("repeated cleanup failed")
+			}
+		}
+		assertCode(write(a), 409, "box_retired")
+		var remaining []string
+		rows, err := pool.Query(ctx, "SELECT box_id FROM secret WHERE box_id=ANY($1) ORDER BY box_id", []string{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		remaining, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil || len(remaining) != 1 || remaining[0] != b {
+			t.Fatalf("unexpected remaining box owners: %v", remaining)
+		}
+		if forget("BoxLateWrite", org).Code != 204 {
+			t.Fatal("retirement before transfer failed")
+		}
+		assertCode(write("BoxLateWrite"), 409, "box_retired")
+	})
 	assertCode(call(http.MethodPost, path, "not json", "wrong", "application/json"), 401, "unauthorized")
 	assertCode(call(http.MethodPost, path, "{}", "token", "text/plain"), 415, "unsupported_media_type")
 	assertCode(post(`{"secrets":[]}`), 400, "malformed_json")
@@ -201,7 +300,7 @@ func TestIntegration(t *testing.T) {
 		status                    int
 	}{
 		{http.MethodGet, "/internal/v1/missing", "not_found", "", 404},
-		{http.MethodGet, path, "method_not_allowed", "POST", 405},
+		{http.MethodGet, path, "method_not_allowed", "POST, DELETE", 405},
 		{http.MethodPost, "/internal/v1/secrets/" + firstID, "method_not_allowed", "GET, HEAD", 405},
 	} {
 		w := call(tc.method, tc.path, "", "token", "")

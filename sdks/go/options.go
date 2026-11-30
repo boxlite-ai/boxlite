@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -234,6 +235,11 @@ type Secret struct {
 	Headers map[string]string
 }
 
+type createSecret struct {
+	Secret
+	named bool
+}
+
 type boxConfig struct {
 	checkpointSet      bool
 	checkpointOverride bool
@@ -257,7 +263,7 @@ type boxConfig struct {
 	detach             *bool
 	network            *NetworkSpec
 	networkErr         error // deferred WithNetwork validation error, surfaced at conversion
-	secrets            []Secret
+	secrets            []createSecret
 	advanced           *AdvancedBoxOptions // nil = runtime defaults; non-nil = caller-owned advanced opts applied via boxlite_options_set_advanced
 }
 
@@ -455,7 +461,15 @@ func WithSecret(secret Secret) BoxOption {
 	return func(c *boxConfig) {
 		c.checkpointOverride = true
 
-		c.secrets = append(c.secrets, secret)
+		c.secrets = append(c.secrets, createSecret{Secret: secret})
+	}
+}
+
+// WithSecretReference adds an organization secret to a hosted Box.
+func WithSecretReference(name string) BoxOption {
+	return func(c *boxConfig) {
+		c.checkpointOverride = true
+		c.secrets = append(c.secrets, createSecret{Secret: Secret{Name: name}, named: true})
 	}
 }
 
@@ -548,6 +562,12 @@ func buildCOptions(image string, cfg *boxConfig) (*C.CBoxliteOptions, error) {
 	}
 	// C strings cannot carry NUL; reject it before conversion can hide it from Rust.
 	for _, secret := range cfg.secrets {
+		if secret.named {
+			if secret.Name == "" || strings.ContainsRune(secret.Name, 0) || !utf8.ValidString(secret.Name) {
+				return nil, &Error{Code: ErrInvalidArgument, Message: "invalid organization secret name"}
+			}
+			continue
+		}
 		if len(secret.Headers) == 0 {
 			return nil, &Error{Code: ErrInvalidArgument, Message: fmt.Sprintf("secret %q has no headers; recreate the box with headers", secret.Name)}
 		}
@@ -711,6 +731,15 @@ func buildCOptions(image string, cfg *boxConfig) (*C.CBoxliteOptions, error) {
 	}
 	for _, secret := range cfg.secrets {
 		cName := toCString(secret.Name)
+		if secret.named {
+			result := C.boxlite_options_add_secret_reference(cOpts, cName)
+			C.free(unsafe.Pointer(cName))
+			if result != C.Ok {
+				C.boxlite_options_free(cOpts)
+				return nil, &Error{Code: ErrInvalidArgument, Message: "invalid organization secret name"}
+			}
+			continue
+		}
 		cValue := toCString(secret.Value)
 		placeholder := secret.Placeholder
 		if placeholder == "" {

@@ -253,7 +253,8 @@ pub struct JsBoxOptions {
     pub health_check: Option<JsHealthCheckOptions>,
 
     /// Secrets to inject into outbound HTTPS requests via MITM proxy.
-    pub secrets: Option<Vec<JsSecret>>,
+    #[napi(ts_type = "Array<JsSecret | { secret: string }>")]
+    pub secrets: Option<Vec<serde_json::Value>>,
 }
 
 /// Environment variable specification.
@@ -337,7 +338,7 @@ pub struct JsPortSpec {
 
 /// Secret injection configuration.
 #[napi(object)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
 pub struct JsSecret {
     /// Human-readable name for the secret.
     pub name: String,
@@ -493,7 +494,9 @@ impl TryFrom<JsNetworkSpec> for (NetworkSpec, NetworkSpec) {
     }
 }
 
-impl TryFrom<JsBoxOptions> for BoxOptions {
+pub(crate) type CreateOptions = (BoxOptions, Vec<boxlite::CreateSecret>);
+
+impl TryFrom<JsBoxOptions> for CreateOptions {
     type Error = boxlite_shared::errors::BoxliteError;
 
     /// Reject supplied checkpoint settings before conversion erases defaults.
@@ -602,7 +605,19 @@ impl TryFrom<JsBoxOptions> for BoxOptions {
             .secrets
             .unwrap_or_default()
             .into_iter()
-            .map(|secret| {
+            .map(|entry| {
+                if let Some(name) = entry.get("secret") {
+                    if let Some(name) = name.as_str()
+                        && entry.as_object().is_some_and(|o| o.len() == 1)
+                    {
+                        return Ok(boxlite::CreateSecret::Named(name.to_owned()));
+                    }
+                    return Err(Self::Error::InvalidArgument(
+                        "a named secret takes only a string secret key".into(),
+                    ));
+                }
+                let secret: JsSecret = serde_json::from_value(entry)
+                    .map_err(|_| Self::Error::InvalidArgument("invalid inline secret".into()))?;
                 // Deserialize the map shape explicitly: N-API's HashMap conversion
                 // also accepts arrays as numeric header names.
                 let headers = serde_json::from_value::<std::collections::BTreeMap<String, String>>(
@@ -613,7 +628,7 @@ impl TryFrom<JsBoxOptions> for BoxOptions {
                         "Secret.headers must map header names to string templates".into(),
                     )
                 })?;
-                Ok(Secret {
+                Ok(boxlite::CreateSecret::Inline(Secret {
                     placeholder: secret
                         .placeholder
                         .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", secret.name)),
@@ -621,7 +636,7 @@ impl TryFrom<JsBoxOptions> for BoxOptions {
                     value: secret.value,
                     hosts: secret.hosts.unwrap_or_default(),
                     headers: Some(headers),
-                })
+                }))
             })
             .collect::<Result<Vec<_>, Self::Error>>()?;
 
@@ -631,37 +646,40 @@ impl TryFrom<JsBoxOptions> for BoxOptions {
         advanced.security = security;
         advanced.health_check = health_check;
 
-        Ok(BoxOptions {
-            cpus: js_opts.cpus,
-            memory_mib: js_opts.memory_mib,
-            disk_size_gb: js_opts.disk_size_gb.map(|v| v as u64),
-            working_dir: js_opts.working_dir,
-            env,
-            rootfs,
-            volumes,
-            // Typed mounts(TODO): this SDK has no field for them.
-            mounts: Vec::new(),
-            network,
-            inbound_network,
-            ports,
-            auto_remove,
-            advanced,
-            auto_stop: js_opts.auto_stop,
-            auto_delete,
-            auto_resume: js_opts.auto_resume,
-            detach: js_opts.detach.unwrap_or(false),
-            entrypoint: js_opts.entrypoint,
-            cmd: js_opts.cmd,
-            user: js_opts.user,
-            // Not surfaced on JsBoxOptions yet: a TTY is only useful to a
-            // client that attaches to the main command, which this SDK cannot
-            // do until it grows `attach()` (see sdk-run-semantics-api.md).
-            // Python does surface it, because the reference server builds
-            // BoxOptions through PyBoxOptions and the REST wire schema carries
-            // `tty`; Node has no such caller yet.
-            tty: false,
+        Ok((
+            BoxOptions {
+                cpus: js_opts.cpus,
+                memory_mib: js_opts.memory_mib,
+                disk_size_gb: js_opts.disk_size_gb.map(|v| v as u64),
+                working_dir: js_opts.working_dir,
+                env,
+                rootfs,
+                volumes,
+                // Typed mounts(TODO): this SDK has no field for them.
+                mounts: Vec::new(),
+                network,
+                inbound_network,
+                ports,
+                auto_remove,
+                advanced,
+                auto_stop: js_opts.auto_stop,
+                auto_delete,
+                auto_resume: js_opts.auto_resume,
+                detach: js_opts.detach.unwrap_or(false),
+                entrypoint: js_opts.entrypoint,
+                cmd: js_opts.cmd,
+                user: js_opts.user,
+                // Not surfaced on JsBoxOptions yet: a TTY is only useful to a
+                // client that attaches to the main command, which this SDK cannot
+                // do until it grows `attach()` (see sdk-run-semantics-api.md).
+                // Python does surface it, because the reference server builds
+                // BoxOptions through PyBoxOptions and the REST wire schema carries
+                // `tty`; Node has no such caller yet.
+                tty: false,
+                secrets: Vec::new(),
+            },
             secrets,
-        })
+        ))
     }
 }
 
@@ -1009,18 +1027,21 @@ mod tests {
         for cores in [0.125, 0.126, 1.5, 2.0] {
             let mut options = js.clone();
             options.cpus = Some(cores);
-            assert_eq!(BoxOptions::try_from(options).unwrap().cpus, Some(cores));
+            assert_eq!(
+                CreateOptions::try_from(options).unwrap().0.cpus,
+                Some(cores)
+            );
         }
         for cores in [0.0, -0.5, 0.124, 0.1255, f64::NAN, f64::INFINITY] {
             let mut options = js.clone();
             options.cpus = Some(cores);
-            assert!(BoxOptions::try_from(options).is_err(), "{cores}");
+            assert!(CreateOptions::try_from(options).is_err(), "{cores}");
         }
 
         let mut both = js.clone();
         both.auto_remove = Some(false);
         both.auto_delete = Some(60);
-        let both = BoxOptions::try_from(both).unwrap();
+        let both = CreateOptions::try_from(both).unwrap().0;
         assert!(!both.auto_remove);
         assert_eq!(both.auto_delete, Some(60));
 
@@ -1032,7 +1053,7 @@ mod tests {
                 drop: Some(vec!["MKNOD".into(), "NET_RAW".into()]),
             }),
         });
-        let with_capabilities = BoxOptions::try_from(with_capabilities).unwrap();
+        let with_capabilities = CreateOptions::try_from(with_capabilities).unwrap().0;
         let capabilities = with_capabilities
             .advanced
             .capabilities()
@@ -1045,12 +1066,12 @@ mod tests {
             privileged: Some(true),
             capabilities: None,
         });
-        let privileged = BoxOptions::try_from(privileged).unwrap();
+        let privileged = CreateOptions::try_from(privileged).unwrap().0;
         assert!(privileged.advanced.privileged);
         assert_eq!(privileged.advanced.security, SecurityOptions::default());
         assert!(privileged.advanced.capabilities().is_none());
 
-        let opts = BoxOptions::try_from(js).unwrap();
+        let opts = CreateOptions::try_from(js).unwrap().0;
         assert!(!opts.auto_remove);
         assert_eq!(opts.auto_delete, None);
         assert!(opts.advanced.capabilities().is_none());
@@ -1091,21 +1112,19 @@ mod tests {
             advanced: None,
             security: None,
             health_check: None,
-            secrets: Some(vec![JsSecret {
-                name: "openai".into(),
-                value: "sk-test".into(),
-                hosts: Some(vec!["api.openai.com".into()]),
-                placeholder: None,
-                headers: serde_json::json!({"Authorization": "Bot {value}", "X-Key": "{value}"}),
-            }]),
+            secrets: Some(vec![serde_json::json!({
+                "name": "openai", "value":"sk-test","hosts":["api.openai.com"],
+                "headers":{"Authorization":"Bot {value}","X-Key":"{value}"}
+            })]),
         };
-
-        let opts = BoxOptions::try_from(js).unwrap();
-        assert_eq!(opts.secrets.len(), 1);
-        assert_eq!(opts.secrets[0].name, "openai");
-        assert_eq!(opts.secrets[0].hosts, vec!["api.openai.com"]);
-        assert_eq!(opts.secrets[0].placeholder, "<BOXLITE_SECRET:openai>");
-        let wire = serde_json::to_value(&opts.secrets[0]).unwrap();
+        let (_, entries) = CreateOptions::try_from(js).unwrap();
+        let [boxlite::CreateSecret::Inline(secret)] = entries.as_slice() else {
+            panic!("expected one inline secret")
+        };
+        assert_eq!(secret.name, "openai");
+        assert_eq!(secret.hosts, vec!["api.openai.com"]);
+        assert_eq!(secret.placeholder, "<BOXLITE_SECRET:openai>");
+        let wire = serde_json::to_value(secret).unwrap();
         assert_eq!(wire["headers"]["Authorization"], "Bot {value}");
         assert_eq!(wire["headers"]["X-Key"], "{value}");
     }

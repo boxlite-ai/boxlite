@@ -5,6 +5,7 @@
  */
 
 import { Module } from '@nestjs/common'
+import { BoxSecretCleanupService } from './services/box-secret-cleanup.service'
 import { SecretCredentialService } from './services/secret-credential.service'
 import { SecretCredentialController } from './controllers/secret-credential.controller'
 import { DataSource } from 'typeorm'
@@ -123,6 +124,7 @@ import { GcpDiskClient } from './services/gcp-disk-client'
     CustomDomainMaintenanceController,
   ],
   providers: [
+    BoxSecretCleanupService,
     SecretCredentialService,
     SecretServerClient,
     CheckpointService,
@@ -181,6 +183,7 @@ import { GcpDiskClient } from './services/gcp-disk-client'
     },
   ],
   exports: [
+    SecretServerClient,
     CheckpointService,
     CheckpointRecoverService,
     BoxService,

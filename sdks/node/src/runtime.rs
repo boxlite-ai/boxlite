@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use boxlite::{BoxArchive, BoxOptions, BoxliteOptions, BoxliteRuntime};
+use boxlite::{BoxArchive, BoxliteOptions, BoxliteRuntime};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
@@ -9,7 +9,9 @@ use crate::domains::JsDomainHandle;
 use crate::images::JsImageHandle;
 use crate::info::JsBoxInfo;
 use crate::metrics::JsRuntimeMetrics;
-use crate::options::{JsBoxOptions, JsBoxliteRestOptions, JsOptions, js_options_into_core};
+use crate::options::{
+    CreateOptions, JsBoxOptions, JsBoxliteRestOptions, JsOptions, js_options_into_core,
+};
 use crate::util::map_err;
 use crate::volumes::JsVolumeHandle;
 
@@ -133,8 +135,11 @@ impl JsBoxlite {
     #[napi]
     pub async fn create(&self, options: JsBoxOptions, name: Option<String>) -> Result<JsBox> {
         let runtime = Arc::clone(&self.runtime);
-        let options = BoxOptions::try_from(options).map_err(map_err)?;
-        let handle = runtime.create(options, name).await.map_err(map_err)?;
+        let (options, secrets) = CreateOptions::try_from(options).map_err(map_err)?;
+        let handle = runtime
+            .create_with_secrets(options, name, secrets)
+            .await
+            .map_err(map_err)?;
 
         Ok(JsBox {
             handle: Arc::new(handle),
@@ -167,9 +172,9 @@ impl JsBoxlite {
         name: Option<String>,
     ) -> Result<JsGetOrCreateResult> {
         let runtime = Arc::clone(&self.runtime);
-        let options = BoxOptions::try_from(options).map_err(map_err)?;
+        let (options, secrets) = CreateOptions::try_from(options).map_err(map_err)?;
         let (handle, created) = runtime
-            .get_or_create(options, name)
+            .get_or_create_with_secrets(options, name, secrets)
             .await
             .map_err(map_err)?;
 
