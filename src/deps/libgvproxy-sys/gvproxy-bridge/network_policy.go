@@ -34,7 +34,6 @@ type outboundPolicy struct {
 
 type trustedTCPRules struct {
 	allow, deny []string
-	cloud       bool
 }
 
 type egressTransport struct {
@@ -55,6 +54,7 @@ type outboundPolicyController struct {
 	writes       sync.Map // candidate revision -> in-flight versioned write
 	active       atomic.Pointer[outboundSnapshot]
 	config       *types.Configuration
+	guard        platformGuard
 	guestIP      string
 	stack        *stack.Stack
 	nic          tcpip.NICID
@@ -66,7 +66,7 @@ type outboundPolicyController struct {
 	udpFlows           *udpFlowPool
 }
 
-func newOutboundPolicyController(ctx context.Context, vn *virtualnetwork.VirtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, initialRevision string, transport egressTransport) (*outboundPolicyController, error) {
+func newOutboundPolicyController(ctx context.Context, vn *virtualnetwork.VirtualNetwork, config *types.Configuration, startup GvproxyConfig, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, transport egressTransport) (*outboundPolicyController, error) {
 	s, err := stackOf(vn)
 	if err != nil {
 		return nil, err
@@ -76,7 +76,7 @@ func newOutboundPolicyController(ctx context.Context, vn *virtualnetwork.Virtual
 		return nil, fmt.Errorf("policy updates require one guest NIC, got %d", len(nics))
 	}
 	p := &outboundPolicyController{
-		config: config, guestIP: guestIP, stack: s, nicOps: s, transport: transport,
+		config: config, guard: startup.guard, guestIP: startup.GuestIP, stack: s, nicOps: s, transport: transport,
 		capabilities:       supportedOutboundCapabilities(),
 		tcpInspectionSlots: make(chan struct{}, 10),
 		udpFlows:           newUDPFlowPool(ctx),
@@ -84,6 +84,7 @@ func newOutboundPolicyController(ctx context.Context, vn *virtualnetwork.Virtual
 	for id := range nics {
 		p.nic = id
 	}
+	initialRevision := startup.OutboundRevision
 	if initialRevision == "" {
 		initialRevision, err = newOutboundRevision()
 		if err != nil {
@@ -98,9 +99,10 @@ func newOutboundPolicyController(ctx context.Context, vn *virtualnetwork.Virtual
 		return nil, err
 	}
 	p.publish(snapshot, "pending")
-	if err := installOutboundHandlers(p.stack, config, config.Ec2MetadataAccess, p.active.Load, p.tcpInspectionSlots, p.udpFlows, ca, secrets); err != nil {
+	if err := p.installOutboundModeGate(); err != nil {
 		return nil, err
 	}
+	installOutboundHandlers(p.stack, config, p.active.Load, p.tcpInspectionSlots, p.udpFlows, ca, secrets)
 	if initial.Mode == "disabled" {
 		if err := p.nicOps.DisableNIC(p.nic); err != nil {
 			return nil, fmt.Errorf("suspend initial guest NIC: %s", err)

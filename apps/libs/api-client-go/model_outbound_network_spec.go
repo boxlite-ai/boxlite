@@ -23,7 +23,7 @@ var _ MappedNullable = &OutboundNetworkSpec{}
 type OutboundNetworkSpec struct {
 	// Whether the guest may reach out
 	Mode NetworkMode `json:"mode"`
-	// Effective outbound allowlist. When enabled, an empty list leaves egress unrestricted.
+	// Box-level outbound allowlist. Host protection applies even when it is empty.
 	AllowNet []string `json:"allow_net"`
 	AdditionalProperties map[string]interface{}
 }

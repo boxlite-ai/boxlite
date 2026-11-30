@@ -43,58 +43,63 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
     url: output(url),
     enrolledInstanceIds: output(ids),
   })
-  await t.test('GCE identity lookup follows registration and feeds only OS Config with the verified fetch URL', async () => {
-    for (const count of [1, 2]) {
-      resources.clear()
-      const request = requestFor(count)
-      request.fleet = request.fleet.map((host, index) => ({ ...host, token: 'test-token-' + index }))
-      const url = 'https://secret-fetch-123.us-east5.run.app'
-      provider({
-        ...request,
-        deploySecretFetch(registry) {
-          assert.equal(registry, resources.get('SecretServerRunnerRegistry')!.resource.stdout)
-          return servingFetch(url)
-        },
-      })
-      const lookup = resources.get('SecretServerRunnerRegistry')!
-      assert.ok(secretInputs.has(lookup.args.stdin), 'Pulumi must encrypt the token-bearing command input')
-      assert.equal(lookup.args.logging, 'none')
-      assert.equal(lookup.args.addPreviousOutputInEnv, false)
-      const { stdin, ...publicInputs } = lookup.args
-      assert.ok(!JSON.stringify(publicInputs).includes('test-token'))
-      assert.deepEqual(JSON.parse(stdin.value), [
-        { name: 'default', token: 'test-token-0', vmName: 'boxlite-app-dev-runner' },
-        ...(count === 2 ? [{ name: 'runner-2', token: 'test-token-1', vmName: 'boxlite-app-dev-runner-2' }] : []),
-      ])
-      for (const host of request.fleet) {
-        const instance = resources.get(host.slot.resourceName)!
-        assert.ok(lookup.options.dependsOn.includes(instance.resource))
-        assert.doesNotMatch(instance.args.metadataStartupScript.value, /^SECRET_SERVER_URL=/m)
+  await t.test(
+    'GCE identity lookup follows registration and feeds only OS Config with the verified fetch URL',
+    async () => {
+      for (const count of [1, 2]) {
+        resources.clear()
+        const request = requestFor(count)
+        request.fleet = request.fleet.map((host, index) => ({ ...host, token: 'test-token-' + index }))
+        const url = 'https://secret-fetch-123.us-east5.run.app'
+        provider({
+          ...request,
+          deploySecretFetch(registry) {
+            assert.equal(registry, resources.get('SecretServerRunnerRegistry')!.resource.stdout)
+            return servingFetch(url)
+          },
+        })
+        const lookup = resources.get('SecretServerRunnerRegistry')!
+        assert.ok(secretInputs.has(lookup.args.stdin), 'Pulumi must encrypt the token-bearing command input')
+        assert.equal(lookup.args.logging, 'none')
+        assert.equal(lookup.args.addPreviousOutputInEnv, false)
+        const { stdin, ...publicInputs } = lookup.args
+        assert.ok(!JSON.stringify(publicInputs).includes('test-token'))
+        assert.deepEqual(JSON.parse(stdin.value), [
+          { name: 'default', token: 'test-token-0', vmName: 'boxlite-app-dev-runner' },
+          ...(count === 2 ? [{ name: 'runner-2', token: 'test-token-1', vmName: 'boxlite-app-dev-runner-2' }] : []),
+        ])
+        for (const host of request.fleet) {
+          const instance = resources.get(host.slot.resourceName)!
+          assert.ok(lookup.options.dependsOn.includes(instance.resource))
+          assert.doesNotMatch(instance.args.metadataStartupScript.value, /^SECRET_SERVER_URL=/m)
+        }
+        if (count === 2) assert.ok(lookup.options.dependsOn.includes(resources.get('RegisterExtraRunners')!.resource))
+        const policy = resources
+          .get('RunnerBinary')!
+          .args.osPolicies.find((p: any) => p.id === 'runner-enrolled-binary')
+        const steps = await resolveOutput(policy.resourceGroups[0].resources)
+        assert.deepEqual(
+          steps.map((step: any) => step.id),
+          ['converge-unit-environment', 'swap-binary', 'configure-thp'],
+        )
+        assert.match(steps[1].exec.enforce.script, /Cannot confirm the running Runner version/)
+        assert.equal(steps[0].exec.enforce.script.value.match(/'SECRET_SERVER_URL=([^']+)'/)?.[1], url)
       }
-      if (count === 2) assert.ok(lookup.options.dependsOn.includes(resources.get('RegisterExtraRunners')!.resource))
-      const policy = resources.get('RunnerBinary')!.args.osPolicies.find((p: any) => p.id === 'runner-enrolled-binary')
-      const steps = await resolveOutput(policy.resourceGroups[0].resources)
-      assert.deepEqual(
-        steps.map((step: any) => step.id),
-        ['converge-unit-environment', 'swap-binary', 'configure-thp'],
-      )
-      assert.match(steps[1].exec.enforce.script, /Cannot confirm the running Runner version/)
-      assert.equal(steps[0].exec.enforce.script.value.match(/'SECRET_SERVER_URL=([^']+)'/)?.[1], url)
-    }
-  })
+    },
+  )
   await t.test('THP step ordering gates KRUN_USE_THP=1 opt-in without blocking opt-out or upgrades', async () => {
     for (const deploySecretFetch of [false, true]) {
       for (const [runnerEnv, expected] of [
-        ['{"KRUN_USE_THP":"1"}', deploySecretFetch ? ['configure-thp', 'converge-unit-environment', 'swap-binary'] : ['configure-thp', 'converge-unit-environment']],
-        ['{}', deploySecretFetch ? ['converge-unit-environment', 'swap-binary', 'configure-thp'] : ['converge-unit-environment', 'configure-thp']],
-        ['{"KRUN_USE_THP":"0"}', deploySecretFetch ? ['converge-unit-environment', 'swap-binary', 'configure-thp'] : ['converge-unit-environment', 'configure-thp']],
+        ['{"KRUN_USE_THP":"1"}', ['configure-thp', 'converge-unit-environment', 'swap-binary']],
+        ['{}', ['converge-unit-environment', 'swap-binary', 'configure-thp']],
+        ['{"KRUN_USE_THP":"0"}', ['converge-unit-environment', 'swap-binary', 'configure-thp']],
       ] as const) {
         resources.clear()
         const request = requestFor(1)
         request.environment = { BOXLITE_RUNNER_ENV: runnerEnv }
         if (deploySecretFetch) request.deploySecretFetch = () => servingFetch('https://fetch.example.test')
         provider(request)
-        const policyId = deploySecretFetch ? 'runner-enrolled-binary' : 'runner-unit-env'
+        const policyId = deploySecretFetch ? 'runner-enrolled-binary' : 'runner-binary'
         const assignment = resources.get('RunnerBinary')
         assert.ok(assignment)
         const policy = assignment.args.osPolicies.find((p: any) => p.id === policyId)
@@ -111,9 +116,7 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
     Object.defineProperty(globalThis, '$resolve', {
       configurable: true,
       value: (values: any[]) =>
-        values.some(isDeferred)
-          ? asyncOutput(Promise.all(values.map(resolveOutput)))
-          : previousResolve!.value(values),
+        values.some(isDeferred) ? asyncOutput(Promise.all(values.map(resolveOutput))) : previousResolve!.value(values),
     })
     t.after(() => {
       if (previousResolve) Object.defineProperty(globalThis, '$resolve', previousResolve)
@@ -127,25 +130,15 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
     ] as const) {
       for (const deploySecretFetch of [false, true]) {
         for (const [runnerEnv, expected] of [
-          [
-            '{"KRUN_USE_THP":"1"}',
-            deploySecretFetch
-              ? ['configure-thp', 'converge-unit-environment', 'swap-binary']
-              : ['configure-thp', 'converge-unit-environment'],
-          ],
-          [
-            '{"KRUN_USE_THP":"0"}',
-            deploySecretFetch
-              ? ['converge-unit-environment', 'swap-binary', 'configure-thp']
-              : ['converge-unit-environment', 'configure-thp'],
-          ],
+          ['{"KRUN_USE_THP":"1"}', ['configure-thp', 'converge-unit-environment', 'swap-binary']],
+          ['{"KRUN_USE_THP":"0"}', ['converge-unit-environment', 'swap-binary', 'configure-thp']],
         ] as const) {
           resources.clear()
           const request = requestFor(1)
           request.environment = { BOXLITE_RUNNER_ENV: wrap(runnerEnv) }
           if (deploySecretFetch) request.deploySecretFetch = () => servingFetch('https://fetch.example.test')
           provider(request)
-          const policyId = deploySecretFetch ? 'runner-enrolled-binary' : 'runner-unit-env'
+          const policyId = deploySecretFetch ? 'runner-enrolled-binary' : 'runner-binary'
           const assignment = resources.get('RunnerBinary')
           assert.ok(assignment, `${kind} failed to create RunnerBinary`)
           const policy = assignment.args.osPolicies.find((p: any) => p.id === policyId)
@@ -164,7 +157,7 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
           provider(request)
           const assignment = resources.get('RunnerBinary')
           assert.ok(assignment, `${kind} invalid env failed before creating RunnerBinary`)
-          const policy = assignment.args.osPolicies.find((p: any) => p.id === 'runner-unit-env')
+          const policy = assignment.args.osPolicies.find((p: any) => p.id === 'runner-binary')
           await resolveOutput(policy.resourceGroups[0].resources)
         }, /BOXLITE_RUNNER_ENV/)
       }
@@ -271,7 +264,7 @@ exec bash ./start`
       'legacy runner:update accepts the assignment and overwrites enrollment',
     )
   })
-  await t.test('GCP observes the first runner then updates every other runner in parallel', () => {
+  await t.test('GCP observes the first runner then updates every other runner in parallel', async () => {
     for (const count of [4, 1, 12]) {
       resources.clear()
       provider(requestFor(count))
@@ -282,13 +275,21 @@ exec bash ./start`
       ])
       assert.equal(canary.args.name, 'boxlite-app-dev-runner-binary')
       const binaryPolicy = canary.args.osPolicies.find((policy: any) => policy.id === 'runner-binary')
-      assert.deepEqual(binaryPolicy.resourceGroups[0].resources.map((resource: any) => resource.id), ['swap-binary'])
-      assert.ok(canary.args.osPolicies.some((policy: any) => policy.id === 'runner-unit-env'))
+      const resourcesInOrder = await resolveOutput(binaryPolicy.resourceGroups[0].resources)
+      assert.deepEqual(
+        resourcesInOrder.map((resource: any) => resource.id),
+        ['converge-unit-environment', 'swap-binary', 'configure-thp'],
+      )
+      assert.match(resourcesInOrder[0].exec.enforce.script.value, /BOXLITE_CLOUD_SCOPE=e30/)
+      const runner = resources.get('Runner')!
+      assert.match(runner.args.metadataStartupScript.value, /BOXLITE_CLOUD_SCOPE=e30/)
       assert.ok(
-        canary.args.osPolicies.some((policy: any) =>
-          policy.resourceGroups.some((group: any) =>
-            group.resources.some((resource: any) => resource.pkg?.apt?.name === 'nfs-common'),
-          ),
+        canary.args.osPolicies.some(
+          (policy: any) =>
+            policy.id === 'runner-nfs-client' &&
+            policy.resourceGroups.some((group: any) =>
+              group.resources.some((resource: any) => resource.pkg?.apt?.name === 'nfs-common'),
+            ),
         ),
         'existing hosts need the NFS client even when the runner binary is current',
       )

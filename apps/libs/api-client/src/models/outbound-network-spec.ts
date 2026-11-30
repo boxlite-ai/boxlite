@@ -23,7 +23,7 @@ export interface OutboundNetworkSpec {
      */
     'mode': NetworkMode;
     /**
-     * Effective outbound allowlist. When enabled, an empty list leaves egress unrestricted.
+     * Box-level outbound allowlist. Host protection applies even when it is empty.
      */
     'allow_net': Array<string>;
 }

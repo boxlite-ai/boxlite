@@ -4,12 +4,13 @@ use super::error::map_http_body;
 use crate::net::{
     CompleteOutboundPolicy, CompleteOutboundSnapshot, OutboundApplicationState,
     OutboundReplaceOutcome, OutboundReplacement, OutboundRevision, OutboundSnapshot,
-    OutboundStatus,
+    OutboundSnapshotStatus, OutboundStatus,
 };
 use crate::runtime::options::OutboundNetworkConfig;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use reqwest::{Method, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Serialize)]
 struct CloudOutboundReplacement<'a> {
@@ -30,6 +31,67 @@ struct CloudOutboundSnapshot {
     policy_type: CloudPolicyType,
     #[serde(flatten)]
     snapshot: CompleteOutboundSnapshot,
+}
+
+impl CloudOutboundSnapshot {
+    fn into_legacy(self) -> BoxliteResult<OutboundSnapshot> {
+        if self.policy_type != CloudPolicyType::Legacy {
+            return Err(complete_policy_required());
+        }
+        self.snapshot.legacy()
+    }
+}
+
+#[derive(Deserialize)]
+struct CloudObservation {
+    snapshot: CompleteOutboundSnapshot,
+    application_state: OutboundApplicationState,
+}
+
+#[derive(Deserialize)]
+struct CloudStatus {
+    persisted: Option<CloudOutboundSnapshot>,
+    runtime_persisted: Option<CompleteOutboundSnapshot>,
+    observed: Option<CloudObservation>,
+    application_state: OutboundApplicationState,
+    pending_revision: Option<OutboundRevision>,
+}
+
+impl CloudStatus {
+    fn into_legacy(self) -> BoxliteResult<OutboundStatus> {
+        let persisted = self
+            .persisted
+            .ok_or_else(|| BoxliteError::InvalidState("no committed outbound policy".into()))?
+            .into_legacy()?;
+        let runtime = self
+            .runtime_persisted
+            .as_ref()
+            .map(CompleteOutboundSnapshot::legacy)
+            .transpose()?;
+        if self.application_state == OutboundApplicationState::Confirmed
+            && runtime.as_ref() != Some(&persisted)
+        {
+            return Err(uncertain(
+                "confirmed status lacks matching Cloud and Runner snapshots",
+            ));
+        }
+        let observed = self
+            .observed
+            .map(|observation| -> BoxliteResult<_> {
+                Ok(OutboundSnapshotStatus {
+                    snapshot: observation.snapshot.legacy()?,
+                    application_state: observation.application_state,
+                })
+            })
+            .transpose()?;
+        Ok(OutboundStatus {
+            persisted,
+            observed,
+            application_state: self.application_state,
+            pending_revision: self.pending_revision,
+            observation_error: None,
+        })
+    }
 }
 
 fn uncertain(reason: impl std::fmt::Display) -> BoxliteError {
@@ -76,10 +138,8 @@ async fn checked(response: Response) -> BoxliteResult<Response> {
     Err(map_http_body(status, &body))
 }
 
-async fn legacy_reply<T: serde::de::DeserializeOwned>(response: Response) -> BoxliteResult<T> {
-    let body = response.bytes().await.map_err(body_error)?;
-    let value: serde_json::Value = serde_json::from_slice(&body).map_err(uncertain)?;
-    for view in std::iter::once(&value).chain(
+fn legacy_reply<T: serde::de::DeserializeOwned>(body: &[u8], value: &Value) -> BoxliteResult<T> {
+    for view in std::iter::once(value).chain(
         ["persisted", "observed", "runtime_persisted"]
             .into_iter()
             .filter_map(|field| value.get(field)),
@@ -95,12 +155,14 @@ async fn legacy_reply<T: serde::de::DeserializeOwned>(response: Response) -> Box
                 .get("admission")
                 .is_some_and(|admission| admission.as_str() != Some("legacy"))
         {
-            return Err(BoxliteError::Unsupported(
-                "REST policy requires the complete policy interface".into(),
-            ));
+            return Err(complete_policy_required());
         }
     }
-    serde_json::from_slice(&body).map_err(uncertain)
+    serde_json::from_slice(body).map_err(uncertain)
+}
+
+fn complete_policy_required() -> BoxliteError {
+    BoxliteError::Unsupported("REST policy requires the complete policy interface".into())
 }
 
 impl ApiClient {
@@ -181,10 +243,24 @@ impl ApiClient {
             .await
             .map_err(transport_error)?;
         let response = checked(response).await?;
-        let revision = revision(&response)?;
-        let policy: OutboundNetworkConfig = legacy_reply(response).await?;
-        policy.equivalent_gvproxy_policy().map_err(uncertain)?;
-        Ok(OutboundSnapshot { policy, revision })
+        let standalone_revision = revision(&response);
+        let body = response.bytes().await.map_err(body_error)?;
+        let shape: Value = serde_json::from_slice(&body).map_err(uncertain)?;
+        let snapshot = if shape.get("policy_type").is_some() {
+            serde_json::from_slice::<CloudOutboundSnapshot>(&body)
+                .map_err(uncertain)?
+                .into_legacy()?
+        } else {
+            OutboundSnapshot {
+                revision: standalone_revision?,
+                policy: legacy_reply(&body, &shape)?,
+            }
+        };
+        snapshot
+            .policy
+            .equivalent_gvproxy_policy()
+            .map_err(uncertain)?;
+        Ok(snapshot)
     }
 
     pub(super) async fn read_outbound_status(&self, box_id: &str) -> BoxliteResult<OutboundStatus> {
@@ -197,7 +273,17 @@ impl ApiClient {
             .send()
             .await
             .map_err(transport_error)?;
-        let status: OutboundStatus = legacy_reply(checked(response).await?).await?;
+        let body = checked(response).await?.bytes().await.map_err(body_error)?;
+        let shape: Value = serde_json::from_slice(&body).map_err(uncertain)?;
+        let status: OutboundStatus = if shape.pointer("/persisted/policy_type").is_some()
+            || shape.get("persisted") == Some(&Value::Null)
+        {
+            serde_json::from_slice::<CloudStatus>(&body)
+                .map_err(uncertain)?
+                .into_legacy()?
+        } else {
+            legacy_reply(&body, &shape)?
+        };
         status
             .persisted
             .policy
@@ -253,7 +339,9 @@ impl ApiClient {
                 "acknowledgement revision does not match candidate",
             ));
         }
-        let policy: OutboundNetworkConfig = legacy_reply(response).await?;
+        let body = response.bytes().await.map_err(body_error)?;
+        let shape: Value = serde_json::from_slice(&body).map_err(uncertain)?;
+        let policy: OutboundNetworkConfig = legacy_reply(&body, &shape)?;
         if policy != replacement.candidate().policy {
             return Err(uncertain("acknowledgement policy does not match candidate"));
         }

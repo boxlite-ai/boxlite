@@ -114,16 +114,18 @@ const numbered = (label: string, prefix: string): number | null => {
 }
 
 /** The comparator for one stage's fleet, which is the only fleet it explains. */
-export const compareHostsIn = (prefix: string) => (left: Host, right: Host): number => {
-  const [a, b] = [numbered(left.label, prefix), numbered(right.label, prefix)]
-  // A host neither pattern explains — renamed by hand, or from another fleet —
-  // goes last, in its own stable order, rather than jumping the queue.
-  if (a === null || b === null) {
-    if (a === null && b === null) return left.label.localeCompare(right.label)
-    return a === null ? 1 : -1
+export const compareHostsIn =
+  (prefix: string) =>
+  (left: Host, right: Host): number => {
+    const [a, b] = [numbered(left.label, prefix), numbered(right.label, prefix)]
+    // A host neither pattern explains — renamed by hand, or from another fleet —
+    // goes last, in its own stable order, rather than jumping the queue.
+    if (a === null || b === null) {
+      if (a === null && b === null) return left.label.localeCompare(right.label)
+      return a === null ? 1 : -1
+    }
+    return a - b
   }
-  return a - b
-}
 
 /** Every running runner in the stage's region, in a stable order. */
 const awsHosts = (region: string, run: RunCommand, prefix: string): Host[] => {
@@ -246,7 +248,9 @@ export const updateRunners = async ({
   // Same gate a deploy applies, for the same reason: this restarts every runner
   // in the fleet, and boxes on a host take the restart.
   if (scope.protect && options.confirm !== true) {
-    throw new RunnerUpdateError(`Stage "${scope.stage}" is protected in ${config.path}. Add --confirm to roll its fleet.`)
+    throw new RunnerUpdateError(
+      `Stage "${scope.stage}" is protected in ${config.path}. Add --confirm to roll its fleet.`,
+    )
   }
 
   // Named with the stage, because which sign-ins this needs is the stage's
@@ -254,14 +258,16 @@ export const updateRunners = async ({
   // without the stage an expired session in the cloud this fleet does not live
   // in would refuse the roll.
   const signedIn = await checkLogin({ argv: ['login', '--stage', scope.stage as string], environment, cwd, log })
-  if (signedIn !== 0) throw new RunnerUpdateError('Required sign-ins are missing; run `npm run mstage login -- -f` first')
+  if (signedIn !== 0)
+    throw new RunnerUpdateError('Required sign-ins are missing; run `npm run mstage login -- -f` first')
 
   const version = (options.version as string | undefined)?.trim()
   const allowDowngrade = options['allow-downgrade'] === true
-  const named = (options.host as string | undefined)
-    ?.split(',')
-    .map((name) => name.trim())
-    .filter(Boolean) ?? []
+  const named =
+    (options.host as string | undefined)
+      ?.split(',')
+      .map((name) => name.trim())
+      .filter(Boolean) ?? []
 
   /*
    * The same resolution the stack does, forced to release.
@@ -381,7 +387,22 @@ export const updateRunners = async ({
       )
       const swaps = resources?.filter((resource: { id: string }) => resource.id === 'swap-binary')
       if (swaps?.length !== 1) {
-        throw new RunnerUpdateError(`${batch.name} needs exactly one swap-binary resource; run mdeploy before runner:update`)
+        throw new RunnerUpdateError(
+          `${batch.name} needs exactly one swap-binary resource; run mdeploy before runner:update`,
+        )
+      }
+      const group = binaryPolicy?.resourceGroups?.length === 1 ? binaryPolicy.resourceGroups[0] : undefined
+      const scopeStep = group?.resources?.find(
+        (resource: { id: string }) => resource.id === 'converge-unit-environment',
+      )
+      if (
+        !scopeStep ||
+        group.resources.indexOf(scopeStep) >= group.resources.indexOf(swaps[0]) ||
+        !scopeStep.exec?.enforce?.script?.includes('BOXLITE_CLOUD_SCOPE=')
+      ) {
+        throw new RunnerUpdateError(
+          `${batch.name} has no ordered Cloud scope resource; run mdeploy before runner:update`,
+        )
       }
       // The deployed group may also enroll the host before starting the binary.
       const scripts = renderPolicyScripts({
@@ -389,9 +410,7 @@ export const updateRunners = async ({
         binary,
         port: RUNNER_PORT,
         allowDowngrade,
-        requireServingVersion: resources.some(
-          (resource: { id: string }) => resource.id === 'converge-unit-environment',
-        ),
+        requireServingVersion: binaryPolicy.id === ENROLLED_RUNNER_POLICY,
       })
       swaps[0].exec = {
         validate: { interpreter: 'NONE', script: scripts.validate },

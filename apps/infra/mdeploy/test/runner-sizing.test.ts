@@ -107,7 +107,12 @@ const gcpProvider = (output: (value: any) => any) =>
     project: 'project',
     zone: 'us-east5-a',
     volumePrefix: 'boxlite-volume',
-    placement: { cloud: 'gcp', subnetwork: output('subnet'), serviceAccount: output('runner@example.invalid') } as any,
+    placement: {
+      cloud: 'gcp',
+      subnetwork: output('subnet'),
+      serviceAccount: output('runner@example.invalid'),
+      cloudScope: output('e30'),
+    } as any,
   })
 
 test('GCP checkpoint object access names only the configured archive bucket', (t) => {
@@ -195,12 +200,12 @@ test('GCP orders configure-thp conditionally around converge-unit-environment de
     assert.ok(assignment)
     const policyIds = assignment.args.osPolicies.map((policy: any) => policy.id)
     assert.equal(policyIds.includes('runner-thp'), false)
-    assert.deepEqual(policyIds, ['runner-binary', 'runner-nfs-client', 'runner-unit-env'])
-    const unitEnv = assignment.args.osPolicies.find((policy: any) => policy.id === 'runner-unit-env')
+    assert.deepEqual(policyIds, ['runner-binary', 'runner-nfs-client'])
+    const unitEnv = assignment.args.osPolicies.find((policy: any) => policy.id === 'runner-binary')
     assert.equal(unitEnv.resourceGroups.length, 1)
     assert.deepEqual(
       (await resolveInput(unitEnv.resourceGroups[0].resources)).map((resource: any) => resource.id),
-      ['converge-unit-environment', 'configure-thp'],
+      ['converge-unit-environment', 'swap-binary', 'configure-thp'],
     )
 
     resources.clear()
@@ -226,11 +231,11 @@ test('GCP orders configure-thp conditionally around converge-unit-environment de
   })
   const optInAssignment = resources.get('RunnerBinary')
   assert.ok(optInAssignment)
-  const optInUnitEnv = optInAssignment.args.osPolicies.find((policy: any) => policy.id === 'runner-unit-env')
+  const optInUnitEnv = optInAssignment.args.osPolicies.find((policy: any) => policy.id === 'runner-binary')
   assert.equal(optInUnitEnv.resourceGroups.length, 1)
   assert.deepEqual(
     (await resolveInput(optInUnitEnv.resourceGroups[0].resources)).map((resource: any) => resource.id),
-    ['configure-thp', 'converge-unit-environment'],
+    ['configure-thp', 'converge-unit-environment', 'swap-binary'],
   )
 
   resources.clear()
@@ -260,7 +265,7 @@ test('GCP orders configure-thp conditionally around converge-unit-environment de
         })
         const assignment = resources.get('RunnerBinary')
         assert.ok(assignment)
-        const unitEnv = assignment.args.osPolicies.find((policy: any) => policy.id === 'runner-unit-env')
+        const unitEnv = assignment.args.osPolicies.find((policy: any) => policy.id === 'runner-binary')
         await resolveInput(unitEnv.resourceGroups[0].resources)
       },
       /BOXLITE_RUNNER_ENV/,
@@ -304,9 +309,9 @@ test('GCP derives THP step ordering when BOXLITE_RUNNER_ENV is a string, Pulumi 
     ['Promise', (value: string) => Promise.resolve(value)],
   ] as const) {
     for (const [runnerEnv, deploySecretFetch, policyId, expected] of [
-      ['{"KRUN_USE_THP":"1"}', false, 'runner-unit-env', ['configure-thp', 'converge-unit-environment']],
+      ['{"KRUN_USE_THP":"1"}', false, 'runner-binary', ['configure-thp', 'converge-unit-environment', 'swap-binary']],
       ['{"KRUN_USE_THP":"1"}', true, 'runner-enrolled-binary', ['configure-thp', 'converge-unit-environment', 'swap-binary']],
-      ['{"KRUN_USE_THP":"0"}', false, 'runner-unit-env', ['converge-unit-environment', 'configure-thp']],
+      ['{"KRUN_USE_THP":"0"}', false, 'runner-binary', ['converge-unit-environment', 'swap-binary', 'configure-thp']],
       ['{"KRUN_USE_THP":"0"}', true, 'runner-enrolled-binary', ['converge-unit-environment', 'swap-binary', 'configure-thp']],
     ] as const) {
       resources.clear()
@@ -337,7 +342,7 @@ test('GCP derives THP step ordering when BOXLITE_RUNNER_ENV is a string, Pulumi 
           })
           const assignment = resources.get('RunnerBinary')
           assert.ok(assignment, `${kind} invalid env failed before creating RunnerBinary`)
-          const unitEnv = assignment.args.osPolicies.find((entry: any) => entry.id === 'runner-unit-env')
+          const unitEnv = assignment.args.osPolicies.find((entry: any) => entry.id === 'runner-binary')
           await resolveInput(unitEnv.resourceGroups[0].resources)
         },
         /BOXLITE_RUNNER_ENV/,

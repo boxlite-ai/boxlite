@@ -40,7 +40,7 @@ const awsFleet = (calls: string[][] = []): RunCommand => {
   }
 }
 
-const gcpFleet = (calls: string[][] = []): RunCommand => {
+const gcpFleet = (calls: string[][] = [], fleetMissingScope = false): RunCommand => {
   return (file, args) => {
     calls.push([file, ...args])
     if (args[1] === 'instances') {
@@ -73,14 +73,20 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
             {
               id: fleet ? 'runner-binary' : 'runner-enrolled-binary',
               mode: 'ENFORCEMENT',
-              resourceGroups: [{
-                resources: [
-                  ...(fleet ? [] : [{ id: 'converge-unit-environment', exec: { enforce: { script: 'preserve me' } } }]),
-                  { id: 'swap-binary', exec: { enforce: { script: 'old binary' } } },
-                ],
-              }],
+              resourceGroups: [
+                {
+                  resources: [
+                    ...(fleet && fleetMissingScope
+                      ? []
+                      : [
+                          { id: 'converge-unit-environment', exec: { enforce: { script: 'BOXLITE_CLOUD_SCOPE=e30' } } },
+                        ]),
+                    { id: 'swap-binary' },
+                  ],
+                },
+              ],
             },
-            { id: 'runner-unit-env', mode: 'ENFORCEMENT' },
+            { id: 'runner-nfs-client', mode: 'ENFORCEMENT' },
           ],
         }),
       )
@@ -90,8 +96,11 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
         JSON.stringify({
           osPolicyAssignment: `projects/p/locations/z/osPolicyAssignments/${args[4]}@new-revision`,
           osPolicyCompliances: [
-            { osPolicyId: args[4]!.endsWith('-fleet') ? 'runner-binary' : 'runner-enrolled-binary', complianceState: 'COMPLIANT' },
-            { osPolicyId: 'runner-unit-env', complianceState: 'COMPLIANT' },
+            {
+              osPolicyId: args[4]!.endsWith('-fleet') ? 'runner-binary' : 'runner-enrolled-binary',
+              complianceState: 'COMPLIANT',
+            },
+            { osPolicyId: 'runner-nfs-client', complianceState: 'COMPLIANT' },
           ],
         }),
       )
@@ -246,17 +255,20 @@ test('on GCP the canary is verified before the remaining fleet is updated', asyn
     assert.ok(!update.includes('--async'))
     const policy = JSON.parse(readFileSync(update.find((arg) => arg.startsWith('--file='))!.slice(7), 'utf8'))
     const resources = policy.osPolicies[0].resourceGroups[0].resources
-    assert.deepEqual(
-      resources.slice(0, -1),
-      update[5]!.endsWith('-fleet') ? [] : [{ id: 'converge-unit-environment', exec: { enforce: { script: 'preserve me' } } }],
-    )
     assert.equal(resources.at(-1).id, 'swap-binary')
     assert.match(resources.at(-1).exec.enforce.script, /boxlite-runner/)
-    assert.equal(resources.at(-1).exec.enforce.script.includes('Cannot confirm the running Runner version'), !update[5]!.endsWith('-fleet'))
+    assert.equal(
+      resources.at(-1).exec.enforce.script.includes('Cannot confirm the running Runner version'),
+      !update[5]!.endsWith('-fleet'),
+    )
     assert.deepEqual(
       policy.osPolicies.map((item: any) => item.id),
-      [update[5]!.endsWith('-fleet') ? 'runner-binary' : 'runner-enrolled-binary', 'runner-unit-env'],
+      [update[5]!.endsWith('-fleet') ? 'runner-binary' : 'runner-enrolled-binary', 'runner-nfs-client'],
     )
+    const [environment, binary] = policy.osPolicies[0].resourceGroups[0].resources
+    assert.equal(environment.id, 'converge-unit-environment')
+    assert.equal(environment.exec.enforce.script, 'BOXLITE_CLOUD_SCOPE=e30')
+    assert.equal(binary.id, 'swap-binary')
   }
 
   assert.ok(
@@ -280,6 +292,12 @@ test('GCP refuses the legacy fleet-wide canary before writing either batch', asy
   }
   await assert.rejects(() => drive(['--stage', 'dev2'], run, 'gcp'), /mdeploy/)
   assert.equal(calls.filter((call) => call[4] === 'update').length, 0)
+})
+
+test('GCP refuses a fleet assignment without ordered scope convergence before updating either batch', async () => {
+  const calls: string[][] = []
+  await assert.rejects(() => drive(['--stage', 'dev2'], gcpFleet(calls, true), 'gcp'), /scope.*run mdeploy/)
+  assert.ok(calls.every((call) => call[4] !== 'update'))
 })
 
 test('GCP never advances past a stale or non-compliant canary report', async () => {

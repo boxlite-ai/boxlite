@@ -20,7 +20,12 @@ test('deployment refuses to publish an audience missing from the serving URLs', 
 })
 
 test('rejects invalid alert budgets and notification channels outside the stage', () => {
-  const args = { project: 'boxlite-test', channel, api: 'api', fetch: pulumi.output('fetch') as unknown as $util.Output<string> }
+  const args = {
+    project: 'boxlite-test',
+    channel,
+    api: 'api',
+    fetch: pulumi.output('fetch') as unknown as $util.Output<string>,
+  }
   for (const limit of ['0', '1.5', 'Infinity', '9007199254740992']) {
     assert.throws(() => secretServerAlarms({ ...args, limit }), /SECRET_SERVER_FETCH_LIMIT/)
   }
@@ -106,6 +111,7 @@ async function provision(stage: string, configuredChannel?: string, servingRegis
         exposure: 'private',
         subnetwork: $util.output(privateSubnetId),
         egressSubnetwork: $util.output(`projects/${project}/regions/${region}/subnetworks/cloudrun-egress`),
+        cloudScope: $util.output('e30'),
         serviceAccount: role === 'api' ? apiAccount : runnerAccount,
       }),
     }

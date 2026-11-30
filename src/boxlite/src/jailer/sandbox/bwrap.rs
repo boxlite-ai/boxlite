@@ -145,14 +145,14 @@ impl BwrapSandbox {
         bwrap_cmd.with_system_dirs_resolved(&extra_destinations);
 
         if ctx.network_enabled {
-            // DNS resolver config: gvproxy runs in this shim. It forwards the
-            // guest's DNS queries to the host resolver, and it re-resolves
+            // Local gvproxy forwards the guest's DNS queries to the host
+            // resolver and re-resolves
             // every `allow_net` hostname at connect time to decide where to
             // dial. Both read these, for the box's whole lifetime. Without
             // them the sandbox has no /etc/resolv.conf, every lookup fails,
             // and allow-listed hosts neither resolve nor connect — the
             // allowlist silently blocks everything whenever the jailer is
-            // enabled (#645).
+            // enabled (#645). Cloud gvproxy uses the deployment resolver.
             bwrap_cmd
                 .ro_bind_if_exists("/etc/resolv.conf", "/etc/resolv.conf")
                 .ro_bind_if_exists("/etc/hosts", "/etc/hosts")

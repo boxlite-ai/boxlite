@@ -998,7 +998,6 @@ test('a host that cannot be told the new control-plane name is converged to it',
    * recreated, and recreating one loses `/var/lib/boxlite`.
    */
   const source = sourceOf('runners')
-  assert.match(source, /id: 'runner-unit-env'/, 'nothing converges the unit environment')
   assert.match(source, /id: 'converge-unit-environment'/, 'nothing converges the unit environment')
   assert.doesNotMatch(
     source,
@@ -1013,18 +1012,12 @@ test('a host that cannot be told the new control-plane name is converged to it',
   )
   assert.match(
     source,
-    /const enrolledResources = thpOptIn\.apply\(\(optIn: boolean\) =>\s*optIn \? \[thpStep, environmentStep, swapBinaryStep\] : \[environmentStep, swapBinaryStep, thpStep\],?\s*\)/,
-    'enrolled policy must gate KRUN_USE_THP=1 activation without blocking opt-out or upgrades',
-  )
-  assert.match(
-    source,
-    /const unitEnvResources = thpOptIn\.apply\(\(optIn: boolean\) =>\s*optIn \? \[thpStep, environmentStep\] : \[environmentStep, thpStep\],?\s*\)/,
-    'runner-unit-env must gate KRUN_USE_THP=1 activation without blocking opt-out',
+    /const binaryResources = thpOptIn\.apply\(\(optIn: boolean\) =>\s*optIn \? \[thpStep, environmentStep, swapBinaryStep\] : \[environmentStep, swapBinaryStep, thpStep\],?\s*\)/,
   )
   assert.match(source, /renderUnitEnvironmentPolicyScripts/)
 
   /*
-   * In the binary's assignment rather than its own. Both policies end in
+   * In the binary's resource group rather than its own. Both actions can end in
    * `systemctl restart`, and two assignments carry two `disruptionBudget`s —
    * which is how one host gets restarted by each of them at the same time.
    */

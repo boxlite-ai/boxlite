@@ -195,6 +195,79 @@ async fn outbound_rest_public_put_preserves_optional_precondition_on_the_wire() 
 }
 
 #[tokio::test]
+async fn outbound_rest_reads_typed_cloud_legacy_snapshot_without_etag() {
+    let body = r#"{"policy_type":"legacy","revision":"rev-a","admission":"legacy","policy":{"mode":"enabled","allow_net":[],"deny_net":[]}}"#;
+    let (network, server) = peer(200, "Content-Type: application/json\r\n", body).await;
+
+    let snapshot = network.outbound_snapshot().await.unwrap();
+    assert_eq!(snapshot.revision, OutboundRevision::parse("rev-a").unwrap());
+    assert_eq!(snapshot.policy, OutboundNetworkConfig::default());
+    let (request, _) = server.await.unwrap();
+    assert!(request.starts_with("GET /v1/boxes/policy-box/network/outbound "));
+}
+
+#[tokio::test]
+async fn outbound_rest_reads_typed_cloud_legacy_status() {
+    let snapshot = serde_json::json!({
+        "revision": "rev-a",
+        "admission": "legacy",
+        "policy": {"mode": "enabled", "allow_net": [], "deny_net": []},
+    });
+    let mut persisted = snapshot.clone();
+    persisted["policy_type"] = "legacy".into();
+    let body = serde_json::json!({
+        "persisted": persisted,
+        "runtime_persisted": snapshot.clone(),
+        "observed": {"snapshot": snapshot, "application_state": "confirmed"},
+        "application_state": "confirmed",
+    });
+    let (network, server) =
+        peer(200, "Content-Type: application/json\r\n", &body.to_string()).await;
+
+    let status = network.outbound_status().await.unwrap();
+    assert_eq!(
+        status.application_state,
+        OutboundApplicationState::Confirmed
+    );
+    assert_eq!(
+        status.persisted.revision,
+        OutboundRevision::parse("rev-a").unwrap()
+    );
+    assert_eq!(status.observed.unwrap().snapshot, status.persisted);
+    let (request, _) = server.await.unwrap();
+    assert!(request.starts_with("GET /v1/boxes/policy-box/network/outbound/status "));
+}
+
+#[tokio::test]
+async fn outbound_rest_legacy_snapshot_refuses_typed_complete_policy_with_legacy_admission() {
+    let body = r#"{"policy_type":"complete","revision":"rev-a","admission":"legacy","policy":{"mode":"enabled","allow_net":[],"deny_net":[]}}"#;
+    let (network, server) = peer(200, "Content-Type: application/json\r\n", body).await;
+
+    assert!(matches!(
+        network.outbound_snapshot().await,
+        Err(BoxliteError::Unsupported(_))
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn outbound_rest_unconditional_legacy_put_omits_if_match() {
+    let (network, server) = peer(200, "", "{}").await;
+    let policy = OutboundNetworkConfig::default();
+
+    network.update_outbound(policy.clone()).await.unwrap();
+
+    let (request, body) = server.await.unwrap();
+    let request = request.to_ascii_lowercase();
+    assert!(request.starts_with("put /v1/boxes/policy-box/network/outbound "));
+    assert!(!request.contains("\r\nif-match:"));
+    assert_eq!(
+        serde_json::from_str::<OutboundNetworkConfig>(&body).unwrap(),
+        policy
+    );
+}
+
+#[tokio::test]
 async fn outbound_rest_refuses_empty_extended_identity_on_legacy_routes() {
     let snapshot =
         serde_json::json!({"policy":{"mode":"enabled","allow_net":[]},"revision":"rev-a"});

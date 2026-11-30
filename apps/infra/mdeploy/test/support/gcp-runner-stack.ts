@@ -51,7 +51,12 @@ export function mockRunnerStack(t: TestContext) {
     adminApiKey: 'admin',
     regionId: 'region',
     dependsOn: [],
-    placement: { cloud: 'gcp', subnetwork: output('subnet'), serviceAccount: output('runner@example.test') } as any,
+    placement: {
+      cloud: 'gcp',
+      subnetwork: output('subnet'),
+      serviceAccount: output('runner@example.test'),
+      cloudScope: output('e30'),
+    } as any,
   })
   const requestFor = (count: number): RunnerRequest => ({
     size: 'small',
