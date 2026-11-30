@@ -1,24 +1,63 @@
 // Copyright 2026 BoxLite Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{
+    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
 
-#[cfg(target_arch = "x86_64")]
-use crate::error::{Error, Result};
-use crate::events::{Event, EventSender};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use boxlite_hypervisor::{X86Vm, X86VmState};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::{path::Path, sync::mpsc};
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::snapshot::{
+    export::Request,
+    state::{MachineState, VcpuRecord},
+};
+use crate::{
+    config::MAX_VCPUS,
+    error::{ControlReason, Error, Result},
+    events::{Event, EventSender},
+};
+
+const _: () = assert!(MAX_VCPUS as u32 <= u64::BITS);
 
 /// The execution state observed through [`VmControl`](crate::VmControl).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VmStatus {
-    /// The VM is ready to run.
+    /// The VM is ready to run, possibly with an initial pause reserved.
     Created,
-    /// The run has started.
+    /// The run has started and vCPUs may enter the guest.
     Running,
+    /// Guest entry is closing while the driver collects vCPU acknowledgements.
+    Pausing,
+    /// Every vCPU is parked outside the guest.
+    Paused,
     /// Termination has been requested or the run is tearing down.
     Stopping,
     /// Execution has finished or the VM has been dropped.
     Exited,
+}
+
+#[derive(Debug)]
+enum Command {
+    Park(u64),
+    #[cfg_attr(not(any(test, target_arch = "x86_64")), expect(dead_code))]
+    Resume(u64),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Export(Request),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Capture {
+        pending: u64,
+        request: Request,
+        platform: Box<X86VmState>,
+        replies: Vec<Result<VcpuRecord>>,
+    },
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Exporting,
 }
 
 #[derive(Debug)]
@@ -27,22 +66,62 @@ struct LifecycleState {
     #[cfg(any(test, target_arch = "x86_64"))]
     run_claimed: bool,
     sender: Option<EventSender>,
+    /// Exclusive slot, retained through the final export terminal check.
+    command: Option<Command>,
+    epoch: u64,
+    completed_epoch: u64,
+    #[cfg(any(test, target_arch = "x86_64"))]
+    acknowledgements: u64,
+}
+
+impl LifecycleState {
+    fn is_terminal(&self) -> bool {
+        matches!(self.status, VmStatus::Stopping | VmStatus::Exited)
+            || self.sender.as_ref().is_some_and(EventSender::is_stopping)
+    }
+
+    fn sender(&self) -> &EventSender {
+        self.sender.as_ref().expect("live lifecycle has a sender")
+    }
+
+    #[cfg(any(test, target_arch = "x86_64"))]
+    fn start_pause(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.status = VmStatus::Pausing;
+        self.acknowledgements = 0;
+    }
+
+    #[cfg(any(test, target_arch = "x86_64"))]
+    fn acknowledge(&mut self, epoch: u64, id: u8) {
+        if self.status == VmStatus::Pausing && self.epoch == epoch && u32::from(id) < u64::BITS {
+            self.acknowledgements |= 1u64 << id;
+        }
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct Lifecycle {
+    device_less: bool,
     state: Mutex<LifecycleState>,
+    changed: Condvar,
 }
 
 impl Lifecycle {
-    pub(crate) fn new(sender: EventSender) -> Self {
+    pub(crate) fn new(sender: EventSender, device_less: bool) -> Self {
         Self {
+            device_less,
             state: Mutex::new(LifecycleState {
                 status: VmStatus::Created,
                 #[cfg(any(test, target_arch = "x86_64"))]
                 run_claimed: false,
                 sender: Some(sender),
+                command: None,
+                epoch: 0,
+                completed_epoch: 0,
+                #[cfg(any(test, target_arch = "x86_64"))]
+                acknowledgements: 0,
             }),
+            changed: Condvar::new(),
         }
     }
 
@@ -56,19 +135,193 @@ impl Lifecycle {
 
     pub(crate) fn stop(&self) {
         let mut state = self.state();
-        if !matches!(state.status, VmStatus::Created | VmStatus::Running) {
+        if matches!(state.status, VmStatus::Stopping | VmStatus::Exited) {
             return;
         }
-        let Some(sender) = &state.sender else {
-            return;
-        };
         // Serialize setting the vCPU stop latch with admitting the first run.
-        sender.send(Event::StopRequested);
+        state.sender().send(Event::StopRequested);
         state.status = VmStatus::Stopping;
+        self.changed.notify_all();
     }
 
-    /// Claims the run and returns whether to start the vCPUs.
-    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn request_pause(&self) -> Result<()> {
+        let mut state = self.state();
+        let invalid = || control_error("request_pause", ControlReason::InvalidState);
+        if state.is_terminal() {
+            return Err(invalid());
+        }
+        if !self.device_less {
+            return Err(control_error(
+                "request_pause",
+                ControlReason::UnsupportedDevice,
+            ));
+        }
+        if state.command.is_some() || !matches!(state.status, VmStatus::Created | VmStatus::Running)
+        {
+            return Err(invalid());
+        }
+        let epoch = state.epoch.checked_add(1).ok_or_else(invalid)?;
+        state.command = Some(Command::Park(epoch));
+        if state.status == VmStatus::Running {
+            state.sender().wake();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resume(&self) -> Result<()> {
+        let mut state = self.state();
+        if state.is_terminal() || state.status != VmStatus::Paused || state.command.is_some() {
+            return Err(control_error("resume", ControlReason::InvalidState));
+        }
+        let epoch = state.epoch;
+        state.command = Some(Command::Resume(epoch));
+        state.sender().wake();
+        let state = self
+            .changed
+            .wait_while(state, |state| {
+                !state.is_terminal() && state.status == VmStatus::Paused && state.epoch == epoch
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.is_terminal() {
+            return Err(control_error("resume", ControlReason::TerminalOutcome));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn submit_export(
+        &self,
+        state_path: &Path,
+        memory_path: &Path,
+    ) -> Result<mpsc::Receiver<Result<()>>> {
+        let mut state = self.state();
+        if state.is_terminal() {
+            return Err(control_error("export", ControlReason::InvalidState));
+        }
+        if !self.device_less {
+            return Err(control_error("export", ControlReason::UnsupportedDevice));
+        }
+        if state.status != VmStatus::Paused || state.command.is_some() {
+            return Err(control_error("export", ControlReason::InvalidState));
+        }
+        let (state_path, memory_path) = if state_path.is_relative() || memory_path.is_relative() {
+            let cwd = std::env::current_dir().map_err(Error::Snapshot)?;
+            (cwd.join(state_path), cwd.join(memory_path))
+        } else {
+            (state_path.into(), memory_path.into())
+        };
+        let (reply, result) = mpsc::channel();
+        state.command = Some(Command::Export(Request {
+            state_path,
+            memory_path,
+            reply,
+        }));
+        state.sender().wake();
+        Ok(result)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn advance_export(
+        &self,
+        host: &impl X86Vm,
+        count: u8,
+    ) -> Option<(Request, Result<MachineState>)> {
+        let mut state = self.state();
+        if state.is_terminal() {
+            return None;
+        }
+        match state.command.take() {
+            Some(Command::Export(request)) => {
+                state.command = Some(Command::Exporting);
+                drop(state);
+                let platform = match host.save_state() {
+                    Ok(platform) => platform,
+                    Err(error) => return Some((request, Err(error.into()))),
+                };
+                let mut state = self.state();
+                if state.is_terminal() {
+                    return Some((request, Err(export_terminated())));
+                }
+                state.command = Some(Command::Capture {
+                    pending: u64::MAX,
+                    request,
+                    platform: Box::new(platform),
+                    replies: Vec::with_capacity(count.into()),
+                });
+                self.changed.notify_all();
+            }
+            Some(Command::Capture {
+                request,
+                platform,
+                replies,
+                ..
+            }) if replies.len() == usize::from(count) => {
+                state.command = Some(Command::Exporting);
+                drop(state);
+                let platform = *platform;
+                let machine = replies
+                    .into_iter()
+                    .collect::<Result<_>>()
+                    .map(|vcpus| MachineState { vcpus, platform });
+                return Some((request, machine));
+            }
+            command => state.command = command,
+        }
+        None
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn finish_export(&self, result: Result<()>) -> Result<()> {
+        let mut state = self.state();
+        let terminal = state.is_terminal();
+        state.command = None;
+        drop(state);
+        if terminal {
+            return Err(export_terminated());
+        }
+        result
+    }
+
+    pub(crate) fn wait_paused(&self, timeout: Duration) -> Result<()> {
+        let state = self.state();
+        if state.is_terminal() {
+            return Err(control_error("wait_paused", ControlReason::TerminalOutcome));
+        }
+        let epoch = match (state.status, &state.command) {
+            (VmStatus::Created | VmStatus::Running, Some(Command::Park(epoch))) => *epoch,
+            (VmStatus::Pausing | VmStatus::Paused, _) => state.epoch,
+            _ => return Err(control_error("wait_paused", ControlReason::InvalidState)),
+        };
+        self.await_pause(state, epoch, timeout)
+            .map_err(|reason| control_error("wait_paused", reason))
+    }
+
+    fn await_pause(
+        &self,
+        mut state: MutexGuard<'_, LifecycleState>,
+        epoch: u64,
+        timeout: Duration,
+    ) -> std::result::Result<(), ControlReason> {
+        if !timeout.is_zero() {
+            state = self
+                .changed
+                .wait_timeout_while(state, timeout, |state| {
+                    !state.is_terminal() && state.completed_epoch < epoch
+                })
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        if state.is_terminal() {
+            Err(ControlReason::TerminalOutcome)
+        } else if state.completed_epoch >= epoch {
+            Ok(())
+        } else {
+            Err(ControlReason::DeadlineTimeout)
+        }
+    }
+
+    /// Claims the run and closes guest entry if the first pause was reserved.
+    #[cfg(any(test, target_arch = "x86_64"))]
     pub(crate) fn begin_run(&self) -> Result<bool> {
         let mut state = self.state();
         if state.run_claimed || state.status == VmStatus::Exited {
@@ -78,20 +331,150 @@ impl Lifecycle {
         if state.status == VmStatus::Stopping {
             return Ok(false);
         }
-        state.status = VmStatus::Running;
+        if let Some(Command::Park(epoch)) = state.command.take() {
+            state.start_pause(epoch);
+        } else {
+            state.status = VmStatus::Running;
+        }
         Ok(true)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    /// Handles commands and acknowledgements on the run thread. Returns
+    /// whether to kick workers that may still be inside the guest.
+    #[cfg(any(test, target_arch = "x86_64"))]
+    pub(crate) fn drive(&self, count: u8) -> bool {
+        let mut state = self.state();
+        if state.is_terminal() {
+            return false;
+        }
+        let pause_or_resume =
+            |command: &mut Command| matches!(command, Command::Park(_) | Command::Resume(_));
+        match state.command.take_if(pause_or_resume) {
+            Some(Command::Park(epoch)) => {
+                state.start_pause(epoch);
+                return true;
+            }
+            Some(Command::Resume(epoch)) if state.epoch == epoch => {
+                state.status = VmStatus::Running;
+                self.changed.notify_all();
+            }
+            _ => {}
+        }
+        let all = u64::MAX >> (u64::BITS - u32::from(count));
+        if state.status == VmStatus::Pausing && state.acknowledgements & all == all {
+            state.completed_epoch = state.epoch;
+            state.status = VmStatus::Paused;
+            self.changed.notify_all();
+        }
+        false
+    }
+
+    #[cfg(any(test, all(not(target_os = "linux"), target_arch = "x86_64")))]
+    pub(crate) fn checkpoint(
+        &self,
+        id: u8,
+        mut park: impl FnMut() -> Result<Option<Event>>,
+    ) -> Result<Option<Event>> {
+        self.checkpoint_inner(
+            id,
+            &mut (),
+            |_| park(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            None,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn checkpoint_with_capture<V: boxlite_hypervisor::X86Vcpu>(
+        &self,
+        id: u8,
+        vcpu: &mut V,
+        park: impl FnMut(&mut V) -> Result<Option<Event>>,
+    ) -> Result<Option<Event>> {
+        self.checkpoint_inner(id, vcpu, park, Some(crate::vcpu::capture))
+    }
+
+    #[cfg(any(test, target_arch = "x86_64"))]
+    fn checkpoint_inner<V>(
+        &self,
+        id: u8,
+        vcpu: &mut V,
+        mut park: impl FnMut(&mut V) -> Result<Option<Event>>,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] capture: Option<
+            fn(&mut V, u8) -> Result<VcpuRecord>,
+        >,
+    ) -> Result<Option<Event>> {
+        if !self.device_less {
+            return Ok(None);
+        }
+        let mut state = self.state();
+        while matches!(state.status, VmStatus::Pausing | VmStatus::Paused) && !state.is_terminal() {
+            let epoch = state.epoch;
+            drop(state);
+            if let Some(event) = park(vcpu)? {
+                return Ok(Some(event));
+            }
+            state = self.state();
+            if !state.is_terminal() {
+                state.acknowledge(epoch, id);
+                state.sender().wake();
+            }
+            while state.epoch == epoch
+                && matches!(state.status, VmStatus::Pausing | VmStatus::Paused)
+                && !state.is_terminal()
+            {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if let Some(capture) = capture
+                    && let Some(Command::Capture { pending, .. }) = &mut state.command
+                    && *pending & (1 << id) != 0
+                {
+                    *pending &= !(1 << id);
+                    drop(state);
+                    let reply = capture(vcpu, id);
+                    state = self.state();
+                    if let Some(Command::Capture { replies, .. }) = &mut state.command {
+                        replies.push(reply);
+                        state.sender().wake();
+                    }
+                    continue;
+                }
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(any(test, target_arch = "x86_64"))]
     pub(crate) fn mark_stopping(&self) {
-        self.state().status = VmStatus::Stopping;
+        let mut state = self.state();
+        if !state.is_terminal() {
+            state.sender().send(Event::StopRequested);
+        }
+        state.status = VmStatus::Stopping;
+        let _command = state.command.take();
+        self.changed.notify_all();
+        drop(state);
     }
 
     pub(crate) fn mark_exited(&self) {
         let mut state = self.state();
         state.status = VmStatus::Exited;
+        state.command = None;
         drop(state.sender.take());
+        self.changed.notify_all();
     }
+}
+
+fn control_error(operation: &'static str, reason: ControlReason) -> Error {
+    Error::Control { operation, reason }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn export_terminated() -> Error {
+    control_error("export", ControlReason::TerminalOutcome)
 }
 
 #[cfg(test)]
