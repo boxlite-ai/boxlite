@@ -164,10 +164,10 @@ async fn quiesced_disk_work_waits_for_entity_lock() {
         .unwrap();
     let guard = LockGuard::new(locker.as_ref());
     let marker = home.path().join("disk-work");
-    let mut work = Box::pin(bx.with_quiesce_async(async {
+    let mut work = Box::pin(bx.with_operation(bx.quiesce_inner(async {
         std::fs::write(&marker, b"snapshot").unwrap();
         Ok(())
-    }));
+    })));
     assert!(
         futures::poll!(&mut work).is_pending(),
         "quiesced disk work bypassed lifecycle admission"
@@ -1073,7 +1073,14 @@ async fn remove_clone_while_sibling_is_registering(moved: bool) {
         .save_box(bx.id(), &bx.state.read())
         .unwrap();
     create_disk_for_test(bx);
-    let clone = bx.clone_box(Default::default(), None).await.unwrap();
+    let clone = bx
+        .clone_box(
+            Default::default(),
+            None,
+            crate::runtime::backend::CopyPolicy::Local,
+        )
+        .await
+        .unwrap();
     let child_disk = disk_test_backend(&clone)
         .config
         .box_home
@@ -1116,10 +1123,13 @@ async fn remove_clone_while_sibling_is_registering(moved: bool) {
         options,
         BoxStatus::Stopped,
         None,
-        Some(CloneDependency {
-            base_disk_id: record.id().clone(),
-            source_admission: source_admission.clone(),
-        }),
+        crate::runtime::rt_impl::ProvisionedResources {
+            clone_dependency: Some(CloneDependency {
+                base_disk_id: record.id().clone(),
+                source_admission: source_admission.clone(),
+            }),
+            outbound: None,
+        },
     ));
     if moved {
         assert!(futures::poll!(&mut publish).is_pending());
@@ -1240,6 +1250,366 @@ async fn clone_gc_preserves_a_base_used_only_by_a_snapshot() {
 #[tokio::test]
 async fn clone_gc_preserves_a_base_if_a_snapshot_header_is_unreadable() {
     remove_clone_with_snapshot_dependency(true).await;
+}
+
+async fn complete_outbound_copy_source(
+    runtime: &Arc<RuntimeImpl>,
+) -> (crate::LiteBox, crate::net::CompleteOutboundSnapshot) {
+    use crate::litebox::box_impl::outbound::CompleteOutboundControl;
+    use crate::net::{CompleteOutboundPolicy, OutboundAdmission, OutboundRevision};
+    use crate::runtime::options::NetworkMode;
+
+    let source = persistent_disk_test_box(runtime).await;
+    create_disk_for_test(&disk_test_backend(&source));
+    let committed = CompleteOutboundPolicy {
+        mode: NetworkMode::Enabled,
+        allow_net: vec!["192.0.2.0/24".into()],
+        deny_net: Some(vec!["192.0.2.7".into()]),
+    }
+    .prepare(OutboundAdmission::ExtendedIpv4, OutboundRevision::fresh())
+    .unwrap();
+    runtime
+        .box_manager
+        .save_complete_outbound(
+            source.id(),
+            &CompleteOutboundControl {
+                committed: committed.clone(),
+                pending: None,
+            },
+        )
+        .await
+        .unwrap();
+    (source, committed)
+}
+
+fn assert_copied_outbound(
+    runtime: &RuntimeImpl,
+    copy: &crate::LiteBox,
+    source: &crate::net::CompleteOutboundSnapshot,
+) {
+    let (state, legacy, complete) = runtime.box_manager.outbound_state(copy.id()).unwrap();
+    let complete = complete.expect("copy must persist complete outbound control");
+    assert_eq!(state.status, BoxStatus::Stopped);
+    assert!(legacy.is_none());
+    assert!(complete.pending.is_none());
+    assert_eq!(complete.committed.policy, source.policy);
+    assert_eq!(complete.committed.admission, source.admission);
+    assert_ne!(complete.committed.revision, source.revision);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn managed_export_rechecks_source_after_lifecycle_wait() {
+    use crate::litebox::box_impl::outbound::CompleteOutboundControl;
+    use crate::net::{CompleteOutboundPolicy, OutboundAdmission, OutboundRevision};
+    use crate::runtime::options::{NetworkMode, RootfsSpec};
+    use base64::Engine;
+
+    const TEST_NAME: &str = "managed_export_rechecks_source_after_lifecycle_wait";
+    const TEST_CHILD: &str = "BOXLITE_TEST_MANAGED_EXPORT_CHILD";
+    if std::env::var_os(TEST_CHILD).is_none() {
+        let scope = serde_json::json!({
+            "version": 1,
+            "stage": "managed-export-test",
+            "runner": "10.96.0.0/24",
+            "cloud_run": "10.97.0.0/24",
+            "managed_proxy": "10.98.0.0/24",
+            "gke_pods": "10.99.0.0/24",
+            "gke_services": "10.100.0.0/24",
+            "private_services": "10.101.0.0/24"
+        });
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env(TEST_CHILD, "1")
+            .env("BOXLITE_CLOUD_STAGE", "managed-export-test")
+            .env(
+                "BOXLITE_CLOUD_SCOPE",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(scope.to_string()),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "isolated managed export failed: {}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+        return;
+    }
+
+    let home = TempDir::new().unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let pinned_image = format!("docker.io/library/alpine@sha256:{}", "a".repeat(64));
+    let source = runtime
+        .create(
+            BoxOptions {
+                rootfs: RootfsSpec::Image(pinned_image.clone()),
+                auto_delete: Some(0),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let bx = disk_test_backend(&source);
+    create_disk_for_test(&bx);
+    let mut state = bx.state.read().clone();
+    state.force_status(BoxStatus::Stopped);
+    runtime.box_manager.save_box(bx.id(), &state).unwrap();
+    let snapshot = CompleteOutboundPolicy {
+        mode: NetworkMode::Enabled,
+        allow_net: vec!["192.0.2.0/24".into()],
+        deny_net: Some(vec!["192.0.2.7".into()]),
+    }
+    .prepare(OutboundAdmission::ExtendedIpv4, OutboundRevision::fresh())
+    .unwrap();
+    runtime
+        .box_manager
+        .save_complete_outbound(
+            bx.id(),
+            &CompleteOutboundControl {
+                committed: snapshot.clone(),
+                pending: None,
+            },
+        )
+        .await
+        .unwrap();
+    let capture = crate::ManagedCheckpointExport {
+        snapshot,
+        pinned_image,
+    };
+    source
+        .export_managed_checkpoint(&home.path().join("stopped.boxlite"), &capture)
+        .await
+        .expect("stopped managed export fixture must succeed");
+
+    let lifecycle = runtime
+        .lock_manager
+        .retrieve(state.lock_id.unwrap())
+        .unwrap();
+    let guard = LockGuard::new_async(lifecycle.as_ref()).await;
+    let destination = home.path().join("stopping.boxlite");
+    let mut export = Box::pin(source.export_managed_checkpoint(&destination, &capture));
+    assert!(futures::poll!(&mut export).is_pending());
+    let disk = bx.disk_locker().unwrap();
+    assert!(LockGuard::try_new(disk.as_ref()).is_none());
+
+    state.force_status(BoxStatus::Stopping);
+    runtime.box_manager.save_box(bx.id(), &state).unwrap();
+    drop(guard);
+    let result = tokio::time::timeout(Duration::from_secs(10), export)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&result, Err(BoxliteError::InvalidState(message)) if message.contains("finalized stopped source")),
+        "managed export accepted a source that left stopped while waiting for lifecycle admission: {result:?}"
+    );
+    assert!(!destination.exists());
+}
+
+#[tokio::test]
+async fn complete_outbound_copy_clone_persists_policy_for_each_child() {
+    let home = TempDir::new().unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let (source, committed) = complete_outbound_copy_source(&runtime).await;
+    let child = source
+        .clone_box(Default::default(), Some("single".into()))
+        .await
+        .expect("single clone must accept a committed complete policy");
+    assert_copied_outbound(&runtime, &child, &committed);
+
+    let children = source
+        .clone_boxes(Default::default(), 2, vec!["first".into(), "second".into()])
+        .await
+        .expect("batch clone must accept a committed complete policy");
+    assert_eq!(children.len(), 2);
+    for child in &children {
+        assert_copied_outbound(&runtime, child, &committed);
+    }
+}
+
+#[tokio::test]
+async fn complete_outbound_copy_archive_restores_policy_before_first_start() {
+    let home = TempDir::new().unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let (source, committed) = complete_outbound_copy_source(&runtime).await;
+    let archive = source
+        .export(Default::default(), home.path())
+        .await
+        .expect("export must accept a committed complete policy");
+    let copy = runtime
+        .import_box(archive, Some("restored".into()))
+        .await
+        .expect("import must restore the archived complete policy");
+    assert_copied_outbound(&runtime, &copy, &committed);
+}
+
+#[tokio::test]
+async fn complete_outbound_copy_rejects_unsupported_archive_paths() {
+    use crate::litebox::archive::{MANIFEST_FILENAME, build_zstd_tar_archive, extract_archive};
+    use crate::runtime::options::BoxArchive;
+
+    let home = TempDir::new().unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let (source, _) = complete_outbound_copy_source(&runtime).await;
+    assert!(matches!(
+        source
+            .clone_box_legacy_only(Some("legacy-clone".into()))
+            .await,
+        Err(BoxliteError::Unsupported(_))
+    ));
+    assert!(matches!(
+        source.export_legacy_only(home.path()).await,
+        Err(BoxliteError::Unsupported(_))
+    ));
+    let archive = source
+        .export(Default::default(), home.path())
+        .await
+        .unwrap();
+    assert!(matches!(
+        runtime
+            .import_box(BoxArchive::from_untrusted_upload(archive.path()), None)
+            .await,
+        Err(BoxliteError::Unsupported(_))
+    ));
+
+    let extracted = TempDir::new().unwrap();
+    extract_archive(archive.path(), extracted.path()).unwrap();
+    let manifest_path = extracted.path().join(MANIFEST_FILENAME);
+    let bytes = std::fs::read(&manifest_path).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(manifest["version"], 9);
+
+    let mut previous_manifest = manifest.clone();
+    previous_manifest["version"] = serde_json::json!(7);
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec(&previous_manifest).unwrap(),
+    )
+    .unwrap();
+    let previous = home.path().join("previous-policy.boxlite");
+    build_zstd_tar_archive(
+        &previous,
+        &manifest_path,
+        &extracted.path().join("disk.qcow2"),
+        1,
+    )
+    .unwrap();
+    let imported = runtime
+        .import_box(BoxArchive::new(previous), None)
+        .await
+        .expect("the previous complete-policy archive version remains importable");
+    assert!(
+        runtime
+            .box_manager
+            .outbound_state(imported.id())
+            .unwrap()
+            .2
+            .is_some()
+    );
+    assert!(
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("outbound_policy")
+            .is_some()
+    );
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let missing = home.path().join("missing-policy.boxlite");
+    build_zstd_tar_archive(
+        &missing,
+        &manifest_path,
+        &extracted.path().join("disk.qcow2"),
+        1,
+    )
+    .unwrap();
+    let result = runtime.import_box(BoxArchive::new(missing), None).await;
+    assert!(
+        matches!(result, Err(BoxliteError::Storage(message)) if message.contains("version 9 requires policy"))
+    );
+    assert_eq!(runtime.list_info().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn complete_outbound_copy_reference_failure_keeps_only_the_committed_prefix() {
+    use crate::disk::BaseDiskKind;
+
+    let home = TempDir::new().unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let source = persistent_disk_test_box(&runtime).await;
+    create_disk_for_test(&disk_test_backend(&source));
+    runtime
+        .box_manager
+        .db()
+        .conn()
+        .execute_batch(
+            "CREATE TRIGGER fail_second_clone_reference BEFORE INSERT ON base_disk_ref
+             WHEN (SELECT name FROM box_config WHERE id = NEW.box_id) = 'second'
+             BEGIN SELECT RAISE(ABORT, 'second child reference rejected'); END;",
+        )
+        .unwrap();
+
+    let result = source
+        .clone_boxes(
+            Default::default(),
+            3,
+            vec!["first".into(), "second".into(), "third".into()],
+        )
+        .await;
+    assert!(
+        matches!(result, Err(BoxliteError::Database(message)) if message.contains("second child reference rejected")),
+        "a clone with a failed reference write must fail provisioning"
+    );
+    let first = runtime.get("first").await.unwrap().unwrap();
+    assert!(runtime.get("second").await.unwrap().is_none());
+    assert!(runtime.get("third").await.unwrap().is_none());
+    let bases = runtime
+        .base_disk_mgr
+        .store()
+        .list_by_box(source.id().as_str(), Some(BaseDiskKind::CloneBase))
+        .unwrap();
+    assert_eq!(bases.len(), 1);
+    let mut refs = runtime
+        .base_disk_mgr
+        .store()
+        .dependent_boxes(bases[0].id())
+        .unwrap();
+    let mut expected_refs = [source.id().to_string(), first.id().to_string()];
+    refs.sort();
+    expected_refs.sort();
+    assert_eq!(refs, expected_refs);
+    let box_dirs: std::collections::BTreeSet<_> = std::fs::read_dir(runtime.layout.boxes_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(
+        box_dirs,
+        std::collections::BTreeSet::from([
+            disk_test_backend(&source).config.box_home.clone(),
+            disk_test_backend(&first).config.box_home.clone(),
+        ]),
+    );
 }
 
 #[tokio::test]

@@ -314,7 +314,7 @@ impl LocalVolumeStore {
         if !has_managed {
             return self
                 .box_manager
-                .add_box_with_outbound(config, state, outbound, base_disk_id);
+                .add_box_with_resources(config, state, outbound, base_disk_id);
         }
         // Persist canonical ids, never user selectors: the stored config must
         // stay resolvable regardless of later resolution rules. Selector
@@ -364,7 +364,7 @@ impl LocalVolumeStore {
             }
             before_commit();
             self.box_manager
-                .add_box_with_outbound(config, state, outbound, base_disk_id)
+                .add_box_with_resources(config, state, outbound, base_disk_id)
         })
     }
 

@@ -75,7 +75,7 @@ func newGvproxyNetwork(ctx context.Context, config *types.Configuration, startup
 			startup.guard.scope = startup.CloudScope
 			startup.guard.uplink = uplink
 		}
-		resolver := &cloudDNSResolver{endpoints: startup.cloudResolvers}
+		resolver := &cloudDNSResolver{endpoints: startup.cloudResolvers, guard: startup.guard}
 		if transport.resolve == nil {
 			transport.resolve = resolver.lookupHost
 		}

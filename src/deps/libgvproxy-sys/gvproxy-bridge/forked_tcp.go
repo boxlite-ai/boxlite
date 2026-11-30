@@ -234,6 +234,7 @@ func standardForward(r *tcp.ForwarderRequest, dial upstreamDial) {
 }
 
 func relayTCP(guest, outbound net.Conn) {
+	bindCloudPeer(outbound, guest)
 	remote := tcpproxy.DialProxy{
 		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
 			return outbound, nil

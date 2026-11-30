@@ -1689,7 +1689,17 @@ impl BoxImpl {
 // ============================================================================
 
 impl BoxImpl {
+    /// The caller holds lifecycle admission. A synchronous copy keeps SIGSTOP
+    /// and SIGCONT in the same poll of the calling task.
+    pub(super) async fn copy_with_quiesce<R>(
+        &self,
+        copy: impl FnOnce() -> BoxliteResult<R>,
+    ) -> BoxliteResult<R> {
+        self.quiesce_inner(async { copy() }).await
+    }
+
     /// Execute a future with the VM quiesced for point-in-time consistency.
+    /// The caller holds lifecycle admission.
     ///
     /// Follows the QEMU+libvirt quiesce protocol:
     ///   1. Guest Quiesce RPC (FIFREEZE — flush dirty pages + block new writes)
@@ -1701,23 +1711,7 @@ impl BoxImpl {
     /// If the VM is not running, `fut` is executed directly with no quiesce.
     /// Guest RPCs are best-effort with timeout — failure degrades to
     /// crash-consistent (SIGSTOP-only), not operation failure.
-    pub(crate) async fn with_quiesce_async<Fut, R>(&self, fut: Fut) -> BoxliteResult<R>
-    where
-        Fut: Future<Output = BoxliteResult<R>>,
-    {
-        self.with_operation(self.quiesce_inner(fut)).await
-    }
-
-    /// The caller holds lifecycle admission. A synchronous copy keeps SIGSTOP
-    /// and SIGCONT in the same poll of the calling task.
-    pub(super) async fn copy_with_quiesce<R>(
-        &self,
-        copy: impl FnOnce() -> BoxliteResult<R>,
-    ) -> BoxliteResult<R> {
-        self.quiesce_inner(async { copy() }).await
-    }
-
-    async fn quiesce_inner<Fut, R>(&self, fut: Fut) -> BoxliteResult<R>
+    pub(super) async fn quiesce_inner<Fut, R>(&self, fut: Fut) -> BoxliteResult<R>
     where
         Fut: Future<Output = BoxliteResult<R>>,
     {
@@ -2011,8 +2005,9 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         &self,
         options: crate::runtime::options::CloneOptions,
         name: Option<String>,
+        policy: crate::runtime::backend::CopyPolicy<'_>,
     ) -> BoxliteResult<crate::LiteBox> {
-        BoxImpl::clone_box(self, options, name).await
+        BoxImpl::clone_box(self, options, name, policy).await
     }
 
     async fn clone_boxes(
@@ -2021,15 +2016,23 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         count: usize,
         names: Vec<String>,
     ) -> BoxliteResult<Vec<crate::LiteBox>> {
-        BoxImpl::clone_boxes(self, options, count, names).await
+        BoxImpl::clone_boxes(
+            self,
+            options,
+            count,
+            names,
+            crate::runtime::backend::CopyPolicy::Local,
+        )
+        .await
     }
 
     async fn export_box(
         &self,
         options: crate::runtime::options::ExportOptions,
         dest: &std::path::Path,
+        policy: crate::runtime::backend::CopyPolicy<'_>,
     ) -> BoxliteResult<crate::runtime::options::BoxArchive> {
-        BoxImpl::export_box(self, options, dest).await
+        BoxImpl::export_box(self, options, dest, policy).await
     }
 
     async fn ssh_configure(&self, config: SshConfig) -> BoxliteResult<SshStatus> {
@@ -2374,7 +2377,11 @@ mod tests {
             .unwrap();
         let error = fixture
             .box_impl
-            .export_box(ExportOptions::full(), fixture._temp_dir.path())
+            .export_box(
+                ExportOptions::full(),
+                fixture._temp_dir.path(),
+                crate::runtime::backend::CopyPolicy::Local,
+            )
             .await
             .unwrap_err();
         assert!(matches!(error, BoxliteError::InvalidState(message)
@@ -2388,7 +2395,11 @@ mod tests {
         let dest = fixture._temp_dir.path().join("checkpoint.boxlite");
         let error = fixture
             .box_impl
-            .export_box(ExportOptions::full(), &dest)
+            .export_box(
+                ExportOptions::full(),
+                &dest,
+                crate::runtime::backend::CopyPolicy::Local,
+            )
             .await
             .unwrap_err();
         assert!(matches!(error, BoxliteError::Unsupported(message)
@@ -2403,7 +2414,11 @@ mod tests {
         let dest = fixture.box_impl.runtime.layout.temp_dir();
         let error = fixture
             .box_impl
-            .export_box(ExportOptions::full(), &dest)
+            .export_box(
+                ExportOptions::full(),
+                &dest,
+                crate::runtime::backend::CopyPolicy::Local,
+            )
             .await
             .unwrap_err();
         assert!(
@@ -2421,7 +2436,11 @@ mod tests {
         let dest = fixture._temp_dir.path().join("checkpoint.boxlite");
         let error = fixture
             .box_impl
-            .export_box(ExportOptions::full(), &dest)
+            .export_box(
+                ExportOptions::full(),
+                &dest,
+                crate::runtime::backend::CopyPolicy::Local,
+            )
             .await
             .unwrap_err();
         assert!(matches!(error, BoxliteError::Unsupported(message)
