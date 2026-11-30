@@ -11,6 +11,7 @@ import {
   ProductAnalyticsProvider,
   ProductAnalyticsSettings,
 } from '../ProductAnalyticsPreferences'
+import { captureSignupEntry } from '@/lib/signup-attribution'
 import { recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
 
 const http = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), post: vi.fn() }))
@@ -265,4 +266,18 @@ it.each(['withdrawal', 'organization switch'])('discards queued interactions on 
     await pause()
   })
   expect(http.post).toHaveBeenCalledTimes(beforeDrain)
+})
+
+it('sends a pending signup source only after the Settings grant is saved', async () => {
+  window.history.replaceState(null, '', '/#bl_referrer=t.co')
+  captureSignupEntry()
+  await mount()
+  const claims = () => http.post.mock.calls.filter(([route]) => route === '/analytics/signup-source')
+  expect(claims()).toHaveLength(0)
+  http.put.mockRejectedValueOnce(new Error('offline'))
+  await click('Product analytics', 'switch')
+  expect(claims()).toHaveLength(0)
+  await click('Product analytics', 'switch')
+  expect(claims()).toHaveLength(1)
+  expect(claims()[0][1]).toMatchObject({ source: 't.co', kind: 'referrer' })
 })

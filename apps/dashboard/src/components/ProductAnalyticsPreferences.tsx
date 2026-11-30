@@ -1,11 +1,12 @@
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
-import { createContext, useContext, useRef, useState, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAuth } from 'react-oidc-context'
 import { useApi } from '@/hooks/useApi'
 import { useConfig } from '@/hooks/useConfig'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { useConsoleAnalytics } from '@/hooks/useConsoleAnalytics'
+import { clearSignupSource, takeSignupSource } from '@/lib/signup-attribution'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { analyticsNoticeVersion, type AnalyticsPreference } from '../../../shared/console-analytics'
@@ -64,6 +65,11 @@ function AccountPreference({
   const allowed = query.data?.allowed
   useConsoleAnalytics(organizationId, query.isError ? null : query.data?.enabledFrom)
 
+  useEffect(() => {
+    const source = takeSignupSource(sub, query.isError ? undefined : allowed)
+    if (source) void api.axiosInstance.post('/analytics/signup-source', source, { timeout: 2000 }).catch(() => {})
+  }, [api, sub, allowed, query.isError])
+
   const save = async (next: boolean) => {
     if (writing.current) return
     writing.current = true
@@ -78,6 +84,7 @@ function AccountPreference({
       // Discard consent reads that started before the decision was saved.
       await queryClient.cancelQueries(accountQueries)
       if (decision.allowed === false) {
+        clearSignupSource()
         queryClient.setQueriesData<ConsolePreference>(accountQueries, { ...decision, enabledFrom: null })
       } else {
         // A personal grant still needs the organization's creator grant.

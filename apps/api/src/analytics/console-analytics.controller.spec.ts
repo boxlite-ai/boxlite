@@ -14,6 +14,7 @@ describe('Console analytics HTTP boundary', () => {
   const capture = jest.fn()
   const decide = jest.fn(async (_id: string, allowed: boolean) => ({ allowed }))
   const consent = {
+    signupOrganization: jest.fn(async (): Promise<string | undefined> => org),
     decide,
     preference: jest.fn(async () => ({ allowed: true })),
     consolePreference: jest.fn(async () => ({ allowed: true, enabledFrom: null })),
@@ -58,7 +59,7 @@ describe('Console analytics HTTP boundary', () => {
       providers: [
         { provide: JwtStrategy, useValue: strategy },
         { provide: AnalyticsConsentService, useValue: consent },
-        { provide: AnalyticsService, useValue: { capture } },
+        { provide: AnalyticsService, useValue: { capture, enabled: true } },
       ],
     }).compile()
     app = module.createNestApplication()
@@ -70,6 +71,33 @@ describe('Console analytics HTTP boundary', () => {
     await app?.close()
     await new Promise<void>((r) => jwks.close(() => r()))
   })
+  it('attributes an eligible signup once by identity and rejects incomplete or expired evidence', async () => {
+    const path = '/analytics/signup-source'
+    const input = { source: 't.co', kind: 'referrer', enteredAt: new Date(Date.now() - 60_000).toISOString() }
+    expect((await request(path, 'POST', undefined, input)).status).toBe(401)
+    expect((await request(path, 'POST', bearer, { ...input, source: 'https://t.co/private' })).status).toBe(400)
+    expect((await request(path, 'POST', bearer, { ...input, enteredAt: '2000-01-01T00:00:00Z' })).status).toBe(204)
+    expect(consent.signupOrganization).not.toHaveBeenCalled()
+    consent.signupOrganization.mockResolvedValueOnce(undefined)
+    expect((await request(path, 'POST', bearer, input)).status).toBe(204)
+    expect(capture).not.toHaveBeenCalled()
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect((await request(path, 'POST', bearer, input)).status).toBe(204)
+    }
+    const entries = capture.mock.calls.splice(0)
+    expect(entries).toHaveLength(2)
+    const event = entries[0][0]
+    expect(event).toMatchObject({
+      event: 'signup_attributed',
+      distinctId: 'member',
+      groups: { organization: org },
+      uuid: expect.any(String),
+      properties: { 'signup.source': 't.co', 'signup.source_type': 'referrer' },
+    })
+    expect(entries[1][0].uuid).toBe(event.uuid)
+    expect(entries[0][1]).toEqual({ users: ['member'], organizations: [org] })
+  })
+
   it('uses the authenticated person and rejects unsupported notice versions and service tokens', async () => {
     for (const credential of [undefined, 'service-api-key']) {
       expect((await request('/analytics/consent', 'PUT', credential, { allowed: true, version: 1 })).status).toBe(401)

@@ -40,9 +40,11 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       ...options,
       extra: { max: 3, options: '-c search_path=' + schema, application_name: schema },
     }).initialize()
-    await db.query('CREATE TABLE "user" (id varchar PRIMARY KEY)')
+    await db.query('CREATE TABLE "user" (id varchar PRIMARY KEY, "createdAt" timestamptz DEFAULT now())')
     await db.query('CREATE TABLE organization (id uuid PRIMARY KEY, "createdBy" varchar)')
-    await db.query('CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar)')
+    await db.query(
+      'CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar, "isDefaultForUser" boolean DEFAULT false)',
+    )
     const runner = db.createQueryRunner()
     try {
       await new ProductAnalyticsConsent1795420800000().up(runner)
@@ -79,6 +81,23 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       await observer.destroy()
     }
   })
+  it('credits only new accounts and their creator-owned default organization after permission', async () => {
+    const enteredAt = new Date(Date.now() - 60_000)
+    await db.query('INSERT INTO organization_user VALUES ($1,$2,true)', [org, 'creator'])
+    try {
+      await consent.decide('creator', false)
+      expect(await consent.signupOrganization('creator', enteredAt)).toBeUndefined()
+      await consent.decide('creator', true)
+      expect(await consent.signupOrganization('creator', enteredAt)).toBe(org)
+      expect(await consent.signupOrganization('creator', new Date(Date.now() - 86_400_100))).toBeUndefined()
+      expect(await consent.signupOrganization('creator', new Date(Date.now() + 60_000))).toBeUndefined()
+      await consent.decide('member', true)
+      expect(await consent.signupOrganization('member', enteredAt)).toBeUndefined()
+    } finally {
+      await db.query('DELETE FROM organization_user WHERE "userId" = $1', ['creator'])
+    }
+  })
+
   it('requires each distinct subject, including the recorded creator even outside current membership', async () => {
     const send = jest.fn(async () => {})
     const userOnly = { users: ['member'], organizations: [] }

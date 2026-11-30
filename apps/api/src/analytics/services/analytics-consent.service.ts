@@ -84,6 +84,20 @@ export class AnalyticsConsentService {
     return row ? preference(row) : this.preference(userId)
   }
 
+  // This lookup runs only on the dedicated signup claim, after a saved grant.
+  async signupOrganization(userId: string, enteredAt: Date): Promise<string | undefined> {
+    const [row]: { id: string }[] = await this.db.query(
+      `SELECT o.id FROM "user" u
+       JOIN organization_user m ON m."userId" = u.id AND m."isDefaultForUser"
+       JOIN organization o ON o.id = m."organizationId" AND o."createdBy" = u.id
+       JOIN product_analytics_consent c ON c.user_id = u.id AND c.allowed AND c.notice_version = $3
+       WHERE u.id = $1 AND u."createdAt" BETWEEN $2 AND CURRENT_TIMESTAMP
+         AND $2::timestamptz > CURRENT_TIMESTAMP - INTERVAL '24 hours'`,
+      [userId, enteredAt, analyticsNoticeVersion],
+    )
+    return row?.id
+  }
+
   async requireMember(userId: string, organizationId: string) {
     const rows = await this.db.query('SELECT 1 FROM organization_user WHERE "userId" = $1 AND "organizationId" = $2', [
       userId,

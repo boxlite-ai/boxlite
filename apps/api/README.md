@@ -1188,6 +1188,10 @@ to report truncation. Include requested/exception outcomes plus successes for `o
 `user.login` and `user.registration`; ordinary success records confirm requests already listed.
 Only requested outcomes contribute to operation totals. Preview presence remains anonymous and sampled.
 
+### Signup attribution
+
+The Console retains an incoming campaign or external referring hostname in the current tab for up to 24 hours. A source tag takes precedence over a referral tag and the observed hostname. A saved product analytics grant allows a background `POST /analytics/signup-source` for that signup. The API checks the account creation window and its creator-owned default organization and dispatches a stable `signup_attributed` event. Filter by `signup.source` and `signup.source_type`. A missing attribution event leaves the acquisition channel unknown. Declining, switching accounts or expiry discards the pending source. A grant does not replay earlier page views or clicks.
+
 ### Who asked: the operation context
 
 A service that records an event takes a required `ctx: Context` (`src/common/context/`) from its
