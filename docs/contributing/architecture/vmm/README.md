@@ -33,7 +33,9 @@ checkpoint vsock and musl fixes
 With bubblewrap enabled, `BwrapSandbox` passes `KRUN_USE_THP=1` to
 `boxlite-shim` after clearing the inherited environment. Only the exact value
 `1` in the host launcher environment is forwarded; unset or other values are
-omitted. THP backing depends on the host kernel.
+omitted. `KRUN_USE_THP=1` only takes effect on **Linux x86_64 (non-TEE)** hosts,
+and THP backing depends on the host kernel (on managed hosts, pairing it with
+`transparent_hugepage/defrag=defer` or `never` is recommended).
 
 ## Scope
 

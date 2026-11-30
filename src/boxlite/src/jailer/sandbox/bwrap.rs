@@ -195,23 +195,24 @@ fn bind_mounts<'a>(ctx: &'a SandboxContext<'_>) -> Vec<&'a PathAccess> {
     let resolved: Vec<_> = paths.iter().map(|pa| pa.path.canonicalize().ok()).collect();
     let plain = |i: usize| resolved[i].as_deref() == Some(paths[i].path.as_path());
 
-    // Keep alias-dependent mounts (such as the short socket path) in their
-    // existing order. A host symlink can resolve differently in the sandbox.
-    let mut plain_indices: Vec<_> = (0..paths.len())
-        .filter(|&i| {
-            plain(i)
-                && !(0..paths.len()).any(|j| {
-                    !plain(j)
-                        && (paths_overlap(&paths[i].path, &paths[j].path)
-                            || resolved[j]
-                                .as_deref()
-                                .is_some_and(|target| paths_overlap(&paths[i].path, target)))
-                })
-        })
-        .collect();
-    let opaque_slots: Vec<_> = (0..paths.len())
-        .map(|i| !plain_indices.contains(&i))
-        .collect();
+    // Keep alias-dependent mounts and any transitively overlapping mounts in
+    // their existing order so a sorted child cannot precede an opaque parent.
+    let mut opaque: Vec<_> = (0..paths.len()).map(|i| !plain(i)).collect();
+    while (0..paths.len()).fold(false, |changed, i| {
+        let overlaps = |j: usize| {
+            paths_overlap(&paths[i].path, &paths[j].path)
+                || resolved[j]
+                    .as_deref()
+                    .is_some_and(|t| paths_overlap(&paths[i].path, t))
+        };
+        if !opaque[i] && (0..paths.len()).any(|j| opaque[j] && overlaps(j)) {
+            opaque[i] = true;
+            true
+        } else {
+            changed
+        }
+    }) {}
+    let mut plain_indices: Vec<_> = (0..paths.len()).filter(|&i| !opaque[i]).collect();
     plain_indices.sort_by_key(|&i| (paths[i].path.components().count(), &paths[i].path));
 
     let mut kept: Vec<&PathAccess> = Vec::new();
@@ -231,10 +232,10 @@ fn bind_mounts<'a>(ctx: &'a SandboxContext<'_>) -> Vec<&'a PathAccess> {
     }
 
     let mut kept = kept.into_iter();
-    opaque_slots
+    opaque
         .into_iter()
         .zip(paths)
-        .filter_map(|(opaque, pa)| if opaque { Some(pa) } else { kept.next() })
+        .filter_map(|(o, p)| o.then_some(p).or_else(|| kept.next()))
         .collect()
 }
 
@@ -250,15 +251,24 @@ mod tests {
     use super::*;
     use crate::runtime::advanced_options::ResourceLimits;
 
+    fn tempdir_with(dirs: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for d in dirs {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        (dir, root)
+    }
+
     fn mount_plan(root: &Path, paths: &[(&str, bool)]) -> Vec<(std::path::PathBuf, bool)> {
         let limits = ResourceLimits::default();
-        let ctx = SandboxContext {
+        bind_mounts(&SandboxContext {
             id: "test-mounts",
             paths: paths
                 .iter()
-                .map(|(name, writable)| PathAccess {
-                    path: root.join(name),
-                    writable: *writable,
+                .map(|&(p, writable)| PathAccess {
+                    path: root.join(p),
+                    writable,
                 })
                 .collect(),
             unix_sockets: Default::default(),
@@ -267,24 +277,19 @@ mod tests {
             sandbox_profile: None,
             shim_cache_dir: None,
             detached: false,
-        };
-        bind_mounts(&ctx)
-            .into_iter()
-            .map(|pa| (pa.path.strip_prefix(root).unwrap().to_owned(), pa.writable))
-            .collect()
+        })
+        .into_iter()
+        .map(|pa| (pa.path.strip_prefix(root).unwrap().to_owned(), pa.writable))
+        .collect()
     }
 
     #[test]
     fn bind_mounts_collapse_descendants_but_preserve_permission_overrides() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        for name in [
+        let (_dir, root) = tempdir_with(&[
             "bases/writable/protected/redundant",
             "bases/writable/redundant",
             "bases-sibling",
-        ] {
-            std::fs::create_dir_all(root.join(name)).unwrap();
-        }
+        ]);
         std::fs::write(root.join("bases/image.ext4"), []).unwrap();
         let mounts = mount_plan(
             &root,
@@ -312,13 +317,8 @@ mod tests {
 
     #[test]
     fn bind_mounts_preserve_mounts_overlapping_symlink_names_and_targets() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        std::fs::create_dir_all(root.join("aliases")).unwrap();
-        std::fs::create_dir_all(root.join("real/target/nested")).unwrap();
-        std::fs::create_dir_all(root.join("unrelated/nested")).unwrap();
+        let (_dir, root) = tempdir_with(&["aliases", "real/target/nested", "unrelated/nested"]);
         std::os::unix::fs::symlink("../real/target", root.join("aliases/link")).unwrap();
-
         let mounts = mount_plan(
             &root,
             &[
@@ -340,6 +340,19 @@ mod tests {
                 ("aliases".into(), false),
             ]
         );
+        let (_dir2, root2) = tempdir_with(&["z/deep/path", "a/b", "a/c"]);
+        std::os::unix::fs::symlink("a/b", root2.join("link")).unwrap();
+        let mounts = mount_plan(
+            &root2,
+            &[
+                ("z/deep/path", true),
+                ("a", true),
+                ("a/c", false),
+                ("link", false),
+            ],
+        );
+        let pos = |p: &str| mounts.iter().position(|(m, _)| m == Path::new(p)).unwrap();
+        assert!(pos("a") < pos("a/c") && mounts.contains(&("z/deep/path".into(), true)));
     }
 
     /// The shim is statically linked, so libkrun's `dlopen` of `libkrunfw.so.5`
