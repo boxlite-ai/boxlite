@@ -272,6 +272,7 @@ function signedJob(job: number, status: 'queued' | 'completed' = 'queued', label
 
 const scenarios = [
   'keeps a queued wake when a zero-capacity poll reports another job completed',
+  'keeps a replacement job awake when the original job completes during its poll',
   'parks an empty session and wakes on a new signed notice during close',
   'does not retry registration after the only queued job completes during backoff',
   'replays a queued notice after takeover interrupts its first poll',
@@ -376,6 +377,7 @@ for (const storage of ['sqlite', 'postgres'])
         }
         let source: CredentialSource = { kind: 'pat', repository: 21, token: () => 'local-token' }
         if (
+          scenario === 'keeps a replacement job awake when the original job completes during its poll' ||
           scenario === 'parks an empty session and wakes on a new signed notice during close' ||
           scenario === 'does not retry registration after the only queued job completes during backoff' ||
           scenario === 'checks an organization runner group' ||
@@ -808,6 +810,32 @@ for (const storage of ['sqlite', 'postgres'])
             expect(await state.read(['notice/1/904'])).toEqual([])
             await until(() => Date.now() >= deadline + 100)
             expect(registrations).toBe(before)
+            return
+          }
+          if (scenario === 'keeps a replacement job awake when the original job completes during its poll') {
+            const observed = jest.spyOn(ScaleSetController.prototype, 'observe')
+            try {
+              stop = start(false)
+              await listener!.receive(signedJob(901))
+              const polls = () => fixture.requests.filter((request) => request === 'GET /messages').length
+              await until(() => polls() === 1)
+              await listener!.receive(signedJob(901, 'completed'))
+              await listener!.receive(signedJob(902))
+              await until(() =>
+                observed.mock.calls.some(([notices]) => notices.length === 1 && notices[0].row.key === 'notice/1/902'),
+              )
+              fixture.idle()
+              await until(() => polls() === 2)
+              expect((await state.read(['notice/1/901', 'notice/1/902'])).map((row) => row.key)).toEqual([
+                'notice/1/902',
+              ])
+              expect(fixture.sessions).toHaveLength(1)
+              fixture.publish(1, 0, [902])
+              await until(() => fixture.acknowledged.includes(1))
+              expect(fixture.acquired).toEqual([[902]])
+            } finally {
+              observed.mockRestore()
+            }
             return
           }
           if (scenario === 'parks an empty session and wakes on a new signed notice during close') {
