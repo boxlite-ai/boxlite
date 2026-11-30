@@ -7,10 +7,20 @@ from urllib.parse import urlencode
 import pytest
 
 native_present = importlib.util.find_spec("boxlite.boxlite") is not None
+sync_present = False
 if native_present:
     from boxlite import Boxlite, BoxliteRestOptions, MountRequest, SimpleBox
     from boxlite.errors import NotFoundError, UnsupportedError
-    from boxlite.sync_api import SyncBoxlite, SyncSimpleBox
+
+    # greenlet is an optional dependency of the sync API. An environment with
+    # the native extension but without it must skip the sync test instead of
+    # failing the whole collection, as test_codebox_timeout_forwarding.py does.
+    try:
+        from boxlite.sync_api import SyncBoxlite, SyncSimpleBox
+
+        sync_present = True
+    except ImportError:
+        pass
 
 pytestmark = pytest.mark.skipif(not native_present, reason="native extension not built")
 
@@ -130,6 +140,7 @@ async def test_runtime_mounts_async_and_simple_box(mount_server):
         assert await mount.list() == []
 
 
+@pytest.mark.skipif(not sync_present, reason="greenlet not installed")
 def test_runtime_mounts_sync_and_simple_box(mount_server):
     url, replies, requests, record = mount_server
     record.update(source="/host/readonly", read_only=True)
