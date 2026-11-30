@@ -444,6 +444,30 @@ typedef struct ExecResult {
 
 typedef struct ExecResult CBoxliteExecResult;
 
+// Exit status and bounded output of a synchronous non-interactive execution.
+//
+// `stdout_text` and `stderr_text` are always non-NULL and NUL-terminated
+// (`len + 1` bytes allocated), while `stdout_len` and `stderr_len` record the
+// exact byte length (preserving any interior NULs for binary-aware callers).
+// `error_message` is NULL when no error message is present.
+//
+// Release with `boxlite_free_sync_exec_result`.
+typedef struct CSyncExecResult {
+  int exit_code;
+  char *stdout_text;
+  size_t stdout_len;
+  char *stderr_text;
+  size_t stderr_len;
+  bool stdout_truncated;
+  bool stderr_truncated;
+  char *error_message;
+} CSyncExecResult;
+
+// Sync exec completion. On success, the callback owns the non-null result
+// and must release it with `boxlite_free_sync_exec_result`; on failure it is
+// null. The error pointer is borrowed for callback dispatch only.
+typedef void (*CBoxSyncExecCb)(struct CSyncExecResult*, CBoxliteError*, void*);
+
 typedef struct ImageHandle CBoxliteImageHandle;
 
 typedef struct CImagePullResult {
@@ -1541,9 +1565,39 @@ enum BoxliteErrorCode boxlite_simple_run(CBoxliteSimple *box_runner,
                                          CBoxliteExecResult **out_result,
                                          CBoxliteError *out_error);
 
+// Run a non-interactive command synchronously to completion on a simple box.
+//
+// `cmd->timeout_secs == 0.0` uses the default 30-second timeout (not no timeout).
+// `max_output_bytes == 0` uses the runtime default (1 MiB).
+// On success, `*out_result` receives an owned `CSyncExecResult*` that must be
+// released with `boxlite_free_sync_exec_result`.
+enum BoxliteErrorCode boxlite_simple_exec_sync(CBoxliteSimple *box_runner,
+                                               const struct BoxliteCommand *cmd,
+                                               size_t max_output_bytes,
+                                               struct CSyncExecResult **out_result,
+                                               CBoxliteError *out_error);
+
 void boxlite_simple_free(CBoxliteSimple *box_runner);
 
 void boxlite_result_free(CBoxliteExecResult *result);
+
+// Free a `CSyncExecResult` allocated by `boxlite_box_exec_sync` or
+// `boxlite_simple_exec_sync`. Passing NULL is a no-op.
+void boxlite_free_sync_exec_result(struct CSyncExecResult *result);
+
+// Execute a non-interactive command synchronously to completion and deliver
+// the result via the runtime event queue (`boxlite_runtime_drain`).
+//
+// `cmd->timeout_secs == 0.0` uses the default 30-second timeout (not no timeout).
+// `max_output_bytes == 0` uses the runtime default (1 MiB).
+// On success, the callback receives an owned `CSyncExecResult*` that must be
+// freed with `boxlite_free_sync_exec_result`.
+enum BoxliteErrorCode boxlite_box_exec_sync(CBoxHandle *handle,
+                                            const struct BoxliteCommand *cmd,
+                                            size_t max_output_bytes,
+                                            CBoxSyncExecCb cb,
+                                            void *user_data,
+                                            CBoxliteError *out_error);
 
 enum BoxliteErrorCode boxlite_image_pull(CBoxliteImageHandle *handle,
                                          const char *image_ref,

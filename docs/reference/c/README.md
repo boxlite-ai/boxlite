@@ -36,6 +36,7 @@ The SDK provides two API styles:
 - [Simple API](#simple-api)
   - [boxlite_simple_new](#boxlite_simple_new)
   - [boxlite_simple_run](#boxlite_simple_run)
+  - [boxlite_simple_exec_sync](#boxlite_simple_exec_sync)
   - [boxlite_simple_free](#boxlite_simple_free)
   - [boxlite_result_free](#boxlite_result_free)
 - [Native API](#native-api)
@@ -393,6 +394,29 @@ if (boxlite_simple_run(box, "python", args, 2, &result, &error) == Ok) {
     boxlite_result_free(result);
 }
 ```
+
+---
+
+### boxlite_simple_exec_sync
+
+Run a non-interactive command synchronously with full `BoxliteCommand` options
+and bounded output (`max_output_bytes == 0` uses the 1 MiB default).
+
+```c
+BoxliteErrorCode boxlite_simple_exec_sync(
+    CBoxliteSimple* box_runner,
+    const BoxliteCommand* cmd,
+    size_t max_output_bytes,
+    CSyncExecResult** out_result,
+    CBoxliteError* out_error
+);
+void boxlite_free_sync_exec_result(CSyncExecResult* result);
+```
+
+`cmd->tty` must be `0`, `cmd->timeout_secs == 0.0` uses the default 30-second
+timeout (not no timeout), non-zero `timeout_secs` must be in `0.1..=300.0`,
+and non-zero `max_output_bytes` must be in `1024..=10485760`. Release the
+returned `CSyncExecResult*` with `boxlite_free_sync_exec_result`.
 
 ---
 
@@ -859,6 +883,45 @@ local-only host listener that accepts repeated connections.
 ---
 
 ### Command execution
+
+#### Synchronous execution (`boxlite_box_exec_sync`)
+
+```c
+typedef struct CSyncExecResult {
+    int exit_code;
+    char* stdout_text;     // Always non-NULL, NUL-terminated (stdout_len + 1 bytes)
+    size_t stdout_len;     // Exact byte length (preserves interior NULs)
+    char* stderr_text;     // Always non-NULL, NUL-terminated (stderr_len + 1 bytes)
+    size_t stderr_len;     // Exact byte length (preserves interior NULs)
+    bool stdout_truncated;
+    bool stderr_truncated;
+    char* error_message;   // NULL when none
+} CSyncExecResult;
+
+typedef void (*CBoxSyncExecCb)(
+    CSyncExecResult* result,
+    CBoxliteError* error,
+    void* user_data
+);
+
+BoxliteErrorCode boxlite_box_exec_sync(
+    CBoxHandle* handle,
+    const BoxliteCommand* cmd,
+    size_t max_output_bytes,
+    CBoxSyncExecCb cb,
+    void* user_data,
+    CBoxliteError* out_error
+);
+
+void boxlite_free_sync_exec_result(CSyncExecResult* result);
+```
+
+Queues a non-interactive execution (`cmd->tty` must be `0`) and delivers the
+result via `boxlite_runtime_drain`. `cmd->timeout_secs == 0.0` uses the default
+30-second timeout (not no timeout); non-zero `timeout_secs` must be in
+`0.1..=300.0`. Pass `0` for `max_output_bytes` to use the 1 MiB default. On
+success, the callback owns `result` and must free it with
+`boxlite_free_sync_exec_result` (NULL-safe).
 
 #### Live execution inventory and recovery
 

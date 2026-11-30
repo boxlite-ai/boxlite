@@ -140,7 +140,11 @@ export {
   type SshConfig,
   type SshStatus,
 } from "./simplebox.js";
-export { type ExecResult } from "./exec.js";
+export {
+  type ExecResult,
+  type SyncExecOptions,
+  type SyncExecResult,
+} from "./exec.js";
 export {
   BoxliteError,
   ExecError,
