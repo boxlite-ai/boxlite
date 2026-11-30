@@ -824,6 +824,8 @@ impl FileSystem for AggregateFs {
     }
 
     fn destroy(&self) {
+        // A freeze exists for the session that is ending; no later resume follows.
+        self.unfreeze();
         let exports = {
             let mut registry = self.registry.lock().unwrap();
             registry.alive = false;
