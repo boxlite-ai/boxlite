@@ -137,6 +137,25 @@ func TestApiServerCompleteOutboundBearerBoundary(t *testing.T) {
 	}
 
 	const path = "/v1/boxes/target/network/outbound/complete"
+	for _, authorization := range []string{"", "Bearer wrong-token", "Bearer " + token} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/v1/runner/complete-outbound/readiness", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", authorization)
+		response, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+		want := http.StatusUnauthorized
+		if authorization == "Bearer "+token {
+			want = http.StatusServiceUnavailable
+		}
+		if response.StatusCode != want {
+			t.Fatalf("Runner readiness returned %d, want %d", response.StatusCode, want)
+		}
+	}
 	const policy = `{"mode":"enabled","allow_net":["example.com:443"],"deny_net":[]}`
 	for _, route := range []struct {
 		method, suffix, body, wantCall string

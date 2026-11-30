@@ -58,6 +58,16 @@ const BUCKET_NAME = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/
 
 export type RunnerBinarySource = 'release' | 'build'
 
+/** Expected executable digest from a verified archive, read by the managed Runner. */
+export const runnerArtifactProof = '/etc/boxlite/runner-installation.sha256'
+
+export const writeRunnerArtifactProof = (binary: '/usr/local/bin/boxlite-runner' | '$WORK/boxlite-runner') => `
+install -d -m 0750 /etc/boxlite
+runner_proof=$(mktemp /etc/boxlite/runner-installation.XXXXXXXX)
+sha256sum -- "${binary}" | cut -d ' ' -f 1 > "$runner_proof"
+mv -fT -- "$runner_proof" ${runnerArtifactProof}
+`
+
 /** What a deploy selected, before it is turned into addresses. */
 export type RunnerBinarySelector =
   | { kind: 'release'; version: string }
@@ -337,7 +347,9 @@ export const artifactFetchCommand = ({
     return `gcloud storage cp "${url}" "${destination}"`
   }
   if (!AWS_REGION_NAME.test(region ?? '')) {
-    throw new RunnerBinaryError(`reading ${url} needs the region that bucket lives in, got ${JSON.stringify(region ?? '')}`)
+    throw new RunnerBinaryError(
+      `reading ${url} needs the region that bucket lives in, got ${JSON.stringify(region ?? '')}`,
+    )
   }
   return `aws --cli-connect-timeout 10 --cli-read-timeout 300 s3 cp --region ${region} "${url}" "${destination}"`
 }

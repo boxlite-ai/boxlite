@@ -46,6 +46,8 @@ import { REGISTRY_PROXY_HOST_VARIABLE } from '../../registry-proxy.ts'
 import { splitSecretRef } from './secret-env.ts'
 import { volumeConditionFor } from './storage.ts'
 
+const OUTBOUND_INSTALLATION_COMMAND = 'node scripts/runner-outbound-installation.mjs'
+
 /**
  * What each requested size answers to.
  *
@@ -109,7 +111,15 @@ export const DATA_DISK_DEVICE = 'boxlite-data'
  * whose disk is missing bootable and reachable; the unit's `RequiresMountsFor`
  * keeps the runner off it. A function of its paths so a test can run it on files.
  */
-export const renderDataDiskMount = ({ device, mountPoint, fstab }: { device: string; mountPoint: string; fstab: string }): string => `# The disk box state lives on: formatted only when blank, never mounted over state.
+export const renderDataDiskMount = ({
+  device,
+  mountPoint,
+  fstab,
+}: {
+  device: string
+  mountPoint: string
+  fstab: string
+}): string => `# The disk box state lives on: formatted only when blank, never mounted over state.
 DATA_DEVICE='${device}'
 DATA_HOME='${mountPoint}'
 DATA_FSTAB='${fstab}'
@@ -213,6 +223,8 @@ export const gcpRunnerProvider =
     zone,
     placement,
     artifactsBucket,
+    runnerPolicyRetries,
+    stoppedRunnerSlots,
     volumePrefix,
     adminApiKey,
     regionId,
@@ -224,6 +236,8 @@ export const gcpRunnerProvider =
     placement: Extract<Placement, { cloud: 'gcp' }>
     /** Where a build-mode binary is staged. Read-only, and only under `runner/`. */
     artifactsBucket: string
+    runnerPolicyRetries?: ReadonlyMap<string, string>
+    stoppedRunnerSlots?: ReadonlySet<string>
     /** What a volume bucket is named, which is all a host may reach. */
     volumePrefix: string
     /** What registers the hosts the API does not seed. See `runner-registration.ts`. */
@@ -424,6 +438,7 @@ udevadm trigger --name-match=kvm || true`,
 
     const assignments = request.fleet
 
+    const workDiskIds = new Map()
     const instances = assignments.map(({ slot, token }) => {
       const userData = $resolve([
         request.apiUrl,
@@ -501,6 +516,7 @@ udevadm trigger --name-match=kvm || true`,
         { ignoreChanges: ['size', 'provisionedIops', 'provisionedThroughput'], protect: true },
       )
 
+      workDiskIds.set(slot.controlPlaneRunnerName, dataDisk.diskId)
       return new gcp.compute.Instance(
         slot.resourceName,
         {
@@ -569,9 +585,7 @@ udevadm trigger --name-match=kvm || true`,
           },
           // The boot script is base64 on AWS and plain text here, which is the
           // one place the two clouds want the same value differently.
-          metadataStartupScript: userData.apply((encoded: string) =>
-            Buffer.from(encoded, 'base64').toString('utf8'),
-          ),
+          metadataStartupScript: userData.apply((encoded: string) => Buffer.from(encoded, 'base64').toString('utf8')),
           labels: { [RUNNER_LABEL]: runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': $app.stage },
           // A host holds boxes. A teardown that took one with it would take
           // every box running on it.
@@ -652,8 +666,115 @@ udevadm trigger --name-match=kvm || true`,
       binary: request.binary,
       port: RUNNER_PORT,
     })
+    /*
+     * The rows the API will not seed.
+     *
+     * Only when there are any: a single-host fleet is complete the moment the
+     * API is up, and creating a command for it would run a script that has
+     * nothing to do on every deploy. `triggers` is what keeps this from
+     * re-running otherwise — the API's address and the payload are the only two
+     * inputs that change the answer.
+     */
+    const extras = extraRunnersOf(assignments)
+    let registration: any
+    if (extras.length > 0) {
+      const payload = $resolve(extras.map((extra) => extra.token)).apply((tokens) =>
+        registrationPayload({ runners: extras, tokens: tokens as string[] }),
+      )
+      registration = new command.local.Command(
+        'RegisterExtraRunners',
+        {
+          // A local command runs from the engine's own cwd, so the directory
+          // has to be given. Derived rather than read from `$cli`, which only
+          // SST defines — see `runner-registration.ts`.
+          dir: registrationDir(),
+          create: REGISTER_RUNNERS_COMMAND,
+          update: REGISTER_RUNNERS_COMMAND,
+          environment: {
+            API_URL: request.apiUrl,
+            // Sealed in state rather than handed over plain. `local.Command`
+            // marks nothing on this resource secret, so an admin-scoped
+            // control-plane key would otherwise be readable in the checkpoint
+            // by anyone who can read the stage's state bucket.
+            ADMIN_API_KEY: $util.secret(adminApiKey),
+            REGION_ID: regionId,
+            RUNNERS: payload,
+          },
+          // Every input that changes the answer, and nothing secret: the
+          // payload carries the tokens, so it is named here by the ids of the
+          // resources that mint them rather than by its own value.
+          triggers: [request.apiUrl, extras.map((extra) => extra.slot.controlPlaneRunnerName).join(',')],
+        },
+        // After the hosts exist and after the API answers: the script waits on
+        // /api/health, but a row created before its host is a row nothing holds.
+        { dependsOn: [...instances, ...dependsOn] },
+      )
+    }
+
     let previousBatch: any
+    const qualifiedSlots: any[] = []
+    const workflowAttempt = process.env.GITHUB_RUN_ID
+      ? [`${process.env.GITHUB_RUN_ID}:${process.env.GITHUB_RUN_ATTEMPT ?? '1'}`]
+      : []
+    const adminEnvironment = {
+      API_URL: request.apiUrl,
+      ADMIN_API_KEY: $util.secret(adminApiKey),
+      REGION_ID: regionId,
+    }
+    const isStopped = ({ slot }: (typeof assignments)[number]) => stoppedRunnerSlots?.has(slot.resourceName) === true
+    const stopped = assignments.filter(isStopped).map(({ slot }) => ({ name: slot.controlPlaneRunnerName }))
+    const paused = stopped.length ? new command.local.Command(
+      'PauseStoppedRunnerScheduling',
+      {
+        dir: registrationDir(),
+        create: `${OUTBOUND_INSTALLATION_COMMAND} pause`,
+        update: `${OUTBOUND_INSTALLATION_COMMAND} pause`,
+        environment: { ...adminEnvironment, RUNNER_SLOTS: JSON.stringify(stopped) },
+        triggers: [request.apiUrl, ...stopped.map(({ name }) => name), ...workflowAttempt],
+      },
+      { dependsOn: [...dependsOn, ...(registration ? [registration] : [])] },
+    ) : undefined
+    const active = assignments.filter((assignment) => !isStopped(assignment))
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments)) {
+      const hosts = batch.hosts.filter((assignment) => !isStopped(assignment))
+      if (hosts.length === 0) continue
+      const retry = runnerPolicyRetries?.get(batch.resourceName)
+      const names = hosts.map(({ slot }) => ({ name: slot.controlPlaneRunnerName }))
+      const trigger = [
+        request.binary.identity,
+        request.apiUrl,
+        unitEnvScripts.validate,
+        unitEnvScripts.enforce,
+        scripts.validate,
+        scripts.enforce,
+        JSON.stringify(batch.rollout),
+        ...names.map(({ name }) => name),
+      ]
+      const identity = new command.local.Command(`${batch.resourceName}OutboundRolloutId`, {
+        dir: registrationDir(),
+        create: `${OUTBOUND_INSTALLATION_COMMAND} identity`,
+        update: `${OUTBOUND_INSTALLATION_COMMAND} identity`,
+        triggers: trigger,
+      })
+      const fence = new command.local.Command(
+        `${batch.resourceName}FenceOutbound`,
+        {
+          dir: registrationDir(),
+          create: `${OUTBOUND_INSTALLATION_COMMAND} fence`,
+          update: `${OUTBOUND_INSTALLATION_COMMAND} fence`,
+          environment: { ...adminEnvironment, RUNNER_SLOTS: JSON.stringify(names), RUNNER_FENCE: identity.stdout },
+          triggers: [identity.stdout],
+        },
+        {
+          dependsOn: [
+            ...instances,
+            ...dependsOn,
+            ...(registration ? [registration] : []),
+            ...(paused ? [paused] : []),
+            ...(previousBatch ? [previousBatch] : []),
+          ],
+        },
+      )
       previousBatch = new gcp.osconfig.OsPolicyAssignment(
         batch.resourceName,
         {
@@ -665,7 +786,7 @@ udevadm trigger --name-match=kvm || true`,
           instanceFilter: {
             // AND stage and runner within each entry; entries themselves are ORed.
             // Dev and stage may share a project and logical runner names.
-            inclusionLabels: batch.hosts.map(({ slot }) => ({
+            inclusionLabels: hosts.map(({ slot }) => ({
               labels: { [RUNNER_LABEL]: runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': $app.stage },
             })),
           },
@@ -673,6 +794,8 @@ udevadm trigger --name-match=kvm || true`,
             {
               id: 'runner-binary',
               mode: 'ENFORCEMENT',
+              // Changing a policy triggers a fresh agent evaluation of the existing scripts.
+              ...(retry ? { description: `BoxLite installation recheck ${retry}` } : {}),
               resourceGroups: [
                 {
                   resources: [
@@ -714,58 +837,69 @@ udevadm trigger --name-match=kvm || true`,
         },
         {
           // Scoped updates skip the VM resources, so artifact access is also a direct prerequisite.
-          dependsOn: [...instances, ...dependsOn, ...staged, ...(previousBatch ? [previousBatch] : [])],
+          dependsOn: [...instances, ...dependsOn, ...staged, fence, ...(previousBatch ? [previousBatch] : [])],
           customTimeouts: { create: '40m', update: '40m' },
         },
       )
+      const policy = previousBatch
+      const assignment = policy.revisionId.apply((revision: string) =>
+        JSON.stringify({ name: batch.name, revision, project, zone }),
+      )
+      for (const { slot } of hosts) {
+        const instance =
+          instances[assignments.findIndex((entry) => entry.slot.controlPlaneRunnerName === slot.controlPlaneRunnerName)]
+        const payload = $resolve([
+          instance.networkInterfaces.apply((interfaces: { networkIp: string }[]) => interfaces[0]?.networkIp),
+          instance.instanceId,
+          workDiskIds.get(slot.controlPlaneRunnerName),
+        ]).apply(([host, instanceId, diskId]) =>
+          JSON.stringify([
+            {
+              name: slot.controlPlaneRunnerName,
+              instanceName: slot.nameTag,
+              instanceId,
+              host,
+              workDiskIds: [diskId],
+              project,
+              zone,
+            },
+          ]),
+        )
+        qualifiedSlots.push(
+          new command.local.Command(
+            `${slot.resourceName}QualifyOutbound`,
+            {
+              dir: registrationDir(),
+              create: `${OUTBOUND_INSTALLATION_COMMAND} qualify`,
+              update: `${OUTBOUND_INSTALLATION_COMMAND} qualify`,
+              environment: {
+                ...adminEnvironment,
+                RUNNER_TARGET: request.binary.identity,
+                RUNNER_SLOTS: payload,
+                RUNNER_FENCE: fence.stdout,
+                RUNNER_ASSIGNMENT: assignment,
+              },
+              triggers: [assignment, fence.stdout, payload, ...workflowAttempt],
+            },
+            { dependsOn: [policy, fence], customTimeouts: { create: '22m', update: '22m' } },
+          ),
+        )
+      }
     }
 
-    /*
-     * The rows the API will not seed.
-     *
-     * Only when there are any: a single-host fleet is complete the moment the
-     * API is up, and creating a command for it would run a script that has
-     * nothing to do on every deploy. `triggers` is what keeps this from
-     * re-running otherwise — the API's address and the payload are the only two
-     * inputs that change the answer.
-     */
-    const extras = extraRunnersOf(assignments)
-    if (extras.length > 0) {
-      const payload = $resolve(extras.map((extra) => extra.token)).apply((tokens) =>
-        registrationPayload({ runners: extras, tokens: tokens as string[] }),
-      )
-      new command.local.Command(
-        'RegisterExtraRunners',
-        {
-          // A local command runs from the engine's own cwd, so the directory
-          // has to be given. Derived rather than read from `$cli`, which only
-          // SST defines — see `runner-registration.ts`.
-          dir: registrationDir(),
-          create: REGISTER_RUNNERS_COMMAND,
-          update: REGISTER_RUNNERS_COMMAND,
-          environment: {
-            API_URL: request.apiUrl,
-            // Sealed in state rather than handed over plain. `local.Command`
-            // marks nothing on this resource secret, so an admin-scoped
-            // control-plane key would otherwise be readable in the checkpoint
-            // by anyone who can read the stage's state bucket.
-            ADMIN_API_KEY: $util.secret(adminApiKey),
-            REGION_ID: regionId,
-            RUNNERS: payload,
-          },
-          // Every input that changes the answer, and nothing secret: the
-          // payload carries the tokens, so it is named here by the ids of the
-          // resources that mint them rather than by its own value.
-          triggers: [
-            request.apiUrl,
-            extras.map((extra) => extra.slot.controlPlaneRunnerName).join(','),
-          ],
+    new command.local.Command(
+      'VerifyCompleteOutboundReady',
+      {
+        dir: registrationDir(),
+        create: `${OUTBOUND_INSTALLATION_COMMAND} verify`,
+        update: `${OUTBOUND_INSTALLATION_COMMAND} verify`,
+        environment: {
+          ...adminEnvironment,
+          RUNNER_SLOTS: JSON.stringify(active.map(({ slot }) => ({ name: slot.controlPlaneRunnerName }))),
         },
-        // After the hosts exist and after the API answers: the script waits on
-        // /api/health, but a row created before its host is a row nothing holds.
-        { dependsOn: [...instances, ...dependsOn] },
-      )
-    }
-
+        triggers: [...qualifiedSlots.map((slot) => slot.stdout), ...workflowAttempt],
+      },
+      { dependsOn: qualifiedSlots },
+    )
     return { ids: instances.map((instance) => instance.id), ready: instances }
   }

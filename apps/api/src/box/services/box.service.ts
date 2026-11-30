@@ -1372,7 +1372,7 @@ export class BoxService implements OnApplicationBootstrap {
           if (complete.pending || complete.finalization || !complete.committed) {
             throw new ConflictException('Complete outbound operation is still pending')
           }
-          const enrolled = await verifiedCompleteRunner(manager, locked.runnerId)
+          const enrolled = await verifiedCompleteRunner(manager, locked.runnerId, undefined, false, true)
           const completeAdapter = await this.runnerAdapterFactory.create(enrolled.runner)
           if (!(completeAdapter instanceof RunnerAdapterV0)) {
             throw new ForbiddenException('Runner does not support complete outbound rebuild')

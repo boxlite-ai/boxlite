@@ -931,6 +931,11 @@ The [checkpoint design](https://github.com/boxlite-ai/boxlite/issues/2367)
 defines the capture, transfer and recovery contracts; the transfer helper alone
 does not provide target recovery ownership.
 
+For V2 Boxes with complete outbound policy, managed capture and restore use the
+native backend's policy-aware operations. Restore applies the captured policy
+before the Box can start. Cleanup preserves the managed operation identity so
+redelivery can finish cleanup against the same checkpoint.
+
 Checkpoint creation requires an idle, stopped source; running and transitional
 sources are refused without stopping them. The runner rechecks `stopped` while
 holding the source operation lease, so a concurrent start cannot race export.

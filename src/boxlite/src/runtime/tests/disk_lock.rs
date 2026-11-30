@@ -47,7 +47,7 @@ async fn disk_lock_create_provision_stop_shutdown_and_restart_pair_lifetimes() {
             },
             BoxStatus::Stopped,
             None,
-            None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -107,7 +107,7 @@ async fn disk_lock_db_insert_failure_rolls_back_create_and_provision() {
                 BoxOptions::default(),
                 BoxStatus::Stopped,
                 None,
-                None
+                Default::default(),
             )
             .await
             .is_err()
@@ -148,7 +148,7 @@ async fn disk_lock_b2_failed_allocation_preserves_file_and_reserves_id() {
             BoxOptions::default(),
             BoxStatus::Stopped,
             None,
-            None,
+            Default::default(),
         )
         .await
         .expect("provision reused the ID reserved after failed disk allocation");
@@ -619,8 +619,10 @@ async fn disk_lock_clone_recovers_after_staging_failure_and_rejects_ref_write_fa
             .base_disk_mgr
             .store()
             .dependent_boxes(base.id())
-            .unwrap(),
-        vec![source.id().to_string()]
+            .unwrap()
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::from([source.id().to_string()])
     );
     assert!(crate::lock::LockGuard::try_new(disk_locker.as_ref()).is_some());
     assert!(crate::lock::LockGuard::try_new(lifecycle.as_ref()).is_some());

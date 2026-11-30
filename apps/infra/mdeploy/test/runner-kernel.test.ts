@@ -503,11 +503,18 @@ for (const enabled of [true, false]) {
       },
     }
     const policy = renderPolicyScripts(target)
+    mkdirSync(join(f.root, 'proc/1234'), { recursive: true })
+    writeFileSync(join(f.root, 'proc/1234/exe'), '')
+    mkdirSync(join(f.root, 'etc'), { recursive: true })
+    writeFileSync(join(f.root, 'etc/runner-installation.sha256'), createHash('sha256').update('').digest('hex'))
     assert.equal(f.run(policy.validate).status, 101, 'same binary must not hide a missing kernel')
     const result = f.run(renderUpgradePayload(target))
     assert.equal(result.status, 0, result.stderr)
     assert.deepEqual(readFileSync(f.path), f.payload)
     assert.equal(f.run(policy.validate).status, 100)
+    writeFileSync(join(f.root, 'proc/1234/exe'), 'different executable with the same reported version')
+    assert.equal(f.run(policy.validate).status, 101)
+    writeFileSync(join(f.root, 'proc/1234/exe'), '')
     rmSync(f.path)
     const enforced = f.run(policy.enforce)
     assert.equal(enforced.status, 100, enforced.stderr)

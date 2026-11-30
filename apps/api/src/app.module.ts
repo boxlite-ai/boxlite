@@ -15,6 +15,7 @@ import { RegistryModule } from './registry/registry.module'
 import { AuthModule } from './auth/auth.module'
 import { ServeStaticModule } from '@nestjs/serve-static'
 import { join } from 'path'
+import { existsSync } from 'node:fs'
 import { setDashboardStaticHeaders } from './serve-static-cache'
 import { ApiKeyModule } from './api-key/api-key.module'
 import { seconds, ThrottlerModule } from '@nestjs/throttler'
@@ -47,6 +48,7 @@ import { ClickHouseModule } from './clickhouse/clickhouse.module'
 import { BoxliteRestModule } from './boxlite-rest/boxlite-rest.module'
 import { McpModule } from './mcp/mcp.module'
 import { MigrationDataSource } from './migrations/migration-data-source'
+import { bundledStartupMigrations } from './migrations/bundled-migrations'
 
 @Module({
   imports: [
@@ -85,7 +87,14 @@ import { MigrationDataSource } from './migrations/migration-data-source'
           database: configService.getOrThrow('database.database'),
           autoLoadEntities: true,
           installExtensions: false,
-          migrations: [join(__dirname, 'migrations/**/*-migration.{ts,js}')],
+          migrations: configService.getOrThrow('production')
+            ? existsSync(join(__dirname, 'migration-phases.json'))
+              ? bundledStartupMigrations()
+              : [
+                  join(__dirname, 'migrations/*-migration.{ts,js}'),
+                  join(__dirname, 'migrations/pre-deploy/*-migration.{ts,js}'),
+                ]
+            : [join(__dirname, 'migrations/**/*-migration.{ts,js}')],
           migrationsTransactionMode: 'each',
           migrationsRun: configService.get('runMigrations') || !configService.getOrThrow('production'),
           namingStrategy: new CustomNamingStrategy(),

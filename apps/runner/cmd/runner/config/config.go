@@ -5,6 +5,9 @@
 package config
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"strings"
@@ -127,6 +130,11 @@ func GetConfig() (*Config, error) {
 	}
 
 	defaultRegistryProxyLogin(config)
+	if config.CompleteOutboundLeaseToken == "" && os.Getenv("BOXLITE_CLOUD_STAGE") != "" {
+		mac := hmac.New(sha256.New, []byte(config.ApiToken))
+		_, _ = mac.Write([]byte("boxlite:complete-outbound-lease:v1"))
+		config.CompleteOutboundLeaseToken = hex.EncodeToString(mac.Sum(nil))
+	}
 
 	if config.ApiPort == 0 {
 		config.ApiPort = DEFAULT_API_PORT

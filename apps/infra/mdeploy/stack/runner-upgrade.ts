@@ -36,7 +36,12 @@ import { CLOUD_RUNNER_KERNEL, kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment, RUNNER_ENV_BEGIN, RUNNER_ENV_END } from './runner-environment.ts'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { artifactFetchCommand, verifyAgainstManifest } from './runner-binary.ts'
+import {
+  artifactFetchCommand,
+  runnerArtifactProof,
+  verifyAgainstManifest,
+  writeRunnerArtifactProof,
+} from './runner-binary.ts'
 import { runnerDataDiskNameFor, type RunnerBinary, type RunnerSlot } from './runners.ts'
 
 /** Stable X.Y.Z, optionally carrying the commit a build was produced from. */
@@ -365,7 +370,9 @@ const assertDataDiskIdentity = ({ project, zone, hosts }: RunnerDataDiskIdentity
   const seen = new Set<string>()
   for (const host of hosts) {
     if (!GCE_NAME.test(host)) {
-      throw new RunnerUpgradeError(`a runner host reaches a case pattern a root shell runs; got ${JSON.stringify(host)}`)
+      throw new RunnerUpgradeError(
+        `a runner host reaches a case pattern a root shell runs; got ${JSON.stringify(host)}`,
+      )
     }
     if (seen.has(host)) {
       throw new RunnerUpgradeError(`${host} names two hosts of the fleet; a case cannot tell them apart`)
@@ -390,6 +397,18 @@ probe_identity() {
   curl -fsS --max-time 3 "$HEALTH" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p'
 }
 
+`
+
+const verifyRunnerArtifactProof = `runner_artifact_matches() {
+  [ -f ${runnerArtifactProof} ] || return 1
+  local pid expected live installed
+  pid=$(systemctl show -p MainPID --value boxlite-runner) || return 1
+  [ "$pid" -gt 0 ] || return 1
+  expected=$(cat ${runnerArtifactProof}) || return 1
+  live=$(sha256sum -- "/proc/$pid/exe" | cut -d ' ' -f 1) || return 1
+  installed=$(sha256sum -- /usr/local/bin/boxlite-runner | cut -d ' ' -f 1) || return 1
+  [ "$live" = "$expected" ] && [ "$installed" = "$expected" ]
+}
 `
 
 /**
@@ -421,7 +440,7 @@ fi
 `
 
 /** Steps 3 to 5, in the shell's own grading: fall off the end, or exit 1. */
-const swapSequence = (target: UpgradeTarget, refused = 'exit 0'): string => {
+const swapSequence = (target: UpgradeTarget, refused = 'exit 0', recordArtifact = false): string => {
   const region = target.region ?? null
   const fetch = (url: string, destination: string) =>
     artifactFetchCommand({ artifact: target.binary, url, destination, region })
@@ -440,7 +459,7 @@ if [ -x /usr/local/bin/boxlite-runner ]; then
   cp -a /usr/local/bin/boxlite-runner /usr/local/bin/boxlite-runner.bak
   HAD_PREVIOUS=true
 fi
-systemctl stop boxlite-runner || true
+${recordArtifact ? `rm -f -- ${runnerArtifactProof}\n` : ''}systemctl stop boxlite-runner || true
 
 wait_for_target() {
   for _ in $(seq 1 30); do
@@ -455,6 +474,7 @@ if install -m 0755 "$WORK/boxlite-runner" /usr/local/bin/boxlite-runner \\
   && systemctl start boxlite-runner \\
   && systemctl is-active --quiet boxlite-runner \\
   && wait_for_target; then
+${recordArtifact ? writeRunnerArtifactProof('$WORK/boxlite-runner') : ''}
   if [ "$HAD_PREVIOUS" = true ]; then rm -f /usr/local/bin/boxlite-runner.bak; fi
   echo "systemd unit: active"
   echo "new identity: $(probe_identity)"
@@ -470,11 +490,11 @@ fi
 `
 }
 
-export const renderUpgradePayload = (target: UpgradeTarget): string => {
+export const renderUpgradePayload = (target: UpgradeTarget, recordArtifact = false): string => {
   assertUpgradeTarget(target)
   return `set -euo pipefail
 (
-${preamble(target)}${guards('exit 0')}${swapSequence(target)}
+${preamble(target)}${recordArtifact ? verifyRunnerArtifactProof : ''}${guards('exit 0', recordArtifact ? ' && runner_artifact_matches' : '')}${swapSequence(target, 'exit 0', recordArtifact)}
 )
 ${kernelDeployment(target.kernel, target.port).enforce}`
 }
@@ -503,7 +523,7 @@ const SHEBANG = '#!/bin/bash\n'
 export const renderPolicyScripts = (target: UpgradeTarget): UpgradePolicyScripts => {
   assertUpgradeTarget(target)
   return {
-    validate: `${SHEBANG}${preamble(target)}${kernelDeployment(target.kernel, target.port).setup}${guards('exit 100', ' && runner_kernel_matches')}echo "runner binary or kernel needs updating"
+    validate: `${SHEBANG}${preamble(target)}${verifyRunnerArtifactProof}${kernelDeployment(target.kernel, target.port).setup}${guards('exit 100', ' && runner_kernel_matches && runner_artifact_matches')}echo "runner binary or kernel needs updating"
 exit 101
 `,
     /*
@@ -517,7 +537,7 @@ exit 101
      */
     enforce: `${SHEBANG}set -u
 bash <<'BOXLITE_RUNNER_UPGRADE'
-${renderUpgradePayload(target)}
+${renderUpgradePayload(target, true)}
 BOXLITE_RUNNER_UPGRADE
 status=$?
 if [ "$status" -eq 0 ]; then exit 100; fi

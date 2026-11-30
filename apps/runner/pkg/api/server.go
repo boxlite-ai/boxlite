@@ -148,6 +148,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 
 	// BoxLite REST API — exec, files, metrics
 	boxliteApi := protected.Group("/v1/boxes")
+	protected.GET("/v1/runner/complete-outbound/readiness", controllers.HostedOutboundReadiness)
 	{
 		boxliteApi.POST("/:boxId/exec", controllers.BoxliteExec)
 		boxliteApi.GET("/:boxId/executions", controllers.BoxliteListExecutions)

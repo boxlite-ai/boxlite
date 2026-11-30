@@ -1,6 +1,7 @@
 use crate::db::{BoxStore, Database};
 use crate::experimental::ExperimentalFeatures;
 use crate::images::{ImageDiskManager, ImageManager};
+use crate::litebox::box_impl::outbound::CompleteOutboundControl;
 use crate::litebox::box_impl::{BoxEvent, BoxRun};
 use crate::litebox::config::BoxConfig;
 use crate::litebox::{BoxManager, LiteBox, LocalSnapshotBackend, SharedBoxImpl};
@@ -26,6 +27,12 @@ use tokio_util::sync::CancellationToken;
 enum OutboundCreate {
     Policy(CompleteOutboundPolicy),
     Prepared(PreparedOutboundCreate),
+}
+
+#[derive(Default)]
+pub(crate) struct ProvisionedResources {
+    pub(crate) outbound: Option<CompleteOutboundControl>,
+    pub(crate) clone_dependency: Option<CloneDependency>,
 }
 
 fn litebox_from_impl(box_impl: SharedBoxImpl) -> LiteBox {
@@ -590,11 +597,9 @@ impl RuntimeImpl {
         }
 
         // Persist Configured state only after both lock namespaces are allocated.
-        let outbound = snapshot.cloned().map(|committed| {
-            crate::litebox::box_impl::outbound::CompleteOutboundControl {
-                committed,
-                pending: None,
-            }
+        let outbound = snapshot.cloned().map(|committed| CompleteOutboundControl {
+            committed,
+            pending: None,
         });
         if let Err(e) = self
             .persist_box_with_locks(
@@ -1493,7 +1498,7 @@ impl RuntimeImpl {
         options: BoxOptions,
         initial_status: BoxStatus,
         resolved_image: Option<crate::images::ResolvedImage>,
-        clone_dependency: Option<CloneDependency>,
+        resources: ProvisionedResources,
     ) -> BoxliteResult<LiteBox> {
         use crate::litebox::config::ContainerRuntimeConfig;
 
@@ -1533,8 +1538,8 @@ impl RuntimeImpl {
                 &mut config,
                 &mut state,
                 crate::volumes::VolumeReferenceMode::CanonicalId,
-                clone_dependency,
-                None,
+                resources.clone_dependency,
+                resources.outbound,
             )
             .await
         {

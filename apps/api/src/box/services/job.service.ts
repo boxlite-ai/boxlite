@@ -10,6 +10,7 @@ import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, LessThan, In, Not, EntityManager } from 'typeorm'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
+import { LEASE_BOUND_JOB_TYPES, PROTECTED_CHECKPOINT_JOB_TYPES } from '../enums/job-type.enum'
 import { ResourceTypeForJobType } from '../dto/job-type-map.dto'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
@@ -69,14 +70,19 @@ export class JobService {
         traceContext,
       })
 
-      await repo.insert(job)
+      if (PROTECTED_CHECKPOINT_JOB_TYPES.includes(type)) {
+        // Claims order by this timestamp, so insertion and retry use the same database clock.
+        await repo.insert({ ...job, updatedAt: () => 'clock_timestamp()' })
+      } else {
+        await repo.insert(job)
+      }
 
       // Log with context-specific info
       const contextInfo = resourceId ? `${resourceType} ${resourceId}` : 'N/A'
 
       this.logger.debug(`Created job ${job.id} of type ${type} for ${contextInfo} on runner ${runnerId}`)
 
-      if (!manager && type !== JobType.CREATE_COMPLETE_OUTBOUND_BOX) await this.notifyRunner(runnerId, job.id)
+      if (!manager && !LEASE_BOUND_JOB_TYPES.includes(type)) await this.notifyRunner(runnerId, job.id)
 
       return job
     } catch (error) {
@@ -251,7 +257,7 @@ export class JobService {
       if (!job) {
         throw new NotFoundException(`Job with ID ${jobId} not found`)
       }
-      if (job.type === JobType.CREATE_COMPLETE_OUTBOUND_BOX) {
+      if (LEASE_BOUND_JOB_TYPES.includes(job.type)) {
         throw new ConflictException('Complete outbound jobs require a bound receipt')
       }
 
@@ -303,7 +309,7 @@ export class JobService {
       where: {
         runnerId,
         status: JobStatus.PENDING,
-        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+        type: Not(In(LEASE_BOUND_JOB_TYPES)),
       },
       order: {
         createdAt: 'ASC',
@@ -313,7 +319,7 @@ export class JobService {
   }
 
   async findJobsForRunner(runnerId: string, status?: JobStatus, page = 1, limit = 100): Promise<PaginatedList<JobDto>> {
-    const whereCondition = { runnerId, type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX), ...(status ? { status } : {}) }
+    const whereCondition = { runnerId, type: Not(In(LEASE_BOUND_JOB_TYPES)), ...(status ? { status } : {}) }
 
     const [jobs, total] = await this.jobRepository.findAndCount({
       where: whereCondition,
@@ -418,7 +424,7 @@ export class JobService {
       const staleJobs = await this.jobRepository.find({
         where: {
           status: JobStatus.IN_PROGRESS,
-          type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+          type: Not(In(LEASE_BOUND_JOB_TYPES)),
           updatedAt: LessThan(threshold),
         },
         take: 500,
@@ -462,7 +468,7 @@ export class JobService {
       where: {
         runnerId,
         status: JobStatus.PENDING,
-        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+        type: Not(In(LEASE_BOUND_JOB_TYPES)),
       },
       order: {
         createdAt: 'ASC',
@@ -482,7 +488,7 @@ export class JobService {
       {
         id: In(jobs.map((job) => job.id)),
         status: JobStatus.PENDING,
-        type: Not(JobType.CREATE_COMPLETE_OUTBOUND_BOX),
+        type: Not(In(LEASE_BOUND_JOB_TYPES)),
       },
       {
         status: JobStatus.IN_PROGRESS,

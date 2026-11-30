@@ -16,6 +16,7 @@ const cloudDNSLookupTimeout = 4 * time.Second
 // resolvers. No lookup goes through the operating system's resolver.
 type cloudDNSResolver struct {
 	endpoints []netip.AddrPort
+	guard     platformGuard
 }
 
 func (r *cloudDNSResolver) ResolveDNS(ctx context.Context, question dns.Question) ([]dns.RR, int) {
@@ -91,9 +92,9 @@ func (r *cloudDNSResolver) query(ctx context.Context, question dns.Question) (*d
 			return nil, err
 		}
 		attempt, stop := context.WithDeadline(ctx, candidateDeadline(time.Now(), deadline, len(r.endpoints)-i))
-		response, err := exchangeCloudDNS(attempt, request, endpoint, "udp4")
+		response, err := r.exchange(attempt, request, endpoint, "udp4")
 		if err == nil && response.Truncated {
-			response, err = exchangeCloudDNS(attempt, request, endpoint, "tcp4")
+			response, err = r.exchange(attempt, request, endpoint, "tcp4")
 		}
 		stop()
 		if ctx.Err() != nil {
@@ -109,6 +110,26 @@ func (r *cloudDNSResolver) query(ctx context.Context, question dns.Question) (*d
 		lastErr = fmt.Errorf("unusable Cloud DNS response")
 	}
 	return nil, fmt.Errorf("Cloud DNS resolvers exhausted: %w", lastErr)
+}
+
+func (r *cloudDNSResolver) exchange(ctx context.Context, request *dns.Msg, endpoint netip.AddrPort, network string) (*dns.Msg, error) {
+	if !r.guard.cloud {
+		return exchangeCloudDNS(ctx, request, endpoint, network)
+	}
+	verify := func(ctx context.Context) error {
+		return r.guard.checkLiveScope(ctx, endpoint, true)
+	}
+	if err := withCloudScope(ctx, verify, nil); err != nil {
+		return nil, err
+	}
+	response, err := exchangeCloudDNS(ctx, request, endpoint, network)
+	if err != nil {
+		return nil, err
+	}
+	if err := withCloudScope(ctx, verify, nil); err != nil {
+		return nil, err
+	}
+	return response, nil
 }
 
 func exchangeCloudDNS(ctx context.Context, request *dns.Msg, endpoint netip.AddrPort, network string) (*dns.Msg, error) {

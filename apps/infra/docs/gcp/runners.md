@@ -158,6 +158,38 @@ Without an IPv6 declaration or a matching live route, the Runner can still
 prepare IPv4 policies. A saved dual-stack Box requires its original Guest link
 and matching host route when it starts or is adopted.
 
+### Qualify managed checkpoint capture and restore
+
+Enable checkpoint storage for v2 Runners. Each qualified Runner lease carries
+its GCP project, zone, numeric instance ID and work-disk IDs in
+`protected_checkpoint_identity`.
+
+For a Box created with a complete outbound policy, the Runner can retain its
+creation journal for retries after the Box is ready. An authorized managed
+checkpoint can capture that Box once it is stopped and the Runtime confirms
+the requested snapshot matches its committed policy.
+
+Drain affected Runners before rollback. Their existing claims can settle
+under the original lease, while pending jobs wait for an eligible owner.
+
+For a permanently unavailable Runner, record completed instance and disk
+deletions in `protected_checkpoint_retirement`. Retirement and lease revocation
+are ordered with checkpoint work, and the API rechecks lease expiry before
+publishing a receipt. The API matches each deletion to the enrollment and
+verifies object removal for failed captures and uploads.
+
+The API performs object deletion outside the claim transaction and rechecks
+the retired writer and archive identity before clearing the hold.
+
+The API rotates eligible checkpoint work between Runner attempts. Failed cleanup
+continues to hold the affected artifact until disposal is confirmed.
+
+Storage attempts have up to 30 minutes for copy work and one minute for
+cleanup. Started native work holds its operation lock through completion.
+
+Record versions and live results from the isolated GCP pool before rollout.
+See the [acceptance matrix](../../../e2e/network-coverage.md#gcp-complete-outbound-acceptance).
+
 ## Verify and recover
 
 Inspect both assignments (only the first for a single-runner stage), including the binary policy and its
@@ -175,6 +207,21 @@ If convergence fails, inspect the host's OS Config result and service logs befor
 After a deployment timeout, check the assignment's current rollout state and reports: the cloud
 operation may complete after Pulumi stops waiting, while the dependent fleet update remains pending.
 A compliant policy alone does not prove box creation or tunnel health.
+
+A GitHub Actions Apply retry reads reports for the current assignment revisions.
+Batches with missing, stale or noncompliant reports receive a fresh OS Config
+rollout. A permission error stops qualification and identifies the required
+report-read permission.
+
+Preview and Apply check the power state of existing Pulumi-managed Runner slots.
+A `TERMINATED` slot and its disks remain managed even if `RUNNERS` is smaller.
+
+Apply disables scheduling on stopped slots and deploys and verifies the release on the remaining slots.
+Apply stops before changing the stack if `RUNNERS` would omit a slot whose power state is not confirmed stopped.
+The primary Runner must be running to serve as the release canary.
+
+To return a stopped slot to service, include it in `RUNNERS`, start it and run Apply.
+Confirm it has qualified for the deployed version before re-enabling scheduling.
 
 Source: [GCP runner provider](../../mdeploy/stack/providers/gcp/runners.ts),
 [operator updater](../../mdeploy/src/runner-update.ts).

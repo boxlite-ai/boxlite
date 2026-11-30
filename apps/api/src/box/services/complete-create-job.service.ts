@@ -270,7 +270,12 @@ export class CompleteCreateJobService implements OnApplicationBootstrap {
       WHERE runner.id = $1 AND runner."apiVersion" = '2'
         AND enrollment.runner_key_sha256 = encode(sha256(convert_to(runner."apiKey", 'UTF8')), 'hex')
         ${allowExpired ? '' : 'AND enrollment.expires_at > clock_timestamp()'}
-        ${forClaim ? "AND runner.state = 'ready' AND NOT runner.unschedulable AND NOT runner.draining" : ''}
+        ${
+          forClaim
+            ? `AND runner.state = 'ready' AND NOT runner.unschedulable AND NOT runner.draining
+          AND runner."completeOutboundFence" IS NULL`
+            : ''
+        }
         ${worker ? 'AND enrollment.token_sha256 = $2 AND runner."apiKey" = $3' : ''}
       FOR SHARE OF enrollment`,
       [runnerId, ...(worker ? [worker.tokenHash, worker.apiKey] : [])],

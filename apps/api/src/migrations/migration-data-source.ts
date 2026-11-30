@@ -3,7 +3,13 @@
 
 import { setTimeout } from 'node:timers/promises'
 import type { Client, QueryResultRow } from 'pg'
-import { CannotExecuteNotConnectedError, DataSource, MigrationExecutor, QueryRunner } from 'typeorm'
+import {
+  CannotExecuteNotConnectedError,
+  DataSource,
+  MigrationExecutor,
+  type Migration,
+  type QueryRunner,
+} from 'typeorm'
 
 const LOCK_NAME = 'boxlite:typeorm:migrations'
 const LOCK_POLL_MS = 250
@@ -11,6 +17,7 @@ const LOCK_WAIT_MS = 5 * 60_000
 const LOCK_QUERY_MS = 5_000
 
 type MigrationOptions = Parameters<DataSource['runMigrations']>[0]
+type MigrationGuard = (runner: QueryRunner, journal: Migration[]) => Promise<void>
 type MigrationSession = Pick<Client, 'query' | 'end'>
 
 function lockQueryBudget(deadline: number) {
@@ -65,9 +72,10 @@ async function discardMigrationSession(session: MigrationSession, error: unknown
 }
 
 export class MigrationDataSource extends DataSource {
-  override runMigrations(options?: MigrationOptions) {
+  override runMigrations(options?: NonNullable<MigrationOptions> & { guard?: MigrationGuard }) {
     return this.withMigrationLock(async (executor, runner) => {
       await this.assertCompleteOutboundSchema(executor, runner)
+      if (options?.guard) await options.guard(runner, await executor.getExecutedMigrations())
       executor.transaction = options?.transaction ?? this.options.migrationsTransactionMode ?? 'all'
       executor.fake = options?.fake ?? false
       return executor.executePendingMigrations()
@@ -86,6 +94,10 @@ export class MigrationDataSource extends DataSource {
   override showMigrations() {
     // TypeORM creates the migrations table if the journal is absent.
     return this.withMigrationLock((executor) => executor.showMigrations())
+  }
+
+  readMigrationJournal() {
+    return this.withMigrationLock((executor) => executor.getExecutedMigrations())
   }
 
   private async assertCompleteOutboundSchema(executor: MigrationExecutor, runner: QueryRunner): Promise<void> {

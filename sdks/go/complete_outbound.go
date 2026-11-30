@@ -189,6 +189,23 @@ func (r *Runtime) PrepareOutboundCreate(ctx context.Context, revision string, po
 	return result, err
 }
 
+// HostedOutboundArtifact verifies and identifies the local managed Runner's selected shim.
+func HostedOutboundArtifact() (string, error) {
+	var result string
+	var value *C.char
+	var failure C.CBoxliteError
+	code := C.boxlite_runtime_hosted_outbound_artifact(&value, &failure)
+	defer C.boxlite_free_string(value)
+	if code != C.Ok {
+		return result, freeError(&failure)
+	}
+	if value == nil {
+		return result, &Error{Code: ErrNetwork, Message: "hosted artifact response is missing"}
+	}
+	err := json.Unmarshal([]byte(C.GoString(value)), &result)
+	return result, err
+}
+
 func (n *Network) CompleteOutboundSnapshot(ctx context.Context) (CompleteOutboundSnapshot, error) {
 	var result CompleteOutboundSnapshot
 	err := n.readNetworkJSON(ctx, &result, func(handle *C.CBoxNetworkHandle, value **C.char, failure *C.CBoxliteError) C.enum_BoxliteErrorCode {

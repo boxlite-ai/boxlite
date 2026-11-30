@@ -348,7 +348,7 @@
     "includedScripts": []
   },
   "lint-staged": {
-    "apps/api/src/migrations/**/*-migration.ts": [
+    "apps/api/src/migrations/**/{*-migration,[0-9]*}.ts": [
       "bash apps/api/scripts/validate-migration-paths.sh"
     ],
     "!(libs/*api-client*/**/*)*.{ts,tsx,astro}": [

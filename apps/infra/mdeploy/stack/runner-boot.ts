@@ -37,7 +37,12 @@
  * the wrapper fetches it like any other secret.
  */
 
-import { artifactFetchCommand, verifyAgainstManifest, type RunnerArtifact } from './runner-binary.ts'
+import {
+  artifactFetchCommand,
+  verifyAgainstManifest,
+  writeRunnerArtifactProof,
+  type RunnerArtifact,
+} from './runner-binary.ts'
 import { kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment } from './runner-environment.ts'
 
@@ -149,7 +154,7 @@ export const renderRunnerBoot = (input: BootInput): string => {
     manifest: '/tmp/boxlite-runner.sha256',
   })
   const execStart = platform.startWrapper ? platform.startWrapper.path : '/usr/local/bin/boxlite-runner'
-  const unitEnvironment = {
+  const unitEnvironment: Record<string, string> = {
     BOXLITE_API_URL: runnerApiUrl(input.apiUrl),
     API_VERSION: '2',
     API_PORT: String(input.port),
@@ -240,6 +245,7 @@ mkdir -p ${RUNNER_HOME}
 systemctl daemon-reload
 systemctl enable boxlite-runner
 systemctl start boxlite-runner
+${unitEnvironment.BOXLITE_CLOUD_STAGE ? writeRunnerArtifactProof('/usr/local/bin/boxlite-runner') : ''}
 
 echo "Runner setup complete"
 `

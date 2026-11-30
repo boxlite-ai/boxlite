@@ -420,6 +420,18 @@ impl BoxliteRuntime {
             .await
     }
 
+    /// Verify the local Cloud scope and identify the selected packaged outbound shim.
+    #[doc(hidden)]
+    pub fn hosted_outbound_artifact() -> BoxliteResult<String> {
+        #[cfg(feature = "embedded-runtime")]
+        if crate::net::gvproxy::CloudScope::from_host()?.is_some() {
+            return super::embedded::EmbeddedRuntime::hosted_shim_digest();
+        }
+        Err(BoxliteError::Unsupported(
+            "hosted outbound artifact verification requires a managed Runner".into(),
+        ))
+    }
+
     /// Install an exact prepared snapshot or adopt the named Box with that identity.
     #[doc(hidden)]
     pub async fn get_or_create_with_prepared_outbound(

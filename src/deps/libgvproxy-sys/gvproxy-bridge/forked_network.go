@@ -77,7 +77,7 @@ func newGvproxyNetwork(ctx context.Context, config *types.Configuration, startup
 			startup.guard.scope = startup.CloudScope
 			startup.guard.uplink = uplink
 		}
-		resolver := &cloudDNSResolver{endpoints: startup.cloudResolvers}
+		resolver := &cloudDNSResolver{endpoints: startup.cloudResolvers, guard: startup.guard}
 		resolve = resolver.lookupHost
 		resolveFamily = resolver.lookupFamily
 		vn, err = virtualnetwork.NewWithDNSResolver(ctx, config, resolver)

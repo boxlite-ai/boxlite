@@ -3,6 +3,7 @@
 //! Handles `.boxlite` archive files: zstd-compressed tarballs containing
 //! disk images and a JSON manifest.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 
@@ -43,8 +44,11 @@ pub(crate) const MANAGED_MOUNTS_ARCHIVE_VERSION: u32 = 7;
 /// Reserved archive version for full checkpoints that include VM memory.
 pub(crate) const MEMORY_CHECKPOINT_ARCHIVE_VERSION: u32 = 8;
 
+/// Complete outbound policy is mandatory for readers of this format.
+pub(crate) const OUTBOUND_POLICY_ARCHIVE_VERSION: u32 = 9;
+
 /// Maximum archive version this build can import.
-pub(crate) const MAX_SUPPORTED_VERSION: u32 = MANAGED_MOUNTS_ARCHIVE_VERSION;
+pub(crate) const MAX_SUPPORTED_VERSION: u32 = OUTBOUND_POLICY_ARCHIVE_VERSION;
 
 /// Pick the archive format an exported box needs.
 ///
@@ -81,6 +85,112 @@ pub struct MemoryCheckpointMetadata {
     pub memory_size_bytes: u64,
 }
 
+/// Outbound state that can be transferred independently of a Box identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PortableOutboundPolicy {
+    pub(crate) policy: crate::net::EffectiveOutboundPolicy,
+    pub(crate) admission: crate::net::OutboundAdmission,
+}
+
+/// Expected committed identity supplied by the checkpoint coordinator.
+#[doc(hidden)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedCheckpointExport {
+    pub snapshot: crate::net::CompleteOutboundSnapshot,
+    pub pinned_image: String,
+}
+
+/// Expected destination identity supplied by the checkpoint coordinator.
+#[doc(hidden)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedCheckpointImport {
+    pub snapshot: crate::net::CompleteOutboundSnapshot,
+    pub pinned_image: String,
+    pub platform_env: BTreeMap<String, String>,
+}
+
+pub(crate) fn checkpoint_image_pin(image: &str) -> BoxliteResult<oci_client::Reference> {
+    let reference: oci_client::Reference = image
+        .parse()
+        .map_err(|_| BoxliteError::InvalidArgument("invalid checkpoint image reference".into()))?;
+    if !reference.digest().is_some_and(|digest| {
+        digest.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }) {
+        return Err(BoxliteError::InvalidArgument(
+            "checkpoint requires a SHA-256 pinned image".into(),
+        ));
+    }
+    Ok(reference)
+}
+
+#[derive(Serialize)]
+pub(crate) struct ArchiveManifestWithPolicy<'a> {
+    #[serde(flatten)]
+    pub(crate) manifest: &'a ArchiveManifest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) outbound_policy: Option<&'a PortableOutboundPolicy>,
+}
+
+impl From<crate::net::CompleteOutboundSnapshot> for PortableOutboundPolicy {
+    fn from(snapshot: crate::net::CompleteOutboundSnapshot) -> Self {
+        Self {
+            policy: snapshot.policy,
+            admission: snapshot.admission,
+        }
+    }
+}
+
+impl PortableOutboundPolicy {
+    pub(crate) async fn prepare_local(
+        &self,
+    ) -> BoxliteResult<crate::net::CompleteOutboundSnapshot> {
+        use crate::net::{
+            CompleteOutboundSnapshot, Ipv6LinkPlan, OutboundAdmission, OutboundRevision,
+        };
+
+        if crate::net::gvproxy::CloudScope::from_host()?.is_some() {
+            return Err(BoxliteError::Unsupported(
+                "complete outbound policy copies on Cloud require managed checkpoint admission"
+                    .into(),
+            ));
+        }
+        let ipv6 = if self.admission == OutboundAdmission::ExtendedDualStack {
+            if std::env::var_os("BOXLITE_GUEST_DUAL_STACK").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+            {
+                return Err(BoxliteError::Unsupported(
+                    "this copy requires Guest IPv6 on the destination".into(),
+                ));
+            }
+            Some(Ipv6LinkPlan::local())
+        } else {
+            None
+        };
+        let snapshot = CompleteOutboundSnapshot {
+            policy: self.policy.clone(),
+            revision: OutboundRevision::fresh(),
+            admission: self.admission,
+            ipv6,
+        };
+        snapshot.validate_installed()?;
+        let requirements = snapshot.requirements();
+        if requirements != Default::default() {
+            crate::vmm::controller::probe_outbound_capabilities()
+                .await?
+                .require(requirements)?;
+        }
+        Ok(snapshot)
+    }
+}
+
 /// Archive manifest stored as `manifest.json` inside exported archives.
 ///
 /// v1: plain tar, no checksums
@@ -91,6 +201,7 @@ pub struct MemoryCheckpointMetadata {
 /// v6: fractional `box_options.cpus` requires host CPU bandwidth enforcement
 /// v7: managed/typed mounts require local volume-capable resolution
 /// v8: reserved for full memory checkpoints (not importable yet)
+/// v9: installs a mandatory complete outbound policy with a new Box
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ArchiveManifest {
     /// Archive format version.
@@ -187,7 +298,15 @@ pub(crate) fn extract_archive_with_manifest(
     dest_dir: &Path,
     validate_manifest: impl FnMut(&Path) -> BoxliteResult<()>,
 ) -> BoxliteResult<()> {
-    use std::io::Read;
+    unpack_file_members(
+        open_archive_reader(archive_path)?,
+        dest_dir,
+        validate_manifest,
+    )
+}
+
+pub(crate) fn open_archive_reader(archive_path: &Path) -> BoxliteResult<Box<dyn std::io::Read>> {
+    use std::io::{Read, Seek};
 
     let mut file = std::fs::File::open(archive_path).map_err(|e| {
         BoxliteError::Storage(format!(
@@ -205,23 +324,14 @@ pub(crate) fn extract_archive_with_manifest(
             e
         ))
     })?;
-    drop(file);
-
-    // Re-open for extraction (tar/zstd need the file from the beginning).
-    let file = std::fs::File::open(archive_path).map_err(|e| {
-        BoxliteError::Storage(format!(
-            "Failed to reopen archive {}: {}",
-            archive_path.display(),
-            e
-        ))
-    })?;
+    file.rewind()?;
 
     if magic == ZSTD_MAGIC {
         let decoder = zstd::Decoder::new(file)
             .map_err(|e| BoxliteError::Storage(format!("Failed to create zstd decoder: {}", e)))?;
-        unpack_file_members(decoder, dest_dir, validate_manifest)
+        Ok(Box::new(decoder))
     } else {
-        unpack_file_members(file, dest_dir, validate_manifest)
+        Ok(Box::new(file))
     }
 }
 
@@ -236,11 +346,17 @@ pub(crate) fn extract_archive_with_manifest(
 /// The OCI layer extractor pairs the same two types for the same reason — see
 /// the `EntryType::Regular | EntryType::GNUSparse` arm in
 /// `images/archive/extractor.rs`.
-fn carries_file_contents(entry_type: tar::EntryType) -> bool {
+pub(crate) fn carries_file_contents(entry_type: tar::EntryType) -> bool {
     matches!(
         entry_type,
         tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse
     )
+}
+
+pub(crate) fn is_archive_manifest(path: &Path) -> bool {
+    path.components()
+        .filter(|component| *component != std::path::Component::CurDir)
+        .eq(Path::new(MANIFEST_FILENAME).components())
 }
 
 /// Unpack an archive, accepting only members that carry their own contents.
@@ -269,6 +385,7 @@ fn unpack_file_members<R: std::io::Read>(
         .entries()
         .map_err(|e| BoxliteError::Storage(format!("Failed to read archive: {}", e)))?;
 
+    let mut manifest_seen = false;
     for entry in entries {
         let mut entry = entry
             .map_err(|e| BoxliteError::Storage(format!("Failed to read archive member: {}", e)))?;
@@ -297,6 +414,11 @@ fn unpack_file_members<R: std::io::Read>(
                 .filter(|part| matches!(part, Component::Normal(_)))
                 .eq(Path::new(MANIFEST_FILENAME).components())
         {
+            if std::mem::replace(&mut manifest_seen, true) || entry.size() > 1024 * 1024 {
+                return Err(BoxliteError::Storage(
+                    "Expected one manifest of at most 1 MiB".into(),
+                ));
+            }
             validate_manifest(&dest_dir.join(MANIFEST_FILENAME))?;
         }
     }
