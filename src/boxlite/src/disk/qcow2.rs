@@ -480,9 +480,27 @@ impl Qcow2Helper {
     fn open_flatten_chain(path: &Path) -> BoxliteResult<Vec<FlattenLayer>> {
         let mut chain = Vec::new();
         let mut current_path = path.to_path_buf();
+        let mut expected_cluster_bits: Option<(PathBuf, u32)> = None;
 
         loop {
             let (layer, backing) = FlattenLayer::open(&current_path)?;
+            if let FlattenLayer::Qcow2 { cluster_bits, .. } = &layer {
+                match &expected_cluster_bits {
+                    None => {
+                        expected_cluster_bits = Some((current_path.clone(), *cluster_bits));
+                    }
+                    Some((top_path, top_bits)) if *cluster_bits != *top_bits => {
+                        return Err(BoxliteError::Storage(format!(
+                            "flatten: cluster size mismatch between {} (cluster_bits={}) and {} (cluster_bits={})",
+                            top_path.display(),
+                            top_bits,
+                            current_path.display(),
+                            cluster_bits
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
             chain.push(layer);
             match backing {
                 Some(bp) => current_path = PathBuf::from(bp),
@@ -1168,6 +1186,9 @@ const QCOW2_MAGIC: u32 = 0x514649fb;
 /// QCOW2 L1/L2 entry flag indicating refcount == 1 for the referenced table/cluster.
 const QCOW2_OFLAG_COPIED: u64 = 1 << 63;
 
+/// QCOW2 v3 incompatible feature bit for extended L2 entries (subcluster bitmaps).
+const QCOW2_INCOMPAT_EXTL2: u64 = 1 << 4;
+
 /// A layer in a QCOW2 backing chain, used during flatten.
 enum FlattenLayer {
     /// A QCOW2 layer with L1/L2 indirection.
@@ -1220,6 +1241,17 @@ impl FlattenLayer {
                 e
             ))
         })?;
+
+        let version = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+        if version >= 3 {
+            let incompatible_features = u64::from_be_bytes(hdr[72..80].try_into().unwrap());
+            if (incompatible_features & QCOW2_INCOMPAT_EXTL2) != 0 {
+                return Err(BoxliteError::Storage(format!(
+                    "flatten: extended_l2 QCOW2 layers are not supported: {}",
+                    path.display()
+                )));
+            }
+        }
 
         let backing_offset = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
         let backing_size = u32::from_be_bytes(hdr[16..20].try_into().unwrap());
@@ -1803,6 +1835,84 @@ mod tests {
         assert!(data.is_some());
         let val = u64::from_be_bytes(data.unwrap()[0..8].try_into().unwrap());
         assert_eq!(val, 2, "cluster 1 marker should be 2 (cluster_idx + 1)");
+    }
+
+    #[test]
+    fn test_flatten_rejects_extended_l2_backing() {
+        use std::io::{Seek, SeekFrom};
+
+        let dir = TempDir::new().unwrap();
+        let virtual_size = 1u64 << CLUSTER_BITS;
+        let raw = dir.path().join("base.raw");
+        write_raw_disk(&raw, virtual_size);
+        let backing = dir.path().join("backing.qcow2");
+        let _backing_disk =
+            Qcow2Helper::create_cow_child_disk(&raw, BackingFormat::Raw, &backing, virtual_size)
+                .unwrap();
+        let top = dir.path().join("top.qcow2");
+        let _top_disk =
+            Qcow2Helper::create_cow_child_disk(&backing, BackingFormat::Qcow2, &top, virtual_size)
+                .unwrap();
+
+        // Set the extended L2 bit in the v3 incompatible features field.
+        let mut file = OpenOptions::new().write(true).open(&backing).unwrap();
+        file.seek(SeekFrom::Start(72)).unwrap();
+        file.write_all(&(1u64 << 4).to_be_bytes()).unwrap();
+
+        let dst = dir.path().join("flat.qcow2");
+        let err = Qcow2Helper::flatten(&top, &dst)
+            .expect_err("flatten must reject a backing layer with extended_l2");
+        assert!(
+            matches!(err, BoxliteError::Storage(ref msg) if msg.contains("extended_l2")),
+            "{err}"
+        );
+        assert!(!dst.exists());
+    }
+
+    #[test]
+    fn test_flatten_rejects_mixed_cluster_sizes() {
+        let dir = TempDir::new().unwrap();
+        let backing_bits = 17; // 128 KiB; the top layer uses 64 KiB.
+        let virtual_size = 1u64 << backing_bits;
+        let backing = dir.path().join("backing.qcow2");
+        let (rc_table, rc_block, _) = Qcow2Header::calculate_meta_params(
+            virtual_size,
+            backing_bits,
+            REFCOUNT_ORDER,
+            BLOCK_SIZE,
+        );
+        let mut buf =
+            vec![0u8; (((1 + rc_table.1 + rc_block.1) as usize) << backing_bits) + BLOCK_SIZE];
+        Qcow2Header::format_qcow2(
+            &mut buf,
+            virtual_size,
+            backing_bits,
+            REFCOUNT_ORDER,
+            BLOCK_SIZE,
+        )
+        .unwrap();
+        std::fs::write(&backing, buf).unwrap();
+        let top = dir.path().join("top.qcow2");
+        let _top_disk =
+            Qcow2Helper::create_cow_child_disk(&backing, BackingFormat::Qcow2, &top, virtual_size)
+                .unwrap();
+
+        let dst = dir.path().join("flat.qcow2");
+        let err = Qcow2Helper::flatten(&top, &dst)
+            .expect_err("flatten must reject QCOW2 layers with different cluster sizes");
+        let BoxliteError::Storage(msg) = err else {
+            panic!("expected storage error, got: {err}");
+        };
+        for detail in [
+            "cluster size mismatch",
+            "top.qcow2",
+            "backing.qcow2",
+            "16",
+            "17",
+        ] {
+            assert!(msg.contains(detail), "missing {detail:?} in: {msg}");
+        }
+        assert!(!dst.exists());
     }
 
     #[test]
