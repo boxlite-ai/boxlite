@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, ServiceUnavailableException } from '@nestjs/common'
+import { BadRequestException, ConflictException, HttpException, ServiceUnavailableException } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
 import { noEffect } from '../../common/replay-no-effect'
 import { Box } from '../entities/box.entity'
@@ -125,18 +125,26 @@ export class CompleteOutboundCoordinator {
           box.pending ||
           !box.runnerId
         ) {
-          throw new ConflictException('Outbound policy updates require a running Box')
+          throw new ConflictException({
+            code: 'outbound_not_running',
+            message: 'Outbound policy updates require a running Box',
+          })
         }
         const previous = persistedCompleteOutbound(box)
         if (!previous) throw unresolved()
 
         const { runner, leaseId } = await verify()
-        const receipt = await new RunnerOutboundControl(runner, box.id).hostedOutbound({
-          operation: 'prepare',
-          previous,
-          revision: randomUUID(),
-          policy,
-        })
+        const receipt = await new RunnerOutboundControl(runner, box.id)
+          .hostedOutbound({ operation: 'prepare', previous, revision: randomUUID(), policy })
+          .catch((error: unknown) => {
+            if (!(error instanceof HttpException)) throw error
+            const detail = error.getResponse()
+            throw new HttpException(
+              { ...(typeof detail === 'string' ? { message: detail } : detail), effect: 'not_applied' },
+              error.getStatus(),
+              { cause: error },
+            )
+          })
         if (receipt.outcome !== 'prepared') throw unresolved()
         const owner: CompleteReplaceIntent = {
           kind: 'replace',

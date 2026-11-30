@@ -45,6 +45,7 @@ import type { DomainList, HeldDomain, CustomDomain, CustomDomainList } from './d
 import type { SecretPage, SecretSpec } from './secret-types'
 import type { Checkpoint, CheckpointPage } from './checkpoint-types'
 import { readTunnelDescriptor, tunnelOperationError, TunnelRequestError, type TunnelDescriptor } from './tunnel'
+import { readBoxOutboundPolicyStatus } from './outbound-policy'
 
 export interface VolumeStorageCapabilities {
   object_storage_enabled?: boolean
@@ -662,6 +663,22 @@ export class ApiClient {
       `/v1/${encodeURIComponent(org)}/domains/${encodeURIComponent(hostname)}/target`,
       this.v1Config(),
     )
+  }
+
+  public async getBoxOutboundPolicyStatus(
+    organizationId: string,
+    boxId: string,
+    accessToken: string,
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted()
+    const { data } = await this.http.get<unknown>(this.v1BoxPath(organizationId, boxId, '/network/outbound/status'), {
+      ...this.v1Config(),
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal,
+      timeout: 15_000,
+    })
+    return readBoxOutboundPolicyStatus(data)
   }
 
   /** Sets a box's inbound mode through the `/v1` route the CLI and SDKs use. */

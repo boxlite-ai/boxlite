@@ -191,14 +191,24 @@ export class BoxliteBoxController {
       if (box.state !== BoxState.STARTED) {
         const initialBox = { id: box.id, state: box.state, errorReason: box.errorReason }
         box = completeOutbound
-          ? await this.boxStateWaiter.waitForStarted(
-              box.id,
-              organization.id,
-              30,
-              request?.[ON_BOX_STARTED],
-              initialBox,
-              true,
-            )
+          ? await this.boxStateWaiter
+              .waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED], initialBox, true)
+              .catch((error: unknown) => {
+                const status = error instanceof HttpException ? error.getStatus() : 500
+                const detail =
+                  error instanceof HttpException ? error.getResponse() : 'Complete outbound Box failed to start'
+                const failure = new HttpException(
+                  {
+                    ...(typeof detail === 'string' ? { message: detail } : detail),
+                    creation_effect: 'allocated',
+                    boxId,
+                  },
+                  status,
+                  { cause: error },
+                )
+                const retryAfterSeconds = (error as { retryAfterSeconds?: unknown } | null)?.retryAfterSeconds
+                throw Object.assign(failure, { retryAfterSeconds })
+              })
           : await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED], initialBox)
       }
       return await this.respondWithBox(box, organization.id, response)

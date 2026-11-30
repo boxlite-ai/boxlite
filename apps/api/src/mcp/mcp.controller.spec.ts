@@ -459,6 +459,19 @@ describe('/mcp', () => {
     },
   )
 
+  it.each([
+    ['read_api_endpoint', 'getOutboundNetwork'],
+    ['write_api_endpoint', 'updateOutboundNetwork'],
+    ['read_api_endpoint', 'getOutboundStatus'],
+  ])('restricts %s for registered outbound operation %s to API keys', async (tool, operationId) => {
+    const listing = await call('list_api_endpoints', { search: operationId }, 'Bearer good')
+    expect(listing.status).toBe(200)
+    expect(listing.json.result.structuredContent.endpoints).toContainEqual(expect.objectContaining({ operationId }))
+
+    const denied = await call(tool, { operationId, arguments: { box_id: 'my-box' } }, 'Bearer oauth:write:boxes')
+    expect(denied.status).toBe(403)
+  })
+
   it('leaves operations off the OAuth allowlist to API-key callers', async () => {
     const allowed = await call(
       'write_api_endpoint',

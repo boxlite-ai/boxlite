@@ -414,6 +414,16 @@ paths:
         The box starts in `configured` status. Call `POST /start` to
         initialize the VM, or it will start lazily on first `exec`.
 
+        Complete outbound policy uses nested `network.outbound`. Check a fresh
+        `capabilities.complete_outbound_policy_enabled` before sending it. An
+        explicit `deny_net` (including []) requires extended IPv4 and deny
+        support. With omitted deny, a port rule, IPv4-mapped literal, or over
+        ten allow rules uses extended IPv4. Older-shaped requests retain legacy admission.
+
+        After 201, read the committed complete snapshot by the returned Box ID.
+        An error with `creation_effect: allocated` retains the allocated Box
+        ID. A lost response or unknown effect does not authorize a retry.
+
         `checkpoint_id` creates the box from a ready managed checkpoint
         instead of an image. The server uses the checkpoint's `kind` to select
         disk-only restore or full restore of disk, guest memory, and VM state.
@@ -471,6 +481,12 @@ paths:
           $ref: "#/components/responses/UnprocessableEntityError"
         "429":
           $ref: "#/components/responses/ResourceExhaustedError"
+        "501":
+          description: Complete policy unsupported before allocation or during startup
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompleteOutboundError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
 
@@ -4238,6 +4254,24 @@ components:
             for that host. With a non-empty list, Local hostname routing
             requires a matching IP or CIDR rule for private, loopback, or
             CGNAT answers. The Cloud platform guard's denies take precedence.
+
+    CompleteOutboundError:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+        code:
+          type: string
+        creation_effect:
+          type: string
+          enum: [not_allocated, allocated]
+        box_id:
+          type: string
+          description: Admitted Box ID, also supplied as boxId for older consumers.
+        effect:
+          type: string
+          enum: [not_applied]
 
     OutboundSnapshot:
       type: object

@@ -827,7 +827,23 @@ impl BoxNetworkBackend for RestBox {
         &self,
     ) -> BoxliteResult<crate::net::CompleteOutboundSnapshot> {
         self.client
-            .read_cloud_outbound_snapshot(&self.box_id_str())
+            .read_complete_outbound_snapshot(&self.box_id_str())
+            .await
+    }
+
+    async fn outbound_policy_status(&self) -> BoxliteResult<crate::net::OutboundPolicyStatus> {
+        self.client
+            .read_outbound_policy_status(&self.box_id_str())
+            .await
+    }
+
+    async fn replace_verified_outbound_policy(
+        &self,
+        policy: crate::net::CompleteOutboundPolicy,
+        expected: Option<crate::net::OutboundRevision>,
+    ) -> crate::net::OutboundPolicyResult<crate::net::OutboundPolicyReplacement> {
+        self.client
+            .replace_verified_outbound_policy(&self.box_id_str(), policy, expected)
             .await
     }
 
@@ -853,8 +869,15 @@ impl BoxNetworkBackend for RestBox {
             ));
         }
         self.client
-            .replace_cloud_outbound(&self.box_id_str(), &policy)
+            .replace_complete_outbound_policy(
+                &self.box_id_str(),
+                policy,
+                None,
+                super::complete_outbound::OutboundErrorMode::Standard,
+            )
             .await
+            .map(|_| crate::net::OutboundReplaceOutcome::Applied)
+            .map_err(super::complete_outbound::legacy_request_error)
     }
 
     async fn update_inbound(&self, config: InboundNetworkConfig) -> BoxliteResult<()> {
