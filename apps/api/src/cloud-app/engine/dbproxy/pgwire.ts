@@ -1,7 +1,7 @@
 /**
  * The few pieces of the Postgres wire protocol (v3) the database proxy speaks itself: framing,
  * the client's startup packet, ErrorResponse, and the login to the real database (TLS, then
- * SCRAM-SHA-256, cleartext or MD5 as the server asks). Everything after the login is passed
+ * SCRAM-SHA-256 or cleartext password authentication). Everything after the login is passed
  * through as bytes, apart from the frontend messages that carry SQL (dbproxy/session.ts).
  */
 import { createHash, createHmac, pbkdf2, randomBytes, timingSafeEqual } from 'node:crypto'
@@ -362,12 +362,7 @@ export async function connectUpstream(
         const code = m.body.readInt32BE(0)
         if (code === 0) continue
         if (code === 3) send(message('p', cstr(login.password)))
-        else if (code === 5) {
-          const inner = createHash('md5')
-            .update(login.password + login.user)
-            .digest('hex')
-          send(message('p', cstr(`md5${createHash('md5').update(inner).update(m.body.subarray(4, 8)).digest('hex')}`)))
-        } else if (code === 10) await scram(next, send, cstrings(m.body, 4), login.password)
+        else if (code === 10) await scram(next, send, cstrings(m.body, 4), login.password)
         else throw new Error(`the database asked for an unsupported authentication method (${code})`)
         continue
       }

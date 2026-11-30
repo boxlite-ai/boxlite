@@ -229,7 +229,7 @@ and permanent deletion of the entire App require `delete:apps`.
 | `POST` | `/v1/{organizationId}/apps/{app}/envs/{env}/domains` | Bind a platform hostname already held by the organization. |
 | `GET` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes` | List the environment's volume declarations. |
 | `GET`, `PUT`, `DELETE` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes/{name}/files` | List or stream a mounted path with `read:apps`. Upload and delete require `write:apps`. |
-| `GET` / WebSocket | `/v1/{organizationId}/apps/{app}/envs/{env}/db/connect` | PostgreSQL proxy; read-only unless `write=1` and the principal holds write permission. |
+| `GET` / WebSocket | `/v1/{organizationId}/apps/{app}/envs/{env}/db/connect` | Opens a read-only PostgreSQL session by default. Writes require `write=1` and write permission. The proxy authenticates to the hosted database over TLS using SCRAM-SHA-256 or password authentication. |
 | HTTP / WebSocket | `/internal/apps/ingress/{environmentId}/...` | Proxy-authenticated App ingress. Validates the preview or bound hostname, then applies App access and end-user authentication. |
 | HTTP | `/internal/apps/sv/v1/...` | Environment-token-authenticated Supervisor callbacks and release data. |
 | HTTP | `/internal/apps/auth/...` | Organization-aware App OAuth flow; independent of the dashboard's OIDC session. |
