@@ -207,24 +207,11 @@ func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dt
 			fuseMountedVolumes[volumeIdPrefixed] = true
 		}
 
-		// The FUSE mountpoint (outside the backend volume) is ready now. lstat
-		// rejects a symlink root or non-directory. Runner never joins subpath
-		// into hostPath: read-write creation is guest-side and descriptor-based.
-		if err := ensureCloudVolumeRoot(ctx, baseMountPath, "object storage volume root"); err != nil {
-			c.logger.ErrorContext(
-				ctx, "Failed to prepare object storage volume",
-				"code", "VOLUME_ROOT_INVALID",
-				"boxId", boxID,
-				"volumeId", vol.VolumeId,
-				"backend", c.volumeBackend,
-				"mountPath", vol.MountPath,
-				"subpath", subpathStr,
-				"readOnly", vol.ReadOnly,
-				"error", err,
-			)
-			return nil, err
-		}
-
+		// ensureVolumeFuseMounted owns the mountpoint's defenses — the
+		// pre-mount lstat, the bounded probe, and the re-check before the
+		// mount exec — and its mounted verdict is authoritative here. Runner
+		// never joins subpath into hostPath: read-write creation is
+		// guest-side and descriptor-based.
 		c.logger.DebugContext(
 			ctx, "planning volume mount",
 			"volumeId", volumeIdPrefixed,
