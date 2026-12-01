@@ -15,7 +15,8 @@ use std::sync::atomic::AtomicBool;
 use super::super::fuse::{KERNEL_MINOR_VERSION, KERNEL_VERSION};
 use super::super::linux::passthrough::{ExportedInode, InodeAltKey, PassthroughFs, file_handle};
 use super::super::state::{
-    ExportState, FileHandle, FsState, HandleState, NodeLocation, NodeState, refuse, refused,
+    ExportState, FileHandle, FsState, HandleState, IdentityState, NodeLocation, NodeState, refuse,
+    refused,
 };
 use super::{AggregateFs, Export, ExportPhase, Handle, Node, NodeRecord, ROOT, StaleNode, errno};
 use crate::virtio::{RestoreExport, SnapshotError};
@@ -25,6 +26,8 @@ struct Listed {
     /// The registered exports, each with the nodes the guest still holds below its root.
     groups: BTreeMap<u64, Group>,
     handles: Vec<HandleState>,
+    /// Every inode number the guest has seen, including those of forgotten nodes.
+    identities: Vec<IdentityState>,
     next_node: u64,
     next_identity: u64,
     next_handle: u64,
@@ -171,6 +174,20 @@ impl AggregateFs {
                         directory: handle.directory,
                     })
                     .collect(),
+                identities: state
+                    .identities
+                    .iter()
+                    .map(|((root, key), identity)| {
+                        let (dev, ino, mount_id) = key.parts();
+                        IdentityState {
+                            export_root: *root,
+                            dev,
+                            ino,
+                            mount_id,
+                            identity: *identity,
+                        }
+                    })
+                    .collect(),
                 next_node: state.next_node,
                 next_identity: state.next_identity,
                 next_handle: state.next_handle,
@@ -195,6 +212,7 @@ impl AggregateFs {
             exports: Vec::new(),
             nodes: Vec::new(),
             handles: listed.handles,
+            identities: listed.identities,
             next_node: listed.next_node,
             next_identity: listed.next_identity,
             next_handle: listed.next_handle,
@@ -276,8 +294,6 @@ impl AggregateFs {
         // The aggregate is not published yet, so nothing else can reach either table.
         let registry = fs.registry.get_mut().unwrap();
         let state = fs.state.get_mut().unwrap();
-        // A name given twice or an unknown name leaves a directory unmatched.
-        let mut directories = directories;
         if directories.len() != saved.exports.len() {
             mismatch!(
                 "the state lists {} exports and {} directories were supplied",
@@ -285,17 +301,24 @@ impl AggregateFs {
                 directories.len()
             );
         }
+        // One directory per export name; a name given twice is refused before any export is opened.
+        let mut directories_by_name = BTreeMap::new();
+        for directory in directories {
+            let name = directory.name.clone();
+            if directories_by_name
+                .insert(name.clone(), directory)
+                .is_some()
+            {
+                mismatch!("two directories were supplied for export {name}");
+            }
+        }
         for entry in &saved.exports {
-            let position = directories
-                .iter()
-                .position(|directory| directory.name == entry.name)
-                .ok_or_else(|| {
-                    mismatch(format!(
-                        "no directory was supplied for export {}",
-                        entry.name
-                    ))
-                })?;
-            let directory = directories.swap_remove(position);
+            let directory = directories_by_name.remove(&entry.name).ok_or_else(|| {
+                mismatch(format!(
+                    "no directory was supplied for export {}",
+                    entry.name
+                ))
+            })?;
             if directory.read_only != entry.read_only {
                 mismatch!(
                     "export {} was saved read-only = {} and is supplied read-only = {}",
@@ -330,6 +353,13 @@ impl AggregateFs {
             Self::install_root(state, &export).lookups = root.lookups;
             registry.phases.insert(entry.root, ExportPhase::Mounted);
             registry.exports.insert(entry.root, export);
+        }
+        // A visible inode number outlives its node, so the identities travel on their own.
+        for identity in &saved.identities {
+            let key = InodeAltKey::from_parts((identity.dev, identity.ino, identity.mount_id));
+            state
+                .identities
+                .insert((identity.export_root, key), identity.identity);
         }
         for node in saved
             .nodes
@@ -405,6 +435,7 @@ impl AggregateFs {
                     directory: handle.directory,
                     flags: handle.flags,
                     stale,
+                    resumed: AtomicBool::new(handle.directory && handle.node != ROOT),
                 }),
             );
         }
