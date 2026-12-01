@@ -85,7 +85,12 @@ impl Fetcher {
         if !tarball_path.exists() {
             Self::download(url, tarball_path)?;
         }
-        Self::verify_sha256(tarball_path, sha256)?;
+        if let Err(error) = Self::verify_sha256(tarball_path, sha256) {
+            if error.kind() == io::ErrorKind::InvalidData {
+                fs::remove_file(tarball_path)?;
+            }
+            return Err(error);
+        }
         Self::extract_tarball(tarball_path, extract_dir)
     }
 
@@ -93,8 +98,15 @@ impl Fetcher {
     fn download(url: &str, dest: &Path) -> io::Result<()> {
         println!("cargo:warning=Downloading {}...", url);
 
-        let output = Command::new("curl")
-            .args(["-fsSL", "-o", dest.to_str().unwrap(), url])
+        let output = Command::new("sh")
+            .args([
+                "-c",
+                include_str!("download-archive.sh"),
+                "download-archive",
+                url,
+            ])
+            .arg(dest)
+            .arg("curl")
             .output()?;
 
         if !output.status.success() {
