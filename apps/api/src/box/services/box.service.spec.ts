@@ -38,6 +38,8 @@ import { BoxStateWaiterService } from './box-state-waiter.service'
 import { CommerceBoxLimitService } from '../../boxlite-rest/commerce-box-limit.service'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { OrganizationResourceActionGuard } from '../../organization/guards/organization-resource-action.guard'
+import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
+import { BoxUsageService } from '../../usage/services/box-usage.service'
 import { OrganizationResourcePermission } from '../../organization/enums/organization-resource-permission.enum'
 
 const disabledSecretServer = () => new SecretServerClient({ get: () => false } as any)
@@ -761,6 +763,7 @@ describe('BoxService inbound defaults', () => {
         { provide: BoxService, useValue: service },
         { provide: BoxStateWaiterService, useValue: {} },
         { provide: CheckpointRecoverService, useValue: {} },
+        { provide: BoxUsageService, useValue: {} },
         { provide: CommerceBoxLimitService, useValue: { resolveMaxCreatedBoxes: async () => undefined } },
       ],
     })
@@ -778,6 +781,7 @@ describe('BoxService inbound defaults', () => {
       },
     })
     builder.overrideGuard(OrganizationResourceActionGuard).useValue({ canActivate: () => true })
+    builder.overrideGuard(AuthenticatedRateLimitGuard).useValue({ canActivate: () => true })
     const application = (await builder.compile()).createNestApplication()
     try {
       await application.listen(0, '127.0.0.1')
