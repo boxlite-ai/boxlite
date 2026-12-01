@@ -130,7 +130,7 @@ describe('runner proxy telemetry', () => {
     const upstreamReq = proxyRequest()
     options.on!.proxyReq!(upstreamReq as any, req as any, res as any, {} as any)
     upstreamReq.reusedSocket = true
-    upstreamReq.emit('socket', {})
+    upstreamReq.emit('socket', socket())
 
     const traceparent = upstreamReq.setHeader.mock.calls.find(([name]) => name === 'traceparent')?.[1]
     expect(traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/)
@@ -147,6 +147,11 @@ describe('runner proxy telemetry', () => {
     upstreamRes.emit('end')
     upstreamRes.emit('close')
 
+    expect(spans('box.runner_proxy_connect')).toHaveLength(1)
+    expect(spans('box.runner_proxy_connect')[0].attributes).toMatchObject({
+      'runner.connect_stage': 'reuse',
+      'runner.reused_socket': true,
+    })
     expect(spans('box.runner_proxy_upstream')).toHaveLength(1)
     expect(spans('box.runner_proxy_upstream')[0].attributes.box_id).toBe('box-uuid')
     expect(spans('box.runner_proxy_upstream')[0].attributes).toMatchObject({
@@ -169,6 +174,29 @@ describe('runner proxy telemetry', () => {
     expect(spans('box.exec.http')).toHaveLength(0)
   })
 
+  it('separates a new TCP connection from runner response time', async () => {
+    const { options, req, res } = await httpHarness()
+    const upstreamReq = proxyRequest()
+    options.on!.proxyReq!(upstreamReq as any, req as any, res as any, {} as any)
+    const upstreamSocket = Object.assign(new EventEmitter(), { connecting: true })
+    upstreamReq.emit('socket', upstreamSocket)
+    upstreamSocket.emit('lookup', null, '127.0.0.1', 4, 'runner.local')
+
+    expect(spans('box.runner_proxy_connect')).toHaveLength(0)
+    upstreamSocket.emit('connect')
+
+    expect(spans('box.runner_proxy_connect')).toHaveLength(1)
+    expect(spans('box.runner_proxy_connect')[0].attributes).toMatchObject({
+      'runner.connect_stage': 'tcp',
+      'runner.reused_socket': false,
+    })
+    expect(spans('box.runner_proxy_connect')[0].attributes['runner.agent_wait_duration_ms']).toEqual(expect.any(Number))
+    expect(spans('box.runner_proxy_connect')[0].attributes['runner.dns_duration_ms']).toEqual(expect.any(Number))
+    expect(spans('box.runner_proxy_connect')[0].attributes['runner.tcp_duration_ms']).toEqual(expect.any(Number))
+    expect(upstreamSocket.listenerCount('connect')).toBe(0)
+    expect(spans('box.runner_proxy_ttfb')).toHaveLength(0)
+  })
+
   it.each([
     ['error', 'connection reset'],
     ['timeout', 'socket timeout'],
@@ -183,6 +211,8 @@ describe('runner proxy telemetry', () => {
 
     expect(spans('box.runner_proxy_upstream')).toHaveLength(1)
     expect(spans('box.runner_proxy_upstream')[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(spans('box.runner_proxy_connect')).toHaveLength(1)
+    expect(spans('box.runner_proxy_connect')[0].attributes['runner.reused_socket']).toBeUndefined()
     const points = (await histogramPoints('box_runner_proxy_upstream_duration')).filter(
       (point) => point.attributes.status === status,
     )
@@ -238,9 +268,15 @@ describe('runner proxy telemetry', () => {
     const upstreamReq = proxyRequest()
     options.on!.proxyReqWs!(upstreamReq as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
     upstreamReq.reusedSocket = true
-    upstreamReq.emit('socket', {})
+    upstreamReq.emit('socket', socket())
     const traceparent = upstreamReq.setHeader.mock.calls.find(([name]) => name === 'traceparent')?.[1]
     expect(traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/)
+    expect(spans('box.exec.ws_connect')).toHaveLength(1)
+    expect(spans('box.exec.ws_connect')[0].attributes).toMatchObject({
+      'runner.connect_stage': 'reuse',
+      'runner.reused_socket': true,
+    })
+    expect(spans('box.exec.ws_handshake')).toHaveLength(0)
 
     const upstreamSocket = socket()
     upstreamReq.emit('upgrade', {}, upstreamSocket, Buffer.alloc(0))
@@ -260,15 +296,7 @@ describe('runner proxy telemetry', () => {
     options.on!.close!({} as any, upstreamSocket as any, Buffer.alloc(0))
     clientSocket.emit('close')
     expect(spans('box.exec.ws')).toHaveLength(1)
-    const points = await histogramPoints('box_exec_ws_duration')
-    expect(points).toHaveLength(1)
-    expect(points[0].attributes).toMatchObject({
-      status: 'success',
-      component: 'BoxliteWsProxyService',
-      method: 'upgrade',
-    })
-    expect(points[0].attributes).not.toHaveProperty('box_id')
-    expect(points[0].attributes).not.toHaveProperty('execution_id')
+    expect(await histogramPoints('box_exec_ws_duration')).toHaveLength(0)
   })
 
   it('finishes authentication and the root span on denial', async () => {

@@ -192,7 +192,7 @@ export function WithMetric(config?: string | MetricConfig) {
         throw new Error(`Histogram not found for metric: ${metricName}`)
       }
 
-      const startTime = Date.now()
+      const startTime = performance.now()
 
       let status: 'success' | 'error' = 'success'
       try {
@@ -202,7 +202,7 @@ export function WithMetric(config?: string | MetricConfig) {
         status = 'error'
         throw error
       } finally {
-        const duration = Date.now() - startTime
+        const duration = performance.now() - startTime
         histogram.record(duration, { ...allLabels, status })
       }
     }
@@ -245,10 +245,11 @@ export function startTimedOperation(
   attributes: Attributes = {},
   metricAttributes: Record<string, string> = {},
   parent: TelemetryContext = context.active(),
+  emitMetric = true,
 ): TimedOperation {
   const metricName = toSnakeCase(name)
-  let histogram = executionHistograms.get(metricName)
-  if (!histogram) {
+  let histogram = emitMetric ? executionHistograms.get(metricName) : undefined
+  if (emitMetric && !histogram) {
     histogram = getMeter().createHistogram(`${metricName}_duration`, { unit: 'ms' })
     executionHistograms.set(metricName, histogram)
   }
@@ -273,7 +274,7 @@ export function startTimedOperation(
         if (error !== undefined) span.recordException(error instanceof Error ? error : new Error(String(error)))
       }
       span.end()
-      histogram.record(performance.now() - startedAt, { ...metricAttributes, status })
+      histogram?.record(performance.now() - startedAt, { ...metricAttributes, status })
     },
   }
 }
@@ -292,7 +293,7 @@ export async function withResponseInstrumentation<T>(
   }
 
   const span = getTracer().startSpan(name, { attributes }, context.active())
-  const startedAt = Date.now()
+  const startedAt = performance.now()
   let finished = false
 
   const finish = (status: 'success' | 'error', error?: unknown) => {
@@ -312,7 +313,7 @@ export async function withResponseInstrumentation<T>(
       span.setStatus({ code: SpanStatusCode.OK })
     }
     span.end()
-    histogram.record(Date.now() - startedAt, { ...attributes, status })
+    histogram.record(performance.now() - startedAt, { ...attributes, status })
   }
   const onFinish = () => finish(response.statusCode >= 400 ? 'error' : 'success')
   const onClose = () => finish(response.writableFinished && response.statusCode < 400 ? 'success' : 'error')

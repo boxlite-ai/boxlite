@@ -49,6 +49,7 @@ import { TunnelService } from '../box/services/tunnel.service'
 import { PrepareTunnelDto } from '../box/dto/tunnel.dto'
 import { requestTiming } from '../common/utils/request-timing.util'
 import { RunnerProxyAgents } from './runner-proxy-agents'
+import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
 import { requestContext, UserContext } from '../common/decorators/user-context.decorator'
 import { Context } from '../common/context/context'
 import { recordBusinessEvent, recordOutcomes } from '../common/utils/business-event.util'
@@ -687,26 +688,13 @@ export class BoxliteProxyController {
       protocol,
       reused_socket: 'unknown',
     }
-    let upstreamOp: TimedOperation | undefined
-    let ttfbOp: TimedOperation | undefined
+    let connection: TimedOperation | undefined
+    let upstream: TimedOperation | undefined
+    let ttfb: TimedOperation | undefined
     const finishUpstream = (status: 'success' | 'error' | 'timeout', error?: unknown) => {
-      ttfbOp?.finish(status, error)
-      upstreamOp?.finish(status, error)
-    }
-
-    const proxyContext = context.active()
-    const spanAttributes = {
-      component: BoxliteProxyController.name,
-      method: 'proxyToRunner',
-      box_id: box.id,
-      ...(typeof req.params?.execId === 'string' ? { execution_id: req.params.execId } : {}),
-    }
-    const metricAttributes = { component: BoxliteProxyController.name, method: 'proxyToRunner' }
-    let upstreamOp: TimedOperation | undefined
-    let ttfbOp: TimedOperation | undefined
-    const finishUpstream = (status: 'success' | 'error' | 'timeout', error?: unknown) => {
-      ttfbOp?.finish(status, error)
-      upstreamOp?.finish(status, error)
+      connection?.finish(status, error)
+      ttfb?.finish(status, error)
+      upstream?.finish(status, error)
     }
 
     const proxyOptions: Options = {
@@ -721,18 +709,26 @@ export class BoxliteProxyController {
       on: {
         proxyReq: (proxyReq: any, originalReq: any) => {
           timing?.start?.(proxyReq, originalReq, targetUrl)
-          upstreamOp = startTimedOperation('box.runner_proxy_upstream', spanAttributes, metricAttributes, proxyContext)
-          ttfbOp = startTimedOperation('box.runner_proxy_ttfb', spanAttributes, metricAttributes, proxyContext)
+          upstream = startTimedOperation('box.runner_proxy_upstream', spanAttributes, metricAttributes, proxyContext)
+          ttfb = startTimedOperation('box.runner_proxy_ttfb', spanAttributes, metricAttributes, proxyContext)
+          connection = startRunnerConnectionInstrumentation(
+            'box.runner_proxy_connect',
+            proxyReq,
+            protocol,
+            spanAttributes,
+            metricAttributes,
+            upstream.ctx,
+          )
           const recordSocket = () => {
             const reused = proxyReq.reusedSocket === true
             metricAttributes.reused_socket = String(reused)
-            upstreamOp?.setAttributes({ 'runner.reused_socket': reused })
-            ttfbOp?.setAttributes({ 'runner.reused_socket': reused })
+            upstream?.setAttributes({ 'runner.reused_socket': reused })
+            ttfb?.setAttributes({ 'runner.reused_socket': reused })
           }
           proxyReq.once('socket', recordSocket)
           if (proxyReq.socket) recordSocket()
           proxyReq.setHeader('Authorization', `Bearer ${runner.apiKey}`)
-          propagation.inject(upstreamOp.ctx, {}, { set: (_carrier, key, value) => proxyReq.setHeader(key, value) })
+          propagation.inject(upstream.ctx, {}, { set: (_carrier, key, value) => proxyReq.setHeader(key, value) })
           proxyReq.once('timeout', () => finishUpstream('timeout', new Error('upstream request timed out')))
           proxyReq.once('error', (error) => finishUpstream('error', error))
           fixRequestBody(proxyReq, originalReq)
@@ -742,9 +738,9 @@ export class BoxliteProxyController {
           const responseAttributes = { 'http.status_code': proxyRes.statusCode ?? 0 }
           trackReplayUpstream(proxyRes, request, response)
           timingHandlers?.proxyRes?.(proxyRes, request, response)
-          ttfbOp?.finish((proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success', undefined, responseAttributes)
+          ttfb?.finish((proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success', undefined, responseAttributes)
           proxyRes.once('end', () => {
-            upstreamOp?.finish((proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success', undefined, responseAttributes)
+            upstream?.finish((proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success', undefined, responseAttributes)
           })
           proxyRes.once('error', (error) => finishUpstream('error', error))
           proxyRes.once('close', () => {
