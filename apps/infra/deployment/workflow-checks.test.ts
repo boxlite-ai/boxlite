@@ -108,6 +108,22 @@ test('the C SDK worker installs its host tools before checking out a selected co
   assert.match(steps[bootstrap].run, /apt-get install/)
 })
 
+for (const [file, job] of [
+  ['build-node.yml', 'build'], ['build-node.yml', 'test'],
+  ['build-runtime.yml', 'build'], ['build-wheels.yml', 'build_wheels'],
+]) {
+  test(`${file}/${job} loads worker setup from the workflow commit before checking out the build source`, () => {
+    const steps = workflow(file).jobs[job].steps
+    const setupIndex = steps.findIndex((step: any) => step.uses === './.github/actions/setup-boxlite-runner')
+    const sourceIndex = steps.findIndex((step: any) => step.uses?.startsWith('actions/checkout@') && step.with?.ref?.includes('inputs.ref'))
+    assert.ok(setupIndex >= 0 && setupIndex < sourceIndex, 'older source commits can lack the worker setup action')
+    const tools = steps[setupIndex - 1]
+    assert.match(tools.uses, /^actions\/checkout@/)
+    assert.equal(tools.with.ref, '${{ github.sha }}')
+    assert.equal(tools.if, steps[setupIndex].if)
+  })
+}
+
 test('Linux x64 wheel packaging initializes the host Python used by cibuildwheel', () => {
   const steps = workflow('build-wheels.yml').jobs.build_wheels.steps
   const python = steps.findIndex((step: any) => step.uses?.startsWith('actions/setup-python@'))
@@ -266,10 +282,14 @@ test('Go vet and golangci-lint reuse the Linux coverage build', () => {
   assert.ok(!formatting.some((step: any) => /dev:go|setup:build/.test(step.run ?? '')), 'formatting must not build the native runtime')
 })
 
-test('distribution runtime builds retain release, weekly and manual triggers without push rebuilds', () => {
-  const triggers = workflow('build-runtime.yml').on
-  assert.equal('push' in triggers, false)
-  assert.ok('release' in triggers && 'schedule' in triggers && 'workflow_dispatch' in triggers)
+test('all six manual component builds are selected through mbuild-release', () => {
+  const commands = workflow('mbuild-release.yml').on.workflow_dispatch.inputs.command.options
+  for (const component of ['runtime', 'wheels', 'node', 'c', 'go', 'runner']) {
+    const file = component === 'runner' ? 'build-runner-binary.yml' : 'build-' + component + '.yml'
+    const triggers = workflow(file).on
+    assert.deepEqual(Object.keys(triggers).sort(), component === 'runtime' ? ['schedule', 'workflow_call'] : ['workflow_call'], file)
+    assert.ok(commands.includes('publish-' + component), component)
+  }
 })
 
 for (const event of ['pull_request', 'push', 'merge_group', 'schedule', 'workflow_dispatch']) {

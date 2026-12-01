@@ -49,7 +49,9 @@ test('stage release tags and explicitly selected dev PR heads deploy their resol
     assert.equal(readFileSync(output, 'utf8'), `sha=${expected}\n`)
   }
   for (const job of [deployment.jobs.plan, deployment.jobs.deploy]) {
-    assert.equal(job.steps[0].with.ref, '${{ needs.resolve.outputs.infra_sha }}')
+    const checkouts = job.steps.filter((item: { uses?: string }) => item.uses?.startsWith('actions/checkout@'))
+    assert.equal(checkouts.length, 1)
+    assert.equal(checkouts[0].with.ref, '${{ needs.resolve.outputs.infra_sha }}')
   }
 })
 
