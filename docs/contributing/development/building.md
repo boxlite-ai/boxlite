@@ -137,3 +137,5 @@ Firmware, libseccomp and kernel headers must match their pinned SHA-256 before
 extraction. A checksum mismatch stops the build immediately.
 
 An unset or empty `BOXLITE_CACHE` keeps downloaded firmware in the caller's build output directory.
+The build hashes archive contents directly. Cache paths can contain backslashes
+and, on Linux, non-UTF-8 bytes.

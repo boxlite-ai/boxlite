@@ -214,11 +214,21 @@ class FirmwareDownloadTest(unittest.TestCase):
             self.assertEqual((cache / self.digest).read_bytes(), self.archive)
 
     def test_shared_firmware_survives_a_new_cargo_output_directory(self):
+        self.check_cache_reuse("native")
+
+    def test_cache_path_with_backslash(self):
+        self.check_cache_reuse(r"cache\name")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires byte-oriented filenames")
+    def test_cache_path_with_non_utf8_bytes(self):
+        self.check_cache_reuse(os.fsdecode(b"cache-\xff"))
+
+    def check_cache_reuse(self, cache_name):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             upstream = root / "upstream.tgz"
             upstream.write_bytes(self.archive)
-            env = {**os.environ, "BOXLITE_CACHE": str(root / "native")}
+            env = {**os.environ, "BOXLITE_CACHE": str(root / cache_name)}
             for build in ("shim", "ffi"):
                 output = root / build
                 output.mkdir()

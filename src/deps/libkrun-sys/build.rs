@@ -149,13 +149,16 @@ impl Fetcher {
 
     /// Verifies SHA256 checksum of a file.
     fn verify_sha256(file: &Path, expected: &str) -> io::Result<()> {
-        let (cmd, args): (&str, Vec<&str>) = if cfg!(target_os = "linux") {
-            ("sha256sum", vec![file.to_str().unwrap()])
+        let (cmd, args): (&str, &[&str]) = if cfg!(target_os = "linux") {
+            ("sha256sum", &[])
         } else {
-            ("shasum", vec!["-a", "256", file.to_str().unwrap()])
+            ("shasum", &["-a", "256"])
         };
 
-        let output = Command::new(cmd).args(&args).output()?;
+        let output = Command::new(cmd)
+            .args(args)
+            .stdin(fs::File::open(file)?)
+            .output()?;
 
         if !output.status.success() {
             return Err(io::Error::other(format!("{} failed", cmd)));
@@ -183,12 +186,10 @@ impl Fetcher {
         fs::create_dir_all(dest)?;
 
         let status = Command::new("tar")
-            .args([
-                "-xzf",
-                tarball.to_str().unwrap(),
-                "-C",
-                dest.to_str().unwrap(),
-            ])
+            .arg("-xzf")
+            .arg(tarball)
+            .arg("-C")
+            .arg(dest)
             .status()?;
 
         if !status.success() {
