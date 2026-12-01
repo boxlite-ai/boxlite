@@ -20,7 +20,6 @@ if TYPE_CHECKING:
         InboundNetworkSpec,
         MountHandle,
         OutboundNetworkSpec,
-        SyncExecResult,
         TunnelForwarder,
         TunnelOptions,
     )
@@ -484,50 +483,6 @@ class SimpleBox:
             stdout=stdout,
             stderr=stderr,
             error_message=error_message,
-        )
-
-    async def exec_sync(
-        self,
-        cmd: str,
-        *args: str,
-        env: dict[str, str] | None = None,
-        user: str | None = None,
-        timeout: float | None = None,
-        cwd: str | None = None,
-        max_output_bytes: int | None = None,
-    ) -> "SyncExecResult":
-        """
-        Execute a non-interactive command synchronously and return bounded output.
-
-        Args:
-            cmd: Command to execute (e.g., 'ls', 'python')
-            *args: Arguments to the command (e.g., '-l', '-a')
-            env: Environment variables (default: guest's default environment)
-            user: User to run as (format: <name|uid>[:<group|gid>], like docker exec --user).
-            timeout: Execution timeout in seconds (0.1..=300.0, default: 30.0).
-            cwd: Working directory inside the container.
-            max_output_bytes: Per-stream capture limit in bytes (1024..=10485760, default: 1 MiB).
-
-        Returns:
-            SyncExecResult with exit_code, stdout, stderr, truncation flags, and error_message.
-        """
-        if not self._started:
-            raise RuntimeError(
-                "Box not started. Use 'async with SimpleBox(...) as box:' "
-                "or call 'await box.start()' first."
-            )
-
-        arg_list = list(args) if args else None
-        env_list = list(env.items()) if env else None
-
-        return await self._box.exec_sync(
-            cmd,
-            args=arg_list,
-            env=env_list,
-            user=user,
-            timeout_secs=timeout,
-            cwd=cwd,
-            max_output_bytes=max_output_bytes,
         )
 
     async def tunnel(

@@ -1034,61 +1034,6 @@ export class SimpleBox {
   }
 
   /**
-   * Execute a command synchronously in the box and return bounded collected output.
-   *
-   * Unlike `exec()`, which streams over interactive channels, `execSync()` uses
-   * a single non-interactive RPC and enforces timeout and output size limits.
-   *
-   * @param cmd - Command to execute
-   * @param args - Arguments to the command
-   * @param env - Environment variables (optional)
-   * @param options - Synchronous execution options (optional)
-   *
-   * @returns Promise resolving to SyncExecResult with exit code, output, and truncation flags
-   */
-  async execSync(cmd: string, ...args: string[]): Promise<SyncExecResult>;
-  async execSync(
-    cmd: string,
-    args: string[],
-    env?: Record<string, string>,
-  ): Promise<SyncExecResult>;
-  async execSync(
-    cmd: string,
-    args: string[],
-    env: Record<string, string> | undefined,
-    options?: SyncExecOptions,
-  ): Promise<SyncExecResult>;
-  async execSync(
-    cmd: string,
-    argsOrFirstArg?: string | string[],
-    envOrSecondArg?: Record<string, string> | string,
-    optionsOrThirdArg?: SyncExecOptions | string,
-    ...restArgs: string[]
-  ): Promise<SyncExecResult> {
-    const { args, envArray, options } = this._parseExecArgs<SyncExecOptions>(
-      argsOrFirstArg,
-      envOrSecondArg,
-      optionsOrThirdArg,
-      restArgs,
-    );
-    const user = options?.user;
-    const timeoutSecs = options?.timeoutSecs;
-    const cwd = options?.cwd;
-    const maxOutputBytes = options?.maxOutputBytes;
-
-    const box = await this._ensureBox();
-    return box.execSync(
-      cmd,
-      args,
-      envArray,
-      user,
-      timeoutSecs,
-      cwd,
-      maxOutputBytes,
-    );
-  }
-
-  /**
    * Copy a file or directory from the host into the container.
    *
    * **Note:** Destinations under a container mount (e.g. `/tmp`, `/dev/shm`,

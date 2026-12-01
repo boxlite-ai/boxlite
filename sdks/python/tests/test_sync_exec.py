@@ -435,6 +435,39 @@ class TestWrapperForwardingAndGuards:
         asyncio.run(invoke_under_active_loop())
         async_box.exec_sync.assert_not_called()
 
+    def test_sync_simplebox_exec_default_uses_streaming(self):
+        import asyncio
+
+        pytest.importorskip("greenlet")
+        from boxlite.sync_api._simplebox import SyncSimpleBox
+
+        execution = MagicMock()
+        execution.stdin.side_effect = RuntimeError("no stdin")
+        execution.stdout.return_value = None
+        execution.stderr.return_value = None
+        execution.wait = AsyncMock(
+            return_value=MagicMock(exit_code=0, error_message=None)
+        )
+        async_box = MagicMock()
+        async_box.exec = AsyncMock(return_value=execution)
+        async_box.exec_sync = AsyncMock()
+        sync_box = MagicMock()
+        sync_box._box = async_box
+        runtime = MagicMock()
+        runtime._sync.side_effect = asyncio.run
+
+        box = SyncSimpleBox.__new__(SyncSimpleBox)
+        box._started = True
+        box._box = sync_box
+        box._runtime = runtime
+
+        res = box.exec("echo", "hello", sync=False)
+        assert res == ExecResult(exit_code=0, stdout="", stderr="")
+        async_box.exec.assert_awaited_once_with(
+            "echo", ["hello"], None, user=None, timeout_secs=None, cwd=None
+        )
+        async_box.exec_sync.assert_not_called()
+
     def test_sync_simplebox_exec_sync_after_exit_and_stop(self):
         pytest.importorskip("greenlet")
         from boxlite.sync_api._simplebox import SyncSimpleBox
@@ -452,7 +485,7 @@ class TestWrapperForwardingAndGuards:
             box._executions = None
             return box
 
-        # 1. After __exit__, .id remains readable and exec_sync raises locally.
+        # 1. After __exit__, .id remains readable and exec(sync=True) raises locally.
         sync_box = MagicMock()
         sync_box.id = "box-id-123"
         sync_box._box = MagicMock()
@@ -466,7 +499,7 @@ class TestWrapperForwardingAndGuards:
 
         assert box.id == "box-id-123"
         with pytest.raises(RuntimeError, match="not running"):
-            box.exec_sync("echo", "after-exit")
+            box.exec("echo", "after-exit", sync=True)
         sync_box._box.exec_sync.assert_not_called()
 
         # 2. Failed __exit__ stop still marks _started=False and stops owned runtime.
@@ -481,8 +514,15 @@ class TestWrapperForwardingAndGuards:
         assert box_owned._started is False
         owned_runtime.stop.assert_called_once_with()
 
-        # 3. Failed explicit stop() keeps _started=True so exec_sync still works.
-        expected = MagicMock()
+        # 3. Failed explicit stop() keeps _started=True so exec(sync=True) still works.
+        sync_res = MagicMock(
+            exit_code=0,
+            stdout="ok",
+            stderr="",
+            error_message=None,
+            stdout_truncated=False,
+            stderr_truncated=False,
+        )
         coro = object()
         sync_box2 = MagicMock()
         sync_box2.id = "box-id-456"
@@ -491,21 +531,23 @@ class TestWrapperForwardingAndGuards:
         sync_box2.stop.side_effect = [OSError("transient stop failure"), None]
         runtime2 = MagicMock()
         runtime2.create.return_value = sync_box2
-        runtime2._sync.return_value = expected
+        runtime2._sync.return_value = sync_res
 
         box2 = make_box(runtime2)
         box2.__enter__()
         with pytest.raises(OSError, match="transient stop failure"):
             box2.stop()
         assert box2._started is True
-        assert box2.exec_sync("echo", "still-running") is expected
+        assert box2.exec("echo", "still-running", sync=True) == ExecResult(
+            exit_code=0, stdout="ok", stderr=""
+        )
         sync_box2._box.exec_sync.assert_called_once()
 
         # 4. Successful stop() marks _started=False while keeping .id readable.
         box2.stop()
         assert box2.id == "box-id-456"
         with pytest.raises(RuntimeError, match="not running"):
-            box2.exec_sync("echo", "after-stop")
+            box2.exec("echo", "after-stop", sync=True)
         assert sync_box2._box.exec_sync.call_count == 1
 
 
