@@ -141,7 +141,7 @@ export const gcpStackProviders = ({
           image,
           settings: secretServer,
           environment: secretServerEnvironment,
-          subnetwork: binding(network).subnetwork,
+          subnetwork: placement(network, 'api').subnetwork,
           apiAccount: placement(network, 'api').serviceAccount,
           runnerAccount: placement(network, 'runner').serviceAccount,
         }),
