@@ -665,8 +665,8 @@ device-less test helper returns
 
 `request_pause()` requires a snapshot-capable chipset (see
 [Exporting a paused VM](#exporting-a-paused-vm)). If the VM includes any
-unsupported device (`virtio-net`, `virtio-fs`, `vsock`, `virtio-console`, or
-`virtio-mem`), it returns `Error::Control` with
+unsupported device (`virtio-net`, `virtio-fs`, `vsock`, or `virtio-mem`), it
+returns `Error::Control` with
 `ControlReason::UnsupportedDevice`. In `Created`, the first `request_pause()`
 reserves the initial pause and returns immediately. The driver enters `Pausing`
 before releasing the vCPU start gate, so every vCPU parks before its first
@@ -750,11 +750,11 @@ controls, including when the VM never ran.
 ### Exporting a paused VM
 
 On Linux x86_64, call `control.export(state_path, memory_path)` from a control
-thread while a snapshot-capable VM is paused. Snapshot support is determined by
-the composed chipset: `Serial8250`, `CmosRtc`, `I8042`, `VirtioBalloon`, and
-`VirtioBlk` (over raw or qcow2 images, including inactive `FEATURES_OK` without
-`DRIVER_OK` states) support stop-and-copy snapshots. VMs configured with
-`virtio-net`, `virtio-fs`, `vsock`, `virtio-console`, or `virtio-mem` reject
+thread while a snapshot-capable VM is paused; snapshot support is determined by
+the composed chipset. `Serial8250`, `CmosRtc`, `I8042`, `VirtioBalloon`,
+`VirtioBlk` and `VirtioConsole` support stop-and-copy snapshots; the disk may be raw or
+qcow2, including inactive `FEATURES_OK` without `DRIVER_OK` states. VMs
+configured with `virtio-net`, `virtio-fs`, `vsock`, or `virtio-mem` reject
 `request_pause` and `export` with `ControlReason::UnsupportedDevice`. Other
 hosts return `ControlReason::Unsupported`. Other handles can observe the pause
 during capture and I/O. A competing `request_pause`, `resume`, or `export`
@@ -814,12 +814,14 @@ On Linux x86_64,
 `Vm::from_state(state_path, memory_path, config: RestoreConfig, console)`
 imports the files written by `control.export(state_path, memory_path)`. The
 constructor checks the exact file boundaries, machine state, `RestoreConfig`
-disk layout, and KVM GPA limit, loads and registers RAM, attaches the
-restorable devices in the same slot order as `Vm::new` (legacy devices,
-`config.disks`, and reporting balloon, without rewriting kernel cmdline),
-pauses the virtio workers, and restores all saved device states while paused.
-Image I/O, host VM creation, RAM registration, and device restoration errors are
-returned by the constructor.
+disk layout, and KVM GPA limit, then loads and registers RAM. Image I/O, host
+VM creation, RAM registration, and device restoration errors are returned by the
+constructor.
+
+Restorable devices take the same slot order as `Vm::new`: legacy devices,
+`config.disks`, the reporting balloon and, when `config.virtio_console` is set,
+`virtio-console`. The kernel command line is not rewritten. The constructor
+pauses the virtio workers and restores every saved device state while paused.
 
 During `vm.run()`, the driver calls `restore_before_vcpus` before starting
 the vCPU threads. Each vCPU calls `restore_state` and `notify_guest_stopped`
@@ -841,8 +843,8 @@ On Linux x86_64 with read/write `/dev/kvm`, run
 3073 MiB split-RAM case, which writes the full 3073 MiB RAM file and state
 file under the temporary directory and requires matching free temporary disk
 space. Run `make test:integration:vmm:linux` with `VMM_KERNEL` set to a readable
-`vmlinux` for the Linux round trips, including raw and qcow2 virtio-blk
-pause/export/resume/restore E2E tests.
+`vmlinux` for the Linux round trips, including raw and qcow2 virtio-blk and
+virtio-console pause/export/resume/restore E2E tests.
 
 ## Long-mode entry
 
@@ -1214,6 +1216,17 @@ port and shares `ConsoleWriter`/`ConsoleWorker` with COM1.
   do nothing; broken rings are skipped, and a new scan failure is reported.
   Activation remains available for `resume`, which re-enables kicks without
   clearing a broken ring.
+- **Snapshots.** `VirtioConsole` advertises `SnapshotSupport::Stopped`.
+  `save_state` requires an active, unbroken port and encodes `ConsoleSnapshot`
+  (`VCON` v1, at most 256 payload bytes) with the two `QueueSnapshot`s.
+  `transmit` completes every accepted head before returning, so no chain is
+  deferred at save after `quiesce`.
+- **Restore.** `restore_state` validates the envelope and strict `postcard`
+  payload, requires a ready TX queue as activation does, and rebuilds the port
+  over the restored queues. The saved cursors let it continue TX where the
+  source stopped. `RestoreConfig::virtio_console` must equal the source's
+  `VmConfig::virtio_console`, because the chipset restores device snapshots
+  by name.
 - **Reset and release.** `reset` or drop releases queue and RAM references;
   reset also clears failed state for a new `DRIVER_OK`. The shared writer stays
   open, so serial output and later activations append to the same `console.log`.

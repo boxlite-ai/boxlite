@@ -114,6 +114,10 @@ pub struct RestoreConfig {
     /// The disks to attach on cold restore, in slot order (`vda`, `vdb`, ...).
     /// Must match the snapshot's disk layout.
     pub disks: Vec<DiskConfig>,
+    /// Whether the snapshot held a virtio-console port; when set, the restored
+    /// port shares the console sink passed to
+    /// [`Vm::from_state`](crate::Vm::from_state) with COM1.
+    pub virtio_console: bool,
 }
 
 fn validate_disks(disks: &[DiskConfig]) -> Result<()> {
