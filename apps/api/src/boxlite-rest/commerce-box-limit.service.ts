@@ -54,7 +54,6 @@ export class CommerceBoxLimitService {
     @InjectRedis() private readonly redis: Redis,
   ) {}
 
-  @WithInstrumentation('commerce.box_limit_resolve')
   async resolveMaxCreatedBoxes(organizationId: string): Promise<number | undefined> {
     const rawBaseUrl = this.configService.get('billingApiUrl')?.trim()
     if (!rawBaseUrl) {
@@ -81,6 +80,7 @@ export class CommerceBoxLimitService {
     return resolution
   }
 
+  @WithInstrumentation('commerce.box_limit_resolve')
   private async resolveFromCacheOrCommerce(
     organizationId: string,
     cacheKey: string,
@@ -133,7 +133,6 @@ export class CommerceBoxLimitService {
     return { hit: false }
   }
 
-  @WithInstrumentation('commerce.box_limit_cache_write')
   private async cacheResolvedLimit(cacheKey: string, maxCreatedBoxes: number | undefined): Promise<void> {
     const cachedValue =
       maxCreatedBoxes === undefined ? UNLIMITED_CACHE_VALUE : `${LIMIT_CACHE_VALUE_PREFIX}${maxCreatedBoxes}`

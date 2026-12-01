@@ -163,7 +163,6 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     this.nestedVirtualizationCache.delete(organizationId)
   }
 
-  @WithInstrumentation('organization.nested_virtualization')
   async isNestedVirtualizationEnabled(organizationId: string): Promise<boolean> {
     // TODO: 接受管理员修改在所有 API 实例最长 60 秒生效，优先减少热路径查询。
     const cacheEnabled = isEnableApiModuleCache(this.configService.get('apiModuleCache.enabled'), organizationId)
@@ -174,19 +173,24 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     }
     recordApiModuleCacheAccess('nested_virtualization', cacheEnabled ? 'miss' : 'bypass')
 
-    return this.nestedVirtualizationSingleflight.run(organizationId, async () => {
-      const organization = await this.organizationRepository.findOne({
-        where: { id: organizationId },
-        select: { id: true, nestedVirtualizationEnabled: true },
-        cache: false,
-      })
-      if (!organization) {
-        throw new NotFoundException(`Organization with ID ${organizationId} not found`)
-      }
-      const enabled = organization.nestedVirtualizationEnabled === true
-      if (cacheEnabled) this.nestedVirtualizationCache.set(organizationId, enabled)
-      return enabled
+    return this.nestedVirtualizationSingleflight.run(organizationId, () =>
+      this.readNestedVirtualization(organizationId, cacheEnabled),
+    )
+  }
+
+  @WithInstrumentation('organization.nested_virtualization')
+  private async readNestedVirtualization(organizationId: string, cacheEnabled: boolean): Promise<boolean> {
+    const organization = await this.organizationRepository.findOne({
+      where: { id: organizationId },
+      select: { id: true, nestedVirtualizationEnabled: true },
+      cache: false,
     })
+    if (!organization) {
+      throw new NotFoundException(`Organization with ID ${organizationId} not found`)
+    }
+    const enabled = organization.nestedVirtualizationEnabled === true
+    if (cacheEnabled) this.nestedVirtualizationCache.set(organizationId, enabled)
+    return enabled
   }
 
   async findByIds(organizationIds: string[]): Promise<Organization[]> {
