@@ -550,6 +550,31 @@ Notification connections check local user existence before joining rooms.
 A failed user lookup closes the transport before room admission so Socket.IO can
 retry after recovery. Unknown users and invalid credentials are rejected.
 
+## WebSocket upgrades on the shared HTTP server
+
+Socket.IO notifications at `/api/socket.io/` and the exec attach proxy both
+listen on the API's HTTP server, so each upgrade reaches both. The notification
+gateway disables engine.io's `destroyUpgrade` cleanup, which ends any upgrade
+outside its own path that has written nothing after one second: a legitimate
+attach handshake waits for the Box to resume and for the runner to answer.
+`main.ts` closes upgrades on every other path itself.
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant H as http.Server
+  participant E as engine.io (Socket.IO)
+  participant M as main.ts
+  participant R as Runner
+  C->>H: GET …/attach (Upgrade)
+  H->>E: upgrade(req, socket)
+  Note over E: not /api/socket.io/, no action
+  H->>M: upgrade(req, socket)
+  M->>M: authenticate, resume Box, audit
+  M->>R: forward the upgrade
+  R-->>C: 101 on the same socket
+```
+
 ## Box startup timeouts
 
 REST creation persists the Box before waiting up to 30 seconds for `STARTED`.
