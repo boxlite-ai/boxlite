@@ -264,8 +264,8 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     return service.get(organizationId, checkpoint.id)
   }
 
-  async function fullSource(): Promise<Box> {
-    const box = await source()
+  async function fullSource(name?: string): Promise<Box> {
+    const box = await source(name)
     await boxes.update(box.id, { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED })
     return box
   }
@@ -351,13 +351,13 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     settings.memoryEnabled = true
     await enableRunnerMemory()
 
-    const fullExportBox = await fullSource()
+    const fullExportBox = await fullSource('full-export-omitted-kind')
     const fullExportCp = await service.create(organizationId, fullExportBox.id, undefined, 'full')
     const { kind: _omit1, ...fullExportNoKind } = archive(fullExportCp)
     await finish(fullExportCp.exportJobId!, { ...fullExportNoKind, memorySizeBytes: 0 })
     expect(await service.get(organizationId, fullExportCp.id)).toMatchObject({ state: 'failed', activeJobId: null })
 
-    const fullUploadBox = await fullSource()
+    const fullUploadBox = await fullSource('full-upload-omitted-kind')
     const fullUploadCp = await service.create(organizationId, fullUploadBox.id, undefined, 'full')
     await finish(fullUploadCp.exportJobId!, { ...archive(fullUploadCp), memorySizeBytes: 0 })
     const uploading = await service.get(organizationId, fullUploadCp.id)
