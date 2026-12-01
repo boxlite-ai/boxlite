@@ -664,6 +664,10 @@ and rejects Filestore `subpath` instead of silently ignoring it.
   under the instance lock instead of stating a potentially unreachable NFS root
   for a recency check; start replay retains existing entries until replacements
   are durable.
+- During legacy Box creation replay, a native ID lookup or checkpoint cleanup
+  failure preserves the mount record for object-storage-only Boxes. If the
+  request includes Filestore, the Runner restores the previous mount record to
+  release any reference acquired during preparation.
 - Prepare failures return `FILESTORE_VOLUME_PREPARE_FAILED` with box, volume,
   and instance IDs plus the mount error. Logs do not include box environment
   variables, secrets, authorization headers, or job payloads.
