@@ -479,8 +479,8 @@ paths:
       summary: Get what resources one box used
       description: |
         Returns every archived usage period of the box, oldest first, with the
-        allocation billing charged for it, in every box state, including after
-        the box is deleted. A period that is still running, or ended in the
+        allocation metered for it, in every box state, including after the box
+        is deleted. A period that is still running, or ended in the
         last minute or so, is not listed yet. Accepts a box ID only: a name can
         be reused by another box. Served by the hosted service only.
       tags: [Boxes]
@@ -4156,8 +4156,8 @@ components:
     BoxUsagePeriod:
       type: object
       description: |
-        One period with the allocation the usage export sends to billing. Usage
-        in a resource is its allocation times the seconds from `start_at` to
+        One period with the allocation as the usage export meters it. Usage in
+        a resource is its allocation times the seconds from `start_at` to
         `end_at`, counted to the millisecond.
       required: [start_at, end_at, cpu, memory_gib, disk_gib]
       properties:
@@ -4176,7 +4176,7 @@ components:
           minimum: 0
           description: |
             GiB of memory allocated, rounded half-up to six decimal places as
-            billed; 0 while the box is stopped
+            metered; 0 while the box is stopped
         disk_gib:
           type: number
           minimum: 0

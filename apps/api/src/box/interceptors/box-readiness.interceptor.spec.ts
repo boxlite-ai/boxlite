@@ -10,9 +10,11 @@ import { Reflector } from '@nestjs/core'
 import { lastValueFrom, Subject } from 'rxjs'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { OrganizationResourceActionGuard } from '../../organization/guards/organization-resource-action.guard'
+import { BoxUsageService } from '../../usage/services/box-usage.service'
 import { SystemRole } from '../../user/enums/system-role.enum'
 import { BoxliteBoxController } from '../../boxlite-rest/boxlite-box.controller'
 import { CommerceBoxLimitService } from '../../boxlite-rest/commerce-box-limit.service'
+import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
 import { subscribeBusinessEvents } from '../../common/utils/business-event.util'
 import { captureRequestTiming, requestTiming } from '../../common/utils/request-timing.util'
 import { BoxService } from '../services/box.service'
@@ -64,8 +66,11 @@ describe('Cloud readiness metrics at actual REST routes', () => {
         { provide: BoxStateWaiterService, useValue: waiter },
         { provide: CommerceBoxLimitService, useValue: { resolveMaxCreatedBoxes: async () => undefined } },
         { provide: CheckpointRecoverService, useValue: { createBox: async () => started } },
+        { provide: BoxUsageService, useValue: {} },
       ],
     })
+      .overrideGuard(AuthenticatedRateLimitGuard)
+      .useValue({ canActivate: () => true })
       .overrideGuard(CombinedAuthGuard)
       .useValue({
         canActivate: (context) => {
