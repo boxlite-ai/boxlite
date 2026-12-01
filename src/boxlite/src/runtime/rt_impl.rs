@@ -507,19 +507,39 @@ impl RuntimeImpl {
         }
 
         let exact_revision = matches!(&complete, Some(OutboundCreate::Prepared(_)));
-        let prepared = complete.map(|request| {
+        let implicit = complete.is_none();
+        let local_link = (crate::net::gvproxy::CloudScope::from_host()?.is_none()
+            && std::env::var_os("BOXLITE_GUEST_DUAL_STACK").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+        .then(crate::net::Ipv6LinkPlan::local);
+        let mut prepared = complete.map(|request| {
             if !matches!(&options.network, crate::runtime::options::NetworkSpec::Enabled { allow_net } if allow_net.is_empty()) {
                 return Err(BoxliteError::InvalidArgument("complete outbound policy requires a NIC and no legacy allow rules".into()));
             }
             match request {
-                OutboundCreate::Policy(policy) => PreparedOutboundCreate::new(&policy, OutboundRevision::initial()),
+                OutboundCreate::Policy(policy) => PreparedOutboundCreate::with_link(&policy, OutboundRevision::initial(), local_link.clone()),
                 OutboundCreate::Prepared(prepared) => {
                     prepared.requirements()?;
                     Ok(prepared)
                 }
             }
         }).transpose()?;
+        if implicit
+            && let Some(plan) = local_link
+            && let crate::runtime::options::NetworkSpec::Enabled { allow_net } = &options.network
+        {
+            let policy = CompleteOutboundPolicy {
+                allow_net: allow_net.clone(),
+                ..Default::default()
+            };
+            prepared = Some(PreparedOutboundCreate::with_link(
+                &policy,
+                OutboundRevision::initial(),
+                Some(plan),
+            )?);
+        }
         let snapshot = prepared.as_ref().map(|prepared| &prepared.snapshot);
+        let reuse_snapshot = if implicit { None } else { snapshot };
 
         // Check DB for existing name — use lookup_box to get full (config, state)
         // so we can build the LiteBox directly without a second lookup
@@ -527,7 +547,7 @@ impl RuntimeImpl {
             && let Some((config, state)) = self.box_manager.lookup_box(name)?
         {
             return if reuse_existing {
-                self.check_outbound_reuse(&config.id, snapshot, exact_revision)?;
+                self.check_outbound_reuse(&config.id, reuse_snapshot, exact_revision)?;
                 self.adopt_existing_box(&options, config, state)
             } else {
                 Err(BoxliteError::InvalidArgument(format!(
@@ -544,6 +564,14 @@ impl RuntimeImpl {
 
         let (mut config, mut state) = self.init_box_variables(&options, name.clone());
         if let Some(prepared) = &prepared {
+            if exact_revision
+                && prepared.snapshot.ipv6.is_some()
+                && !crate::net::gvproxy::CloudScope::qualifies_ipv6()?
+            {
+                return Err(BoxliteError::Unsupported(
+                    "Guest IPv6 requires a verified Runner IPv6 route".into(),
+                ));
+            }
             if let Some(pin) = &prepared.rebuild_pin {
                 crate::vmm::controller::copy_rebuild_shim(
                     self.layout.home_dir(),
@@ -590,7 +618,7 @@ impl RuntimeImpl {
                 && let Some(ref name) = name
                 && let Some((config, state)) = self.box_manager.lookup_box(name)?
             {
-                self.check_outbound_reuse(&config.id, snapshot, exact_revision)?;
+                self.check_outbound_reuse(&config.id, reuse_snapshot, exact_revision)?;
                 return self.adopt_existing_box(&options, config, state);
             }
 
@@ -634,6 +662,7 @@ impl RuntimeImpl {
         if !existing.is_some_and(|state| {
             state.pending.is_none()
                 && state.committed.admission == requested.admission
+                && state.committed.ipv6 == requested.ipv6
                 && state.committed.policy == requested.policy
                 && (!exact_revision || state.committed.revision == requested.revision)
         }) {
@@ -1591,6 +1620,23 @@ impl RuntimeImpl {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) async fn verify_cloud_adoption(
+        &self,
+        profile: &crate::net::gvproxy::CloudScope,
+        box_id: &BoxID,
+        socket: &std::path::Path,
+        identity: crate::util::ProcessIdentity,
+    ) -> BoxliteResult<()> {
+        let (_, _, complete) = self.box_manager.outbound_state(box_id)?;
+        let plan = complete
+            .as_ref()
+            .and_then(|control| control.committed.ipv6.as_ref());
+        profile
+            .verify_existing(box_id, socket, identity, plan)
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
     fn reconcile_cloud_scope(&self) -> BoxliteResult<()> {
         use crate::net::gvproxy::CloudScope;
         use crate::runtime::options::NetworkSpec;
@@ -1616,8 +1662,13 @@ impl RuntimeImpl {
                                 }
                                 let layout = self.layout.box_layout(config.id.as_str(), false)?;
                                 let identity = PidFileReader::at(&layout.pid_file_path()).process_identity();
-                                if let Err(error) = profile
-                                    .verify_existing(&config.id, &layout.net_backend_socket_path(), identity)
+                                if let Err(error) = self
+                                    .verify_cloud_adoption(
+                                        &profile,
+                                        &config.id,
+                                        &layout.net_backend_socket_path(),
+                                        identity,
+                                    )
                                     .await
                                 {
                                     CloudScope::isolate_rejected(&config.id, identity, &error).await?;
@@ -2195,7 +2246,9 @@ impl super::backend::RuntimeBackend for LocalRuntime {
                 "hosted outbound create requires an allocated revision".into(),
             ));
         }
-        let prepared = PreparedOutboundCreate::new(&policy, revision)?;
+        let link = crate::net::gvproxy::CloudScope::qualifies_ipv6()?
+            .then(crate::net::Ipv6LinkPlan::local);
+        let prepared = PreparedOutboundCreate::with_link(&policy, revision, link)?;
         require_hosted_create_capabilities(&prepared).await?;
         Ok(prepared)
     }
@@ -3748,6 +3801,54 @@ mod tests {
         }
         let st = crate::util::process_start_time(pid).expect("OS reports start_time");
         std::fs::write(pid_file, format!("{pid}\n{st}\n")).expect("write shim.pid");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a dedicated Linux host with Cloud scope and writable cgroup v2"]
+    fn cloud_scope_recovery_isolates_a_box_when_policy_read_fails() {
+        use crate::jailer::cgroup::{self, CgroupConfig};
+
+        assert!(
+            crate::net::gvproxy::CloudScope::from_host()
+                .unwrap()
+                .is_some()
+        );
+        let (runtime, _dir) = create_test_runtime();
+        let config = test_box_config_in_layout(true, &runtime);
+        let (pid, child) = spawn_dummy_process();
+        let mut child = ChildGuard(child);
+        let layout = runtime
+            .layout
+            .box_layout(config.id.as_str(), false)
+            .unwrap();
+        write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+        runtime
+            .box_manager
+            .add_box(&config, &running_state(pid))
+            .unwrap();
+        let db = Database::open(&runtime.layout.db_dir().join("boxlite.db")).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE box_state SET json = json_set(json, '$.outbound_control', 'unreadable') WHERE id = ?1",
+                [config.id.as_str()],
+            )
+            .unwrap();
+        assert!(runtime.box_manager.all_boxes(true).is_ok());
+        assert!(runtime.box_manager.outbound_state(&config.id).is_err());
+
+        cgroup::setup_cgroup(config.id.as_str(), &CgroupConfig::default()).unwrap();
+        cgroup::add_process(config.id.as_str(), pid).unwrap();
+        let recovery = runtime.reconcile_cloud_scope();
+        let stopped = child.0.try_wait().unwrap().is_some();
+        drop(child);
+        cgroup::remove_cgroup(config.id.as_str()).unwrap();
+
+        assert!(
+            stopped,
+            "Box stayed live after its outbound state failed to load"
+        );
+        recovery.unwrap();
     }
 
     #[test]

@@ -562,8 +562,15 @@ impl VmmController for ShimController {
         #[cfg(target_os = "linux")]
         if let (Some(launch), Some(network)) = (&cloud_launch, &config.network_backend_spec) {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let plan = self
+                .complete_outbound
+                .as_ref()
+                .and_then(|value| value.snapshot.ipv6.as_ref());
             loop {
-                match launch.verify_live(&self.box_id, &network.socket_path).await {
+                match launch
+                    .verify_launch(&self.box_id, &network.socket_path, plan)
+                    .await
+                {
                     Ok(()) => break,
                     Err(error)
                         if tokio::time::Instant::now() >= deadline

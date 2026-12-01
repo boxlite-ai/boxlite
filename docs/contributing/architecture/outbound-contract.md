@@ -190,10 +190,19 @@ In the extended policy, direct and resolved targets both run mandatory address c
 Link-local, unspecified, IPv4 0/8, multicast, IPv4 limited broadcast, and trusted platform-denied addresses are refused.
 Name-resolved candidates also exclude the Box subnet.
 
-Cloud platform filtering denies loopback, private and CGNAT IPv4 destinations and native
-IPv6 egress. On Local, direct IPv4 access to those ranges follows Box and host
-rules. With a nonempty Box allowlist, a resolved candidate in those ranges
-requires a matching IP rule for its address and port.
+Cloud platform filtering denies loopback, private and CGNAT IPv4 destinations.
+
+When IPv4-only admission rejects a native IPv6 rule, Cloud creation returns HTTP 501 with `unsupported`.
+The current API names the missing IPv6 capability and reports that no Box was allocated.
+Earlier APIs use their general unsupported message with the same status and code.
+
+A Runner qualified for dual-stack can also refuse creation if its shim lacks a required capability.
+That capability check returns the general unsupported message.
+
+Cloud native IPv6 egress requires `extended_dual_stack`, a qualified Runner
+interface and a public destination. On Local, direct IPv4 access to those
+ranges follows Box and host rules. With a nonempty Box allowlist, a resolved
+candidate in those ranges requires a matching IP rule for its address and port.
 
 User address rules evaluate the pre-NAT target.
 Platform policy also checks the translated dial destination, so Cloud filtering
@@ -312,15 +321,10 @@ Public outbound PUT rejects blank allow entries with both capable and older peer
 Previously persisted legacy policies load with their effective allow lists and an empty deny list.
 Every replacement obeys the omission check.
 
-PR02 tests native IPv6 rule parsing and matching in Go.
-Until dual-stack enforcement is available, hostname dials exclude native IPv6 candidates and make zero connector calls for a native-IPv6-only response.
+IPv4 admission excludes native IPv6 candidates and makes zero connector calls for an AAAA-only response.
+Dual-stack admission binds the Guest address, gateway, and NIC to the installed revision. The forwarder considers native IPv6 targets after Guest readiness and applies platform rules to the original destination and the final literal.
 
-Mapped addresses keep their IPv4 normalization. [Current IPv4 hostname dial](https://github.com/boxlite-ai/boxlite/blob/51b5cf5/src/deps/libgvproxy-sys/gvproxy-bridge/egress_dialer.go#L129-L166)
-
-PR10 validates the virtual link, NDP, and routing.
-PR11 validates native Guest forwarding and hostname dials against permitted and denied IPv6 targets.
-
-Advertise each capability after its own acceptance. [Full dual-stack plan](https://github.com/boxlite-ai/boxlite/issues/2733)
+Mapped addresses keep their IPv4 normalization. [Full dual-stack plan](https://github.com/boxlite-ai/boxlite/issues/2733)
 
 ### Go rule matching
 
@@ -358,7 +362,7 @@ The shared rule fixtures exercise the compiler and matcher. Trusted TCP and UDP 
 
 The bridge's trusted Go controller compiles extended rules into a snapshot shared by TCP and UDP.
 
-Legacy launch selects legacy forwarding. Versioned launch and snapshot replacement carry explicit admission. The bridge advertises extended IPv4 admission, deny rules, destination ports, and expanded rule lists.
+Legacy launch selects legacy forwarding. Versioned launch and snapshot replacement carry explicit admission. The bridge advertises extended IPv4 admission, deny rules, destination ports, expanded rule lists, and native IPv6 support independently.
 
 At flow entry, capture the snapshot and the pre-NAT and translated addresses. For example, an IP allow for `192.0.2.254:8080` can admit a local alias to loopback, subject to the platform check on `127.0.0.1:8080`. A Cloud snapshot refuses that translated socket.
 
@@ -860,7 +864,15 @@ The Box response varies by that header and is private and non-cacheable. When th
 #### Cloud V0 dispatch and recovery
 
 Nested outbound create selects the complete path when `deny_net` is present or the allowlist has more than ten rules.
-An allow rule with a port, IPv4-mapped address, or IPv4-mapped CIDR also selects complete creation with extended IPv4 admission.
+An allow rule with a port, or an address or CIDR written in IPv6 notation, also selects complete creation.
+
+A Runner with a deployed public IPv6 subnet and a verified route on its
+interface uses `extended_dual_stack`. Gvproxy confines native egress sockets to
+that interface and source, and verifies Guest link confirmation on adoption.
+The deployment-scoped checks follow the
+[Guest IPv6 deployment design](https://github.com/boxlite-ai/boxlite/issues/3032).
+Other supported complete requests use `extended_ipv4`.
+Native IPv6 rules require `extended_dual_stack`.
 
 The deprecated flat form still uses the legacy rules and limit.
 Legacy creation trims surrounding whitespace in allow rules before storage.
@@ -1010,7 +1022,8 @@ The GCP deployment must start the compatible API on its private route to run mig
 
 The release workflow must use the existing API login and deployment identity. Runner startup and compatible upgrades must use the same verified binary and lease, including after reboot. Release acceptance covers initial registration of extra Runners and rollback to the last verified compatible artifact.
 
-API startup and the migration CLI use the same exclusive PostgreSQL session advisory lock. Applying or reverting migrations checks for superseded admission schema and journal entries before DDL.
+API startup and the migration CLI use the same exclusive PostgreSQL session advisory lock.
+Apply and revert check for superseded admission schema and journal entries before DDL when their migration set includes `1795096806000`.
 
 Restore a superseded migration baseline with its matching release. An incompatible downgrade requires drained writers and exclusive checks for protected policy, generation floors, unfinished jobs, and current leases.
 

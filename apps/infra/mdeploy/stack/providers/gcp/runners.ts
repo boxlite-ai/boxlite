@@ -518,8 +518,12 @@ udevadm trigger --name-match=kvm || true`,
           networkInterfaces: [
             {
               subnetwork: placement.subnetwork,
+              ...(placement.runnerExternalIpv6 && {
+                stackType: 'IPV4_IPV6',
+                ipv6AccessConfigs: [{ networkTier: 'PREMIUM' }],
+              }),
               /*
-               * No external address, and so image pulls go out through Cloud
+               * No external IPv4 address, so IPv4 image pulls go out through Cloud
                * NAT rather than each host's own.
                *
                * The AWS side gives a runner a public address because it pulls

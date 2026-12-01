@@ -59,9 +59,21 @@ sequenceDiagram
     end
 ```
 
-Public Box startup uses IPv4. Guest IPv6 provisioning and IPv6 host forwarding
-remain unavailable, and policies that contain native IPv6 rules return an
-unsupported error.
+New Local Boxes use IPv4 by default. Set `BOXLITE_GUEST_DUAL_STACK=1` in the host
+Runtime environment before creating a Box to provision a Guest ULA and gateway on
+`eth0`. The Runtime persists the addresses with the Box's outbound revision and
+uses that plan on later starts.
+
+Native IPv6 TCP and UDP use the same outbound rules as IPv4. The Guest checks
+for duplicate addresses and verifies the default route. The IPv4 gateway serves
+AAAA queries after Guest confirmation.
+
+Disabling outbound traffic closes the link, and an enable update requires fresh
+Guest confirmation.
+
+Complete outbound status reports `extended_dual_stack` and the installed link
+plan. Use the complete policy interface for native IPv6 CIDRs and literals.
+With IPv4-only admission, the Runtime rejects native IPv6 rules.
 
 ### Host-protected IPv4 destinations
 
@@ -97,6 +109,15 @@ current deployment. It stops any backend that cannot prove its scope and
 withholds readiness when it cannot confirm the stop.
 
 See [GCP Runner network scope](../../apps/infra/docs/gcp/runners.md#cloud-network-scope).
+
+Cloud complete-policy creation selects dual-stack when the deployed Runner
+network declares public IPv6 and the kernel selects a usable source and route
+on that interface. Restart and rebuild recheck this capability and reuse the
+persisted Guest interface, address and gateway.
+
+Reattaching a disabled dual-stack Box requires the running backend to confirm
+that the Guest acknowledged its saved link. Re-enabling the Box requires a
+fresh acknowledgement for the current policy revision.
 
 ### Secret injection certificates
 
