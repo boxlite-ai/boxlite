@@ -141,6 +141,11 @@ var copyErrorClasses = map[boxlite.ErrorCode]copyErrorClass{
 // already worked out, and left the client (src/boxlite/src/rest/error.rs) no
 // envelope to read it from.
 func respondCopyError(ctx *gin.Context, err error) {
+	class, message := copyErrorDetails(err)
+	respondError(ctx, class.status, message, class.errorType, class.code)
+}
+
+func copyErrorDetails(err error) (copyErrorClass, string) {
 	class, message := internalCopyErrorClass, err.Error()
 
 	var runtimeErr *boxlite.Error
@@ -156,7 +161,7 @@ func respondCopyError(ctx *gin.Context, err error) {
 		message = runtimeErr.Message
 	}
 
-	respondError(ctx, class.status, message, class.errorType, class.code)
+	return class, message
 }
 
 // respondError writes the error envelope openapi/box.openapi.yaml declares for

@@ -1,0 +1,273 @@
+package controllers
+
+import (
+	"context"
+	"errors"
+	"io"
+	"sync"
+	"time"
+)
+
+const (
+	fileUploadChunkBytes = 1 << 20
+	fileUploadSlots      = 4
+	fileUploadIdle       = time.Minute
+	fileUploadLifetime   = 15 * time.Minute
+	fileUploadFinalizing = 2 * time.Minute
+	fileUploadRetention  = 10 * time.Minute
+)
+
+type uploadState string
+
+const (
+	uploadReceiving  uploadState = "receiving"
+	uploadCompleting uploadState = "completing"
+	uploadCompleted  uploadState = "completed"
+	uploadFailed     uploadState = "failed"
+	uploadCancelled  uploadState = "cancelled"
+)
+
+var (
+	errUploadOffset     = errors.New("upload offset does not match the committed offset")
+	errUploadAppendBusy = errors.New("an upload append is already in progress")
+	errUploadFinishing  = errors.New("upload completion is in progress")
+	errUploadState      = errors.New("upload is not receiving chunks")
+	errUploadTotal      = errors.New("upload total does not match the committed offset")
+	errUploadTimeout    = errors.New("upload session timed out")
+	errUploadCancelled  = errors.New("upload cancelled")
+)
+
+type uploadOwner struct {
+	organization string
+	principal    string
+	box          string
+}
+
+type fileUploadSession struct {
+	owner  uploadOwner
+	copy   func(context.Context, io.Reader) error
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+
+	mu         sync.Mutex
+	changed    chan struct{}
+	state      uploadState
+	offset     uint64
+	queue      [][]byte
+	appending  bool
+	worker     bool
+	err        error
+	hardExpiry time.Time
+	nextExpiry time.Time
+	terminalAt time.Time
+}
+
+func newFileUploadSession(ctx context.Context, owner uploadOwner, copyIn func(context.Context, io.Reader) error) *fileUploadSession {
+	ctx, cancel := context.WithCancelCause(ctx)
+	now := time.Now()
+	return &fileUploadSession{
+		owner: owner, copy: copyIn, ctx: ctx, cancel: cancel,
+		changed: make(chan struct{}), state: uploadReceiving,
+		hardExpiry: now.Add(fileUploadLifetime), nextExpiry: now.Add(fileUploadIdle),
+	}
+}
+
+func (s *fileUploadSession) notifyLocked() {
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
+func (s *fileUploadSession) terminalLocked(state uploadState, err error) {
+	if s.state != uploadReceiving && s.state != uploadCompleting {
+		return
+	}
+	s.state, s.err, s.terminalAt = state, retainUploadError(err), time.Now()
+	clear(s.queue)
+	s.queue = nil
+	cause := s.err
+	if errors.Is(err, errUploadCancelled) {
+		cause = errUploadCancelled
+	}
+	s.cancel(cause)
+	s.notifyLocked()
+}
+
+func (s *fileUploadSession) expireLocked(now time.Time) {
+	state := uploadFailed
+	if s.state == uploadReceiving && now.Before(s.hardExpiry) {
+		state = uploadCancelled
+	}
+	if cause := context.Cause(s.ctx); cause != nil {
+		s.terminalLocked(state, cause)
+		return
+	}
+	if !now.Before(s.nextExpiry) || !now.Before(s.hardExpiry) {
+		s.terminalLocked(state, errUploadTimeout)
+	}
+}
+
+func (s *fileUploadSession) beginAppend(ctx context.Context, offset uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expireLocked(time.Now())
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.state != uploadReceiving {
+		return errUploadState
+	}
+	if s.appending {
+		return errUploadAppendBusy
+	}
+	if offset != s.offset {
+		return errUploadOffset
+	}
+	s.appending = true
+	for len(s.queue) == fileUploadSlots {
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-changed:
+		case <-s.ctx.Done():
+		case <-ctx.Done():
+		}
+		s.mu.Lock()
+		s.expireLocked(time.Now())
+		if s.state != uploadReceiving || ctx.Err() != nil || s.ctx.Err() != nil {
+			s.appending = false
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return errUploadState
+		}
+	}
+	return nil
+}
+
+func (s *fileUploadSession) finishAppend(ctx context.Context, chunk []byte) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.appending = false
+	s.expireLocked(time.Now())
+	if s.state != uploadReceiving {
+		return s.offset, errUploadState
+	}
+	if err := ctx.Err(); err != nil {
+		return s.offset, err
+	}
+	if len(chunk) == 0 {
+		return s.offset, nil
+	}
+	s.queue = append(s.queue, chunk)
+	s.offset += uint64(len(chunk))
+	s.nextExpiry = time.Now().Add(fileUploadIdle)
+	if !s.worker {
+		s.worker = true
+		go s.runCopy()
+	}
+	s.notifyLocked()
+	return s.offset, nil
+}
+
+func (s *fileUploadSession) runCopy() {
+	err := s.copy(s.ctx, s)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.worker = false
+	s.expireLocked(time.Now())
+	switch {
+	case err != nil:
+		s.terminalLocked(uploadFailed, err)
+	case s.state == uploadCompleting && len(s.queue) == 0:
+		s.terminalLocked(uploadCompleted, nil)
+	default:
+		s.terminalLocked(uploadFailed, io.ErrUnexpectedEOF)
+	}
+}
+
+func (s *fileUploadSession) Read(dst []byte) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	for {
+		s.mu.Lock()
+		if cause := context.Cause(s.ctx); cause != nil {
+			s.mu.Unlock()
+			return 0, cause
+		}
+		if len(s.queue) > 0 {
+			first := s.queue[0]
+			n := copy(dst, first)
+			if n == len(first) {
+				s.queue[0] = nil
+				s.queue = s.queue[1:]
+				s.notifyLocked()
+			} else {
+				s.queue[0] = first[n:]
+			}
+			s.mu.Unlock()
+			return n, nil
+		}
+		if s.state == uploadCompleting {
+			s.mu.Unlock()
+			return 0, io.EOF
+		}
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-changed:
+		case <-s.ctx.Done():
+		}
+	}
+}
+
+func (s *fileUploadSession) complete(ctx context.Context, total uint64) error {
+	s.mu.Lock()
+	s.expireLocked(time.Now())
+	if total == 0 || total != s.offset {
+		s.mu.Unlock()
+		return errUploadTotal
+	}
+	switch s.state {
+	case uploadReceiving:
+		if s.appending {
+			s.mu.Unlock()
+			return errUploadAppendBusy
+		}
+		s.state = uploadCompleting
+		s.nextExpiry = time.Now().Add(fileUploadFinalizing)
+		s.notifyLocked()
+	case uploadCompleting:
+		s.mu.Unlock()
+		return errUploadFinishing
+	default:
+		err := s.err
+		s.mu.Unlock()
+		return err
+	}
+	s.mu.Unlock()
+	select {
+	case <-s.ctx.Done():
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.expireLocked(time.Now())
+		return s.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *fileUploadSession) abort() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expireLocked(time.Now())
+	switch s.state {
+	case uploadReceiving:
+		s.terminalLocked(uploadCancelled, errUploadCancelled)
+	case uploadCancelled:
+		return nil
+	default:
+		return errUploadState
+	}
+	return nil
+}

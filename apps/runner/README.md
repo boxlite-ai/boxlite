@@ -502,6 +502,37 @@ with or without a `source_is_dir` hint. The guest ignores that hint. REST SDK
 `copy_into(overwrite=false)` refuses safely when remote support is unknown,
 since older runners ignore the query parameter.
 
+#### Upload session handlers
+
+[`FileUploadSessions`](pkg/api/controllers/boxlite_file_upload_sessions.go)
+registers private handlers on an authenticated box route group. The caller
+supplies a copier bound to the target, while the session owns the queue, offset
+and result.
+
+Each accepted chunk advances the offset once. A short body leaves the offset
+unchanged, and the four-slot queue stops intake while extraction falls behind.
+The first completion call closes the stream after the final chunk drains and
+waits for the extractor's result.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Runner session
+    participant E as Extractor
+    C->>S: PATCH chunk at current offset
+    S->>S: Reserve a slot, read the body, commit offset
+    S-->>C: 204 with next offset
+    S->>E: Feed chunk and release the slot
+    C->>S: POST complete with total bytes
+    S->>E: Signal EOF after queued data drains
+    E-->>S: Extraction result
+    S-->>C: Return the stored result
+```
+
+The focused handler tests exercise those contracts through Gin with an injected
+tar reader. Run
+`BOXLITE_DEPS_STUB=1 make test:apps:runner SETUP_DONE=1 FILTER=TestFileUpload GOTEST_RACE=-race`.
+
 ### 5. Per-box metrics
 
 `GET /v1/boxes/:boxId/metrics` returns the JSON shape in
