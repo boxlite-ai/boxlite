@@ -135,12 +135,24 @@ async function submitWithEnter() {
   })
 }
 
-function selectStorage(value: string) {
-  const select = document.querySelector<HTMLSelectElement>('[aria-label="Volume storage"]')!
-  act(() => {
-    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(select, value)
-    select.dispatchEvent(new Event('change', { bubbles: true }))
-  })
+function storageTrigger(): HTMLElement {
+  return document.querySelector<HTMLElement>('[role="combobox"][aria-label="Volume storage"]')!
+}
+
+function selectedStorage(): string {
+  return storageTrigger().textContent === 'Standard' ? 'standard' : 'performance'
+}
+
+async function selectStorage(value: string) {
+  await act(async () =>
+    storageTrigger().dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })),
+  )
+  const label = value === 'performance' ? 'Performance (Low-Latency IO) · Contact to apply' : 'Standard'
+  const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+    (item) => item.textContent === label,
+  )!
+  expect(option).toBeDefined()
+  await act(async () => option.click())
 }
 
 describe('Volumes row action "New Box"', () => {
@@ -411,6 +423,15 @@ describe('Volumes storage selection', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    )
+    HTMLElement.prototype.scrollIntoView = vi.fn()
     state.empty = false
     state.volumeState = 'ready'
     state.errorReason = undefined
@@ -445,7 +466,7 @@ describe('Volumes storage selection', () => {
   it('defaults to standard storage and sends no implicit Filestore instance', async () => {
     renderPage()
     await act(async () => rowAction('New Volume')!.click())
-    expect(document.querySelector<HTMLSelectElement>('[aria-label="Volume storage"]')!.value).toBe('standard')
+    expect(selectedStorage()).toBe('standard')
     inputText('Volume name', 'shared-data')
     await act(async () => rowAction('Create')!.click())
 
@@ -453,11 +474,31 @@ describe('Volumes storage selection', () => {
     expect(toast.success).toHaveBeenCalledWith('Creating volume shared-data')
   })
 
-  it('keeps unconfigured Performance storage visible but disabled', () => {
+  it('uses the themed storage selector and English latency copy', async () => {
     renderPage()
-    act(() => rowAction('New Volume')?.click())
+    await act(async () => rowAction('New Volume')!.click())
 
-    expect(document.querySelector<HTMLOptionElement>('option[value="performance"]')!.disabled).toBe(true)
+    expect(document.querySelector('select[aria-label="Volume storage"]')).toBeNull()
+    expect(storageTrigger().classList.contains('console-input-surface')).toBe(true)
+    await act(async () =>
+      storageTrigger().dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })),
+    )
+
+    expect(document.querySelector('.console-floating-surface[role="listbox"]')).not.toBeNull()
+    expect(document.querySelector('[role="listbox"]')?.textContent).toContain('Performance (Low-Latency IO) · Contact to apply')
+  })
+
+  it('keeps unconfigured Performance storage visible but disabled', async () => {
+    renderPage()
+    await act(async () => rowAction('New Volume')!.click())
+    await act(async () =>
+      storageTrigger().dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })),
+    )
+
+    const performanceOption = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      (item) => item.textContent === 'Performance (Low-Latency IO) · Contact to apply',
+    )!
+    expect(performanceOption.getAttribute('aria-disabled')).toBe('true')
     expect(document.body.textContent).toContain('Performance storage is not configured on this deployment.')
   })
 
@@ -465,8 +506,8 @@ describe('Volumes storage selection', () => {
     state.capabilities = { object_storage_enabled: true, filestore_enabled: true }
     renderPage()
     await act(async () => rowAction('New Volume')!.click())
-    expect(document.querySelector<HTMLSelectElement>('[aria-label="Volume storage"]')!.value).toBe('standard')
-    selectStorage('performance')
+    expect(selectedStorage()).toBe('standard')
+    await selectStorage('performance')
     inputText('Volume name', 'nfs-data')
     await act(async () => rowAction('Create')!.click())
 
@@ -483,7 +524,7 @@ describe('Volumes storage selection', () => {
     )
     renderPage()
     await act(async () => rowAction('New Volume')!.click())
-    selectStorage('performance')
+    await selectStorage('performance')
     inputText('Volume name', 'nfs-data')
     await act(async () => rowAction('Create')!.click())
 
@@ -498,7 +539,7 @@ describe('Volumes storage selection', () => {
     renderPage()
     await act(async () => rowAction('New Volume')!.click())
 
-    expect(document.querySelector<HTMLSelectElement>('[aria-label="Volume storage"]')!.value).toBe('performance')
+    expect(selectedStorage()).toBe('performance')
     inputText('Volume name', 'nfs-data')
     await act(async () => rowAction('Create')!.click())
     expect(state.createdVolume).toEqual({ name: 'nfs-data', storageBackend: 'performance' })
@@ -523,15 +564,15 @@ describe('Volumes storage selection', () => {
     expect(rowAction('Create')!.hasAttribute('disabled')).toBe(true)
   })
 
-  it('resets storage to the default each time the dialog opens', () => {
+  it('resets storage to the default each time the dialog opens', async () => {
     state.capabilities = { object_storage_enabled: true, filestore_enabled: true }
     renderPage()
     act(() => rowAction('New Volume')?.click())
-    selectStorage('performance')
+    await selectStorage('performance')
     act(() => rowAction('Cancel')?.click())
 
     act(() => rowAction('New Volume')?.click())
-    expect(document.querySelector<HTMLSelectElement>('[aria-label="Volume storage"]')!.value).toBe('standard')
+    expect(selectedStorage()).toBe('standard')
   })
 
   it('keeps Standard available when an older config omits the new capability fields', async () => {
