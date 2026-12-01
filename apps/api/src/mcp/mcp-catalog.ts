@@ -4,6 +4,7 @@
  */
 
 import { replayPolicy } from '../boxlite-rest/request-replay-policy'
+import { isFileUploadRoute } from '../boxlite-rest/file-upload-http'
 
 /** A JSON Schema object, as OpenAPI 3.x and MCP tool inputs carry it. */
 export type JsonSchema = Record<string, unknown>
@@ -107,7 +108,7 @@ export class McpCatalog {
           continue
         }
         const op = toOperation(operationId, method, toRoute(path), shared, operation, resolve)
-        if (this.sources.served(op)) {
+        if (!isFileUploadRoute(op.path) && this.sources.served(op)) {
           this.operations.set(operationId, op)
         }
       }

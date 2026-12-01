@@ -26,6 +26,10 @@ import {
   Query,
   Body,
   Header,
+  Optional,
+  Patch,
+  BadGatewayException,
+  HttpException,
 } from '@nestjs/common'
 import { ApiTags, ApiBearerAuth, ApiExcludeController } from '@nestjs/swagger'
 import { createProxyMiddleware, fixRequestBody, Options } from 'http-proxy-middleware'
@@ -51,6 +55,8 @@ import { recordBusinessEvent, recordOutcomes } from '../common/utils/business-ev
 import { noEffect } from '../common/replay-no-effect'
 import { ReplayParseIntPipe, ReplayValidationPipe } from '../common/replay-validation.pipe'
 import { trackReplayUpstream } from './request-replay-response'
+import { respondToUploadCreation, unavailableFileUpload, UPLOAD_ID, validateFileUploadChunk } from './file-upload-http'
+import { TypedConfigService } from '../config/typed-config.service'
 
 type ProxyActivityPolicy = { activity: boolean; autoResume: boolean }
 const USER_OPERATION: ProxyActivityPolicy = { activity: true, autoResume: true }
@@ -61,6 +67,12 @@ const OBSERVATION_ONLY: ProxyActivityPolicy = { activity: false, autoResume: fal
 function requireExecReady(box: Box, boxId: string): void {
   if (!box.autoResume && (reportedBoxState(box) !== BoxState.STARTED || box.desiredState !== BoxDesiredState.STARTED)) {
     throw new ConflictException(`Box ${boxId} is not running and auto-resume is disabled; start it first`)
+  }
+}
+
+function requireFileUploadReady(box: Box): void {
+  if (!box.autoResume && (reportedBoxState(box) !== BoxState.STARTED || box.desiredState !== BoxDesiredState.STARTED)) {
+    throw unavailableFileUpload()
   }
 }
 
@@ -118,6 +130,7 @@ export class BoxliteProxyController {
     private readonly runnerService: RunnerService,
     private readonly autoResume: BoxAutoResumeService,
     private readonly tunnelService: TunnelService,
+    @Optional() private readonly config?: TypedConfigService,
   ) {}
 
   @All(':boxId/exec')
@@ -301,6 +314,88 @@ export class BoxliteProxyController {
       next,
       USER_OPERATION,
       { proxyTimeoutMs: 0, operation: req.method === 'PUT' ? 'box.file_upload' : undefined },
+    )
+  }
+
+  @Post(':boxId/file-uploads')
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  createFileUpload(
+    @AuthContext() auth: OrganizationAuthContext,
+    @Req() req: Request,
+    @Res() res: Response,
+    @Next() next: NextFunction,
+  ) {
+    if (this.config?.get('fileUploadChunksEnabled') !== true) throw unavailableFileUpload()
+    return this.proxyFileUpload('create', auth, req, res, next)
+  }
+
+  @Patch(':boxId/file-uploads/:uploadId')
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  appendFileUploadChunk(
+    @AuthContext() auth: OrganizationAuthContext,
+    @Req() req: Request,
+    @Res() res: Response,
+    @Next() next: NextFunction,
+  ) {
+    validateFileUploadChunk(req)
+    return this.proxyFileUpload('chunk', auth, req, res, next)
+  }
+
+  @Get(':boxId/file-uploads/:uploadId')
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  getFileUpload(
+    @AuthContext() auth: OrganizationAuthContext,
+    @Req() req: Request,
+    @Res() res: Response,
+    @Next() next: NextFunction,
+  ) {
+    return this.proxyFileUpload('session', auth, req, res, next)
+  }
+
+  @Post(':boxId/file-uploads/:uploadId/complete')
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  completeFileUpload(
+    @AuthContext() auth: OrganizationAuthContext,
+    @Req() req: Request,
+    @Res() res: Response,
+    @Next() next: NextFunction,
+  ) {
+    return this.proxyFileUpload('session', auth, req, res, next, '/complete')
+  }
+
+  @Delete(':boxId/file-uploads/:uploadId')
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  cancelFileUpload(
+    @AuthContext() auth: OrganizationAuthContext,
+    @Req() req: Request,
+    @Res() res: Response,
+    @Next() next: NextFunction,
+  ) {
+    return this.proxyFileUpload('session', auth, req, res, next)
+  }
+
+  private proxyFileUpload(
+    upload: 'create' | 'chunk' | 'session',
+    auth: OrganizationAuthContext,
+    req: Request,
+    res: Response,
+    next: NextFunction,
+    suffix = '',
+  ) {
+    const boxId = String(req.params.boxId)
+    const uploadId = String(req.params.uploadId)
+    if (upload !== 'create' && !UPLOAD_ID.test(uploadId)) throw new NotFoundException('Upload session not found')
+    const session = upload === 'create' ? '' : `/${uploadId}${suffix}`
+    const policy = upload === 'create' ? USER_OPERATION : { activity: req.method !== 'GET', autoResume: false }
+    return this.proxyToRunner(
+      auth,
+      boxId,
+      (id) => `/v1/boxes/${encodeURIComponent(id)}/file-uploads${session}`,
+      req,
+      res,
+      next,
+      policy,
+      { upload, admit: upload === 'create' ? requireFileUploadReady : undefined },
     )
   }
 
@@ -520,7 +615,13 @@ export class BoxliteProxyController {
     policy: ProxyActivityPolicy,
     // admit throws to refuse the request after activity is recorded and before
     // any resume.
-    opts?: { ws?: boolean; proxyTimeoutMs?: number; admit?: ProxyAdmission; operation?: ProxiedOperation },
+    opts?: {
+      ws?: boolean
+      proxyTimeoutMs?: number
+      admit?: ProxyAdmission
+      operation?: ProxiedOperation
+      upload?: 'create' | 'chunk' | 'session'
+    },
   ) {
     const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (!box) {
@@ -571,7 +672,10 @@ export class BoxliteProxyController {
       await this.autoResume.ensureReady(box.id, authContext.organization, opts?.admit)
     }
 
-    const runner = await this.runnerService.findOne(box.runnerId)
+    const upload = opts?.upload
+    const runner = upload
+      ? await this.runnerService.findByBoxId(box.id)
+      : await this.runnerService.findOne(box.runnerId)
     if (!runner) {
       throw new NotFoundException(`Runner for box ${boxId} not found`)
     }
@@ -588,12 +692,31 @@ export class BoxliteProxyController {
       autoRewrite: true,
       ws: opts?.ws ?? false,
       pathRewrite: () => targetPathForRunnerBox(box.id),
+      selfHandleResponse: upload === 'create',
       on: {
         proxyReq: (proxyReq, originalReq) => {
           proxyReq.setHeader('Authorization', `Bearer ${runner.apiKey}`)
-          fixRequestBody(proxyReq, originalReq)
+          if (upload) {
+            proxyReq.setHeader('X-Boxlite-Upload-Organization', authContext.organizationId)
+            proxyReq.setHeader('X-Boxlite-Upload-Principal', authContext.userId)
+          }
+          if (upload !== 'chunk') fixRequestBody(proxyReq, originalReq)
         },
-        proxyRes: trackReplayUpstream,
+        proxyRes:
+          upload === 'create'
+            ? (upstream) => {
+                const prefix = req.params.prefix ? `/${encodeURIComponent(String(req.params.prefix))}` : ''
+                const path = `/api/v1${prefix}/boxes/${encodeURIComponent(box.id)}/file-uploads`
+                void respondToUploadCreation(upstream, res, path).catch((error: unknown) => {
+                  if (!res.destroyed)
+                    next(
+                      error instanceof HttpException
+                        ? error
+                        : new BadGatewayException('Invalid Runner upload response'),
+                    )
+                })
+              }
+            : trackReplayUpstream,
       },
       proxyTimeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
     }

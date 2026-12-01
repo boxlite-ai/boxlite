@@ -66,6 +66,11 @@ func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target string) (*c
 }
 
 func (n nativeCheckpointRecovery) Remove(ctx context.Context, nativeID string) error {
+	n.client.mu.Lock()
+	if target, ok := n.client.uploadIncarnations[n.target]; ok && target.box.ID() == nativeID {
+		n.client.revokeFileUploadLocked(n.target)
+	}
+	n.client.mu.Unlock()
 	if err := n.client.runtime.Remove(ctx, nativeID); err != nil {
 		return err
 	}

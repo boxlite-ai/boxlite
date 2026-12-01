@@ -9,7 +9,7 @@ use boxlite::litebox::copy::CopyOptions;
 use boxlite::{BoxByteStream, BoxliteError};
 use futures::StreamExt;
 use tokio::runtime::Runtime as TokioRuntime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::box_handle::BoxHandle;
 use crate::error::{BoxliteErrorCode, FFIError, error_to_code, null_pointer_error, write_error};
@@ -163,6 +163,7 @@ unsafe fn box_copy_out(
 /// mid-transfer source failure into a terminal error the guest can refuse.
 pub struct CBoxCopyInStream {
     tx: Option<mpsc::Sender<io::Result<Vec<u8>>>>,
+    cancel: watch::Sender<bool>,
     tokio_rt: Arc<TokioRuntime>,
 }
 
@@ -362,6 +363,48 @@ pub unsafe extern "C" fn boxlite_copy_out_free(stream: *mut CBoxCopyOutStream) {
     }
 }
 
+/// Check the live guest capability for chunked file uploads without starting it.
+///
+/// # Safety
+///
+/// The handle and error storage must be valid for this call. The callback and
+/// user data must remain valid until the runtime dispatches completion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_require_chunked_upload_guest(
+    handle: *mut CBoxHandle,
+    cb: CBoxCopyCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe {
+        if handle.is_null() {
+            write_error(out_error, null_pointer_error("handle"));
+            return BoxliteErrorCode::InvalidArgument;
+        }
+        let Some(cb) = cb else {
+            write_error(out_error, null_pointer_error("cb"));
+            return BoxliteErrorCode::InvalidArgument;
+        };
+        let handle = &*handle;
+        let lite = handle.handle.clone();
+        let queue = handle.queue.clone();
+        let user_data = user_data as usize;
+        handle.tokio_rt.spawn(async move {
+            let result = lite.require_chunked_upload_guest().await;
+            push_event(
+                &queue,
+                RuntimeEvent::Copy {
+                    cb,
+                    user_data,
+                    result,
+                },
+            )
+            .await;
+        });
+        BoxliteErrorCode::Ok
+    }
+}
+
 /// Begin a streaming copy-in, returning an opaque transfer handle. The
 /// guest lands the archive by its first entry.
 #[unsafe(no_mangle)]
@@ -421,21 +464,23 @@ pub unsafe extern "C" fn boxlite_copy_in_start_with_overwrite(
         let user_data_addr = user_data as usize;
 
         let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(4);
+        let (cancel, mut stopped) = watch::channel(false);
         let bytes = futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         });
 
         handle_ref.tokio_rt.spawn(async move {
-            let result = lite
-                .copy_in_stream(
+            let result = tokio::select! {
+                Ok(()) = stopped.changed() => Err(BoxliteError::Stopped("copy-in cancelled".into())),
+                result = lite.copy_in_stream(
                     bytes,
                     dst.as_str(),
                     CopyOptions {
                         overwrite,
                         ..CopyOptions::default()
                     },
-                )
-                .await;
+                ) => result,
+            };
             push_event(
                 &queue,
                 RuntimeEvent::Copy {
@@ -449,6 +494,7 @@ pub unsafe extern "C" fn boxlite_copy_in_start_with_overwrite(
 
         Box::into_raw(Box::new(CBoxCopyInStream {
             tx: Some(tx),
+            cancel,
             tokio_rt: handle_ref.tokio_rt.clone(),
         }))
     }
@@ -499,6 +545,20 @@ pub unsafe extern "C" fn boxlite_copy_in_write(
     }
 }
 
+/// Cancel the guest copy and wake writers waiting for space in its queue.
+///
+/// # Safety
+///
+/// The stream must remain live for this call. Cancellation may run during
+/// write, close or abort. Free the stream after all those calls return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_copy_in_cancel(stream: *const CBoxCopyInStream) {
+    if !stream.is_null() {
+        // Cancellation shares this field only; close and abort mutate `tx`.
+        let _ = unsafe { &(*stream).cancel }.send(true);
+    }
+}
+
 /// Close the copy-in stream, signalling EOF to the guest. Idempotent.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_copy_in_close(
@@ -510,10 +570,9 @@ pub unsafe extern "C" fn boxlite_copy_in_close(
             write_error(out_error, null_pointer_error("stream"));
             return BoxliteErrorCode::InvalidArgument;
         }
-        let stream_ref = &mut *stream;
         // Dropping the sender closes the channel, which ends the byte stream and
         // signals EOF to the guest unpacker.
-        stream_ref.tx.take();
+        (&mut (*stream).tx).take();
         BoxliteErrorCode::Ok
     }
 }
@@ -534,8 +593,8 @@ pub unsafe extern "C" fn boxlite_copy_in_abort(
             write_error(out_error, null_pointer_error("stream"));
             return BoxliteErrorCode::InvalidArgument;
         }
-        let stream_ref = &mut *stream;
-        let Some(tx) = stream_ref.tx.as_ref() else {
+        let sender = &mut (*stream).tx;
+        let Some(tx) = sender.as_ref() else {
             write_error(
                 out_error,
                 boxlite::BoxliteError::InvalidState("copy-in stream is closed".to_string()),
@@ -545,15 +604,14 @@ pub unsafe extern "C" fn boxlite_copy_in_abort(
 
         // A failed send means the consumer is already gone, so the stream is
         // already terminal and there is nothing left to signal.
-        let _ = stream_ref
-            .tokio_rt
-            .block_on(tx.send(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "copy-in aborted",
-            ))));
+        let runtime = &(*stream).tokio_rt;
+        let _ = runtime.block_on(tx.send(Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "copy-in aborted",
+        ))));
         // Drop the sender either way: the terminal error (if the consumer is
         // still alive) precedes EOF, and no further writes are accepted.
-        stream_ref.tx.take();
+        sender.take();
         BoxliteErrorCode::Ok
     }
 }

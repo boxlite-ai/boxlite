@@ -504,10 +504,14 @@ since older runners ignore the query parameter.
 
 #### Upload session handlers
 
-[`FileUploadSessions`](pkg/api/controllers/boxlite_file_upload_sessions.go)
-registers private handlers on an authenticated box route group. The caller
-supplies a copier bound to the target, while the session owns the queue, offset
-and result.
+The authenticated `/v1/boxes` route group registers
+[`FileUploadSessions`](pkg/api/controllers/boxlite_file_upload_sessions.go).
+Creation binds the copy stream to the running box handle. The session owns the
+queue, offset and result.
+
+Stopping or replacing that VM invalidates receiving sessions. The Runner
+checks the bound incarnation before accepting bytes and keeps any completed
+result until its retention window expires.
 
 Each accepted chunk advances the offset once. A short body leaves the offset
 unchanged, and the four-slot queue stops intake while extraction falls behind.

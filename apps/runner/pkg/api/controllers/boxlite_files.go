@@ -1,7 +1,9 @@
 package controllers
 
 import (
+	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -11,6 +13,45 @@ import (
 	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
 )
+
+// PrepareBoxliteFileUpload binds the stream to the currently running box handle.
+func PrepareBoxliteFileUpload(ctx context.Context, boxID, path string, overwrite bool) (fileUploadTarget, error) {
+	r, err := runner.GetInstance(nil)
+	if err != nil {
+		return fileUploadTarget{}, err
+	}
+	box, incarnation, err := r.Boxlite.PrepareFileUpload(ctx, boxID)
+	if err != nil {
+		return fileUploadTarget{}, err
+	}
+	initial, err := box.Info(ctx)
+	if err != nil {
+		return fileUploadTarget{}, err
+	}
+	if initial.State != boxlite.StateRunning || incarnation.Context().Err() != nil {
+		return fileUploadTarget{}, errUploadBoxStopped
+	}
+	return fileUploadTarget{
+		lifetime:   incarnation.Context(),
+		lockCommit: incarnation.LockCommit,
+		copy: func(ctx context.Context, stream io.Reader) error {
+			return box.CopyInStream(ctx, path, stream, boxlite.WithCopyOverwrite(overwrite))
+		},
+		checkLive: func(ctx context.Context) error {
+			current, err := box.Info(ctx)
+			if boxlite.IsNotFound(err) || boxlite.IsStopped(err) {
+				return errUploadBoxStopped
+			}
+			if err != nil {
+				return err
+			}
+			if current.State != boxlite.StateRunning || current.PID != initial.PID || !current.StartedAt.Equal(initial.StartedAt) {
+				return errUploadBoxStopped
+			}
+			return nil
+		},
+	}, nil
+}
 
 func BoxliteFileUpload(ctx *gin.Context) {
 	query, err := url.ParseQuery(ctx.Request.URL.RawQuery)

@@ -354,6 +354,34 @@ The `api:test` cache includes PostgreSQL and Redis hosts, ports, usernames, pass
 and the database name, so changing connection settings invalidates cached results.
 Coverage runs bypass the cache.
 
+## Hosted file upload sessions
+
+The hosted REST API accepts ordered, binary upload chunks when
+`FILE_UPLOAD_CHUNKS_ENABLED=true`. Enable it after the serving API revisions and
+Runner fleet support upload sessions. Creation checks the live Guest's streaming
+version and cancellation capability before accepting data.
+
+`GET /api/v1/config` advertises the switch as `capabilities.file_upload_chunks_enabled`.
+Turning it off stops new sessions while existing sessions can finish.
+
+Create a session under `/api/v1/boxes/{box_id}/file-uploads`. Send each chunk to
+the returned `upload_url` with `Content-Length` and `Upload-Offset`. For example,
+a five-byte chunk at offset zero returns `Upload-Offset: 5`.
+
+After an interrupted append, query the session and check both `state` and
+`next_offset` before sending more bytes. Complete the session with the final
+tar byte count and wait for the Guest extraction result.
+
+This REST upload path is outside the MCP catalog. Upload audit records apply to
+the legacy `PUT /files` route.
+
+```mermaid
+flowchart LR
+    Client -->|binary PATCH| API[Hosted API]
+    API -->|authenticated stream| Runner[Runner upload session]
+    Runner -->|ordered tar stream| Guest[Guest extractor]
+```
+
 ## Checkpoint capture
 
 `POST /api/v1/checkpoints` accepts `source_box_id`, an optional `name` and an optional

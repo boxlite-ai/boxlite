@@ -6,16 +6,19 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/gin-gonic/gin"
+	sloggin "github.com/samber/slog-gin"
 )
 
 func TestFileUploadAppendRejectsInvalidOffsetBeforeReadingBody(t *testing.T) {
@@ -52,7 +55,7 @@ func (unreadUploadChunk) Close() error { return nil }
 
 const testUploadPath = "/v1/boxes/box/file-uploads/upload"
 
-func uploadRouteFixture(t *testing.T, copyIn func(context.Context, io.Reader) error) (*gin.Engine, *fileUploadSession) {
+func uploadRouteFixture(t *testing.T, copyIn func(context.Context, io.Reader) error, middleware ...gin.HandlerFunc) (*gin.Engine, *fileUploadSession) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	sessions := NewFileUploadSessions(t.Context(), nil)
@@ -61,6 +64,7 @@ func uploadRouteFixture(t *testing.T, copyIn func(context.Context, io.Reader) er
 	sessions.uploads["upload"] = session
 	sessions.mu.Unlock()
 	router := gin.New()
+	router.Use(middleware...)
 	sessions.Register(router.Group("/v1/boxes"))
 	return router, session
 }
@@ -112,18 +116,30 @@ func TestFileUploadAppendRejectsMultipleContentEncodings(t *testing.T) {
 	requireUploadStatus(t, router, "receiving", "")
 }
 
+func TestFileUploadAppendRejectsMalformedMediaParameters(t *testing.T) {
+	router, _ := uploadRouteFixture(t, nil)
+	request := newUploadTestRequest(http.MethodPatch, "", "chunk")
+	request.Header.Set("Content-Type", "application/octet-stream; broken")
+	request.Body = unreadUploadChunk{t: t}
+	response := uploadTestResponse(router, request)
+	if response.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("malformed media type: got %d %s", response.Code, response.Body)
+	}
+	requireUploadStatus(t, router, "receiving", "")
+}
+
 func TestFileUploadSessionCompletesOneOrderedStream(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	copied := make(chan string, 1)
-	sessions := NewFileUploadSessions(t.Context(), func(_ context.Context, box, path string, overwrite bool) (func(context.Context, io.Reader) error, error) {
+	sessions := NewFileUploadSessions(t.Context(), func(_ context.Context, box, path string, overwrite bool) (fileUploadTarget, error) {
 		if box != "box" || path != "/target" || overwrite {
 			t.Fatalf("unexpected preparation: box=%q path=%q overwrite=%t", box, path, overwrite)
 		}
-		return func(_ context.Context, body io.Reader) error {
+		return fileUploadTarget{copy: func(_ context.Context, body io.Reader) error {
 			data, err := io.ReadAll(body)
 			copied <- string(data)
 			return err
-		}, nil
+		}}, nil
 	})
 	handler := gin.New()
 	root := "/v1/boxes/box/file-uploads"
@@ -135,7 +151,7 @@ func TestFileUploadSessionCompletesOneOrderedStream(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		if offset != "" {
 			req.Header.Set(uploadOffsetHeader, offset)
-			req.Header.Set("Content-Type", "application/octet-stream")
+			req.Header.Set("Content-Type", "Application/Octet-Stream\t; version=1")
 		}
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, req)
@@ -189,6 +205,142 @@ func TestFileUploadSessionCompletesOneOrderedStream(t *testing.T) {
 	case data := <-copied:
 		t.Fatalf("a second extraction ran: %q", data)
 	default:
+	}
+}
+
+func TestFileUploadRejectsOversizedMetadata(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	sessions := NewFileUploadSessions(t.Context(), func(context.Context, string, string, bool) (fileUploadTarget, error) {
+		return fileUploadTarget{copy: func(context.Context, io.Reader) error { return nil }}, nil
+	})
+	router := gin.New()
+	sessions.Register(router.Group("/v1/boxes"))
+	request := newUploadTestRequest(http.MethodPost, "", `{"path":"/target"}`+strings.Repeat(" ", 8192))
+	request.URL.Path = "/v1/boxes/box/file-uploads"
+	response := uploadTestResponse(router, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("oversized metadata should be rejected: got %d %s", response.Code, response.Body)
+	}
+}
+
+func TestFileUploadMetadataOverwrite(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tt := range []struct {
+		name      string
+		field     string
+		overwrite bool
+		status    int
+	}{
+		{"omitted", "", true, http.StatusCreated},
+		{"true", `,"overwrite":true`, true, http.StatusCreated},
+		{"false", `,"overwrite":false`, false, http.StatusCreated},
+		{"null", `,"overwrite":null`, false, http.StatusBadRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			prepared := false
+			sessions := NewFileUploadSessions(t.Context(), func(_ context.Context, _, _ string, overwrite bool) (fileUploadTarget, error) {
+				prepared = true
+				if overwrite != tt.overwrite {
+					t.Fatalf("overwrite = %t, want %t", overwrite, tt.overwrite)
+				}
+				return fileUploadTarget{copy: func(context.Context, io.Reader) error { return nil }}, nil
+			})
+			router := gin.New()
+			sessions.Register(router.Group("/v1/boxes"))
+			request := newUploadTestRequest(http.MethodPost, "", `{"path":"/target"`+tt.field+`}`)
+			request.URL.Path = "/v1/boxes/box/file-uploads"
+			response := uploadTestResponse(router, request)
+			if response.Code != tt.status || prepared != (tt.status == http.StatusCreated) {
+				t.Fatalf("unexpected create: status=%d prepared=%t body=%s", response.Code, prepared, response.Body)
+			}
+		})
+	}
+}
+
+func TestFileUploadIneligibleGuestCreatesNoSession(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	sessions := NewFileUploadSessions(t.Context(), func(context.Context, string, string, bool) (fileUploadTarget, error) {
+		return fileUploadTarget{}, &boxlite.Error{Code: boxlite.ErrUnsupported, Message: "guest requires an upgrade"}
+	})
+	router := gin.New()
+	sessions.Register(router.Group("/v1/boxes"))
+	request := newUploadTestRequest(http.MethodPost, "", `{"path":"/target"}`)
+	request.URL.Path = "/v1/boxes/box/file-uploads"
+	response := uploadTestResponse(router, request)
+	if response.Code != http.StatusNotImplemented || !strings.Contains(response.Body.String(), `"code":"file_upload_chunks_unavailable"`) {
+		t.Fatalf("ineligible Guest: %d %s", response.Code, response.Body)
+	}
+	sessions.mu.Lock()
+	defer sessions.mu.Unlock()
+	if len(sessions.uploads) != 0 {
+		t.Fatal("an ineligible Guest acquired an upload session")
+	}
+}
+
+func TestFileUploadStoppedIncarnationDoesNotAcceptFirstChunk(t *testing.T) {
+	for _, source := range []string{"managed stop", "replaced VM"} {
+		t.Run(source, func(t *testing.T) {
+			lifetime, stop := context.WithCancel(t.Context())
+			defer stop()
+			router, session := uploadRouteFixture(t, nil)
+			var checkLive func(context.Context) error
+			if source == "replaced VM" {
+				checkLive = func(context.Context) error { return errUploadBoxStopped }
+			}
+			session.bindTarget(fileUploadTarget{lifetime: lifetime, checkLive: checkLive})
+			if source == "managed stop" {
+				stop()
+			}
+			request := newUploadTestRequest(http.MethodPatch, "", "chunk")
+			request.Body = unreadUploadChunk{t: t}
+			response := uploadTestResponse(router, request)
+			if response.Code != http.StatusConflict || response.Header().Get(uploadOffsetHeader) != "" {
+				t.Fatalf("stale session accepted a chunk: %d %s", response.Code, response.Body)
+			}
+			requireUploadStatus(t, router, "cancelled", "box_stopped")
+		})
+	}
+}
+
+func TestFileUploadChunkCommitWaitsForIncarnationTransition(t *testing.T) {
+	lifetime, stop := context.WithCancel(t.Context())
+	defer stop()
+	_, session := uploadRouteFixture(t, func(context.Context, io.Reader) error { return io.ErrUnexpectedEOF })
+	var teardown sync.Mutex
+	var first sync.Once
+	atCommit := make(chan struct{})
+	session.bindTarget(fileUploadTarget{lifetime: lifetime, lockCommit: func() func() {
+		first.Do(func() { close(atCommit) })
+		teardown.Lock()
+		return teardown.Unlock
+	}})
+	if err := session.beginAppend(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	teardown.Lock()
+	result := make(chan error, 1)
+	go func() {
+		_, err := session.finishAppend(t.Context(), []byte("chunk"))
+		result <- err
+	}()
+	select {
+	case <-atCommit:
+	case err := <-result:
+		teardown.Unlock()
+		t.Fatalf("chunk commit overtook teardown: %v", err)
+	case <-time.After(time.Second):
+		teardown.Unlock()
+		t.Fatal("chunk never reached commit admission")
+	}
+	stop()
+	teardown.Unlock()
+	if err := <-result; !errors.Is(err, errUploadState) {
+		t.Fatalf("chunk commit after stop: %v", err)
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.offset != 0 || session.worker {
+		t.Fatal("stopped incarnation accepted bytes or started extraction")
 	}
 }
 
@@ -321,7 +473,8 @@ func TestFileUploadSessionReplaysBoundedTypedError(t *testing.T) {
 }
 
 func TestFileUploadCancelInterruptsStalledRequestBody(t *testing.T) {
-	router, session := uploadRouteFixture(t, nil)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	router, session := uploadRouteFixture(t, nil, PreserveFileUploadReadWriter, sloggin.New(logger))
 	server := httptest.NewServer(router)
 	defer server.Close()
 	conn, err := net.Dial("tcp", server.Listener.Addr().String())

@@ -193,9 +193,7 @@ describe('McpTools.register', () => {
 })
 
 /**
- * Every v1 operation an OAuth token may not run. Together with `MCP_OAUTH_OPERATIONS`
- * this classifies the whole v1 surface, so a new spec operation fails here until
- * someone decides whether OAuth callers may reach it.
+ * Operations available to API-key callers through MCP but unavailable to OAuth callers.
  */
 const API_KEY_ONLY = [
   'createAgent',
@@ -234,17 +232,30 @@ const API_KEY_ONLY = [
   'cancelInvite',
 ]
 
+const REST_ONLY = [
+  'createFileUpload',
+  'getFileUpload',
+  'appendFileUploadChunk',
+  'completeFileUpload',
+  'cancelFileUpload',
+]
+
 describe('MCP OAuth allowlist', () => {
-  it('classifies every v1 operation as OAuth-allowed or API-key only', () => {
+  it('classifies every v1 operation as OAuth-allowed, API-key only or REST-only', () => {
     const ids = ['box.openapi.yaml', 'admin.openapi.yaml'].flatMap((name) =>
       Object.values(spec(name).paths as Record<string, Record<string, { operationId?: string }>>).flatMap((item) =>
         Object.values(item).flatMap((op) => (op?.operationId ? [op.operationId] : [])),
       ),
     )
-    const unclassified = ids.filter((id) => !MCP_OAUTH_OPERATIONS.has(id) && !API_KEY_ONLY.includes(id))
-    const both = API_KEY_ONLY.filter((id) => MCP_OAUTH_OPERATIONS.has(id))
+    const unclassified = ids.filter(
+      (id) => !MCP_OAUTH_OPERATIONS.has(id) && !API_KEY_ONLY.includes(id) && !REST_ONLY.includes(id),
+    )
+    const overlaps = ids.filter(
+      (id) =>
+        [MCP_OAUTH_OPERATIONS.has(id), API_KEY_ONLY.includes(id), REST_ONLY.includes(id)].filter(Boolean).length > 1,
+    )
 
-    expect({ unclassified, both }).toEqual({ unclassified: [], both: [] })
+    expect({ unclassified, overlaps }).toEqual({ unclassified: [], overlaps: [] })
   })
 
   it('grants MCP clients exactly the scopes the Auth0 reconciler defines', () => {

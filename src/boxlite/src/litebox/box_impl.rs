@@ -1887,6 +1887,15 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         self.copy_out(container_src, host_dst, opts).await
     }
 
+    async fn require_chunked_upload_guest(&self) -> BoxliteResult<()> {
+        let live = self.existing_live_state().await?;
+        live.guest_session
+            .guest()
+            .await?
+            .require_chunked_upload_guest()
+            .await
+    }
+
     async fn copy_in_stream(
         self: std::sync::Arc<Self>,
         stream: boxlite_shared::BoxByteStream,

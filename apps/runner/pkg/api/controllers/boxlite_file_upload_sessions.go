@@ -2,14 +2,17 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
@@ -18,18 +21,27 @@ const (
 	uploadOrganizationHeader = "X-Boxlite-Upload-Organization"
 	uploadPrincipalHeader    = "X-Boxlite-Upload-Principal"
 	uploadOffsetHeader       = "Upload-Offset"
+	uploadMetadataBytes      = 8 << 10
+	uploadReadWriterKey      = "boxlite.upload-read-writer"
 )
 
 type FileUploadSessions struct {
 	ctx     context.Context
-	prepare func(context.Context, string, string, bool) (func(context.Context, io.Reader) error, error)
+	prepare func(context.Context, string, string, bool) (fileUploadTarget, error)
 	mu      sync.Mutex
 	uploads map[string]*fileUploadSession
 }
 
+type fileUploadTarget struct {
+	copy       func(context.Context, io.Reader) error
+	lifetime   context.Context
+	checkLive  func(context.Context) error
+	lockCommit func() func()
+}
+
 func NewFileUploadSessions(
 	ctx context.Context,
-	prepare func(context.Context, string, string, bool) (func(context.Context, io.Reader) error, error),
+	prepare func(context.Context, string, string, bool) (fileUploadTarget, error),
 ) *FileUploadSessions {
 	sessions := &FileUploadSessions{
 		ctx: ctx, prepare: prepare, uploads: make(map[string]*fileUploadSession),
@@ -46,6 +58,35 @@ func (m *FileUploadSessions) Register(routes *gin.RouterGroup) {
 	routes.DELETE("/:boxId/file-uploads/:uploadId", m.cancel)
 }
 
+// PreserveFileUploadReadWriter retains the writer below request logging wrappers.
+func PreserveFileUploadReadWriter(ctx *gin.Context) {
+	if strings.Contains(ctx.FullPath(), "/file-uploads") {
+		ctx.Set(uploadReadWriterKey, ctx.Writer)
+	}
+}
+
+func uploadResponseController(ctx *gin.Context) *http.ResponseController {
+	if writer, ok := ctx.Get(uploadReadWriterKey); ok {
+		return http.NewResponseController(writer.(gin.ResponseWriter))
+	}
+	return http.NewResponseController(ctx.Writer)
+}
+
+func bindUploadMetadata(ctx *gin.Context, body any) error {
+	writer := uploadResponseController(ctx)
+	if err := writer.SetReadDeadline(time.Now().Add(fileUploadIdle)); err == nil {
+		defer writer.SetReadDeadline(time.Time{})
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(ctx.Writer, ctx.Request.Body, uploadMetadataBytes))
+	if err := decoder.Decode(body); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		return errors.New("expected one upload metadata object")
+	}
+	return nil
+}
+
 func requestUploadOwner(ctx *gin.Context) uploadOwner {
 	return uploadOwner{
 		organization: ctx.GetHeader(uploadOrganizationHeader),
@@ -56,10 +97,14 @@ func requestUploadOwner(ctx *gin.Context) uploadOwner {
 
 func (m *FileUploadSessions) lookup(ctx *gin.Context) *fileUploadSession {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	session := m.uploads[ctx.Param("uploadId")]
+	m.mu.Unlock()
 	if session == nil || session.owner != requestUploadOwner(ctx) {
 		respondError(ctx, http.StatusNotFound, "upload session not found", "NotFoundError", "upload_not_found")
+		return nil
+	}
+	if err := session.checkBox(ctx.Request.Context()); err != nil {
+		respondCopyError(ctx, err)
 		return nil
 	}
 	return session
@@ -92,15 +137,36 @@ func (m *FileUploadSessions) expire() {
 func (m *FileUploadSessions) create(ctx *gin.Context) {
 	owner := requestUploadOwner(ctx)
 	var body struct {
-		Path      string `json:"path"`
-		Overwrite *bool  `json:"overwrite"`
+		Path      string          `json:"path"`
+		Overwrite json.RawMessage `json:"overwrite"`
 	}
-	if owner.organization == "" || owner.principal == "" || ctx.ShouldBindJSON(&body) != nil || body.Path == "" {
+	if owner.organization == "" || owner.principal == "" || bindUploadMetadata(ctx, &body) != nil ||
+		body.Path == "" || strings.ContainsRune(body.Path, 0) {
 		respondError(ctx, http.StatusBadRequest, "upload owner and path are required", "InvalidArgumentError", "invalid_argument")
 		return
 	}
-	copyIn, err := m.prepare(ctx.Request.Context(), owner.box, body.Path, body.Overwrite == nil || *body.Overwrite)
+	overwrite := true
+	if body.Overwrite != nil {
+		switch string(body.Overwrite) {
+		case "false":
+			overwrite = false
+		case "true":
+		default:
+			respondError(ctx, http.StatusBadRequest, "overwrite must be a boolean", "InvalidArgumentError", "invalid_argument")
+			return
+		}
+	}
+	target, err := m.prepare(ctx.Request.Context(), owner.box, body.Path, overwrite)
 	if err != nil {
+		if errors.Is(err, errUploadBoxStopped) {
+			respondUploadError(ctx, err)
+			return
+		}
+		var runtimeError *boxlite.Error
+		if errors.As(err, &runtimeError) && runtimeError.Code == boxlite.ErrUnsupported {
+			respondError(ctx, http.StatusNotImplemented, runtimeError.Message, "UnsupportedError", "file_upload_chunks_unavailable")
+			return
+		}
 		respondCopyError(ctx, err)
 		return
 	}
@@ -128,7 +194,14 @@ func (m *FileUploadSessions) create(ctx *gin.Context) {
 		return
 	}
 	id := uuid.NewString()
-	m.uploads[id] = newFileUploadSession(m.ctx, owner, copyIn)
+	if target.lifetime != nil && target.lifetime.Err() != nil {
+		m.mu.Unlock()
+		respondUploadError(ctx, errUploadBoxStopped)
+		return
+	}
+	session := newFileUploadSession(m.ctx, owner, target.copy)
+	session.bindTarget(target)
+	m.uploads[id] = session
 	m.mu.Unlock()
 	ctx.JSON(http.StatusCreated, gin.H{"upload_id": id, "chunk_size_bytes": fileUploadChunkBytes})
 }
@@ -162,7 +235,8 @@ func (m *FileUploadSessions) append(ctx *gin.Context) {
 		return
 	}
 	encodings := ctx.Request.Header.Values("Content-Encoding")
-	if ctx.ContentType() != "application/octet-stream" || len(encodings) > 1 ||
+	contentType, _, mediaError := mime.ParseMediaType(ctx.GetHeader("Content-Type"))
+	if mediaError != nil || contentType != "application/octet-stream" || len(encodings) > 1 ||
 		(len(encodings) == 1 && !strings.EqualFold(encodings[0], "identity")) {
 		respondError(ctx, http.StatusUnsupportedMediaType, "expected an uncompressed binary chunk", "InvalidArgumentError", "invalid_media_type")
 		return
@@ -187,7 +261,7 @@ func (m *FileUploadSessions) append(ctx *gin.Context) {
 		return
 	}
 	deadline, _ := requestCtx.Deadline()
-	writer := http.NewResponseController(ctx.Writer)
+	writer := uploadResponseController(ctx)
 	if err := writer.SetReadDeadline(deadline); err == nil {
 		// Session cancellation must interrupt a body read after it has reserved a slot.
 		interrupted := make(chan struct{})
@@ -213,6 +287,11 @@ func (m *FileUploadSessions) append(ctx *gin.Context) {
 		respondError(ctx, http.StatusBadRequest, "incomplete upload chunk", "InvalidArgumentError", "incomplete_upload_chunk")
 		return
 	}
+	if err := session.checkBox(requestCtx); err != nil {
+		_, _ = session.finishAppend(requestCtx, nil)
+		respondCopyError(ctx, err)
+		return
+	}
 	next, err := session.finishAppend(requestCtx, chunk)
 	if err != nil {
 		respondUploadError(ctx, err)
@@ -230,8 +309,12 @@ func (m *FileUploadSessions) complete(ctx *gin.Context) {
 	var body struct {
 		TotalBytes uint64 `json:"total_bytes"`
 	}
-	if ctx.ShouldBindJSON(&body) != nil || body.TotalBytes == 0 {
+	if bindUploadMetadata(ctx, &body) != nil || body.TotalBytes == 0 {
 		respondError(ctx, http.StatusBadRequest, "a positive total_bytes is required", "InvalidArgumentError", "invalid_argument")
+		return
+	}
+	if err := session.checkBox(ctx.Request.Context()); err != nil {
+		respondCopyError(ctx, err)
 		return
 	}
 	if err := session.complete(ctx.Request.Context(), body.TotalBytes); err != nil {
@@ -278,6 +361,8 @@ func uploadErrorDetails(err error) (copyErrorClass, string) {
 		return retained.class, retained.message
 	}
 	switch {
+	case errors.Is(err, errUploadBoxStopped):
+		return copyErrorClass{http.StatusConflict, "StoppedError", "box_stopped"}, err.Error()
 	case errors.Is(err, errUploadOffset):
 		return copyErrorClass{http.StatusConflict, "ConflictError", "upload_offset_mismatch"}, err.Error()
 	case errors.Is(err, errUploadAppendBusy):
