@@ -228,7 +228,7 @@ Configuration options for creating a box.
 | `disk_size_gb` | `int \| None` | `None` | Container disk size in GB, never smaller than the image (None = image size) |
 | `working_dir` | `str` | `"/root"` | Working directory inside container |
 | `env` | `List[Tuple[str, str]]` | `[]` | Environment variables as (key, value) pairs |
-| `volumes` | `List[Tuple \| Dict]` | `[]` | Volume mounts; tuple = host bind, dict = `managed_volume` or `host_path` |
+| `volumes` | `List[Tuple \| Dict]` | `[]` | Volume mounts; tuple = host bind, dict = `managed_volume` or `host_path`; managed dicts may add `sub_path` |
 | `network` | `NetworkSpec \| None` | `None` | Structured network configuration. Omit for default enabled networking. |
 | `ports` | `List[Tuple \| Dict]` | `[]` | Local TCP forwarding; omit `host_port` in a dict for automatic allocation |
 | `secrets` | `list` | `[]` | Inline `Secret` objects and hosted organization references such as `{"secret": "openai"}` for outbound HTTPS headers |
@@ -294,13 +294,21 @@ name, the server resolves either — or `host_path`, never both:
 ```python
 volumes=[
     {"managed_volume": "my-data", "guest_path": "/data"},
-    {"managed_volume": "vol_01K2EXAMPLE", "guest_path": "/cache"},
+    {
+        "managed_volume": "vol_01K2EXAMPLE",
+        "guest_path": "/workspace",
+        "read_only": True,
+        "sub_path": "team/backend",
+    },
     {"host_path": "/host/config", "guest_path": "/etc/app/config"},
 ]
 ```
 
 Managed volumes require a REST runtime; host binds are local-runtime only.
-`read_only` is rejected on a managed mount - only host binds may be read-only.
+`sub_path` promotes a managed mount to the typed mount contract and requires the
+server to advertise `typed_mounts_enabled`; read-only managed mounts require
+`volume_read_only_enabled`. An empty `sub_path` is rejected rather than treated
+as whole-volume.
 
 #### Port forwarding format
 

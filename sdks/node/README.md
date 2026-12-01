@@ -279,7 +279,13 @@ const box = new SimpleBox({
     // A host bind (local runtimes only)...
     { hostPath: '/tmp/data', guestPath: '/data', readOnly: false },
     // ...or a managed volume, by id or by name (REST runtimes).
-    { managedVolume: 'my-data', guestPath: '/cache' }
+    { managedVolume: 'my-data', guestPath: '/cache' },
+    {
+      managedVolume: 'vol_01K2EXAMPLE',
+      guestPath: '/workspace',
+      readOnly: true,
+      subPath: 'team/backend',
+    }
   ],
   ports: [
     { hostPort: 8080, guestPort: 80 }
