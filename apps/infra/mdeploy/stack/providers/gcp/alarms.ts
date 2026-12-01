@@ -169,30 +169,22 @@ export function secretServerAlarms({
   project: string
   api: string
   fetch: $util.Output<string>
-  channel?: string
+  channel: string
   limit?: string
 }) {
   if (!/^[1-9][0-9]*$/.test(limit) || !Number.isSafeInteger(Number(limit))) {
     throw new Error('SECRET_SERVER_FETCH_LIMIT must be a positive integer')
   }
   const prefix = `projects/${project}/notificationChannels/`
-  if (channel && (!channel.startsWith(prefix) || !/^[0-9]+$/.test(channel.slice(prefix.length)))) {
+  if (!channel.startsWith(prefix) || !/^[0-9]+$/.test(channel.slice(prefix.length))) {
     throw new Error('SECRET_SERVER_INCIDENT_CHANNEL must name a notification channel in the stage project')
   }
-  const destination =
-    channel ||
-    gcp.monitoring
-      .getNotificationChannelOutput({ project, displayName: 'incident.io' })
-      .apply((found: { enabled: boolean; name: string }) => {
-        if (!found.enabled) throw new Error('The incident.io notification channel is disabled')
-        return found.name
-      })
   const from = (service: string) => `resource.type="cloud_run_revision" AND resource.labels.service_name="${service}"`
   const fetchLog = (result: string) =>
     fetch.apply(
       (service) => `${from(service)} AND textPayload:"secret fetch runner_id=" AND textPayload =~ " result=${result} "`,
     )
-  const common = { project, resourceType: CLOUD_RUN, notificationChannels: [destination], durationSeconds: 0 }
+  const common = { project, resourceType: CLOUD_RUN, notificationChannels: [channel], durationSeconds: 0 }
   const metric = (artifact: string) => instanceFor({ app: $app.name, stage: $app.stage, artifact })
   watch({
     ...common,

@@ -157,7 +157,7 @@ export function deploySecretServer({
         SECRET_SERVER_RUNNER_REGISTRY: registry,
         SECRET_SERVER_INTROSPECTION_URL: `https://${publicHostsFor({ domain }).api}/internal/v1/credentials/introspect`,
       })
-      if (stage !== 'dev' || settings.channel) {
+      if (settings.channel) {
         secretServerAlarms({
           project,
           api: name('api'),

@@ -20,7 +20,7 @@ test('deployment refuses to publish an audience missing from the serving URLs', 
 })
 
 test('rejects invalid alert budgets and notification channels outside the stage', () => {
-  const args = { project: 'boxlite-test', api: 'api', fetch: pulumi.output('fetch') as unknown as $util.Output<string> }
+  const args = { project: 'boxlite-test', channel, api: 'api', fetch: pulumi.output('fetch') as unknown as $util.Output<string> }
   for (const limit of ['0', '1.5', 'Infinity', '9007199254740992']) {
     assert.throws(() => secretServerAlarms({ ...args, limit }), /SECRET_SERVER_FETCH_LIMIT/)
   }
@@ -125,25 +125,27 @@ async function provision(stage: string, configuredChannel?: string) {
   return { inputs, endpoints, channelLookups }
 }
 
-test('dev without a channel deploys both Secret Server roles and skips alarm resources and channel lookup', async () => {
-  const { inputs, endpoints, channelLookups } = await provision('dev')
-  assert.ok(endpoints?.writeUrl && endpoints.fetchUrl)
-  assert.deepEqual(channelLookups, [])
-  for (const name of alarms) {
-    assert.equal(inputs.has(name), false, name)
-    assert.equal(inputs.has(name + 'Metric'), false, name + 'Metric')
-  }
-})
+for (const stage of ['dev', 'stage', 'prod']) {
+  test(`${stage} without a channel deploys both Secret Server roles and skips alarm resources and channel lookup`, async () => {
+    const { inputs, endpoints, channelLookups } = await provision(stage)
+    assert.ok(endpoints?.writeUrl && endpoints.fetchUrl)
+    assert.deepEqual(channelLookups, [])
+    for (const name of alarms) {
+      assert.equal(inputs.has(name), false, name)
+      assert.equal(inputs.has(name + 'Metric'), false, name + 'Metric')
+    }
+  })
 
-test('dev with an explicit channel sends every Secret Server alert to it', async () => {
-  const { inputs, channelLookups } = await provision('dev', channel)
-  assert.deepEqual(channelLookups, [])
-  for (const name of alarms) assert.deepEqual(inputs.get(name)!.notificationChannels, [channel])
-})
+  test(`${stage} with an explicit channel sends every Secret Server alert to it`, async () => {
+    const { inputs, channelLookups } = await provision(stage, channel)
+    assert.deepEqual(channelLookups, [])
+    for (const name of alarms) assert.deepEqual(inputs.get(name)!.notificationChannels, [channel])
+  })
+}
 
 test('both production Cloud Run roles start on the separate SQL database with pinned secrets and distinct invokers', async () => {
-  const { inputs, endpoints, channelLookups } = await provision('prod')
-  assert.deepEqual(channelLookups, ['incident.io'])
+  const { inputs, endpoints, channelLookups } = await provision('prod', channel)
+  assert.deepEqual(channelLookups, [])
   assert.equal(inputs.get('SecretServerDatabase')!.instance, inputs.get('DatabaseSchema')!.instance)
   const urlValue = inputs.get('SecretServerDatabaseUrlValue')!.secretData
   const url = new URL(typeof urlValue === 'string' ? urlValue : urlValue.value)

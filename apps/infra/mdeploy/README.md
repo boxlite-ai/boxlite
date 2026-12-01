@@ -316,11 +316,12 @@ fetch URL to new and existing hosts and restarts the Runner when its environment
 Use a full deploy to provision or change this registry; component previews and Runner-only updates do not run identity discovery.
 Set `SECRET_SERVER_ENABLED=true` in the API group to exercise forwarding and wait for Runner OS Config convergence before the E2E test.
 
-Cloud Run sends the write and fetch service logs to Cloud Logging. To enable Secret Server alerts in dev, set
-`SECRET_SERVER_INCIDENT_CHANNEL` in the deploy group to the incident.io webhook channel's
-`projects/<stage-project-id>/notificationChannels/<id>`. With this setting absent or empty, dev skips the channel lookup,
-the three log-based metrics and their alert policies. Stage and prod use the configured channel or look up the enabled
-channel named `incident.io`. Alerts cover decryption failures, API-confirmed replays and high successful fetch counts.
+Cloud Run sends the write and fetch service logs to Cloud Logging in dev, stage and prod.
+To enable Secret Server alerts in an environment, set `SECRET_SERVER_INCIDENT_CHANNEL` in its deploy group to
+`projects/<stage-project-id>/notificationChannels/<id>` for its incident.io webhook channel.
+Leaving it unset or empty skips the three log-based metrics and their alert policies. Removing a previously configured
+channel removes those managed resources on the next full apply. Alerts cover decryption failures, API-confirmed replays
+and high successful fetch counts.
 The default volume threshold is 100 successful requests for one Runner in five minutes, summed across revisions.
 `SECRET_SERVER_FETCH_LIMIT` overrides that count. Fetch-side metrics start receiving events when the fetch handler is deployed.
 
