@@ -20,10 +20,9 @@ use crate::{
     memory::GuestMemoryMmap,
     virtio::{
         ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, EventError, EventRegistrar,
-        EventSource, RestoreContext, RestoreExport, SnapshotError, SourceId, VirtioDevice,
-        VirtioInterrupt,
+        EventSource, RestoreContext, SnapshotError, SourceId, VirtioDevice, VirtioInterrupt,
         fs::{
-            AggregateFs, ExportPhase, Share,
+            AggregateFs, ExportPhase, RestoreExport, Share,
             device::Fs,
             fuse::*,
             insert_aggregate,
@@ -86,7 +85,7 @@ impl Drop for Directory {
 
 /// The transport resources a restored device receives; its queues address the
 /// harness memory.
-fn restore_context(exports: Vec<RestoreExport>) -> RestoreContext {
+fn restore_context() -> RestoreContext {
     let memory = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap());
     RestoreContext {
         memory: memory.into(),
@@ -96,7 +95,6 @@ fn restore_context(exports: Vec<RestoreExport>) -> RestoreContext {
         sender: EventLoop::new().unwrap().sender(),
         event_idx: false,
         indirect: false,
-        exports,
     }
 }
 
@@ -154,13 +152,20 @@ struct Guest {
 }
 impl Guest {
     fn new(tag: &str, shares: Vec<Share>) -> Self {
-        let mut guest = Self::inactive(tag, shares);
+        let mut guest = Self::inactive(tag, shares, Vec::new());
         guest.activate();
         guest
     }
-    fn inactive(tag: &str, shares: Vec<Share>) -> Self {
+    /// A device that was never activated, either serving `shares` or holding
+    /// the `directories` a saved session restores into.
+    fn inactive(tag: &str, shares: Vec<Share>, directories: Vec<RestoreExport>) -> Self {
         Self {
-            device: Fs::new(tag, shares).unwrap(),
+            device: if directories.is_empty() {
+                Fs::new(tag, shares)
+            } else {
+                Fs::restoring(tag, directories)
+            }
+            .unwrap(),
             memory: Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap()),
             available: [0; 2],
             used: [0; 2],
@@ -173,10 +178,8 @@ impl Guest {
         snapshot: DeviceSnapshot,
         exports: Vec<RestoreExport>,
     ) -> Result<Self, DeviceError> {
-        let mut guest = Self::inactive(tag, Vec::new());
-        guest
-            .device
-            .restore_state(snapshot, restore_context(exports))?;
+        let mut guest = Self::inactive(tag, Vec::new(), exports);
+        guest.device.restore_state(snapshot, restore_context())?;
         guest.activate();
         Ok(guest)
     }
@@ -670,13 +673,14 @@ fn snapshot_restore_keeps_the_registration_of_another_device() {
     // Another device is published under the same tag while this one is detached.
     let owner = Arc::new(AggregateFs::new(Vec::new()).unwrap());
     insert_aggregate(&directory.tag, owner.clone());
-    let mut detached = Guest::inactive(&directory.tag, Vec::new());
+    let mut detached = Guest::inactive(
+        &directory.tag,
+        Vec::new(),
+        vec![directory.export("data", false)],
+    );
     detached
         .device
-        .restore_state(
-            snapshot,
-            restore_context(vec![directory.export("data", false)]),
-        )
+        .restore_state(snapshot, restore_context())
         .unwrap();
     assert!(Arc::ptr_eq(
         &lookup_aggregate(&directory.tag).unwrap(),
@@ -698,14 +702,15 @@ fn snapshot_restore_keeps_a_frozen_device_frozen_until_resume() {
     guest.init();
     let snapshot = guest.save();
 
-    let mut restored = Guest::inactive(&directory.tag, Vec::new());
+    let mut restored = Guest::inactive(
+        &directory.tag,
+        Vec::new(),
+        vec![directory.export("data", false)],
+    );
     restored.device.quiesce().unwrap();
     restored
         .device
-        .restore_state(
-            snapshot,
-            restore_context(vec![directory.export("data", false)]),
-        )
+        .restore_state(snapshot, restore_context())
         .unwrap();
     assert!(restored.device.filesystem().is_frozen());
     restored.device.resume().unwrap();

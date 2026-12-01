@@ -4,7 +4,9 @@
 use std::io;
 use std::sync::Arc;
 
-use super::{AggregateFs, Share, descriptor::request_buffers, server::Server, state};
+use super::{
+    AggregateFs, RestoreExport, Share, descriptor::request_buffers, server::Server, state,
+};
 use crate::memory::GuestMemoryMmap;
 use crate::virtio::{
     ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, DeviceSpec, FeatureError,
@@ -35,10 +37,27 @@ pub(crate) struct Fs {
     features: u64,
     server: Server<AggregateFs>,
     activation: Option<ActivationContext>,
+    /// The export roots a cold restore reopens; empty for a device with
+    /// configured exports.
+    restore_directories: Vec<RestoreExport>,
 }
 
 impl Fs {
     pub(crate) fn new(tag: &str, shares: Vec<Share>) -> io::Result<Self> {
+        Self::with_exports(tag, shares, Vec::new())
+    }
+
+    /// Builds a device with no configured exports that restores a saved
+    /// session over `directories`, one per saved export.
+    pub(crate) fn restoring(tag: &str, directories: Vec<RestoreExport>) -> io::Result<Self> {
+        Self::with_exports(tag, Vec::new(), directories)
+    }
+
+    fn with_exports(
+        tag: &str,
+        shares: Vec<Share>,
+        restore_directories: Vec<RestoreExport>,
+    ) -> io::Result<Self> {
         if tag.is_empty() || tag.len() > TAG_LEN || tag.as_bytes().contains(&0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -53,6 +72,7 @@ impl Fs {
             features: 0,
             server: Server::new(AggregateFs::new(shares)?),
             activation: None,
+            restore_directories,
         })
     }
 
@@ -142,6 +162,14 @@ impl VirtioDevice for Fs {
         Ok(())
     }
 
+    fn max_snapshot_payload_bytes(&self) -> usize {
+        state::MAX_PAYLOAD_BYTES
+    }
+
+    fn snapshot_requires_activation(&self) -> bool {
+        true
+    }
+
     fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
         self.server
             .filesystem()
@@ -153,7 +181,7 @@ impl VirtioDevice for Fs {
     fn restore_state(
         &mut self,
         snapshot: DeviceSnapshot,
-        ctx: RestoreContext,
+        _ctx: RestoreContext,
     ) -> Result<(), DeviceError> {
         if self.activation.is_some() {
             return Err(DeviceError::Unsupported(
@@ -183,30 +211,29 @@ impl VirtioDevice for Fs {
         let restored = state::decode(&snapshot, self.tag())
             .and_then(|saved| {
                 let handshake = (saved.fuse_initialized, saved.fuse_options);
-                AggregateFs::restore(&saved, ctx.exports)
+                AggregateFs::restore(&saved, std::mem::take(&mut self.restore_directories))
                     .map(|filesystem| Server::with_handshake(filesystem, handshake.0, handshake.1))
                     .map_err(|error| SnapshotError::Refused(error.to_string()))
             })
             .inspect_err(|error| tracing::warn!(%error, "virtio-fs state refused"));
-        match restored {
-            Ok(server) => {
-                // The freeze spans quiesce to resume; a session that replaces a frozen one stays frozen.
-                if was_frozen {
-                    server.filesystem().freeze();
-                }
-                self.server = server;
-                // The control plane reaches the restored session through the same tag,
-                // unless another device was published under it in the meantime.
-                super::replace_aggregate(self.tag(), &previous, self.server.filesystem());
-                Ok(())
-            }
+        let restored = match restored {
+            Ok(server) => server,
             Err(_) => {
                 if !was_frozen {
                     previous.unfreeze();
                 }
-                Err(DeviceError::Unsupported("virtio-fs restore_state"))
+                return Err(DeviceError::Unsupported("virtio-fs restore_state"));
             }
+        };
+        // The freeze spans quiesce to resume; a session that replaces a frozen one stays frozen.
+        if was_frozen {
+            restored.filesystem().freeze();
         }
+        self.server = restored;
+        // The control plane reaches the restored session through the same tag,
+        // unless another device was published under it in the meantime.
+        super::replace_aggregate(self.tag(), &previous, self.server.filesystem());
+        Ok(())
     }
 
     fn on_event(&mut self, event: DeviceEvent) -> Result<(), DeviceError> {
