@@ -213,7 +213,10 @@ For a configuration-only change, select its component and reuse the deployed art
 Pulumi still evaluates the full inline program and validates its inputs, using recorded outputs for untargeted dependencies.
 New API secret references and a Runner release-to-build transition include their required read grants, even when absent from old state.
 Shared infrastructure changes require a full deployment; scoped updates skip the unrelated DNS/certificate preflight.
-Runner-only runs skip container-image verification; API-only release runs require a published release but not Runner attachments.
+On GCP, a Runner-only release plan validates the Runner manifest and archive digests and targets the Runner OS policies and artifact access grant.
+It can use a release that predates the Secret Server image. API and full release plans require a digest for every declared container image.
+API-only release runs require a published release and can proceed without Runner attachments.
+Downgrading the binary on a host still requires `runner:update --allow-downgrade`.
 Local provider/target tests do not prove live Cloud Run health or OS Config host compliance.
 
 A commit or open PR merge commit is accepted for `dev` and `stage`; both may use candidate workflow branches.

@@ -85,6 +85,7 @@ export const gcpStackProviders = ({
   clickStackConsumer = null,
   notificationChannels = [],
   secretServer = {},
+  releaseImageManifest,
 }: {
   stage: string
   region: string
@@ -118,6 +119,7 @@ export const gcpStackProviders = ({
   clickStackConsumer?: string | null
   notificationChannels?: string[]
   secretServer?: SecretServerSettings
+  releaseImageManifest?: string
 }): StackProviders => {
   const zone = zoneIn(region, declaredZone)
   const secretServerEnvironment = new Map([
@@ -127,7 +129,7 @@ export const gcpStackProviders = ({
   ]).get(stage)
 
   return {
-    images: gcpImages({ stage, region, project }),
+    images: gcpImages({ stage, region, project, releaseImageManifest }),
     ...(secretServerEnvironment && {
       secretServer: ({ network, database, image }) =>
         deploySecretServer({

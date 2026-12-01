@@ -199,7 +199,8 @@ export const addressesFor = ({
     Object.keys(config.artifacts).map((artifact) => {
       const address = addressFor({ config, registry, artifact, tag })
       if (!digests) return [artifact, address]
-      const digest = digests[artifact] ?? ''
+      const digest = digests[artifact]
+      if (digest === undefined) throw new ImageAddressError(`Release manifest is missing a digest for ${artifact}`)
       digestTag(digest)
       return [artifact, address.slice(0, address.lastIndexOf(':')) + '@' + digest]
     }),

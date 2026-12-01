@@ -9,6 +9,8 @@ import { runnerFleetFrom } from '../src/stack-env.ts'
 import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
 import { gcpTarget, pulumiDeploy } from '../src/pulumi.ts'
+import { gcpProgram, type ProgramInput } from '../pulumi/program.ts'
+import type { StackOutputs } from '../stack/index.ts'
 import { awsTarget } from '../src/sst.ts'
 import { run } from '../src/run.ts'
 
@@ -20,6 +22,11 @@ const app = scope.app!
 const stage = scope.stage!
 const prefix = `urn:pulumi:${stage}::${app}::`
 const identity = { assertUsableFor: async () => {}, childEnvironment: async () => ({ env: {}, expiresAt: null }) }
+
+const pin = (digit: string) => 'sha256:' + digit.repeat(64)
+const oldImages = { api: pin('1'), proxy: pin('2'), 'otel-collector': pin('3'), 'registry-proxy': pin('4') }
+const allImages = { ...oldImages, 'secret-server': pin('5') }
+const runnerPins = { manifest: pin('6'), archive: pin('7') }
 
 class Value {
   constructor(readonly value: any) {}
@@ -270,6 +277,112 @@ test('AWS adapter refuses a scoped request before identity resolution or SST spa
   })
   await assert.rejects(target.run({ components: 'api', log: () => {} }), /AWS\/SST does not support/)
 })
+
+for (const [label, components, images, runner, error] of [
+  ['old manifest, Runner only', 'runner', oldImages, runnerPins, undefined],
+  ['old manifest, full deployment', 'api+runner', oldImages, runnerPins, /missing.*secret-server/i],
+  ['old manifest, API only', 'api', oldImages, runnerPins, /missing.*secret-server/i],
+  ['complete manifest, full deployment', 'api+runner', allImages, runnerPins, undefined],
+  [
+    'invalid Runner manifest digest',
+    'runner',
+    oldImages,
+    { ...runnerPins, manifest: 'invalid' },
+    /Invalid release candidate pins for Runner/,
+  ],
+  [
+    'invalid Runner archive digest',
+    'runner',
+    oldImages,
+    { ...runnerPins, archive: 'invalid' },
+    /Invalid release candidate pins for Runner/,
+  ],
+] as const) {
+  test(`GCP release preview: ${label}`, async (t) => {
+    const tag = 'v1.2.3'
+    const sha = 'a'.repeat(40)
+    const required = Object.entries(config.envSelectGroup).flatMap(([group, keys]) =>
+      keys.filter((key) => !config.envOptional[group]?.includes(key)),
+    )
+    const stageEnvironment = {
+      ...Object.fromEntries(required.map((key) => [key, 'fixture'])),
+      BOXLITE_IMAGE_TAG: `${tag}-${sha}`,
+      VERSION: tag,
+      BOXLITE_RELEASE_DIGESTS: JSON.stringify({ tag, sha, images, runner }),
+      STACK_DOMAIN: 'dev.example.test',
+      PROXY_DOMAIN: 'proxy.dev.example.test',
+    }
+    // An inline program shares the driver's process. Only the stage manifest selects its images.
+    const previous = {
+      MSTAGE_CONFIG: process.env.MSTAGE_CONFIG,
+      BOXLITE_RELEASE_DIGESTS: process.env.BOXLITE_RELEASE_DIGESTS,
+    }
+    process.env.MSTAGE_CONFIG = environment.MSTAGE_CONFIG
+    process.env.BOXLITE_RELEASE_DIGESTS = JSON.stringify({ tag, sha, images: oldImages, runner: runnerPins })
+    t.after(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    })
+
+    const resources = [...runnerState(1), ...apiState()]
+    const logs: string[] = []
+    const programWith = (options: ProgramInput) =>
+      gcpProgram({
+        ...options,
+        loadModules: async () => ({
+          pulumi: { output, interpolate: undefined, jsonStringify: JSON.stringify, all: undefined, secret: output },
+          gcp: {},
+          random: {},
+          cloudflare: {},
+          command: {},
+          kubernetes: {},
+        }),
+        deployStackWith: ({ providers, inputs }) => {
+          const addresses = unwrap(providers.images({ tag: inputs.tag }))
+          assert.deepEqual(inputs.runnerBinary.release?.pins, { ...runnerPins, sha })
+          if (components === 'api+runner') {
+            assert.deepEqual(Object.keys(addresses).sort(), Object.keys(allImages).sort())
+            for (const [artifact, digest] of Object.entries(allImages))
+              assert.ok(addresses[artifact].endsWith('@' + digest))
+          }
+          return {} as StackOutputs
+        },
+      })
+    const result = await pulumiDeploy({
+      intent: 'diff',
+      components,
+      config,
+      scope,
+      identity,
+      stageEnvironment,
+      state: { bucket: 'test-state' },
+      log: (line) => logs.push(line),
+      programWith,
+      createStackWith: async ({ program }) => ({
+        exportStack: async () => ({ deployment: { resources } }),
+        setAllConfig: async () => {},
+        preview: async (options) => {
+          if (components === 'runner') {
+            const policies = resources.filter((r) => r.type === 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment')
+            assert.deepEqual(options.target, [
+              ...policies.map((r) => r.urn),
+              prefix + 'gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead*',
+            ])
+            assert.equal(options.targetDependents, false)
+          } else if (components === 'api+runner') assert.equal(options.target, undefined)
+          await program()
+        },
+        up: async () => assert.fail('apply'),
+        destroy: async () => assert.fail('destroy'),
+        refresh: async () => assert.fail('refresh'),
+      }),
+    })
+    assert.equal(result, error ? 1 : 0, logs.join('\n'))
+    if (error) assert.match(logs.join('\n'), error)
+  })
+}
 
 test('a missing scoped workload is refused before config writes or engine updates', async () => {
   const calls: string[] = []
