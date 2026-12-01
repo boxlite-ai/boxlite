@@ -23,12 +23,11 @@ jobs:
   build_wheels:
     name: Build wheels on ${{ matrix.os }}
     needs: config
-    if: ${{ !inputs.build_plan || fromJSON(inputs.build_plan || '{}').attempt != github.run_attempt || fromJSON(inputs.build_plan || '{}').wheels[0] != null }}
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.os }}
     strategy:
       fail-fast: true
       matrix:
-        include: ${{ inputs.build_plan && fromJSON(inputs.build_plan || '{}').attempt == github.run_attempt && fromJSON(inputs.build_plan || '{}').wheels || fromJSON(needs.config.outputs.platforms) }}
+        include: ${{ fromJSON(needs.config.outputs.platforms) }}
 
     steps:
       - name: Check out BoxLite runner setup
@@ -51,23 +50,44 @@ jobs:
 
       # cibuildwheel uses this interpreter range with environment updates disabled.
       # Its host interpreter needs the library path from the BoxLite tool cache.
+      - name: Check out release cache tooling
+        if: inputs.build_plan != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout: .github/actions/release-build-cache
+          persist-credentials: false
+
+      - name: Restore release build cache
+        id: cache
+        if: inputs.build_plan != ''
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: restore
+          unit: wheels-${{ matrix.os }}
+          plan: ${{ inputs.build_plan }}
+
       - name: Set up the Python interpreter used by cibuildwheel
-        if: matrix.os == 'ubuntu-latest'
+        if: steps.cache.outputs.hit != 'true' && (matrix.os == 'ubuntu-latest')
         uses: actions/setup-python@v6
         with:
           python-version: '3.11 - 3.13'
 
       - uses: ./.github/actions/setup-rust
+        if: steps.cache.outputs.hit != 'true'
         with:
           toolchain: ${{ needs.config.outputs.rust-toolchain }}
           cache: ${{ runner.os != 'Linux' }}
 
       - uses: ./.github/actions/sccache
+        if: steps.cache.outputs.hit != 'true'
 
       - uses: ./.github/actions/build-guest
-        if: runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'Linux')
 
       - name: Build wheels
+        if: steps.cache.outputs.hit != 'true'
         uses: pypa/cibuildwheel@v3.2.0
         env:
           CIBW_BUILD_VERBOSITY: 0
@@ -77,20 +97,20 @@ jobs:
           package-dir: sdks/python
 
       - name: Return container cache to the runner
-        if: always() && runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (always() && runner.os == 'Linux')
         run: |
           if [ -d "$SCCACHE_DIR" ]; then
             sudo chown -R "$(id -u):$(id -g)" "$SCCACHE_DIR"
           fi
 
       - name: Record build origin
+        if: steps.cache.outputs.hit != 'true'
         working-directory: wheelhouse
         run: |
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{sha: $sha, run: $run, attempt: $attempt}' > producer.json
 
       - name: Upload wheels as artifacts
-        id: wheels
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
@@ -101,10 +121,15 @@ jobs:
             wheelhouse/producer.json
           retention-days: 7
 
-      - name: Record verified build outputs for whole-run retries
-        if: inputs.build_plan != ''
-        uses: actions/upload-artifact@v4
+      - name: Save release build cache
+        id: saved
+        if: inputs.build_plan != '' && steps.cache.outputs.hit != 'true'
+        uses: ./.release-ci/.github/actions/release-build-cache
         with:
-          name: ${{ fromJSON(inputs.build_plan || '{}').key }}.${{ github.run_attempt }}.${{ job.check_run_id }}.${{ steps.wheels.outputs.artifact-id }}_${{ steps.wheels.outputs.artifact-digest }}
-          path: wheelhouse/producer.json
-          if-no-files-found: error
+          mode: save
+          unit: wheels-${{ matrix.os }}
+          plan: ${{ inputs.build_plan }}
+
+      - name: Build cache receipt ${{ steps.saved.outputs.key }}
+        if: steps.saved.outputs.key != ''
+        run: echo 'Recorded build output digests for whole-run retries.'

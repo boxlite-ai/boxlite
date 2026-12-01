@@ -188,7 +188,6 @@ jobs:
         env:
           SHA: ${{ steps.ref.outputs.sha }}
           TAG: ${{ inputs.tag }}
-          IMAGES: ${{ steps.artifacts.outputs.names }}
           REGISTRY_CONFIG: ${{ runner.temp }}/release-retry-registry.json
         run: |
           set -euo pipefail
@@ -272,33 +271,40 @@ jobs:
       matrix:
         artifact: ${{ fromJSON(needs.resolve.outputs.artifacts) }}
     env:
-      REUSE_PUBLISHED: ${{ needs.resolve.outputs.build_plan && fromJSON(needs.resolve.outputs.build_plan || '{}').attempt == github.run_attempt && contains(fromJSON(needs.resolve.outputs.build_plan || '{}').images, matrix.artifact) }}
       GHCR_USERNAME: ${{ github.actor }}
       GHCR_TOKEN: ${{ github.token }}
     steps:
       # Keep current publication tooling; old releases need only their build context.
       - uses: actions/checkout@v5
-        if: env.REUSE_PUBLISHED != 'true'
         with:
           persist-credentials: false
+      - name: Restore release build cache
+        id: cache
+        if: needs.resolve.outputs.build_plan != ''
+        uses: ./.github/actions/release-build-cache
+        with:
+          mode: restore
+          unit: ghcr-${{ matrix.artifact }}
+          plan: ${{ needs.resolve.outputs.build_plan }}
+
       - uses: actions/checkout@v5
-        if: env.REUSE_PUBLISHED != 'true'
+        if: steps.cache.outputs.hit != 'true'
         with:
           persist-credentials: false
           ref: ${{ needs.resolve.outputs.sha }}
           path: release-source
       - uses: ./.github/actions/setup-infra
-        if: env.REUSE_PUBLISHED != 'true'
+        if: steps.cache.outputs.hit != 'true'
 
       - name: Keep registry credentials out of HOME
-        if: env.REUSE_PUBLISHED != 'true'
+        if: steps.cache.outputs.hit != 'true'
         run: |
           set -Eeuo pipefail
           install -d -m 700 "$RUNNER_TEMP/docker"
           echo "DOCKER_CONFIG=$RUNNER_TEMP/docker" >> "$GITHUB_ENV"
 
       - name: Build and upload
-        if: env.REUSE_PUBLISHED != 'true'
+        if: steps.cache.outputs.hit != 'true'
         id: built
         working-directory: apps/infra
         env:
@@ -317,8 +323,6 @@ jobs:
             '{sha: $sha, run: $run, attempt: $attempt}' > "$GITHUB_WORKSPACE/producer.json"
 
       - uses: actions/upload-artifact@v4
-        if: env.REUSE_PUBLISHED != 'true'
-        id: pins
         with:
           name: ghcr-${{ matrix.artifact }}
           overwrite: true
@@ -327,13 +331,19 @@ jobs:
             image.json
             producer.json
 
-      - name: Record the published manifest for whole-run retries
-        if: env.REUSE_PUBLISHED != 'true' && needs.resolve.outputs.build_plan != ''
-        uses: actions/upload-artifact@v4
+      - name: Save release build cache
+        id: saved
+        if: needs.resolve.outputs.build_plan != '' && steps.cache.outputs.hit != 'true'
+        uses: ./.github/actions/release-build-cache
         with:
-          name: ${{ fromJSON(needs.resolve.outputs.build_plan || '{}').key }}.${{ github.run_attempt }}.${{ job.check_run_id }}.${{ steps.pins.outputs.artifact-id }}_${{ steps.pins.outputs.artifact-digest }}.oci_${{ steps.built.outputs.manifest }}
-          path: producer.json
-          if-no-files-found: error
+          mode: save
+          unit: ghcr-${{ matrix.artifact }}
+          plan: ${{ needs.resolve.outputs.build_plan }}
+          manifest: ${{ steps.built.outputs.manifest }}
+
+      - name: Build cache receipt ${{ steps.saved.outputs.key }}
+        if: steps.saved.outputs.key != ''
+        run: echo 'Recorded build output digests for whole-run retries.'
 
       - name: Report
         if: always()
@@ -369,11 +379,8 @@ jobs:
       contents: read
       actions: read
       packages: write
-    env:
-      REUSE_PUBLISHED: ${{ needs.resolve.outputs.build_plan && fromJSON(needs.resolve.outputs.build_plan || '{}').attempt == github.run_attempt && contains(fromJSON(needs.resolve.outputs.build_plan || '{}').images, 'runner') }}
     steps:
       - name: Select the immutable Runner archive
-        if: env.REUSE_PUBLISHED != 'true'
         id: source
         run: |
           set -euo pipefail
@@ -382,15 +389,34 @@ jobs:
           [[ "$id" =~ ^[1-9][0-9]*$ ]]
           echo "id=$id" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
-        if: env.REUSE_PUBLISHED != 'true'
         with:
           artifact-ids: ${{ steps.source.outputs.id }}
+          merge-multiple: true
+      - name: Check out release cache tooling
+        if: needs.resolve.outputs.build_plan != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout: .github/actions/release-build-cache
+          persist-credentials: false
+
+      - name: Restore release build cache
+        id: cache
+        if: needs.resolve.outputs.build_plan != ''
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: restore
+          unit: ghcr-runner
+          plan: ${{ needs.resolve.outputs.build_plan }}
+          dependency: boxlite-runner-${{ inputs.tag }}-linux-amd64.tar.gz
+
       - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
-        if: env.REUSE_PUBLISHED != 'true'
+        if: steps.cache.outputs.hit != 'true'
         with:
           version: 1.3.6
       - name: Push the exact Runner archive
-        if: env.REUSE_PUBLISHED != 'true'
+        if: steps.cache.outputs.hit != 'true'
         id: built
         env:
           TAG: ${{ inputs.tag }}
@@ -421,8 +447,6 @@ jobs:
           jq -n --arg sha "$SHA" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{sha: $sha, run: $run, attempt: $attempt}' > producer.json
       - uses: actions/upload-artifact@v4
-        if: env.REUSE_PUBLISHED != 'true'
-        id: pins
         with:
           name: ghcr-runner
           overwrite: true
@@ -431,13 +455,20 @@ jobs:
             runner.json
             producer.json
 
-      - name: Record the published manifest for whole-run retries
-        if: env.REUSE_PUBLISHED != 'true' && needs.resolve.outputs.build_plan != ''
-        uses: actions/upload-artifact@v4
+      - name: Save release build cache
+        id: saved
+        if: needs.resolve.outputs.build_plan != '' && steps.cache.outputs.hit != 'true'
+        uses: ./.release-ci/.github/actions/release-build-cache
         with:
-          name: ${{ fromJSON(needs.resolve.outputs.build_plan || '{}').key }}.${{ github.run_attempt }}.${{ job.check_run_id }}.${{ steps.pins.outputs.artifact-id }}_${{ steps.pins.outputs.artifact-digest }}.oci_${{ steps.built.outputs.manifest }}.src_${{ steps.source.outputs.id }}
-          path: producer.json
-          if-no-files-found: error
+          mode: save
+          unit: ghcr-runner
+          plan: ${{ needs.resolve.outputs.build_plan }}
+          dependency: boxlite-runner-${{ inputs.tag }}-linux-amd64.tar.gz
+          manifest: ${{ steps.built.outputs.manifest }}
+
+      - name: Build cache receipt ${{ steps.saved.outputs.key }}
+        if: steps.saved.outputs.key != ''
+        run: echo 'Recorded build output digests for whole-run retries.'
 
   draft-runtime:
     needs: [resolve, build-runtime]

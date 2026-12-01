@@ -131,7 +131,7 @@ Set `TAG` to the existing stable version tag and start the product release from 
 gh workflow run mbuild-release.yml --ref main -f tag="$TAG"
 ```
 
-The parent creates or selects the draft, gathers the build outputs in Actions Artifacts and requests dev approval. Successful dev E2E allows the attachment job to upload the verified files. Once the attachments, PyPI and npm jobs succeed, the parent makes the Release public.
+The parent uploads each completed component to the draft and writes the verified manifest once every component is present. Dev E2E gates automatic publication. After attachment verification and successful PyPI and npm publication, the parent makes the Release public. For emergency publication from the GitHub UI, follow the [manual draft publication procedure](../../apps/infra/docs/release.md#resume-from-a-complete-draft).
 
 Both full releases and standalone Go publication verify anonymous downloads of the versioned C SDK archives before pushing the Go module tag.
 

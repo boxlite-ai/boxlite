@@ -30,7 +30,9 @@ The Runner package at `ghcr.io/boxlite-ai/boxlite/runner` must allow anonymous p
 
 ### Retries
 
-**Re-run all jobs** on the original full release run checks the tag, source SHA, successful producer job, immutable Actions artifact IDs and ZIP digests. Runtime/CLI and Node outputs must each have both members of their platform pair. The Runner must have linked the matching native C library, and the GHCR tag must still resolve to the recorded manifest. Missing, replaced or expired outputs rebuild independently. Aggregate packaging and validation run again.
+**Re-run all jobs** checks the original producer's successful job record for this run, tag and source commit. Each platform restores its files from Actions Cache, verifies the recorded file set and SHA-256 digests, and uploads fresh Actions Artifacts for this attempt. A missing cache, changed file or failed producer rebuilds that platform.
+
+The Runner also checks the input C library digest. GHCR publishers compare the current registry tag with the recorded manifest, and the Runner publisher checks the input archive digest. Packaging, draft attachment and dev acceptance use the current attempt's uploads even when every platform reused its build.
 
 **Re-run a specific build job** uses the previous attempt's selection and rebuilds the selected producer. Selecting an individual API image rebuilds and replaces that version's API tag. Starting a new release run or a standalone component publication builds fresh outputs.
 
@@ -81,9 +83,14 @@ On a full release retry, a rebuilt macOS wheel changes the distribution manifest
 
 ### Resume from a complete draft
 
-A partial draft contains the components that finished. Look for `release-candidate.json` before manually promoting it. The manifest is written after every expected attachment matches its recorded digest and contains the GHCR image and Runner pins. A rebuild that changes draft bytes removes the old manifest before replacing its first changed attachment.
+A partial draft contains the components that finished. When a rebuild changes draft bytes, the workflow removes the old manifest before replacing its first changed attachment.
 
-If automation stops after the manifest is complete, a release maintainer can review the validation results and publish the draft in GitHub. Dispatching `mdeploy-all` on `main` with the public release tag and `stage=prod` then uses its existing approval and pinned artifacts. Manually publishing a GitHub Release does not finish outstanding PyPI, npm, crates.io or Go module publication. Check each publisher before retrying it.
+1. Stop new publications for the tag. In Actions, cancel every queued or running full release, component publication and repair for that tag, including runs waiting for approval.
+2. Wait until all of those runs show **Completed**. A cancellation request can leave an attachment upload in progress. The GitHub Release page operates outside the workflow's concurrency group.
+3. Check the draft assets against the complete `release-candidate.json` and confirm the intended dev acceptance before clicking **Publish release**. A partial draft can lack the manifest or a component even if other assets are visible.
+4. After publication, use the component repair commands below for missing attachments. A manual production deployment still requires its own approval.
+
+Dispatch `mdeploy-all` on `main` with the public tag and `stage=prod` to deploy its pinned artifacts through prod approval. Check PyPI, npm, crates.io and the Go module separately because publishing through the GitHub UI leaves their status unchanged.
 
 ### Manually republish a component
 

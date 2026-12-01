@@ -40,12 +40,11 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     needs: config
-    if: ${{ !inputs.build_plan || fromJSON(inputs.build_plan || '{}').attempt != github.run_attempt || fromJSON(inputs.build_plan || '{}').node[0] != null }}
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ inputs.build_plan && fromJSON(inputs.build_plan || '{}').attempt == github.run_attempt && fromJSON(inputs.build_plan || '{}').node || fromJSON(needs.config.outputs.platforms) }}
+        include: ${{ fromJSON(needs.config.outputs.platforms) }}
 
     steps:
       - name: Check out BoxLite runner setup
@@ -65,23 +64,44 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
+      - name: Check out release cache tooling
+        if: inputs.build_plan != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout: .github/actions/release-build-cache
+          persist-credentials: false
+
+      - name: Restore release build cache
+        id: cache
+        if: inputs.build_plan != ''
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: restore
+          unit: node-${{ matrix.target }}
+          plan: ${{ inputs.build_plan }}
+
       - name: Set up Node.js
+        if: steps.cache.outputs.hit != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: ${{ needs.config.outputs.node-build-version }}
 
       - uses: ./.github/actions/setup-rust
+        if: steps.cache.outputs.hit != 'true'
         with:
           toolchain: ${{ needs.config.outputs.rust-toolchain }}
           cache: ${{ runner.os != 'Linux' }}
 
       - uses: ./.github/actions/sccache
+        if: steps.cache.outputs.hit != 'true'
 
       - uses: ./.github/actions/build-guest
-        if: runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'Linux')
 
       - name: Build Node.js package (Linux)
-        if: runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'Linux')
         uses: ./.github/actions/run-in-manylinux
         with:
           target: ${{ matrix.target }}
@@ -93,7 +113,7 @@ jobs:
             npm run artifacts
 
       - name: Build Node.js package (macOS)
-        if: runner.os == 'macOS'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'macOS')
         run: |
           make setup:build runtime
 
@@ -109,10 +129,10 @@ jobs:
       # GitHub Actions upload-artifact uses ZIP which doesn't preserve permissions.
       # See: https://github.com/actions/upload-artifact/issues/38
       - name: Create artifact tarball
+        if: steps.cache.outputs.hit != 'true'
         run: tar -cvf sdks/node/artifacts-${{ matrix.target }}.tar -C sdks/node native/boxlite.js npm/
 
       - name: Upload artifacts
-        id: native
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
@@ -122,6 +142,7 @@ jobs:
           retention-days: ${{ needs.config.outputs.artifact-retention-days }}
 
       - name: Pack the native package and the Linux acceptance clients
+        if: steps.cache.outputs.hit != 'true'
         working-directory: sdks/node
         env:
           TARGET: ${{ matrix.target }}
@@ -147,7 +168,6 @@ jobs:
             '{sha:$sha,run:$run,attempt:$attempt}' > "$dest/producer.json"
 
       - name: Stage platform npm packages
-        id: packages
         uses: actions/upload-artifact@v4
         with:
           name: npm-${{ matrix.target }}
@@ -155,13 +175,18 @@ jobs:
           if-no-files-found: error
           path: sdks/node/packages/
 
-      - name: Record verified build outputs for whole-run retries
-        if: inputs.build_plan != ''
-        uses: actions/upload-artifact@v4
+      - name: Save release build cache
+        id: saved
+        if: inputs.build_plan != '' && steps.cache.outputs.hit != 'true'
+        uses: ./.release-ci/.github/actions/release-build-cache
         with:
-          name: ${{ fromJSON(inputs.build_plan || '{}').key }}.${{ github.run_attempt }}.${{ job.check_run_id }}.${{ steps.native.outputs.artifact-id }}_${{ steps.native.outputs.artifact-digest }}.${{ steps.packages.outputs.artifact-id }}_${{ steps.packages.outputs.artifact-digest }}
-          path: sdks/node/packages/producer.json
-          if-no-files-found: error
+          mode: save
+          unit: node-${{ matrix.target }}
+          plan: ${{ inputs.build_plan }}
+
+      - name: Build cache receipt ${{ steps.saved.outputs.key }}
+        if: steps.saved.outputs.key != ''
+        run: echo 'Recorded build output digests for whole-run retries.'
 
   # ============================================================================
   # TEST
@@ -176,7 +201,6 @@ jobs:
   test:
     name: Test (${{ matrix.platform.target }} / Node ${{ matrix.node-version }})
     needs: [ config, build ]
-    if: ${{ !cancelled() && needs.config.result == 'success' && (needs.build.result == 'success' || (inputs.build_plan && fromJSON(inputs.build_plan || '{}').attempt == github.run_attempt && fromJSON(inputs.build_plan || '{}').node[0] == null && needs.build.result == 'skipped')) }}
     runs-on: ${{ matrix.platform.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-30gbdisk' || matrix.platform.os }}
     strategy:
       fail-fast: false
@@ -233,7 +257,6 @@ jobs:
   package:
     name: Pack npm distributions
     needs: [ config, build, test ]
-    if: ${{ !cancelled() && needs.config.result == 'success' && needs.test.result == 'success' && (needs.build.result == 'success' || (inputs.build_plan && fromJSON(inputs.build_plan || '{}').attempt == github.run_attempt && fromJSON(inputs.build_plan || '{}').node[0] == null && needs.build.result == 'skipped')) }}
     runs-on: boxlite-4vcpu-16gbmem-30gbdisk
 
     steps:

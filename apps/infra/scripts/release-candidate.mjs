@@ -242,7 +242,7 @@ async function verifyPublicCArchives(tag, releaseId) {
     assert.equal('sha256:' + hash.digest('hex'), asset.digest, 'Public C SDK digest mismatch: ' + name)
   }
 }
-// The per-tag workflow concurrency group serializes component writes and sealing.
+// Actions serializes writers per tag. UI publication requires operators to cancel and drain those writers first.
 async function syncDraft(candidate, releaseId, manifestOnly) {
   const id = numberId(releaseId)
   const assertDraft = () => {

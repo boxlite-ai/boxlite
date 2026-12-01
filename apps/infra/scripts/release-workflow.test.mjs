@@ -83,25 +83,31 @@ test('release caller routes the pinned C SDK build to its qualified runner', () 
   }
 })
 
-test('retry guards distinguish a planned whole-run retry from a selected build or fresh dispatch', () => {
-  const evaluate = (value, context) => {
-    const ast = new Parser(new Lexer(expression(value)).lex().tokens, Object.keys(context), []).parse()
-    return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().coerceString()
+test('only a full retry can restore, while fresh and selected jobs build and upload', () => {
+  const action = load(readFileSync(new URL('../../../.github/actions/release-build-cache/action.yml', import.meta.url)))
+  const guard = action.runs.steps.find(step => step.id === 'restore').if
+  const unit = 'wheels-macos-15'
+  const plan = JSON.stringify({ attempt: 2, sources: { [unit]: 'verified-key' } })
+  for (const [attempt, buildPlan, expected] of [[2, plan, true], [3, plan, false], [1, '{"attempt":1,"sources":{}}', false]]) {
+    const context = { github: { run_attempt: String(attempt) }, inputs: { mode: 'restore', plan: buildPlan, unit } }
+    const ast = new Parser(new Lexer(guard).lex().tokens, Object.keys(context), []).parse()
+    assert.equal(new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().value, expected)
   }
-  const plan = { attempt: 2, runtime: [], node: [], wheels: [], c: [], images: ['api','runner'], reuseRunner: true }
-  for (const [attempt, buildPlan, expected] of [[2, JSON.stringify(plan), false], [3, JSON.stringify(plan), true], [1, '', true]]) {
-    const context = { github: { run_attempt: String(attempt) }, inputs: { build_plan: buildPlan } }
-    for (const [file, job] of [['runtime','build'],['node','build'],['c','build'],['wheels','build_wheels'],['runner-binary','build']]) {
-      assert.equal(evaluate(readWorkflow('build-' + file).jobs[job].if, context), String(expected), file)
-    }
-    const parent = { github: context.github, needs: { resolve: { outputs: { build_plan: buildPlan } } }, matrix: { artifact: 'api' } }
-    assert.equal(evaluate(release.jobs.publish.env.REUSE_PUBLISHED, parent) === 'true', !expected)
-    assert.equal(evaluate(release.jobs['publish-runner'].env.REUSE_PUBLISHED, parent) === 'true', !expected)
-  }
-  for (const [name, id] of [['runtime','package'],['node','test'],['node','package']]) {
-    const condition = readWorkflow('build-' + name).jobs[id].if
-    assert.match(condition, /needs.build.result == 'success'/)
-    assert.match(condition, /needs.build.result == 'skipped'/)
+  const producers = [
+    ...[['runtime','build'],['node','build'],['c','build'],['wheels','build_wheels'],['runner-binary','build']].map(
+      ([file, id]) => readWorkflow('build-' + file).jobs[id]),
+    release.jobs.publish, release.jobs['publish-runner'],
+  ]
+  for (const producer of producers) {
+    const cache = producer.steps.find(step => step.id === 'cache')
+    const save = producer.steps.find(step => step.id === 'saved')
+    assert.equal(cache.with.unit, save.with.unit)
+    assert.equal(cache.with.dependency, save.with.dependency)
+    assert.match(cache.if, /build_plan != ''/)
+    assert.match(save.if, /steps.cache.outputs.hit != 'true'/)
+    for (const step of producer.steps.filter(step => step.uses?.startsWith('actions/upload-artifact@')))
+      assert.equal(step.if, undefined, 'publish current-attempt artifacts on either build or restore')
+    assert.ok(producer.steps.some(step => step.name?.startsWith('Build cache receipt ') && step.if))
   }
 })
 
