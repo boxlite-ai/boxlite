@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from boxlite.errors import InternalError, InvalidArgumentError, UnsupportedError
+from boxlite.exec import ExecResult
 from boxlite.simplebox import SimpleBox
 
 NATIVE_MODULE_ABSENT = importlib.util.find_spec("boxlite.boxlite") is None
@@ -87,19 +88,33 @@ class TestWrapperForwardingAndGuards:
         box = SimpleBox.__new__(SimpleBox)
         box._started = False
         with pytest.raises(RuntimeError, match="Box not started"):
-            await box.exec_sync("echo", "hello")
+            await box.exec("echo", "hello", sync=True)
 
     @pytest.mark.asyncio
-    async def test_simplebox_exec_sync_forwards_arguments(self):
-        expected = MagicMock()
+    async def test_simplebox_exec_rejects_max_output_bytes_without_sync(self):
+        box = SimpleBox.__new__(SimpleBox)
+        box._started = True
+        with pytest.raises(ValueError, match="max_output_bytes requires sync=True"):
+            await box.exec("echo", "hello", max_output_bytes=4096)
+
+    @pytest.mark.asyncio
+    async def test_simplebox_exec_sync_forwards_arguments_and_returns_exec_result(self):
+        sync_res = MagicMock(
+            exit_code=7,
+            stdout="out",
+            stderr="err",
+            error_message="output truncated",
+            stdout_truncated=True,
+            stderr_truncated=False,
+        )
         native_box = MagicMock()
-        native_box.exec_sync = AsyncMock(return_value=expected)
+        native_box.exec_sync = AsyncMock(return_value=sync_res)
 
         box = SimpleBox.__new__(SimpleBox)
         box._started = True
         box._box = native_box
 
-        res = await box.exec_sync(
+        res = await box.exec(
             "echo",
             "hello",
             "world",
@@ -107,10 +122,18 @@ class TestWrapperForwardingAndGuards:
             user="1000:1000",
             timeout=12.5,
             cwd="/tmp",
+            sync=True,
             max_output_bytes=4096,
         )
 
-        assert res is expected
+        assert res == ExecResult(
+            exit_code=7,
+            stdout="out",
+            stderr="err",
+            error_message="output truncated",
+            stdout_truncated=True,
+            stderr_truncated=False,
+        )
         native_box.exec_sync.assert_awaited_once_with(
             "echo",
             args=["hello", "world"],
@@ -120,6 +143,28 @@ class TestWrapperForwardingAndGuards:
             cwd="/tmp",
             max_output_bytes=4096,
         )
+
+    @pytest.mark.asyncio
+    async def test_simplebox_exec_default_uses_streaming(self):
+        execution = MagicMock()
+        execution.stdin.side_effect = RuntimeError("no stdin")
+        execution.stdout.return_value = None
+        execution.stderr.return_value = None
+        execution.wait = AsyncMock(
+            return_value=MagicMock(exit_code=0, error_message=None)
+        )
+        native_box = MagicMock()
+        native_box.exec = AsyncMock(return_value=execution)
+        native_box.exec_sync = AsyncMock()
+
+        box = SimpleBox.__new__(SimpleBox)
+        box._started = True
+        box._box = native_box
+
+        res = await box.exec("echo", "hello")
+        assert res == ExecResult(exit_code=0, stdout="", stderr="")
+        native_box.exec.assert_awaited_once()
+        native_box.exec_sync.assert_not_called()
 
     def test_sync_box_exec_sync_forwards_arguments(self):
         pytest.importorskip("greenlet")
@@ -164,37 +209,61 @@ class TestWrapperForwardingAndGuards:
         box._started = False
         box._box = None
         with pytest.raises(RuntimeError, match="not running"):
-            box.exec_sync("echo", "hello")
+            box.exec("echo", "hello", sync=True)
 
-    def test_sync_simplebox_exec_sync_forwards_arguments(self):
+    def test_sync_simplebox_exec_rejects_max_output_bytes_without_sync(self):
         pytest.importorskip("greenlet")
         from boxlite.sync_api._simplebox import SyncSimpleBox
 
-        expected = MagicMock()
+        box = SyncSimpleBox.__new__(SyncSimpleBox)
+        box._started = True
+        with pytest.raises(ValueError, match="max_output_bytes requires sync=True"):
+            box.exec("echo", "hello", max_output_bytes=4096)
+
+    def test_sync_simplebox_exec_sync_forwards_arguments_and_returns_exec_result(self):
+        pytest.importorskip("greenlet")
+        from boxlite.sync_api._simplebox import SyncSimpleBox
+
+        sync_res = MagicMock(
+            exit_code=0,
+            stdout="hosts",
+            stderr="",
+            error_message=None,
+            stdout_truncated=False,
+            stderr_truncated=True,
+        )
         coro = object()
         async_box = MagicMock()
         async_box.exec_sync.return_value = coro
         sync_box = MagicMock()
         sync_box._box = async_box
         runtime = MagicMock()
-        runtime._sync.return_value = expected
+        runtime._sync.return_value = sync_res
 
         box = SyncSimpleBox.__new__(SyncSimpleBox)
         box._started = True
         box._box = sync_box
         box._runtime = runtime
 
-        res = box.exec_sync(
+        res = box.exec(
             "cat",
             "/etc/hosts",
             env={"K": "V"},
             user="root",
             timeout=10.0,
             cwd="/",
+            sync=True,
             max_output_bytes=8192,
         )
 
-        assert res is expected
+        assert res == ExecResult(
+            exit_code=0,
+            stdout="hosts",
+            stderr="",
+            error_message=None,
+            stdout_truncated=False,
+            stderr_truncated=True,
+        )
         async_box.exec_sync.assert_called_once_with(
             "cat",
             args=["/etc/hosts"],
@@ -205,6 +274,39 @@ class TestWrapperForwardingAndGuards:
             max_output_bytes=8192,
         )
         runtime._sync.assert_called_once_with(coro)
+
+    def test_sync_simplebox_exec_default_uses_streaming(self):
+        import asyncio
+
+        pytest.importorskip("greenlet")
+        from boxlite.sync_api._simplebox import SyncSimpleBox
+
+        execution = MagicMock()
+        execution.stdin.side_effect = RuntimeError("no stdin")
+        execution.stdout.return_value = None
+        execution.stderr.return_value = None
+        execution.wait = AsyncMock(
+            return_value=MagicMock(exit_code=0, error_message=None)
+        )
+        async_box = MagicMock()
+        async_box.exec = AsyncMock(return_value=execution)
+        async_box.exec_sync = AsyncMock()
+        sync_box = MagicMock()
+        sync_box._box = async_box
+        runtime = MagicMock()
+        runtime._sync.side_effect = asyncio.run
+
+        box = SyncSimpleBox.__new__(SyncSimpleBox)
+        box._started = True
+        box._box = sync_box
+        box._runtime = runtime
+
+        res = box.exec("echo", "hello", sync=False)
+        assert res == ExecResult(exit_code=0, stdout="", stderr="")
+        async_box.exec.assert_awaited_once_with(
+            "echo", ["hello"], None, user=None, timeout_secs=None, cwd=None
+        )
+        async_box.exec_sync.assert_not_called()
 
     def test_sync_simplebox_exec_sync_after_exit_and_stop(self):
         pytest.importorskip("greenlet")
@@ -223,7 +325,7 @@ class TestWrapperForwardingAndGuards:
             box._executions = None
             return box
 
-        # 1. After __exit__, .id remains readable and exec_sync raises locally.
+        # 1. After __exit__, .id remains readable and exec(sync=True) raises locally.
         sync_box = MagicMock()
         sync_box.id = "box-id-123"
         sync_box._box = MagicMock()
@@ -237,7 +339,7 @@ class TestWrapperForwardingAndGuards:
 
         assert box.id == "box-id-123"
         with pytest.raises(RuntimeError, match="not running"):
-            box.exec_sync("echo", "after-exit")
+            box.exec("echo", "after-exit", sync=True)
         sync_box._box.exec_sync.assert_not_called()
 
         # 2. Failed __exit__ stop still marks _started=False and stops owned runtime.
@@ -252,8 +354,15 @@ class TestWrapperForwardingAndGuards:
         assert box_owned._started is False
         owned_runtime.stop.assert_called_once_with()
 
-        # 3. Failed explicit stop() keeps _started=True so exec_sync still works.
-        expected = MagicMock()
+        # 3. Failed explicit stop() keeps _started=True so exec(sync=True) still works.
+        sync_res = MagicMock(
+            exit_code=0,
+            stdout="ok",
+            stderr="",
+            error_message=None,
+            stdout_truncated=False,
+            stderr_truncated=False,
+        )
         coro = object()
         sync_box2 = MagicMock()
         sync_box2.id = "box-id-456"
@@ -262,21 +371,23 @@ class TestWrapperForwardingAndGuards:
         sync_box2.stop.side_effect = [OSError("transient stop failure"), None]
         runtime2 = MagicMock()
         runtime2.create.return_value = sync_box2
-        runtime2._sync.return_value = expected
+        runtime2._sync.return_value = sync_res
 
         box2 = make_box(runtime2)
         box2.__enter__()
         with pytest.raises(OSError, match="transient stop failure"):
             box2.stop()
         assert box2._started is True
-        assert box2.exec_sync("echo", "still-running") is expected
+        assert box2.exec("echo", "still-running", sync=True) == ExecResult(
+            exit_code=0, stdout="ok", stderr=""
+        )
         sync_box2._box.exec_sync.assert_called_once()
 
         # 4. Successful stop() marks _started=False while keeping .id readable.
         box2.stop()
         assert box2.id == "box-id-456"
         with pytest.raises(RuntimeError, match="not running"):
-            box2.exec_sync("echo", "after-stop")
+            box2.exec("echo", "after-stop", sync=True)
         assert sync_box2._box.exec_sync.call_count == 1
 
 

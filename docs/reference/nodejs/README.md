@@ -655,9 +655,7 @@ interface SimpleBoxOptions {
 | `getId()` | `() => Promise<string>` | Get box ID (async) |
 | `getInfo()` | `() => Promise<JsBoxInfo>` | Get box info (async) |
 | `exec()` | `(cmd, ...args) => Promise<ExecResult>` | Execute and wait (variadic) |
-| `exec()` | `(cmd, args[], env?, options?) => Promise<ExecResult>` | Execute with options (array form) |
-| `execSync()` | `(cmd, ...args) => Promise<SyncExecResult>` | Execute synchronously and wait (variadic) |
-| `execSync()` | `(cmd, args[], env?, options?) => Promise<SyncExecResult>` | Execute synchronously with `SyncExecOptions` |
+| `exec()` | `(cmd, args[], env?, options?) => Promise<ExecResult>` | Execute with `ExecOptions` (set `sync: true` for bounded synchronous fast path) |
 | `executions()` | `() => Executions` | Live session namespace; an uncreated box lists nothing |
 | `stop()` | `() => Promise<void>` | Stop the box |
 | `[Symbol.asyncDispose]()` | `() => Promise<void>` | Async disposal |
@@ -685,7 +683,7 @@ try {
 }
 ```
 
-The `options` parameter accepts `{ cwd?: string; user?: string; timeoutSecs?: number }`. `execSync()` accepts `SyncExecOptions` (`{ cwd?: string; user?: string; timeoutSecs?: number; maxOutputBytes?: number }`) and returns `SyncExecResult`.
+The `options` parameter (`ExecOptions`) accepts `{ cwd?: string; user?: string; timeoutSecs?: number; sync?: boolean; maxOutputBytes?: number }`. Setting `maxOutputBytes` without `sync: true` throws an error. For low-level bounded synchronous execution on a native box handle, use `JsBox.execSync()`.
 
 ---
 
@@ -1156,25 +1154,29 @@ interface ExecResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
+  errorMessage?: string;
 }
 ```
 
-### `SyncExecOptions` (wrapper)
+### `ExecOptions` (wrapper)
 
-Options for `SimpleBox.execSync()`.
+Options for `SimpleBox.exec()`.
 
 ```typescript
-interface SyncExecOptions {
+interface ExecOptions {
   cwd?: string;
   user?: string;
-  timeoutSecs?: number;   // 0.1..=300.0 (default 30.0)
-  maxOutputBytes?: number; // 1024..=10485760 (default 1048576)
+  timeoutSecs?: number;    // 0.1..=300.0 (default 30.0 when sync is true)
+  sync?: boolean;          // default: false (streaming)
+  maxOutputBytes?: number; // 1024..=10485760 (default 1048576; requires sync: true)
 }
 ```
 
 ### `SyncExecResult`
 
-Result from `SimpleBox.execSync()` and `JsBox.execSync()`.
+Result from `JsBox.execSync()`.
 
 ```typescript
 interface SyncExecResult {

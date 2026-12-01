@@ -36,7 +36,6 @@ The SDK provides two API styles:
 - [Simple API](#simple-api)
   - [boxlite_simple_new](#boxlite_simple_new)
   - [boxlite_simple_run](#boxlite_simple_run)
-  - [boxlite_simple_exec_sync](#boxlite_simple_exec_sync)
   - [boxlite_simple_free](#boxlite_simple_free)
   - [boxlite_result_free](#boxlite_result_free)
 - [Native API](#native-api)
@@ -394,29 +393,6 @@ if (boxlite_simple_run(box, "python", args, 2, &result, &error) == Ok) {
     boxlite_result_free(result);
 }
 ```
-
----
-
-### boxlite_simple_exec_sync
-
-Run a non-interactive command synchronously with full `BoxliteCommand` options
-and bounded output (`max_output_bytes == 0` uses the 1 MiB default).
-
-```c
-BoxliteErrorCode boxlite_simple_exec_sync(
-    CBoxliteSimple* box_runner,
-    const BoxliteCommand* cmd,
-    size_t max_output_bytes,
-    CSyncExecResult** out_result,
-    CBoxliteError* out_error
-);
-void boxlite_free_sync_exec_result(CSyncExecResult* result);
-```
-
-`cmd->tty` must be `0`, `cmd->timeout_secs == 0.0` uses the default 30-second
-timeout (not no timeout), non-zero `timeout_secs` must be in `0.1..=300.0`,
-and non-zero `max_output_bytes` must be in `1024..=10485760`. Release the
-returned `CSyncExecResult*` with `boxlite_free_sync_exec_result`.
 
 ---
 

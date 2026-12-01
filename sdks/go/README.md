@@ -128,21 +128,24 @@ func main() {
 
 ### Synchronous Execution
 
-`box.ExecSync(ctx, name, args, opts)` runs a non-interactive command to
-completion and returns a `*SyncExecResult` with bounded `Stdout`/`Stderr`
-(preserving interior NUL bytes), `ExitCode`, `StdoutTruncated`,
-`StderrTruncated`, and `ErrorMessage`. Passing `nil` for `opts` or zero values in
-`SyncExecOptions` (`Env`, `WorkingDir`, `User`, `Timeout`, `MaxOutputBytes`)
-selects the runtime defaults (30s timeout, 1 MiB per-stream capture limit).
-`SyncExecOptions` omits `TTY` because synchronous execution is strictly
-non-interactive; existing `Box.Exec`, `Box.StartExecution`, and `Box.Command`
-remain unchanged.
+Set `cmd.Sync = true` on a `*boxlite.Cmd` returned by `box.Command(name, arg...)`
+and call `cmd.Exec(ctx)` (or `cmd.Run(ctx)` / `cmd.Output(ctx)` /
+`cmd.CombinedOutput(ctx)`) to opt in to the synchronous non-interactive fast
+path (`POST /exec` with `sync: true`). `cmd.Exec(ctx)` returns `*ExecResult`
+with bounded `Stdout`/`Stderr` (preserving interior NUL bytes), `ExitCode`,
+`StdoutTruncated`, `StderrTruncated`, and `ErrorMessage`. Zero values for
+`Timeout` and `MaxOutputBytes` select the runtime defaults (30s timeout, 1 MiB
+per-stream capture limit); setting `MaxOutputBytes` when `Sync` is `false`
+returns `ErrInvalidArgument`. `Box.Exec` and default `Box.Command` remain
+streaming.
 
 ```go
-res, err := box.ExecSync(ctx, "sh", []string{"-c", "echo hello"}, &boxlite.SyncExecOptions{
-	Timeout:        10 * time.Second,
-	MaxOutputBytes: 64 * 1024,
-})
+cmd := box.Command("sh", "-c", "echo hello")
+cmd.Timeout = 10 * time.Second
+cmd.Sync = true
+cmd.MaxOutputBytes = 64 * 1024
+
+res, err := cmd.Exec(ctx)
 if err != nil {
 	log.Fatal(err)
 }

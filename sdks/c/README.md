@@ -464,17 +464,6 @@ BoxliteErrorCode boxlite_simple_run(
 // Free result (stdout, stderr, exit code)
 void boxlite_result_free(CBoxliteExecResult* result);
 
-// Run non-interactive command synchronously with bounded output and full BoxliteCommand options
-// (max_output_bytes == 0 uses the 1 MiB default)
-BoxliteErrorCode boxlite_simple_exec_sync(
-    CBoxliteSimple* box_runner,
-    const BoxliteCommand* cmd,
-    size_t max_output_bytes,
-    CSyncExecResult** out_result,
-    CBoxliteError* out_error
-);
-void boxlite_free_sync_exec_result(CSyncExecResult* result);
-
 // Auto-cleanup (stop + remove)
 void boxlite_simple_free(CBoxliteSimple* box);
 ```

@@ -3,6 +3,7 @@
 package boxlite
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -142,7 +143,7 @@ func waitSyncExecSignal(t *testing.T, ch <-chan struct{}, what string) {
 	}
 }
 
-func TestRestExecSyncSuccessTruncationErrorMessageAndInteriorNULs(t *testing.T) {
+func TestRestCmdSyncExecSuccessTruncationErrorMessageAndInteriorNULs(t *testing.T) {
 	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true,"exec_user_enabled":true}}`)
 	server.queueExecReply(http.StatusOK,
 		`{"exit_code":0,"stdout":"hello\n","stderr":"","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
@@ -155,20 +156,25 @@ func TestRestExecSyncSuccessTruncationErrorMessageAndInteriorNULs(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// 1. Normal exit with options.
-	res, err := box.ExecSync(ctx, "sh", []string{"-c", "echo hello"}, &SyncExecOptions{
-		Env:            map[string]string{"FOO": "bar"},
-		WorkingDir:     "/workspace",
-		User:           "alice",
-		Timeout:        5 * time.Second,
-		MaxOutputBytes: 4096,
-	})
+	// 1. Normal exit with options via Cmd.Exec.
+	cmd := box.Command("sh", "-c", "echo hello")
+	cmd.Env = map[string]string{"FOO": "bar"}
+	cmd.Dir = "/workspace"
+	cmd.User = "alice"
+	cmd.Timeout = 5 * time.Second
+	cmd.Sync = true
+	cmd.MaxOutputBytes = 4096
+
+	res, err := cmd.Exec(ctx)
 	if err != nil {
-		t.Fatalf("ExecSync normal: %v", err)
+		t.Fatalf("Cmd.Exec normal: %v", err)
 	}
-	want := &SyncExecResult{ExitCode: 0, Stdout: "hello\n"}
+	want := &ExecResult{ExitCode: 0, Stdout: "hello\n"}
 	if !reflect.DeepEqual(res, want) {
 		t.Fatalf("normal result = %+v, want %+v", res, want)
+	}
+	if cmd.ExitCode() != 0 {
+		t.Fatalf("cmd.ExitCode() = %d, want 0", cmd.ExitCode())
 	}
 
 	reqs := server.received()
@@ -187,11 +193,13 @@ func TestRestExecSyncSuccessTruncationErrorMessageAndInteriorNULs(t *testing.T) 
 	}
 
 	// 2. Non-zero exit + truncation + error_message.
-	res, err = box.ExecSync(ctx, "false", nil, nil)
+	cmd2 := box.Command("false")
+	cmd2.Sync = true
+	res, err = cmd2.Exec(ctx)
 	if err != nil {
-		t.Fatalf("ExecSync truncated: %v", err)
+		t.Fatalf("Cmd.Exec truncated: %v", err)
 	}
-	want = &SyncExecResult{
+	want = &ExecResult{
 		ExitCode:        7,
 		Stdout:          "part",
 		Stderr:          "warn",
@@ -202,35 +210,196 @@ func TestRestExecSyncSuccessTruncationErrorMessageAndInteriorNULs(t *testing.T) 
 	if !reflect.DeepEqual(res, want) {
 		t.Fatalf("truncated result = %+v, want %+v", res, want)
 	}
+	if cmd2.ExitCode() != 7 {
+		t.Fatalf("cmd2.ExitCode() = %d, want 7", cmd2.ExitCode())
+	}
 
 	// 3. Interior NUL bytes preserved losslessly.
-	res, err = box.ExecSync(ctx, "printf", nil, nil)
+	cmd3 := box.Command("printf")
+	cmd3.Sync = true
+	res, err = cmd3.Exec(ctx)
 	if err != nil {
-		t.Fatalf("ExecSync interior NUL: %v", err)
+		t.Fatalf("Cmd.Exec interior NUL: %v", err)
 	}
 	if res.Stdout != "a\x00b" || res.Stderr != "c\x00d" {
 		t.Fatalf("NUL preservation failed: stdout=%q stderr=%q", res.Stdout, res.Stderr)
 	}
 }
 
-func TestRestExecSyncParameterBounds(t *testing.T) {
+func TestRestCmdSyncRunOutputCombinedOutput(t *testing.T) {
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":3,"stdout":"out\n","stderr":"err\n","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":0,"stdout":"from-output\n","stderr":"","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":0,"stdout":"o1","stderr":"e1","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
+
+	box := server.box(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Run with Stdout/Stderr writers
+	var outBuf, errBuf bytes.Buffer
+	cmdRun := box.Command("sh", "-c", "echo out")
+	cmdRun.Sync = true
+	cmdRun.Stdout = &outBuf
+	cmdRun.Stderr = &errBuf
+	if err := cmdRun.Run(ctx); err != nil {
+		t.Fatalf("Cmd.Run: %v", err)
+	}
+	if cmdRun.ExitCode() != 3 {
+		t.Fatalf("cmdRun.ExitCode() = %d, want 3", cmdRun.ExitCode())
+	}
+	if outBuf.String() != "out\n" || errBuf.String() != "err\n" {
+		t.Fatalf("Run writers: stdout=%q stderr=%q", outBuf.String(), errBuf.String())
+	}
+
+	// Output
+	cmdOut := box.Command("echo", "from-output")
+	cmdOut.Sync = true
+	out, err := cmdOut.Output(ctx)
+	if err != nil {
+		t.Fatalf("Cmd.Output: %v", err)
+	}
+	if string(out) != "from-output\n" {
+		t.Fatalf("Output = %q, want %q", string(out), "from-output\n")
+	}
+
+	// CombinedOutput
+	cmdComb := box.Command("sh")
+	cmdComb.Sync = true
+	comb, err := cmdComb.CombinedOutput(ctx)
+	if err != nil {
+		t.Fatalf("Cmd.CombinedOutput: %v", err)
+	}
+	if string(comb) != "o1e1" {
+		t.Fatalf("CombinedOutput = %q, want %q", string(comb), "o1e1")
+	}
+}
+
+func TestRestCmdDefaultStreamingUnchanged(t *testing.T) {
+	// Default Box.Exec and Cmd.Exec (Sync == false) must NOT send sync: true
+	// and must not check sync_exec_enabled capability.
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":false}}`)
+	// Streaming StartExecution sends POST /v1/boxes/{id}/exec without sync:true;
+	// returning 404 from mock server proves it hit the streaming POST /exec path
+	// rather than being blocked by sync_exec_enabled=false or sending sync:true.
+	server.queueExecReply(http.StatusNotFound, `{"error":{"code":"not_found","message":"streaming mock"}}`)
+	server.queueExecReply(http.StatusNotFound, `{"error":{"code":"not_found","message":"streaming mock"}}`)
+
+	box := server.box(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, _ = box.Exec(ctx, "echo", "hi")
+	_, _ = box.Command("echo", "hi").Exec(ctx)
+
+	reqs := server.received()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 streaming POST requests, got %d: %+v", len(reqs), reqs)
+	}
+	for i, req := range reqs {
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(req.body), &payload); err != nil {
+			t.Fatalf("req %d unmarshal: %v", i, err)
+		}
+		if syncVal, ok := payload["sync"]; ok && syncVal == true {
+			t.Fatalf("req %d unexpectedly set sync=true on default streaming path: %v", i, payload)
+		}
+	}
+}
+
+type syncExecFailWriter struct {
+	err error
+}
+
+func (w syncExecFailWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestRestCmdDefaultStreamingPreCanceledContextZeroRequests(t *testing.T) {
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	box := server.box(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	res, err := box.Command("echo", "hi").Exec(ctx)
+	if res != nil {
+		t.Fatalf("got result %+v, want nil", res)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+	if got := server.received(); len(got) != 0 {
+		t.Fatalf("expected 0 /exec HTTP requests for pre-canceled ctx, got %+v", got)
+	}
+}
+
+func TestRestCmdSyncWriterErrorPropagated(t *testing.T) {
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":5,"stdout":"out-bytes","stderr":"err-bytes","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":6,"stdout":"","stderr":"err-bytes","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
+
+	box := server.box(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stdoutBoom := errors.New("stdout write failed")
+	cmdOut := box.Command("sh")
+	cmdOut.Sync = true
+	cmdOut.Stdout = syncExecFailWriter{err: stdoutBoom}
+	res, err := cmdOut.Exec(ctx)
+	if !errors.Is(err, stdoutBoom) {
+		t.Fatalf("stdout write error: got %v, want %v", err, stdoutBoom)
+	}
+	if res == nil || res.ExitCode != 5 || res.Stdout != "out-bytes" {
+		t.Fatalf("stdout write error result = %+v, want exit 5 with captured stdout", res)
+	}
+	if cmdOut.ExitCode() != 5 {
+		t.Fatalf("cmdOut.ExitCode() = %d, want 5", cmdOut.ExitCode())
+	}
+
+	stderrBoom := errors.New("stderr write failed")
+	cmdErr := box.Command("sh")
+	cmdErr.Sync = true
+	cmdErr.Stderr = syncExecFailWriter{err: stderrBoom}
+	res, err = cmdErr.Exec(ctx)
+	if !errors.Is(err, stderrBoom) {
+		t.Fatalf("stderr write error: got %v, want %v", err, stderrBoom)
+	}
+	if res == nil || res.ExitCode != 6 || res.Stderr != "err-bytes" {
+		t.Fatalf("stderr write error result = %+v, want exit 6 with captured stderr", res)
+	}
+	if cmdErr.ExitCode() != 6 {
+		t.Fatalf("cmdErr.ExitCode() = %d, want 6", cmdErr.ExitCode())
+	}
+}
+
+func TestRestCmdSyncExecParameterBounds(t *testing.T) {
 	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
 	box := server.box(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	cases := []struct {
-		name string
-		opts *SyncExecOptions
+		name      string
+		configure func(*Cmd)
 	}{
-		{"timeout below 0.1s", &SyncExecOptions{Timeout: 50 * time.Millisecond}},
-		{"timeout above 300s", &SyncExecOptions{Timeout: 301 * time.Second}},
-		{"max_output_bytes below 1024", &SyncExecOptions{MaxOutputBytes: 512}},
-		{"max_output_bytes above 10MiB", &SyncExecOptions{MaxOutputBytes: 11 * 1024 * 1024}},
+		{"timeout below 0.1s", func(c *Cmd) { c.Timeout = 50 * time.Millisecond }},
+		{"timeout above 300s", func(c *Cmd) { c.Timeout = 301 * time.Second }},
+		{"max_output_bytes below 1024", func(c *Cmd) { c.MaxOutputBytes = 512 }},
+		{"max_output_bytes above 10MiB", func(c *Cmd) { c.MaxOutputBytes = 11 * 1024 * 1024 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			res, err := box.ExecSync(ctx, "true", nil, tc.opts)
+			cmd := box.Command("true")
+			cmd.Sync = true
+			tc.configure(cmd)
+			res, err := cmd.Exec(ctx)
 			if res != nil {
 				t.Fatalf("got result %+v, want nil", res)
 			}
@@ -242,14 +411,16 @@ func TestRestExecSyncParameterBounds(t *testing.T) {
 	}
 }
 
-func TestRestExecSyncUnsupportedAndHTTPErrors(t *testing.T) {
+func TestRestCmdSyncExecUnsupportedAndHTTPErrors(t *testing.T) {
 	t.Run("sync_exec_enabled false returns ErrUnsupported", func(t *testing.T) {
 		server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":false}}`)
 		box := server.box(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		res, err := box.ExecSync(ctx, "true", nil, nil)
+		cmd := box.Command("true")
+		cmd.Sync = true
+		res, err := cmd.Exec(ctx)
 		if res != nil {
 			t.Fatalf("got result %+v, want nil", res)
 		}
@@ -267,7 +438,9 @@ func TestRestExecSyncUnsupportedAndHTTPErrors(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		res, err := box.ExecSync(ctx, "sleep", []string{"60"}, nil)
+		cmd := box.Command("sleep", "60")
+		cmd.Sync = true
+		res, err := cmd.Exec(ctx)
 		if res != nil || err == nil {
 			t.Fatalf("got (%+v, %v), want error", res, err)
 		}
@@ -283,14 +456,16 @@ func TestRestExecSyncUnsupportedAndHTTPErrors(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		res, err := box.ExecSync(ctx, "true", nil, nil)
+		cmd := box.Command("true")
+		cmd.Sync = true
+		res, err := cmd.Exec(ctx)
 		if res != nil || err == nil {
 			t.Fatalf("got (%+v, %v), want error", res, err)
 		}
 	})
 }
 
-func TestRestExecSyncContextCancelFreesResultWithoutLeak(t *testing.T) {
+func TestRestCmdSyncExecContextCancelFreesResultWithoutLeak(t *testing.T) {
 	freed := countSyncExecFrees(t)
 	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
 	server.queueExecReply(http.StatusOK,
@@ -303,7 +478,9 @@ func TestRestExecSyncContextCancelFreesResultWithoutLeak(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := box.ExecSync(ctx, "echo", []string{"late"}, nil)
+		cmd := box.Command("echo", "late")
+		cmd.Sync = true
+		_, err := cmd.Exec(ctx)
 		errCh <- err
 	}()
 
@@ -315,7 +492,7 @@ func TestRestExecSyncContextCancelFreesResultWithoutLeak(t *testing.T) {
 			t.Fatalf("got %v, want context.Canceled", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for canceled ExecSync")
+		t.Fatal("timed out waiting for canceled Cmd.Exec")
 	}
 
 	release()
@@ -327,7 +504,7 @@ func TestRestExecSyncContextCancelFreesResultWithoutLeak(t *testing.T) {
 	}
 }
 
-func TestRestExecSyncRuntimeCloseReturnsErrRuntimeClosed(t *testing.T) {
+func TestRestCmdSyncExecRuntimeCloseReturnsErrRuntimeClosed(t *testing.T) {
 	freed := countSyncExecFrees(t)
 	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
 	server.queueExecReply(http.StatusOK,
@@ -337,7 +514,9 @@ func TestRestExecSyncRuntimeCloseReturnsErrRuntimeClosed(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := box.ExecSync(context.Background(), "echo", []string{"late"}, nil)
+		cmd := box.Command("echo", "late")
+		cmd.Sync = true
+		_, err := cmd.Exec(context.Background())
 		errCh <- err
 	}()
 
@@ -348,18 +527,20 @@ func TestRestExecSyncRuntimeCloseReturnsErrRuntimeClosed(t *testing.T) {
 	select {
 	case err := <-errCh:
 		if !errors.Is(err, ErrRuntimeClosed) {
-			t.Fatalf("pending ExecSync: got %v, want ErrRuntimeClosed", err)
+			t.Fatalf("pending Cmd.Exec: got %v, want ErrRuntimeClosed", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for ExecSync on Runtime.Close")
+		t.Fatal("timed out waiting for Cmd.Exec on Runtime.Close")
 	}
 
 	sent := len(server.received())
-	if _, err := box.ExecSync(context.Background(), "true", nil, nil); !errors.Is(err, ErrRuntimeClosed) {
-		t.Fatalf("ExecSync after close: got %v, want ErrRuntimeClosed", err)
+	cmdAfter := box.Command("true")
+	cmdAfter.Sync = true
+	if _, err := cmdAfter.Exec(context.Background()); !errors.Is(err, ErrRuntimeClosed) {
+		t.Fatalf("Cmd.Exec after close: got %v, want ErrRuntimeClosed", err)
 	}
 	if got := len(server.received()); got != sent {
-		t.Fatalf("ExecSync after close sent %d request(s)", got-sent)
+		t.Fatalf("Cmd.Exec after close sent %d request(s)", got-sent)
 	}
 
 	release()
@@ -371,7 +552,7 @@ func TestRestExecSyncRuntimeCloseReturnsErrRuntimeClosed(t *testing.T) {
 	}
 }
 
-func TestRestExecSyncInvalidUTF8ReturnsInvalidArgument(t *testing.T) {
+func TestRestCmdSyncExecInvalidUTF8ReturnsInvalidArgument(t *testing.T) {
 	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
 	box := server.box(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -379,17 +560,22 @@ func TestRestExecSyncInvalidUTF8ReturnsInvalidArgument(t *testing.T) {
 
 	invalid := string([]byte{0xff, 0xfe})
 	cases := []struct {
-		name    string
-		command string
-		opts    *SyncExecOptions
+		name      string
+		command   string
+		configure func(*Cmd)
 	}{
 		{name: "invalid UTF-8 command", command: invalid},
-		{name: "invalid UTF-8 working dir", command: "true", opts: &SyncExecOptions{WorkingDir: invalid}},
-		{name: "invalid UTF-8 user", command: "true", opts: &SyncExecOptions{User: invalid}},
+		{name: "invalid UTF-8 working dir", command: "true", configure: func(c *Cmd) { c.Dir = invalid }},
+		{name: "invalid UTF-8 user", command: "true", configure: func(c *Cmd) { c.User = invalid }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			res, err := box.ExecSync(ctx, tc.command, nil, tc.opts)
+			cmd := box.Command(tc.command)
+			cmd.Sync = true
+			if tc.configure != nil {
+				tc.configure(cmd)
+			}
+			res, err := cmd.Exec(ctx)
 			if res != nil {
 				t.Fatalf("got result %+v, want nil", res)
 			}
@@ -401,7 +587,7 @@ func TestRestExecSyncInvalidUTF8ReturnsInvalidArgument(t *testing.T) {
 	}
 }
 
-func TestRestExecSyncConcurrentCloseBoundary(t *testing.T) {
+func TestRestCmdSyncExecConcurrentCloseBoundary(t *testing.T) {
 	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
 	box := server.box(t)
 
@@ -412,7 +598,9 @@ func TestRestExecSyncConcurrentCloseBoundary(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := box.ExecSync(context.Background(), "true", nil, nil)
+			cmd := box.Command("true")
+			cmd.Sync = true
+			_, err := cmd.Exec(context.Background())
 			errs <- err
 		}()
 	}
@@ -435,10 +623,12 @@ func TestRestExecSyncConcurrentCloseBoundary(t *testing.T) {
 	}
 
 	sent := len(server.received())
-	if _, err := box.ExecSync(context.Background(), "true", nil, nil); !errors.Is(err, ErrRuntimeClosed) {
-		t.Fatalf("ExecSync after Close: got %v, want ErrRuntimeClosed", err)
+	cmdAfter := box.Command("true")
+	cmdAfter.Sync = true
+	if _, err := cmdAfter.Exec(context.Background()); !errors.Is(err, ErrRuntimeClosed) {
+		t.Fatalf("Cmd.Exec after Close: got %v, want ErrRuntimeClosed", err)
 	}
 	if got := len(server.received()); got != sent {
-		t.Fatalf("ExecSync after Close sent %d request(s)", got-sent)
+		t.Fatalf("Cmd.Exec after Close sent %d request(s)", got-sent)
 	}
 }

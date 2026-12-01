@@ -107,14 +107,13 @@ pub(crate) unsafe fn free_sync_exec_result(result: *mut CSyncExecResult) {
     }
 }
 
-/// Free a `CSyncExecResult` allocated by `boxlite_box_exec_sync` or
-/// `boxlite_simple_exec_sync`. Passing NULL is a no-op.
+/// Free a `CSyncExecResult` allocated by `boxlite_box_exec_sync`. Passing NULL
+/// is a no-op.
 ///
 /// # Safety
 ///
 /// `result` must be either NULL or a pointer previously returned by
-/// `boxlite_box_exec_sync` / `boxlite_simple_exec_sync` that has not already
-/// been freed, and whose `stdout_text`/`stdout_len`/`stderr_text`/`stderr_len`/
+/// `boxlite_box_exec_sync` that has not already been freed, and whose `stdout_text`/`stdout_len`/`stderr_text`/`stderr_len`/
 /// `error_message` fields have not been mutated by the caller.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_free_sync_exec_result(result: *mut CSyncExecResult) {
