@@ -425,7 +425,7 @@ udevadm trigger --name-match=kvm || true`,
 
     const assignments = request.fleet
 
-    const hosts = assignments.map(({ slot, token }) => {
+    const instances = assignments.map(({ slot, token }) => {
       const userData = $resolve([
         request.apiUrl,
         request.otlpUrl,
@@ -500,7 +500,7 @@ udevadm trigger --name-match=kvm || true`,
         { ignoreChanges: ['size', 'provisionedIops', 'provisionedThroughput'], protect: true },
       )
 
-      const instance = new gcp.compute.Instance(
+      return new gcp.compute.Instance(
         slot.resourceName,
         {
           name: slot.nameTag,
@@ -588,9 +588,7 @@ udevadm trigger --name-match=kvm || true`,
           dependsOn: [...dependsOn, ...staged],
         },
       )
-      return { slot, token, instance }
     })
-    const instances = hosts.map(({ instance }) => instance)
 
     /*
      * The rows the API will not seed.
@@ -643,13 +641,13 @@ udevadm trigger --name-match=kvm || true`,
 
     let fetchUrl = request.environment.SECRET_SERVER_URL
     if (request.deploySecretFetch) {
-      // Re-read API-owned UUIDs on full apply, including when an API row was recreated for the same VM.
+      // Full apply reads both live identities: a same-name VM or its API row may have been replaced.
       // A managed command keeps API calls out of previews and untargeted component updates.
       const lookup = 'node scripts/resolve-gcp-runner-registry.mjs'
-      const identities = hosts.map(({ slot, token, instance }) => ({
+      const identities = assignments.map(({ slot, token }) => ({
         name: slot.controlPlaneRunnerName,
         token,
-        instanceId: instance.instanceId,
+        vmName: slot.nameTag,
       }))
       const registry = new command.local.Command(
         'SecretServerRunnerRegistry',
@@ -660,7 +658,7 @@ udevadm trigger --name-match=kvm || true`,
           triggers: [randomUUID()],
           logging: 'none',
           addPreviousOutputInEnv: false,
-          environment: { API_URL: request.apiUrl },
+          environment: { API_URL: request.apiUrl, GCP_PROJECT: project, GCP_ZONE: zone },
           stdin: $util.secret($jsonStringify(identities)),
         },
         { dependsOn: registered },

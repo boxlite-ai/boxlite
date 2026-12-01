@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import * as commandSdk from '@pulumi/command'
 import * as gcpSdk from '@pulumi/gcp'
 import { loadConfig } from 'mstage/config'
 import { resolveScope } from 'mstage/scope'
@@ -47,11 +48,11 @@ const unwrap = (input: any): any =>
 /** Capture real provider constructor calls, taking resource types from the installed SDK. */
 const runnerState = (count: number, build = false) => {
   const resources: (DeployedResource & { name: string; options: any })[] = []
-  const namespace = (path: string[]): any =>
+  const namespace = (sdk: object, path: string[] = []): any =>
     new Proxy(function () {}, {
-      get: (_target, key) => namespace([...path, String(key)]),
+      get: (_target, key) => namespace(sdk, [...path, String(key)]),
       construct: (_target, [name, args, options]) => {
-        const type = path.reduce((value: any, key) => value[key], gcpSdk).__pulumiType as string
+        const type = path.reduce((value: any, key) => value[key], sdk).__pulumiType as string
         const resource = { name, type, urn: `${prefix}${type}::${name}`, inputs: unwrap(args), options }
         resources.push(resource)
         return { id: output(name), name: output(args.name ?? name) }
@@ -61,8 +62,9 @@ const runnerState = (count: number, build = false) => {
     $app: { name: app, stage },
     $util: { output, secret: output },
     $resolve: (items: any) => output(unwrap(items)),
-    gcp: namespace([]),
-    command: { local: { Command: class {} } },
+    $jsonStringify: (input: any) => output(JSON.stringify(unwrap(input))),
+    gcp: namespace(gcpSdk),
+    command: namespace(commandSdk),
   })
   const values = { RUNNERS: String(count) }
   const binary = resolveRunnerBinary({
@@ -86,6 +88,7 @@ const runnerState = (count: number, build = false) => {
     binary,
     fleet: runnerFleetFrom({ environment: values, app, stage }).map((slot) => ({ slot, token: 'synthetic-token' })),
     apiUrl: 'https://api.example.test',
+    deploySecretFetch: () => $util.output('https://fetch.example.test'),
     otlpUrl: 'https://otel.example.test',
     registryProxyHost: null,
     checkpointBucket: null,
@@ -254,6 +257,13 @@ for (const components of ['api', 'runner', 'api+runner'] as const) {
       else {
         assert.deepEqual(actual.target, componentTargets({ components, app, stage, resources, environment: {} }))
         assert.equal(actual.targetDependents, false)
+        const discovery = resources.find((r) => r.urn.endsWith('::SecretServerRunnerRegistry'))!
+        assert.ok(discovery)
+        assert.ok(
+          actual.target.every((target: string) =>
+            target.endsWith('*') ? !discovery.urn.startsWith(target.slice(0, -1)) : target !== discovery.urn,
+          ),
+        )
         if (components === 'api')
           assert.ok(
             actual.target.some((urn: string) => urn.endsWith('::ApiSecretAccess-*')),

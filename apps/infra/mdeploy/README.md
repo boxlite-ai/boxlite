@@ -307,8 +307,11 @@ numbered `SECRET_MASTER_KEY_BASE64` version across revisions. Restore the databa
 
 Both callers use the private `run.app` DNS zone. Deployment selects the Cloud Run serving URL that matches
 the role's configured Google token audience. If Cloud Run omits that address, deployment stops before distributing it.
-The API receives the write URL. On full apply, mdeploy waits for the API and Runner registrations, pairs each
-GCE VM's numeric instance ID with its slot's token, then uses that token to read the UUID from `GET /api/runners/me`.
+The API receives the write URL. On full apply, once the VMs exist and any extra Runner registrations finish,
+the deployment host waits up to five minutes for `/api/health` on the public API. For each slot it reads
+the live GCE instance ID as a decimal string by project, zone and VM name using `gcloud compute instances describe`.
+It then uses the slot's token to read the UUID from `GET /api/runners/me` on the same origin, retrying briefly
+if the default Runner is still registering.
 It verifies the registered name and v2 API version and passes the complete `gcp_iit` map to the fetch revision.
 A missing identity, repeated UUID or failed lookup stops publication. A later full apply reads the current fleet
 again, including replacement VMs and re-registered Runners. The GCE OS Config policy distributes the verified

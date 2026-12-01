@@ -1,67 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { RunnerRequest } from '../stack/runners.ts'
-import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
-import { resolveRunnerBinary } from '../stack/runner-binary.ts'
+import { mockRunnerStack } from './support/gcp-runner-stack.ts'
 
 test('GCP rollout batches observe one host before updating the fleet', async (t) => {
-  const output = (value: any): any => ({ value, apply: (fn: (value: any) => any) => output(fn(value)) })
-  const resources = new Map<string, { args: any; options: any; resource: any }>()
-  class Resource {
-    [key: string]: any
-    constructor(name: string, args: any, options: any = {}) {
-      resources.set(name, { args, options, resource: this })
-      Object.assign(this, args, { id: output(name), name: output(name) })
-      if (args.metadataStartupScript) this.instanceId = output(name === 'Runner' ? '12345' : '67890')
-      if (name === 'SecretServerRunnerRegistry') this.stdout = output('registry-command-output')
-    }
-  }
-  const constructors = new Proxy({}, { get: () => Resource })
-  const globals = {
-    gcp: new Proxy({}, { get: () => constructors }),
-    command: { local: constructors },
-    $jsonStringify: (input: unknown) => output(JSON.stringify(input, (_, v) => v?.value ?? v)),
-    $app: { name: 'boxlite-app', stage: 'dev' },
-    $util: { output, secret: (value: any) => value?.apply ? value : output(value) },
-    $resolve: (values: any[]) => output(values.map((value) => value?.value ?? value)),
-  }
-  for (const [key, value] of Object.entries(globals)) {
-    const previous = Object.getOwnPropertyDescriptor(globalThis, key)
-    Object.defineProperty(globalThis, key, { configurable: true, value })
-    t.after(() =>
-      previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key),
-    )
-  }
-  const provider = gcpRunnerProvider({
-    project: 'project',
-    zone: 'us-east5-a',
-    volumePrefix: 'boxlite-volume',
-    artifactsBucket: 'artifacts',
-    adminApiKey: 'admin',
-    regionId: 'region',
-    dependsOn: [],
-    placement: { cloud: 'gcp', subnetwork: output('subnet'), serviceAccount: output('runner@example.test') } as any,
-  })
-  const requestFor = (count: number): RunnerRequest => ({
-    size: 'small',
-    rootDiskGb: 100,
-    nestedVirtualization: true,
-    fleet: Array.from({ length: count }, (_, index) => ({
-      slot: {
-        resourceName: index ? `Runner-runner-${index + 1}` : 'Runner',
-        nameTag: `boxlite-app-dev-runner${index ? `-${index + 1}` : ''}`,
-        controlPlaneRunnerName: index ? `runner-${index + 1}` : 'default',
-      },
-      token: 'test-token',
-    })),
-    binary: resolveRunnerBinary({ environment: {}, configRoot: '.', readVersion: () => '0.10.8' }),
-    apiUrl: 'https://api.dev.example.com',
-    otlpUrl: 'http://otel:4317',
-    registryProxyHost: null,
-    checkpointBucket: null,
-    environment: {},
-    secrets: {},
-  })
+  const { output, globals, resources, provider, requestFor, secretInputs } = mockRunnerStack(t)
   await t.test('GCE identity lookup follows registration and feeds only OS Config with the verified fetch URL', () => {
     for (const count of [1, 2]) {
       resources.clear()
@@ -76,9 +18,14 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
         },
       })
       const lookup = resources.get('SecretServerRunnerRegistry')!
-      assert.deepEqual(JSON.parse(lookup.args.stdin.value), [
-        { name: 'default', token: 'test-token-0', instanceId: '12345' },
-        ...(count === 2 ? [{ name: 'runner-2', token: 'test-token-1', instanceId: '67890' }] : []),
+      assert.ok(secretInputs.has(lookup.args.stdin), 'Pulumi must encrypt the token-bearing command input')
+      assert.equal(lookup.args.logging, 'none')
+      assert.equal(lookup.args.addPreviousOutputInEnv, false)
+      const { stdin, ...publicInputs } = lookup.args
+      assert.ok(!JSON.stringify(publicInputs).includes('test-token'))
+      assert.deepEqual(JSON.parse(stdin.value), [
+        { name: 'default', token: 'test-token-0', vmName: 'boxlite-app-dev-runner' },
+        ...(count === 2 ? [{ name: 'runner-2', token: 'test-token-1', vmName: 'boxlite-app-dev-runner-2' }] : []),
       ])
       for (const host of request.fleet) {
         const instance = resources.get(host.slot.resourceName)!

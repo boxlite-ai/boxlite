@@ -1,7 +1,48 @@
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { text } from 'node:stream/consumers'
 
 class RegistryError extends Error {}
+
+const execFileAsync = promisify(execFile)
+
+async function waitForApi(api) {
+  const endpoint = new URL('/api/health', api)
+  const deadline = performance.now() + 300_000
+  for (;;) {
+    const remaining = Math.ceil(deadline - performance.now())
+    if (remaining <= 0) break
+    try {
+      const response = await fetch(endpoint, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(Math.min(5000, remaining)),
+      })
+      await response.body?.cancel()
+      if (response.ok && performance.now() < deadline) return
+    } catch {
+      // A cold public endpoint can refuse connections before serving its first revision.
+    }
+    await sleep(Math.max(0, Math.min(5000, deadline - performance.now())))
+  }
+  throw new RegistryError('Public API /api/health not ready after 5 minutes')
+}
+
+async function currentInstanceId(project, zone, vmName) {
+  let id
+  try {
+    const { stdout } = await execFileAsync(
+      'gcloud',
+      ['compute', 'instances', 'describe', vmName, `--project=${project}`, `--zone=${zone}`, '--format=value(id)'],
+      { timeout: 30_000 },
+    )
+    id = stdout.trim()
+  } catch {
+    throw new RegistryError(`GCE lookup failed for VM ${vmName}`)
+  }
+  if (!/^[1-9][0-9]{0,19}$/.test(id)) throw new RegistryError(`Invalid GCE instance ID for VM ${vmName}`)
+  return id
+}
 
 async function registeredId(endpoint, { name, token }) {
   for (let attempt = 1; attempt <= 6; attempt++) {
@@ -51,12 +92,16 @@ async function main() {
   const fleet = JSON.parse(await text(process.stdin))
   if (!Array.isArray(fleet) || !fleet.length) throw new RegistryError('Runner fleet is empty')
 
+  const { GCP_PROJECT: project, GCP_ZONE: zone } = process.env
+  if (!project || !zone) throw new RegistryError('GCE project and zone are required')
+  await waitForApi(api)
+
   const machines = new Map()
   const ids = new Set()
   for (const host of fleet) {
     if (
-      typeof host?.instanceId !== 'string' ||
-      !/^[1-9][0-9]{0,19}$/.test(host.instanceId) ||
+      typeof host?.vmName !== 'string' ||
+      !/^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$/.test(host.vmName) ||
       typeof host.name !== 'string' ||
       !host.name ||
       /[\x00-\x1f\x7f]/.test(host.name) ||
@@ -65,11 +110,12 @@ async function main() {
     ) {
       throw new RegistryError('Invalid GCE Runner assignment')
     }
-    if (machines.has(host.instanceId)) throw new RegistryError(`Duplicate GCE instance for Runner ${host.name}`)
+    const instanceId = await currentInstanceId(project, zone, host.vmName)
+    if (machines.has(instanceId)) throw new RegistryError(`Duplicate GCE instance for Runner ${host.name}`)
     const id = await registeredId(endpoint, host)
     if (ids.has(id)) throw new RegistryError(`Duplicate registered UUID for Runner ${host.name}`)
     ids.add(id)
-    machines.set(host.instanceId, id)
+    machines.set(instanceId, id)
   }
   process.stdout.write(JSON.stringify({ gcp_iit: Object.fromEntries(machines) }))
 }
