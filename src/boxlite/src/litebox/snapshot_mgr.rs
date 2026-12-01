@@ -38,22 +38,8 @@ use crate::disk::{BackingFormat, Qcow2Helper};
 
 pub(crate) struct SnapshotCopy {
     source: PathBuf,
-    backing: Option<PathBuf>,
     directory: tempfile::TempDir,
     info: SnapshotInfo,
-}
-
-fn copy_backing(path: &Path) -> BoxliteResult<Option<PathBuf>> {
-    let Some(backing) = crate::disk::read_backing_file_path(path)? else {
-        return Ok(None);
-    };
-    let backing = PathBuf::from(backing);
-    if !backing.is_absolute() {
-        return Err(BoxliteError::Unsupported(
-            "online snapshot requires an absolute QCOW2 backing path".into(),
-        ));
-    }
-    Ok(Some(backing.canonicalize()?))
 }
 
 // ============================================================================
@@ -184,8 +170,6 @@ impl SnapshotManager {
         box_id: &str,
     ) -> BoxliteResult<SnapshotCopy> {
         let source = box_home.join("disks").join(disk_filenames::CONTAINER_DISK);
-        let disk_size = Qcow2Helper::qcow2_virtual_size(&source)?;
-        let backing = copy_backing(&source)?;
         let directory = Self::reserve_directory(box_home, name)?;
         let path = directory.path().join(disk_filenames::CONTAINER_DISK);
         let info = SnapshotInfo {
@@ -195,22 +179,19 @@ impl SnapshotManager {
             created_at: chrono::Utc::now().timestamp(),
             disk_info: crate::disk::DiskInfo {
                 base_path: path.to_string_lossy().into_owned(),
-                container_disk_bytes: disk_size,
+                container_disk_bytes: 0,
                 size_bytes: 0,
             },
         };
         Ok(SnapshotCopy {
             source,
-            backing,
             directory,
             info,
         })
     }
 
-    // The caller pauses the shim while this operation reads the live disk.
     pub(crate) fn copy_disk(mut copy: SnapshotCopy) -> BoxliteResult<SnapshotCopy> {
-        let path = copy.info.disk_info.as_path();
-        copy.info.disk_info.size_bytes = fs::copy(&copy.source, path)?;
+        copy.info.disk_info = crate::disk::copy_qcow2(&copy.source, copy.info.disk_info.as_path())?;
         Ok(copy)
     }
 
@@ -219,14 +200,7 @@ impl SnapshotManager {
         copy: SnapshotCopy,
         cancelled: &tokio_util::sync::CancellationToken,
     ) -> BoxliteResult<SnapshotInfo> {
-        let path = copy.info.disk_info.as_path();
-        if copy_backing(path)? != copy.backing {
-            return Err(BoxliteError::Storage(
-                "snapshot copy has a different backing path".into(),
-            ));
-        }
-
-        File::open(path)?.sync_all()?;
+        File::open(copy.info.disk_info.as_path())?.sync_all()?;
         // Persist the entry at each level up to the already-created box directory.
         for dir in copy.directory.path().ancestors().take(3) {
             File::open(dir)?.sync_all()?;

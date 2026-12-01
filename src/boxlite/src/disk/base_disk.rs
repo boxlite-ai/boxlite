@@ -80,6 +80,28 @@ pub(crate) struct BaseDiskManager {
     store: BaseDiskStore,
 }
 
+/// Keep the copied base alive until the batch and any in-flight clone inserts finish.
+pub(crate) struct CloneBasePin {
+    manager: BaseDiskManager,
+    base_id: BaseDiskID,
+    source_box_id: String,
+}
+
+impl Drop for CloneBasePin {
+    fn drop(&mut self) {
+        match self
+            .manager
+            .store
+            .remove_ref(&self.base_id, &self.source_box_id)
+        {
+            Ok(()) => self.manager.try_gc_base(&self.base_id),
+            Err(error) => {
+                tracing::warn!(base_id = %self.base_id, %error, "Failed to release clone base reference")
+            }
+        }
+    }
+}
+
 impl BaseDiskManager {
     /// How long a base file must sit untouched before the orphan sweep may
     /// consider it. Covers the window between `install`'s rename and its insert.
@@ -103,6 +125,50 @@ impl BaseDiskManager {
     #[allow(dead_code)] // used in tests
     pub(crate) fn bases_dir(&self) -> &Path {
         &self.bases_dir
+    }
+
+    pub(crate) fn reserve_clone_base(
+        &self,
+    ) -> BoxliteResult<(BaseDiskID, tempfile::NamedTempFile)> {
+        let id = BaseDiskIDMint::mint();
+        let file = tempfile::Builder::new()
+            .prefix(id.as_str())
+            .suffix(".qcow2")
+            .rand_bytes(0)
+            .tempfile_in(&self.bases_dir)?;
+        Ok((id, file))
+    }
+
+    pub(crate) fn publish_clone_base(
+        &self,
+        id: BaseDiskID,
+        file: tempfile::NamedTempFile,
+        disk_info: super::DiskInfo,
+        source_box_id: &str,
+    ) -> BoxliteResult<(BaseDisk, CloneBasePin)> {
+        file.as_file().sync_all()?;
+        fs::File::open(&self.bases_dir)?.sync_all()?;
+        let (_, path) = file.keep().map_err(|error| error.error)?;
+        let base = BaseDisk {
+            id,
+            source_box_id: source_box_id.to_owned(),
+            name: None,
+            kind: BaseDiskKind::CloneBase,
+            disk_info,
+            created_at: chrono::Utc::now().timestamp(),
+        };
+        if let Err(error) = self.store.insert_with_source_ref(&base) {
+            if matches!(self.store.find_by_id(&base.id), Ok(None)) {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error);
+        }
+        let pin = CloneBasePin {
+            manager: self.clone(),
+            base_id: base.id.clone(),
+            source_box_id: base.source_box_id.clone(),
+        };
+        Ok((base, pin))
     }
 
     /// Every base file something still depends on, following chains to the end.

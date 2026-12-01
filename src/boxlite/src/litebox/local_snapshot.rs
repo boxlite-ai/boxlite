@@ -106,18 +106,11 @@ impl LocalSnapshotBackend {
             name,
             self.inner.id().as_str(),
         )?;
-        self.inner
-            .quiesce_inner(async {
-                tokio::task::spawn_blocking(move || {
-                    let copy = SnapshotManager::copy_disk(copy)?;
-                    runtime.snapshot_mgr.publish_copy(copy, &cancelled)
-                })
-                .await
-                .map_err(|error| {
-                    BoxliteError::Internal(format!("snapshot copy task exited: {error}"))
-                })?
-            })
-            .await
+        let copy = self
+            .inner
+            .copy_with_quiesce(|| SnapshotManager::copy_disk(copy))
+            .await?;
+        runtime.snapshot_mgr.publish_copy(copy, &cancelled)
     }
 
     fn create_offline(&self, name: &str) -> BoxliteResult<SnapshotInfo> {

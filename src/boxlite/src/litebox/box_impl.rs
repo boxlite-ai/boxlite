@@ -1643,8 +1643,24 @@ impl BoxImpl {
         self.with_operation(self.quiesce_inner(fut)).await
     }
 
-    /// Caller holds lifecycle admission.
-    pub(super) async fn quiesce_inner<Fut, R>(&self, fut: Fut) -> BoxliteResult<R>
+    /// The caller holds lifecycle admission. The copy must not yield between SIGSTOP and SIGCONT.
+    pub(super) async fn copy_with_quiesce<R>(
+        &self,
+        copy: impl FnOnce() -> BoxliteResult<R>,
+    ) -> BoxliteResult<R> {
+        self.quiesce_inner(async {
+            if tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread
+            {
+                tokio::task::block_in_place(copy)
+            } else {
+                copy()
+            }
+        })
+        .await
+    }
+
+    async fn quiesce_inner<Fut, R>(&self, fut: Fut) -> BoxliteResult<R>
     where
         Fut: Future<Output = BoxliteResult<R>>,
     {

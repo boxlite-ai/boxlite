@@ -91,9 +91,21 @@ impl BaseDiskStore {
     ///
     /// Serializes `BaseDisk` to JSON and extracts queryable columns.
     pub(crate) fn insert(&self, disk: &BaseDisk) -> BoxliteResult<()> {
+        Self::insert_record(&self.db.conn(), disk)
+    }
+
+    pub(crate) fn insert_with_source_ref(&self, disk: &BaseDisk) -> BoxliteResult<()> {
+        let mut conn = self.db.conn();
+        let tx = db_err!(conn.transaction())?;
+        Self::insert_record(&tx, disk)?;
+        Self::insert_ref(&tx, &disk.id, &disk.source_box_id)?;
+        db_err!(tx.commit())?;
+        Ok(())
+    }
+
+    fn insert_record(conn: &rusqlite::Connection, disk: &BaseDisk) -> BoxliteResult<()> {
         let json = serde_json::to_string(disk)
             .map_err(|e| BoxliteError::Database(format!("Failed to serialize BaseDisk: {}", e)))?;
-        let conn = self.db.conn();
         db_err!(conn.execute(
             "INSERT INTO base_disk \
              (id, source_box_id, name, kind, base_path, created_at, json) \
@@ -229,9 +241,24 @@ impl BaseDiskStore {
     ///
     /// Idempotent: INSERT OR IGNORE on the composite primary key.
     pub(crate) fn add_ref(&self, base_disk_id: &BaseDiskID, box_id: &str) -> BoxliteResult<()> {
-        let conn = self.db.conn();
+        Self::insert_ref(&self.db.conn(), base_disk_id, box_id)
+    }
+
+    fn insert_ref(
+        conn: &rusqlite::Connection,
+        base_disk_id: &BaseDiskID,
+        box_id: &str,
+    ) -> BoxliteResult<()> {
         db_err!(conn.execute(
             "INSERT OR IGNORE INTO base_disk_ref (base_disk_id, box_id) VALUES (?1, ?2)",
+            rusqlite::params![base_disk_id, box_id],
+        ))?;
+        Ok(())
+    }
+
+    pub(crate) fn remove_ref(&self, base_disk_id: &BaseDiskID, box_id: &str) -> BoxliteResult<()> {
+        db_err!(self.db.conn().execute(
+            "DELETE FROM base_disk_ref WHERE base_disk_id = ?1 AND box_id = ?2",
             rusqlite::params![base_disk_id, box_id],
         ))?;
         Ok(())

@@ -132,7 +132,7 @@ pub mod constants;
 pub(crate) mod ext4;
 pub(crate) mod qcow2;
 
-pub(crate) use base_disk::{BaseDisk, BaseDiskKind, BaseDiskManager};
+pub(crate) use base_disk::{BaseDisk, BaseDiskKind, BaseDiskManager, CloneBasePin};
 pub use ext4::{create_ext4_from_dir, inject_file_into_ext4};
 pub use qcow2::{
     BackingFormat, Qcow2Helper, is_backing_dependency, read_backing_chain, read_backing_file_path,
@@ -192,6 +192,36 @@ impl From<&Disk> for DiskInfo {
             size_bytes: disk.on_disk_size(),
         }
     }
+}
+
+/// Copy the writable QCOW2 layer to a destination reserved by the caller.
+pub(crate) fn copy_qcow2(source: &Path, dest: &Path) -> BoxliteResult<DiskInfo> {
+    fn backing(path: &Path) -> BoxliteResult<Option<PathBuf>> {
+        let Some(backing) = read_backing_file_path(path)? else {
+            return Ok(None);
+        };
+        let backing = PathBuf::from(backing);
+        if !backing.is_absolute() {
+            return Err(BoxliteError::Unsupported(
+                "online disk copy requires an absolute QCOW2 backing path".into(),
+            ));
+        }
+        Ok(Some(backing.canonicalize()?))
+    }
+
+    let container_disk_bytes = Qcow2Helper::qcow2_virtual_size(source)?;
+    let source_backing = backing(source)?;
+    let size_bytes = std::fs::copy(source, dest)?;
+    if backing(dest)? != source_backing {
+        return Err(BoxliteError::Storage(
+            "disk copy has a different backing path".into(),
+        ));
+    }
+    Ok(DiskInfo {
+        base_path: dest.to_string_lossy().into_owned(),
+        container_disk_bytes,
+        size_bytes,
+    })
 }
 
 /// Fork a qcow2 disk: move original to a new location, create COW child at the original path.

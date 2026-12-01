@@ -45,8 +45,8 @@ configuration references that id. See [Mounting volumes](../guides/volumes.md).
 ## Online disk snapshots
 
 A local libkrun box can take a snapshot of its managed ext4 container disk while it runs.
-BoxLite attempts to freeze guest filesystems and sends `SIGSTOP` to the shim.
-It copies the writable QCOW2 layer to `snapshots/<name>/disk.qcow2` before sending
+BoxLite attempts to freeze guest filesystems, sends `SIGSTOP` to the shim, and
+copies the writable QCOW2 layer to `snapshots/<name>/disk.qcow2` before sending
 `SIGCONT`. The box continues to write its original disk.
 
 Online copies share the source disk's existing backing images. Administrators must
@@ -57,6 +57,12 @@ Guest filesystem freezing is best effort. Snapshot restore requires a stopped bo
 An interruption before registration in SQLite can leave a snapshot directory
 behind. Online and stopped snapshot creation both reject an existing directory
 with the requested name, even if the directory has no snapshot record.
+
+## Online disk clones
+
+Cloning a running box uses the same QCOW2 copy operation. A batch shares one
+base copy under `bases/`, and each clone writes to its own COW layer. The source
+box resumes writing its original disk before the base and clones are registered.
 
 ## File copy conflicts
 

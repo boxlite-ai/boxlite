@@ -223,6 +223,7 @@ const IMAGE_DISK_GUEST_BINARY_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) struct CloneDependency {
     pub base_disk_id: crate::BaseDiskID,
     pub source_admission: Arc<crate::lock::OwnedLockGuard>,
+    pub base_pin: Option<Arc<crate::disk::CloneBasePin>>,
 }
 
 impl RuntimeImpl {
@@ -1485,24 +1486,19 @@ impl RuntimeImpl {
         let runtime = Arc::clone(self);
         let mut persisted_config = config.clone();
         let state_for_persist = state.clone();
-        let (base_disk_id, source_admission) = clone_dependency
-            .map(|dependency| {
-                (
-                    Some(dependency.base_disk_id),
-                    Some(dependency.source_admission),
-                )
-            })
-            .unwrap_or((None, None));
         let persist_task = tokio::task::spawn_blocking(move || {
             let _runtime = runtime;
-            let _source_admission = source_admission;
-            let result = match base_disk_id {
-                Some(ref id) => store.add_clone_box_with_resolved_volumes(
-                    &mut persisted_config,
-                    &state_for_persist,
-                    mode,
-                    id,
-                ),
+            let result = match clone_dependency {
+                Some(dependency) => {
+                    let _source_admission = dependency.source_admission;
+                    let _base_pin = dependency.base_pin;
+                    store.add_clone_box_with_resolved_volumes(
+                        &mut persisted_config,
+                        &state_for_persist,
+                        mode,
+                        &dependency.base_disk_id,
+                    )
+                }
                 None => store.add_box_with_resolved_volumes(
                     &mut persisted_config,
                     &state_for_persist,

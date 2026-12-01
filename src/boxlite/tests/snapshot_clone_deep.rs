@@ -844,6 +844,61 @@ async fn test_snapshot_remove_while_running() {
 }
 
 #[tokio::test]
+async fn test_online_clone_then_snapshot_preserves_original_data() {
+    use std::os::unix::fs::MetadataExt;
+
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .unwrap();
+    let source = create_running_box(&runtime, "live-clone-source").await;
+    let source_disk = home
+        .path
+        .join("boxes")
+        .join(source.id().as_str())
+        .join("disks/disk.qcow2");
+    let source_inode = std::fs::metadata(&source_disk).unwrap().ino();
+    write_and_verify(&source, "/root/marker.txt", "at-clone").await;
+
+    let clone = source
+        .clone_box(CloneOptions::default(), Some("live-clone".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&source_disk).unwrap().ino(),
+        source_inode,
+        "online clone replaced the source box's active disk"
+    );
+    write_and_verify(&source, "/root/marker.txt", "at-snapshot").await;
+    source
+        .snapshots()
+        .create(SnapshotOptions::default(), "after-clone")
+        .await
+        .unwrap();
+    assert_eq!(std::fs::metadata(&source_disk).unwrap().ino(), source_inode);
+    write_and_verify(&source, "/root/marker.txt", "after-snapshot").await;
+
+    let source = stop_and_refresh(&runtime, source, "live-clone-source").await;
+    source.snapshots().restore("after-clone").await.unwrap();
+    source.start().await.unwrap();
+    assert_eq!(read_file(&source, "/root/marker.txt").await, "at-snapshot");
+    source.stop().await.unwrap();
+    runtime.remove("live-clone-source", true).await.unwrap();
+
+    clone.start().await.unwrap();
+    assert_eq!(read_file(&clone, "/root/marker.txt").await, "at-clone");
+    clone.stop().await.unwrap();
+    runtime.remove("live-clone", true).await.unwrap();
+    runtime
+        .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn test_two_snapshots_while_running() {
     let home = boxlite_test_utils::home::PerTestBoxHome::new();
     let runtime = BoxliteRuntime::new(BoxliteOptions {
