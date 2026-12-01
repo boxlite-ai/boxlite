@@ -507,6 +507,8 @@ since older runners ignore the query parameter.
 The upload session retains up to four chunks while one Guest copier drains the queue.
 A complete chunk advances the offset, and completion waits for extraction.
 
+Upload creation binds a running VM incarnation. A shared lock orders chunk commits against box teardown.
+
 ### 5. Per-box metrics
 
 `GET /v1/boxes/:boxId/metrics` returns the JSON shape in
