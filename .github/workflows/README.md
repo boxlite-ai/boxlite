@@ -289,7 +289,9 @@ Each producer owns a target-specific artifact name within the run. A failed cons
 After expiry, rerun the producers and consumers together. A new merge-group checkout starts a fresh run.
 
 The guest build used by release packages and the staged runner image retries pinned native downloads up to three times.
-The native test producer shares the SHA-256-verified firmware archive across Cargo output directories.
+Concurrent builds sharing `BOXLITE_CACHE` verify firmware in separate temporary files before publishing the archive under its SHA-256.
+
+Linux release containers inherit the workflow's download retry settings for npm, pip and uv.
 Go module and Git downloads retry the fetch; extraction, checksums, tests and publication keep their own failure status.
 
 In `build-node.yml`, the Linux x64 build compiles TypeScript once and packs the main npm package.

@@ -96,9 +96,7 @@ impl Fetcher {
             if let Some(parent) = archive.parent() {
                 fs::create_dir_all(parent)?;
             }
-            // Separate Cargo build scripts can populate the same digest concurrently.
-            // Only a complete, verified file becomes visible to the other readers.
-            let partial = archive.with_extension(format!("part.{}", std::process::id()));
+            let partial = Self::reserve_partial(archive)?;
             let result = Self::download(url, &partial)
                 .and_then(|()| Self::verify_sha256(&partial, sha256))
                 .and_then(|()| fs::rename(&partial, archive));
@@ -108,6 +106,19 @@ impl Fetcher {
             result?;
         }
         Self::extract_tarball(archive, extract_dir)
+    }
+
+    fn reserve_partial(archive: &Path) -> io::Result<PathBuf> {
+        // PID namespaces can assign the same PID to writers sharing a cache.
+        let mut attempt = 0_u64;
+        loop {
+            let path = archive.with_extension(format!("part.{}.{attempt}", std::process::id()));
+            match fs::File::create_new(&path) {
+                Ok(_) => return Ok(path),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Downloads a file from URL to the specified path.

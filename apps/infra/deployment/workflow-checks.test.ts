@@ -746,6 +746,15 @@ test('invalid image selections fail before any Docker invocation', () => {
   }
 })
 
+test('Linux wheel containers receive the release workflow download retries', () => {
+  const project = parseToml(readFileSync(join(REPO_ROOT, 'sdks/python/pyproject.toml'), 'utf8')) as any
+  const pass = project.tool.cibuildwheel.linux['environment-pass'] as string[]
+  for (const name of ['PIP_RETRIES', 'UV_HTTP_RETRIES']) {
+    assert.equal(workflow('build-wheels.yml').env[name], '3')
+    assert.ok(pass.includes(name), `wheel container must inherit ${name}`)
+  }
+})
+
 for (const sharedCache of [true, false]) {
   for (const source of ['host', 'pip', 'unavailable'] as const) {
     test(`wheel cache setup: shared=${sharedCache}, source=${source}`, () => {
