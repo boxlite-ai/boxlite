@@ -431,14 +431,19 @@ describe('/mcp', () => {
     expect(result.json.result.isError).not.toBe(true)
   })
 
-  it.each(['configureSsh', 'createRegistry', 'createInvite', 'prepareTunnel'])(
-    'refuses %s to an OAuth caller whatever its scopes',
-    async (operationId) => {
-      const denied = await call('write_api_endpoint', { operationId, arguments: {} }, 'Bearer oauth:write:boxes')
+  it.each([
+    ['write_api_endpoint', 'configureSsh'],
+    ['write_api_endpoint', 'createRegistry'],
+    ['write_api_endpoint', 'createInvite'],
+    ['write_api_endpoint', 'prepareTunnel'],
+    ['read_api_endpoint', 'getCompleteOutboundPolicy'],
+    ['write_api_endpoint', 'replaceCompleteOutboundPolicy'],
+    ['read_api_endpoint', 'getCompleteOutboundPolicyStatus'],
+  ])('refuses %s calling %s to an OAuth caller whatever its scopes', async (tool, operationId) => {
+    const denied = await call(tool, { operationId, arguments: {} }, 'Bearer oauth:write:boxes')
 
-      expect(denied.status).toBe(403)
-    },
-  )
+    expect(denied.status).toBe(403)
+  })
 
   it('leaves operations off the OAuth allowlist to API-key callers', async () => {
     const allowed = await call(
