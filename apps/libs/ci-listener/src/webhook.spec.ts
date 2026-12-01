@@ -251,6 +251,24 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       await expect(inbox.receive(notification)).rejects.toMatchObject({ status: 400 })
       expect(await records()).toEqual([])
     })
+    it('restores the installation inventory wake when settlement races a refresh', async () => {
+      const identity = { installationId: 9, accountId: 19 }
+      const lease = (await state.acquire(randomUUID(), 10000))!
+      await inbox.inventory(identity)
+      const [wake] = await state.read(['wake/9/0'])
+      const ingest = state.ingest.bind(state)
+      jest.spyOn(state, 'ingest').mockImplementationOnce(async (changes) => {
+        await state.commit(lease, [{ key: wake.key, expected: wake.version }])
+        return ingest(changes)
+      })
+
+      await inbox.inventory(identity)
+
+      const rows = await state.recover(lease)
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({ key: wake.key, payload: { ...identity, repositoryId: 0 } })
+      expect(rows[0].version).not.toBe(wake.version)
+    })
     it('stores installation inventory without job facts, demand or executable notices', async () => {
       const notification = verifyWebhook(
         signed(
