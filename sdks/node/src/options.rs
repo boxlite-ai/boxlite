@@ -7,8 +7,8 @@ use boxlite::runtime::advanced_options::{
 use boxlite::runtime::constants::images;
 use boxlite::runtime::options::{
     BoxOptions, BoxliteOptions, CreateBoxOptions, ImageRegistry, ImageRegistryAuth,
-    InboundNetworkConfig, NetworkMode, NetworkSpec, OutboundNetworkConfig, PortProtocol, PortSpec,
-    RegistryTransport, RootfsSpec, Secret, VolumeSpec,
+    InboundNetworkConfig, MountSpec, NetworkMode, NetworkSpec, OutboundNetworkConfig, PortProtocol,
+    PortSpec, RegistryTransport, RootfsSpec, Secret, VolumeSpec,
 };
 use napi::bindgen_prelude::Error;
 use napi_derive::napi;
@@ -284,33 +284,56 @@ pub struct JsVolumeSpec {
 
     /// Mount as read-only (default: false)
     pub read_only: Option<bool>,
+
+    /// Relative directory below a managed volume. Promotes the mount to the
+    /// typed wire form so an older server cannot drop it silently.
+    #[napi(js_name = "subPath")]
+    pub sub_path: Option<String>,
 }
 
-impl TryFrom<JsVolumeSpec> for VolumeSpec {
-    type Error = boxlite_shared::errors::BoxliteError;
+/// The core mount selected by a JavaScript volume's origin and options.
+#[derive(Debug)]
+pub(crate) enum JsCoreMount {
+    Volume(VolumeSpec),
+    Mount(MountSpec),
+}
 
-    fn try_from(v: JsVolumeSpec) -> Result<Self, Self::Error> {
-        let spec = match (v.managed_volume, v.host_path) {
+impl JsVolumeSpec {
+    pub(crate) fn into_core(self) -> Result<JsCoreMount, boxlite_shared::errors::BoxliteError> {
+        if self.sub_path.is_some() {
+            let Some(managed_volume) = self.managed_volume else {
+                return Err(boxlite_shared::errors::BoxliteError::InvalidArgument(
+                    "volume subPath requires managedVolume".into(),
+                ));
+            };
+            return Ok(JsCoreMount::Mount(MountSpec {
+                read_only: self.read_only.unwrap_or(false),
+                sub_path: self.sub_path,
+                ..MountSpec::volume_mount(managed_volume, self.guest_path)
+            }));
+        }
+
+        let spec = match (self.managed_volume, self.host_path) {
             (Some(_), Some(_)) => {
-                return Err(Self::Error::InvalidArgument(
+                return Err(boxlite_shared::errors::BoxliteError::InvalidArgument(
                     "volume takes managedVolume or hostPath, not both".into(),
                 ));
             }
             (Some(managed_volume), None) => {
-                VolumeSpec::managed_volume(managed_volume, v.guest_path)
+                VolumeSpec::managed_volume(managed_volume, self.guest_path)
             }
-            (None, Some(host_path)) => VolumeSpec::bind_mount(host_path, v.guest_path),
+            (None, Some(host_path)) => VolumeSpec::bind_mount(host_path, self.guest_path),
             (None, None) => {
-                return Err(Self::Error::InvalidArgument(
+                return Err(boxlite_shared::errors::BoxliteError::InvalidArgument(
                     "volume requires managedVolume or hostPath".into(),
                 ));
             }
         };
 
-        Ok(VolumeSpec {
-            read_only: v.read_only.unwrap_or(false),
+        Ok(JsCoreMount::Volume(VolumeSpec {
+            read_only: self.read_only.unwrap_or(false),
             ..spec
-        })
+        }))
     }
 }
 
@@ -537,12 +560,14 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
             .unwrap_or_else(|| js_opts.checkpoint.is_some() && BoxOptions::default().auto_remove);
         let auto_delete = js_opts.auto_delete;
         // Convert volumes
-        let volumes = js_opts
-            .volumes
-            .unwrap_or_default()
-            .into_iter()
-            .map(VolumeSpec::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut volumes = Vec::new();
+        let mut mounts = Vec::new();
+        for volume in js_opts.volumes.unwrap_or_default() {
+            match volume.into_core()? {
+                JsCoreMount::Volume(spec) => volumes.push(spec),
+                JsCoreMount::Mount(spec) => mounts.push(spec),
+            }
+        }
 
         // Convert network spec — the two directions become two fields
         let (network, inbound_network) = match js_opts.network {
@@ -649,8 +674,7 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
             env,
             rootfs,
             volumes,
-            // Typed mounts(TODO): this SDK has no field for them.
-            mounts: Vec::new(),
+            mounts,
             network,
             inbound_network,
             ports,
@@ -893,13 +917,17 @@ mod tests {
     #[test]
     fn js_managed_volume_is_taken_verbatim() {
         for reference in ["vol_01K2EXAMPLE", "my-data"] {
-            let volume = VolumeSpec::try_from(JsVolumeSpec {
+            let JsCoreMount::Volume(volume) = JsVolumeSpec {
                 managed_volume: Some(reference.into()),
                 host_path: None,
                 guest_path: "/data".into(),
                 read_only: None,
-            })
-            .unwrap();
+                sub_path: None,
+            }
+            .into_core()
+            .unwrap() else {
+                panic!("a managed volume without subPath stays a legacy volume");
+            };
 
             assert_eq!(volume.managed_volume.as_deref(), Some(reference));
             assert_eq!(volume.host_path, "");
@@ -909,28 +937,122 @@ mod tests {
     }
 
     #[test]
+    fn js_managed_subpath_promotes_to_typed_mount() {
+        let mut options = empty_js_box_options();
+        options.volumes = Some(vec![JsVolumeSpec {
+            managed_volume: Some("workspace".into()),
+            host_path: None,
+            guest_path: "/workspace".into(),
+            read_only: Some(true),
+            sub_path: Some("team/backend".into()),
+        }]);
+
+        let core = BoxOptions::try_from(options).expect("typed mount converts");
+        core.mounts[0].validate().expect("typed mount is valid");
+        assert!(core.volumes.is_empty());
+        assert_eq!(
+            serde_json::to_value(&core.mounts).unwrap(),
+            serde_json::json!([{
+                "type": "volume",
+                "source": "workspace",
+                "target": "/workspace",
+                "read_only": true,
+                "sub_path": "team/backend"
+            }])
+        );
+    }
+
+    #[test]
+    fn js_empty_subpath_fails_closed() {
+        let mut options = empty_js_box_options();
+        options.volumes = Some(vec![JsVolumeSpec {
+            managed_volume: Some("workspace".into()),
+            host_path: None,
+            guest_path: "/workspace".into(),
+            read_only: None,
+            sub_path: Some(String::new()),
+        }]);
+
+        let core = BoxOptions::try_from(options).expect("the binding preserves the boundary value");
+        let error = core.mounts[0]
+            .validate()
+            .expect_err("an empty subPath is invalid");
+        assert!(error.to_string().contains("empty sub_path"), "{error}");
+    }
+
+    #[test]
+    fn js_subpath_requires_a_managed_volume() {
+        let error = JsVolumeSpec {
+            managed_volume: None,
+            host_path: Some("/tmp/data".into()),
+            guest_path: "/data".into(),
+            read_only: None,
+            sub_path: Some("team/backend".into()),
+        }
+        .into_core()
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains("subPath requires managedVolume"),
+            "{error}"
+        );
+    }
+
+    fn empty_js_box_options() -> JsBoxOptions {
+        JsBoxOptions {
+            image: None,
+            rootfs_path: None,
+            checkpoint: None,
+            cpus: None,
+            memory_mib: None,
+            disk_size_gb: None,
+            working_dir: None,
+            env: None,
+            volumes: None,
+            network: None,
+            ports: None,
+            auto_remove: None,
+            auto_stop: None,
+            auto_delete: None,
+            auto_resume: None,
+            detach: None,
+            entrypoint: None,
+            cmd: None,
+            user: None,
+            advanced: None,
+            security: None,
+            health_check: None,
+            secrets: None,
+        }
+    }
+
+    #[test]
     fn js_volume_requires_exactly_one_origin() {
-        let err = VolumeSpec::try_from(JsVolumeSpec {
+        let error = JsVolumeSpec {
             managed_volume: Some("my-data".into()),
             host_path: Some("/tmp/data".into()),
             guest_path: "/data".into(),
             read_only: None,
-        })
+            sub_path: None,
+        }
+        .into_core()
         .unwrap_err();
 
-        assert!(err.to_string().contains("not both"), "{err}");
+        assert!(error.to_string().contains("not both"), "{error}");
 
-        let err = VolumeSpec::try_from(JsVolumeSpec {
+        let error = JsVolumeSpec {
             managed_volume: None,
             host_path: None,
             guest_path: "/data".into(),
             read_only: None,
-        })
+            sub_path: None,
+        }
+        .into_core()
         .unwrap_err();
 
         assert!(
-            err.to_string().contains("managedVolume or hostPath"),
-            "{err}"
+            error.to_string().contains("managedVolume or hostPath"),
+            "{error}"
         );
     }
 

@@ -364,6 +364,7 @@ Configuration options for creating a box.
 - `env: List[Tuple[str, str]]` - Environment variables as (key, value) pairs
 - `volumes: List[Tuple | Dict]` - Volume mounts; a tuple is a host bind, a dict takes `managed_volume` (id or name) or `host_path`
   - `read_only` is a bool and defaults to `False`
+  - A managed-volume dict may set `sub_path` to a relative directory; it uses the typed mount contract and requires `typed_mounts_enabled`
 - `network: NetworkSpec | None` - Structured network configuration
 - `ports: List[Tuple | Dict]` - Local TCP forwarding; omit `host_port` in a dict for automatic allocation
   - Protocol: `"tcp"`; UDP is rejected
