@@ -48,6 +48,7 @@ from boxlite import Boxlite, Options, BoxOptions, ImageRegistry
 | `metrics()` | `async () -> RuntimeMetrics` | Get runtime-wide metrics |
 | `images` | property `-> ImageHandle` | The images this runtime can boot from; see [`boxlite.ImageHandle`](#boxliteimagehandle) |
 | `registries` | property `-> RegistryHandle` | The server's registry logins; raises `UnsupportedError` on a local runtime. See [`boxlite.RegistryHandle`](#boxliteregistryhandle) |
+| `checkpoints` | property `-> CheckpointHandle` | Manage checkpoint archives on a REST runtime |
 
 #### Example
 
@@ -76,6 +77,22 @@ box = await runtime.create(BoxOptions(image="alpine:latest"))
 for info in await runtime.list_info():
     print(f"{info.id}: {info.state.status}")
 ```
+
+### `boxlite.CheckpointHandle`
+
+`Boxlite.checkpoints` provides async `create(source, name=None, options=None)`,
+`list()`, `get(key)`, and `remove(key, force=False)`. `SyncBoxlite.checkpoints`
+returns a `boxlite.SyncCheckpointHandle` with the same methods and arguments.
+Checkpoint operations on local runtimes raise `UnsupportedError`.
+
+`boxlite.CheckpointOptions(kind=None)` defaults to `"disk"` for a stopped box.
+Use `CheckpointOptions(kind="full")` to capture disk, guest memory, and VM state
+from a running box. Full capture requires server support. Invalid kinds raise
+`InvalidArgumentError`.
+
+`create` and `get` return a `boxlite.CheckpointInfo`. `list` returns a list of them.
+`kind` is `"disk"`, `"full"`, or `"unknown"` for unrecognized server values.
+`memory_size_bytes` is the archived guest memory size in bytes, or `None` if absent.
 
 ### `boxlite.ImageHandle`
 
@@ -352,6 +369,18 @@ Handle to a running or stopped box.
 | `stop()` | `() -> None` | Stop the box gracefully (async) |
 | `info()` | `async () -> BoxInfo` | Get box metadata |
 | `metrics()` | `() -> BoxMetrics` | Get resource usage metrics (async) |
+| `export()` | `async (*, dest: str, options: ExportOptions \| None = None) -> str` | Export a `.boxlite` archive and return its path |
+
+`await box.export(dest="backup.boxlite", options=ExportOptions(include_memory=False))`
+exports disks only, as does omitting `options`. On a local runtime,
+`include_memory=True` requires a running box, including when a new handle from
+`get()` reconnects to a running detached VM. In either case, `export()` raises
+`UnsupportedError` because the VMM's full checkpoint hook is still a placeholder.
+A valid handle to a box that is not running raises `InvalidStateError`; a handle
+invalidated by `stop()` raises `StoppedError` if the box was retained. If
+`stop()` automatically deleted the box, `export()` raises `NotFoundError`.
+The REST client raises `UnsupportedError` for `include_memory=True` without
+sending an HTTP request.
 
 `executions().list()` returns the box's live sessions, so an execution whose
 handle was lost — a crashed client, a dropped connection — can be named again
@@ -676,6 +705,11 @@ Result of a completed execution.
 | `exit_code` | `int` | Process exit code (0 = success) |
 
 **Note:** For higher-level APIs (`SimpleBox.exec()`), the result also includes `stdout` and `stderr` strings.
+
+`SimpleBox.exec()` and `SyncSimpleBox.exec()` close stdin before collecting output.
+Commands that read stdin therefore receive EOF. To send input, use the
+lower-level `Box.exec()` or `SyncBox.exec()` and write through
+`Execution.stdin()` before closing it.
 
 ---
 

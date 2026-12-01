@@ -5,13 +5,14 @@
  */
 
 import { otelSdk } from './tracing'
+import { SECRET_CREDENTIAL_PATH } from './box/controllers/secret-credential.controller'
 import { installCiWebhookBodyParser } from './ci/ci-webhook-body'
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { NestFactory } from '@nestjs/core'
 import { NestExpressApplication } from '@nestjs/platform-express'
 import { AppModule } from './app.module'
 import { SwaggerModule } from '@nestjs/swagger'
-import { INestApplication, Logger, ValidationPipe } from '@nestjs/common'
+import { INestApplication, Logger } from '@nestjs/common'
 import { Context } from './common/context/context'
 import { PlatformReason } from './common/context/platform-reason.enum'
 import { AllExceptionsFilter } from './filters/all-exceptions.filter'
@@ -20,7 +21,7 @@ import { AnalyticsService } from './analytics/services/analytics.service'
 import { HttpsOptions } from '@nestjs/common/interfaces/external/https-options.interface'
 import { TypedConfigService } from './config/typed-config.service'
 import { FailedAuthTrackerService } from './auth/failed-auth-tracker.service'
-import { DataSource, MigrationExecutor } from 'typeorm'
+import { DataSource } from 'typeorm'
 import { getOpenApiConfig } from './openapi.config'
 import { AuditInterceptor } from './audit/interceptors/audit.interceptor'
 import { extname, join } from 'node:path'
@@ -42,6 +43,9 @@ import { useApiBodyParsers } from './mcp/mcp-body'
 import { McpTools } from './mcp/mcp-tools'
 import { servedOperations } from './mcp/mcp-routes'
 import { CiListenerService } from './ci/ci-listener.service'
+import { RequestReplayInterceptor } from './boxlite-rest/request-replay.interceptor'
+import { RequestReplayPolicy } from './boxlite-rest/request-replay-policy'
+import { ReplayValidationPipe } from './common/replay-validation.pipe'
 
 // https options
 const httpsEnabled = process.env.CERT_PATH && process.env.CERT_KEY_PATH
@@ -102,8 +106,9 @@ async function bootstrap() {
   app.useGlobalInterceptors(new LoggerErrorInterceptor())
   app.useGlobalInterceptors(new MetricsInterceptor(configService, app.get(AnalyticsService)))
   app.useGlobalInterceptors(app.get(AuditInterceptor))
+  app.useGlobalInterceptors(app.get(RequestReplayInterceptor))
   app.useGlobalPipes(
-    new ValidationPipe({
+    new ReplayValidationPipe({
       transform: true,
     }),
   )
@@ -113,14 +118,13 @@ async function bootstrap() {
     if (process.argv[2].startsWith('--migration-')) {
       const dataSource = app.get(DataSource)
       dataSource.setOptions({ logging: true })
-      const migrationExecutor = new MigrationExecutor(dataSource)
 
       switch (process.argv[2]) {
         case '--migration-run':
-          await migrationExecutor.executePendingMigrations()
+          await dataSource.runMigrations()
           break
         case '--migration-revert':
-          await migrationExecutor.undoLastMigration()
+          await dataSource.undoLastMigration()
           break
         default:
           Logger.error('Invalid migration flag')
@@ -141,7 +145,7 @@ async function bootstrap() {
   }
 
   const globalPrefix = 'api'
-  app.setGlobalPrefix(globalPrefix, { exclude: MCP_ROOT_ROUTES })
+  app.setGlobalPrefix(globalPrefix, { exclude: [...MCP_ROOT_ROUTES, SECRET_CREDENTIAL_PATH] })
 
   // Built once: the Swagger UI serves it, and the MCP catalog reads the dashboard routes from it.
   const document = SwaggerModule.createDocument(app, getOpenApiConfig(configService.get('oidc.issuer')))
@@ -203,6 +207,7 @@ async function bootstrap() {
       dashboard: document,
       served: servedOperations(app.getHttpAdapter().getInstance(), (path) => !!wsProxy.matchAttachPath(path)),
     })
+    app.get(RequestReplayPolicy).configure(app.getHttpAdapter().getInstance(), openapi('box.openapi.yaml'))
     // Started on its own, before listen(), so `/mcp` is ready with the first
     // request; Kafka below keeps its own start and cannot delay this one.
     await app.connectMicroservice({ strategy: mcpStrategy }).listen()

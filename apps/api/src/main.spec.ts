@@ -15,7 +15,7 @@ jest.mock('@nestjs/common', () => ({
   ValidationPipe: jest.fn(),
 }))
 jest.mock('@nestjs/microservices', () => ({ Transport: {} }))
-jest.mock('typeorm', () => ({ DataSource: class {}, MigrationExecutor: class {} }))
+jest.mock('typeorm', () => ({ DataSource: class {} }))
 jest.mock('kafkajs', () => ({ Partitioners: {} }))
 jest.mock('nestjs-pino', () => ({ Logger: class {}, LoggerErrorInterceptor: jest.fn() }))
 jest.mock('@nestjs/swagger', () => ({
@@ -39,9 +39,18 @@ jest.mock('./common/utils/app-mode', () => ({
 jest.mock('./boxlite-rest/boxlite-ws-proxy.service', () => ({ BoxliteWsProxyService: class {} }))
 jest.mock('./mcp/mcp.controller', () => ({ mcpStrategy: {} }))
 jest.mock('./mcp/mcp-auth-metadata', () => ({ MCP_ROOT_ROUTES: [] }))
+jest.mock('./box/controllers/secret-credential.controller', () => ({
+  SECRET_CREDENTIAL_PATH: 'internal/v1/credentials/introspect',
+}))
 jest.mock('./mcp/mcp-body', () => ({ useApiBodyParsers: jest.fn() }))
 jest.mock('./mcp/mcp-tools', () => ({ McpTools: class {} }))
 jest.mock('./mcp/mcp-routes', () => ({ servedOperations: () => [] }))
+jest.mock('./boxlite-rest/request-replay.interceptor', () => ({ RequestReplayInterceptor: class {} }))
+jest.mock('./boxlite-rest/request-replay-policy', () => ({
+  RequestReplayPolicy: class RequestReplayPolicy {},
+  REPLAY_LIFETIME: 'PT24H',
+}))
+jest.mock('./common/replay-validation.pipe', () => ({ ReplayValidationPipe: class {} }))
 
 describe('API bootstrap listener', () => {
   const environment = process.env
@@ -73,7 +82,9 @@ describe('API bootstrap listener', () => {
       matchAttachPath: jest.fn(() => false),
     }
     const app = {
-      get: jest.fn(() => service),
+      get: jest.fn((key: unknown) =>
+        (key as { name?: string } | undefined)?.name === 'RequestReplayPolicy' ? { configure: jest.fn() } : service,
+      ),
       use: jest.fn(),
       useLogger: jest.fn(),
       flushLogs: jest.fn(),
@@ -96,8 +107,12 @@ describe('API bootstrap listener', () => {
     require('./main')
     await new Promise<void>((resolve) => setImmediate(resolve))
     expect(listen).toHaveBeenCalledWith(3300, host || '0.0.0.0')
+    expect(app.setGlobalPrefix).toHaveBeenCalledWith('api', {
+      exclude: ['internal/v1/credentials/introspect'],
+    })
     expect(httpServer.requestTimeout).toBe(0)
     expect(service.start).toHaveBeenCalledTimes(1)
+    expect(listen.mock.invocationCallOrder[0]).toBeLessThan(service.start.mock.invocationCallOrder[0])
     const { readFileSync } = require('node:fs')
     expect(readFileSync).toHaveBeenCalledWith(expect.stringContaining('/openapi/box.openapi.yaml'), 'utf8')
     if (specs) {

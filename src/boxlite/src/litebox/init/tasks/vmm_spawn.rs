@@ -89,15 +89,15 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        // Gather all inputs from previous tasks
-        let inputs = {
-            let ctx = ctx.lock().await;
-            VmmSpawnInputs::from_context(&ctx)?
+        // Gather all inputs from previous tasks, and the declared directories of this start
+        let (inputs, declared) = {
+            let mut ctx = ctx.lock().await;
+            (VmmSpawnInputs::from_context(&ctx)?, ctx.declared.take())
         };
 
         // Build config and get outputs
-        let (instance_spec, volume_mgr, rootfs_init, container_mounts, network_backend) =
-            build_config(&box_id, &inputs)
+        let (instance_spec, volume_mgr, rootfs_init, container_mounts, network_backend, confirmed) =
+            build_config(&box_id, &inputs, declared)
                 .await
                 .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
@@ -111,6 +111,8 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         ctx.volume_mgr = Some(volume_mgr);
         ctx.rootfs_init = Some(rootfs_init);
         ctx.container_mounts = Some(container_mounts);
+        // What the guest records for the declared directories, published once the box is up.
+        ctx.confirmed = confirmed;
         // Hand the box's one network backend to LiveState assembly (init/mod.rs).
         ctx.network_backend = network_backend;
         // Store CA cert PEM for Container.Init gRPC (passed as CACert proto field)
@@ -130,12 +132,14 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
 async fn build_config(
     box_id: &BoxID,
     inputs: &VmmSpawnInputs,
+    declared: Option<crate::db::Mounts>,
 ) -> BoxliteResult<(
     InstanceSpec,
     GuestVolumeManager,
     crate::portal::interfaces::ContainerRootfsInitConfig,
     Vec<ContainerMount>,
     Option<Box<dyn NetworkBackend>>,
+    std::collections::BTreeMap<String, crate::litebox::mounts::MountProgress>,
 )> {
     let VmmSpawnInputs {
         outbound_policy,
@@ -155,7 +159,25 @@ async fn build_config(
     let transport = BoxTransport::unix(layout.socket_path());
     let ready_transport = BoxTransport::unix(layout.ready_socket_path());
 
-    let user_volumes = resolve_user_volumes(&options.volumes)?;
+    let local_volume_store = runtime.local_volume_store.clone();
+    let volume_options = options.clone();
+    // Declared sources are checked before the resolver runs: it would mount a
+    // file where a declared directory used to be, or fail without naming the
+    // target. Both read the host filesystem, and the resolution takes
+    // filesystem locks, so keep them off Tokio's async worker threads.
+    let (declared, user_volumes) = tokio::task::spawn_blocking(move || {
+        if let Some(declared) = &declared {
+            declared.check_sources()?;
+        }
+        resolve_user_volumes(
+            &volume_options.volumes,
+            &volume_options.mounts,
+            &local_volume_store,
+        )
+        .map(|volumes| (declared, volumes))
+    })
+    .await
+    .map_err(|error| BoxliteError::Internal(format!("volume resolution task failed: {error}")))??;
 
     // Prepare container directories (image/, rw/, rootfs/)
     let container_layout = layout.shared_layout().container(container_id.as_str());
@@ -195,16 +217,34 @@ async fn build_config(
     // Add user volumes via ContainerVolumeManager
     let mut container_mgr = ContainerVolumeManager::new(&mut volume_mgr);
     for vol in &user_volumes {
-        // Single-file volume: stage the file into a dedicated dir under the box's
-        // shared tree (already granted to the VMM sandbox) and share that dir, so
-        // virtio-fs never exposes the file's host siblings. Directories share as-is.
-        let share_dir = match &vol.subpath {
-            None => vol.host_path.clone(),
-            Some(file_name) => {
+        // The share directory and payload describe one resolved mount kind.
+        // Single files get an isolated staged directory; managed subdirectories
+        // stay inside the volume payload and are pinned by the guest.
+        let (share_dir, payload) = match &vol.kind {
+            crate::litebox::init::types::ResolvedShareKind::Directory => (
+                vol.host_path.clone(),
+                crate::volumes::ContainerMountPayload::WholeDirectory,
+            ),
+            crate::litebox::init::types::ResolvedShareKind::SingleFile { file_name } => {
                 let staging_dir = layout.shared_dir().join("user-volumes").join(&vol.tag);
                 stage_single_file(&staging_dir, &vol.host_path, file_name, vol.read_only)?;
-                staging_dir
+                (
+                    staging_dir,
+                    crate::volumes::ContainerMountPayload::SingleFile {
+                        file_name: file_name.clone(),
+                    },
+                )
             }
+            crate::litebox::init::types::ResolvedShareKind::ManagedDirectory => (
+                vol.host_path.clone(),
+                crate::volumes::ContainerMountPayload::WholeDirectory,
+            ),
+            crate::litebox::init::types::ResolvedShareKind::ManagedSubDirectory { sub_path } => (
+                vol.host_path.clone(),
+                crate::volumes::ContainerMountPayload::ManagedSubDirectory {
+                    sub_path: sub_path.clone(),
+                },
+            ),
         };
         container_mgr.add_volume(
             container_id.as_str(),
@@ -215,10 +255,14 @@ async fn build_config(
             vol.read_only,
             vol.owner_uid,
             vol.owner_gid,
-            vol.subpath.clone(),
+            payload,
         );
     }
-    let container_mounts = container_mgr.build_container_mounts();
+    let mut container_mounts = container_mgr.build_container_mounts();
+    let confirmed = declared
+        .as_ref()
+        .map(|declared| declared.record(&mut container_mounts, &options.advanced))
+        .unwrap_or_default();
 
     // Get guest rootfs from runtime cache and configure with disk
     let guest_rootfs = runtime
@@ -244,6 +288,21 @@ async fn build_config(
         build_network_backend(options, layout, runtime, outbound_policy.as_ref())?;
     let network_backend_spec = network_backend.as_ref().map(|backend| backend.spec());
 
+    let volume_access = user_volumes
+        .iter()
+        .filter(|volume| {
+            matches!(
+                volume.kind,
+                crate::litebox::init::types::ResolvedShareKind::ManagedDirectory
+                    | crate::litebox::init::types::ResolvedShareKind::ManagedSubDirectory { .. }
+            )
+        })
+        .map(|volume| crate::jailer::PathAccess {
+            path: volume.host_path.clone(),
+            writable: !volume.read_only,
+        })
+        .collect();
+
     // Assemble VMM instance spec
     let instance_spec = InstanceSpec {
         engine: *engine_kind,
@@ -257,6 +316,7 @@ async fn build_config(
         kernel: prepared_kernel.clone(),
         // Filesystem and devices
         fs_shares: vmm_config.fs_shares,
+        volume_access,
         block_devices: vmm_config.block_devices,
         guest_entrypoint,
         transport: transport.clone(),
@@ -278,6 +338,7 @@ async fn build_config(
         rootfs_init,
         container_mounts,
         network_backend,
+        confirmed,
     ))
 }
 

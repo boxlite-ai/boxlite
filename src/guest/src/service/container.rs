@@ -3,13 +3,15 @@
 //!
 //! Handles OCI container lifecycle (Init RPC).
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::service::server::GuestServer;
+use crate::storage::aggregate_root;
 use crate::storage::attach::{validate_destination, Target};
-use boxlite_shared::errors::BoxliteError;
+use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use boxlite_shared::{
-    container_init_response, container_start_response, rootfs_init, Container as ContainerService,
+    container_init_response, container_start_response, rootfs_init, BindMount, BindMountKind,
+    Container as ContainerService, ContainerDetachRequest, ContainerDetachResponse,
     ContainerInitError, ContainerInitErrorKind, ContainerInitRequest, ContainerInitResponse,
     ContainerInitSuccess, ContainerMountRequest, ContainerMountResponse, ContainerStartRequest,
     ContainerStartResponse, ContainerStartSuccess, Filesystem, RootfsInit,
@@ -37,6 +39,8 @@ fn internal_init_error(reason: impl Into<String>) -> ContainerInitError {
 fn init_error(context: &str, error: &BoxliteError) -> ContainerInitError {
     let kind = match error {
         BoxliteError::Unsupported(_) => ContainerInitErrorKind::Unsupported,
+        BoxliteError::InvalidArgument(_) => ContainerInitErrorKind::InvalidArgument,
+        BoxliteError::NotFound(_) => ContainerInitErrorKind::NotFound,
         _ => ContainerInitErrorKind::Internal,
     };
     ContainerInitError {
@@ -45,29 +49,245 @@ fn init_error(context: &str, error: &BoxliteError) -> ContainerInitError {
     }
 }
 
-/// Check a `Container.Mount` request: read-only, a source that is one share
-/// folder name so it stays inside `containers/<id>/volumes/`, and a valid
-/// container path. Returns the destination.
+/// A mount the container runtime makes for a declared directory. Once the
+/// container exists, the guest records its identity under `key`.
+struct RecordedMount {
+    key: String,
+    source: PathBuf,
+    destination: PathBuf,
+    read_only: bool,
+}
+
+/// A directory saved while the box was stopped keeps the rules of its first
+/// delivery: the target is created when missing, and must then be empty and
+/// be reached through no symbolic link.
+fn require_empty_target(rootfs: &Path, destination: &Path) -> BoxliteResult<()> {
+    let mut path = rootfs.to_path_buf();
+    for component in destination.components().skip(1) {
+        path.push(component);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => (),
+            Ok(_) => {
+                return Err(BoxliteError::InvalidState(format!(
+                    "{destination:?} is not reached through directories only"
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&path)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut entries = std::fs::read_dir(&path)?;
+    match entries.next() {
+        None => Ok(()),
+        Some(_) => Err(BoxliteError::InvalidState(format!(
+            "{destination:?} already has entries"
+        ))),
+    }
+}
+
+/// Whether the mount at `target`, applied at `position`, and the mount at
+/// `other`, applied at `index`, would hide one another. Mounts apply in list
+/// order, so where they overlap the later one covers the earlier.
+fn hides(index: usize, position: usize, target: &Path, other: &Path) -> bool {
+    (index < position && other.starts_with(target))
+        || (index > position && target.starts_with(other))
+}
+
+/// Where `destination` sits once the mounts before it are in place: below an
+/// earlier one, it is that mount's source with the rest of the path.
+fn effective_target(destination: &Path, earlier: &[(String, PathBuf)]) -> Option<PathBuf> {
+    let (target, source) = earlier
+        .iter()
+        .filter(|(target, _)| destination.starts_with(target.as_str()))
+        .max_by_key(|(target, _)| target.len())?;
+    Some(source.join(destination.strip_prefix(target).unwrap_or(Path::new(""))))
+}
+
+/// Refuse a saved directory that would hide a mount, or whose target has
+/// entries where it lands. Mounts apply in list order, as on Linux: a saved
+/// directory may sit below an earlier mount and have later ones below it, but
+/// it must not cover an earlier mount, and a later one must not cover it.
+/// Below an earlier mount its target is that mount's source.
+fn check_saved_target(
+    destination: &str,
+    position: usize,
+    mounts: &[BindMount],
+    earlier: &[(String, PathBuf)],
+    rootfs: &Path,
+) -> BoxliteResult<()> {
+    let target = Path::new(destination);
+    for (index, other) in mounts.iter().enumerate() {
+        let other_path = Path::new(&other.destination);
+        if other.destination == destination || !hides(index, position, target, other_path) {
+            continue;
+        }
+        return Err(BoxliteError::InvalidState(if index < position {
+            format!(
+                "{destination} would cover the earlier mount at {}",
+                other_path.display()
+            )
+        } else {
+            format!(
+                "the later mount at {} would cover {destination}",
+                other_path.display()
+            )
+        }));
+    }
+    match effective_target(target, earlier) {
+        Some(below) => require_empty_target(Path::new("/"), &below).map_err(|error| {
+            BoxliteError::InvalidState(format!("{destination} is below an earlier mount: {error}"))
+        }),
+        None => require_empty_target(rootfs, target),
+    }
+}
+
+/// Record each mount the runtime made for a declared directory, under the
+/// identity every process of the container will find, and note where its other
+/// mounts sit. Init is created and has not run, so nothing has touched these
+/// mounts since the runtime made them.
+async fn record_mounts(
+    container: &Container,
+    mounts: Vec<RecordedMount>,
+    unrecorded: Vec<PathBuf>,
+) -> BoxliteResult<()> {
+    if mounts.is_empty() && unrecorded.is_empty() {
+        return Ok(());
+    }
+    // Adopting a mount needs the capability; noting where the others sit does
+    // not.
+    if !mounts.is_empty() {
+        container.ensure_runtime_mounts_supported()?;
+    }
+    let init = container.init_pid().ok_or_else(|| {
+        BoxliteError::InvalidState("the container is created but its init process is gone".into())
+    })?;
+    let target = Target::open(init)?;
+    let mut attacher = container.attacher().write_owned().await;
+    tokio::task::spawn_blocking(move || {
+        for mount in mounts {
+            attacher.adopt_runtime(
+                &mount.key,
+                &mount.source,
+                &target,
+                &mount.destination,
+                mount.read_only,
+            )?;
+        }
+        attacher.note_unrecorded(&target, &unrecorded)?;
+        Ok::<(), BoxliteError>(())
+    })
+    .await
+    .map_err(|error| BoxliteError::Internal(format!("mount record task failed: {error}")))??;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+enum BindMountSource<'a> {
+    WholeDirectory,
+    SingleFile { file_name: &'a str },
+    ManagedSubDirectory { sub_path: &'a str },
+}
+
+fn bind_mount_source(mount: &BindMount) -> BoxliteResult<BindMountSource<'_>> {
+    let kind = BindMountKind::try_from(mount.kind).map_err(|_| {
+        BoxliteError::Unsupported(format!("unknown bind mount kind {}", mount.kind))
+    })?;
+    match kind {
+        BindMountKind::Unspecified if mount.subpath.is_empty() => {
+            Ok(BindMountSource::WholeDirectory)
+        }
+        BindMountKind::Unspecified => Ok(BindMountSource::SingleFile {
+            file_name: &mount.subpath,
+        }),
+        BindMountKind::WholeDirectory if mount.subpath.is_empty() => {
+            Ok(BindMountSource::WholeDirectory)
+        }
+        BindMountKind::SingleFile if !mount.subpath.is_empty() => Ok(BindMountSource::SingleFile {
+            file_name: &mount.subpath,
+        }),
+        BindMountKind::ManagedSubDirectory if !mount.subpath.is_empty() => {
+            Ok(BindMountSource::ManagedSubDirectory {
+                sub_path: &mount.subpath,
+            })
+        }
+        _ => Err(BoxliteError::InvalidArgument(format!(
+            "subpath {:?} is invalid for {kind:?}",
+            mount.subpath
+        ))),
+    }
+}
+
+/// Byte width of the tag field in the virtio-fs device configuration.
+const VIRTIO_FS_TAG_LEN: usize = 36;
+
+/// What a `Container.Mount` request delivers, after validation.
+#[derive(Debug)]
+enum MountSource {
+    /// Legacy share folder in the container's volumes directory.
+    Volume,
+    /// M6 aggregate export beneath the registered root of `device_tag`.
+    Aggregate {
+        device_tag: String,
+        export_key: String,
+    },
+}
+
+fn one_component(value: &str) -> bool {
+    !value.is_empty() && value != "." && value != ".." && !value.contains(['/', '\0'])
+}
+
+/// Check a `Container.Mount` request: legacy delivery stays read-only with a
+/// source that is one share folder name so it stays inside
+/// `containers/<id>/volumes/`; aggregate delivery requires an export key and
+/// device tag instead. Returns the checked destination.
 #[allow(clippy::result_large_err)]
-fn checked_mount(request: &ContainerMountRequest) -> Result<PathBuf, Status> {
-    if !request.read_only {
-        return Err(Status::invalid_argument(
-            "Container.Mount mounts share folders read-only",
-        ));
-    }
-    let one_component = matches!(
-        Path::new(&request.source).components().collect::<Vec<_>>()[..],
-        [Component::Normal(_)]
-    );
-    if !one_component {
-        return Err(Status::invalid_argument(format!(
-            "source must be one share folder name, not a path: {:?}",
-            request.source
-        )));
-    }
+fn checked_mount(request: &ContainerMountRequest) -> Result<(MountSource, PathBuf), Status> {
+    let source = if request.export_key.is_empty() {
+        if !request.device_tag.is_empty() {
+            return Err(Status::invalid_argument("device_tag requires export_key"));
+        }
+        if !request.read_only {
+            return Err(Status::invalid_argument(
+                "legacy share mounts are read-only; aggregate delivery carries the mode",
+            ));
+        }
+        if !one_component(&request.source) {
+            return Err(Status::invalid_argument(format!(
+                "source must be one share folder name, not a path: {:?}",
+                request.source
+            )));
+        }
+        MountSource::Volume
+    } else {
+        if !request.source.is_empty() {
+            return Err(Status::invalid_argument(
+                "aggregate delivery takes export_key, not a share folder name",
+            ));
+        }
+        if !one_component(&request.export_key) {
+            return Err(Status::invalid_argument(format!(
+                "export_key must be one component, not a path: {:?}",
+                request.export_key
+            )));
+        }
+        if request.device_tag.is_empty()
+            || request.device_tag.len() > VIRTIO_FS_TAG_LEN
+            || request.device_tag.contains('\0')
+        {
+            return Err(Status::invalid_argument(format!(
+                "aggregate delivery requires a device tag of 1..={VIRTIO_FS_TAG_LEN} bytes"
+            )));
+        }
+        MountSource::Aggregate {
+            device_tag: request.device_tag.clone(),
+            export_key: request.export_key.clone(),
+        }
+    };
     let destination = PathBuf::from(&request.destination);
     validate_destination(&destination).map_err(BoxliteError::into_validation_status)?;
-    Ok(destination)
+    Ok((source, destination))
 }
 
 /// Report a failed attach: caller mistakes stay `INVALID_ARGUMENT`; a
@@ -77,6 +297,7 @@ fn checked_mount(request: &ContainerMountRequest) -> Result<PathBuf, Status> {
 fn mount_status(error: BoxliteError) -> Status {
     match error {
         BoxliteError::InvalidArgument(message) => Status::invalid_argument(message),
+        BoxliteError::Unsupported(message) => Status::unimplemented(message),
         BoxliteError::InvalidState(message) | BoxliteError::NotFound(message) => {
             Status::failed_precondition(message)
         }
@@ -328,26 +549,89 @@ impl ContainerService for GuestServer {
         // container's volume folder in the share: <shared>/containers/{id}/volumes/{name}
         let container_layout = self.layout.shared().container(&container_id);
 
-        let user_mounts: Vec<UserMount> = init_req
-            .mounts
-            .iter()
-            .map(|m| {
-                let volume_dir = container_layout.volume_dir(&m.volume_name);
-                // Single-file mount: bind just the one file within the shared dir.
-                let source = if m.subpath.is_empty() {
-                    volume_dir
-                } else {
-                    volume_dir.join(&m.subpath)
-                };
-                UserMount {
-                    source: source.to_string_lossy().to_string(),
-                    destination: m.destination.clone(),
-                    read_only: m.read_only,
-                    owner_uid: m.owner_uid,
-                    owner_gid: m.owner_gid,
+        // Keep every resolved volume subpath mount alive until startup is done.
+        let mut resolved_mounts = Vec::new();
+        let mut recorded = Vec::new();
+        let mut unrecorded = Vec::new();
+        let mut user_mounts = Vec::with_capacity(init_req.mounts.len());
+        let mut earlier: Vec<(String, PathBuf)> = Vec::new();
+        for (position, m) in init_req.mounts.iter().enumerate() {
+            let volume_dir = container_layout.volume_dir(&m.volume_name);
+            let selected = match bind_mount_source(m) {
+                Ok(selected) => selected,
+                Err(error) => {
+                    return Ok(Response::new(ContainerInitResponse {
+                        result: Some(container_init_response::Result::Error(init_error(
+                            "resolve bind mount",
+                            &error,
+                        ))),
+                    }));
                 }
-            })
-            .collect();
+            };
+            let source = match selected {
+                BindMountSource::WholeDirectory => volume_dir,
+                BindMountSource::SingleFile { file_name } => volume_dir.join(file_name),
+                BindMountSource::ManagedSubDirectory { sub_path } => {
+                    // Pin the selected directory at its own mountpoint. A failed
+                    // pin fails container init instead of exposing the whole volume.
+                    match crate::storage::resolved_mount::ResolvedMount::pin(
+                        &volume_dir,
+                        sub_path,
+                        m.read_only,
+                    ) {
+                        Ok(mount) => {
+                            let path = mount.path().to_path_buf();
+                            resolved_mounts.push(mount);
+                            path
+                        }
+                        Err(error) => {
+                            return Ok(Response::new(ContainerInitResponse {
+                                result: Some(container_init_response::Result::Error(init_error(
+                                    "resolve managed volume sub_path",
+                                    &error,
+                                ))),
+                            }));
+                        }
+                    }
+                }
+            };
+            if !m.record_key.is_empty() {
+                recorded.push(RecordedMount {
+                    key: m.record_key.clone(),
+                    source: source.clone(),
+                    destination: PathBuf::from(&m.destination),
+                    read_only: m.read_only,
+                });
+            } else {
+                unrecorded.push(PathBuf::from(&m.destination));
+            }
+            if m.added {
+                let checked = check_saved_target(
+                    &m.destination,
+                    position,
+                    &init_req.mounts,
+                    &earlier,
+                    &bundle_rootfs,
+                );
+                if let Err(error) = checked {
+                    return Ok(Response::new(ContainerInitResponse {
+                        result: Some(container_init_response::Result::Error(init_error(
+                            "check the target of a saved directory",
+                            &error,
+                        ))),
+                    }));
+                }
+            }
+            earlier.push((m.destination.clone(), source.clone()));
+            user_mounts.push(UserMount {
+                source: source.to_string_lossy().to_string(),
+                destination: m.destination.clone(),
+                read_only: m.read_only,
+                owner_uid: m.owner_uid,
+                owner_gid: m.owner_gid,
+                added: m.added,
+            });
+        }
 
         debug!(
             entrypoint = ?config.entrypoint,
@@ -393,7 +677,7 @@ impl ContainerService for GuestServer {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        match Container::start(
+        let container_result = Container::start(
             &container_id,
             &bundle_rootfs,
             config.entrypoint,
@@ -407,13 +691,30 @@ impl ContainerService for GuestServer {
             mount_override,
             devices,
             cgroup,
-        ) {
+        );
+        // Dropping now unmounts only the temporary host-side mountpoints;
+        // they must outlive container creation so the guest cannot unmount
+        // them while startup is still configuring mounts.
+        drop(resolved_mounts);
+        match container_result {
             Ok(mut container) => {
                 // Init is created, not yet running — Init never runs it; the
                 // host calls Container.Start for that. That its pid and stdio
                 // exist already is what lets the session below be registered
                 // against it, and a client attach to it, before it runs.
                 debug!(container_id = %container_id, "Container created");
+
+                // The runtime made the mounts of declared directories. Their
+                // identity is recorded now: the container is created and
+                // nothing in it has run.
+                if let Err(error) = record_mounts(&container, recorded, unrecorded).await {
+                    return Ok(Response::new(ContainerInitResponse {
+                        result: Some(container_init_response::Result::Error(init_error(
+                            "record the mount of a declared directory",
+                            &error,
+                        ))),
+                    }));
+                }
 
                 info!(
                     container_id = %container_id,
@@ -691,7 +992,7 @@ impl ContainerService for GuestServer {
         request: Request<ContainerMountRequest>,
     ) -> Result<Response<ContainerMountResponse>, Status> {
         let request = request.into_inner();
-        let destination = checked_mount(&request)?;
+        let (source_kind, destination) = checked_mount(&request)?;
 
         let container_id = request.container_id;
         let Some(container_arc) = self.containers.lock().await.get(&container_id).cloned() else {
@@ -701,6 +1002,11 @@ impl ContainerService for GuestServer {
         };
         let (target, attacher) = {
             let container = container_arc.lock().await;
+            if matches!(&source_kind, MountSource::Aggregate { .. }) {
+                container
+                    .ensure_runtime_mounts_supported()
+                    .map_err(mount_status)?;
+            }
             let init = container
                 .init_pid()
                 .filter(|_| container.is_running())
@@ -712,36 +1018,139 @@ impl ContainerService for GuestServer {
             let target = Target::open(init).map_err(mount_status)?;
             (target, container.attacher())
         };
-        let source = self
-            .layout
-            .shared()
-            .container(&container_id)
-            .volume_dir(&request.source);
+        let source = match &source_kind {
+            MountSource::Volume => self
+                .layout
+                .shared()
+                .container(&container_id)
+                .volume_dir(&request.source),
+            MountSource::Aggregate {
+                device_tag,
+                export_key,
+            } => {
+                let root = aggregate_root(device_tag).ok_or_else(|| {
+                    Status::failed_precondition(format!(
+                        "no aggregate root registered for device tag {device_tag}"
+                    ))
+                })?;
+                root.join(export_key)
+            }
+        };
+        let read_only = request.read_only;
         let mount_point = destination.clone();
+        let export_key = request.export_key;
         // Attach and record in a task of their own, so a caller that gives up
         // cannot leave a mount the container does not know about. The write
         // lock is held until the mount is recorded: a copy waits for both.
         let attach = tokio::spawn(async move {
             let mut attacher = attacher.write_owned().await;
             let attacher = tokio::task::spawn_blocking(move || {
-                attacher.attach_read_only(&source, &target, &mount_point)?;
-                Ok::<_, BoxliteError>(attacher)
+                let (added, confirmation) = if export_key.is_empty() {
+                    attacher.attach(&source, &target, &mount_point, read_only)?;
+                    (true, Ok(()))
+                } else {
+                    let attempt = attacher.attach_runtime(
+                        &export_key,
+                        &source,
+                        &target,
+                        &mount_point,
+                        read_only,
+                    )?;
+                    (attempt.added, attempt.confirmation)
+                };
+                Ok::<_, BoxliteError>((attacher, added, confirmation))
             })
             .await
             .map_err(|error| Status::internal(format!("attach task failed: {error}")))?
             .map_err(mount_status)?;
-            container_arc
-                .lock()
-                .await
-                .record_mount_destination(destination);
+            let (attacher, added, confirmation) = attacher;
+            if added {
+                container_arc
+                    .lock()
+                    .await
+                    .record_mount_destination(destination);
+            }
             drop(attacher);
-            Ok::<_, Status>(())
+            confirmation.map_err(mount_status)
         });
         attach
             .await
             .map_err(|error| Status::internal(format!("attach task failed: {error}")))??;
-        info!(container_id = %container_id, destination = %request.destination, "Mounted a share folder read-only");
+        info!(container_id = %container_id, destination = %request.destination, "Mounted a directory into the container");
         Ok(Response::new(ContainerMountResponse {}))
+    }
+
+    async fn detach(
+        &self,
+        request: Request<ContainerDetachRequest>,
+    ) -> Result<Response<ContainerDetachResponse>, Status> {
+        let request = request.into_inner();
+        let destination = PathBuf::from(&request.destination);
+        validate_destination(&destination).map_err(BoxliteError::into_validation_status)?;
+        if request.export_key.is_empty() || !one_component(&request.export_key) {
+            return Err(Status::invalid_argument(
+                "detach requires a runtime export_key",
+            ));
+        }
+
+        let container_id = request.container_id;
+        let Some(container_arc) = self.containers.lock().await.get(&container_id).cloned() else {
+            return Err(Status::not_found(format!(
+                "No such container: {container_id}"
+            )));
+        };
+        let (target, attacher) = {
+            let container = container_arc.lock().await;
+            container
+                .ensure_runtime_mounts_supported()
+                .map_err(mount_status)?;
+            let init = container
+                .init_pid()
+                .filter(|_| container.is_running())
+                .ok_or_else(|| {
+                    Status::failed_precondition(format!("container {container_id} is not running"))
+                })?;
+            let target = Target::open(init).map_err(mount_status)?;
+            (target, container.attacher())
+        };
+        // Detach in a task of its own, mirroring the mount: a caller that
+        // gives up cannot leave the container believing in a stale mount.
+        let recorded = destination.clone();
+        let detach = tokio::spawn(async move {
+            let mut attacher = attacher.write_owned().await;
+            if attacher.runtime_attached(&request.export_key)
+                && container_arc
+                    .lock()
+                    .await
+                    .has_mount_descendants(&destination)
+            {
+                return Err(Status::failed_precondition(
+                    "detach descendant mounts first",
+                ));
+            }
+            let attacher = tokio::task::spawn_blocking(move || {
+                let removed =
+                    attacher.detach_runtime(&request.export_key, &target, &destination)?;
+                Ok::<_, BoxliteError>((attacher, removed))
+            })
+            .await
+            .map_err(|error| Status::internal(format!("detach task failed: {error}")))?
+            .map_err(mount_status)?;
+            let (attacher, removed) = attacher;
+            if removed {
+                container_arc
+                    .lock()
+                    .await
+                    .remove_mount_destination(&recorded);
+            }
+            drop(attacher);
+            Ok::<_, Status>(())
+        });
+        detach
+            .await
+            .map_err(|error| Status::internal(format!("detach task failed: {error}")))??;
+        info!(container_id = %container_id, destination = %request.destination, "Detached a container mount");
+        Ok(Response::new(ContainerDetachResponse {}))
     }
 }
 
@@ -787,12 +1196,31 @@ mod tests {
             source: source.to_string(),
             destination: destination.to_string(),
             read_only: true,
+            export_key: String::new(),
+            device_tag: String::new(),
+        }
+    }
+
+    fn aggregate_export(
+        export_key: &str,
+        destination: &str,
+        read_only: bool,
+    ) -> ContainerMountRequest {
+        ContainerMountRequest {
+            container_id: "box".to_string(),
+            source: String::new(),
+            destination: destination.to_string(),
+            read_only,
+            export_key: export_key.to_string(),
+            device_tag: boxlite_shared::constants::mount_tags::AGGREGATE.to_string(),
         }
     }
 
     #[test]
     fn mount_accepts_a_read_only_share_folder() {
-        let destination = checked_mount(&share_folder("agents", "/opt/boxlite/agents")).unwrap();
+        let (source, destination) =
+            checked_mount(&share_folder("agents", "/opt/boxlite/agents")).unwrap();
+        assert!(matches!(source, MountSource::Volume));
         assert_eq!(destination, PathBuf::from("/opt/boxlite/agents"));
     }
 
@@ -806,13 +1234,136 @@ mod tests {
     }
 
     #[test]
-    fn mount_refuses_writable_or_misplaced_mounts() {
+    fn mount_refuses_writable_or_misplaced_legacy_mounts() {
         let writable = ContainerMountRequest {
             read_only: false,
             ..share_folder("agents", "/opt/boxlite/agents")
         };
         let relative = share_folder("agents", "opt/boxlite/agents");
         for request in [writable, relative] {
+            let status = checked_mount(&request).unwrap_err();
+            assert_eq!(status.code(), Code::InvalidArgument, "{}", status.message());
+        }
+    }
+
+    #[test]
+    fn legacy_bind_mounts_keep_their_original_subpath_semantics() {
+        let legacy_whole = BindMount::default();
+        let whole = bind_mount_source(&legacy_whole)
+            .expect("an old host's empty subpath selects the whole directory");
+        assert_eq!(whole, BindMountSource::WholeDirectory);
+
+        let file = BindMount {
+            subpath: "app.conf".to_string(),
+            ..Default::default()
+        };
+        let selected = bind_mount_source(&file)
+            .expect("an old host's non-empty subpath selects a single file");
+        assert_eq!(
+            selected,
+            BindMountSource::SingleFile {
+                file_name: "app.conf"
+            }
+        );
+    }
+
+    #[test]
+    fn explicit_bind_mount_kinds_select_the_requested_payload() {
+        let cases = [
+            (
+                BindMountKind::WholeDirectory,
+                "",
+                BindMountSource::WholeDirectory,
+            ),
+            (
+                BindMountKind::SingleFile,
+                "app.conf",
+                BindMountSource::SingleFile {
+                    file_name: "app.conf",
+                },
+            ),
+            (
+                BindMountKind::ManagedSubDirectory,
+                "team/backend",
+                BindMountSource::ManagedSubDirectory {
+                    sub_path: "team/backend",
+                },
+            ),
+        ];
+        for (kind, subpath, expected) in cases {
+            let mount = BindMount {
+                kind: kind as i32,
+                subpath: subpath.to_string(),
+                ..Default::default()
+            };
+            assert_eq!(bind_mount_source(&mount).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn mount_accepts_aggregate_exports_in_either_mode() {
+        for read_only in [true, false] {
+            let (source, destination) =
+                checked_mount(&aggregate_export("late", "/opt/boxlite/late", read_only)).unwrap();
+            let MountSource::Aggregate {
+                device_tag,
+                export_key,
+            } = source
+            else {
+                panic!("expected an aggregate source");
+            };
+            assert_eq!(device_tag, boxlite_shared::constants::mount_tags::AGGREGATE);
+            assert_eq!(export_key, "late");
+            assert_eq!(destination, PathBuf::from("/opt/boxlite/late"));
+        }
+    }
+
+    #[test]
+    fn bind_mount_rejects_unknown_kinds_and_invalid_subpaths() {
+        let unknown = BindMount {
+            kind: 99,
+            ..Default::default()
+        };
+        assert!(matches!(
+            bind_mount_source(&unknown),
+            Err(BoxliteError::Unsupported(_))
+        ));
+
+        for (kind, subpath) in [
+            (BindMountKind::WholeDirectory, "unexpected"),
+            (BindMountKind::SingleFile, ""),
+            (BindMountKind::ManagedSubDirectory, ""),
+        ] {
+            let mount = BindMount {
+                kind: kind as i32,
+                subpath: subpath.to_string(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                bind_mount_source(&mount),
+                Err(BoxliteError::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn aggregate_delivery_rejects_paths_and_missing_device_tag() {
+        for request in [
+            aggregate_export("a/b", "/opt/boxlite/late", true),
+            aggregate_export("..", "/opt/boxlite/late", true),
+            aggregate_export("late/", "/opt/boxlite/late", true),
+            aggregate_export("late\0other", "/opt/boxlite/late", true),
+            aggregate_export("", "/opt/boxlite/late", true),
+            ContainerMountRequest {
+                export_key: "late".into(),
+                device_tag: String::new(),
+                ..aggregate_export("late", "/opt/boxlite/late", true)
+            },
+            ContainerMountRequest {
+                source: "agents".into(),
+                ..aggregate_export("late", "/opt/boxlite/late", true)
+            },
+        ] {
             let status = checked_mount(&request).unwrap_err();
             assert_eq!(status.code(), Code::InvalidArgument, "{}", status.message());
         }
@@ -833,10 +1384,81 @@ mod tests {
                 BoxliteError::NotFound("init gone".into()),
                 Code::FailedPrecondition,
             ),
+            (
+                BoxliteError::Unsupported("CAP_SYS_ADMIN".into()),
+                Code::Unimplemented,
+            ),
             (BoxliteError::Storage("move_mount".into()), Code::Internal),
         ];
         for (error, code) in cases {
             assert_eq!(mount_status(error).code(), code);
         }
+    }
+
+    #[test]
+    fn mounts_in_list_order_hide_one_another_only_when_out_of_order() {
+        let (parent, child) = (Path::new("/work"), Path::new("/work/nested"));
+        // A saved directory below an earlier mount, or above a later one, hides nothing.
+        assert!(!hides(0, 1, child, parent));
+        assert!(!hides(1, 0, parent, child));
+        // An earlier mount below it, or a later one above it, would be covered.
+        assert!(hides(0, 1, parent, child));
+        assert!(hides(1, 0, child, parent));
+        assert!(!hides(0, 1, Path::new("/work"), Path::new("/workday")));
+    }
+
+    #[test]
+    fn a_saved_directory_below_an_earlier_mount_is_checked_in_that_mount() {
+        let earlier = [
+            ("/work".to_string(), PathBuf::from("/share/work")),
+            ("/work/nested".to_string(), PathBuf::from("/share/nested")),
+        ];
+        assert_eq!(
+            effective_target(Path::new("/work/nested/deeper"), &earlier),
+            Some(PathBuf::from("/share/nested/deeper"))
+        );
+        assert_eq!(
+            effective_target(Path::new("/work/other"), &earlier),
+            Some(PathBuf::from("/share/work/other"))
+        );
+        assert_eq!(effective_target(Path::new("/data"), &earlier), None);
+    }
+
+    #[tokio::test]
+    async fn mounts_without_a_record_are_still_noted() {
+        use crate::container::Container;
+        use libcontainer::container::{ContainerStatus, State};
+
+        // A created container whose init is this test's own process.
+        let home = tempfile::tempdir().unwrap();
+        let id = home
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        State::new(
+            &id,
+            ContainerStatus::Running,
+            Some(i32::try_from(std::process::id()).unwrap()),
+            home.path().join("bundle"),
+        )
+        .save(home.path())
+        .unwrap();
+        let container = Container::for_unit_test(
+            &id,
+            home.path().parent().unwrap().to_path_buf(),
+            home.path().join("bundle"),
+        );
+
+        // Only mounts the runtime made without a record: there is nothing to
+        // adopt, yet a later runtime mount must not cover them.
+        record_mounts(&container, Vec::new(), vec![PathBuf::from("/tmp")])
+            .await
+            .unwrap();
+        assert_eq!(
+            container.attacher().read().await.unrecorded(),
+            &[PathBuf::from("/tmp")]
+        );
     }
 }
