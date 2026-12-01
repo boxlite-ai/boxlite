@@ -226,6 +226,23 @@ fn activation() -> ActivationContext {
     activation_with(Arc::new(TestRegistrar::default()), waker())
 }
 
+fn restore_context_with(events: Arc<dyn EventRegistrar>, waker: Waker) -> RestoreContext {
+    let memory = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap());
+    RestoreContext {
+        memory: memory.into(),
+        interrupt: Arc::new(TestInterrupt::default()),
+        events,
+        waker,
+        sender: sender(),
+        event_idx: false,
+        indirect: false,
+    }
+}
+
+fn restore_context() -> RestoreContext {
+    restore_context_with(Arc::new(TestRegistrar::default()), waker())
+}
+
 #[test]
 fn the_contract_is_object_safe() {
     let mut device: Box<dyn VirtioDevice> = Box::new(TestDevice::new());
@@ -348,7 +365,7 @@ fn quiesce_default_succeeds_and_snapshots_remain_unsupported() {
                 version: 1,
                 payload: Vec::new(),
             },
-            RestoreContext
+            restore_context(),
         ),
         Err(DeviceError::Unsupported(_))
     ));
@@ -392,6 +409,22 @@ fn snapshot_and_event_errors_name_their_cause() {
         "the device does not support snapshots"
     );
     assert_eq!(
+        SnapshotError::DeferredChains { queue: 1, count: 3 }.to_string(),
+        "queue 1 has 3 deferred descriptor chains"
+    );
+    assert_eq!(
+        SnapshotError::InvalidState("bad header").to_string(),
+        "invalid snapshot state: bad header"
+    );
+    assert_eq!(
+        SnapshotError::Memory.to_string(),
+        "guest memory snapshot error"
+    );
+    assert_eq!(
+        SnapshotError::Device(DeviceError::Fatal("io")).to_string(),
+        "io failed"
+    );
+    assert_eq!(
         EventError::Closed.to_string(),
         "the worker generation is closed"
     );
@@ -399,6 +432,43 @@ fn snapshot_and_event_errors_name_their_cause() {
         EventError::Register(io::ErrorKind::PermissionDenied).to_string(),
         "the poller refused the source: permission denied"
     );
+}
+
+#[test]
+fn device_snapshot_round_trips_through_postcard() {
+    let snapshot = DeviceSnapshot {
+        format: 7,
+        version: 2,
+        payload: vec![1, 2, 3, 4],
+    };
+    let encoded = postcard::to_allocvec(&snapshot).unwrap();
+    let decoded: DeviceSnapshot = postcard::from_bytes(&encoded).unwrap();
+    assert_eq!(decoded, snapshot);
+}
+
+#[test]
+fn restore_context_converts_into_activation_context() {
+    let registrar = Arc::new(TestRegistrar::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let control: Waker = Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    let restore = restore_context_with(registrar.clone(), control);
+    let queues = VirtQueues::prepare(
+        vec![Queue::new(8).unwrap()],
+        &[8],
+        restore.event_idx,
+        restore.indirect,
+        restore.memory.clone(),
+    )
+    .unwrap();
+    let activation = restore.into_activation(queues);
+    let id = activation.events.register(Box::new(TestSource)).unwrap();
+    (activation.waker)();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*registrar.sources.lock().unwrap(), vec![id]);
+    assert_eq!(activation.queues.len(), 1);
 }
 
 #[path = "queue.rs"]

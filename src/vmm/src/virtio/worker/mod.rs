@@ -60,6 +60,38 @@ impl From<ShutdownError> for Error {
     }
 }
 
+/// Why pausing or resuming the virtio workers failed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PauseError {
+    /// The runtime is already shut down.
+    ShutDown,
+    /// A registered device does not support pause/snapshot.
+    Unsupported { device: &'static str },
+    /// The runtime is not in a valid state for this transition.
+    InvalidState(&'static str),
+    /// An in-flight device callback outlived the pause timeout.
+    Timeout { device: &'static str },
+    /// A device failed or reported an error during pause or resume.
+    Device {
+        device: &'static str,
+        reason: &'static str,
+    },
+}
+
+impl fmt::Display for PauseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ShutDown => f.write_str("virtio workers are shut down"),
+            Self::Unsupported { device } => write!(f, "pausing {device} is not supported"),
+            Self::InvalidState(reason) => write!(f, "invalid virtio worker state: {reason}"),
+            Self::Timeout { device } => write!(f, "pausing {device} timed out"),
+            Self::Device { device, reason } => write!(f, "virtio device {device} failed: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for PauseError {}
+
 /// How long the workers wait for an event in flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Timeouts {
@@ -104,12 +136,24 @@ pub(crate) trait WorkerRuntime: Send + Sync {
     /// [`WorkerControl::cancel_prepare`] for `slot`.
     fn cancel_prepare(&self, slot: SlotId);
 
+    /// [`WorkerControl::pending_kicks`] for `slot`.
+    fn pending_kicks(&self, _slot: SlotId) -> u32 {
+        0
+    }
+
     /// Stops delivering events, closes every source and joins the runtime's
     /// threads, then quiesces every device while RAM is still registered. The
     /// caller must first stop vCPUs. Nothing opens afterwards. Join failure
     /// retries on the next call; quiesce failures are cached without retrying
     /// hooks. A quiesce failure still permits RAM unmapping.
     fn shutdown(&self) -> Result<(), ShutdownError>;
+
+    /// Pauses event delivery across all devices and quiesces each device
+    /// without closing its sources or joining the worker thread.
+    fn pause(&self) -> Result<(), PauseError>;
+
+    /// Resumes all devices and re-enables event delivery.
+    fn resume(&self) -> Result<(), PauseError>;
 }
 
 /// The virtio workers of one VM.
@@ -155,6 +199,26 @@ impl VirtioWorkers {
     pub(crate) fn shutdown(&self) -> Result<(), ShutdownError> {
         self.runtime.shutdown()
     }
+
+    /// Pauses event delivery and quiesces every device; see
+    /// [`WorkerRuntime::pause`].
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Called by VM pause/snapshot in a later stage.")
+    )]
+    pub(crate) fn pause(&self) -> Result<(), PauseError> {
+        self.runtime.pause()
+    }
+
+    /// Resumes every device and re-enables event delivery; see
+    /// [`WorkerRuntime::resume`].
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Called by VM resume/restore in a later stage.")
+    )]
+    pub(crate) fn resume(&self) -> Result<(), PauseError> {
+        self.runtime.resume()
+    }
 }
 
 /// The [`WorkerControl`] a transport holds: its device's slot in the runtime.
@@ -182,6 +246,10 @@ impl WorkerControl for DeviceHandle {
 
     fn cancel_prepare(&self) {
         self.runtime.cancel_prepare(self.slot);
+    }
+
+    fn pending_kicks(&self) -> u32 {
+        self.runtime.pending_kicks(self.slot)
     }
 }
 

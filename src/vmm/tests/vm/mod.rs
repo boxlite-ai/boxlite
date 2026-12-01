@@ -31,7 +31,7 @@ use crate::{
     mock_vm::{Call, MockVm},
     virtio::{
         DeviceContext, DeviceError, VirtioDevice, VirtioInterrupt, WorkerContext,
-        worker::{ShutdownError, SlotId, VirtioWorkers, WorkerRuntime},
+        worker::{PauseError, ShutdownError, SlotId, VirtioWorkers, WorkerRuntime},
     },
 };
 
@@ -671,6 +671,14 @@ impl WorkerRuntime for StuckRuntime {
         Err(ShutdownError::Join(io::Error::from(
             io::ErrorKind::TimedOut,
         )))
+    }
+
+    fn pause(&self) -> Result<(), PauseError> {
+        Err(PauseError::InvalidState("stuck"))
+    }
+
+    fn resume(&self) -> Result<(), PauseError> {
+        Err(PauseError::InvalidState("stuck"))
     }
 }
 

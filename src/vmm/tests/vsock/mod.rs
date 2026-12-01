@@ -1176,7 +1176,15 @@ fn quiesce_succeeds_while_snapshots_stay_unsupported_and_event_buffers_remain_av
                     version: 1,
                     payload: vec![]
                 },
-                RestoreContext,
+                RestoreContext {
+                    memory: h.memory.clone().into(),
+                    interrupt: h.interrupt.clone(),
+                    events: h.registrar.clone(),
+                    waker: Arc::new(|| {}),
+                    sender: EventLoop::new().unwrap().sender(),
+                    event_idx: false,
+                    indirect: false,
+                },
             ),
             Err(DeviceError::Unsupported("restore_state"))
         );

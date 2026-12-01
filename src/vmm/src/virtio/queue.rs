@@ -21,12 +21,14 @@
 //! keeps the request and buffer metadata and calls [`VirtQueues::complete`] with
 //! that head and the used length when its backend finishes.
 //!
-//! Queue snapshots are deferred to M8: [`VirtQueues::save`] and
-//! [`VirtQueues::restore`] keep their signatures but return
-//! [`SnapshotError::Unsupported`].
+//! [`VirtQueues::save`] and [`VirtQueues::restore`] snapshot and restore the
+//! dense queue set via [`QueueState`] (with [`QueueSnapshot`] as the serde
+//! mirror), rejecting outstanding deferred chains on save and validating queue
+//! geometry, feature alignment, and guest-memory bounds on restore.
 
 use std::{fmt, mem::size_of};
 
+use serde::{Deserialize, Serialize};
 use virtio_queue::{
     DescriptorChain, Queue, QueueOwnedT, QueueState, QueueT, desc::split::Descriptor,
 };
@@ -34,6 +36,52 @@ use vm_memory::{Address, Bytes, GuestAddress, GuestAddressSpace};
 
 use super::{DeviceError, SnapshotError};
 use crate::memory::{GuestMemoryMmap, GuestMemoryView};
+
+/// Serializable mirror of [`virtio_queue::QueueState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct QueueSnapshot {
+    pub(crate) max_size: u16,
+    pub(crate) next_avail: u16,
+    pub(crate) next_used: u16,
+    pub(crate) event_idx_enabled: bool,
+    pub(crate) size: u16,
+    pub(crate) ready: bool,
+    pub(crate) desc_table: u64,
+    pub(crate) avail_ring: u64,
+    pub(crate) used_ring: u64,
+}
+
+impl From<QueueState> for QueueSnapshot {
+    fn from(state: QueueState) -> Self {
+        Self {
+            max_size: state.max_size,
+            next_avail: state.next_avail,
+            next_used: state.next_used,
+            event_idx_enabled: state.event_idx_enabled,
+            size: state.size,
+            ready: state.ready,
+            desc_table: state.desc_table,
+            avail_ring: state.avail_ring,
+            used_ring: state.used_ring,
+        }
+    }
+}
+
+impl From<QueueSnapshot> for QueueState {
+    fn from(snapshot: QueueSnapshot) -> Self {
+        Self {
+            max_size: snapshot.max_size,
+            next_avail: snapshot.next_avail,
+            next_used: snapshot.next_used,
+            event_idx_enabled: snapshot.event_idx_enabled,
+            size: snapshot.size,
+            ready: snapshot.ready,
+            desc_table: snapshot.desc_table,
+            avail_ring: snapshot.avail_ring,
+            used_ring: snapshot.used_ring,
+        }
+    }
+}
 
 /// `VIRTIO_F_INDIRECT_DESC`: the driver may point a chain at an indirect table.
 pub(crate) const VIRTIO_F_INDIRECT_DESC: u64 = 1 << 28;
@@ -181,17 +229,56 @@ impl VirtQueues {
 
     /// Restores the dense queue vector from saved state.
     ///
-    /// Queue snapshots are deferred to M8, so this always returns
-    /// [`SnapshotError::Unsupported`]. The parameters keep the signature the
-    /// snapshot implementation will use.
+    /// Validates queue count, `max_size`, `event_idx`, `QueueState` invariants,
+    /// ready-queue guest-memory bounds, and zeroed indices for unready queues.
     pub(crate) fn restore(
-        _states: &[QueueState],
-        _queue_max: &[u16],
-        _event_idx: bool,
-        _indirect: bool,
-        _memory: GuestMemoryView,
+        states: &[QueueState],
+        queue_max: &[u16],
+        event_idx: bool,
+        indirect: bool,
+        memory: GuestMemoryView,
     ) -> Result<Self, SnapshotError> {
-        Err(SnapshotError::Unsupported)
+        if states.len() != queue_max.len() {
+            return Err(SnapshotError::InvalidState("virtio queue count mismatch"));
+        }
+        let snapshot = memory.memory();
+        let mut queues = Vec::with_capacity(states.len());
+        for (state, &max_size) in states.iter().zip(queue_max) {
+            if state.max_size != max_size {
+                return Err(SnapshotError::InvalidState(
+                    "virtio queue max_size mismatch",
+                ));
+            }
+            if state.event_idx_enabled != event_idx {
+                return Err(SnapshotError::InvalidState(
+                    "virtio queue event_idx mismatch",
+                ));
+            }
+            let queue = Queue::try_from(*state)
+                .map_err(|_| SnapshotError::InvalidState("invalid virtio queue state"))?;
+            if state.ready {
+                if state.avail_ring == 0 {
+                    return Err(SnapshotError::InvalidState(
+                        "virtio queue avail_ring is zero",
+                    ));
+                }
+                if !queue.is_valid(&*snapshot) {
+                    return Err(SnapshotError::Memory);
+                }
+            } else if state.next_avail != 0 || state.next_used != 0 {
+                return Err(SnapshotError::InvalidState(
+                    "unready queue has nonzero ring indices",
+                ));
+            }
+            queues.push(queue);
+        }
+        let deferred = vec![Vec::new(); queues.len()];
+        Ok(Self {
+            queues,
+            deferred,
+            memory,
+            indirect,
+        })
     }
 
     /// Returns the number of declared queue slots.
@@ -343,11 +430,21 @@ impl VirtQueues {
 
     /// Returns the saved state for every queue, in queue-number order.
     ///
-    /// Queue snapshots are deferred to M8, so this always returns
-    /// [`SnapshotError::Unsupported`]. Deferred-head tracking stays, so a later
-    /// implementation can reject an outstanding chain.
+    /// Fails with [`SnapshotError::DeferredChains`] if any queue still has
+    /// outstanding deferred chains.
     pub(crate) fn save(&self) -> Result<Vec<QueueState>, SnapshotError> {
-        Err(SnapshotError::Unsupported)
+        if let Some((queue, deferred)) = self
+            .deferred
+            .iter()
+            .enumerate()
+            .find(|(_, deferred)| !deferred.is_empty())
+        {
+            return Err(SnapshotError::DeferredChains {
+                queue,
+                count: deferred.len(),
+            });
+        }
+        Ok(self.queues.iter().map(Queue::state).collect())
     }
 
     /// Returns the current state of queue `index`, if it exists.

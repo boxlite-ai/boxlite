@@ -5,18 +5,23 @@
 //! activation, reset, interrupt and error paths.
 
 use std::{
+    io::{self, Read, Write},
+    os::fd::AsRawFd,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use boxlite_hypervisor::VcpuExit;
-use vm_memory::GuestAddress;
+use mio::{Interest, Registry, Token, event::Source, unix::SourceFd, unix::pipe};
+use virtio_queue::{QueueState, desc::split::Descriptor};
+use vm_memory::{Bytes, GuestAddress};
 
 use super::{
-    DeviceContext, MMIO_WINDOW_LEN, MmioResources, MmioTransport, Slot, Slots, add_device, announce,
+    DeviceContext, MMIO_WINDOW_LEN, MmioResources, MmioTransport, MmioTransportState, QueueConfig,
+    Slot, Slots, add_device, announce,
 };
 use crate::virtio::worker::VirtioWorkers;
 use crate::{
@@ -29,9 +34,11 @@ use crate::{
     memory::GuestMemoryMmap,
     mock_vm::{Call, MockVm},
     virtio::{
-        ActivationContext, DeviceError, DeviceEvent, DeviceSpec, EventError, EventRegistrar,
-        EventSource, FeatureError, SnapshotSupport, SourceId, VirtioDevice, VirtioInterrupt,
-        WorkerContext, WorkerControl, interrupt::MmioInterrupt,
+        ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, DeviceSpec, EventError,
+        EventRegistrar, EventSource, FeatureError, RestoreContext, SnapshotError, SnapshotSupport,
+        SourceId, VirtioDevice, VirtioInterrupt, WorkerContext, WorkerControl,
+        interrupt::{MmioInterrupt, MmioInterruptState},
+        queue::{Completion, QueueSnapshot, VirtQueues},
     },
 };
 
@@ -63,12 +70,16 @@ struct DeviceState {
     reads: Vec<(u64, usize)>,
     writes: Vec<(u64, Vec<u8>)>,
     set_features_calls: usize,
+    log_set_features: bool,
     activation: Option<ActivationContext>,
     events: Vec<DeviceEvent>,
     resets: usize,
     activate_error: Option<DeviceError>,
     config_error: Option<DeviceError>,
     reset_error: Option<DeviceError>,
+    restore_error: Option<DeviceError>,
+    restored_snapshot: Option<DeviceSnapshot>,
+    restored_ctx: Option<RestoreContext>,
 }
 
 struct TransportDevice {
@@ -101,6 +112,9 @@ impl VirtioDevice for TransportDevice {
             return Err(FeatureError { unsupported });
         }
         let mut state = self.state.lock().unwrap();
+        if state.log_set_features {
+            self.log.lock().unwrap().push("set_features");
+        }
         state.features = negotiated;
         state.set_features_calls += 1;
         Ok(())
@@ -143,6 +157,8 @@ impl VirtioDevice for TransportDevice {
         state.resets += 1;
         state.features = 0;
         state.activation = None;
+        state.restored_snapshot = None;
+        state.restored_ctx = None;
         if let Some(error) = state.reset_error {
             return Err(error);
         }
@@ -151,6 +167,33 @@ impl VirtioDevice for TransportDevice {
 
     fn on_event(&mut self, event: DeviceEvent) -> Result<(), DeviceError> {
         self.state.lock().unwrap().events.push(event);
+        Ok(())
+    }
+
+    fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
+        if self.spec.snapshot == SnapshotSupport::Unsupported {
+            return Err(SnapshotError::Unsupported);
+        }
+        let state = self.state.lock().unwrap();
+        Ok(DeviceSnapshot {
+            format: 1,
+            version: 1,
+            payload: state.features.to_le_bytes().to_vec(),
+        })
+    }
+
+    fn restore_state(
+        &mut self,
+        snapshot: DeviceSnapshot,
+        ctx: RestoreContext,
+    ) -> Result<(), DeviceError> {
+        let mut state = self.state.lock().unwrap();
+        self.log.lock().unwrap().push("restore_state");
+        if let Some(error) = state.restore_error {
+            return Err(error);
+        }
+        state.restored_snapshot = Some(snapshot);
+        state.restored_ctx = Some(ctx);
         Ok(())
     }
 }
@@ -173,6 +216,7 @@ struct RecordingWorker {
     starts: AtomicUsize,
     stops: AtomicUsize,
     kicks: Mutex<Vec<u16>>,
+    pending: AtomicU32,
 }
 
 impl RecordingWorker {
@@ -185,6 +229,7 @@ impl RecordingWorker {
             starts: AtomicUsize::new(0),
             stops: AtomicUsize::new(0),
             kicks: Mutex::new(Vec::new()),
+            pending: AtomicU32::new(0),
         }
     }
 }
@@ -226,12 +271,17 @@ impl WorkerControl for RecordingWorker {
             None => Ok(()),
         }
     }
+
+    fn pending_kicks(&self) -> u32 {
+        self.pending.load(Ordering::SeqCst)
+    }
 }
 
 struct Fixture {
     transport: MmioTransport,
     state: Arc<Mutex<DeviceState>>,
     interrupt: Arc<MmioInterrupt>,
+    vm: Arc<MockVm>,
     worker: Arc<RecordingWorker>,
     events: EventLoop,
     log: Arc<Mutex<Vec<&'static str>>>,
@@ -250,7 +300,7 @@ struct QueueSummary {
 fn make(spec: DeviceSpec) -> Fixture {
     let memory = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap());
     let vm = Arc::new(MockVm::new());
-    let interrupt = Arc::new(MmioInterrupt::new(IrqLine::new(vm, LINE)));
+    let interrupt = Arc::new(MmioInterrupt::new(IrqLine::new(vm.clone(), LINE)));
     let log = Arc::new(Mutex::new(Vec::new()));
     let worker = Arc::new(RecordingWorker::new(Arc::clone(&log)));
     let events = EventLoop::new().unwrap();
@@ -269,6 +319,7 @@ fn make(spec: DeviceSpec) -> Fixture {
         transport,
         state,
         interrupt,
+        vm,
         worker,
         events,
         log,
@@ -997,4 +1048,1017 @@ fn add_device_puts_each_device_in_its_own_slot() {
         assert_eq!(u32::from_le_bytes(magic), 0x7472_6976);
     }
     workers.shutdown().unwrap();
+}
+
+fn postcard_roundtrip(state: &MmioTransportState) -> MmioTransportState {
+    let bytes = postcard::to_allocvec(state).unwrap();
+    postcard::from_bytes(&bytes).unwrap()
+}
+
+fn active_state_with_features(features: u64) -> MmioTransportState {
+    let mut source = make(spec(features));
+    source.negotiate_with(VERSION_1 | features);
+    source.activate();
+    source.interrupt.raise();
+    source.interrupt.raise_config();
+    source.write(0x014, 1);
+    source.write(0x024, 1);
+    let saved = source.transport.save_state().unwrap();
+    postcard_roundtrip(&saved)
+}
+
+#[test]
+fn inactive_transport_snapshot_roundtrips_negotiating_features_ok_and_failed_states() {
+    // 1. Negotiating (before FEATURES_OK): set_features is NOT replayed, worker is untouched.
+    {
+        let mut src = make(spec(0b111));
+        src.set_status(ACKNOWLEDGE | DRIVER);
+        src.write(0x014, 1);
+        src.write(0x024, 0);
+        src.write(0x020, 0b101);
+        src.write(0x024, 1);
+
+        let saved = postcard_roundtrip(&src.transport.save_state().unwrap());
+        assert!(!saved.active);
+        assert!(!saved.features_ok);
+        assert!(saved.device.is_none());
+
+        let mut dst = make(spec(0b111));
+        dst.state.lock().unwrap().log_set_features = true;
+        dst.transport.restore_state(saved.clone()).unwrap();
+
+        assert_eq!(dst.state.lock().unwrap().set_features_calls, 0);
+        assert!(dst.log.lock().unwrap().is_empty());
+        assert_eq!(dst.read(0x070) as u8, ACKNOWLEDGE | DRIVER);
+        assert_eq!(dst.transport.save_state().unwrap(), saved);
+    }
+
+    // 2. FEATURES_OK-only with queue configuration: set_features IS replayed, zero worker calls.
+    {
+        let mut src = make(spec(0b111));
+        src.negotiate_with(VERSION_1 | 0b101);
+        src.configure_queue(0, 8, 0x1000, 0x8000, 0x9000, 1);
+        src.configure_queue(1, 4, 0x2000, 0x8100, 0x9100, 0);
+        src.write(0x030, 1);
+
+        let saved = postcard_roundtrip(&src.transport.save_state().unwrap());
+        assert!(!saved.active);
+        assert!(saved.features_ok);
+        assert!(saved.device.is_none());
+        assert_eq!(
+            saved.queues,
+            vec![
+                QueueConfig {
+                    size: 8,
+                    desc: 0x1000,
+                    avail: 0x8000,
+                    used: 0x9000,
+                    ready: 1,
+                },
+                QueueConfig {
+                    size: 4,
+                    desc: 0x2000,
+                    avail: 0x8100,
+                    used: 0x9100,
+                    ready: 0,
+                },
+            ]
+        );
+
+        let mut dst = make(spec(0b111));
+        dst.state.lock().unwrap().log_set_features = true;
+        dst.transport.restore_state(saved.clone()).unwrap();
+
+        assert_eq!(dst.state.lock().unwrap().set_features_calls, 1);
+        assert_eq!(dst.state.lock().unwrap().features, 0b101);
+        assert_eq!(*dst.log.lock().unwrap(), ["set_features"]);
+        assert_eq!(dst.transport.save_state().unwrap(), saved);
+        assert_eq!(dst.read(0x044), 0); // queue_sel == 1
+        dst.write(0x030, 0);
+        assert_eq!(dst.read(0x044), 1);
+        assert_eq!(dst.read(0x034), 8);
+    }
+
+    // 3. FAILED inactive transport: allowed to save and restore without device snapshot.
+    {
+        let mut src = make(spec(0b111));
+        src.negotiate();
+        src.set_status(0x80);
+
+        let saved = postcard_roundtrip(&src.transport.save_state().unwrap());
+        assert!(!saved.active);
+        assert!(saved.device.is_none());
+        assert_ne!(saved.interrupt.device_status & 0x80, 0);
+
+        let mut dst = make(spec(0b111));
+        dst.transport.restore_state(saved.clone()).unwrap();
+        assert_eq!(dst.read(0x070) as u8, saved.interrupt.device_status);
+        assert_eq!(dst.transport.save_state().unwrap(), saved);
+    }
+}
+
+#[test]
+fn active_transport_snapshot_roundtrips_and_enforces_lifecycle_order() {
+    let saved = active_state_with_features(0b111);
+    assert!(saved.active);
+    assert!(saved.features_ok);
+    assert!(saved.device.is_some());
+
+    let mut dst = make(spec(0b111));
+    dst.state.lock().unwrap().log_set_features = true;
+    dst.transport.restore_state(saved.clone()).unwrap();
+
+    // Restoring interrupt registers must not pulse the edge-triggered IRQ line.
+    assert!(dst.vm.calls().is_empty());
+    assert_eq!(
+        *dst.log.lock().unwrap(),
+        ["set_features", "prepare", "restore_state", "start"]
+    );
+    assert_eq!(dst.state.lock().unwrap().features, 0b111);
+    assert_eq!(dst.read(0x060), 0x3);
+    assert_eq!(dst.read(0x0fc), 1);
+    assert_eq!(
+        dst.read(0x070) as u8,
+        ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK
+    );
+
+    // QueueNotify kicks the restored worker.
+    dst.write(0x050, 0);
+    assert_eq!(*dst.worker.kicks.lock().unwrap(), [0]);
+
+    // Config space reads work.
+    let mut cfg = [0u8; 4];
+    dst.transport.read(0x100, &mut cfg);
+    assert_eq!(cfg, [0, 1, 2, 3]);
+
+    // Queue writes are ignored while active (not in reset); queue_sel stays 0.
+    dst.write(0x030, 1);
+    dst.write(0x044, 0);
+    assert_eq!(dst.read(0x044), 1);
+
+    assert_eq!(dst.transport.save_state().unwrap(), saved);
+}
+
+#[test]
+fn unsupported_and_needs_reset_states_are_rejected() {
+    // SnapshotSupport::Unsupported rejects save & restore in both inactive and active states.
+    let unsupported_inactive = make(DeviceSpec {
+        snapshot: SnapshotSupport::Unsupported,
+        ..spec(0b111)
+    });
+    assert_eq!(
+        unsupported_inactive.transport.save_state().err(),
+        Some(SnapshotError::Unsupported)
+    );
+
+    let mut unsupported_active = make(DeviceSpec {
+        snapshot: SnapshotSupport::Unsupported,
+        ..spec(0b111)
+    });
+    unsupported_active.negotiate();
+    unsupported_active.activate();
+    assert_eq!(
+        unsupported_active.transport.save_state().err(),
+        Some(SnapshotError::Unsupported)
+    );
+
+    let mut unsupported_restore = make(DeviceSpec {
+        snapshot: SnapshotSupport::Unsupported,
+        ..spec(0b111)
+    });
+    assert_eq!(
+        unsupported_restore
+            .transport
+            .restore_state(active_state_with_features(0b111))
+            .err(),
+        Some(SnapshotError::Unsupported)
+    );
+
+    // Active transport with NEEDS_RESET is rejected by save_state.
+    let mut active_needs_reset = make(spec(0b111));
+    active_needs_reset.negotiate();
+    active_needs_reset.activate();
+    active_needs_reset.interrupt.set_needs_reset();
+    assert!(matches!(
+        active_needs_reset.transport.save_state(),
+        Err(SnapshotError::InvalidState(_))
+    ));
+}
+
+#[test]
+fn restore_state_rejects_invalid_states_without_side_effects() {
+    let valid_active = active_state_with_features(0b111);
+
+    // Non-cold transport rejected.
+    let mut non_cold = make(spec(0b111));
+    non_cold.set_status(ACKNOWLEDGE);
+    assert!(matches!(
+        non_cold.transport.restore_state(valid_active.clone()),
+        Err(SnapshotError::InvalidState(
+            "transport is not in reset state"
+        ))
+    ));
+    assert_eq!(non_cold.status(), ACKNOWLEDGE);
+
+    // Device ID mismatch.
+    let mut bad_id = valid_active.clone();
+    bad_id.device_id = 99;
+    let mut dst = make(spec(0b111));
+    assert!(matches!(
+        dst.transport.restore_state(bad_id),
+        Err(SnapshotError::InvalidState("device ID mismatch"))
+    ));
+    assert_eq!(dst.status(), 0);
+
+    // Unsupported features.
+    let mut bad_features = valid_active.clone();
+    bad_features.driver_features |= 1 << 20;
+    assert!(matches!(
+        dst.transport.restore_state(bad_features),
+        Err(SnapshotError::InvalidState("unsupported driver features"))
+    ));
+
+    // Missing VIRTIO_F_VERSION_1.
+    let mut no_v1 = valid_active.clone();
+    no_v1.driver_features &= !VERSION_1;
+    assert!(matches!(
+        dst.transport.restore_state(no_v1),
+        Err(SnapshotError::InvalidState("missing VIRTIO_F_VERSION_1"))
+    ));
+
+    // Invalid interrupt status bits & device status bits.
+    let mut bad_irq = valid_active.clone();
+    bad_irq.interrupt.status = 0x4;
+    assert!(matches!(
+        dst.transport.restore_state(bad_irq),
+        Err(SnapshotError::InvalidState("invalid interrupt status bits"))
+    ));
+
+    let mut bad_dev_status = valid_active.clone();
+    bad_dev_status.interrupt.device_status |= 0x20;
+    assert!(matches!(
+        dst.transport.restore_state(bad_dev_status),
+        Err(SnapshotError::InvalidState("invalid device status bits"))
+    ));
+
+    // Queue count mismatch, invalid ready, invalid size, avail == 0, out-of-bounds memory.
+    let mut bad_q_count = valid_active.clone();
+    bad_q_count.queues.pop();
+    assert!(matches!(
+        dst.transport.restore_state(bad_q_count),
+        Err(SnapshotError::InvalidState("queue count mismatch"))
+    ));
+
+    let mut bad_q_ready = valid_active.clone();
+    bad_q_ready.queues[0].ready = 2;
+    assert!(matches!(
+        dst.transport.restore_state(bad_q_ready),
+        Err(SnapshotError::InvalidState("invalid queue ready value"))
+    ));
+
+    let mut bad_q_size = valid_active.clone();
+    bad_q_size.queues[0].size = 6; // not a power of two
+    assert!(matches!(
+        dst.transport.restore_state(bad_q_size),
+        Err(SnapshotError::InvalidState("virtio queue size"))
+    ));
+
+    let mut zero_q_size = valid_active.clone();
+    zero_q_size.queues[0].size = 0;
+    assert!(matches!(
+        dst.transport.restore_state(zero_q_size),
+        Err(SnapshotError::InvalidState("virtio queue size"))
+    ));
+
+    let mut oversized_q_size = valid_active.clone();
+    oversized_q_size.queues[0].size = 16; // exceeds max_size 8
+    assert!(matches!(
+        dst.transport.restore_state(oversized_q_size),
+        Err(SnapshotError::InvalidState("virtio queue size"))
+    ));
+
+    let mut bad_q_avail = valid_active.clone();
+    bad_q_avail.queues[0].avail = 0;
+    assert!(matches!(
+        dst.transport.restore_state(bad_q_avail),
+        Err(SnapshotError::InvalidState(
+            "virtio queue avail_ring is zero"
+        ))
+    ));
+
+    let mut bad_q_mem = valid_active.clone();
+    bad_q_mem.queues[0].used = 0x2_0000; // beyond 0x10000 guest RAM
+    assert_eq!(
+        dst.transport.restore_state(bad_q_mem).err(),
+        Some(SnapshotError::Memory)
+    );
+
+    // Invalid pending_kicks: out-of-range queue index or inactive transport.
+    let mut oob_kicks = valid_active.clone();
+    oob_kicks.pending_kicks = 1 << 2;
+    assert!(matches!(
+        dst.transport.restore_state(oob_kicks),
+        Err(SnapshotError::InvalidState("invalid pending queue kicks"))
+    ));
+
+    let mut inactive_kicks = valid_active.clone();
+    inactive_kicks.active = false;
+    inactive_kicks.device = None;
+    inactive_kicks.interrupt.device_status = ACKNOWLEDGE | DRIVER | FEATURES_OK;
+    inactive_kicks.pending_kicks = 1;
+    assert!(matches!(
+        dst.transport.restore_state(inactive_kicks),
+        Err(SnapshotError::InvalidState("invalid pending queue kicks"))
+    ));
+
+    // FEATURES_OK status bit without features_ok flag (and without FAILED/NEEDS_RESET).
+    let mut bad_features_ok_status = valid_active.clone();
+    bad_features_ok_status.active = false;
+    bad_features_ok_status.device = None;
+    bad_features_ok_status.features_ok = false;
+    bad_features_ok_status.interrupt.device_status = ACKNOWLEDGE | DRIVER | FEATURES_OK;
+    assert!(matches!(
+        dst.transport.restore_state(bad_features_ok_status),
+        Err(SnapshotError::InvalidState(
+            "FEATURES_OK status bit requires features_ok"
+        ))
+    ));
+
+    // active vs device: Option mismatch and inactive with DRIVER_OK.
+    let mut active_no_dev = valid_active.clone();
+    active_no_dev.device = None;
+    assert!(matches!(
+        dst.transport.restore_state(active_no_dev),
+        Err(SnapshotError::InvalidState(_))
+    ));
+
+    let mut inactive_with_dev = valid_active.clone();
+    inactive_with_dev.active = false;
+    assert!(matches!(
+        dst.transport.restore_state(inactive_with_dev),
+        Err(SnapshotError::InvalidState(_))
+    ));
+
+    let mut inactive_driver_ok = valid_active;
+    inactive_driver_ok.active = false;
+    inactive_driver_ok.device = None;
+    assert!(matches!(
+        dst.transport.restore_state(inactive_driver_ok),
+        Err(SnapshotError::InvalidState(_))
+    ));
+    assert_eq!(dst.status(), 0);
+}
+
+#[test]
+fn active_restore_rolls_back_on_prepare_device_and_start_failures() {
+    let saved = active_state_with_features(0b111);
+
+    // 1. worker.prepare() fails.
+    {
+        let mut dst = make(spec(0b111));
+        *dst.worker.prepare_error.lock().unwrap() = Some(DeviceError::Fatal("prepare boom"));
+        assert_eq!(
+            dst.transport.restore_state(saved.clone()).err(),
+            Some(SnapshotError::Device(DeviceError::Fatal("prepare boom")))
+        );
+        assert_eq!(*dst.log.lock().unwrap(), ["prepare", "reset"]);
+        assert_eq!(dst.interrupt.save_state(), MmioInterruptState::default());
+        assert_eq!(dst.status(), 0);
+        assert!(!dst.transport.save_state().unwrap().active);
+        assert!(!dst.transport.save_state().unwrap().features_ok);
+    }
+
+    // 2. device.restore_state() fails.
+    {
+        let mut dst = make(spec(0b111));
+        dst.state.lock().unwrap().restore_error = Some(DeviceError::NeedsReset("bad payload"));
+        assert_eq!(
+            dst.transport.restore_state(saved.clone()).err(),
+            Some(SnapshotError::Device(DeviceError::NeedsReset(
+                "bad payload"
+            )))
+        );
+        assert_eq!(
+            *dst.log.lock().unwrap(),
+            ["prepare", "restore_state", "cancel", "reset"]
+        );
+        assert_eq!(dst.interrupt.save_state(), MmioInterruptState::default());
+        assert_eq!(dst.status(), 0);
+        assert!(!dst.transport.save_state().unwrap().active);
+        assert!(!dst.transport.save_state().unwrap().features_ok);
+    }
+
+    // 3. worker.start() fails.
+    {
+        let mut dst = make(spec(0b111));
+        *dst.worker.start_error.lock().unwrap() = Some(DeviceError::Fatal("start boom"));
+        assert_eq!(
+            dst.transport.restore_state(saved).err(),
+            Some(SnapshotError::Device(DeviceError::Fatal("start boom")))
+        );
+        assert_eq!(
+            *dst.log.lock().unwrap(),
+            ["prepare", "restore_state", "start", "cancel", "reset"]
+        );
+        assert_eq!(dst.interrupt.save_state(), MmioInterruptState::default());
+        assert_eq!(dst.status(), 0);
+        assert!(!dst.transport.save_state().unwrap().active);
+        assert!(!dst.transport.save_state().unwrap().features_ok);
+    }
+}
+
+struct E2ePipeSource {
+    receiver: Arc<pipe::Receiver>,
+}
+
+impl EventSource for E2ePipeSource {
+    fn as_source(&mut self) -> &mut dyn Source {
+        self
+    }
+}
+
+impl Source for E2ePipeSource {
+    fn register(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        interests: Interest,
+    ) -> io::Result<()> {
+        SourceFd(&self.receiver.as_raw_fd()).register(registry, token, interests)
+    }
+
+    fn reregister(
+        &mut self,
+        registry: &Registry,
+        token: Token,
+        interests: Interest,
+    ) -> io::Result<()> {
+        SourceFd(&self.receiver.as_raw_fd()).reregister(registry, token, interests)
+    }
+
+    fn deregister(&mut self, registry: &Registry) -> io::Result<()> {
+        SourceFd(&self.receiver.as_raw_fd()).deregister(registry)
+    }
+}
+
+#[derive(Default)]
+struct E2eGate {
+    state: Mutex<(usize, bool)>,
+    changed: Condvar,
+}
+
+impl E2eGate {
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        self.changed.notify_all();
+        let (_state, wait) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(5), |s| !s.1)
+            .unwrap();
+        assert!(!wait.timed_out(), "e2e gate never opened");
+    }
+
+    fn wait_entered(&self, count: usize) {
+        let state = self.state.lock().unwrap();
+        let (_state, wait) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(5), |s| s.0 < count)
+            .unwrap();
+        assert!(!wait.timed_out(), "worker never reached e2e gate");
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
+}
+
+struct E2ePipeDevice {
+    spec: DeviceSpec,
+    queues: Option<VirtQueues>,
+    interrupt: Option<Arc<dyn VirtioInterrupt>>,
+    events: Option<Arc<dyn EventRegistrar>>,
+    pipe_rx: Arc<pipe::Receiver>,
+    pipe_events: Arc<AtomicUsize>,
+    after_drain_gate: Option<Arc<E2eGate>>,
+}
+
+impl E2ePipeDevice {
+    fn new(
+        pipe_rx: Arc<pipe::Receiver>,
+        pipe_events: Arc<AtomicUsize>,
+        after_drain_gate: Option<Arc<E2eGate>>,
+    ) -> Self {
+        Self {
+            spec: DeviceSpec {
+                device_id: 1,
+                name: "pipe-e2e",
+                features: 0,
+                config_len: 4,
+                queue_max: &[8],
+                snapshot: SnapshotSupport::Stopped,
+            },
+            queues: None,
+            interrupt: None,
+            events: None,
+            pipe_rx,
+            pipe_events,
+            after_drain_gate,
+        }
+    }
+
+    fn drain_pipe(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            match (&*self.pipe_rx).read(&mut buf) {
+                Ok(0) => return,
+                Ok(_) => {
+                    self.pipe_events.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                Err(error) => panic!("pipe read failed: {error}"),
+            }
+        }
+    }
+
+    fn drain_queue(&mut self) -> Result<(), DeviceError> {
+        let Some(queues) = self.queues.as_mut() else {
+            return Ok(());
+        };
+        let raise = queues.drain(0, |mut chain| {
+            let len = chain.next().map_or(0, |desc| desc.len());
+            Ok(Completion::Used(len))
+        })?;
+        if raise && let Some(interrupt) = &self.interrupt {
+            interrupt.raise();
+        }
+        Ok(())
+    }
+}
+
+impl VirtioDevice for E2ePipeDevice {
+    fn spec(&self) -> &DeviceSpec {
+        &self.spec
+    }
+
+    fn set_features(&mut self, negotiated: u64) -> Result<(), FeatureError> {
+        if negotiated != 0 {
+            return Err(FeatureError {
+                unsupported: negotiated,
+            });
+        }
+        Ok(())
+    }
+
+    fn read_config(&mut self, _offset: u64, data: &mut [u8]) -> Result<(), DeviceError> {
+        data.fill(0);
+        Ok(())
+    }
+
+    fn write_config(&mut self, _offset: u64, _data: &[u8]) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    fn activate(&mut self, ctx: ActivationContext) -> Result<(), DeviceError> {
+        ctx.events
+            .register(Box::new(E2ePipeSource {
+                receiver: Arc::clone(&self.pipe_rx),
+            }))
+            .map_err(|_| DeviceError::Fatal("register pipe"))?;
+        self.queues = Some(ctx.queues);
+        self.interrupt = Some(ctx.interrupt);
+        self.events = Some(ctx.events);
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), DeviceError> {
+        self.queues = None;
+        self.interrupt = None;
+        self.events = None;
+        Ok(())
+    }
+
+    fn on_event(&mut self, event: DeviceEvent) -> Result<(), DeviceError> {
+        match event {
+            DeviceEvent::QueueKick(0) => {
+                self.drain_queue()?;
+                if let Some(gate) = self.after_drain_gate.take() {
+                    gate.pass();
+                }
+                Ok(())
+            }
+            DeviceEvent::QueueKick(_) => Ok(()),
+            DeviceEvent::BackendReady(_) => {
+                self.drain_pipe();
+                Ok(())
+            }
+        }
+    }
+
+    fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
+        let queues = self
+            .queues
+            .as_ref()
+            .ok_or(SnapshotError::InvalidState("device not active"))?
+            .save()?;
+        let snapshots: Vec<QueueSnapshot> = queues.into_iter().map(Into::into).collect();
+        let payload = postcard::to_allocvec(&snapshots)
+            .map_err(|_| SnapshotError::InvalidState("encode queue snapshots"))?;
+        Ok(DeviceSnapshot {
+            format: 1,
+            version: 1,
+            payload,
+        })
+    }
+
+    fn restore_state(
+        &mut self,
+        snapshot: DeviceSnapshot,
+        ctx: RestoreContext,
+    ) -> Result<(), DeviceError> {
+        let snapshots: Vec<QueueSnapshot> = postcard::from_bytes(&snapshot.payload)
+            .map_err(|_| DeviceError::NeedsReset("decode queue snapshots"))?;
+        let states: Vec<QueueState> = snapshots.into_iter().map(Into::into).collect();
+        let queues = VirtQueues::restore(
+            &states,
+            self.spec.queue_max,
+            ctx.event_idx,
+            ctx.indirect,
+            ctx.memory.clone(),
+        )
+        .map_err(|_| DeviceError::NeedsReset("restore queues"))?;
+        ctx.events
+            .register(Box::new(E2ePipeSource {
+                receiver: Arc::clone(&self.pipe_rx),
+            }))
+            .map_err(|_| DeviceError::Fatal("register pipe on restore"))?;
+        self.queues = Some(queues);
+        self.interrupt = Some(ctx.interrupt);
+        self.events = Some(ctx.events);
+        Ok(())
+    }
+}
+
+fn wait_until(predicate: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !predicate() {
+        assert!(Instant::now() < deadline, "timed out waiting for worker");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn e2e_pause_save_restore_resume_preserves_queue_and_pipe_continuity() {
+    const DESC: u64 = 0x1000;
+    const AVAIL: u64 = 0x2000;
+    const USED: u64 = 0x3000;
+    const DATA: u64 = 0x4000;
+
+    let memory = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap());
+
+    let events1 = EventLoop::new().unwrap();
+    let workers1 = Arc::new(VirtioWorkers::new(events1.sender()).unwrap());
+    let vm1 = Arc::new(MockVm::new());
+    let irq1 = Arc::new(MmioInterrupt::new(IrqLine::new(vm1, LINE)));
+    let (pipe_tx1, pipe_rx1) = pipe::new().unwrap();
+    let pipe_events1 = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(E2eGate::default());
+    let dev1 = Arc::new(Mutex::new(E2ePipeDevice::new(
+        Arc::new(pipe_rx1),
+        Arc::clone(&pipe_events1),
+        Some(Arc::clone(&gate)),
+    )));
+    let worker1 = workers1.add(
+        Arc::clone(&dev1) as Arc<Mutex<dyn VirtioDevice>>,
+        Arc::clone(&irq1) as Arc<dyn VirtioInterrupt>,
+    );
+    let mut transport1 = MmioTransport::new(
+        Arc::clone(&dev1) as Arc<Mutex<dyn VirtioDevice>>,
+        irq1,
+        MmioResources {
+            memory: Arc::clone(&memory).into(),
+            sender: events1.sender(),
+            worker: worker1,
+        },
+    )
+    .unwrap();
+
+    // Negotiate VERSION_1 and activate queue 0.
+    let set_status = |t: &mut MmioTransport, bits: u8| {
+        t.write(0x070, &u32::from(bits).to_le_bytes());
+    };
+    set_status(&mut transport1, ACKNOWLEDGE);
+    set_status(&mut transport1, ACKNOWLEDGE | DRIVER);
+    transport1.write(0x024, &1u32.to_le_bytes());
+    transport1.write(0x020, &1u32.to_le_bytes());
+    set_status(&mut transport1, ACKNOWLEDGE | DRIVER | FEATURES_OK);
+    transport1.write(0x030, &0u32.to_le_bytes());
+    transport1.write(0x038, &8u32.to_le_bytes());
+    transport1.write(0x080, &(DESC as u32).to_le_bytes());
+    transport1.write(0x084, &((DESC >> 32) as u32).to_le_bytes());
+    transport1.write(0x090, &(AVAIL as u32).to_le_bytes());
+    transport1.write(0x094, &((AVAIL >> 32) as u32).to_le_bytes());
+    transport1.write(0x0a0, &(USED as u32).to_le_bytes());
+    transport1.write(0x0a4, &((USED >> 32) as u32).to_le_bytes());
+    transport1.write(0x044, &1u32.to_le_bytes());
+    set_status(
+        &mut transport1,
+        ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK,
+    );
+
+    // Submit chain #0 (desc 0, len 12) and kick queue 0; worker drains chain #0 then pauses at gate.
+    memory
+        .write_obj(Descriptor::new(DATA, 12, 0, 0), GuestAddress(DESC))
+        .unwrap();
+    memory.write_obj(0u16, GuestAddress(AVAIL + 4)).unwrap();
+    memory.write_obj(1u16, GuestAddress(AVAIL + 2)).unwrap();
+    transport1.write(0x050, &0u32.to_le_bytes());
+    gate.wait_entered(1);
+    assert_eq!(memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(), 1);
+    assert_eq!(memory.read_obj::<u32>(GuestAddress(USED + 4)).unwrap(), 0);
+    assert_eq!(memory.read_obj::<u32>(GuestAddress(USED + 8)).unwrap(), 12);
+
+    // Submit chain #1 (desc 1, len 24) and issue QueueNotify while in-flight, then pause so the
+    // kick remains unconsumed in pending_kicks across save/restore.
+    memory
+        .write_obj(
+            Descriptor::new(DATA + 64, 24, 0, 0),
+            GuestAddress(DESC + 16),
+        )
+        .unwrap();
+    memory.write_obj(1u16, GuestAddress(AVAIL + 6)).unwrap();
+    memory.write_obj(2u16, GuestAddress(AVAIL + 2)).unwrap();
+    transport1.write(0x050, &0u32.to_le_bytes());
+    drop(pipe_tx1);
+
+    let pause_workers = Arc::clone(&workers1);
+    let pause_handle = std::thread::spawn(move || pause_workers.pause());
+    std::thread::sleep(Duration::from_millis(50));
+    gate.open();
+    pause_handle.join().unwrap().unwrap();
+    assert_eq!(memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(), 1);
+
+    // Save and roundtrip through postcard; pending_kicks preserves the unconsumed queue 0 kick.
+    let saved = postcard_roundtrip(&transport1.save_state().unwrap());
+    assert_eq!(saved.pending_kicks, 1);
+
+    // Build a fresh cold transport + paused SharedRuntime sharing the same guest memory.
+    let events2 = EventLoop::new().unwrap();
+    let workers2 = VirtioWorkers::new(events2.sender()).unwrap();
+    let vm2 = Arc::new(MockVm::new());
+    let irq2 = Arc::new(MmioInterrupt::new(IrqLine::new(vm2.clone(), LINE)));
+    let (pipe_tx2, pipe_rx2) = pipe::new().unwrap();
+    let pipe_events2 = Arc::new(AtomicUsize::new(0));
+    let dev2 = Arc::new(Mutex::new(E2ePipeDevice::new(
+        Arc::new(pipe_rx2),
+        Arc::clone(&pipe_events2),
+        None,
+    )));
+    let worker2 = workers2.add(
+        Arc::clone(&dev2) as Arc<Mutex<dyn VirtioDevice>>,
+        Arc::clone(&irq2) as Arc<dyn VirtioInterrupt>,
+    );
+    let mut transport2 = MmioTransport::new(
+        Arc::clone(&dev2) as Arc<Mutex<dyn VirtioDevice>>,
+        irq2,
+        MmioResources {
+            memory: Arc::clone(&memory).into(),
+            sender: events2.sender(),
+            worker: worker2,
+        },
+    )
+    .unwrap();
+
+    workers2.pause().unwrap();
+    transport2.restore_state(saved).unwrap();
+    assert!(vm2.calls().is_empty());
+    workers2.resume().unwrap();
+
+    // Without issuing any new QueueNotify or pipe write, chain #1 completes solely from pending_kicks.
+    wait_until(|| memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap() == 2);
+    assert_eq!(memory.read_obj::<u32>(GuestAddress(USED + 12)).unwrap(), 1);
+    assert_eq!(memory.read_obj::<u32>(GuestAddress(USED + 16)).unwrap(), 24);
+    assert_eq!(pipe_events2.load(Ordering::SeqCst), 0);
+
+    // Separately verify backend pipe readiness and a fresh post-restore kick both work.
+    (&pipe_tx2).write_all(b"go").unwrap();
+    wait_until(|| pipe_events2.load(Ordering::SeqCst) >= 1);
+
+    memory
+        .write_obj(
+            Descriptor::new(DATA + 128, 36, 0, 0),
+            GuestAddress(DESC + 32),
+        )
+        .unwrap();
+    memory.write_obj(2u16, GuestAddress(AVAIL + 8)).unwrap();
+    memory.write_obj(3u16, GuestAddress(AVAIL + 2)).unwrap();
+    transport2.write(0x050, &0u32.to_le_bytes());
+    wait_until(|| memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap() == 3);
+    assert_eq!(memory.read_obj::<u32>(GuestAddress(USED + 20)).unwrap(), 2);
+    assert_eq!(memory.read_obj::<u32>(GuestAddress(USED + 24)).unwrap(), 36);
+
+    // Verify next_avail / next_used continuity via saved queue state.
+    workers2.pause().unwrap();
+    let state_after = dev2
+        .lock()
+        .unwrap()
+        .queues
+        .as_ref()
+        .unwrap()
+        .state(0)
+        .unwrap();
+    assert_eq!(state_after.next_avail, 3);
+    assert_eq!(state_after.next_used, 3);
+
+    workers1.shutdown().unwrap();
+    workers2.shutdown().unwrap();
+}
+
+#[test]
+fn unready_queue_pending_kick_roundtrips_across_pause_save_restore_resume() {
+    struct MultiQueueDevice {
+        spec: DeviceSpec,
+        gate: Option<Arc<E2eGate>>,
+        kicks_seen: Arc<Mutex<Vec<u16>>>,
+    }
+
+    impl VirtioDevice for MultiQueueDevice {
+        fn spec(&self) -> &DeviceSpec {
+            &self.spec
+        }
+
+        fn set_features(&mut self, negotiated: u64) -> Result<(), FeatureError> {
+            if negotiated != 0 {
+                return Err(FeatureError {
+                    unsupported: negotiated,
+                });
+            }
+            Ok(())
+        }
+
+        fn read_config(&mut self, _offset: u64, data: &mut [u8]) -> Result<(), DeviceError> {
+            data.fill(0);
+            Ok(())
+        }
+
+        fn write_config(&mut self, _offset: u64, _data: &[u8]) -> Result<(), DeviceError> {
+            Ok(())
+        }
+
+        fn activate(&mut self, _ctx: ActivationContext) -> Result<(), DeviceError> {
+            Ok(())
+        }
+
+        fn reset(&mut self) -> Result<(), DeviceError> {
+            Ok(())
+        }
+
+        fn on_event(&mut self, event: DeviceEvent) -> Result<(), DeviceError> {
+            if let DeviceEvent::QueueKick(index) = event {
+                self.kicks_seen.lock().unwrap().push(index);
+                if index == 0
+                    && let Some(gate) = self.gate.take()
+                {
+                    gate.pass();
+                }
+            }
+            Ok(())
+        }
+
+        fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
+            Ok(DeviceSnapshot {
+                format: 1,
+                version: 1,
+                payload: Vec::new(),
+            })
+        }
+
+        fn restore_state(
+            &mut self,
+            _snapshot: DeviceSnapshot,
+            _ctx: RestoreContext,
+        ) -> Result<(), DeviceError> {
+            Ok(())
+        }
+    }
+
+    let memory = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap());
+    let dev_spec = DeviceSpec {
+        device_id: 1,
+        name: "multi-q",
+        features: 0,
+        config_len: 4,
+        queue_max: QUEUES,
+        snapshot: SnapshotSupport::Stopped,
+    };
+
+    let events1 = EventLoop::new().unwrap();
+    let workers1 = Arc::new(VirtioWorkers::new(events1.sender()).unwrap());
+    let irq1 = Arc::new(MmioInterrupt::new(IrqLine::new(
+        Arc::new(MockVm::new()),
+        LINE,
+    )));
+    let gate = Arc::new(E2eGate::default());
+    let seen1 = Arc::new(Mutex::new(Vec::new()));
+    let dev1: Arc<Mutex<dyn VirtioDevice>> = Arc::new(Mutex::new(MultiQueueDevice {
+        spec: dev_spec,
+        gate: Some(Arc::clone(&gate)),
+        kicks_seen: Arc::clone(&seen1),
+    }));
+    let worker1 = workers1.add(
+        Arc::clone(&dev1),
+        Arc::clone(&irq1) as Arc<dyn VirtioInterrupt>,
+    );
+    let mut transport1 = MmioTransport::new(
+        dev1,
+        irq1,
+        MmioResources {
+            memory: Arc::clone(&memory).into(),
+            sender: events1.sender(),
+            worker: worker1,
+        },
+    )
+    .unwrap();
+
+    // Negotiate VERSION_1, configure queue 0 ready=1 and queue 1 ready=0, then activate.
+    let set_status = |t: &mut MmioTransport, bits: u8| {
+        t.write(0x070, &u32::from(bits).to_le_bytes());
+    };
+    set_status(&mut transport1, ACKNOWLEDGE);
+    set_status(&mut transport1, ACKNOWLEDGE | DRIVER);
+    transport1.write(0x024, &1u32.to_le_bytes());
+    transport1.write(0x020, &1u32.to_le_bytes());
+    set_status(&mut transport1, ACKNOWLEDGE | DRIVER | FEATURES_OK);
+    // Queue 1: ready = 0
+    transport1.write(0x030, &1u32.to_le_bytes());
+    transport1.write(0x038, &4u32.to_le_bytes());
+    transport1.write(0x080, &0x2000u32.to_le_bytes());
+    transport1.write(0x090, &0x8100u32.to_le_bytes());
+    transport1.write(0x0a0, &0x9100u32.to_le_bytes());
+    transport1.write(0x044, &0u32.to_le_bytes());
+    // Queue 0: ready = 1
+    transport1.write(0x030, &0u32.to_le_bytes());
+    transport1.write(0x038, &8u32.to_le_bytes());
+    transport1.write(0x080, &0x1000u32.to_le_bytes());
+    transport1.write(0x090, &0x8000u32.to_le_bytes());
+    transport1.write(0x0a0, &0x9000u32.to_le_bytes());
+    transport1.write(0x044, &1u32.to_le_bytes());
+    set_status(
+        &mut transport1,
+        ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK,
+    );
+
+    // Hold worker in-flight on queue 0 kick, notify unready queue 1, then pause.
+    transport1.write(0x050, &0u32.to_le_bytes());
+    gate.wait_entered(1);
+    transport1.write(0x050, &1u32.to_le_bytes());
+
+    let pause_workers = Arc::clone(&workers1);
+    let pause_handle = std::thread::spawn(move || pause_workers.pause());
+    std::thread::sleep(Duration::from_millis(50));
+    gate.open();
+    pause_handle.join().unwrap().unwrap();
+    assert_eq!(*seen1.lock().unwrap(), [0]);
+
+    let saved = postcard_roundtrip(&transport1.save_state().unwrap());
+    assert_eq!(saved.queues[0].ready, 1);
+    assert_eq!(saved.queues[1].ready, 0);
+    assert_eq!(saved.pending_kicks, 1 << 1);
+
+    // Cold restore into paused runtime and resume: unready queue 1 kick is accepted and replayed.
+    let events2 = EventLoop::new().unwrap();
+    let workers2 = VirtioWorkers::new(events2.sender()).unwrap();
+    let irq2 = Arc::new(MmioInterrupt::new(IrqLine::new(
+        Arc::new(MockVm::new()),
+        LINE,
+    )));
+    let seen2 = Arc::new(Mutex::new(Vec::new()));
+    let dev2: Arc<Mutex<dyn VirtioDevice>> = Arc::new(Mutex::new(MultiQueueDevice {
+        spec: dev_spec,
+        gate: None,
+        kicks_seen: Arc::clone(&seen2),
+    }));
+    let worker2 = workers2.add(
+        Arc::clone(&dev2),
+        Arc::clone(&irq2) as Arc<dyn VirtioInterrupt>,
+    );
+    let mut transport2 = MmioTransport::new(
+        dev2,
+        irq2,
+        MmioResources {
+            memory: Arc::clone(&memory).into(),
+            sender: events2.sender(),
+            worker: worker2,
+        },
+    )
+    .unwrap();
+
+    workers2.pause().unwrap();
+    transport2.restore_state(saved).unwrap();
+    workers2.resume().unwrap();
+
+    wait_until(|| seen2.lock().unwrap().as_slice() == [1]);
+    workers1.shutdown().unwrap();
+    workers2.shutdown().unwrap();
 }
