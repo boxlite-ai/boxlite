@@ -41,22 +41,28 @@ Each assignment has a 40-minute create/update timeout, covering convergence and 
 the initial migration from a whole-fleet assignment. This is an upper bound, not an added wait:
 completed operations proceed immediately. Deletion keeps the provider's default timeout.
 
-Each assignment carries binary, unit-environment and NFS client package policies. An update converges
-the API address, volume backend, registry proxy host and `nfs-common`; the package policy also covers
-existing hosts whose startup script predates Filestore, without requiring SSH or a boot-script rerun.
-`runner:update` preserves existing package policies but cannot add one to an older assignment; run
-mdeploy first to add `runner-nfs-client`. New hosts install the same package from their boot script. Existing hosts retain their disks, image
-caches and local box state; machine-type and boot-image/startup changes do not resize or replace them.
-New hosts use the current [runner sizing settings](../configuration.md#runner-sizing).
+Each assignment carries a binary policy and an NFS client package policy. The binary policy first
+converges the unit environment, including the Cloud network scope, then updates the binary.
 
-`runner:update` checks host stage labels and both assignments' exact stage-and-runner selectors before
-writing, refusing legacy or mismatched scopes, then updates them in the same order. It waits
-for each rollout and verifies that every policy on each targeted host reports compliant with the updated
-revision. A failed update, missing report or stale revision stops progression. The first runner must be
-running, and runner labels must be unique after normalization. The command refuses `--host`;
-the next mdeploy reasserts the checkout's policy target. Both paths verify binary checksums and readiness.
-Already-converged hosts need no restart. Release downgrades require the explicit `--allow-downgrade` update command.
-IAP/OS Login remains available for authorized administration, but normal updates do not require per-user SSH.
+The package policy installs `nfs-common` on existing hosts, including those whose startup script predates Filestore.
+`runner:update` preserves that policy on existing assignments. Run `mdeploy` to add it to a legacy assignment.
+
+New hosts get `nfs-common` from the boot script and use the current [Runner sizing settings](../configuration.md#runner-sizing).
+Existing hosts retain their disks, image caches and local Box state. Machine type, boot image and startup script changes apply at creation.
+
+`runner:update` checks stage labels, exact selectors and the ordered scope resource before writing.
+Run `mdeploy` first to migrate a legacy assignment.
+
+`runner:update` waits for each rollout and checks that every targeted policy reports compliance with the updated revision.
+A failed update, missing report or stale revision stops progression.
+
+The first Runner must be running, and Runner labels must be unique after normalization. `runner:update` operates on the full fleet.
+The next `mdeploy` reasserts the checkout's policy target.
+
+Both paths verify binary checksums and readiness. Already-converged hosts need no restart.
+The update command requires `--allow-downgrade` for release downgrades.
+
+Normal updates run through OS Config. IAP and OS Login remain available for authorized administration.
 
 For an existing deployment, run mdeploy once to narrow the original assignment to the first runner and
 create the fleet assignment. `runner:update` refuses the old whole-fleet layout before changing either
@@ -82,10 +88,62 @@ The attachment is fixed at creation too: a host that existed before its disk doe
 and that disk stays unattached, and billed, until the host is destroyed and recreated; a `--replace`
 would carry the ignored attachment over.
 
+## Cloud network scope
+
+The GCP stack derives guest egress protection from deployed resources. It uses
+the Runner, Cloud Run egress and managed proxy subnets, plus the GKE secondary
+ranges and the allocated private service range.
+
+Boot and the in-place OS policy write the stage and scope to the Runner
+environment. The Runner sends the scope to gvproxy at launch and verifies
+detached backends before reporting readiness.
+
+```mermaid
+flowchart LR
+  network["GCP network resources"] --> deploy["Runner boot or OS Config"]
+  deploy --> env["Runner environment"]
+  env --> runtime["Runner Runtime"]
+  runtime --> gvproxy["gvproxy in the shim"]
+  gvproxy --> filter["TCP, UDP and DNS checks"]
+```
+
+Use the existing control-plane draining operation before changing a live pool's
+network scope. Confirm old forwarding has stopped on every affected host before
+changing its network reachability. After an interrupted rollout or rollback,
+keep placement paused until the hosts are serving the intended Runner build
+with its matching network scope.
+
+```mermaid
+sequenceDiagram
+  participant Operator
+  participant API as Control plane
+  participant Fleet as Affected Runners
+  participant Deploy as mdeploy
+  Operator->>API: Pause placement
+  Operator->>Fleet: Drain and check forwarding has stopped
+  alt Old forwarding stopped
+    Operator->>Deploy: Apply the matching scope and binary
+    Deploy->>Fleet: Write the scope before starting the candidate
+    Fleet->>Fleet: Verify scope and detached backends
+    alt Candidate verified
+      Operator->>API: Reopen placement
+    else Rollout interrupted or candidate unverified
+      Operator->>API: Keep placement paused
+    end
+  else Stop unconfirmed
+    Operator->>API: Keep placement paused
+  end
+```
+
+Check the candidate with a real Box on GCP. Verify permitted TCP, UDP and DNS
+traffic and confirm a protected destination receives no traffic even when the
+Box allow rule matches. The private gvproxy `GET /network/cloud-scope` endpoint
+reports the applied deployment scope for the specific Box.
+
 ## Verify and recover
 
-Inspect both assignments (only the first for a single-runner stage), including every binary and
-unit-environment policy after mdeploy:
+Inspect both assignments (only the first for a single-runner stage), including the binary policy and its
+unit-environment resource after mdeploy:
 
 ```bash
 gcloud compute os-config os-policy-assignment-reports list \
