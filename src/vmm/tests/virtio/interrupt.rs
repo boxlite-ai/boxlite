@@ -9,7 +9,10 @@ use std::sync::Arc;
 use crate::{
     irq::IrqLine,
     mock_vm::{Call, MockVm},
-    virtio::{NEEDS_RESET, VirtioInterrupt, interrupt::MmioInterrupt},
+    virtio::{
+        NEEDS_RESET, SnapshotError, VirtioInterrupt,
+        interrupt::{MmioInterrupt, MmioInterruptState},
+    },
 };
 
 fn set(line: u32, level: bool) -> Call {
@@ -135,4 +138,71 @@ fn a_failed_pulse_keeps_the_status_bit() {
         0x1,
         "the status outlives a failed line pulse"
     );
+}
+
+#[test]
+fn save_and_restore_roundtrip_through_postcard_without_pulsing() {
+    let vm = Arc::new(MockVm::new());
+    let interrupt = MmioInterrupt::new(IrqLine::new(vm.clone(), 5));
+    interrupt.set_device_status(0x8 | NEEDS_RESET);
+    interrupt.raise();
+    interrupt.raise_config();
+    interrupt.raise_config();
+
+    let saved = interrupt.save_state();
+    assert_eq!(
+        saved,
+        MmioInterruptState {
+            status: 0x3,
+            device_status: 0x8 | NEEDS_RESET,
+            config_generation: 2,
+        }
+    );
+
+    let encoded = postcard::to_allocvec(&saved).unwrap();
+    let decoded: MmioInterruptState = postcard::from_bytes(&encoded).unwrap();
+    assert_eq!(decoded, saved);
+
+    let restored_vm = Arc::new(MockVm::new());
+    let restored = MmioInterrupt::new(IrqLine::new(restored_vm.clone(), 5));
+    restored.restore_state(decoded).unwrap();
+
+    assert!(
+        restored_vm.calls().is_empty(),
+        "restore_state must not pulse the edge interrupt line"
+    );
+    assert_eq!(restored.interrupt_status(), 0x3);
+    assert_eq!(restored.device_status(), 0x8 | NEEDS_RESET);
+    assert_eq!(restored.config_generation(), 2);
+
+    restored.ack_interrupt(0x1);
+    assert_eq!(restored.interrupt_status(), 0x2);
+    assert_eq!(restored_vm.calls(), [set(5, true), set(5, false)]);
+
+    restored.ack_interrupt(0x2);
+    assert_eq!(restored.interrupt_status(), 0);
+    assert_eq!(restored_vm.calls().len(), 2);
+}
+
+#[test]
+fn restore_rejects_reserved_status_bits_without_modifying_state() {
+    let vm = Arc::new(MockVm::new());
+    let interrupt = MmioInterrupt::new(IrqLine::new(vm.clone(), 5));
+    interrupt.set_device_status(0x8);
+    interrupt.raise();
+    interrupt.raise_config();
+    let before = interrupt.save_state();
+
+    for bad_status in [0x4, 0xff] {
+        let bad = MmioInterruptState {
+            status: bad_status,
+            device_status: 0x1,
+            config_generation: 99,
+        };
+        assert_eq!(
+            interrupt.restore_state(bad),
+            Err(SnapshotError::InvalidState("invalid interrupt status bits"))
+        );
+        assert_eq!(interrupt.save_state(), before);
+    }
 }
