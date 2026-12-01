@@ -26,6 +26,8 @@ const FALLBACK_ALLOWLIST = ['docker.io', 'quay.io', 'gcr.io', 'public.ecr.aws']
 
 /** A registry ref is at most this long; anything beyond is a probe, not a name. */
 const MAX_REF_LENGTH = 512
+// The proxy includes the organization and upstream host in its OCI name.
+const MAX_PROXY_REPOSITORY_LENGTH = 255
 
 export const DIGEST_PATTERN = /^sha256:[a-f0-9]{64}$/
 export const TAG_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/
@@ -184,8 +186,14 @@ export function catalogNameOf(ref: string | undefined | null): string | undefine
  * `library/alpine:3.20` — come out as one path.
  */
 export function proxyRefOf(proxyHost: string, organizationId: string, parsed: ParsedImageRef): string {
+  const name = `${organizationId}/${parsed.host}/${parsed.repository}`
+  if (name.length > MAX_PROXY_REPOSITORY_LENGTH) {
+    throw new BadRequestError(
+      `Image repository through the registry proxy exceeds ${MAX_PROXY_REPOSITORY_LENGTH} characters`,
+    )
+  }
   const reference = parsed.digest ? `@${parsed.digest}` : parsed.tag ? `:${parsed.tag}` : ''
-  return `${proxyHost}/${organizationId}/${parsed.host}/${parsed.repository}${reference}`
+  return `${proxyHost}/${name}${reference}`
 }
 
 /**
@@ -273,9 +281,8 @@ function isInternalAddress(host: string): boolean {
 /**
  * The allowlist is the gate for a pull a runner makes directly: a host on it is
  * reachable, a host off it is not, whatever the host looks like. The one other
- * way in is a registered login, and that pull goes through the registry proxy
- * instead, for the hosts a login is accepted for — see
- * `ImageAdmissionService`.
+ * way in is a matching registered login, which routes the pull through the
+ * registry proxy. See `ImageAdmissionService`.
  *
  * Internal addresses are therefore not a second check — an earlier version
  * refused them separately, which changed nothing, because a host off the list

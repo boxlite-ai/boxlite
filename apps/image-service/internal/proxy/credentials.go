@@ -28,8 +28,7 @@ var (
 )
 
 // organizationID is the shape of an organization's id. A path naming anything
-// else names no organization, so it has no login to look up and is pulled
-// anonymously, as every pull was before logins existed.
+// else names no organization, so it can use only the anonymous host list.
 var organizationID = regexp.MustCompile(`^(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // registryLogin is what an organization registered for one upstream repository.
@@ -45,7 +44,8 @@ type registryLogin struct {
 // where its password is kept; Secret Manager holds the password, readable by
 // this process and not by the control plane. Positive metadata is read before
 // every pull so rotation stops old bearer reuse across proxy replicas. Passwords
-// are read only when a token must be exchanged; negative lookups keep their TTL.
+// are read only for token exchanges. Only the anonymous host list can use a
+// cached negative lookup.
 type credentialFinder struct {
 	api     *apiclient.APIClient
 	secrets secrets.Reader
@@ -62,8 +62,8 @@ type foundCredential struct {
 	secretVersion string
 }
 
-// newCredentialFinder returns nil when there is no secret store, and a nil
-// finder finds nothing: every pull is then anonymous, as before credentials.
+// newCredentialFinder returns nil when there is no secret store, leaving only
+// anonymous pulls to hosts on the anonymous list.
 func newCredentialFinder(api *apiclient.APIClient, reader secrets.Reader, ttl time.Duration) *credentialFinder {
 	if reader == nil {
 		return nil
@@ -86,12 +86,15 @@ func (f *credentialFinder) lookup(ctx context.Context, from caller, org, host, r
 	}
 	key := from.runnerID + "\x00" + org + "\x00" + host + "\x00" + repository
 	found, known := f.found.get(key)
-	if !known {
+	customRegistry := isCustomRegistry(ctx)
+	if !known || customRegistry {
 		var err error
 		if found, err = f.ask(ctx, from.apiKey, org, host, repository); err != nil {
 			return foundCredential{}, err
 		}
-		if found.none || found.forbidden {
+		// Custom upstreams need a current answer even after a miss, so a
+		// newly registered credential takes effect on the next request.
+		if !customRegistry && (found.none || found.forbidden) {
 			f.found.put(key, found, f.ttl)
 		}
 	}

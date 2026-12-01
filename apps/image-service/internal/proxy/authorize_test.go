@@ -8,8 +8,7 @@ import (
 	"testing"
 )
 
-// The upstream host arrives in the request path, so an allowlist is the only
-// thing between an authenticated caller and any host they care to name.
+// Anonymous forwarding is limited to the operator's published registry names.
 func TestUpstreamAllowlistPermitsOnlyWhatItWasGiven(t *testing.T) {
 	allowed := newUpstreamAllowlist([]string{"ghcr.io", " docker.io ", ""})
 

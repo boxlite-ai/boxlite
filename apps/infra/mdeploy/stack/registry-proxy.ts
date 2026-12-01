@@ -60,10 +60,7 @@ export const REGISTRY_PROXY_CONTROL_PLANE_VARIABLE = 'BOXLITE_API_URL'
 export const REGISTRY_PROXY_HEALTH_PATH = '/health'
 
 /**
- * The registries a login may be registered for, which are also the ones the
- * proxy pulls from. Said once and written to both the API and the proxy: a
- * host the API accepted a login for and the proxy then refuses is a private
- * pull that fails with a 403 nobody expected.
+ * Default upstream hosts for anonymous pulls through the proxy.
  */
 export const REGISTRY_PROXY_UPSTREAM_HOSTS = [
   'ghcr.io',

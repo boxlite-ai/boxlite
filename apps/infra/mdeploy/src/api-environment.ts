@@ -285,6 +285,11 @@ const systemImagesFrom = (environment: Environment): Record<string, string> => {
     // API on its built-in list, so an operator only sets this to widen or
     // narrow it, with no code change.
     ...passthrough('BOXLITE_IMAGE_REGISTRY_ALLOWLIST'),
+    REGISTRY_PROXY_UPSTREAM_HOSTS: (optional(environment, 'REGISTRY_PROXY_UPSTREAM_HOSTS') ?? '')
+      .split(',')
+      .map((host) => host.trim().toLowerCase())
+      .filter(Boolean)
+      .join(','),
     // The per-organization cold-pull budget. Unset keeps the API's 6 per 60s.
     ...passthrough('BOXLITE_IMAGE_COLD_PULL_LIMIT'),
     ...passthrough('BOXLITE_IMAGE_COLD_PULL_WINDOW_SECONDS'),

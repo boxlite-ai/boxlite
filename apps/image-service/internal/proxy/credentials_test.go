@@ -7,8 +7,10 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -166,6 +168,114 @@ func TestAPrivatePullPresentsTheOrganizationsLoginToTheTokenEndpoint(t *testing.
 		if strings.HasPrefix(request.authorization, "Basic ") {
 			t.Errorf("a pull of %s carried the login itself", request.path)
 		}
+	}
+}
+
+func TestCustomRegistryRequiresAMatchingCredential(t *testing.T) {
+	const host = "registry.example.com"
+	repository := "/v2/" + acmeOrg + "/" + host + "/acme/app"
+	manifest := repository + "/manifests/1.2"
+	upstream := newStubUpstream(t)
+	router, _, plane, _ := privateProxy(t, upstream)
+	loginKey := acmeOrg + " " + host + " acme/app"
+
+	if response := pull(router, http.MethodGet, manifest, runnerKey); response.Code != http.StatusForbidden || len(upstream.seen()) != 0 {
+		t.Fatalf("unapproved registry returned %d and made %d upstream requests", response.Code, len(upstream.seen()))
+	}
+
+	plane.logins.Store(loginKey, acmeVersion)
+	if response := pull(router, http.MethodGet, manifest, runnerKey); response.Code != http.StatusOK || response.Body.String() != string(upstream.manifest) {
+		t.Fatalf("private manifest returned %d: %s", response.Code, response.Body.String())
+	}
+	if response := pull(router, http.MethodGet, repository+"/blobs/"+digestOf(upstream.blob), runnerKey); response.Code != http.StatusOK || response.Body.String() != string(upstream.blob) {
+		t.Fatalf("private layer returned %d: %s", response.Code, response.Body.String())
+	}
+	wantLogin := "Basic " + base64.StdEncoding.EncodeToString([]byte("acme-bot:"+acmePassword))
+	if exchanges := tokenRequests(upstream); len(exchanges) != 1 || exchanges[0].authorization != wantLogin {
+		t.Fatalf("wanted one organization credential exchange, got %d exchanges", len(exchanges))
+	}
+
+	previousRequests := len(upstream.seen())
+	assignment := runnerKey + " " + acmeOrg
+	plane.hosting.Delete(assignment)
+	if response := pull(router, http.MethodGet, manifest, runnerKey); response.Code != http.StatusForbidden || len(upstream.seen()) != previousRequests {
+		t.Fatalf("after runner reassignment the same ref returned %d and made %d new upstream requests", response.Code, len(upstream.seen())-previousRequests)
+	}
+	plane.hosting.Store(assignment, true)
+	plane.logins.Delete(loginKey)
+	if response := pull(router, http.MethodGet, manifest, runnerKey); response.Code != http.StatusForbidden || len(upstream.seen()) != previousRequests {
+		t.Fatalf("after removing the credential the same ref returned %d and made %d new upstream requests", response.Code, len(upstream.seen())-previousRequests)
+	}
+}
+
+func TestCustomRegistryExplainsAnUnsupportedBasicChallenge(t *testing.T) {
+	const host = "registry.example.com"
+	upstream := newStubUpstream(t)
+	var requests atomic.Int64
+	upstream.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Header.Get("Authorization") != "" {
+			t.Error("unexpected authorization on a request to a Basic-only registry")
+		}
+		w.Header().Set("Www-Authenticate", `Basic realm="registry"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	router, _, plane, _ := privateProxy(t, upstream)
+	plane.logins.Store(acmeOrg+" "+host+" acme/app", acmeVersion)
+
+	response := pull(router, http.MethodGet, "/v2/"+acmeOrg+"/"+host+"/acme/app/manifests/1.2", runnerKey)
+
+	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "Bearer token endpoint on the same host") {
+		t.Fatalf("wanted a denial explaining the Bearer requirement, got %d: %s", response.Code, response.Body.String())
+	}
+	if count := requests.Load(); count != 1 {
+		t.Fatalf("made %d upstream requests, want 1", count)
+	}
+}
+
+func TestCustomRegistryRedirectPolicy(t *testing.T) {
+	const host = "registry.example.com"
+	const cdn = "cdn." + host
+	for _, tc := range []struct {
+		name, blobRedirect, tokenRedirect, authorization string
+		status                                           int
+		cdnDial                                          bool
+	}{
+		{"same origin", "https://" + host + "/cdn-layer", "", "Bearer upstream-issued-token", http.StatusOK, false},
+		{"CDN receives no bearer", "https://" + cdn + "/cdn-layer", "", "", http.StatusOK, true},
+		{"cleartext denied", "http://" + cdn + "/cdn-layer", "", "", http.StatusForbidden, false},
+		{"password stays at the token origin", "", "https://" + cdn + "/token", "", http.StatusBadGateway, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newStubUpstream(t)
+			upstream.redirectBlob = tc.blobRedirect
+			upstream.redirectToken = tc.tokenRedirect
+			router, proxy, plane, _ := privateProxy(t, upstream)
+			plane.logins.Store(acmeOrg+" "+host+" acme/app", acmeVersion)
+			var dialedCDN atomic.Bool
+			proxy.upstream = oci.NewClient(upstream.clientDialing(func(_ context.Context, _, address string) (bool, error) {
+				name, _, err := net.SplitHostPort(address)
+				if name == cdn {
+					dialedCDN.Store(true)
+				}
+				return name == host || name == cdn, err
+			}))
+			proxy.tokens = newTokenBroker(proxy.upstream)
+			path := "/v2/" + acmeOrg + "/" + host + "/acme/app/blobs/" + digestOf(upstream.blob)
+
+			response := pull(router, http.MethodGet, path, runnerKey)
+
+			if response.Code != tc.status || dialedCDN.Load() != tc.cdnDial {
+				t.Fatalf("got HTTP %d with CDN dial %v: %s", response.Code, dialedCDN.Load(), response.Body.String())
+			}
+			if tc.status == http.StatusOK {
+				seen := upstream.seen()
+				redirected := seen[len(seen)-1]
+				if redirected.path != "/cdn-layer" || redirected.authorization != tc.authorization {
+					t.Fatalf("unexpected redirect request: %+v", redirected)
+				}
+			}
+		})
 	}
 }
 

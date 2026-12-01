@@ -34,7 +34,7 @@ import { Dialog, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Server, Trash } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Select, SelectContent, SelectItem, SelectTrigger } from '@/components/ui/select'
 import {
   useCreateRegistryMutation,
   useDeleteRegistryMutation,
@@ -53,11 +53,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 
-/**
- * How to get a pull token from each registry the API accepts by default
- * (REGISTRY_PROXY_UPSTREAM_HOSTS). The API has the final say on the host; a
- * stack configured with others needs this list changed with it.
- */
+/** Presets with instructions for obtaining a pull credential. */
 interface Provider {
   host: string
   label: string
@@ -148,7 +144,8 @@ export const PROVIDERS: Provider[] = [
   GCR_STEPS('asia.gcr.io'),
 ]
 
-export const REGISTRY_HOSTS = PROVIDERS.map((p) => p.host)
+// Match the credential API's bare DNS hostname rule for recovery links.
+const REGISTRY_HOSTNAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 
 const ROW_GRID =
   'grid min-w-[680px] grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.2fr)_110px] items-center gap-6'
@@ -207,8 +204,8 @@ export function RegistriesPanel() {
 
   // A box's pull error links here with the host it failed on.
   useEffect(() => {
-    const host = searchParams.get('connect')
-    if (host && canWrite && REGISTRY_HOSTS.includes(host)) {
+    const host = searchParams.get('connect')?.trim().toLowerCase()
+    if (host && canWrite && REGISTRY_HOSTNAME.test(host)) {
       setForm({ ...EMPTY_FORM, registryHost: host })
       setFormOpen(true)
       setSearchParams({}, { replace: true })
@@ -232,9 +229,10 @@ export function RegistriesPanel() {
     updateRegistry.reset()
   }
 
-  const provider = PROVIDERS.find((p) => p.host === form.registryHost) ?? PROVIDERS[0]
+  const registryHost = form.registryHost.trim().toLowerCase()
+  const provider = PROVIDERS.find((p) => p.host === registryHost)
   const prefix = normalizePrefix(form.repositoryPrefix)
-  const scope = `${form.registryHost}/${prefix}*`
+  const scope = `${registryHost}/${prefix}*`
 
   const handleSave = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -258,7 +256,7 @@ export function RegistriesPanel() {
       }
       await createRegistry.mutateAsync({
         credential: {
-          registryHost: form.registryHost,
+          registryHost,
           repositoryPrefix: prefix,
           username: form.username.trim(),
           password: form.password,
@@ -278,7 +276,7 @@ export function RegistriesPanel() {
       }
       handleApiError(
         error,
-        editing ? `Could not update the credential for ${form.registryHost}` : `Could not connect ${form.registryHost}`,
+        editing ? `Could not update the credential for ${registryHost}` : `Could not connect ${registryHost}`,
       )
     } finally {
       saveInFlight.current = false
@@ -439,44 +437,68 @@ export function RegistriesPanel() {
             <FormDialogBody>
               <div className="space-y-1">
                 <Label htmlFor="registry-host">Registry</Label>
-                <Select
-                  disabled={!!editing}
-                  value={form.registryHost}
-                  onValueChange={(value) => setForm({ ...form, registryHost: value })}
-                >
-                  <SelectTrigger id="registry-host" className="h-10 w-full font-mono">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {PROVIDERS.map((option) => (
-                      <SelectItem key={option.host} value={option.host} className="font-mono">
-                        {option.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <div className="flex">
+                  <Input
+                    id="registry-host"
+                    aria-describedby={provider ? undefined : 'registry-host-help'}
+                    value={form.registryHost}
+                    onChange={(event) => setForm({ ...form, registryHost: event.target.value })}
+                    placeholder="registry.example.com"
+                    disabled={!!editing}
+                    spellCheck={false}
+                    autoCapitalize="none"
+                    className="h-10 rounded-r-none font-mono focus-visible:z-10"
+                    required
+                  />
+                  <Select
+                    disabled={!!editing}
+                    value={provider?.host ?? ''}
+                    onValueChange={(value) => setForm({ ...form, registryHost: value })}
+                  >
+                    <SelectTrigger
+                      aria-label="Registry presets"
+                      className="w-auto shrink-0 gap-2 rounded-l-none border-l-0"
+                    >
+                      <span>Presets</span>
+                    </SelectTrigger>
+                    <SelectContent align="end">
+                      {PROVIDERS.map((option) => (
+                        <SelectItem key={option.host} value={option.host} className="font-mono">
+                          {option.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                {!provider && (
+                  <p id="registry-host-help" className="text-meta text-muted-foreground">
+                    Custom registries must use HTTPS and serve a Bearer token endpoint on the same host.
+                  </p>
+                )}
               </div>
 
-              <ol className="list-decimal space-y-1 pl-5 font-sans text-meta text-muted-foreground">
-                {provider.steps.map((step, index) => (
-                  <li key={index}>{step}</li>
-                ))}
-              </ol>
+              {provider && (
+                <ol className="list-decimal space-y-1 pl-5 font-sans text-meta text-muted-foreground">
+                  {provider.steps.map((step, index) => (
+                    <li key={index}>{step}</li>
+                  ))}
+                </ol>
+              )}
 
               <div className="space-y-1">
-                <Label htmlFor="registry-username">{provider.usernameLabel}</Label>
+                <Label htmlFor="registry-username">{provider?.usernameLabel ?? 'Username'}</Label>
                 <Input
                   id="registry-username"
                   value={form.username}
                   onChange={(event) => setForm({ ...form, username: event.target.value })}
-                  placeholder={provider.usernamePlaceholder}
+                  placeholder={provider?.usernamePlaceholder}
                   spellCheck={false}
                   className="font-mono"
                   required
                 />
               </div>
               <div className="space-y-1">
-                <Label htmlFor="registry-password">{provider.secretLabel}</Label>
+                <Label htmlFor="registry-password">{provider?.secretLabel ?? 'Password or access token'}</Label>
                 <Input
                   id="registry-password"
                   type="password"
@@ -516,7 +538,7 @@ export function RegistriesPanel() {
               <Button
                 data-console-action={editing ? 'update_registry' : 'connect_registry'}
                 type="submit"
-                disabled={saving || createRegistry.isPending || updateRegistry.isPending}
+                disabled={!registryHost || saving || createRegistry.isPending || updateRegistry.isPending}
               >
                 {editing ? 'Save changes' : 'Connect'}
               </Button>
