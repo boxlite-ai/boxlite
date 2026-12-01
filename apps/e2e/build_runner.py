@@ -16,7 +16,7 @@ def build(state):
     rebuild = not stamp.exists() or stamp.read_text() != identity
     (state / "bin").mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        ["go", "build", *(["-a"] if rebuild else []), "-tags", "boxlite_dev",
+        ["go", "build", *(["-a"] if rebuild else []), "-tags", "boxlite_dev,boxlite_runner",
          "-o", str(state / "bin/runner"), "./cmd/runner"],
         cwd=ROOT / "apps/runner", env=dict(os.environ, CGO_ENABLED="1"), check=True)
     # Failed builds must never certify a new archive.

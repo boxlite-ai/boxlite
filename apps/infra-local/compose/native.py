@@ -483,12 +483,10 @@ def _pg_count(cfg: InfraConfig, sql: str) -> int:
 # build tags. A table because the three no longer share a shape — the registry
 # proxy's module is `image-service`, not its own name.
 #
-# The runner links the BoxLite SDK's native lib. Build it with the boxlite_dev
-# tag so it links this worktree's target/debug/libboxlite.a (matching the local
-# sdks/go via go.work) instead of a downloaded prebuilt — otherwise a
-# locally-changed FFI surface fails to link.
+# boxlite_dev links this worktree's native archive; boxlite_runner enables
+# the Runner's private SDK bridge to the Guest.
 _GO_BUILDS = {
-    "runner": ("runner", "./cmd/runner", ["-tags", "boxlite_dev"]),
+    "runner": ("runner", "./cmd/runner", ["-tags", "boxlite_dev,boxlite_runner"]),
     "proxy": ("proxy", "./cmd/proxy", []),
     "registry-proxy": ("image-service", "./cmd/registry-proxy", []),
 }
