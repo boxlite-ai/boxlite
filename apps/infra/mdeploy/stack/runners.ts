@@ -76,6 +76,8 @@ export type RunnerBinary = RunnerArtifact & {
   identity: string
 }
 
+export type DeploySecretFetch = (registry: $util.Output<string>) => $util.Output<string>
+
 export type RunnerRequest = {
   size: RunnerSize
   machineTypes?: Partial<Record<RunnerSize, string>>
@@ -105,6 +107,8 @@ export type RunnerRequest = {
    * read on restore. Null on a cloud that keeps none (see `CheckpointArchives`).
    */
   checkpointBucket: $util.Output<string> | null
+  /** Publish the fetch service once the registered GCE fleet is known. */
+  deploySecretFetch?: DeploySecretFetch
   /** Values every host reads. */
   environment: Record<string, $util.Input<string>>
   /** Names it reads by reference: its own registration key, and the admin key. */

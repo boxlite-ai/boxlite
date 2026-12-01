@@ -89,13 +89,15 @@ test('the API and Runner receive the endpoints published by their own Secret Ser
   const { providers, seen } = bundle()
   const writeUrl = out('https://write.run.app')
   const fetchUrl = out('https://fetch.run.app')
+  const deployFetch = () => fetchUrl
   deployStack({
-    providers: { ...providers, secretServer: () => ({ writeUrl, fetchUrl }) },
+    providers: { ...providers, secretServer: () => ({ writeUrl, deployFetch }) },
     config,
-    inputs: inputs(),
+    inputs: { ...inputs(), runnerEnvironment: { SECRET_SERVER_URL: 'https://stale.example.test' } },
   })
   assert.equal(seen.api.request.environment.SECRET_SERVER_URL, writeUrl)
-  assert.equal(seen.runners.request.environment.SECRET_SERVER_URL, fetchUrl)
+  assert.equal(seen.runners.request.environment.SECRET_SERVER_URL, undefined)
+  assert.equal(seen.runners.request.deploySecretFetch, deployFetch)
 })
 
 test('filestore projects become the final API capability', () => {

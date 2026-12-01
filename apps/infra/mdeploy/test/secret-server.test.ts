@@ -34,6 +34,7 @@ const project = 'boxlite-test'
 const region = 'us-east5'
 const channel = `projects/${project}/notificationChannels/123`
 const connectionName = `${project}:${region}:existing-instance`
+const runnerRegistry = '{"gcp_iit":{"12345":"11111111-1111-4111-8111-111111111111"}}'
 const alarms = ['SecretServerDecryptFailure', 'SecretServerReplay', 'SecretServerRunnerVolume']
 
 async function provision(stage: string, configuredChannel?: string) {
@@ -117,7 +118,8 @@ async function provision(stage: string, configuredChannel?: string) {
       backupRetentionDays: 1,
       protected: true,
     })
-    return providers.secretServer({ network, database, image: 'candidate' })
+    const services = providers.secretServer({ network, database, image: 'candidate' })
+    return { writeUrl: services.writeUrl, fetchUrl: services.deployFetch($util.output(runnerRegistry)) }
   })
   await pulumi.runtime.disconnect()
   return { inputs, endpoints, channelLookups }
@@ -171,7 +173,7 @@ test('both production Cloud Run roles start on the separate SQL database with pi
     assert.equal(env.SECRET_MASTER_KEY_BASE64.version, '7')
     assert.equal(env.DATABASE_URL.version, '7')
     assert.deepEqual(inputs.get(`SecretServer${name}Invoker`)!.members, [`serviceAccount:${caller}@example.test`])
-    if (role === 'fetch') assert.equal(env.SECRET_SERVER_RUNNER_REGISTRY, '{}')
+    if (role === 'fetch') assert.equal(env.SECRET_SERVER_RUNNER_REGISTRY, runnerRegistry)
     else assert.equal(env.SECRET_SERVER_ALLOWED_CALLERS, 'api@example.test')
   }
   for (const name of alarms) {

@@ -667,7 +667,7 @@ test('the GCP policy resolves the endpoint rather than casting it', () => {
   const policy = gcp.slice(gcp.indexOf('const unitEnvPolicy'), gcp.indexOf('const scripts'))
   assert.match(
     policy,
-    /\$resolve\(\[\s*request\.apiUrl,\s*request\.otlpUrl,\s*request\.registryProxyHost \?\? '',\s*request\.environment\.BOXLITE_RUNNER_ENV \?\? '',\s*request\.environment\.SECRET_SERVER_URL \?\? null,?\s*\]\)/,
+    /\$resolve\(\[\s*request\.apiUrl,\s*request\.otlpUrl,\s*request\.registryProxyHost \?\? '',\s*request\.environment\.BOXLITE_RUNNER_ENV \?\? '',\s*fetchUrl \?\? null,?\s*\]\)/,
     'every address and the Runner environment must be resolved together',
   )
   assert.match(policy, /otlpUrl: otlpUrl as string/, 'and the resolved one is what reaches the renderer')

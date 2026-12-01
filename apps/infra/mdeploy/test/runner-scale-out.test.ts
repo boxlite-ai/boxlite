@@ -12,14 +12,17 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
     constructor(name: string, args: any, options: any = {}) {
       resources.set(name, { args, options, resource: this })
       Object.assign(this, args, { id: output(name), name: output(name) })
+      if (args.metadataStartupScript) this.instanceId = output(name === 'Runner' ? '12345' : '67890')
+      if (name === 'SecretServerRunnerRegistry') this.stdout = output('registry-command-output')
     }
   }
   const constructors = new Proxy({}, { get: () => Resource })
   const globals = {
     gcp: new Proxy({}, { get: () => constructors }),
     command: { local: constructors },
+    $jsonStringify: (input: unknown) => output(JSON.stringify(input, (_, v) => v?.value ?? v)),
     $app: { name: 'boxlite-app', stage: 'dev' },
-    $util: { output, secret: output },
+    $util: { output, secret: (value: any) => value?.apply ? value : output(value) },
     $resolve: (values: any[]) => output(values.map((value) => value?.value ?? value)),
   }
   for (const [key, value] of Object.entries(globals)) {
@@ -58,6 +61,34 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
     checkpointBucket: null,
     environment: {},
     secrets: {},
+  })
+  await t.test('GCE identity lookup follows registration and feeds only OS Config with the verified fetch URL', () => {
+    for (const count of [1, 2]) {
+      resources.clear()
+      const request = requestFor(count)
+      request.fleet = request.fleet.map((host, index) => ({ ...host, token: 'test-token-' + index }))
+      const url = 'https://secret-fetch-123.us-east5.run.app'
+      provider({
+        ...request,
+        deploySecretFetch(registry) {
+          assert.equal(registry, resources.get('SecretServerRunnerRegistry')!.resource.stdout)
+          return output(url)
+        },
+      })
+      const lookup = resources.get('SecretServerRunnerRegistry')!
+      assert.deepEqual(JSON.parse(lookup.args.stdin.value), [
+        { name: 'default', token: 'test-token-0', instanceId: '12345' },
+        ...(count === 2 ? [{ name: 'runner-2', token: 'test-token-1', instanceId: '67890' }] : []),
+      ])
+      for (const host of request.fleet) {
+        const instance = resources.get(host.slot.resourceName)!
+        assert.ok(lookup.options.dependsOn.includes(instance.resource))
+        assert.ok(!instance.args.metadataStartupScript.value.includes(url))
+      }
+      if (count === 2) assert.ok(lookup.options.dependsOn.includes(resources.get('RegisterExtraRunners')!.resource))
+      const policy = resources.get('RunnerBinary')!.args.osPolicies.find((p: any) => p.id === 'runner-unit-env')
+      assert.ok(policy.resourceGroups[0].resources[0].exec.enforce.script.value.includes('SECRET_SERVER_URL=' + url))
+    }
   })
   await t.test('GCP observes the first runner then updates every other runner in parallel', () => {
     for (const count of [4, 1, 12]) {

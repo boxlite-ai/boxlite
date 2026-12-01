@@ -302,8 +302,7 @@ Invalid attestation configuration prevents startup before the listener opens.
   `exp`. This package checks `iss`, `iat` at most 60 seconds ahead, `email`
   and `email_verified`, the Compute Engine `project_id`, and that
   `instance_id` is in the registry's `gcp_iit` section.
-- **Registry.** JSON `{mode: {machine_id: runner_id}}`, written by hand for
-  staging. With `gcp_iit` enabled, an unset or blank registry fails startup.
+- **Registry.** JSON `{mode: {machine_id: runner_id}}`. GCP mdeploy generates the instance-ID to Runner-UUID map on full deployment. With `gcp_iit` enabled, an unset or blank registry fails startup.
   An explicit `{}` allows startup and logs a warning that no GCP runners can
   authenticate.
 
@@ -317,7 +316,7 @@ Invalid attestation configuration prevents startup before the listener opens.
   verifier error details.
 
 Known limitations: a captured token can be replayed until it expires, about
-an hour; the zone is not checked; the registry is written by hand.
+an hour; the zone is not checked.
 
 ## Verification
 

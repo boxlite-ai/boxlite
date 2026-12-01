@@ -56,7 +56,7 @@ import {
   registryProxyHostOf,
 } from './registry-proxy.ts'
 import { runnerApiUrl } from './runner-boot.ts'
-import type { RunnerAssignment, RunnerProvider, RunnerSlot, Runners } from './runners.ts'
+import type { DeploySecretFetch, RunnerAssignment, RunnerProvider, RunnerSlot, Runners } from './runners.ts'
 import { API_RUNNER_TOKEN_VARIABLE } from './runners.ts'
 import type { Storage, StorageProvider } from './storage.ts'
 import type { DeployConfig } from '../src/config.ts'
@@ -132,7 +132,7 @@ export type StackInputs = {
 export type StackProviders = {
   secretServer?: (input: { network: Network; database: Database; image: $util.Input<string> }) => {
     writeUrl: $util.Output<string>
-    fetchUrl: $util.Output<string>
+    deployFetch: DeploySecretFetch
   }
   images: (request: ImagesRequest) => Images
   network: NetworkProvider
@@ -570,16 +570,17 @@ export const deployStack = ({
     secrets: inputs.proxySecrets,
   })
 
-  const runnerEnvironment = {
+  const runnerEnvironment: Record<string, $util.Input<string>> = {
     ...inputs.runnerEnvironment,
-    ...(secrets && { SECRET_SERVER_URL: secrets.fetchUrl }),
     OTEL_EXPORTER_OTLP_ENDPOINT: collector.otlpUrl,
   }
+  // OS Config delivers this deployment-owned value after GCE identities are registered.
+  if (secrets) delete runnerEnvironment.SECRET_SERVER_URL
   assertOneChannelPerName({
     workload: 'runner',
     environment: runnerEnvironment,
     secrets: inputs.runnerSecrets,
-    injected: [],
+    injected: secrets ? ['SECRET_SERVER_URL'] : [],
   })
   /*
    * What registers the hosts the API will not seed.
@@ -610,6 +611,7 @@ export const deployStack = ({
     ...config.runners,
     nestedVirtualization: true,
     fleet,
+    deploySecretFetch: secrets?.deployFetch,
     binary: inputs.runnerBinary,
     apiUrl: api.address,
     otlpUrl: collector.otlpUrl,

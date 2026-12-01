@@ -27,7 +27,7 @@ export function secretServerVersion(
   }).name
 }
 
-export type SecretServerSettings = { channel?: string; registry?: string; fetchLimit?: string }
+export type SecretServerSettings = { channel?: string; fetchLimit?: string }
 
 /** Both callers use the destination URL as the audience of their Google ID token. */
 export function secretServerEndpoint(audience: string, uri: string, urls: readonly string[]): string {
@@ -88,25 +88,22 @@ export function deploySecretServer({
   )
 
   const projectNumber = gcp.organizations.getProjectOutput({ projectId: project }).number
-  const service = (role: 'write' | 'fetch', logical: string, caller: $util.Output<string>) => {
+  const service = (
+    role: 'write' | 'fetch',
+    logical: string,
+    caller: $util.Output<string>,
+    values: Record<string, $util.Input<string>>,
+  ) => {
     const serviceName = name(`secret-${role}`)
     const audience = $interpolate`https://${serviceName}-${projectNumber}.${region}.run.app`
-    const values: Record<string, $util.Input<string>> = {
+    const environmentValues = {
+      ...values,
       ENVIRONMENT: environment,
       SECRET_SERVER_ROLE: role,
       SECRET_SERVER_AUTH_MODE: 'google',
       SECRET_SERVER_AUDIENCE: audience,
       SECRET_MASTER_KEY_ID: 'env:v1',
     }
-    if (role === 'write') values.SECRET_SERVER_ALLOWED_CALLERS = apiAccount
-    else
-      Object.assign(values, {
-        SECRET_SERVER_ATTESTORS: 'gcp_iit',
-        SECRET_SERVER_GCP_PROJECT: project,
-        SECRET_SERVER_RUNNER_SERVICE_ACCOUNT: runnerAccount,
-        SECRET_SERVER_RUNNER_REGISTRY: settings.registry ?? '{}',
-        SECRET_SERVER_INTROSPECTION_URL: `https://${publicHostsFor({ domain }).api}/internal/v1/credentials/introspect`,
-      })
     const revision = new gcp.cloudrunv2.Service(
       logical,
       {
@@ -126,7 +123,7 @@ export function deploySecretServer({
               image,
               ports: { containerPort: 8080 },
               envs: containerEnvironment({
-                values,
+                values: environmentValues,
                 addresses: { DATABASE_URL: urlRef, SECRET_MASTER_KEY_BASE64: keyRef },
               }),
               volumeMounts: [{ name: 'cloudsql', mountPath: '/cloudsql' }],
@@ -149,16 +146,27 @@ export function deploySecretServer({
     )
     return { name: revision.name as $util.Output<string>, url }
   }
-  const write = service('write', 'SecretServerWrite', apiAccount)
-  const fetch = service('fetch', 'SecretServerFetch', runnerAccount)
-  if (stage !== 'dev' || settings.channel) {
-    secretServerAlarms({
-      project,
-      api: name('api'),
-      fetch: fetch.name,
-      channel: settings.channel,
-      limit: settings.fetchLimit,
-    })
+  const write = service('write', 'SecretServerWrite', apiAccount, { SECRET_SERVER_ALLOWED_CALLERS: apiAccount })
+  return {
+    writeUrl: write.url,
+    deployFetch(registry: $util.Output<string>) {
+      const fetch = service('fetch', 'SecretServerFetch', runnerAccount, {
+        SECRET_SERVER_ATTESTORS: 'gcp_iit',
+        SECRET_SERVER_GCP_PROJECT: project,
+        SECRET_SERVER_RUNNER_SERVICE_ACCOUNT: runnerAccount,
+        SECRET_SERVER_RUNNER_REGISTRY: registry,
+        SECRET_SERVER_INTROSPECTION_URL: `https://${publicHostsFor({ domain }).api}/internal/v1/credentials/introspect`,
+      })
+      if (stage !== 'dev' || settings.channel) {
+        secretServerAlarms({
+          project,
+          api: name('api'),
+          fetch: fetch.name,
+          channel: settings.channel,
+          limit: settings.fetchLimit,
+        })
+      }
+      return fetch.url
+    },
   }
-  return { writeUrl: write.url, fetchUrl: fetch.url }
 }

@@ -111,6 +111,7 @@ export type BootInput = {
   /** Values the unit carries beyond what this file decides. */
   environment: Record<string, string>
   platform: BootPlatform
+  reservedEnvironment?: readonly string[]
 }
 
 /**
@@ -126,6 +127,7 @@ export const renderRunnerBoot = (input: BootInput): string => {
   const customEnvironment = renderRunnerEnvironment(BOXLITE_RUNNER_ENV, [
     ...Object.keys(environment),
     ...Object.keys(platform.unitEnvironment),
+    ...(input.reservedEnvironment ?? []),
   ])
   const region = input.region ?? null
   const execStart = platform.startWrapper ? platform.startWrapper.path : '/usr/local/bin/boxlite-runner'

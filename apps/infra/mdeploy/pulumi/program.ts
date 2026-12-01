@@ -282,7 +282,6 @@ export const gcpProgram =
         managedClickHouse: stackEnvironment.managedClickHouse,
         secretServer: {
           channel: environment.SECRET_SERVER_INCIDENT_CHANNEL,
-          registry: environment.SECRET_SERVER_RUNNER_REGISTRY,
           fetchLimit: environment.SECRET_SERVER_FETCH_LIMIT,
         },
         otelOpenapiEnabled: stackEnvironment.otelOpenapiEnabled,

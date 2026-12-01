@@ -307,11 +307,14 @@ numbered `SECRET_MASTER_KEY_BASE64` version across revisions. Restore the databa
 
 Both callers use the private `run.app` DNS zone. Deployment selects the Cloud Run serving URL that matches
 the role's configured Google token audience. If Cloud Run omits that address, deployment stops before distributing it.
-The API receives the write URL. New Runner hosts receive the fetch URL at boot, and the GCE OS Config policy updates
-`SECRET_SERVER_URL` on existing hosts and restarts the Runner when its environment changes.
-The deployment defaults to an empty Runner registry and the API's default `SECRET_SERVER_ENABLED=false`.
-Before enabling forwarding, populate `SECRET_SERVER_RUNNER_REGISTRY` in the stage's deploy group with
-`{"gcp_iit":{"<GCE numeric instance ID>":"<registered Runner ID>"}}` for the eligible machines.
+The API receives the write URL. On full apply, mdeploy waits for the API and Runner registrations, pairs each
+GCE VM's numeric instance ID with its slot's token, then uses that token to read the UUID from `GET /api/runners/me`.
+It verifies the registered name and v2 API version and passes the complete `gcp_iit` map to the fetch revision.
+A missing identity, repeated UUID or failed lookup stops publication. A later full apply reads the current fleet
+again, including replacement VMs and re-registered Runners. The GCE OS Config policy distributes the verified
+fetch URL to new and existing hosts and restarts the Runner when its environment changes.
+Use a full deploy to provision or change this registry; component previews and Runner-only updates do not run identity discovery.
+Set `SECRET_SERVER_ENABLED=true` in the API group to exercise forwarding and wait for Runner OS Config convergence before the E2E test.
 
 Cloud Run sends the write and fetch service logs to Cloud Logging. To enable Secret Server alerts in dev, set
 `SECRET_SERVER_INCIDENT_CHANNEL` in the deploy group to the incident.io webhook channel's
