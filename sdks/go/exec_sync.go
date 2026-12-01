@@ -115,6 +115,9 @@ func validateSyncExecArgs(name string, args []string, opts *SyncExecOptions) (Sy
 
 // ExecSync executes a non-interactive command synchronously to completion and
 // returns bounded stdout/stderr output.
+//
+// Canceling ctx stops waiting for the result and returns ctx.Err(), but does
+// not cancel the execution already submitted to the runtime or remote server.
 func (b *Box) ExecSync(
 	ctx context.Context,
 	name string,
@@ -131,17 +134,6 @@ func (b *Box) ExecSync(
 	if err != nil {
 		return nil, err
 	}
-	select {
-	case <-b.runtime.closing:
-		return nil, ErrRuntimeClosed
-	default:
-	}
-
-	handle, unlock, err := b.acquire()
-	if err != nil {
-		return nil, err
-	}
-	b.runtime.ensureDrainRunning()
 
 	cCmd := toCString(name)
 	defer C.free(unsafe.Pointer(cCmd))
@@ -176,22 +168,43 @@ func (b *Box) ExecSync(
 		tty:          0,
 	}
 
+	handle, unlock, err := b.acquire()
+	if err != nil {
+		return nil, err
+	}
+
+	b.runtime.agentMu.RLock()
+	if b.runtime.agentClosed {
+		b.runtime.agentMu.RUnlock()
+		unlock()
+		return nil, ErrRuntimeClosed
+	}
+	select {
+	case <-b.runtime.closing:
+		b.runtime.agentMu.RUnlock()
+		unlock()
+		return nil, ErrRuntimeClosed
+	default:
+	}
+	b.runtime.ensureDrainRunning()
+
 	ch := make(chan syncExecResultMsg, 1)
 	h := registerHandleForDispatch(cgo.NewHandle(ch))
 	var cerr C.CBoxliteError
-	if code := C.boxlite_box_exec_sync(
+	code := C.boxlite_box_exec_sync(
 		handle,
 		&cCommand,
 		C.size_t(cfg.MaxOutputBytes),
 		C.cbBoxSyncExec(),
 		handleToPtr(h),
 		&cerr,
-	); code != C.Ok {
-		unlock()
+	)
+	b.runtime.agentMu.RUnlock()
+	unlock()
+	if code != C.Ok {
 		deleteHandleForDispatch(h)
 		return nil, freeError(&cerr)
 	}
-	unlock()
 
 	select {
 	case res := <-ch:

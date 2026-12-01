@@ -674,10 +674,11 @@ for `cmd->timeout_secs` to use the default 30-second timeout (valid non-zero
 range: `0.1..=300.0` seconds; `cmd->tty` must be `0`).
 
 `stdout_text` and `stderr_text` are always non-NULL and NUL-terminated
-(`len + 1` bytes allocated), while `stdout_len` and `stderr_len` store exact
-byte lengths so interior NULs are preserved. Check `stdout_truncated` /
-`stderr_truncated` and `error_message` (NULL when absent), and release the
-result with `boxlite_free_sync_exec_result`.
+(`len + 1` bytes allocated), while `stdout_len` and `stderr_len` store the exact
+byte lengths of the returned UTF-8 text (preserving any interior NULs; after
+lossy UTF-8 conversion this may differ from the raw guest byte count). Check
+`stdout_truncated` / `stderr_truncated` and `error_message` (NULL when absent),
+and release the result with `boxlite_free_sync_exec_result`.
 
 #### Live Execution Discovery and Recovery
 
