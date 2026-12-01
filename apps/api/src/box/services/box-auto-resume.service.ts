@@ -39,11 +39,14 @@ export class BoxAutoResumeService {
   ) {}
 
   /** Submit or join Start and return only after the Box is actually STARTED. */
-  @WithInstrumentation('box.auto_resume')
   async ensureReady(boxId: string, organization: Organization, admit?: ProxyAdmission, snapshot?: Box): Promise<void> {
     this.boxService.assertOrganizationIsNotSuspended(organization)
     if (snapshot?.state === BoxState.STARTED && snapshot.desiredState === BoxDesiredState.STARTED) return
+    return this.resumeAfterAdmission(boxId, organization, admit)
+  }
 
+  @WithInstrumentation('box.auto_resume')
+  private async resumeAfterAdmission(boxId: string, organization: Organization, admit?: ProxyAdmission): Promise<void> {
     let box = await this.submitOrJoinStart(boxId, organization, admit)
 
     const stopping =

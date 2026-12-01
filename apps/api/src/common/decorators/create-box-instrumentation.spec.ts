@@ -43,6 +43,13 @@ import { VolumeService } from '../../box/services/volume.service'
 import { VolumeState } from '../../box/enums/volume-state.enum'
 import { SecretCredentialService } from '../../box/services/secret-credential.service'
 import { CuratedImagePinService } from '../../image/services/curated-image-pin.service'
+import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
+import { OrganizationService } from '../../organization/services/organization.service'
+import { OrganizationAccessGuard } from '../../organization/guards/organization-access.guard'
+import { OrganizationResourceActionGuard } from '../../organization/guards/organization-resource-action.guard'
+import { RegionService } from '../../region/services/region.service'
+import { Singleflight } from '../utils/singleflight.util'
+import { TtlLruCache } from '../utils/ttl-lru-cache.util'
 
 const exporter = new InMemoryMetricExporter(AggregationTemporality.DELTA)
 const reader = new PeriodicExportingMetricReader({ exporter, exportIntervalMillis: 600_000 })
@@ -70,6 +77,17 @@ async function histogramCount(name: string): Promise<number> {
     .filter((metric) => metric.descriptor.name === name)
     .flatMap((metric): any[] => metric.dataPoints as any[]) as Array<{ value: { count?: number } }>
   return points.reduce<number>((count, point) => count + (point.value.count ?? 0), 0)
+}
+
+async function histogramSum(name: string): Promise<number> {
+  await reader.forceFlush()
+  const points = exporter
+    .getMetrics()
+    .flatMap((resource) => resource.scopeMetrics)
+    .flatMap((scope) => scope.metrics)
+    .filter((metric) => metric.descriptor.name === name)
+    .flatMap((metric): any[] => metric.dataPoints as any[]) as Array<{ value: { sum?: number } }>
+  return points.reduce<number>((sum, point) => sum + (point.value.sum ?? 0), 0)
 }
 
 describe('create box instrumentation contracts', () => {
@@ -263,10 +281,10 @@ describe('create box instrumentation contracts', () => {
       'commerce_box_limit_resolve_duration',
       'commerce_box_limit_cache_read_duration',
       'commerce_box_limit_fetch_duration',
-      'commerce_box_limit_cache_write_duration',
       'audit_create_duration',
       'audit_update_duration',
     )
+    expect(await histogramNames()).not.toContain('commerce_box_limit_cache_write_duration')
   })
 
   it('records secret, Filestore, image, volume and credential boundaries', async () => {
@@ -358,5 +376,115 @@ describe('create box instrumentation contracts', () => {
     await service.issue({ runnerId: 'runner-1', boxId: 'box-1', organizationId: 'org-1', secretIds: ['secret-1'] })
 
     expect(await histogramCount('secret_credential_issue_duration')).toBe(1)
+  })
+
+  it('does not create timers for local cache hits', async () => {
+    const config = {
+      get: (key: string) =>
+        ({
+          billingApiUrl: 'https://commerce.test/api/billing',
+          'usageExport.token': 'token',
+          'apiModuleCache.enabled': true,
+        })[key],
+    }
+    const commerce = new CommerceBoxLimitService(config as any, {} as any)
+    ;(commerce as any).localCache.set('org-hit', { maxCreatedBoxes: 8 })
+    await expect(commerce.resolveMaxCreatedBoxes('org-hit')).resolves.toBe(8)
+
+    const limits = new OrganizationBoxLimitsService(config as any, {} as any)
+    ;(limits as any).localCache.set('org-hit', { maxCpuPerBox: 16, maxMemoryPerBox: 32, maxDiskPerBox: 100 })
+    await limits.resolve({ id: 'org-hit', maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 })
+
+    const organization = Object.assign(Object.create(OrganizationService.prototype), {
+      configService: config,
+      nestedVirtualizationCache: new TtlLruCache<string, boolean>(10, 60_000),
+    })
+    organization.nestedVirtualizationCache.set('org-hit', true)
+    await expect(organization.isNestedVirtualizationEnabled('org-hit')).resolves.toBe(true)
+
+    const region = Object.assign(Object.create(RegionService.prototype), {
+      configService: config,
+      localCache: new TtlLruCache<string, any>(10, 60_000),
+    })
+    region.localCache.set('region:region-hit', { id: 'region-hit' })
+    await region.findOne('region-hit')
+
+    const runner = Object.assign(Object.create(RunnerService.prototype), {
+      proxyTargetCache: new TtlLruCache<string, any>(10, 60_000),
+    })
+    runner.proxyTargetCache.set('runner-hit', { id: 'runner-hit', apiUrl: 'http://runner.test' })
+    await runner.findProxyTarget('runner-hit')
+
+    expect(await histogramCount('commerce_box_limit_resolve_duration')).toBe(0)
+    expect(await histogramCount('commerce_box_resource_limits_resolve_duration')).toBe(0)
+    expect(await histogramCount('organization_nested_virtualization_duration')).toBe(0)
+    expect(await histogramCount('region_lookup_duration')).toBe(0)
+    expect(await histogramCount('box_runner_lookup_duration')).toBe(0)
+  })
+
+  it('retains timers when Region and Commerce resource limits leave the local cache', async () => {
+    const config = {
+      get: (key: string) =>
+        ({
+          billingApiUrl: 'https://commerce.test/api/billing',
+          'usageExport.token': 'token',
+        })[key],
+    }
+    const region = Object.assign(Object.create(RegionService.prototype), {
+      regionRepository: { findOne: jest.fn().mockResolvedValue({ id: 'region-miss' }) },
+      lookupSingleflight: new Singleflight(),
+      localCache: new TtlLruCache<string, any>(10, 60_000),
+    })
+    await region.findOne('region-miss', true)
+
+    const cachedLimits = { maxCpuPerBox: 16, maxMemoryPerBox: 32, maxDiskPerBox: 100 }
+    const limits = new OrganizationBoxLimitsService(
+      config as any,
+      {
+        get: jest.fn().mockResolvedValue(JSON.stringify({ expiresAt: Date.now() + 60_000, limits: cachedLimits })),
+      } as any,
+    )
+    await expect(
+      limits.resolve({ id: 'org-miss', maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+    ).resolves.toEqual(cachedLimits)
+
+    expect(await histogramCount('region_lookup_duration')).toBe(1)
+    expect(await histogramCount('commerce_box_resource_limits_resolve_duration')).toBe(1)
+  })
+
+  it('does not wrap organization access in a duplicate resource-guard timer', async () => {
+    jest.spyOn(OrganizationAccessGuard.prototype, 'canActivate').mockResolvedValue(true)
+    const guard = new OrganizationResourceActionGuard({} as any, {} as any, { get: () => undefined } as any)
+    const request = { user: { role: 'user' } }
+    const executionContext = {
+      switchToHttp: () => ({ getRequest: () => request }),
+      getHandler: () => () => undefined,
+      getClass: () => class {},
+    }
+
+    await expect(guard.canActivate(executionContext as any)).resolves.toBe(true)
+    expect(await histogramCount('auth_organization_resource_action_duration')).toBe(0)
+  })
+
+  it('records direct-create HTTP duration with a monotonic clock', async () => {
+    jest.spyOn(axios, 'post').mockResolvedValue({ status: 202 })
+    let wallClock = 5_000
+    const dateNow = jest.spyOn(Date, 'now').mockImplementation(() => wallClock)
+    const pending = (RunnerAdapterV2.prototype as any).dispatchDirectCreate.call(
+      { runner: { apiUrl: 'http://runner.test', apiKey: 'runner-key' } },
+      new Job({
+        id: 'job-direct',
+        type: JobType.CREATE_BOX,
+        runnerId: 'runner-1',
+        resourceType: ResourceType.BOX,
+        resourceId: 'box-1',
+      }),
+    )
+    wallClock = 4_000
+    await pending
+    dateNow.mockRestore()
+
+    expect(await histogramCount('box_runner_direct_create_http_duration')).toBe(1)
+    expect(await histogramSum('box_runner_direct_create_http_duration')).toBeGreaterThanOrEqual(0)
   })
 })

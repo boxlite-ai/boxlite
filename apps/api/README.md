@@ -1278,6 +1278,8 @@ The API inserts the Job once as IN_PROGRESS with its start/update timestamps, th
 
 The direct POST is not retried by the API. A timeout, disconnect, non-202 response, or 5xx raises a dispatch error and leaves the Job IN_PROGRESS: this POC does not reset it to PENDING, LPUSH a queue fallback, or let the old pending-only poller claim it. Existing create waiting/reconciliation therefore bounds an unaccepted dispatch. A running Runner deduplicates retries by job ID and can repeat an unconfirmed saved terminal callback without repeating native Create. Its cache is process-local, bounded, and expires completed entries; a Runner restart instead relies on the existing IN_PROGRESS ListJobs replay and runtime GetOrCreate. Disabling the switch affects only new Jobs, not accepted work.
 
+`box_runner_direct_create_http_duration` measures the synchronous 202 wait for aggregate analysis. The existing automatic outgoing HTTP span provides the per-request trace, so this path does not add a duplicate custom HTTP span.
+
 Run the focused checks with `make test:apps:api TEST_FILES='direct-create|credential-lifecycle'`; supply the usual loopback `DB_*` settings for the real PostgreSQL/HTTP commit-boundary coverage.
 
 ## Hot-path I/O and consistency controls
@@ -1316,13 +1318,16 @@ Runner and Region callers receive independent entity objects rather than a share
 instance. Cache hits do not require singleflight and multiple API instances can still each
 perform one backfill.
 
-Create entry tracing separates `auth.api_key_validate`, organization access/permission guards,
+Create entry tracing separates `auth.api_key_validate`, organization access,
 `audit.request_prepare`, image and warm-pool work, Runner selection, and `box.repository_insert`; the
 existing `box.create_http`, `box.service_create`, and dispatch spans remain their parents or
 neighbors. Cache reads add `cache.name` and `cache.result` (`hit`, `miss`, or `bypass`) to the
 active span. TypeORM query-cache reads use `typeorm.query_cache_read` and report the actual result
 as `hit`, `miss`, or `stale`, rather than treating a singleflight join as a cache hit. PG, Redis,
-and HTTP automatic instrumentation remains enabled under the active parent span.
+and HTTP automatic instrumentation remains enabled under the active parent span. Local LRU hits for
+Commerce limits, nested virtualization, Region, and Runner proxy targets attach cache attributes to their caller but do not
+create another span or histogram. Their existing timing operations start on a local miss, around the
+shared Redis/PG/Commerce resolution; singleflight still ensures only the loader emits that operation.
 
 `DatabaseTelemetry` exposes the current `pg.Pool` counts as `db_pool_connections_total`,
 `db_pool_connections_idle`, and `db_pool_requests_waiting`. Its `db_pool_connection_wait_duration`
@@ -1353,6 +1358,10 @@ WebSockets have no such deadline. Proxying does not automatically retry non-idem
 Existing proxy spans and duration metrics carry `runner.protocol`/`protocol` and
 `runner.reused_socket`/`reused_socket` from the actual socket-allocation event, together with
 the existing outcome, so new and reused connections can be compared without recording credentials.
+`box.runner_proxy_connect` and `box.exec.ws_connect` end at TCP/TLS establishment or socket reuse,
+before Runner response processing. Their span attributes split agent wait, DNS, TCP, and TLS where
+those events occur. Both clean up their own request/socket listeners on every terminal outcome;
+response listener counts are unchanged.
 
 Box organization lookups use a 10,000-entry, seven-day positive-result LRU in each API process,
 backed by a seven-day Redis positive-result cache. ID and name entries are separate, and name keys
@@ -1368,17 +1377,17 @@ and Commerce calls. A process-local L1 removes the Redis RTT; Redis remains the 
 noted. All local result caches are bounded LRU maps, and singleflight promises still expire as soon
 as the load settles.
 
-| Value | TTL | Why this value, risk, and fallback |
-| --- | --- | --- |
-| API key and User authentication | 2 minutes | Removes repeated Redis reads on create/exec/attach. Deletion, permission or role changes can be stale for two minutes. API-key deletion actively deletes the shared entry, expiry is checked after every read, and the environment overrides can restore a shorter bound. |
-| Runner bearer authentication | 2 minutes | Poll/status traffic makes this worthwhile. A revocation or rotation on each process can lag for two minutes; `ENABLE_RUNNER_AUTH_CACHE=false` bypasses the cache and TTL remains the failure bound. |
-| Organization and membership | 1 hour | Changes are rare and normal writes actively invalidate the shared Redis entry. Generation checks block stale in-flight backfills. If invalidation itself fails, stale suspension or permissions can survive for one hour; the error is logged and expiry is the fallback. |
-| Commerce creation and per-Box limits | 5-minute L1, 10-minute Redis L2 | Plan upgrades, downgrades and entitlement changes may take several minutes to affect new creates. Only verified, cacheable resolutions are stored; temporary failures and unknown plans are not memoized. Existing fail-open/default-limit policies stay separate, and the resource-limit record retains an absolute expiry. |
-| Nested-virtualization policy | 6 hours | Ordinary organizations almost never change it. The setter deletes the current process entry, but other instances may accept a changed capability for six hours. This delayed enablement/disablement is accepted; the global cache switch bypasses it. |
-| Region | 24 hours | Region identity and routing are stable enough for a day-level cache. Update, delete and proxy-key rotation clear the current process and shared entries; other local copies still age out by TTL. Stale routing/key data can therefore survive 24 hours and create/proxy calls can fail; the global switch and expiry are the fallback. |
-| Box organization ownership | 7 days | Ownership is immutable after assignment, so a week removes nearly all repeated lookups. Only assigned positive results are cached; missing Boxes and warm-pool unassigned values always reload. Rename/delete/claim invalidate local and Redis entries, and IDs are not normally reused. |
-| Runner proxy target | 10 minutes | Endpoint data is stable, but the entry also contains the Runner API key. Endpoint/key writes and deletion actively invalidate; other processes can use an old target for ten minutes if invalidation fails. Full dynamic Runner scheduling data is deliberately not covered. |
-| Filestore instance resolution | 6 hours | Instance address/export data is stable and the previous unbounded Map is now a 1,000-entry LRU. Failed lookups are not cached. An unusual address change can cause mounts to use old data until expiry or restart; this operational exception is accepted for the reduced GCP lookup latency. |
+| Value                                | TTL                             | Why this value, risk, and fallback                                                                                                                                                                                                                                                                                                      |
+| ------------------------------------ | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| API key and User authentication      | 2 minutes                       | Removes repeated Redis reads on create/exec/attach. Deletion, permission or role changes can be stale for two minutes. API-key deletion actively deletes the shared entry, expiry is checked after every read, and the environment overrides can restore a shorter bound.                                                               |
+| Runner bearer authentication         | 2 minutes                       | Poll/status traffic makes this worthwhile. A revocation or rotation on each process can lag for two minutes; `ENABLE_RUNNER_AUTH_CACHE=false` bypasses the cache and TTL remains the failure bound.                                                                                                                                     |
+| Organization and membership          | 1 hour                          | Changes are rare and normal writes actively invalidate the shared Redis entry. Generation checks block stale in-flight backfills. If invalidation itself fails, stale suspension or permissions can survive for one hour; the error is logged and expiry is the fallback.                                                               |
+| Commerce creation and per-Box limits | 5-minute L1, 10-minute Redis L2 | Plan upgrades, downgrades and entitlement changes may take several minutes to affect new creates. Only verified, cacheable resolutions are stored; temporary failures and unknown plans are not memoized. Existing fail-open/default-limit policies stay separate, and the resource-limit record retains an absolute expiry.            |
+| Nested-virtualization policy         | 6 hours                         | Ordinary organizations almost never change it. The setter deletes the current process entry, but other instances may accept a changed capability for six hours. This delayed enablement/disablement is accepted; the global cache switch bypasses it.                                                                                   |
+| Region                               | 24 hours                        | Region identity and routing are stable enough for a day-level cache. Update, delete and proxy-key rotation clear the current process and shared entries; other local copies still age out by TTL. Stale routing/key data can therefore survive 24 hours and create/proxy calls can fail; the global switch and expiry are the fallback. |
+| Box organization ownership           | 7 days                          | Ownership is immutable after assignment, so a week removes nearly all repeated lookups. Only assigned positive results are cached; missing Boxes and warm-pool unassigned values always reload. Rename/delete/claim invalidate local and Redis entries, and IDs are not normally reused.                                                |
+| Runner proxy target                  | 10 minutes                      | Endpoint data is stable, but the entry also contains the Runner API key. Endpoint/key writes and deletion actively invalidate; other processes can use an old target for ten minutes if invalidation fails. Full dynamic Runner scheduling data is deliberately not covered.                                                            |
+| Filestore instance resolution        | 6 hours                         | Instance address/export data is stable and the previous unbounded Map is now a 1,000-entry LRU. Failed lookups are not cached. An unusual address change can cause mounts to use old data until expiry or restart; this operational exception is accepted for the reduced GCP lookup latency.                                           |
 
 Complete Box state remains at 10 seconds and full Runner scheduling reads retain their existing
 one-minute cache because those values are dynamic. The warm-pool no-config skip marker remains at
@@ -1786,7 +1795,7 @@ cleanup using the original App. Delivery recovery keeps separate App checkpoints
 | `CI_GITHUB_ORG_APP_CLIENT_SECRET`                                | Optional Organization App OAuth secret reference for legacy browser grants                                                     |
 | `CI_SECRET_ENCRYPTION_KEY`                                       | Secret reference resolving to a canonical base64 encoding of 32 bytes for temporary connect state                              |
 | `CI_WORKER_CPUS` / `CI_WORKER_MEMORY_GB`                         | Defaults 2 CPUs / 2 GB; 1 GB = 1024 MiB                                                                                        |
-| `CI_WORKER_IMAGE` / `CI_WORKER_GROUP_NAME`                       | Defaults `ghcr.io/boxlite-ai/boxlite-jitbox:latest` / `boxlite-ci-runner`. Set `CI_WORKER_IMAGE` to select a different image. |
+| `CI_WORKER_IMAGE` / `CI_WORKER_GROUP_NAME`                       | Defaults `ghcr.io/boxlite-ai/boxlite-jitbox:latest` / `boxlite-ci-runner`. Set `CI_WORKER_IMAGE` to select a different image.  |
 | `CI_SCHEDULER_GENERATION`                                        | Positive deployment generation; mdeploy uses `GITHUB_RUN_ID` or an explicit per-deploy override, never process startup time    |
 
 The default JitBox image includes GNU Make for Linux x86-64 jobs. After an
@@ -1879,8 +1888,7 @@ for execution immediately; a slow Box create or JIT delivery does not hold a
 whole scheduling batch open. The PostgreSQL allocation journal is the durable
 source; in-memory queues are bounded execution indexes, not another service.
 
-Scope planners use eight concurrent I/O positions and allocation consumers use
-32. These management budgets are separate from organization/Commerce limits.
+Scope planners use eight concurrent I/O positions and allocation consumers use 32. These management budgets are separate from organization/Commerce limits.
 Scale Set target versions fence delayed allocation and retirement tasks. [Queue and shutdown contracts](../libs/ci-listener/README.md#asynchronous-allocation-queue)
 
 ### Hosted CI management
@@ -2000,15 +2008,15 @@ promised. Deployment and dev data reset remain operator actions.
 
 The removal release deletes these operations (paths relative to the hosted API base):
 
-| Removed operation | Supported path or behavior |
-| --- | --- |
-| `POST /users/{id}/regenerate-key-pair` | SSH gateway keys have no consumer; account creation no longer generates them |
-| `GET /box/{id}/telemetry/logs`, `traces`, `traces/{traceId}`, `metrics` | Dashboard queries the independent Analytics API |
-| `GET /object-storage/push-access` | Runner archives use infrastructure credentials; managed volumes retain their own S3 provisioning |
-| `GET /box` | Use `/box/paginated` or portable `/v1` listing |
-| `PUT /box/{id}/labels` | No replacement mutation; stored labels and label filters remain |
+| Removed operation                                                            | Supported path or behavior                                                                                  |
+| ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `POST /users/{id}/regenerate-key-pair`                                       | SSH gateway keys have no consumer; account creation no longer generates them                                |
+| `GET /box/{id}/telemetry/logs`, `traces`, `traces/{traceId}`, `metrics`      | Dashboard queries the independent Analytics API                                                             |
+| `GET /object-storage/push-access`                                            | Runner archives use infrastructure credentials; managed volumes retain their own S3 provisioning            |
+| `GET /box`                                                                   | Use `/box/paginated` or portable `/v1` listing                                                              |
+| `PUT /box/{id}/labels`                                                       | No replacement mutation; stored labels and label filters remain                                             |
 | `POST /box/{id}/autostop/{interval}`, `POST /box/{id}/autodelete/{interval}` | Set `auto_stop` and `auto_delete` in seconds when creating a Box through `/v1`; dynamic updates are retired |
-| `GET /volumes/by-name/{name}` | Look up volumes by ID; managed-volume selectors still accept names |
+| `GET /volumes/by-name/{name}`                                                | Look up volumes by ID; managed-volume selectors still accept names                                          |
 
 Removed operations return 404 and are absent from regenerated TypeScript and Go cloud clients.
 External consumers must stop calling them before this release; absence of repository callers does not establish absence of external use.
@@ -2034,30 +2042,31 @@ Run `make test:apps:api TEST_FILES=cancellation-feedback` with `CANCELLATION_TES
 
 ## Create and exec timing metrics
 
-The API records millisecond OpenTelemetry histograms for Box creation and exec request lifecycles, creation orchestration, startup waits, job dispatch and completion, notifications, Commerce, audit writes, and the external services used by image, volume and secret handling. These metrics use the existing OTLP exporter and 30-second metric reader; no additional collector or ClickHouse configuration is required. Successful operations do not emit additional logs, and existing logs are unchanged.
+The API records millisecond OpenTelemetry histograms for Box creation and exec request lifecycles, creation orchestration, startup waits, job dispatch and completion, notifications, Commerce, audit writes, and the external services used by image, volume and secret handling. Durations use a monotonic clock. These metrics use the existing OTLP exporter and 30-second metric reader; no additional collector or ClickHouse configuration is required. Successful operations do not emit additional logs, and existing logs are unchanged.
 
-| Area                            | Histogram names                                                                                                                                                                                                   |
-| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| HTTP interfaces                 | `box_create_http_duration`, `box_exec_http_duration`                                                                                                                                                              |
-| Create orchestration            | `box_service_create_duration`, `box_persist_available_runner_duration`, `box_runner_select_duration`, `box_created_event_duration`, `box_start_action_duration`, `box_runner_create_dispatch_duration`            |
-| Exec proxy and readiness        | `box_runner_proxy_setup_duration`, `box_lookup_duration`, `box_activity_update_duration`, `box_auto_resume_duration`, `box_auto_resume_start_duration`, `box_proxy_start_duration`, `box_runner_lookup_duration` |
-| Runner HTTP upstream            | `box_runner_proxy_ttfb_duration`, `box_runner_proxy_upstream_duration` |
-| WebSocket attach                | `box_exec_ws_duration`, `box_exec_ws_auth_duration`, `box_exec_ws_lookup_duration`, `box_exec_ws_handshake_duration` |
-| Startup wait                    | `box_state_wait_duration`, `box_state_subscription_duration`, `box_state_wait_dto_duration`                                                                                                                       |
-| Job dispatch and completion     | `box_job_create_duration`, `box_job_notify_duration`, `box_job_status_update_duration`, `box_create_job_completion_duration`, `box_create_job_completion_update_duration`                                         |
-| State notification              | `box_state_notification_duration`, `box_state_notification_dto_duration`, `box_state_notification_publish_duration`                                                                                               |
-| Commerce and audit              | `commerce_box_limit_resolve_duration`, `commerce_box_limit_cache_read_duration`, `commerce_box_limit_fetch_duration`, `commerce_box_limit_cache_write_duration`, `audit_create_duration`, `audit_update_duration`, `audit_pending_lease_duration`, `audit_pending_lease_complete_duration` |
-| Secret and Filestore boundaries | `secret_store_transfer_duration`, `secret_store_auth_duration`, `secret_store_http_duration`, `secret_credential_issue_duration`, `filestore_lookup_duration`                                                     |
-| Image and volume resolution     | `image_admission_duration`, `image_resolve_duration`, `image_curated_pin_duration`, `volume_validate_duration`                                                                                                    |
+| Area                            | Histogram names                                                                                                                                                                                                                                  |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| HTTP interfaces                 | `box_create_http_duration`, `box_exec_http_duration`                                                                                                                                                                                             |
+| Create orchestration            | `box_service_create_duration`, `box_persist_available_runner_duration`, `box_runner_select_duration`, `box_created_event_duration`, `box_start_action_duration`, `box_runner_create_dispatch_duration`, `box_runner_direct_create_http_duration` |
+| Exec proxy and readiness        | `box_runner_proxy_setup_duration`, `box_lookup_duration`, `box_auto_resume_duration`, `box_auto_resume_start_duration`, `box_proxy_start_duration`, `box_runner_lookup_duration`                                                                 |
+| Runner HTTP upstream            | `box_runner_proxy_connect_duration`, `box_runner_proxy_ttfb_duration`, `box_runner_proxy_upstream_duration`                                                                                                                                      |
+| WebSocket attach                | `box_exec_ws_auth_duration`, `box_exec_ws_lookup_duration`, `box_exec_ws_connect_duration`, `box_exec_ws_handshake_duration`                                                                                                                     |
+| Startup wait                    | `box_state_wait_duration`, `box_state_subscription_duration`, `box_state_wait_dto_duration`                                                                                                                                                      |
+| Job dispatch and completion     | `box_job_create_duration`, `box_job_notify_duration`, `box_job_status_update_duration`, `box_create_job_completion_duration`, `box_create_job_completion_update_duration`                                                                        |
+| State notification              | `box_state_notification_duration`, `box_state_notification_dto_duration`, `box_state_notification_publish_duration`                                                                                                                              |
+| Commerce and audit              | `commerce_box_limit_resolve_duration`, `commerce_box_limit_cache_read_duration`, `commerce_box_limit_fetch_duration`, `audit_create_duration`, `audit_update_duration`, `audit_pending_lease_duration`, `audit_pending_lease_complete_duration`  |
+| Secret and Filestore boundaries | `secret_store_transfer_duration`, `secret_store_auth_duration`, `secret_store_http_duration`, `secret_credential_issue_duration`, `filestore_lookup_duration`                                                                                    |
+| Image and volume resolution     | `image_admission_duration`, `image_resolve_duration`, `image_curated_pin_duration`, `volume_validate_duration`                                                                                                                                   |
 
-The histogram labels are the existing decorator's `component`, `method`, and `status` (`success` or `error`); Box, job, organization, and secret values are not metric labels. Most methods also emit a same-named OpenTelemetry span without the `_duration` suffix. `BoxManager.handleBoxCreatedEvent` and `BoxStartAction.run` retain their existing spans and add only these histograms.
+The histogram labels are the existing decorator's `component`, `method`, and `status` (`success`, `error`, or `timeout` where supported); Box, job, organization, and secret values are not metric labels. Most methods also emit a same-named OpenTelemetry span without the `_duration` suffix. Direct-create HTTP adds only its histogram and retains the automatic outgoing HTTP span. `BoxManager.handleBoxCreatedEvent` and `BoxStartAction.run` retain their existing spans and add only these histograms.
 
 Timing boundaries matter:
 
 - `box.create_http` covers the create controller handler. Middleware and guards remain covered by the existing HTTP/Nest spans; `box.service_create`, persistence, and runner selection are nested below it.
 - `box.exec.http` starts when a POST exec enters the controller and ends when the runner's execution-acceptance response finishes, closes, errors, or rejects during setup. It measures acceptance, not process completion; the runner's `box.exec.wait` span measures the process lifetime. `box.runner_proxy_setup` measures only forwarding setup and is nested below it. Finish/close/event duplication records only once.
-- `box.runner_proxy_ttfb` starts at `http-proxy-middleware`'s `proxyReq` event and ends at `proxyRes`. `box.runner_proxy_upstream` starts at the same event and ends at the upstream response's `end`, early `close`, request/response `error`, or `timeout`. These are direct upstream measurements, not estimates derived from `box.runner_proxy_setup`. Their histogram status is `success`, `error`, or `timeout`.
-- `box.exec.ws` covers the actual Node `upgrade` path through client socket close/error. Its `box.exec.ws_auth`, `box.exec.ws_lookup`, and `box.exec.ws_handshake` children measure authentication, box/runner resolution (including auto-resume), and the runner's successful `open` event or terminal failure. These paths do not pass through the Nest controller.
+- Ordinary exec activity updates are asynchronous and have no separate custom timer; their Redis operations remain visible through automatic instrumentation. `box_activity_update_duration` is retained only for preview-open observation. `box.auto_resume` starts after the STARTED-snapshot fast path, so only an actual resume receives that span and histogram.
+- `box.runner_proxy_ttfb` starts at `http-proxy-middleware`'s `proxyReq` event and ends at `proxyRes`. `box.runner_proxy_upstream` starts at the same event and ends at the upstream response's `end`, early `close`, request/response `error`, or `timeout`. `box.runner_proxy_connect` is its child and ends at connection establishment or reuse. These are direct upstream measurements, not estimates derived from `box.runner_proxy_setup`. Their histogram status is `success`, `error`, or `timeout`.
+- `box.exec.ws` covers the actual Node `upgrade` path through client socket close/error. Its `box.exec.ws_auth`, `box.exec.ws_lookup`, and `box.exec.ws_handshake` children measure authentication, box/runner resolution (including auto-resume), and the runner's successful `open` event or terminal failure. `box.exec.ws_connect` is the handshake's child and ends when the upstream connection is ready or reused. These paths do not pass through the Nest controller. The Runner's `box.exec.ws_resolve` and `box.exec.ws_accept` spans separate execution resolution/adoption from its Upgrade response. The root `box.exec.ws` span has no histogram: its long-lived connection duration is not a handshake-latency metric.
 - HTTP `proxyReq` and WS `proxyReqWs` inject W3C `traceparent` from their captured operation contexts. Event callbacks retain those contexts explicitly instead of depending on a later `context.active()`. Span attributes include `box_id` and `execution_id` where known; these identifiers never become histogram labels. No output/data frame creates a span, metric, or additional log.
 - `box.state_wait_dto` remains a child of `box.state_wait` when a Redis message or timeout invokes the waiter callback.
 - `audit_pending_lease_complete_duration` includes an in-flight renewal wait and the terminal audit write.

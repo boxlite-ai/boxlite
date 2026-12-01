@@ -54,10 +54,7 @@ import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { isEnableApiModuleCache } from '../../common/utils/api-module-cache.util'
 import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
-import {
-  invalidateMembershipAccessCache,
-  invalidateOrganizationAccessCache,
-} from './organization-access-cache.service'
+import { invalidateMembershipAccessCache, invalidateOrganizationAccessCache } from './organization-access-cache.service'
 
 @Injectable()
 export class OrganizationService implements OnModuleInit, TrackableJobExecutions, OnApplicationShutdown {
@@ -135,7 +132,6 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     this.nestedVirtualizationCache.delete(organizationId)
   }
 
-  @WithInstrumentation('organization.nested_virtualization')
   async isNestedVirtualizationEnabled(organizationId: string): Promise<boolean> {
     // Administrator changes are rare; a six-hour bound accepts delayed revocation on other instances.
     const cacheEnabled = isEnableApiModuleCache(this.configService.get('apiModuleCache.enabled'), organizationId)
@@ -146,19 +142,24 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     }
     recordApiModuleCacheAccess('nested_virtualization', cacheEnabled ? 'miss' : 'bypass')
 
-    return this.nestedVirtualizationSingleflight.run(organizationId, async () => {
-      const organization = await this.organizationRepository.findOne({
-        where: { id: organizationId },
-        select: { id: true, nestedVirtualizationEnabled: true },
-        cache: false,
-      })
-      if (!organization) {
-        throw new NotFoundException(`Organization with ID ${organizationId} not found`)
-      }
-      const enabled = organization.nestedVirtualizationEnabled === true
-      if (cacheEnabled) this.nestedVirtualizationCache.set(organizationId, enabled)
-      return enabled
+    return this.nestedVirtualizationSingleflight.run(organizationId, () =>
+      this.readNestedVirtualization(organizationId, cacheEnabled),
+    )
+  }
+
+  @WithInstrumentation('organization.nested_virtualization')
+  private async readNestedVirtualization(organizationId: string, cacheEnabled: boolean): Promise<boolean> {
+    const organization = await this.organizationRepository.findOne({
+      where: { id: organizationId },
+      select: { id: true, nestedVirtualizationEnabled: true },
+      cache: false,
     })
+    if (!organization) {
+      throw new NotFoundException(`Organization with ID ${organizationId} not found`)
+    }
+    const enabled = organization.nestedVirtualizationEnabled === true
+    if (cacheEnabled) this.nestedVirtualizationCache.set(organizationId, enabled)
+    return enabled
   }
 
   async findByIds(organizationIds: string[]): Promise<Organization[]> {

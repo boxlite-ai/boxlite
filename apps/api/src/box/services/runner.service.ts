@@ -229,29 +229,31 @@ export class RunnerService {
     return runner ? copyEntity(runner) : null
   }
 
-  @WithInstrumentation('box.runner_lookup')
   async findProxyTarget(id: string): Promise<RunnerProxyTarget | null> {
     const cached = this.proxyTargetCache.get(id)
     if (cached) return { ...cached }
 
     const cacheKey = runnerProxyTargetCacheKeyById(id)
-    const target = await this.lookupSingleflight.run(cacheKey, async () => {
-      const runner = await this.runnerRepository.findOne({
-        where: { id },
-        select: ['id', 'apiUrl', 'proxyUrl', 'apiKey'],
-        cache: { id: cacheKey, milliseconds: 10 * 60_000 },
-      })
-      if (!runner) return null
-      const value = {
-        id: runner.id,
-        apiUrl: runner.apiUrl,
-        proxyUrl: runner.proxyUrl,
-        apiKey: runner.apiKey,
-      }
-      this.proxyTargetCache.set(id, value)
-      return value
-    })
+    const target = await this.lookupSingleflight.run(cacheKey, () => this.findProxyTargetFromSharedCache(id, cacheKey))
     return target ? { ...target } : null
+  }
+
+  @WithInstrumentation('box.runner_lookup')
+  private async findProxyTargetFromSharedCache(id: string, cacheKey: string): Promise<RunnerProxyTarget | null> {
+    const runner = await this.runnerRepository.findOne({
+      where: { id },
+      select: ['id', 'apiUrl', 'proxyUrl', 'apiKey'],
+      cache: { id: cacheKey, milliseconds: 10 * 60_000 },
+    })
+    if (!runner) return null
+    const value = {
+      id: runner.id,
+      apiUrl: runner.apiUrl,
+      proxyUrl: runner.proxyUrl,
+      apiKey: runner.apiKey,
+    }
+    this.proxyTargetCache.set(runner.id, value)
+    return value
   }
 
   async findOneOrFail(id: string): Promise<Runner> {

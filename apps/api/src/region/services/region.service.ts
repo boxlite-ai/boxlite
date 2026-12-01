@@ -113,7 +113,6 @@ export class RegionService {
    * @param id - The ID of the region.
    * @returns The region if found, or null otherwise.
    */
-  @WithInstrumentation('region.lookup')
   async findOne(id: string, cache?: boolean): Promise<Region | null> {
     const cacheEnabled = cache ?? isEnableApiModuleCache(this.configService.get('apiModuleCache.enabled'))
     if (!cacheEnabled) {
@@ -126,15 +125,18 @@ export class RegionService {
     recordApiModuleCacheAccess('region_local', local ? 'hit' : 'miss')
     if (local) return copyEntity(local)
 
-    const region = await this.lookupSingleflight.run(cacheKey, async () => {
-      const loaded = await this.regionRepository.findOne({
-        where: { id },
-        cache: { id: cacheKey, milliseconds: REGION_CACHE_TTL_MS },
-      })
-      if (loaded) this.localCache.set(cacheKey, loaded)
-      return loaded
-    })
+    const region = await this.lookupSingleflight.run(cacheKey, () => this.findOneFromSharedCache(id, cacheKey))
     return region ? copyEntity(region) : null
+  }
+
+  @WithInstrumentation('region.lookup')
+  private async findOneFromSharedCache(id: string, cacheKey: string): Promise<Region | null> {
+    const region = await this.regionRepository.findOne({
+      where: { id },
+      cache: { id: cacheKey, milliseconds: REGION_CACHE_TTL_MS },
+    })
+    if (region) this.localCache.set(cacheKey, region)
+    return region
   }
 
   private invalidateCache(id: string): void {

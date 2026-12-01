@@ -24,7 +24,7 @@ import { JobService } from '../services/job.service'
 import { BoxRepository } from '../repositories/box.repository'
 import { RunnerState } from '../enums/runner-state.enum'
 import { boxVolumeForDispatch } from '../utils/box-volume.util'
-import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { WithInstrumentation, WithMetric } from '../../common/decorators/otel.decorator'
 
 /**
  * RunnerAdapterV2 implements RunnerAdapter for v2 runners.
@@ -175,9 +175,9 @@ export class RunnerAdapterV2 implements RunnerAdapter {
   private supportsDirectCreate(): boolean {
     return Boolean(
       this.config.get('runnerDirectCreate.enabled') &&
-        this.runner.state === RunnerState.READY &&
-        this.runner.apiUrl &&
-        this.runner.capabilities?.includes('direct-create-v1'),
+      this.runner.state === RunnerState.READY &&
+      this.runner.apiUrl &&
+      this.runner.capabilities?.includes('direct-create-v1'),
     )
   }
 
@@ -195,6 +195,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     return this.jobService.createJob(manager, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, payload)
   }
 
+  @WithMetric('box.runner_direct_create_http')
   private async dispatchDirectCreate(job: Job): Promise<void> {
     try {
       const response = await axios.post(

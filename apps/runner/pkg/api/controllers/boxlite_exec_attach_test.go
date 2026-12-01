@@ -357,10 +357,19 @@ func TestBoxliteExecAttach_StdinAndExit(t *testing.T) {
 	}
 
 	var exitSpan sdktrace.ReadOnlySpan
+	var resolveSeen, acceptSeen bool
 	for _, span := range recorder.Ended() {
-		if span.Name() == "box.exec.exit_frame" {
+		switch span.Name() {
+		case "box.exec.ws_resolve":
+			resolveSeen = true
+		case "box.exec.ws_accept":
+			acceptSeen = true
+		case "box.exec.exit_frame":
 			exitSpan = span
 		}
+	}
+	if !resolveSeen || !acceptSeen {
+		t.Fatalf("missing attach handshake spans: resolve=%v accept=%v", resolveSeen, acceptSeen)
 	}
 	if exitSpan == nil {
 		t.Fatal("missing exit-frame span")

@@ -298,7 +298,6 @@ describe('API timing trace relationships', () => {
         'box_runner_proxy_setup_duration',
         'box_exec_http_duration',
         'box_lookup_duration',
-        'box_activity_update_duration',
         'box_auto_resume_duration',
         'box_auto_resume_start_duration',
         'box_proxy_start_duration',
@@ -307,7 +306,8 @@ describe('API timing trace relationships', () => {
     )
     expect(finishedSpans().find((span) => span.name === 'box.exec.http')?.parentSpanContext).toBeUndefined()
     expectSpanParent('box.runner_proxy_setup', 'box.exec.http')
-    expectSpanParent('box.activity_update', 'box.runner_proxy_setup')
+    expect(finishedSpans().some((span) => span.name === 'box.activity_update')).toBe(false)
+    expect(await histogramPoints('box_activity_update_duration')).toHaveLength(0)
     expectSpanParent('box.auto_resume', 'box.runner_proxy_setup')
     expectSpanParent('box.auto_resume_start', 'box.auto_resume')
     expectSpanParent('box.proxy_start', 'box.auto_resume_start')
@@ -317,6 +317,20 @@ describe('API timing trace relationships', () => {
         .find((span) => span.name === 'box.runner_proxy_setup')
         ?.spanContext().spanId,
     )
+  })
+
+  it('does not time an auto-resume fast path that already holds a started snapshot', async () => {
+    const autoResume = Object.assign(Object.create(BoxAutoResumeService.prototype), {
+      boxService: { assertOrganizationIsNotSuspended: jest.fn() },
+    })
+
+    await autoResume.ensureReady('box-1', { id: 'org-1' } as any, undefined, {
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+    })
+
+    expect(await histogramPoints('box_auto_resume_duration')).toHaveLength(0)
+    expect(finishedSpans().some((span) => span.name === 'box.auto_resume')).toBe(false)
   })
 
   it('records response audit lease acquisition and completion writes', async () => {
@@ -375,5 +389,27 @@ describe('API timing trace relationships', () => {
     expect(response.listenerCount('finish')).toBe(0)
     expect(response.listenerCount('close')).toBe(0)
     expect(response.listenerCount('error')).toBe(0)
+  })
+
+  it('uses a monotonic clock for response durations', async () => {
+    const response = Object.assign(new EventEmitter(), {
+      statusCode: 200,
+      writableFinished: false,
+      destroyed: false,
+      closed: false,
+    })
+    let wallClock = 5_000
+    const dateNow = jest.spyOn(Date, 'now').mockImplementation(() => wallClock)
+    const pending = withResponseInstrumentation('box.exec.http', response as any, async () => 'accepted')
+    wallClock = 4_000
+    await pending
+    response.writableFinished = true
+    response.emit('finish')
+    await new Promise(setImmediate)
+    dateNow.mockRestore()
+
+    const points = await histogramPoints('box_exec_http_duration')
+    expect(points).toHaveLength(1)
+    expect(points[0].value.sum).toBeGreaterThanOrEqual(0)
   })
 })

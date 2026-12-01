@@ -988,30 +988,36 @@ export class BoxService {
     }
 
     const idCacheKey = boxOrgIdCacheKeyById({ organizationId, id: boxIdOrName })
-    let resolvedOrganizationId = await this.boxLookupCacheInvalidationService.getOrganizationId(idCacheKey, async () => {
-      const box = await this.boxRepository.findOne({
-        where: {
-          id: boxIdOrName,
-          ...organizationFilter,
-        },
-        select: ['organizationId'],
-        cache: false,
-      })
-      return box?.organizationId ?? null
-    })
-
-    if (!resolvedOrganizationId && organizationId && nameCacheKey) {
-      resolvedOrganizationId = await this.boxLookupCacheInvalidationService.getOrganizationId(nameCacheKey, async () => {
+    let resolvedOrganizationId = await this.boxLookupCacheInvalidationService.getOrganizationId(
+      idCacheKey,
+      async () => {
         const box = await this.boxRepository.findOne({
           where: {
-            name: boxIdOrName,
-            organizationId,
+            id: boxIdOrName,
+            ...organizationFilter,
           },
           select: ['organizationId'],
           cache: false,
         })
         return box?.organizationId ?? null
-      })
+      },
+    )
+
+    if (!resolvedOrganizationId && organizationId && nameCacheKey) {
+      resolvedOrganizationId = await this.boxLookupCacheInvalidationService.getOrganizationId(
+        nameCacheKey,
+        async () => {
+          const box = await this.boxRepository.findOne({
+            where: {
+              name: boxIdOrName,
+              organizationId,
+            },
+            select: ['organizationId'],
+            cache: false,
+          })
+          return box?.organizationId ?? null
+        },
+      )
     }
 
     if (!resolvedOrganizationId) {
@@ -1313,9 +1319,13 @@ export class BoxService {
     })
   }
 
-  @WithInstrumentation('box.activity_update')
   async updateLastActivityAt(boxId: string, lastActivityAt: Date, previewOpen = false): Promise<void> {
     if (!previewOpen) return this.boxActivityService.updateLastActivityAt(boxId, lastActivityAt)
+    return this.observePreviewOpen(boxId, lastActivityAt)
+  }
+
+  @WithInstrumentation('box.activity_update')
+  private async observePreviewOpen(boxId: string, lastActivityAt: Date): Promise<void> {
     const controller = new AbortController()
     const { signal } = controller
     let operation = 'update_activity'

@@ -354,6 +354,8 @@ success-path logs or per-output-frame telemetry:
 | `box.start` | Immediately around `Box.Start`; includes image pull and total VM startup | `box_id` |
 | `update_job_status` | Job status report → API response/retry outcome | `job.id`, `job.status` |
 | `box.exec.start_execution` | Immediately around `Box.StartExecution`, not map registration | `box_id`, `execution_id` |
+| `box.exec.ws_resolve` | Attach execution lookup/adoption → resolution outcome | `box_id`, `execution_id` |
+| `box.exec.ws_accept` | Single-attach claim and WebSocket Upgrade → 101 or rejection | `box_id`, `execution_id` |
 | `box.exec.attach_output` | Immediately around the SDK output-reader attach | `box_id`, `execution_id` |
 | `box.exec.wait` | Execution `Wait` start → process exit/error | `box_id`, `execution_id`, `exit_code` |
 | `box.exec.exit_frame` | Exit JSON write start → WebSocket write outcome | `box_id`, `execution_id`, `exit_code` |
@@ -361,7 +363,8 @@ success-path logs or per-output-frame telemetry:
 `job` is the parent of job execution and `update_job_status`. The `Wait` goroutine uses a
 context explicitly captured from `StartExecution`, so returning the execution ID does not
 detach its lifetime from the trace. `box.exec.wait` measures process completion; the API's
-`box.exec.http` histogram measures only the HTTP acceptance response. No Rust/VMM change
+`box.exec.http` histogram measures execution acceptance through the API response finishing,
+not command completion. No Rust/VMM change
 or new metric reader is required: durations come from the existing tracing pipeline and
 are stored in `otel_traces` when the collector exports to ClickHouse.
 
