@@ -948,6 +948,38 @@ mod headers_map_tests {
     use std::ptr;
 
     #[test]
+    fn bind_mount_subdir_ffi_maps_the_cloud_contract() {
+        let host = CString::new("/mnt/boxlite-volume-id").unwrap();
+        let guest = CString::new("/workspace").unwrap();
+        let sub_path = CString::new("team/backend").unwrap();
+        let mut handle = OptionsHandle {
+            options: BoxOptions::default(),
+            name: None,
+            checkpoint_override: false,
+            checkpoint_selected: false,
+        };
+
+        unsafe {
+            options_add_bind_mount_subdir(
+                &mut handle,
+                host.as_ptr(),
+                guest.as_ptr(),
+                sub_path.as_ptr(),
+                1,
+            );
+        }
+
+        let volume = handle.options.volumes.first().expect("map the C volume");
+        assert_eq!(volume.managed_volume.as_deref(), Some(""));
+        assert_eq!(volume.host_path, "/mnt/boxlite-volume-id");
+        assert_eq!(volume.guest_path, "/workspace");
+        assert_eq!(volume.sub_path.as_deref(), Some("team/backend"));
+        assert!(volume.cloud_volume);
+        assert!(volume.read_only);
+        volume.validate().expect("the FFI mapping must stay valid");
+    }
+
+    #[test]
     fn secret_headers_ffi_preserves_templates() {
         let name = CString::new("bot").unwrap();
         let value = CString::new("token").unwrap();

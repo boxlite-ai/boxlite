@@ -70,7 +70,9 @@ export function containsPathTraversalComponent(subpath: string): boolean {
 }
 
 /**
- * Validates relative cloud-volume subpaths and their mount options
+ * Validates canonical relative cloud-volume subpaths and their mount options.
+ * Callers must first run `boxVolumeForDispatch`; this function does not mutate
+ * request data.
  * @param volumes - Array of BoxVolume objects to validate
  * @throws Error with descriptive message if any subpath is invalid
  */
@@ -78,19 +80,6 @@ export function validateSubpaths(volumes: BoxVolume[]): void {
   const errors: string[] = []
 
   for (const volume of volumes) {
-    // A single trailing slash was accepted and effectively ignored by the
-    // original path join. Trim only that legacy spelling; "//" remains invalid
-    // because it was never equivalent to one empty component.
-    if (
-      typeof volume.subpath === 'string' &&
-      volume.subpath !== '' &&
-      !volume.subpath.startsWith('/') &&
-      volume.subpath.endsWith('/') &&
-      !volume.subpath.endsWith('//')
-    ) {
-      volume.subpath = volume.subpath.slice(0, -1)
-    }
-
     if (volume.readOnly !== undefined && typeof volume.readOnly !== 'boolean') {
       errors.push('Invalid readOnly (must be a boolean)')
     }
@@ -128,11 +117,6 @@ export function validateSubpaths(volumes: BoxVolume[]): void {
 
     if (Buffer.byteLength(subpath, 'utf8') > 4096) {
       errors.push(`VOLUME_SUBPATH_INVALID: invalid subpath "${subpath}" (must be at most 4096 bytes)`)
-      continue
-    }
-
-    if (subpath.split('/').length > 64) {
-      errors.push(`VOLUME_SUBPATH_INVALID: invalid subpath "${subpath}" (must contain at most 64 path components)`)
       continue
     }
 

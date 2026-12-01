@@ -255,7 +255,6 @@ fn validate_sub_path(sub_path: &str) -> BoxliteResult<()> {
         || sub_path.len() > 4096
         || sub_path.starts_with('/')
         || sub_path.ends_with('/')
-        || sub_path.split('/').count() > 64
         || sub_path
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")

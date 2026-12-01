@@ -112,14 +112,12 @@ describe('validateSubpaths', () => {
     }
   })
 
-  it('normalizes one legacy trailing slash without changing the mount target', () => {
-    const volumes = [{ volumeId: 'vol', mountPath: '/data', subpath: 'team/backend/' }] as any
-    expect(() => validateSubpaths(volumes)).not.toThrow()
-    expect(volumes[0].subpath).toBe('team/backend')
+  it('rejects raw legacy dot spellings; canonicalization happens in the dispatch projection', () => {
+    expect(() => validateSubpaths([{ volumeId: 'vol', mountPath: '/data', subpath: 'a/./b' } as any])).toThrow()
   })
 
-  it('allows exactly 64 components and 4096 bytes', () => {
-    const components = Array.from({ length: 64 }, () => 'a')
+  it('allows 65 tiny components within the 4096-byte historical path bound', () => {
+    const components = Array.from({ length: 65 }, () => 'a')
     expect(() =>
       validateSubpaths([{ volumeId: 'vol', mountPath: '/data', subpath: components.join('/') }]),
     ).not.toThrow()

@@ -331,6 +331,18 @@ func TestBindMountSubPathRejectsInvalidPathBeforeFFI(t *testing.T) {
 	}
 }
 
+func TestWithBindMountSubPathNormalizesLegacyJoinSpelling(t *testing.T) {
+	cfg := &boxConfig{}
+	WithBindMountSubPath("/volume-root", "/workspace", "team/./backend/", false)(cfg)
+
+	if len(cfg.volumes) != 1 {
+		t.Fatalf("volumes: got %d, want one", len(cfg.volumes))
+	}
+	if got := cfg.volumes[0].subPath; got != "team/backend" {
+		t.Fatalf("normalized subPath = %q, want team/backend", got)
+	}
+}
+
 func TestWithBindMountSubPathKeepsCloudVolumeOptions(t *testing.T) {
 	cfg := &boxConfig{}
 	WithBindMountSubPath("/volume-root", "/workspace", "team/backend", true)(cfg)

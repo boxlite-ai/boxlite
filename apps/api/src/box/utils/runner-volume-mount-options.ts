@@ -5,9 +5,14 @@
 
 import { BoxVolume, BoxVolumeFilestoreRef } from '../dto/box.dto'
 import { Runner } from '../entities/runner.entity'
+import { boxVolumeForDispatch } from './box-volume.util'
 
 /** Atomic contract for readOnly plus subpath; half-support is unsupported. */
 export const VOLUME_MOUNT_OPTIONS_CAPABILITY = 'volume-mount-options'
+
+/** Stable rejection text shared by start admission and recovery. */
+export const VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE =
+  'VOLUME_MOUNT_OPTIONS_UNSUPPORTED: runner does not support readOnly or subpath mounts'
 
 type RunnerVolume = {
   volumeId: string
@@ -24,13 +29,16 @@ type RunnerVolume = {
  * mapped in one path but omitted in another silently changes mount semantics.
  */
 export function toRunnerVolumes(volumes: BoxVolume[] | undefined): RunnerVolume[] | undefined {
-  return volumes?.map((volume) => ({
-    volumeId: volume.volumeId,
-    mountPath: volume.mountPath,
-    subpath: volume.subpath,
-    readOnly: volume.readOnly,
-    ...(volume.filestore ? { filestore: volume.filestore } : {}),
-  }))
+  return volumes?.map((volume) => {
+    const dispatch = boxVolumeForDispatch(volume)
+    return {
+      volumeId: dispatch.volumeId,
+      mountPath: dispatch.mountPath,
+      subpath: dispatch.subpath,
+      readOnly: dispatch.readOnly,
+      ...(dispatch.filestore ? { filestore: dispatch.filestore } : {}),
+    }
+  })
 }
 
 /**
@@ -48,7 +56,7 @@ export function runnerSupportsVolumeMountOptions(runner: Runner): boolean {
 }
 
 type CapabilityReporter = {
-  runnerInfo(signal?: AbortSignal): Promise<{ capabilities?: string[] }>
+  runnerInfo(signal?: AbortSignal): Promise<{ capabilities?: string[]; capabilitiesKnown?: boolean }>
 }
 
 export type VolumeMountOptionsProbe =
@@ -60,9 +68,9 @@ const DEFAULT_VOLUME_MOUNT_OPTIONS_PROBE_TIMEOUT_MS = 1_000
 
 /**
  * Ask the Runner for its current capability without letting a hung /info call
- * hold a Box lifecycle action past its lock. An unavailable answer is distinct
- * from an explicit "unsupported": the former is retryable, while the latter is
- * a deterministic admission failure.
+ * hold a Box lifecycle action past its lock. An unavailable or stale answer is
+ * distinct from an explicit "unsupported": those are retryable, while an empty
+ * known capability list is a deterministic admission failure.
  */
 export async function probeVolumeMountOptions(
   adapter: CapabilityReporter,
@@ -84,6 +92,12 @@ export async function probeVolumeMountOptions(
 
   try {
     const info = await Promise.race([adapter.runnerInfo(controller.signal), timeout])
+    if (info.capabilitiesKnown === false) {
+      return {
+        status: 'unavailable',
+        error: new Error('runner mount-options capability report is stale or unknown'),
+      }
+    }
     return info.capabilities?.includes(VOLUME_MOUNT_OPTIONS_CAPABILITY) === true
       ? { status: 'supported' }
       : { status: 'unsupported' }

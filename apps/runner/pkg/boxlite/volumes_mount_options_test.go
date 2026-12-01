@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -60,15 +61,25 @@ func TestCloudSubPathSyntaxAllowsPlainDotDotInsideNames(t *testing.T) {
 	}
 }
 
-func TestNormalizeLegacySubPathKeepsOldTrailingSlashMountTarget(t *testing.T) {
-	if got := normalizeLegacySubPath(ptrTo("team/backend/")); got == nil || *got != "team/backend" {
-		t.Fatalf("normalizeLegacySubPath(team/backend/) = %#v, want team/backend", got)
+func TestNormalizeLegacySubPathKeepsOldJoinTarget(t *testing.T) {
+	for input, want := range map[string]string{
+		"team/backend/": "team/backend",
+		"a/./b":         "a/b",
+		"./team":        "team",
+		"team/.":        "team",
+		".":             "",
+		"./":            "",
+	} {
+		got := normalizeLegacySubPath(ptrTo(input))
+		if got == nil || *got != want {
+			t.Fatalf("normalizeLegacySubPath(%q) = %#v, want %q", input, got, want)
+		}
 	}
-	if got := normalizeLegacySubPath(ptrTo("a//")); got == nil || *got != "a//" {
-		t.Fatalf("normalizeLegacySubPath(a//) = %#v, want a// unchanged and rejected later", got)
-	}
-	if got := normalizeLegacySubPath(ptrTo("team/backend")); got == nil || *got != "team/backend" {
-		t.Fatalf("normalizeLegacySubPath(team/backend) = %#v, want unchanged", got)
+
+	for _, input := range []string{"a//", "a//b", "team/../backend", "/team"} {
+		if got := normalizeLegacySubPath(ptrTo(input)); got == nil || *got != input {
+			t.Fatalf("normalizeLegacySubPath(%q) = %#v, want unchanged for later validation", input, got)
+		}
 	}
 	if got := normalizeLegacySubPath(nil); got != nil {
 		t.Fatalf("normalizeLegacySubPath(nil) = %#v, want nil", got)
@@ -98,6 +109,94 @@ func TestRecoveryPreflightNormalizesLegacyTrailingSlash(t *testing.T) {
 	if err := c.preflightRecoveryVolumes(ctx, []dto.VolumeDTO{volume}); err != nil {
 		t.Fatalf("legacy trailing-slash recovery preflight failed: %v", err)
 	}
+}
+
+func TestObjectStorageVolumePlansMountAtRootWithoutHostJoin(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	useVolumeMountBasePath(t, base)
+	c := filestoreTestClient(t)
+	installFakeMountpoint(t, 1 /* not mounted */)
+	c.testMountRunner = func(*exec.Cmd) error { return nil }
+	c.testProbeRunner = func(context.Context, string) (bool, error) { return true, nil }
+	wantRoot := filepath.Join(base, volumeMountPrefix+"vol-1")
+	if err := os.MkdirAll(wantRoot, 0755); err != nil {
+		t.Fatal(err)
+	}
+	legacy := "team/./backend/"
+
+	mounts, err := c.getVolumeMounts(ctx, "box1", []dto.VolumeDTO{{
+		VolumeId:  "vol-1",
+		MountPath: "/data",
+		Subpath:   &legacy,
+	}})
+	if err != nil {
+		t.Fatalf("getVolumeMounts failed: %v", err)
+	}
+	if len(mounts) != 1 {
+		t.Fatalf("mounts = %#v, want one object-storage mount", mounts)
+	}
+	if mounts[0].hostPath != wantRoot || mounts[0].subPath != "team/backend" || mounts[0].readOnly {
+		t.Fatalf("mount = %#v, want hostPath=%q subPath=%q readOnly=false", mounts[0], wantRoot, "team/backend")
+	}
+	if _, err := os.Stat(filepath.Join(wantRoot, "team/backend")); !os.IsNotExist(err) {
+		t.Fatalf("host-side subpath was created or inspected successfully (stat err: %v)", err)
+	}
+}
+
+func TestFuseMountPointInspectionIsBounded(t *testing.T) {
+	oldTimeout := volumeProbeTimeout
+	oldLstat := lstatPath
+	t.Cleanup(func() {
+		volumeProbeTimeout = oldTimeout
+		lstatPath = oldLstat
+	})
+	volumeProbeTimeout = 10 * time.Millisecond
+	lstatPath = func(string) (os.FileInfo, error) {
+		time.Sleep(50 * time.Millisecond)
+		return os.Stat("/definitely-not-inspected")
+	}
+
+	c := filestoreTestClient(t)
+	err := c.ensureVolumeFuseMounted(context.Background(), "wedged", filepath.Join(t.TempDir(), "wedged"))
+	if err == nil || !strings.Contains(err.Error(), "VOLUME_PROBE_TIMEOUT") {
+		t.Fatalf("ensureVolumeFuseMounted error = %v, want VOLUME_PROBE_TIMEOUT", err)
+	}
+	if !c.volumeMutexFor("wedged").TryLock() {
+		t.Fatal("volume mutex stayed locked after the bounded probe timed out")
+	}
+	c.volumeMutexFor("wedged").Unlock()
+}
+
+func TestFilestoreMountRootInspectionIsBounded(t *testing.T) {
+	oldTimeout := volumeProbeTimeout
+	oldLstat := lstatPath
+	t.Cleanup(func() {
+		volumeProbeTimeout = oldTimeout
+		lstatPath = oldLstat
+	})
+	volumeProbeTimeout = 10 * time.Millisecond
+	lstatPath = func(string) (os.FileInfo, error) {
+		time.Sleep(50 * time.Millisecond)
+		return os.Stat("/definitely-not-inspected")
+	}
+
+	c := filestoreTestClient(t)
+	ref := &dto.FilestoreRef{Instance: "ml-scratch", Server: "10.0.0.7", Export: "/vol1"}
+	err := c.ensureFilestoreMounted(
+		context.Background(),
+		ref,
+		filepath.Join(t.TempDir(), "wedged"),
+		filestoreMountPrefix+"ml-scratch",
+	)
+	if err == nil || !strings.Contains(err.Error(), "VOLUME_PROBE_TIMEOUT") {
+		t.Fatalf("ensureFilestoreMounted error = %v, want VOLUME_PROBE_TIMEOUT", err)
+	}
+	key := filestoreMountPrefix + "ml-scratch"
+	if !c.volumeMutexFor(key).TryLock() {
+		t.Fatal("instance mutex stayed locked after the bounded probe timed out")
+	}
+	c.volumeMutexFor(key).Unlock()
 }
 
 func TestLstatBoundedTimesOutWedgedCloudPath(t *testing.T) {
