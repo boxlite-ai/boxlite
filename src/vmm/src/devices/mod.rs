@@ -42,17 +42,20 @@ const HOTPLUG_CMDLINE: &str =
     "memhp_default_state=online memory_hotplug.online_policy=auto-movable";
 
 /// Adds the snapshot-capable devices in fixed slot order: the legacy platform
-/// devices, disks, and reporting balloon. Cold restore shares this helper so
-/// MMIO base addresses and GSIs match the original VM without calling
-/// [`mmio::announce`].
+/// devices, disks, reporting balloon and, when `virtio_console` is set, the
+/// console port. Cold restore shares this helper so MMIO base addresses and
+/// GSIs match the original VM without calling [`mmio::announce`]. A restorable
+/// chipset never holds a filesystem, so the console follows the balloon as it
+/// does in [`add_all`] without vsock or network devices.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn add_restorable_devices(
     chipset: &mut ChipsetBuilder,
     ctx: &mut DeviceContext<'_>,
     disks: &[DiskConfig],
     console: ConsoleWriter,
+    virtio_console: bool,
 ) -> Result<(Slots, Vec<Slot>)> {
-    add_legacy_devices(chipset, console, Box::new(cmos::host_clock))?;
+    add_legacy_devices(chipset, console.clone(), Box::new(cmos::host_clock))?;
 
     let mut slots = Slots::new();
     let mut used = Vec::new();
@@ -67,6 +70,13 @@ pub(crate) fn add_restorable_devices(
     add_slot_device(&mut slots, &mut used, |slot| {
         crate::devices::balloon::add(chipset, ctx, slot, ReclaimPolicy::default())
     })?;
+    // virtio-console follows any vsock and virtio-net device, as in `add_all`.
+    if virtio_console {
+        let device = Arc::new(Mutex::new(virtio_console::VirtioConsole::new(console)));
+        add_slot_device(&mut slots, &mut used, |slot| {
+            mmio::add_device(chipset, ctx, "virtio-console", slot, device)
+        })?;
+    }
     Ok((slots, used))
 }
 
@@ -83,7 +93,8 @@ pub(crate) fn add_all<H: boxlite_hypervisor::Vm + Send + Sync + 'static>(
     hotplug_window: Option<HotplugWindow>,
 ) -> Result<()> {
     let (mut slots, mut used) =
-        add_restorable_devices(chipset, &mut ctx, &config.disks, console.clone())?;
+        // vsock, network and the console follow below in their own slots.
+        add_restorable_devices(chipset, &mut ctx, &config.disks, console.clone(), false)?;
     if let Some(filesystem) = &config.filesystem {
         add_slot_device(&mut slots, &mut used, |slot| {
             fs::add_filesystem(chipset, &ctx, filesystem, slot)

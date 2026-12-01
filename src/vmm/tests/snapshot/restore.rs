@@ -1211,10 +1211,117 @@ fn read_disk_sector(path: &Path, format: crate::DiskFormat, offset: u64) -> Vec<
 }
 
 fn highest_snap_tick(log: &str) -> Option<u64> {
+    snap_ticks(log).into_iter().max()
+}
+
+fn snap_ticks(log: &str) -> Vec<u64> {
     log.lines()
         .filter_map(|line| line.strip_prefix("SNAP_TICK "))
         .filter_map(|num| num.trim().parse::<u64>().ok())
-        .max()
+        .collect()
+}
+
+/// Waits until the asynchronous console sink stops growing. A paused VM has
+/// already queued its last console bytes in `ConsoleWorker`; once they drain,
+/// later growth would mean the guest ran while paused.
+fn wait_for_console_drain(sink: &SerialSink, timeout: Duration) {
+    let drain_deadline = Instant::now() + timeout;
+    let mut stable_rounds = 0u32;
+    let mut paused_len = sink.len();
+    while stable_rounds < 2 && Instant::now() < drain_deadline {
+        thread::sleep(Duration::from_millis(20));
+        let current = sink.len();
+        if current == paused_len {
+            stable_rounds += 1;
+        } else {
+            paused_len = current;
+            stable_rounds = 0;
+        }
+    }
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        sink.len(),
+        paused_len,
+        "console output continued while paused"
+    );
+}
+
+const CONSOLE_E2E_WAIT: Duration = Duration::from_secs(60);
+
+fn wait_for(log: &SerialSink, what: impl Fn(&str) -> bool, context: &str) {
+    let deadline = Instant::now() + CONSOLE_E2E_WAIT;
+    while !what(&log.text()) {
+        assert!(Instant::now() < deadline, "{context}; log:\n{}", log.text());
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn console_e2e_vm(dir: &Path, virtio_console: bool, sink: SerialSink) -> Vm<KvmVm> {
+    let init_bin = fs::read(
+        std::env::var_os("VMM_CONSOLE_SNAPSHOT_INIT")
+            .expect("use make test:integration:vmm:linux for VMM_CONSOLE_SNAPSHOT_INIT"),
+    )
+    .unwrap();
+    let initramfs = dir.join("console-snap-init.cpio");
+    fs::write(&initramfs, linux_initramfs::newc_archive("init", &init_bin)).unwrap();
+    Vm::new(
+        VmConfig {
+            vcpu_count: 1,
+            memory_mib: 256,
+            kernel: std::env::var_os("VMM_KERNEL")
+                .expect("set VMM_KERNEL to vmlinux")
+                .into(),
+            // Every line the guest prints crosses the virtio-console TX queue.
+            cmdline: if virtio_console {
+                "console=hvc0 quiet panic=0"
+            } else {
+                "console=ttyS0,115200n8 quiet panic=0"
+            }
+            .into(),
+            initramfs: Some(initramfs),
+            disks: vec![],
+            filesystem: None,
+            vsock: None,
+            network: None,
+            virtio_console,
+            hotplug_mib: 0,
+        },
+        Box::new(sink),
+    )
+    .unwrap()
+}
+
+/// Runs `vm` until its second tick, pauses and exports it, resumes until the
+/// ticks advance, then stops it. Returns the tick the export captured.
+fn export_at_tick(vm: &mut Vm<KvmVm>, log: &SerialSink, files: &SnapshotFiles) -> u64 {
+    let control = vm.control();
+    thread::scope(|scope| {
+        let driver = scope.spawn(|| vm.run());
+        let stop = StopOnDrop(&control);
+        wait_for(
+            log,
+            |text| highest_snap_tick(text) >= Some(2),
+            "guest did not print ticks",
+        );
+
+        control.request_pause().unwrap();
+        control.wait_paused(CONSOLE_E2E_WAIT).unwrap();
+        assert_eq!(control.status(), VmStatus::Paused);
+        wait_for_console_drain(log, CONSOLE_E2E_WAIT);
+        control.export(&files.state, &files.memory).unwrap();
+        let tick_at_snap = highest_snap_tick(&log.text()).unwrap();
+
+        control.resume().unwrap();
+        wait_for(
+            log,
+            |text| highest_snap_tick(text) > Some(tick_at_snap),
+            "source VM did not advance tick after resume",
+        );
+
+        drop(stop);
+        assert_eq!(driver.join().unwrap().unwrap(), VmExit::StopRequested);
+        tick_at_snap
+    })
 }
 
 fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
@@ -1364,6 +1471,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
         &snap_files.state,
         &snap_files.memory,
         crate::RestoreConfig {
+            virtio_console: false,
             disks: vec![crate::DiskConfig {
                 block_id: "root".into(),
                 path: disk_snap.clone(),
@@ -1433,6 +1541,114 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
 #[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_BLK_SNAPSHOT_INIT"]
 fn kvm_linux_virtio_blk_raw_pause_export_resume_and_import() {
     run_blk_snapshot_e2e(crate::DiskFormat::Raw, true);
+}
+
+/// The guest prints one tick per 100 ms through the virtio-console port. The
+/// source keeps counting across export and resume; the restored port continues
+/// its TX queue without replaying a line.
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_CONSOLE_SNAPSHOT_INIT"]
+fn kvm_linux_virtio_console_pause_export_resume_and_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_log = SerialSink::default();
+    let mut source_vm = console_e2e_vm(dir.path(), true, source_log.clone());
+    let snap_files = SnapshotFiles::new(dir.path(), "console-snap");
+    let snap_tick = export_at_tick(&mut source_vm, &source_log, &snap_files);
+    drop(source_vm);
+    let source_text = source_log.text();
+    assert!(!source_text.contains("SNAP_FAIL"), "{source_text}");
+
+    let restored_log = SerialSink::default();
+    let mut restored_vm = Vm::from_state(
+        &snap_files.state,
+        &snap_files.memory,
+        crate::RestoreConfig {
+            disks: vec![],
+            virtio_console: true,
+        },
+        Box::new(restored_log.clone()),
+    )
+    .unwrap();
+    let restored_control = restored_vm.control();
+    restored_control.request_pause().unwrap();
+    let exit = thread::scope(|scope| {
+        let driver = scope.spawn(|| restored_vm.run());
+        let _stop = StopOnDrop(&restored_control);
+        restored_control.wait_paused(CONSOLE_E2E_WAIT).unwrap();
+        assert_eq!(restored_log.len(), 0, "guest ran before resume");
+        restored_control.resume().unwrap();
+        wait_for(
+            &restored_log,
+            |text| text.contains("SNAP_DONE") && restored_control.status() == VmStatus::Exited,
+            "restored guest did not exit cleanly",
+        );
+        driver.join().unwrap().unwrap()
+    });
+    assert_eq!(exit, VmExit::GuestReset);
+    let restored_text = restored_log.text();
+    assert!(!restored_text.contains("SNAP_FAIL"), "{restored_text}");
+    let restored_ticks = snap_ticks(&restored_text);
+    assert!(
+        !restored_ticks.is_empty()
+            && restored_ticks.iter().all(|tick| *tick > snap_tick)
+            && restored_ticks.last() == Some(&30),
+        "restored guest did not continue past snap_tick={snap_tick}: {restored_ticks:?}"
+    );
+    drop(restored_vm);
+}
+
+/// The chipset restores device snapshots by name, so `RestoreConfig` must
+/// repeat the source's `virtio_console` in both directions before guest entry.
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_CONSOLE_SNAPSHOT_INIT"]
+fn kvm_linux_virtio_console_restore_requires_the_matching_flag() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let log = SerialSink::default();
+    let mut source_vm = console_e2e_vm(dir.path(), true, log.clone());
+    let with_console = SnapshotFiles::new(dir.path(), "console-snap");
+    export_at_tick(&mut source_vm, &log, &with_console);
+    drop(source_vm);
+    let error = Vm::from_state(
+        &with_console.state,
+        &with_console.memory,
+        crate::RestoreConfig {
+            disks: vec![],
+            virtio_console: false,
+        },
+        Box::new(SerialSink::default()),
+    )
+    .map(|_| ())
+    .expect_err("a console snapshot restored without the port");
+    assert!(
+        error
+            .to_string()
+            .contains("unexpected extra device snapshot"),
+        "unexpected error: {error}"
+    );
+
+    let log = SerialSink::default();
+    let mut source_vm = console_e2e_vm(dir.path(), false, log.clone());
+    let without_console = SnapshotFiles::new(dir.path(), "serial-snap");
+    export_at_tick(&mut source_vm, &log, &without_console);
+    drop(source_vm);
+    let error = Vm::from_state(
+        &without_console.state,
+        &without_console.memory,
+        crate::RestoreConfig {
+            disks: vec![],
+            virtio_console: true,
+        },
+        Box::new(SerialSink::default()),
+    )
+    .map(|_| ())
+    .expect_err("a serial-only snapshot restored with the port");
+    assert!(
+        error
+            .to_string()
+            .contains("missing device snapshot: virtio-console"),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]
@@ -1644,6 +1860,7 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
         &snap_files.state,
         &snap_files.memory,
         crate::RestoreConfig {
+            virtio_console: false,
             disks: vec![crate::DiskConfig {
                 block_id: "root".into(),
                 path: disk_snap.clone(),
@@ -1715,6 +1932,7 @@ fn restore_config_validation_rejects_empty_duplicate_and_excess_disks() {
 
     assert!(matches!(
         RestoreConfig {
+            virtio_console: false,
             disks: vec![disk("")],
         }
         .validate(),
@@ -1722,6 +1940,7 @@ fn restore_config_validation_rejects_empty_duplicate_and_excess_disks() {
     ));
     assert!(matches!(
         RestoreConfig {
+            virtio_console: false,
             disks: vec![disk("root"), disk("root")],
         }
         .validate(),
@@ -1729,12 +1948,14 @@ fn restore_config_validation_rejects_empty_duplicate_and_excess_disks() {
     ));
     assert!(matches!(
         RestoreConfig {
+            virtio_console: false,
             disks: (0..=MAX_DISKS).map(|i| disk(&format!("d{i}"))).collect(),
         }
         .validate(),
         Err(Error::InvalidDiskCount(n)) if n == MAX_DISKS + 1
     ));
     RestoreConfig {
+        virtio_console: false,
         disks: (0..MAX_DISKS).map(|i| disk(&format!("d{i}"))).collect(),
     }
     .validate()
