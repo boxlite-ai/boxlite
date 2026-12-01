@@ -22,6 +22,10 @@ describe('CreateRegistryCredentialDto', () => {
     expect(await messagesFor({ ...valid, repositoryPrefix: undefined })).toEqual([])
   })
 
+  it('accepts credentials for a custom registry hostname', async () => {
+    expect(await messagesFor({ ...valid, registryHost: 'registry.example.com' })).toEqual([])
+  })
+
   // Container Registry serves from a host per region, as well as gcr.io itself.
   it.each(['ghcr.io', 'docker.io', 'quay.io', 'gcr.io', 'us.gcr.io', 'eu.gcr.io', 'asia.gcr.io'])(
     'accepts a login for %s',
@@ -30,7 +34,7 @@ describe('CreateRegistryCredentialDto', () => {
     },
   )
 
-  it.each(['public.ecr.aws', 'us-docker.pkg.dev', '169.254.169.254', 'registry-1.docker.io'])(
+  it.each(['registry', '169.254.169.254', 'Registry.example.com', 'registry.example.com:5000', 'bad-.example.com'])(
     'refuses a login for %s',
     async (registryHost) => {
       expect(await messagesFor({ ...valid, registryHost })).not.toEqual([])

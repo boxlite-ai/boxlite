@@ -44,6 +44,7 @@ type stubUpstream struct {
 	// tokenExpiresIn is the lifetime the token endpoint states, in seconds.
 	tokenExpiresIn int
 	redirectBlob   string
+	redirectToken  string
 
 	mutex    sync.Mutex
 	requests []stubRequest
@@ -90,11 +91,20 @@ func (u *stubUpstream) serve(w http.ResponseWriter, r *http.Request) {
 	u.mutex.Unlock()
 
 	if r.URL.Path == "/token" {
+		if u.redirectToken != "" {
+			http.Redirect(w, r, u.redirectToken, http.StatusFound)
+			return
+		}
 		u.mutex.Lock()
 		u.tokens++
 		u.mutex.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"token":"`+u.issuedToken+`","expires_in":`+strconv.Itoa(u.tokenExpiresIn)+`}`)
+		return
+	}
+
+	if r.URL.Path == "/cdn-layer" {
+		_, _ = w.Write(u.blob)
 		return
 	}
 

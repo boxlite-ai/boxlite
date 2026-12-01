@@ -2145,7 +2145,9 @@ pub(super) mod tests {
     /// A registry that answers each path in `routes` and 404s the rest, so a
     /// test can let the first exchanges of a pull through and fail a later one.
     /// Every body is sent with its own digest, as a registry would.
-    async fn registry_serving(routes: Vec<(String, u16, &'static str, Vec<u8>)>) -> String {
+    pub(crate) async fn registry_serving(
+        routes: Vec<(String, u16, &'static str, Vec<u8>)>,
+    ) -> String {
         use sha2::{Digest, Sha256};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

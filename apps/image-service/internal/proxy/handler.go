@@ -6,6 +6,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -71,10 +72,6 @@ func (p *registryProxy) pull(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := p.allowlist.permit(route.PublishedHost); err != nil {
-		refuse(c, http.StatusForbidden, oci.CodeDenied, err.Error())
-		return
-	}
 	if retryAfter, allowed := p.limits.allow(caller.runnerID, route.Org); !allowed {
 		c.Header("Retry-After", strconv.Itoa(int(retryAfter.Round(time.Second)/time.Second)+1))
 		// Which meter tripped is this proxy's business, not the caller's: it
@@ -84,7 +81,11 @@ func (p *registryProxy) pull(c *gin.Context) {
 		return
 	}
 
-	response, presentedLogin, err := p.forward(c.Request.Context(), route, c.Request.Method, c.Request.Header, caller)
+	ctx := c.Request.Context()
+	if p.allowlist.permit(route.PublishedHost) != nil {
+		ctx = context.WithValue(ctx, customRegistryKey{}, true)
+	}
+	response, presentedLogin, err := p.forward(ctx, route, c.Request.Method, c.Request.Header, caller)
 	if err != nil {
 		p.refuseUpstream(c, route, presentedLogin, err)
 		return
@@ -127,7 +128,7 @@ func (p *registryProxy) forward(
 	from caller,
 ) (*http.Response, bool, error) {
 	header := upstreamHeader(inbound)
-	credential, err := p.credentials.lookup(ctx, from, route.Org, route.PublishedHost, route.Upstream.Repository)
+	credential, err := p.credentialForPull(ctx, from, route)
 	if err != nil {
 		return nil, false, err
 	}
@@ -146,7 +147,7 @@ func (p *registryProxy) forward(
 	login, err := p.credentials.loginFrom(ctx, credential)
 	if errors.Is(err, ErrCredentialUnavailable) {
 		// Rotation may have retired the selected version during the challenge round trip.
-		credential, err = p.credentials.lookup(ctx, from, route.Org, route.PublishedHost, route.Upstream.Repository)
+		credential, err = p.credentialForPull(ctx, from, route)
 		if err != nil {
 			return nil, false, err
 		}
@@ -161,6 +162,17 @@ func (p *registryProxy) forward(
 	}
 	response, err = p.upstream.Pull(ctx, method, route.Upstream, route.Request, merge(header, bearer(token)))
 	return response, login != nil, err
+}
+
+func (p *registryProxy) credentialForPull(ctx context.Context, from caller, route Route) (foundCredential, error) {
+	credential, err := p.credentials.lookup(ctx, from, route.Org, route.PublishedHost, route.Upstream.Repository)
+	if err != nil {
+		return foundCredential{}, err
+	}
+	if isCustomRegistry(ctx) && credential.none {
+		return foundCredential{}, fmt.Errorf("%w: a matching registry credential is required for %s", ErrHostRefused, route.PublishedHost)
+	}
+	return credential, nil
 }
 
 // relay copies the upstream answer to the caller.
@@ -295,6 +307,10 @@ func (p *registryProxy) refuseRoute(c *gin.Context, err error) {
 }
 
 func (p *registryProxy) refuseUpstream(c *gin.Context, route Route, presentedLogin bool, err error) {
+	if errors.Is(err, ErrHostRefused) {
+		refuse(c, http.StatusForbidden, oci.CodeDenied, err.Error())
+		return
+	}
 	slog.WarnContext(c.Request.Context(), "Upstream pull failed",
 		"upstream", route.Upstream.Endpoint, "repository", route.Upstream.Repository, "error", err)
 	if errors.Is(err, ErrCredentialUnavailable) {
@@ -312,6 +328,10 @@ func (p *registryProxy) refuseUpstream(c *gin.Context, route Route, presentedLog
 	if errors.Is(err, ErrRealmRefused) {
 		refuse(c, http.StatusBadGateway, oci.CodeDenied,
 			"upstream "+route.PublishedHost+" named a token endpoint on another host; the organization's credential was not sent")
+		return
+	}
+	if errors.Is(err, errCustomRegistryRequiresBearer) {
+		refuse(c, http.StatusForbidden, oci.CodeDenied, route.PublishedHost+": "+err.Error())
 		return
 	}
 	if presentedLogin && errors.Is(err, oci.ErrCredentialRejected) {

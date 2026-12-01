@@ -608,9 +608,15 @@ where it has to be right. It is built per registry: GitHub, Docker Hub, Quay
 and each Container Registry host get their own steps (where to make the token,
 which scope, what the username is), and the scope a credential will cover is
 shown as it is typed (`ghcr.io/acme/*`), with an unterminated prefix completed
-rather than refused. The registries offered are the API's default
-`REGISTRY_PROXY_UPSTREAM_HOSTS`; a stack configured with others needs
-`PROVIDERS` changed with it.
+rather than refused.
+
+Select a provider from **Presets** or type a hostname in
+**Registry**. For a custom registry, enter its lowercase domain name and the
+username and pull token it issued. The registry must use HTTPS and serve its
+Bearer token endpoint on the same host.
+
+The **Connect a registry** link on a Box with a failed private pull opens the
+form with the registry hostname filled in, including custom hostnames.
 
 Refusals are named in the reader's terms: a duplicate says which scope already
 has a credential, and a removal refused because boxes pull through it names

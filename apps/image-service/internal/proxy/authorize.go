@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,18 +13,15 @@ import (
 // ErrHostRefused means the registry proxy will not pull from that upstream.
 var ErrHostRefused = errors.New("upstream host refused")
 
-// upstreamAllowlist is the set of registries the proxy will pull from.
-//
-// The upstream host arrives in the request path, so without this the caller
-// chooses what the proxy connects to and the proxy is a request relay that
-// happens to speak a registry protocol. The address rule in guard.go stops it
-// reaching the network it sits on; this stops it reaching the rest of the
-// internet on a caller's say-so.
-//
-// It is a flat set, the same for every caller. An organization's login does not
-// widen it: a login is registered only for one of these hosts, and it changes
-// what a pull may see there, not where the proxy connects.
+// upstreamAllowlist permits anonymous forwarding to operator-selected
+// registries. A custom upstream requires a matching organization credential.
 type upstreamAllowlist map[string]struct{}
+
+type customRegistryKey struct{}
+
+func isCustomRegistry(ctx context.Context) bool {
+	return ctx.Value(customRegistryKey{}) != nil
+}
 
 func newUpstreamAllowlist(hosts []string) upstreamAllowlist {
 	allowed := upstreamAllowlist{}
@@ -36,7 +34,7 @@ func newUpstreamAllowlist(hosts []string) upstreamAllowlist {
 	return allowed
 }
 
-// permit reports whether a pull may be forwarded to host.
+// permit reports whether an anonymous pull may be forwarded to host.
 //
 // host is the published registry name from the path, not the endpoint it
 // resolves to: an operator allows docker.io, which is the name they know, and

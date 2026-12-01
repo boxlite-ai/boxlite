@@ -29,12 +29,10 @@ func TestGetConfigFallsBackToRunnableDefaults(t *testing.T) {
 	if config.ShutdownTimeoutSec != 3600 {
 		t.Errorf("ShutdownTimeoutSec = %d, want 3600", config.ShutdownTimeoutSec)
 	}
-	// The upstream set has to be closed by default. An empty one would let the
-	// request path choose what this process connects to. It is the registries
-	// an organization may register a login for, Container Registry's regional
-	// hosts included.
+	// Default destinations eligible for anonymous forwarding, including
+	// Container Registry's regional hosts.
 	if got := strings.Join(config.UpstreamHosts, ","); got != "ghcr.io,docker.io,quay.io,gcr.io,us.gcr.io,eu.gcr.io,asia.gcr.io" {
-		t.Errorf("UpstreamHosts = %v, want every registry a login is accepted for", got)
+		t.Errorf("UpstreamHosts = %v, want the default anonymous upstreams", got)
 	}
 	if config.CredentialTTL != 60*time.Second {
 		t.Errorf("CredentialTTL = %v, want 60s", config.CredentialTTL)

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -82,13 +84,38 @@ func upstreamClient(dial func(context.Context, string, string) (net.Conn, error)
 			ResponseHeaderTimeout: timeout,
 			ExpectContinueTimeout: time.Second,
 		},
-		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
 			if len(via) >= maxRedirects {
 				return fmt.Errorf("stopped after %d redirects", maxRedirects)
+			}
+			if initial := via[0]; isCustomRegistry(initial.Context()) {
+				return checkCustomRegistryRedirect(initial, next)
 			}
 			return nil
 		},
 	}
+}
+
+func checkCustomRegistryRedirect(initial, next *http.Request) error {
+	if next.URL.Scheme != "https" || next.URL.User != nil {
+		return fmt.Errorf("%w: custom registry redirects require HTTPS without user information", ErrAddressRefused)
+	}
+	if httpsOrigin(next.URL) == httpsOrigin(initial.URL) {
+		return nil
+	}
+	if strings.HasPrefix(initial.Header.Get("Authorization"), "Basic ") {
+		return fmt.Errorf("%w: credentialed token redirect changes origin", ErrRealmRefused)
+	}
+	next.Header.Del("Authorization")
+	return nil
+}
+
+func httpsOrigin(target *url.URL) string {
+	port := target.Port()
+	if port == "" {
+		port = "443"
+	}
+	return net.JoinHostPort(strings.ToLower(target.Hostname()), port)
 }
 
 // routable reports whether the registry proxy may open a connection to ip.

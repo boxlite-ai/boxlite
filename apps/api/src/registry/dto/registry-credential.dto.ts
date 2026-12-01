@@ -4,10 +4,10 @@
  */
 
 import { ApiProperty, ApiPropertyOptional, ApiSchema, PickType } from '@nestjs/swagger'
-import { IsIn, IsNotEmpty, IsOptional, IsString, Matches, MaxLength } from 'class-validator'
+import { IsNotEmpty, IsOptional, IsString, Matches, MaxLength } from 'class-validator'
 import { RegistryCredential } from '../entities/registry-credential.entity'
 import { RegistryCredentialKind } from '../enums/registry-credential-kind.enum'
-import { credentialedRegistryHosts } from '../utils/registry-proxy.util'
+import { REGISTRY_HOSTNAME } from '../utils/registry-proxy.util'
 
 /**
  * Whole path segments ending in '/', or nothing for the whole host — the shape
@@ -23,7 +23,7 @@ export const REPOSITORY_PREFIX = /^([a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*\/)*$/
 @ApiSchema({ name: 'CreateRegistryCredential' })
 export class CreateRegistryCredentialDto {
   @ApiProperty({ description: 'Registry the login is for', example: 'ghcr.io' })
-  @IsIn(credentialedRegistryHosts())
+  @Matches(REGISTRY_HOSTNAME, { message: 'registryHost must be a lowercase registry domain name' })
   registryHost: string
 
   @ApiPropertyOptional({

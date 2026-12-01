@@ -7,10 +7,10 @@ reference exactly as it is written, reads it back that way, and the login
 cannot be removed while that box stands. The password goes up once and is
 never seen again.
 
-It needs a real private image, because the registry proxy pulls only from the
-registries a login is accepted for, by default ghcr.io, docker.io, quay.io and
-Container Registry's gcr.io hosts, and refuses a private address: the local
-registry box cannot stand in.
+The image must live on a public HTTPS registry with compatible Bearer
+authentication. The registry proxy refuses private network addresses, so
+the local registry box cannot stand in.
+
 Without the first three variables below the file skips. A stack that keeps no
 registry credentials refuses step 2 as unsupported, which fails: setting them
 is asking for a stack that does.

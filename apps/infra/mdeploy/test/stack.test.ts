@@ -13,8 +13,13 @@
  */
 
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { parseBase } from 'mstage/config'
+import { valuesOfGroup } from 'mstage/select-group'
 import { deployStack, type StackInputs, type StackProviders } from '../stack/index.ts'
+import { apiEnvironmentFrom } from '../src/api-environment.ts'
 import { parseDeployConfig, type DeployConfig } from '../src/config.ts'
 import type { ClickHouse } from '../stack/clickhouse.ts'
 
@@ -736,24 +741,15 @@ test('the registry proxy is built before the API, which writes its host into pri
   assert.equal(read(seen.api.request.environment.REGISTRY_PROXY_HOST), 'registry-proxy-123.run.app')
 })
 
-test('the API, the proxy and the runners agree on the proxy and its registries', () => {
-  /*
-   * One host and one list, each written to everything that reads it. A runner
-   * with another host has no key for the refs it is handed; an API that accepts
-   * a login for a registry the proxy will not pull from is a private pull that
-   * fails with a 403 nobody expected.
-   */
+test('the API and runners agree on the proxy host, and only the proxy gets the anonymous list', () => {
   const { providers, seen } = bundle()
   deployStack({ providers, config, inputs: inputs() })
 
   assert.equal(read(seen.runners.request.registryProxyHost), 'registry-proxy-123.run.app')
-  assert.equal(
-    seen.api.request.environment.REGISTRY_PROXY_UPSTREAM_HOSTS,
-    'ghcr.io,docker.io,quay.io,gcr.io,us.gcr.io,eu.gcr.io,asia.gcr.io',
-  )
+  assert.equal('REGISTRY_PROXY_UPSTREAM_HOSTS' in seen.api.request.environment, false)
   assert.equal(
     seen.registryProxy.request.environment.REGISTRY_PROXY_UPSTREAM_HOSTS,
-    seen.api.request.environment.REGISTRY_PROXY_UPSTREAM_HOSTS,
+    'ghcr.io,docker.io,quay.io,gcr.io,us.gcr.io,eu.gcr.io,asia.gcr.io',
   )
 })
 
@@ -763,6 +759,48 @@ test('a stage with no registry proxy hands its host to nobody', () => {
 
   assert.equal('REGISTRY_PROXY_HOST' in seen.api.request.environment, false)
   assert.equal(seen.runners.request.registryProxyHost, null)
+})
+
+test('a stored anonymous upstream list reaches the registry proxy', () => {
+  const key = 'REGISTRY_PROXY_UPSTREAM_HOSTS'
+  const path = fileURLToPath(new URL('../../mstage.env.json', import.meta.url))
+  const stage = parseBase(path, readFileSync(path, 'utf8'))
+  const optional = stage.envOptional.deploy ?? []
+  const required = Object.fromEntries(
+    stage.envSelectGroup.deploy.filter((name) => !optional.includes(name)).map((name) => [name, 'test-fixture']),
+  )
+
+  for (const [configured, expected] of [
+    [' GHCR.IO , , Registry.Example.com ', 'ghcr.io,registry.example.com'],
+    [' , ', 'ghcr.io,docker.io,quay.io,gcr.io,us.gcr.io,eu.gcr.io,asia.gcr.io'],
+  ]) {
+    const selected = valuesOfGroup({
+      group: 'deploy',
+      groups: stage.envSelectGroup,
+      optional,
+      where: path,
+      values: {
+        ...required,
+        STACK_DOMAIN: 'dev.boxlite.ai',
+        OIDC_ISSUER_BASE_URL: 'https://auth.dev.boxlite.ai',
+        [key]: configured,
+      },
+    })
+    assert.equal(selected[key], configured, 'mstage selects the stored override')
+
+    const { environment: apiEnvironment } = apiEnvironmentFrom({
+      environment: selected,
+      declaration: { groups: { deploy: stage.envSelectGroup.deploy, api: [] }, where: path },
+      region: 'asia-southeast1',
+      stage: 'dev',
+      home: 'gcp',
+    })
+    const { providers, seen } = bundle()
+    deployStack({ providers, config, inputs: inputs({ apiEnvironment }) })
+
+    assert.equal(key in seen.api.request.environment, false)
+    assert.equal(seen.registryProxy.request.environment[key], expected)
+  }
 })
 
 test('the registry proxy is handed the API as its control plane', () => {
