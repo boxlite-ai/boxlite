@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use virtio_queue::{Queue, QueueT, desc::split::Descriptor};
+use virtio_queue::{Queue, QueueState, QueueT, desc::split::Descriptor};
 use vm_memory::{ByteValued, Bytes, GuestAddress};
 
 use crate::{
@@ -80,21 +80,6 @@ impl Directory {
 impl Drop for Directory {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.path).unwrap();
-    }
-}
-
-/// The transport resources a restored device receives; its queues address the
-/// harness memory.
-fn restore_context() -> RestoreContext {
-    let memory = Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap());
-    RestoreContext {
-        memory: memory.into(),
-        interrupt: Arc::new(Interrupt::default()),
-        events: Arc::new(Registrar),
-        waker: Arc::new(|| {}),
-        sender: EventLoop::new().unwrap().sender(),
-        event_idx: false,
-        indirect: false,
     }
 }
 
@@ -173,14 +158,44 @@ impl Guest {
             interrupt: Arc::new(Interrupt::default()),
         }
     }
+    fn restore_context(&self) -> RestoreContext {
+        RestoreContext {
+            memory: Arc::clone(&self.memory).into(),
+            interrupt: self.interrupt.clone(),
+            events: Arc::new(Registrar),
+            waker: Arc::new(|| {}),
+            sender: EventLoop::new().unwrap().sender(),
+            event_idx: false,
+            indirect: false,
+        }
+    }
     fn restore(
+        source: &Self,
         tag: &str,
         snapshot: DeviceSnapshot,
         exports: Vec<RestoreExport>,
     ) -> Result<Self, DeviceError> {
         let mut guest = Self::inactive(tag, Vec::new(), exports);
-        guest.device.restore_state(snapshot, restore_context())?;
-        guest.activate();
+        guest.available = source.available;
+        guest.used = source.used;
+        guest.unique = source.unique;
+        // Restore the ring headers as part of guest RAM, without resetting cursors.
+        for index in 0..2 {
+            guest
+                .memory
+                .write_obj(
+                    guest.available[index].to_le(),
+                    GuestAddress(AVAIL[index] + 2),
+                )
+                .unwrap();
+            guest
+                .memory
+                .write_obj(guest.used[index].to_le(), GuestAddress(USED[index] + 2))
+                .unwrap();
+        }
+        guest
+            .device
+            .restore_state(snapshot, guest.restore_context())?;
         Ok(guest)
     }
     fn activate(&mut self) {
@@ -455,20 +470,36 @@ fn consistent() -> FsState {
 #[test]
 fn snapshot_state_codec_validates_invariants() {
     let saved = consistent();
-    let encoded = state::encode(&saved).unwrap();
-    assert_eq!(state::decode(&encoded, "boxlite").unwrap(), saved);
-
-    let unchecked = |s: &FsState| DeviceSnapshot {
+    // The codec carries both slots; the device validates their queue geometry.
+    let wrap = |session: &FsState, queues: Vec<state::QueueSnapshot>| state::FsSnapshot {
+        session: session.clone(),
+        queues,
+    };
+    let queues = |session: &FsState| {
+        wrap(
+            session,
+            vec![state::QueueSnapshot::from(QueueState::default()); 2],
+        )
+    };
+    let unchecked = |snapshot: &state::FsSnapshot| DeviceSnapshot {
         format: state::FORMAT,
         version: state::VERSION,
-        payload: postcard::to_allocvec(s).unwrap(),
+        payload: postcard::to_allocvec(snapshot).unwrap(),
     };
-    let refuse = |s: &FsState| {
+    let refuse = |session: &FsState| {
         assert!(matches!(
-            state::decode(&unchecked(s), "boxlite"),
+            state::decode(&unchecked(&queues(session)), "boxlite"),
             Err(SnapshotError::Refused(_))
         ));
     };
+
+    let encoded = state::encode(&queues(&saved)).unwrap();
+    assert_eq!(state::decode(&encoded, "boxlite").unwrap().session, saved);
+    // The queue count is part of the envelope, whatever the session holds.
+    assert!(matches!(
+        state::decode(&unchecked(&wrap(&saved, Vec::new())), "boxlite"),
+        Err(SnapshotError::Refused(_))
+    ));
 
     let mut bad = saved.clone();
     bad.tag = "other".into();
@@ -497,7 +528,12 @@ fn snapshot_state_codec_validates_invariants() {
     let mut seen = saved.clone();
     seen.identities = vec![identity(2, 7, 102, 4)];
     seen.next_identity = 5;
-    assert_eq!(state::decode(&unchecked(&seen), "boxlite").unwrap(), seen);
+    assert_eq!(
+        state::decode(&unchecked(&queues(&seen)), "boxlite")
+            .unwrap()
+            .session,
+        seen
+    );
 
     let mut bad = seen.clone();
     bad.identities = vec![identity(9, 7, 102, 4)];
@@ -544,6 +580,7 @@ fn snapshot_save_restore_preserves_handles_and_marks_replaced_node_stale() {
     fs::write(&replaced, b"new").unwrap();
 
     let mut restored = Guest::restore(
+        &guest,
         &directory.tag,
         snapshot,
         vec![directory.export("data", false)],
@@ -643,6 +680,7 @@ fn snapshot_restored_directory_handle_restarts_its_enumeration() {
 
     let snapshot = guest.save();
     let mut restored = Guest::restore(
+        &guest,
         &directory.tag,
         snapshot,
         vec![directory.export("data", false)],
@@ -680,7 +718,7 @@ fn snapshot_restore_keeps_the_registration_of_another_device() {
     );
     detached
         .device
-        .restore_state(snapshot, restore_context())
+        .restore_state(snapshot, detached.restore_context())
         .unwrap();
     assert!(Arc::ptr_eq(
         &lookup_aggregate(&directory.tag).unwrap(),
@@ -710,7 +748,7 @@ fn snapshot_restore_keeps_a_frozen_device_frozen_until_resume() {
     restored.device.quiesce().unwrap();
     restored
         .device
-        .restore_state(snapshot, restore_context())
+        .restore_state(snapshot, restored.restore_context())
         .unwrap();
     assert!(restored.device.filesystem().is_frozen());
     restored.device.resume().unwrap();
@@ -729,6 +767,7 @@ fn snapshot_save_restore_keeps_the_inode_number_of_a_forgotten_node() {
 
     let snapshot = guest.save();
     let mut restored = Guest::restore(
+        &guest,
         &directory.tag,
         snapshot,
         vec![directory.export("data", false)],
@@ -753,7 +792,27 @@ fn snapshot_restore_refuses_two_directories_for_one_export() {
         directory.export("data", false),
     ];
     assert!(matches!(
-        Guest::restore(&directory.tag, snapshot, dirs),
+        Guest::restore(&guest, &directory.tag, snapshot, dirs),
         Err(DeviceError::Unsupported("virtio-fs restore_state"))
     ));
+}
+
+#[test]
+fn snapshot_save_restore_keeps_queue_positions() {
+    let directory = Directory::new();
+    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
+    guest.init();
+    let root = guest.lookup(ROOT_ID, b"data").nodeid;
+    assert_eq!(guest.getattr(root), 0);
+    assert_eq!(guest.getattr(root), 0);
+    let snapshot = guest.save();
+    let mut restored = Guest::restore(
+        &guest,
+        &directory.tag,
+        snapshot,
+        vec![directory.export("data", false)],
+    )
+    .unwrap();
+    assert_eq!(restored.getattr(root), 0);
+    assert_eq!(restored.used[1], guest.used[1] + 1);
 }
