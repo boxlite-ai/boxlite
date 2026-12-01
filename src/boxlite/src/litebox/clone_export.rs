@@ -6,6 +6,7 @@ use std::time::Instant;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::box_impl::BoxImpl;
+use super::state::BoxState;
 use crate::disk::BaseDiskKind;
 use crate::disk::constants::filenames as disk_filenames;
 use crate::disk::{BackingFormat, Qcow2Helper};
@@ -16,6 +17,19 @@ use crate::runtime::types::BoxStatus;
 // ============================================================================
 
 impl BoxImpl {
+    fn copy_source_state(
+        runtime: &crate::runtime::rt_impl::RuntimeImpl,
+        id: &crate::runtime::id::BoxID,
+    ) -> BoxliteResult<BoxState> {
+        let (state, _, complete) = runtime.box_manager.outbound_state(id)?;
+        if complete.is_some() {
+            return Err(BoxliteError::Unsupported(
+                "copy does not support complete outbound policy".into(),
+            ));
+        }
+        Ok(state)
+    }
+
     /// The options a copy of this box boots with: the ones it was created
     /// with, the state's overrides, and its committed mount changes. The store
     /// reads SQLite and the host filesystem.
@@ -25,7 +39,7 @@ impl BoxImpl {
         let mut options = self.config.options.clone();
         let native = self.config.engine_kind == crate::vmm::VmmKind::Native;
         tokio::task::spawn_blocking(move || {
-            let state = runtime.box_manager.update_box(&id)?;
+            let state = Self::copy_source_state(&runtime, &id)?;
             options.disk_size_gb = state.disk_size_gb.or(options.disk_size_gb);
             if let Some(policy) = state.outbound_policy {
                 options.network = policy.try_into()?;
@@ -82,10 +96,9 @@ impl BoxImpl {
         }
 
         let t0 = Instant::now();
-        let source_admission =
-            Arc::new(crate::lock::OwnedLockGuard::new_async(self.disk_locker()?).await);
-        self.ensure_box_exists()?;
+        let source_admission = Arc::new(self.acquire_disk_admission().await?);
         (async {
+            Self::copy_source_state(&self.runtime, self.id())?;
             let rt = Arc::clone(&self.runtime);
             let src_disks = self.config.box_home.join("disks");
             let src_container = src_disks.join(disk_filenames::CONTAINER_DISK);
@@ -120,9 +133,8 @@ impl BoxImpl {
 
             // Read virtual size from the shared base for overlay creation.
             let container_vsize = Qcow2Helper::qcow2_virtual_size(&shared_container)?;
-            // Before any staging directory exists: once one does, a caller that
-            // gives up must still get its clone, so nothing may await between
-            // staging and provisioning.
+
+            // Resolve options before staging so no extra await can abandon a prepared clone.
             let copy_options = self.options_for_copy().await?;
 
             // Phase B: Create N container overlay headers (VM is resumed, fast).
@@ -208,6 +220,7 @@ impl BoxImpl {
                             "full checkpoint export requires a running box".into(),
                         ));
                     }
+                    Self::copy_source_state(&self.runtime, self.id())?;
                     let temp_dir = tempfile::tempdir_in(self.runtime.layout.temp_dir())
                         .map_err(|e| {
                             BoxliteError::Storage(format!("Failed to create temp directory: {}", e))
@@ -222,53 +235,54 @@ impl BoxImpl {
         }
 
         let t0 = Instant::now();
-        self.with_disk_admission(async {
-            let box_home = self.config.box_home.clone();
-            let runtime_layout = self.runtime.layout.clone();
+        let admission = Arc::new(self.acquire_disk_admission().await?);
+        Self::copy_source_state(&self.runtime, self.id())?;
+        let box_home = self.config.box_home.clone();
+        let runtime_layout = self.runtime.layout.clone();
 
-            // Phase 1: Flatten disks inside quiesce bracket (VM paused only for this).
-            // Flatten reads live qcow2 chains and must see consistent disk state.
-            let flatten_result = self
-                .with_quiesce_async(async {
-                    let bh = box_home.clone();
-                    let rl = runtime_layout.clone();
-                    tokio::task::spawn_blocking(move || do_export_flatten(&bh, &rl))
-                        .await
-                        .map_err(|e| {
-                            BoxliteError::Internal(format!("Export flatten task panicked: {}", e))
-                        })?
+        // Each blocking worker keeps disk admission if the caller cancels.
+        let flatten_admission = Arc::clone(&admission);
+        let flatten_result = self
+            .with_quiesce_async(async {
+                // Flatten reads live qcow2 chains while the VM is paused.
+                tokio::task::spawn_blocking(move || {
+                    let _admission = flatten_admission;
+                    do_export_flatten(&box_home, &runtime_layout)
                 })
-                .await?;
-
-            // Phase 2: Checksum + manifest + archive run with VM resumed.
-            // These only read static temp files, no disk consistency needed.
-            let config_name = self.config.name.clone();
-            let config_options = self.options_for_copy().await?;
-            let box_id_str = self.id().to_string();
-            let dest = dest.to_path_buf();
-
-            let result = tokio::task::spawn_blocking(move || {
-                do_export_finalize(
-                    flatten_result,
-                    config_name.as_deref(),
-                    &config_options,
-                    &box_id_str,
-                    &dest,
-                )
+                .await
+                .map_err(|e| {
+                    BoxliteError::Internal(format!("Export flatten task panicked: {}", e))
+                })?
             })
-            .await
-            .map_err(|e| BoxliteError::Internal(format!("Export finalize task panicked: {}", e)))?;
+            .await?;
 
-            tracing::info!(
-                box_id = %self.config.id,
-                elapsed_ms = t0.elapsed().as_millis() as u64,
-                ok = result.is_ok(),
-                "export_box completed"
-            );
+        // Checksum, manifest, and archive run with the VM resumed.
+        let config_name = self.config.name.clone();
+        let config_options = self.options_for_copy().await?;
+        let box_id_str = self.id().to_string();
+        let dest = dest.to_path_buf();
 
-            result
+        let result = tokio::task::spawn_blocking(move || {
+            let _admission = admission;
+            do_export_finalize(
+                flatten_result,
+                config_name.as_deref(),
+                &config_options,
+                &box_id_str,
+                &dest,
+            )
         })
         .await
+        .map_err(|e| BoxliteError::Internal(format!("Export finalize task panicked: {}", e)))?;
+
+        tracing::info!(
+            box_id = %self.config.id,
+            elapsed_ms = t0.elapsed().as_millis() as u64,
+            ok = result.is_ok(),
+            "export_box completed"
+        );
+
+        result
     }
 }
 

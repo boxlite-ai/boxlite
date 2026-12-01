@@ -18,6 +18,7 @@ mod handler;
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub mod mount_control;
 mod shim;
+pub(crate) use shim::probe_outbound_capabilities;
 mod spawn;
 pub mod watchdog;
 

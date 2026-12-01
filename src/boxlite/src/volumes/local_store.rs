@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::VolumeInfo;
 use crate::litebox::BoxManager;
+use crate::litebox::box_impl::outbound::CompleteOutboundControl;
 use crate::litebox::config::BoxConfig;
 use crate::runtime::options::MountType;
 use crate::runtime::types::BoxState;
@@ -289,18 +290,10 @@ impl LocalVolumeStore {
         config: &mut BoxConfig,
         state: &BoxState,
         mode: VolumeReferenceMode,
+        base_disk_id: Option<&crate::BaseDiskID>,
+        outbound: Option<CompleteOutboundControl>,
     ) -> BoxliteResult<()> {
-        self.add_box_impl(config, state, mode, None, || {})
-    }
-
-    pub(crate) fn add_clone_box_with_resolved_volumes(
-        &self,
-        config: &mut BoxConfig,
-        state: &BoxState,
-        mode: VolumeReferenceMode,
-        base_disk_id: &crate::BaseDiskID,
-    ) -> BoxliteResult<()> {
-        self.add_box_impl(config, state, mode, Some(base_disk_id), || {})
+        self.add_box_impl(config, state, mode, base_disk_id, outbound, || {})
     }
 
     fn add_box_impl(
@@ -309,6 +302,7 @@ impl LocalVolumeStore {
         state: &BoxState,
         mode: VolumeReferenceMode,
         base_disk_id: Option<&crate::BaseDiskID>,
+        outbound: Option<CompleteOutboundControl>,
         before_commit: impl FnOnce(),
     ) -> BoxliteResult<()> {
         let has_managed = config
@@ -322,7 +316,9 @@ impl LocalVolumeStore {
                 .iter()
                 .any(|mount| mount.mount_type == MountType::Volume);
         if !has_managed {
-            return self.persist_box(config, state, base_disk_id);
+            return self
+                .box_manager
+                .add_box_with_outbound(config, state, outbound, base_disk_id);
         }
         // Persist canonical ids, never user selectors: the stored config must
         // stay resolvable regardless of later resolution rules. Selector
@@ -368,20 +364,9 @@ impl LocalVolumeStore {
                 mount.source = Some(volume.id);
             }
             before_commit();
-            self.persist_box(config, state, base_disk_id)
+            self.box_manager
+                .add_box_with_outbound(config, state, outbound, base_disk_id)
         })
-    }
-
-    fn persist_box(
-        &self,
-        config: &BoxConfig,
-        state: &BoxState,
-        base_disk_id: Option<&crate::BaseDiskID>,
-    ) -> BoxliteResult<()> {
-        match base_disk_id {
-            Some(id) => self.box_manager.add_clone_box(config, state, id),
-            None => self.box_manager.add_box(config, state),
-        }
     }
 
     /// Resolve every managed-volume reference (legacy and typed formats) to
@@ -1729,6 +1714,7 @@ mod tests {
                 &state,
                 VolumeReferenceMode::Selector,
                 None,
+                None,
                 || {
                     ready_sender.send(()).unwrap();
                     release_receiver.recv().unwrap();
@@ -1765,6 +1751,8 @@ mod tests {
                 &mut removed_config,
                 &BoxState::new(),
                 VolumeReferenceMode::Selector,
+                None,
+                None,
             )
             .expect_err("a removed volume cannot acquire a new holder");
         assert!(matches!(error, BoxliteError::NotFound(_)), "{error:?}");

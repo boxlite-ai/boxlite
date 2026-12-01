@@ -196,10 +196,9 @@ an independent `<home>/locks/disk/` namespace, serializing operations across han
 Blocking acquisition follows disk → lifecycle → short state guard order, with
 box existence rechecked after disk admission and before disk side effects.
 
-Export, snapshot mutations, and online resize use `with_disk_admission` to acquire
-the lock and recheck box existence. Clone acquires the same lock with an owned guard
-and rechecks box existence. The provisioning worker holds a reference to that guard
-while it records the clone's base disk dependency.
+Clone, export, snapshot mutations, and resize share disk admission and the
+existence recheck through `acquire_disk_admission`. Clone provisioning retains
+the guard while the worker records the base disk dependency.
 
 Resize holds disk and lifecycle admission through device confirmation, guest
 filesystem growth, and the final update to the disk target in box state. Its owned
@@ -217,8 +216,6 @@ Explicit stop/removal already holding lifecycle admission only tries disk admiss
 and returns `InvalidState` when busy, allowing retry without a deadlock. Natural-exit
 cleanup instead waits in disk → lifecycle order, then uses the shared removal core
 with both admissions held.
-Final archive writing releases lifecycle admission but retains disk exclusion
-while its caller awaits it.
 
 QCOW2 [`flatten()`](../../../src/boxlite/src/disk/qcow2.rs) treats an L2
 zero-cluster entry as explicit zeros before considering backing-file fallback.
@@ -228,10 +225,15 @@ It rejects QCOW2 layers with `extended_l2` (subcluster bitmaps) enabled and QCOW
 backing chains with mismatched `cluster_size` across layers before creating the output
 image.
 
-Snapshot, clone, and export execute in the caller's future, so cancellation does not guarantee
-completion of disk work or resume/thaw cleanup: a blocking worker may continue
-after the caller drops its guards.
+Snapshot and clone execute in the caller's future. Cancellation can interrupt
+resume and thaw cleanup, and a clone already dispatched for provisioning retains
+its base disk guard until that worker returns.
 Lifecycle-read/disk-write composition is not provided.
+
+Export holds disk admission through flattening and archive writing, even if the
+caller cancels after dispatching a blocking worker. Final archive writing runs
+with lifecycle admission released. Cancellation can interrupt resume and thaw
+cleanup.
 
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=operation_lock` for host
 admission and cleanup checks. Stand-in processes and loopback guest RPCs are not
