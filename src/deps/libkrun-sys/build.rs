@@ -83,6 +83,7 @@ impl Fetcher {
         extract_dir: &Path,
     ) -> io::Result<()> {
         let shared = env::var_os("BOXLITE_CACHE")
+            .filter(|root| !root.is_empty())
             .map(|root| PathBuf::from(root).join("firmware").join(sha256));
         let archive = shared.as_deref().unwrap_or(tarball_path);
         if archive.try_exists()? {

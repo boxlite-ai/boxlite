@@ -8,34 +8,60 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { data, Evaluator, Lexer, Parser } from '@actions/expressions'
 import { load } from 'js-yaml'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const yaml = (path: string): any => load(readFileSync(join(root, '.github', path), 'utf8'))
 
-test('real VM suites share the runtime from their build job', (t) => {
+test('Go tests wait only for their host build and its matching guest architecture', (t) => {
   const jobs = yaml('workflows/test.yml').jobs
-  const producer = jobs['build-test-runtime']
-  const upload = producer.steps.find((s: any) => s.with?.path?.endsWith('/runtime.tar.zst'))
-  const config = JSON.parse(readFileSync(join(root, '.github/ci-config.json'), 'utf8'))
+  const { platforms } = JSON.parse(readFileSync(join(root, '.github/ci-config.json'), 'utf8'))
+  const goJobs = Object.entries<any>(jobs).filter(([, job]) => job.name?.startsWith('Go Tests'))
+  const hosts = goJobs.map(([, job]) => job.needs.filter((id: string) => id !== 'changes'))
+  assert.equal(new Set(hosts.flat()).size, platforms.length, 'a failed host build must not gate another platform’s Go tests')
   const select = jobs.changes.steps.find((s: any) => s.id === 'native').run
   const work = mkdtempSync(join(tmpdir(), 'native-matrix-'))
   t.after(() => rmSync(work, { recursive: true, force: true }))
-  const selectMatrix = (go: boolean) => {
-    const file = join(work, String(go))
-    execFileSync('bash', ['-e', '-c', select], { env: {
-      ...process.env, GITHUB_OUTPUT: file, PLATFORMS: JSON.stringify(config.platforms), GO_TESTS: String(go),
-    } })
-    const output = readFileSync(file, 'utf8')
-    return Object.fromEntries(output.trim().split('\n').map(line => {
-      const [key, json] = line.split('=')
-      return [key, JSON.parse(json).map((p: any) => p.target)]
-    }))
+  const file = join(work, 'output')
+  execFileSync('bash', ['-e', '-c', select], { env: { ...process.env, GITHUB_OUTPUT: file, PLATFORMS: JSON.stringify(platforms) } })
+  const outputs = Object.fromEntries(readFileSync(file, 'utf8').trim().split('\n').map(line => line.split('=')))
+  function evaluate(expression: string, context: object) {
+    const ast = new Parser(new Lexer(expression.slice(3, -2)).lex().tokens, Object.keys(context), []).parse()
+    return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate()
   }
-  assert.deepEqual(selectMatrix(false), { hosts: ['linux-x64-gnu'], guests: ['linux-x64-gnu'] })
-  assert.deepEqual(selectMatrix(true), {
-    hosts: config.platforms.map((p: any) => p.target), guests: ['linux-x64-gnu', 'linux-arm64-gnu'],
-  })
+  const native = Object.fromEntries(Object.entries<string>(jobs.changes.outputs)
+    .filter(([, value]) => value.includes('steps.native.outputs.'))
+    .map(([key, value]) => [key, evaluate(value, { steps: { native: { outputs } } }).coerceString()]))
+  const platform = (id: string) => {
+    const matrix = evaluate(jobs[id].strategy.matrix.platform, { needs: { changes: { outputs: native } } }) as data.Array
+    assert.equal(matrix.values().length, 1, id + ' must have one platform per dependency')
+    return (matrix.values()[0] as data.Dictionary).get('target')?.coerceString()
+  }
+  const targets = []
+  for (const [id, job] of goJobs) {
+    const [, host] = job.needs
+    const [, guest] = jobs[host].needs
+    const target = platform(id)
+    targets.push(target)
+    assert.deepEqual(job.needs, ['changes', host])
+    assert.deepEqual(jobs[host].needs, ['changes', guest])
+    assert.equal(jobs[guest].needs, 'changes')
+    assert.equal(platform(host), target)
+    assert.equal(platform(guest), target === 'darwin-arm64' ? 'linux-arm64-gnu' : target)
+    for (const required of [id, host, guest]) assert.ok(jobs['test-conclusion'].needs.includes(required), required)
+  }
+  assert.deepEqual(targets.sort(), platforms.map((p: any) => p.target).sort())
+  for (const [id, job] of Object.entries<any>(jobs).filter(([, j]) => j.name?.startsWith('Rust Tests'))) {
+    assert.deepEqual(job.needs, platform(id) === 'linux-x64-gnu' ? ['changes', 'build-test-runtime'] : 'changes')
+    assert.ok(jobs['test-conclusion'].needs.includes(id))
+  }
+})
+
+test('real VM suites share the runtime from their build job', () => {
+  const jobs = yaml('workflows/test.yml').jobs
+  const producer = jobs['build-test-runtime']
+  const upload = producer.steps.find((s: any) => s.with?.path?.endsWith('/runtime.tar.zst'))
   assert.ok(producer.needs.includes('build-test-guest'))
   assert.equal(jobs['build-test-guest'].steps.find((s: any) => s.uses?.startsWith('actions/upload-artifact')).with.name,
     producer.steps.find((s: any) => s.uses?.startsWith('actions/download-artifact')).with.name)

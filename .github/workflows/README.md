@@ -282,6 +282,10 @@ PRs and merge groups build the inputs for the selected suites once per workflow 
 
 Rust-only changes need the x64 runtime. Go changes build native inputs for Linux x64, Linux ARM64 and macOS ARM64.
 
+Each host build waits for the guest of its architecture, and each Go suite waits for its host build.
+If the x64 guest fails, both ARM64 hosts can still build and test using the shared ARM64 guest.
+The required Test conclusion includes each producer and test job.
+
 LLVM coverage uses its own instrumented builds. Script regressions run once in the infrastructure job.
 
 Each producer owns a target-specific artifact name within the run. A failed consumer downloads the successful producer's artifact, retained for seven days.

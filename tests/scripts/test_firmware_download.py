@@ -135,6 +135,31 @@ class FirmwareDownloadTest(unittest.TestCase):
     def test_bad_checksum_stops_before_extraction(self):
         self.check_transfer(0, "0" * 64, 1, False)
 
+    def test_empty_and_unset_cache_use_the_caller_output(self):
+        for value in (None, ""):
+            with self.subTest(cache=value), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source = root / "source"
+                source.mkdir(mode=0o555)
+                upstream = root / "upstream.tgz"
+                upstream.write_bytes(self.archive)
+                env = os.environ.copy()
+                env.pop("BOXLITE_CACHE", None)
+                if value is not None:
+                    env["BOXLITE_CACHE"] = value
+                archive = root / "output" / "firmware.tgz"
+                try:
+                    result = subprocess.run(
+                        [self.build, upstream.as_uri(), self.digest, archive, archive.parent],
+                        cwd=source, env=env, capture_output=True, timeout=20,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(list(source.iterdir()), [])
+                    self.assertEqual(archive.read_bytes(), self.archive)
+                    self.assertEqual((archive.parent / "kernel").read_bytes(), b"ok")
+                finally:
+                    source.chmod(0o755)
+
     def test_concurrent_builds_with_the_same_pid_publish_verified_firmware(self):
         # Both writers must finish checksumming before either can publish.
         verified = threading.Barrier(2, timeout=10)
