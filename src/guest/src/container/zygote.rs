@@ -26,10 +26,14 @@ use std::collections::HashMap;
 use std::io::{IoSlice, IoSliceMut};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Global zygote instance. Initialized once in main() before tokio starts.
 pub(crate) static ZYGOTE: OnceLock<Zygote> = OnceLock::new();
+
+/// Monotonic sequence counter for unique temporary `exec-process-*.json` files.
+static EXEC_PROCESS_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Handle to the zygote process, held by the parent (tokio) process.
 ///
@@ -387,65 +391,45 @@ fn do_build(spec: BuildSpec, fds: Option<[RawFd; 3]>) -> BuildResult {
         }
 
         // libcontainer 0.6's check_terminal requires a console socket iff
-        // (detached && terminal). The tenant builder has no per-exec terminal
-        // setter, so the two exec shapes diverge here.
-        let pid = if spec.console_socket.is_some() {
-            // TTY exec: hand youki a process.json with terminal=true (via
-            // with_process) and detach=true, so it allocates the PTY, relays
-            // the master fd over the console socket (received by ConsoleSocket),
-            // and returns the pid (guest main reaps it — see as_sibling below).
-            // The PTY path passes no stdio fds — youki wires the PTY slave instead.
-            let env_vec: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-            let cwd = spec.cwd.to_str().unwrap_or("/");
-            let process = super::spec::build_tty_exec_process(
-                &spec.args,
-                &env_vec,
-                cwd,
-                spec.uid,
-                spec.gid,
-                spec.capabilities.clone(),
-            )
-            .map_err(|e| format!("build tty exec process: {e}"))?;
-            let process_json = serde_json::to_vec(&process)
-                .map_err(|e| format!("serialize tty process.json: {e}"))?;
-            let process_path = spec
-                .state_root
-                .join(format!("exec-process-{}.json", spec.container_id));
-            std::fs::write(&process_path, process_json)
-                .map_err(|e| format!("write tty process.json: {e}"))?;
-            let result = builder
-                .as_tenant()
-                .as_sibling(true) // reparent to guest main; see the non-TTY arm
-                .with_detach(true)
-                .with_process(Some(process_path.clone()))
-                .build();
-            if let Err(error) = &result {
-                rejection = command_rejection(error);
-            }
-            let _ = std::fs::remove_file(&process_path);
-            result.map_err(|e| format!("build failed: {e}"))?
-        } else {
-            // Non-TTY exec: stdio via the passed pipe fds, no console socket,
-            // terminal=false, non-detached.
-            builder
-                .as_tenant()
-                // CLONE_PARENT so the tenant reparents to guest main (not the
-                // zygote); guest main's reaper owns its exit. The zygote never waits.
-                .as_sibling(true)
-                .with_capabilities(spec.capabilities.names())
-                .with_no_new_privs(false)
-                .with_detach(false)
-                .with_cwd(Some(spec.cwd))
-                .with_env(spec.env)
-                .with_container_args(spec.args)
-                .with_user(Some(spec.uid))
-                .with_group(Some(spec.gid))
-                .build()
-                .map_err(|e| {
-                    rejection = command_rejection(&e);
-                    format!("build failed: {e}")
-                })?
-        };
+        // (detached && terminal). Both TTY and non-TTY exec pass an explicit
+        // OCI Process via `with_process` so `rlimits` (and capabilities, user,
+        // cwd, env, no_new_privileges) apply uniformly. Non-TTY exec keeps
+        // `with_detach(false)` and `terminal=false`, preserving stdio pipe fds
+        // passed via `with_stdin`/`with_stdout`/`with_stderr`.
+        let is_tty = spec.console_socket.is_some();
+        let env_vec: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let cwd = spec.cwd.to_str().unwrap_or("/");
+        let process = super::spec::build_exec_process(
+            &spec.args,
+            &env_vec,
+            cwd,
+            spec.uid,
+            spec.gid,
+            spec.capabilities.clone(),
+            is_tty,
+        )
+        .map_err(|e| format!("build exec process: {e}"))?;
+        let process_json =
+            serde_json::to_vec(&process).map_err(|e| format!("serialize process.json: {e}"))?;
+        let seq = EXEC_PROCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let process_path = spec
+            .state_root
+            .join(format!("exec-process-{}-{seq}.json", spec.container_id));
+        std::fs::write(&process_path, process_json)
+            .map_err(|e| format!("write process.json: {e}"))?;
+        let result = builder
+            .as_tenant()
+            // CLONE_PARENT so the tenant reparents to guest main (not the
+            // zygote); guest main's reaper owns its exit. The zygote never waits.
+            .as_sibling(true)
+            .with_detach(is_tty)
+            .with_process(Some(process_path.clone()))
+            .build();
+        if let Err(error) = &result {
+            rejection = command_rejection(error);
+        }
+        let _ = std::fs::remove_file(&process_path);
+        let pid = result.map_err(|e| format!("build failed: {e}"))?;
 
         Ok(pid)
     };

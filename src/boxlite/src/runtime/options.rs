@@ -2963,6 +2963,7 @@ mod tests {
         assert!(direct.close_fds);
         assert!(direct.sanitize_env);
         assert_eq!(direct.uid, Some(65534));
+        assert_eq!(direct.resource_limits.max_open_files, Some(65536));
         #[cfg(target_os = "linux")]
         {
             assert!(direct.seccomp_enabled);

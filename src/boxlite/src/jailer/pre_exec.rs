@@ -65,12 +65,16 @@ use std::process::Command;
 /// - Most Rust standard library functions
 pub fn add_pre_exec_hook(
     cmd: &mut Command,
-    resource_limits: ResourceLimits,
+    mut resource_limits: ResourceLimits,
     pid_writer: Option<PidFileWriter>,
     preserved_fds: Vec<(RawFd, i32)>,
     detach: bool,
 ) {
     use std::os::unix::process::CommandExt;
+
+    if let Some(limit) = resource_limits.max_open_files {
+        resource_limits.max_open_files = Some(common::rlimit::clamp_max_open_files_for_host(limit));
+    }
 
     // Detach=false → child's own process group at Command-build time
     // so a later `killpg(shim_pid, SIGKILL)` reaps the shim plus its

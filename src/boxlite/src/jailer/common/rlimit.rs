@@ -55,7 +55,7 @@ pub fn get_rlimit(resource: RlimitResource) -> Result<(u64, u64), io::Error> {
 /// * `Err(errno)` - Failed to set a limit (returns raw errno)
 pub fn apply_limits_raw(limits: &ResourceLimits) -> Result<(), i32> {
     if let Some(max_files) = limits.max_open_files {
-        set_rlimit_raw(libc::RLIMIT_NOFILE, max_files)?;
+        set_nofile_rlimit_raw(max_files)?;
     }
 
     if let Some(max_fsize) = limits.max_file_size {
@@ -92,8 +92,64 @@ pub fn apply_limits_raw(limits: &ResourceLimits) -> Result<(), i32> {
     Ok(())
 }
 
+/// Read macOS `kern.maxfilesperproc` in normal parent context (not async-signal-safe).
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_maxfilesperproc() -> Option<u64> {
+    let mut val: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let ret = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&mut val as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ret == 0 && val > 0 {
+        Some(val as u64)
+    } else {
+        None
+    }
+}
+
+/// Clamp `max_open_files` to the host's per-process kernel cap before entering
+/// `pre_exec`. On macOS, `rlim_max` is often `RLIM_INFINITY` while
+/// `kern.maxfilesperproc` is below 65536, causing `setrlimit` to return `EINVAL`.
+pub(crate) fn clamp_max_open_files_for_host(limit: u64) -> u64 {
+    #[cfg(target_os = "macos")]
+    if let Some(maxfiles) = macos_maxfilesperproc() {
+        return limit.min(maxfiles);
+    }
+    limit
+}
+
+/// Set `RLIMIT_NOFILE` - async-signal-safe version.
+///
+/// Queries the current `rlim_max` and clamps the target to it when finite,
+/// preventing `EPERM` on macOS or constrained hosts where the desired default
+/// exceeds the inherited hard limit.
+#[inline]
+#[allow(clippy::unnecessary_cast)]
+fn set_nofile_rlimit_raw(limit: u64) -> Result<(), i32> {
+    let mut current = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let effective = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut current) } == 0
+        && current.rlim_max != libc::RLIM_INFINITY
+    {
+        (limit as libc::rlim_t).min(current.rlim_max)
+    } else {
+        limit as libc::rlim_t
+    };
+
+    set_rlimit_raw(libc::RLIMIT_NOFILE, effective as u64)
+}
+
 /// Set a specific resource limit - async-signal-safe version.
 #[inline]
+#[allow(clippy::unnecessary_cast)]
 fn set_rlimit_raw(resource: RlimitResource, limit: u64) -> Result<(), i32> {
     let rlim = libc::rlimit {
         rlim_cur: limit as libc::rlim_t,
@@ -143,6 +199,58 @@ mod tests {
         let (soft, hard) = get_rlimit(libc::RLIMIT_NOFILE).expect("Should get limit");
         assert!(soft <= hard, "Soft limit should be <= hard limit");
         assert!(soft > 0, "Should have some file descriptors available");
+    }
+
+    #[test]
+    fn test_set_file_limit_clamps_to_rlim_max() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let mut child = Command::new("/bin/sh");
+        child.arg("-c").arg("ulimit -Hn && ulimit -Sn");
+
+        // Lower the child's hard limit to 1024 before applying a larger limit
+        // (65536), so clamping is exercised without mutating the test runner.
+        unsafe {
+            child.pre_exec(|| {
+                let capped = libc::rlimit {
+                    rlim_cur: 512,
+                    rlim_max: 1024,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &capped) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let limits = ResourceLimits {
+                    max_open_files: Some(65536),
+                    ..Default::default()
+                };
+                apply_limits_raw(&limits).map_err(io::Error::from_raw_os_error)
+            });
+        }
+
+        let output = child
+            .output()
+            .expect("run child with clamped RLIMIT_NOFILE");
+        assert!(
+            output.status.success(),
+            "child failed (EPERM if not clamped): {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let values: Vec<u64> = stdout
+            .lines()
+            .map(|line| line.trim().parse::<u64>().expect("numeric ulimit"))
+            .collect();
+        assert_eq!(values, vec![1024, 1024]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_maxfilesperproc_clamp() {
+        let maxfiles = macos_maxfilesperproc().expect("kern.maxfilesperproc should be readable");
+        assert!(maxfiles > 0);
+        assert_eq!(clamp_max_open_files_for_host(u64::MAX), maxfiles);
+        assert_eq!(clamp_max_open_files_for_host(1), 1);
     }
 }
 
