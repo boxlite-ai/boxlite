@@ -3,13 +3,16 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-export type BoxUsageLineDto = {
-  item: 'cpu' | 'gpu' | 'memory' | 'disk'
-  quantity: string
-  unit: 'vcpu_second' | 'gpu_second' | 'gib_second'
+/** One archived usage period with the allocation the usage export billed for it. */
+export type BoxUsagePeriodDto = {
+  start_at: string
+  end_at: string
+  cpu: number
+  memory_gib: number
+  disk_gib: number
 }
 
 export type BoxUsageDto = {
   box_id: string
-  lines: BoxUsageLineDto[]
+  periods: BoxUsagePeriodDto[]
 }

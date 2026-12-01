@@ -3,30 +3,81 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { addDecimals, unitSeconds } from './box-usage.service'
+import { BoxUsageService } from './box-usage.service'
 
-describe('unitSeconds', () => {
-  it.each([
-    ['1', 15_000, '15'],
-    ['0.5', 1_500, '0.75'],
-    ['0.1', 1, '0.0001'],
-    ['0.000000000001', 1, '0.000000000000001'],
-    ['3', 0, '0'],
-    ['1000000000000000', 86_400_000, '86400000000000000000'],
-  ])('%s for %d ms is %s', (quantity, milliseconds, expected) => {
-    expect(unitSeconds(quantity, milliseconds)).toBe(expected)
-  })
+const boxId = 'aB3cD4eF5gH6'
+const period = (startAt: string, endAt: string, resources: { cpu?: number; mem?: number; disk?: number } = {}) => ({
+  organizationId: 'org-1',
+  boxId,
+  region: 'us',
+  startAt: new Date(startAt),
+  endAt: new Date(endAt),
+  cpu: 0,
+  gpu: 0,
+  mem: 0,
+  disk: 0,
+  ...resources,
 })
+const read = (periods: unknown[]) =>
+  new BoxUsageService({ query: jest.fn().mockResolvedValue(periods) } as never).getUsage(boxId, 'org-1')
 
-describe('addDecimals', () => {
-  it.each([
-    ['0', '15', '15'],
-    ['0.75', '15', '15.75'],
-    ['0.5', '0.5', '1'],
-    ['100', '900', '1000'],
-    ['0.000000000000001', '0.000000000000009', '0.00000000000001'],
-    ['86400000000000000000', '0.0001', '86400000000000000000.0001'],
-  ])('%s + %s is %s', (left, right, expected) => {
-    expect(addDecimals(left, right)).toBe(expected)
+describe('BoxUsageService', () => {
+  it('answers one line per archived period with the allocation the export bills', async () => {
+    expect(
+      await read([
+        period('2026-11-29T10:00:00.347Z', '2026-11-29T10:20:01.912Z', { cpu: 0.125, mem: 0.125, disk: 10 }),
+        period('2026-11-29T10:20:01.912Z', '2026-11-29T15:45:30.004Z', { disk: 10 }),
+        period('2026-11-29T15:45:30.004Z', '2026-11-30T00:00:00.000Z', { cpu: 1.375, mem: 1000 / 1024, disk: 10 }),
+      ]),
+    ).toEqual({
+      box_id: boxId,
+      periods: [
+        {
+          start_at: '2026-11-29T10:00:00.347Z',
+          end_at: '2026-11-29T10:20:01.912Z',
+          cpu: 0.125,
+          memory_gib: 0.125,
+          disk_gib: 10,
+        },
+        {
+          start_at: '2026-11-29T10:20:01.912Z',
+          end_at: '2026-11-29T15:45:30.004Z',
+          cpu: 0,
+          memory_gib: 0,
+          disk_gib: 10,
+        },
+        {
+          start_at: '2026-11-29T15:45:30.004Z',
+          end_at: '2026-11-30T00:00:00.000Z',
+          cpu: 1.375,
+          memory_gib: 0.976563,
+          disk_gib: 10,
+        },
+      ],
+    })
+  })
+
+  it('leaves out a period that lasted no time or that the export would refuse', async () => {
+    const kept = period('2026-11-29T10:00:30.000Z', '2026-11-29T10:00:45.000Z', { cpu: 1 })
+
+    expect(
+      await read([
+        period('2026-11-29T10:00:00.000Z', '2026-11-29T10:00:00.000Z', { cpu: 1 }),
+        period('2026-11-29T10:00:00.000Z', '2026-11-29T10:00:15.000Z', { cpu: Number.NaN }),
+        { ...period('2026-11-29T10:00:15.000Z', '2026-11-29T10:00:30.000Z', { cpu: 1 }), gpu: -1 },
+        kept,
+      ]),
+    ).toEqual({
+      box_id: boxId,
+      periods: [
+        {
+          start_at: '2026-11-29T10:00:30.000Z',
+          end_at: '2026-11-29T10:00:45.000Z',
+          cpu: 1,
+          memory_gib: 0,
+          disk_gib: 0,
+        },
+      ],
+    })
   })
 })

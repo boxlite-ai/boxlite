@@ -77,55 +77,55 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
   })
   const read = (organization = organizationId) => service.getUsage(boxId, organization)
 
-  it('totals the archived periods per item used, in item order, with exact quantities', async () => {
+  it('answers every archived period in start order with the allocation the export bills', async () => {
     await addBox()
     await archive.save([
       period(at('10:00:15'), at('10:01:15'), { disk: 10 }),
-      period(at('10:00:00'), at('10:00:15'), { cpu: 1, mem: 0.5, disk: 10 }),
-      period(at('10:01:15'), new Date('2026-11-25T10:01:16.500Z'), { cpu: 0.5, mem: 0.5, disk: 10 }),
+      period(at('10:00:00'), at('10:00:15'), { cpu: 0.125, mem: 0.125, disk: 10 }),
+      period(at('10:01:15'), new Date('2026-11-25T10:01:16.500Z'), { cpu: 1.5, mem: 1000 / 1024, disk: 10 }),
     ])
 
     expect(await read()).toEqual({
       box_id: boxId,
-      lines: [
-        { item: 'cpu', quantity: '15.75', unit: 'vcpu_second' },
-        { item: 'memory', quantity: '8.25', unit: 'gib_second' },
-        { item: 'disk', quantity: '765', unit: 'gib_second' },
+      periods: [
+        {
+          start_at: '2026-11-25T10:00:00.000Z',
+          end_at: '2026-11-25T10:00:15.000Z',
+          cpu: 0.125,
+          memory_gib: 0.125,
+          disk_gib: 10,
+        },
+        {
+          start_at: '2026-11-25T10:00:15.000Z',
+          end_at: '2026-11-25T10:01:15.000Z',
+          cpu: 0,
+          memory_gib: 0,
+          disk_gib: 10,
+        },
+        {
+          start_at: '2026-11-25T10:01:15.000Z',
+          end_at: '2026-11-25T10:01:16.500Z',
+          cpu: 1.5,
+          memory_gib: 0.976563,
+          disk_gib: 10,
+        },
       ],
     })
-  })
-
-  it('multiplies the exported allocation per period, so memory is rounded to 0.01 GiB before the sum', async () => {
-    await archive.save([
-      period(new Date('2026-11-25T10:00:00.000Z'), new Date('2026-11-25T10:00:01.001Z'), { cpu: 0.1, mem: 0.333 }),
-      period(new Date('2026-11-25T10:00:01.001Z'), new Date('2026-11-25T10:00:02.002Z'), { cpu: 0.1, mem: 0.333 }),
-    ])
-
-    expect((await read()).lines.map(({ item, quantity }) => [item, quantity])).toEqual([
-      ['cpu', '0.2002'],
-      ['memory', '0.66066'],
-    ])
   })
 
   it('reads a deleted box from the archive once its row is gone', async () => {
     await archive.save(period(at('10:00:00'), at('10:00:15'), { cpu: 2 }))
 
-    expect((await read()).lines).toEqual([expect.objectContaining({ item: 'cpu', quantity: '30' })])
+    expect((await read()).periods).toEqual([expect.objectContaining({ cpu: 2 })])
   })
 
-  it('answers an empty list for an owned box with no archived period, ignoring unarchived ones', async () => {
+  it('answers no periods for an owned box with no archived period, ignoring unarchived ones', async () => {
     await addBox()
     await db
       .getRepository(BoxUsagePeriod)
       .save([period(at('10:00:00'), at('10:00:15'), { cpu: 1 }), period(at('10:00:15'), null as never, { cpu: 1 })])
 
-    expect(await read()).toEqual({ box_id: boxId, lines: [] })
-  })
-
-  it('answers an empty list for an archived period that used nothing', async () => {
-    await archive.save(period(at('10:00:00'), at('10:00:15')))
-
-    expect(await read()).toEqual({ box_id: boxId, lines: [] })
+    expect(await read()).toEqual({ box_id: boxId, periods: [] })
   })
 
   it("answers 404 for another organization's box, with or without usage", async () => {
@@ -135,7 +135,7 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
 
     await archive.save({ ...period(at('10:00:00'), at('10:00:15'), { cpu: 1 }), organizationId: other })
     await expect(read()).rejects.toBeInstanceOf(NotFoundException)
-    expect((await read(other)).lines).toHaveLength(1)
+    expect((await read(other)).periods).toHaveLength(1)
   })
 
   it('answers 404 for an unknown box, a malformed ID and the unassigned warm pool', async () => {
@@ -156,7 +156,7 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
     )
     await archive.save(period(at('10:00:15'), at('10:00:30'), { cpu: 1 }))
 
-    expect((await read()).lines).toEqual([{ item: 'cpu', quantity: '15', unit: 'vcpu_second' }])
+    expect((await read()).periods).toEqual([expect.objectContaining({ start_at: '2026-11-25T10:00:15.000Z', cpu: 1 })])
   })
 
   it('reads through the box index instead of scanning the archive', async () => {

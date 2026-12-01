@@ -478,15 +478,15 @@ paths:
       operationId: getBoxUsage
       summary: Get what resources one box used
       description: |
-        Returns the total of the box's archived usage periods per resource, in
-        every box state, including after the box is deleted. A period that is
-        still running, or ended in the last minute or so, is not counted yet.
-        Accepts a box ID only: a name can be reused by another box. Served by
-        the hosted service only.
+        Returns every archived usage period of the box, oldest first, with the
+        allocation billing charged for it, in every box state, including after
+        the box is deleted. A period that is still running, or ended in the
+        last minute or so, is not listed yet. Accepts a box ID only: a name can
+        be reused by another box. Served by the hosted service only.
       tags: [Boxes]
       responses:
         "200":
-          description: Usage totals of the box's archived periods
+          description: The box's archived usage periods
           content:
             application/json:
               schema:
@@ -4141,33 +4141,46 @@ components:
 
     BoxUsage:
       type: object
-      required: [box_id, lines]
+      required: [box_id, periods]
       properties:
         box_id:
           type: string
-        lines:
+        periods:
           type: array
           description: |
-            One line per resource used, in the order cpu, gpu, memory, disk.
-            Empty when no archived period of the box used any resource.
+            One entry per archived period, ordered by `start_at`. Empty when the
+            box has no archived period yet.
           items:
-            $ref: "#/components/schemas/BoxUsageLine"
+            $ref: "#/components/schemas/BoxUsagePeriod"
 
-    BoxUsageLine:
+    BoxUsagePeriod:
       type: object
-      required: [item, quantity, unit]
+      description: |
+        One period with the allocation the usage export sends to billing. Usage
+        in a resource is its allocation times the seconds from `start_at` to
+        `end_at`, counted to the millisecond.
+      required: [start_at, end_at, cpu, memory_gib, disk_gib]
       properties:
-        item:
+        start_at:
           type: string
-          enum: [cpu, gpu, memory, disk]
-        quantity:
+          format: date-time
+        end_at:
           type: string
+          format: date-time
+        cpu:
+          type: number
+          minimum: 0
+          description: vCPUs allocated; 0 while the box is stopped
+        memory_gib:
+          type: number
+          minimum: 0
           description: |
-            Sum over the archived periods of the allocation times the period's
-            seconds, as an exact decimal string in `unit`.
-        unit:
-          type: string
-          enum: [vcpu_second, gpu_second, gib_second]
+            GiB of memory allocated, rounded half-up to six decimal places as
+            billed; 0 while the box is stopped
+        disk_gib:
+          type: number
+          minimum: 0
+          description: GiB of disk allocated
 
     ListBoxesResponse:
       type: object

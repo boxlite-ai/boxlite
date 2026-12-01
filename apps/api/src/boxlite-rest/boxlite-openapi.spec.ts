@@ -83,8 +83,11 @@ describe('Box API checkpoint schemas', () => {
 })
 
 describe('Box API usage schema', () => {
-  it('validates actual usage responses, with and without lines', async () => {
+  it('validates actual usage responses, with and without periods', async () => {
     const period = {
+      organizationId: 'org-1',
+      boxId: 'aB3cD4eF5gH6',
+      region: 'us',
       startAt: new Date('2026-11-25T10:00:00.000Z'),
       endAt: new Date('2026-11-25T10:00:15.000Z'),
       cpu: 1,
@@ -97,10 +100,10 @@ describe('Box API usage schema', () => {
       return new BoxUsageService({ query } as never).getUsage('aB3cD4eF5gH6', 'org-1')
     }
     const usage = await read([period])
-    expect(usage.lines).toHaveLength(3)
+    expect(usage.periods).toHaveLength(1)
     expect(validator('BoxUsage')(usage)).toBe(true)
     expect(validator('BoxUsage')(await read([]))).toBe(true)
-    expect(validator('BoxUsage')({ ...usage, lines: [{ ...usage.lines[0], quantity: 15 }] })).toBe(false)
+    expect(validator('BoxUsage')({ ...usage, periods: [{ ...usage.periods[0], cpu: '1' }] })).toBe(false)
   })
 })
 

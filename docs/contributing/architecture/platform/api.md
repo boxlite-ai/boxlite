@@ -1040,32 +1040,40 @@ sign-in. See [invitation link lifetime](../../../../apps/infra/docs/configuratio
 [`BoxUsageService`](../../../../apps/api/src/usage/services/box-usage.service.ts) reads one box's
 usage from `box_usage_periods_archive`, the same periods the usage export sends for billing.
 
-1. It reads the archived periods of the box in the caller's organization.
+1. It reads the archived periods of the box in the caller's organization, oldest `startAt` first.
 2. With none, it reads the box row by ID and organization: a row answers an empty list, no row
    answers 404. Archived periods outlive the row, so a deleted box stays readable.
-3. For each period it multiplies the allocation by the period's seconds. Allocations use the
-   export's encoding, so memory is rounded to 0.01 GiB before it is multiplied.
-4. It adds those quantities per resource, exactly, and returns one line per resource whose total
-   is above zero, in the order of the table below. The total matches the quantity billing prices.
+3. It encodes each period as the usage export does and returns one entry per period with its
+   start, end and allocation. A box bills full compute while running and disk alone once stopped,
+   so a stopped period has `cpu` and `memory_gib` of 0.
 
-The read returns totals, not periods, so the response stays at most four lines however often a
-box stops, starts or rolls over.
-
-| `item` | `unit` |
+| Field | Value |
 | --- | --- |
-| `cpu` | `vcpu_second` |
-| `gpu` | `gpu_second` |
-| `memory` | `gib_second` |
-| `disk` | `gib_second` |
+| `start_at`, `end_at` | ISO 8601 UTC, to the millisecond |
+| `cpu` | vCPUs, as allocated |
+| `memory_gib` | GiB, as the export bills it: rounded half-up to six decimal places, so 0.125 GiB steps are exact |
+| `disk_gib` | GiB, as allocated |
 
-Example: a box with 1 vCPU and 0.5 GiB memory runs from 10:00:00 to 10:00:15, stops, then runs
-again from 10:01:15 to 10:01:30. The read returns a `cpu` line of `"30"` and a `memory` line of
-`"15"`.
+Usage in a resource is its value times the seconds from `start_at` to `end_at`, counted to the
+millisecond. Billing computes the same product from the same exported values, so totals summed
+from the periods match the billed quantities.
 
-- A running period is not counted. The roll-over closes a running period after a day, so a box
+Example: a box with 0.125 vCPU, 128 MiB memory and 10 GiB disk runs from 10:00:00 to 10:20:00,
+then stops until 11:00:00. The read returns two periods:
+
+```json
+{"start_at":"2026-11-30T10:00:00.000Z","end_at":"2026-11-30T10:20:00.000Z","cpu":0.125,"memory_gib":0.125,"disk_gib":10}
+{"start_at":"2026-11-30T10:20:00.000Z","end_at":"2026-11-30T11:00:00.000Z","cpu":0,"memory_gib":0,"disk_gib":10}
+```
+
+The first period bills 0.125 × 1200 = 150 vCPU-seconds and 0.125 × 1200 = 150 GiB-seconds of
+memory.
+
+- A running period is not listed. The roll-over closes a running period after a day, so a box
   that runs without stopping can show no usage for up to a day.
-- A closed period is counted once the archive job moves it, within about a minute.
-- A period the export refuses as malformed is skipped with a warning; it is never billed either.
+- A closed period is listed once the archive job moves it, within about a minute.
+- A period that lasted no time is left out. A period the export refuses as malformed is skipped
+  with a warning; it is never billed either.
 - The route uses its own `box-usage` throttle, not the `authenticated` one. Set
   `RATE_LIMIT_BOX_USAGE_TTL` (seconds) and `RATE_LIMIT_BOX_USAGE_LIMIT`; with either unset it is
   unlimited. A limited response carries `Retry-After`.
