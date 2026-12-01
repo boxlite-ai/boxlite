@@ -357,13 +357,6 @@ pub(crate) struct RestoreContext {
 
 impl RestoreContext {
     /// Builds an [`ActivationContext`] from this restore context and the restored `queues`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Called by device restore implementations in later stages."
-        )
-    )]
     pub(crate) fn into_activation(self, queues: VirtQueues) -> ActivationContext {
         ActivationContext {
             memory: self.memory,
