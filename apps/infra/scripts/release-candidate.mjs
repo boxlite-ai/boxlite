@@ -223,6 +223,18 @@ function releaseAssets(releaseId) {
     ),
   ).flat()
 }
+// Reserve product distribution filenames across platforms, including targets retired since the first draft.
+const managedAssets = [
+  /^(?:install\.sh(?:\.sha256)?|SHA256SUMS)$/,
+  /^boxlite-\d+\.\d+\.\d+-.+\.whl$/,
+  /^boxlite-(?:cli|runtime|runner|c)-v\d+\.\d+\.\d+-.+\.tar\.gz(?:\.sha256)?$/,
+  /^boxlite-ai-boxlite-(?:[a-z0-9-]+-)?\d+\.\d+\.\d+\.tgz$/,
+]
+function assertNoExtraManagedAssets(uploaded, expected) {
+  const extra = [...uploaded.keys()].filter(name => !Object.hasOwn(expected, name) && managedAssets.some(pattern => pattern.test(name)))
+  assert.ok(!extra.length, 'Release contains managed assets outside the candidate: ' + extra.sort().join(', '))
+}
+
 async function verifyPublicCArchives(tag, releaseId) {
   const release = api('releases/' + numberId(releaseId))
   assert.equal(release.tag_name, tag, 'Unexpected product release')
@@ -259,6 +271,7 @@ async function syncDraft(candidate, releaseId, manifestOnly) {
   const current = inventory()
   let expected = candidate.assets
   if (manifestOnly) {
+    assertNoExtraManagedAssets(current, expected)
     verify(current, expected)
     expected = { [metadata]: { digest: await fileDigest(join(bundle, metadata)) } }
   }
@@ -290,6 +303,7 @@ async function publishFiles(candidate, id, scope, finalize = false) {
   const uploadedAssets = () => new Map(releaseAssets(id).map((entry) => [entry.name, entry]))
   if (!finalize) {
     const existing = uploadedAssets()
+    if (!scope) assertNoExtraManagedAssets(existing, files)
     const missing = []
     for (const [name, { digest }] of Object.entries(files)) {
       if (existing.has(name))
@@ -300,6 +314,7 @@ async function publishFiles(candidate, id, scope, finalize = false) {
       gh('release', 'upload', candidate.tag, join(bundle, name), '--repo', process.env.GITHUB_REPOSITORY)
   }
   const uploaded = uploadedAssets()
+  if (!scope) assertNoExtraManagedAssets(uploaded, files)
   for (const [name, { digest }] of Object.entries(files)) {
     assert.equal(uploaded.get(name)?.state, 'uploaded', 'Incomplete upload ' + name)
     assert.equal(uploaded.get(name)?.digest, digest, 'Uploaded asset differs from candidate: ' + name)

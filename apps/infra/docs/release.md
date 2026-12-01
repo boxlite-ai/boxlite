@@ -85,7 +85,9 @@ On a full release retry, a rebuilt macOS wheel changes the distribution manifest
 
 ### Resume from a complete draft
 
-A partial draft contains the components that finished. When a rebuild changes draft bytes, the workflow removes the old manifest before replacing its first changed attachment.
+A partial draft contains the components that finished. Sealing and final publication both compare the live managed attachments with the candidate. If a rebuild drops or renames a distribution file, the workflow stops and lists the extra filenames for a maintainer to review and remove before retrying.
+
+Maintainer attachments such as release notes can stay alongside the distribution. When a rebuild changes draft bytes, the workflow removes the old manifest before replacing its first changed attachment.
 
 1. Stop new publications for the tag. In Actions, cancel every queued or running full release, component publication and repair for that tag, including runs waiting for approval.
 2. Wait until all of those runs show **Completed**. A cancellation request can leave an attachment upload in progress. The GitHub Release page operates outside the workflow's concurrency group.

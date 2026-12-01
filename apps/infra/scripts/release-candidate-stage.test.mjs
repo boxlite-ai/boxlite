@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -56,6 +56,7 @@ case "$*" in
   *commits/refs%2Ftags%2F*) printf '{"sha":"%s"}\\n' "$SHA" ;;
   *actions/runs/10/artifacts*) cat index.json ;;
   *releases/7/assets*) jq -s '[.]' uploads.jsonl ;;
+  'api --method PATCH '*) touch public ;;
   *releases/7) if test -f public; then printf '{"tag_name":"v1.2.3","draft":false}'; else printf '{"tag_name":"v1.2.3","draft":true}'; fi ;;
   'api --method DELETE '*)
     id=$(basename "$4")
@@ -133,9 +134,39 @@ esac
     const partial = draft(group, 'early-' + n)
     assert.equal(partial.status, 0, partial.stderr)
   }
+  // An older wheel was attached by a successful build but is absent from this candidate.
+  const staleWheel = 'boxlite-' + version + '-cp311-cp311-macosx_11_0_arm64.whl'
+  const obsolete = join(dir, 'staged/wheels-macos-15', staleWheel)
+  writeFileSync(obsolete, 'previous wheel')
+  const previousWheels = draft('wheels-', 'previous-wheels')
+  assert.equal(previousWheels.status, 0, previousWheels.stderr)
+  rmSync(obsolete)
+  const replaced = draft('wheels-', 'current-wheels')
+  assert.equal(replaced.status, 0, replaced.stderr)
+  const unrelated = { id: 501, name: 'maintainer-notes.pdf', state: 'uploaded', digest: hash('notes') }
+  appendFileSync(join(dir, 'uploads.jsonl'), JSON.stringify(unrelated) + '\n')
+  const extra = assets().find(asset => asset.name === staleWheel)
+  const setAssets = list => writeFileSync(join(dir, 'uploads.jsonl'), list.map(item => JSON.stringify(item)).join('\n') + '\n')
+  await t.test('seal names an obsolete managed attachment before writing the manifest', () => {
+    const changes = readFileSync(join(dir, 'changes'), 'utf8')
+    const rejected = seal()
+    assert.notEqual(rejected.status, 0, 'sealed a draft containing a stale wheel')
+    assert.ok(rejected.stderr.includes(staleWheel), rejected.stderr)
+    assert.equal(readFileSync(join(dir, 'changes'), 'utf8'), changes)
+  })
+  setAssets(assets().filter(asset => asset.name !== staleWheel && asset.name !== 'release-candidate.json'))
   const sealed = seal()
   assert.equal(sealed.status, 0, sealed.stderr)
   assert.equal(assets().at(-1).name, 'release-candidate.json')
+  assert.ok(assets().some(asset => asset.name === unrelated.name))
+  await t.test('finalize checks the live assets again before making the draft public', () => {
+    appendFileSync(join(dir, 'uploads.jsonl'), JSON.stringify(extra) + '\n')
+    const final = stage('candidate', 'finalize', { CANDIDATE_DIGEST: fingerprint, RELEASE_ID: '7' })
+    assert.notEqual(final.status, 0, 'published a stale wheel added after sealing')
+    assert.ok(final.stderr.includes(staleWheel), final.stderr)
+    assert.equal(existsSync(join(dir, 'public')), false)
+  })
+  setAssets(assets().filter(asset => asset.name !== staleWheel))
   const old = assets().at(-1)
   writeFileSync(join(dir, 'public'), '')
   const original = readFileSync(join(runtimeDir, 'install.sh'))

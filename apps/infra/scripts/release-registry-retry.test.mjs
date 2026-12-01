@@ -39,7 +39,7 @@ function fixture(t) {
   writeFileSync(join(dir, 'oras'), `#!/bin/sh
 set -eu
 case "$1" in
-  login) exit "$DENY_LOGIN" ;;
+  login) cat >/dev/null; exit "$DENY_LOGIN" ;;
   resolve) printf '%s\\n' "$REMOTE" ;;
   manifest|blob)
     test "$2" = fetch
