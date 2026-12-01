@@ -18,6 +18,7 @@ import (
 	"net"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
@@ -30,6 +31,18 @@ import (
 )
 
 func newGvproxyNetwork(ctx context.Context, config *types.Configuration, startup GvproxyConfig, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy) (*virtualnetwork.VirtualNetwork, *outboundPolicyController, error) {
+	var linkPolicy atomic.Pointer[outboundPolicyController]
+	if startup.ipv6Gateway != nil {
+		linkConfig := *config
+		linkConfig.IPv6Link = &types.IPv6Link{
+			Gateway: *startup.ipv6Gateway,
+			AllowTraffic: func() bool {
+				policy := linkPolicy.Load()
+				return policy != nil && guestTrafficAllowed(policy.active.Load())
+			},
+		}
+		config = &linkConfig
+	}
 	var vn *virtualnetwork.VirtualNetwork
 	var resolve resolveFunc
 	var err error
@@ -53,6 +66,7 @@ func newGvproxyNetwork(ctx context.Context, config *types.Configuration, startup
 	if err != nil {
 		return nil, nil, fmt.Errorf("initialize outbound policy: %w", err)
 	}
+	linkPolicy.Store(policy)
 	return vn, policy, nil
 }
 
