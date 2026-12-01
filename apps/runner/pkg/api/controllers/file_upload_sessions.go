@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
-	"strings"
 	"sync"
 	"time"
 )
@@ -341,55 +339,4 @@ func (s *fileUploadSession) abort() error {
 		return errUploadState
 	}
 	return nil
-}
-
-type fileUploadTarget struct {
-	copy       func(context.Context, io.Reader) error
-	lifetime   context.Context
-	checkLive  func(context.Context) error
-	lockCommit func() func()
-}
-
-type uploadFailure struct {
-	class   copyErrorClass
-	message string
-}
-
-func (e uploadFailure) Error() string { return e.message }
-
-func retainUploadError(err error) error {
-	if err == nil {
-		return nil
-	}
-	class, message := uploadErrorDetails(err)
-	const maxRetainedErrorBytes = 2048
-	message = strings.ToValidUTF8(message[:min(len(message), maxRetainedErrorBytes)], "")
-	if message == "" {
-		message = class.code
-	}
-	return uploadFailure{class: class, message: strings.Clone(message)}
-}
-
-func uploadErrorDetails(err error) (copyErrorClass, string) {
-	if retained, ok := err.(uploadFailure); ok {
-		return retained.class, retained.message
-	}
-	switch {
-	case errors.Is(err, errUploadBoxStopped):
-		return copyErrorClass{http.StatusConflict, "StoppedError", "box_stopped"}, err.Error()
-	case errors.Is(err, errUploadOffset):
-		return copyErrorClass{http.StatusConflict, "ConflictError", "upload_offset_mismatch"}, err.Error()
-	case errors.Is(err, errUploadAppendBusy):
-		return copyErrorClass{http.StatusConflict, "ConflictError", "upload_append_in_progress"}, err.Error()
-	case errors.Is(err, errUploadFinishing):
-		return copyErrorClass{http.StatusConflict, "ConflictError", "completion_in_progress"}, err.Error()
-	case errors.Is(err, errUploadTotal):
-		return copyErrorClass{http.StatusConflict, "ConflictError", "upload_total_mismatch"}, err.Error()
-	case errors.Is(err, errUploadState), errors.Is(err, errUploadCancelled):
-		return copyErrorClass{http.StatusConflict, "ConflictError", "upload_state_conflict"}, err.Error()
-	case errors.Is(err, errUploadTimeout), errors.Is(err, context.DeadlineExceeded):
-		return copyErrorClass{http.StatusGatewayTimeout, "TimeoutError", "upload_timeout"}, err.Error()
-	default:
-		return copyErrorDetails(err)
-	}
 }

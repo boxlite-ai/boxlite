@@ -504,10 +504,38 @@ since older runners ignore the query parameter.
 
 #### Upload session handlers
 
-The upload session retains up to four chunks while one Guest copier drains the queue.
-A complete chunk advances the offset, and completion waits for extraction.
+The authenticated `/v1/boxes` route group registers
+[`FileUploadSessions`](pkg/api/controllers/boxlite_file_upload_sessions.go).
+Creation binds the copy stream to the running box handle. The session owns the
+queue, offset and result.
 
-Upload creation binds a running VM incarnation. A shared lock orders chunk commits against box teardown.
+Stopping or replacing that VM invalidates receiving sessions. The Runner
+checks the bound incarnation before accepting bytes and keeps any completed
+result until its retention window expires.
+
+Each accepted chunk advances the offset once. A short body leaves the offset
+unchanged, and the four-slot queue stops intake while extraction falls behind.
+The first completion call closes the stream after the final chunk drains and
+waits for the extractor's result.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Runner session
+    participant E as Extractor
+    C->>S: PATCH chunk at current offset
+    S->>S: Reserve a slot, read the body, commit offset
+    S-->>C: 204 with next offset
+    S->>E: Feed chunk and release the slot
+    C->>S: POST complete with total bytes
+    S->>E: Signal EOF after queued data drains
+    E-->>S: Extraction result
+    S-->>C: Return the stored result
+```
+
+The focused handler tests exercise those contracts through Gin with an injected
+tar reader. Run
+`BOXLITE_DEPS_STUB=1 make test:apps:runner SETUP_DONE=1 FILTER=TestFileUpload GOTEST_RACE=-race`.
 
 ### 5. Per-box metrics
 
