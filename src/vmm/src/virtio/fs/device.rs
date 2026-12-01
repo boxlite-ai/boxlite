@@ -11,7 +11,7 @@ use crate::memory::GuestMemoryMmap;
 use crate::virtio::{
     ActivationContext, DeviceError, DeviceEvent, DeviceSnapshot, DeviceSpec, FeatureError,
     RestoreContext, SnapshotError, SnapshotSupport, VirtioDevice,
-    queue::{Completion, VIRTIO_F_EVENT_IDX},
+    queue::{Completion, VIRTIO_F_EVENT_IDX, VirtQueues},
 };
 
 const TAG_LEN: usize = 36;
@@ -171,23 +171,53 @@ impl VirtioDevice for Fs {
     }
 
     fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
+        let active = self
+            .activation
+            .as_ref()
+            .ok_or(SnapshotError::InvalidState("virtio-fs is inactive"))?;
+        let queues = active.queues.save()?.into_iter().map(Into::into).collect();
         self.server
             .filesystem()
             .export_state(self.tag(), self.server.handshake())
-            .and_then(|captured| state::encode(&captured))
+            .and_then(|session| state::encode(&state::FsSnapshot { session, queues }))
             .inspect_err(|error| tracing::warn!(%error, "virtio-fs snapshot refused"))
     }
 
     fn restore_state(
         &mut self,
         snapshot: DeviceSnapshot,
-        _ctx: RestoreContext,
+        ctx: RestoreContext,
     ) -> Result<(), DeviceError> {
         if self.activation.is_some() {
             return Err(DeviceError::Unsupported(
                 "restoring an active virtio-fs device",
             ));
         }
+        let saved = state::decode(&snapshot, self.tag()).map_err(|error| {
+            tracing::warn!(%error, "virtio-fs state refused");
+            DeviceError::Unsupported("virtio-fs restore_state")
+        })?;
+        if saved.queues.len() != QUEUE_MAX.len() {
+            return Err(DeviceError::NeedsReset("virtio-fs queue count mismatch"));
+        }
+        let states: Vec<_> = saved.queues.into_iter().map(Into::into).collect();
+        let queues = VirtQueues::restore(
+            &states,
+            QUEUE_MAX,
+            ctx.event_idx,
+            ctx.indirect,
+            ctx.memory.clone(),
+        )
+        .map_err(|error| match error {
+            SnapshotError::Memory => DeviceError::NeedsReset("virtio-fs queue memory"),
+            SnapshotError::InvalidState(reason) => DeviceError::NeedsReset(reason),
+            SnapshotError::Device(error) => error,
+            _ => DeviceError::NeedsReset("virtio-fs queue restore"),
+        })?;
+        if (0..QUEUE_MAX.len()).any(|index| !queues.is_ready(index)) {
+            return Err(DeviceError::NeedsReset("virtio-fs requires both queues"));
+        }
+        let saved = saved.session;
         let previous = self.server.filesystem();
         if previous.has_exports() {
             return Err(DeviceError::Unsupported(
@@ -207,14 +237,10 @@ impl VirtioDevice for Fs {
                 "restoring virtio-fs state over configured exports",
             ));
         }
-        // The new session is built beside this one; a refused state leaves the device untouched.
-        let restored = state::decode(&snapshot, self.tag())
-            .and_then(|saved| {
-                let handshake = (saved.fuse_initialized, saved.fuse_options);
-                AggregateFs::restore(&saved, std::mem::take(&mut self.restore_directories))
-                    .map(|filesystem| Server::with_handshake(filesystem, handshake.0, handshake.1))
-                    .map_err(|error| SnapshotError::Refused(error.to_string()))
-            })
+        // Build beside the current session so a refusal preserves it.
+        let handshake = (saved.fuse_initialized, saved.fuse_options);
+        let restored = AggregateFs::restore(&saved, std::mem::take(&mut self.restore_directories))
+            .map(|filesystem| Server::with_handshake(filesystem, handshake.0, handshake.1))
             .inspect_err(|error| tracing::warn!(%error, "virtio-fs state refused"));
         let restored = match restored {
             Ok(server) => server,
@@ -230,6 +256,7 @@ impl VirtioDevice for Fs {
             restored.filesystem().freeze();
         }
         self.server = restored;
+        self.activation = Some(ctx.into_activation(queues));
         // The control plane reaches the restored session through the same tag,
         // unless another device was published under it in the meantime.
         super::replace_aggregate(self.tag(), &previous, self.server.filesystem());

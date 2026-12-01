@@ -18,14 +18,17 @@ use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use super::fuse::{KERNEL_MINOR_VERSION, KERNEL_VERSION, ROOT_ID};
+pub(crate) use crate::virtio::queue::QueueSnapshot;
 use crate::virtio::{DeviceSnapshot, SnapshotError};
 
 /// `format` of every virtio-fs device state: the virtio device ID.
 pub(crate) const FORMAT: u32 = 26;
 /// The only `version` this build writes and reads.
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 /// Largest payload accepted for decoding.
 pub(crate) const MAX_PAYLOAD_BYTES: usize = 64 << 20;
+/// The queues the device serves: one for hiprio requests, one for requests.
+const QUEUE_COUNT: usize = 2;
 /// Largest number of exports accepted in one state.
 pub(crate) const MAX_EXPORTS: usize = 1 << 16;
 /// Largest number of nodes accepted in one state.
@@ -38,6 +41,14 @@ pub(crate) const MAX_IDENTITIES: usize = 1 << 22;
 pub(crate) const MAX_PATH_BYTES: usize = 4096;
 /// Longest file handle in one node. The kernel returns no more than this.
 pub(crate) const MAX_HANDLE_BYTES: usize = libc::MAX_HANDLE_SZ as usize;
+
+/// The FUSE session and the queue cursors that address the saved guest RAM.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FsSnapshot {
+    pub(crate) session: FsState,
+    #[serde(deserialize_with = "deserialize_bounded_queues")]
+    pub(crate) queues: Vec<QueueSnapshot>,
+}
 
 /// The state of one virtio-fs device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +204,13 @@ where
     deserializer.deserialize_seq(BoundedSeq::<T, MAX>(std::marker::PhantomData))
 }
 
+fn deserialize_bounded_queues<'de, D>(deserializer: D) -> Result<Vec<QueueSnapshot>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, QueueSnapshot, 2>(deserializer)
+}
+
 fn deserialize_bounded_exports<'de, D>(deserializer: D) -> Result<Vec<ExportState>, D::Error>
 where
     D: Deserializer<'de>,
@@ -327,8 +345,8 @@ pub(crate) fn refused(reason: impl Into<String>) -> SnapshotError {
 
 /// Encodes `state` into the device snapshot a state file stores. The writer
 /// runs the reader's checks, so it never emits a state this build would refuse.
-pub(crate) fn encode(state: &FsState) -> Result<DeviceSnapshot, SnapshotError> {
-    check(state, &state.tag)?;
+pub(crate) fn encode(state: &FsSnapshot) -> Result<DeviceSnapshot, SnapshotError> {
+    check(state, &state.session.tag)?;
     let payload = postcard::to_allocvec(state)
         .map_err(|error| refused(format!("the state cannot be encoded: {error}")))?;
     if payload.len() > MAX_PAYLOAD_BYTES {
@@ -345,7 +363,7 @@ pub(crate) fn encode(state: &FsState) -> Result<DeviceSnapshot, SnapshotError> {
 }
 
 /// Decodes a snapshot saved for the device `tag`, refusing anything this build cannot restore.
-pub(crate) fn decode(snapshot: &DeviceSnapshot, tag: &str) -> Result<FsState, SnapshotError> {
+pub(crate) fn decode(snapshot: &DeviceSnapshot, tag: &str) -> Result<FsSnapshot, SnapshotError> {
     if snapshot.format != FORMAT {
         refuse!("format {} is not virtio-fs ({FORMAT})", snapshot.format);
     }
@@ -361,7 +379,7 @@ pub(crate) fn decode(snapshot: &DeviceSnapshot, tag: &str) -> Result<FsState, Sn
             snapshot.payload.len()
         );
     }
-    let (state, trailing) = postcard::take_from_bytes(&snapshot.payload)
+    let (state, trailing) = postcard::take_from_bytes::<FsSnapshot>(&snapshot.payload)
         .map_err(|error| refused(format!("the payload is not a virtio-fs state: {error}")))?;
     if !trailing.is_empty() {
         refuse!("{} bytes follow the state", trailing.len());
@@ -371,7 +389,7 @@ pub(crate) fn decode(snapshot: &DeviceSnapshot, tag: &str) -> Result<FsState, Sn
 }
 
 /// Checks that `state` describes one consistent session of the device `tag`.
-fn check(state: &FsState, tag: &str) -> Result<(), SnapshotError> {
+fn check_session(state: &FsState, tag: &str) -> Result<(), SnapshotError> {
     if state.tag != tag {
         refuse!("the state was saved for another device tag");
     }
@@ -387,6 +405,17 @@ fn check(state: &FsState, tag: &str) -> Result<(), SnapshotError> {
     check_identities(state, &exports, &nodes)?;
     let handles = check_handles(state, &nodes)?;
     check_allocators(state, &nodes, &inodes, &handles)
+}
+
+/// A snapshot carries one queue state per queue the device serves.
+fn check(snapshot: &FsSnapshot, tag: &str) -> Result<(), SnapshotError> {
+    if snapshot.queues.len() != QUEUE_COUNT {
+        refuse!(
+            "the snapshot holds {} queues and the device serves {QUEUE_COUNT}",
+            snapshot.queues.len()
+        );
+    }
+    check_session(&snapshot.session, tag)
 }
 
 /// Returns each export by root, after checking that roots and names are unique
