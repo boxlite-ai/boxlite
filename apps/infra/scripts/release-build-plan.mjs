@@ -14,16 +14,23 @@ export function buildKey(tag, sha, run) {
 }
 
 const hash = /^[0-9a-f]{64}$/
-export function planBuilds({ key, attempt, jobs, registryDigest }) {
+export function planBuilds({ key, attempt, jobs }) {
   // A subsequent failure or explicit rebuild supersedes the earlier output, even if its cache survives.
   const latest = new Map()
-  for (const job of jobs) {
+  const executions = new Set()
+  for (const job of [...jobs].sort((a, b) => a.run_attempt - b.run_attempt)) {
     if (job.run_attempt >= attempt || job.conclusion === 'skipped') continue
+    // Partial reruns can copy the entire execution timeline into a later attempt with a new check ID.
+    if (job.started_at && job.completed_at && Array.isArray(job.steps)) {
+      const timeline = job.steps.map(step => [step.number, step.name, step.status, step.conclusion, step.started_at, step.completed_at])
+      const execution = JSON.stringify([job.name, job.started_at, job.completed_at, job.conclusion, timeline])
+      if (executions.has(execution)) continue
+      executions.add(execution)
+    }
     const saved = job.steps?.find(step => step.name.startsWith('Build cache receipt ') && step.conclusion === 'success')
     const reused = job.steps?.some(step => step.name === 'Save release build cache' && step.conclusion === 'skipped')
     if (job.conclusion === 'success' && !saved && reused) continue
-    if (!latest.has(job.name) || latest.get(job.name).job.run_attempt < job.run_attempt)
-      latest.set(job.name, { job, saved })
+    latest.set(job.name, { job, saved })
   }
   const sources = {}
   for (const { job, saved } of latest.values()) {
@@ -33,7 +40,7 @@ export function planBuilds({ key, attempt, jobs, registryDigest }) {
     const [prefix, unit, origin, check, receipt, manifest, ...extra] = source.split('.')
     if (prefix !== key || !hash.test(receipt) || extra.length || !/^[a-z][a-z0-9-]*$/.test(unit)) continue
     if (job.run_attempt !== Number(origin) || check !== job.check_run_url?.split('/').pop()) continue
-    if (unit.startsWith('ghcr-') && (!hash.test(manifest) || registryDigest(unit.slice(5)) !== 'sha256:' + manifest)) continue
+    if (unit.startsWith('ghcr-') && !hash.test(manifest)) continue
     sources[unit] = source
   }
   return { key, attempt, sources }
@@ -46,23 +53,15 @@ function pages(path, field) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { TAG, SHA, GITHUB_RUN_ID, GITHUB_REPOSITORY, GITHUB_RUN_ATTEMPT, GITHUB_OUTPUT, REGISTRY_CONFIG } = process.env
+  const { TAG, SHA, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_OUTPUT } = process.env
   const attempt = Number(GITHUB_RUN_ATTEMPT)
   assert.ok(Number.isSafeInteger(attempt) && attempt > 0)
   const key = buildKey(TAG, SHA, GITHUB_RUN_ID)
-  const registryDigest = name => {
-    const ref = 'ghcr.io/' + GITHUB_REPOSITORY.toLowerCase() + '/' + name + ':' + TAG + '-' + SHA
-    try {
-      return execFileSync('oras', ['resolve', '--registry-config', REGISTRY_CONFIG, ref], { encoding: 'utf8' }).trim()
-    } catch {
-      console.warn('Cannot verify ' + ref + '; rebuilding')
-    }
-  }
   let sources = {}
   if (attempt > 1) {
     try {
       const jobs = pages('runs/' + GITHUB_RUN_ID + '/jobs?filter=all&per_page=100', 'jobs')
-      sources = planBuilds({ key, attempt, jobs, registryDigest }).sources
+      sources = planBuilds({ key, attempt, jobs }).sources
     } catch (error) {
       console.warn('Build cache lookup unavailable; rebuilding: ' + error.message)
     }

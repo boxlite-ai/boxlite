@@ -4,6 +4,7 @@ inputs:
   mode: { description: Restore or save this producer, required: true }
   plan: { description: Release retry plan, required: true }
   unit: { description: Producer and platform, required: true }
+  registry-ref: { description: GHCR version tag checked while the caller holds its publication lock, default: '' }
   dependency: { description: Local input file whose digest must match, default: '' }
   manifest: { description: Published OCI manifest hex digest, default: '' }
 outputs:
@@ -12,7 +13,7 @@ outputs:
     value: ${{ steps.pack.outputs.key }}
   hit:
     description: All files and the optional input digest matched
-    value: ${{ steps.verify.outputs.hit }}
+    value: ${{ steps.verify.outputs.hit == 'true' && (inputs.registry-ref == '' || steps.registry.outputs.hit == 'true') }}
 runs:
   using: composite
   steps:
@@ -37,6 +38,23 @@ runs:
           const { UNIT, SOURCE, DEPENDENCY, GITHUB_WORKSPACE } = process.env
           const hit = await restoreFiles({ root: GITHUB_WORKSPACE, unit: UNIT, dependency: DEPENDENCY, digest: SOURCE.split('.')[4] })
           core.setOutput('hit', hit)
+    - id: registry
+      if: steps.verify.outputs.hit == 'true' && inputs.registry-ref != ''
+      shell: bash
+      env:
+        REGISTRY_REF: ${{ inputs.registry-ref }}
+        SOURCE: ${{ fromJSON(inputs.plan).sources[inputs.unit] }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        config="$RUNNER_TEMP/verify-ghcr-cache.json"
+        printf '%s' "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin --registry-config "$config"
+        expected="sha256:${SOURCE##*.}"
+        if current=$(oras resolve --registry-config "$config" "$REGISTRY_REF") && [[ "$current" == "$expected" ]]; then
+          echo "hit=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+        fi
     - id: pack
       if: inputs.mode == 'save'
       uses: actions/github-script@v8

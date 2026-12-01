@@ -19,7 +19,7 @@ function producer(unit, attempt, check, published = '') {
     steps: [{ name: receiptStep.replace('${{ steps.saved.outputs.key }}', source), conclusion: 'success' }],
   }
 }
-const select = (jobs, options) => planBuilds({ key, attempt: 4, jobs, registryDigest: () => 'sha256:' + manifest, ...options }).sources
+const select = (jobs, options) => planBuilds({ key, attempt: 4, jobs, ...options }).sources
 
 test('resolve uses the completed producer receipt even after GitHub removes all previous artifacts', () => {
   const job = producer('wheels-ubuntu-latest', 1, 123)
@@ -37,10 +37,29 @@ test('resolve uses the completed producer receipt even after GitHub removes all 
   assert.equal(select([rebuilt, previousHit, job])[job.name], [key, job.name, 3, 456, receipt, ''].join('.'))
 })
 
-test('image and Runner cache hits require the current GHCR tag digest', () => {
+test('only well-formed GHCR receipt digests reach publisher jobs', () => {
   for (const name of ['api','runner']) {
     const job = producer('ghcr-' + name, 1, 123, manifest)
     assert.ok(select([job])[job.name])
-    for (const current of [undefined, 'sha256:' + receipt]) assert.deepEqual(select([job], { registryDigest: () => current }), {})
+    assert.deepEqual(select([producer(job.name, 1, 123, 'invalid')]), {})
   }
+})
+
+test('carried jobs retain the originating check and cannot undo a real rebuild or failure', () => {
+  // GitHub run 46630105219 retained the macOS wheel timeline from attempt 2 in attempt 5.
+  const built = { ...producer('wheels-macos-15', 2, 142585460576),
+    started_at: '2026-12-01T10:58:35Z', completed_at: '2026-12-01T11:31:41Z' }
+  const copy = { ...built, run_attempt: 5, check_run_url: 'checks/142687754565' }
+  const retry = jobs => select(jobs, { attempt: 6 })
+  const first = retry([built])
+  assert.ok(first[built.name])
+  assert.deepEqual(retry([copy, built]), first)
+  assert.deepEqual(retry([copy]), {}, 'a copy alone cannot authenticate a receipt')
+  const failed = { ...built, run_attempt: 3, conclusion: 'failure', steps: [] }
+  assert.deepEqual(retry([copy, built, failed]), {})
+  const replacement = { ...producer(built.name, 4, 4321), started_at: built.started_at, completed_at: built.completed_at }
+  assert.deepEqual(retry([copy, replacement, built]), retry([replacement]))
+  assert.notDeepEqual(retry([replacement]), first)
+  const failedCopy = { ...failed, run_attempt: 5, check_run_url: 'checks/12345' }
+  assert.deepEqual(retry([failedCopy, failed, replacement]), retry([replacement]))
 })
