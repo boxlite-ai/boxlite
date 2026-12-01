@@ -638,14 +638,14 @@ func (c *Client) create(
 			}
 		}
 		bx, err = c.createPreparedNative(ctx, boxDto.Image, operation, *complete, opts)
-	} else {
-		bx, err = c.getOrCreateLegacyNative(ctx, boxDto, operation, opts)
-	}
-	if err != nil {
-		if complete == nil && len(volumeMounts) > 0 {
-			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to create box: %w", err)
 		}
-		return "", "", fmt.Errorf("failed to create box: %w", err)
+	} else {
+		bx, err = c.getOrCreateLegacyNative(ctx, boxDto, operation, opts, priorVolumeRecord)
+		if err != nil {
+			return "", "", err
+		}
 	}
 	if complete != nil {
 		if _, _, err := c.prepareCreateVolumes(ctx, boxDto.Id, boxDto.Volumes); err != nil {
@@ -705,26 +705,38 @@ func (c *Client) prepareLegacyCreate(ctx context.Context, operation *checkpoint.
 	return operation.Invalidate()
 }
 
-func (c *Client) getOrCreateLegacyNative(ctx context.Context, boxDto dto.CreateBoxDTO, operation *checkpoint.TargetLease, opts []boxlite.BoxOption) (*boxlite.Box, error) {
+func (c *Client) getOrCreateLegacyNative(ctx context.Context, boxDto dto.CreateBoxDTO, operation *checkpoint.TargetLease, opts []boxlite.BoxOption, priorVolumeRecord *boxVolumeMountRecord) (*boxlite.Box, error) {
 	id, err := c.nativeBoxID(boxDto.Id)
 	if err != nil {
-		return nil, err
-	}
-	if id != boxDto.Id {
-		box, err := c.runtime.Get(ctx, id)
-		if box != nil || (err != nil && !boxlite.IsNotFound(err)) {
-			return box, err
+		if hasFilestoreRef(boxDto.Volumes) {
+			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
 		}
-	}
-	clearPublished := operation.ClearPublished
-	if c.clearPublishedRunner != nil {
-		clearPublished = c.clearPublishedRunner
-	}
-	if err := clearPublished(); err != nil {
 		return nil, err
 	}
-	box, _, err := c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
-	return box, err
+	var box *boxlite.Box
+	if id != boxDto.Id {
+		box, err = c.runtime.Get(ctx, id)
+	}
+	if box == nil && (err == nil || boxlite.IsNotFound(err)) {
+		clearPublished := operation.ClearPublished
+		if c.clearPublishedRunner != nil {
+			clearPublished = c.clearPublishedRunner
+		}
+		if err := clearPublished(); err != nil {
+			if hasFilestoreRef(boxDto.Volumes) {
+				c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
+			}
+			return nil, err
+		}
+		box, _, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
+	}
+	if err != nil {
+		if len(boxDto.Volumes) > 0 {
+			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
+		}
+		return nil, fmt.Errorf("failed to create box: %w", err)
+	}
+	return box, nil
 }
 
 func (c *Client) createPreparedNative(ctx context.Context, image string, operation *checkpoint.TargetLease, complete completeCreatePreparation, opts []boxlite.BoxOption) (*boxlite.Box, error) {

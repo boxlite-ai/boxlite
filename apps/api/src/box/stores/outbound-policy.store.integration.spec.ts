@@ -381,6 +381,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       {} as never,
       {} as never,
       { refFor: async (_runner: string, image: string) => image } as never,
+      { resolve: jest.fn() } as never,
     )
     const manager = new BoxManager(
       repository,
@@ -391,6 +392,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       {} as never,
       {} as never,
       {} as never,
+      { get: () => undefined } as never,
     )
     return { manager, emit, repository }
   }
@@ -413,6 +415,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
         spendColdPullBudget: async () => trace.push('budget'),
       },
       imageResolverService: { resolve: async () => ({ ref: 'base', isOrgOwned: false }) },
+      secretServerClient: { storeBoxSecrets: jest.fn().mockResolvedValue([]) },
       eventEmitter: {
         emitAsync: (_event: string, payload: { box: Box }) => {
           const work = manager.syncInstanceState(payload.box.id, undefined, 'dispatch')
