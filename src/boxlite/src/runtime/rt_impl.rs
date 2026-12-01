@@ -1765,6 +1765,18 @@ impl RuntimeImpl {
             }
         }
 
+        // Retry bases retained by an earlier recovery's dependencies or scan errors.
+        match self
+            .base_disk_mgr
+            .store()
+            .list_unreferenced_by_kind(crate::disk::BaseDiskKind::CloneBase)
+        {
+            Ok(unreferenced) => affected_bases.extend(unreferenced),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "Failed to list unreferenced clone bases during recovery"
+            ),
+        }
         for base_id in affected_bases {
             self.base_disk_mgr
                 .try_gc_recovered_base(&base_id, &self.layout.boxes_dir());
@@ -2931,6 +2943,59 @@ mod tests {
     }
 
     #[test]
+    fn test_recovery_clone_base_ignores_snapshot_regular_files() {
+        let (runtime, _dir) = create_test_runtime();
+        let mut ephemeral = test_box_config_in_layout(false, &runtime);
+        ephemeral.options.auto_delete = Some(1);
+        let survivor = test_box_config_in_layout(false, &runtime);
+        let base = make_recovery_clone_base(&runtime, "rcvbase1", &ephemeral.id, None);
+        runtime
+            .box_manager
+            .add_clone_box(&ephemeral, &BoxState::new(), &base.id)
+            .unwrap();
+        runtime
+            .box_manager
+            .add_box(&survivor, &BoxState::new())
+            .unwrap();
+        let snapshots = survivor.box_home.join("snapshots");
+        std::fs::create_dir_all(&snapshots).unwrap();
+        std::fs::write(snapshots.join(".DS_Store"), b"metadata").unwrap();
+
+        let store = runtime.base_disk_mgr.store();
+        runtime.recover_boxes().unwrap();
+
+        assert!(store.find_by_id(&base.id).unwrap().is_none());
+        assert!(!base.disk_info.as_path().exists());
+        assert!(snapshots.join(".DS_Store").exists());
+    }
+
+    #[test]
+    fn test_recovery_clone_base_retries_after_scan_error() {
+        let (runtime, _dir) = create_test_runtime();
+        let survivor = test_box_config_in_layout(false, &runtime);
+        runtime
+            .box_manager
+            .add_box(&survivor, &BoxState::new())
+            .unwrap();
+        let base = make_recovery_clone_base(&runtime, "rcvbase1", &survivor.id, None);
+        let disks = survivor.box_home.join("disks");
+        std::fs::create_dir_all(&disks).unwrap();
+        let disk = disks.join(crate::disk::constants::filenames::CONTAINER_DISK);
+        std::fs::write(&disk, b"corrupt qcow2").unwrap();
+        let store = runtime.base_disk_mgr.store();
+        runtime.recover_boxes().unwrap();
+        assert!(store.find_by_id(&base.id).unwrap().is_some());
+        assert!(base.disk_info.as_path().exists());
+
+        crate::disk::qcow2::write_test_qcow2(&disk, None);
+        let store = runtime.base_disk_mgr.store();
+        runtime.recover_boxes().unwrap();
+
+        assert!(store.find_by_id(&base.id).unwrap().is_none());
+        assert!(!base.disk_info.as_path().exists());
+    }
+
+    #[test]
     fn test_recovery_clone_base_collects_after_last_box_is_removed() {
         let (runtime, _dir) = create_test_runtime();
         let mut ephemeral = test_box_config_in_layout(false, &runtime);
@@ -3042,6 +3107,13 @@ mod tests {
         assert!(store.dependent_boxes(&base.id).unwrap().is_empty());
         assert!(store.find_by_id(&base.id).unwrap().is_some());
         assert!(base.disk_info.as_path().exists());
+
+        std::fs::remove_file(snapshot_dir.join(crate::disk::constants::filenames::CONTAINER_DISK))
+            .unwrap();
+        runtime.recover_boxes().unwrap();
+
+        assert!(store.find_by_id(&base.id).unwrap().is_none());
+        assert!(!base.disk_info.as_path().exists());
     }
 
     #[test]

@@ -378,7 +378,11 @@ impl BaseDiskManager {
                 match fs::read_dir(snapshots) {
                     Ok(entries) => {
                         for snapshot in entries {
-                            disks.push(snapshot?.path().join(disk_filenames::CONTAINER_DISK));
+                            let snap_dir = snapshot?.path();
+                            if !fs::metadata(&snap_dir)?.is_dir() {
+                                continue;
+                            }
+                            disks.push(snap_dir.join(disk_filenames::CONTAINER_DISK));
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
