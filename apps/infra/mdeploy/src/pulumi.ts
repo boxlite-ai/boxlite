@@ -17,6 +17,7 @@
  * which is why `gcpProgram` takes an environment instead.
  */
 
+import { randomUUID } from 'node:crypto'
 import { gcpProgram, type ProgramOutputs } from '../pulumi/program.ts'
 import { publicHostsFor } from '../stack/api.ts'
 import { fleetFrom, userDomainFrom } from './stack-env.ts'
@@ -25,8 +26,10 @@ import {
   authorizationsThroughGcloud,
   type LookupAuthorizations,
 } from './dns-authorization.ts'
-import { spawnWith } from './upgrade-runners.ts'
-import { verifyGcpProxyRollout } from './gcp-proxy-rollout.ts'
+import { spawnWith, type RunCommand } from './upgrade-runners.ts'
+import { GCP_ROLLOUT_COMMAND_TIMEOUT_MS, verifyGcpProxyRollout } from './gcp-proxy-rollout.ts'
+import { verifyGcpReleaseArtifacts } from './gcp-release-artifacts.ts'
+import { pauseStoppedGcpRunners, readStoppedRunnerSlots } from './gcp-runner-rollout.ts'
 import { zoneIn } from '../stack/providers/gcp/index.ts'
 import type { Identity } from 'mstage/identity'
 import type { MstageConfig } from 'mstage/config'
@@ -169,6 +172,13 @@ export type PulumiDeployInput = {
    * shells out to `gcloud` with the credentials this deploy resolved.
    */
   lookupAuthorizations?: LookupAuthorizations
+  stoppedRunnerSlots?: ReadonlySet<string>
+  beforeProxyOpen?: () => Promise<void>
+  legacyRollbackRequested?: boolean
+  verifyArtifactsWith?: typeof verifyGcpReleaseArtifacts
+  programWith?: typeof gcpProgram
+  runWith?: RunCommand
+  verifyRolloutWith?: typeof verifyGcpProxyRollout
 }
 
 /** Nothing but strings reaches a subprocess; an unset variable is not an empty one. */
@@ -185,6 +195,13 @@ export const pulumiDeploy = async ({
   log,
   createStackWith = createStack,
   lookupAuthorizations,
+  stoppedRunnerSlots,
+  beforeProxyOpen,
+  legacyRollbackRequested,
+  verifyArtifactsWith = verifyGcpReleaseArtifacts,
+  programWith = gcpProgram,
+  runWith,
+  verifyRolloutWith = verifyGcpProxyRollout,
 }: PulumiDeployInput): Promise<number> => {
   /*
    * The project the stage declares, which is also what the Pulumi provider has
@@ -220,6 +237,9 @@ export const pulumiDeploy = async ({
 
   const app = scope.app as string
   const stage = scope.stage as string
+  if (intent === 'deploy' && stoppedRunnerSlots?.has('Runner'))
+    throw new PulumiDeployError('Start the primary GCP Runner before Apply so it can serve as canary')
+
   log(
     `${NARRATION[intent]} every component of ${app} stage ${stage} ` +
       `${intent === 'remove' ? 'from' : 'into'} ${project} (${scope.region}) with pulumi`,
@@ -250,10 +270,115 @@ export const pulumiDeploy = async ({
     })
   }
 
+  const stoppedRunnerNames = stoppedRunnerSlots?.size
+    ? fleetFrom({ app, stage, environment })
+        .filter(({ resourceName }) => stoppedRunnerSlots.has(resourceName))
+        .map(({ controlPlaneRunnerName }) => controlPlaneRunnerName)
+    : []
+  const run = runWith ?? spawnWith({ ...process.env, ...credentials }, GCP_ROLLOUT_COMMAND_TIMEOUT_MS)
+  const beforeApply =
+    intent === 'deploy' && beforeProxyOpen
+      ? async () => {
+          if (stoppedRunnerNames.length) {
+            const adminKey = environment.ADMIN_API_KEY
+            if (!domain || !adminKey)
+              throw new PulumiDeployError('GCP rollout holds require the stage API domain and admin key')
+            const { api } = publicHostsFor({ domain, dashboardDomain: environment.DASHBOARD_DOMAIN ?? null })
+            await pauseStoppedGcpRunners({
+              names: stoppedRunnerNames,
+              apiUrl: `https://${api}`,
+              adminKey,
+              regionId: environment.DEFAULT_REGION_ID ?? 'us',
+              log,
+            })
+          }
+          await beforeProxyOpen()
+        }
+      : undefined
+
   const stack = await createStackWith({
     projectName: app,
     stackName: stage,
-    program: gcpProgram({ app, stage, region: scope.region, project, zone: scope.zone, environment, cwd: config.root }),
+    program: programWith({
+      app,
+      stage,
+      region: scope.region,
+      project,
+      zone: scope.zone,
+      environment,
+      stoppedRunnerSlots,
+      holdAttempt: intent === 'deploy' && stoppedRunnerNames.length ? randomUUID() : undefined,
+      beforeApply,
+      prepareRelease:
+        intent === 'deploy' || intent === 'diff'
+          ? async ({ apiImage, runner, preview }) => {
+              const selected = verifyArtifactsWith({ run, root: config.root, apiImage, runner })
+              if (!selected.legacy) return selected
+              if (preview) return { ...selected, legacyHoldIds: {} }
+              const adminKey = environment.ADMIN_API_KEY
+              if (
+                !legacyRollbackRequested ||
+                !environment.OUTBOUND_PROXY_REGISTRY_KEYS?.trim() ||
+                !domain ||
+                !adminKey
+              ) {
+                throw new PulumiDeployError(
+                  'Close admission on a compatible release and keep the keyring before selecting legacy artifacts',
+                )
+              }
+              const zone = zoneIn(scope.region!, scope.zone)
+              const { api } = publicHostsFor({ domain, dashboardDomain: environment.DASHBOARD_DOMAIN ?? null })
+              const apiUrl = `https://${api}`
+              const ensureDowngradeReady = async () => {
+                const response = await fetch(`${apiUrl}/api/admin/runners/proxy-downgrade-readiness`, {
+                  headers: { Authorization: `Bearer ${adminKey}`, 'Cache-Control': 'no-cache' },
+                  redirect: 'error',
+                  signal: AbortSignal.timeout(10_000),
+                })
+                if (response.status !== 204 || response.headers.get('x-boxlite-proxy-downgrade-contract') !== 'v1') {
+                  throw new PulumiDeployError(
+                    `The compatible API did not confirm closed admission and settled V2 ownership (HTTP ${response.status})`,
+                  )
+                }
+              }
+              await ensureDowngradeReady()
+              await verifyRolloutWith({
+                app,
+                stage,
+                project,
+                region: scope.region!,
+                zone,
+                environment,
+                run,
+                log,
+                apiOnly: true,
+              })
+              const observed = readStoppedRunnerSlots({
+                fleet: fleetFrom({ app, stage, environment }),
+                project,
+                zone,
+                run,
+              })
+              if (
+                observed.size !== (stoppedRunnerSlots?.size ?? 0) ||
+                [...observed].some((slot) => !stoppedRunnerSlots?.has(slot))
+              ) {
+                throw new PulumiDeployError('GCP Runner power states changed before the rollback handoff')
+              }
+              await ensureDowngradeReady()
+              const legacyHoldIds = await pauseStoppedGcpRunners({
+                names: stoppedRunnerNames,
+                apiUrl,
+                adminKey,
+                regionId: environment.DEFAULT_REGION_ID?.trim() || 'us',
+                log,
+                legacy: true,
+              })
+              return { ...selected, legacyHoldIds }
+            }
+          : undefined,
+      cwd: config.root,
+    }),
     /*
      * The whole stage environment, not only the credentials and the passphrase.
      * The engine spawns a provider plugin per provider, and those are the
@@ -282,6 +407,8 @@ export const pulumiDeploy = async ({
     }
   }
   try {
+    if (stoppedRunnerNames.length)
+      log(`==> excluding stopped GCP Runners from this rollout: ${stoppedRunnerNames.join(', ')}`)
     await ACT[intent](stack, { onOutput })
     return 0
   } catch (error) {
@@ -320,46 +447,96 @@ export const gcpTarget = ({
   backend,
   stateBucket,
   createStackWith,
-}: GcpTargetInput): DeployTarget => ({
-  cloud: 'gcp',
-  engine: 'pulumi',
-  backend,
-  // The passphrase on either intent: a teardown still has to open the state to
-  // destroy what it describes.
-  environmentGroups: (intent, declaration) => [
-    ...(intent === 'remove' ? TEARDOWN_GROUPS : rolloutGroups(declaration)),
-    PULUMI_GROUP,
-  ],
-
-  async verifyProxyRollout({ stageEnvironment = {}, log }) {
+}: GcpTargetInput): DeployTarget => {
+  // Both applies and the in-between check must use one fleet observation.
+  let rollout: Promise<ReadonlySet<string>> | undefined
+  const pinnedArtifacts = new Map<string, ReturnType<typeof verifyGcpReleaseArtifacts>>()
+  const verifyArtifactsWith: typeof verifyGcpReleaseArtifacts = (selection) => {
+    const key = JSON.stringify([selection.apiImage, selection.runner.tarballUrl])
+    const pinned = pinnedArtifacts.get(key) ?? verifyGcpReleaseArtifacts(selection)
+    pinnedArtifacts.set(key, pinned)
+    return pinned
+  }
+  const selectRollout = async (stageEnvironment: Record<string, string> = {}): Promise<ReadonlySet<string>> => {
     const { app, stage, project, region, zone } = scope
-    if (!app || !stage || !project || !region) throw new Error('GCP proxy rollout requires a stage, project and region')
+    if (!app || !stage || !project || !region)
+      throw new Error('GCP Runner rollout requires a stage, project and region')
+    const fleet = fleetFrom({ app, stage, environment: stageEnvironment })
     const { env } = await identity.childEnvironment()
-    await verifyGcpProxyRollout({
-      app,
-      stage,
+    return readStoppedRunnerSlots({
+      fleet,
       project,
-      region,
       zone: zoneIn(region, zone),
-      environment: stageEnvironment,
-      run: spawnWith({ ...process.env, ...env }),
-      log,
+      run: spawnWith({ ...process.env, ...env }, GCP_ROLLOUT_COMMAND_TIMEOUT_MS),
     })
-    return fleetFrom({ app, stage, environment: stageEnvironment }).map(
-      ({ controlPlaneRunnerName }) => controlPlaneRunnerName,
-    )
-  },
+  }
+  return {
+    cloud: 'gcp',
+    engine: 'pulumi',
+    backend,
+    // The passphrase on either intent: a teardown still has to open the state to
+    // destroy what it describes.
+    environmentGroups: (intent, declaration) => [
+      ...(intent === 'remove' ? TEARDOWN_GROUPS : rolloutGroups(declaration)),
+      PULUMI_GROUP,
+    ],
 
-  async run({ intent, stageEnvironment, log }: DeployRequest): Promise<number> {
-    return pulumiDeploy({
-      intent,
-      config,
-      scope,
-      identity,
-      state: { bucket: await stateBucket() },
+    async verifyProxyRollout({ stageEnvironment = {}, log }) {
+      const { app, stage, project, region, zone } = scope
+      if (!app || !stage || !project || !region)
+        throw new Error('GCP proxy rollout requires a stage, project and region')
+      const { env } = await identity.childEnvironment()
+      const stoppedRunnerSlots = await rollout
+      const observed = await selectRollout(stageEnvironment)
+      if (
+        !stoppedRunnerSlots ||
+        observed.size !== stoppedRunnerSlots.size ||
+        [...observed].some((slot) => !stoppedRunnerSlots.has(slot))
+      ) {
+        throw new Error('GCP Runner power states changed during proxy rollout')
+      }
+      return verifyGcpProxyRollout({
+        app,
+        stage,
+        project,
+        region,
+        zone: zoneIn(region, zone),
+        environment: stageEnvironment,
+        stoppedRunnerSlots,
+        run: spawnWith({ ...process.env, ...env }),
+        log,
+      })
+    },
+
+    async run({
+      intent = 'deploy',
       stageEnvironment,
+      beforeProxyOpen,
+      legacyRollbackRequested,
       log,
-      ...(createStackWith ? { createStackWith } : {}),
-    })
-  },
-})
+    }: DeployRequest): Promise<number> {
+      let stoppedRunnerSlots: ReadonlySet<string> | undefined
+      if (intent === 'deploy') {
+        rollout ??= selectRollout(stageEnvironment)
+        stoppedRunnerSlots = await rollout
+      } else if (intent === 'diff') {
+        const stopped = await selectRollout(stageEnvironment)
+        stoppedRunnerSlots = new Set([...stopped].filter((slot) => slot !== 'Runner'))
+      }
+      return pulumiDeploy({
+        intent,
+        config,
+        scope,
+        identity,
+        state: { bucket: await stateBucket() },
+        stageEnvironment,
+        stoppedRunnerSlots,
+        beforeProxyOpen,
+        legacyRollbackRequested,
+        verifyArtifactsWith,
+        log,
+        ...(createStackWith ? { createStackWith } : {}),
+      })
+    },
+  }
+}

@@ -158,10 +158,15 @@ describeIfDatabase('JobService.claimPendingJobs (integration, real Postgres)', (
       process: randomUUID(),
     }))
     await dataSource.getRepository(Runner).insert(runners.map(({ process: _process, ...runner }) => runner))
+    await dataSource.getRepository(Runner).insert([
+      { id: randomUUID(), name: 'default', region: 'foreign', apiVersion: '2', apiKey: randomUUID() },
+      { id: randomUUID(), name: 'foreign-only', region: 'foreign', apiVersion: '2', apiKey: randomUUID() },
+    ])
     const queue = new ProtectedJobQueue(dataSource)
     const names = runners.map(({ name }) => name)
-    await expect(queue.probeFleet([...names, 'missing-runner'])).rejects.toThrow('expected V2 fleet')
-    const proof = queue.probeFleet(names)
+    await expect(queue.probeFleet(['foreign-only'], 'rollout')).rejects.toThrow('expected V2 fleet')
+    expect(await repository.count()).toBe(0)
+    const proof = queue.probeFleet(names, 'rollout')
     const bearer = (runner: (typeof runners)[number]) => ['Bearer', runner.apiKey].join(' ')
     await Promise.all(
       runners.map(async (runner) => {

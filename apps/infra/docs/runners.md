@@ -111,12 +111,17 @@ for SDK opt-in and kernel persistence.
 ```bash
 npm run runner:update -- --stage dev --version <X.Y.Z>
 npm run runner:update -- --stage prod --version <X.Y.Z> --confirm
-npm run runner:update -- --stage dev --version <X.Y.Z> --allow-downgrade
+npm run runner:update -- --stage <stage> --version <X.Y.Z> --allow-downgrade
 ```
 
 Omitting `--version` selects the checkout's version. The release downgrade guard requires
 `--allow-downgrade` for an intentional rollback. Commit builds are installed through deployment.
 Read each host's outcome; a skipped or bootstrapping host is not proof it serves the target version.
+
+On GCP, `runner:update` accepts releases with the V2 proxy rollout contract. Use
+[mdeploy's rollback procedure](../mdeploy/README.md#first-managed-proxy-release)
+for older releases. It checks outstanding ownership and pauses stopped Runners
+before updating.
 
 ## Scale out
 

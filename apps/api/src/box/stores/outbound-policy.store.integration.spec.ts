@@ -202,6 +202,8 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     http.closeAllConnections()
     await new Promise<void>((resolve) => http.close(() => resolve()))
     jest.restoreAllMocks()
+    await primary.query('DELETE FROM outbound_proxy_reference WHERE box_id = $1', [box.id])
+    await primary.query('UPDATE box SET "outboundControl" = NULL WHERE id = $1', [box.id])
   })
 
   it('reserves before bound startup and promotes on exact readback before releasing the gate', async () => {
@@ -418,6 +420,46 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       else process.env.OUTBOUND_PROXY_REGISTRY_ENABLED = flag
     }
   })
+
+  it.each(['ownership', 'credential reference'])(
+    'rejects downgrade with %s after Runner registration disappears',
+    async (kind) => {
+      jest.replaceProperty(process, 'env', { ...process.env, OUTBOUND_PROXY_REGISTRY_ENABLED: 'false' })
+      const queue = new ProtectedJobQueue(primary)
+      const runner = await primary
+        .getRepository(Runner)
+        .save(new Runner({ name: randomUUID(), apiKey: randomUUID(), apiVersion: '2', region: org }))
+      await primary.getRepository(Box).update(box.id, { runnerId: runner.id })
+      if (kind === 'ownership') {
+        await primary.query('UPDATE box SET "outboundControl" = $1 WHERE id = $2', [
+          JSON.stringify({ version: 1, managed: { runnerId: runner.id } }),
+          box.id,
+        ])
+      } else {
+        const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
+        const name = `proxy-${randomUUID()}`
+        await registry.create(org, { name, url: 'https://fixture-proxy.example.com' })
+        await registry.reserveBootstrapReference(
+          {
+            organizationId: org,
+            boxId: box.id,
+            runnerId: runner.id,
+            attemptId: 'lost-registration',
+          },
+          name,
+        )
+      }
+      try {
+        await expect(queue.ensureDowngradeReady()).rejects.toThrow('still require compatible artifacts')
+        await primary.getRepository(Runner).delete(runner.id)
+        await expect(queue.ensureDowngradeReady()).rejects.toThrow('still require compatible artifacts')
+      } finally {
+        await primary.query('DELETE FROM outbound_proxy_reference WHERE box_id = $1', [box.id])
+        await primary.query('UPDATE box SET "outboundControl" = NULL WHERE id = $1', [box.id])
+      }
+      await expect(queue.ensureDowngradeReady()).resolves.toBeUndefined()
+    },
+  )
 
   it('commits V2 launch and update authority before Runner callbacks and publishes exact evidence', async () => {
     const runners = primary.getRepository(Runner)

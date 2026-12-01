@@ -50,6 +50,7 @@ import { encodeUpgradePayload, renderPolicyScripts } from '../stack/runner-upgra
 import { RUNNER_PORT, runnerNamePrefix, runnerPolicyBatches } from '../stack/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
 import { zoneIn } from '../stack/providers/gcp/index.ts'
+import { verifyRunnerArtifact } from './gcp-release-artifacts.ts'
 
 export class RunnerUpdateError extends Error {
   constructor(message: string) {
@@ -113,16 +114,18 @@ const numbered = (label: string, prefix: string): number | null => {
 }
 
 /** The comparator for one stage's fleet, which is the only fleet it explains. */
-export const compareHostsIn = (prefix: string) => (left: Host, right: Host): number => {
-  const [a, b] = [numbered(left.label, prefix), numbered(right.label, prefix)]
-  // A host neither pattern explains — renamed by hand, or from another fleet —
-  // goes last, in its own stable order, rather than jumping the queue.
-  if (a === null || b === null) {
-    if (a === null && b === null) return left.label.localeCompare(right.label)
-    return a === null ? 1 : -1
+export const compareHostsIn =
+  (prefix: string) =>
+  (left: Host, right: Host): number => {
+    const [a, b] = [numbered(left.label, prefix), numbered(right.label, prefix)]
+    // A host neither pattern explains — renamed by hand, or from another fleet —
+    // goes last, in its own stable order, rather than jumping the queue.
+    if (a === null || b === null) {
+      if (a === null && b === null) return left.label.localeCompare(right.label)
+      return a === null ? 1 : -1
+    }
+    return a - b
   }
-  return a - b
-}
 
 /** Every running runner in the stage's region, in a stable order. */
 const awsHosts = (region: string, run: RunCommand, prefix: string): Host[] => {
@@ -245,7 +248,9 @@ export const updateRunners = async ({
   // Same gate a deploy applies, for the same reason: this restarts every runner
   // in the fleet, and boxes on a host take the restart.
   if (scope.protect && options.confirm !== true) {
-    throw new RunnerUpdateError(`Stage "${scope.stage}" is protected in ${config.path}. Add --confirm to roll its fleet.`)
+    throw new RunnerUpdateError(
+      `Stage "${scope.stage}" is protected in ${config.path}. Add --confirm to roll its fleet.`,
+    )
   }
 
   // Named with the stage, because which sign-ins this needs is the stage's
@@ -253,14 +258,16 @@ export const updateRunners = async ({
   // without the stage an expired session in the cloud this fleet does not live
   // in would refuse the roll.
   const signedIn = await checkLogin({ argv: ['login', '--stage', scope.stage as string], environment, cwd, log })
-  if (signedIn !== 0) throw new RunnerUpdateError('Required sign-ins are missing; run `npm run mstage login -- -f` first')
+  if (signedIn !== 0)
+    throw new RunnerUpdateError('Required sign-ins are missing; run `npm run mstage login -- -f` first')
 
   const version = (options.version as string | undefined)?.trim()
   const allowDowngrade = options['allow-downgrade'] === true
-  const named = (options.host as string | undefined)
-    ?.split(',')
-    .map((name) => name.trim())
-    .filter(Boolean) ?? []
+  const named =
+    (options.host as string | undefined)
+      ?.split(',')
+      .map((name) => name.trim())
+      .filter(Boolean) ?? []
 
   /*
    * The same resolution the stack does, forced to release.
@@ -271,19 +278,25 @@ export const updateRunners = async ({
    * inherited: a build is addressed by a commit and staged per stage, and
    * installing one is what deploying that commit does.
    */
-  const binary = resolveRunnerBinary({
+  const root = deployRoot({ cwd, environment })
+  let binary = resolveRunnerBinary({
     environment: {
       ...environment,
       ...(version ? { VERSION: version } : {}),
       RUNNER_ARTIFACT_SOURCE: 'release',
       BOXLITE_ARTIFACT_SOURCE: 'release',
     },
-    configRoot: deployRoot({ cwd, environment }),
+    configRoot: root,
   })
 
   const home = await resolveHomeWith({ scope })
   const { env: credentials } = await home.identity.childEnvironment()
   const run = injectedRun ?? spawnWith({ ...environment, ...credentials })
+  if (home.identity.home === 'gcp') {
+    const checked = verifyRunnerArtifact(run, root, binary)
+    if (!checked.compatible) throw new RunnerUpdateError('Use mdeploy to install a pre-protocol GCP Runner release')
+    binary = checked.binary
+  }
 
   const prefix = runnerNamePrefix({ app: config.app, stage: scope.stage as string })
   const hosts = selected(

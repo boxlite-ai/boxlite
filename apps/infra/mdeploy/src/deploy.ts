@@ -48,7 +48,14 @@ export type DeployRequest = {
   intent?: Intent
   /** The stage's configuration, handed to the engine rather than written anywhere. */
   stageEnvironment?: Record<string, string>
+  beforeProxyOpen?: () => Promise<void>
+  legacyRollbackRequested?: boolean
   log: (line: string) => void
+}
+
+export type ProxyRolloutEvidence = {
+  runners: readonly string[]
+  deployment?: string
 }
 
 /**
@@ -75,7 +82,7 @@ export type DeployTarget = {
    */
   environmentGroups: (intent: Intent, config: Pick<MstageConfig, 'envSelectGroup'>) => readonly string[]
   run: (request: DeployRequest) => Promise<number>
-  verifyProxyRollout?: (request: DeployRequest) => Promise<readonly string[] | void>
+  verifyProxyRollout?: (request: DeployRequest) => Promise<ProxyRolloutEvidence | void>
 }
 
 export type DeployTargetInput = {

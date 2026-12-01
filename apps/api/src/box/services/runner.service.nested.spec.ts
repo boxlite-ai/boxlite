@@ -4,20 +4,26 @@ import { RunnerHealthcheckDto } from '../dto/runner-health.dto'
 import { RunnerState } from '../enums/runner-state.enum'
 
 describe('Runner nesting reports', () => {
-  it.each([undefined, false, true])('persists strict support and clears old true for %p', async (value) => {
+  function fixture() {
     const service = Object.create(RunnerService.prototype) as RunnerService
-    const write = jest.fn().mockResolvedValue(true)
+    const write = jest.fn().mockResolvedValue({ affected: 1 })
     Object.assign(service, {
       logger: { debug: jest.fn() },
       findOne: jest.fn().mockResolvedValue({ id: 'runner', state: RunnerState.READY }),
-      updateRunnerUnlessDecommissioned: write,
+      runnerRepository: { update: write },
+      dataSource: {},
       eventEmitter: { emit: jest.fn() },
     })
+    return { service, write }
+  }
+
+  it.each([undefined, false, true])('persists strict support and clears old true for %p', async (value) => {
+    const { service, write } = fixture()
     await service.updateRunnerHealth('runner', undefined, undefined, undefined, undefined, undefined, 'dev', false, {
       nestedVirtualizationEnabled: value,
     })
     expect(write).toHaveBeenCalledWith(
-      'runner',
+      expect.objectContaining({ id: 'runner' }),
       expect.objectContaining({
         nestedVirtualizationEnabled: value === true,
       }),
@@ -25,14 +31,7 @@ describe('Runner nesting reports', () => {
   })
 
   it('does not replace capabilities after an info-read failure', async () => {
-    const service = Object.create(RunnerService.prototype) as RunnerService
-    const write = jest.fn().mockResolvedValue(true)
-    Object.assign(service, {
-      logger: { debug: jest.fn() },
-      findOne: jest.fn().mockResolvedValue({ id: 'runner', state: RunnerState.READY }),
-      updateRunnerUnlessDecommissioned: write,
-      eventEmitter: { emit: jest.fn() },
-    })
+    const { service, write } = fixture()
     await service.updateRunnerHealth(
       'runner',
       undefined,

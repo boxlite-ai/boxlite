@@ -45,6 +45,39 @@ admission closed, including when the stage previously enabled V0 proxies.
 It verifies rollout completion and sends a fresh queue challenge to every
 expected V2 Runner using the existing stage admin key.
 
+GCP keeps stopped Runner instances and holds their placement in the stage's
+control-plane region. The hold uses the Runner's existing disabled state, so
+disk recovery can clear its own pause without returning the Runner to placement.
+Stopped secondary Runners stay outside the OS Config batch and V2 readiness challenge.
+
+A stopped primary Runner must start before Apply so it can serve as canary.
+A preview can still show the plan.
+
+```mermaid
+sequenceDiagram
+    participant Deploy as mdeploy
+    participant Stack as Pulumi stack
+    participant API as Stage API
+    participant Runner as Selected Runners
+    Deploy->>Stack: Apply and acquire the stack lock
+    Stack->>API: Deploy the closed API and hold stopped Runners
+    Stack->>Runner: Update the selected OS Config batches
+    Stack-->>Deploy: Finish Apply and release the lock
+    Deploy->>Runner: Verify policy and V2 readiness on first release
+    Deploy->>Stack: Begin the opening Apply and acquire the lock
+    Stack->>API: Recheck deployment and regional Runner process identities
+    Stack->>API: Open V2 admission only if the evidence still matches
+```
+
+Start a held Runner before a later rollout so OS Config can update it. After
+verifying compliance, read `GET /api/admin/runners/{id}/proxy-rollout-hold` and
+review the Runner's scheduling history.
+
+Send the reviewed revision and `held=false` to
+`PATCH /api/admin/runners/{id}/proxy-rollout-hold`. A newer scheduling write
+requires a fresh review. The Runner needs a fresh heartbeat, and any independent
+scheduling hold still applies.
+
 mdeploy opens admission in the same invocation and verifies the serving
 configuration. If opening fails, it reapplies the same artifacts with
 admission closed. Subsequent releases keep V2 admission open.
@@ -52,9 +85,13 @@ admission closed. Subsequent releases keep V2 admission open.
 After deploying dev, run [managed outbound acceptance](../../e2e/README.md#managed-outbound-proxy-acceptance)
 with its controlled proxy fixture. The release itself uses deployment credentials
 and completes without creating a test registration or Box.
+
 On GCP, the existing deployment service account reads Runner compliance
 reports through the OS Policy Assignment Report Viewer role provisioned by
 bootstrap.
+GCP rollout verification has an 18-minute deadline. Each cloud command has
+up to 30 seconds within that window, and a timeout stops the Apply before
+admission can open.
 
 On AWS, mdeploy checks the selected ECS task definition and waits for prior
 tasks and load balancer targets to retire before it challenges the V2 fleet.
@@ -66,7 +103,44 @@ before replacing these binaries with a release that uses the ordinary queue
 without protected commands.
 With admission closed, the existing admin identity can verify the downgrade
 through `GET /api/admin/runners/proxy-downgrade-readiness`. It returns 204
-when protected V2 work and ownership have cleared.
+when protected V2 work and ownership have cleared, including references whose
+Runner registration disappeared.
+
+On GCP, use mdeploy for an older API or Runner artifact. Apply verifies the API
+image digest and the Runner archive checksum independently. Keep the proxy keyring
+configured and admission explicitly closed for this rollback.
+
+If either source predates the rollout contract, Apply acquires the stack lock
+before checking API retirement and ownership in the primary database. The
+scheduling handoff also runs under that lock before installing the old artifacts.
+
+```mermaid
+sequenceDiagram
+    participant Apply as Apply holding the stack lock
+    participant Compatible as Compatible API
+    participant Serving as API serving after cutover
+    Apply->>Apply: Verify pinned artifacts and retirement of earlier API revisions
+    Apply->>Compatible: Recheck closed admission and retained ownership
+    alt Admission is closed and ownership is settled
+        Apply->>Compatible: Transfer stopped Runner holds and record their IDs
+        Apply->>Serving: Install the selected artifacts
+        Apply->>Serving: Verify the same Runner IDs remain paused
+    else Ownership is still retained
+        Apply->>Apply: Stop before resources are updated
+    end
+```
+
+The compatible API records an ordinary scheduling pause on each stopped Runner.
+The deployment checks the exact registrations and their pauses again after the
+old API takes over. The ordinary pause survives legacy heartbeat and disk
+recovery, blocks new placement and remains under operator control.
+
+A Box with an existing Runner keeps its ordinary assigned work and ownership rules.
+
+[Styx](https://doi.org/10.1007/s00778-026-00971-x) replays outcomes within a
+controlled state and output pipeline. A Runner's VM, volume and proxy effects
+have their own persistence boundary. The downgrade check therefore requires exact
+settlement from the existing owner before switching artifacts.
 
 ## Hosted GitHub CI Listener
 

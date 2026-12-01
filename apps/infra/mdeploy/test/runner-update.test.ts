@@ -40,9 +40,22 @@ const awsFleet = (calls: string[][] = []): RunCommand => {
   }
 }
 
-const gcpFleet = (calls: string[][] = []): RunCommand => {
+const gcpFleet = (calls: string[][] = [], compatible = true): RunCommand => {
   return (file, args) => {
     calls.push([file, ...args])
+    if (file === 'git') {
+      if (args[2] === 'rev-parse') return ok('a'.repeat(40))
+      if (args[2] === 'ls-tree') return ok(compatible ? 'apps/runner/proxy-rollout-protocol' : '')
+      if (args[2] === 'show') return ok('v1')
+    }
+    if (file === 'curl')
+      return ok(
+        `${'b'.repeat(64)}  ${args
+          .at(-1)!
+          .split('/')
+          .at(-1)!
+          .replace(/\.sha256$/, '')}`,
+      )
     if (args[1] === 'instances') {
       return ok(
         JSON.stringify(
@@ -247,6 +260,15 @@ test('on GCP the canary is verified before the remaining fleet is updated', asyn
     'the roll never waited for the agents to converge',
   )
   assert.equal(calls.filter((call) => call[2] === 'ssh').length, 0, 'the tunnel is gone from this path')
+})
+
+test('GCP rejects an unverified Runner-only downgrade before writing OS Config', async () => {
+  const calls: string[][] = []
+  await assert.rejects(() => drive(['--stage', 'dev2', '--allow-downgrade'], gcpFleet(calls, false), 'gcp'), /mdeploy/)
+  assert.equal(
+    calls.some((call) => call[3] === 'os-policy-assignments' && call[4] === 'update'),
+    false,
+  )
 })
 
 test('GCP refuses the legacy fleet-wide canary before writing either batch', async () => {

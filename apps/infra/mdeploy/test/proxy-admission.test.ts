@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
+import { spawnWith } from '../src/upgrade-runners.ts'
 import { test } from 'node:test'
 import type { DeployRequest, DeployTarget } from '../src/deploy.ts'
 import { deployWithProxyAdmission } from '../src/proxy-admission.ts'
+import { pauseStoppedGcpRunners, readStoppedRunnerSlots } from '../src/gcp-runner-rollout.ts'
+import { fleetFrom } from '../src/stack-env.ts'
 import { verifyGcpProxyRollout } from '../src/gcp-proxy-rollout.ts'
 import { verifyAwsProxyRollout } from '../src/aws-proxy-rollout.ts'
 import { awsTarget } from '../src/sst.ts'
@@ -108,7 +111,7 @@ test('a keyring reference opens admission after the deployed V2 fleet proves rea
   const names = ['default', 'runner-2']
   target.verifyProxyRollout = async () => {
     actions.push('verify-rollout')
-    return names
+    return { runners: names }
   }
   const fetchWith: typeof fetch = async (url, options) => {
     if (String(url).endsWith('/admin/runners/proxy-rollout-readiness')) {
@@ -128,12 +131,62 @@ test('a keyring reference opens admission after the deployed V2 fleet proves rea
 test('a missing V2 readiness result leaves admission closed', async () => {
   const { actions, request, target, read } = fixture(false)
   request.stageEnvironment = { ...request.stageEnvironment, ADMIN_API_KEY: 'local-rollout-fixture' }
-  target.verifyProxyRollout = async () => ['default']
+  target.verifyProxyRollout = async () => ({ runners: ['default'] })
   const fetchWith: typeof fetch = async (url, options) =>
     String(url).endsWith('/admin/runners/proxy-rollout-readiness') ? Response.json({ runners: [] }) : read(url, options)
   await assert.rejects(deployWithProxyAdmission(target, request, fetchWith), /did not cover the expected V2 fleet/)
   assert.deepEqual(actions, ['apply-closed'])
 })
+
+for (const change of ['none', 'process', 'deployment']) {
+  test(`GCP checks the opening Apply lock with rollout change: ${change}`, async () => {
+    const { actions, request, target, read } = fixture(false)
+    request.stageEnvironment = {
+      ...request.stageEnvironment,
+      ADMIN_API_KEY: 'local-rollout-fixture',
+      DEFAULT_REGION_ID: 'dev-region',
+    }
+    const run = target.run
+    const gcp = {
+      ...target,
+      cloud: 'gcp' as const,
+      verifyProxyRollout: async () => ({
+        runners: ['default'],
+        deployment: change === 'deployment' && actions.includes('opening-lock') ? 'changed' : 'verified',
+      }),
+      async run(input: DeployRequest) {
+        if (input.stageEnvironment?.[flag] === 'true') {
+          actions.push('opening-lock')
+          await input.beforeProxyOpen?.()
+        }
+        return run(input)
+      },
+    }
+    const fetchWith: typeof fetch = async (url, options) => {
+      if (!String(url).endsWith('/admin/runners/proxy-rollout-readiness')) return read(url, options)
+      const { regionId } = JSON.parse(String(options?.body))
+      actions.push(`probe-${regionId}`)
+      return Response.json({
+        runners: [
+          {
+            name: 'default',
+            runner_id: 'runner-id',
+            process: change === 'process' && actions.includes('opening-lock') ? 'changed' : 'verified',
+          },
+        ],
+      })
+    }
+    const expected = ['apply-closed', 'probe-dev-region', 'opening-lock', 'probe-dev-region']
+    const result = deployWithProxyAdmission(gcp, request, fetchWith)
+    if (change === 'none') {
+      assert.equal(await result, 0)
+      expected.push('apply-open')
+    } else {
+      await assert.rejects(result, /Runner queue proof changed/)
+    }
+    assert.deepEqual(actions, expected)
+  })
+}
 
 test('a failed admission apply is restored closed using the same artifacts', async () => {
   const { actions, request, target, read } = fixture(false)
@@ -293,8 +346,181 @@ test('GCP waits for the current Runner policy and explicit retirement of the pri
   assert.equal(sampled(), 4)
 })
 
+test('GCP rejects a rollout command that stalls past its subprocess timeout', { timeout: 5_000 }, async () => {
+  const { input } = gcpFixture()
+  const run = spawnWith()
+  let first = true
+  await assert.rejects(
+    verifyGcpProxyRollout({
+      ...input,
+      run: (command, args, timeoutMs?: number) => {
+        if (!first) return input.run(command, args)
+        first = false
+        const { stdout } = input.run(command, args)
+        return Reflect.apply(run, undefined, [
+          process.execPath,
+          ['-e', 'setTimeout(() => process.stdout.write(process.argv[1]), 400)', stdout],
+          timeoutMs === undefined ? undefined : Math.min(timeoutMs, 50),
+        ])
+      },
+    }),
+    /CLI exceeded its timeout/,
+  )
+})
+
+test('GCP rejects retirement evidence that returns after the overall deadline', async () => {
+  const { input, sampled } = gcpFixture()
+  await assert.rejects(
+    verifyGcpProxyRollout({
+      ...input,
+      instanceCounts: async (...args) => {
+        const counts = await input.instanceCounts!(...args)
+        if (sampled() === 4) await input.sleep!(18 * 60_000)
+        return counts
+      },
+    }),
+    /was not verified before proxy admission/,
+  )
+})
+
 test('GCP reports a denied Runner compliance read without waiting for rollout', async () => {
   const { input, reported } = gcpFixture(true)
   await assert.rejects(verifyGcpProxyRollout(input), /osPolicyAssignmentReportViewer/)
   assert.equal(reported(), 1)
+})
+
+test('GCP verifies and returns only the Runner slots selected for this rollout', async () => {
+  const { input } = gcpFixture()
+  const reportedHosts = new Set<string>()
+  const environment = { RUNNERS: '4' }
+  const fleet = fleetFrom({ app: input.app, stage: input.stage, environment })
+  const stoppedRunnerSlots = readStoppedRunnerSlots({
+    fleet,
+    project: input.project,
+    zone: input.zone,
+    run: () => ({
+      ok: true,
+      status: 0,
+      stderr: '',
+      stdout: JSON.stringify(
+        fleet.map(({ nameTag }, index) => ({
+          name: nameTag,
+          status: index < 2 ? 'RUNNING' : 'TERMINATED',
+        })),
+      ),
+    }),
+  })
+  const selected = {
+    ...input,
+    environment,
+    stoppedRunnerSlots,
+    run: (command: string, args: string[]) => {
+      if (args[2] === 'os-policy-assignment-reports') {
+        const host = args.find((arg) => arg.startsWith('--instance='))!
+        reportedHosts.add(host)
+        assert.doesNotMatch(host, /-runner-[34]$/)
+      }
+      return input.run(command, args)
+    },
+  }
+  assert.deepEqual((await verifyGcpProxyRollout(selected)).runners, ['default', 'runner-2'])
+  assert.deepEqual([...reportedHosts], ['--instance=boxlite-dev-runner', '--instance=boxlite-dev-runner-2'])
+})
+
+test('GCP holds selected stopped Runners independently of their existing scheduling flags', async () => {
+  const calls: [string, string | undefined, BodyInit | null | undefined][] = []
+  const base = 'https://api.stage.example.com/api/admin/runners'
+  await pauseStoppedGcpRunners({
+    names: ['runner-3', 'runner-4'],
+    apiUrl: 'https://api.stage.example.com',
+    adminKey: 'fixture',
+    regionId: ' us ',
+    log: () => {},
+    request: async (url, init) => {
+      calls.push([String(url), init?.method, init?.body])
+      return init?.method === 'PATCH'
+        ? Response.json({ changed: !String(url).includes('/r4/') })
+        : Response.json([
+            { id: 'r2', name: 'runner-2', unschedulable: false },
+            { id: 'r3', name: 'runner-3', unschedulable: false },
+            { id: 'r4', name: 'runner-4', unschedulable: true },
+          ])
+    },
+  })
+  assert.deepEqual(calls, [
+    [`${base}?regionId=us`, undefined, undefined],
+    [`${base}/r3/proxy-rollout-hold`, 'PATCH', JSON.stringify({ held: true })],
+    [`${base}/r4/proxy-rollout-hold`, 'PATCH', JSON.stringify({ held: true })],
+  ])
+})
+
+test('the legacy handoff writes on the compatible API and checks exact IDs without writes on legacy', async () => {
+  const base = {
+    names: ['runner-3'],
+    apiUrl: 'https://api.stage.example.com',
+    adminKey: 'fixture',
+    regionId: 'us',
+    log: () => {},
+  }
+  const legacyHoldIds = await pauseStoppedGcpRunners({
+    ...base,
+    legacy: true,
+    request: async (_url, init) => {
+      if (init?.method === 'PATCH') {
+        assert.deepEqual(JSON.parse(String(init.body)), { held: true, legacy: true })
+        return Response.json({ changed: true })
+      }
+      return Response.json([{ id: 'r3', name: 'runner-3', unschedulable: false }])
+    },
+  })
+  for (const id of ['r3', 'replacement']) {
+    const result = pauseStoppedGcpRunners({
+      ...base,
+      legacyHoldIds,
+      request: async (_url, init) => {
+        assert.equal(init?.method, undefined)
+        return Response.json([{ id, name: 'runner-3', unschedulable: true }])
+      },
+    })
+    if (id === 'r3') assert.deepEqual(await result, { 'runner-3': 'r3' })
+    else await assert.rejects(result, /did not retain the scheduling pause/)
+  }
+})
+
+test('GCP only reads registrations in the deployment region before pausing a stopped Runner', async () => {
+  const calls: string[] = []
+  await assert.rejects(
+    pauseStoppedGcpRunners({
+      names: ['runner-3'],
+      apiUrl: 'https://api.stage.example.com',
+      adminKey: 'fixture',
+      regionId: 'dev-region',
+      log: () => {},
+      request: async (url) => {
+        const request = new URL(String(url))
+        calls.push(request.pathname)
+        if (request.searchParams.get('regionId') === 'dev-region') return Response.json([])
+        return Response.json([{ id: 'foreign-runner', name: 'runner-3' }])
+      },
+    }),
+    /Could not identify the registration for stopped GCP Runner runner-3/,
+  )
+  assert.deepEqual(calls, ['/api/admin/runners'])
+})
+
+test('GCP can observe a stopped primary Runner for a preview', () => {
+  assert.deepEqual(
+    readStoppedRunnerSlots({
+      fleet: fleetFrom({ app: 'boxlite', stage: 'dev', environment: {} }),
+      project: 'stage-project',
+      zone: 'region-a',
+      run: () => ({
+        ok: true,
+        status: 0,
+        stderr: '',
+        stdout: JSON.stringify([{ name: 'boxlite-dev-runner', status: 'TERMINATED' }]),
+      }),
+    }),
+    new Set(['Runner']),
+  )
 })

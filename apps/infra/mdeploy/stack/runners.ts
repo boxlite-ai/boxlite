@@ -80,14 +80,7 @@ export type RunnerAssignment = { slot: RunnerSlot; token: $util.Input<string> }
  * a provider renders the boot script and the upgrade payload without resolving
  * anything — which is also what lets both be tested without an engine.
  */
-export type RunnerBinary = {
-  tarballUrl: string
-  /** The `.sha256` manifest beside it, which the host verifies against. */
-  checksumUrl: string
-  /** The filename the manifest must name. Not derivable from the URL on the host. */
-  tarballName: string
-  /** How both addresses are read: public HTTPS, or an object only a role may read. */
-  transport: RunnerArtifact['transport']
+export type RunnerBinary = RunnerArtifact & {
   /** Which source this came from. Decides whether ordering can be guarded. */
   source: 'release' | 'build'
   /**

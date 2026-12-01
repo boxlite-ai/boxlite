@@ -37,7 +37,12 @@
  * the wrapper fetches it like any other secret.
  */
 
-import { artifactFetchCommand, verifyAgainstManifest, type RunnerArtifact } from './runner-binary.ts'
+import {
+  artifactFetchCommand,
+  RUNNER_ARCHIVE_DIGEST,
+  verifyAgainstManifest,
+  type RunnerArtifact,
+} from './runner-binary.ts'
 import { kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment } from './runner-environment.ts'
 
@@ -109,12 +114,7 @@ export type BootInput = {
    * `runner-binary.ts` — the same pair the in-place upgrade uses, verified by
    * the same three lines.
    */
-  binary: {
-    tarballUrl: string
-    checksumUrl: string
-    tarballName: string
-    transport: RunnerArtifact['transport']
-  }
+  binary: RunnerArtifact
   /** The region an `s3://` address is read from. Null for a public one. */
   region?: string | null
   /** The port the runner multiplexes everything onto. */
@@ -147,6 +147,7 @@ export const renderRunnerBoot = (input: BootInput): string => {
     tarballName: input.binary.tarballName,
     tarball: '/tmp/boxlite-runner.tar.gz',
     manifest: '/tmp/boxlite-runner.sha256',
+    digest: input.binary.digest,
   })
   const execStart = platform.startWrapper ? platform.startWrapper.path : '/usr/local/bin/boxlite-runner'
   const unitEnvironment = {
@@ -190,9 +191,10 @@ ${platform.prepareKvm}
 ${fetchTarball}
 ${fetchManifest}
 ${verify}
-tar -xzf /tmp/boxlite-runner.tar.gz -C /usr/local/bin/
+${input.binary.digest ? `rm -f ${RUNNER_ARCHIVE_DIGEST}\n` : ''}tar -xzf /tmp/boxlite-runner.tar.gz -C /usr/local/bin/
 rm -f /tmp/boxlite-runner.tar.gz /tmp/boxlite-runner.sha256
 chmod +x /usr/local/bin/boxlite-runner
+${input.binary.digest ? `printf '%s\\n' "$ACTUAL" > ${RUNNER_ARCHIVE_DIGEST}\n` : ''}
 
 ${kernelDeployment().install}
 

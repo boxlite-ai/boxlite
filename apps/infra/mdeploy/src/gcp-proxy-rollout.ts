@@ -4,6 +4,10 @@ import { runnerPolicyBatches } from '../stack/runners.ts'
 import { fleetFrom } from './stack-env.ts'
 import type { RunCommand } from './upgrade-runners.ts'
 
+export const GCP_ROLLOUT_COMMAND_TIMEOUT_MS = 30_000
+// Idle instances can stay alive for 15 minutes. Sampling and visibility add up to three minutes.
+const GCP_ROLLOUT_TIMEOUT_MS = 18 * 60_000
+
 type TrafficTarget = { revisionName?: string; percent?: number; tag?: string }
 type CloudRunService = {
   status?: {
@@ -35,6 +39,7 @@ async function readInstanceCounts(
   service: string,
   start: number,
   run: RunCommand,
+  remaining: () => number,
 ): Promise<InstanceSeries[]> {
   const token = run('gcloud', ['auth', 'application-default', 'print-access-token'])
   if (!token.ok || !token.stdout) throw new Error('Could not authenticate the Cloud Run rollout check')
@@ -52,12 +57,13 @@ async function readInstanceCounts(
   url.searchParams.set('interval.startTime', new Date(start).toISOString())
   url.searchParams.set('interval.endTime', new Date().toISOString())
   const series: InstanceSeries[] = []
+  const signal = AbortSignal.timeout(Math.min(15_000, remaining()))
   let pageToken: string | undefined
   do {
     if (pageToken !== undefined) url.searchParams.set('pageToken', pageToken)
     const response = await fetch(url, {
       headers: { Authorization: `Bearer ${token.stdout}` },
-      signal: AbortSignal.timeout(15_000),
+      signal,
       redirect: 'error',
     })
     if (!response.ok) throw new Error(`Could not read Cloud Run instance counts (HTTP ${response.status})`)
@@ -80,7 +86,9 @@ export async function verifyGcpProxyRollout({
   region,
   zone,
   environment,
-  run,
+  stoppedRunnerSlots = new Set(),
+  apiOnly = false,
+  run: runCommand,
   log,
   clock = Date.now,
   sleep = setTimeout,
@@ -92,12 +100,22 @@ export async function verifyGcpProxyRollout({
   region: string
   zone: string
   environment: Record<string, string>
+  stoppedRunnerSlots?: ReadonlySet<string>
+  apiOnly?: boolean
   run: RunCommand
   log: (line: string) => void
   clock?: () => number
   sleep?: (milliseconds: number) => Promise<void>
   instanceCounts?: typeof readInstanceCounts
-}): Promise<void> {
+}): Promise<{ runners: string[]; deployment: string }> {
+  const deadline = clock() + GCP_ROLLOUT_TIMEOUT_MS
+  const remaining = () => {
+    const milliseconds = deadline - clock()
+    if (milliseconds <= 0)
+      throw new Error('API retirement or Runner rollout was not verified before proxy admission')
+    return milliseconds
+  }
+  const run: RunCommand = (file, args) => runCommand(file, args, Math.min(GCP_ROLLOUT_COMMAND_TIMEOUT_MS, remaining()))
   const service = instanceFor({ app, stage, artifact: 'api' })
   const coordinates = [`--project=${project}`, `--region=${region}`]
   const activeRevision = () => {
@@ -125,7 +143,13 @@ export async function verifyGcpProxyRollout({
   }
   const current = activeRevision()
   const since = clock()
-  const batches = runnerPolicyBatches({ app, stage }, fleetFrom({ app, stage, environment }))
+  const batches = (apiOnly ? [] : runnerPolicyBatches({ app, stage }, fleetFrom({ app, stage, environment })))
+    .map((batch) => ({
+      ...batch,
+      hosts: batch.hosts.filter(({ resourceName }) => !stoppedRunnerSlots.has(resourceName)),
+    }))
+    .filter(({ hosts }) => hosts.length > 0)
+  if (!apiOnly && !batches.length) throw new Error('GCP proxy rollout requires at least one Runner')
   const osCoordinates = [`--project=${project}`, `--location=${zone}`]
   const expected = batches.map((batch) => {
     const assignment = readCommand<{ revisionId?: string }>(
@@ -138,9 +162,6 @@ export async function verifyGcpProxyRollout({
   })
   for (;;) {
     const now = clock()
-    // Idle instances can stay alive for 15 minutes. Sampling and visibility add up to three minutes.
-    if (now - since > 18 * 60_000)
-      throw new Error('API retirement or Runner rollout was not verified before proxy admission')
     if (activeRevision() !== current) throw new Error('The serving API changed during proxy rollout verification')
 
     const runnersReady = expected.every((batch) =>
@@ -188,7 +209,8 @@ export async function verifyGcpProxyRollout({
         ['run', 'revisions', 'list', `--service=${service}`, ...coordinates],
         'API revisions',
       )
-      const counts = await instanceCounts(project, region, service, since, run)
+      const counts = await instanceCounts(project, region, service, since, run, remaining)
+      remaining()
       const settledAt = now - 2 * 60_000
       const observed = counts.flatMap((series) =>
         (series.points ?? [])
@@ -220,10 +242,17 @@ export async function verifyGcpProxyRollout({
           )
         })
       ) {
-        log('==> the serving API and Runner policy revisions are verified and previous API instances have drained')
-        return
+        log(
+          apiOnly
+            ? '==> previous API instances have drained'
+            : '==> the serving API and Runner policy revisions are verified and previous API instances have drained',
+        )
+        return {
+          runners: expected.flatMap(({ hosts }) => hosts.map(({ controlPlaneRunnerName }) => controlPlaneRunnerName)),
+          deployment: JSON.stringify([current, expected.map(({ revisionId }) => revisionId)]),
+        }
       }
     }
-    await sleep(30_000)
+    await sleep(Math.min(30_000, remaining()))
   }
 }

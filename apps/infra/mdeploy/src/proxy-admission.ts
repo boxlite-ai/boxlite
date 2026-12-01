@@ -36,7 +36,11 @@ export async function deployWithProxyAdmission(
   const stageEnvironment = request.stageEnvironment ?? {}
   if (request.intent !== 'deploy') return target.run(request)
   const enable = stageEnvironment[flag]?.trim() ?? (stageEnvironment[keyring]?.trim() ? 'true' : 'false')
-  if (enable !== 'true') return target.run(request)
+  if (enable !== 'true') {
+    return target.run(
+      stageEnvironment[flag]?.trim() === 'false' ? { ...request, legacyRollbackRequested: true } : request,
+    )
+  }
   const open = { ...request, stageEnvironment: { ...stageEnvironment, [flag]: 'true' } }
 
   const origin = apiOrigin(stageEnvironment)
@@ -49,7 +53,8 @@ export async function deployWithProxyAdmission(
     }
     return status
   }
-  if (!target.verifyProxyRollout) throw new Error('This deployment target did not provide rollout completion evidence')
+  const verifyRollout = target.verifyProxyRollout?.bind(target)
+  if (!verifyRollout) throw new Error('This deployment target did not provide rollout completion evidence')
 
   const closed = { ...request, stageEnvironment: { ...stageEnvironment, [flag]: 'false' } }
   request.log('==> deploying the first managed proxy release with admission closed')
@@ -58,17 +63,40 @@ export async function deployWithProxyAdmission(
   const compatible = await readAdmission(origin, fetchWith)
   if (compatible.enabled || !compatible.queueV1)
     throw new Error('The first rollout did not install the compatible API closed')
-  const expected = await target.verifyProxyRollout(closed)
-  if (expected?.length) await proveV2Fleet(origin, stageEnvironment.ADMIN_API_KEY, expected, fetchWith)
+  const gcp = target.cloud === 'gcp'
+  const regionId = gcp ? stageEnvironment.DEFAULT_REGION_ID?.trim() || 'us' : undefined
+  const verify = async () => {
+    const evidence = await verifyRollout(closed)
+    if (gcp && (!evidence?.deployment || !evidence.runners.length)) {
+      throw new Error('GCP proxy rollout did not provide a deployment and Runner cohort')
+    }
+    const runners = evidence?.runners.length
+      ? await proveV2Fleet(origin, stageEnvironment.ADMIN_API_KEY, evidence.runners, fetchWith, regionId)
+      : []
+    return JSON.stringify({ deployment: evidence?.deployment, runners })
+  }
+  const firstProof = await verify()
+  let authorized = !gcp
+  const beforeProxyOpen = gcp
+    ? async () => {
+        const active = await readAdmission(origin, fetchWith)
+        if (active.enabled || !active.queueV1 || (await verify()) !== firstProof) {
+          throw new Error('Runner queue proof changed before the opening Apply')
+        }
+        authorized = true
+      }
+    : undefined
 
   request.log('==> opening managed proxy admission after rollout verification')
   try {
-    const opened = await target.run(open)
+    const opened = await target.run({ ...open, beforeProxyOpen })
     if (opened !== 0) throw new Error(`The proxy admission apply failed (exit ${opened})`)
+    if (!authorized) throw new Error('The opening Apply did not verify GCP readiness under its lock')
     const serving = await readAdmission(origin, fetchWith)
     if (!serving.enabled || !serving.queueV1) throw new Error('The serving API did not open proxy admission')
     return 0
   } catch (error) {
+    if (!authorized) throw error
     if ((await target.run(closed)) !== 0 || (await readAdmission(origin, fetchWith)).enabled)
       throw new Error('Could not close admission after a failed proxy rollout', { cause: error })
     throw error
@@ -80,12 +108,13 @@ async function proveV2Fleet(
   adminKey: string | undefined,
   names: readonly string[],
   request: typeof fetch,
-): Promise<void> {
+  regionId?: string,
+): Promise<{ name: string; runner_id: string; process: string }[]> {
   if (!adminKey) throw new Error('The stage admin key is required for V2 Runner rollout verification')
   const response = await request(new URL('/api/admin/runners/proxy-rollout-readiness', origin), {
     method: 'POST',
     headers: { Authorization: `Bearer ${adminKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ runners: names }),
+    body: JSON.stringify({ runners: names, regionId }),
     redirect: 'error',
     signal: AbortSignal.timeout(30_000),
   })
@@ -96,9 +125,13 @@ async function proveV2Fleet(
   if (
     !Array.isArray(runners) ||
     runners.length !== names.length ||
+    runners.some(({ name, runner_id, process }) => !name || !runner_id || !process) ||
     new Set(runners.map(({ runner_id }) => runner_id)).size !== names.length
   )
     throw new Error('Runner queue proof did not cover the expected V2 fleet')
   const seen = new Set(runners.map(({ name }) => name))
   if (names.some((name) => !seen.has(name))) throw new Error('Runner queue proof did not match the expected V2 fleet')
+  return runners
+    .map(({ name, runner_id, process }) => ({ name, runner_id, process }))
+    .sort((left, right) => left.name.localeCompare(right.name))
 }

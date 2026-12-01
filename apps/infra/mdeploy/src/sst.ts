@@ -86,9 +86,11 @@ export const awsTarget = ({
     const { env: credentials } = await childEnvironment({ scope, identity })
     await verifyAwsProxyRollout({ app, stage, region, tag, run: spawnWith({ ...process.env, ...credentials }) })
     log('==> the selected ECS API tasks are serving and prior tasks and targets have retired')
-    return fleetFrom({ app, stage, environment: stageEnvironment }).map(
-      ({ controlPlaneRunnerName }) => controlPlaneRunnerName,
-    )
+    return {
+      runners: fleetFrom({ app, stage, environment: stageEnvironment }).map(
+        ({ controlPlaneRunnerName }) => controlPlaneRunnerName,
+      ),
+    }
   },
 
   async run({ intent = 'deploy', stageEnvironment = {}, log }: DeployRequest): Promise<number> {

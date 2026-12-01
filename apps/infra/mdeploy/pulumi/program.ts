@@ -24,6 +24,7 @@
 
 import { readStackEnvironment } from '../src/stack-env.ts'
 import { gcpRunnerArtifactsBucket, resolveRunnerBinary } from '../stack/runner-binary.ts'
+import type { ResolvedRunnerBinary } from '../stack/runner-binary.ts'
 import type { deployStack } from '../stack/index.ts'
 
 export class PulumiProgramError extends Error {
@@ -61,6 +62,7 @@ export type PulumiModules = {
     jsonStringify: unknown
     all: unknown
     secret: unknown
+    runtime: { isDryRun: () => boolean }
   }
   gcp: object
   random: object
@@ -172,6 +174,14 @@ export type ProgramInput = {
    * the store is the one place a stage's configuration comes from.
    */
   environment: NodeJS.ProcessEnv
+  stoppedRunnerSlots?: ReadonlySet<string>
+  holdAttempt?: string
+  beforeApply?: () => Promise<void>
+  prepareRelease?: (selection: {
+    apiImage: string
+    runner: ResolvedRunnerBinary
+    preview: boolean
+  }) => Promise<{ apiImage: string; runner: ResolvedRunnerBinary; legacyHoldIds?: Record<string, string> }>
   /** Where `mdeploy.config.json` is found. Defaults to the process's own directory. */
   cwd?: string
   loadModules?: ModuleLoader
@@ -193,7 +203,21 @@ export type ProgramInput = {
  * the stack.
  */
 export const gcpProgram =
-  ({ app, stage, region, project, zone = null, environment, cwd, loadModules: load = loadModules, deployStackWith }: ProgramInput) =>
+  ({
+    app,
+    stage,
+    region,
+    project,
+    zone = null,
+    environment,
+    stoppedRunnerSlots,
+    holdAttempt,
+    beforeApply,
+    prepareRelease,
+    cwd,
+    loadModules: load = loadModules,
+    deployStackWith,
+  }: ProgramInput) =>
   async (): Promise<ProgramOutputs> => {
     const modules = await load()
     installGlobals({ modules, app, stage })
@@ -205,6 +229,8 @@ export const gcpProgram =
      * the code is cheaper than a comment asking the next person to preserve it.
      */
     const { loadDeployConfig } = await import('../src/config.ts')
+    const { loadBuildConfig } = await import('mbuild/config')
+    const { addressesFor, resolveRegistry } = await import('mbuild/address')
     const { loadConfig: loadStageConfig } = await import('mstage/config')
     const { deployStack: realDeployStack } = await import('../stack/index.ts')
     const deployStack = deployStackWith ?? realDeployStack
@@ -247,6 +273,21 @@ export const gcpProgram =
       staging: { cloud: 'gcp', bucket: artifactsBucket },
     })
 
+    const buildConfig = loadBuildConfig({ cwd: config.root })
+    const preview = modules.pulumi.runtime.isDryRun()
+    const selection =
+      prepareRelease &&
+      (await prepareRelease({
+        apiImage: addressesFor({
+          config: buildConfig,
+          registry: resolveRegistry({ config: buildConfig, stage, region, project }),
+          tag: stackEnvironment.tag,
+        }).api!,
+        runner: runnerBinary,
+        preview,
+      }))
+    if (beforeApply && !preview) await beforeApply()
+
     const outputs = deployStack({
       providers: gcpStackProviders({
         stage,
@@ -261,6 +302,11 @@ export const gcpProgram =
         zoneId: stackEnvironment.dnsZoneId,
         relayHost: stackEnvironment.mailRelayHost,
         artifactsBucket,
+        stoppedRunnerSlots,
+        holdAttempt,
+        buildConfig,
+        apiImage: selection?.apiImage,
+        legacyHoldIds: selection?.legacyHoldIds,
         // The hosts are bounded by the same prefix the storage module bounds
         // the API with, so it is read from the one declaration of it.
         volumePrefix: config.storage.volumePrefix,
@@ -280,7 +326,7 @@ export const gcpProgram =
         internetEgress: true,
         senderDomain: stackEnvironment.senderDomain,
         userDomain: stackEnvironment.userDomain,
-        runnerBinary,
+        runnerBinary: selection?.runner ?? runnerBinary,
         runnerFleet: stackEnvironment.runnerFleet,
         apiEnvironment: stackEnvironment.apiEnvironment,
         apiSecrets: stackEnvironment.apiSecrets,

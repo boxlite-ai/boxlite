@@ -7,11 +7,12 @@ import { ConflictException, ForbiddenException, Injectable, Optional } from '@ne
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
 import { isDeepStrictEqual } from 'node:util'
-import { DataSource, EntityManager, In, IsNull, LessThanOrEqual, MoreThan } from 'typeorm'
+import { DataSource, EntityManager, In, IsNull, LessThanOrEqual, MoreThan, Not } from 'typeorm'
 import { PROTECTED_JOB_LIMIT, PROTECTED_JOB_TYPE, ProtectedJobCommand } from '../constants/protected-job'
 import { Job } from '../entities/job.entity'
 import { Runner } from '../entities/runner.entity'
 import { JobStatus } from '../enums/job-status.enum'
+import { RunnerState } from '../enums/runner-state.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { ProxyRegistryStore } from '../outbound-proxy/proxy-registry.store'
 import {
@@ -150,13 +151,16 @@ export class ProtectedJobQueue {
         SELECT EXISTS (
           SELECT 1 FROM job WHERE type = $1 AND "resourceType" = $2 AND "completedAt" IS NULL
           UNION ALL
-          SELECT 1 FROM box b JOIN runner r ON r.id::text IN (
-            b."outboundControl" #>> '{bootstrap,key,runner_id}',
-            b."outboundControl" #>> '{managed,runnerId}'
-          ) WHERE r."apiVersion" = '2'
+          SELECT 1 FROM box b
+          CROSS JOIN LATERAL (VALUES
+            (b."outboundControl" #>> '{bootstrap,key,runner_id}'),
+            (b."outboundControl" #>> '{managed,runnerId}')
+          ) AS owner(id)
+          LEFT JOIN runner r ON r.id::text = owner.id
+          WHERE owner.id IS NOT NULL AND (r.id IS NULL OR r."apiVersion" = '2')
           UNION ALL
-          SELECT 1 FROM outbound_proxy_reference p JOIN runner r ON r.id::text = p.runner_id
-          WHERE r."apiVersion" = '2'
+          SELECT 1 FROM outbound_proxy_reference p LEFT JOIN runner r ON r.id::text = p.runner_id
+          WHERE r.id IS NULL OR r."apiVersion" = '2'
         ) AS retained
       `,
         [PROTECTED_JOB_TYPE, ResourceType.BOX],
@@ -168,7 +172,7 @@ export class ProtectedJobQueue {
     }
   }
 
-  async probeFleet(names: readonly string[]) {
+  async probeFleet(names: readonly string[], region?: string) {
     const probes = await this.source.transaction(async (manager) => {
       const now = new Date()
       await manager.update(
@@ -182,7 +186,13 @@ export class ProtectedJobQueue {
         { status: JobStatus.FAILED, completedAt: now },
       )
       const runners = await manager.find(Runner, {
-        where: { name: In(names), apiVersion: '2', draining: false },
+        where: {
+          ...(region === undefined ? {} : { region }),
+          name: In(names),
+          apiVersion: '2',
+          draining: false,
+          state: Not(In([RunnerState.DISABLED, RunnerState.DECOMMISSIONED])),
+        },
         select: ['id', 'name'],
       })
       if (runners.length !== names.length || new Set(runners.map(({ name }) => name)).size !== names.length) {

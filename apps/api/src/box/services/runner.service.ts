@@ -16,7 +16,16 @@ import {
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
-import { DataSource, FindOptionsWhere, In, MoreThanOrEqual, Not, Repository, UpdateResult } from 'typeorm'
+import {
+  DataSource,
+  EntityManager,
+  FindOptionsWhere,
+  In,
+  MoreThanOrEqual,
+  Not,
+  Repository,
+  UpdateResult,
+} from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { Runner } from '../entities/runner.entity'
 import { CreateRunnerInternalDto } from '../dto/create-runner-internal.dto'
@@ -36,6 +45,7 @@ import { RegionType } from '../../region/enums/region-type.enum'
 import { RunnerDto } from '../dto/runner.dto'
 import { RunnerEvents } from '../constants/runner-events'
 import { RunnerStateUpdatedEvent } from '../events/runner-state-updated.event'
+import { RunnerUnschedulableUpdatedEvent } from '../events/runner-unschedulable-updated.event'
 import { RunnerDeletedEvent } from '../events/runner-deleted.event'
 import { generateApiKeyValue } from '../../common/utils/api-key'
 import { RunnerFullDto } from '../dto/runner-full.dto'
@@ -422,8 +432,8 @@ export class RunnerService {
       return
     }
 
-    if (runner.state === RunnerState.DECOMMISSIONED) {
-      this.logger.debug(`Runner ${runnerId} is decommissioned, not updating health`)
+    if (runner.state === RunnerState.DECOMMISSIONED || runner.state === RunnerState.DISABLED) {
+      this.logger.debug(`Runner ${runnerId} is ${runner.state}, not updating health`)
       return
     }
 
@@ -518,7 +528,7 @@ export class RunnerService {
       })
     }
 
-    if (!(await this.updateRunnerUnlessDecommissioned(runnerId, updateData))) {
+    if (!(await this.updateRunnerHealthState(runnerId, updateData))) {
       return
     }
     this.logger.debug(`Updated health for runner ${runnerId}`)
@@ -543,7 +553,7 @@ export class RunnerService {
     }
 
     if (
-      !(await this.updateRunnerUnlessDecommissioned(runnerId, {
+      !(await this.updateRunnerHealthState(runnerId, {
         state: newState,
         lastChecked: new Date(),
       }))
@@ -829,9 +839,57 @@ export class RunnerService {
 
   async updateSchedulingStatus(id: string, unschedulable: boolean): Promise<Runner> {
     const runner = await this.findOneOrFail(id)
+    const wasUnschedulable = runner.unschedulable
+    await this.updateRunner(id, { unschedulable })
     runner.unschedulable = unschedulable
-    await this.runnerRepository.save(runner)
+    if (wasUnschedulable !== unschedulable) {
+      this.eventEmitter.emit(
+        RunnerEvents.UNSCHEDULABLE_UPDATED,
+        new RunnerUnschedulableUpdatedEvent(runner, wasUnschedulable, unschedulable),
+      )
+    }
     return runner
+  }
+
+  async getProxyRolloutHold(id: string) {
+    return this.dataSource.transaction(async (manager) => {
+      const { runner, revision } = await this.readProxyRolloutRunner(manager, id)
+      return { held: runner.state === RunnerState.DISABLED, unschedulable: runner.unschedulable, revision }
+    })
+  }
+
+  async updateProxyRolloutHold(id: string, held: boolean, expectedRevision?: string, legacy = false): Promise<boolean> {
+    const changed = await this.dataSource.transaction(async (manager) => {
+      const { runner, revision } = await this.readProxyRolloutRunner(manager, id, true)
+      if (!held && expectedRevision !== revision) throw new ConflictException('Runner scheduling changed after review')
+      let state = runner.state
+      if (held && !legacy) state = RunnerState.DISABLED
+      else if (state === RunnerState.DISABLED) state = RunnerState.UNRESPONSIVE
+      if (state === runner.state && (!legacy || (runner.unschedulable && runner.unschedulableReason === null))) {
+        return false
+      }
+      await manager.update(Runner, id, {
+        state,
+        ...(legacy ? { unschedulable: true, unschedulableReason: null } : {}),
+      })
+      return true
+    })
+    if (changed) this.invalidateRunnerCache(id)
+    return changed
+  }
+
+  private async readProxyRolloutRunner(manager: EntityManager, id: string, lock = false) {
+    const query = manager.createQueryBuilder(Runner, 'runner').addSelect('runner.xmin::text', 'revision')
+    query.where({ id, apiVersion: '2' })
+    if (lock) query.setLock('pessimistic_write')
+    const {
+      entities: [runner],
+      raw: [row],
+    } = await query.getRawAndEntities<{ revision: string }>()
+    if (!runner || runner.state === RunnerState.DECOMMISSIONED) {
+      throw new ConflictException('Runner is not available for a proxy rollout hold')
+    }
+    return { runner, revision: row.revision }
   }
 
   async updateDrainingStatus(id: string, draining: boolean): Promise<Runner> {
@@ -895,11 +953,14 @@ export class RunnerService {
     return result
   }
 
-  private async updateRunnerUnlessDecommissioned(
+  private async updateRunnerHealthState(
     id: string,
     data: Partial<Omit<Runner, 'id' | 'createdAt' | 'updatedAt'>>,
   ): Promise<boolean> {
-    const result = await this.runnerRepository.update({ id, state: Not(RunnerState.DECOMMISSIONED) }, data)
+    const result = await this.runnerRepository.update(
+      { id, state: Not(In([RunnerState.DECOMMISSIONED, RunnerState.DISABLED])) },
+      data,
+    )
     this.invalidateRunnerCache(id)
     return (result.affected ?? 0) > 0
   }

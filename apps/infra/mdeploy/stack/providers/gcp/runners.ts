@@ -100,7 +100,15 @@ export const DATA_DISK_DEVICE = 'boxlite-data'
  * whose disk is missing bootable and reachable; the unit's `RequiresMountsFor`
  * keeps the runner off it. A function of its paths so a test can run it on files.
  */
-export const renderDataDiskMount = ({ device, mountPoint, fstab }: { device: string; mountPoint: string; fstab: string }): string => `# The disk box state lives on: formatted only when blank, never mounted over state.
+export const renderDataDiskMount = ({
+  device,
+  mountPoint,
+  fstab,
+}: {
+  device: string
+  mountPoint: string
+  fstab: string
+}): string => `# The disk box state lives on: formatted only when blank, never mounted over state.
 DATA_DEVICE='${device}'
 DATA_HOME='${mountPoint}'
 DATA_FSTAB='${fstab}'
@@ -204,6 +212,9 @@ export const gcpRunnerProvider =
     zone,
     placement,
     artifactsBucket,
+    stoppedRunnerSlots = new Set(),
+    holdAttempt,
+    legacyHoldIds,
     volumePrefix,
     adminApiKey,
     regionId,
@@ -215,6 +226,9 @@ export const gcpRunnerProvider =
     placement: Extract<Placement, { cloud: 'gcp' }>
     /** Where a build-mode binary is staged. Read-only, and only under `runner/`. */
     artifactsBucket: string
+    stoppedRunnerSlots?: ReadonlySet<string>
+    holdAttempt?: string
+    legacyHoldIds?: Record<string, string>
     /** What a volume bucket is named, which is all a host may reach. */
     volumePrefix: string
     /** What registers the hosts the API does not seed. See `runner-registration.ts`. */
@@ -553,9 +567,7 @@ udevadm trigger --name-match=kvm || true`,
           },
           // The boot script is base64 on AWS and plain text here, which is the
           // one place the two clouds want the same value differently.
-          metadataStartupScript: userData.apply((encoded: string) =>
-            Buffer.from(encoded, 'base64').toString('utf8'),
-          ),
+          metadataStartupScript: userData.apply((encoded: string) => Buffer.from(encoded, 'base64').toString('utf8')),
           labels: { [RUNNER_LABEL]: runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': $app.stage },
           // A host holds boxes. A teardown that took one with it would take
           // every box running on it.
@@ -633,9 +645,61 @@ udevadm trigger --name-match=kvm || true`,
       identity: request.binary.identity,
       binary: request.binary,
       port: RUNNER_PORT,
+      allowDowngrade: legacyHoldIds !== undefined,
     })
+    /*
+     * Register extra Runners after the new API is serving. Apply rollout holds
+     * through that revision before OS Config updates the selected batches.
+     */
+    const extras = extraRunnersOf(assignments)
+    const stoppedNames = extras
+      .filter(({ slot }) => stoppedRunnerSlots.has(slot.resourceName))
+      .map(({ slot }) => slot.controlPlaneRunnerName)
+    const registerExtras = () => {
+      if (!extras.length) return undefined
+      const payload = $resolve(extras.map((extra) => extra.token)).apply((tokens) =>
+        registrationPayload({ runners: extras, tokens: tokens as string[] }),
+      )
+      return new command.local.Command(
+        'RegisterExtraRunners',
+        {
+          // A local command runs from the engine's own cwd, so the directory
+          // has to be given. Derived rather than read from `$cli`, which only
+          // SST defines — see `runner-registration.ts`.
+          dir: registrationDir(),
+          create: REGISTER_RUNNERS_COMMAND,
+          update: REGISTER_RUNNERS_COMMAND,
+          environment: {
+            API_URL: request.apiUrl,
+            // Sealed in state rather than handed over plain. `local.Command`
+            // marks nothing on this resource secret, so an admin-scoped
+            // control-plane key would otherwise be readable in the checkpoint
+            // by anyone who can read the stage's state bucket.
+            ADMIN_API_KEY: $util.secret(adminApiKey),
+            REGION_ID: regionId,
+            RUNNERS: payload,
+            ...(stoppedNames.length ? { STOPPED_RUNNERS: JSON.stringify(stoppedNames) } : {}),
+            ...(legacyHoldIds ? { LEGACY_HOLD_IDS: JSON.stringify(legacyHoldIds) } : {}),
+          },
+          // Reassert holds on each Apply, including after an operator release.
+          triggers: [
+            request.apiUrl,
+            extras.map((extra) => extra.slot.controlPlaneRunnerName).join(','),
+            ...(stoppedNames.length ? [request.binary.identity, stoppedNames.join(','), holdAttempt ?? 'preview'] : []),
+          ],
+        },
+        // After the hosts exist and after the API answers: the script waits on
+        // /api/health, but a row created before its host is a row nothing holds.
+        { dependsOn: [...instances, ...dependsOn] },
+      )
+    }
+
+    const registration = registerExtras()
+
     let previousBatch: any
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments)) {
+      const hosts = batch.hosts.filter(({ slot }) => !stoppedRunnerSlots.has(slot.resourceName))
+      if (!hosts.length) continue
       previousBatch = new gcp.osconfig.OsPolicyAssignment(
         batch.resourceName,
         {
@@ -647,7 +711,7 @@ udevadm trigger --name-match=kvm || true`,
           instanceFilter: {
             // AND stage and runner within each entry; entries themselves are ORed.
             // Dev and stage may share a project and logical runner names.
-            inclusionLabels: batch.hosts.map(({ slot }) => ({
+            inclusionLabels: hosts.map(({ slot }) => ({
               labels: { [RUNNER_LABEL]: runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': $app.stage },
             })),
           },
@@ -707,56 +771,14 @@ udevadm trigger --name-match=kvm || true`,
           skipAwaitRollout: false,
         },
         {
-          dependsOn: [...instances, ...dependsOn, ...(previousBatch ? [previousBatch] : [])],
+          dependsOn: [
+            ...instances,
+            ...dependsOn,
+            ...(stoppedNames.length && registration ? [registration] : []),
+            ...(previousBatch ? [previousBatch] : []),
+          ],
           customTimeouts: { create: '40m', update: '40m' },
         },
-      )
-    }
-
-    /*
-     * The rows the API will not seed.
-     *
-     * Only when there are any: a single-host fleet is complete the moment the
-     * API is up, and creating a command for it would run a script that has
-     * nothing to do on every deploy. `triggers` is what keeps this from
-     * re-running otherwise — the API's address and the payload are the only two
-     * inputs that change the answer.
-     */
-    const extras = extraRunnersOf(assignments)
-    if (extras.length > 0) {
-      const payload = $resolve(extras.map((extra) => extra.token)).apply((tokens) =>
-        registrationPayload({ runners: extras, tokens: tokens as string[] }),
-      )
-      new command.local.Command(
-        'RegisterExtraRunners',
-        {
-          // A local command runs from the engine's own cwd, so the directory
-          // has to be given. Derived rather than read from `$cli`, which only
-          // SST defines — see `runner-registration.ts`.
-          dir: registrationDir(),
-          create: REGISTER_RUNNERS_COMMAND,
-          update: REGISTER_RUNNERS_COMMAND,
-          environment: {
-            API_URL: request.apiUrl,
-            // Sealed in state rather than handed over plain. `local.Command`
-            // marks nothing on this resource secret, so an admin-scoped
-            // control-plane key would otherwise be readable in the checkpoint
-            // by anyone who can read the stage's state bucket.
-            ADMIN_API_KEY: $util.secret(adminApiKey),
-            REGION_ID: regionId,
-            RUNNERS: payload,
-          },
-          // Every input that changes the answer, and nothing secret: the
-          // payload carries the tokens, so it is named here by the ids of the
-          // resources that mint them rather than by its own value.
-          triggers: [
-            request.apiUrl,
-            extras.map((extra) => extra.slot.controlPlaneRunnerName).join(','),
-          ],
-        },
-        // After the hosts exist and after the API answers: the script waits on
-        // /api/health, but a row created before its host is a row nothing holds.
-        { dependsOn: [...instances, ...dependsOn] },
       )
     }
 

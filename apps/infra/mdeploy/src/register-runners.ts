@@ -24,13 +24,17 @@
  *   ADMIN_API_KEY  admin-scoped key for POST /api/admin/runners
  *   REGION_ID      region to register the hosts in (default "us")
  *   RUNNERS        JSON array of { name, apiKey }
+ *   STOPPED_RUNNERS  Optional JSON array of GCP Runner names to hold after registration
  */
 
-const { API_URL, ADMIN_API_KEY, REGION_ID = 'us', RUNNERS } = process.env
+import { pauseStoppedGcpRunners } from './gcp-runner-rollout.ts'
+
+const { API_URL, ADMIN_API_KEY, REGION_ID = 'us', RUNNERS, STOPPED_RUNNERS, LEGACY_HOLD_IDS } = process.env
 
 type Registration = { name: string; apiKey: string }
 
 const runners: Registration[] = JSON.parse(RUNNERS || '[]')
+const stoppedRunnerNames: string[] = JSON.parse(STOPPED_RUNNERS || '[]')
 // A single-host fleet is complete without this, so nothing to do is a success.
 if (runners.length === 0) process.exit(0)
 
@@ -106,4 +110,12 @@ const register = async ({ name, apiKey }: Registration): Promise<void> => {
 
 await waitForApi()
 for (const runner of runners) await register(runner)
+await pauseStoppedGcpRunners({
+  names: stoppedRunnerNames,
+  apiUrl: base,
+  adminKey: ADMIN_API_KEY,
+  regionId: REGION_ID,
+  log: console.log,
+  legacyHoldIds: LEGACY_HOLD_IDS ? JSON.parse(LEGACY_HOLD_IDS) : undefined,
+})
 console.log(`register-extra-runners: done (${runners.length} host(s))`)

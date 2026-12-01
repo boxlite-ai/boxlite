@@ -154,7 +154,13 @@ test('a refresh reaches the engine as a refresh, not as the preview it resembles
  * anything. A guard that can refuse every GCP apply is worth exercising through
  * the function that calls it rather than only beside it.
  */
-const applying = ({ held, intent = 'deploy' as const }: { held: { name: string; domain: string }[]; intent?: 'deploy' | 'diff' }) => {
+const applying = ({
+  held,
+  intent = 'deploy' as const,
+}: {
+  held: { name: string; domain: string }[]
+  intent?: 'deploy' | 'diff'
+}) => {
   const started: string[] = []
   return {
     started,
@@ -195,6 +201,43 @@ test('a preview is not refused, because it creates nothing to be refused about',
   })
   await run().catch(() => {})
   assert.deepEqual(started, ['engine'], 'a preview must still reach the engine')
+})
+
+test('a locked stack cannot change stopped Runner scheduling', async (t) => {
+  const admin = t.mock.method(globalThis, 'fetch', async () =>
+    Response.json([{ id: 'stopped', name: 'runner-2', unschedulable: false }]),
+  )
+  const lines: string[] = []
+  const result = await pulumiDeploy({
+    config,
+    scope: scope({ home: 'gcp', project: 'boxlite-dev-project' }),
+    identity: identity('gcp') as any,
+    state: { bucket: 'boxlite-state' },
+    stageEnvironment: {
+      PULUMI_CONFIG_PASSPHRASE: 'passphrase',
+      STACK_DOMAIN: 'dev.boxlite.ai',
+      ADMIN_API_KEY: 'fixture-admin',
+      RUNNERS: '2',
+    },
+    stoppedRunnerSlots: new Set(['Runner-runner-2']),
+    lookupAuthorizations: () => ({ ok: true, held: [] }),
+    log: (line) => lines.push(line),
+    createStackWith: async () => ({
+      setAllConfig: async () => {},
+      up: async () => {
+        throw new Error('the stack is currently locked')
+      },
+      preview: async () => {},
+      destroy: async () => {},
+      refresh: async () => {},
+    }),
+  })
+  assert.equal(result, 1)
+  assert.ok(
+    lines.some((line) => line.includes('the stack is currently locked')),
+    lines.join('\n'),
+  )
+  assert.equal(admin.mock.callCount(), 0, 'the rejected apply already contacted the Runner admin API')
 })
 
 /*

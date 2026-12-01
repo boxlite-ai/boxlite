@@ -18,6 +18,7 @@
  */
 
 import type { StackProviders } from '../../index.ts'
+import type { BuildConfig } from 'mbuild/config'
 import type { WorkloadHost } from '../../cluster.ts'
 import type { Network, NetworkBinding, Placement } from '../../network.ts'
 import { gcpImages } from '../../image.ts'
@@ -42,8 +43,10 @@ const onGcp = <T extends { cloud: string }>(value: T, what: string): Extract<T, 
 }
 
 const binding = (network: Network): Extract<NetworkBinding, { cloud: 'gcp' }> => onGcp(network.binding, 'network')
-const placement = (network: Network, role: Parameters<Network['placementFor']>[0]): Extract<Placement, { cloud: 'gcp' }> =>
-  onGcp(network.placementFor(role), 'placement')
+const placement = (
+  network: Network,
+  role: Parameters<Network['placementFor']>[0],
+): Extract<Placement, { cloud: 'gcp' }> => onGcp(network.placementFor(role), 'placement')
 const gkeHost = (host: WorkloadHost): Extract<WorkloadHost, { cloud: 'gcp'; runtime: 'gke' }> => {
   const value = onGcp(host, 'host')
   if (value.runtime !== 'gke') throw new Error(`The GCP proxy was handed ${value.runtime} host`)
@@ -78,6 +81,11 @@ export const gcpStackProviders = ({
   zoneId,
   relayHost = null,
   artifactsBucket,
+  stoppedRunnerSlots,
+  holdAttempt,
+  buildConfig,
+  apiImage,
+  legacyHoldIds,
   volumePrefix,
   managedClickHouse = null,
   otelOpenapiEnabled = false,
@@ -105,6 +113,11 @@ export const gcpStackProviders = ({
   relayHost?: string | null
   /** Where a build-mode runner binary is staged, which the hosts are let read. */
   artifactsBucket: string
+  stoppedRunnerSlots?: ReadonlySet<string>
+  holdAttempt?: string
+  buildConfig?: BuildConfig
+  apiImage?: string
+  legacyHoldIds?: Record<string, string>
   /**
    * What a volume bucket is named. The storage module bounds the API with it;
    * the runners module bounds the hosts that mount with the same sentence.
@@ -117,9 +130,14 @@ export const gcpStackProviders = ({
   notificationChannels?: string[]
 }): StackProviders => {
   const zone = zoneIn(region, declaredZone)
+  const images = gcpImages({ stage, region, project, config: buildConfig })
 
   return {
-    images: gcpImages({ stage, region, project }),
+    images: (request) => {
+      const resolved = images(request)
+      if (apiImage) resolved.api = $util.output(apiImage)
+      return resolved
+    },
     network: gcpNetworkProvider({ project, region, appShort }),
     storage: gcpStorageProvider({ project, region, appShort }),
     // Cloud Run hosts the API, the collector and the registry proxy; GKE exists
@@ -236,6 +254,9 @@ export const gcpStackProviders = ({
         zone,
         placement: placement(network, 'runner'),
         artifactsBucket,
+        stoppedRunnerSlots,
+        holdAttempt,
+        legacyHoldIds,
         volumePrefix,
         adminApiKey,
         regionId,
