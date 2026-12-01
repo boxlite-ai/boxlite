@@ -674,6 +674,7 @@ dependencies = [
  "tracing-subscriber",
  "ulid",
  "url",
+ "uuid",
  "webbrowser",
 ]
 

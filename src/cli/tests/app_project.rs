@@ -32,6 +32,7 @@ size = "large"
 "#;
 const SQL: &str = "select 1;";
 const ASSET: &[u8] = b"source-code";
+const DEPLOY_KEY: &str = "4ee86618-4850-444d-8f88-f1524a6c6fbd";
 
 #[derive(Default)]
 struct Platform {
@@ -91,6 +92,9 @@ async fn platform() -> (String, Arc<Mutex<Platform>>) {
                 (Method::POST,"/apps/shop/uploads/upload1/complete")=>json!({"snapshot_id":"snap1","files":3,"bytes":42}),
                 (Method::POST,"/deployments")=>{
                     let key=request.headers.get("idempotency-key").unwrap().to_str().unwrap().to_owned();
+                    if uuid::Uuid::try_parse(&key).is_err() {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
                     data.deployments.push((payload.clone(),key));data.events=0;
                     json!({"number":7,"status":"queued","kind":payload["kind"]})
                 }
@@ -179,7 +183,7 @@ async fn app_project_deploys_and_restores_source_without_node() {
     let queued = run(
         &project,
         &api,
-        &["deploy", "--detach", "--idempotency-key", "publish-7"],
+        &["deploy", "--detach", "--idempotency-key", DEPLOY_KEY],
         0,
     )
     .await;
@@ -190,7 +194,7 @@ async fn app_project_deploys_and_restores_source_without_node() {
         let (req, key) = &state.deployments[0];
         assert_eq!(
             (req["snapshot_id"].as_str(), key.as_str()),
-            (Some("snap1"), "publish-7")
+            (Some("snap1"), DEPLOY_KEY)
         );
     }
     let config = run(&project, &api, &["deploy", "--config-only", "--yes"], 0).await;
@@ -213,6 +217,13 @@ async fn app_project_deploys_and_restores_source_without_node() {
     let link: Value =
         serde_json::from_slice(&fs::read(project.join(".boxlite/link.json")).unwrap()).unwrap();
     assert_eq!(link["base_version"], 3);
+    run(&project, &api, &["deploy", "--detach"], 0).await;
+    {
+        let state = state.lock().unwrap();
+        let apply_key = &state.deployments[1].1;
+        let deploy_key = &state.deployments[2].1;
+        assert_ne!(apply_key, deploy_key);
+    }
     let pull = run(&project, &api, &["init", "--pull"], 0).await;
     assert_eq!(pull["version"], 4);
     assert_eq!(

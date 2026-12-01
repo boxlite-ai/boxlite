@@ -58,6 +58,8 @@ boxlite app logs --follow --json
 | Delete a selected environment | `boxlite app delete shop --env qa --yes` |
 | Move an App to the recycle bin, list deleted Apps and restore one | `boxlite app delete shop`, `boxlite app list --deleted`, `boxlite app restore shop` |
 
+A deployment generates a UUID idempotency key by default. To retry the same
+submission across CLI invocations, pass the same `--idempotency-key <UUID>` each time.
 A deployment waits for the terminal result by default. `--detach` returns the queued
 deployment, and `--verbose` displays build logs while following it. A stale-base
 error calls for `boxlite app init --pull` and review of local changes before another

@@ -56,7 +56,7 @@ pub struct Apply {
     /// Describe this change in the deployment history.
     #[arg(short, long)]
     message: Option<String>,
-    /// Reuse a request key when submitting the same deployment again.
+    /// Use the same UUID when retrying a deployment (defaults to a fresh UUID).
     #[arg(long)]
     idempotency_key: Option<String>,
 }
@@ -325,7 +325,7 @@ async fn plan(ctx: &Context<'_>, project: &Project, force: bool) -> Result<Value
     Ok(plan)
 }
 async fn queue(ctx: &Context<'_>, body: &Value, key: Option<String>) -> Result<Deployment> {
-    let key = key.unwrap_or_else(|| ulid::Ulid::new().to_string());
+    let key = key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     Ok(send(
         ctx.api()
             .await?
