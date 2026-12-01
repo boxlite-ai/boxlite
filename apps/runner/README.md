@@ -465,7 +465,11 @@ The session-end line carries `boxId`, `execId`, `reason`, the first
 error's text, the client's Close status code when there was one, how long
 the socket was up, per-stream replayed / sent / dropped bytes, whether the
 exit frame was sent, whether the exec had finished, and how many sessions
-the exec has had. `reason` is one of:
+the exec has had. On `exec_done`, a normal peer Close (1000) paired with a
+successfully sent exit frame produces no `firstError` or `clientCloseCode`.
+A client Close that ends a running exec still includes its close details.
+
+`reason` is one of:
 
 | Reason | Meaning |
 | --- | --- |
