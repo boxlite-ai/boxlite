@@ -179,6 +179,10 @@ test('SDK test documentation does not rebuild SDKs: sdks/python/tests/README.md'
   assert.deepEqual(testSuites(['sdks/python/tests/README.md']), [])
 })
 
+test('changing only the Python packaging configuration selects the Python and infra suites', () => {
+  assert.deepEqual(testSuites(['sdks/python/pyproject.toml']), ['python', 'infra'])
+})
+
 // The infra job runs the script tests on any tests/scripts change; that
 // directory's prose still builds no SDK.
 test('script test documentation selects only the infra suite: tests/scripts/README.md', () => {

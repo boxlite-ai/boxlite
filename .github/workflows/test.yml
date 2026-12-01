@@ -341,6 +341,7 @@ jobs:
             infra:
               - 'apps/infra/**/!(*.md)'
               - '.github/**/!(*.md)'
+              - 'sdks/python/pyproject.toml'
               - 'Makefile'
               - 'make/test.mk'
               - 'make/coverage.mk'

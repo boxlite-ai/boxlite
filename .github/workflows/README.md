@@ -168,6 +168,9 @@ On ready PRs that change the runner, the Linux x64 Go job enables KVM and
 requires the runner SIGTERM test to execute during hardware qualification.
 Other hosts run the process test when they can initialize a native runtime.
 
+Changing only `sdks/python/pyproject.toml` selects the infrastructure checks
+for Linux wheel packaging, including on draft PRs.
+
 Draft PRs defer the Rust, Python, Node and Go SDK coverage matrices, including Go
 vet and golangci-lint, which reuse the Go job's native build. The Lint and Format
 workflow (including Go formatting), CodeQL, managed Code Quality, API tests and
