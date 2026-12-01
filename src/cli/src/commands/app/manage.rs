@@ -233,7 +233,12 @@ pub async fn execute(cmd: ManageCommand, ctx: &Context<'_>) -> Result<()> {
         }
         ManageCommand::Restore { name } => {
             let app = ctx.target(name.as_deref())?;
-            let result = request_json(ctx.api().await?.restore_app(app)?).await?;
+            let request = ctx
+                .api()
+                .await?
+                .restore_app(app)?
+                .header(reqwest::header::CONTENT_LENGTH, 0);
+            let result = request_json(request).await?;
             if ctx.json {
                 ctx.print(&result)?
             } else {

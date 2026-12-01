@@ -5,7 +5,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::Request,
-    http::{Method, Uri, header},
+    http::{HeaderMap, Method, Uri, header},
     response::IntoResponse,
 };
 use serde_json::{Value, json};
@@ -29,7 +29,11 @@ fn cli(dir: &TempDir, url: Option<&str>, args: &[&str]) -> Command {
 }
 
 async fn server(
-    handler: impl Fn(Method, Uri, Bytes) -> (&'static str, String) + Clone + Send + Sync + 'static,
+    handler: impl Fn(Method, Uri, HeaderMap, Bytes) -> (&'static str, String)
+    + Clone
+    + Send
+    + Sync
+    + 'static,
 ) -> String {
     let app = Router::new().fallback(move |req: Request| {
         let handler = handler.clone();
@@ -37,7 +41,7 @@ async fn server(
             let (parts, body) = req.into_parts();
             assert_eq!(parts.headers[header::AUTHORIZATION], "Bearer test-key");
             let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
-            let (kind, content) = handler(parts.method, parts.uri, bytes);
+            let (kind, content) = handler(parts.method, parts.uri, parts.headers, bytes);
             ([(header::CONTENT_TYPE, kind)], content).into_response()
         }
     });
@@ -55,7 +59,7 @@ fn output(mut cmd: Command) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_lifecycle_uses_selected_target_and_requires_confirmation() {
     let dir = tempfile::tempdir().unwrap();
-    let url = server(|method,uri,body| {
+    let url = server(|method,uri,headers,body| {
         let path = uri.path().strip_prefix("/v1/org/").unwrap();
         let doc = match (method.as_str(),path) {
             ("POST","apps") => {
@@ -71,7 +75,11 @@ async fn app_lifecycle_uses_selected_target_and_requires_confirmation() {
             ("GET","apps/deleted") => json!([{"name":"shop","deletedAt":"today"}]),
             ("GET","apps") => json!([{"name":"shop"}]),
             ("DELETE","apps/shop"|"apps/deleted/shop") => json!({}),
-            ("POST","apps/deleted/shop/restore") => json!({"name":"shop"}),
+            ("POST","apps/deleted/shop/restore") => {
+                assert_eq!(headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()), Some("0"));
+                assert!(body.is_empty());
+                json!({"name":"shop"})
+            }
             _ => panic!("unexpected {method} {uri}"),
         };
         ("application/json",doc.to_string())
@@ -120,7 +128,7 @@ async fn app_vars_preserve_manifest_and_keep_secret_values_off_disk_and_stdout()
     .unwrap();
     let actions = Arc::new(Mutex::new(Vec::new()));
     let seen = actions.clone();
-    let url = server(move |method,uri,body| {
+    let url = server(move |method,uri,_,body| {
         let response = match (method.as_str(),uri.path()) {
             ("PUT","/v1/org/apps/shop/secrets/api-token") => {
                 assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(),json!({"value":"test-only-value"}));
@@ -191,7 +199,7 @@ async fn app_vars_preserve_manifest_and_keep_secret_values_off_disk_and_stdout()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_logs_filters_search_and_follow() {
     let dir = tempfile::tempdir().unwrap();
-    let url = server(|method, uri, _| {
+    let url = server(|method, uri, _, _| {
         assert_eq!(method, Method::GET);
         let logs = [
             json!({"level":"error","source":"web","line":"Timeout","deployment":3}),
@@ -241,7 +249,7 @@ async fn app_logs_filters_search_and_follow() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_rollback_waits_for_the_new_release_and_updates_only_its_environment() {
     let dir = tempfile::tempdir().unwrap();
-    let url = server(|method,uri,body| match (method.as_str(),uri.path()) {
+    let url = server(|method,uri,_,body| match (method.as_str(),uri.path()) {
         ("POST","/v1/org/apps/shop/envs/qa/deployments") => {
             assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(),
                 json!({"kind":"rollback","to":2,"with_database":true,"message":"previous release"}));
@@ -284,7 +292,7 @@ async fn app_rollback_waits_for_the_new_release_and_updates_only_its_environment
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_environment_deletion_and_database_only_restore_stay_scoped() {
     let dir = tempfile::tempdir().unwrap();
-    let url = server(|method, uri, body| {
+    let url = server(|method, uri, _, body| {
         let doc = match (method.as_str(), uri.path()) {
             ("DELETE", "/v1/org/apps/shop/envs/staging") => json!({"deleted":"staging"}),
             ("POST", "/v1/org/apps/shop/envs/staging/db/restore") => {
