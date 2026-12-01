@@ -368,14 +368,6 @@ static void test_argument_validation(CBoxHandle *box) {
                               &error) == InvalidArgument);
   boxlite_error_free(&error);
 
-  // Simple API NULL checks
-  CSyncExecResult *simple_res = NULL;
-  CHECK(boxlite_simple_exec_sync(NULL, &cmd, 0, &simple_res, &error) ==
-        InvalidArgument);
-  boxlite_error_free(&error);
-  CHECK(boxlite_simple_exec_sync((CBoxliteSimple *)0x1, &cmd, 0, NULL,
-                                 &error) == InvalidArgument);
-  boxlite_error_free(&error);
   boxlite_free_sync_exec_result(NULL);
 }
 

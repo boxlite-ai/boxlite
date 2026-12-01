@@ -8,7 +8,7 @@ use crate::util::c_str_to_string;
 ///
 /// All string fields are nullable — NULL means "use default".
 /// `timeout_secs` of 0.0 means no timeout for streaming exec (`boxlite_box_exec`),
-/// or the default 30.0s timeout for sync exec (`boxlite_box_exec_sync` / `boxlite_simple_exec_sync`).
+/// or the default 30.0s timeout for sync exec (`boxlite_box_exec_sync`).
 #[repr(C)]
 pub struct BoxliteCommand {
     /// Command to execute (required, must not be NULL).

@@ -311,9 +311,10 @@ const pwdResult = await box.exec('pwd', [], undefined, {
 console.log(pwdResult.stdout); // "/tmp\n"
 
 // Synchronous command execution with bounded output (non-interactive)
-const syncResult = await box.execSync('echo', ['hello'], undefined, {
+const syncResult = await box.exec('echo', ['hello'], undefined, {
   cwd: '/tmp',
   timeoutSecs: 10,
+  sync: true,
   maxOutputBytes: 65536,
 });
 console.log(syncResult.exitCode, syncResult.stdout, syncResult.stdoutTruncated);
@@ -688,8 +689,8 @@ import {
   type ComputerBoxOptions,
   type InteractiveBoxOptions,
   type Secret,
+  type ExecOptions,
   type ExecResult,
-  type SyncExecOptions,
   type SyncExecResult,
   type Screenshot,
   type BrowserType

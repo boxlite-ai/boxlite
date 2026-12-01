@@ -14,10 +14,10 @@ import (
 	"unsafe"
 )
 
-// SyncExecOptions configures a synchronous non-interactive command execution.
+// syncExecConfig configures a synchronous non-interactive command execution.
 // Zero values select defaults (no extra env, container default workdir/user,
 // 30s timeout, 1 MiB per-stream capture limit).
-type SyncExecOptions struct {
+type syncExecConfig struct {
 	Env            map[string]string
 	WorkingDir     string
 	User           string
@@ -25,19 +25,8 @@ type SyncExecOptions struct {
 	MaxOutputBytes int
 }
 
-// SyncExecResult contains the exit status and bounded output of a
-// synchronous non-interactive execution.
-type SyncExecResult struct {
-	ExitCode        int
-	Stdout          string
-	Stderr          string
-	StdoutTruncated bool
-	StderrTruncated bool
-	ErrorMessage    string
-}
-
 type syncExecResultMsg struct {
-	value *SyncExecResult
+	value *ExecResult
 	err   error
 }
 
@@ -59,53 +48,53 @@ func freeSyncExecResultPayload(res **C.CSyncExecResult) {
 	}
 }
 
-func validateSyncExecArgs(name string, args []string, opts *SyncExecOptions) (SyncExecOptions, error) {
+func validateSyncExecArgs(name string, args []string, opts *syncExecConfig) (syncExecConfig, error) {
 	if name == "" || strings.IndexByte(name, 0) >= 0 {
-		return SyncExecOptions{}, &Error{
+		return syncExecConfig{}, &Error{
 			Code:    ErrInvalidArgument,
 			Message: "command must be nonempty and NUL-free",
 		}
 	}
 	for _, arg := range args {
 		if strings.IndexByte(arg, 0) >= 0 {
-			return SyncExecOptions{}, &Error{
+			return syncExecConfig{}, &Error{
 				Code:    ErrInvalidArgument,
 				Message: "args must not contain NUL bytes",
 			}
 		}
 	}
-	cfg := SyncExecOptions{}
+	cfg := syncExecConfig{}
 	if opts != nil {
 		cfg = *opts
 	}
 	for k, v := range cfg.Env {
 		if strings.IndexByte(k, 0) >= 0 || strings.IndexByte(v, 0) >= 0 {
-			return SyncExecOptions{}, &Error{
+			return syncExecConfig{}, &Error{
 				Code:    ErrInvalidArgument,
 				Message: "env keys and values must not contain NUL bytes",
 			}
 		}
 	}
 	if strings.IndexByte(cfg.WorkingDir, 0) >= 0 {
-		return SyncExecOptions{}, &Error{
+		return syncExecConfig{}, &Error{
 			Code:    ErrInvalidArgument,
 			Message: "working_dir must not contain NUL bytes",
 		}
 	}
 	if strings.IndexByte(cfg.User, 0) >= 0 {
-		return SyncExecOptions{}, &Error{
+		return syncExecConfig{}, &Error{
 			Code:    ErrInvalidArgument,
 			Message: "user must not contain NUL bytes",
 		}
 	}
 	if cfg.Timeout < 0 {
-		return SyncExecOptions{}, &Error{
+		return syncExecConfig{}, &Error{
 			Code:    ErrInvalidArgument,
 			Message: "timeout must be non-negative",
 		}
 	}
 	if cfg.MaxOutputBytes < 0 {
-		return SyncExecOptions{}, &Error{
+		return syncExecConfig{}, &Error{
 			Code:    ErrInvalidArgument,
 			Message: "max_output_bytes must be non-negative",
 		}
@@ -113,17 +102,17 @@ func validateSyncExecArgs(name string, args []string, opts *SyncExecOptions) (Sy
 	return cfg, nil
 }
 
-// ExecSync executes a non-interactive command synchronously to completion and
+// execSync executes a non-interactive command synchronously to completion and
 // returns bounded stdout/stderr output.
 //
 // Canceling ctx stops waiting for the result and returns ctx.Err(), but does
 // not cancel the execution already submitted to the runtime or remote server.
-func (b *Box) ExecSync(
+func (b *Box) execSync(
 	ctx context.Context,
 	name string,
 	args []string,
-	opts *SyncExecOptions,
-) (*SyncExecResult, error) {
+	opts *syncExecConfig,
+) (*ExecResult, error) {
 	if b == nil || b.runtime == nil {
 		return nil, errBoxClosed
 	}
@@ -225,8 +214,8 @@ func cBytesString(ptr *C.char, length C.size_t) string {
 	return C.GoStringN(ptr, C.int(length))
 }
 
-func syncExecResultFromC(res *C.CSyncExecResult) SyncExecResult {
-	return SyncExecResult{
+func syncExecResultFromC(res *C.CSyncExecResult) ExecResult {
+	return ExecResult{
 		ExitCode:        int(res.exit_code),
 		Stdout:          cBytesString(res.stdout_text, res.stdout_len),
 		Stderr:          cBytesString(res.stderr_text, res.stderr_len),
