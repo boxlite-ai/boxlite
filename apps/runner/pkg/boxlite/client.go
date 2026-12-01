@@ -775,8 +775,13 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 	defer operation.Close()
 	ctx = context.WithoutCancel(ctx)
 	if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, metadata); err != nil {
+		if isFilestoreVolumePreparationError(err) {
+			return "", err
+		}
+		// Other preparation failures must not block the native box lookup: the
+		// recovery path logs what it could not re-establish and lets the box's
+		// own mount configuration decide the outcome.
 		c.logger.ErrorContext(ctx, "failed to ensure volume mounts", "box", boxId, "error", err)
-		return "", err
 	}
 
 	bx, err := c.getOrFetchBox(ctx, boxId)
