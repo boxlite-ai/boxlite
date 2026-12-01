@@ -15,7 +15,7 @@ use crate::{
     Error, RestoreConfig, Result, Vm,
     cpu_features::X86MemoryCaps,
     devices::{
-        add_restorable_devices, add_slot_device,
+        Filesystem, add_restorable_devices, add_slot_device,
         console::{ConsoleWorker, DEFAULT_QUEUE_BYTES},
         virtio_console,
     },
@@ -134,12 +134,17 @@ where
             create,
             Some(worker),
             |chipset, mut ctx, _| {
-                let (mut slots, mut used) =
-                    add_restorable_devices(chipset, &mut ctx, &config.disks, writer.clone())?;
+                let (mut slots, mut used) = add_restorable_devices(
+                    chipset,
+                    &mut ctx,
+                    &config.disks,
+                    config.filesystem.as_ref().map(Filesystem::Restored),
+                    writer.clone(),
+                )?;
                 if snapshot_has_console {
                     // The slot `add_all` gives the port when the source held no
-                    // filesystem, vsock or network device: those reject pause, so
-                    // no snapshot carries one beside a console port.
+                    // vsock or network device: those reject pause, so no
+                    // snapshot carries one beside a console port.
                     add_slot_device(&mut slots, &mut used, |slot| {
                         virtio_console::add(chipset, &ctx, slot, writer)
                     })?;

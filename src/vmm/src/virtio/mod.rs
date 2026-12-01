@@ -24,8 +24,6 @@
 //! before Status=0 resets the device, and it rejects queue-configuration writes
 //! after DRIVER_OK. Every device needs the methods here first.
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use std::fs::File;
 use std::{fmt, io, sync::Arc};
 
 use self::{queue::VirtQueues, worker::VirtioWorkers};
@@ -339,9 +337,6 @@ pub(crate) struct RestoreContext {
     pub(crate) event_idx: bool,
     /// Whether `VIRTIO_RING_F_INDIRECT_DESC` was negotiated.
     pub(crate) indirect: bool,
-    /// One entry for each export of the saved state.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) exports: Vec<RestoreExport>,
 }
 
 impl RestoreContext {
@@ -356,18 +351,6 @@ impl RestoreContext {
             sender: self.sender,
         }
     }
-}
-
-/// A directory the caller supplies for one export of a restored device.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[derive(Debug)]
-pub(crate) struct RestoreExport {
-    /// The export name the saved state lists.
-    pub(crate) name: String,
-    /// The exported directory.
-    pub(crate) directory: File,
-    /// Whether the export was saved read-only.
-    pub(crate) read_only: bool,
 }
 
 /// One virtio device.
@@ -415,6 +398,21 @@ pub(crate) trait VirtioDevice: Send {
     /// Returns a stable state; only valid after [`Self::quiesce`].
     fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
         Err(SnapshotError::Unsupported)
+    }
+
+    /// The largest device payload the transport restores on top of its own
+    /// allowance. A device that accepts large states returns its bound; the
+    /// transport adds the bytes its envelope needs.
+    fn max_snapshot_payload_bytes(&self) -> usize {
+        0
+    }
+
+    /// Whether a snapshot of this device is valid only once the driver has
+    /// activated it. The transport refuses to save or restore such a device
+    /// while it is inactive, because the device keeps resources a cold
+    /// restore must reattach.
+    fn snapshot_requires_activation(&self) -> bool {
+        false
     }
 
     /// Restores a device built for this state.

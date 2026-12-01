@@ -1077,8 +1077,6 @@ fn quiesce_succeeds_and_snapshots_are_explicitly_unsupported() {
                 sender: h._event_loop.sender(),
                 event_idx: false,
                 indirect: false,
-                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                exports: Vec::new(),
             }
         ),
         Err(DeviceError::Unsupported("restore_state"))

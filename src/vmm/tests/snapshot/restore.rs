@@ -1472,6 +1472,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
                 format,
                 read_only: false,
             }],
+            filesystem: None,
         },
         Box::new(restored_log.clone()),
     )
@@ -1556,7 +1557,10 @@ fn kvm_linux_virtio_console_pause_export_resume_and_import() {
     let mut restored_vm = Vm::from_state(
         &snap_files.state,
         &snap_files.memory,
-        crate::RestoreConfig { disks: vec![] },
+        crate::RestoreConfig {
+            disks: vec![],
+            filesystem: None,
+        },
         Box::new(restored_log.clone()),
     )
     .unwrap();
@@ -1592,6 +1596,220 @@ fn kvm_linux_virtio_console_pause_export_resume_and_import() {
 #[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_BLK_SNAPSHOT_INIT"]
 fn kvm_linux_virtio_blk_qcow2_pause_export_resume_and_import() {
     run_blk_snapshot_e2e(crate::DiskFormat::Qcow2, false);
+}
+
+/// Host export directory for the virtio-fs E2E: a journal the guest writes
+/// ticks into, a file it only reads, and enough files to push the saved
+/// session past the transport's 4096-byte envelope.
+fn fs_export_directory(dir: &Path) -> (PathBuf, Vec<u8>) {
+    let export = dir.join("shared");
+    fs::create_dir(&export).unwrap();
+    let mut held = b"host-held\n".to_vec();
+    held.resize(64, 0);
+    fs::write(export.join("held"), &held).unwrap();
+    fs::write(export.join("journal"), vec![0u8; 16 * 1024]).unwrap();
+    for index in 0..300 {
+        fs::write(export.join(format!("f{index:03}")), b"").unwrap();
+    }
+    (export, held)
+}
+
+fn journal_offset_4096(path: &Path) -> u64 {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = File::open(path).unwrap();
+    file.seek(SeekFrom::Start(4096)).unwrap();
+    let mut bytes = [0; 8];
+    file.read_exact(&mut bytes).unwrap();
+    u64::from_le_bytes(bytes)
+}
+
+/// Waits until `ready` holds or the deadline passes, failing with the log.
+fn wait_for_guest(log: &SerialSink, mut ready: impl FnMut(&str) -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready(&log.text()) {
+        assert!(
+            Instant::now() < deadline,
+            "guest did not reach {what}; log:\n{}",
+            log.text()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn run_fs_snapshot_e2e() {
+    const E2E_WAIT: Duration = Duration::from_secs(30);
+
+    let init_bin = fs::read(
+        std::env::var_os("VMM_FS_SNAPSHOT_INIT")
+            .expect("use make test:integration:vmm:linux for VMM_FS_SNAPSHOT_INIT"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let initramfs_path = dir.path().join("fs-snap-init.cpio");
+    fs::write(
+        &initramfs_path,
+        linux_initramfs::newc_archive("init", &init_bin),
+    )
+    .unwrap();
+    let (export, held) = fs_export_directory(dir.path());
+    let journal = export.join("journal");
+    let filesystem = crate::FsConfig {
+        tag: "snapfs".into(),
+        shares: vec![crate::FsShareConfig {
+            name: "shared".into(),
+            path: export.clone(),
+            read_only: false,
+        }],
+    };
+
+    let source_log = SerialSink::default();
+    let mut source_vm = Vm::new(
+        VmConfig {
+            vcpu_count: 1,
+            memory_mib: 256,
+            kernel: std::env::var_os("VMM_KERNEL")
+                .expect("set VMM_KERNEL to vmlinux")
+                .into(),
+            cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
+            initramfs: Some(initramfs_path.clone()),
+            disks: vec![],
+            filesystem: Some(filesystem.clone()),
+            vsock: None,
+            network: None,
+            virtio_console: false,
+            hotplug_mib: 0,
+        },
+        Box::new(source_log.clone()),
+    )
+    .unwrap();
+
+    let snap_files = SnapshotFiles::new(dir.path(), "fs-snap");
+    let source_control = source_vm.control();
+    let tick_at_snap = thread::scope(|scope| {
+        let driver = scope.spawn(|| source_vm.run());
+        let stop = StopOnDrop(&source_control);
+
+        wait_for_guest(
+            &source_log,
+            |log| log.contains("SNAP_PHASE1_OK") && highest_snap_tick(log).is_some(),
+            "SNAP_PHASE1_OK and a tick",
+        );
+
+        source_control.request_pause().unwrap();
+        source_control.wait_paused(E2E_WAIT).unwrap();
+        assert_eq!(source_control.status(), VmStatus::Paused);
+
+        // Drain bytes already queued in the asynchronous ConsoleWorker before
+        // checking that no further serial output is produced while paused.
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        let mut stable_rounds = 0u32;
+        let mut paused_len = source_log.len();
+        while stable_rounds < 2 && Instant::now() < drain_deadline {
+            thread::sleep(Duration::from_millis(20));
+            let current = source_log.len();
+            if current == paused_len {
+                stable_rounds += 1;
+            } else {
+                paused_len = current;
+                stable_rounds = 0;
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            source_log.len(),
+            paused_len,
+            "serial output continued while paused"
+        );
+
+        source_control
+            .export(&snap_files.state, &snap_files.memory)
+            .unwrap();
+        let tick_at_snap = highest_snap_tick(&source_log.text()).unwrap();
+
+        source_control.resume().unwrap();
+        wait_for_guest(&source_log, |log| log.contains("SNAP_DONE"), "SNAP_DONE");
+        let deadline = Instant::now() + E2E_WAIT;
+        while source_control.status() != VmStatus::Exited {
+            assert!(
+                Instant::now() < deadline,
+                "source guest did not exit; log:\n{}",
+                source_log.text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(stop);
+        assert_eq!(driver.join().unwrap().unwrap(), VmExit::GuestReset);
+        tick_at_snap
+    });
+    drop(source_vm);
+    let source_text = source_log.text();
+    assert_eq!(highest_snap_tick(&source_text), Some(30), "{source_text}");
+    assert!(!source_text.contains("SNAP_FAIL"), "{source_text}");
+    assert_eq!(journal_offset_4096(&journal), 30);
+
+    // The saved session is too large for the transport's 4096-byte envelope.
+    let (machine, _) = linux_snapshot(&snap_files);
+    let payload = machine
+        .devices
+        .iter()
+        .find(|device| device.name == "virtio-fs")
+        .expect("the snapshot carries virtio-fs")
+        .state
+        .payload
+        .len();
+    assert!(payload > 4096, "virtio-fs payload is {payload} bytes");
+    drop(machine);
+
+    let restored_log = SerialSink::default();
+    let mut restored_vm = Vm::from_state(
+        &snap_files.state,
+        &snap_files.memory,
+        crate::RestoreConfig {
+            disks: vec![],
+            filesystem: Some(filesystem.clone()),
+        },
+        Box::new(restored_log.clone()),
+    )
+    .unwrap();
+    let restored_control = restored_vm.control();
+    restored_control.request_pause().unwrap();
+
+    let exit = thread::scope(|scope| {
+        let driver = scope.spawn(|| restored_vm.run());
+        let _stop = StopOnDrop(&restored_control);
+        restored_control.wait_paused(E2E_WAIT).unwrap();
+        assert_eq!(restored_log.len(), 0, "guest ran before resume");
+        restored_control.resume().unwrap();
+        wait_for_guest(&restored_log, |log| log.contains("SNAP_DONE"), "SNAP_DONE");
+        driver.join().unwrap().unwrap()
+    });
+    assert_eq!(exit, VmExit::GuestReset);
+    let restored_text = restored_log.text();
+    assert!(
+        !restored_text.contains("SNAP_PHASE1_OK"),
+        "restored guest replayed phase 1 instead of resuming:\n{restored_text}"
+    );
+    assert!(
+        highest_snap_tick(&restored_text).unwrap_or(0) > tick_at_snap,
+        "restored guest did not advance past snap_tick={tick_at_snap}:\n{restored_text}"
+    );
+    assert!(!restored_text.contains("SNAP_FAIL"), "{restored_text}");
+    drop(restored_vm);
+    assert_eq!(
+        highest_snap_tick(&restored_text),
+        Some(30),
+        "{restored_text}"
+    );
+    assert_eq!(journal_offset_4096(&journal), 30);
+    assert_eq!(fs::read(export.join("held")).unwrap(), held);
+}
+
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_FS_SNAPSHOT_INIT"]
+fn kvm_linux_virtio_fs_pause_export_resume_and_import() {
+    run_fs_snapshot_e2e();
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1803,6 +2021,7 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
                 format: crate::DiskFormat::Raw,
                 read_only: false,
             }],
+            filesystem: None,
         },
         Box::new(restored_log.clone()),
     )
@@ -1869,6 +2088,7 @@ fn restore_config_validation_rejects_empty_duplicate_and_excess_disks() {
     assert!(matches!(
         RestoreConfig {
             disks: vec![disk("")],
+            ..Default::default()
         }
         .validate(),
         Err(Error::InvalidDiskId(_))
@@ -1876,6 +2096,7 @@ fn restore_config_validation_rejects_empty_duplicate_and_excess_disks() {
     assert!(matches!(
         RestoreConfig {
             disks: vec![disk("root"), disk("root")],
+            ..Default::default()
         }
         .validate(),
         Err(Error::InvalidDiskId(id)) if id == "root"
@@ -1883,12 +2104,14 @@ fn restore_config_validation_rejects_empty_duplicate_and_excess_disks() {
     assert!(matches!(
         RestoreConfig {
             disks: (0..=MAX_DISKS).map(|i| disk(&format!("d{i}"))).collect(),
+            ..Default::default()
         }
         .validate(),
         Err(Error::InvalidDiskCount(n)) if n == MAX_DISKS + 1
     ));
     RestoreConfig {
         disks: (0..MAX_DISKS).map(|i| disk(&format!("d{i}"))).collect(),
+        ..Default::default()
     }
     .validate()
     .unwrap();

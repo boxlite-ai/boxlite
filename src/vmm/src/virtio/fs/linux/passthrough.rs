@@ -422,14 +422,7 @@ fn checked_range(offset: u64, size: u32) -> io::Result<()> {
 
 impl PassthroughFs {
     pub(crate) fn new(root: PathBuf) -> io::Result<Self> {
-        let path = CString::new(root.as_os_str().as_bytes()).map_err(|_| errno(libc::EINVAL))?;
-        let file = openat(
-            libc::AT_FDCWD,
-            &path,
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-            0,
-        )?;
-        Self::from_dir_fd(file)
+        Self::from_dir_fd(open_root(&root)?)
     }
 
     /// Builds a backend over a directory descriptor the runtime already holds.
@@ -1202,6 +1195,19 @@ impl PassthroughFs {
         }
         Ok(())
     }
+}
+
+/// Opens the export root `path` as an `O_PATH` directory descriptor. The
+/// descriptor anchors every lookup and reopen beneath the export; a symlink
+/// at the root or a non-directory is refused.
+pub(crate) fn open_root(path: &std::path::Path) -> io::Result<File> {
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| errno(libc::EINVAL))?;
+    openat(
+        libc::AT_FDCWD,
+        &path,
+        libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        0,
+    )
 }
 
 impl FileSystem for PassthroughFs {

@@ -236,8 +236,6 @@ fn restore_context_with(events: Arc<dyn EventRegistrar>, waker: Waker) -> Restor
         sender: sender(),
         event_idx: false,
         indirect: false,
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        exports: Vec::new(),
     }
 }
 
