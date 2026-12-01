@@ -61,6 +61,7 @@ fn machine(count: u8) -> MachineState {
             pit: Some(Default::default()),
             clock: Default::default(),
         },
+        devices: vec![],
     }
 }
 
@@ -285,6 +286,56 @@ fn machine_import_rejects_duplicate_irqchip_ids() {
 }
 
 #[test]
+fn machine_import_rejects_invalid_device_snapshots() {
+    use crate::bus::{DeviceSnapshot, NamedDeviceSnapshot};
+
+    let dev = |name: &str, payload_len: usize| NamedDeviceSnapshot {
+        name: name.to_owned(),
+        state: DeviceSnapshot {
+            format: 1,
+            version: 1,
+            payload: vec![0; payload_len],
+        },
+    };
+
+    // > 32 devices
+    let mut too_many = machine(1);
+    too_many.devices = (0..33).map(|i| dev(&format!("dev-{i}"), 0)).collect();
+    let (bytes, _) = snapshot(1, &too_many.encode().unwrap());
+    assert_eq!(
+        reject_before_host_prepare(bytes.as_slice()).kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // empty name
+    let mut empty_name = machine(1);
+    empty_name.devices = vec![dev("", 4)];
+    let (bytes, _) = snapshot(1, &empty_name.encode().unwrap());
+    assert_eq!(
+        reject_before_host_prepare(bytes.as_slice()).kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // duplicate name
+    let mut dup_name = machine(1);
+    dup_name.devices = vec![dev("serial0", 4), dev("serial0", 4)];
+    let (bytes, _) = snapshot(1, &dup_name.encode().unwrap());
+    assert_eq!(
+        reject_before_host_prepare(bytes.as_slice()).kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // payload > 64 KiB
+    let mut oversized = machine(1);
+    oversized.devices = vec![dev("blk0", 64 * 1024 + 1)];
+    let (bytes, _) = snapshot(1, &oversized.encode().unwrap());
+    assert_eq!(
+        reject_before_host_prepare(bytes.as_slice()).kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
 fn file_import_rejects_truncated_or_trailing_state_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let state_path = dir.path().join("state");
@@ -294,13 +345,13 @@ fn file_import_rejects_truncated_or_trailing_state_bytes() {
     state.push(0);
     fs::write(&state_path, &state).unwrap();
     assert!(matches!(
-        Vm::from_state(&state_path, &memory_path),
+        Vm::from_state_device_less(&state_path, &memory_path),
         Err(Error::Snapshot(error)) if error.kind() == io::ErrorKind::InvalidData
     ));
 
     fs::write(&state_path, &state[..state.len() - 2]).unwrap();
     assert!(matches!(
-        Vm::from_state(&state_path, &memory_path),
+        Vm::from_state_device_less(&state_path, &memory_path),
         Err(Error::Snapshot(error)) if error.kind() == io::ErrorKind::UnexpectedEof
     ));
 }
@@ -316,7 +367,7 @@ fn file_import_rejects_either_missing_file() {
     fs::write(&memory_path, memory).unwrap();
     for (state_path, memory_path) in [(&state_path, &missing_path), (&missing_path, &memory_path)] {
         assert!(matches!(
-            Vm::from_state(state_path, memory_path),
+            Vm::from_state_device_less(state_path, memory_path),
             Err(Error::Snapshot(error)) if error.kind() == io::ErrorKind::NotFound
         ));
     }
@@ -336,7 +387,7 @@ fn file_import_rejects_short_or_long_memory_before_host_creation() {
     ] {
         fs::write(&path, &memory[..length]).unwrap();
         assert!(matches!(
-            Vm::from_state(&state_path, &path),
+            Vm::from_state_device_less(&state_path, &path),
             Err(Error::Snapshot(error)) if error.kind() == io::ErrorKind::InvalidData
         ));
 

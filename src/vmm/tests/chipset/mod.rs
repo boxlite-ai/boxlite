@@ -17,8 +17,8 @@ use super::{BusKind, ChipsetBuilder, Conflict};
 #[cfg(target_arch = "x86_64")]
 use crate::bus::UNCLAIMED_READ;
 use crate::{
-    bus::BusDevice,
-    error::Error,
+    bus::{BusDevice, DeviceSnapshot, NamedDeviceSnapshot, SnapshotSupport},
+    error::{ControlReason, Error},
     events::{Event, EventLoop, EventSender},
     irq::IrqLine,
     mock_vm::{Call, MockVm},
@@ -509,3 +509,252 @@ fn one_chipset_serves_every_vcpu_thread_and_devices_keep_their_lines() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "kvm.rs"]
 mod kvm;
+
+struct SnapshotTestDevice {
+    support: SnapshotSupport,
+    fail_pause: bool,
+    state: u32,
+    log: Arc<Mutex<Vec<(&'static str, &'static str)>>>,
+    name: &'static str,
+}
+
+impl BusDevice for SnapshotTestDevice {
+    fn read(&mut self, _offset: u64, _data: &mut [u8]) {}
+    fn write(&mut self, _offset: u64, _data: &[u8]) {}
+
+    fn snapshot_support(&self) -> SnapshotSupport {
+        self.support
+    }
+
+    fn pause(&mut self) -> crate::error::Result<()> {
+        self.log.lock().unwrap().push((self.name, "pause"));
+        if self.fail_pause {
+            return Err(Error::Snapshot(std::io::Error::other("pause failed")));
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self) -> crate::error::Result<()> {
+        self.log.lock().unwrap().push((self.name, "resume"));
+        Ok(())
+    }
+
+    fn save_state(&self) -> crate::error::Result<DeviceSnapshot> {
+        Ok(DeviceSnapshot {
+            format: u32::from_le_bytes(*b"TEST"),
+            version: 1,
+            payload: self.state.to_le_bytes().to_vec(),
+        })
+    }
+
+    fn restore_state(&mut self, state: DeviceSnapshot) -> crate::error::Result<()> {
+        let bytes: [u8; 4] = state.payload.try_into().map_err(|_| {
+            Error::Snapshot(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bad test payload",
+            ))
+        })?;
+        self.state = u32::from_le_bytes(bytes);
+        self.log.lock().unwrap().push((self.name, "restore"));
+        Ok(())
+    }
+}
+
+#[test]
+fn build_rejects_empty_and_duplicate_device_names() {
+    let vm = Arc::new(MockVm::new());
+
+    let (mut empty_name, _events) = builder(&vm);
+    empty_name.add("", |_| Ok(recorder(0, None).0)).unwrap();
+    assert!(matches!(
+        empty_name.build(),
+        Err(Error::Control {
+            operation: "chipset build",
+            reason: ControlReason::InvalidState
+        })
+    ));
+
+    let (mut dup_name, _events) = builder(&vm);
+    dup_name
+        .add("dev-a", |r| {
+            r.mmio(0xd000_0000, 0x100);
+            Ok(recorder(0, None).0)
+        })
+        .unwrap();
+    dup_name
+        .add("dev-a", |r| {
+            r.mmio(0xd000_1000, 0x100);
+            Ok(recorder(0, None).0)
+        })
+        .unwrap();
+    assert!(matches!(
+        dup_name.build(),
+        Err(Error::Control {
+            operation: "chipset build",
+            reason: ControlReason::InvalidState
+        })
+    ));
+}
+
+#[test]
+fn supports_snapshot_reflects_empty_all_stopped_and_unsupported() {
+    let vm = Arc::new(MockVm::new());
+    let (empty_builder, _e0) = builder(&vm);
+    assert!(empty_builder.build().unwrap().supports_snapshot());
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (mut stopped_builder, _e1) = builder(&vm);
+    stopped_builder
+        .add("a", |_| {
+            Ok(SnapshotTestDevice {
+                support: SnapshotSupport::Stopped,
+                fail_pause: false,
+                state: 1,
+                log: log.clone(),
+                name: "a",
+            })
+        })
+        .unwrap();
+    assert!(stopped_builder.build().unwrap().supports_snapshot());
+
+    let (mut mixed_builder, _e2) = builder(&vm);
+    mixed_builder
+        .add("a", |_| {
+            Ok(SnapshotTestDevice {
+                support: SnapshotSupport::Stopped,
+                fail_pause: false,
+                state: 1,
+                log: log.clone(),
+                name: "a",
+            })
+        })
+        .unwrap();
+    mixed_builder
+        .add("b", |_| {
+            Ok(SnapshotTestDevice {
+                support: SnapshotSupport::Unsupported,
+                fail_pause: false,
+                state: 2,
+                log: log.clone(),
+                name: "b",
+            })
+        })
+        .unwrap();
+    assert!(!mixed_builder.build().unwrap().supports_snapshot());
+}
+
+#[test]
+fn pause_devices_rolls_back_in_reverse_order_on_failure() {
+    let vm = Arc::new(MockVm::new());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (mut b, _events) = builder(&vm);
+    for (name, fail_pause) in [("first", false), ("second", false), ("third", true)] {
+        let log = log.clone();
+        b.add(name, move |_| {
+            Ok(SnapshotTestDevice {
+                support: SnapshotSupport::Stopped,
+                fail_pause,
+                state: 0,
+                log,
+                name,
+            })
+        })
+        .unwrap();
+    }
+    let chipset = b.build().unwrap();
+    assert!(chipset.pause_devices().is_err());
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            ("first", "pause"),
+            ("second", "pause"),
+            ("third", "pause"),
+            ("second", "resume"),
+            ("first", "resume"),
+        ]
+    );
+}
+
+#[test]
+fn save_and_restore_state_enforce_exact_name_match_and_roundtrip() {
+    let vm = Arc::new(MockVm::new());
+    let log1 = Arc::new(Mutex::new(Vec::new()));
+    let (mut b1, _e1) = builder(&vm);
+    b1.add("dev1", |_| {
+        Ok(SnapshotTestDevice {
+            support: SnapshotSupport::Stopped,
+            fail_pause: false,
+            state: 0x1122_3344,
+            log: log1.clone(),
+            name: "dev1",
+        })
+    })
+    .unwrap();
+    b1.add("dev2", |_| {
+        Ok(SnapshotTestDevice {
+            support: SnapshotSupport::Stopped,
+            fail_pause: false,
+            state: 0x5566_7788,
+            log: log1.clone(),
+            name: "dev2",
+        })
+    })
+    .unwrap();
+    let cs1 = b1.build().unwrap();
+    cs1.pause_devices().unwrap();
+    let saved = cs1.save_state().unwrap();
+    cs1.resume_devices().unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].name, "dev1");
+    assert_eq!(saved[1].name, "dev2");
+
+    let log2 = Arc::new(Mutex::new(Vec::new()));
+    let (mut b2, _e2) = builder(&vm);
+    b2.add("dev1", |_| {
+        Ok(SnapshotTestDevice {
+            support: SnapshotSupport::Stopped,
+            fail_pause: false,
+            state: 0,
+            log: log2.clone(),
+            name: "dev1",
+        })
+    })
+    .unwrap();
+    b2.add("dev2", |_| {
+        Ok(SnapshotTestDevice {
+            support: SnapshotSupport::Stopped,
+            fail_pause: false,
+            state: 0,
+            log: log2.clone(),
+            name: "dev2",
+        })
+    })
+    .unwrap();
+    let cs2 = b2.build().unwrap();
+
+    // Missing device
+    assert!(cs2.restore_state(vec![saved[0].clone()]).is_err());
+    assert!(log2.lock().unwrap().is_empty());
+
+    // Duplicate device name in snapshot
+    assert!(
+        cs2.restore_state(vec![saved[0].clone(), saved[0].clone()])
+            .is_err()
+    );
+    assert!(log2.lock().unwrap().is_empty());
+
+    // Extra unknown device
+    let mut with_extra = saved.clone();
+    with_extra.push(NamedDeviceSnapshot {
+        name: "extra".to_string(),
+        state: saved[0].state.clone(),
+    });
+    assert!(cs2.restore_state(with_extra).is_err());
+    assert!(log2.lock().unwrap().is_empty());
+
+    // Exact 1:1 match succeeds (even if order differs)
+    cs2.restore_state(vec![saved[1].clone(), saved[0].clone()])
+        .unwrap();
+    let re_saved = cs2.save_state().unwrap();
+    assert_eq!(re_saved, saved);
+}

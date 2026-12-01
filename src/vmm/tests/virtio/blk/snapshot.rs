@@ -276,15 +276,40 @@ impl E2eBlkHarness {
             .unwrap();
         self.next_avail = self.next_avail.wrapping_add(1);
         self.memory
-            .write_obj(self.next_avail, GuestAddress(E2E_AVAIL + 2))
+            .store(
+                self.next_avail,
+                GuestAddress(E2E_AVAIL + 2),
+                Ordering::Release,
+            )
             .unwrap();
         self.write_reg(REG_QUEUE_NOTIFY, 0);
+    }
+
+    fn push_indirect_chain(&mut self, descs: &[(u64, u32, u16)]) {
+        for (i, &(addr, len, flags)) in descs.iter().enumerate() {
+            let is_last = i + 1 == descs.len();
+            let (f, next) = if is_last {
+                (flags, 0)
+            } else {
+                (flags | NEXT, (i + 1) as u16)
+            };
+            self.memory
+                .write_obj(
+                    Descriptor::new(addr, len, f, next),
+                    GuestAddress(E2E_INDIRECT + (i as u64) * 16),
+                )
+                .unwrap();
+        }
+        self.push_chain(&[(E2E_INDIRECT, (descs.len() * 16) as u32, INDIRECT_FLAG)]);
     }
 
     fn wait_used(&mut self, expected_used: u16) -> u32 {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let used_idx: u16 = self.memory.read_obj(GuestAddress(E2E_USED + 2)).unwrap();
+            let used_idx: u16 = self
+                .memory
+                .load(GuestAddress(E2E_USED + 2), Ordering::Acquire)
+                .unwrap();
             if used_idx == expected_used {
                 let slot = u64::from((expected_used - 1) % QUEUE_MAX);
                 let len: u32 = self
@@ -332,6 +357,47 @@ impl E2eBlkHarness {
             .unwrap();
         let target = self.next_used.wrapping_add(1);
         self.push_chain(&[
+            (E2E_HEADER, 16, 0),
+            (E2E_DATA, len as u32, WRITE),
+            (E2E_STATUS, 1, WRITE),
+        ]);
+        self.wait_used(target);
+        let status: u8 = self.memory.read_obj(GuestAddress(E2E_STATUS)).unwrap();
+        let mut buf = vec![0u8; len];
+        self.memory
+            .read_slice(&mut buf, GuestAddress(E2E_DATA))
+            .unwrap();
+        (status, buf)
+    }
+
+    fn write_sectors_indirect(&mut self, sector: u64, data: &[u8]) -> u8 {
+        self.memory
+            .write_slice(data, GuestAddress(E2E_DATA))
+            .unwrap();
+        self.write_header(VIRTIO_BLK_T_OUT, sector);
+        self.memory
+            .write_obj(0xffu8, GuestAddress(E2E_STATUS))
+            .unwrap();
+        let target = self.next_used.wrapping_add(1);
+        self.push_indirect_chain(&[
+            (E2E_HEADER, 16, 0),
+            (E2E_DATA, data.len() as u32, 0),
+            (E2E_STATUS, 1, WRITE),
+        ]);
+        self.wait_used(target);
+        self.memory.read_obj(GuestAddress(E2E_STATUS)).unwrap()
+    }
+
+    fn read_sectors_indirect(&mut self, sector: u64, len: usize) -> (u8, Vec<u8>) {
+        self.memory
+            .write_slice(&vec![0xEEu8; len], GuestAddress(E2E_DATA))
+            .unwrap();
+        self.write_header(VIRTIO_BLK_T_IN, sector);
+        self.memory
+            .write_obj(0xffu8, GuestAddress(E2E_STATUS))
+            .unwrap();
+        let target = self.next_used.wrapping_add(1);
+        self.push_indirect_chain(&[
             (E2E_HEADER, 16, 0),
             (E2E_DATA, len as u32, WRITE),
             (E2E_STATUS, 1, WRITE),
@@ -459,14 +525,20 @@ fn restore_state_rejects_invalid_envelope_and_payload_without_side_effects() {
         ..valid.clone()
     };
 
-    for bad in [bad_format, bad_version, oversized, truncated, trailing] {
+    for (bad, expected_reason) in [
+        (bad_format, "invalid block snapshot format"),
+        (bad_version, "unsupported block snapshot version"),
+        (oversized, "oversized block snapshot payload"),
+        (truncated, "invalid block snapshot payload"),
+        (trailing, "trailing bytes in block snapshot"),
+    ] {
         let reg = Arc::new(TestRegistrar::default());
         let reg_trait: Arc<dyn EventRegistrar> = reg.clone();
         let ctx = restore_ctx_with(&fixture.memory, &fixture.interrupt, &reg_trait, false, true);
-        assert!(matches!(
+        assert_eq!(
             target.restore_state(bad, ctx),
-            Err(DeviceError::NeedsReset(_))
-        ));
+            Err(DeviceError::NeedsReset(expected_reason))
+        );
         assert_eq!(reg.registered.load(Ordering::SeqCst), 0);
     }
 
@@ -502,22 +574,22 @@ fn restore_state_rejects_feature_and_disk_info_mismatches() {
     let mut bad_discard = base_snap;
     bad_discard.discard_sector_alignment += 1;
 
-    for bad_snap in [
-        mismatch_feat,
-        unsupported_feat,
-        flipped_ro,
-        smaller_cap,
-        larger_cap,
-        bad_discard,
+    for (bad_snap, expected_reason) in [
+        (mismatch_feat, "block snapshot feature mismatch"),
+        (unsupported_feat, "block snapshot feature mismatch"),
+        (flipped_ro, "block snapshot read-only mismatch"),
+        (smaller_cap, "block snapshot capacity mismatch"),
+        (larger_cap, "block snapshot capacity mismatch"),
+        (bad_discard, "block snapshot discard alignment mismatch"),
     ] {
         let mut target = cold_raw_blk(&fixture.path, false, features);
         let reg = Arc::new(TestRegistrar::default());
         let reg_trait: Arc<dyn EventRegistrar> = reg.clone();
         let ctx = restore_ctx_with(&fixture.memory, &fixture.interrupt, &reg_trait, false, true);
-        assert!(matches!(
+        assert_eq!(
             target.restore_state(encode_blk_snap(&bad_snap), ctx),
-            Err(DeviceError::NeedsReset(_))
-        ));
+            Err(DeviceError::NeedsReset(expected_reason))
+        );
         assert_eq!(reg.registered.load(Ordering::SeqCst), 0);
     }
 
@@ -658,15 +730,21 @@ fn restore_state_rejects_invalid_queue_and_active_device() {
         assert_eq!(reg.registered.load(Ordering::SeqCst), 0);
     }
 
-    for bad_snap in [unready, bad_max, bad_event_idx, zero_avail, oob_ram] {
+    for (bad_snap, expected_reason) in [
+        (unready, "block queue is not ready"),
+        (bad_max, "virtio queue max_size mismatch"),
+        (bad_event_idx, "virtio queue event_idx mismatch"),
+        (zero_avail, "virtio queue avail_ring is zero"),
+        (oob_ram, "block queue memory"),
+    ] {
         let mut target = cold_raw_blk(&fixture.path, false, features);
         let reg = Arc::new(TestRegistrar::default());
         let reg_trait: Arc<dyn EventRegistrar> = reg.clone();
         let ctx = restore_ctx_with(&fixture.memory, &fixture.interrupt, &reg_trait, false, true);
-        assert!(matches!(
+        assert_eq!(
             target.restore_state(encode_blk_snap(&bad_snap), ctx),
-            Err(DeviceError::NeedsReset(_))
-        ));
+            Err(DeviceError::NeedsReset(expected_reason))
+        );
         assert_eq!(reg.registered.load(Ordering::SeqCst), 0);
     }
 }
@@ -759,6 +837,16 @@ fn e2e_raw_snapshot_restore_preserves_data_rings_and_grow() {
     assert_eq!(h2.bare_request(VIRTIO_BLK_T_FLUSH), VIRTIO_BLK_S_OK);
     assert_eq!(file_at(&path, 8 * SECTOR_SIZE, 512), pattern2);
 
+    // Post-restore INDIRECT_DESC write/read chain works seamlessly.
+    let indirect_pattern = vec![0x3Cu8; 512];
+    assert_eq!(
+        h2.write_sectors_indirect(10, &indirect_pattern),
+        VIRTIO_BLK_S_OK
+    );
+    let (st_ind, read_ind) = h2.read_sectors_indirect(10, 512);
+    assert_eq!(st_ind, VIRTIO_BLK_S_OK);
+    assert_eq!(read_ind, indirect_pattern);
+
     // Post-restore grow raises config IRQ and new sectors are usable.
     h2.ack_interrupts();
     let gen_before = h2.config_generation();
@@ -793,7 +881,8 @@ fn e2e_qcow2_snapshot_restore_with_pre_snapshot_grow() {
     h1.bring_up(offered);
 
     let overlay_data = vec![0x42u8; 512];
-    assert_eq!(h1.write_sectors(2, &overlay_data), VIRTIO_BLK_S_OK);
+    // Write to a separate 64 KiB cluster (sector 128) so sector 0 stays unallocated in the overlay.
+    assert_eq!(h1.write_sectors(128, &overlay_data), VIRTIO_BLK_S_OK);
     assert_eq!(
         h1.handle
             .grow(2 * IMAGE_BYTES, Duration::from_secs(5))
@@ -826,9 +915,9 @@ fn e2e_qcow2_snapshot_restore_with_pre_snapshot_grow() {
     assert_eq!(s0, VIRTIO_BLK_S_OK);
     assert_eq!(d0, vec![0xAAu8; 512]);
 
-    let (s2, d2) = h2.read_sectors(2, 512);
-    assert_eq!(s2, VIRTIO_BLK_S_OK);
-    assert_eq!(d2, overlay_data);
+    let (s128, d128) = h2.read_sectors(128, 512);
+    assert_eq!(s128, VIRTIO_BLK_S_OK);
+    assert_eq!(d128, overlay_data);
 
     let (sg, dg) = h2.read_sectors(grown_sector, 512);
     assert_eq!(sg, VIRTIO_BLK_S_OK);
@@ -851,16 +940,25 @@ fn e2e_grow_sent_during_pause_takes_effect_on_resume() {
     h.bring_up(offered);
 
     h.workers.pause().unwrap();
-    let handle = h.handle.clone();
-    let grow_thread = thread::spawn(move || handle.grow(2 * IMAGE_BYTES, Duration::from_secs(5)));
-
-    thread::sleep(Duration::from_millis(30));
-    assert!(!grow_thread.is_finished());
+    let gen_before = h.config_generation();
+    let err = h
+        .handle
+        .grow(2 * IMAGE_BYTES, Duration::from_millis(20))
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     assert_eq!(h.config_capacity_sectors(), IMAGE_BYTES / SECTOR_SIZE);
+    assert_eq!(h.config_generation(), gen_before);
 
     h.workers.resume().unwrap();
-    assert_eq!(grow_thread.join().unwrap().unwrap(), 2 * IMAGE_BYTES);
-    assert_eq!(h.config_capacity_sectors(), 2 * IMAGE_BYTES / SECTOR_SIZE);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.config_capacity_sectors() != 2 * IMAGE_BYTES / SECTOR_SIZE {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for grow after resume"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(h.config_generation() > gen_before);
 
     let grown_sector = IMAGE_BYTES / SECTOR_SIZE;
     assert_eq!(
@@ -999,10 +1097,12 @@ fn e2e_features_ok_inactive_roundtrip_and_transport_rollback_retry() {
 
     let mut h3 = E2eBlkHarness::new(&path, DiskFormat::Raw, false, Arc::clone(&mem));
     h3.workers.pause().unwrap();
-    assert!(matches!(
+    assert_eq!(
         h3.transport.restore_state(bad_active),
-        Err(SnapshotError::Device(DeviceError::NeedsReset(_)))
-    ));
+        Err(SnapshotError::Device(DeviceError::NeedsReset(
+            "block snapshot capacity mismatch"
+        )))
+    );
     assert_eq!(h3.status(), 0);
 
     h3.transport.restore_state(saved_active).unwrap();

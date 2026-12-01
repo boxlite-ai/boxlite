@@ -10,6 +10,7 @@
 
 use std::{
     collections::BTreeMap,
+    io,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -17,10 +18,40 @@ use std::{
 };
 
 use boxlite_hypervisor::VcpuExit;
+use serde::{Deserialize, Serialize};
 
 /// What a read returns when no device claims the whole access, as on a PC bus
 /// with nothing driving the data lines.
 pub(crate) const UNCLAIMED_READ: u8 = 0xff;
+
+/// Host snapshot capability, not a guest virtio feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotSupport {
+    /// The device cannot be saved.
+    Unsupported,
+    /// The device can be saved after it is quiesced.
+    Stopped,
+}
+
+/// A self-owned, versioned device state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeviceSnapshot {
+    /// The state format identifier.
+    pub(crate) format: u32,
+    /// The state version within `format`.
+    pub(crate) version: u32,
+    /// The device-private payload.
+    pub(crate) payload: Vec<u8>,
+}
+
+/// A named device state in a chipset snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NamedDeviceSnapshot {
+    /// The unique device name registered with the chipset.
+    pub(crate) name: String,
+    /// The device's serialized state.
+    pub(crate) state: DeviceSnapshot,
+}
 
 /// A device on a bus. `offset` is relative to the device's register window,
 /// and the access width is the length of `data`, which may be any width.
@@ -29,6 +60,37 @@ pub(crate) trait BusDevice: Send {
     fn read(&mut self, offset: u64, data: &mut [u8]);
     /// Writes `data` to the register at `offset`.
     fn write(&mut self, offset: u64, data: &[u8]);
+
+    /// Whether the host can save this device.
+    fn snapshot_support(&self) -> SnapshotSupport {
+        SnapshotSupport::Unsupported
+    }
+
+    /// Quiesces the device before saving or while the VM is paused.
+    fn pause(&mut self) -> crate::error::Result<()> {
+        Ok(())
+    }
+
+    /// Resumes the device after a pause or restore.
+    fn resume(&mut self) -> crate::error::Result<()> {
+        Ok(())
+    }
+
+    /// Saves the device state.
+    fn save_state(&self) -> crate::error::Result<DeviceSnapshot> {
+        Err(crate::error::Error::Snapshot(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "device snapshot unsupported",
+        )))
+    }
+
+    /// Restores the device state.
+    fn restore_state(&mut self, _state: DeviceSnapshot) -> crate::error::Result<()> {
+        Err(crate::error::Error::Snapshot(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "device snapshot unsupported",
+        )))
+    }
 }
 
 /// A non-empty range of bus addresses that does not wrap.
