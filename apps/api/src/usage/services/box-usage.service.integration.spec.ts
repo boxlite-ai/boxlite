@@ -86,7 +86,6 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
     ])
 
     expect(await read()).toEqual({
-      box_id: boxId,
       periods: [
         {
           start_at: '2026-11-25T10:00:00.000Z',
@@ -125,7 +124,7 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
       .getRepository(BoxUsagePeriod)
       .save([period(at('10:00:00'), at('10:00:15'), { cpu: 1 }), period(at('10:00:15'), null as never, { cpu: 1 })])
 
-    expect(await read()).toEqual({ box_id: boxId, periods: [] })
+    expect(await read()).toEqual({ periods: [] })
   })
 
   it("answers 404 for another organization's box, with or without usage", async () => {

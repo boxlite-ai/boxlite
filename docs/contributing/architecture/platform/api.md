@@ -1043,9 +1043,9 @@ usage from `box_usage_periods_archive`, the same periods the usage export sends 
 1. It reads the archived periods of the box in the caller's organization, oldest `startAt` first.
 2. With none, it reads the box row by ID and organization: a row answers an empty list, no row
    answers 404. Archived periods outlive the row, so a deleted box stays readable.
-3. It encodes each period as the usage export does and returns one entry per period with its
-   start, end and allocation. A box bills full compute while running and disk alone once stopped,
-   so a stopped period has `cpu` and `memory_gib` of 0.
+3. It encodes each period as the usage export does and returns `{"periods": [...]}`, one entry
+   per period with its start, end and allocation. A box bills full compute while running and disk
+   alone once stopped, so a stopped period has `cpu` and `memory_gib` of 0.
 
 | Field | Value |
 | --- | --- |

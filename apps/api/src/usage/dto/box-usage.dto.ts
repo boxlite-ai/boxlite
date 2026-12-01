@@ -13,6 +13,5 @@ export type BoxUsagePeriodDto = {
 }
 
 export type BoxUsageDto = {
-  box_id: string
   periods: BoxUsagePeriodDto[]
 }

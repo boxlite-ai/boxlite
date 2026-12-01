@@ -37,7 +37,7 @@ export class BoxUsageService {
     // Archived periods outlive the Box row, so the row is only asked when there are none.
     if (periods.length === 0 && !(await this.ownsBox(boxId, organizationId))) throw this.notFound(boxId)
 
-    return { box_id: boxId, periods: periods.flatMap((period) => this.toDto(period)) }
+    return { periods: periods.flatMap((period) => this.toDto(period)) }
   }
 
   /** The period as the usage export sends it to billing; none when it lasted no time or the export would refuse it. */

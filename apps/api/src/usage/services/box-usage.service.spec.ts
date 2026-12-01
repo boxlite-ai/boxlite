@@ -30,7 +30,6 @@ describe('BoxUsageService', () => {
         period('2026-11-29T15:45:30.004Z', '2026-11-30T00:00:00.000Z', { cpu: 1.375, mem: 1000 / 1024, disk: 10 }),
       ]),
     ).toEqual({
-      box_id: boxId,
       periods: [
         {
           start_at: '2026-11-29T10:00:00.347Z',
@@ -68,7 +67,6 @@ describe('BoxUsageService', () => {
         kept,
       ]),
     ).toEqual({
-      box_id: boxId,
       periods: [
         {
           start_at: '2026-11-29T10:00:30.000Z',

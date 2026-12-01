@@ -4141,10 +4141,8 @@ components:
 
     BoxUsage:
       type: object
-      required: [box_id, periods]
+      required: [periods]
       properties:
-        box_id:
-          type: string
         periods:
           type: array
           description: |
