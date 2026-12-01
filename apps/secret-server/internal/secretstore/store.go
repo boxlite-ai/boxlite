@@ -159,10 +159,11 @@ func ReadMetadata(ctx context.Context, pool *pgxpool.Pool, id string) (Metadata,
 	return m, nil
 }
 
-// RetireBoxSecrets uses the transfer lock even when there are no rows yet.
+// RetireBoxSecrets uses READ COMMITTED so the delete sees a transfer that
+// committed while cleanup waited for the Box lock.
 // The marker fences a write that reaches this database after cleanup succeeds.
 func RetireBoxSecrets(ctx context.Context, pool *pgxpool.Pool, orgID, boxID string) error {
-	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+	return pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, hashtext($2))", boxLockClass, boxID); err != nil {
 			return err
 		}

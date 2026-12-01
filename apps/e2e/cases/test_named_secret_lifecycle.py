@@ -191,25 +191,25 @@ async def test_named_secret_lifecycle(rt, image, e2e_auth):
             )
             async with AsyncExitStack() as owner:
                 owner.push_async_callback(rt.remove, a.id, force=True)
-                b = await rt.create(boxlite.BoxOptions(image=image, secrets=[ref]))
-                boxes.push_async_callback(rt.remove, b.id, force=True)
                 original_values = (shared, private)
                 shared_policy = ("shared", shared_name)
                 mixed = [("private", "private"), shared_policy]
                 await verify(a, uri, mixed, original_values)
-                await verify(b, uri, [shared_policy], original_values)
                 assert private_count(a.id, service) == 1
                 await a.stop()
                 await state(rt, a.id, "stopped")
                 assert private_count(a.id, service) == 1
                 require(request_json("DELETE", path)[0] == 409, "stopped Box lost its reference")
+                b = await rt.create(boxlite.BoxOptions(image=image, secrets=[ref]))
+                boxes.push_async_callback(rt.remove, b.id, force=True)
+                await verify(b, uri, [shared_policy], original_values)
                 await a.start()
                 await state(rt, a.id, "running")
                 await verify(a, uri, mixed, original_values)
             async with asyncio.timeout(180):
                 while private_count(a.id, service):
                     await asyncio.sleep(1)
-            require(request_json("DELETE", path)[0] == 409, "Box B lost its shared reference")
             await verify(b, uri, [shared_policy], original_values)
+            require(request_json("DELETE", path)[0] == 409, "Box B lost its shared reference")
         require(request_json("DELETE", path)[0] == 204, "owner deletion retry failed")
         assert listed_secret(identity["id"]) is None

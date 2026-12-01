@@ -92,9 +92,12 @@ Run the named secret case against a disposable deployment with Secret Server wri
 With the checkout's Python SDK installed and the API profile configured, run
 `pytest apps/e2e/cases/test_named_secret_lifecycle.py -v` from the repository root.
 
-The test verifies that both secrets work after Box A restarts and that A's private row disappears after destruction.
-Box B still uses the shared credential and blocks deletion with 409.
-After B is destroyed, deletion returns 204 and the ID disappears from the list.
+| Box lifecycle | Expected result |
+| --- | --- |
+| A runs, then stops before B exists | Both HTTPS requests succeed while A runs. Stopped A alone blocks deletion of the shared ID with 409. |
+| B starts, then A restarts | B uses the shared secret. A repeats the private and shared HTTPS requests successfully. |
+| A is destroyed | A's private row disappears. B makes a fresh HTTPS request and alone blocks deletion with 409. |
+| B is destroyed | Deleting the shared ID and repeating the delete both return 204. The ID disappears from the list. |
 
 ### Existing coverage
 
