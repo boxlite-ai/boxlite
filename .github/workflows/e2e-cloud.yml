@@ -270,7 +270,7 @@ jobs:
     name: E2E suite (${{ inputs.stage || 'dev' }})
     if: ${{ contains(fromJSON('["dev", "stage", "prod"]'), inputs.stage || 'dev') }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.candidate_id && 165 || 45 }}
+    timeout-minutes: 45
     cache-mode: read
     outputs:
       release_result: ${{ steps.acceptance.outputs.result }}

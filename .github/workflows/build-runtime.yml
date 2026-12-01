@@ -5,6 +5,10 @@ on:
     - cron: '0 1 * * 1'
   workflow_call:
     inputs:
+      build_plan:
+        description: Verified build plan for a full release run.
+        type: string
+        default: ''
       ref:
         required: true
         type: string
@@ -27,11 +31,12 @@ jobs:
   build:
     name: Build Runtime (${{ matrix.target }})
     needs: config
+    if: ${{ !inputs.build_plan || fromJSON(inputs.build_plan || '{}').attempt != github.run_attempt || fromJSON(inputs.build_plan || '{}').runtime[0] != null }}
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.config.outputs.platforms) }}
+        include: ${{ inputs.build_plan && fromJSON(inputs.build_plan || '{}').attempt == github.run_attempt && fromJSON(inputs.build_plan || '{}').runtime || fromJSON(needs.config.outputs.platforms) }}
 
     steps:
       - name: Check out BoxLite runner setup
@@ -83,6 +88,7 @@ jobs:
           command -v sccache &>/dev/null && sccache --show-stats || true
 
       - name: Upload runtime artifact
+        id: runtime
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
@@ -99,12 +105,13 @@ jobs:
           tar czf "boxlite-cli-v${VERSION}-${{ matrix.rust_target }}.tar.gz" -C target/release boxlite
 
       - name: Record CLI build origin
-        if: inputs.tag && matrix.target == 'linux-x64-gnu'
+        if: inputs.tag && (inputs.build_plan || matrix.target == 'linux-x64-gnu')
         run: |
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{sha:$sha,run:$run,attempt:$attempt}' > producer.json
 
       - name: Upload CLI artifact
+        id: cli
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
@@ -115,11 +122,19 @@ jobs:
             producer.json
           retention-days: 7
 
+      - name: Record verified build outputs for whole-run retries
+        if: inputs.build_plan != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ fromJSON(inputs.build_plan || '{}').key }}.${{ github.run_attempt }}.${{ job.check_run_id }}.${{ steps.runtime.outputs.artifact-id }}_${{ steps.runtime.outputs.artifact-digest }}.${{ steps.cli.outputs.artifact-id }}_${{ steps.cli.outputs.artifact-digest }}
+          path: producer.json
+          if-no-files-found: error
+
   package:
     name: Stage runtime distribution
     needs: build
     runs-on: boxlite
-    if: inputs.tag != ''
+    if: ${{ !cancelled() && inputs.tag != '' && (needs.build.result == 'success' || (inputs.build_plan && fromJSON(inputs.build_plan || '{}').attempt == github.run_attempt && fromJSON(inputs.build_plan || '{}').runtime[0] == null && needs.build.result == 'skipped')) }}
     permissions:
       contents: read
       id-token: write

@@ -18,9 +18,10 @@ The run creates the draft or selects the existing draft for that tag. Configure 
 | Stage | Outputs and checks |
 | --- | --- |
 | Build | Runtime and CLI, wheels, npm packages and C SDK archives build in parallel and enter Actions Artifacts. Go tests and the Linux Runner build link the C archives from this run. |
-| Prepare dev | `mbuild publish` pushes the declared images to GHCR. The Runner job uploads the original tarball as an OCI layer. Once the GHCR producers finish, the dev preparation job verifies image and Runner digests, saves the deployment candidate and requests dev approval. SDK tests and distribution packaging continue in parallel. |
+| Fill the draft | Each completed Runtime, wheels, Node, C or Runner component uploads its verified assets to the draft. The complete distribution job checks all asset digests and writes `release-candidate.json` last. |
+| Prepare dev | `mbuild publish` pushes the declared images to GHCR. The Runner job uploads the original tarball as an OCI layer. Once the GHCR producers and the Runtime, C, wheels and Node build workflows finish, dev preparation verifies the image and Runner digests, saves the deployment candidate and requests approval. A failed prerequisite stops dev before it acquires the stage lock. |
 | Dev approval and E2E | Approve the dev Environment in the run. The cloud suite reads only the Linux x64 CLI, Python wheel, C SDK and two npm tarballs from this run. It records their checksums with the accepted deployment digests. |
-| Publish | Dev E2E success opens prod approval immediately. In parallel, publication waits for the complete distribution and Go tests, compares the tested client bytes, and attaches the verified files to the draft. The top-level PyPI and npm jobs publish the accepted packages. |
+| Publish | Dev E2E success opens prod approval immediately. In parallel, publication waits for the complete distribution and Go tests, compares the tested client bytes against the draft and records the accepted candidate. The top-level PyPI and npm jobs publish the accepted packages. |
 | Release and prod | When those publishers succeed, the workflow marks the draft public. Rust crates can then publish, and the Go job verifies the public C SDK downloads before tagging the tested commit. Approved prod deployment uses the same GHCR digests and can finish while the release is still a draft. |
 
 The C SDK and Runner workflows each load CI configuration and validate the build commit in one preparation job. A regular release skips the lookup for a previous acceptance receipt. Once its own attachments succeed, npm and PyPI can start. Finalization requires both to succeed.
@@ -29,7 +30,9 @@ The Runner package at `ghcr.io/boxlite-ai/boxlite/runner` must allow anonymous p
 
 ### Retries
 
-Rerunning the API build replaces that API version's GHCR tag with the rebuilt manifest. Other successful matrix entries keep their digests. A failed Docker upload retries the image already built by that job.
+**Re-run all jobs** on the original full release run checks the tag, source SHA, successful producer job, immutable Actions artifact IDs and ZIP digests. Runtime/CLI and Node outputs must each have both members of their platform pair. The Runner must have linked the matching native C library, and the GHCR tag must still resolve to the recorded manifest. Missing, replaced or expired outputs rebuild independently. Aggregate packaging and validation run again.
+
+**Re-run a specific build job** uses the previous attempt's selection and rebuilds the selected producer. Selecting an individual API image rebuilds and replaces that version's API tag. Starting a new release run or a standalone component publication builds fresh outputs.
 
 For a failed production job, use **Re-run failed jobs** in the original release run. Before requesting approval and after approval, production checks the saved dev acceptance against the run ID, accepted attempt, candidate artifact ID, manifest digest, tag and source commit. A different candidate needs its own dev E2E.
 
@@ -75,6 +78,12 @@ For example, `gh workflow run mbuild-release.yml --ref main -f command=publish-w
 Component builds can overlap while a full release waits for prod approval. Jobs writing the same Release assets take a per-tag lock. Package publishers take a lock per registry and version. GitHub allows up to 100 pending jobs per group with `queue: max`.
 
 On a full release retry, a rebuilt macOS wheel changes the distribution manifest. The run verifies all files again. It can reuse successful dev E2E if every tested Linux client hash and every deployment digest still matches the receipt.
+
+### Resume from a complete draft
+
+A partial draft contains the components that finished. Look for `release-candidate.json` before manually promoting it. The manifest is written after every expected attachment matches its recorded digest and contains the GHCR image and Runner pins. A rebuild that changes draft bytes removes the old manifest before replacing its first changed attachment.
+
+If automation stops after the manifest is complete, a release maintainer can review the validation results and publish the draft in GitHub. Dispatching `mdeploy-all` on `main` with the public release tag and `stage=prod` then uses its existing approval and pinned artifacts. Manually publishing a GitHub Release does not finish outstanding PyPI, npm, crates.io or Go module publication. Check each publisher before retrying it.
 
 ### Manually republish a component
 

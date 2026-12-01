@@ -67,12 +67,14 @@ PRODUCT RELEASE (dispatch from main)    mbuild-release creates or selects the dr
                                         │                                              ├─ build-go
                                         │                                              └─ build-runner-binary
                                         └─ publish images to GHCR
-                                        Runner archive to GHCR ──▶ verify pins ──▶ approved dev deployment
-                                                                                  └─▶ dev E2E with Linux clients
-                                                                                          ├─▶ prod approval + deployment
-                                   complete distribution + Go tests + successful dev E2E ─┴─▶ attach files
-                                         ──▶ PyPI and npm ──▶ publish GitHub Release ──┬─▶ crates.io
-                                                                                       └─▶ verify public C SDK downloads → Go tag
+                                        Each finished release component ──▶ its draft attachments
+                                        All draft attachments + GHCR pins ──▶ release-candidate.json
+                                        GHCR pins + runtime, wheels, Node, C ──▶ approved dev apply → dev E2E
+                                                                                    ├─▶ prod approval + deployment
+                                                  complete distribution + Go tests ─┴─▶ certify accepted files
+                                                       ──▶ PyPI and npm ──▶ publish GitHub Release
+                                                                              ├─▶ crates.io
+                                                                              └─▶ verify public C SDK downloads → Go tag
 
 SINGLE COMPONENT (dispatch from main)   mbuild-release ──▶ component build + tests ──▶ component publication
                                         build-only ──▶ artifacts from the selected source

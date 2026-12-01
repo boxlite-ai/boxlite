@@ -28,6 +28,21 @@ test('release deployment is a native dependency in the publisher run', () => {
   assert.equal(rollout.jobs.report, undefined, 'successful acceptance must not allocate a report runner')
 })
 
+test('each component can reach the draft before dev acceptance; the manifest waits for all uploads', () => {
+  const components = { runtime: 'build-runtime', wheels: 'build-wheels', node: 'build-node', c: 'build-c', runner: 'build-runner-binary' }
+  for (const [component, producer] of Object.entries(components)) {
+    const id = 'draft-' + component
+    const job = release.jobs[id]
+    assert.ok(job, 'Missing early draft upload for ' + component)
+    assert.deepEqual(job.needs, ['resolve', producer])
+    assert.ok(release.jobs.distribution.needs.includes(id))
+    assert.ok(!release.jobs.dev.needs.includes(id))
+  }
+  assert.ok(release.jobs.distribution.steps.some(step => step.run?.includes('release-candidate.mjs draft-manifest')))
+  assert.ok(release.jobs.attach.needs.includes('dev'))
+  assert.ok(release.jobs.finalize.needs.includes('attach'))
+})
+
 test('release dev approval uses only the release webhook', () => {
   const inputs = { stage: 'dev', apply: true, release_sha: 'a'.repeat(40) }
   const notices = rollout.jobs.resolve.steps.filter((s) => s.run?.endsWith('release-pipeline.mjs approval'))
@@ -65,6 +80,28 @@ test('release caller routes the pinned C SDK build to its qualified runner', () 
       const actual = evaluate(callee['runs-on'], { inputs, matrix: { os } })
       assert.equal(actual, target === 'linux-x64-gnu' ? linuxX64 : os, command + ' ' + mode + ' ' + target)
     }
+  }
+})
+
+test('retry guards distinguish a planned whole-run retry from a selected build or fresh dispatch', () => {
+  const evaluate = (value, context) => {
+    const ast = new Parser(new Lexer(expression(value)).lex().tokens, Object.keys(context), []).parse()
+    return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().coerceString()
+  }
+  const plan = { attempt: 2, runtime: [], node: [], wheels: [], c: [], images: ['api','runner'], reuseRunner: true }
+  for (const [attempt, buildPlan, expected] of [[2, JSON.stringify(plan), false], [3, JSON.stringify(plan), true], [1, '', true]]) {
+    const context = { github: { run_attempt: String(attempt) }, inputs: { build_plan: buildPlan } }
+    for (const [file, job] of [['runtime','build'],['node','build'],['c','build'],['wheels','build_wheels'],['runner-binary','build']]) {
+      assert.equal(evaluate(readWorkflow('build-' + file).jobs[job].if, context), String(expected), file)
+    }
+    const parent = { github: context.github, needs: { resolve: { outputs: { build_plan: buildPlan } } }, matrix: { artifact: 'api' } }
+    assert.equal(evaluate(release.jobs.publish.env.REUSE_PUBLISHED, parent) === 'true', !expected)
+    assert.equal(evaluate(release.jobs['publish-runner'].env.REUSE_PUBLISHED, parent) === 'true', !expected)
+  }
+  for (const [name, id] of [['runtime','package'],['node','test'],['node','package']]) {
+    const condition = readWorkflow('build-' + name).jobs[id].if
+    assert.match(condition, /needs.build.result == 'success'/)
+    assert.match(condition, /needs.build.result == 'skipped'/)
   }
 })
 
@@ -448,9 +485,9 @@ test('component repairs use the accepted candidate and package publishers stay i
   assert.ok(release.jobs.finalize.if.includes("inputs.command == 'publish'"))
 })
 
-test('GHCR pins unlock dev and dev acceptance independently unlocks prod and publication', () => {
+test('completed builds unlock dev and dev acceptance independently unlocks prod and publication', () => {
   const jobs = release.jobs
-  assert.deepEqual(jobs.dev.needs, ['resolve', 'publish', 'publish-runner'], 'dev must prepare as soon as GHCR producers finish')
+  assert.deepEqual(jobs.dev.needs, ['resolve', 'publish', 'publish-runner', 'build-runtime', 'build-c', 'build-wheels', 'build-node'], 'dev requires all client and registry producers')
   assert.equal(jobs.check, undefined)
   const prepare = rollout.jobs.resolve
   const validate = prepare.steps.findIndex((step) => step.run?.includes('release-candidate.mjs deployment'))

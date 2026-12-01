@@ -3,6 +3,10 @@ name: Build Runner Binary
 on:
   workflow_call:
     inputs:
+      build_plan:
+        description: Verified build plan for a full release run.
+        type: string
+        default: ''
       release_tag:
         description: Product release whose runner is assembled from the same-run C artifact.
         required: false
@@ -56,6 +60,7 @@ jobs:
   build:
     name: Build Runner (linux-amd64)
     needs: resolve-ref
+    if: ${{ !(inputs.build_plan && fromJSON(inputs.build_plan || '{}').attempt == github.run_attempt && fromJSON(inputs.build_plan || '{}').reuseRunner) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -175,12 +180,17 @@ jobs:
           sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
 
       - name: Record build origin
+        id: origin
         working-directory: .
         run: |
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{sha: $sha, run: $run, attempt: $attempt}' > producer.json
+          if [[ -f sdks/go/libboxlite.a ]]; then
+            echo "native=$(sha256sum sdks/go/libboxlite.a | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload artifact
+        id: archive
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
@@ -191,3 +201,11 @@ jobs:
             boxlite-runner-*-linux-amd64.tar.gz.sha256
             producer.json
           retention-days: ${{ needs.resolve-ref.outputs.artifact-retention-days }}
+
+      - name: Record verified build outputs for whole-run retries
+        if: inputs.build_plan != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ fromJSON(inputs.build_plan || '{}').key }}.${{ github.run_attempt }}.${{ job.check_run_id }}.${{ steps.archive.outputs.artifact-id }}_${{ steps.archive.outputs.artifact-digest }}.lib_${{ steps.origin.outputs.native }}
+          path: producer.json
+          if-no-files-found: error
