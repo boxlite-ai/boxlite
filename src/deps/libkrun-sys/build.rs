@@ -82,16 +82,32 @@ impl Fetcher {
         tarball_path: &Path,
         extract_dir: &Path,
     ) -> io::Result<()> {
-        if !tarball_path.exists() {
-            Self::download(url, tarball_path)?;
-        }
-        if let Err(error) = Self::verify_sha256(tarball_path, sha256) {
-            if error.kind() == io::ErrorKind::InvalidData {
-                fs::remove_file(tarball_path)?;
+        let shared = env::var_os("BOXLITE_CACHE")
+            .map(|root| PathBuf::from(root).join("firmware").join(sha256));
+        let archive = shared.as_deref().unwrap_or(tarball_path);
+        if archive.try_exists()? {
+            if let Err(error) = Self::verify_sha256(archive, sha256) {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    fs::remove_file(archive)?;
+                }
+                return Err(error);
             }
-            return Err(error);
+        } else {
+            if let Some(parent) = archive.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            // Separate Cargo build scripts can populate the same digest concurrently.
+            // Only a complete, verified file becomes visible to the other readers.
+            let partial = archive.with_extension(format!("part.{}", std::process::id()));
+            let result = Self::download(url, &partial)
+                .and_then(|()| Self::verify_sha256(&partial, sha256))
+                .and_then(|()| fs::rename(&partial, archive));
+            if result.is_err() {
+                let _ = fs::remove_file(&partial);
+            }
+            result?;
         }
-        Self::extract_tarball(tarball_path, extract_dir)
+        Self::extract_tarball(archive, extract_dir)
     }
 
     /// Downloads a file from URL to the specified path.

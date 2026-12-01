@@ -207,10 +207,9 @@ so SSH guest tests can create private user/mount namespaces. This temporarily di
 Ubuntu's AppArmor user-namespace restriction, as the Nix job does for its jailer.
 Namespace setup failures remain test errors.
 
-`make coverage:bindings:external` runs `make test:unit:scripts` before collecting
-native SDK profiles. The infra job also runs `make test:unit:scripts` whenever
-`tests/scripts/` or a script it drives (`scripts/ci/`, `scripts/test/coverage-bindings.sh`)
-changes. A relative `CARGO_TARGET_DIR` is resolved from the repository
+Locally, `make coverage:bindings:external` runs `make test:unit:scripts` before collecting
+native SDK profiles. In CI the infra job owns those script tests whenever the scripts or native coverage are selected.
+A relative `CARGO_TARGET_DIR` is resolved from the repository
 root once, so Python and Node builds share the report's object directory.
 
 Linux x64 also runs the native KVM hardware tests and adds their profiles before
@@ -272,20 +271,26 @@ existing documentation-only PRs do not wait for a status they cannot publish.
 
 ### Shared test builds
 
-When Rust tests are selected, the Linux x64 build job runs `make runtime:debug` once.
-It packs the runtime with executable permissions and resolves its links into Cargo's build tree.
-The Rust file-copy, REST volume and selected x64 Go tests use that archive.
-Each suite still compiles its own test code with its required flags.
+PRs and merge groups build the inputs for the selected suites once per workflow run.
 
-```text
-Build debug runtime → Rust VM copy / REST volume / selected Linux x64 Go tests
-Pack Linux x64 npm client → share its dist with the native addon smoke matrix
-```
+| Artifact | Built on | Consumed by |
+| --- | --- | --- |
+| Static Linux guest and filesystem tools | Linux x64 or ARM64 | Native runtime builds of the same architecture, including macOS ARM64 |
+| Debug runtime with links resolved | Each selected host OS and architecture | Matching Go tests, Linux x64 Rust file-copy and REST volume tests |
+| Symbol-adjusted Go test-support archive | Each host selected for Go | Go coverage and the Linux x64 analyzers |
+| CLI and `volumes_rest` nextest archive | Linux x64 when Rust is selected | REST volume lifecycle on a separate runner |
 
-The runtime artifact name includes the producer's attempt. A failed-job rerun downloads the
-successful build's artifact, retained for seven days by the shared CI configuration.
-After expiry, rerun all jobs. A fresh workflow run builds from its own checkout.
-Go-only changes, macOS and ARM64 build their runtime locally.
+Rust-only changes need the x64 runtime. Go changes build native inputs for Linux x64, Linux ARM64 and macOS ARM64.
+
+LLVM coverage uses its own instrumented builds. Script regressions run once in the infrastructure job.
+
+Each producer owns a target-specific artifact name within the run. A failed consumer downloads the successful producer's artifact, retained for seven days.
+
+After expiry, rerun the producers and consumers together. A new merge-group checkout starts a fresh run.
+
+The guest build used by release packages and the staged runner image retries pinned native downloads up to three times.
+The native test producer shares the SHA-256-verified firmware archive across Cargo output directories.
+Go module and Git downloads retry the fetch; extraction, checksums, tests and publication keep their own failure status.
 
 In `build-node.yml`, the Linux x64 build compiles TypeScript once and packs the main npm package.
 Each Node/platform smoke job downloads that build's `dist` and imports it beside the matching native addon.

@@ -1,4 +1,4 @@
-name: Restore Linux x64 debug runtime
+name: Restore native debug runtime
 description: Use the runtime assembled by this Test run for subsequent VM tests.
 inputs:
   name:

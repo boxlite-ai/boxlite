@@ -1309,14 +1309,15 @@ test('commit Runner builds consume the C SDK artifact from the same reusable run
   // fallback still parses.
   const cValidateRun = cWorkflow.jobs['resolve-ref'].steps.find((step: any) => step.name === 'Validate build commit')?.run
   assert.ok(cValidateRun, 'build-c.yml lost its Validate build commit step')
-  assert.match(cValidateRun, /^\s*git cat-file -e "\$candidate\^\{commit\}" 2>\/dev\/null \|\| git fetch origin "\$candidate"/m)
+  const fetchMissing = /^\s*git cat-file -e "\$candidate\^\{commit\}" 2>\/dev\/null \|\| sh scripts\/build\/retry-fetch\.sh git fetch origin "\$candidate"/m
+  assert.match(cValidateRun, fetchMissing)
   const runnerValidateRun = runnerWorkflow.jobs['resolve-ref'].steps.find(
     (step: any) => step.name === 'Validate build commit',
   )?.run
   assert.ok(runnerValidateRun, 'build-runner-binary.yml lost its Validate build commit step')
   assert.match(
     runnerValidateRun,
-    /^\s*git cat-file -e "\$candidate\^\{commit\}" 2>\/dev\/null \|\| git fetch origin "\$candidate"/m,
+    fetchMissing,
   )
 
   // The upload/download names are the handshake between the two runs: build-c publishes

@@ -58,11 +58,14 @@ endif
 
 # Build Go SDK locally (debug mode, static linking)
 dev\:go: $(if $(SETUP_DONE),,runtime\:debug)
-	@echo "🔨 Building Go SDK (debug)..."
-	@cargo build -p boxlite-c $(GO_CARGO_FEATURES)
-	@bash $(SCRIPT_DIR)/build/fix-go-symbols.sh "$(GO_DEBUG_DIR)/libboxlite.a"
+	@$(MAKE) build:go:archive
 	@cd sdks/go && $(GO_DEV_ENV) go build -tags $(GO_DEV_TAGS) ./...
 	@echo "✅ Go SDK built. You can now run: cd sdks/go && go test -tags boxlite_dev -v ./..."
+
+PHONY_TARGETS += build\:go\:archive
+build\:go\:archive:
+	@cargo build -p boxlite-c $(GO_CARGO_FEATURES)
+	@bash $(SCRIPT_DIR)/build/fix-go-symbols.sh "$(GO_DEBUG_DIR)/libboxlite.a"
 
 # Native REST acceptance clients. SETUP_DONE=1 with BOXLITE_DEPS_STUB=1
 # uses the same cloud-only build mode as e2e-cloud; no local VM is needed.

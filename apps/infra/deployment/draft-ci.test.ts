@@ -60,15 +60,15 @@ for (const [event, draft, expected] of [
   })
 }
 
-test('Go-only changes run without the optional artifact and failed shared builds block consumers', () => {
+test('Go-only changes build native inputs and failed shared builds block consumers', () => {
   const jobs = workflow().jobs
   const ctx = context('pull_request')
   ctx.needs.changes.outputs.rust = 'false'
-  ctx.needs['build-test-runtime'].result = 'skipped'
-  assert.equal(evaluate(jobs['build-test-runtime'].if, ctx), false)
+  assert.equal(evaluate(jobs['build-test-runtime'].if, ctx), true)
   assert.equal(evaluate(jobs.go.if, ctx), true)
-  ctx.needs.changes.outputs.rust = 'true'
+  ctx.needs['build-test-runtime'].result = 'skipped'
   assert.equal(evaluate(jobs.go.if, ctx), false)
+  ctx.needs.changes.outputs.rust = 'true'
   assert.equal(evaluate(jobs['build-test-runtime'].if, ctx), true)
   assert.equal(evaluate(jobs['build-test-runtime'].if, context('pull_request', true)), false)
   ctx.needs['build-test-runtime'].result = 'failure'
@@ -109,7 +109,8 @@ test('workflow and infrastructure changes run hosted regressions even on drafts'
     assert.equal(matches(path), true, path)
   }
   assert.ok(infra.steps.some((step: any) => step.run === 'make test:unit:scripts'))
-  for (const path of ['scripts/build/download-archive.sh', 'scripts/build/build-libseccomp.sh', 'scripts/util.sh']) {
+  for (const path of ['scripts/build/download-archive.sh', 'scripts/build/build-libseccomp.sh', 'scripts/build/retry-fetch.sh',
+    'scripts/build/install-apk.sh', 'scripts/setup/setup-common.sh', 'apps/proxy/Dockerfile', 'scripts/util.sh']) {
     assert.equal(matches(path), true, path)
   }
   for (const path of ['docs/README.md', '.github/workflows/README.md', 'sdks/go/options.go']) {

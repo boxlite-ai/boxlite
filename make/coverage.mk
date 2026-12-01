@@ -59,7 +59,7 @@ coverage\:bindings:
 
 # Language tests exercise the exported bindings that Rust lib tests cannot see.
 # Keep their profiles separate from the core collector and upload both reports.
-coverage\:bindings\:external: test\:unit\:scripts
+coverage\:bindings\:external: $(if $(filter 1,$(CI_SCRIPT_TESTS_SEPARATE)),,test\:unit\:scripts)
 	@bash $(SCRIPT_DIR)/test/coverage-bindings.sh
 
 # Render collected profiles, including partial results from a failed test run.
@@ -95,7 +95,11 @@ GO_SDK_KVM_TESTS := ^Test(NestedVirtualizationCreate(Authorization|PersistsAcros
 GO_RUNNER_KVM_TESTS := ^Test(NestedVirtualization(RunnerCreateAndReplay|UnavailableFallsBackOnCreate|RunnerCombinesKernelAndNesting)|RunnerDrainsPollOnSIGTERM)$$
 # Go's reports include every package, including packages with no tests.
 coverage\:go:
+ifeq ($(GO_TEST_ARCHIVE_READY),1)
+	@test -s "$(GO_DEBUG_DIR)/libboxlite.a"
+else
 	@$(MAKE) dev:go GO_CARGO_FEATURES="--features test-support"
+endif
 	@mkdir -p target/coverage
 	@rc=0; \
 	(cd sdks/go && $(GO_DEV_ENV) go test -a -count=1 -tags $(GO_DEV_TAGS),boxlite_agent_test,$(GO_SDK_COVERAGE_TAGS) -covermode=atomic -coverpkg=./... \

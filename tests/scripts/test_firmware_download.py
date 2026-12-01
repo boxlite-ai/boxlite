@@ -122,6 +122,23 @@ class FirmwareDownloadTest(unittest.TestCase):
     def test_bad_checksum_stops_before_extraction(self):
         self.check_transfer(0, "0" * 64, 1, False)
 
+    def test_shared_firmware_survives_a_new_cargo_output_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            upstream = root / "upstream.tgz"
+            upstream.write_bytes(self.archive)
+            env = {**os.environ, "BOXLITE_CACHE": str(root / "native")}
+            for build in ("shim", "ffi"):
+                output = root / build
+                output.mkdir()
+                result = subprocess.run(
+                    [self.build, upstream.as_uri(), self.digest, output / "input.tgz", output],
+                    capture_output=True, env=env, timeout=20,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((output / "kernel").read_bytes(), b"ok")
+                upstream.unlink(missing_ok=True)
+
 
 class GuestArchiveDownloadTest(unittest.TestCase):
     def test_unavailable_guest_dependencies_stop_after_four_attempts(self):
