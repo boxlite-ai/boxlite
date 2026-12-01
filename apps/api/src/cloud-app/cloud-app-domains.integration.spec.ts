@@ -8,7 +8,9 @@ import { AddCustomDomainConfig1793764800000 } from '../migrations/pre-deploy/179
 import { AddAppDomainEnvironment1793780200000 } from '../migrations/pre-deploy/1793780200000-add-app-domain-environment-migration'
 import { RequestDrivenCustomDomains1794398400000 } from '../migrations/pre-deploy/1794398400000-request-driven-custom-domains-migration'
 import { CloudAppDomains } from './cloud-app-domains'
-import type { AppRow, EnvRow } from './engine/db'
+import { Store, type AppRow, type EnvRow } from './engine/db'
+import type { Ctx } from './engine/ctx'
+import { jsonPost, managementHttp, principal } from '../../test/cloud-app/management'
 
 const describeWithDatabase = process.env.DB_HOST ? describe : describe.skip
 const ORG = '00000000-0000-4000-8000-000000000001'
@@ -194,6 +196,42 @@ describeWithDatabase('Cloud App platform domains (real PostgreSQL)', () => {
     await expect(domains.owned(ORG, held.hostname)).resolves.toMatchObject({ target: null })
     const activity = await database.query('SELECT action FROM cloud_app.activity ORDER BY id')
     expect(activity.map((row: { action: string }) => row.action)).toEqual(['domain.add', 'domain.remove'])
+  })
+
+  it.each([
+    { base: '/v1/apps/demo/envs/staging/domains', actor: principal.actor, envQuery: '' },
+    { base: '/v1/apps/demo/domains', actor: principal.userId, envQuery: '?env=staging' },
+  ])('binds, verifies and unbinds an organization-held alias via $base', async ({ base, actor, envQuery }) => {
+    const http = managementHttp({
+      config: {},
+      store: new Store(source, ORG, undefined, appSchema),
+      domains: adapter,
+    } as unknown as Ctx)
+    const request = (path: string, init?: RequestInit) => http(path, init, { ...principal, organizationId: ORG })
+    const held = await domains.claim(ORG, 'journal')
+    const expected = { host: held.hostname, env: 'staging', status: 'active', records: [], verified_at: null }
+    const bound = await request(base + envQuery, jsonPost({ host: held.hostname }))
+    expect({ status: bound.status, body: await bound.json() }).toEqual({ status: 201, body: expected })
+    expect(await (await request('/v1/apps/demo/envs/staging/domains')).json()).toEqual([expected])
+    expect(await (await request(base + '/' + held.hostname + '/verify' + envQuery, jsonPost({}))).json()).toEqual(
+      expected,
+    )
+    expect((await request('/v1/apps/demo/envs/main/domains/' + held.hostname + '/verify', jsonPost({}))).status).toBe(
+      404,
+    )
+    expect((await request(base + envQuery, jsonPost({ host: 'not-a-platform-host.example' }))).status).toBe(400)
+    const removed = await request(base + '/' + held.hostname + envQuery, { method: 'DELETE' })
+    expect({ status: removed.status, body: await removed.json() }).toEqual({
+      status: 200,
+      body: { removed: held.hostname },
+    })
+    expect(await domains.owned(ORG, held.hostname)).toMatchObject({ target: null })
+    expect(
+      await database.query("SELECT action, actor FROM cloud_app.activity WHERE action LIKE 'domain.%' ORDER BY id"),
+    ).toEqual([
+      { action: 'domain.add', actor },
+      { action: 'domain.remove', actor },
+    ])
   })
 
   it('requires an active subscription and ready custom-domain setup for App binding and resolution', async () => {

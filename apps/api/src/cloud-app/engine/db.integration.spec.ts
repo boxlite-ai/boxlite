@@ -1,27 +1,14 @@
 import { randomUUID } from 'node:crypto'
-import { DataSource, type QueryRunner } from 'typeorm'
-import { AddCloudAppPlatform1793780100000 } from '../../migrations/pre-deploy/1793780100000-add-cloud-app-platform-migration'
+import type { DataSource } from 'typeorm'
+import { createCloudAppStore } from '../../../test/cloud-app-store'
 import { EncryptionService } from '../../encryption/encryption.service'
 import { Store, type Deployment, now } from './db'
-import { AddAppBoxOwnership1794500000000 } from '../../migrations/pre-deploy/1794500000000-add-app-box-ownership-migration'
-import { DropAppBoxPointer1794500001000 } from '../../migrations/post-deploy/1794500001000-drop-app-box-pointer-migration'
 import Redis from 'ioredis'
 import { RedisLockProvider } from '../../box/common/redis-lock.provider'
 import { CloudAppService } from '../cloud-app.service'
 import { DomainCountLimitReachedError } from '../../box/errors/domain.error'
 
-async function migrateBoxOwnership(runner: QueryRunner, schema: string) {
-  await runner.query(`CREATE TABLE ${schema}.box (id text PRIMARY KEY, "organizationId" uuid)`)
-  const scoped = {
-    query: (sql: string) =>
-      runner.query(sql.replaceAll('cloud_app.', `${schema}.`).replace(/\bbox\b/g, `${schema}.box`)),
-  } as QueryRunner
-  await new AddAppBoxOwnership1794500000000().up(scoped)
-  await new DropAppBoxPointer1794500001000().up(scoped)
-}
-
 const describeDatabase = process.env.DB_HOST ? describe : describe.skip
-const schema = `cloud_app_${randomUUID().replaceAll('-', '')}`
 const orgA = randomUUID()
 const orgB = randomUUID()
 jest.setTimeout(30000)
@@ -32,46 +19,14 @@ describeDatabase('Cloud App PostgreSQL repository', () => {
   let b: Store
   let encryption: EncryptionService
 
+  let schema: string
+  let fixture: Awaited<ReturnType<typeof createCloudAppStore>>
   beforeAll(async () => {
-    dataSource = await new DataSource({
-      type: 'postgres',
-      host: process.env.DB_HOST,
-      port: Number(process.env.DB_PORT || 5432),
-      username: process.env.DB_USERNAME,
-      password: process.env.DB_PASSWORD,
-      database: process.env.DB_DATABASE,
-    }).initialize()
-    await dataSource.query(`CREATE SCHEMA ${schema}`)
-    await dataSource.query(`CREATE TABLE ${schema}.organization (id UUID PRIMARY KEY)`)
-    await dataSource.query(`INSERT INTO ${schema}.organization VALUES ($1),($2)`, [orgA, orgB])
-    const runner = dataSource.createQueryRunner()
-    try {
-      await new AddCloudAppPlatform1793780100000().up({
-        query: (sql: string) =>
-          runner.query(
-            sql
-              .replace('CREATE SCHEMA cloud_app;', '')
-              .replaceAll('cloud_app.', `${schema}.`)
-              .replaceAll('public.organization', `${schema}.organization`),
-          ),
-      } as never)
-      await migrateBoxOwnership(runner, schema)
-    } finally {
-      await runner.release()
-    }
-    encryption = new EncryptionService({ getOrThrow: () => randomUUID() } as never)
-    a = new Store(dataSource, orgA, encryption, schema)
+    fixture = await createCloudAppStore(orgA, orgB)
+    ;({ source: dataSource, store: a, encryption, schema } = fixture)
     b = new Store(dataSource, orgB, encryption, schema)
   })
-
-  afterAll(async () => {
-    if (!dataSource?.isInitialized) return
-    try {
-      await dataSource.query(`DROP SCHEMA ${schema} CASCADE`)
-    } finally {
-      await dataSource.destroy()
-    }
-  })
+  afterAll(() => fixture?.close())
 
   beforeEach(async () => {
     await dataSource.query(`TRUNCATE ${schema}.apps CASCADE`)
@@ -219,7 +174,8 @@ describeDatabase('Cloud App management routes with PostgreSQL', () => {
   let store: Store
   let server: ReturnType<typeof import('./server').createServer>
   let context: import('./ctx').Ctx
-  const routeSchema = `${schema}_routes`
+  let routeSchema: string
+  let fixture: Awaited<ReturnType<typeof createCloudAppStore>>
   const principal = {
     organizationId: orgA,
     userId: 'platform-user',
@@ -228,32 +184,9 @@ describeDatabase('Cloud App management routes with PostgreSQL', () => {
   }
 
   beforeAll(async () => {
-    dataSource = await new DataSource({
-      type: 'postgres',
-      host: process.env.DB_HOST,
-      port: Number(process.env.DB_PORT || 5432),
-      username: process.env.DB_USERNAME,
-      password: process.env.DB_PASSWORD,
-      database: process.env.DB_DATABASE,
-    }).initialize()
-    await dataSource.query(`CREATE SCHEMA ${routeSchema}`)
-    await dataSource.query(`CREATE TABLE ${routeSchema}.organization (id UUID PRIMARY KEY)`)
-    await dataSource.query(`INSERT INTO ${routeSchema}.organization VALUES ($1),($2)`, [orgA, orgB])
-    const runner = dataSource.createQueryRunner()
-    try {
-      await new AddCloudAppPlatform1793780100000().up({
-        query: (sql: string) =>
-          runner.query(
-            sql
-              .replace('CREATE SCHEMA cloud_app;', '')
-              .replaceAll('cloud_app.', `${routeSchema}.`)
-              .replaceAll('public.organization', `${routeSchema}.organization`),
-          ),
-      } as never)
-      await migrateBoxOwnership(runner, routeSchema)
-    } finally {
-      await runner.release()
-    }
+    fixture = await createCloudAppStore(orgA, orgB)
+    dataSource = fixture.source
+    routeSchema = fixture.schema
     store = new Store(dataSource, orgA, undefined, routeSchema)
     redis = new Redis({
       host: process.env.REDIS_HOST,
@@ -346,13 +279,8 @@ describeDatabase('Cloud App management routes with PostgreSQL', () => {
     server = createServer(context)
   })
   afterAll(async () => {
-    if (!dataSource?.isInitialized) return
-    try {
-      await dataSource.query(`DROP SCHEMA ${routeSchema} CASCADE`)
-    } finally {
-      redis?.disconnect()
-      await dataSource.destroy()
-    }
+    redis?.disconnect()
+    await fixture?.close()
   })
 
   function request(path: string, method = 'GET', body?: unknown, headers: Record<string, string> = {}) {

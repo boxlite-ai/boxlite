@@ -7,6 +7,7 @@
 import type { NestFactory } from '@nestjs/core'
 import express from 'express'
 import type { AddressInfo } from 'node:net'
+import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
 
 jest.mock('./tracing', () => ({ otelSdk: { start: jest.fn() } }))
@@ -79,7 +80,7 @@ describe('API bootstrap listener', () => {
     if (host !== undefined) process.env.BOXLITE_LISTEN_HOST = host
     process.argv = ['node', 'main.js']
     const listen = jest.fn().mockResolvedValue(undefined)
-    const httpServer = { on: jest.fn(), requestTimeout: -1 }
+    const httpServer = Object.assign(new EventEmitter(), { requestTimeout: -1 })
     const router = express()
     const fs = jest.requireActual<typeof import('node:fs')>('node:fs')
     const expected = fs.readFileSync(join(__dirname, '../../../openapi/apps.openapi.yaml'), 'utf8')
@@ -90,6 +91,9 @@ describe('API bootstrap listener', () => {
       register: jest.fn(),
       start: jest.fn().mockResolvedValue(undefined),
       matchAttachPath: jest.fn(() => false),
+      matches: jest.fn(() => false),
+      upgrade: jest.fn(),
+      upgradeIngress: jest.fn().mockResolvedValue(undefined),
     }
     const app = {
       get: jest.fn((key: unknown) =>
@@ -120,6 +124,35 @@ describe('API bootstrap listener', () => {
     expect(app.setGlobalPrefix).toHaveBeenCalledWith('api', {
       exclude: ['internal/v1/credentials/introspect'],
     })
+    const { SwaggerModule } = require('@nestjs/swagger') as typeof import('@nestjs/swagger')
+    expect(SwaggerModule.setup).toHaveBeenCalledWith(
+      'api',
+      app,
+      expect.any(Function),
+      expect.objectContaining({
+        explorer: true,
+        swaggerOptions: expect.objectContaining({
+          urls: [
+            { name: 'BoxLite platform', url: '/api-json' },
+            { name: 'Hosted Apps', url: '/api/apps.openapi.yaml' },
+          ],
+        }),
+      }),
+    )
+    const socket = { end: jest.fn(), destroy: jest.fn() }
+    const head = Buffer.from('upgrade head')
+    const connect = { url: '/api/v1/org/apps/demo/envs/main/db/connect' }
+    service.matches.mockReturnValueOnce(true)
+    httpServer.emit('upgrade', connect, socket, head)
+    expect(service.upgrade).toHaveBeenCalledWith(connect, socket, head)
+    const ingress = { url: '/api/internal/apps/ingress/env-preview/live' }
+    httpServer.emit('upgrade', ingress, socket, head)
+    expect(service.upgradeIngress).toHaveBeenCalledWith(ingress, socket, head, 'env-preview')
+    expect(service.matchAttachPath).not.toHaveBeenCalled()
+    service.upgradeIngress.mockRejectedValueOnce(new Error('denied'))
+    httpServer.emit('upgrade', ingress, socket, head)
+    await Promise.resolve()
+    expect(socket.end).toHaveBeenCalledWith(expect.stringContaining('403 Forbidden'))
     expect(httpServer.requestTimeout).toBe(0)
     expect(service.start).toHaveBeenCalledTimes(1)
     expect(listen.mock.invocationCallOrder[0]).toBeLessThan(service.start.mock.invocationCallOrder[0])

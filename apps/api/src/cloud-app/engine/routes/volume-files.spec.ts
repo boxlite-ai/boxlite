@@ -159,6 +159,39 @@ describe('App volume files through a private Box tunnel', () => {
     expect(new Uint8Array(await outgoing.arrayBuffer())).toEqual(contents)
   })
 
+  it('forwards Console directory listings, overwrite uploads, and recursive deletion to the selected volume', async () => {
+    const { request, files } = mountFixture()
+    const base = '/v1/apps/example/volumes/uploads/files'
+    const listing = await request(base)
+    expect(listing.headers.get('content-type')).toContain('application/json')
+    expect(await listing.json()).toEqual({ volume: 'uploads', path: '/', type: 'dir', entries: [] })
+    files.mockResolvedValueOnce(Response.json({ bytes: contents.byteLength, replaced: true }))
+    const uploaded = await request(base + '?path=/nested/icon.bin&overwrite=1', { method: 'PUT', body: contents })
+    expect(await uploaded.json()).toEqual({
+      volume: 'uploads',
+      path: '/nested/icon.bin',
+      bytes: contents.length,
+      replaced: true,
+    })
+    const write = files.mock.calls.at(-1)![0]
+    expect(new Uint8Array(await write.arrayBuffer())).toEqual(contents)
+    expect(new URL(write.url).searchParams.get('overwrite')).toBe('1')
+    files.mockResolvedValueOnce(new Response(contents))
+    const streamed = await request(base + '?path=/nested/icon.bin')
+    expect(streamed.headers.get('x-boxlite-file-size')).toBeNull()
+    expect(new Uint8Array(await streamed.arrayBuffer())).toEqual(contents)
+    files.mockResolvedValueOnce(Response.json({ removed: 'directory' }))
+    const removed = await request(base + '?path=/nested&recursive=1', { method: 'DELETE' })
+    expect(await removed.json()).toMatchObject({ removed: 'directory', path: '/nested' })
+    expect(new URL(files.mock.calls.at(-1)![0].url).searchParams.get('recursive')).toBe('1')
+    files.mockResolvedValueOnce(Response.json({ error: 'no_such_file' }, { status: 404 }))
+    const missing = await request(base + '?path=/nested/icon.bin')
+    expect({ status: missing.status, body: await missing.json() }).toMatchObject({
+      status: 404,
+      body: { error: { code: 'not_found' } },
+    })
+  })
+
   it('deletes a file from the Console and records the deletion', async () => {
     const { request, files, health, recordActivity } = mountFixture()
     files.mockResolvedValueOnce(Response.json({ removed: 'file' }))
@@ -205,6 +238,101 @@ describe('App volume files through a private Box tunnel', () => {
     })
     expect(files.mock.calls[0]![0].redirect).toBe('manual')
     expect(upstream).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    { method: 'PUT', upstream: 409, error: 'exists', status: 409, code: 'conflict', hint: 'overwrite=1' },
+    {
+      method: 'GET',
+      upstream: 403,
+      error: 'outside_volume',
+      status: 403,
+      code: 'forbidden',
+      hint: 'browse volume uploads',
+    },
+    { method: 'PUT', upstream: 413, error: 'too_large', status: 400, code: 'invalid_request', hint: '50 MB' },
+    {
+      method: 'PUT',
+      upstream: 400,
+      error: 'is_directory',
+      status: 400,
+      code: 'invalid_request',
+      hint: 'browse /photos',
+    },
+    {
+      method: 'DELETE',
+      upstream: 400,
+      error: 'is_directory',
+      status: 400,
+      code: 'invalid_request',
+      hint: 'recursive=1',
+    },
+    {
+      method: 'DELETE',
+      upstream: 400,
+      error: 'is_volume',
+      status: 400,
+      code: 'invalid_request',
+      hint: 'select a path within volume',
+    },
+    {
+      method: 'DELETE',
+      upstream: 405,
+      error: 'method_not_allowed',
+      status: 422,
+      code: 'not_supported_yet',
+      hint: 'older supervisor',
+    },
+  ])(
+    'translates the supervisor’s $error response to $method with actionable instructions',
+    async ({ method, upstream, error, status, code, hint }) => {
+      const { request, files, recordActivity } = mountFixture()
+      const message = error === 'too_large' ? 'file is larger than 52428800 bytes' : error
+      files.mockResolvedValueOnce(Response.json({ error, message }, { status: upstream }))
+      const result = await request(filePath('/photos'), { method, body: method === 'PUT' ? contents : undefined })
+      const body = await result.json()
+      expect({ status: result.status, error: body.error }).toMatchObject({
+        status,
+        error: { code, next: expect.stringContaining(hint) },
+      })
+      if (error === 'too_large') expect(body.error.message).toBe(message)
+      expect(files.mock.calls[0]![0].method).toBe(method)
+      expect(recordActivity).not.toHaveBeenCalled()
+    },
+  )
+
+  it('normalizes paths relative to the selected mount and rejects unknown volumes and NUL in paths before file I/O', async () => {
+    const { request, files } = mountFixture()
+    const unknown = await request(volumes + '/missing/files')
+    expect({ status: unknown.status, body: await unknown.json() }).toMatchObject({
+      status: 404,
+      body: { error: { next: 'volumes here: uploads' } },
+    })
+    const invalid = await request(filePath('/photo\0.png'))
+    expect({ status: invalid.status, body: await invalid.json() }).toMatchObject({
+      status: 400,
+      body: { error: { code: 'invalid_request', message: 'path must not contain NUL bytes' } },
+    })
+    expect(files).not.toHaveBeenCalled()
+    const root = await request(volumes + '/uploads/files')
+    expect(await root.json()).toMatchObject({ path: '/' })
+    const nested = await request(filePath('album\\./new//'))
+    expect(await nested.json()).toMatchObject({ path: '/album/new' })
+    expect(files.mock.calls.map(([req]) => new URL(req.url).searchParams.get('path'))).toEqual([
+      '/data/uploads',
+      '/data/uploads/album/new',
+    ])
+  })
+
+  it('makes a closed file connection retryable and leaves the volume activity unchanged', async () => {
+    const { request, files, recordActivity } = mountFixture()
+    files.mockRejectedValueOnce(new TypeError('connection closed'))
+    const response = await request(filePath('/test.bin'), { method: 'PUT', body: contents })
+    expect({ status: response.status, body: await response.json() }).toMatchObject({
+      status: 503,
+      body: { error: { code: 'unavailable', message: 'cannot reach the Box: connection closed' } },
+    })
+    expect(recordActivity).not.toHaveBeenCalled()
   })
 
   it('does not start file I/O when the authenticated health endpoint redirects', async () => {
