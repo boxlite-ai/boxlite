@@ -14,7 +14,7 @@ from ._agents import SyncAgents
 from ._mounts import SyncMountHandle
 
 if TYPE_CHECKING:
-    from ..boxlite import SyncExecResult, TunnelOptions
+    from ..boxlite import TunnelOptions
     from ._box import SyncBox
     from ._boxlite import SyncBoxlite
 
@@ -182,6 +182,8 @@ class SyncSimpleBox:
         user: str | None = None,
         timeout: float | None = None,
         cwd: str | None = None,
+        sync: bool = False,
+        max_output_bytes: int | None = None,
     ) -> ExecResult:
         """
         Execute a command in the box synchronously.
@@ -192,23 +194,54 @@ class SyncSimpleBox:
             env: Environment variables as dict
             user: User to run as (format: <name|uid>[:<group|gid>], like docker exec --user).
                   If None, uses the container's default user from image config.
-            timeout: Execution timeout in seconds (default: no timeout).
+            timeout: Execution timeout in seconds (default: no timeout for streaming,
+                     30.0s in 0.1..=300.0 when sync=True).
             cwd: Working directory inside the container (default: container's configured workdir).
+            sync: If True, use the synchronous non-interactive fast path (default: False).
+            max_output_bytes: Per-stream capture limit in bytes when sync=True
+                              (1024..=10485760, default: 1 MiB).
 
         Returns:
-            ExecResult with exit_code, stdout, and stderr
+            ExecResult with exit_code, stdout, and stderr (plus truncation flags when sync=True)
 
         Example:
             result = box.exec("ls", "-la")
             print(f"Exit code: {result.exit_code}")
             print(f"Output: {result.stdout}")
         """
+        if not sync and max_output_bytes is not None:
+            raise ValueError("max_output_bytes requires sync=True")
+
+        arg_list = list(args) if args else None
+        env_list = list(env.items()) if env else None
+
+        if sync:
+            if not self._started or self._box is None:
+                raise RuntimeError("SimpleBox is not running")
+            res = self._runtime._sync(
+                self._box._box.exec_sync(
+                    cmd,
+                    args=arg_list,
+                    env=env_list,
+                    user=user,
+                    timeout_secs=timeout,
+                    cwd=cwd,
+                    max_output_bytes=max_output_bytes,
+                )
+            )
+            return ExecResult(
+                exit_code=res.exit_code,
+                stdout=res.stdout,
+                stderr=res.stderr,
+                error_message=res.error_message,
+                stdout_truncated=res.stdout_truncated,
+                stderr_truncated=res.stderr_truncated,
+            )
+
         # Run the entire exec+collect as a single async operation through
         # the greenlet bridge. This avoids the deadlock that occurs with
         # sequential sync iteration (stdout then stderr), where filling one
         # pipe buffer blocks the process while we're reading the other.
-        arg_list = list(args) if args else None
-        env_list = list(env.items()) if env else None
 
         # Access the underlying async Box directly
         async_box = self._box._box
@@ -278,49 +311,6 @@ class SyncSimpleBox:
             )
 
         return self._runtime._sync(_exec_and_collect())
-
-    def exec_sync(
-        self,
-        cmd: str,
-        *args: str,
-        env: dict[str, str] | None = None,
-        user: str | None = None,
-        timeout: float | None = None,
-        cwd: str | None = None,
-        max_output_bytes: int | None = None,
-    ) -> "SyncExecResult":
-        """
-        Execute a non-interactive command synchronously and return bounded output.
-
-        Args:
-            cmd: Command to run (e.g., "ls", "python")
-            *args: Command arguments (e.g., "-l", "-a")
-            env: Environment variables as dict
-            user: User to run as (format: <name|uid>[:<group|gid>], like docker exec --user).
-            timeout: Execution timeout in seconds (0.1..=300.0, default: 30.0).
-            cwd: Working directory inside the container.
-            max_output_bytes: Per-stream capture limit in bytes (1024..=10485760, default: 1 MiB).
-
-        Returns:
-            SyncExecResult with exit_code, stdout, stderr, truncation flags, and error_message.
-        """
-        if not self._started or self._box is None:
-            raise RuntimeError("SimpleBox is not running")
-
-        arg_list = list(args) if args else None
-        env_list = list(env.items()) if env else None
-
-        return self._runtime._sync(
-            self._box._box.exec_sync(
-                cmd,
-                args=arg_list,
-                env=env_list,
-                user=user,
-                timeout_secs=timeout,
-                cwd=cwd,
-                max_output_bytes=max_output_bytes,
-            )
-        )
 
     def tunnel(
         self,

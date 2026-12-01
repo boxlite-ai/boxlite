@@ -1,5 +1,5 @@
 /**
- * Integration tests for JsBox.execSync and SimpleBox.execSync over a REST transport.
+ * Integration tests for JsBox.execSync and SimpleBox.exec(..., { sync: true }) over a REST transport.
  *
  * No VM is needed: a local loopback HTTP server answers box, config, and exec
  * routes so the native napi-rs binding, Rust REST client, and TypeScript wrapper
@@ -183,7 +183,7 @@ describe("execSync over REST transport", () => {
     });
   });
 
-  test("SimpleBox.execSync works end-to-end against REST loopback", async () => {
+  test("SimpleBox.exec(..., { sync: true }) works end-to-end against REST loopback", async () => {
     const rt = JsBoxlite.rest(
       new BoxliteRestOptions({ url: `http://127.0.0.1:${port}` }),
     );
@@ -216,11 +216,11 @@ describe("execSync over REST transport", () => {
       },
     ];
 
-    const result = await simple.execSync(
+    const result = await simple.exec(
       "echo",
       ["hello"],
       { GREETING: "hi" },
-      { cwd: "/workspace", timeoutSecs: 10, maxOutputBytes: 4096 },
+      { cwd: "/workspace", timeoutSecs: 10, sync: true, maxOutputBytes: 4096 },
     );
 
     expect(result).toEqual({
@@ -229,7 +229,6 @@ describe("execSync over REST transport", () => {
       stderr: "",
       stdoutTruncated: false,
       stderrTruncated: false,
-      errorMessage: undefined,
     });
 
     const execReq = requests.find(

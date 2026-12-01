@@ -10,7 +10,7 @@ import type { SocketAddress as NativeSocketAddress } from "node:net";
  */
 
 import type { CopyOptions } from "./copy.js";
-import type { ExecResult, SyncExecOptions, SyncExecResult } from "./exec.js";
+import type { ExecOptions, ExecResult } from "./exec.js";
 import { getJsBoxlite } from "./native.js";
 import type { Agents } from "./agents.js";
 import type {
@@ -846,7 +846,7 @@ export class SimpleBox {
     let options: TOptions | undefined;
 
     if (Array.isArray(argsOrFirstArg)) {
-      args = argsOrFirstArg;
+      args = [...argsOrFirstArg];
       env = envOrSecondArg as Record<string, string> | undefined;
       if (optionsOrThirdArg && typeof optionsOrThirdArg === "object") {
         options = optionsOrThirdArg as TOptions;
@@ -911,33 +911,56 @@ export class SimpleBox {
   async exec(
     cmd: string,
     args: string[],
-    env: Record<string, string>,
-  ): Promise<ExecResult>;
-  async exec(
-    cmd: string,
-    args: string[],
-    env: Record<string, string> | undefined,
-    options?: { cwd?: string; user?: string; timeoutSecs?: number },
+    env?: Record<string, string>,
+    options?: ExecOptions,
   ): Promise<ExecResult>;
   async exec(
     cmd: string,
     argsOrFirstArg?: string | string[],
     envOrSecondArg?: Record<string, string> | string,
-    optionsOrThirdArg?:
-      { cwd?: string; user?: string; timeoutSecs?: number } | string,
+    optionsOrThirdArg?: ExecOptions | string,
     ...restArgs: string[]
   ): Promise<ExecResult> {
-    const { args, envArray, options } = this._parseExecArgs<{
-      cwd?: string;
-      user?: string;
-      timeoutSecs?: number;
-    }>(argsOrFirstArg, envOrSecondArg, optionsOrThirdArg, restArgs);
+    const { args, envArray, options } = this._parseExecArgs<ExecOptions>(
+      argsOrFirstArg,
+      envOrSecondArg,
+      optionsOrThirdArg,
+      restArgs,
+    );
     const user = options?.user;
     const timeoutSecs = options?.timeoutSecs;
     const cwd = options?.cwd;
+    const sync = options?.sync ?? false;
+    const maxOutputBytes = options?.maxOutputBytes;
 
-    // Ensure box is created, then execute via Rust (returns Execution)
+    if (!sync && maxOutputBytes !== undefined) {
+      throw new Error("maxOutputBytes requires sync: true");
+    }
+
+    // Ensure box is created, then execute via Rust
     const box = await this._ensureBox();
+    if (sync) {
+      const res = await box.execSync(
+        cmd,
+        args,
+        envArray,
+        user,
+        timeoutSecs,
+        cwd,
+        maxOutputBytes,
+      );
+      return {
+        exitCode: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        stdoutTruncated: res.stdoutTruncated,
+        stderrTruncated: res.stderrTruncated,
+        ...(res.errorMessage !== undefined
+          ? { errorMessage: res.errorMessage }
+          : {}),
+      };
+    }
+
     const execution = await box.exec(
       cmd,
       args,
@@ -1008,61 +1031,6 @@ export class SimpleBox {
       stdout: stdoutLines.join(""),
       stderr: stderrLines.join(""),
     };
-  }
-
-  /**
-   * Execute a command synchronously in the box and return bounded collected output.
-   *
-   * Unlike `exec()`, which streams over interactive channels, `execSync()` uses
-   * a single non-interactive RPC and enforces timeout and output size limits.
-   *
-   * @param cmd - Command to execute
-   * @param args - Arguments to the command
-   * @param env - Environment variables (optional)
-   * @param options - Synchronous execution options (optional)
-   *
-   * @returns Promise resolving to SyncExecResult with exit code, output, and truncation flags
-   */
-  async execSync(cmd: string, ...args: string[]): Promise<SyncExecResult>;
-  async execSync(
-    cmd: string,
-    args: string[],
-    env?: Record<string, string>,
-  ): Promise<SyncExecResult>;
-  async execSync(
-    cmd: string,
-    args: string[],
-    env: Record<string, string> | undefined,
-    options?: SyncExecOptions,
-  ): Promise<SyncExecResult>;
-  async execSync(
-    cmd: string,
-    argsOrFirstArg?: string | string[],
-    envOrSecondArg?: Record<string, string> | string,
-    optionsOrThirdArg?: SyncExecOptions | string,
-    ...restArgs: string[]
-  ): Promise<SyncExecResult> {
-    const { args, envArray, options } = this._parseExecArgs<SyncExecOptions>(
-      argsOrFirstArg,
-      envOrSecondArg,
-      optionsOrThirdArg,
-      restArgs,
-    );
-    const user = options?.user;
-    const timeoutSecs = options?.timeoutSecs;
-    const cwd = options?.cwd;
-    const maxOutputBytes = options?.maxOutputBytes;
-
-    const box = await this._ensureBox();
-    return box.execSync(
-      cmd,
-      args,
-      envArray,
-      user,
-      timeoutSecs,
-      cwd,
-      maxOutputBytes,
-    );
   }
 
   /**

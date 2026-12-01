@@ -30,10 +30,25 @@ export interface ExecResult {
    * Standard error (stderr) as a string
    */
   stderr: string;
+
+  /**
+   * True if stdout exceeded maxOutputBytes or guest output buffering dropped data (sync mode)
+   */
+  stdoutTruncated?: boolean;
+
+  /**
+   * True if stderr exceeded maxOutputBytes or guest output buffering dropped data (sync mode)
+   */
+  stderrTruncated?: boolean;
+
+  /**
+   * Diagnostic error message when process died unexpectedly (sync mode)
+   */
+  errorMessage?: string;
 }
 
 /**
- * Result of a synchronous command execution (`execSync`).
+ * Result of a low-level synchronous command execution (`JsBox.execSync`).
  */
 export interface SyncExecResult {
   /** Process exit code (0 = success, non-zero = error) */
@@ -64,18 +79,21 @@ export interface SyncExecResult {
 }
 
 /**
- * Options for synchronous command execution (`SimpleBox.execSync`).
+ * Options for command execution (`SimpleBox.exec`).
  */
-export interface SyncExecOptions {
+export interface ExecOptions {
   /** Working directory inside the container */
   cwd?: string;
 
   /** Run as specified user */
   user?: string;
 
-  /** Execution timeout in seconds (0.1..=300.0, default 30.0) */
+  /** Execution timeout in seconds (0.1..=300.0, default 30.0 when sync is true) */
   timeoutSecs?: number;
 
-  /** Maximum bytes to capture for stdout/stderr (1024..=10485760, default 1048576) */
+  /** Use synchronous non-interactive fast path instead of streaming (default: false) */
+  sync?: boolean;
+
+  /** Maximum bytes to capture for stdout/stderr when sync is true (1024..=10485760, default 1048576) */
   maxOutputBytes?: number;
 }

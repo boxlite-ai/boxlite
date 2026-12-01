@@ -367,7 +367,7 @@ typedef struct ExecutionHandle CExecutionHandle;
 //
 // All string fields are nullable — NULL means "use default".
 // `timeout_secs` of 0.0 means no timeout for streaming exec (`boxlite_box_exec`),
-// or the default 30.0s timeout for sync exec (`boxlite_box_exec_sync` / `boxlite_simple_exec_sync`).
+// or the default 30.0s timeout for sync exec (`boxlite_box_exec_sync`).
 typedef struct BoxliteCommand {
   // Command to execute (required, must not be NULL).
   const char *command;
@@ -1566,37 +1566,17 @@ enum BoxliteErrorCode boxlite_simple_run(CBoxliteSimple *box_runner,
                                          CBoxliteExecResult **out_result,
                                          CBoxliteError *out_error);
 
-// Run a non-interactive command synchronously to completion on a simple box.
-//
-// `cmd->timeout_secs == 0.0` uses the default 30-second timeout (not no timeout).
-// `max_output_bytes == 0` uses the runtime default (1 MiB).
-// On success, `*out_result` receives an owned `CSyncExecResult*` that must be
-// released with `boxlite_free_sync_exec_result`.
-//
-// # Safety
-//
-// - If non-NULL, `box_runner` must point to a valid `CBoxliteSimple`.
-// - If non-NULL, `cmd` must point to a valid `BoxliteCommand` whose non-NULL
-//   string and array pointers remain valid for the duration of this call.
-// - If non-NULL, `out_result` and `out_error` must point to writable storage.
-enum BoxliteErrorCode boxlite_simple_exec_sync(CBoxliteSimple *box_runner,
-                                               const struct BoxliteCommand *cmd,
-                                               size_t max_output_bytes,
-                                               struct CSyncExecResult **out_result,
-                                               CBoxliteError *out_error);
-
 void boxlite_simple_free(CBoxliteSimple *box_runner);
 
 void boxlite_result_free(CBoxliteExecResult *result);
 
-// Free a `CSyncExecResult` allocated by `boxlite_box_exec_sync` or
-// `boxlite_simple_exec_sync`. Passing NULL is a no-op.
+// Free a `CSyncExecResult` allocated by `boxlite_box_exec_sync`. Passing NULL
+// is a no-op.
 //
 // # Safety
 //
 // `result` must be either NULL or a pointer previously returned by
-// `boxlite_box_exec_sync` / `boxlite_simple_exec_sync` that has not already
-// been freed, and whose `stdout_text`/`stdout_len`/`stderr_text`/`stderr_len`/
+// `boxlite_box_exec_sync` that has not already been freed, and whose `stdout_text`/`stdout_len`/`stderr_text`/`stderr_len`/
 // `error_message` fields have not been mutated by the caller.
 void boxlite_free_sync_exec_result(struct CSyncExecResult *result);
 
