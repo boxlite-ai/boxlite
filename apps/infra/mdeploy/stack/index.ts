@@ -56,7 +56,7 @@ import {
   registryProxyHostOf,
 } from './registry-proxy.ts'
 import { runnerApiUrl } from './runner-boot.ts'
-import type { RunnerAssignment, RunnerProvider, RunnerSlot, Runners } from './runners.ts'
+import type { DeploySecretFetch, RunnerAssignment, RunnerProvider, RunnerSlot, Runners } from './runners.ts'
 import { API_RUNNER_TOKEN_VARIABLE } from './runners.ts'
 import type { Storage, StorageProvider } from './storage.ts'
 import type { DeployConfig } from '../src/config.ts'
@@ -74,7 +74,7 @@ const CONTAINER_ROLES = ['api', 'proxy', 'otel-collector'] as const
  */
 const imageFor = (
   images: Images,
-  component: 'api' | 'proxy' | 'otel-collector' | 'registry-proxy',
+  component: 'api' | 'proxy' | 'otel-collector' | 'registry-proxy' | 'secret-server',
 ): $util.Input<string> => {
   const address = images[component]
   if (!address) throw new Error(`mbuild published no ${component} image for this commit`)
@@ -130,6 +130,10 @@ export type StackInputs = {
  * which is why the bundle can be built before any resource exists.
  */
 export type StackProviders = {
+  secretServer?: (input: { network: Network; database: Database; image: $util.Input<string> }) => {
+    writeUrl: $util.Output<string>
+    deployFetch: DeploySecretFetch
+  }
   images: (request: ImagesRequest) => Images
   network: NetworkProvider
   storage: StorageProvider
@@ -282,6 +286,7 @@ export const deployStack = ({
   const storage: Storage = providers.storage(config.storage)
   const cluster: Cluster = providers.cluster({ network })({ roles: CONTAINER_ROLES })
   const database: Database = providers.database({ network })(config.database)
+  const secrets = providers.secretServer?.({ network, database, image: imageFor(images, 'secret-server') })
   const cache: Cache = providers.cache({ network })(config.cache)
   const clickhouse: ClickHouse = providers.clickhouse({ network })({
     ...config.clickhouse,
@@ -439,6 +444,7 @@ export const deployStack = ({
 
   const apiEnvironment = {
     ...inputs.apiEnvironment,
+    ...(secrets && { SECRET_SERVER_URL: secrets.writeUrl }),
     // The first host's token, which is the one row the API seeds itself. Every
     // later host is registered explicitly — see `runner-registration.ts`.
     [API_RUNNER_TOKEN_VARIABLE]: defaultRunnerToken,
@@ -564,15 +570,17 @@ export const deployStack = ({
     secrets: inputs.proxySecrets,
   })
 
-  const runnerEnvironment = {
+  const runnerEnvironment: Record<string, $util.Input<string>> = {
     ...inputs.runnerEnvironment,
     OTEL_EXPORTER_OTLP_ENDPOINT: collector.otlpUrl,
   }
+  // OS Config delivers this deployment-owned value after GCE identities are registered.
+  if (secrets) delete runnerEnvironment.SECRET_SERVER_URL
   assertOneChannelPerName({
     workload: 'runner',
     environment: runnerEnvironment,
     secrets: inputs.runnerSecrets,
-    injected: [],
+    injected: secrets ? ['SECRET_SERVER_URL'] : [],
   })
   /*
    * What registers the hosts the API will not seed.
@@ -603,6 +611,7 @@ export const deployStack = ({
     ...config.runners,
     nestedVirtualization: true,
     fleet,
+    deploySecretFetch: secrets?.deployFetch,
     binary: inputs.runnerBinary,
     apiUrl: api.address,
     otlpUrl: collector.otlpUrl,

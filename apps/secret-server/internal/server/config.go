@@ -55,9 +55,6 @@ func LoadConfig() (Config, error) {
 	if c.Environment != "local" && c.Environment != "dev" && c.Environment != "staging" && c.Environment != "production" {
 		return c, errors.New("invalid ENVIRONMENT")
 	}
-	if c.Environment == "production" {
-		return c, errors.New("SECRET_MASTER_KEY_BASE64 environment provider is not permitted for ENVIRONMENT production")
-	}
 	switch c.AuthMode {
 	case "dev":
 		if c.Environment != "local" && c.Environment != "dev" {

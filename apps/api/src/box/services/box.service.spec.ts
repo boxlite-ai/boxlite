@@ -465,7 +465,7 @@ describe('BoxService inbound defaults', () => {
         transfer = {
           boxId: request.url.split('/')[4],
           payload: JSON.parse(Buffer.concat(chunks).toString()),
-          insertCalls: boxRepository.insert.mock.calls.length,
+          insertCalls: persist.mock.calls.length,
         }
         if (status === -1) {
           response.writeHead(201)
@@ -488,12 +488,22 @@ describe('BoxService inbound defaults', () => {
       const { service, boxRepository, warmPoolService } = makeCreateService({
         secretServerClient: new SecretServerClient({ get: (key: string) => values[key] } as any),
       })
+      const persist = jest.fn(async (box) => box)
+      const manager = { query: jest.fn(async () => [[{ box_id: 'claimed' }], 1]) }
+      Object.assign(boxRepository, { manager })
+      boxRepository.insert.mockImplementation(async (box, _limit, callback, initialize) => {
+        await initialize?.(manager)
+        await persist(box)
+        await callback?.(manager, box)
+        return box
+      })
       const events = (service as any).eventEmitter
       return {
         service,
         boxRepository,
         warmPoolService,
         events,
+        persist,
         transfer: () => transfer,
         close: async () => {
           server.closeAllConnections()
@@ -506,9 +516,8 @@ describe('BoxService inbound defaults', () => {
       const f = await fixture()
       const onPersist = jest.fn()
       const snapshots: unknown[] = []
-      f.boxRepository.insert.mockImplementation(async (box, _limit, callback) => {
+      f.persist.mockImplementation(async (box) => {
         snapshots.push(structuredClone(box.secrets))
-        await callback({}, box)
         return box
       })
       try {
@@ -549,7 +558,7 @@ describe('BoxService inbound defaults', () => {
           await expect(
             f.service.create({ name: 'refused', secrets }, activeOrg, Context.user(), { createdBy: 'user' }),
           ).rejects.toMatchObject({ status: 503, response: { code: 'secret_store_unavailable' } })
-          expect(f.boxRepository.insert).not.toHaveBeenCalled()
+          expect(f.persist).not.toHaveBeenCalled()
           expect(f.events.emitAsync).not.toHaveBeenCalled()
         } finally {
           await f.close()
@@ -614,7 +623,7 @@ describe('BoxService inbound defaults', () => {
 
     it('keeps plaintext out of failed inserts and emits no creation event', async () => {
       const f = await fixture()
-      f.boxRepository.insert.mockRejectedValue(new Error('insert failed'))
+      f.persist.mockRejectedValue(new Error('insert failed'))
       try {
         await expect(
           f.service.create({ name: 'failed-insert', secrets }, activeOrg, Context.user(), { createdBy: 'user' }),

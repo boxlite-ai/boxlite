@@ -3,18 +3,24 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { BadRequestException } from '@nestjs/common'
+import { applyDecorators, BadRequestException } from '@nestjs/common'
 import { Type } from 'class-transformer'
 import { IsInt, IsString, Length, Max, Min, ValidateIf, isUUID } from 'class-validator'
 import { cursorFor, cursorValue } from '../../admin/utils/pagination'
 
-type Resource = 'users' | 'invites'
+type Resource = 'users' | 'invites' | 'secrets'
+
+function PageSize(maximum: number) {
+  return applyDecorators(
+    Type(() => Number),
+    IsInt(),
+    Min(1),
+    Max(maximum),
+  )
+}
 
 export class AdminPageQuery {
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  @Max(1000)
+  @PageSize(1000)
   pageSize = 100
 
   @ValidateIf((_object, value) => value !== undefined)
@@ -34,7 +40,7 @@ export class AdminPageQuery {
         cursor[2] !== resource ||
         typeof cursor[3] !== 'string' ||
         !cursor[3] ||
-        (resource === 'invites' && !isUUID(cursor[3]))
+        (resource !== 'users' && !isUUID(cursor[3]))
       ) {
         throw new Error('Invalid page token')
       }
@@ -43,6 +49,11 @@ export class AdminPageQuery {
       throw new BadRequestException('Invalid pageToken for this organization and resource')
     }
   }
+}
+
+export class SecretPageQuery extends AdminPageQuery {
+  @PageSize(100)
+  declare pageSize: number
 }
 
 export function adminNextPage<T>(

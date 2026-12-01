@@ -338,7 +338,7 @@ Configuration options for creating a box.
     pass `False` for a private cloud tunnel. Call `forward()` for a listener;
     connections reuse the declaration and cannot undo revocation. See
     [private tunnel examples](../../docs/concepts/networking.md#private-cloud-tunnels).
-- `secrets: List[Secret]` - Secrets overwrite configured headers already present on outbound HTTPS requests.
+- `secrets` - Pass inline `Secret` objects to overwrite configured headers on outbound HTTPS requests. With a hosted runtime, include `{"secret": "openai"}` to use an organization secret by name.
   `Secret(..., headers={"x-goog-api-key": "{value}"})` selects a raw API key header;
   multiple entries share the same secret value. Each template must contain exactly one `{value}`.
   `headers` is a required keyword argument; omission, `None`, empty maps and strings are rejected.

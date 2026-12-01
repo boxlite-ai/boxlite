@@ -774,6 +774,55 @@ unsafe fn new_test_options() -> *mut CBoxliteOptions {
     opts
 }
 
+#[test]
+fn secret_reference_setter_rejects_missing_names_and_preserves_order() {
+    use crate::options::{
+        boxlite_options_add_secret_reference, boxlite_options_add_secret_with_headers,
+    };
+    use boxlite::CreateSecret::{Inline, Named};
+
+    unsafe {
+        let mut opts = Box::from_raw(new_test_options());
+        assert_eq!(
+            boxlite_options_add_secret_reference(ptr::null_mut(), c"shared".as_ptr()),
+            BoxliteErrorCode::InvalidArgument
+        );
+        for name in [ptr::null(), c"".as_ptr()] {
+            assert_eq!(
+                boxlite_options_add_secret_reference(&mut *opts, name),
+                BoxliteErrorCode::InvalidArgument
+            );
+        }
+        assert!(opts.secrets.is_empty());
+        assert!(!opts.checkpoint_override);
+
+        assert_eq!(
+            boxlite_options_add_secret_reference(&mut *opts, c"first".as_ptr()),
+            BoxliteErrorCode::Ok
+        );
+        assert!(opts.checkpoint_override);
+        boxlite_options_add_secret_with_headers(
+            &mut *opts,
+            c"private".as_ptr(),
+            c"value".as_ptr(),
+            ptr::null(),
+            [c"example.com".as_ptr()].as_ptr(),
+            1,
+            [c"Authorization".as_ptr()].as_ptr(),
+            [c"Bearer {value}".as_ptr()].as_ptr(),
+            1,
+        );
+        assert_eq!(
+            boxlite_options_add_secret_reference(&mut *opts, c"last".as_ptr()),
+            BoxliteErrorCode::Ok
+        );
+        assert!(
+            matches!(opts.secrets.as_slice(), [Named(first), Inline(private), Named(last)]
+            if first == "first" && private.name == "private" && last == "last")
+        );
+    }
+}
+
 unsafe fn new_test_advanced_options() -> *mut CAdvancedBoxOptions {
     let mut slot = MaybeUninit::<*mut CAdvancedBoxOptions>::uninit();
     let mut error = FFIError::default();

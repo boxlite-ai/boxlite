@@ -6,7 +6,8 @@ The internal encryption package protects secret values and routing policy with p
 
 This Go module runs Secret Server with database initialization, a migration
 command, authenticated secret transfer and metadata endpoints, and an
-authenticated fetch endpoint.
+authenticated fetch endpoint. See the
+[mdeploy runbook](../infra/mdeploy/README.md#gcp-secret-server) for GCP deployment and verification.
 The existing API encryption service and stored values remain unchanged.
 
 ## Server skeleton
@@ -15,8 +16,10 @@ Set `SECRET_SERVER_ROLE` to `write`, `fetch`, or `all`; set `ENVIRONMENT`,
 `DATABASE_URL`, `SECRET_MASTER_KEY_ID`, `SECRET_MASTER_KEY_BASE64`, and
 `SECRET_SERVER_AUTH_MODE`. Google mode requires `SECRET_SERVER_AUDIENCE` and,
 for write or all roles, `SECRET_SERVER_ALLOWED_CALLERS`. Dev mode requires
-`SECRET_SERVER_DEV_TOKEN` and is limited to local and dev environments. The
-environment key provider is rejected in production.
+`SECRET_SERVER_DEV_TOKEN` and is limited to local and dev environments.
+
+Production uses Google authentication. Both production roles load the same numbered
+Secret Manager version as `SECRET_MASTER_KEY_BASE64` and verify the database canary before serving.
 
 The write route group validates Google ID tokens and permits only verified emails
 on the allowlist. The fetch route checks Runner proof in `fetch` and `all` roles.
@@ -35,6 +38,18 @@ The write role exposes `POST /internal/v1/boxes/{box_id}/secrets` for encrypted
 transfers and `GET /internal/v1/secrets/{secret_id}` for metadata. A successful
 transfer returns secret IDs without values. Identical retries return the same IDs;
 a changed value or policy returns `secret_conflict`.
+
+The write role serves the following operations under `/internal/v1/organizations/{org_id}/secrets`.
+
+| Method and path relative to the collection | Result |
+| --- | --- |
+| POST collection | Create a named credential. |
+| GET collection | Return `id`, `name`, `hosts`, `headers` (stored templates), and `placeholder`, ordered by ID. Use `limit` (1–1001) and an optional UUID cursor `after`. |
+| POST `/resolve` | Resolve names to IDs and routing policy. |
+| HEAD `/{secret_id}` | Confirm organization ownership with 204 or return 404. |
+| DELETE `/{secret_id}` | Remove the organization's record. Repeat delivery returns 204. |
+
+The hosted API verifies Box references before sending a delete.
 
 The secret store serializes transfers for each box with a transaction-scoped lock.
 It checks the organization before names, and rolls back the batch if retry comparison
@@ -131,7 +146,7 @@ resolve to a nonzero TCP port so the service does not silently select one.
 
 ## Calling the package
 
-The future application configuration layer reads `SECRET_MASTER_KEY_ID` and
+The server reads `SECRET_MASTER_KEY_ID` and
 `SECRET_MASTER_KEY_BASE64`, then passes both strings to `NewEnvKeyProvider`.
 The package does not read process environment itself.
 
@@ -158,7 +173,7 @@ The provider requires a canonical standard Base64 encoding of exactly 32 random
 key bytes. IDs start with `env:`, followed by ASCII letters, digits, `.`, `_`, or
 `-`, with a maximum total length of 128 bytes. There is no default key.
 Construct the provider and cipher before serving requests; their zero values are
-not configured instances. Configure one master key for development/staging only.
+not configured instances. Configure one persistent master key per environment.
 
 `Encrypt` creates a new 32-byte DEK on every call, even for identical inputs.
 `Decrypt` unwraps the saved DEK and authenticates the value before returning it.
@@ -299,8 +314,7 @@ Invalid attestation configuration prevents startup before the listener opens.
   `exp`. This package checks `iss`, `iat` at most 60 seconds ahead, `email`
   and `email_verified`, the Compute Engine `project_id`, and that
   `instance_id` is in the registry's `gcp_iit` section.
-- **Registry.** JSON `{mode: {machine_id: runner_id}}`, written by hand for
-  staging. With `gcp_iit` enabled, an unset or blank registry fails startup.
+- **Registry.** JSON `{mode: {machine_id: runner_id}}`. GCP mdeploy generates the instance-ID to Runner-UUID map on full deployment. With `gcp_iit` enabled, an unset or blank registry fails startup.
   An explicit `{}` allows startup and logs a warning that no GCP runners can
   authenticate.
 
@@ -314,7 +328,7 @@ Invalid attestation configuration prevents startup before the listener opens.
   verifier error details.
 
 Known limitations: a captured token can be replayed until it expires, about
-an hour; the zone is not checked; the registry is written by hand.
+an hour; the zone is not checked.
 
 ## Verification
 

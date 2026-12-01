@@ -166,6 +166,134 @@ func TestIntegration(t *testing.T) {
 		t.Fatalf("timed-out transfer left %d rows: %v", count, err)
 	}
 
+	t.Run("retirement sees a transfer committed during its lock wait", func(t *testing.T) {
+		const owner = "Box333333333"
+		config := pool.Config()
+		config.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
+		config.ConnConfig.RuntimeParams["application_name"] = "retire-box-lock-test"
+		cleanupPool, err := pgxpool.NewWithConfig(ctx, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanupPool.Close()
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		observer, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer observer.Release()
+		writer, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Rollback(context.Background())
+		if _, err := writer.Exec(ctx, "SELECT pg_advisory_xact_lock($1, hashtext($2))", boxLockClass, owner); err != nil {
+			t.Fatal(err)
+		}
+		s := secret("10000000-0000-4000-8000-000000000013", "PRIVATE", "value")
+		_, err = writer.Exec(ctx, `INSERT INTO secret
+			(id, organization_id, scope, box_id, name, name_normalized, ciphertext, encrypted_dek, key_id, hosts, headers, placeholder, created_by)
+			VALUES ($1, $2, 'box', $3, $4, $4, $5, $6, $7, $8, $9, $10, $11)`,
+			s.Metadata.ID, org, owner, s.Metadata.Name, s.Envelope.Ciphertext, s.Envelope.WrappedDEK.Ciphertext,
+			s.Envelope.WrappedDEK.KeyID, s.Metadata.Hosts, s.Metadata.Headers, s.Metadata.Placeholder, s.Metadata.CreatedBy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- RetireBoxSecrets(ctx, cleanupPool, org, owner) }()
+		for {
+			var blocked bool
+			err := observer.QueryRow(ctx, `SELECT EXISTS (
+				SELECT FROM pg_stat_activity WHERE datname=current_database() AND application_name='retire-box-lock-test'
+				AND wait_event='advisory' AND $1 = ANY(pg_blocking_pids(pid)))`, int32(writer.Conn().PgConn().PID())).Scan(&blocked)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if blocked {
+				break
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("retirement finished before waiting for the writer: %v", err)
+			case <-ctx.Done():
+				t.Fatal("retirement did not reach the writer's lock")
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		if err := writer.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		var remaining int
+		var retired bool
+		err = observer.QueryRow(ctx, `SELECT
+			(SELECT count(*) FROM secret WHERE organization_id=$1 AND box_id=$2 AND scope='box'),
+			EXISTS (SELECT FROM retired_box_secret_owner WHERE organization_id=$1 AND box_id=$2)`, org, owner).Scan(&remaining, &retired)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if remaining != 0 || !retired {
+			t.Fatalf("committed retirement: private rows=%d, retired=%t; want 0, true", remaining, retired)
+		}
+	})
+
+	t.Run("retirement rolls back on lock timeout and can be retried", func(t *testing.T) {
+		const owner = "Box444444444"
+		value := secret("10000000-0000-4000-8000-000000000014", "PRIVATE", "value")
+		if _, err := InsertBoxSecrets(ctx, pool, org, owner, []Secret{value}, reject); err != nil {
+			t.Fatal(err)
+		}
+		config := pool.Config()
+		config.ConnConfig.RuntimeParams["lock_timeout"] = "150ms"
+		cleanup, err := pgxpool.NewWithConfig(ctx, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup.Close()
+		checkState := func(t *testing.T, wantSecret, wantRetired bool) {
+			t.Helper()
+			var present, retired bool
+			err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM secret WHERE id=$1),
+				EXISTS (SELECT FROM retired_box_secret_owner WHERE organization_id=$2 AND box_id=$3)`,
+				value.Metadata.ID, org, owner).Scan(&present, &retired)
+			if err != nil || present != wantSecret || retired != wantRetired {
+				t.Fatalf("secret present=%t, retired=%t, error=%v; want %t, %t", present, retired, err, wantSecret, wantRetired)
+			}
+		}
+		for _, tc := range []struct {
+			name, lock string
+			args       []any
+		}{
+			{"Box lock", "SELECT pg_advisory_xact_lock($1, hashtext($2))", []any{boxLockClass, owner}},
+			{"retirement marker", "LOCK TABLE retired_box_secret_owner IN SHARE MODE", nil},
+			{"ciphertext delete", "LOCK TABLE secret IN SHARE MODE", nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				blocker, err := pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer blocker.Rollback(ctx)
+				if _, err := blocker.Exec(ctx, tc.lock, tc.args...); err != nil {
+					t.Fatal(err)
+				}
+				err = RetireBoxSecrets(ctx, cleanup, org, owner)
+				var pgErr *pgconn.PgError
+				if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+					t.Fatalf("retirement error = %v, want lock timeout", err)
+				}
+				checkState(t, true, false)
+			})
+		}
+		if err := RetireBoxSecrets(ctx, pool, org, owner); err != nil {
+			t.Fatal(err)
+		}
+		checkState(t, false, true)
+	})
+
 	t.Run("canceled transfer cannot begin", func(t *testing.T) {
 		canceled, cancel := context.WithCancel(ctx)
 		cancel()

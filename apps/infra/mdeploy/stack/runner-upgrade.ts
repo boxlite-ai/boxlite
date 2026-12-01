@@ -159,6 +159,8 @@ export type UpgradeTarget = {
    * reasons. Never empty: see `assertUnitEnvironment`.
    */
   otlpUrl?: string | null
+  /** The fetch role's published HTTPS endpoint, when the stage deploys Secret Server. */
+  secretServerUrl?: string | null
   /**
    * Which object store a volume is mounted from, or null where the boot script
    * writes no such key. The cloud's answer: only the GCP hosts carry gcsfuse,
@@ -291,9 +293,10 @@ const assertUpgradeTarget = (target: UpgradeTarget): void => {
 const assertUnitEnvironment = ({
   apiUrl,
   otlpUrl,
+  secretServerUrl,
   volumeBackend,
   registryProxyHost,
-}: Pick<UpgradeTarget, 'apiUrl' | 'otlpUrl' | 'volumeBackend' | 'registryProxyHost'>): void => {
+}: Pick<UpgradeTarget, 'apiUrl' | 'otlpUrl' | 'secretServerUrl' | 'volumeBackend' | 'registryProxyHost'>): void => {
   if (apiUrl != null && !UNIT_ENV_URL.test(apiUrl)) {
     throw new RunnerUpgradeError(
       `the control plane's URL reaches a single-quoted assignment and an awk invocation that run as root, ` +
@@ -305,6 +308,9 @@ const assertUnitEnvironment = ({
       `the collector's URL reaches the same two places, and an empty one would converge the fleet onto ` +
         `the value that silences its exporter; got ${JSON.stringify(otlpUrl)}`,
     )
+  }
+  if (secretServerUrl != null && (!secretServerUrl.startsWith('https://') || !UNIT_ENV_URL.test(secretServerUrl))) {
+    throw new RunnerUpgradeError('the Secret Server fetch URL must be an HTTPS endpoint')
   }
   if (volumeBackend != null && !VOLUME_BACKEND.test(volumeBackend)) {
     throw new RunnerUpgradeError(`the volume backend reaches the same two places; got ${JSON.stringify(volumeBackend)}`)
@@ -548,11 +554,12 @@ exit 101
 export const unitEnvironmentBlock = ({
   apiUrl,
   otlpUrl,
+  secretServerUrl,
   volumeBackend,
   registryProxyHost,
   runnerEnv,
   dataDiskIdentity = null,
-}: Pick<UpgradeTarget, 'otlpUrl' | 'volumeBackend' | 'registryProxyHost' | 'runnerEnv'> & {
+}: Pick<UpgradeTarget, 'otlpUrl' | 'secretServerUrl' | 'volumeBackend' | 'registryProxyHost' | 'runnerEnv'> & {
   apiUrl: string
   /**
    * The fleet's data-disk identity, or null where the cloud's runners keep box
@@ -562,9 +569,9 @@ export const unitEnvironmentBlock = ({
    */
   dataDiskIdentity?: RunnerDataDiskIdentity | null
 }): string => {
-  assertUnitEnvironment({ apiUrl, otlpUrl, volumeBackend, registryProxyHost })
+  assertUnitEnvironment({ apiUrl, otlpUrl, secretServerUrl, volumeBackend, registryProxyHost })
   if (dataDiskIdentity) assertDataDiskIdentity(dataDiskIdentity)
-  const custom = renderRunnerEnvironment(runnerEnv)
+  const custom = renderRunnerEnvironment(runnerEnv, secretServerUrl ? ['SECRET_SERVER_URL'] : [])
   // An array, so an optional key is absent rather than empty: an AWS host's
   // boot script writes no backend, a caller that supplied no collector has no
   // endpoint to enforce, and a stage without a registry proxy has no host to
@@ -574,6 +581,7 @@ export const unitEnvironmentBlock = ({
   const expected = [
     `'BOXLITE_API_URL=${runnerApiUrl(apiUrl)}'`,
     ...(otlpUrl ? [`'OTEL_EXPORTER_OTLP_ENDPOINT=${otlpUrl}'`] : []),
+    ...(secretServerUrl ? [`'SECRET_SERVER_URL=${secretServerUrl}'`] : []),
     ...(volumeBackend ? [`'VOLUME_STORAGE_BACKEND=${volumeBackend}'`] : []),
     ...(registryProxyHost ? [`'REGISTRY_PROXY_HOST=${registryProxyHost}'`] : []),
     ...(dataDiskIdentity ? [`'GCP_PROJECT_ID=${dataDiskIdentity.project}'`, `'GCP_ZONE=${dataDiskIdentity.zone}'`] : []),
@@ -741,17 +749,18 @@ converge_unit_environment() {
 export const renderUnitEnvironmentPolicyScripts = ({
   apiUrl,
   otlpUrl,
+  secretServerUrl,
   volumeBackend,
   registryProxyHost,
   runnerEnv,
   dataDiskIdentity = null,
-}: Pick<UpgradeTarget, 'otlpUrl' | 'volumeBackend' | 'registryProxyHost' | 'runnerEnv'> & {
+}: Pick<UpgradeTarget, 'otlpUrl' | 'secretServerUrl' | 'volumeBackend' | 'registryProxyHost' | 'runnerEnv'> & {
   apiUrl: string
   /** See `unitEnvironmentBlock`. The GCP policy names one; nothing else does. */
   dataDiskIdentity?: RunnerDataDiskIdentity | null
 }): UpgradePolicyScripts => {
   const block = `set -euo pipefail
-${unitEnvironmentBlock({ apiUrl, otlpUrl, volumeBackend, registryProxyHost, runnerEnv, dataDiskIdentity })}`
+${unitEnvironmentBlock({ apiUrl, otlpUrl, secretServerUrl, volumeBackend, registryProxyHost, runnerEnv, dataDiskIdentity })}`
   return {
     validate: `${SHEBANG}${block}
 if unit_environment_settled; then exit 100; fi
@@ -793,6 +802,7 @@ ${guards(target, 'return 0')}${swapSequence(target, 'return 0')})
     ? `${unitEnvironmentBlock({
         apiUrl: target.apiUrl,
         otlpUrl: target.otlpUrl,
+        secretServerUrl: target.secretServerUrl,
         volumeBackend: target.volumeBackend,
         registryProxyHost: target.registryProxyHost,
         runnerEnv: target.runnerEnv,

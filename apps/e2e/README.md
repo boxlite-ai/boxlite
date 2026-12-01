@@ -81,6 +81,24 @@ lifetimes, and reports cleanup failures. It is outside the production smoke
 selection because it uses checkpoint storage and multiple guest lifecycles. Loopback, mock-storage and
 native stub checks do not satisfy this real VM/storage acceptance case.
 
+### Named secret lifecycle
+
+Run the named secret case against a disposable deployment with Secret Server write and fetch roles, a registered Runner, and HTTPS preview access.
+
+- Give the owner API key Box creation, `read:secrets`, and `write:secrets` permissions.
+- Set `BOXLITE_E2E_FOREIGN_PROFILE` to a Box creator in a second organization on the same API.
+- Set `BOXLITE_E2E_SECRET_PGSERVICE` to a libpq service that can count Box-owned rows in the Secret Server's `secret` table.
+
+With the checkout's Python SDK installed and the API profile configured, run
+`pytest apps/e2e/cases/test_named_secret_lifecycle.py -v` from the repository root.
+
+| Box lifecycle | Expected result |
+| --- | --- |
+| A runs, then stops before B exists | Both HTTPS requests succeed while A runs. Stopped A alone blocks deletion of the shared ID with 409. |
+| B starts, then A restarts | B uses the shared secret. A repeats the private and shared HTTPS requests successfully. |
+| A is destroyed | A's private row disappears. B makes a fresh HTTPS request and alone blocks deletion with 409. |
+| B is destroyed | Deleting the shared ID and repeating the delete both return 204. The ID disappears from the list. |
+
 ### Existing coverage
 
 CLI cases invoke detached workloads as `boxlite run -d IMAGE sleep 300`.

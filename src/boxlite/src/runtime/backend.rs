@@ -44,6 +44,28 @@ pub(crate) trait RuntimeBackend: Send + Sync {
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)>;
 
+    async fn create_with_names(
+        &self,
+        _options: BoxOptions,
+        _name: Option<String>,
+        _references: Vec<(usize, String)>,
+    ) -> BoxliteResult<LiteBox> {
+        Err(BoxliteError::Unsupported(
+            "Named secrets require a hosted runtime".into(),
+        ))
+    }
+
+    async fn get_or_create_with_names(
+        &self,
+        _options: BoxOptions,
+        _name: Option<String>,
+        _references: Vec<(usize, String)>,
+    ) -> BoxliteResult<(LiteBox, bool)> {
+        Err(BoxliteError::Unsupported(
+            "Named secrets require a hosted runtime".into(),
+        ))
+    }
+
     async fn get(&self, id_or_name: &str) -> BoxliteResult<Option<LiteBox>>;
 
     async fn get_info(&self, id_or_name: &str) -> BoxliteResult<Option<BoxInfo>>;

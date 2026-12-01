@@ -9,6 +9,10 @@ import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 export const ORGANIZATION_ROLE_PERMISSIONS_GROUPS: { name: string; permissions: OrganizationRolePermissionsEnum[] }[] =
   [
     {
+      name: 'Secrets',
+      permissions: [OrganizationRolePermissionsEnum.READ_SECRETS, OrganizationRolePermissionsEnum.WRITE_SECRETS],
+    },
+    {
       name: 'Boxes',
       permissions: [OrganizationRolePermissionsEnum.WRITE_BOXES, OrganizationRolePermissionsEnum.DELETE_BOXES],
     },

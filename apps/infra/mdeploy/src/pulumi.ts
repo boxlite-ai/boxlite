@@ -166,6 +166,7 @@ export type PulumiDeployInput = {
   stageEnvironment?: Record<string, string>
   log: (line: string) => void
   createStackWith?: StackFactory
+  programWith?: typeof gcpProgram
   /**
    * Who answers what the project already holds for this stage's API host.
    *
@@ -189,6 +190,7 @@ export const pulumiDeploy = async ({
   stageEnvironment = {},
   log,
   createStackWith = createStack,
+  programWith = gcpProgram,
   lookupAuthorizations,
 }: PulumiDeployInput): Promise<number> => {
   deploymentComponents({ value: components, home: 'gcp', intent })
@@ -259,7 +261,16 @@ export const pulumiDeploy = async ({
   const stack = await createStackWith({
     projectName: app,
     stackName: stage,
-    program: gcpProgram({ app, stage, region: scope.region, project, zone: scope.zone, environment, cwd: config.root }),
+    program: programWith({
+      app,
+      stage,
+      region: scope.region,
+      project,
+      zone: scope.zone,
+      components,
+      environment,
+      cwd: config.root,
+    }),
     /*
      * The whole stage environment, not only the credentials and the passphrase.
      * The engine spawns a provider plugin per provider, and those are the

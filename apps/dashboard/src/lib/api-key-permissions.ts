@@ -14,6 +14,8 @@ export const API_KEY_PERMISSION_LABELS: Record<string, string> = {
   'read:registries': 'View registries',
   'write:registries': 'Manage registry credentials',
   'delete:registries': 'Delete registry credentials',
+  'read:secrets': 'List secret names',
+  'write:secrets': 'Create and delete secrets',
   'read:members': 'View members',
   'write:members': 'Manage members and invitations',
 }
@@ -23,7 +25,7 @@ export const API_KEY_PERMISSION_HELP: Record<string, string> = {
   'write:images': 'Includes creating and deleting image aliases.',
   'write:members': 'Includes member and invitation management, and API key revocation.',
 }
-export const API_KEY_PERMISSION_GROUPS = ['Boxes', 'Volumes', 'Images', 'Registries', 'Members'].map(
+export const API_KEY_PERMISSION_GROUPS = ['Boxes', 'Volumes', 'Images', 'Registries', 'Members', 'Secrets'].map(
   (name) => CREATE_API_KEY_PERMISSIONS_GROUPS.find((group) => group.name === name)!,
 )
 export const IMPLICIT_BOX_READ = 'Reading boxes is included and cannot be disabled here.'

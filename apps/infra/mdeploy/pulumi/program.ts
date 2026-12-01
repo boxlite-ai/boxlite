@@ -22,6 +22,7 @@
  * credentials to deploy at all.
  */
 
+import type { Components } from '../src/components.ts'
 import { readStackEnvironment } from '../src/stack-env.ts'
 import { gcpRunnerArtifactsBucket, resolveRunnerBinary } from '../stack/runner-binary.ts'
 import type { deployStack } from '../stack/index.ts'
@@ -153,6 +154,7 @@ export const installGlobals = ({
 }
 
 export type ProgramInput = {
+  components: Components
   /** The app and stage this deploy is for. Both name the state it adopts. */
   app: string
   stage: string
@@ -199,6 +201,7 @@ export const gcpProgram =
     region,
     project,
     zone = null,
+    components,
     environment,
     cwd,
     loadModules: load = loadModules,
@@ -259,6 +262,8 @@ export const gcpProgram =
 
     const outputs = deployStack({
       providers: gcpStackProviders({
+        // A Runner-only update targets OS policies and their grant. Those resources consume the Runner archive.
+        releaseImageManifest: components === 'runner' ? undefined : environment.BOXLITE_RELEASE_DIGESTS,
         stage,
         region,
         project,
@@ -275,6 +280,10 @@ export const gcpProgram =
         // the API with, so it is read from the one declaration of it.
         volumePrefix: config.storage.volumePrefix,
         managedClickHouse: stackEnvironment.managedClickHouse,
+        secretServer: {
+          channel: environment.SECRET_SERVER_INCIDENT_CHANNEL,
+          fetchLimit: environment.SECRET_SERVER_FETCH_LIMIT,
+        },
         otelOpenapiEnabled: stackEnvironment.otelOpenapiEnabled,
         clickStackConsumer: stackEnvironment.clickStackConsumer,
       }),

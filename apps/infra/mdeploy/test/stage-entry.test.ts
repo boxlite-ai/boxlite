@@ -22,6 +22,39 @@ const run = (script: string, env: Record<string, string>, cwd?: string) =>
     env: { ...process.env, ...env },
   })
 
+test('stage release tags and explicitly selected dev PR heads deploy their resolved infrastructure', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'infra-source-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const output = join(directory, 'output')
+  const head = 'a'.repeat(40)
+  const candidate = 'e'.repeat(40)
+  for (const [stage, ref, prHead, base, expected] of [
+    ['dev', '#123', head, 'main', candidate],
+    ['dev', '#123', 'b'.repeat(40), 'main', head],
+    ['dev', '#123', head, 'other', head],
+    ['stage', 'v1.2.3', '', '', candidate],
+    ['prod', 'v1.2.3', '', '', head],
+  ]) {
+    writeFileSync(output, '')
+    const result = run(step(deployment.jobs.resolve, 'infra').run, {
+      STAGE: stage!,
+      REF: ref!,
+      PR_HEAD: prHead!,
+      PR_BASE: base!,
+      GITHUB_SHA: head,
+      CANDIDATE: candidate,
+      GITHUB_OUTPUT: output,
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(readFileSync(output, 'utf8'), `sha=${expected}\n`)
+  }
+  for (const job of [deployment.jobs.plan, deployment.jobs.deploy]) {
+    const checkouts = job.steps.filter((item: { uses?: string }) => item.uses?.startsWith('actions/checkout@'))
+    assert.equal(checkouts.length, 1)
+    assert.equal(checkouts[0].with.ref, '${{ needs.resolve.outputs.infra_sha }}')
+  }
+})
+
 test('stage admits SHA, PR and stable tags while prod admission remains', () => {
   const directory = mkdtempSync(join(tmpdir(), 'stage-ref-policy-'))
   try {
@@ -185,11 +218,12 @@ test('stage PR resolution requires an open, mergeable request and uses its merge
           mergeable,
           potentialMergeCommit: { oid: merge },
           headRefOid: 'a'.repeat(40),
+          baseRefName: 'main',
           isCrossRepository: true,
         }),
       })
       assert.equal(result.status === 0, allowed, `${state}/${mergeable}: ${result.stdout}${result.stderr}`)
-      assert.equal(readFileSync(output, 'utf8'), allowed ? `sha=${merge}\n` : '')
+      assert.equal(readFileSync(output, 'utf8'), allowed ? `head=${'a'.repeat(40)}\nbase=main\nsha=${merge}\n` : '')
     }
   } finally {
     rmSync(directory, { recursive: true, force: true })

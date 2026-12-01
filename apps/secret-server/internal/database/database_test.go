@@ -327,7 +327,7 @@ func TestIntegration(t *testing.T) {
 		if err := Migrate(ctx, pool); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := pool.Exec(ctx, `INSERT INTO goose_db_version (version_id, is_applied) VALUES (3, true)`); err != nil {
+		if _, err := pool.Exec(ctx, `INSERT INTO goose_db_version (version_id, is_applied) VALUES ($1, true)`, schemaVersion+1); err != nil {
 			t.Fatal(err)
 		}
 		if err := Migrate(ctx, pool); err != nil {

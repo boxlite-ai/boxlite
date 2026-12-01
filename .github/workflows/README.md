@@ -235,6 +235,12 @@ dashboard-only change reaches Codecov with no report — which the patch status
 rejects as a missing report rather than as low coverage. Specs choose their own
 environment with a `// @vitest-environment jsdom` pragma.
 
+`API Tests` exercises the public organization secret list against the Go Secret
+Server and a fresh PostgreSQL database. The job checks Jest's results for both
+the five-field metadata test and the 101-record pagination test. To run the same
+checks locally, set `SECRET_TEST_DATABASE_URL` to a fresh database and run
+`make test:apps:secret-server:secret-list-api`.
+
 `API Tests` also runs the shared CI Listener and standalone host suites, using
 the job's disposable PostgreSQL service through the same `DB_HOST`, `DB_PORT`,
 `DB_USERNAME`, `DB_PASSWORD` and `DB_DATABASE` settings as other API tests.

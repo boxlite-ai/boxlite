@@ -171,7 +171,7 @@ unsafe fn create_box(
 
         tokio_rt.spawn(async move {
             let result = runtime_clone
-                .create(opts_handle.options, opts_handle.name)
+                .create_with_secrets(opts_handle.options, opts_handle.name, opts_handle.secrets)
                 .await
                 .map(|handle| {
                     let box_id = handle.id().clone();
@@ -232,7 +232,11 @@ unsafe fn get_or_create_box(
 
         tokio_rt.spawn(async move {
             let result = runtime_clone
-                .get_or_create(opts_handle.options, opts_handle.name)
+                .get_or_create_with_secrets(
+                    opts_handle.options,
+                    opts_handle.name,
+                    opts_handle.secrets,
+                )
                 .await
                 .map(|(handle, created)| {
                     let box_id = handle.id().clone();

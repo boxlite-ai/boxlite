@@ -456,6 +456,22 @@ describe('CreateBoxDto detach policy', () => {
 })
 
 describe('CreateBoxDto secrets', () => {
+  it('accepts mixed named and inline entries and rejects reference overrides', async () => {
+    const inline = { name: 'private', value: 'fixture', hosts: ['private.example'], headers: { 'X-Auth': '{value}' } }
+    const options = { whitelist: true, forbidNonWhitelisted: true }
+    expect(
+      await validate(plainToInstance(CreateBoxDto, { secrets: [inline, { secret: 'openai' }] }), options),
+    ).toHaveLength(0)
+    for (const reference of [
+      { secret: 'openai', hosts: inline.hosts },
+      { secret: 'openai', value: inline.value },
+      { secret: '' },
+      { secretId: 'id' },
+    ]) {
+      expect(await validate(plainToInstance(CreateBoxDto, { secrets: [reference] }), options)).not.toHaveLength(0)
+    }
+  })
+
   it('accepts a secret with name+value+hosts and an optional placeholder', async () => {
     const errors = await validate(
       plainToInstance(CreateBoxDto, {

@@ -13,7 +13,25 @@ import {
   releaseImageDigests,
   resolveRegistry,
 } from '../src/address.ts'
-import { BuildConfigError, onlyArtifact, parseBuildConfig, registryFor } from '../src/config.ts'
+import {
+  BuildConfigError,
+  deploymentArtifacts,
+  loadArtifactConfig,
+  onlyArtifact,
+  parseBuildConfig,
+  registryFor,
+} from '../src/config.ts'
+
+test('the deployment image set requires Secret Server in each deployment stage', () => {
+  const config = loadArtifactConfig({ cwd: new URL('../../', import.meta.url).pathname })
+  for (const stage of ['dev', 'stage', 'prod']) {
+    assert.equal(
+      deploymentArtifacts(config, stage).artifacts['secret-server']?.dockerfile,
+      'apps/secret-server/Dockerfile',
+    )
+  }
+  assert.equal(deploymentArtifacts(config, 'preview').artifacts['secret-server'], undefined)
+})
 
 const SCAN = { blockOn: ['CRITICAL', 'HIGH'], timeoutSeconds: 300 }
 

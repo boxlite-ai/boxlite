@@ -1927,6 +1927,12 @@ void boxlite_options_add_secret_with_headers(CBoxliteOptions *opts,
                                              const char *const *header_templates,
                                              int headers_count);
 
+// Add a hosted organization secret by name in request order.
+// # Safety
+// A non-null options pointer must reference a live, exclusively accessible handle.
+// A non-null name must reference a readable NUL-terminated UTF-8 string.
+enum BoxliteErrorCode boxlite_options_add_secret_reference(CBoxliteOptions *opts, const char *name);
+
 // Deprecated: use `boxlite_options_set_auto_delete_interval`.
 void boxlite_options_set_auto_remove(CBoxliteOptions *opts, int val);
 

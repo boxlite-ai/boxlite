@@ -14,6 +14,10 @@ const PERMISSION_GROUPS: ReadonlyArray<readonly [string, ReadonlyArray<{ name: s
 ]
 
 describe('permission groups', () => {
+  it.each(PERMISSION_GROUPS)('offer list and management permissions for secrets in %s', (_source, groups) => {
+    expect(groups.find((group) => group.name === 'Secrets')?.permissions).toEqual(['read:secrets', 'write:secrets'])
+  })
+
   /**
    * `*:templates` names the image/template subsystem removed upstream: no API
    * route enforces those scopes any more, so a group offering them grants

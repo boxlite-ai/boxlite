@@ -449,9 +449,23 @@ impl BoxOptions {
 #[async_trait::async_trait]
 impl RuntimeBackend for RestRuntime {
     async fn create(&self, options: BoxOptions, name: Option<String>) -> BoxliteResult<LiteBox> {
+        self.create_with_names(options, name, Vec::new()).await
+    }
+
+    async fn create_with_names(
+        &self,
+        options: BoxOptions,
+        name: Option<String>,
+        references: Vec<(usize, String)>,
+    ) -> BoxliteResult<LiteBox> {
         // A checkpoint source carries no other option: the server restores
         // the saved box, so this never builds a `CreateBoxRequest`.
         if let Some(checkpoint) = options.checkpoint_source()? {
+            if !references.is_empty() {
+                return Err(BoxliteError::InvalidArgument(
+                    "a checkpoint box inherits its secret bindings".into(),
+                ));
+            }
             return self
                 .create_from_checkpoint(checkpoint, name.as_deref())
                 .await;
@@ -493,7 +507,18 @@ impl RuntimeBackend for RestRuntime {
                 .await?;
         }
 
-        let req = CreateBoxRequest::from_options(&options, name);
+        // The hosted store accepts at most 64 total entries in a mixed request.
+        if !references.is_empty() && options.secrets.len() + references.len() > 64 {
+            return Err(BoxliteError::InvalidArgument(
+                "secrets must contain at most 64 entries".into(),
+            ));
+        }
+        let mut req = CreateBoxRequest::from_options(&options, name);
+        for (index, secret) in references {
+            req.secrets
+                .get_or_insert_with(Vec::new)
+                .insert(index, super::types::SecretEntry::Named { secret });
+        }
         let resp = self.client.create_box(&req).await?;
         let info = resp.to_box_info()?;
         let rest_box = Arc::new(RestBox::new(self.client.clone(), info));
@@ -504,6 +529,16 @@ impl RuntimeBackend for RestRuntime {
         &self,
         options: BoxOptions,
         name: Option<String>,
+    ) -> BoxliteResult<(LiteBox, bool)> {
+        self.get_or_create_with_names(options, name, Vec::new())
+            .await
+    }
+
+    async fn get_or_create_with_names(
+        &self,
+        options: BoxOptions,
+        name: Option<String>,
+        references: Vec<(usize, String)>,
     ) -> BoxliteResult<(LiteBox, bool)> {
         if matches!(options.rootfs, crate::RootfsSpec::Checkpoint(_)) {
             return Err(BoxliteError::Unsupported(
@@ -529,6 +564,11 @@ impl RuntimeBackend for RestRuntime {
             let path = format!("/boxes/{box_name}");
             match self.client.get::<BoxResponse>(&path).await {
                 Ok(response) => {
+                    if !references.is_empty() {
+                        return Err(BoxliteError::Unsupported(
+                            "cannot verify named secret bindings on an existing box".into(),
+                        ));
+                    }
                     // TODO DISCUSS: Legacy read-write volumes retain name-based reuse without
                     // verifying mount metadata; decide whether tighter protection is preferable.
                     if uses_mounts_field_for_new_mountspec || has_read_only_mounts {
@@ -559,7 +599,7 @@ impl RuntimeBackend for RestRuntime {
             }
         }
         // Create new box
-        let litebox = self.create(options, name).await?;
+        let litebox = self.create_with_names(options, name, references).await?;
         Ok((litebox, true))
     }
 
@@ -2192,6 +2232,56 @@ mod tests {
             .unwrap()
             .remove("headers");
         assert_eq!(before, with_header);
+    }
+
+    #[tokio::test]
+    async fn named_secrets_follow_existing_inline_values_in_wire_order() {
+        let (port, server) = capture_server(vec![(201, BOX_RESPONSE)]).await;
+        let runtime = crate::BoxliteRuntime::rest(BoxliteRestOptions::new(format!(
+            "http://127.0.0.1:{port}"
+        )))
+        .unwrap();
+        let inline = |name: &str| crate::Secret {
+            name: name.into(),
+            value: "test".into(),
+            hosts: vec![format!("{name}.example")],
+            placeholder: format!("<BOXLITE_SECRET:{name}>"),
+            headers: Some(std::collections::BTreeMap::from([(
+                "X-Key".into(),
+                "{value}".into(),
+            )])),
+        };
+        let options = BoxOptions {
+            secrets: vec![inline("first")],
+            ..Default::default()
+        };
+        runtime
+            .create_with_secrets(
+                options,
+                None,
+                vec![
+                    crate::CreateSecret::Named("shared".into()),
+                    crate::CreateSecret::Inline(inline("second")),
+                    crate::CreateSecret::Named("last".into()),
+                ],
+            )
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        let body: serde_json::Value = serde_json::from_str(&requests[0].1).unwrap();
+        let entries = body["secrets"].as_array().unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0]["name"], "first");
+        assert_eq!(entries[1], serde_json::json!({"secret":"shared"}));
+        assert_eq!(entries[2]["name"], "second");
+        assert_eq!(entries[3], serde_json::json!({"secret":"last"}));
+        let oversized = vec![crate::CreateSecret::Named("shared".into()); 65];
+        let error = runtime
+            .create_with_secrets(BoxOptions::default(), None, oversized)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, BoxliteError::InvalidArgument(_)));
     }
 
     #[tokio::test]

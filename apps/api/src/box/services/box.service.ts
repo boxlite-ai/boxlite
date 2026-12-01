@@ -110,6 +110,7 @@ import { BoxActivityService } from './box-activity.service'
 import { assertWithinPerBoxLimits } from './per-box-limits'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
+import { reserveBoxSecretTransfer } from './box-secret-cleanup.service'
 import { SecretServerClient } from './secret-server-client'
 import { OutboundPolicy, setRunnerOutbound } from '../runner-adapter/network-policy'
 import { isCuratedSelector, withoutRegistryProxy } from '../../image/utils/image-ref.util'
@@ -145,7 +146,7 @@ export type BoxCreationOptions = {
 
 export type ProxyAdmission = (box: Box, boxId: string) => void
 
-function validateSecrets(secrets: BoxSecret[] | undefined): void {
+export function validateSecrets(secrets: BoxSecret[] | undefined): void {
   const forbidden = new Set([
     'host',
     'connection',
@@ -175,7 +176,7 @@ function validateSecrets(secrets: BoxSecret[] | undefined): void {
     if (!headers || typeof headers !== 'object' || Array.isArray(headers) || Object.keys(headers).length === 0) {
       throw new BadRequestError(`secret ${JSON.stringify(secret.name)} has no headers; recreate the box with headers`)
     }
-    if (typeof secret.value !== 'string' || controls.test(secret.value)) {
+    if (!secret.secretId && (typeof secret.value !== 'string' || controls.test(secret.value))) {
       throw new BadRequestError(`Secret ${secret.name} has an invalid header value`)
     }
     const ownHeaders = new Set<string>()
@@ -330,7 +331,6 @@ export class BoxService {
     organization = Object.assign(Object.create(Object.getPrototypeOf(organization)) as Organization, organization, {
       nestedVirtualizationEnabled,
     })
-    validateSecrets(createBoxDto.secrets)
     const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
     if (hasDisabledOutboundRules(outboundEnabled ? 'enabled' : 'disabled', createBoxDto.outboundAllowNet)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
@@ -350,6 +350,10 @@ export class BoxService {
       const limits = await this.organizationBoxLimits.resolve(organization)
       assertWithinPerBoxLimits(cpu, mem, disk, limits)
       this.organizationService.assertOrganizationIsNotSuspended(organization)
+
+      const entries = createBoxDto.secrets ?? []
+      const secrets = entries.length ? await this.secretServerClient.resolveForBox(organization.id, entries) : []
+      validateSecrets(secrets)
 
       // Admission decides whether this organization may boot from this image at
       // all; it is the gate that replaced "curated images only". It runs after
@@ -489,12 +493,26 @@ export class BoxService {
 
       // Complete local validation before transferring values. Only references
       // may reach insertion, transactional callbacks, or creation events.
-      box.secrets = await this.secretServerClient.storeBoxSecrets(
-        box.id,
-        organization.id,
-        options.createdBy,
-        createBoxDto.secrets || [],
-      )
+      const inline = secrets.filter((secret) => !secret.secretId)
+      if (this.secretServerClient.enabled) this.secretServerClient.validateInline(inline)
+      const claim =
+        inline.length && this.secretServerClient.enabled
+          ? await reserveBoxSecretTransfer(this.boxRepository.manager, organization.id, box.id)
+          : undefined
+      const initialize = claim
+        ? async (manager: EntityManager) => {
+            await claim(manager)
+            const stored = await this.secretServerClient.storeBoxSecrets(
+              box.id,
+              organization.id,
+              options.createdBy,
+              inline,
+            )
+            let inlineIndex = 0
+            box.secrets = secrets.map((secret) => (secret.secretId ? secret : stored[inlineIndex++]))
+          }
+        : undefined
+      box.secrets = claim ? [] : secrets
 
       // No caller-provided name -> assign a fun default (e.g. "cozy-otter"),
       // falling back to "cozy-otter-{boxId}" if it collides with the per-org
@@ -514,9 +532,11 @@ export class BoxService {
       const insertedBox = await this.persistOnAvailableRunner(box, { regions: [region.id], boxClass }, async () => {
         coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
         const insert = () =>
-          options.onPersist
-            ? this.boxRepository.insert(box, options.maxCreatedBoxes, options.onPersist)
-            : this.boxRepository.insert(box, options.maxCreatedBoxes)
+          initialize
+            ? this.boxRepository.insert(box, options.maxCreatedBoxes, options.onPersist, initialize)
+            : options.onPersist
+              ? this.boxRepository.insert(box, options.maxCreatedBoxes, options.onPersist)
+              : this.boxRepository.insert(box, options.maxCreatedBoxes)
         return createBoxDto.name
           ? insert()
           : persistWithGeneratedBoxName(box.id, (name) => {
@@ -539,6 +559,7 @@ export class BoxService {
       if (insertedBox.state === BoxState.STARTED) options.onStarted?.()
       return this.toBoxDto(insertedBox)
     } catch (error) {
+      if (error.code === 'BS001') throw new ConflictException('Referenced secret is being deleted or has been deleted')
       if (error.code === '23505') {
         throw new ConflictException(
           createBoxDto.name

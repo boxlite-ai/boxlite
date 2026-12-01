@@ -142,6 +142,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.tag.outputs.sha }}
+      infra_sha: ${{ steps.infra.outputs.sha }}
       version: ${{ steps.classify.outputs.version }}
       image_tag: ${{ steps.tag.outputs.image }}
       candidate_id: ${{ steps.upload.outputs.artifact-id }}
@@ -252,7 +253,7 @@ jobs:
           PR: ${{ steps.classify.outputs.pr }}
         run: |
           set -Eeuo pipefail
-          fields=state,headRefOid,isCrossRepository,mergeable,potentialMergeCommit
+          fields=state,headRefOid,baseRefName,isCrossRepository,mergeable,potentialMergeCommit
           if ! pr_json="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json "$fields" 2>&1)"; then
             echo "::error title=pull request::no pull request #$PR in this repository ($pr_json)"
             exit 1
@@ -302,6 +303,8 @@ jobs:
           # says what that is and is not worth.
           fork="$(jq -r '.isCrossRepository' <<<"$pr_json")"
           head="$(jq -r '.headRefOid' <<<"$pr_json")"
+          printf 'head=%s\n' "$head" >> "$GITHUB_OUTPUT"
+          printf 'base=%s\n' "$(jq -r '.baseRefName' <<<"$pr_json")" >> "$GITHUB_OUTPUT"
           echo "#$PR ($([ "$fork" = 'true' ] && echo fork || echo same-repo)) head is $head; deploying merge $sha"
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
@@ -343,6 +346,26 @@ jobs:
               *) echo '::error title=components::Unsupported artifact selection'; exit 1 ;;
             esac
           fi
+
+      - name: Select the infrastructure checkout
+        id: infra
+        env:
+          STAGE: ${{ inputs.stage }}
+          REF: ${{ inputs.ref }}
+          CANDIDATE: ${{ steps.tag.outputs.sha }}
+          PR_HEAD: ${{ steps.pr.outputs.head }}
+          PR_BASE: ${{ steps.pr.outputs.base }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sha="$GITHUB_SHA"
+          # A writer must select the exact PR head as the upstream workflow ref.
+          if [[ "$STAGE" == dev && "$PR_HEAD" == "$GITHUB_SHA" && "$PR_BASE" == main ]]; then
+            sha="$CANDIDATE"
+          elif [[ "$STAGE" == stage && "$REF" == v* ]]; then
+            sha="$CANDIDATE"
+          fi
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
       - name: Validate release caller and published commit
         if: github.workflow_ref != format('{0}/.github/workflows/mdeploy-all.yml@{1}', github.repository, github.ref)
@@ -485,6 +508,7 @@ jobs:
       - *verify-dev-acceptance
       - uses: actions/checkout@v5
         with:
+          ref: ${{ needs.resolve.outputs.infra_sha }}
           persist-credentials: false
       - uses: ./.github/actions/setup-infra
         with:
@@ -684,6 +708,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ needs.resolve.outputs.infra_sha }}
           persist-credentials: false
           fetch-depth: 0
       - uses: ./.github/actions/mdeploy

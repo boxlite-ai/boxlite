@@ -588,8 +588,88 @@ There are no automatic transfer retries or redirects. Transfer, authentication,
 timeout, and invalid-response failures return HTTP 503 with
 `code: secret_store_unavailable` before any box insertion; plaintext fallback is
 never attempted. Logs contain box ID, count, result, and latency, without bodies
-or upstream errors. A later insert failure can leave encrypted orphan secrets;
-bounded cleanup requires the separate [lifecycle contract tracked in #2865](https://github.com/boxlite-ai/boxlite/issues/2865).
+or upstream errors.
+
+Use `POST /api/v1/secrets` with the organization's `write:secrets` permission to
+save a named credential. Supply `name`, `value`, `hosts`, `headers` and optionally
+`placeholder`. The response contains the ID and name. Each entry in the Box create
+request's `secrets` array can be an inline secret or a reference such as
+`{"secret":"openai"}`. Resolution uses the authenticated organization and saves the
+ID and routing policy on the new Box. Multiple Boxes can reference the same row.
+
+Use `GET /api/v1/secrets` with `read:secrets` to list the authenticated
+organization's named secrets. Each entry contains `id`, `name`, the stored
+`hosts` list, the `headers` templates with their literal `{value}` marker, and
+the stored `placeholder`. Listing reads these metadata fields without decrypting
+the credential.
+
+Use `pageSize` (1–100, default 100) and pass the returned
+`next_page_token` as `pageToken` for the next page.
+
+Use `DELETE /api/v1/secrets/{secret_id}` with `write:secrets` to delete by ID.
+
+| Condition | HTTP result |
+| --- | --- |
+| A Box still references the ID, including a stopped Box or one awaiting destruction | 409 |
+| The ID is unknown, belongs to another organization, or identifies a Box-owned secret | 404 |
+| Secret Server confirms removal, or the owning organization repeats a completed deletion | 204 |
+
+Once the last referencing Box is destroyed, the API records the ID and requests removal from Secret Server.
+The API retries pending deliveries every 30 seconds. Repeating a deletion preserves any new secret created under the same name.
+
+Deletion reads Box references under `READ COMMITTED` so it sees any Box that committed while it waited for the lock.
+For Box writes under a fixed snapshot, the trigger tests the retirement table's unique key, which also detects newer committed deletions.
+If a stale binding returns 409, retry Box creation to resolve the name again.
+
+```mermaid
+sequenceDiagram
+    participant C as Box creator
+    participant A as Hosted API
+    participant D as API database
+    participant S as Secret Server
+    alt Box binding commits first
+        C->>A: Create Box using the named secret
+        A->>D: Lock secret ID and commit Box binding
+        A->>D: Delete locks the same ID and finds the Box
+        Note over A: Return 409
+    else Deletion commits first
+        A->>D: Lock ID, verify no Box uses it, commit retirement
+        C->>A: Publish a Box with the previously resolved ID
+        A->>D: Acquire lock and check retirement
+        Note over A: Reject the stale Box binding
+        A->>S: Delete by organization and immutable ID
+        alt Response received
+            S-->>A: Removal confirmed
+            A->>D: Record completion
+        else Response lost
+            A->>D: Keep the pending removal
+            A->>S: Retry the same organization and ID
+            S-->>A: Removal confirmed
+            A->>D: Record completion
+        end
+    end
+```
+
+Python and Node callers can put `{"secret": "openai"}` next to inline secrets in
+the existing `secrets` array. Go callers can combine `WithSecretReference("openai")`
+and `WithSecret(...)`. The C options builder provides `boxlite_options_add_secret_reference`.
+Rust callers can use `create_with_secrets(options, name, entries)` with
+`CreateSecret::Named("openai".into())` and `CreateSecret::Inline(secret)`.
+Named references require a hosted runtime.
+
+An inline transfer reserves the Box ID in the API database before writing the
+encrypted values. Box insertion consumes that reservation in its transaction.
+A rolled-back creation leaves a reservation for recovery.
+
+Stop and restart keep the Box's secrets. Confirmed destruction or permanent
+deletion of the API Box row queues cleanup in the same transaction, including
+when the seven-day error sweep removes a Box.
+
+Each API instance checks for cleanup every 30 seconds and claims
+at most one due task per check. Secret Server retires the Box's private records.
+The API retries failed deliveries.
+
+Shared organization secrets remain usable by other Boxes.
 
 Enable only on staging after the BUI-1385 credential handoff is deployed in an
 all-v2 environment. Flipping this flag does not migrate existing inline boxes or

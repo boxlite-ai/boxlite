@@ -22,9 +22,8 @@ export type ImagesRequest = {
   tag: string
 }
 
-const imageDigests = (tag: string) => process.env.BOXLITE_RELEASE_DIGESTS
-  ? releaseImageDigests(process.env.BOXLITE_RELEASE_DIGESTS, tag)
-  : undefined
+const imageDigests = (tag: string, manifest: string | undefined) =>
+  manifest ? releaseImageDigests(manifest, tag) : undefined
 
 /** Artifact name to the address its runtime pulls from. */
 export type Images = Record<string, $util.Output<string>>
@@ -47,7 +46,7 @@ export const awsImages =
               config,
               registry: resolveRegistry({ config, stage, region, accountId: account }),
               tag: request.tag,
-              digests: imageDigests(request.tag),
+              digests: imageDigests(request.tag, process.env.BOXLITE_RELEASE_DIGESTS),
             })[artifact]!,
         ),
       ]),
@@ -60,16 +59,23 @@ export const gcpImages =
     stage,
     region,
     project,
+    releaseImageManifest,
     config = loadBuildConfig(),
   }: {
     stage: string
     region: string
     project: string
+    releaseImageManifest?: string
     config?: BuildConfig
   }) =>
   (request: ImagesRequest): Images =>
     Object.fromEntries(
       Object.entries(
-        addressesFor({ config, registry: resolveRegistry({ config, stage, region, project }), tag: request.tag, digests: imageDigests(request.tag) }),
+        addressesFor({
+          config,
+          registry: resolveRegistry({ config, stage, region, project }),
+          tag: request.tag,
+          digests: imageDigests(request.tag, releaseImageManifest),
+        }),
       ).map(([artifact, address]) => [artifact, $util.output(address)]),
     )

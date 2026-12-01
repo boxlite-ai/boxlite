@@ -31,6 +31,7 @@
  * one with it would take every box running on it.
  */
 
+import { randomUUID } from 'node:crypto'
 import type { Placement } from '../../network.ts'
 import type { RunnerProvider, RunnerRequest, Runners } from '../../runners.ts'
 import { RUNNER_PORT, RUNNER_TOKEN_VARIABLE, runnerDataDiskNameFor, runnerPolicyBatches } from '../../runners.ts'
@@ -445,6 +446,7 @@ udevadm trigger --name-match=kvm || true`,
         return renderRunnerBoot({
           apiUrl: apiUrl as string,
           otlpUrl: otlpUrl as string,
+          reservedEnvironment: request.deploySecretFetch ? ['SECRET_SERVER_URL'] : [],
           // Plain strings: the binary comes from the checkout, not from another
           // resource, so there is nothing here to resolve.
           binary: request.binary,
@@ -589,6 +591,82 @@ udevadm trigger --name-match=kvm || true`,
     })
 
     /*
+     * The rows the API will not seed.
+     *
+     * Only when there are any: a single-host fleet is complete the moment the
+     * API is up, and creating a command for it would run a script that has
+     * nothing to do on every deploy. `triggers` is what keeps this from
+     * re-running otherwise — the API's address and the payload are the only two
+     * inputs that change the answer.
+     */
+    const extras = extraRunnersOf(assignments)
+    const registered = [...instances, ...dependsOn]
+    if (extras.length > 0) {
+      const payload = $resolve(extras.map((extra) => extra.token)).apply((tokens) =>
+        registrationPayload({ runners: extras, tokens: tokens as string[] }),
+      )
+      const registration = new command.local.Command(
+        'RegisterExtraRunners',
+        {
+          // A local command runs from the engine's own cwd, so the directory
+          // has to be given. Derived rather than read from `$cli`, which only
+          // SST defines — see `runner-registration.ts`.
+          dir: registrationDir(),
+          create: REGISTER_RUNNERS_COMMAND,
+          update: REGISTER_RUNNERS_COMMAND,
+          environment: {
+            API_URL: request.apiUrl,
+            // Sealed in state rather than handed over plain. `local.Command`
+            // marks nothing on this resource secret, so an admin-scoped
+            // control-plane key would otherwise be readable in the checkpoint
+            // by anyone who can read the stage's state bucket.
+            ADMIN_API_KEY: $util.secret(adminApiKey),
+            REGION_ID: regionId,
+            RUNNERS: payload,
+          },
+          // Every input that changes the answer, and nothing secret: the
+          // payload carries the tokens, so it is named here by the ids of the
+          // resources that mint them rather than by its own value.
+          triggers: [
+            request.apiUrl,
+            extras.map((extra) => extra.slot.controlPlaneRunnerName).join(','),
+          ],
+        },
+        // After the hosts exist and after the API answers: the script waits on
+        // /api/health, but a row created before its host is a row nothing holds.
+        { dependsOn: [...instances, ...dependsOn] },
+      )
+      registered.push(registration)
+    }
+
+    let fetchUrl = request.environment.SECRET_SERVER_URL
+    if (request.deploySecretFetch) {
+      // Full apply reads both live identities: a same-name VM or its API row may have been replaced.
+      // A managed command keeps API calls out of previews and untargeted component updates.
+      const lookup = 'node scripts/resolve-gcp-runner-registry.mjs'
+      const identities = assignments.map(({ slot, token }) => ({
+        name: slot.controlPlaneRunnerName,
+        token,
+        vmName: slot.nameTag,
+      }))
+      const registry = new command.local.Command(
+        'SecretServerRunnerRegistry',
+        {
+          dir: registrationDir(),
+          create: lookup,
+          update: lookup,
+          triggers: [randomUUID()],
+          logging: 'none',
+          addPreviousOutputInEnv: false,
+          environment: { API_URL: request.apiUrl, GCP_PROJECT: project, GCP_ZONE: zone },
+          stdin: $util.secret($jsonStringify(identities)),
+        },
+        { dependsOn: registered },
+      )
+      fetchUrl = request.deploySecretFetch(registry.stdout)
+    }
+
+    /*
      * How a new binary reaches the hosts above, which the boot script cannot.
      *
      * `metadataStartupScript` is fixed at create and the instance
@@ -614,13 +692,15 @@ udevadm trigger --name-match=kvm || true`,
       request.otlpUrl,
       request.registryProxyHost ?? '',
       request.environment.BOXLITE_RUNNER_ENV ?? '',
-    ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv]) =>
+      fetchUrl ?? null,
+    ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv, secretServerUrl]) =>
       renderUnitEnvironmentPolicyScripts({
         apiUrl: apiUrl as string,
         otlpUrl: otlpUrl as string,
         volumeBackend: VOLUME_BACKEND,
         registryProxyHost: (proxyHost as string) || null,
         runnerEnv: runnerEnv as string,
+        secretServerUrl,
         // The disks the control plane grows online are named here and
         // nowhere else: the policy derives each host's from the same
         // function the disk resource below creates under, so a grant or a
@@ -720,53 +800,6 @@ udevadm trigger --name-match=kvm || true`,
           dependsOn: [...instances, ...dependsOn, ...staged, ...(previousBatch ? [previousBatch] : [])],
           customTimeouts: { create: '40m', update: '40m' },
         },
-      )
-    }
-
-    /*
-     * The rows the API will not seed.
-     *
-     * Only when there are any: a single-host fleet is complete the moment the
-     * API is up, and creating a command for it would run a script that has
-     * nothing to do on every deploy. `triggers` is what keeps this from
-     * re-running otherwise — the API's address and the payload are the only two
-     * inputs that change the answer.
-     */
-    const extras = extraRunnersOf(assignments)
-    if (extras.length > 0) {
-      const payload = $resolve(extras.map((extra) => extra.token)).apply((tokens) =>
-        registrationPayload({ runners: extras, tokens: tokens as string[] }),
-      )
-      new command.local.Command(
-        'RegisterExtraRunners',
-        {
-          // A local command runs from the engine's own cwd, so the directory
-          // has to be given. Derived rather than read from `$cli`, which only
-          // SST defines — see `runner-registration.ts`.
-          dir: registrationDir(),
-          create: REGISTER_RUNNERS_COMMAND,
-          update: REGISTER_RUNNERS_COMMAND,
-          environment: {
-            API_URL: request.apiUrl,
-            // Sealed in state rather than handed over plain. `local.Command`
-            // marks nothing on this resource secret, so an admin-scoped
-            // control-plane key would otherwise be readable in the checkpoint
-            // by anyone who can read the stage's state bucket.
-            ADMIN_API_KEY: $util.secret(adminApiKey),
-            REGION_ID: regionId,
-            RUNNERS: payload,
-          },
-          // Every input that changes the answer, and nothing secret: the
-          // payload carries the tokens, so it is named here by the ids of the
-          // resources that mint them rather than by its own value.
-          triggers: [
-            request.apiUrl,
-            extras.map((extra) => extra.slot.controlPlaneRunnerName).join(','),
-          ],
-        },
-        // After the hosts exist and after the API answers: the script waits on
-        // /api/health, but a row created before its host is a row nothing holds.
-        { dependsOn: [...instances, ...dependsOn] },
       )
     }
 

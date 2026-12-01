@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use boxlite::{BoxArchive, BoxOptions, BoxliteOptions, BoxliteRuntime};
+use boxlite::{BoxArchive, BoxliteOptions, BoxliteRuntime};
 use pyo3::prelude::*;
 
 use crate::box_handle::PyBox;
@@ -8,7 +8,7 @@ use crate::domains::PyDomainHandle;
 use crate::images::PyImageHandle;
 use crate::info::PyBoxInfo;
 use crate::metrics::PyRuntimeMetrics;
-use crate::options::{PyBoxOptions, PyBoxliteRestOptions, PyOptions};
+use crate::options::{CreateOptions, PyBoxOptions, PyBoxliteRestOptions, PyOptions};
 use crate::util::map_err;
 use crate::volumes::PyVolumeHandle;
 
@@ -78,9 +78,12 @@ impl PyBoxlite {
         name: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let runtime = Arc::clone(&self.runtime);
-        let opts = BoxOptions::try_from(options).map_err(map_err)?;
+        let (opts, secrets) = CreateOptions::try_from(options).map_err(map_err)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let handle = runtime.create(opts, name).await.map_err(map_err)?;
+            let handle = runtime
+                .create_with_secrets(opts, name, secrets)
+                .await
+                .map_err(map_err)?;
             Ok(PyBox {
                 handle: Arc::new(handle),
             })
@@ -143,9 +146,12 @@ impl PyBoxlite {
         name: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let runtime = Arc::clone(&self.runtime);
-        let opts = BoxOptions::try_from(options).map_err(map_err)?;
+        let (opts, secrets) = CreateOptions::try_from(options).map_err(map_err)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let (handle, created) = runtime.get_or_create(opts, name).await.map_err(map_err)?;
+            let (handle, created) = runtime
+                .get_or_create_with_secrets(opts, name, secrets)
+                .await
+                .map_err(map_err)?;
             Ok((
                 PyBox {
                     handle: Arc::new(handle),

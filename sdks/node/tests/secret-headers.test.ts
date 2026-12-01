@@ -67,6 +67,26 @@ describe.skipIf(!nativeBuilt)("secret headers native boundary", () => {
       delete requests[0].secrets[0].headers;
       delete requests[1].secrets[0].headers;
       expect(requests[1]).toEqual(requests[0]);
+      const ref = { secret: "openai" };
+      const inline = {
+        name: "bot",
+        value: "token",
+        hosts: ["api.example.com"],
+        headers: templates,
+      };
+      await runtime.create({ image: "alpine:latest", secrets: [ref, inline] });
+      expect(requests.at(-1)?.secrets).toEqual([
+        ref,
+        { ...inline, placeholder: "<BOXLITE_SECRET:bot>" },
+      ]);
+      await runtime.create({ image: "alpine:latest", secrets: [ref] });
+      expect(requests.at(-1)?.secrets).toEqual([ref]);
+      await expect(
+        runtime.create({
+          image: "alpine:latest",
+          secrets: [{ ...ref, ...inline }],
+        }),
+      ).rejects.toThrow(/only/);
     } finally {
       runtime.close();
       server.closeAllConnections();

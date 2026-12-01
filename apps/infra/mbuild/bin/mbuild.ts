@@ -18,7 +18,7 @@ import { writeFile } from 'node:fs/promises'
  */
 
 import { loadConfig as loadStageConfig, type StageConfig } from 'mstage/config'
-import { loadArtifactConfig, loadBuildConfig, onlyArtifact, registryFor, type BuildConfig } from '../src/config.ts'
+import { deploymentArtifacts, loadArtifactConfig, loadBuildConfig, onlyArtifact, registryFor, type BuildConfig } from '../src/config.ts'
 import { assertTag, ghcrRegistryFor, releaseImageDigests, releaseTagFor, resolveRegistry } from '../src/address.ts'
 import { assertPromotable, coordinatesOf, type Coordinates } from '../src/coordinates.ts'
 import {
@@ -101,9 +101,10 @@ const required = (argv: string[], name: string): string => {
  * stage hold this commit" is a question about all of them. Named, it narrows
  * to that one, which is what lets a workflow give each artifact its own job.
  */
-const narrowed = (config: BuildConfig, argv: string[]): BuildConfig => {
+const narrowed = (config: BuildConfig, argv: string[], deployStage?: string): BuildConfig => {
   const artifact = option(argv, 'artifact')
-  return artifact === undefined ? config : onlyArtifact(config, artifact)
+  if (artifact !== undefined) return onlyArtifact(config, artifact)
+  return deployStage ? deploymentArtifacts(config, deployStage) : config
 }
 
 /**
@@ -185,7 +186,7 @@ const main = async (): Promise<number> => {
     if (!option(argv, 'version') || !/^[0-9a-f]{40}$/.test(required(argv, 'tag'))) throw new Error('--ghcr requires --version and a full commit SHA')
     const registry = ghcrRegistryFor(ghcr)
     const tag = tagOf(argv)
-    const selected = narrowed(config, argv)
+    const selected = narrowed(config, argv, command === 'publish' ? undefined : option(argv, 'stage'))
     if (command === 'import-release') {
       const stage = required(argv, 'stage')
       const target = resolveRegistry({ config, stage, region: regionOf(stage), ...(await coordinates(config, stage)) })
@@ -247,7 +248,7 @@ const main = async (): Promise<number> => {
       region: regionOf(stage),
       ...(await coordinates(config, stage)),
     })
-    for (const { artifact, address } of await verifyPublished({ config: narrowed(config, argv), stage, registry, tag, run })) {
+    for (const { artifact, address } of await verifyPublished({ config: narrowed(config, argv, stage), stage, registry, tag, run })) {
       console.log(`${artifact}=${address}`)
     }
     return 0

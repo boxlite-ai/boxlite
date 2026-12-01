@@ -213,7 +213,10 @@ For a configuration-only change, select its component and reuse the deployed art
 Pulumi still evaluates the full inline program and validates its inputs, using recorded outputs for untargeted dependencies.
 New API secret references and a Runner release-to-build transition include their required read grants, even when absent from old state.
 Shared infrastructure changes require a full deployment; scoped updates skip the unrelated DNS/certificate preflight.
-Runner-only runs skip container-image verification; API-only release runs require a published release but not Runner attachments.
+On GCP, a Runner-only release plan validates the Runner manifest and archive digests and targets the Runner OS policies and artifact access grant.
+It can use a release that predates the Secret Server image. API and full release plans require a digest for every declared container image.
+API-only release runs require a published release and can proceed without Runner attachments.
+Downgrading the binary on a host still requires `runner:update --allow-downgrade`.
 Local provider/target tests do not prove live Cloud Run health or OS Config host compliance.
 
 A commit or open PR merge commit is accepted for `dev` and `stage`; both may use candidate workflow branches.
@@ -288,3 +291,71 @@ so moving the helper preserves its check against the shared store's allowlist.
 
 Run `make test:apps:infra` from the repository root for tooling checks. A passing local test or
 preview is not live rollout proof; follow the [deployment verification](../docs/deployment.md#verify-the-result).
+## GCP Secret Server
+
+A full GCP `dev`, `stage` or `prod` deploy creates `boxlite_secrets` on the existing Cloud SQL instance and connects through
+the mounted Unix socket as `boxlite`. The database and generated 32-byte master key have Pulumi replacement protection.
+Write and fetch revisions receive pinned Secret Manager versions for `DATABASE_URL` and `SECRET_MASTER_KEY_BASE64`.
+The shared PostgreSQL account retains access to both databases. Each stage generates its own key. Both production
+roles run with `ENVIRONMENT=production` and Google authentication. They use the same `SECRET_MASTER_KEY_ID` and
+numbered `SECRET_MASTER_KEY_BASE64` version across revisions. Restore the database with the matching key ID and material.
+
+| Cloud Run role | Ingress and invoker | Application checks |
+| --- | --- | --- |
+| `write` | Internal, API service account | Google token audience and API email allowlist |
+| `fetch` | Internal, Runner service account | Full instance identity, project, service account and registered machine ID |
+
+Both callers use the private `run.app` DNS zone. Deployment selects the Cloud Run serving URL that matches
+the role's configured Google token audience. If Cloud Run omits that address, deployment stops before distributing it.
+The API receives the write URL. On full apply, once the VMs exist and any extra Runner registrations finish,
+the deployment host waits up to five minutes for `/api/health` on the public API. For each slot it reads
+the live GCE instance ID as a decimal string by project, zone and VM name using `gcloud compute instances describe`.
+It then uses the slot's token to read the UUID from `GET /api/runners/me` on the same origin, retrying briefly
+if the default Runner is still registering.
+It verifies the registered name and v2 API version and passes the complete `gcp_iit` map to the fetch revision.
+A missing identity, repeated UUID or failed lookup stops publication. A later full apply reads the current fleet
+again, including replacement VMs and re-registered Runners. The GCE OS Config policy distributes the verified
+fetch URL to new and existing hosts and restarts the Runner when its environment changes.
+Use a full deploy to provision or change this registry; component previews and Runner-only updates do not run identity discovery.
+Set `SECRET_SERVER_ENABLED=true` in the API group to exercise forwarding and wait for Runner OS Config convergence before the E2E test.
+
+Cloud Run sends the write and fetch service logs to Cloud Logging in dev, stage and prod.
+To enable Secret Server alerts in an environment, set `SECRET_SERVER_INCIDENT_CHANNEL` in its deploy group to
+`projects/<stage-project-id>/notificationChannels/<id>` for its incident.io webhook channel.
+Leaving it unset or empty skips the three log-based metrics and their alert policies. Removing a previously configured
+channel removes those managed resources on the next full apply. Alerts cover decryption failures, API-confirmed replays
+and high successful fetch counts.
+The default volume threshold is 100 successful requests for one Runner in five minutes, summed across revisions.
+`SECRET_SERVER_FETCH_LIMIT` overrides that count. Fetch-side metrics start receiving events when the fetch handler is deployed.
+
+### Verify a rollout
+
+1. For dev infrastructure changes, dispatch from an upstream task branch at the exact deployment PR head, targeting a PR based on `main`.
+   For stage, dispatch from `main` and supply a stable tag containing this deployment. For prod in Backoffice, select
+   `prod` and a published stable GitHub Release containing the production-capable Secret Server image. Use the same
+   release for preview and apply, with protected-stage confirmation on apply. Full rollbacks also need a compatible image.
+2. Preview `components=api+runner`. Check the plan for the dedicated database on the existing instance, the two internal services,
+   the per-service invokers and the secret references. Where alerts are enabled, check the incident channel on each policy.
+   Apply the reviewed revision using the same inputs.
+3. Keep `SECRET_SERVER_ENABLED` absent or `false` on the deployed API revision. From the corresponding authorized workload in the VPC,
+   request each service's `/ready` with a Google ID token for that service URL. Record only the status and revision.
+   Cross-call using the other workload's identity and a fresh token for the destination to verify IAM denial.
+4. Inspect the schema from an authorized SQL session with the query below. Both revisions complete startup only after running migrations
+   and reading back the encrypted canary. A second successful startup with the pinned key checks persistence.
+
+```sh
+gh workflow run mdeploy-all.yml --repo boxlite-ai/boxlite --ref "$DEPLOY_BRANCH" \
+  -f stage=dev -f ref="#$PR_NUMBER" -f components=api+runner -f apply=false
+gh workflow run mdeploy-all.yml --repo boxlite-ai/boxlite --ref main \
+  -f stage=stage -f ref="$RELEASE_TAG" -f components=api+runner -f apply=false
+```
+
+```sql
+SELECT current_database(), current_user,
+       (SELECT max(version_id) FROM goose_db_version WHERE is_applied) AS migration_version,
+       EXISTS (SELECT FROM key_verification_canary WHERE id = 1) AS canary_present;
+```
+
+Expect `boxlite_secrets`, `boxlite`, the image's migration version and `true`. Both authorized readiness requests return HTTP 200.
+Keep the Actions run, resolved SHA, revision names and status codes with the acceptance result.
+Run Box E2E after the write handler, fetch handler and v2 Runner are deployed to dev.

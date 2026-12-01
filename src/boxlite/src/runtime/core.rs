@@ -339,6 +339,42 @@ impl BoxliteRuntime {
         self.backend.create(options, name).await
     }
 
+    /// Create a Box with an ordered list of inline and named secrets.
+    /// Entries follow any inline secrets already present in `options`.
+    pub async fn create_with_secrets(
+        &self,
+        mut options: BoxOptions,
+        name: Option<String>,
+        secrets: Vec<crate::CreateSecret>,
+    ) -> BoxliteResult<LiteBox> {
+        let references = crate::CreateSecret::append_to(&mut options, secrets);
+        if references.is_empty() {
+            return self.create(options, name).await;
+        }
+        options.sanitize_create()?;
+        self.backend
+            .create_with_names(options, name, references)
+            .await
+    }
+
+    /// Create with named secrets when absent. Reuse requires the server to expose
+    /// enough metadata to verify the requested bindings.
+    pub async fn get_or_create_with_secrets(
+        &self,
+        mut options: BoxOptions,
+        name: Option<String>,
+        secrets: Vec<crate::CreateSecret>,
+    ) -> BoxliteResult<(LiteBox, bool)> {
+        let references = crate::CreateSecret::append_to(&mut options, secrets);
+        if references.is_empty() {
+            return self.get_or_create(options, name).await;
+        }
+        options.sanitize_create()?;
+        self.backend
+            .get_or_create_with_names(options, name, references)
+            .await
+    }
+
     /// Get an existing box by name, or create a new one if it doesn't exist.
     ///
     /// Returns `(LiteBox, true)` if a new box was created, or `(LiteBox, false)`

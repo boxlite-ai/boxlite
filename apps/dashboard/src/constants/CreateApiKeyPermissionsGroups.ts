@@ -8,6 +8,10 @@ import { CreateApiKeyPermissionsEnum } from '@boxlite-ai/api-client'
 
 export const CREATE_API_KEY_PERMISSIONS_GROUPS: { name: string; permissions: CreateApiKeyPermissionsEnum[] }[] = [
   {
+    name: 'Secrets',
+    permissions: [CreateApiKeyPermissionsEnum.READ_SECRETS, CreateApiKeyPermissionsEnum.WRITE_SECRETS],
+  },
+  {
     name: 'Members',
     permissions: [CreateApiKeyPermissionsEnum.READ_MEMBERS, CreateApiKeyPermissionsEnum.WRITE_MEMBERS],
   },
