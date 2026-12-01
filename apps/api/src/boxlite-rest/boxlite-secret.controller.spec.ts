@@ -29,7 +29,7 @@ describe('POST /api/v1/secrets', () => {
           provide: OrganizationService,
           useValue: { findOne: async (id: string) => ({ id }), assertOrganizationIsNotSuspended: jest.fn() },
         },
-        { provide: OrganizationUserService, useValue: { findOne: async () => ({ role: 'owner' }) } },
+        { provide: OrganizationUserService, useValue: { findOneCached: async () => ({ role: 'owner' }) } },
         { provide: getRedisConnectionToken(), useValue: { get: async () => null, set: async () => 'OK' } },
       ],
     })
