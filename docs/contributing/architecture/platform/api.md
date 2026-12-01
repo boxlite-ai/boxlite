@@ -777,7 +777,7 @@ Rollback must retain the public replay reader and fences, or stop affected
 writes; returning to a version that ignores valid keys can duplicate effects.
 
 <details>
-<summary><b>Box lifecycle</b> · 7 routes</summary>
+<summary><b>Box lifecycle</b> · 8 routes</summary>
 
 | Method   | Path                                     | What it does                                |
 | -------- | ---------------------------------------- | ------------------------------------------- |
@@ -785,6 +785,7 @@ writes; returning to a version that ignores valid keys can duplicate effects.
 | `GET`    | `/v1[/{prefix}]/boxes`               | Lists boxes in the organization.            |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}`       | Gets a box by ID or name.                   |
 | `HEAD`   | `/v1[/{prefix}]/boxes/{boxId}`       | Checks whether a box exists.                |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/usage` | Gets one box's [usage](#box-usage) by ID.   |
 | `DELETE` | `/v1[/{prefix}]/boxes/{boxId}`       | Destroys a box.                             |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/start` | Starts a box and waits until it is running. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/stop`  | Stops a box.                                |
@@ -1034,6 +1035,51 @@ resolve `/dashboard/user/invitations` against `DASHBOARD_URL` and accept after
 sign-in. See [invitation link lifetime](../../../../apps/infra/docs/configuration.md#invitation-link-lifetime).
 
 </details>
+
+### Box usage
+
+[`BoxUsageService`](../../../../apps/api/src/usage/services/box-usage.service.ts) reads one box's
+usage from `box_usage_periods_archive`, the same periods the usage export sends for billing.
+
+1. It reads the archived periods of the box in the caller's organization, oldest `startAt` first.
+2. With none, it reads the box row by ID and organization: a row answers an empty list, no row
+   answers 404. Archived periods outlive the row, so a deleted box stays readable.
+3. It encodes each period as the usage export does and returns `{"periods": [...]}`, one entry
+   per period with its start, end and allocation. A box bills full compute while running and disk
+   alone once stopped, so a stopped period has `cpu` and `memory_gib` of 0.
+
+| Field | Value |
+| --- | --- |
+| `start_at`, `end_at` | ISO 8601 UTC, to the millisecond |
+| `cpu` | vCPUs, as allocated |
+| `memory_gib` | GiB, as the export bills it: rounded half-up to six decimal places, so 0.125 GiB steps are exact |
+| `disk_gib` | GiB, as allocated |
+
+Usage in a resource is its value times the seconds from `start_at` to `end_at`, counted to the
+millisecond. Billing computes the same product from the same exported values, so totals summed
+from the periods match the billed quantities.
+
+Example: a box with 0.125 vCPU, 128 MiB memory and 10 GiB disk runs from 10:00:00 to 10:20:00,
+then stops until 11:00:00. The read returns two periods:
+
+```json
+{"start_at":"2026-11-30T10:00:00.000Z","end_at":"2026-11-30T10:20:00.000Z","cpu":0.125,"memory_gib":0.125,"disk_gib":10}
+{"start_at":"2026-11-30T10:20:00.000Z","end_at":"2026-11-30T11:00:00.000Z","cpu":0,"memory_gib":0,"disk_gib":10}
+```
+
+The first period bills 0.125 × 1200 = 150 vCPU-seconds and 0.125 × 1200 = 150 GiB-seconds of
+memory.
+
+- A running period is not listed. The roll-over closes a running period after a day, so a box
+  that runs without stopping can show no usage for up to a day.
+- A closed period is listed once the archive job moves it, within about a minute.
+- A period that lasted no time is left out. A period the export refuses as malformed is skipped
+  with a warning; it is never billed either.
+- The route uses its own `box-usage` throttle, not the `authenticated` one. Set
+  `RATE_LIMIT_BOX_USAGE_TTL` (seconds) and `RATE_LIMIT_BOX_USAGE_LIMIT`; with either unset it is
+  unlimited. A limited response carries `Retry-After`.
+- The index `("boxId", "organizationId", "endAt")` on the archive keeps the read off a scan of the
+  organization's history.
 
 ### Runner CPU incidents
 
