@@ -32,6 +32,7 @@ test('rejects invalid alert budgets and notification channels outside the stage'
 
 const project = 'boxlite-test'
 const region = 'us-east5'
+const privateSubnetId = `projects/${project}/regions/${region}/subnetworks/private`
 const channel = `projects/${project}/notificationChannels/123`
 const connectionName = `${project}:${region}:existing-instance`
 const runnerRegistry = '{"gcp_iit":{"12345":"11111111-1111-4111-8111-111111111111"}}'
@@ -83,7 +84,7 @@ async function provision(stage: string, configuredChannel?: string) {
   const binding = {
     cloud: 'gcp' as const,
     network: $util.output('vpc'),
-    subnetwork: $util.output('private'),
+    subnetwork: $util.output(`https://www.googleapis.com/compute/v1/${privateSubnetId}`),
     privateServiceAccess: $util.output('peering'),
     cidr: $util.output('10.0.0.0/20'),
   }
@@ -94,8 +95,8 @@ async function provision(stage: string, configuredChannel?: string) {
       placementFor: (role) => ({
         cloud: 'gcp',
         exposure: 'private',
-        subnetwork: binding.subnetwork,
-        egressSubnetwork: binding.subnetwork,
+        subnetwork: $util.output(privateSubnetId),
+        egressSubnetwork: $util.output(`projects/${project}/regions/${region}/subnetworks/cloudrun-egress`),
         serviceAccount: role === 'api' ? apiAccount : runnerAccount,
       }),
     }
@@ -124,6 +125,14 @@ async function provision(stage: string, configuredChannel?: string) {
   await pulumi.runtime.disconnect()
   return { inputs, endpoints, channelLookups }
 }
+
+test('both Secret Server Cloud Run roles attach to the private subnet by resource ID', async () => {
+  const { inputs } = await provision('dev')
+  const interfaces = ['SecretServerWrite', 'SecretServerFetch'].map(
+    (name) => inputs.get(name)!.template.vpcAccess.networkInterfaces,
+  )
+  assert.deepEqual(interfaces, [[{ subnetwork: privateSubnetId }], [{ subnetwork: privateSubnetId }]])
+})
 
 for (const stage of ['dev', 'stage', 'prod']) {
   test(`${stage} without a channel deploys both Secret Server roles and skips alarm resources and channel lookup`, async () => {
