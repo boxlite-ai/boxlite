@@ -131,6 +131,9 @@ and [CLI handlers](src/cli/handlers/env.ts).
 A stopped deployment can leave both a lock and pending operations. Confirm that no deployment is
 still running before recovery; removing its lock would permit concurrent state writers.
 
+On GCP, unlock removes only the lock object and generation shown by the command.
+A successor deployment retains its lock if it starts during recovery.
+
 ```bash
 npm run mstage state unlock -- --stage dev
 npm run mdeploy -- --stage dev --refresh

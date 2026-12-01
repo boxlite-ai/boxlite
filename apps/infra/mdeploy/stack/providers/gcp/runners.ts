@@ -697,6 +697,7 @@ udevadm trigger --name-match=kvm || true`,
     const registration = registerExtras()
 
     let previousBatch: any
+    const policyRevisions: NonNullable<Runners['policyRevisions']> = []
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments)) {
       const hosts = batch.hosts.filter(({ slot }) => !stoppedRunnerSlots.has(slot.resourceName))
       if (!hosts.length) continue
@@ -780,7 +781,8 @@ udevadm trigger --name-match=kvm || true`,
           customTimeouts: { create: '40m', update: '40m' },
         },
       )
+      policyRevisions.push([batch.name, previousBatch.revisionId, hosts.map(({ slot }) => slot.resourceName)])
     }
 
-    return { ids: instances.map((instance) => instance.id), ready: instances }
+    return { ids: instances.map((instance) => instance.id), ready: instances, policyRevisions }
   }

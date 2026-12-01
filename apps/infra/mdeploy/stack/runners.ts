@@ -140,6 +140,7 @@ export type RunnerDependencies = {
 }
 
 export type Runners = {
+  policyRevisions?: Array<[string, $util.Output<string>, string[]]>
   /** One id per slot, in the order they were requested. */
   ids: $util.Output<string>[]
   ready: any[]

@@ -33,8 +33,9 @@ export type GcpClients = {
     bucket: (name: string) => {
       file: (
         path: string,
-        options?: { generation?: number },
+        options?: { generation?: number | string; preconditionOpts?: { ifGenerationMatch: string } },
       ) => {
+        generation?: number | string
         download: () => Promise<[Buffer]>
         save: (data: Buffer, options?: { contentType?: string }) => Promise<void>
         getMetadata: () => Promise<[{ generation?: string | number; updated?: string; size?: string | number }]>
@@ -96,17 +97,6 @@ const checkpointKey = (app: string, stage: string): string => `${PULUMI}/stacks/
  */
 const lockPrefix = (app: string, stage: string): string => `${PULUMI}/locks/organization/${app}/${stage}/`
 
-/**
- * The lock files this stage currently has, by key. Listed rather than
- * addressed, because each name is a unique id the engine chose. Distinct keys,
- * not one object's history, which is why `versions` is left off.
- */
-const lockFiles = async (clients: GcpClients, project: string, app: string, stage: string): Promise<string[]> => {
-  const bucket = await readStateBucket(clients, project)
-  const [files] = await clients.storage.bucket(bucket).getFiles({ prefix: lockPrefix(app, stage) })
-  return files.map((file) => file.name).sort()
-}
-
 /** Reads one Secret Manager version, or reports what is missing. */
 const secretValue = async (clients: GcpClients, name: string): Promise<string> => {
   let answer
@@ -143,15 +133,15 @@ export const gcpBackend = ({ clients, project }: { clients: GcpClients; project:
 
   async read({ app, stage, versionId }) {
     const key = objectKey(app, stage)
-    const generation = versionId === undefined ? undefined : Number(versionId)
-    if (generation !== undefined && !Number.isInteger(generation)) {
+    if (versionId !== undefined && !/^[1-9][0-9]*$/.test(versionId)) {
       throw new EnvError(`"${versionId}" is not a GCS generation; versions on this backend are integers`)
     }
     try {
-      const [payload] = await clients.storage
-        .bucket(await readStateBucket(clients, project))
-        .file(key, generation === undefined ? undefined : { generation })
-        .download()
+      const file = clients.storage.bucket(await readStateBucket(clients, project)).file(key)
+      // The SDK constructor rounds generation strings. download sends its
+      // File.generation field as the query parameter without that conversion.
+      if (versionId !== undefined) file.generation = versionId
+      const [payload] = await file.download()
       return payload.length === 0 ? null : payload
     } catch (error) {
       if (!isNotFound(error)) throw error
@@ -238,7 +228,8 @@ export const gcpBackend = ({ clients, project }: { clients: GcpClients; project:
     },
 
     async readLock({ app, stage }) {
-      const held = await lockFiles(clients, project, app, stage)
+      const bucket = clients.storage.bucket(await readStateBucket(clients, project))
+      const [held] = await bucket.getFiles({ prefix: lockPrefix(app, stage) })
       if (held.length === 0) return null
       /*
        * Refused rather than half-answered: each file is one operation holding
@@ -252,32 +243,36 @@ export const gcpBackend = ({ clients, project }: { clients: GcpClients; project:
             'Read them in the bucket before dropping any',
         )
       }
-      const bucket = await readStateBucket(clients, project)
+      const { name, metadata } = held[0]!
+      const generation = String(metadata.generation ?? '')
+      if (!/^[1-9][0-9]*$/.test(generation)) throw new EnvError('The GCS stage lock has no valid generation')
       try {
-        const [payload] = await clients.storage.bucket(bucket).file(held[0]!).download()
-        return payload.length === 0 ? null : payload
+        const file = bucket.file(name)
+        const [payload] = await file.download()
+        const [observed] = await file.getMetadata()
+        // The file constructor coerces pinned generations to JS numbers. The list
+        // and metadata retain the exact decimal version surrounding the live read.
+        if (String(observed.generation) !== generation)
+          throw new EnvError('The GCS stage lock changed while being read')
+        return {
+          payload,
+          version: `${name}@${generation}`,
+          async remove() {
+            try {
+              await bucket.file(name, { preconditionOpts: { ifGenerationMatch: generation } }).delete()
+              return true
+            } catch (error) {
+              if (isNotFound(error) || (error as { code?: number })?.code === 412) return false
+              throw error
+            }
+          },
+        }
       } catch (error) {
         // Released between the listing and this read: no lock, which is the
         // answer the caller wanted. Guarded like the reads either side — an
         // unguarded 404 leaves here as a GCS message naming the bucket.
         if (isNotFound(error)) return null
         throw error
-      }
-    },
-
-    async removeLock({ app, stage }) {
-      const bucket = await readStateBucket(clients, project)
-      // Every one of them: a stage with any lock file left is a stage the next
-      // deploy still refuses, so removing one of two would report success and
-      // change nothing a caller can see.
-      for (const key of await lockFiles(clients, project, app, stage)) {
-        try {
-          await clients.storage.bucket(bucket).file(key).delete()
-        } catch (error) {
-          // A lock released between the listing and here is the outcome asked
-          // for, not a failure.
-          if (!isNotFound(error)) throw error
-        }
       }
     },
   },

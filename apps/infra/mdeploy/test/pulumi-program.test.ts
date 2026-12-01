@@ -76,6 +76,7 @@ test('the inline Pulumi program rechecks admission before Apply resources and sk
     project: 'fixture-project',
     cwd,
     environment,
+    proxyReleaseMarker: 'r101-201-501-1-closed',
     prepareRelease: async ({ apiImage, runner, preview }) => {
       assert.equal(preview, dryRun)
       assert.match(apiImage, new RegExp(`${environment.BOXLITE_IMAGE_TAG}$`))
@@ -89,15 +90,30 @@ test('the inline Pulumi program rechecks admission before Apply resources and sk
     deployStackWith: ({ inputs }) => {
       assert.equal(inputs.runnerBinary.digest, 'a'.repeat(64))
       calls.push('resources')
-      return {} as ReturnType<typeof import('../stack/index.ts').deployStack>
+      return {
+        proxyRevision: 'revision-1',
+        proxyFleet: '[["policy-1","policy-revision",["Runner"]]]',
+      } as unknown as ReturnType<typeof import('../stack/index.ts').deployStack>
     },
   })
   await run()
   assert.deepEqual(calls, ['artifacts', 'resources'])
   calls.length = 0
   dryRun = false
-  await run()
+  const outputs = await run()
   assert.deepEqual(calls, ['artifacts', 'verify', 'resources'])
+  const release = outputs.proxyRelease as {
+    marker: string
+    apiImage: string
+    runner: string
+    revision: string
+    fleet: string
+  }
+  assert.equal(release.marker, 'r101-201-501-1-closed')
+  assert.ok(release.apiImage.endsWith(environment.BOXLITE_IMAGE_TAG))
+  assert.equal(JSON.parse(release.runner)[1], 'a'.repeat(64))
+  assert.equal(release.revision, 'revision-1')
+  assert.deepEqual(JSON.parse(release.fleet), [['policy-1', 'policy-revision', ['Runner']]])
 })
 
 test('GCP deployment gates a legacy Runner on the closed API under Apply, with read-only Preview', async (t) => {

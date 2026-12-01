@@ -2174,14 +2174,14 @@ test('every step that asks mstage for a session is given a token to answer with'
     }
   }
 
-  // Six: mbuild's session check; then the five in
-  // mdeploy-all's three tool-reaching jobs — `plan`'s `--check` read,
+  // Seven: mbuild's session check; then the six in
+  // mdeploy-all's tool-reaching jobs — `plan`'s `--check` read,
   // `build-runner`'s session check and its build, `deploy`'s session check and
-  // its apply.
+  // its apply, and the first release's independently retriable admission apply.
   // The exact count, not a floor: a step that stops being swept is exactly the
   // drop this exists to catch, and one that appears is a tool call nobody
   // reviewed. Adding a legitimate one means changing this number with it.
-  assert.equal(checked, 6, `expected every session-checking step swept, saw ${checked}`)
+  assert.equal(checked, 7, `expected every session-checking step swept, saw ${checked}`)
 })
 
 test('API publishing builds once and promotes that exact image without rebuilding', () => {

@@ -50,11 +50,16 @@ export type StoredVersion = {
  * a `.pulumi/` tree with a *directory* of locks. Neither object is sealed here
  * — Pulumi already encrypted what is secret inside the checkpoint.
  */
+export type StoredLock = {
+  payload: Buffer
+  version?: string
+  remove: () => Promise<boolean>
+}
+
 export type StateObjects = {
   readCheckpoint: (input: { app: string; stage: string }) => Promise<Buffer | null>
   writeCheckpoint: (input: { app: string; stage: string; checkpoint: Buffer }) => Promise<void>
-  readLock: (input: { app: string; stage: string }) => Promise<Buffer | null>
-  removeLock: (input: { app: string; stage: string }) => Promise<void>
+  readLock: (input: { app: string; stage: string }) => Promise<StoredLock | null>
 }
 
 /**

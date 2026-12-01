@@ -13,36 +13,48 @@ import test from 'node:test'
 import { EnvError, objectKey, seal } from '../src/environment/backend.ts'
 import { gcpBackend, readStateBucket, type GcpClients } from '../src/environment/gcp-backend.ts'
 import { readEnvironment, setValues } from '../src/environment/store.ts'
+import { clearLock, readLock } from '../src/state/store.ts'
 
 const KEY = randomBytes(32)
 const PROJECT = 'boxlite-dev'
 const BUCKET = 'mstage-state-boxlite-dev'
 
 const notFound = (code: number) => Object.assign(new Error('not found'), { code })
+type ObjectVersions = Map<string, { data: Buffer; generation: number | string }[]>
 
 const google = ({
   bootstrap = JSON.stringify({ state: BUCKET }),
   passphrase = KEY.toString('base64'),
-  objects = new Map<string, { data: Buffer; generation: number }[]>(),
+  objects = new Map() as ObjectVersions,
+  replaceLockBeforeRemoval,
 }: {
   bootstrap?: string | Error
   passphrase?: string | Error
-  objects?: Map<string, { data: Buffer; generation: number }[]>
+  objects?: ObjectVersions
+  replaceLockBeforeRemoval?: () => void
 } = {}) => {
   const reads: string[] = []
   let generation = 0
+  let lockLists = 0
+  let replaced = false
+  const race = () => {
+    if (replaced) return
+    replaced = true
+    replaceLockBeforeRemoval?.()
+  }
   const clients: GcpClients = {
     storage: {
       bucket: (name) => {
         reads.push(`bucket:${name}`)
         return {
           file: (path, options) => ({
+            generation: options?.generation === undefined ? undefined : Number(options.generation),
             async download() {
-              reads.push(`get:${name}/${path}${options?.generation ? `@${options.generation}` : ''}`)
+              reads.push(`get:${name}/${path}${this.generation ? `@${this.generation}` : ''}`)
               const history = objects.get(path) ?? []
               if (history.length === 0) throw notFound(404)
-              if (options?.generation === undefined) return [history.at(-1)!.data] as [Buffer]
-              const found = history.find((entry) => entry.generation === options.generation)
+              if (this.generation === undefined) return [history.at(-1)!.data] as [Buffer]
+              const found = history.find((entry) => String(entry.generation) === String(this.generation))
               if (!found) throw notFound(404)
               return [found.data] as [Buffer]
             },
@@ -55,10 +67,14 @@ const google = ({
             async getMetadata() {
               const history = objects.get(path) ?? []
               if (history.length === 0) throw notFound(404)
-              return [{ generation: history.at(-1)!.generation }] as [{ generation: number }]
+              return [{ generation: history.at(-1)!.generation }] as [{ generation: number | string }]
             },
             async delete() {
-              reads.push(`delete:${name}/${path}`)
+              race()
+              const version = options?.preconditionOpts?.ifGenerationMatch
+              reads.push(`delete:${name}/${path}${version ? `@${version}` : ''}`)
+              const current = objects.get(path)?.at(-1)
+              if (current && version !== undefined && String(current.generation) !== version) throw notFound(412)
               if (!objects.delete(path)) throw notFound(404)
             },
           }),
@@ -66,6 +82,7 @@ const google = ({
           // the whole key and gets the same answer either way; listing the lock
           // directory only works if this is what GCS does.
           async getFiles({ prefix }) {
+            if (prefix === LOCKS && ++lockLists === 3) race()
             return [
               [...objects.entries()]
                 .filter(([path]) => path.startsWith(prefix))
@@ -109,7 +126,10 @@ test('pointing the record at another bucket moves the store, and nothing else ch
   const moved = google({ bootstrap: JSON.stringify({ state: 'somewhere-else' }) })
   await setValues({ clients: moved.backend, ...store, entries: [['A', '1']] })
   assert.ok(moved.reads.includes('bucket:somewhere-else'))
-  assert.equal(moved.reads.some((read) => read.startsWith(`bucket:${BUCKET}`)), false)
+  assert.equal(
+    moved.reads.some((read) => read.startsWith(`bucket:${BUCKET}`)),
+    false,
+  )
 })
 
 test('a bootstrap record that names no bucket is refused', async () => {
@@ -145,7 +165,19 @@ test('a version that is not a generation is refused before any call', async () =
     () => readEnvironment({ clients: probe.backend, ...store, versionId: 'hb86RRZQ1eeCnZ' }),
     /is not a GCS generation/,
   )
-  assert.equal(probe.reads.some((read) => read.startsWith('get:')), false)
+  assert.equal(
+    probe.reads.some((read) => read.startsWith('get:')),
+    false,
+  )
+})
+
+test('a pinned stage configuration uses all digits of its GCS generation', async () => {
+  const key = objectKey(store.app, store.stage)
+  const versionId = '9007199254740993'
+  const exact = { data: seal('{"A":"original"}', KEY, key), generation: versionId }
+  const rounded = { data: seal('{"A":"different"}', KEY, key), generation: '9007199254740992' }
+  const { backend } = google({ objects: new Map([[key, [rounded, exact]]]) })
+  assert.deepEqual(await readEnvironment({ clients: backend, ...store, versionId }), { A: 'original' })
 })
 
 test('a pinned generation reads what it named', async () => {
@@ -224,7 +256,7 @@ test('a lock is a file in a directory, because that is how Pulumi holds one', as
   const objects = new Map<string, { data: Buffer; generation: number }[]>()
   written(objects, `${LOCKS}b7a1f2.json`, '{"pid":41,"hostname":"runner"}')
   const held = await google({ objects }).backend.state!.readLock(deploying)
-  assert.equal(held?.toString(), '{"pid":41,"hostname":"runner"}')
+  assert.equal(held?.payload.toString(), '{"pid":41,"hostname":"runner"}')
 })
 
 test('an empty lock directory is no lock, which is an answer rather than a failure', async () => {
@@ -253,21 +285,62 @@ test('two locks are refused rather than one of them reported', async () => {
   await assert.rejects(() => google({ objects }).backend.state!.readLock(deploying), /2 locks/)
 })
 
-test('dropping the lock removes every file the engine left under the stage', async () => {
-  // Two, because one proves nothing: an implementation that deleted only the
-  // first would pass with a single file and leave the stage locked, which is
-  // exactly the outcome removeLock exists to prevent.
+test('dropping the named lock leaves the checkpoint untouched', async () => {
   const objects = new Map<string, { data: Buffer; generation: number }[]>()
   written(objects, `${LOCKS}b7a1f2.json`, '{"pid":41}')
-  written(objects, `${LOCKS}c9e4d8.json`, '{"pid":57}')
   written(objects, CHECKPOINT, '{"version":3}')
   const probe = google({ objects })
-  await probe.backend.state!.removeLock(deploying)
+  const replacing = await readLock({ backend: probe.backend, ...deploying })
+  assert.ok(replacing)
+  assert.equal(await clearLock({ backend: probe.backend, ...deploying, replacing }), true)
   // The checkpoint is not a lock and must survive: dropping a lock is what a
   // stage needs before it can be deployed again, not a reset.
   assert.deepEqual([...probe.objects.keys()], [CHECKPOINT])
 })
 
-test('dropping a lock nobody holds is not a failure', async () => {
-  await google().backend.state!.removeLock(deploying)
+test('unlock leaves the next Apply locked when the named lock goes away during removal', async () => {
+  const stale = `${LOCKS}stale.json`
+  const successor = `${LOCKS}successor.json`
+  const objects = new Map<string, { data: Buffer; generation: number }[]>()
+  written(objects, stale, '{"pid":41}')
+  const { backend } = google({
+    objects,
+    replaceLockBeforeRemoval() {
+      objects.delete(stale)
+      written(objects, successor, '{"pid":57}')
+    },
+  })
+  const replacing = await readLock({ backend, ...deploying })
+  assert.ok(replacing)
+  await clearLock({ backend, ...deploying, replacing })
+  assert.equal((await readLock({ backend, ...deploying }))?.pid, 57)
+})
+
+test('unlock preserves a different generation at the same lock key', async () => {
+  const key = `${LOCKS}apply.json`
+  const objects = new Map<string, { data: Buffer; generation: number }[]>()
+  written(objects, key, '{"pid":41}')
+  const { backend } = google({
+    objects,
+    replaceLockBeforeRemoval() {
+      objects.set(key, [{ data: Buffer.from('{"pid":57}'), generation: 2 }])
+    },
+  })
+  const replacing = await readLock({ backend, ...deploying })
+  assert.ok(replacing)
+  await clearLock({ backend, ...deploying, replacing })
+  assert.equal((await readLock({ backend, ...deploying }))?.pid, 57)
+})
+
+test('unlock uses the full GCS lock generation even when it exceeds JS integer precision', async () => {
+  const key = `${LOCKS}apply.json`
+  const objects: ObjectVersions = new Map([
+    [key, [{ data: Buffer.from('{"pid":41}'), generation: '9007199254740993' }]],
+  ])
+  const { backend, reads } = google({ objects })
+  const replacing = await readLock({ backend, ...deploying })
+  assert.equal(replacing?.pid, 41)
+  assert.equal(await clearLock({ backend, ...deploying, replacing }), true)
+  assert.equal(objects.has(key), false)
+  assert.ok(reads.includes(`delete:${BUCKET}/${key}@9007199254740993`))
 })

@@ -26,6 +26,15 @@ import { readStackEnvironment } from '../src/stack-env.ts'
 import { gcpRunnerArtifactsBucket, resolveRunnerBinary } from '../stack/runner-binary.ts'
 import type { ResolvedRunnerBinary } from '../stack/runner-binary.ts'
 import type { deployStack } from '../stack/index.ts'
+import type { ProxyReleaseArtifacts } from '../src/deploy.ts'
+
+export const proxyArtifacts = (selection: {
+  apiImage: string
+  runner: ResolvedRunnerBinary
+}): ProxyReleaseArtifacts => ({
+  apiImage: selection.apiImage,
+  runner: JSON.stringify([selection.runner.tarballUrl, selection.runner.digest]),
+})
 
 export class PulumiProgramError extends Error {
   constructor(message: string) {
@@ -176,6 +185,7 @@ export type ProgramInput = {
   environment: NodeJS.ProcessEnv
   stoppedRunnerSlots?: ReadonlySet<string>
   holdAttempt?: string
+  proxyReleaseMarker?: string
   beforeApply?: () => Promise<void>
   prepareRelease?: (selection: {
     apiImage: string
@@ -212,6 +222,7 @@ export const gcpProgram =
     environment,
     stoppedRunnerSlots,
     holdAttempt,
+    proxyReleaseMarker,
     beforeApply,
     prepareRelease,
     cwd,
@@ -288,7 +299,7 @@ export const gcpProgram =
       }))
     if (beforeApply && !preview) await beforeApply()
 
-    const outputs = deployStack({
+    const { proxyRevision, proxyFleet, ...outputs } = deployStack({
       providers: gcpStackProviders({
         stage,
         region,
@@ -304,6 +315,7 @@ export const gcpProgram =
         artifactsBucket,
         stoppedRunnerSlots,
         holdAttempt,
+        proxyReleaseMarker,
         buildConfig,
         apiImage: selection?.apiImage,
         legacyHoldIds: selection?.legacyHoldIds,
@@ -339,5 +351,16 @@ export const gcpProgram =
       },
     })
 
-    return { ...outputs }
+    if (!proxyReleaseMarker) return outputs
+    if (!selection || !proxyRevision || !proxyFleet)
+      throw new PulumiProgramError('Proxy release requires deployment outputs')
+    return {
+      ...outputs,
+      proxyRelease: {
+        marker: proxyReleaseMarker,
+        ...proxyArtifacts(selection),
+        revision: proxyRevision,
+        fleet: proxyFleet,
+      },
+    }
   }

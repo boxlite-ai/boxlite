@@ -583,6 +583,12 @@ jobs:
     if: ${{ !cancelled() && !failure() && (github.ref == 'refs/heads/main' || inputs.stage == 'dev' || inputs.stage == 'stage') }}
     environment: ${{ inputs.stage }}
     runs-on: ubuntu-latest
+    outputs:
+      proxy_admission: ${{ steps.apply.outputs.proxy_admission }}
+      image_tag: ${{ steps.artifacts.outputs.BOXLITE_IMAGE_TAG }}
+      runner_source: ${{ steps.artifacts.outputs.RUNNER_ARTIFACT_SOURCE }}
+      runner_ref: ${{ steps.artifacts.outputs.RUNNER_ARTIFACT_REF }}
+      version: ${{ steps.artifacts.outputs.VERSION }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -601,6 +607,7 @@ jobs:
       # are set explicitly so the mode is readable in the run rather than
       # inferred from an absence.
       - name: Address what this deploy installs
+        id: artifacts
         shell: bash
         env:
           IMAGE_TAG: ${{ needs.resolve.outputs.image_tag }}
@@ -636,7 +643,7 @@ jobs:
               # release the stage already installs.
               printf 'VERSION=%s\n' "$VERSION"
             fi
-          } >> "$GITHUB_ENV"
+          } | tee -a "$GITHUB_ENV" >> "$GITHUB_OUTPUT"
 
       # ----------------------------------------------------------- 1/5
       # Which cloud this stage deploys to, and where in it. One file says both,
@@ -770,7 +777,10 @@ jobs:
       # worth reading. Clearing it by hand is a first-class command:
       # `npm run mstage state unlock -- --stage <stage>`.
       - name: Apply
+        id: apply
         working-directory: apps/infra
+        env:
+          BOXLITE_PROXY_ADMISSION_PHASE: ${{ inputs.apply && steps.config.outputs.kind == 'artifact-registry' && 'deploy' || '' }}
         run: |
           set -Eeuo pipefail
           if [ "${{ inputs.apply }}" = "true" ]; then
@@ -784,6 +794,7 @@ jobs:
         env:
           LINE: ${{ needs.resolve.outputs.line }}
           SHA: ${{ needs.resolve.outputs.sha }}
+          PROXY_ADMISSION: ${{ steps.apply.outputs.proxy_admission }}
         run: |
           set -Eeuo pipefail
           # `if: always()`, so this also renders after a checkout or a setup
@@ -814,9 +825,59 @@ jobs:
             echo "| intent | \`${{ inputs.apply && 'apply' || 'preview' }}\` |"
             echo "| result | \`${{ job.status }}\` |"
             echo
+            if [ -n "${PROXY_ADMISSION:-}" ]; then
+              echo 'Artifacts deployed. Proxy admission has a separate job.'
+              echo
+            fi
             echo "From a checkout:"
             echo
             echo '```'
             echo "npm run mdeploy -- --stage ${{ inputs.stage }} --diff"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  proxy-admission:
+    name: open proxy admission in ${{ inputs.stage }}
+    needs: deploy
+    if: >-
+      ${{ inputs.apply && needs.deploy.result == 'success' && needs.deploy.outputs.proxy_admission != '' &&
+          (github.ref == 'refs/heads/main' || inputs.stage == 'dev' || inputs.stage == 'stage') }}
+    environment: ${{ inputs.stage }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-infra
+        with:
+          stages: ${{ inputs.stage }}
+          stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Verify stage configuration
+        working-directory: apps/infra
+        run: npm run --silent mstage env digest -- --stage "${{ inputs.stage }}"
+      - name: Verify and open admission for the deployed release
+        working-directory: apps/infra
+        env:
+          BOXLITE_PROXY_ADMISSION_PHASE: resume
+          BOXLITE_PROXY_ADMISSION_HANDOFF: ${{ needs.deploy.outputs.proxy_admission }}
+          BOXLITE_IMAGE_TAG: ${{ needs.deploy.outputs.image_tag }}
+          RUNNER_ARTIFACT_SOURCE: ${{ needs.deploy.outputs.runner_source }}
+          RUNNER_ARTIFACT_REF: ${{ needs.deploy.outputs.runner_ref }}
+          VERSION: ${{ needs.deploy.outputs.version }}
+        run: npm run mdeploy -- --stage "${{ inputs.stage }}" ${{ inputs.confirm && '--confirm' || '' }}
+      - name: Report proxy admission
+        if: always()
+        env:
+          ADMISSION_RESULT: ${{ job.status }}
+        run: |
+          if [ "$ADMISSION_RESULT" = success ]; then
+            echo 'Proxy admission is open.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Artifacts deployed. See the admission check for the serving state. Re-run failed jobs to check the original release again.' >> "$GITHUB_STEP_SUMMARY"
+          fi

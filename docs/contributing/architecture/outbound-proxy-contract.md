@@ -395,6 +395,28 @@ The rollout worker scans due work every 30 seconds. A tick claims up to 16 Boxes
 
 For stop, deletion, or reassignment, Cloud saves proof that egress is fenced before settling termination. Planned stop retains the native Box and its volumes, while deletion and reassignment wait for exact closure. The existing PR06 retirement journal persists evidence so a lost removal reply can be retried.
 
+For V2, the API commits each retirement command before waiting, and the Runner
+result commits in an independent transaction. Reconciliation uses exact evidence
+from each completed command to authorize the next step.
+
+```mermaid
+sequenceDiagram
+    participant W as API retirement waiter
+    participant DB as Box and Job transactions
+    participant R as V2 Runner and Runtime
+    W->>DB: Commit the seal Job
+    Note over W: Wait without holding the Box lock
+    R->>DB: Claim Job and commit exact seal receipt through result API
+    W->>DB: Record seal evidence and commit the termination Job
+    R->>DB: Commit exact termination receipt through result API
+    W->>DB: Settle termination and queue removal for delete or reassignment
+    R->>DB: Commit exact removal receipt through result API
+```
+
+[Controller-runtime](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/controller)
+also uses per-key workqueue reconciliation. BoxLite uses durable Jobs and a
+Runner-local journal to recover exact effects on VMs and volumes after a lost reply.
+
 Read `GET /boxes/{box_id}/network/outbound/status` for the desired, committed, pending, and installed proxy identities. An unknown readback leaves the installed identity empty, and the policy fields retain Cloud's last committed view. With the Rust REST SDK, use `create_with_outbound_proxy` or `update_outbound_proxy` for a name or explicit unbind.
 
 ```mermaid

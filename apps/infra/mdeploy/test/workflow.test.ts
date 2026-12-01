@@ -18,7 +18,10 @@ import { load } from 'js-yaml'
 import { parseBase } from 'mstage/config'
 import { variableNameFor } from 'mstage/config-variable'
 
-const workflow = readFileSync(fileURLToPath(new URL('../../../../.github/workflows/mdeploy-all.yml', import.meta.url)), 'utf8')
+const workflow = readFileSync(
+  fileURLToPath(new URL('../../../../.github/workflows/mdeploy-all.yml', import.meta.url)),
+  'utf8',
+)
 const ENV_CONFIG = fileURLToPath(new URL('../../mstage.env.json', import.meta.url))
 
 /** What the workflow runs, with the commentary that discusses it removed. */
@@ -79,7 +82,10 @@ const GCP_FEDERATING_WORKFLOWS = ['mdeploy-all.yml', 'mbuild.yml']
 
 test('a GCP identity is federated by the action that also gives gcloud its own credential', () => {
   for (const name of GCP_FEDERATING_WORKFLOWS) {
-    const source = readFileSync(fileURLToPath(new URL(`../../../../.github/workflows/${name}`, import.meta.url)), 'utf8')
+    const source = readFileSync(
+      fileURLToPath(new URL(`../../../../.github/workflows/${name}`, import.meta.url)),
+      'utf8',
+    )
     const runs = source
       .split('\n')
       .filter((line) => !/^\s*#/.test(line))
@@ -119,7 +125,8 @@ test('a GCP identity is federated by the action that also gives gcloud its own c
  * Both new workflows are checked here so the two cannot drift apart.
  */
 test('the AWS role is composed from the account id, as every other workflow does', () => {
-  const read = (name: string) => readFileSync(fileURLToPath(new URL(`../../../../.github/workflows/${name}`, import.meta.url)), 'utf8')
+  const read = (name: string) =>
+    readFileSync(fileURLToPath(new URL(`../../../../.github/workflows/${name}`, import.meta.url)), 'utf8')
   for (const [name, source] of [
     ['mdeploy-all.yml', workflow],
     ['mbuild.yml', read('mbuild.yml')],
@@ -133,7 +140,11 @@ test('the AWS role is composed from the account id, as every other workflow does
       /role-to-assume: arn:aws:iam::\$\{\{ vars\.AWS_ACCOUNT_ID \}\}:role\/boxlite-(?:\$\{\{ [^}]+ \}\}|[a-z0-9-]+)-github-deploy/,
       `${name} does not compose the role ARN`,
     )
-    assert.doesNotMatch(source, /vars\.AWS_DEPLOY_ROLE_ARN|vars\.AWS_ECR_PUSH_ROLE_ARN/, `${name} reads an undefined variable`)
+    assert.doesNotMatch(
+      source,
+      /vars\.AWS_DEPLOY_ROLE_ARN|vars\.AWS_ECR_PUSH_ROLE_ARN/,
+      `${name} reads an undefined variable`,
+    )
   }
 })
 
@@ -169,7 +180,10 @@ test('a read is retried and the apply is not', () => {
 })
 
 test('the digest and the image check are not retried, because their answer is not transient', () => {
-  const between = commands.slice(commands.indexOf('Verify the stage configuration'), commands.indexOf('- name: Confirm'))
+  const between = commands.slice(
+    commands.indexOf('Verify the stage configuration'),
+    commands.indexOf('- name: Confirm'),
+  )
   assert.doesNotMatch(between, /for attempt in/)
 })
 
@@ -190,7 +204,8 @@ test('a protected stage is confirmed, and the confirmation reaches mdeploy', () 
 })
 
 test('every job that reads a declaration is given one first', () => {
-  const read = (file: string) => readFileSync(fileURLToPath(new URL(`../../../../.github/workflows/${file}`, import.meta.url)), 'utf8')
+  const read = (file: string) =>
+    readFileSync(fileURLToPath(new URL(`../../../../.github/workflows/${file}`, import.meta.url)), 'utf8')
   const name = variableNameFor(parseBase('mstage.env.json', readFileSync(ENV_CONFIG, 'utf8')).app)
   for (const [file, source] of [
     ['mdeploy-all.yml', workflow],
@@ -305,7 +320,10 @@ test('a callee trusts no ref it was handed, and resolves none of its own', () =>
    * where the value enters, which is what `build-apps-api-image.yml` does with
    * the same guarantee from the same caller.
    */
-  const mbuild = readFileSync(fileURLToPath(new URL('../../../../.github/workflows/mbuild.yml', import.meta.url)), 'utf8')
+  const mbuild = readFileSync(
+    fileURLToPath(new URL('../../../../.github/workflows/mbuild.yml', import.meta.url)),
+    'utf8',
+  )
   assert.doesNotMatch(mbuild, /^ {2}workflow_dispatch:$/m, 'a dispatcher could hand it an unproved ref')
   assert.match(mbuild, /^ {2}workflow_call:$/m, 'nothing can reach it at all')
   assert.doesNotMatch(mbuild, /actions\/resolve-ref/, 'it resolves a ref its caller already resolved')
@@ -349,42 +367,37 @@ test('only dev and stage deploy workflows run off main', () => {
 })
 
 test('the checks that decide an apply run in the job that applies, not beside it', () => {
-  /*
-   * One job, because a second one costs a second approval. The reads — which
-   * commit the refs name, whether the stage holds those images, whether its
-   * configuration still matches its own fingerprint, whether a protected stage
-   * was confirmed — used to be a `preflight` job binding the same Environment,
-   * so a dispatch waited on this stage's reviewers twice to perform checks that
-   * change nothing.
-   *
-   * Asserted as a count of the jobs that bind the target stage and act on it,
-   * rather than by name: splitting the checks out again under any name brings
-   * the second wait back. `plan` and `build-runner` bind it too and are counted
-   * — each buys something an apply cannot do for itself, and `build-runner` is
-   * skipped outright on the release line — but nothing may join the apply.
-   */
   const applying = [...workflow.matchAll(/\n {2}([a-z][a-z-]*):\n([\s\S]*?)(?=\n {2}[a-z][a-z-]*:\n|$)/g)]
     .filter(([, , body]) => /npm run mdeploy -- --stage/.test(body!))
     .map(([, name]) => name)
-  assert.deepEqual(applying, ['deploy'], 'a second job runs the apply, so a refusal in one cannot guard the other')
+  assert.deepEqual(applying, ['deploy', 'proxy-admission'])
 
   const binding = [...workflow.matchAll(/\n {2}([a-z][a-z-]*):\n([\s\S]*?)(?=\n {2}[a-z][a-z-]*:\n|$)/g)]
     .filter(([, , body]) => /^ {4}environment: \$\{\{ inputs\.stage \}\}$/m.test(body!))
     .map(([, name]) => name)
   assert.deepEqual(
     binding.sort(),
-    ['build-runner', 'deploy', 'plan'],
+    ['build-runner', 'deploy', 'plan', 'proxy-admission'],
     'a job binding this Environment is a wait on its reviewers; this set is the reviewed one',
   )
 
-  // And the order that makes one job equivalent to the two: every check still
-  // runs before the apply it guards.
+  // The ordinary Apply keeps its checks and the independently retriable job
+  // can only run after a closed release reported its deployment.
   const apply = workflow.indexOf('- name: Apply')
   for (const check of ['Verify the stage configuration', 'Verify the images', 'Confirm a protected stage']) {
     const at = workflow.indexOf(check)
     assert.notEqual(at, -1, `${check} is gone rather than moved`)
     assert.ok(at < apply, `${check} runs after the apply it guards`)
   }
+  const admission = workflow.slice(workflow.indexOf('\n  proxy-admission:'))
+  assert.match(admission, /needs: deploy/)
+  assert.match(admission, /needs\.deploy\.result == 'success' && needs\.deploy\.outputs\.proxy_admission != ''/)
+  assert.match(admission, /BOXLITE_PROXY_ADMISSION_PHASE: resume/)
+  assert.match(admission, /BOXLITE_PROXY_ADMISSION_HANDOFF: \$\{\{ needs\.deploy\.outputs\.proxy_admission \}\}/)
+  assert.match(admission, /service_account: \$\{\{ vars\.GCP_DEPLOYER \}\}/)
+  assert.match(admission, /env digest[\s\S]+npm run mdeploy/)
+  assert.match(admission, /npm run mdeploy .*inputs\.confirm/)
+  assert.doesNotMatch(admission, /mbuild|runner:build/)
 })
 
 test('the failure summary renders for a run that failed before it addressed anything', () => {

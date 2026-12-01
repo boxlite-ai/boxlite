@@ -55,16 +55,20 @@ A preview can still show the plan.
 
 ```mermaid
 sequenceDiagram
-    participant Deploy as mdeploy
+    participant Deploy as Deploy job
+    participant Admission as Admission job
     participant Stack as Pulumi stack
     participant API as Stage API
     participant Runner as Selected Runners
     Deploy->>Stack: Apply and acquire the stack lock
     Stack->>API: Deploy the closed API and hold stopped Runners
     Stack->>Runner: Update the selected OS Config batches
-    Stack-->>Deploy: Finish Apply and release the lock
-    Deploy->>Runner: Verify policy and V2 readiness on first release
-    Deploy->>Stack: Begin the opening Apply and acquire the lock
+    Stack-->>Deploy: Finish Apply and return the deployment record
+    Deploy-->>Admission: Retain the original artifacts and configuration
+    Admission->>API: Check retirement of earlier revisions
+    Admission->>Runner: Verify OS Config and V2 readiness
+    Note over Admission: After a timeout, rerun this job with the same deployment record
+    Admission->>Stack: Begin the opening Apply and acquire the lock
     Stack->>API: Recheck deployment and regional Runner process identities
     Stack->>API: Open V2 admission only if the evidence still matches
 ```
@@ -78,9 +82,22 @@ Send the reviewed revision and `held=false` to
 requires a fresh review. The Runner needs a fresh heartbeat, and any independent
 scheduling hold still applies.
 
-mdeploy opens admission in the same invocation and verifies the serving
-configuration. If opening fails, it reapplies the same artifacts with
-admission closed. Subsequent releases keep V2 admission open.
+On the first GCP CI release, the deploy job reports **Artifacts deployed** after
+its closed Apply. The following admission job verifies retirement and readiness
+before opening admission. If the wait ends with admission pending, use
+**Re-run failed jobs** on that run to continue from the admission check.
+
+The admission job uses the original API image, Runner archive and stage configuration
+generation. It also checks the deployment declaration restored from the GitHub
+Environment against the fingerprint from the deploy job. A changed deployment or
+configuration requires a new release.
+
+If a failed opening owns the serving revision, mdeploy closes admission under
+the stage lock. It uses the same artifacts and verifies the result. An unresolved
+or locked state requires the existing state recovery procedure.
+
+AWS and manual deployments open admission in the same invocation and verify the
+serving configuration. Subsequent releases keep V2 admission open.
 
 After deploying dev, run [managed outbound acceptance](../../e2e/README.md#managed-outbound-proxy-acceptance)
 with its controlled proxy fixture. The release itself uses deployment credentials

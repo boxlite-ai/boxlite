@@ -18,7 +18,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { gcpProgram, type ProgramOutputs } from '../pulumi/program.ts'
+import { instanceFor } from 'naming'
+import { gcpProgram, proxyArtifacts, type ProgramOutputs } from '../pulumi/program.ts'
 import { publicHostsFor } from '../stack/api.ts'
 import { fleetFrom, userDomainFrom } from './stack-env.ts'
 import {
@@ -27,7 +28,12 @@ import {
   type LookupAuthorizations,
 } from './dns-authorization.ts'
 import { spawnWith, type RunCommand } from './upgrade-runners.ts'
-import { GCP_ROLLOUT_COMMAND_TIMEOUT_MS, verifyGcpProxyRollout } from './gcp-proxy-rollout.ts'
+import {
+  GCP_ROLLOUT_COMMAND_TIMEOUT_MS,
+  readProxyFleet,
+  readProxyRevision,
+  verifyGcpProxyRollout,
+} from './gcp-proxy-rollout.ts'
 import { verifyGcpReleaseArtifacts } from './gcp-release-artifacts.ts'
 import { pauseStoppedGcpRunners, readStoppedRunnerSlots } from './gcp-runner-rollout.ts'
 import { zoneIn } from '../stack/providers/gcp/index.ts'
@@ -37,7 +43,7 @@ import type { StoreBackend } from 'mstage/env'
 import type { Scope } from 'mstage/scope'
 import { windowFor } from './credential-window.ts'
 import { PULUMI_GROUP, TEARDOWN_GROUPS, rolloutGroups } from './env.ts'
-import type { DeployRequest, DeployTarget, Intent } from './deploy.ts'
+import type { DeployRequest, DeployTarget, Intent, ProxyReleaseState } from './deploy.ts'
 
 /** What each intent is called while it runs, and which engine call performs it. */
 const NARRATION: Record<Intent, string> = {
@@ -174,6 +180,7 @@ export type PulumiDeployInput = {
   lookupAuthorizations?: LookupAuthorizations
   stoppedRunnerSlots?: ReadonlySet<string>
   beforeProxyOpen?: () => Promise<void>
+  proxyRelease?: DeployRequest['proxyRelease']
   legacyRollbackRequested?: boolean
   verifyArtifactsWith?: typeof verifyGcpReleaseArtifacts
   programWith?: typeof gcpProgram
@@ -184,6 +191,18 @@ export type PulumiDeployInput = {
 /** Nothing but strings reaches a subprocess; an unset variable is not an empty one. */
 const definedOnly = (environment: NodeJS.ProcessEnv): Record<string, string> =>
   Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => entry[1] !== undefined))
+
+const releaseOutput = (value: unknown): ProxyReleaseState => {
+  const state = value as Partial<ProxyReleaseState> | undefined
+  if (
+    !state ||
+    ![state.marker, state.apiImage, state.runner, state.revision, state.fleet].every(
+      (part) => typeof part === 'string' && part !== '',
+    )
+  )
+    throw new Error('Pulumi state does not contain a complete proxy release')
+  return state as ProxyReleaseState
+}
 
 export const pulumiDeploy = async ({
   intent = 'deploy',
@@ -197,6 +216,7 @@ export const pulumiDeploy = async ({
   lookupAuthorizations,
   stoppedRunnerSlots,
   beforeProxyOpen,
+  proxyRelease,
   legacyRollbackRequested,
   verifyArtifactsWith = verifyGcpReleaseArtifacts,
   programWith = gcpProgram,
@@ -308,11 +328,13 @@ export const pulumiDeploy = async ({
       environment,
       stoppedRunnerSlots,
       holdAttempt: intent === 'deploy' && stoppedRunnerNames.length ? randomUUID() : undefined,
+      proxyReleaseMarker: proxyRelease?.marker,
       beforeApply,
       prepareRelease:
         intent === 'deploy' || intent === 'diff'
           ? async ({ apiImage, runner, preview }) => {
               const selected = verifyArtifactsWith({ run, root: config.root, apiImage, runner })
+              if (!preview) await proxyRelease?.check?.(proxyArtifacts(selected))
               if (!selected.legacy) return selected
               if (preview) return { ...selected, legacyHoldIds: {} }
               const adminKey = environment.ADMIN_API_KEY
@@ -409,7 +431,11 @@ export const pulumiDeploy = async ({
   try {
     if (stoppedRunnerNames.length)
       log(`==> excluding stopped GCP Runners from this rollout: ${stoppedRunnerNames.join(', ')}`)
-    await ACT[intent](stack, { onOutput })
+    const result = await ACT[intent](stack, { onOutput })
+    if (proxyRelease?.record) {
+      const output = result as { outputs?: { proxyRelease?: { value?: unknown } } }
+      await proxyRelease.record(releaseOutput(output.outputs?.proxyRelease?.value))
+    }
     return 0
   } catch (error) {
     // The engine already printed what failed; this says which stage it was, so
@@ -481,11 +507,49 @@ export const gcpTarget = ({
       PULUMI_GROUP,
     ],
 
+    async readProxyRelease({ stageEnvironment: environment = {} }, underLock = false): Promise<ProxyReleaseState> {
+      const { app, stage, project, region, zone } = scope
+      if (!app || !stage || !project || !region) throw new Error('Proxy admission requires a GCP deployment scope')
+      const key = { app, stage }
+      const assertIdle = async () => {
+        if (!underLock && (await backend.state.readLock(key)))
+          throw new Error('Pulumi stage is locked; check its holder before retrying admission')
+      }
+      await assertIdle()
+      const bytes = await backend.state.readCheckpoint(key)
+      const state = bytes && JSON.parse(bytes.toString('utf8'))
+      const deployment = state?.checkpoint?.latest
+      const pending = deployment?.pending_operations
+      if (
+        state?.version !== 3 ||
+        !Array.isArray(deployment?.resources) ||
+        (pending != null && (!Array.isArray(pending) || pending.length !== 0))
+      )
+        throw new Error('Pulumi deployment state needs reconciliation before resuming proxy admission')
+      const root = deployment.resources.find((resource: { type?: string }) => resource.type === 'pulumi:pulumi:Stack')
+      const saved = releaseOutput(root?.outputs?.proxyRelease)
+      const { env } = await identity.childEnvironment()
+      const run = spawnWith({ ...process.env, ...env }, GCP_ROLLOUT_COMMAND_TIMEOUT_MS)
+      const coordinates = [`--project=${project}`, `--region=${region}`]
+      const serving = readProxyRevision(run, instanceFor({ ...key, artifact: 'api' }), coordinates)
+      if (serving.marker !== saved.marker || serving.apiImage !== saved.apiImage || serving.revision !== saved.revision)
+        throw new Error('The serving Cloud Run revision does not match the recorded proxy release')
+      const fleet = readProxyFleet(run, { ...key, environment, stoppedRunnerSlots: await selectRollout(environment) }, [
+        `--project=${project}`,
+        `--location=${zoneIn(region, zone)}`,
+      ])
+      await assertIdle()
+      if (fleet !== saved.fleet)
+        throw new Error('The serving Runner policy revisions do not match the recorded release')
+      return saved
+    },
+
     async verifyProxyRollout({ stageEnvironment = {}, log }) {
       const { app, stage, project, region, zone } = scope
       if (!app || !stage || !project || !region)
         throw new Error('GCP proxy rollout requires a stage, project and region')
       const { env } = await identity.childEnvironment()
+      rollout ??= selectRollout(stageEnvironment)
       const stoppedRunnerSlots = await rollout
       const observed = await selectRollout(stageEnvironment)
       if (
@@ -512,6 +576,7 @@ export const gcpTarget = ({
       intent = 'deploy',
       stageEnvironment,
       beforeProxyOpen,
+      proxyRelease,
       legacyRollbackRequested,
       log,
     }: DeployRequest): Promise<number> {
@@ -532,6 +597,7 @@ export const gcpTarget = ({
         stageEnvironment,
         stoppedRunnerSlots,
         beforeProxyOpen,
+        proxyRelease,
         legacyRollbackRequested,
         verifyArtifactsWith,
         log,

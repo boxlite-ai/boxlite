@@ -23,7 +23,8 @@ type InstanceSeries = {
   points?: Array<{ interval?: { endTime?: string }; value?: { int64Value?: string } }>
 }
 type CloudRunRevision = {
-  metadata?: { name?: string }
+  metadata?: { name?: string; labels?: Record<string, string> }
+  spec?: { containers?: Array<{ image?: string }> }
   status?: { conditions?: Array<{ status?: string; reason?: string }> }
 }
 
@@ -31,6 +32,93 @@ function readCommand<T>(run: RunCommand, operation: string[], label: string): T 
   const result = run('gcloud', [...operation, '--format=json'])
   if (!result.ok) throw new Error(`Could not read ${label}`)
   return JSON.parse(result.stdout) as T
+}
+
+export const proxyReleaseLabel = 'boxlite-proxy-release'
+
+export function readServingRevision(run: RunCommand, service: string, coordinates: string[]) {
+  const { status } = readCommand<CloudRunService>(
+    run,
+    ['run', 'services', 'describe', service, ...coordinates],
+    'API rollout',
+  )
+  const ready = status?.latestReadyRevisionName
+  if (
+    !ready ||
+    ready !== status?.latestCreatedRevisionName ||
+    !status.conditions?.some(({ type, status }) => type === 'Ready' && status === 'True') ||
+    !status.traffic?.length ||
+    status.traffic.some(({ revisionName, percent, tag }) => revisionName !== ready && ((percent ?? 0) > 0 || !!tag)) ||
+    status.traffic.reduce((sum, route) => sum + (route.percent ?? 0), 0) !== 100
+  ) {
+    throw new Error(
+      'The current API revision must be ready and own all Cloud Run traffic before opening proxy admission',
+    )
+  }
+  return ready
+}
+
+export function readProxyRevision(run: RunCommand, service: string, coordinates: string[]) {
+  const revision = readServingRevision(run, service, coordinates)
+  const detail = readCommand<CloudRunRevision>(
+    run,
+    ['run', 'revisions', 'describe', revision, ...coordinates],
+    'serving API revision',
+  )
+  return {
+    revision,
+    marker: detail.metadata?.labels?.[proxyReleaseLabel],
+    apiImage: detail.spec?.containers?.[0]?.image,
+  }
+}
+
+function readRunnerPolicies(
+  run: RunCommand,
+  {
+    app,
+    stage,
+    environment,
+    stoppedRunnerSlots,
+    apiOnly = false,
+  }: {
+    app: string
+    stage: string
+    environment: Record<string, string>
+    stoppedRunnerSlots: ReadonlySet<string>
+    apiOnly?: boolean
+  },
+  coordinates: string[],
+) {
+  const batches = (apiOnly ? [] : runnerPolicyBatches({ app, stage }, fleetFrom({ app, stage, environment })))
+    .map((batch) => ({
+      ...batch,
+      hosts: batch.hosts.filter(({ resourceName }) => !stoppedRunnerSlots.has(resourceName)),
+    }))
+    .filter(({ hosts }) => hosts.length > 0)
+  if (!apiOnly && !batches.length) throw new Error('GCP proxy rollout requires at least one Runner')
+  return batches.map((batch) => {
+    const assignment = readCommand<{ revisionId?: string }>(
+      run,
+      ['compute', 'os-config', 'os-policy-assignments', 'describe', batch.name, ...coordinates],
+      batch.name,
+    )
+    if (!assignment.revisionId) throw new Error(`No rollout revision for ${batch.name}`)
+    return { ...batch, revisionId: assignment.revisionId }
+  })
+}
+
+export function readProxyFleet(
+  run: RunCommand,
+  rollout: Parameters<typeof readRunnerPolicies>[1],
+  coordinates: string[],
+): string {
+  return JSON.stringify(
+    readRunnerPolicies(run, rollout, coordinates).map(({ name, revisionId, hosts }) => [
+      name,
+      revisionId,
+      hosts.map(({ resourceName }) => resourceName),
+    ]),
+  )
 }
 
 async function readInstanceCounts(
@@ -111,55 +199,17 @@ export async function verifyGcpProxyRollout({
   const deadline = clock() + GCP_ROLLOUT_TIMEOUT_MS
   const remaining = () => {
     const milliseconds = deadline - clock()
-    if (milliseconds <= 0)
-      throw new Error('API retirement or Runner rollout was not verified before proxy admission')
+    if (milliseconds <= 0) throw new Error('API retirement or Runner rollout was not verified before proxy admission')
     return milliseconds
   }
   const run: RunCommand = (file, args) => runCommand(file, args, Math.min(GCP_ROLLOUT_COMMAND_TIMEOUT_MS, remaining()))
   const service = instanceFor({ app, stage, artifact: 'api' })
   const coordinates = [`--project=${project}`, `--region=${region}`]
-  const activeRevision = () => {
-    const { status } = readCommand<CloudRunService>(
-      run,
-      ['run', 'services', 'describe', service, ...coordinates],
-      'API rollout',
-    )
-    const ready = status?.latestReadyRevisionName
-    if (
-      !ready ||
-      ready !== status?.latestCreatedRevisionName ||
-      !status.conditions?.some(({ type, status }) => type === 'Ready' && status === 'True') ||
-      !status.traffic?.length ||
-      status.traffic.some(
-        ({ revisionName, percent, tag }) => revisionName !== ready && ((percent ?? 0) > 0 || !!tag),
-      ) ||
-      status.traffic.reduce((sum, route) => sum + (route.percent ?? 0), 0) !== 100
-    ) {
-      throw new Error(
-        'The current API revision must be ready and own all Cloud Run traffic before opening proxy admission',
-      )
-    }
-    return ready
-  }
+  const activeRevision = () => readServingRevision(run, service, coordinates)
   const current = activeRevision()
   const since = clock()
-  const batches = (apiOnly ? [] : runnerPolicyBatches({ app, stage }, fleetFrom({ app, stage, environment })))
-    .map((batch) => ({
-      ...batch,
-      hosts: batch.hosts.filter(({ resourceName }) => !stoppedRunnerSlots.has(resourceName)),
-    }))
-    .filter(({ hosts }) => hosts.length > 0)
-  if (!apiOnly && !batches.length) throw new Error('GCP proxy rollout requires at least one Runner')
   const osCoordinates = [`--project=${project}`, `--location=${zone}`]
-  const expected = batches.map((batch) => {
-    const assignment = readCommand<{ revisionId?: string }>(
-      run,
-      ['compute', 'os-config', 'os-policy-assignments', 'describe', batch.name, ...osCoordinates],
-      batch.name,
-    )
-    if (!assignment.revisionId) throw new Error(`No rollout revision for ${batch.name}`)
-    return { ...batch, revisionId: assignment.revisionId }
-  })
+  const expected = readRunnerPolicies(run, { app, stage, environment, stoppedRunnerSlots, apiOnly }, osCoordinates)
   for (;;) {
     const now = clock()
     if (activeRevision() !== current) throw new Error('The serving API changed during proxy rollout verification')

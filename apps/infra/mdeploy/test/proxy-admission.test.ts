@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawnWith } from '../src/upgrade-runners.ts'
 import { test } from 'node:test'
-import type { DeployRequest, DeployTarget } from '../src/deploy.ts'
-import { deployWithProxyAdmission } from '../src/proxy-admission.ts'
+import type { DeployRequest, DeployTarget, ProxyReleaseState } from '../src/deploy.ts'
+import { deployWithProxyAdmission, type ProxyAdmissionCI } from '../src/proxy-admission.ts'
 import { pauseStoppedGcpRunners, readStoppedRunnerSlots } from '../src/gcp-runner-rollout.ts'
 import { fleetFrom } from '../src/stack-env.ts'
 import { verifyGcpProxyRollout } from '../src/gcp-proxy-rollout.ts'
@@ -196,6 +196,160 @@ test('a failed admission apply is restored closed using the same artifacts', asy
       : read(url, options)
   await assert.rejects(deployWithProxyAdmission(target, request, fetchWith), /did not open proxy admission/)
   assert.deepEqual(actions, ['apply-closed', 'verify-rollout', 'apply-open', 'apply-closed'])
+})
+
+function ciRelease() {
+  const { actions, request, target: base, read } = fixture(false)
+  const reports: string[] = []
+  request.log = (line) => reports.push(line)
+  const target = { ...base, cloud: 'gcp' as const }
+  const prefix = 'r101-201-501'
+  let serving: ProxyReleaseState
+  let handoff: ProxyReleaseState
+  let configurationChanged = false
+  let failConfigurationReadback = false
+  let failReadback = false
+  let replaceBeforeRollback = false
+  const pinnedKeyring = 'projects/local/secrets/proxy-keyring/versions/1'
+  delete request.stageEnvironment![flag]
+  Object.assign(request.stageEnvironment!, {
+    ADMIN_API_KEY: 'local-rollout-fixture',
+    OUTBOUND_PROXY_REGISTRY_KEYS: pinnedKeyring,
+  })
+  target.readProxyRelease = async () => serving
+  const verify = async () => {
+    actions.push('verify-rollout')
+    return { deployment: serving.revision, runners: ['default'] }
+  }
+  target.verifyProxyRollout = verify
+  const apply = target.run
+  target.run = async (input) => {
+    const change = input.proxyRelease!
+    if (replaceBeforeRollback && change.marker.endsWith('-rollback')) {
+      serving = { ...serving, marker: 'other-release', revision: 'successor-revision' }
+    }
+    const artifacts = { apiImage: 'registry.example.com/api@sha256:fixed', runner: 'original-runner-checksum' }
+    await change.check?.(artifacts)
+    await input.beforeProxyOpen?.()
+    assert.equal(input.stageEnvironment?.OUTBOUND_PROXY_REGISTRY_KEYS, pinnedKeyring)
+    serving = { ...artifacts, marker: change.marker, revision: `revision-${actions.length}`, fleet: 'policy-1' }
+    if (input.stageEnvironment?.[flag] === 'true' && failReadback) configurationChanged = true
+    const status = await apply(input)
+    await change.record?.(serving)
+    return status
+  }
+  const fetchWith: typeof fetch = (url, options) => {
+    if (String(url).endsWith('/admin/runners/proxy-rollout-readiness'))
+      return Promise.resolve(Response.json({ runners: [{ name: 'default', runner_id: 'id', process: 'process' }] }))
+    if (failReadback && actions.at(-1) === 'apply-open') return Promise.resolve(new Response(null, { status: 502 }))
+    return read(url, options)
+  }
+  const ci: ProxyAdmissionCI = {
+    prefix,
+    attempt: '1',
+    configurationChanged: async () => {
+      if (failConfigurationReadback && actions.at(-1) === 'apply-open')
+        throw new Error('configuration metadata temporarily unavailable')
+      return configurationChanged ? { applied: '501', pending: '502' } : undefined
+    },
+    publish: async (state) => {
+      handoff = state
+    },
+  }
+  return {
+    actions,
+    reports,
+    target,
+    verify,
+    handoff: () => handoff,
+    deploy: () => deployWithProxyAdmission(target, request, fetchWith, ci),
+    resume: (attempt: string) => deployWithProxyAdmission(target, request, fetchWith, { ...ci, handoff, attempt }),
+    failAfterSwitch: (replace = false) => {
+      failReadback = true
+      replaceBeforeRollback = replace
+    },
+    drift: () => {
+      configurationChanged = true
+    },
+    failPostOpenConfigurationRead: () => {
+      failConfigurationReadback = true
+    },
+    changeFleet: () => {
+      serving = { ...serving, fleet: 'different-policy' }
+    },
+  }
+}
+
+test('the first GCP admission job can retry a timeout without applying the closed deployment again', async () => {
+  const release = ciRelease()
+  assert.equal(await release.deploy(), 0)
+  release.target.verifyProxyRollout = async () => {
+    throw new Error('old API still serving its last request')
+  }
+  await assert.rejects(release.resume('1'), /old API still serving/)
+  assert.deepEqual(release.actions, ['apply-closed'])
+  release.target.verifyProxyRollout = release.verify
+  assert.equal(await release.resume('2'), 0)
+  assert.equal(await release.resume('3'), 0, 'a committed but unrecorded job result uses the serving release')
+  assert.deepEqual(release.actions, ['apply-closed', 'verify-rollout', 'verify-rollout', 'apply-open'])
+})
+
+test('closed Apply can report deployed artifacts while the live rollout endpoints are unavailable', async () => {
+  const release = ciRelease()
+  const unavailable = async () => {
+    throw new Error('temporarily unable to read Cloud Run')
+  }
+  release.target.readProxyRelease = unavailable
+  release.target.verifyProxyRollout = unavailable
+  assert.equal(await release.deploy(), 0)
+  assert.deepEqual(release.actions, ['apply-closed'])
+  assert.equal(release.handoff().marker, 'r101-201-501-1-closed')
+})
+
+test('replaying a verified open release reports the newer stage configuration without applying', async () => {
+  const release = ciRelease()
+  await release.deploy()
+  assert.equal(await release.resume('1'), 0)
+  release.drift()
+  assert.equal(await release.resume('2'), 0)
+  assert.deepEqual(release.actions, ['apply-closed', 'verify-rollout', 'verify-rollout', 'apply-open'])
+  assert.ok(release.reports.some((line) => line.includes('staged generation 502 differs from applied generation 501')))
+})
+
+test('a metadata error after successful opening reports unknown configuration drift without closing', async () => {
+  const release = ciRelease()
+  await release.deploy()
+  release.failPostOpenConfigurationRead()
+  assert.equal(await release.resume('1'), 0)
+  assert.deepEqual(release.actions, ['apply-closed', 'verify-rollout', 'verify-rollout', 'apply-open'])
+  assert.ok(release.reports.some((line) => line.includes('could not compare the latest stage configuration')))
+})
+
+test('an opening failure closes the owned revision even if mstage changed after the decision', async () => {
+  const release = ciRelease()
+  await release.deploy()
+  release.failAfterSwitch()
+  await assert.rejects(release.resume('1'), /HTTP 502/)
+  assert.deepEqual(release.actions, ['apply-closed', 'verify-rollout', 'verify-rollout', 'apply-open', 'apply-closed'])
+  await assert.rejects(release.resume('2'), /Stage configuration changed/)
+})
+
+test('an opening failure cannot overwrite a successor after taking the compensation lock', async () => {
+  const release = ciRelease()
+  await release.deploy()
+  release.failAfterSwitch(true)
+  await assert.rejects(release.resume('1'), /deployment changed under the Pulumi lock/)
+  assert.deepEqual(release.actions, ['apply-closed', 'verify-rollout', 'verify-rollout', 'apply-open'])
+})
+
+test('an old CI admission job rejects changed stage configuration and Runner rollout identity', async () => {
+  const release = ciRelease()
+  await release.deploy()
+  release.drift()
+  await assert.rejects(release.resume('1'), /Stage configuration changed/)
+  release.changeFleet()
+  await assert.rejects(release.resume('2'), /Runner fleet changed/)
+  assert.deepEqual(release.actions, ['apply-closed'])
 })
 
 test('AWS waits for prior ECS tasks and load balancer targets to retire', async () => {

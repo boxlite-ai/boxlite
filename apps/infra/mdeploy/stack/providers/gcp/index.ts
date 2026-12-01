@@ -83,6 +83,7 @@ export const gcpStackProviders = ({
   artifactsBucket,
   stoppedRunnerSlots,
   holdAttempt,
+  proxyReleaseMarker,
   buildConfig,
   apiImage,
   legacyHoldIds,
@@ -115,6 +116,7 @@ export const gcpStackProviders = ({
   artifactsBucket: string
   stoppedRunnerSlots?: ReadonlySet<string>
   holdAttempt?: string
+  proxyReleaseMarker?: string
   buildConfig?: BuildConfig
   apiImage?: string
   legacyHoldIds?: Record<string, string>
@@ -195,6 +197,7 @@ export const gcpStackProviders = ({
     api: ({ dependencies, network }) =>
       gcpApiProvider({
         dependencies,
+        proxyReleaseMarker,
         project,
         region,
         // The zone the runner data disks live in, which bounds the disk grant.
