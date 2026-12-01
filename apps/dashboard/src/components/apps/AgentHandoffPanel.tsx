@@ -18,7 +18,6 @@ export function AgentHandoffPanel({ app }: { app: AppDetail }) {
     <section className="flex flex-col">
       <SectionTitle
         title={draft ? 'Start building with your agent' : 'Keep building with your agent'}
-        count={`${app.name} · ${app.environment}`}
         right={
           <>
             <AgentLogos className="mr-3 hidden sm:inline-flex" />
@@ -27,19 +26,24 @@ export function AgentHandoffPanel({ app }: { app: AppDetail }) {
         }
       />
       {(draft || open) && (
-        <div className="flex flex-col gap-2">
-          <p className="font-sans text-meta text-muted-foreground">
-            Copy the instructions into your coding agent, then tell it what to {draft ? 'build' : 'change'}.
-          </p>
-          <PromptBlock text={app.handoffPrompt} compact={!draft} />
-          <p className="font-sans text-meta text-muted-foreground">
-            Sign in to the BoxLite CLI with your account using <code>boxlite auth login</code>. For an organization key,
-            use <code>--method api-key</code> and choose a key with Apps permissions from{' '}
-            <Link to={RoutePath.KEYS} className="underline">
-              API Keys
-            </Link>
-            .
-          </p>
+        <div className="flex flex-col gap-4 font-sans text-body">
+          <div className="space-y-2">
+            <h3 className="font-medium">1. Create an API key</h3>
+            <p className="text-muted-foreground">
+              Your agent needs an API key to build and publish your app on BoxLite. Create one in{' '}
+              <Link to={RoutePath.KEYS} className="underline">
+                API Keys
+              </Link>{' '}
+              with permission to view and manage apps, then follow your agent’s instructions to connect.
+            </p>
+          </div>
+          <div className="space-y-2">
+            <h3 className="font-medium">2. {draft ? 'Start building' : 'Keep building'}</h3>
+            <p className="text-muted-foreground">
+              Copy the prompt to your agent and tell it what you want to {draft ? 'build' : 'change'}.
+            </p>
+            <PromptBlock text={app.handoffPrompt} compact={!draft} />
+          </div>
         </div>
       )}
     </section>

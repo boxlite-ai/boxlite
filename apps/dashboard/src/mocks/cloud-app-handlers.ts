@@ -41,8 +41,8 @@ function draftApp(name: string): AppDetail {
     preview: null,
     previewAttempt: null,
     handoffPrompt: `Build ${name} with the BoxLite CLI.
-Sign in with your account using boxlite auth login --url ${server}.
-To use an organization key, run boxlite auth login --url ${server} --method api-key and enter the key at the prompt.
+Connect using an organization API key with Apps read and write permissions.
+Guide the user through boxlite auth login --url ${server} --method api-key and have them enter the key at the secure prompt.
 In the project directory, run BOXLITE_API_URL=${server}/v1/${MOCK_ORGANIZATION_ID} boxlite app init --app ${name} --env main.`,
     accessSource: 'manifest',
     specVersion: null,
@@ -130,7 +130,8 @@ export function cloudAppHandlers() {
     clientId: null,
     managedAvailable: true,
   }))
-  const apps = new Map([live, draftApp('starter')].map((app) => [app.id, app]))
+  const empty = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('appsPreview') === 'empty'
+  const apps = new Map((empty ? [] : [live, draftApp('starter')]).map((app) => [app.id, app]))
   const deleted = new Map<string, { app: AppDetail; deletedAt: string; purgeAfter: string }>()
   const base = `*/v1/${MOCK_ORGANIZATION_ID}/apps`
   const missing = () => HttpResponse.json({ error: { code: 'not_found', message: 'App not found.' } }, { status: 404 })

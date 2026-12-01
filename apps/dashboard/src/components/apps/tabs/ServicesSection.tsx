@@ -26,6 +26,7 @@ export function ServicesSection({
   return (
     <div className="flex flex-col gap-10">
       <Screen
+        showHeading
         title="Services"
         actions={
           app.services.length > 1 && (

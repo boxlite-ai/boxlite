@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { AgentEmptyState } from '../AgentEmptyState'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Spinner } from '@/components/ui/spinner'
 import { useAppsScope } from '@/lib/apps/client'
@@ -233,10 +234,15 @@ function History({
         </FilterGroup>
       </div>
       {rows.length === 0 ? (
-        <EmptyNote title={app.releases.length === 0 ? 'No deployments yet' : 'Nothing matches'}>
-          {app.releases.length === 0 &&
-            'Your agent deploys from its project folder. Each deployment lands here with its steps, changes and log, live while it runs.'}
-        </EmptyNote>
+        app.releases.length === 0 ? (
+          <AgentEmptyState
+            title="Your app hasn’t been published yet"
+            description="Put your app online so you can open it with a link."
+            prompt="Publish the current version of my app and give me a link to open it."
+          />
+        ) : (
+          <EmptyNote title="Nothing matches" />
+        )
       ) : (
         <>
           <GridHeader grid={ROW_GRID} columns={['Status', '', 'What changed', 'By', 'When', '']} />

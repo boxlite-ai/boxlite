@@ -1,3 +1,4 @@
+import { AgentEmptyState } from '../AgentEmptyState'
 import { AppDownload } from '@/lib/apps/download'
 /*
  * Copyright 2025 BoxLite AI
@@ -25,7 +26,6 @@ import {
   copyText,
   DIALOG_FRAME,
   EmptyNote,
-  FlatButton,
   GridHeader,
   GridRow,
   HoverActions,
@@ -64,21 +64,6 @@ const working = (status: AppAuthStatus) => status.methods.filter((m) => m.declar
 /** How many ways in work, email code included. */
 const workingCount = (status: AppAuthStatus) =>
   working(status).length + (status.providers.includes('email') && status.emailSender?.configured ? 1 : 0)
-
-/** What the agent needs to turn sign-in on, with the snippet; copied, never shown as page copy. */
-function turnOnPrompt(app: AppDetail, status: AppAuthStatus): string {
-  const ready = status.methods.filter((m) => m.status === 'ready').map((m) => `"${m.provider}"`)
-  return [
-    `Turn on sign-in for the BoxLite app "${app.name}" (environment ${app.environment}).`,
-    'Add this to boxlite.toml:',
-    '',
-    '[auth]',
-    `providers = [${ready.length ? ready.join(', ') : '"github"'}]`,
-    'protect = ["/*"]',
-    '',
-    'Narrow protect to the paths that need a signed-in user (or leave it empty if the app sends people to /.boxlite/auth/login itself), then run `boxlite app deploy` and give me the sign-in page URL.',
-  ].join('\n')
-}
 
 /** Adding a method BoxLite already runs: one line in [auth] and a deploy. */
 const addMethodPrompt = (app: AppDetail, status: AppAuthStatus, provider: string) =>
@@ -442,27 +427,13 @@ function EmailRow({ app, status, onEdit }: { app: AppDetail; status: AppAuthStat
   )
 }
 
-function SignInOff({ app, status }: { app: AppDetail; status: AppAuthStatus }) {
-  const [copied, setCopied] = useState(false)
+function SignInOff() {
   return (
-    <div className="flex flex-col items-center gap-3 px-6 py-16 text-center font-sans">
-      <div className="font-display text-em font-semibold text-foreground">Sign-in is off.</div>
-      <div className="max-w-[460px] text-meta text-muted-foreground">
-        Anyone who can open the app uses it without an account. Your agent turns sign-in on with GitHub
-        {status.methods.some((m) => m.provider === 'google' && m.status === 'ready') ? ' or Google' : ''}.
-      </div>
-      <FlatButton
-        variant="primary"
-        className="mt-2"
-        onClick={() => {
-          copyText(turnOnPrompt(app, status))
-          setCopied(true)
-          setTimeout(() => setCopied(false), 1600)
-        }}
-      >
-        {copied ? 'Copied' : 'Copy instructions for your agent'}
-      </FlatButton>
-    </div>
+    <AgentEmptyState
+      title="Sign-in is off"
+      description="Let your app recognize the people who use it."
+      prompt="Let people sign in and out of my app, and recognize them when they return."
+    />
   )
 }
 
@@ -487,7 +458,7 @@ function Methods({ app, status, onSettings }: { app: AppDetail; status: AppAuthS
       }
     >
       {/* Off: say so first; the methods below can still be prepared before turning sign-in on. */}
-      {!status.declared && <SignInOff app={app} status={status} />}
+      {!status.declared && <SignInOff />}
       <div className="border-t border-border/60">
         {methods.map((method) => (
           <MethodRow

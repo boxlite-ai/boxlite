@@ -190,7 +190,9 @@ describe('cloud App organization isolation', () => {
     }
     render(<Detail />, '/dashboard/apps/app-1?env=staging')
     await settled()
-    expect(host.textContent).toContain('boxlite auth login')
+    expect(host.textContent).toContain('1. Create an API key')
+    expect(host.textContent).toContain('with permission to view and manage apps')
+    expect(host.textContent).not.toContain('boxlite auth login')
     expect(host.querySelector('a[href="/dashboard/keys"]')?.textContent).toBe('API Keys')
     const copy = [...host.querySelectorAll('button')].find((button) => button.textContent === 'Copy')
     expect(copy).toBeDefined()

@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { AgentEmptyState } from '../AgentEmptyState'
 import { formatBytes } from '@/lib/apps/format'
 import type { AppDetail, AppStorage } from '@/lib/apps/types'
 import { useState } from 'react'
-import { Disclosure, EmptyNote, PromptBlock, SpecRow } from '../spec'
+import { Disclosure, SpecRow } from '../spec'
 import { Screen, ToolButton } from '../SubNav'
 import { VolumeFilesSheet } from '../VolumeFiles'
 
@@ -19,19 +20,11 @@ export function VolumesTab({ app }: { app: AppDetail }) {
   return (
     <Screen title="Volumes">
       {app.storages.length === 0 ? (
-        <EmptyNote
-          title="No volume in this environment"
-          action={
-            <div className="w-full max-w-[640px] text-left">
-              <PromptBlock
-                text={`Give BoxLite app "${app.name}" a volume "uploads" mounted at /data/uploads, keep user uploads there, and deploy.`}
-                compact
-              />
-            </div>
-          }
-        >
-          A volume is a folder that survives deploys and restarts. Ask your agent to add one.
-        </EmptyNote>
+        <AgentEmptyState
+          title="No file storage yet"
+          description="Keep your app’s files available after updates."
+          prompt="Let my app upload and download files, and keep them when the app is updated."
+        />
       ) : (
         <div className="flex flex-col gap-10">
           {app.storages.map((volume) => (

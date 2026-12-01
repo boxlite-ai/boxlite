@@ -58,6 +58,8 @@ const Apps: React.FC = () => {
     return apps.filter((app) => app.name.includes(needle) || (app.url ?? '').includes(needle))
   }, [apps, filter])
 
+  const isEmpty = !isLoading && !error && apps.length === 0
+
   const live = apps.filter((app) => app.status === 'live' || app.status === 'degraded').length
   const sleeping = apps.filter((app) => app.status === 'sleeping').length
   const attention = apps.filter((app) => app.status === 'failed').length
@@ -66,7 +68,9 @@ const Apps: React.FC = () => {
     <div className="resource-page flex-1">
       <header className="space-y-2">
         <h1 className="resource-title">Applet</h1>
-        <p className="text-body text-muted-foreground">Deploy and manage your apps on BoxLite.</p>
+        <p className="text-body text-muted-foreground">
+          Applet is BoxLite’s app hosting platform. Build with your coding agent, and let BoxLite keep your apps running.
+        </p>
       </header>
 
       {apps.length >= FLEET_THRESHOLD && (
@@ -81,18 +85,22 @@ const Apps: React.FC = () => {
         </div>
       )}
 
-      <div className="resource-toolbar">
-        <SearchField value={filter} onChange={setFilter} placeholder="Filter apps…" count={visible.length} />
-        <Button
-          type="button"
-          onClick={() => setCreateOpen(true)}
-          disabled={!!cannotCreate}
-          title={cannotCreate ?? undefined}
-        >
-          <Plus className="size-3.5" aria-hidden="true" /> New app
-        </Button>
-      </div>
-      {cannotCreate && <p className="-mt-3 text-right font-sans text-body text-muted-foreground">{cannotCreate}</p>}
+      {!isEmpty && (
+        <>
+          <div className="resource-toolbar">
+            <SearchField value={filter} onChange={setFilter} placeholder="Filter apps…" count={visible.length} />
+            <Button
+              type="button"
+              onClick={() => setCreateOpen(true)}
+              disabled={!!cannotCreate}
+              title={cannotCreate ?? undefined}
+            >
+              <Plus className="size-3.5" aria-hidden="true" /> New app
+            </Button>
+          </div>
+          {cannotCreate && <p className="-mt-3 text-right font-sans text-body text-muted-foreground">{cannotCreate}</p>}
+        </>
+      )}
 
       <AppCards
         apps={visible}
@@ -103,6 +111,7 @@ const Apps: React.FC = () => {
         onRowClick={(app) => navigate(generatePath(RoutePath.APP_DETAILS, { appId: app.id }))}
         onDelete={canDelete ? setToDelete : undefined}
         onCreate={cannotCreate ? undefined : () => setCreateOpen(true)}
+        cannotCreate={cannotCreate}
       />
 
       <RecentlyDeleted />

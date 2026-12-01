@@ -63,21 +63,27 @@ export function Workbench<T extends string>({
   )
 }
 
-/** A screen inside the workbench: a shared section heading with its actions, then the body. */
+/** Tabs name their screens; only embedded sections need a visible heading. */
 export function Screen({
   title,
   actions,
   children,
   padded = true,
+  showHeading = false,
 }: {
   title: string
   actions?: ReactNode
   children: ReactNode
   padded?: boolean
+  showHeading?: boolean
 }) {
   return (
-    <section className="flex min-h-[360px] flex-col">
-      <ResourceSectionHeading title={title} right={actions} />
+    <section aria-label={title} className="flex min-h-[360px] flex-col">
+      {showHeading ? (
+        <ResourceSectionHeading title={title} right={actions} />
+      ) : actions ? (
+        <div className="mb-4 flex flex-wrap items-center justify-end gap-2">{actions}</div>
+      ) : null}
       {padded ? (
         <div className="min-w-0 flex-1 pt-1 font-sans text-body">{children}</div>
       ) : (

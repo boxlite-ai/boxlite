@@ -1,3 +1,4 @@
+import { AgentEmptyState } from '../AgentEmptyState'
 import { AppDownload } from '@/lib/apps/download'
 /*
  * Copyright 2025 BoxLite AI
@@ -35,7 +36,6 @@ import {
   GridRow,
   HoverActions,
   SearchField,
-  PromptBlock,
   StatusBadge,
 } from '../spec'
 import { FilterChip, Screen, ToolButton, Workbench } from '../SubNav'
@@ -93,23 +93,14 @@ function Cell({ value }: { value: QueryResult['rows'][number][number] }) {
   return <>{text}</>
 }
 
-function NoDatabase({ app }: { app: AppDetail }) {
+function NoDatabase() {
   return (
     <Screen title="Database">
-      <EmptyNote
+      <AgentEmptyState
         title="No database yet"
-        action={
-          <div className="w-full max-w-[640px] text-left">
-            <PromptBlock
-              text={`Give BoxLite app "${app.name}" a Postgres database: write the schema as a migration and deploy.`}
-              compact
-            />
-          </div>
-        }
-      >
-        Ask your agent to add one. BoxLite creates a Postgres database for {app.environment} and hands the app its
-        connection string; its tables show up here.
-      </EmptyNote>
+        description="Keep information your app can use again later."
+        prompt="Let my app save information so I can view, update, and delete it later."
+      />
     </Screen>
   )
 }
@@ -215,9 +206,11 @@ function Tables({ app, db, onQuery }: { app: AppDetail; db: AppDatabaseDetail; o
       {db.tables === null ? (
         <EmptyNote title="Tables could not be read">{db.errors?.join(' · ')}</EmptyNote>
       ) : tables.length === 0 ? (
-        <EmptyNote title="No tables yet">
-          Tables come from migrations, applied on deploy in file order, one transaction each.
-        </EmptyNote>
+        <AgentEmptyState
+          title="No tables yet"
+          description="Choose what information your app should keep."
+          prompt="Let my app save information so I can view, update, and delete it later."
+        />
       ) : (
         <>
           <GridHeader
@@ -788,7 +781,7 @@ export function DatabaseTab({
   if (!app.database || db?.status === 'none') {
     return (
       <Workbench<Section> items={[]} value="tables" onChange={onSection}>
-        <NoDatabase app={app} />
+        <NoDatabase />
       </Workbench>
     )
   }

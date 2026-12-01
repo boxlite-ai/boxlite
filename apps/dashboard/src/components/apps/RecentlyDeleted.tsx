@@ -35,7 +35,7 @@ export function RecentlyDeleted() {
     setBusy({ name: app.name, action: 'restore' })
     try {
       await restore.mutateAsync(app.name)
-      toast.success(`${app.name} restored`, { description: 'Its URLs work again; it wakes on the first request.' })
+      toast.success(`${app.name} restored`, { description: 'The app is back in your Apps list.' })
     } catch (error) {
       handleApiError(error, `Could not restore ${app.name}`)
     } finally {
@@ -67,7 +67,7 @@ export function RecentlyDeleted() {
         <SectionTitle title="Recently deleted" count={deleted.length} />
         <div className="overflow-x-auto">
           <div className="min-w-[680px]">
-            <GridHeader grid={GRID} columns={['Name', 'Deleted', 'Removed for good', '']} />
+            <GridHeader grid={GRID} columns={['Name', 'Deleted', 'Scheduled deletion', '']} />
             {deleted.map((app) => {
               const expired = Date.parse(app.purgeAfter) <= Date.now()
               return (

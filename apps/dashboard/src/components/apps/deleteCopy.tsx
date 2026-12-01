@@ -12,10 +12,10 @@ export const RETENTION_DAYS = 7
 export function deleteAppBody(name: string) {
   return (
     <span className="flex flex-col gap-2">
-      <span>{name} stops now. Its URLs answer &ldquo;deleted&rdquo; and its Boxes are stopped.</span>
+      <span>{name} will be unavailable at its URLs and moved to Recently deleted.</span>
       <span>
-        Its databases, volumes, deployments and logs are kept for {RETENTION_DAYS} days. Until then you can restore it
-        from Recently deleted on the Apps page; after that everything is removed for good.
+        You can restore it and its retained data within {RETENTION_DAYS} days. After that, it can no longer be restored
+        and is scheduled for permanent deletion.
       </span>
     </span>
   )

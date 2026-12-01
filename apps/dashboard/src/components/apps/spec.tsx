@@ -125,7 +125,12 @@ export function CopyIconButton({
 }
 
 /** A prompt to hand to the agent: a bordered code surface with one copy action. */
-export function PromptBlock({ label, text, compact }: { label?: string; text: string; compact?: boolean }) {
+export function PromptBlock({ label, text, compact, forAgent = false }: {
+  label?: string
+  text: string
+  compact?: boolean
+  forAgent?: boolean
+}) {
   const [copied, setCopied] = useState(false)
   return (
     <div className="border border-border bg-[hsl(var(--code-background))]">
@@ -143,19 +148,22 @@ export function PromptBlock({ label, text, compact }: { label?: string; text: st
         >
           {text}
         </pre>
-        <Button
-          type="button"
-          onClick={() => {
-            copyText(text)
-            setCopied(true)
-            setTimeout(() => setCopied(false), 1500)
-          }}
-          variant="outline"
-          size="sm"
-        >
-          {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-          {copied ? 'Copied' : 'Copy'}
-        </Button>
+        <div className="flex shrink-0 flex-col items-end gap-2">
+          <Button
+            type="button"
+            onClick={() => {
+              copyText(text)
+              setCopied(true)
+              setTimeout(() => setCopied(false), 1500)
+            }}
+            variant="outline"
+            size="sm"
+          >
+            {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+            {copied ? 'Copied' : forAgent ? 'Copy prompt' : 'Copy'}
+          </Button>
+          {forAgent && <span className="font-sans text-meta text-muted-foreground">Paste into your agent</span>}
+        </div>
       </div>
     </div>
   )

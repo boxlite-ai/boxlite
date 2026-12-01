@@ -77,8 +77,8 @@ export function CreateAppDialog({
             </div>
           )}
           <p className="mt-2 text-body text-muted-foreground">
-            From the linked project directory, run <code>boxlite app deploy</code>. Your preview URL appears after the
-            first healthy deployment.
+            Next, you’ll get setup instructions to copy to your coding agent. Use them to build and deploy your app on
+            BoxLite.
           </p>
         </div>
 

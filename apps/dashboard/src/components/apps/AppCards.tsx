@@ -4,7 +4,7 @@
  */
 
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
-import { AgentApp, ArrowUpRight, Trash2 } from '@/components/ui/icon'
+import { ArrowUpRight, Plus, Trash2 } from '@/components/ui/icon'
 import { actorName, appStatusOf, capitalize, relTime, VISIBILITY_LABEL } from '@/lib/apps/format'
 import { useOpenApp } from '@/lib/apps/open'
 import { AppImage } from '@/lib/apps/download'
@@ -13,7 +13,9 @@ import { cn } from '@/lib/utils'
 import { useState } from 'react'
 import { MoreButton, StatusBadge } from './spec'
 import { Link, generatePath } from 'react-router-dom'
+import { Button } from '@/components/ui/button'
 import { AppHostingIllustration } from './AppHostingIllustration'
+import { AgentLogos } from './AgentLogos'
 import { RoutePath } from '@/enums/RoutePath'
 
 const GRID = 'grid grid-cols-1 gap-4 lg:grid-cols-2 2xl:grid-cols-3'
@@ -27,6 +29,7 @@ export function AppCards({
   onRowClick,
   onDelete,
   onCreate,
+  cannotCreate,
 }: {
   apps: AppSummary[]
   /** Set when the list is filtered: an empty result then means "no match", not "no apps". */
@@ -38,6 +41,7 @@ export function AppCards({
   onRowClick: (app: AppSummary) => void
   onDelete?: (app: AppSummary) => void
   onCreate?: () => void
+  cannotCreate?: string | null
 }) {
   const openApp = useOpenApp()
   return (
@@ -71,22 +75,25 @@ export function AppCards({
           No app matches &ldquo;{filter}&rdquo;.
         </div>
       ) : apps.length === 0 ? (
-        <div className="flex flex-col items-center justify-center px-6 py-20 text-center">
-          <AgentApp className="mb-4 size-14 text-muted-foreground" />
-          <div className="font-sans text-body font-semibold text-foreground">No apps yet</div>
-          <div className="mt-2 max-w-sm font-sans text-meta text-muted-foreground">
-            Create one with a name, then paste its prompt into your coding agent. The agent builds and deploys it.
+        <section className="flex flex-1 flex-col items-center justify-center gap-4 px-6 py-6 text-center">
+          <AppHostingIllustration className="max-h-52 max-w-md" />
+          <div className="space-y-3">
+            <h2 className="font-display text-section font-semibold">Create your first app</h2>
+            <p className="text-body leading-relaxed text-muted-foreground">
+              Build and deploy your app with a prompt.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-3 py-2">
+            <p className="text-meta text-muted-foreground">Works well with your coding agent</p>
+            <AgentLogos className="gap-5 [&>svg]:size-5" />
           </div>
           {onCreate && (
-            <button
-              type="button"
-              onClick={onCreate}
-              className="mt-4 border border-border px-[13px] py-[6px] font-sans text-meta transition-colors hover:border-brand"
-            >
-              New app
-            </button>
+            <Button type="button" onClick={onCreate}>
+              <Plus className="size-3.5" aria-hidden="true" /> New app
+            </Button>
           )}
-        </div>
+          {cannotCreate && <p className="max-w-lg text-body text-muted-foreground">{cannotCreate}</p>}
+        </section>
       ) : (
         <div className={GRID}>
           {apps.map((app) => {

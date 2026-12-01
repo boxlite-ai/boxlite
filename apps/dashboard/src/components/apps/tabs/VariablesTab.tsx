@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { AgentEmptyState } from '../AgentEmptyState'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { ChevronDown } from '@/components/ui/icon'
@@ -18,7 +19,6 @@ import { toast } from 'sonner'
 import { useConfirm } from '../confirm'
 import {
   EmptyNote,
-  PromptBlock,
   FlatButton,
   GridHeader,
   GridRow,
@@ -472,20 +472,11 @@ export function VariablesTab({ app }: { app: AppDetail }) {
       padded={false}
     >
       {!configured ? (
-        <EmptyNote
-          title="Nothing configured yet"
-          action={
-            <div className="w-full max-w-[560px] text-left">
-              <PromptBlock
-                text={`Give BoxLite app "${app.name}" the settings it needs as variables, take API keys from the org's secret store, and deploy.`}
-                compact
-              />
-            </div>
-          }
-        >
-          Your agent sets them up with the first deployment. Then they are listed here and you can change them; each
-          save restarts the services with the new values.
-        </EmptyNote>
+        <AgentEmptyState
+          title="No settings added yet"
+          description="Manage the settings and connections your app needs."
+          prompt="Help me manage my app’s settings and service connections in one place, without editing code."
+        />
       ) : (
         <>
           <p className="pb-4 font-sans text-body text-muted-foreground">
