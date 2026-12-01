@@ -45,10 +45,18 @@ export interface SyncExecResult {
   /** Standard error (stderr) as a string (may be truncated if maxOutputBytes exceeded) */
   stderr: string;
 
-  /** True if stdout exceeded maxOutputBytes and was truncated */
+  /**
+   * True if stdout exceeded maxOutputBytes or guest output buffering dropped data.
+   * Returned UTF-8 text may be slightly longer in bytes than maxOutputBytes when
+   * invalid UTF-8 sequences are replaced or a truncation boundary splits a multi-byte character.
+   */
   stdoutTruncated: boolean;
 
-  /** True if stderr exceeded maxOutputBytes and was truncated */
+  /**
+   * True if stderr exceeded maxOutputBytes or guest output buffering dropped data.
+   * Returned UTF-8 text may be slightly longer in bytes than maxOutputBytes when
+   * invalid UTF-8 sequences are replaced or a truncation boundary splits a multi-byte character.
+   */
   stderrTruncated: boolean;
 
   /** Diagnostic error message when process died unexpectedly */

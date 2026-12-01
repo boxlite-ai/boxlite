@@ -119,6 +119,7 @@ class SyncSimpleBox:
         self._name = name
         self._reuse_existing = reuse_existing
         self._box: SyncBox | None = None
+        self._started: bool = False
         self._created: bool | None = None
         self._executions = None
 
@@ -140,17 +141,20 @@ class SyncSimpleBox:
         else:
             self._box = self._runtime.create(self._box_opts, name=self._name)
             self._created = True
+        self._started = True
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         """Exit context - stops the box, then stops runtime if owned."""
-        # Stop the box (SyncBox.stop() is already sync)
-        if self._box is not None:
-            self._box.stop()
-
-        # Stop runtime if we own it
-        if self._owns_runtime:
-            self._runtime.stop()
+        try:
+            # Stop the box (SyncBox.stop() is already sync)
+            if self._box is not None:
+                self._box.stop()
+        finally:
+            self._started = False
+            # Stop runtime if we own it
+            if self._owns_runtime:
+                self._runtime.stop()
 
     @property
     def id(self) -> str:
@@ -300,7 +304,7 @@ class SyncSimpleBox:
         Returns:
             SyncExecResult with exit_code, stdout, stderr, truncation flags, and error_message.
         """
-        if self._box is None:
+        if not self._started or self._box is None:
             raise RuntimeError("SimpleBox is not running")
 
         arg_list = list(args) if args else None
@@ -350,6 +354,7 @@ class SyncSimpleBox:
     def stop(self) -> None:
         """Stop the box (preserves state for restart)."""
         self._box.stop()
+        self._started = False
 
     def metrics(self):
         """Get box metrics (CPU, memory usage)."""

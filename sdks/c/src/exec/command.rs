@@ -36,7 +36,17 @@ unsafe fn parse_c_string_array_strict(
     count: c_int,
     field: &str,
 ) -> Result<Vec<String>, BoxliteError> {
-    if values.is_null() || count <= 0 {
+    if count < 0 {
+        return Err(BoxliteError::InvalidArgument(format!(
+            "{field} count must be non-negative"
+        )));
+    }
+    if count > 0 && values.is_null() {
+        return Err(BoxliteError::InvalidArgument(format!(
+            "{field} must not be NULL when count > 0"
+        )));
+    }
+    if count == 0 {
         return Ok(Vec::new());
     }
     let mut parsed = Vec::with_capacity(count as usize);
@@ -57,19 +67,29 @@ unsafe fn parse_c_string_array_strict(
     Ok(parsed)
 }
 
-pub(super) unsafe fn parse_boxlite_command(
+pub(super) unsafe fn parse_boxlite_command_with_name(
     cmd: &BoxliteCommand,
-) -> Result<boxlite::BoxCommand, BoxliteError> {
+) -> Result<(boxlite::BoxCommand, String), BoxliteError> {
     unsafe {
-        let cmd_str = c_str_to_string(cmd.command)?;
+        if cmd.command.is_null() {
+            return Err(crate::error::null_pointer_error("cmd->command"));
+        }
+        let cmd_str = c_str_to_string(cmd.command)
+            .map_err(|e| BoxliteError::InvalidArgument(format!("command: {e}")))?;
         let args = parse_c_string_array_strict(cmd.args, cmd.argc, "args")?;
-        let mut box_cmd = boxlite::BoxCommand::new(cmd_str).args(args);
+        let mut box_cmd = boxlite::BoxCommand::new(cmd_str.clone()).args(args);
 
-        let even_env_count = if cmd.env_count > 0 {
-            cmd.env_count - (cmd.env_count % 2)
-        } else {
-            0
-        };
+        if cmd.env_count < 0 {
+            return Err(BoxliteError::InvalidArgument(
+                "env_count must be non-negative".to_string(),
+            ));
+        }
+        if cmd.env_count > 0 && cmd.env_pairs.is_null() {
+            return Err(BoxliteError::InvalidArgument(
+                "env_pairs must not be NULL when env_count > 0".to_string(),
+            ));
+        }
+        let even_env_count = cmd.env_count - (cmd.env_count % 2);
         let env_pairs = parse_c_string_array_strict(cmd.env_pairs, even_env_count, "env_pairs")?;
         for pair in env_pairs.chunks(2) {
             if let [key, value] = pair {
@@ -78,11 +98,15 @@ pub(super) unsafe fn parse_boxlite_command(
         }
 
         if !cmd.workdir.is_null() {
-            box_cmd = box_cmd.working_dir(c_str_to_string(cmd.workdir)?);
+            let workdir = c_str_to_string(cmd.workdir)
+                .map_err(|e| BoxliteError::InvalidArgument(format!("workdir: {e}")))?;
+            box_cmd = box_cmd.working_dir(workdir);
         }
 
         if !cmd.user.is_null() {
-            box_cmd = box_cmd.user(c_str_to_string(cmd.user)?);
+            let user = c_str_to_string(cmd.user)
+                .map_err(|e| BoxliteError::InvalidArgument(format!("user: {e}")))?;
+            box_cmd = box_cmd.user(user);
         }
 
         if cmd.timeout_secs != 0.0 {
@@ -93,8 +117,14 @@ pub(super) unsafe fn parse_boxlite_command(
             box_cmd = box_cmd.tty(true);
         }
 
-        Ok(box_cmd)
+        Ok((box_cmd, cmd_str))
     }
+}
+
+pub(super) unsafe fn parse_boxlite_command(
+    cmd: &BoxliteCommand,
+) -> Result<boxlite::BoxCommand, BoxliteError> {
+    unsafe { parse_boxlite_command_with_name(cmd).map(|(box_cmd, _)| box_cmd) }
 }
 
 #[cfg(test)]
@@ -176,5 +206,144 @@ mod tests {
         let err = unsafe { parse_boxlite_command(&cmd_bad_env) }
             .expect_err("invalid UTF-8 env should fail");
         assert!(matches!(err, BoxliteError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn parse_boxlite_command_rejects_invalid_utf8_in_command_workdir_and_user() {
+        let valid_cmd = CString::new("true").expect("command cstring");
+        let invalid_utf8: [u8; 2] = [0xff, 0x00];
+        let invalid_ptr = invalid_utf8.as_ptr().cast::<c_char>();
+
+        let cmd_bad_command = BoxliteCommand {
+            command: invalid_ptr,
+            args: ptr::null(),
+            argc: 0,
+            env_pairs: ptr::null(),
+            env_count: 0,
+            workdir: ptr::null(),
+            user: ptr::null(),
+            timeout_secs: 0.0,
+            tty: 0,
+        };
+        let err = unsafe { parse_boxlite_command(&cmd_bad_command) }
+            .expect_err("invalid UTF-8 command should fail");
+        assert!(matches!(err, BoxliteError::InvalidArgument(_)));
+
+        let cmd_bad_workdir = BoxliteCommand {
+            command: valid_cmd.as_ptr(),
+            args: ptr::null(),
+            argc: 0,
+            env_pairs: ptr::null(),
+            env_count: 0,
+            workdir: invalid_ptr,
+            user: ptr::null(),
+            timeout_secs: 0.0,
+            tty: 0,
+        };
+        let err = unsafe { parse_boxlite_command(&cmd_bad_workdir) }
+            .expect_err("invalid UTF-8 workdir should fail");
+        assert!(matches!(err, BoxliteError::InvalidArgument(_)));
+
+        let cmd_bad_user = BoxliteCommand {
+            command: valid_cmd.as_ptr(),
+            args: ptr::null(),
+            argc: 0,
+            env_pairs: ptr::null(),
+            env_count: 0,
+            workdir: ptr::null(),
+            user: invalid_ptr,
+            timeout_secs: 0.0,
+            tty: 0,
+        };
+        let err = unsafe { parse_boxlite_command(&cmd_bad_user) }
+            .expect_err("invalid UTF-8 user should fail");
+        assert!(matches!(err, BoxliteError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn parse_boxlite_command_rejects_negative_and_null_nonempty_arrays() {
+        let valid_cmd = CString::new("true").expect("command cstring");
+
+        // args == NULL && argc > 0
+        let cmd_null_args = BoxliteCommand {
+            command: valid_cmd.as_ptr(),
+            args: ptr::null(),
+            argc: 1,
+            env_pairs: ptr::null(),
+            env_count: 0,
+            workdir: ptr::null(),
+            user: ptr::null(),
+            timeout_secs: 0.0,
+            tty: 0,
+        };
+        let err = unsafe { parse_boxlite_command(&cmd_null_args) }
+            .expect_err("null args with positive argc should fail");
+        assert!(matches!(err, BoxliteError::InvalidArgument(_)));
+
+        // argc < 0
+        let cmd_neg_argc = BoxliteCommand {
+            command: valid_cmd.as_ptr(),
+            args: ptr::null(),
+            argc: -1,
+            env_pairs: ptr::null(),
+            env_count: 0,
+            workdir: ptr::null(),
+            user: ptr::null(),
+            timeout_secs: 0.0,
+            tty: 0,
+        };
+        let err =
+            unsafe { parse_boxlite_command(&cmd_neg_argc) }.expect_err("negative argc should fail");
+        assert!(matches!(err, BoxliteError::InvalidArgument(_)));
+
+        // env_pairs == NULL && env_count > 0
+        let cmd_null_env = BoxliteCommand {
+            command: valid_cmd.as_ptr(),
+            args: ptr::null(),
+            argc: 0,
+            env_pairs: ptr::null(),
+            env_count: 2,
+            workdir: ptr::null(),
+            user: ptr::null(),
+            timeout_secs: 0.0,
+            tty: 0,
+        };
+        let err = unsafe { parse_boxlite_command(&cmd_null_env) }
+            .expect_err("null env_pairs with positive env_count should fail");
+        assert!(matches!(err, BoxliteError::InvalidArgument(_)));
+
+        // env_count < 0
+        let cmd_neg_env = BoxliteCommand {
+            command: valid_cmd.as_ptr(),
+            args: ptr::null(),
+            argc: 0,
+            env_pairs: ptr::null(),
+            env_count: -1,
+            workdir: ptr::null(),
+            user: ptr::null(),
+            timeout_secs: 0.0,
+            tty: 0,
+        };
+        let err = unsafe { parse_boxlite_command(&cmd_neg_env) }
+            .expect_err("negative env_count should fail");
+        assert!(matches!(err, BoxliteError::InvalidArgument(_)));
+
+        // Odd env_count ignores trailing dangling item.
+        let key = CString::new("K").unwrap();
+        let val = CString::new("V").unwrap();
+        let dangling = CString::new("DANGLING").unwrap();
+        let odd_env = [key.as_ptr(), val.as_ptr(), dangling.as_ptr()];
+        let cmd_odd_env = BoxliteCommand {
+            command: valid_cmd.as_ptr(),
+            args: ptr::null(),
+            argc: 0,
+            env_pairs: odd_env.as_ptr(),
+            env_count: 3,
+            workdir: ptr::null(),
+            user: ptr::null(),
+            timeout_secs: 0.0,
+            tty: 0,
+        };
+        unsafe { parse_boxlite_command(&cmd_odd_env) }.expect("odd env_count should succeed");
     }
 }

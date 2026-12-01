@@ -6,10 +6,9 @@ use std::ptr;
 
 use boxlite::BoxliteError;
 
-use super::command::{BoxliteCommand, parse_boxlite_command};
+use super::command::{BoxliteCommand, parse_boxlite_command_with_name};
 use crate::error::{BoxliteErrorCode, error_to_code, null_pointer_error, write_error};
 use crate::event_queue::{CBoxSyncExecCb, OwnedFfiPtr, RuntimeEvent, push_event};
-use crate::util::c_str_to_string;
 use crate::{CBoxHandle, CBoxliteError};
 
 /// Exit status and bounded output of a synchronous non-interactive execution.
@@ -130,14 +129,10 @@ pub(super) unsafe fn parse_sync_exec_command(
         return Err(null_pointer_error("cmd"));
     }
     let cmd_ref = unsafe { &*cmd };
-    if cmd_ref.command.is_null() {
-        return Err(null_pointer_error("cmd->command"));
-    }
-    let cmd_str = unsafe { c_str_to_string(cmd_ref.command)? };
+    let (box_cmd, cmd_str) = unsafe { parse_boxlite_command_with_name(cmd_ref)? };
     let timeout_opt = (cmd_ref.timeout_secs != 0.0).then_some(cmd_ref.timeout_secs);
     let max_output_opt = (max_output_bytes != 0).then_some(max_output_bytes);
     boxlite::validate_sync_exec(&cmd_str, cmd_ref.tty != 0, timeout_opt, max_output_opt)?;
-    let box_cmd = unsafe { parse_boxlite_command(cmd_ref)? };
     Ok((box_cmd, max_output_opt))
 }
 
@@ -155,8 +150,11 @@ pub(super) unsafe fn parse_sync_exec_command(
 /// - If non-NULL, `cmd` must point to a valid `BoxliteCommand` whose non-NULL
 ///   string and array pointers remain valid for the duration of this call
 ///   (they are copied before returning and need not outlive submission).
-/// - `user_data` is forwarded verbatim to `cb` on completion dispatch and must
-///   remain valid until `cb` runs (or the runtime is shut down).
+/// - `user_data` is forwarded verbatim to `cb` on completion dispatch. After
+///   this call returns `Ok`, `user_data` must remain valid until `cb` has
+///   finished running, or — if the caller stops draining — until
+///   `boxlite_runtime_free` has returned and all in-flight
+///   `boxlite_runtime_drain` calls have exited.
 /// - If non-NULL, `out_error` must point to writable `CBoxliteError` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_box_exec_sync(
@@ -183,6 +181,12 @@ pub unsafe extern "C" fn boxlite_box_exec_sync(
         };
 
         let handle_ref = &*handle;
+        if !handle_ref.liveness.is_alive() || handle_ref.queue.is_closed() {
+            let err = crate::util::stopped_runtime_error("execute command");
+            let code = error_to_code(&err);
+            write_error(out_error, err);
+            return code;
+        }
         let lite = handle_ref.handle.clone();
         let queue = handle_ref.queue.clone();
         let user_data = user_data as usize;
@@ -368,6 +372,142 @@ mod tests {
             );
             assert_eq!(code, BoxliteErrorCode::InvalidArgument);
             crate::boxlite_error_free(&mut err);
+
+            let dummy_handle = ptr::NonNull::<CBoxHandle>::dangling().as_ptr();
+            let mut err_cb = CBoxliteError::default();
+            let code =
+                boxlite_box_exec_sync(dummy_handle, &cmd, 0, None, ptr::null_mut(), &mut err_cb);
+            assert_eq!(code, BoxliteErrorCode::InvalidArgument);
+            crate::boxlite_error_free(&mut err_cb);
         }
+    }
+
+    extern "C" fn record_box_cb(
+        box_handle: *mut CBoxHandle,
+        error: *mut CBoxliteError,
+        user_data: *mut c_void,
+    ) {
+        let slot = unsafe { &mut *(user_data as *mut Option<*mut CBoxHandle>) };
+        if !error.is_null() && unsafe { (*error).code } == BoxliteErrorCode::Ok {
+            *slot = Some(box_handle);
+        } else {
+            *slot = Some(ptr::null_mut());
+        }
+    }
+
+    extern "C" fn noop_shutdown_cb(_error: *mut CBoxliteError, _user_data: *mut c_void) {}
+
+    #[test]
+    fn box_exec_sync_rejects_stopped_runtime() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"box_id":"b1","name":"b1","status":"Running","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","pid":1,"image":"alpine:3.19","cpus":1,"memory_mib":256}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let url = CString::new(format!("http://127.0.0.1:{port}")).unwrap();
+        let mut rest_opts: *mut crate::CBoxliteRestOptions = ptr::null_mut();
+        let mut runtime: *mut crate::CBoxliteRuntime = ptr::null_mut();
+        let mut err = CBoxliteError::default();
+
+        unsafe {
+            assert_eq!(
+                crate::boxlite_rest_options_new(url.as_ptr(), &mut rest_opts, &mut err),
+                BoxliteErrorCode::Ok
+            );
+            assert_eq!(
+                crate::boxlite_rest_runtime_new_with_options(rest_opts, &mut runtime, &mut err),
+                BoxliteErrorCode::Ok
+            );
+            crate::boxlite_rest_options_free(rest_opts);
+
+            let box_id = CString::new("b1").unwrap();
+            let mut box_slot: Option<*mut CBoxHandle> = None;
+            assert_eq!(
+                crate::box_handle::boxlite_get(
+                    runtime,
+                    box_id.as_ptr(),
+                    Some(record_box_cb),
+                    (&mut box_slot as *mut Option<*mut CBoxHandle>).cast::<c_void>(),
+                    &mut err,
+                ),
+                BoxliteErrorCode::Ok
+            );
+            for _ in 0..20 {
+                if box_slot.is_some() {
+                    break;
+                }
+                let _ = crate::boxlite_runtime_drain(runtime, 500, &mut err);
+            }
+            let box_handle = box_slot.expect("box handle");
+            assert!(!box_handle.is_null());
+
+            let valid_cmd = CString::new("echo").unwrap();
+            let cmd = BoxliteCommand {
+                command: valid_cmd.as_ptr(),
+                args: ptr::null(),
+                argc: 0,
+                env_pairs: ptr::null(),
+                env_count: 0,
+                workdir: ptr::null(),
+                user: ptr::null(),
+                timeout_secs: 0.0,
+                tty: 0,
+            };
+
+            // 1. Shut down without freeing: event queue is still open, so liveness rejects submission.
+            assert_eq!(
+                crate::boxlite_runtime_shutdown(
+                    runtime,
+                    0,
+                    Some(noop_shutdown_cb),
+                    ptr::null_mut(),
+                    &mut err,
+                ),
+                BoxliteErrorCode::Ok
+            );
+            assert!(!(*box_handle).queue.is_closed());
+            let mut shutdown_exec_err = CBoxliteError::default();
+            let code = boxlite_box_exec_sync(
+                box_handle,
+                &cmd,
+                0,
+                Some(dummy_cb),
+                ptr::null_mut(),
+                &mut shutdown_exec_err,
+            );
+            assert_eq!(code, BoxliteErrorCode::Stopped);
+            crate::boxlite_error_free(&mut shutdown_exec_err);
+
+            // 2. Freeing the runtime closes the queue too; submission still returns Stopped.
+            crate::boxlite_runtime_free(runtime);
+            assert!((*box_handle).queue.is_closed());
+
+            let mut free_exec_err = CBoxliteError::default();
+            let code = boxlite_box_exec_sync(
+                box_handle,
+                &cmd,
+                0,
+                Some(dummy_cb),
+                ptr::null_mut(),
+                &mut free_exec_err,
+            );
+            assert_eq!(code, BoxliteErrorCode::Stopped);
+            crate::boxlite_error_free(&mut free_exec_err);
+            crate::boxlite_box_free(box_handle);
+        }
+        server.join().expect("server thread");
     }
 }
