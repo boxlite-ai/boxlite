@@ -16,6 +16,7 @@ typedef unsigned long word;
 
 #define O_RDONLY 0
 #define O_RDWR 2
+#define O_DIRECT 0x4000
 #define TCSBRK 0x5409
 #define BLKFLSBUF 0x1261
 #define RTC_RD_TIME 0x80247009UL
@@ -83,6 +84,93 @@ static int pwrite_all(long fd, const u8 *buf, word count, word offset) {
     return 0;
 }
 
+static int eq_magic(const u8 *buf, const char *magic) {
+    for (int i = 0; i < 8; i++) {
+        if (buf[i] != (u8)magic[i]) return 0;
+    }
+    return 1;
+}
+
+static void put_le64(volatile u8 *dst, word val) {
+    for (int b = 0; b < 8; b++) {
+        dst[b] = (u8)((val >> (b * 8)) & 0xff);
+    }
+}
+
+static word append_uint(char *dst, word pos, word val) {
+    char tmp[24];
+    word n = 0;
+    if (val == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (val > 0) {
+            tmp[n++] = (char)('0' + (val % 10));
+            val /= 10;
+        }
+    }
+    while (n > 0) {
+        dst[pos++] = tmp[--n];
+    }
+    return pos;
+}
+
+__attribute__((aligned(4096))) static u8 wbuf[4096];
+__attribute__((aligned(4096))) static u8 rbuf[4096];
+
+__attribute__((noreturn)) static void stress_worker(word worker_id) {
+    long dfd = call(2, (long)"/dev/vda", O_RDWR | O_DIRECT, 0, 0, 0, 0);
+    if (dfd < 0) finish("SNAP_FAIL open_direct\n", 22);
+
+    const char *blk_magic = "STRBLK01";
+    word offset = (1 + worker_id) * 4096;
+
+    for (word seq = 1;; seq++) {
+        for (int i = 0; i < 8; i++) {
+            wbuf[i] = (u8)blk_magic[i];
+        }
+        put_le64(&wbuf[8], worker_id);
+        put_le64(&wbuf[16], seq);
+        fill_bytes(&wbuf[24], (u8)((seq + worker_id * 31) & 0xff), 4064);
+        word csum = seq ^ (worker_id * 0x9e3779b97f4a7c15UL) ^ 0xa55a5aa55aa5a55aUL;
+        put_le64(&wbuf[4088], csum);
+
+        if (pwrite_all(dfd, wbuf, 4096, offset) < 0)
+            finish("SNAP_FAIL write\n", 16);
+        if (pread_all(dfd, rbuf, 4096, offset) < 0)
+            finish("SNAP_FAIL read\n", 15);
+
+        volatile const u8 *vr = rbuf;
+        volatile const u8 *vw = wbuf;
+        for (word i = 0; i < 4096; i++) {
+            if (vr[i] != vw[i])
+                finish("SNAP_FAIL cmp\n", 14);
+        }
+
+        if (seq == 1 || (seq & 63) == 0) {
+            char line[64];
+            const char *prefix = "STRESS ";
+            word len = 0;
+            for (int i = 0; i < 7; i++) {
+                line[len++] = prefix[i];
+            }
+            len = append_uint(line, len, worker_id);
+            line[len++] = ' ';
+            len = append_uint(line, len, seq);
+            line[len++] = '\n';
+            print(line, len);
+        }
+    }
+}
+
+__attribute__((noreturn)) static void run_stress(void) {
+    for (word worker_id = 0; worker_id < 4; worker_id++) {
+        long pid = call(57, 0, 0, 0, 0, 0, 0);
+        if (pid < 0) finish("SNAP_FAIL fork\n", 15);
+        if (pid == 0) stress_worker(worker_id);
+    }
+    for (;;) call(34, 0, 0, 0, 0, 0, 0);
+}
+
 __attribute__((used, noreturn)) void run(void) {
     u8 sec0[512];
     u8 sec1[512];
@@ -99,11 +187,12 @@ __attribute__((used, noreturn)) void run(void) {
 
     if (pread_all(fd, sec0, 512, 0) < 0)
         finish("SNAP_FAIL read0\n", 16);
-    const char *magic = "BLKEXP01";
-    for (int i = 0; i < 8; i++) {
-        if (sec0[i] != (u8)magic[i])
-            finish("SNAP_FAIL magic\n", 16);
+    if (eq_magic(sec0, "BLKSTR01")) {
+        call(3, fd, 0, 0, 0, 0, 0);
+        run_stress();
     }
+    if (!eq_magic(sec0, "BLKEXP01"))
+        finish("SNAP_FAIL magic\n", 16);
 
     fill_bytes(sec1, 0x5a, sizeof(sec1));
     if (pwrite_all(fd, sec1, 512, 512) < 0)
