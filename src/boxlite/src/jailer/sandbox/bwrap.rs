@@ -188,8 +188,8 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-/// Collapse same-mode mounts only when the child's nearest explicit ancestor
-/// supplies the same view. Emit parents before permission overrides.
+/// Collapse redundant plain mounts per mode, emitting all writable mounts before
+/// all read-only mounts so read-only mounts always take precedence.
 fn bind_mounts<'a>(ctx: &'a SandboxContext<'_>) -> Vec<&'a PathAccess> {
     let paths: Vec<_> = ctx.writable_paths().chain(ctx.readonly_paths()).collect();
     let resolved: Vec<_> = paths.iter().map(|pa| pa.path.canonicalize().ok()).collect();
@@ -212,31 +212,56 @@ fn bind_mounts<'a>(ctx: &'a SandboxContext<'_>) -> Vec<&'a PathAccess> {
             changed
         }
     }) {}
-    let mut plain_indices: Vec<_> = (0..paths.len()).filter(|&i| !opaque[i]).collect();
-    plain_indices.sort_by_key(|&i| (paths[i].path.components().count(), &paths[i].path));
 
-    let mut kept: Vec<&PathAccess> = Vec::new();
-    for i in plain_indices {
-        let pa = paths[i];
-        if kept.last().is_some_and(|last| last.path == pa.path) {
-            // Exact ties keep the last rule: read-only wins over writable.
-            kept.pop();
-        }
-        if kept
+    let mut plain_ro: Vec<_> = (0..paths.len())
+        .filter(|&i| !opaque[i] && !paths[i].writable)
+        .map(|i| paths[i])
+        .collect();
+    plain_ro.sort_by_key(|pa| (pa.path.components().count(), &pa.path));
+
+    let mut kept_plain_ro: Vec<&PathAccess> = Vec::new();
+    for pa in plain_ro {
+        if !kept_plain_ro
             .iter()
-            .rfind(|parent| pa.path.starts_with(&parent.path))
-            .is_none_or(|parent| parent.writable != pa.writable)
+            .any(|parent| pa.path.starts_with(&parent.path))
         {
-            kept.push(pa);
+            kept_plain_ro.push(pa);
         }
     }
 
-    let mut kept = kept.into_iter();
-    opaque
-        .into_iter()
-        .zip(paths)
-        .filter_map(|(o, p)| o.then_some(p).or_else(|| kept.next()))
-        .collect()
+    let mut plain_rw: Vec<_> = (0..paths.len())
+        .filter(|&i| !opaque[i] && paths[i].writable)
+        .map(|i| paths[i])
+        .collect();
+    plain_rw.sort_by_key(|pa| (pa.path.components().count(), &pa.path));
+
+    let mut kept_plain_rw: Vec<&PathAccess> = Vec::new();
+    for pa in plain_rw {
+        if !kept_plain_rw
+            .iter()
+            .chain(kept_plain_ro.iter())
+            .any(|parent| pa.path.starts_with(&parent.path))
+        {
+            kept_plain_rw.push(pa);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(paths.len());
+    ordered.extend(
+        opaque
+            .iter()
+            .zip(&paths)
+            .filter_map(|(&is_opaque, &pa)| (is_opaque && pa.writable).then_some(pa)),
+    );
+    ordered.extend(kept_plain_rw);
+    ordered.extend(
+        opaque
+            .iter()
+            .zip(&paths)
+            .filter_map(|(&is_opaque, &pa)| (is_opaque && !pa.writable).then_some(pa)),
+    );
+    ordered.extend(kept_plain_ro);
+    ordered
 }
 
 /// Forward `KRUN_USE_THP=1` only when explicitly enabled on the host.
@@ -250,110 +275,6 @@ fn apply_thp_env(bwrap_cmd: &mut bwrap::BwrapCommand, krun_use_thp: Option<&std:
 mod tests {
     use super::*;
     use crate::runtime::advanced_options::ResourceLimits;
-
-    fn tempdir_with(dirs: &[&str]) -> (tempfile::TempDir, std::path::PathBuf) {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        for d in dirs {
-            std::fs::create_dir_all(root.join(d)).unwrap();
-        }
-        (dir, root)
-    }
-
-    fn mount_plan(root: &Path, paths: &[(&str, bool)]) -> Vec<(std::path::PathBuf, bool)> {
-        let limits = ResourceLimits::default();
-        bind_mounts(&SandboxContext {
-            id: "test-mounts",
-            paths: paths
-                .iter()
-                .map(|&(p, writable)| PathAccess {
-                    path: root.join(p),
-                    writable,
-                })
-                .collect(),
-            unix_sockets: Default::default(),
-            resource_limits: &limits,
-            network_enabled: false,
-            sandbox_profile: None,
-            shim_cache_dir: None,
-            detached: false,
-        })
-        .into_iter()
-        .map(|pa| (pa.path.strip_prefix(root).unwrap().to_owned(), pa.writable))
-        .collect()
-    }
-
-    #[test]
-    fn bind_mounts_collapse_descendants_but_preserve_permission_overrides() {
-        let (_dir, root) = tempdir_with(&[
-            "bases/writable/protected/redundant",
-            "bases/writable/redundant",
-            "bases-sibling",
-        ]);
-        std::fs::write(root.join("bases/image.ext4"), []).unwrap();
-        let mounts = mount_plan(
-            &root,
-            &[
-                ("bases/writable/protected", false),
-                ("bases/writable/protected", true),
-                ("bases/writable/redundant", true),
-                ("bases/writable", true),
-                ("bases/image.ext4", false),
-                ("bases", false),
-                ("bases/writable/protected/redundant", false),
-                ("bases-sibling", false),
-            ],
-        );
-        assert_eq!(
-            mounts,
-            [
-                ("bases".into(), false),
-                ("bases-sibling".into(), false),
-                ("bases/writable".into(), true),
-                ("bases/writable/protected".into(), false),
-            ]
-        );
-    }
-
-    #[test]
-    fn bind_mounts_preserve_mounts_overlapping_symlink_names_and_targets() {
-        let (_dir, root) = tempdir_with(&["aliases", "real/target/nested", "unrelated/nested"]);
-        std::os::unix::fs::symlink("../real/target", root.join("aliases/link")).unwrap();
-        let mounts = mount_plan(
-            &root,
-            &[
-                ("aliases/link", false),
-                ("real/target/nested", true),
-                ("unrelated/nested", false),
-                ("aliases", false),
-                ("real", true),
-                ("unrelated", false),
-            ],
-        );
-        assert_eq!(
-            mounts,
-            [
-                ("real/target/nested".into(), true),
-                ("real".into(), true),
-                ("aliases/link".into(), false),
-                ("unrelated".into(), false),
-                ("aliases".into(), false),
-            ]
-        );
-        let (_dir2, root2) = tempdir_with(&["z/deep/path", "a/b", "a/c"]);
-        std::os::unix::fs::symlink("a/b", root2.join("link")).unwrap();
-        let mounts = mount_plan(
-            &root2,
-            &[
-                ("z/deep/path", true),
-                ("a", true),
-                ("a/c", false),
-                ("link", false),
-            ],
-        );
-        let pos = |p: &str| mounts.iter().position(|(m, _)| m == Path::new(p)).unwrap();
-        assert!(pos("a") < pos("a/c") && mounts.contains(&("z/deep/path".into(), true)));
-    }
 
     /// The shim is statically linked, so libkrun's `dlopen` of `libkrunfw.so.5`
     /// can only be satisfied via `LD_LIBRARY_PATH` inside the `--clearenv`
@@ -592,3 +513,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/bwrap_mounts.rs"]
+mod bind_mounts_tests;
