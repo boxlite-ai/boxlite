@@ -305,7 +305,9 @@ numbered `SECRET_MASTER_KEY_BASE64` version across revisions. Restore the databa
 | `write` | Internal, API service account | Google token audience and API email allowlist |
 | `fetch` | Internal, Runner service account | Full instance identity, project, service account and registered machine ID |
 
-Both callers use the private `run.app` DNS zone. Deployment selects the Cloud Run serving URL that matches
+Both Secret Server roles attach to the stage's primary private subnet using its regional resource ID
+(`projects/<project>/regions/<region>/subnetworks/<name>`). Both callers use the private `run.app` DNS zone.
+Deployment selects the Cloud Run serving URL that matches
 the role's configured Google token audience. If Cloud Run omits that address, deployment stops before distributing it.
 The API receives the write URL. On full apply, once the VMs exist and any extra Runner registrations finish,
 the deployment host waits up to five minutes for `/api/health` on the public API. For each slot it reads
