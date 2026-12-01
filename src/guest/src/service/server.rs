@@ -44,7 +44,6 @@ pub(crate) struct GuestServer {
 
     /// Mount points frozen by Quiesce RPC, thawed by Thaw RPC.
     pub frozen_mounts: Mutex<Vec<PathBuf>>,
-    pub(super) snapshot_freeze: Arc<Mutex<Option<super::guest::SnapshotFreeze>>>,
 
     /// The listener verifies that clock-sync requests come from the host.
     pub(super) allow_clock_sync: bool,
@@ -79,7 +78,6 @@ impl GuestServer {
             registry: ExecutionRegistry::new(),
             ssh_manager: crate::service::ssh::SshManager::default(),
             frozen_mounts: Mutex::new(Vec::new()),
-            snapshot_freeze: Arc::new(Mutex::new(None)),
             allow_clock_sync: false,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_exits: Arc::new(Mutex::new(HashMap::new())),

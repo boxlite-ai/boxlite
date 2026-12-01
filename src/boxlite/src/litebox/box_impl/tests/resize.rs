@@ -75,24 +75,6 @@ impl Guest for ResizeGuest {
     ) -> Result<Response<ShutdownResponse>, Status> {
         Ok(Response::new(ShutdownResponse {}))
     }
-    async fn freeze_snapshot(
-        &self,
-        _: tonic::Request<boxlite_shared::FreezeSnapshotRequest>,
-    ) -> Result<tonic::Response<boxlite_shared::FreezeSnapshotResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "snapshot freeze is not used by this test",
-        ))
-    }
-
-    async fn thaw_snapshot(
-        &self,
-        _: tonic::Request<boxlite_shared::ThawSnapshotRequest>,
-    ) -> Result<tonic::Response<boxlite_shared::ThawSnapshotResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "snapshot freeze is not used by this test",
-        ))
-    }
-
     async fn quiesce(
         &self,
         _: Request<QuiesceRequest>,

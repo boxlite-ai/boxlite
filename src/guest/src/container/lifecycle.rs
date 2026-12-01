@@ -356,21 +356,6 @@ impl Container {
         Ok(())
     }
 
-    pub(crate) fn ensure_snapshot_freeze_supported(&self) -> BoxliteResult<()> {
-        use oci_spec::runtime::Capability::{Mknod, SysAdmin, SysRawio};
-
-        if [Mknod, SysAdmin, SysRawio]
-            .iter()
-            .any(|capability| self.capabilities.contains(capability))
-        {
-            return Err(BoxliteError::Unsupported(
-                "online snapshot freeze requires a container without MKNOD, SYS_ADMIN or SYS_RAWIO"
-                    .into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Destinations of every mount in the container: those it was created with,
     /// plus those `Container.Mount` added since (see
     /// [`Self::record_mount_destination`]).

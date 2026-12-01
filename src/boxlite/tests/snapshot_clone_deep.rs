@@ -62,16 +62,8 @@ async fn create_stopped_box(runtime: &BoxliteRuntime, name: &str) -> LiteBox {
 
 /// Create a box from alpine:latest, start it, return in Running state.
 async fn create_running_box(runtime: &BoxliteRuntime, name: &str) -> LiteBox {
-    let mut options = common::alpine_opts();
-    options
-        .advanced
-        .set_capabilities(Some(boxlite::ContainerCapabilities {
-            add: vec![],
-            drop: vec!["MKNOD".into()],
-        }))
-        .unwrap();
     let litebox = runtime
-        .create(options, Some(name.to_string()))
+        .create(common::alpine_opts(), Some(name.to_string()))
         .await
         .expect("Failed to create box");
 

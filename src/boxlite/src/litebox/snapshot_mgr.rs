@@ -47,12 +47,6 @@ pub(crate) struct SnapshotCopy {
     info: SnapshotInfo,
 }
 
-impl SnapshotCopy {
-    pub(crate) fn id(&self) -> &str {
-        &self.info.id
-    }
-}
-
 fn copy_backing(path: &Path) -> BoxliteResult<Option<PathBuf>> {
     let Some(backing) = crate::disk::read_backing_file_path(path)? else {
         return Ok(None);
@@ -208,7 +202,7 @@ impl SnapshotManager {
         })
     }
 
-    // The guest holds its filesystem freeze for this copy only.
+    // The caller pauses the shim while this operation reads the live disk.
     pub(crate) fn copy_disk(mut copy: SnapshotCopy) -> BoxliteResult<SnapshotCopy> {
         let path = copy.info.disk_info.as_path();
         copy.info.disk_info.size_bytes = fs::copy(&copy.source, path)?;
@@ -291,12 +285,12 @@ impl SnapshotManager {
         Ok(())
     }
 
-    /// Create a snapshot from a box's live container disk.
+    /// Create a snapshot from a stopped box's container disk.
     ///
     /// 1. Create `box_home/snapshots/{name}/` directory
     /// 2. Read virtual size from container disk
     /// 3. Rename container disk → `snapshots/{name}/disk.qcow2`
-    /// 4. Create COW child at original path (box keeps running)
+    /// 4. Create a COW child at the original path for the next start
     /// 5. Insert DB record via `SnapshotStore`
     pub(crate) fn create(
         &self,

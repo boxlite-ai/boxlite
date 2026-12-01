@@ -13,38 +13,6 @@ pub struct GuestInterface {
 }
 
 impl GuestInterface {
-    pub(crate) async fn freeze_snapshot(
-        &mut self,
-        container_id: &str,
-        operation_id: &str,
-    ) -> BoxliteResult<()> {
-        self.client
-            .freeze_snapshot(boxlite_shared::FreezeSnapshotRequest {
-                container_id: container_id.to_owned(),
-                operation_id: operation_id.to_owned(),
-            })
-            .await
-            .map_err(|error| {
-                if error.code() == tonic::Code::Unimplemented {
-                    BoxliteError::Unsupported(
-                        "guest does not support online snapshot freeze; stop the box first".into(),
-                    )
-                } else {
-                    error.into()
-                }
-            })?;
-        Ok(())
-    }
-
-    pub(crate) async fn thaw_snapshot(&mut self, operation_id: &str) -> BoxliteResult<()> {
-        self.client
-            .thaw_snapshot(boxlite_shared::ThawSnapshotRequest {
-                operation_id: operation_id.to_owned(),
-            })
-            .await?;
-        Ok(())
-    }
-
     /// Create from a channel.
     pub fn new(channel: Channel) -> Self {
         Self {

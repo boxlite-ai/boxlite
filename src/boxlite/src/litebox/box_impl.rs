@@ -1320,7 +1320,7 @@ impl BoxImpl {
     }
 
     /// Caller owns lifecycle admission, including when stop attaches for teardown.
-    pub(super) async fn ensure_booted_locked(&self) -> BoxliteResult<&LiveState> {
+    async fn ensure_booted_locked(&self) -> BoxliteResult<&LiveState> {
         if self.live.initialized() && self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::Stopped(format!(
                 "Box {} is no longer running and this handle is spent — it still holds the \
@@ -1643,7 +1643,8 @@ impl BoxImpl {
         self.with_operation(self.quiesce_inner(fut)).await
     }
 
-    async fn quiesce_inner<Fut, R>(&self, fut: Fut) -> BoxliteResult<R>
+    /// Caller holds lifecycle admission.
+    pub(super) async fn quiesce_inner<Fut, R>(&self, fut: Fut) -> BoxliteResult<R>
     where
         Fut: Future<Output = BoxliteResult<R>>,
     {

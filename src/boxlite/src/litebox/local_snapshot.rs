@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
@@ -35,6 +35,7 @@ impl LocalSnapshotBackend {
         let name = name.to_owned();
         let cancelled = CancellationToken::new();
         let _cancel_on_drop = cancelled.clone().drop_guard();
+        // The admitted task must resume the shim even if the caller drops its future.
         tokio::spawn(async move { backend.create_admitted(&name, cancelled).await })
             .await
             .map_err(|error| BoxliteError::Internal(format!("snapshot task exited: {error}")))?
@@ -99,49 +100,24 @@ impl LocalSnapshotBackend {
         name: &str,
         cancelled: CancellationToken,
     ) -> BoxliteResult<SnapshotInfo> {
-        const RPC_TIMEOUT: Duration = Duration::from_secs(5);
         let runtime = self.inner.runtime.clone();
         let copy = runtime.snapshot_mgr.prepare_copy(
             &self.inner.config.box_home,
             name,
             self.inner.id().as_str(),
         )?;
-        let operation_id = copy.id().to_owned();
-        let live = self.inner.ensure_booted_locked().await?;
-        let mut guest = live.guest_session.guest().await?;
-        let frozen = tokio::time::timeout(
-            RPC_TIMEOUT,
-            guest.freeze_snapshot(self.inner.container_id(), &operation_id),
-        )
-        .await;
-        match frozen {
-            Ok(result) => result?,
-            Err(_) => {
-                // The guest may still finish the freeze after the response deadline.
-                let _ = tokio::time::timeout(RPC_TIMEOUT, guest.thaw_snapshot(&operation_id)).await;
-                return Err(BoxliteError::Storage(
-                    "guest did not confirm snapshot freeze".into(),
-                ));
-            }
-        }
-        let started = Instant::now();
-
-        let copied = tokio::task::spawn_blocking(move || SnapshotManager::copy_disk(copy)).await;
-        let thawed = tokio::time::timeout(RPC_TIMEOUT, guest.thaw_snapshot(&operation_id)).await;
-        let copy = copied.map_err(|error| {
-            BoxliteError::Internal(format!("snapshot copy task exited: {error}"))
-        })??;
-        thawed
-            .map_err(|_| BoxliteError::Storage("guest did not confirm snapshot thaw".into()))??;
-        tracing::debug!(
-            freeze_ms = started.elapsed().as_millis(),
-            "Released snapshot freeze"
-        );
-        tokio::task::spawn_blocking(move || runtime.snapshot_mgr.publish_copy(copy, &cancelled))
+        self.inner
+            .quiesce_inner(async {
+                tokio::task::spawn_blocking(move || {
+                    let copy = SnapshotManager::copy_disk(copy)?;
+                    runtime.snapshot_mgr.publish_copy(copy, &cancelled)
+                })
+                .await
+                .map_err(|error| {
+                    BoxliteError::Internal(format!("snapshot copy task exited: {error}"))
+                })?
+            })
             .await
-            .map_err(|error| {
-                BoxliteError::Internal(format!("snapshot publish task exited: {error}"))
-            })?
     }
 
     fn create_offline(&self, name: &str) -> BoxliteResult<SnapshotInfo> {
