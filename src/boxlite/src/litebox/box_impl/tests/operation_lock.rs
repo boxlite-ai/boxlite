@@ -530,61 +530,6 @@ async fn implicit_job_rechecks_after_admission() {
     );
 }
 
-#[tokio::test]
-async fn disk_lock_serializes_snapshot_markers_across_handles() {
-    let home = TempDir::new_in("/tmp").unwrap();
-    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
-        home_dir: home.path().to_owned(),
-        ..Default::default()
-    })
-    .unwrap();
-    let a = runtime
-        .create(
-            BoxOptions {
-                auto_delete: Some(0),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    a.stop().await.unwrap();
-    let b = runtime.get(a.id().as_str()).await.unwrap().unwrap();
-    assert!(!Arc::ptr_eq(&a.box_backend, &b.box_backend));
-    let bx = Arc::clone(&a.box_backend)
-        .as_any_arc()
-        .downcast::<BoxImpl>()
-        .ok()
-        .unwrap();
-    std::fs::create_dir_all(&bx.config.box_home).unwrap();
-    let locker = runtime
-        .lock_manager
-        .retrieve(bx.state.read().lock_id.unwrap())
-        .unwrap();
-    let lifecycle = LockGuard::new(locker.as_ref());
-    let snapshots_a = a.snapshots();
-    let snapshots_b = b.snapshots();
-    let mut first = Box::pin(snapshots_a.create(Default::default(), "first"));
-    let mut second = Box::pin(snapshots_b.create(Default::default(), "second"));
-    assert!(futures::poll!(&mut first).is_pending());
-    let marker_path = bx.config.box_home.join(".snapshot_pending");
-    let read_marker = || -> serde_json::Value {
-        serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap()
-    };
-    let expected = bx.config.box_home.join("snapshots/first");
-    assert_eq!(
-        read_marker()["snapshot_dir"],
-        expected.to_string_lossy().as_ref()
-    );
-    assert!(futures::poll!(&mut second).is_pending());
-    let marker = read_marker();
-    // Cancel both waiters before releasing lifecycle admission, even on failure.
-    drop(first);
-    drop(second);
-    drop(lifecycle);
-    assert_eq!(marker["snapshot_dir"], expected.to_string_lossy().as_ref());
-}
-
 fn disk_test_backend(handle: &crate::LiteBox) -> Arc<BoxImpl> {
     Arc::clone(&handle.box_backend)
         .as_any_arc()

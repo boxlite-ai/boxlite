@@ -418,6 +418,8 @@ pub(crate) fn recover_pending_snapshot(box_home: &Path) {
 mod tests {
     use super::*;
 
+    mod marker;
+
     // ── recover_pending_snapshot tests ────────────────────────────────
 
     #[test]
