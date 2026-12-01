@@ -17,7 +17,7 @@ export function AppHostingAccess({ organizationId }: { organizationId: string })
   return (
     <main className="resource-page flex-1">
       <header className="space-y-2">
-        <h1 className="resource-title">App hosting</h1>
+        <h1 className="resource-title">Applet</h1>
         <p className="text-body text-muted-foreground">Turn your ideas into live apps.</p>
       </header>
       <section className="flex flex-1 flex-col items-center justify-center gap-4 py-6 text-center">

@@ -171,6 +171,7 @@ describe('cloud App URL availability', () => {
     app = detail(url)
     render()
     await settled()
+    expect(host.querySelector('h1')?.textContent).toBe('Applet')
     expect(host.textContent).toContain('New app')
     const link = host.querySelector<HTMLAnchorElement>('a[aria-label="Open demo"]')!
     expect(link.getAttribute('href')).toBe('/dashboard/apps/demo')

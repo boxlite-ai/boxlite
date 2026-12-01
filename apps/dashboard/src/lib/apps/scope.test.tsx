@@ -374,6 +374,7 @@ describe('cloud App organization isolation', () => {
         </OrganizationScope>,
         path,
       )
+      expect(host.querySelector('h1')?.textContent).toBe('Applet')
       expect(host.textContent).toContain('From insight to a cloud app.')
       expect(host.textContent).toContain('experimental feature')
       expect(host.textContent).toContain('the BoxLite team will contact you by email')

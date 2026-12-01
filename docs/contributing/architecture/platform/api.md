@@ -188,7 +188,7 @@ Existing Apps, deployments and stored key grants survive. Restoring a grant rest
 to the same App. Signed-in site visitors follow the site's access policy. An organization
 key presented to the site needs effective `read:apps`.
 
-Every organization can open **APPs** in the Dashboard. The Dashboard reads the
+Every organization can open **Applet** in the Dashboard. The Dashboard reads the
 invitation from `appHostingPermissions`. When the organization lacks `read:apps`,
 the list and detail URLs show the App hosting introduction. **Get early access**
 submits the organization's request. Members with effective `read:apps` open the

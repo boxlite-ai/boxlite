@@ -6,7 +6,7 @@ See [App hosting](README.md#app-hosting) for access boundaries and fixture switc
 
 ## Request access
 
-Open **Applications → APPs** in an organization that lacks `read:apps`.
+Open **Applications → Applet** in an organization that lacks `read:apps`.
 Select **Get early access** to send the BoxLite team your organization, account
 email and the name of the experimental feature. A successful submission shows a
 confirmation on the same page. An App detail link opens this same request page.

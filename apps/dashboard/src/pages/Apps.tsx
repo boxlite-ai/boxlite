@@ -65,7 +65,7 @@ const Apps: React.FC = () => {
   return (
     <div className="resource-page flex-1">
       <header className="space-y-2">
-        <h1 className="resource-title">App hosting</h1>
+        <h1 className="resource-title">Applet</h1>
         <p className="text-body text-muted-foreground">Deploy and manage your apps on BoxLite.</p>
       </header>
 

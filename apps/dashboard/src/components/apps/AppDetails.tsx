@@ -256,7 +256,7 @@ function AppDetails() {
     <div className="resource-page min-w-0 flex-1 gap-4">
       <div className="flex items-center gap-[9px] font-sans text-meta text-muted-foreground">
         <button type="button" onClick={() => navigate(RoutePath.APPS)} className="hover:text-foreground">
-          App hosting
+          Applet
         </button>
         <span className="text-border">/</span>
         <span className="text-foreground">{app?.name ?? appId}</span>
@@ -271,7 +271,7 @@ function AppDetails() {
             onClick={() => navigate(RoutePath.APPS)}
             className="mt-2 border border-border px-4 py-2 text-body hover:bg-card"
           >
-            Back to App hosting
+            Back to Applet
           </button>
         </div>
       ) : isError && !app ? (

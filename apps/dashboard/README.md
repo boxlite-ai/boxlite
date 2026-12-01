@@ -65,8 +65,9 @@ draft without storing environment variables or triggering payment or creation.
 
 See the [UI walkthrough and screenshots](app-hosting-ui.md) for the current mock experience.
 
-Every organization sees **Applications → APPs**. If the organization lacks
-`read:apps`, both the menu and direct App links open the early access page.
+Every organization sees **Applications → Applet**. The App list and the early access
+page both use **Applet** as their title. If the organization lacks `read:apps`,
+both the menu and direct App links open the early access page.
 Select **Get early access** to ask the BoxLite team to contact you at your
 account email. Backoffice grants access separately.
 
@@ -100,7 +101,7 @@ Card placeholders stay static;
 reduced-motion preferences disable the sequence. The early access page reuses the
 agent handoff logos to show compatible coding agents below the product description.
 
-**APPs** appears immediately after CI in Applications. It uses the same OIDC session,
+**Applet** appears immediately after CI in Applications. It uses the same OIDC session,
 organization switcher and resource permissions. Its management requests go to
 `/api/v1/{organizationId}/apps` through the shared `ApiClient`; the App detail
 projection is `GET /apps/{appId}/view` within that organization namespace.
@@ -1637,7 +1638,7 @@ The server remains responsible for authorizing every organization API request.
 Switching validates membership without changing the current permission context,
 saves the session, then performs a full document navigation. This discards in-memory
 query state and connections. Resource lists retain their section without query/hash;
-Box, Image and App details return to their lists. In APPs, the destination shows
+Box, Image and App details return to their lists. In Applet, the destination shows
 the selected organization's Apps or its access request page. Settings and billing switches land on
 Boxes, avoiding a destination that may require permissions the new member lacks.
 Non-list pages ask before discarding edits or terminal connections. Running Boxes
