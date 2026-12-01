@@ -1441,6 +1441,240 @@ fn kvm_linux_virtio_blk_qcow2_pause_export_resume_and_import() {
     run_blk_snapshot_e2e(crate::DiskFormat::Qcow2, false);
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn highest_stress_seqs(log: &str) -> [Option<u64>; 4] {
+    let mut seqs = [None; 4];
+    for line in log.lines() {
+        let Some(rest) = line.strip_prefix("STRESS ") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let (Some(id_str), Some(seq_str), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(id), Ok(seq)) = (id_str.parse::<usize>(), seq_str.parse::<u64>())
+            && id < 4
+        {
+            seqs[id] = Some(seqs[id].map_or(seq, |prev: u64| prev.max(seq)));
+        }
+    }
+    seqs
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn wait_for_stress_seqs(
+    log: &SerialSink,
+    min_seqs: [u64; 4],
+    timeout: Duration,
+    phase: &str,
+) -> [u64; 4] {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = log.text();
+        assert!(
+            !text.contains("SNAP_FAIL"),
+            "{phase}: guest reported SNAP_FAIL; log:\n{text}"
+        );
+        let seqs = highest_stress_seqs(&text);
+        if (0..4).all(|i| seqs[i].is_some_and(|s| s >= min_seqs[i])) {
+            return seqs.map(|s| s.unwrap());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{phase}: timed out waiting for min_seqs={min_seqs:?}, got={seqs:?}; log:\n{text}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn verify_stress_disk(path: &Path, label: &str, seen_seqs: [u64; 4], snap_seqs: [u64; 4]) {
+    let data = fs::read(path).unwrap();
+    assert_eq!(data.len(), 2048 * 512, "{label}: unexpected disk size");
+    for (id, (&seen, &snap)) in seen_seqs.iter().zip(snap_seqs.iter()).enumerate() {
+        let offset = 4096 * (1 + id);
+        let slot = &data[offset..offset + 4096];
+        assert_eq!(&slot[..8], b"STRBLK01", "{label} worker {id}: bad magic");
+        assert_eq!(
+            u64::from_le_bytes(slot[8..16].try_into().unwrap()),
+            id as u64,
+            "{label} worker {id}: bad worker_id"
+        );
+        let seq = u64::from_le_bytes(slot[16..24].try_into().unwrap());
+        let expected_fill = ((seq + (id as u64) * 31) & 0xff) as u8;
+        assert!(
+            slot[24..4088].iter().all(|&b| b == expected_fill),
+            "{label} worker {id} seq={seq}: payload corruption"
+        );
+        let expected_csum =
+            seq ^ ((id as u64).wrapping_mul(0x9e3779b97f4a7c15)) ^ 0xa55a5aa55aa5a55a;
+        assert_eq!(
+            u64::from_le_bytes(slot[4088..4096].try_into().unwrap()),
+            expected_csum,
+            "{label} worker {id} seq={seq}: bad checksum"
+        );
+        assert!(
+            seen > snap,
+            "{label} worker {id}: seen={seen} did not advance past snap={snap}"
+        );
+        assert!(
+            seq >= seen,
+            "{label} worker {id}: disk seq={seq} < seen={seen}"
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires Linux KVM, VMM_KERNEL, and VMM_BLK_SNAPSHOT_INIT"]
+fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
+    const SECTORS: u64 = 2048;
+    const E2E_WAIT: Duration = Duration::from_secs(30);
+
+    let init_bin = fs::read(
+        std::env::var_os("VMM_BLK_SNAPSHOT_INIT")
+            .expect("use make test:integration:vmm:linux for VMM_BLK_SNAPSHOT_INIT"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let initramfs_path = dir.path().join("blk-stress-init.cpio");
+    fs::write(
+        &initramfs_path,
+        linux_initramfs::newc_archive("init", &init_bin),
+    )
+    .unwrap();
+
+    let disk_src = dir.path().join("disk-src.raw");
+    let disk_snap = dir.path().join("disk-snap.raw");
+    let mut initial_disk = blk_snapshot_raw_bytes(SECTORS);
+    initial_disk[..8].copy_from_slice(b"BLKSTR01");
+    fs::write(&disk_src, initial_disk).unwrap();
+
+    let source_log = SerialSink::default();
+    let mut source_vm = Vm::new(
+        VmConfig {
+            vcpu_count: 2,
+            memory_mib: 256,
+            kernel: std::env::var_os("VMM_KERNEL")
+                .expect("set VMM_KERNEL to vmlinux")
+                .into(),
+            cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
+            initramfs: Some(initramfs_path),
+            disks: vec![crate::DiskConfig {
+                block_id: "root".into(),
+                path: disk_src.clone(),
+                format: crate::DiskFormat::Raw,
+                read_only: false,
+            }],
+            filesystem: None,
+            vsock: None,
+            network: None,
+            virtio_console: false,
+            hotplug_mib: 0,
+        },
+        Box::new(source_log.clone()),
+    )
+    .unwrap();
+
+    let snap_files = SnapshotFiles::new(dir.path(), "blk-stress");
+    let source_control = source_vm.control();
+    let (snap_seq, source_seen) = thread::scope(|scope| {
+        let driver = scope.spawn(|| source_vm.run());
+        let stop = StopOnDrop(&source_control);
+
+        // 1. Wait for all 4 workers to emit at least one STRESS line.
+        wait_for_stress_seqs(&source_log, [1; 4], E2E_WAIT, "initial stress startup");
+
+        // 2. First in-flight interrupt: pause -> resume, verify all 4 workers advance.
+        source_control.request_pause().unwrap();
+        source_control.wait_paused(E2E_WAIT).unwrap();
+        assert_eq!(source_control.status(), VmStatus::Paused);
+        let before_first_resume = highest_stress_seqs(&source_log.text()).map(|s| s.unwrap());
+        source_control.resume().unwrap();
+        wait_for_stress_seqs(
+            &source_log,
+            before_first_resume.map(|s| s + 1),
+            E2E_WAIT,
+            "first resume",
+        );
+
+        // 3. Second in-flight interrupt + export + disk fork.
+        thread::sleep(Duration::from_millis(20));
+        source_control.request_pause().unwrap();
+        source_control.wait_paused(E2E_WAIT).unwrap();
+        assert_eq!(source_control.status(), VmStatus::Paused);
+        source_control
+            .export(&snap_files.state, &snap_files.memory)
+            .unwrap();
+        fs::copy(&disk_src, &disk_snap).unwrap();
+
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        let mut stable_rounds = 0u32;
+        let mut paused_len = source_log.len();
+        while stable_rounds < 2 && Instant::now() < drain_deadline {
+            thread::sleep(Duration::from_millis(20));
+            let current = source_log.len();
+            if current == paused_len {
+                stable_rounds += 1;
+            } else {
+                paused_len = current;
+                stable_rounds = 0;
+            }
+        }
+        let snap_seq = highest_stress_seqs(&source_log.text()).map(|s| s.unwrap());
+
+        // 4. Source VM resume verification (+64 rounds on original disk).
+        source_control.resume().unwrap();
+        let source_seen = wait_for_stress_seqs(
+            &source_log,
+            snap_seq.map(|s| s + 64),
+            E2E_WAIT,
+            "source resume",
+        );
+
+        drop(stop);
+        assert_eq!(driver.join().unwrap().unwrap(), VmExit::StopRequested);
+        (snap_seq, source_seen)
+    });
+    drop(source_vm);
+
+    // 5. Forked VM import + resume verification (+128 rounds on forked disk).
+    let restored_log = SerialSink::default();
+    let mut restored_vm = Vm::from_state(
+        &snap_files.state,
+        &snap_files.memory,
+        crate::RestoreConfig {
+            disks: vec![crate::DiskConfig {
+                block_id: "root".into(),
+                path: disk_snap.clone(),
+                format: crate::DiskFormat::Raw,
+                read_only: false,
+            }],
+        },
+        Box::new(restored_log.clone()),
+    )
+    .unwrap();
+    let restored_control = restored_vm.control();
+    let restored_seen = thread::scope(|scope| {
+        let driver = scope.spawn(|| restored_vm.run());
+        let stop = StopOnDrop(&restored_control);
+        let restored_seen = wait_for_stress_seqs(
+            &restored_log,
+            snap_seq.map(|s| s + 128),
+            E2E_WAIT,
+            "restored resume",
+        );
+        drop(stop);
+        assert_eq!(driver.join().unwrap().unwrap(), VmExit::StopRequested);
+        restored_seen
+    });
+    drop(restored_vm);
+
+    // 6. Host byte-level disk verification on both source and forked disks.
+    verify_stress_disk(&disk_snap, "disk_snap", restored_seen, snap_seq);
+    verify_stress_disk(&disk_src, "disk_src", source_seen, snap_seq);
+}
+
 #[test]
 fn empty_device_snapshot_fails_against_non_empty_chipset() {
     use crate::bus::{BusDevice, SnapshotSupport};
