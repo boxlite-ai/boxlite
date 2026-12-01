@@ -5,11 +5,16 @@ use std::time::Instant;
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
+use super::archive::{ManagedCheckpointExport, PortableOutboundPolicy, checkpoint_image_pin};
 use super::box_impl::BoxImpl;
+use super::box_impl::outbound::CompleteOutboundControl;
 use super::state::BoxState;
 use crate::disk::BaseDiskKind;
 use crate::disk::constants::filenames as disk_filenames;
 use crate::disk::{BackingFormat, Qcow2Helper};
+use crate::runtime::backend::CopyPolicy;
+use crate::runtime::options::{NetworkSpec, RootfsSpec};
+use crate::runtime::rt_impl::ProvisionedResources;
 use crate::runtime::types::BoxStatus;
 
 // ============================================================================
@@ -18,30 +23,93 @@ use crate::runtime::types::BoxStatus;
 
 impl BoxImpl {
     fn copy_source_state(
-        runtime: &crate::runtime::rt_impl::RuntimeImpl,
-        id: &crate::runtime::id::BoxID,
-    ) -> BoxliteResult<BoxState> {
-        let (state, _, complete) = runtime.box_manager.outbound_state(id)?;
-        if complete.is_some() {
+        &self,
+        policy: CopyPolicy<'_>,
+    ) -> BoxliteResult<(BoxState, Option<PortableOutboundPolicy>)> {
+        let (state, legacy, complete) = self.runtime.box_manager.outbound_state(self.id())?;
+        let protected = complete.is_some();
+        if protected && matches!(policy, CopyPolicy::LegacyOnly) {
             return Err(BoxliteError::Unsupported(
                 "copy does not support complete outbound policy".into(),
             ));
         }
-        Ok(state)
+        if legacy.is_some_and(|control| control.pending.is_some())
+            || complete
+                .as_ref()
+                .is_some_and(|control| control.pending.is_some())
+        {
+            return Err(BoxliteError::InvalidState(
+                "cannot copy a Box with an unresolved outbound policy change".into(),
+            ));
+        }
+        if let CopyPolicy::Managed(capture) = policy {
+            if complete.as_ref().map(|control| &control.committed) != Some(&capture.snapshot)
+                || self.has_hosted_outbound_owner(false)?
+                || state.status != BoxStatus::Stopped
+                || crate::net::gvproxy::CloudScope::from_host()?.is_none()
+            {
+                return Err(BoxliteError::InvalidState(
+                    "managed capture requires the finalized stopped source snapshot".into(),
+                ));
+            }
+            self.verify_checkpoint_image(&state, capture)?;
+        } else if self.has_hosted_outbound_owner(protected)?
+            || (protected && crate::net::gvproxy::CloudScope::from_host()?.is_some())
+        {
+            return Err(BoxliteError::Unsupported(
+                "hosted outbound policy copies require managed checkpoint admission".into(),
+            ));
+        }
+        Ok((state, complete.map(|control| control.committed.into())))
     }
 
-    /// The options a copy of this box boots with: the ones it was created
-    /// with, the state's overrides, and its committed mount changes. The store
-    /// reads SQLite and the host filesystem.
-    async fn options_for_copy(&self) -> BoxliteResult<crate::runtime::options::BoxOptions> {
+    fn verify_checkpoint_image(
+        &self,
+        state: &BoxState,
+        capture: &ManagedCheckpointExport,
+    ) -> BoxliteResult<()> {
+        let RootfsSpec::Image(image) = &self.config.options.rootfs else {
+            return Err(BoxliteError::InvalidArgument(
+                "managed capture requires an OCI image".into(),
+            ));
+        };
+        let source: oci_client::Reference = image
+            .parse()
+            .map_err(|_| BoxliteError::InvalidArgument("invalid source image reference".into()))?;
+        let pinned = checkpoint_image_pin(&capture.pinned_image)?;
+        let digest = state
+            .resolved_image
+            .as_ref()
+            .map(|image| image.manifest_digest.as_str())
+            .or_else(|| source.digest());
+        if source.registry() != pinned.registry()
+            || source.repository() != pinned.repository()
+            || digest != pinned.digest()
+        {
+            return Err(BoxliteError::InvalidState(
+                "checkpoint image pin differs from the source disk image".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read committed boot options, disk size, and mounts.
+    async fn options_for_copy(
+        &self,
+        protected: bool,
+    ) -> BoxliteResult<crate::runtime::options::BoxOptions> {
         let runtime = Arc::clone(&self.runtime);
         let id = self.id().clone();
         let mut options = self.config.options.clone();
         let native = self.config.engine_kind == crate::vmm::VmmKind::Native;
         tokio::task::spawn_blocking(move || {
-            let state = Self::copy_source_state(&runtime, &id)?;
+            let (state, _, _) = runtime.box_manager.outbound_state(&id)?;
             options.disk_size_gb = state.disk_size_gb.or(options.disk_size_gb);
-            if let Some(policy) = state.outbound_policy {
+            if protected {
+                options.network = NetworkSpec::Enabled {
+                    allow_net: Vec::new(),
+                };
+            } else if let Some(policy) = state.outbound_policy {
                 options.network = policy.try_into()?;
             }
             if native {
@@ -61,13 +129,14 @@ impl BoxImpl {
         &self,
         options: crate::runtime::options::CloneOptions,
         name: Option<String>,
+        policy: CopyPolicy<'_>,
     ) -> BoxliteResult<crate::LiteBox> {
         // Single clone delegates to batch clone with count=1.
         let names = match name {
             Some(n) => vec![n],
             None => Vec::new(),
         };
-        let mut clones = self.clone_boxes(options, 1, names).await?;
+        let mut clones = self.clone_boxes(options, 1, names, policy).await?;
         Ok(clones.remove(0))
     }
 
@@ -82,6 +151,7 @@ impl BoxImpl {
         _options: crate::runtime::options::CloneOptions,
         count: usize,
         names: Vec<String>,
+        policy: CopyPolicy<'_>,
     ) -> BoxliteResult<Vec<crate::LiteBox>> {
         if count == 0 {
             return Ok(Vec::new());
@@ -98,7 +168,11 @@ impl BoxImpl {
         let t0 = Instant::now();
         let source_admission = Arc::new(self.acquire_disk_admission().await?);
         (async {
-            Self::copy_source_state(&self.runtime, self.id())?;
+            let (_, portable) = self.copy_source_state(policy)?;
+            let snapshot = match portable {
+                Some(policy) => Some(policy.prepare_local().await?),
+                None => None,
+            };
             let rt = Arc::clone(&self.runtime);
             let src_disks = self.config.box_home.join("disks");
             let src_container = src_disks.join(disk_filenames::CONTAINER_DISK);
@@ -135,7 +209,7 @@ impl BoxImpl {
             let container_vsize = Qcow2Helper::qcow2_virtual_size(&shared_container)?;
 
             // Resolve options before staging so no extra await can abandon a prepared clone.
-            let copy_options = self.options_for_copy().await?;
+            let copy_options = self.options_for_copy(snapshot.is_some()).await?;
 
             // Phase B: Create N container overlay headers (VM is resumed, fast).
             // Guest rootfs is NOT cloned — each clone creates its own on first start.
@@ -171,6 +245,13 @@ impl BoxImpl {
             for (i, staging) in staging_dirs.into_iter().enumerate() {
                 // Keep the TempDir alive until provisioning moves it to the final box home.
                 // On failure, it and all remaining staging dirs are cleaned up on drop.
+                let outbound = snapshot.clone().map(|mut committed| {
+                    committed.revision = crate::net::OutboundRevision::fresh();
+                    CompleteOutboundControl {
+                        committed,
+                        pending: None,
+                    }
+                });
                 let litebox = rt
                     .provision_box(
                         staging.path().to_path_buf(),
@@ -178,10 +259,13 @@ impl BoxImpl {
                         copy_options.clone(),
                         BoxStatus::Stopped,
                         resolved_image.clone(),
-                        Some(crate::runtime::rt_impl::CloneDependency {
-                            base_disk_id: layer.id.clone(),
-                            source_admission: Arc::clone(&source_admission),
-                        }),
+                        ProvisionedResources {
+                            outbound,
+                            clone_dependency: Some(crate::runtime::rt_impl::CloneDependency {
+                                base_disk_id: layer.id.clone(),
+                                source_admission: Arc::clone(&source_admission),
+                            }),
+                        },
                     )
                     .await?;
 
@@ -205,6 +289,7 @@ impl BoxImpl {
         &self,
         options: crate::runtime::options::ExportOptions,
         dest: &std::path::Path,
+        policy: CopyPolicy<'_>,
     ) -> BoxliteResult<crate::runtime::options::BoxArchive> {
         if options.include_memory {
             return self
@@ -220,7 +305,7 @@ impl BoxImpl {
                             "full checkpoint export requires a running box".into(),
                         ));
                     }
-                    Self::copy_source_state(&self.runtime, self.id())?;
+                    self.copy_source_state(CopyPolicy::LegacyOnly)?;
                     let temp_dir = tempfile::tempdir_in(self.runtime.layout.temp_dir())
                         .map_err(|e| {
                             BoxliteError::Storage(format!("Failed to create temp directory: {}", e))
@@ -236,7 +321,7 @@ impl BoxImpl {
 
         let t0 = Instant::now();
         let admission = Arc::new(self.acquire_disk_admission().await?);
-        Self::copy_source_state(&self.runtime, self.id())?;
+        let (_, outbound) = self.copy_source_state(policy)?;
         let box_home = self.config.box_home.clone();
         let runtime_layout = self.runtime.layout.clone();
 
@@ -258,7 +343,10 @@ impl BoxImpl {
 
         // Checksum, manifest, and archive run with the VM resumed.
         let config_name = self.config.name.clone();
-        let config_options = self.options_for_copy().await?;
+        let mut config_options = self.options_for_copy(outbound.is_some()).await?;
+        if let CopyPolicy::Managed(capture) = policy {
+            config_options.rootfs = RootfsSpec::Image(capture.pinned_image.clone());
+        }
         let box_id_str = self.id().to_string();
         let dest = dest.to_path_buf();
 
@@ -268,6 +356,7 @@ impl BoxImpl {
                 flatten_result,
                 config_name.as_deref(),
                 &config_options,
+                outbound,
                 &box_id_str,
                 &dest,
             )
@@ -334,11 +423,13 @@ fn do_export_finalize(
     flatten: FlattenResult,
     config_name: Option<&str>,
     config_options: &crate::runtime::options::BoxOptions,
+    outbound_policy: Option<PortableOutboundPolicy>,
     box_id_str: &str,
     dest: &std::path::Path,
 ) -> BoxliteResult<crate::runtime::options::BoxArchive> {
     use super::archive::{
-        ArchiveManifest, MANIFEST_FILENAME, archive_version_for_options, build_zstd_tar_archive,
+        ArchiveManifest, ArchiveManifestWithPolicy, MANIFEST_FILENAME,
+        OUTBOUND_POLICY_ARCHIVE_VERSION, archive_version_for_options, build_zstd_tar_archive,
         sha256_file,
     };
 
@@ -364,7 +455,11 @@ fn do_export_finalize(
     };
 
     let manifest = ArchiveManifest {
-        version: archive_version_for_options(config_options),
+        version: if outbound_policy.is_some() {
+            OUTBOUND_POLICY_ARCHIVE_VERSION
+        } else {
+            archive_version_for_options(config_options)
+        },
         box_name: config_name.map(|s| s.to_string()),
         image,
         box_options: Some(config_options.clone()),
@@ -374,8 +469,11 @@ fn do_export_finalize(
         exported_at: chrono::Utc::now().to_rfc3339(),
     };
 
-    let manifest_json = serde_json::to_string_pretty(&manifest)
-        .map_err(|e| BoxliteError::Internal(format!("Failed to serialize manifest: {}", e)))?;
+    let manifest_json = serde_json::to_string_pretty(&ArchiveManifestWithPolicy {
+        manifest: &manifest,
+        outbound_policy: outbound_policy.as_ref(),
+    })
+    .map_err(|e| BoxliteError::Internal(format!("Failed to serialize manifest: {}", e)))?;
     let manifest_path = flatten.temp_dir.path().join(MANIFEST_FILENAME);
     std::fs::write(&manifest_path, manifest_json)?;
 
@@ -430,7 +528,7 @@ mod tests {
             })
             .unwrap();
 
-        let copied = bx.options_for_copy().await.unwrap();
+        let copied = bx.options_for_copy(false).await.unwrap();
         assert_eq!(
             copied
                 .mounts

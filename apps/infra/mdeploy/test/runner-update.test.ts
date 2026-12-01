@@ -40,9 +40,27 @@ const awsFleet = (calls: string[][] = []): RunCommand => {
   }
 }
 
-const gcpFleet = (calls: string[][] = [], fleetMissingScope = false): RunCommand => {
+const gcpFleet = (calls: string[][] = [], fleetMissingScope = false, settledCanary = false): RunCommand => {
   return (file, args) => {
     calls.push([file, ...args])
+    if (args[1] === 'instances' && args[2] === 'describe') {
+      const project = args.find((arg) => arg.startsWith('--project='))!.slice(10)
+      const zone = args.find((arg) => arg.startsWith('--zone='))!.slice(7)
+      return ok(
+        JSON.stringify({
+          id: '1001',
+          networkInterfaces: [{ networkIP: '10.0.0.10' }],
+          labels: { 'boxlite-stage': 'dev2' },
+          disks: [
+            {
+              deviceName: 'boxlite-data',
+              source: `https://www.googleapis.com/compute/v1/projects/${project}/zones/${zone}/disks/runner-disk`,
+            },
+          ],
+        }),
+      )
+    }
+    if (args[1] === 'disks' && args[2] === 'describe') return ok(JSON.stringify({ id: '2001' }))
     if (args[1] === 'instances') {
       return ok(
         JSON.stringify(
@@ -59,7 +77,7 @@ const gcpFleet = (calls: string[][] = [], fleetMissingScope = false): RunCommand
       return ok(
         JSON.stringify({
           name: `projects/p/locations/z/osPolicyAssignments/${assignment}`,
-          revisionId: args[3] === 'update' ? 'new-revision' : 'old-revision',
+          revisionId: args[3] === 'update' || (settledCanary && !fleet) ? 'new-revision' : 'old-revision',
           instanceFilter: {
             inclusionLabels: [
               { labels: { 'boxlite-runner': fleet ? 'runner-2' : 'default', 'boxlite-stage': 'dev2' } },
@@ -104,8 +122,17 @@ const gcpFleet = (calls: string[][] = [], fleetMissingScope = false): RunCommand
   }
 }
 
-const drive = (argv: string[], run: RunCommand, home: 'aws' | 'gcp' = 'aws') =>
-  updateRunners({
+const drive = (
+  argv: string[],
+  run: RunCommand,
+  home: 'aws' | 'gcp' = 'aws',
+  readiness: string[][] = [],
+  fenceConflict = false,
+  settledSlots: string[] = [],
+) => {
+  const fences = new Map<string, string>()
+  const installations = new Set(settledSlots)
+  return updateRunners({
     argv,
     environment: { MSTAGE_CONFIG: EXAMPLE },
     cwd: new URL('../..', import.meta.url).pathname,
@@ -117,7 +144,37 @@ const drive = (argv: string[], run: RunCommand, home: 'aws' | 'gcp' = 'aws') =>
     })) as never,
     run,
     sleep: () => {},
+    fetchEnv: async () => ({
+      values: { STACK_DOMAIN: 'dev.example.invalid', ADMIN_API_KEY: 'fixture-admin' },
+      source: 'store',
+    }),
+    readinessFetch: async (input, init) => {
+      const url = new URL(String(input))
+      readiness.push([init?.method ?? 'GET', url.pathname])
+      if (url.pathname === '/api/admin/runners')
+        return Response.json([
+          { id: 'e554bb10-9af5-4dd6-b7f0-c811a7f01d9b', name: 'default' },
+          { id: '77278453-68b0-4a28-b5a8-f704296e4b74', name: 'runner-2' },
+        ])
+      if (url.pathname.includes('/fence/')) {
+        if (fenceConflict) return new Response(null, { status: 409 })
+        const fence = url.pathname.split('/').at(-1)!
+        const { runnerIds } = JSON.parse(String(init?.body))
+        for (const id of runnerIds) if (!installations.has(id)) fences.set(id, fence)
+        return Response.json({ settled: runnerIds.some((id: string) => installations.has(id)) })
+      } else {
+        const id = url.pathname.split('/')[4]
+        if (!init?.method) {
+          return Response.json({ busy: false, ready: installations.has(id), fence: fences.get(id) ?? null })
+        }
+        if (!installations.has(id)) assert.equal(JSON.parse(String(init.body)).fence, fences.get(id))
+        installations.add(id)
+        fences.delete(id)
+      }
+      return new Response(null, { status: 204 })
+    },
   })
+}
 
 test('a fleet is discovered and visited in a stable order, one host at a time', async () => {
   // describe-instances promises no order, so a roll that took it as given would
@@ -234,7 +291,14 @@ test('an empty fleet is a refusal, not a silent success', async () => {
 
 test('on GCP the canary is verified before the remaining fleet is updated', async () => {
   const calls: string[][] = []
-  assert.equal(await drive(['--stage', 'dev2'], gcpFleet(calls), 'gcp'), 0)
+  const readiness: string[][] = []
+  assert.equal(await drive(['--stage', 'dev2'], gcpFleet(calls), 'gcp', readiness), 0)
+  assert.deepEqual(
+    readiness
+      .filter(([method]) => method === 'PUT')
+      .map(([, path]) => (path.split('/')[5] === 'fence' ? 'fence' : 'installation')),
+    ['fence', 'installation', 'fence', 'installation'],
+  )
 
   const listed = calls.find((call) => call[2] === 'instances')
   assert.ok(listed?.some((argument) => argument.startsWith('--filter=name~^boxlite-app-dev2-runner')))
@@ -264,6 +328,39 @@ test('on GCP the canary is verified before the remaining fleet is updated', asyn
     'the roll never waited for the agents to converge',
   )
   assert.equal(calls.filter((call) => call[2] === 'ssh').length, 0, 'the tunnel is gone from this path')
+})
+
+test('a conflicting GCP rollout cannot write the OS Config assignment', async () => {
+  const calls: string[][] = []
+  await assert.rejects(
+    () => drive(['--stage', 'dev2'], gcpFleet(calls), 'gcp', [], true),
+    /installation fence rejected \(HTTP 409\)/,
+  )
+  assert.equal(
+    calls.some((call) => call[3] === 'os-policy-assignments' && call[4] === 'update'),
+    false,
+  )
+})
+
+test('a resumed GCP rollout leaves the settled canary assignment in place', async () => {
+  const calls: string[][] = []
+  const readiness: string[][] = []
+  const fence = '1e655fef-e614-4f37-b7a8-fd8382909b19'
+  assert.equal(
+    await drive(['--stage', 'dev2', '--resume-fence', fence], gcpFleet(calls, false, true), 'gcp', readiness, false, [
+      'e554bb10-9af5-4dd6-b7f0-c811a7f01d9b',
+    ]),
+    0,
+  )
+  const writes = calls.filter((call) => call[3] === 'os-policy-assignments' && call[4] === 'update')
+  assert.deepEqual(
+    writes.map((call) => call[5]),
+    ['boxlite-app-dev2-runner-binary-fleet'],
+  )
+  assert.deepEqual(
+    readiness.filter(([, path]) => path.includes('/fence/')).map(([, path]) => path.split('/').at(-1)),
+    [fence, fence],
+  )
 })
 
 test('GCP refuses the legacy fleet-wide canary before writing either batch', async () => {

@@ -110,6 +110,7 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 		if err != nil {
 			t.Fatal(err)
 		}
+		guard.scope = &cloudScope{Runner: "127.0.0.1/32"}
 		cfg.guard = guard
 		if len(cfg.cloudResolvers) == 0 {
 			// These forwarding-only tests have no upstream DNS service.

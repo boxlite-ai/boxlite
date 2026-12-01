@@ -46,6 +46,9 @@ This allows the database and API to be updated independently while maintaining c
 Note: the root folder is reserved for the pre-launch baseline only. Do not add new root migrations;
 use `pre-deploy/` or `post-deploy/` for new changes.
 
+Use `<timestamp>-<description>-migration.ts` so the API build and migration commands both discover the file.
+TypeORM records the migration class name and timestamp in its journal, so a filename correction keeps the existing history.
+
 ## Developer Workflow
 
 ### 1. Make Changes to Database Entities
@@ -203,9 +206,55 @@ lock. After the migration commits, a release failure emits a warning and preserv
 the successful result so a caller does not retry a completed revert.
 Use a direct or session-pooled PostgreSQL connection.
 
-Automatic startup migration is the deployment default. For a release with a pending
-post-deploy migration, deploy with `mdeploy` and set the stage's `RUN_MIGRATIONS`
-to `false` before rollout. The legacy SST stack always enables startup migrations.
+Automatic startup migration is the deployment default. In production it applies
+the baseline and pending pre-deploy migrations. Run pending post-deploy
+migrations explicitly after verifying that older API replicas have retired.
+
+### Rolling deployments from the production image
+
+For a rollout with pending post-deploy migrations, use the new API release image
+for the migration CLI. After switching traffic, verify that the old replicas
+have stopped and cannot restart before supplying `--old-replicas-retired`.
+
+```text
+Deployment  expand -> launch new -> retire old -> verify -> contract
+Old API     =========================X
+New API                 ============================================
+```
+
+The build records phase membership from each source path before Webpack flattens the migration filenames.
+With the job's database environment, run these commands from the image's working directory using its Node entrypoint.
+
+```bash
+node dist/apps/api/migrate.js list pre-deploy
+node dist/apps/api/migrate.js run pre-deploy
+node dist/apps/api/migrate.js verify pre-deploy
+node dist/apps/api/migrate.js list post-deploy
+node dist/apps/api/migrate.js run post-deploy --old-replicas-retired
+node dist/apps/api/migrate.js verify post-deploy
+```
+
+Compare each list to the release's migration identities. The phase-specific commands apply pending migrations from that phase only.
+
+For a newly provisioned empty database, use `run pre-deploy --include-baseline`.
+It records the baseline and expansion without running contraction. `verify pre-deploy`
+checks both the baseline and expansion against the journal in read-only mode.
+
+Verification rejects unknown, duplicate, or inconsistent journal entries. Known
+entries from the other phase can be present when verifying a completed release.
+
+Set `BOXLITE_EXPECTED_MIGRATIONS` to the expected migration class names from the
+reviewed commit, grouped by `baseline`, `pre-deploy`, and `post-deploy`. The CLI
+compares all three groups with the loaded image bundle before connecting to
+PostgreSQL, including any explicitly empty groups.
+
+Generate the declaration
+with `node apps/api/scripts/release-migration-identities.cjs <reviewed-commit>`
+from the repository. `migrate.js check-bundle` checks the image without opening
+a database connection.
+
+The [F1 schema transition paper](https://research.google/pubs/online-asynchronous-schema-change-in-f1/) and [Strong Migrations](https://github.com/ankane/strong_migrations#removing-a-column) inform transition ordering.
+BoxLite's CLI owns the phase jobs described here.
 
 Run the phase commands from the release's `apps` workspace with the target database
 configuration. Apply the post-deploy phase after the old API replicas retire.
@@ -266,6 +315,14 @@ Pending candidates and assigned Runner ownership survive coordinator restarts in
 Reverting drops this recovery evidence; stop versioned outbound writers and resolve pending attempts before rollback.
 See the [outbound durability contract](../../../../docs/contributing/architecture/outbound-contract.md#cloud-durable-intent).
 
+### Protected checkpoint coordination
+
+`1795096807000` adds checkpoint policy snapshots and disposal state, plus a
+per-Runner fence for replacing a verified installation.
+`1795096808000` indexes outstanding queue work and cleanup holds. Before
+reverting the coordination schema, drain its writers and settle protected
+archives and work, including unfinished disposal.
+
 ## Reverting Migrations
 
 CLI and application startup run pending migrations in `each` mode: each ordinary
@@ -289,6 +346,13 @@ npm run migration:revert -- --transaction none
 
 For example, `AddAdminUsageWindowIndexes1792470000000` and
 `AddBoxCreationQuotaIndex1795478400000` both drop their indexes concurrently.
+
+The production image has the same nontransactional option for concurrent index drops.
+
+```bash
+node dist/apps/api/migrate.js revert all --transaction none
+```
+
 TypeORM `0.3.31` starts a transaction for `undoLastMigration` in `each` mode even
 when the migration declares `transaction = false`. Concurrent index drops require
 `none`. Use the default transactional command for other migrations.

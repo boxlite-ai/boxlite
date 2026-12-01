@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { local } from '@pulumi/command'
 import * as gcpSdk from '@pulumi/gcp'
 import { loadConfig } from 'mstage/config'
 import { resolveScope } from 'mstage/scope'
@@ -47,7 +48,13 @@ const runnerState = (count: number, build = false) => {
         const type = path.reduce((value: any, key) => value[key], gcpSdk).__pulumiType as string
         const resource = { name, type, urn: `${prefix}${type}::${name}`, inputs: unwrap(args), options }
         resources.push(resource)
-        return { id: output(name), name: output(args.name ?? name) }
+        return {
+          id: output(name),
+          name: output(args.name ?? name),
+          revisionId: output('test-revision'),
+          instanceId: output('test-instance'),
+          networkInterfaces: output([{ networkIp: '192.0.2.10' }]),
+        }
       },
     })
   Object.assign(globalThis, {
@@ -55,7 +62,20 @@ const runnerState = (count: number, build = false) => {
     $util: { output, secret: output },
     $resolve: (items: any) => output(unwrap(items)),
     gcp: namespace([]),
-    command: { local: { Command: class {} } },
+    command: {
+      local: {
+        Command: class {
+          readonly id: Value
+          readonly stdout = output('fixture-command-output')
+
+          constructor(name: string, args: any, options: any) {
+            const type = (local.Command as unknown as { __pulumiType: string }).__pulumiType
+            this.id = output(name)
+            resources.push({ name, type, urn: `${prefix}${type}::${name}`, inputs: unwrap(args), options })
+          }
+        },
+      },
+    },
   })
   const values = { RUNNERS: String(count) }
   const binary = resolveRunnerBinary({
@@ -131,7 +151,7 @@ for (const count of [1, 2])
       environment: { RUNNERS: String(count) },
     })
     assert.deepEqual(
-      targets.slice(0, -1),
+      targets.filter((urn) => urn.includes('gcp:osconfig/osPolicyAssignment:OsPolicyAssignment')),
       resources.filter((r) => r.type === 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment').map((r) => r.urn),
     )
     assert.ok(
@@ -139,6 +159,11 @@ for (const count of [1, 2])
       'the initially absent artifact grant must be targeted too',
     )
     assert.ok(targets.every((urn) => !urn.includes('compute/instance')))
+    for (const command of resources.filter(({ type, name }) =>
+      type === 'command:local:Command' && name !== 'RegisterExtraRunners',
+    )) {
+      assert.ok(targets.includes(`${command.urn}*`), `missing scoped target for ${command.name}`)
+    }
   })
 
 test('build-mode policies wait directly for artifact access, then canary before fleet', () => {
@@ -222,6 +247,17 @@ for (const components of ['api', 'runner', 'api+runner'] as const) {
             identity,
             backend: {} as any,
             stateBucket: async () => 'test-state',
+            runReportCommand: (program, args) => {
+              assert.equal(program, 'gcloud')
+              assert.deepEqual(args.slice(0, 3), ['compute', 'instances', 'list'])
+              return {
+                ok: true,
+                status: 0,
+                stdout: JSON.stringify(runnerFleetFrom({ environment: {}, app, stage })
+                  .map(({ nameTag }) => ({ name: nameTag, status: 'RUNNING' }))),
+                stderr: '',
+              }
+            },
             createStackWith: async (input) => {
               assert.equal(input.selectOnly, components === 'api+runner' ? undefined : true)
               return {

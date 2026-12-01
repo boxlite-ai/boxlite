@@ -93,7 +93,10 @@ export async function verifiedCompleteRunner(
   )
   if (!enrollment) throw new ServiceUnavailableException('Runner has no verified complete outbound enrollment')
   const runner = await manager.findOneByOrFail(Runner, { id: runnerId })
-  if (forNewWork && (runner.state !== RunnerState.READY || runner.unschedulable || runner.draining)) {
+  if (
+    forNewWork &&
+    (runner.state !== RunnerState.READY || runner.unschedulable || runner.draining || runner.completeOutboundFence)
+  ) {
     throw new ServiceUnavailableException('Runner is unavailable for new complete outbound work')
   }
   return { runner, leaseId: enrollment.lease_id }

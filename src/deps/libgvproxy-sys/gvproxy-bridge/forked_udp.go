@@ -54,17 +54,19 @@ func outboundUDPHandler(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 	}
 }
 
-func (d *egressDialer) dialUDP(ctx context.Context, network, address string) (net.Conn, error) {
+func (d *egressDialer) dialUDP(ctx context.Context, target egressTarget) (net.Conn, error) {
+	network := socketFamily("udp", target.ConnectionIP)
 	if network == "udp6" {
-		target, err := netip.ParseAddrPort(address)
-		if err != nil || !d.nativeEligible(target.Addr()) || d.guard.denies(target.Addr()) {
+		if !d.nativeEligible(target.ConnectionIP) || d.guard.denies(target.ConnectionIP) {
 			return nil, fmt.Errorf("UDP destination denied by platform")
 		}
-		if d.guard.cloud {
-			return d.guard.uplink.dial(ctx, network, address)
-		}
 	}
-	return d.dial(ctx, network, address)
+	return d.scopedDial(ctx, target, func() (net.Conn, error) {
+		if d.guard.cloud && network == "udp6" {
+			return d.guard.uplink.dial(ctx, network, target.address())
+		}
+		return d.dial(ctx, network, target.address())
+	})
 }
 
 func udpAdmission(id stack.TransportEndpointID, nat map[tcpip.Address]tcpip.Address,

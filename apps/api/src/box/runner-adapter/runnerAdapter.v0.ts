@@ -257,6 +257,7 @@ export class RunnerAdapterV0 implements RunnerAdapter {
       appVersion: response.data.appVersion,
       supportsPrivileged: response.data.supportsPrivileged,
       nestedVirtualizationEnabled: response.data.nestedVirtualizationEnabled,
+      completeOutboundReadiness: (response.data as RunnerInfo).completeOutboundReadiness,
     }
   }
 

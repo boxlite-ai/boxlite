@@ -78,6 +78,8 @@ export const gcpStackProviders = ({
   zoneId,
   relayHost = null,
   artifactsBucket,
+  runnerPolicyRetries,
+  stoppedRunnerSlots,
   volumePrefix,
   managedClickHouse = null,
   otelOpenapiEnabled = false,
@@ -105,6 +107,8 @@ export const gcpStackProviders = ({
   relayHost?: string | null
   /** Where a build-mode runner binary is staged, which the hosts are let read. */
   artifactsBucket: string
+  runnerPolicyRetries?: ReadonlyMap<string, string>
+  stoppedRunnerSlots?: ReadonlySet<string>
   /**
    * What a volume bucket is named. The storage module bounds the API with it;
    * the runners module bounds the hosts that mount with the same sentence.
@@ -236,6 +240,8 @@ export const gcpStackProviders = ({
         zone,
         placement: placement(network, 'runner'),
         artifactsBucket,
+        runnerPolicyRetries,
+        stoppedRunnerSlots,
         volumePrefix,
         adminApiKey,
         regionId,

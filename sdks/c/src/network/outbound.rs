@@ -179,6 +179,22 @@ pub unsafe extern "C" fn boxlite_runtime_prepare_outbound_create(
     }
 }
 
+/// Identify the selected packaged hosted shim as a JSON SHA-256 string.
+/// Free the result with boxlite_free_string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_runtime_hosted_outbound_artifact(
+    out_json: *mut *mut c_char,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe {
+        json_result(
+            out_json,
+            out_error,
+            boxlite::BoxliteRuntime::hosted_outbound_artifact,
+        )
+    }
+}
+
 /// Apply a trusted coordinator's complete policy and fresh candidate revision.
 /// Inputs are borrowed UTF-8 strings for the call; revisions are outside policy JSON.
 /// Ok with *out_applied=1 means applied; Ok with 0 means the precondition failed.

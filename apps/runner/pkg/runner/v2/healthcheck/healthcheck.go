@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
@@ -185,6 +186,15 @@ func (s *Service) sendHealthcheck(ctx context.Context) error {
 	_, err = req.Execute()
 	if err != nil {
 		return err
+	}
+	if os.Getenv("BOXLITE_CLOUD_STAGE") != "" {
+		var evidence *blclient.HostedOutboundReadiness
+		if proof, err := s.boxlite.MeasureHostedOutbound(reqCtx); err == nil {
+			evidence = &proof
+		}
+		if err := runnerapiclient.ReportCompleteOutboundReadiness(reqCtx, s.client, evidence); err != nil {
+			return err
+		}
 	}
 
 	s.log.DebugContext(reqCtx, "Healthcheck sent successfully")

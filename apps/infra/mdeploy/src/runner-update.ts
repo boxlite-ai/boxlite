@@ -30,6 +30,7 @@
  */
 
 import { mkdtempSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { parseInvocation, type Options } from 'mstage/cli'
@@ -38,6 +39,16 @@ import { resolveHome } from 'mstage/home'
 import { run as mstage } from 'mstage/run'
 import { resolveScope } from 'mstage/scope'
 import { deployRoot } from './config.ts'
+import { API_GROUP, DEPLOY_GROUP, fetchStageEnvironment } from './env.ts'
+import {
+  qualifyRunnerSlot,
+  readRunnerSlot,
+  resolveRunnerNames,
+  runnerFenceId,
+  verifyAvailableRunner,
+  writeRunnerFences,
+} from './runner-outbound-installation.ts'
+import { publicHostsFor } from '../stack/api.ts'
 import {
   sleepSeconds,
   spawnWith,
@@ -60,12 +71,13 @@ export class RunnerUpdateError extends Error {
 
 const USAGE = [
   'usage: npm run runner:update -- --stage <stage> [--version <X.Y.Z>] [--host <name>[,<name>…]]',
-  '                                [--allow-downgrade] [--confirm]',
+  '                                [--allow-downgrade] [--confirm] [--resume-fence <UUID>]',
   '',
   '  --version          a published release. Defaults to the checkout’s own version.',
   '  --host             only these hosts, by the name the console shows. Default: every one.',
   '  --allow-downgrade  replace a host serving something NEWER. This is the rollback.',
   '  --confirm          required for a stage mstage.config.json marks protected.',
+  '  --resume-fence     resume the same interrupted GCP rollout after its previous command exits.',
 ].join('\n')
 
 /**
@@ -75,7 +87,7 @@ const USAGE = [
  * which is worth having rather than shadowing: its own guard catches the
  * `npm run … --version 0.9.5` that npm swallows before this ever runs.
  */
-const OWN_OPTIONS = { flags: ['allow-downgrade'], values: ['host'] }
+const OWN_OPTIONS = { flags: ['allow-downgrade'], values: ['host', 'resume-fence'] }
 
 /**
  * How each cloud names a runner, which is also how each is found.
@@ -113,16 +125,18 @@ const numbered = (label: string, prefix: string): number | null => {
 }
 
 /** The comparator for one stage's fleet, which is the only fleet it explains. */
-export const compareHostsIn = (prefix: string) => (left: Host, right: Host): number => {
-  const [a, b] = [numbered(left.label, prefix), numbered(right.label, prefix)]
-  // A host neither pattern explains — renamed by hand, or from another fleet —
-  // goes last, in its own stable order, rather than jumping the queue.
-  if (a === null || b === null) {
-    if (a === null && b === null) return left.label.localeCompare(right.label)
-    return a === null ? 1 : -1
+export const compareHostsIn =
+  (prefix: string) =>
+  (left: Host, right: Host): number => {
+    const [a, b] = [numbered(left.label, prefix), numbered(right.label, prefix)]
+    // A host neither pattern explains — renamed by hand, or from another fleet —
+    // goes last, in its own stable order, rather than jumping the queue.
+    if (a === null || b === null) {
+      if (a === null && b === null) return left.label.localeCompare(right.label)
+      return a === null ? 1 : -1
+    }
+    return a - b
   }
-  return a - b
-}
 
 /** Every running runner in the stage's region, in a stable order. */
 const awsHosts = (region: string, run: RunCommand, prefix: string): Host[] => {
@@ -217,6 +231,8 @@ export type UpdateInput = {
   /** Injected so a roll is provable without an account, a project or a host. */
   run?: RunCommand
   sleep?: (seconds: number) => void
+  fetchEnv?: typeof fetchStageEnvironment
+  readinessFetch?: typeof fetch
 }
 
 export const updateRunners = async ({
@@ -228,6 +244,8 @@ export const updateRunners = async ({
   resolveHomeWith = resolveHome,
   run: injectedRun,
   sleep = sleepSeconds,
+  fetchEnv = fetchStageEnvironment,
+  readinessFetch,
 }: UpdateInput): Promise<number> => {
   if (argv[0] === 'help' || argv[0] === '--help') {
     log(USAGE)
@@ -245,7 +263,9 @@ export const updateRunners = async ({
   // Same gate a deploy applies, for the same reason: this restarts every runner
   // in the fleet, and boxes on a host take the restart.
   if (scope.protect && options.confirm !== true) {
-    throw new RunnerUpdateError(`Stage "${scope.stage}" is protected in ${config.path}. Add --confirm to roll its fleet.`)
+    throw new RunnerUpdateError(
+      `Stage "${scope.stage}" is protected in ${config.path}. Add --confirm to roll its fleet.`,
+    )
   }
 
   // Named with the stage, because which sign-ins this needs is the stage's
@@ -253,14 +273,16 @@ export const updateRunners = async ({
   // without the stage an expired session in the cloud this fleet does not live
   // in would refuse the roll.
   const signedIn = await checkLogin({ argv: ['login', '--stage', scope.stage as string], environment, cwd, log })
-  if (signedIn !== 0) throw new RunnerUpdateError('Required sign-ins are missing; run `npm run mstage login -- -f` first')
+  if (signedIn !== 0)
+    throw new RunnerUpdateError('Required sign-ins are missing; run `npm run mstage login -- -f` first')
 
   const version = (options.version as string | undefined)?.trim()
   const allowDowngrade = options['allow-downgrade'] === true
-  const named = (options.host as string | undefined)
-    ?.split(',')
-    .map((name) => name.trim())
-    .filter(Boolean) ?? []
+  const named =
+    (options.host as string | undefined)
+      ?.split(',')
+      .map((name) => name.trim())
+      .filter(Boolean) ?? []
 
   /*
    * The same resolution the stack does, forced to release.
@@ -282,6 +304,10 @@ export const updateRunners = async ({
   })
 
   const home = await resolveHomeWith({ scope })
+  const resumeFence = options['resume-fence'] as string | undefined
+  if (resumeFence !== undefined && (home.identity.home !== 'gcp' || !runnerFenceId.test(resumeFence))) {
+    throw new RunnerUpdateError('--resume-fence requires a GCP rollout UUID')
+  }
   const { env: credentials } = await home.identity.childEnvironment()
   const run = injectedRun ?? spawnWith({ ...environment, ...credentials })
 
@@ -383,29 +409,69 @@ export const updateRunners = async ({
           `${batch.name} has no ordered Cloud scope resource; run mdeploy before runner:update`,
         )
       }
-      return policy.osPolicies
+      if (typeof policy.revisionId !== 'string' || !policy.revisionId) {
+        throw new RunnerUpdateError(`${batch.name} has no OS Config revision`)
+      }
+      return { policies: policy.osPolicies, revision: policy.revisionId as string }
     })
-    log('==> this rewrites the deployed policy; the next mdeploy restores the checkout’s identity')
-    for (const [index, batch] of batches.entries()) {
-      upgradeFleetOverPolicy({
-        targets: batch.hosts.map((host) => host.target),
-        identity: binary.identity,
-        scripts: renderPolicyScripts({
-          identity: binary.identity,
-          binary,
-          port: RUNNER_PORT,
-          allowDowngrade,
-        }),
-        project: scope.project as string,
-        zone,
-        assignment: batch.name,
-        existingPolicies: deployed[index],
-        run,
-        sleep,
-        log,
-        writeFile: writePolicyFile,
-      })
+    const { values } = await fetchEnv({ config, scope, backend: home.backend, groups: [DEPLOY_GROUP, API_GROUP] })
+    const stackDomain = values.STACK_DOMAIN
+    if (!stackDomain || !values.ADMIN_API_KEY)
+      throw new RunnerUpdateError('GCP Runner rollout requires the stage API and admin key')
+    const apiHost = publicHostsFor({ domain: stackDomain, dashboardDomain: values.DASHBOARD_DOMAIN ?? null }).api
+    const access = {
+      apiUrl: `https://${apiHost}`,
+      adminKey: values.ADMIN_API_KEY,
+      regionId: values.DEFAULT_REGION_ID ?? 'us',
+      httpFetch: readinessFetch,
     }
+    const names = await resolveRunnerNames(access, labels as string[])
+    const slots = new Map(
+      hosts.map((host, index) => [
+        host.target,
+        readRunnerSlot(run, names[index], host.target, scope.project as string, zone, scope.stage as string),
+      ]),
+    )
+    log('==> this rewrites the deployed policy; the next mdeploy restores the checkout’s identity')
+    const fence = resumeFence ?? randomUUID()
+    log(`==> rollout fence: ${fence}. To recover an interruption, repeat this command with --resume-fence ${fence}`)
+    for (const [index, batch] of batches.entries()) {
+      const targets = batch.hosts.map(({ target }) => slots.get(target)!)
+      const { settled } = await writeRunnerFences(access, targets, fence)
+      const revision = settled
+        ? deployed[index].revision
+        : upgradeFleetOverPolicy({
+            targets: batch.hosts.map((host) => host.target),
+            identity: binary.identity,
+            scripts: renderPolicyScripts({
+              identity: binary.identity,
+              binary,
+              port: RUNNER_PORT,
+              allowDowngrade,
+            }),
+            project: scope.project as string,
+            zone,
+            assignment: batch.name,
+            existingPolicies: deployed[index].policies,
+            run,
+            sleep,
+            log,
+            writeFile: writePolicyFile,
+          })
+      await Promise.all(
+        targets.map((slot) =>
+          qualifyRunnerSlot(
+            access,
+            slot,
+            binary.identity,
+            fence,
+            { name: batch.name, revision, project: scope.project as string, zone },
+            run,
+          ),
+        ),
+      )
+    }
+    await verifyAvailableRunner(access, [...slots.values()])
     log(`==> done (${hosts.length} host(s))`)
     return 0
   }

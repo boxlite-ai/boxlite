@@ -1,0 +1,157 @@
+// Copyright 2026 BoxLite AI
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
+import type { Migration as JournalEntry, MigrationInterface } from 'typeorm'
+import { z } from 'zod'
+import { baseDataSourceOptions } from './data-source'
+import { MigrationDataSource } from './migration-data-source'
+
+type Phase = 'all' | 'pre-deploy' | 'post-deploy'
+type MigrationPhase = 'baseline' | Exclude<Phase, 'all'>
+type Migration = new () => MigrationInterface
+type MigrationManifest = Record<MigrationPhase, string[]>
+
+const identities = z.array(z.string().regex(/^\w+\d{13}$/))
+const expectedMigrations = z.strictObject({ baseline: identities, 'pre-deploy': identities, 'post-deploy': identities })
+function readMigrations(entries: string[]) {
+  // Load the actual emitted modules, outside Webpack's compile-time require context.
+  const load = createRequire(join(__dirname, 'migrate.js'))
+  return entries.map((entry) => {
+    const exported = Object.values(load(`./${entry}`))
+    const migrations = exported.filter(
+      (value): value is Migration =>
+        typeof value === 'function' &&
+        typeof value.prototype?.up === 'function' &&
+        typeof value.prototype?.down === 'function',
+    )
+    if (migrations.length !== 1) throw new Error(`Expected one migration class in ${entry}`)
+    return migrations[0]
+  })
+}
+
+function verifyBundleIdentities(manifest: MigrationManifest, input: string | undefined) {
+  if (!input || Buffer.byteLength(input) > 1024 * 1024) {
+    throw new Error('Provide BOXLITE_EXPECTED_MIGRATIONS from the reviewed release commit')
+  }
+  let payload: unknown
+  try {
+    payload = JSON.parse(input)
+  } catch {
+    throw new Error('Invalid expected migration identities')
+  }
+  const expected = expectedMigrations.parse(payload)
+  const names = Object.values(expected).flat()
+  if (new Set(names).size !== names.length) throw new Error('Duplicate expected migration identities')
+  for (const phase of ['baseline', 'pre-deploy', 'post-deploy'] as const) {
+    const shipped = readMigrations(manifest[phase])
+      .map((migration) => migration.name)
+      .sort()
+    if (JSON.stringify(shipped) !== JSON.stringify(expected[phase].sort())) {
+      throw new Error(`Migration bundle does not match the expected ${phase} identities`)
+    }
+  }
+  return new Set(names)
+}
+
+function verifyJournal(journal: JournalEntry[], reviewed: Set<string>) {
+  const recorded = new Set<string>()
+  for (const { name, timestamp } of journal) {
+    if (!reviewed.has(name)) throw new Error(`Unexpected database migration ${name}`)
+    if (recorded.has(name) || Number(timestamp) !== Number(name.slice(-13))) {
+      throw new Error(`Invalid or duplicate database migration record for ${name}`)
+    }
+    recorded.add(name)
+  }
+  return recorded
+}
+
+function readManifest(): MigrationManifest {
+  return JSON.parse(readFileSync(join(__dirname, 'migration-phases.json'), 'utf8')) as MigrationManifest
+}
+
+export function bundledStartupMigrations(): Migration[] {
+  const manifest = readManifest()
+  return readMigrations([...manifest.baseline, ...manifest['pre-deploy']])
+}
+
+export async function runBundledMigrationCommand([command, phase = 'all', ...options]: string[]) {
+  if (phase !== 'all' && phase !== 'pre-deploy' && phase !== 'post-deploy') {
+    throw new Error(`Unknown migration phase ${phase}`)
+  }
+  const checkBundle = command === 'check-bundle' && phase === 'all' && options.length === 0
+  const bootstrap =
+    command === 'run' && phase === 'pre-deploy' && options.length === 1 && options[0] === '--include-baseline'
+  if (command === 'run' && phase === 'post-deploy') {
+    if (options.length !== 1 || options[0] !== '--old-replicas-retired') {
+      throw new Error('Post-deploy requires --old-replicas-retired after verifying the old API replicas are stopped')
+    }
+  } else if (command === 'revert' && phase === 'all') {
+    if (options.length && (options.length !== 2 || options[0] !== '--transaction' || options[1] !== 'none')) {
+      throw new Error('Revert accepts --transaction none for a concurrent index migration')
+    }
+  } else if (
+    !bootstrap &&
+    !checkBundle &&
+    ((command !== 'run' && command !== 'list' && command !== 'verify') || options.length)
+  ) {
+    throw new Error(
+      'Usage: migrate.js check-bundle, <list|run|verify> [all|pre-deploy|post-deploy], or revert all [--transaction none]',
+    )
+  }
+
+  const verify = command === 'verify'
+  const manifest = readManifest()
+  const expected = process.env.BOXLITE_EXPECTED_MIGRATIONS
+  const reviewed =
+    checkBundle || verify || (command === 'run' && expected !== undefined)
+      ? verifyBundleIdentities(manifest, expected)
+      : undefined
+  if (checkBundle) {
+    console.log('Migration bundle verified')
+    return
+  }
+  const includeBaseline = bootstrap || (verify && phase === 'pre-deploy')
+  const entries =
+    phase === 'all'
+      ? Object.values(manifest).flat()
+      : [...(includeBaseline ? manifest.baseline : []), ...manifest[phase]]
+  const migrations = readMigrations(entries)
+  if (command === 'list') {
+    console.log(JSON.stringify(migrations.map((migration) => migration.name).sort()))
+    return
+  }
+
+  const source = new MigrationDataSource({
+    ...baseDataSourceOptions,
+    entities: [],
+    migrations,
+    logging: !verify,
+    ...(verify ? { extra: { options: '-c default_transaction_read_only=on' } } : {}),
+  })
+  await source.initialize()
+  try {
+    if (verify && reviewed) {
+      const recorded = verifyJournal(await source.readMigrationJournal(), reviewed)
+      if (migrations.some((migration) => !recorded.has(migration.name))) {
+        throw new Error(`Pending database migrations for ${phase}`)
+      }
+      console.log(JSON.stringify({ phase, verified: migrations.length }))
+    } else if (command === 'run') {
+      await source.runMigrations(
+        reviewed
+          ? {
+              guard: async (_runner, journal) => {
+                verifyJournal(journal, reviewed)
+              },
+            }
+          : undefined,
+      )
+    } else if (command === 'revert')
+      await source.undoLastMigration({ transaction: options[1] === 'none' ? 'none' : 'all' })
+  } finally {
+    await source.destroy()
+  }
+}

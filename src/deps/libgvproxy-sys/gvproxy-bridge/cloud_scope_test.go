@@ -2,15 +2,102 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 )
+
+func TestCloudTCPRelayStopsBeforeWritingWhenRunnerScopeChanges(t *testing.T) {
+	scope := &cloudScope{Runner: "127.0.0.1/32"}
+	host, destination := net.Pipe()
+	defer destination.Close()
+	guard := platformGuard{cloud: true, scope: scope}
+	dialer := egressDialer{
+		guard: guard,
+		connect: func(context.Context, egressTarget) (net.Conn, error) {
+			return host, nil
+		},
+	}
+	ip := netip.MustParseAddr("192.0.2.50")
+	outbound, err := dialer.dialTarget(t.Context(), "tcp", egressTarget{PolicyIP: ip, ConnectionIP: ip, Port: 443})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outbound.Close()
+	guest, client := net.Pipe()
+	defer client.Close()
+	scope.Runner = "198.51.100.0/24"
+	go relayTCP(guest, outbound)
+	_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = destination.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _ = client.Write([]byte("application data"))
+	buffer := make([]byte, 64)
+	n, err := destination.Read(buffer)
+	if n != 0 || err == nil {
+		t.Fatalf("relay passed %d bytes after losing its Runner scope: %v", n, err)
+	}
+	if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+		t.Fatal("relay did not close the upstream socket")
+	}
+	if _, err := client.Read(buffer); err == nil {
+		t.Fatal("relay did not close the guest socket")
+	} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+		t.Fatal("relay left the guest blocked")
+	}
+}
+
+func TestStalledCloudScopeCheckClosesBothSockets(t *testing.T) {
+	host, upstream := net.Pipe()
+	guest, client := net.Pipe()
+	defer upstream.Close()
+	defer client.Close()
+	sockets := []net.Conn{upstream, client}
+	for _, socket := range sockets {
+		if err := socket.SetReadDeadline(time.Now().Add(3 * cloudScopeTimeout)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release := make(chan struct{})
+	started := make(chan struct{})
+	conn := &cloudScopedConn{
+		Conn: host,
+		peer: guest,
+		verify: func(context.Context) error {
+			close(started)
+			<-release
+			return nil
+		},
+	}
+	finished := make(chan error, 1)
+	go func() {
+		_, err := conn.Write([]byte("application data"))
+		finished <- err
+	}()
+	defer func() {
+		close(release)
+		if err := <-finished; err != context.DeadlineExceeded {
+			t.Errorf("stalled scope check returned %v", err)
+		}
+	}()
+	<-started
+	for _, socket := range sockets {
+		n, err := socket.Read(make([]byte, 1))
+		if n != 0 || err == nil {
+			t.Fatalf("stalled scope check left an open relay or wrote bytes: %d, %v", n, err)
+		}
+		if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+			t.Fatal("scope timeout did not close the relay")
+		}
+	}
+}
 
 func TestManagedCloudScopeAtStartup(t *testing.T) {
 	for _, format := range []string{"legacy", "complete"} {

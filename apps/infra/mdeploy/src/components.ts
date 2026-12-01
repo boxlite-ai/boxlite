@@ -45,6 +45,7 @@ export type DeployedResource = {
 const API = 'gcp:cloudrunv2/service:Service'
 const POLICY = 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment'
 const INSTANCE = 'gcp:compute/instance:Instance'
+const COMMAND = 'command:local:Command'
 const labelsKey = (labels: Record<string, string> = {}) => JSON.stringify(Object.entries(labels).sort())
 
 /** Require an existing workload; permission patterns also cover grants first declared by this update. */
@@ -114,8 +115,18 @@ export const componentTargets = ({
           throw fullDeployment()
         return policy.urn
       })
-      // A release-to-build transition needs this grant even when it was absent from the old state.
-      return [...targets, `${prefix}gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead*`]
+      const rolloutCommands = targets.flatMap((policy) => {
+        const name = policy.split('::').at(-1)
+        return [`${name}OutboundRolloutId`, `${name}FenceOutbound`]
+      })
+      const qualificationCommands = fleet.map(({ resourceName }) => `${resourceName}QualifyOutbound`)
+      return [
+        ...targets,
+        ...[...rolloutCommands, ...qualificationCommands, 'PauseStoppedRunnerScheduling', 'VerifyCompleteOutboundReady'].map(
+          (name) => `${prefix}${COMMAND}::${name}*`,
+        ),
+        `${prefix}gcp:storage/bucketIAMMember:BucketIAMMember::RunnerArtifactsRead*`,
+      ]
     }
     default: {
       const unsupported: never = components

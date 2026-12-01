@@ -76,6 +76,50 @@ impl EmbeddedRuntime {
         &self.dir
     }
 
+    /// Identify the selected shim by comparing its bytes with the embedded package.
+    pub(crate) fn hosted_shim_digest() -> BoxliteResult<String> {
+        use sha2::{Digest, Sha256};
+
+        let name = "boxlite-shim";
+        let (_, _, packaged) = MANIFEST
+            .iter()
+            .find(|(entry, _, _)| *entry == name)
+            .ok_or_else(|| BoxliteError::Unsupported("missing embedded hosted shim".into()))?;
+        let path = crate::util::find_binary(name)?;
+        let shim = std::fs::File::open(&path)
+            .map_err(|err| BoxliteError::Storage(format!("open selected hosted shim: {err}")))?;
+        let metadata = shim
+            .metadata()
+            .map_err(|err| BoxliteError::Storage(format!("inspect selected hosted shim: {err}")))?;
+        if !metadata.is_file() || metadata.len() != packaged.len() as u64 {
+            return Err(BoxliteError::Unsupported(
+                "selected hosted shim differs from the packaged artifact".into(),
+            ));
+        }
+        use std::io::Read as _;
+        let mut shim = shim.take(metadata.len() + 1);
+        let mut digest = Sha256::new();
+        let mut size = 0;
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let read = shim.read(&mut buffer).map_err(|err| {
+                BoxliteError::Storage(format!("read selected hosted shim: {err}"))
+            })?;
+            if read == 0 {
+                break;
+            }
+            size += read;
+            digest.update(&buffer[..read]);
+        }
+        let actual = digest.finalize();
+        if size != packaged.len() || actual != Sha256::digest(packaged) {
+            return Err(BoxliteError::Unsupported(
+                "selected hosted shim differs from the packaged artifact".into(),
+            ));
+        }
+        Ok(hex::encode(actual))
+    }
+
     // ── Initialization ──────────────────────────────────────────────
 
     fn init() -> Option<Self> {

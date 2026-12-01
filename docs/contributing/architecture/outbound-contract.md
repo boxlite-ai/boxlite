@@ -881,7 +881,7 @@ Complete creation bypasses the warm pool and asks the selected Runner to prepare
 Cloud verifies the placed Runner on the primary before sending the preparation request.
 Reservation requires the same Runner lease, endpoint, and credential used for preparation.
 
-The primary admission row starts closed. Reservation takes a shared lock on that row and checks admission again before inserting the Box and its attempt.
+Reservation locks the selected Runner and its enrollment before inserting the Box and its attempt.
 A definitive preparation refusal returns HTTP 501 before a Box row is inserted.
 
 ```mermaid
@@ -889,7 +889,7 @@ sequenceDiagram
     participant C as Cloud API
     participant P as PostgreSQL primary
     participant R as Runner
-    C->>P: Verify open admission and enrolled Runner
+    C->>P: Lock and verify the selected Runner lease
     C->>R: Prepare policy under the verified binding
     R-->>C: Canonical policy receipt
     alt V0
@@ -946,12 +946,42 @@ Only the matching reservation can commit the installed snapshot or close with no
 The recovery scan uses the partial index `idx_box_pending_complete_v2_create` on Boxes with outstanding V2 reservations.
 
 With loopback PostgreSQL, run `make test:apps:api TEST_FILES=complete-create-job.integration` to verify queue isolation, credentials, claim expiry and receipt recovery.
-Admission starts closed and requires a compatible serving cohort before protected creates can be enabled.
+Each eligible Runner can take protected creates as soon as its own lease qualifies.
 
 #### Checkpoints and drain migration
 
-Cloud refuses checkpoint capture for a protected Box under its source-row lock, including when both rule lists are empty.
-Drain migration selects legacy Boxes, and its exporter and importer recheck protection under the Box lock before enqueuing work.
+Capture locks the stopped source and binds its committed policy to the disk.
+Restore creates a new Box in the checkpoint region after qualifying a Runner.
+The [coordination schema](platform/schema.md#protected-checkpoint-coordination) records the lease and cleanup hold.
+
+```mermaid
+sequenceDiagram
+    participant A as Cloud API
+    participant R as Enrolled Runner
+    participant N as Runtime
+    participant S as Archive storage
+    A->>A: Reserve stopped source and policy
+    R->>A: Claim and authorize export under artifact lock
+    R->>N: Verify source policy and export v9 archive
+    R-->>A: Report committed archive identity
+    R->>A: Claim and authorize upload
+    R->>S: Upload archive
+    R-->>A: Confirm upload for ready checkpoint
+    A->>R: Prepare target revision and required forwarding
+    A->>A: Reserve the qualified target
+    R->>A: Claim and authorize restore under target lock
+    R->>S: Download the recorded archive
+    R->>N: Import and verify persisted target policy
+    R-->>A: Confirm stopped target and exact revision
+    A->>A: Commit policy and release target to startup
+    opt Failure or lease expiry
+        A->>A: Mark job terminal and retain cleanup hold
+        R->>R: Fence writers under the same lock and dispose of output
+        R-->>A: Acknowledge cleanup
+    end
+```
+
+Drain migration checks legacy policy under the source lock and validates the legacy archive before acknowledging an existing target.
 
 #### Hosted replacement and rebuild
 
@@ -1007,20 +1037,28 @@ sequenceDiagram
     participant P as Primary Runner enrollment
     participant A as API
     participant R as Runner
-    D->>D: Retire incompatible API processes
     A->>P: Run startup migrations
-    D->>R: Verify ready Runners and current artifacts
-    D->>P: Commit the first cohort leases together
-    D->>A: Open external ingress
+    D->>A: Use the normal API rollout
+    D->>A: Fence affected Runner slots before the GCP assignment write
+    D->>A: Record each slot's compliant assignment revision
+    R->>A: Report verified local artifacts and readiness
+    A->>R: Verify the running executable and embedded shim
+    A->>P: Record this Runner's lease
     A->>P: Lock and verify the selected Runner and lease
     A->>R: Submit work under that lease
 ```
 
 Hosted placement selects ready Runners with a current, verified enrollment. The API locks the Runner and enrollment before the Box or job and checks for lease changes at reservation. Owned work can still settle while its Runner is draining.
 
-The GCP deployment must start the compatible API on its private route to run migrations and register the configured Runners. It must commit the first cohort's leases together before opening external ingress. A request on the private route still needs an eligible lease to reserve a complete operation.
+One Runner can accept work while other slots are still qualifying. With zero eligible Runners, a complete operation returns temporary unavailability. Private and public API routes apply the same placement rule.
 
 The release workflow must use the existing API login and deployment identity. Runner startup and compatible upgrades must use the same verified binary and lease, including after reboot. Release acceptance covers initial registration of extra Runners and rollback to the last verified compatible artifact.
+
+GCP Apply and `runner:update` fence all affected slots in the batch before changing its OS Config assignment. The fence excludes other assignment writers until the deployer records a compliant report for that instance and revision. The deployer waits for owned work and cleanup before writing the assignment.
+
+The API stores the expected installation on the Runner row. A current health report can complete qualification after CI has recorded the assignment result, including when the Runner becomes healthy later. The API measures the running executable and embedded shim over the private Runner endpoint and clears only the matching fence.
+
+The deploy engine records the rollout ID before it fences any Runner, so retrying the same Apply can continue draining and verifying the assignment. After an interrupted `runner:update` process exits, repeat the same command with its logged `--resume-fence` value. A resumed update reads the current assignment for a settled batch and leaves its revision in place.
 
 API startup and the migration CLI use the same exclusive PostgreSQL session advisory lock.
 Apply and revert check for superseded admission schema and journal entries before DDL when their migration set includes `1795096806000`.

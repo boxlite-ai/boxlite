@@ -37,7 +37,7 @@ func newUDPFlowPool(ctx context.Context) *udpFlowPool {
 // admit registers synchronously so a later datagram joins the same endpoint.
 // The slot covers setup and both relay directions until cleanup completes.
 func (p *udpFlowPool) admit(s *stack.Stack, id stack.TransportEndpointID, pkt *stack.PacketBuffer,
-	target egressTarget, dial dialFunc) bool {
+	target egressTarget, dial connectFunc) bool {
 	if p.ctx.Err() != nil {
 		return false
 	}
@@ -63,7 +63,7 @@ func (p *udpFlowPool) admit(s *stack.Stack, id stack.TransportEndpointID, pkt *s
 	return true
 }
 
-func (p *udpFlowPool) relay(guest net.Conn, target egressTarget, dial dialFunc, deadline time.Time) {
+func (p *udpFlowPool) relay(guest net.Conn, target egressTarget, dial connectFunc, deadline time.Time) {
 	defer func() { <-p.slots }()
 	closeGuest := sync.OnceFunc(func() { guest.Close() })
 	defer closeGuest()
@@ -81,7 +81,7 @@ func (p *udpFlowPool) relay(guest net.Conn, target egressTarget, dial dialFunc, 
 	if err != nil || setup.Err() != nil || !time.Now().Before(deadline) {
 		return
 	}
-	host, err := dial(setup, socketFamily("udp", target.ConnectionIP), target.address())
+	host, err := dial(setup, target)
 	expired := setup.Err() != nil || !time.Now().Before(deadline)
 	cancel()
 	if host == nil {
@@ -92,6 +92,7 @@ func (p *udpFlowPool) relay(guest net.Conn, target egressTarget, dial dialFunc, 
 	if err != nil || expired {
 		return
 	}
+	bindCloudPeer(host, guest)
 	stopHost := context.AfterFunc(p.ctx, closeHost)
 	defer stopHost()
 	flow, stopFlow := context.WithCancel(p.ctx)
@@ -110,7 +111,7 @@ func (p *udpFlowPool) relay(guest net.Conn, target egressTarget, dial dialFunc, 
 	go func() {
 		defer close(done)
 		copyUDPDatagrams(host, make([]byte, forwarder.UDPBufSize), func(datagram []byte) bool {
-			return relay.refreshDeadline() && p.queueReply(flow, guest, datagram, closeFlow)
+			return relay.refreshDeadline() && p.queueReply(flow, guest, host, datagram, closeFlow)
 		})
 		closeFlow()
 	}()
@@ -122,13 +123,14 @@ func (p *udpFlowPool) relay(guest net.Conn, target egressTarget, dial dialFunc, 
 type udpGuestReply struct {
 	flow      context.Context
 	guest     net.Conn
+	host      net.Conn
 	datagram  []byte
 	closeFlow func()
 }
 
 // gVisor writes synchronously through the Box link, which can be blocked by
 // guest backpressure. One Box-owned writer keeps that wait out of the flow.
-func (p *udpFlowPool) queueReply(flow context.Context, guest net.Conn, datagram []byte, closeFlow func()) bool {
+func (p *udpFlowPool) queueReply(flow context.Context, guest, host net.Conn, datagram []byte, closeFlow func()) bool {
 	p.replyMu.Lock()
 	defer p.replyMu.Unlock()
 	if p.ctx.Err() != nil || flow.Err() != nil {
@@ -138,7 +140,7 @@ func (p *udpFlowPool) queueReply(flow context.Context, guest net.Conn, datagram 
 	if len(p.replies) == cap(p.replies) {
 		return true // UDP drops during guest-link congestion.
 	}
-	p.replies <- udpGuestReply{flow: flow, guest: guest, datagram: append([]byte(nil), datagram...), closeFlow: closeFlow}
+	p.replies <- udpGuestReply{flow: flow, guest: guest, host: host, datagram: append([]byte(nil), datagram...), closeFlow: closeFlow}
 	return true
 }
 
@@ -150,6 +152,10 @@ func (p *udpFlowPool) writeGuestReplies() {
 			return
 		case reply := <-p.replies:
 			if reply.flow.Err() != nil {
+				continue
+			}
+			if host, ok := reply.host.(*cloudScopedConn); ok && host.check(reply.flow) != nil {
+				reply.closeFlow()
 				continue
 			}
 			n, err := reply.guest.Write(reply.datagram)

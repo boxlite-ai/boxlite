@@ -32,6 +32,25 @@ uses a private SQLite store for the same controller records. The Go services —
 imports an ORM, `database/sql`, or an embedded store. Runner state reaches the
 control plane through `runner` telemetry columns, `job` results and CPU incident reports.
 
+## Protected checkpoint coordination
+
+The [protected checkpoint migration](../../../../apps/api/src/migrations/pre-deploy/1795096807000-add-protected-checkpoint-control-migration.ts)
+binds managed archives to the committed outbound policy and the Runner that owns the disk work.
+
+| Stored field | Meaning |
+| --- | --- |
+| `checkpoint.captureOutbound` | Exact source snapshot for capture and restore. `NULL` identifies legacy checkpoints. |
+| `job.checkpointCleanupRequired` | Keeps a finished protected job and its captured ownership available until work is disposed of. |
+| Protected checkpoint job indexes | Cover unfinished jobs and outstanding cleanup for Runner polling and reconciliation. |
+| `checkpoint_operation.protectedDisposalConfirmed` | Lets a failed unpublished target complete deletion after bound disposal, including when its Runner has retired. |
+| `complete_outbound_runner_enrollment.protected_checkpoint_identity` | Immutable writer instance and work-disk identities associated with the enrolled lease. |
+| `complete_outbound_runner_enrollment.protected_checkpoint_retirement` | Verified provider evidence for retired writer resources. |
+
+The API authorizes protected job transitions within the transaction that
+checks Runner, lease and job ownership. Active writers and cleanup holds
+protect the original lease. Protected archives and outstanding work block
+rollback of checkpoint coordination.
+
 ## Experimental CI authorization state
 
 The SQL-owned tables below are created by
@@ -594,6 +613,8 @@ a derived availability score.
 | `availabilityScore`            | `integer`           |                                                                                                                   |
 | `unschedulable`                | `boolean`           | default `false`                                                                                                   |
 | `draining`                     | `boolean`           | default `false`                                                                                                   |
+| `completeOutboundFence`        | `uuid`              | active installation fence for complete outbound placement                                                       |
+| `completeOutboundInstallation` | `jsonb`             | settled assignment for the current installation, bound to the Runner credential                                 |
 | `appVersion`                   | `character varying` | default `v0.0.0-dev`                                                                                              |
 | `apiVersion`                   | `character varying` | default `0`                                                                                                       |
 | `serviceHealth`                | `jsonb`             | nullable                                                                                                          |
@@ -614,10 +635,14 @@ Each row represents one verified Runner lease.
 | `lease_id` | `uuid` | Required and unique |
 | `token_sha256` | `varchar(64)` | Required, 64 lowercase hexadecimal characters |
 | `runner_key_sha256` | `varchar(64)` | Required, 64 lowercase hexadecimal characters |
-| `verified_floor` | `text` | Required, verified release identity |
+| `verified_floor` | `text` | Verified Runner executable and Runtime shim digests |
 | `expires_at` | `timestamptz` | Required, lease expiry |
 
 New reservations and first claims require a ready Runner with a current lease.
+An installation fence blocks reservation and first claim on its Runner. The
+rollout writer records the settled assignment under the same fence. A later
+matching heartbeat can obtain a lease after the API measures the installation.
+Stale assignment evidence cannot clear a newer fence.
 During drain, V2 jobs follow the sequence for their delivery state.
 
 ```text

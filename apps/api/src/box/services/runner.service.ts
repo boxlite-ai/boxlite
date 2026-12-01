@@ -18,6 +18,18 @@ import {
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { And, DataSource, FindOptionsWhere, In, MoreThanOrEqual, Not, Raw, Repository, UpdateResult } from 'typeorm'
+import { requireProtectedCheckpointOwner } from '../stores/protected-checkpoint.store'
+import {
+  fenceRunnerInstallation,
+  measureRunnerInstallation,
+  observeRunnerReadiness,
+  pendingRunnerInstallation,
+  readRunnerReadiness,
+  recordRunnerInstallation,
+  recordSettledRunnerAssignment,
+  runnerInstallationStatus,
+} from '../stores/runner-readiness.store'
+import type { RunnerContext } from '../../common/interfaces/runner-context.interface'
 import { Box } from '../entities/box.entity'
 import { Runner } from '../entities/runner.entity'
 import { CreateRunnerInternalDto } from '../dto/create-runner-internal.dto'
@@ -279,6 +291,59 @@ export class RunnerService {
     return runner.region
   }
 
+  async getProtectedCheckpointOwner(id: string) {
+    return requireProtectedCheckpointOwner(this.dataSource.manager, id)
+  }
+
+  async recordOutboundInstallation(runnerId: string, evidence: unknown): Promise<void> {
+    await this.dataSource.transaction((manager) => recordSettledRunnerAssignment(manager, runnerId, evidence))
+  }
+
+  async fenceOutboundInstallation(runnerIds: string[], fence: string): Promise<{ settled: boolean }> {
+    return this.dataSource.transaction(async (manager) => {
+      const results = []
+      for (const id of [...new Set(runnerIds)].sort()) {
+        results.push(await fenceRunnerInstallation(manager, id, fence))
+      }
+      // A per-Runner result can be recorded only after the batch's assignment write has finished.
+      return { settled: results.includes('settled') }
+    })
+  }
+
+  async outboundInstallationStatus(runnerId: string) {
+    return this.dataSource.transaction((manager) => runnerInstallationStatus(manager, runnerId))
+  }
+
+  async observeOutboundReadiness(runner: RunnerContext, evidence: unknown): Promise<void> {
+    const reported = readRunnerReadiness(evidence)
+    if (reported && (await this.verifyPendingOutboundInstallation(runner, reported))) return
+    await this.dataSource.transaction((manager) => observeRunnerReadiness(manager, runner, reported))
+  }
+
+  private async verifyPendingOutboundInstallation(
+    auth: RunnerContext,
+    reported: NonNullable<ReturnType<typeof readRunnerReadiness>>,
+  ): Promise<boolean> {
+    const runner = await this.runnerRepository.findOneBy({ id: auth.runnerId })
+    if (!runner || runner.apiKey !== auth.runner.apiKey) return false
+    const installation = pendingRunnerInstallation(runner)
+    if (!installation || reported.version !== installation.version) return false
+    try {
+      const measured = await measureRunnerInstallation(runner, installation)
+      if (
+        reported.runner_sha256 !== measured.runner_sha256 ||
+        reported.runtime_sha256 !== measured.runtime_sha256 ||
+        reported.token_sha256 !== measured.token_sha256
+      )
+        return false
+      await this.dataSource.transaction((manager) => recordRunnerInstallation(manager, runner.id, measured, runner))
+      return true
+    } catch (error) {
+      if (!(error instanceof ConflictException)) throw error
+      return false
+    }
+  }
+
   async findAvailableRunners(params: GetRunnerParams): Promise<Runner[]> {
     const runnerFilter: FindOptionsWhere<Runner> = {
       state: RunnerState.READY,
@@ -294,18 +359,23 @@ export class RunnerService {
       : undefined
 
     const allowedIds = excludedRunnerIds?.length ? Not(In(excludedRunnerIds)) : undefined
-    if (params.requiresCompleteOutbound) {
+    if (params.requiresCompleteOutbound || params.protectedCheckpoint) {
       const enrolled = Raw<string>(
         (id) => `${id} IN (
           SELECT e.runner_id FROM complete_outbound_runner_enrollment e
           JOIN "runner" r ON r.id = e.runner_id
           WHERE r."apiVersion" IN ('0', '2') AND e.expires_at > clock_timestamp()
+            AND r."completeOutboundFence" IS NULL
             AND e.runner_key_sha256 = encode(sha256(convert_to(r."apiKey", 'UTF8')), 'hex')
+            ${params.protectedCheckpoint ? 'AND e.protected_checkpoint_identity IS NOT NULL AND e.protected_checkpoint_retirement IS NULL' : ''}
         )`,
       )
       runnerFilter.id = allowedIds ? And(allowedIds, enrolled) : enrolled
     } else if (allowedIds) {
       runnerFilter.id = allowedIds
+    }
+    if (params.protectedCheckpoint) {
+      runnerFilter.apiVersion = '2'
     }
 
     if (params.regions?.length) {
@@ -324,7 +394,8 @@ export class RunnerService {
       where: runnerFilter,
     })
 
-    return runners.sort((a, b) => b.availabilityScore - a.availabilityScore).slice(0, 10)
+    runners.sort((a, b) => b.availabilityScore - a.availabilityScore)
+    return params.protectedCheckpoint ? runners : runners.slice(0, 10)
   }
 
   /**
@@ -631,6 +702,12 @@ export class RunnerService {
                       nestedVirtualizationEnabled: runnerInfo?.nestedVirtualizationEnabled,
                     },
                   )
+                  if (runnerInfo?.completeOutboundReadiness !== undefined && !abortController.signal.aborted) {
+                    await this.observeOutboundReadiness(
+                      { role: 'runner', runnerId: runner.id, runner },
+                      runnerInfo.completeOutboundReadiness,
+                    )
+                  }
                 })(),
                 new Promise((_, reject) => {
                   timeoutId = setTimeout(() => {
@@ -1063,6 +1140,7 @@ export class GetRunnerParams {
   excludedRunnerIds?: string[]
   availabilityScoreThreshold?: number
   requiresPrivileged?: boolean
+  protectedCheckpoint?: boolean
   requiresCompleteOutbound?: boolean
 }
 

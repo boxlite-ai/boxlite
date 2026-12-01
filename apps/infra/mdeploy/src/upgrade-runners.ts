@@ -299,7 +299,7 @@ export const upgradeFleetOverPolicy = ({
   sleep: (seconds: number) => void
   log: (line: string) => void
   writeFile: (contents: string) => string
-}): number => {
+}): string => {
   const swapBinary = {
     id: 'swap-binary',
     exec: {
@@ -380,7 +380,7 @@ export const upgradeFleetOverPolicy = ({
     }
     if (remaining.size === 0) {
       log(`==> every host reports ${identity}`)
-      return 0
+      return revision
     }
     sleep(30)
   }

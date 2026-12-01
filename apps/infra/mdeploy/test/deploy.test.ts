@@ -154,7 +154,13 @@ test('a refresh reaches the engine as a refresh, not as the preview it resembles
  * anything. A guard that can refuse every GCP apply is worth exercising through
  * the function that calls it rather than only beside it.
  */
-const applying = ({ held, intent = 'deploy' as const }: { held: { name: string; domain: string }[]; intent?: 'deploy' | 'diff' }) => {
+const applying = ({
+  held,
+  intent = 'deploy' as const,
+}: {
+  held: { name: string; domain: string }[]
+  intent?: 'deploy' | 'diff'
+}) => {
   const started: string[] = []
   return {
     started,
@@ -174,7 +180,11 @@ const applying = ({ held, intent = 'deploy' as const }: { held: { name: string; 
         lookupAuthorizations: () => ({ ok: true, held }),
         createStackWith: (async () => {
           started.push('engine')
-          return { setAllConfig: async () => {}, up: async () => ({}) } as any
+          return {
+            exportStack: async () => ({ deployment: {} }),
+            setAllConfig: async () => {},
+            up: async () => ({}),
+          } as any
         }) as any,
       }),
   }
@@ -195,6 +205,121 @@ test('a preview is not refused, because it creates nothing to be refused about',
   })
   await run().catch(() => {})
   assert.deepEqual(started, ['engine'], 'a preview must still reach the engine')
+})
+
+for (const example of [
+  { name: 'running omitted slots', stopped: [], expected: 1, message: /RUNNERS.*Runner-runner-3.*Runner-runner-4/ },
+  { name: 'stopped omitted slots', stopped: ['-3', '-4'], expected: 0, message: /RUNNERS retains stopped.*Runner-runner-3.*Runner-runner-4/ },
+  { name: 'stopped canary', stopped: ['', '-3', '-4'], expected: 1, message: /Start the primary GCP Runner/ },
+]) {
+  test(`GCP apply handles ${example.name}`, async () => {
+    const changes: string[] = []
+    const lines: string[] = []
+    const result = await pulumiDeploy({
+      config,
+      scope: scope({ home: 'gcp', project: 'boxlite-dev-project' }),
+      identity: identity('gcp') as any,
+      state: { bucket: 'boxlite-state' },
+      stageEnvironment: { PULUMI_CONFIG_PASSPHRASE: 'passphrase', RUNNERS: '2' },
+      log: (line) => lines.push(line),
+      runReportCommand: () => ({
+        ok: true,
+        status: 0,
+        stderr: '',
+        stdout: JSON.stringify(
+          ['', '-2', '-3', '-4'].map((suffix) => ({
+            name: `boxlite-dev-runner${suffix}`,
+            status: example.stopped.includes(suffix) ? 'TERMINATED' : 'RUNNING',
+          })),
+        ),
+      }),
+      createStackWith: async () => ({
+        exportStack: async () => ({
+          deployment: {
+            resources: ['Runner', 'Runner-runner-2', 'Runner-runner-3', 'Runner-runner-4'].map((name) => ({
+              type: 'gcp:compute/instance:Instance',
+              urn: `urn:pulumi:dev::boxlite::gcp:compute/instance:Instance::${name}`,
+            })),
+          },
+        }),
+        setAllConfig: async () => {
+          changes.push('config')
+        },
+        up: async () => {
+          changes.push('apply')
+        },
+        preview: async () => {},
+        destroy: async () => {},
+        refresh: async () => {},
+      }),
+    })
+
+    assert.equal(result, example.expected)
+    assert.deepEqual(changes, example.expected === 0 ? ['config', 'apply'] : [])
+    assert.match(lines.join('\n'), example.message)
+  })
+}
+
+test('an Apply retry reads the current revision reports before replaying a Runner rollout', async (t) => {
+  const previousRun = process.env.GITHUB_RUN_ID
+  const previousAttempt = process.env.GITHUB_RUN_ATTEMPT
+  process.env.GITHUB_RUN_ID = '27'
+  process.env.GITHUB_RUN_ATTEMPT = '2'
+  t.after(() => {
+    if (previousRun === undefined) delete process.env.GITHUB_RUN_ID
+    else process.env.GITHUB_RUN_ID = previousRun
+    if (previousAttempt === undefined) delete process.env.GITHUB_RUN_ATTEMPT
+    else process.env.GITHUB_RUN_ATTEMPT = previousAttempt
+  })
+  const calls: string[] = []
+  const deps = {
+    runReportCommand: (_file: string, args: string[]) => {
+      const instance = args.find((arg) => arg.startsWith('--instance='))
+      calls.push(instance ?? '')
+      return {
+        ok: true,
+        status: 0,
+        stdout: JSON.stringify({
+          osPolicyAssignment: `projects/p/locations/z/osPolicyAssignments/${args[4]}@current`,
+          osPolicyCompliances: ['runner-binary', 'runner-nfs-client'].map((osPolicyId) => ({
+            osPolicyId,
+            complianceState: instance?.endsWith('-2') ? 'NON_COMPLIANT' : 'COMPLIANT',
+          })),
+        }),
+        stderr: '',
+      }
+    },
+  }
+  const result = await pulumiDeploy({
+    ...deps,
+    config,
+    scope: scope({ home: 'gcp', project: 'boxlite-dev-project', zone: 'us-east5-a' }),
+    identity: identity('gcp') as any,
+    state: { bucket: 'boxlite-state' },
+    stageEnvironment: { PULUMI_CONFIG_PASSPHRASE: 'passphrase', RUNNERS: '2' },
+    log: () => {},
+    createStackWith: async () => ({
+      exportStack: async () => ({
+        deployment: {
+          resources: ['RunnerBinary', 'RunnerBinaryFleet'].map((name) => ({
+            type: 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment',
+            urn: `urn:pulumi:dev::boxlite::gcp:osconfig/osPolicyAssignment:OsPolicyAssignment::${name}`,
+            outputs: { revisionId: 'current' },
+          })),
+        },
+      }),
+      setAllConfig: async () => {},
+      up: async () => {
+        calls.push('apply')
+      },
+      preview: async () => {},
+      destroy: async () => {},
+      refresh: async () => {},
+    }),
+  })
+
+  assert.equal(result, 0)
+  assert.deepEqual(calls, ['--instance=boxlite-dev-runner', '--instance=boxlite-dev-runner-2', 'apply'])
 })
 
 /*
@@ -225,6 +350,7 @@ test("the engine's progress spinner does not reach the log", async () => {
     log: (line: string) => lines.push(line),
     lookupAuthorizations: (() => ({ ok: true, held: [] })) as any,
     createStackWith: (async () => ({
+      exportStack: async () => ({ deployment: {} }),
       setAllConfig: async () => {},
       preview: async (options: any) => {
         emit = options.onOutput

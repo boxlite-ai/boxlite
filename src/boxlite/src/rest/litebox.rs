@@ -612,6 +612,7 @@ impl BoxBackend for RestBox {
         &self,
         options: CloneOptions,
         name: Option<String>,
+        _policy: crate::runtime::backend::CopyPolicy<'_>,
     ) -> BoxliteResult<crate::LiteBox> {
         self.client.require_clone_enabled().await?;
 
@@ -641,7 +642,13 @@ impl BoxBackend for RestBox {
         let mut results = Vec::with_capacity(count);
         for i in 0..count {
             let name = names.get(i).cloned();
-            let litebox = self.clone_box(options.clone(), name).await?;
+            let litebox = self
+                .clone_box(
+                    options.clone(),
+                    name,
+                    crate::runtime::backend::CopyPolicy::LegacyOnly,
+                )
+                .await?;
             results.push(litebox);
         }
         Ok(results)
@@ -651,10 +658,16 @@ impl BoxBackend for RestBox {
         &self,
         options: ExportOptions,
         dest: &Path,
+        policy: crate::runtime::backend::CopyPolicy<'_>,
     ) -> BoxliteResult<crate::runtime::options::BoxArchive> {
         if options.include_memory {
             return Err(BoxliteError::Unsupported(
                 "full memory checkpoint export is not supported over REST export".into(),
+            ));
+        }
+        if matches!(policy, crate::runtime::backend::CopyPolicy::Managed(_)) {
+            return Err(BoxliteError::Unsupported(
+                "managed checkpoint export requires a local Runtime".into(),
             ));
         }
         self.client.require_export_enabled().await?;
@@ -1874,7 +1887,11 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let remote = rest_box_for(listener.local_addr().unwrap().port(), "checkpoint-box");
         let error = remote
-            .export_box(ExportOptions::full(), Path::new("unused.boxlite"))
+            .export_box(
+                ExportOptions::full(),
+                Path::new("unused.boxlite"),
+                crate::runtime::backend::CopyPolicy::Local,
+            )
             .now_or_never()
             .expect("full checkpoint rejection must not wait for HTTP")
             .unwrap_err();

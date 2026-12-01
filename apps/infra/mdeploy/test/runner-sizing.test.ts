@@ -13,7 +13,16 @@ const captureResources = (t: TestContext) => {
     [key: string]: any
     constructor(name: string, args: any, options: any = {}) {
       resources.set(name, { args, options })
-      Object.assign(this, args, { id: output(name), name: output(name), arn: output(`${name}-arn`) })
+      Object.assign(this, args, {
+        id: output(name),
+        name: output(name),
+        arn: output(`${name}-arn`),
+        networkInterfaces: output([{ networkIp: '10.0.0.10' }]),
+        instanceId: output('1001'),
+        diskId: output('2001'),
+        revisionId: output('revision-1'),
+        stdout: output('e554bb10-9af5-4dd6-b7f0-c811a7f01d9b'),
+      })
     }
   }
   const constructors = new Proxy(
