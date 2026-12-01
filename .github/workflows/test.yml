@@ -284,6 +284,7 @@ jobs:
               - 'make/coverage.mk'
               - 'make/dev.mk'
               - 'apps/api/**/!(*.md)'
+              - 'apps/secret-server/**/!(*.md|*_test.go)'
               - 'apps/libs/ci-listener/**/!(*.md)'
               - 'apps/github-ci-runner/**/!(*.md)'
               - 'openapi/box.openapi.yaml'
@@ -983,8 +984,17 @@ jobs:
           cache-dependency-path: "apps/yarn.lock"
       - name: Install app dependencies
         run: "yarn install --immutable"
-      - name: Install isolated Redis test dependency
-        run: sudo apt-get update && sudo apt-get install -y redis-server
+      - name: Install Redis server and PostgreSQL client for integration tests
+        run: sudo apt-get update && sudo apt-get install -y redis-server postgresql-client
+      - uses: ./.github/actions/setup-go
+      - name: Verify organization secret listing through the public API
+        working-directory: .
+        env:
+          PGPASSWORD: postgres
+          SECRET_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/secret_list_test
+        run: |
+          createdb -h 127.0.0.1 -U postgres secret_list_test
+          make test:apps:secret-server:secret-list-api
       - name: Run API unit tests
         run: "yarn nx run api:test --coverage --skip-nx-cache"
       - name: Run shared and standalone CI Listener tests

@@ -603,7 +603,7 @@ organization's named secrets. Each entry contains `id`, `name`, the stored
 the stored `placeholder`. Listing reads these metadata fields without decrypting
 the credential.
 
-Use `pageSize` (default 100, maximum 1000) and pass the returned
+Use `pageSize` (1–100, default 100) and pass the returned
 `next_page_token` as `pageToken` for the next page.
 
 Use `DELETE /api/v1/secrets/{secret_id}` with `write:secrets` to delete by ID.

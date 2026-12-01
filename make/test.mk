@@ -838,6 +838,10 @@ _require-secret-test-database:
 test\:apps\:secret-server\:integration: _require-secret-test-database
 	@cd apps/secret-server && GOWORK=off go test -race -count=1 $(SECRET_SERVER_INTEGRATION_PACKAGES) -run '$(SECRET_SERVER_INTEGRATION_TESTS)'
 
+PHONY_TARGETS += test\:apps\:secret-server\:secret-list-api
+test\:apps\:secret-server\:secret-list-api: _ensure-apps-deps
+	@bash apps/secret-server/tests/secret-list-api.sh
+
 PHONY_TARGETS += test\:apps\:secret-server\:credential-api
 test\:apps\:secret-server\:credential-api:
 	@NODE_PATH="$${NODE_PATH:-$(PROJECT_ROOT)/apps/node_modules}" node apps/secret-server/tests/credential-api.cjs

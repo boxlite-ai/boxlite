@@ -31,7 +31,7 @@ import { RequiredOrganizationResourcePermissions } from '../organization/decorat
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { OrganizationService } from '../organization/services/organization.service'
-import { AdminPageQuery, adminNextPage } from './dto/admin-page-query.dto'
+import { SecretPageQuery, adminNextPage } from './dto/admin-page-query.dto'
 import { SecretSpecDto } from './dto/create-box.dto'
 
 @Controller('v1/secrets')
@@ -62,7 +62,7 @@ export class BoxliteSecretController {
   @Get()
   @Header('Cache-Control', 'no-store')
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.READ_SECRETS])
-  async list(@AuthContext() auth: OrganizationAuthContext, @Query() page: AdminPageQuery) {
+  async list(@AuthContext() auth: OrganizationAuthContext, @Query() page: SecretPageQuery) {
     const org = this.organizationId(auth)
     const rows = await this.store.listOrganizationSecrets(org, page.after(org, 'secrets'), page.pageSize + 1)
     return {

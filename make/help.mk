@@ -124,6 +124,7 @@ help:
 	@echo "    make test:apps:proxy        - Run proxy unit tests (FILTER=<pattern>)"
 	@echo "    make test:apps:secret-server - Run Secret Server Go tests with the race detector"
 	@echo "    make test:apps:secret-server:credential-api - Test the pinned credential API with Secret Server"
+	@echo "    make test:apps:secret-server:secret-list-api - Test the public secret list against Secret Server and PostgreSQL"
 	@echo "    make test:apps:secret-server:integration - Test Secret Server against PostgreSQL (set SECRET_TEST_DATABASE_URL)"
 	@echo "    make test:apps:mdeploy      - Type-check and test deployment scripts"
 	@echo "    make test:apps:mbuild       - Type-check and test image publication scripts"
