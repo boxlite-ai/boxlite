@@ -963,6 +963,7 @@ const configuration = {
   },
   boxMigration: boxMigrationConfig(),
   boxSync: {
+    organizationActivityAsync: process.env.BOX_ORGANIZATION_ACTIVITY_ASYNC !== 'false',
     // How long a claimed startup job may sit without completing before a
     // runner reporting the box as started is allowed to close it out. This is
     // a backstop for a lost job-completion callback, not a fast path: raise it

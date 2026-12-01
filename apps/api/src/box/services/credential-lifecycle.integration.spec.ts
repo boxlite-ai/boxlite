@@ -15,6 +15,7 @@ import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { BoxRepository } from '../repositories/box.repository'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { Context } from '../../common/context/context'
 ;(process.env.DB_HOST ? describe : describe.skip)('Credential lifecycle transactions', () => {
   let db: DataSource
@@ -96,6 +97,25 @@ import { Context } from '../../common/context/context'
     expect((await db.query('SELECT "desiredState" FROM box'))[0].desiredState).toBe(BoxDesiredState.DESTROYED)
     expect(await credentials.consume(issued.token, binding.runnerId)).toEqual({ active: false })
   })
+  it('keeps credentials when the conditional deletion loses a race', async () => {
+    const issued = await credentials.issue(binding)
+    await db.getRepository(Box).update(box.id, { pending: true })
+
+    await expect(repository.requestDestroy(box)).rejects.toBeInstanceOf(BoxConflictError)
+
+    expect((await repository.findOneBy({ id: box.id }))?.desiredState).toBe(BoxDesiredState.STOPPED)
+    expect(await credentials.consume(issued.token, binding.runnerId)).toMatchObject({ active: true })
+  })
+
+  it('releases the Runner when deleting an archived Box', async () => {
+    box.state = BoxState.ARCHIVED
+    await db.getRepository(Box).save(box)
+
+    await repository.requestDestroy(box)
+
+    expect((await db.query('SELECT "runnerId" FROM box WHERE id = $1', [box.id]))[0].runnerId).toBeNull()
+  })
+
   it('duplicate rejected job should leave exactly one credential', async () => {
     const jobs = new JobService(db.getRepository(Job), { lpush: jest.fn() } as any, {} as any)
     const adapter = new RunnerAdapterV2(repository, db.getRepository(Job), jobs)
