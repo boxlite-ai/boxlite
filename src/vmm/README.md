@@ -1375,9 +1375,10 @@ bytes but still complete the descriptor. Reset clears session state and objects
 after the caller has stopped callbacks; it keeps export roots and ID counters.
 
 The device advertises `Stopped` snapshots. `quiesce` freezes the export table
-and keeps the FUSE session, `save_state` and `restore_state` carry that whole
-session, and the mount controller mirrors each export's phase into the device.
-[Freeze, save and restore](../../../docs/contributing/architecture/vmm/virtio-fs.md#freeze-save-and-restore)
+and keeps the FUSE session; `save_state` and `restore_state` carry that whole
+session. An export registered at runtime stays `Preparing` until the mount
+controller reports its phase, so a save refuses it.
+[Freeze, save and restore](../../docs/contributing/architecture/vmm/virtio-fs.md#freeze-save-and-restore)
 describes the saved state, the refusals and the restore checks.
 
 Unsupported POLL/IOCTL requests return ENOSYS for Linux's standard opt-out;

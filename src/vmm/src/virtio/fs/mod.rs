@@ -81,6 +81,21 @@ pub fn remove_aggregate(tag: &str, filesystem: &AggregateFs) -> bool {
     }
 }
 
+/// Re-registers `tag` with `replacement` when the entry still points at
+/// `previous`, or when nothing is registered, and reports whether it did. A
+/// restore must not take over the registration of another device published
+/// under the same tag in the meantime.
+pub fn replace_aggregate(tag: &str, previous: &AggregateFs, replacement: Arc<AggregateFs>) -> bool {
+    let mut devices = mount_devices().lock().unwrap();
+    match devices.get(tag) {
+        Some(live) if !std::ptr::eq(live.as_ref(), previous) => false,
+        _ => {
+            devices.insert(tag.to_string(), replacement);
+            true
+        }
+    }
+}
+
 /// Adds the configured exports behind a virtio-mmio transport in `slot`,
 /// run by the VM's workers.
 pub(crate) fn add_filesystem(

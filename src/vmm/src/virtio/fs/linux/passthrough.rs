@@ -243,6 +243,11 @@ impl InodeAltKey {
     pub(crate) fn parts(&self) -> (u64, u64, u64) {
         (self.dev, self.ino, self.mnt_id)
     }
+
+    /// The identity a snapshot recorded as `(dev, ino, mnt_id)`.
+    pub(crate) fn from_parts((dev, ino, mnt_id): (u64, u64, u64)) -> Self {
+        Self { ino, dev, mnt_id }
+    }
 }
 
 /// One backend inode as a snapshot lists it.

@@ -23,7 +23,7 @@ use crate::virtio::{DeviceSnapshot, SnapshotError};
 /// `format` of every virtio-fs device state: the virtio device ID.
 pub(crate) const FORMAT: u32 = 26;
 /// The only `version` this build writes and reads.
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 /// Largest payload accepted for decoding.
 pub(crate) const MAX_PAYLOAD_BYTES: usize = 64 << 20;
 /// Largest number of exports accepted in one state.
@@ -32,6 +32,8 @@ pub(crate) const MAX_EXPORTS: usize = 1 << 16;
 pub(crate) const MAX_NODES: usize = 1 << 20;
 /// Largest number of handles accepted in one state.
 pub(crate) const MAX_HANDLES: usize = 1 << 20;
+/// Largest number of visible inode numbers accepted in one state.
+pub(crate) const MAX_IDENTITIES: usize = 1 << 22;
 /// Longest path a node may name, in bytes across its components.
 pub(crate) const MAX_PATH_BYTES: usize = 4096;
 /// Longest file handle in one node. The kernel returns no more than this.
@@ -57,6 +59,9 @@ pub(crate) struct FsState {
     /// The handles the guest still holds, by ascending number.
     #[serde(deserialize_with = "deserialize_bounded_handles")]
     pub(crate) handles: Vec<HandleState>,
+    /// Every inode number the guest has seen, by ascending key, including those whose node was forgotten.
+    #[serde(deserialize_with = "deserialize_bounded_identities")]
+    pub(crate) identities: Vec<IdentityState>,
     /// The node allocator. It is restored as saved, so a new node never repeats a saved number.
     pub(crate) next_node: u64,
     /// The identity allocator, restored as saved.
@@ -133,6 +138,19 @@ pub(crate) struct HandleState {
     pub(crate) directory: bool,
 }
 
+/// One inode number the guest has seen. It outlives its node, so it travels without a path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct IdentityState {
+    /// The root of the export the file belongs to.
+    pub(crate) export_root: u64,
+    /// The host device, inode and mount ID the number was given for.
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) mount_id: u64,
+    /// The inode number the guest sees.
+    pub(crate) identity: u64,
+}
+
 /// Deserializes a sequence with at most `MAX` elements so untrusted varint
 /// lengths fail during decoding instead of after allocating an unbounded `Vec`.
 fn deserialize_bounded_vec<'de, D, T, const MAX: usize>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -194,6 +212,13 @@ where
     D: Deserializer<'de>,
 {
     deserialize_bounded_vec::<D, HandleState, MAX_HANDLES>(deserializer)
+}
+
+fn deserialize_bounded_identities<'de, D>(deserializer: D) -> Result<Vec<IdentityState>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vec::<D, IdentityState, MAX_IDENTITIES>(deserializer)
 }
 
 fn deserialize_bounded_handle<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
@@ -358,6 +383,7 @@ fn check(state: &FsState, tag: &str) -> Result<(), SnapshotError> {
         );
     }
     let exports = check_exports(state)?;
+    check_identities(state, &exports)?;
     let (nodes, inodes) = check_nodes(state, &exports)?;
     let handles = check_handles(state, &nodes)?;
     check_allocators(state, &nodes, &inodes, &handles)
@@ -388,6 +414,43 @@ fn check_exports(state: &FsState) -> Result<BTreeMap<u64, u64>, SnapshotError> {
         refuse!("an export name is not one path component");
     }
     Ok(by_root)
+}
+
+/// Checks that every identity belongs to an export, keeps the aggregate root's
+/// number free and maps one host inode to one visible number and back.
+fn check_identities(state: &FsState, exports: &BTreeMap<u64, u64>) -> Result<(), SnapshotError> {
+    bound(state.identities.len(), MAX_IDENTITIES, "identity")?;
+    if !state.fuse_initialized && !state.identities.is_empty() {
+        refuse!("uninitialized session cannot contain identities");
+    }
+    let mut keys = BTreeSet::new();
+    let mut numbers = BTreeSet::new();
+    for identity in &state.identities {
+        if !exports.contains_key(&identity.export_root) {
+            refuse!("an identity belongs to no export");
+        }
+        if identity.identity <= ROOT_ID {
+            refuse!(
+                "identity {} is reserved for the aggregate root",
+                identity.identity
+            );
+        }
+        if !keys.insert((
+            identity.export_root,
+            identity.dev,
+            identity.ino,
+            identity.mount_id,
+        )) {
+            refuse!("two identities share one host inode");
+        }
+        if !numbers.insert(identity.identity) {
+            refuse!(
+                "two host inodes share the visible inode number {}",
+                identity.identity
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The nodes of a state, by number.
@@ -567,6 +630,7 @@ fn check_allocators(
                 .nodes
                 .iter()
                 .map(|node| node.identity)
+                .chain(state.identities.iter().map(|identity| identity.identity))
                 .max()
                 .unwrap_or(ROOT_ID),
         ),

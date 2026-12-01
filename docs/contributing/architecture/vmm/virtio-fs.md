@@ -345,15 +345,18 @@ first so a control operation that still holds an `Arc<AggregateFs>` cannot
 reach a dead device.
 
 The mount controller owns the mount state machine, which the device cannot
-read, so it mirrors each state into the device. An export registered with
-`register_fd` starts in `Preparing`; `SetMountState` moves it to `Mounted` or
-`Detaching` before the registry records the same transition; exports built with
-the device are `Mounted` from the start. A transition the device refuses leaves
-the registry unchanged too.
+read. An export registered with `register_fd` starts in `Preparing`, and
+`set_export_phase` is how a controller reports it `Mounted` or `Detaching`;
+exports built with the device are `Mounted` from the start. No controller calls
+`set_export_phase`, so a runtime export stays `Preparing` and refuses a save
+until that handoff exists.
 
-`Fs::save_state` is valid only on a frozen device. It returns a
-`DeviceSnapshot { format, version, payload }` whose payload is a Postcard-encoded
-`FsState`:
+`Fs::save_state` is valid only on a frozen device, and only after the caller
+has stopped the vCPUs and the device's event dispatch, as `quiesce` requires.
+The freeze closes the export table alone; a FUSE request that still ran could
+change the session between the listing below and the host calls that follow it.
+It returns a `DeviceSnapshot { format, version, payload }` whose payload is a
+Postcard-encoded `FsState`:
 
 | Group | What it keeps |
 | --- | --- |
@@ -361,14 +364,17 @@ the registry unchanged too.
 | Exports | Root number, visible inode number, name, read-only flag and the backend's two allocators |
 | Nodes | Number, visible inode number, lookups, backend number, path below the export or `Invalid`, host device and inode, and an optional file-system handle for a valid path |
 | Handles | Number, node, backend number, POSIX open flags and whether it is a directory handle |
+| Identities | Every inode number the guest has seen for a host `(dev, ino, mount ID)` below an export, including those of forgotten nodes |
 | Allocators | The three aggregate allocators (`next_node`, `next_identity`, `next_handle`) |
 
 Host descriptors, directory contents, read offsets, mount tables and host paths
 are not part of the state; each file is reopened from the directory the caller
 supplies, and the reopened descriptor's current `statx` identity `(dev, ino,
 mnt_id)` repopulates both the backend and aggregate identity tables directly.
-The tables are listed under the two aggregate locks, and paths and file handles
-are read only after the locks are released.
+An identity saved on its own keeps the mount ID it was saved with, so it
+matches again only when the export is restored from the same mount. The tables
+are listed under the two aggregate locks, and paths and file handles are read
+only after the locks are released.
 
 A save returns `SnapshotError::Refused` with the affected object and reason
 under these conditions:
@@ -405,10 +411,10 @@ decoding, collection/path/handle bounds are enforced while deserializing,
 trailing bytes are refused, and the decoded tables must agree with each other
 (including rejecting reserved root identities and active nodes/handles on an
 uninitialized session) before one file is reopened. The limits are 64 MiB of
-payload, 65,536 exports, 1,048,576 nodes and handles, 4096 bytes per path and
-128 bytes per file handle, the kernel's `MAX_HANDLE_SZ`. The writer runs the
-same checks, so a save never produces a state this build would refuse. A new
-aggregate is then built beside the old one:
+payload, 65,536 exports, 1,048,576 nodes and handles, 4,194,304 identities,
+4096 bytes per path and 128 bytes per file handle, the kernel's `MAX_HANDLE_SZ`.
+The writer runs the same checks, so a save never produces a state this build
+would refuse. A new aggregate is then built beside the old one:
 
 1. Match the supplied directories to all saved exports by count, name and
    read-only flag. Each directory must be usable and its root node present.
@@ -428,6 +434,9 @@ aggregate is then built beside the old one:
    `O_CREAT`, `O_EXCL` and `O_TRUNC`. A handle on a stale node, a writable
    handle on a read-only export, or one that cannot reopen on a live node stays
    under its saved number as stale and counts toward the node's open count.
+   A restored directory handle answers `ESTALE` to `READDIR` and `READDIRPLUS`
+   at a non-zero offset until a read at offset 0 restarts it: the saved cookie
+   belongs to a previous host open.
 4. Restore every allocator to its saved value and install the handshake result.
    A device saved before `FUSE_INIT` waits for the guest's handshake.
 
@@ -456,8 +465,9 @@ privileges and host file system quirks:
 - The `name_to_handle_at` interposer in the snapshot tests answers like a file
   system without handles, or like a failing host call.
 
-The device tests do not cover a save inside the real jail, a KVM guest resuming
-after a restore, or directory reads that span a restore on OverlayFS merged
+The snapshot tests cover the refused resume and the restart at offset 0 of a
+restored directory handle. They do not cover a save inside the real jail, a KVM
+guest resuming after a restore, or directory reads on OverlayFS merged
 directories.
 
 ## Verification record

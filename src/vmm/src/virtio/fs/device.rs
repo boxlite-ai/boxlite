@@ -190,9 +190,14 @@ impl VirtioDevice for Fs {
             .inspect_err(|error| tracing::warn!(%error, "virtio-fs state refused"));
         match restored {
             Ok(server) => {
+                // The freeze spans quiesce to resume; a session that replaces a frozen one stays frozen.
+                if was_frozen {
+                    server.filesystem().freeze();
+                }
                 self.server = server;
-                // The control plane reaches the restored session through the same tag.
-                super::insert_aggregate(self.tag(), self.server.filesystem());
+                // The control plane reaches the restored session through the same tag,
+                // unless another device was published under it in the meantime.
+                super::replace_aggregate(self.tag(), &previous, self.server.filesystem());
                 Ok(())
             }
             Err(_) => {
