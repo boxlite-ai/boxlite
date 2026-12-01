@@ -162,6 +162,11 @@ GitHub evaluates native stack PRs against the stack's trunk, so `branches: [main
 covers upper layers when the trunk is `main`; every layer needs `Test (conclusion)`.
 Adding the trigger does not retroactively start missing runs for PRs already in a stack.
 
+On ready PRs that change the runner, the Linux x64 Go job enables KVM and
+requires the runner SIGTERM test to execute. It merges that coverage with the
+ordinary Go test profile. Other hosts run the process test when they can
+initialize a native runtime.
+
 Draft PRs defer the Rust, Python, Node and Go SDK coverage matrices, including Go
 vet and golangci-lint, which reuse the Go job's native build. The Lint and Format
 workflow (including Go formatting), CodeQL, managed Code Quality, API tests and

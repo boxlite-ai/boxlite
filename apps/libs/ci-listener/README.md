@@ -974,6 +974,11 @@ test database snapshot because the lease can expire during shutdown. To test own
 turnover, commit the initial records under a valid lease, then expire it in test
 storage before checking renewal, takeover and recovery under the new owner.
 
+The scale-set tests for JIT recovery, stale quota records and worker startup
+backoff use the default execution lease. To check the backoff after two startup
+failures, advance the test clock to 1,999 ms and then 2,000 ms after failure.
+Use a monotonic clock for test deadlines so a paused wall clock cannot hide a hang.
+
 Build and test from the repository root:
 
 ```sh
