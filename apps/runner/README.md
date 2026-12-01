@@ -502,6 +502,11 @@ with or without a `source_is_dir` hint. The guest ignores that hint. REST SDK
 `copy_into(overwrite=false)` refuses safely when remote support is unknown,
 since older runners ignore the query parameter.
 
+#### Upload session handlers
+
+The upload session retains up to four chunks while one Guest copier drains the queue.
+A complete chunk advances the offset, and completion waits for extraction.
+
 ### 5. Per-box metrics
 
 `GET /v1/boxes/:boxId/metrics` returns the JSON shape in
