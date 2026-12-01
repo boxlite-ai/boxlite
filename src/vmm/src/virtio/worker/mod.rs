@@ -217,8 +217,8 @@ impl VirtioWorkers {
     /// Pauses event delivery and quiesces every device; see
     /// [`WorkerRuntime::pause`].
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Called by VM pause/snapshot in a later stage.")
+        not(any(test, target_arch = "x86_64")),
+        expect(dead_code, reason = "Only x86_64 runs the VM pause driver yet.")
     )]
     pub(crate) fn pause(&self) -> Result<(), PauseError> {
         self.runtime.pause()
@@ -227,8 +227,8 @@ impl VirtioWorkers {
     /// Resumes every device and re-enables event delivery; see
     /// [`WorkerRuntime::resume`].
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Called by VM resume/restore in a later stage.")
+        not(any(test, target_arch = "x86_64")),
+        expect(dead_code, reason = "Only x86_64 runs the VM resume driver yet.")
     )]
     pub(crate) fn resume(&self) -> Result<(), PauseError> {
         self.runtime.resume()

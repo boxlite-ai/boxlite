@@ -6,7 +6,7 @@ use std::{path::PathBuf, sync::mpsc};
 use boxlite_hypervisor::X86Vm;
 
 use super::image;
-use crate::{Result, lifecycle::Lifecycle, memory::GuestRam};
+use crate::{Result, chipset::Chipset, lifecycle::Lifecycle, memory::GuestRam};
 
 #[derive(Debug)]
 pub(crate) struct Request {
@@ -15,8 +15,14 @@ pub(crate) struct Request {
     pub(crate) reply: mpsc::Sender<Result<()>>,
 }
 
-pub(crate) fn drive(lifecycle: &Lifecycle, host: &impl X86Vm, ram: &GuestRam, count: u8) {
-    let Some((request, machine)) = lifecycle.advance_export(host, count) else {
+pub(crate) fn drive(
+    lifecycle: &Lifecycle,
+    chipset: &Chipset,
+    host: &impl X86Vm,
+    ram: &GuestRam,
+    count: u8,
+) {
+    let Some((request, machine)) = lifecycle.advance_export(chipset, host, count) else {
         return;
     };
     let result = machine.and_then(|mut state| {

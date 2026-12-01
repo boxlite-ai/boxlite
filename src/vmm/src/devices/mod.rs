@@ -26,7 +26,7 @@ use self::{console::ConsoleWriter, x86_64::add_legacy_devices};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::{
     chipset::ChipsetBuilder,
-    config::VmConfig,
+    config::{DiskConfig, VmConfig},
     error::Result,
     hotplug::{HotplugMemory, HotplugWindow},
     memory::ReclaimPolicy,
@@ -41,6 +41,35 @@ use crate::{
 const HOTPLUG_CMDLINE: &str =
     "memhp_default_state=online memory_hotplug.online_policy=auto-movable";
 
+/// Adds the snapshot-capable devices in fixed slot order: the legacy platform
+/// devices, disks, and reporting balloon. Cold restore shares this helper so
+/// MMIO base addresses and GSIs match the original VM without calling
+/// [`mmio::announce`].
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn add_restorable_devices(
+    chipset: &mut ChipsetBuilder,
+    ctx: &mut DeviceContext<'_>,
+    disks: &[DiskConfig],
+    console: ConsoleWriter,
+) -> Result<(Slots, Vec<Slot>)> {
+    add_legacy_devices(chipset, console, Box::new(cmos::host_clock))?;
+
+    let mut slots = Slots::new();
+    let mut used = Vec::new();
+    for (index, disk) in disks.iter().enumerate() {
+        add_slot_device(&mut slots, &mut used, |slot| {
+            blk::add_disk(chipset, ctx, disk, index, slot)
+        })?;
+    }
+    // The balloon follows the disks so it never renumbers them: the guest
+    // names virtio devices by slot order, so adding it ahead of storage would
+    // move every disk to a higher index.
+    add_slot_device(&mut slots, &mut used, |slot| {
+        crate::devices::balloon::add(chipset, ctx, slot, ReclaimPolicy::default())
+    })?;
+    Ok((slots, used))
+}
+
 /// Adds every device the configuration names, in slot order: the legacy
 /// platform devices, disks, reporting balloon, and optional filesystem,
 /// vsock, network, console and virtio-mem.
@@ -53,21 +82,8 @@ pub(crate) fn add_all<H: boxlite_hypervisor::Vm + Send + Sync + 'static>(
     host_vm: &Arc<H>,
     hotplug_window: Option<HotplugWindow>,
 ) -> Result<()> {
-    add_legacy_devices(chipset, console.clone(), Box::new(cmos::host_clock))?;
-
-    let mut slots = Slots::new();
-    let mut used = Vec::new();
-    for (index, disk) in config.disks.iter().enumerate() {
-        add_slot_device(&mut slots, &mut used, |slot| {
-            blk::add_disk(chipset, &mut ctx, disk, index, slot)
-        })?;
-    }
-    // The balloon follows the disks so it never renumbers them: the guest
-    // names virtio devices by slot order, so adding it ahead of storage would
-    // move every disk to a higher index.
-    add_slot_device(&mut slots, &mut used, |slot| {
-        crate::devices::balloon::add(chipset, &ctx, slot, ReclaimPolicy::default())
-    })?;
+    let (mut slots, mut used) =
+        add_restorable_devices(chipset, &mut ctx, &config.disks, console.clone())?;
     if let Some(filesystem) = &config.filesystem {
         add_slot_device(&mut slots, &mut used, |slot| {
             fs::add_filesystem(chipset, &ctx, filesystem, slot)
