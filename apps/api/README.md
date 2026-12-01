@@ -1202,12 +1202,19 @@ delayed physical cleanup do not advance them. Use current Box state to identify
 running Boxes; timestamps do not measure ongoing execution or user interaction.
 Automatic lifecycle actions also count.
 
-`BoxRepository` records these times after the Box write commits, with one
-upsert that only moves a time forward. Box transactions never wait
-on the facts row, and the follow-up waits at most one second for it before giving
-up. The update is best effort: a failure, or a process exit right
-after the commit, loses that advance and only logs it. A later event of the same
-kind repairs it. Writes that bypass `BoxRepository`, such as raw SQL, are not recorded.
+`BoxRepository` records these times after the Box write commits. By default it
+buffers activity in memory for one second, keeps the newest creation and
+modification times per organization, then writes pending organizations in ID
+order and chunks of at most 1000. Each chunk uses one transaction and one
+multi-row upsert. If an organization was deleted before flushing, the chunk's
+foreign-key failure falls back to per-organization writes so healthy
+organizations still commit. `GREATEST` keeps timestamps monotonic.
+Box transactions never wait on the facts row. Each attempt waits at most one
+second for it before giving up; the synchronous configuration instead performs one
+upsert immediately after each Box commit. Updates are best effort: a final
+failure is logged and drops the affected advances; a process exit before the
+buffer flushes loses unflushed advances. A later event of the same kind repairs
+them. Writes that bypass `BoxRepository`, such as raw SQL, are not recorded.
 
 Facts survive Box deletion and are removed with the organization; a deleted
 organization's foreign key rejects new writes. Preexisting organizations only
@@ -1288,11 +1295,29 @@ Set it to `*/10 * * * * *` to restore the previous ten-second interval. Ordinary
 callbacks and events still update state immediately; the interval only bounds recovery of
 missed work, subject to backlog and lock contention.
 
+Ordinary destroy persistence uses one conditional `UPDATE` CTE that also deletes
+`secret_credential`; it does not open a separate transaction. A state/pending
+mismatch returns a Box conflict, and because credential deletion selects only
+updated rows, a conflict cannot revoke credentials. Checkpoint targets retain
+their separate multi-row locking and cancellation transaction. The explicit
+`DESTROYED` event carries the committed Box and post-cancellation checkpoint
+snapshot, which the manager uses after acquiring the lifecycle Redis lock.
+Events without that marker and periodic reconciliation still read fresh Box and
+checkpoint state. Conditional state writes and the lock-code check remain in
+force. Entering `DESTROYING` or `DESTROYED` does not advance `box_last_activity`;
+existing activity rows are retained for other readers. The destroy action returns
+the API version from the Runner it already loaded, so the manager does not issue
+a second Runner query; other lifecycle actions retain their existing cache.
+
 `BOX_ORGANIZATION_ACTIVITY_ASYNC` defaults to true. Organization activation-fact writes
-run after the Box transaction without delaying its caller, with at most three attempts and
-jittered exponential backoff. `GREATEST` keeps timestamps monotonic. A final failure or
-process exit can lose an activity update; set the variable to false to wait for one
-best-effort upsert synchronously without retries.
+run after the Box transaction without delaying its caller. A one-second in-memory
+buffer coalesces each organization's maximum timestamps and flushes pending
+organizations in ID order, in chunks of at most 1000 with one transaction and
+upsert per chunk, with at most three attempts and
+jittered exponential backoff. `GREATEST` keeps timestamps monotonic. A final
+failure or process exit before flushing can lose activity updates; set the
+variable to false to wait for one best-effort upsert synchronously after each Box
+commit, without retries.
 
 ## Mutation auditing
 

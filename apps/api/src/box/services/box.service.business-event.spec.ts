@@ -30,6 +30,7 @@ function makeService() {
     boxRepository: {
       findWithCheckpointStateForLifecycle: jest.fn().mockResolvedValue({ box: startedBox, checkpointState: null }),
       updateWhere: jest.fn().mockResolvedValue(startedBox),
+      requestDestroy: jest.fn().mockResolvedValue(startedBox),
     },
     eventEmitter: { emit: jest.fn() },
     logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },

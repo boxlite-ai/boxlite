@@ -39,6 +39,7 @@ import { TypedConfigService } from '../../config/typed-config.service'
 // SQLSTATE lock_not_available — a statement waited longer than lock_timeout to
 // acquire a lock.
 const PG_LOCK_TIMEOUT_CODE = '55P03'
+const PG_FOREIGN_KEY_VIOLATION_CODE = '23503'
 
 // Cap how long the proxy auto-start UPDATE waits to acquire the box row's
 // write lock. Concurrent start/stop/sync go through updateWhere(), which holds
@@ -63,6 +64,8 @@ const CREATION_ADMISSION_LANES = 8
 // longer wait means something else holds it. The Box write has already
 // committed; give up on the best-effort update rather than delay its response.
 const ORGANIZATION_ACTIVITY_LOCK_TIMEOUT_MS = 1000
+const ORGANIZATION_ACTIVITY_FLUSH_DELAY_MS = 1000
+const ORGANIZATION_ACTIVITY_FLUSH_BATCH_SIZE = 1000
 
 export const BOX_CREATION_LIMIT_EXCLUDED_STATES = [
   BoxState.ERROR,
@@ -78,11 +81,14 @@ type ParkedBox = { id: string; updatedAt: Date }
 // The fields of a Box before a write that decide its organization's activity.
 type OrganizationActivitySource = Pick<Box, 'organizationId' | 'state' | 'desiredState' | 'createdAt'>
 type OrganizationActivity = { createdAt: Date | null; modifiedAt: Date | null }
+type PendingOrganizationActivity = OrganizationActivity & { organizationId: string }
 type AdmissionLockBudget = { remainingMs: number }
 
 @Injectable()
 export class BoxRepository extends BaseRepository<Box> {
   private readonly logger = new Logger(BoxRepository.name)
+  private readonly pendingOrganizationActivity = new Map<string, PendingOrganizationActivity>()
+  private organizationActivityFlushTimer?: NodeJS.Timeout
 
   /** Bound background lookups without inheriting waits from the query cache. */
   async findOne({ lockTimeoutMs, ...options }: FindOneOptions<Box> & { lockTimeoutMs?: number }): Promise<Box | null> {
@@ -292,7 +298,10 @@ export class BoxRepository extends BaseRepository<Box> {
       }
       box.updatedAt = new Date()
 
-      if (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) {
+      if (
+        (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
+        ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)
+      ) {
         await this.upsertLastActivity(entityManager, id, box.updatedAt)
       }
     })
@@ -516,6 +525,40 @@ export class BoxRepository extends BaseRepository<Box> {
     )
   }
 
+  async requestDestroy(box: Box): Promise<Box> {
+    const previousBox = { ...box }
+    Object.assign(box, Box.getSoftDeleteUpdate(box))
+    box.assertValid()
+    const invariantChanges = box.enforceInvariants()
+    box.updatedAt = new Date()
+    const runnerRelease = invariantChanges.runnerId === null ? ', "runnerId" = NULL' : ''
+
+    const destroyed = await this.manager.query(
+      `WITH destroyed AS (
+         UPDATE box
+         SET pending = true,
+             "desiredState" = $4,
+             name = $2,
+             "updatedAt" = $3${runnerRelease}
+         WHERE id = $1
+           AND state = $5
+           AND pending = $6
+         RETURNING id
+       ), credentials AS (
+         DELETE FROM secret_credential
+         WHERE box_id IN (SELECT id FROM destroyed)
+       )
+       SELECT id FROM destroyed`,
+      [box.id, box.name, box.updatedAt, BoxDesiredState.DESTROYED, previousBox.state, previousBox.pending],
+    )
+    if (destroyed.length !== 1) throw new BoxConflictError()
+
+    this.emitUpdateEvents(box, previousBox)
+    this.invalidateLookupCacheOnUpdate(box, previousBox)
+    await this.afterBoxWrite(box, previousBox)
+    return box
+  }
+
   /**
    * Partially updates a box in the database and optionally emits a corresponding event based on the changes.
    *
@@ -569,7 +612,10 @@ export class BoxRepository extends BaseRepository<Box> {
       }
       box.updatedAt = new Date()
 
-      if (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) {
+      if (
+        (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
+        ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)
+      ) {
         await this.upsertLastActivity(entityManager, id, box.updatedAt)
       }
 
@@ -764,10 +810,58 @@ export class BoxRepository extends BaseRepository<Box> {
 
   private afterBoxWrite(box: Box, previousBox?: OrganizationActivitySource): Promise<void> {
     const asynchronous = this.configService?.get('boxSync.organizationActivityAsync') !== false
-    const recording = this.recordOrganizationActivity(box, previousBox, asynchronous)
-    if (!asynchronous) return recording
-    void recording
+    if (!asynchronous) return this.recordOrganizationActivity(box, previousBox, false)
+
+    const activity = this.committedOrganizationActivity(box, previousBox)
+    if (activity) this.bufferOrganizationActivity(activity)
     return Promise.resolve()
+  }
+
+  private committedOrganizationActivity(
+    box: Box,
+    previousBox?: OrganizationActivitySource,
+  ): PendingOrganizationActivity | null {
+    try {
+      const activity = this.organizationActivityOf(box, previousBox)
+      return activity ? { organizationId: box.organizationId, ...activity } : null
+    } catch (error) {
+      this.logger.warn(
+        `Failed to record activity of box ${box.id} for organization ${box.organizationId}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+      return null
+    }
+  }
+
+  private bufferOrganizationActivity(activity: PendingOrganizationActivity): void {
+    const previous = this.pendingOrganizationActivity.get(activity.organizationId)
+    const newest = (left: Date | null | undefined, right: Date | null) =>
+      !left || (right && right > left) ? right : left
+    this.pendingOrganizationActivity.set(activity.organizationId, {
+      organizationId: activity.organizationId,
+      createdAt: newest(previous?.createdAt, activity.createdAt),
+      modifiedAt: newest(previous?.modifiedAt, activity.modifiedAt),
+    })
+
+    if (this.organizationActivityFlushTimer) return
+    this.organizationActivityFlushTimer = setTimeout(() => {
+      this.organizationActivityFlushTimer = undefined
+      void this.flushOrganizationActivity()
+    }, ORGANIZATION_ACTIVITY_FLUSH_DELAY_MS)
+    this.organizationActivityFlushTimer.unref()
+  }
+
+  private async flushOrganizationActivity(): Promise<void> {
+    if (this.organizationActivityFlushTimer) {
+      clearTimeout(this.organizationActivityFlushTimer)
+      this.organizationActivityFlushTimer = undefined
+    }
+    const updates = [...this.pendingOrganizationActivity.values()].sort((left, right) =>
+      left.organizationId.localeCompare(right.organizationId),
+    )
+    this.pendingOrganizationActivity.clear()
+    for (let offset = 0; offset < updates.length; offset += ORGANIZATION_ACTIVITY_FLUSH_BATCH_SIZE) {
+      await this.writeOrganizationActivity(updates.slice(offset, offset + ORGANIZATION_ACTIVITY_FLUSH_BATCH_SIZE), true)
+    }
   }
 
   /**
@@ -780,18 +874,24 @@ export class BoxRepository extends BaseRepository<Box> {
     previousBox?: OrganizationActivitySource,
     retry = true,
   ): Promise<void> {
-    let activity: OrganizationActivity | null
-    try {
-      activity = this.organizationActivityOf(box, previousBox)
-    } catch (error) {
-      this.logger.warn(
-        `Failed to record activity of box ${box.id} for organization ${box.organizationId}: ${error instanceof Error ? error.message : String(error)}`,
-      )
-      return
-    }
-    if (!activity) return
+    const activity = this.committedOrganizationActivity(box, previousBox)
+    if (activity) await this.writeOrganizationActivity([activity], retry, box.id)
+  }
 
+  private async writeOrganizationActivity(
+    updates: PendingOrganizationActivity[],
+    retry: boolean,
+    boxId?: string,
+  ): Promise<void> {
     const maxAttempts = retry ? 3 : 1
+    const values = updates
+      .map((_, index) => {
+        const first = index * 3 + 1
+        return `($${first}::uuid, $${first + 1}::timestamptz, $${first + 2}::timestamptz)`
+      })
+      .join(', ')
+    const parameters = updates.flatMap((update) => [update.organizationId, update.createdAt, update.modifiedAt])
+
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
         await this.manager.transaction(async (entityManager) => {
@@ -799,30 +899,33 @@ export class BoxRepository extends BaseRepository<Box> {
           await entityManager.query(`SET LOCAL lock_timeout = '${ORGANIZATION_ACTIVITY_LOCK_TIMEOUT_MS}ms'`)
           await entityManager.query(
             `INSERT INTO organization_activation_facts AS facts ("organizationId", "lastBoxCreatedAt", "lastBoxModifiedAt")
-             VALUES ($1::uuid, $2::timestamptz, $3::timestamptz)
+             VALUES ${values}
              ON CONFLICT ("organizationId") DO UPDATE
              SET "lastBoxCreatedAt" = GREATEST(facts."lastBoxCreatedAt", EXCLUDED."lastBoxCreatedAt"),
                "lastBoxModifiedAt" = GREATEST(facts."lastBoxModifiedAt", EXCLUDED."lastBoxModifiedAt")
              WHERE facts."lastBoxCreatedAt" IS DISTINCT FROM GREATEST(facts."lastBoxCreatedAt", EXCLUDED."lastBoxCreatedAt")
                OR facts."lastBoxModifiedAt" IS DISTINCT FROM GREATEST(facts."lastBoxModifiedAt", EXCLUDED."lastBoxModifiedAt")`,
-            [box.organizationId, activity.createdAt, activity.modifiedAt],
+            parameters,
           )
         })
         return
       } catch (error) {
+        if ((error as { code?: string }).code === PG_FOREIGN_KEY_VIOLATION_CODE && updates.length > 1) {
+          for (const update of updates) await this.writeOrganizationActivity([update], retry)
+          return
+        }
         const message = error instanceof Error ? error.message : String(error)
         if (attempt === maxAttempts - 1) {
           this.logger.error({
             event: 'organization.activity.dropped',
-            boxId: box.id,
-            organizationId: box.organizationId,
+            boxId,
+            organizationId: updates.length === 1 ? updates[0].organizationId : undefined,
+            organizationCount: updates.length,
             attempt: maxAttempts,
             error: message,
           })
         } else {
-          this.logger.warn(
-            `Failed to record activity of box ${box.id} for organization ${box.organizationId}: ${message}`,
-          )
+          this.logger.warn(`Failed to record Box activity for ${updates.length} organization(s): ${message}`)
         }
         if (attempt < maxAttempts - 1) {
           const delay = 100 * 2 ** attempt + randomInt(100)

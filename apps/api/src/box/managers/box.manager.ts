@@ -27,13 +27,14 @@ import { BoxStartedEvent } from '../events/box-started.event'
 import { BoxDestroyedEvent } from '../events/box-destroyed.event'
 import { BoxCreatedEvent } from '../events/box-create.event'
 import { Box } from '../entities/box.entity'
+import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 
 import { WithInstrumentation, WithMetric, WithSpan } from '../../common/decorators/otel.decorator'
 
 import { BoxStartAction } from './box-actions/box-start.action'
 import { BoxStopAction } from './box-actions/box-stop.action'
 import { BoxDestroyAction } from './box-actions/box-destroy.action'
-import { SYNC_AGAIN, DONT_SYNC_AGAIN } from './box-actions/box.action'
+import { SYNC_AGAIN, DONT_SYNC_AGAIN, SyncState, BoxActionResult } from './box-actions/box.action'
 
 import { TrackJobExecution } from '../../common/decorators/track-job-execution.decorator'
 import { TrackableJobExecutions } from '../../common/interfaces/trackable-job-executions'
@@ -333,7 +334,11 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
    * The box entity is mutated in-place by repository.update() on each iteration,
    * and the lock guarantees no concurrent modification.
    */
-  async syncInstanceState(boxId: string, force?: boolean): Promise<void> {
+  async syncInstanceState(
+    boxId: string,
+    force?: boolean,
+    committed?: { box: Box; checkpointState: BoxCheckpointState | null },
+  ): Promise<void> {
     // Track the start time of the sync operation.
     const startedAt = new Date()
 
@@ -348,7 +353,7 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
     }
 
     try {
-      const { box, checkpointState } = await this.boxRepository.findWithCheckpointState(boxId)
+      const { box, checkpointState } = committed ?? (await this.boxRepository.findWithCheckpointState(boxId))
 
       // Checkpoint import commits its configuration before ordinary lifecycle
       // reconciliation may start or stop the replacement.
@@ -370,20 +375,20 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
         }
 
         // Rely on the box action to return SYNC_AGAIN or DONT_SYNC_AGAIN to continue/break the sync loop.
-        let syncState = DONT_SYNC_AGAIN
+        let actionResult: SyncState | BoxActionResult = DONT_SYNC_AGAIN
 
         try {
           switch (box.desiredState) {
             case BoxDesiredState.STARTED: {
-              syncState = await this.boxStartAction.run(box, lockCode)
+              actionResult = await this.boxStartAction.run(box, lockCode)
               break
             }
             case BoxDesiredState.STOPPED: {
-              syncState = await this.boxStopAction.run(box, lockCode, force)
+              actionResult = await this.boxStopAction.run(box, lockCode, force)
               break
             }
             case BoxDesiredState.DESTROYED: {
-              syncState = await this.boxDestroyAction.run(box, lockCode)
+              actionResult = await this.boxDestroyAction.run(box, lockCode)
               break
             }
           }
@@ -431,14 +436,20 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
           break
         }
 
-        // Do not sync again for v2 runners
-        // Job completion will update the box state
-        if (box.runnerId && (await this.runnerService.getRunnerApiVersion(box.runnerId)) === '2') {
-          break
-        }
+        const syncState = typeof actionResult === 'string' ? actionResult : actionResult.syncState
+        const runnerApiVersion = typeof actionResult === 'string' ? undefined : actionResult.runnerApiVersion
 
         // Break sync loop if box action returned DONT_SYNC_AGAIN.
         if (syncState !== SYNC_AGAIN) {
+          break
+        }
+
+        // Do not sync again for v2 runners
+        // Job completion will update the box state
+        if (
+          box.runnerId &&
+          (runnerApiVersion ?? (await this.runnerService.getRunnerApiVersion(box.runnerId))) === '2'
+        ) {
           break
         }
       }
@@ -453,7 +464,10 @@ export class BoxManager implements TrackableJobExecutions, OnApplicationShutdown
   @TrackJobExecution()
   @WithSpan()
   private async handleBoxDestroyedEvent(event: BoxDestroyedEvent) {
-    await this.syncInstanceState(event.box.id)
+    const committed = event.committedState
+      ? { box: event.box, checkpointState: event.committedState.checkpointState }
+      : undefined
+    await this.syncInstanceState(event.box.id, undefined, committed)
   }
 
   @OnAsyncEvent({

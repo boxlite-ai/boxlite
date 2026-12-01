@@ -380,4 +380,66 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
       await writer.release()
     }
   })
+
+  it('flushes buffered creation maxima for multiple organizations with one upsert', async () => {
+    const asyncBoxes = new BoxRepository(
+      dataSource,
+      { emit: jest.fn() } as never,
+      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as never,
+      { get: (key: string) => (key === 'boxSync.organizationActivityAsync' ? true : undefined) } as never,
+    )
+    const insert = async (organizationId: string, createdAt: string) => {
+      const entity = new Box('test-region', `box-${randomUUID().slice(0, 8)}`)
+      Object.assign(entity, {
+        organizationId,
+        osUser: 'fixture',
+        labels: {},
+        createdAt: new Date(createdAt),
+      })
+      await asyncBoxes.insert(entity)
+    }
+    const first = await organization()
+    const second = await organization()
+
+    await insert(first, later)
+    await insert(first, earlier)
+    await insert(second, earlier)
+    expect(await factRows(first)).toEqual([])
+    expect(await factRows(second)).toEqual([])
+
+    await (asyncBoxes as any).flushOrganizationActivity()
+
+    expect(await service.get(first)).toMatchObject({ lastBoxCreatedAt: later })
+    expect(await service.get(second)).toMatchObject({ lastBoxCreatedAt: earlier })
+  })
+
+  it('keeps healthy organization updates when another buffered organization is deleted', async () => {
+    const asyncBoxes = new BoxRepository(
+      dataSource,
+      { emit: jest.fn() } as never,
+      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as never,
+      { get: (key: string) => (key === 'boxSync.organizationActivityAsync' ? true : undefined) } as never,
+    )
+    const insert = async (organizationId: string) => {
+      const entity = new Box('test-region', `box-${randomUUID().slice(0, 8)}`)
+      Object.assign(entity, {
+        organizationId,
+        osUser: 'fixture',
+        labels: {},
+        createdAt: new Date(later),
+      })
+      await asyncBoxes.insert(entity)
+    }
+    const healthy = await organization()
+    const removed = await organization()
+    await insert(healthy)
+    await insert(removed)
+    await dataSource.getRepository(Organization).delete(removed)
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
+
+    await (asyncBoxes as any).flushOrganizationActivity()
+
+    expect(await service.get(healthy)).toMatchObject({ lastBoxCreatedAt: later })
+    expect(await factRows(removed)).toEqual([])
+  })
 })

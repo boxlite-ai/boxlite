@@ -1094,18 +1094,19 @@ export class BoxService {
       throw new BoxError('Box state change in progress')
     }
 
-    const updateData = Box.getSoftDeleteUpdate(box)
-
     const updatedBox = checkpointState?.activeJobId
       ? await this.boxRepository.deleteCheckpointTarget(box, checkpointState)
-      : await this.boxRepository.updateWhere(box.id, {
-          updateData,
-          whereCondition: { pending: box.pending, state: box.state },
-        })
+      : await this.boxRepository.requestDestroy(box)
 
     recordBoxRequested('box.delete', updatedBox, ctx)
 
-    this.eventEmitter.emit(BoxEvents.DESTROYED, new BoxDestroyedEvent(updatedBox))
+    const committedCheckpointState = checkpointState?.activeJobId
+      ? { ...checkpointState, activeJobId: null, sequence: checkpointState.sequence + 1 }
+      : checkpointState
+    this.eventEmitter.emit(
+      BoxEvents.DESTROYED,
+      new BoxDestroyedEvent(updatedBox, { checkpointState: committedCheckpointState }),
+    )
     return updatedBox
   }
 

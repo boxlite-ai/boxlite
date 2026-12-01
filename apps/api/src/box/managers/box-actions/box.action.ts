@@ -16,6 +16,7 @@ import { LockCode, RedisLockProvider } from '../../common/redis-lock.provider'
 export const SYNC_AGAIN = 'sync-again'
 export const DONT_SYNC_AGAIN = 'dont-sync-again'
 export type SyncState = typeof SYNC_AGAIN | typeof DONT_SYNC_AGAIN
+export type BoxActionResult = { syncState: SyncState; runnerApiVersion?: string }
 
 @Injectable()
 export abstract class BoxAction {
@@ -28,7 +29,7 @@ export abstract class BoxAction {
     protected readonly redisLockProvider: RedisLockProvider,
   ) {}
 
-  abstract run(box: Box, lockCode: LockCode): Promise<SyncState>
+  abstract run(box: Box, lockCode: LockCode): Promise<SyncState | BoxActionResult>
 
   protected async updateBoxState(
     box: Box,

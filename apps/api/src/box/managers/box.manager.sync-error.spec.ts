@@ -8,6 +8,8 @@ import { QueryFailedError } from 'typeorm'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxManager } from './box.manager'
+import { BoxDestroyedEvent } from '../events/box-destroyed.event'
+import { DONT_SYNC_AGAIN, SYNC_AGAIN } from './box-actions/box.action'
 
 const BOX = {
   id: 'box-1',
@@ -25,18 +27,20 @@ function makeManager(startFailure: Error) {
   }
   const imagePullFailureService = { reasonFor: jest.fn().mockResolvedValue('explained') }
   const start = { run: jest.fn().mockRejectedValue(startFailure) }
+  const destroy = { run: jest.fn().mockResolvedValue(DONT_SYNC_AGAIN) }
+  const runnerService = { getRunnerApiVersion: jest.fn().mockResolvedValue('0') }
   const manager = new BoxManager(
     boxRepository as never,
-    {} as never,
+    runnerService as never,
     {} as never,
     { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn().mockResolvedValue(undefined) } as never,
     start as never,
     {} as never,
-    {} as never,
+    destroy as never,
     imagePullFailureService as never,
     { get: () => undefined } as never,
   )
-  return { manager, boxRepository, imagePullFailureService, start }
+  return { manager, boxRepository, imagePullFailureService, start, destroy, runnerService }
 }
 
 describe('BoxManager sync errors', () => {
@@ -92,5 +96,61 @@ describe('BoxManager sync errors', () => {
     } finally {
       log.mockRestore()
     }
+  })
+
+  it('uses the committed snapshot carried by an explicit destroy event', async () => {
+    const { manager, boxRepository, destroy } = makeManager(new Error('must not start'))
+    const box = {
+      ...BOX,
+      state: BoxState.STOPPED,
+      desiredState: BoxDesiredState.DESTROYED,
+      pending: true,
+    }
+    const event = new (BoxDestroyedEvent as any)(box, { checkpointState: null })
+
+    await (manager as any).handleBoxDestroyedEvent(event)
+
+    expect(boxRepository.findWithCheckpointState).not.toHaveBeenCalled()
+    expect(destroy.run).toHaveBeenCalledWith(box, expect.anything())
+  })
+
+  it('does not look up Runner apiVersion when a destroy action needs no more synchronization', async () => {
+    const { manager, boxRepository, runnerService } = makeManager(new Error('must not start'))
+    boxRepository.findWithCheckpointState.mockResolvedValue({
+      box: {
+        ...BOX,
+        state: BoxState.STOPPED,
+        desiredState: BoxDesiredState.DESTROYED,
+        pending: true,
+        runnerId: 'runner-1',
+      },
+      checkpointState: null,
+    })
+
+    await manager.syncInstanceState(BOX.id)
+
+    expect(runnerService.getRunnerApiVersion).not.toHaveBeenCalled()
+  })
+
+  it('uses the apiVersion returned by destroy instead of querying Runner again', async () => {
+    const { manager, boxRepository, destroy, runnerService } = makeManager(new Error('must not start'))
+    boxRepository.findWithCheckpointState.mockResolvedValue({
+      box: {
+        ...BOX,
+        state: BoxState.STOPPED,
+        desiredState: BoxDesiredState.DESTROYED,
+        pending: true,
+        runnerId: 'runner-1',
+      },
+      checkpointState: null,
+    })
+    destroy.run
+      .mockResolvedValueOnce({ syncState: SYNC_AGAIN, runnerApiVersion: '0' })
+      .mockResolvedValueOnce(DONT_SYNC_AGAIN)
+
+    await manager.syncInstanceState(BOX.id)
+
+    expect(destroy.run).toHaveBeenCalledTimes(2)
+    expect(runnerService.getRunnerApiVersion).not.toHaveBeenCalled()
   })
 })
