@@ -165,7 +165,7 @@ covers upper layers when the trunk is `main`; every layer needs `Test (conclusio
 Adding the trigger does not retroactively start missing runs for PRs already in a stack.
 
 On ready PRs that change the runner, the Linux x64 Go job enables KVM and
-requires the runner SIGTERM test to execute in the full Go coverage pass.
+requires the runner SIGTERM test to execute during hardware qualification.
 Other hosts run the process test when they can initialize a native runtime.
 
 Draft PRs defer the Rust, Python, Node and Go SDK coverage matrices, including Go
@@ -291,7 +291,8 @@ In `build-node.yml`, the Linux x64 build compiles TypeScript once and packs the 
 Each Node/platform smoke job downloads that build's `dist` and imports it beside the matching native addon.
 After the matrix passes, the packaging job collects the staged npm tarballs for release.
 
-Linux x64 verifies KVM access before full Go coverage and runs the nested-runtime and configured-box SSH usage tests in that pass.
+Linux x64 runs each full Go suite once with the default device permissions. It defers the named native metadata, configured-box SSH usage and runner SIGTERM tests to a KVM step.
+That step reuses the Go build, adds its results to the SDK and runner coverage profiles, and restores the original device permissions.
 The SSH usage drain must return an empty batch without starting the box.
 Go vet and golangci-lint then reuse its native SDK build.
 Go module-download caches hash the repository's nested `go.mod` and `go.sum` files;

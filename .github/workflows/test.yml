@@ -340,6 +340,9 @@ jobs:
               # tests/scripts and the scripts it drives.
               - 'tests/scripts/**'
               - 'scripts/ci/**/!(*.md)'
+              - 'scripts/build/download-archive.sh'
+              - 'scripts/build/build-libseccomp.sh'
+              - 'scripts/util.sh'
               - 'scripts/test/coverage-bindings.sh'
               # The infra suite asserts Codecov's ignore list covers every test
               # source, so a change to it has to run that suite.
@@ -817,18 +820,24 @@ jobs:
         with:
           name: ${{ needs.build-test-runtime.outputs.artifact }}
 
-      - name: Enable KVM for native Go coverage
-        if: matrix.platform.target == 'linux-x64-gnu'
-        run: |
-          sudo chmod a+rw /dev/kvm
-          make _ensure-kvm
-
       - name: Run Go SDK, networking and app tests with coverage
         env:
           GO_SDK_COVERAGE_TAGS: ${{ matrix.platform.target == 'linux-x64-gnu' && 'boxlite_runner,boxlite_ssh_usage_test' || 'boxlite_runner' }}
-          BOXLITE_REQUIRE_NESTED_RUNTIME_TESTS: ${{ matrix.platform.target == 'linux-x64-gnu' && '1' || '' }}
-          BOXLITE_REQUIRE_RUNNER_SHUTDOWN_TEST: ${{ matrix.platform.target == 'linux-x64-gnu' && '1' || '' }}
+          GO_COVERAGE_DEFER_KVM: ${{ matrix.platform.target == 'linux-x64-gnu' && '1' || '' }}
         run: make coverage:go
+
+      - name: Run native metadata, SSH usage and runner shutdown tests with KVM
+        if: matrix.platform.target == 'linux-x64-gnu'
+        timeout-minutes: 5
+        env:
+          BOXLITE_REQUIRE_NESTED_RUNTIME_TESTS: '1'
+          BOXLITE_REQUIRE_RUNNER_SHUTDOWN_TEST: '1'
+        run: |
+          mode=$(stat -c '%a' /dev/kvm)
+          trap 'sudo chmod "$mode" /dev/kvm' EXIT
+          sudo chmod a+rw /dev/kvm
+          make _ensure-kvm
+          make _coverage-go-kvm
 
       # coverage:go has already built the native library needed by both analyzers.
       - name: Run Go vet

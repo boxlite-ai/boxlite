@@ -108,6 +108,10 @@ test('workflow and infrastructure changes run hosted regressions even on drafts'
   for (const path of ['apps/infra/deployment/draft-ci.test.ts', '.github/workflows/test.yml', '.github/actions/setup-go/action.yml', '.github/ci-config.json', 'Makefile', 'make/test.mk', 'make/coverage.mk', 'make/changes.mk']) {
     assert.equal(matches(path), true, path)
   }
+  assert.ok(infra.steps.some((step: any) => step.run === 'make test:unit:scripts'))
+  for (const path of ['scripts/build/download-archive.sh', 'scripts/build/build-libseccomp.sh', 'scripts/util.sh']) {
+    assert.equal(matches(path), true, path)
+  }
   for (const path of ['docs/README.md', '.github/workflows/README.md', 'sdks/go/options.go']) {
     assert.equal(matches(path), false, path)
   }
