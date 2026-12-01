@@ -796,7 +796,7 @@ writes; returning to a version that ignores valid keys can duplicate effects.
 
 | Method | Path | What it does |
 | ------ | ---- | ------------ |
-| `POST` | `/v1[/{prefix}]/checkpoints` | Takes `source_box_id`, optional `name`, and optional `kind` (defaults to `disk`). Returns `201` for accepted capture, `409` with `code: "invalid_state"` for a source state mismatch, or `400` with `code: "unsupported"` when full capture is disabled. |
+| `POST` | `/v1[/{prefix}]/checkpoints` | Takes `source_box_id`, optional `name`, and optional `kind` (defaults to `disk`). Returns `201` for accepted capture, `409` with `code: "invalid_state"` for a source state mismatch, or `400` with `code: "unsupported"` when full capture is disabled or the source runner lacks `memory_checkpoint`. |
 | `GET` | `/v1[/{prefix}]/checkpoints` | Lists organization checkpoints; accepts `pageToken` or `page_token`, and returns `next_page_token`. |
 | `GET` | `/v1[/{prefix}]/checkpoints/{key}` | Gets checkpoint metadata by ID or name, including state, `kind`, `memory_size_bytes` once known for full captures, and optional `error_reason`. |
 | `DELETE` | `/v1[/{prefix}]/checkpoints/{key}` | Deletes an unused checkpoint; `force=true` tolerates an already absent checkpoint, but active capture/use returns `409`; returns `204`. |

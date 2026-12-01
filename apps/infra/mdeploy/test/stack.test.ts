@@ -371,6 +371,19 @@ test('checkpoint admission stays off until the API environment explicitly enable
       inputs: inputs({ apiEnvironment: enabled === undefined ? {} : { CHECKPOINTS_ENABLED: enabled } }),
     })
     assert.equal(seen.api.request.environment.CHECKPOINTS_ENABLED, enabled ?? 'false')
+    assert.equal(seen.api.request.environment.MEMORY_CHECKPOINTS_ENABLED, 'false')
+  }
+})
+
+test('memory checkpoint admission stays off until the API environment explicitly enables it', () => {
+  for (const enabled of [undefined, 'false', 'true']) {
+    const { providers, seen } = bundle()
+    deployStack({
+      providers,
+      config,
+      inputs: inputs({ apiEnvironment: enabled === undefined ? {} : { MEMORY_CHECKPOINTS_ENABLED: enabled } }),
+    })
+    assert.equal(seen.api.request.environment.MEMORY_CHECKPOINTS_ENABLED, enabled ?? 'false')
   }
 })
 

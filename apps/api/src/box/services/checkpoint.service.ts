@@ -121,7 +121,10 @@ export class CheckpointService {
           : null
         if (!runner) throw new ConflictException('Source runner is not ready for checkpoint jobs')
         if (kind === 'full' && !runner.capabilities?.includes('memory_checkpoint'))
-          throw new ConflictException('Source runner does not support full checkpoints')
+          throw new BadRequestException({
+            message: 'Source runner does not support full checkpoints',
+            code: 'unsupported',
+          })
         if (
           await manager.exists(Job, {
             where: {

@@ -286,6 +286,7 @@ export class CheckpointJobReceiver {
 
 function validateArchive(value: Record<string, unknown> | null, checkpoint: Checkpoint): CheckpointArchive | null {
   const kind = checkpoint.kind ?? 'disk'
+  const reportedKind = value?.kind === undefined ? 'disk' : value.kind
   const memorySizeBytes = value?.memorySizeBytes
   if (
     !checkpoint.exportJobId ||
@@ -294,7 +295,7 @@ function validateArchive(value: Record<string, unknown> | null, checkpoint: Chec
     value.exportJobId !== checkpoint.exportJobId ||
     value.sourceBoxId !== checkpoint.sourceBoxId ||
     value.arcPath !== checkpoint.arcPath ||
-    (value.kind !== undefined && value.kind !== kind) ||
+    reportedKind !== kind ||
     (kind === 'full'
       ? typeof memorySizeBytes !== 'number' || !Number.isSafeInteger(memorySizeBytes) || memorySizeBytes < 0
       : memorySizeBytes !== undefined) ||

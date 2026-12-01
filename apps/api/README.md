@@ -361,11 +361,12 @@ Coverage runs bypass the cache.
 
 - `disk` requires an idle, `stopped` source Box. Stop the Box and wait for `stopped`
   before capture.
-- `full` returns `400 Bad Request` with `code: "unsupported"` unless checkpoints
-  are enabled and `MEMORY_CHECKPOINTS_ENABLED=true`. When enabled, full capture
-  requires an idle, running (`started`) Box on a runner with `memory_checkpoint`.
-  Its responses include `kind: "full"` and omit `memory_size_bytes` while `creating`.
-  Once `ready`, they report the known memory size, including `0`.
+- `full` returns `400 Bad Request` with `code: "unsupported"` when checkpoints are
+  disabled, `MEMORY_CHECKPOINTS_ENABLED=true` is not set, or the source runner
+  lacks `memory_checkpoint`. When enabled, full capture requires an idle, running
+  (`started`) Box on a runner with `memory_checkpoint`. Its responses include
+  `kind: "full"` and omit `memory_size_bytes` while `creating`. Once `ready`, they
+  report the known memory size, including `0`.
 
 `GET /api/v1/config` reports `capabilities.memory_checkpoints_enabled: false` when
 full capture is disabled and `true` when it is enabled.
@@ -502,7 +503,8 @@ deleting records all count. Quota and name checks run in the transaction that
 creates the export job. An unset prefix returns 503 before source mutation.
 
 Apply the checkpoint pre-deploy migration before API instances that map its
-archive, operation and coordination tables. Enable capture after compatible runners are
+archive, operation and coordination tables, and before enabling
+`MEMORY_CHECKPOINTS_ENABLED=true`. Enable capture after compatible runners are
 available. Rollback refuses while checkpoints or incomplete checkpoint jobs
 remain; it retains the additive, unused PostgreSQL job-resource enum value.
 

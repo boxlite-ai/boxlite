@@ -283,8 +283,8 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     await expect(capture()).rejects.toMatchObject({ status: 409, response: { code: 'invalid_state' } })
     await boxes.update(box.id, { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED })
     await expect(capture()).rejects.toMatchObject({
-      status: 409,
-      message: 'Source runner does not support full checkpoints',
+      status: 400,
+      response: { message: 'Source runner does not support full checkpoints', code: 'unsupported' },
     })
     expect(await checkpoints.count()).toBe(0)
   })
@@ -345,6 +345,38 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     }
     await finish(jobId, { ...archive(checkpoint), memorySizeBytes })
     expect(await service.get(organizationId, checkpoint.id)).toMatchObject({ state: 'failed', activeJobId: null })
+  })
+
+  it('rejects omitted kind on full receipts and null kind on all receipts while keeping legacy disk omission', async () => {
+    settings.memoryEnabled = true
+    await enableRunnerMemory()
+
+    const fullExportBox = await fullSource()
+    const fullExportCp = await service.create(organizationId, fullExportBox.id, undefined, 'full')
+    const { kind: _omit1, ...fullExportNoKind } = archive(fullExportCp)
+    await finish(fullExportCp.exportJobId!, { ...fullExportNoKind, memorySizeBytes: 0 })
+    expect(await service.get(organizationId, fullExportCp.id)).toMatchObject({ state: 'failed', activeJobId: null })
+
+    const fullUploadBox = await fullSource()
+    const fullUploadCp = await service.create(organizationId, fullUploadBox.id, undefined, 'full')
+    await finish(fullUploadCp.exportJobId!, { ...archive(fullUploadCp), memorySizeBytes: 0 })
+    const uploading = await service.get(organizationId, fullUploadCp.id)
+    const { kind: _omit2, ...fullUploadNoKind } = archive(fullUploadCp)
+    await finish(uploading.activeJobId!, { ...fullUploadNoKind, memorySizeBytes: 0 })
+    expect(await service.get(organizationId, fullUploadCp.id)).toMatchObject({ state: 'failed', activeJobId: null })
+
+    const diskBox = await source('legacy-disk-omitted-kind')
+    const diskCp = await service.create(organizationId, diskBox.id)
+    const { kind: _omit3, ...diskNoKind } = archive(diskCp)
+    await finish(diskCp.exportJobId!, diskNoKind)
+    const diskUploading = await service.get(organizationId, diskCp.id)
+    await finish(diskUploading.activeJobId!, diskNoKind)
+    expect(await service.get(organizationId, diskCp.id)).toMatchObject({ state: 'ready', kind: 'disk' })
+
+    const nullKindBox = await source('null-kind')
+    const nullKindCp = await service.create(organizationId, nullKindBox.id)
+    await finish(nullKindCp.exportJobId!, { ...archive(nullKindCp), kind: null })
+    expect(await service.get(organizationId, nullKindCp.id)).toMatchObject({ state: 'failed', activeJobId: null })
   })
 
   it('notifies checkpoint export and import only after their transactions commit', async () => {
