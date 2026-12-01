@@ -107,6 +107,42 @@ pub struct NetConfig {
     pub mac: [u8; 6],
 }
 
+/// Machine configuration supplied when cold-restoring a snapshot via
+/// [`Vm::from_state`](crate::Vm::from_state).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreConfig {
+    /// The disks to attach on cold restore, in slot order (`vda`, `vdb`, ...).
+    /// Must match the snapshot's disk layout.
+    pub disks: Vec<DiskConfig>,
+}
+
+fn validate_disks(disks: &[DiskConfig]) -> Result<()> {
+    if disks.len() > MAX_DISKS {
+        return Err(Error::InvalidDiskCount(disks.len()));
+    }
+    for (index, disk) in disks.iter().enumerate() {
+        if disk.block_id.is_empty()
+            || disks[..index]
+                .iter()
+                .any(|other| other.block_id == disk.block_id)
+        {
+            return Err(Error::InvalidDiskId(disk.block_id.clone()));
+        }
+    }
+    Ok(())
+}
+
+impl RestoreConfig {
+    /// Checks static restore configuration without calling the host.
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        expect(dead_code, reason = "Only Linux x86_64 restores snapshots yet.")
+    )]
+    pub(crate) fn validate(&self) -> Result<()> {
+        validate_disks(&self.disks)
+    }
+}
+
 impl VmConfig {
     #[cfg(test)]
     pub(crate) fn validate_device_less(&self) -> Result<()> {
@@ -136,18 +172,7 @@ impl VmConfig {
         if self.memory_mib == 0 {
             return Err(Error::InvalidMemorySize(self.memory_mib));
         }
-        if self.disks.len() > MAX_DISKS {
-            return Err(Error::InvalidDiskCount(self.disks.len()));
-        }
-        for (index, disk) in self.disks.iter().enumerate() {
-            if disk.block_id.is_empty()
-                || self.disks[..index]
-                    .iter()
-                    .any(|other| other.block_id == disk.block_id)
-            {
-                return Err(Error::InvalidDiskId(disk.block_id.clone()));
-            }
-        }
+        validate_disks(&self.disks)?;
         if self.cmdline.len() >= MAX_CMDLINE_BYTES {
             return Err(Error::InvalidCommandLine("2048 bytes or longer"));
         }
