@@ -9,7 +9,7 @@
 #include "boxlite.h"
 
 #include <arpa/inet.h>
-#include <assert.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,10 +18,37 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+static void check_failed(const char *file, int line, const char *expr) {
+  char line_buf[32];
+  size_t pos = sizeof(line_buf) - 1;
+  line_buf[pos] = '\0';
+  unsigned int n = line > 0 ? (unsigned int)line : 0U;
+  do {
+    line_buf[--pos] = (char)('0' + (n % 10U));
+    n /= 10U;
+  } while (n > 0U && pos > 0);
+  fputs("CHECK failed at ", stderr);
+  fputs(file, stderr);
+  fputc(':', stderr);
+  fputs(&line_buf[pos], stderr);
+  fputs(": ", stderr);
+  fputs(expr, stderr);
+  fputc('\n', stderr);
+  abort();
+}
+
+#define CHECK(cond)                                                            \
+  do {                                                                         \
+    if (!(cond)) {                                                             \
+      check_failed(__FILE__, __LINE__, #cond);                                 \
+    }                                                                          \
+  } while (0)
+
 typedef struct Route {
   const char *request_line;
   const char *status;
   const char *body;
+  const char *must_contain[8];
 } Route;
 
 #define BOX_JSON                                                               \
@@ -32,12 +59,25 @@ typedef struct Route {
 
 static const Route ENABLED_ROUTES[] = {
     {"GET /v1/boxes/b1 HTTP/1.1", "200 OK", BOX_JSON},
-    {"GET /v1/config HTTP/1.1", "200 OK",
-     "{\"capabilities\":{\"sync_exec_enabled\":true}}"},
-    {"POST /v1/boxes/b1/exec HTTP/1.1", "200 OK",
+    {"GET /v1/config HTTP/1.1",
+     "200 OK",
+     "{\"capabilities\":{\"sync_exec_enabled\":true,\"exec_user_enabled\":true}"
+     "}",
+     {NULL}},
+    {"GET /v1/config HTTP/1.1",
+     "200 OK",
+     "{\"capabilities\":{\"sync_exec_enabled\":true,\"exec_user_enabled\":true}"
+     "}",
+     {NULL}},
+    {"POST /v1/boxes/b1/exec HTTP/1.1",
+     "200 OK",
      "{\"exit_code\":0,\"stdout\":\"hello\\n\",\"stderr\":\"\","
      "\"stdout_truncated\":false,\"stderr_truncated\":false,"
-     "\"error_message\":null}"},
+     "\"error_message\":null}",
+     {"\"sync\":true", "\"command\":\"echo\"", "\"args\":[\"hi\"]",
+      "\"env\":{\"FOO\":\"bar\"}", "\"working_dir\":\"/workspace\"",
+      "\"user\":\"alice\"", "\"timeout_seconds\":5.0",
+      "\"max_output_bytes\":2048"}},
     {"POST /v1/boxes/b1/exec HTTP/1.1", "200 OK",
      "{\"exit_code\":7,\"stdout\":\"part\",\"stderr\":\"warn\","
      "\"stdout_truncated\":true,\"stderr_truncated\":true,"
@@ -173,6 +213,22 @@ static int serve_one(int listener, const Route *route) {
   size_t line_len = strlen(route->request_line);
   int matched = strncmp(request, route->request_line, line_len) == 0 &&
                 strncmp(request + line_len, "\r\n", 2) == 0;
+  if (matched) {
+    char *body_start = strstr(request, "\r\n\r\n");
+    const char *req_body = body_start != NULL ? body_start + 4 : "";
+    for (size_t i = 0; i < 8 && route->must_contain[i] != NULL; i++) {
+      if (strstr(req_body, route->must_contain[i]) == NULL) {
+        fputs("Route ", stderr);
+        fputs(route->request_line, stderr);
+        fputs(" missing expected substring: ", stderr);
+        fputs(route->must_contain[i], stderr);
+        fputs("\nBody: ", stderr);
+        fputs(req_body, stderr);
+        fputc('\n', stderr);
+        matched = 0;
+      }
+    }
+  }
   const char *status = matched ? route->status : "404 Not Found";
   const char *body = matched ? route->body : NOT_FOUND_BODY;
 
@@ -204,21 +260,21 @@ static int serve_one(int listener, const Route *route) {
 
 static pid_t start_server(const Route *routes, size_t count, uint16_t *port) {
   int listener = socket(AF_INET, SOCK_STREAM, 0);
-  assert(listener >= 0);
+  CHECK(listener >= 0);
 
   struct sockaddr_in address = {0};
   address.sin_family = AF_INET;
   address.sin_addr.s_addr = htonl(0x7f000001U);
   address.sin_port = 0;
-  assert(bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0);
-  assert(listen(listener, 4) == 0);
+  CHECK(bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0);
+  CHECK(listen(listener, 4) == 0);
 
   socklen_t address_len = sizeof(address);
-  assert(getsockname(listener, (struct sockaddr *)&address, &address_len) == 0);
+  CHECK(getsockname(listener, (struct sockaddr *)&address, &address_len) == 0);
   *port = ntohs(address.sin_port);
 
   pid_t child = fork();
-  assert(child >= 0);
+  CHECK(child >= 0);
   if (child == 0) {
     alarm(15);
     int all_matched = 1;
@@ -244,23 +300,23 @@ static void drain_until_done(CBoxliteRuntime *runtime, const int *done) {
       break;
     }
   }
-  assert(*done);
+  CHECK(*done);
 }
 
 static CBoxliteRuntime *create_rest_runtime(uint16_t port) {
   char url[64];
   // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling)
   int len = snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)port);
-  assert(len > 0 && (size_t)len < sizeof(url));
+  CHECK(len > 0 && (size_t)len < sizeof(url));
 
   CBoxliteError error = {0};
   CBoxliteRestOptions *rest = NULL;
-  assert(boxlite_rest_options_new(url, &rest, &error) == Ok);
-  assert(rest != NULL);
+  CHECK(boxlite_rest_options_new(url, &rest, &error) == Ok);
+  CHECK(rest != NULL);
 
   CBoxliteRuntime *runtime = NULL;
-  assert(boxlite_rest_runtime_new_with_options(rest, &runtime, &error) == Ok);
-  assert(runtime != NULL);
+  CHECK(boxlite_rest_runtime_new_with_options(rest, &runtime, &error) == Ok);
+  CHECK(runtime != NULL);
   boxlite_rest_options_free(rest);
   boxlite_error_free(&error);
   return runtime;
@@ -271,54 +327,54 @@ static void test_argument_validation(CBoxHandle *box) {
   BoxliteCommand cmd = {.command = "echo"};
 
   // NULL handle
-  assert(boxlite_box_exec_sync(NULL, &cmd, 0, on_sync_exec, NULL, &error) ==
-         InvalidArgument);
+  CHECK(boxlite_box_exec_sync(NULL, &cmd, 0, on_sync_exec, NULL, &error) ==
+        InvalidArgument);
   boxlite_error_free(&error);
 
   // NULL cmd
-  assert(boxlite_box_exec_sync(box, NULL, 0, on_sync_exec, NULL, &error) ==
-         InvalidArgument);
+  CHECK(boxlite_box_exec_sync(box, NULL, 0, on_sync_exec, NULL, &error) ==
+        InvalidArgument);
   boxlite_error_free(&error);
 
   // NULL cmd->command
   BoxliteCommand null_cmd = {.command = NULL};
-  assert(boxlite_box_exec_sync(box, &null_cmd, 0, on_sync_exec, NULL, &error) ==
-         InvalidArgument);
+  CHECK(boxlite_box_exec_sync(box, &null_cmd, 0, on_sync_exec, NULL, &error) ==
+        InvalidArgument);
   boxlite_error_free(&error);
 
   // NULL callback
-  assert(boxlite_box_exec_sync(box, &cmd, 0, NULL, NULL, &error) ==
-         InvalidArgument);
+  CHECK(boxlite_box_exec_sync(box, &cmd, 0, NULL, NULL, &error) ==
+        InvalidArgument);
   boxlite_error_free(&error);
 
   // tty != 0
   BoxliteCommand tty_cmd = {.command = "echo", .tty = 1};
-  assert(boxlite_box_exec_sync(box, &tty_cmd, 0, on_sync_exec, NULL, &error) ==
-         InvalidArgument);
+  CHECK(boxlite_box_exec_sync(box, &tty_cmd, 0, on_sync_exec, NULL, &error) ==
+        InvalidArgument);
   boxlite_error_free(&error);
 
   // Out-of-bounds max_output_bytes
-  assert(boxlite_box_exec_sync(box, &cmd, 512, on_sync_exec, NULL, &error) ==
-         InvalidArgument);
+  CHECK(boxlite_box_exec_sync(box, &cmd, 512, on_sync_exec, NULL, &error) ==
+        InvalidArgument);
   boxlite_error_free(&error);
 
-  assert(boxlite_box_exec_sync(box, &cmd, (size_t)11 * 1024 * 1024,
-                               on_sync_exec, NULL, &error) == InvalidArgument);
+  CHECK(boxlite_box_exec_sync(box, &cmd, (size_t)11 * 1024 * 1024, on_sync_exec,
+                              NULL, &error) == InvalidArgument);
   boxlite_error_free(&error);
 
   // Out-of-bounds timeout_secs
   BoxliteCommand bad_timeout = {.command = "echo", .timeout_secs = 301.0};
-  assert(boxlite_box_exec_sync(box, &bad_timeout, 0, on_sync_exec, NULL,
-                               &error) == InvalidArgument);
+  CHECK(boxlite_box_exec_sync(box, &bad_timeout, 0, on_sync_exec, NULL,
+                              &error) == InvalidArgument);
   boxlite_error_free(&error);
 
   // Simple API NULL checks
   CSyncExecResult *simple_res = NULL;
-  assert(boxlite_simple_exec_sync(NULL, &cmd, 0, &simple_res, &error) ==
-         InvalidArgument);
+  CHECK(boxlite_simple_exec_sync(NULL, &cmd, 0, &simple_res, &error) ==
+        InvalidArgument);
   boxlite_error_free(&error);
-  assert(boxlite_simple_exec_sync((CBoxliteSimple *)0x1, &cmd, 0, NULL,
-                                  &error) == InvalidArgument);
+  CHECK(boxlite_simple_exec_sync((CBoxliteSimple *)0x1, &cmd, 0, NULL,
+                                 &error) == InvalidArgument);
   boxlite_error_free(&error);
   boxlite_free_sync_exec_result(NULL);
 }
@@ -333,68 +389,81 @@ static void test_rest_enabled_flows(void) {
   CBoxliteError error = {0};
 
   BoxSeen box_seen = {0};
-  assert(boxlite_get(runtime, "b1", on_box, &box_seen, &error) == Ok);
+  CHECK(boxlite_get(runtime, "b1", on_box, &box_seen, &error) == Ok);
   drain_until_done(runtime, &box_seen.done);
-  assert(box_seen.code == Ok);
-  assert(box_seen.box != NULL);
+  CHECK(box_seen.code == Ok);
+  CHECK(box_seen.box != NULL);
 
   test_argument_validation(box_seen.box);
 
-  // 1. Normal execution
-  BoxliteCommand cmd = {.command = "echo", .timeout_secs = 5.0};
+  // 1. Normal execution with options (verified against request JSON body)
+  const char *args1[] = {"hi"};
+  const char *env1[] = {"FOO", "bar"};
+  BoxliteCommand cmd1 = {
+      .command = "echo",
+      .args = args1,
+      .argc = 1,
+      .env_pairs = env1,
+      .env_count = 2,
+      .workdir = "/workspace",
+      .user = "alice",
+      .timeout_secs = 5.0,
+  };
   SyncSeen seen1 = {0};
-  assert(boxlite_box_exec_sync(box_seen.box, &cmd, 0, on_sync_exec, &seen1,
-                               &error) == Ok);
+  CHECK(boxlite_box_exec_sync(box_seen.box, &cmd1, 2048, on_sync_exec, &seen1,
+                              &error) == Ok);
   drain_until_done(runtime, &seen1.done);
-  assert(seen1.code == Ok);
-  assert(seen1.has_result == 1);
-  assert(seen1.exit_code == 0);
-  assert(strcmp(seen1.stdout_buf, "hello\n") == 0);
-  assert(seen1.stdout_len == 6);
-  assert(strcmp(seen1.stderr_buf, "") == 0);
-  assert(seen1.stderr_len == 0);
-  assert(!seen1.stdout_truncated);
-  assert(!seen1.stderr_truncated);
-  assert(!seen1.has_error_message);
+  CHECK(seen1.code == Ok);
+  CHECK(seen1.has_result == 1);
+  CHECK(seen1.exit_code == 0);
+  CHECK(strcmp(seen1.stdout_buf, "hello\n") == 0);
+  CHECK(seen1.stdout_len == 6);
+  CHECK(strcmp(seen1.stderr_buf, "") == 0);
+  CHECK(seen1.stderr_len == 0);
+  CHECK(!seen1.stdout_truncated);
+  CHECK(!seen1.stderr_truncated);
+  CHECK(!seen1.has_error_message);
+
+  BoxliteCommand cmd = {.command = "echo", .timeout_secs = 5.0};
 
   // 2. Truncated output + error_message
   SyncSeen seen2 = {0};
-  assert(boxlite_box_exec_sync(box_seen.box, &cmd, 4096, on_sync_exec, &seen2,
-                               &error) == Ok);
+  CHECK(boxlite_box_exec_sync(box_seen.box, &cmd, 4096, on_sync_exec, &seen2,
+                              &error) == Ok);
   drain_until_done(runtime, &seen2.done);
-  assert(seen2.code == Ok);
-  assert(seen2.has_result == 1);
-  assert(seen2.exit_code == 7);
-  assert(strcmp(seen2.stdout_buf, "part") == 0);
-  assert(strcmp(seen2.stderr_buf, "warn") == 0);
-  assert(seen2.stdout_truncated);
-  assert(seen2.stderr_truncated);
-  assert(seen2.has_error_message);
-  assert(strcmp(seen2.error_message, "output truncated") == 0);
+  CHECK(seen2.code == Ok);
+  CHECK(seen2.has_result == 1);
+  CHECK(seen2.exit_code == 7);
+  CHECK(strcmp(seen2.stdout_buf, "part") == 0);
+  CHECK(strcmp(seen2.stderr_buf, "warn") == 0);
+  CHECK(seen2.stdout_truncated);
+  CHECK(seen2.stderr_truncated);
+  CHECK(seen2.has_error_message);
+  CHECK(strcmp(seen2.error_message, "output truncated") == 0);
 
   // 3. HTTP 408 Request Timeout
   SyncSeen seen3 = {0};
-  assert(boxlite_box_exec_sync(box_seen.box, &cmd, 0, on_sync_exec, &seen3,
-                               &error) == Ok);
+  CHECK(boxlite_box_exec_sync(box_seen.box, &cmd, 0, on_sync_exec, &seen3,
+                              &error) == Ok);
   drain_until_done(runtime, &seen3.done);
-  assert(seen3.code == Internal);
-  assert(!seen3.has_result);
+  CHECK(seen3.code == Internal);
+  CHECK(!seen3.has_result);
 
   // 4. HTTP 201 Created (legacy server fallback rejected)
   SyncSeen seen4 = {0};
-  assert(boxlite_box_exec_sync(box_seen.box, &cmd, 0, on_sync_exec, &seen4,
-                               &error) == Ok);
+  CHECK(boxlite_box_exec_sync(box_seen.box, &cmd, 0, on_sync_exec, &seen4,
+                              &error) == Ok);
   drain_until_done(runtime, &seen4.done);
-  assert(seen4.code == Internal);
-  assert(!seen4.has_result);
-  assert(strstr(seen4.message, "201 Created") != NULL);
+  CHECK(seen4.code == Internal);
+  CHECK(!seen4.has_result);
+  CHECK(strstr(seen4.message, "201 Created") != NULL);
 
   boxlite_box_free(box_seen.box);
   boxlite_runtime_free(runtime);
 
   int status = 0;
-  assert(waitpid(server, &status, 0) == server);
-  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(waitpid(server, &status, 0) == server);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 static void test_rest_capability_disabled(void) {
@@ -407,31 +476,88 @@ static void test_rest_capability_disabled(void) {
   CBoxliteError error = {0};
 
   BoxSeen box_seen = {0};
-  assert(boxlite_get(runtime, "b1", on_box, &box_seen, &error) == Ok);
+  CHECK(boxlite_get(runtime, "b1", on_box, &box_seen, &error) == Ok);
   drain_until_done(runtime, &box_seen.done);
-  assert(box_seen.code == Ok);
-  assert(box_seen.box != NULL);
+  CHECK(box_seen.code == Ok);
+  CHECK(box_seen.box != NULL);
 
   BoxliteCommand cmd = {.command = "echo"};
   SyncSeen seen = {0};
-  assert(boxlite_box_exec_sync(box_seen.box, &cmd, 0, on_sync_exec, &seen,
-                               &error) == Ok);
+  CHECK(boxlite_box_exec_sync(box_seen.box, &cmd, 0, on_sync_exec, &seen,
+                              &error) == Ok);
   drain_until_done(runtime, &seen.done);
-  assert(seen.code == Unsupported);
-  assert(!seen.has_result);
+  CHECK(seen.code == Unsupported);
+  CHECK(!seen.has_result);
 
   boxlite_box_free(box_seen.box);
   boxlite_runtime_free(runtime);
 
   int status = 0;
-  assert(waitpid(server, &status, 0) == server);
-  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(waitpid(server, &status, 0) == server);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void test_rest_stopped_runtime(void) {
+  int listener = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(listener >= 0);
+
+  struct sockaddr_in address = {0};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(0x7f000001U);
+  address.sin_port = 0;
+  CHECK(bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0);
+  CHECK(listen(listener, 4) == 0);
+
+  socklen_t address_len = sizeof(address);
+  CHECK(getsockname(listener, (struct sockaddr *)&address, &address_len) == 0);
+  uint16_t port = ntohs(address.sin_port);
+
+  pid_t server = fork();
+  CHECK(server >= 0);
+  if (server == 0) {
+    alarm(15);
+    Route get_box = {"GET /v1/boxes/b1 HTTP/1.1", "200 OK", BOX_JSON, {NULL}};
+    if (!serve_one(listener, &get_box)) {
+      close(listener);
+      _exit(20);
+    }
+    struct pollfd pfd = {.fd = listener, .events = POLLIN};
+    int ready = poll(&pfd, 1, 200);
+    close(listener);
+    // Any incoming connection after runtime_free means a POST was attempted.
+    _exit(ready == 0 ? 0 : 21);
+  }
+  close(listener);
+
+  CBoxliteRuntime *runtime = create_rest_runtime(port);
+  CBoxliteError error = {0};
+
+  BoxSeen box_seen = {0};
+  CHECK(boxlite_get(runtime, "b1", on_box, &box_seen, &error) == Ok);
+  drain_until_done(runtime, &box_seen.done);
+  CHECK(box_seen.code == Ok);
+  CHECK(box_seen.box != NULL);
+
+  boxlite_runtime_free(runtime);
+
+  BoxliteCommand cmd = {.command = "echo"};
+  SyncSeen seen = {0};
+  BoxliteErrorCode code =
+      boxlite_box_exec_sync(box_seen.box, &cmd, 0, on_sync_exec, &seen, &error);
+  CHECK(code == Stopped);
+  boxlite_error_free(&error);
+  boxlite_box_free(box_seen.box);
+
+  int status = 0;
+  CHECK(waitpid(server, &status, 0) == server);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 int main(void) {
   printf("Testing C SDK sync exec...\n");
   test_rest_enabled_flows();
   test_rest_capability_disabled();
+  test_rest_stopped_runtime();
   printf("All sync exec tests passed!\n");
   return 0;
 }

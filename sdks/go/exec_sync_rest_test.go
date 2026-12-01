@@ -370,3 +370,75 @@ func TestRestExecSyncRuntimeCloseReturnsErrRuntimeClosed(t *testing.T) {
 		// may be dropped before delivering a CSyncExecResult.
 	}
 }
+
+func TestRestExecSyncInvalidUTF8ReturnsInvalidArgument(t *testing.T) {
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	box := server.box(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	invalid := string([]byte{0xff, 0xfe})
+	cases := []struct {
+		name    string
+		command string
+		opts    *SyncExecOptions
+	}{
+		{name: "invalid UTF-8 command", command: invalid},
+		{name: "invalid UTF-8 working dir", command: "true", opts: &SyncExecOptions{WorkingDir: invalid}},
+		{name: "invalid UTF-8 user", command: "true", opts: &SyncExecOptions{User: invalid}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := box.ExecSync(ctx, tc.command, nil, tc.opts)
+			if res != nil {
+				t.Fatalf("got result %+v, want nil", res)
+			}
+			requireErrorCode(t, err, ErrInvalidArgument, "")
+		})
+	}
+	if got := server.received(); len(got) != 0 {
+		t.Fatalf("expected no /exec HTTP requests for invalid UTF-8 inputs, got %+v", got)
+	}
+}
+
+func TestRestExecSyncConcurrentCloseBoundary(t *testing.T) {
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	box := server.box(t)
+
+	const workers = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := box.ExecSync(context.Background(), "true", nil, nil)
+			errs <- err
+		}()
+	}
+
+	if err := box.runtime.Close(); err != nil {
+		t.Fatalf("Close runtime: %v", err)
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err == nil {
+			continue
+		}
+		var e *Error
+		if errors.Is(err, ErrRuntimeClosed) || (errors.As(err, &e) && (e.Code == ErrStopped || e.Code == ErrInvalidState || e.Code == ErrNotFound)) {
+			continue
+		}
+		t.Fatalf("unexpected error during concurrent Close: %v", err)
+	}
+
+	sent := len(server.received())
+	if _, err := box.ExecSync(context.Background(), "true", nil, nil); !errors.Is(err, ErrRuntimeClosed) {
+		t.Fatalf("ExecSync after Close: got %v, want ErrRuntimeClosed", err)
+	}
+	if got := len(server.received()); got != sent {
+		t.Fatalf("ExecSync after Close sent %d request(s)", got-sent)
+	}
+}

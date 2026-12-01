@@ -721,8 +721,8 @@ Result of a synchronous, non-interactive command execution (`Box.exec_sync()`, `
 | `exit_code` | `int` | Process exit code (`0` = success) |
 | `stdout` | `str` | Captured standard output |
 | `stderr` | `str` | Captured standard error |
-| `stdout_truncated` | `bool` | `True` if `stdout` exceeded `max_output_bytes` (`1024..=10485760`, default `1048576`) |
-| `stderr_truncated` | `bool` | `True` if `stderr` exceeded `max_output_bytes` (`1024..=10485760`, default `1048576`) |
+| `stdout_truncated` | `bool` | `True` if `stdout` exceeded `max_output_bytes` (`1024..=10485760`, default `1048576`) or guest output buffering dropped data; UTF-8 replacement or multi-byte boundary adjustment may make the returned text slightly longer in bytes than `max_output_bytes` |
+| `stderr_truncated` | `bool` | `True` if `stderr` exceeded `max_output_bytes` (`1024..=10485760`, default `1048576`) or guest output buffering dropped data; UTF-8 replacement or multi-byte boundary adjustment may make the returned text slightly longer in bytes than `max_output_bytes` |
 | `error_message` | `str \| None` | Diagnostic message if execution failed or was terminated |
 
 ---

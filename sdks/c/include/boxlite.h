@@ -1614,8 +1614,11 @@ void boxlite_free_sync_exec_result(struct CSyncExecResult *result);
 // - If non-NULL, `cmd` must point to a valid `BoxliteCommand` whose non-NULL
 //   string and array pointers remain valid for the duration of this call
 //   (they are copied before returning and need not outlive submission).
-// - `user_data` is forwarded verbatim to `cb` on completion dispatch and must
-//   remain valid until `cb` runs (or the runtime is shut down).
+// - `user_data` is forwarded verbatim to `cb` on completion dispatch. After
+//   this call returns `Ok`, `user_data` must remain valid until `cb` has
+//   finished running, or — if the caller stops draining — until
+//   `boxlite_runtime_free` has returned and all in-flight
+//   `boxlite_runtime_drain` calls have exited.
 // - If non-NULL, `out_error` must point to writable `CBoxliteError` storage.
 enum BoxliteErrorCode boxlite_box_exec_sync(CBoxHandle *handle,
                                             const struct BoxliteCommand *cmd,
