@@ -156,6 +156,56 @@ func TestIntegration(t *testing.T) {
 		if disabled.Code != missing.Code || disabled.Body.String() != missing.Body.String() {
 			t.Fatal("unavailable names must be indistinguishable")
 		}
+		resource := orgPath(org) + "/" + reply["id"]
+		get := func(path string) *httptest.ResponseRecorder { return call(http.MethodGet, path, "", "token", "") }
+		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodDelete} {
+			target := resource
+			if method == http.MethodGet {
+				target = orgPath(org) + "?limit=1"
+			}
+			assertCode(call(method, target, "", "wrong", ""), 401, "unauthorized")
+		}
+		list := get(orgPath(org) + "?limit=1")
+		var page struct {
+			Secrets []map[string]string `json:"secrets"`
+		}
+		if list.Code != 200 || list.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(list.Body.Bytes(), &page) != nil || len(page.Secrets) != 1 || len(page.Secrets[0]) != 2 || page.Secrets[0]["id"] != reply["id"] || page.Secrets[0]["name"] != first.Name {
+			t.Fatal("expected the owner's identity only")
+		}
+		empty := get(orgPath(org) + "?limit=1&after=" + reply["id"])
+		if empty.Code != 200 || strings.TrimSpace(empty.Body.String()) != `{"secrets":[]}` {
+			t.Fatal("expected empty final page")
+		}
+		assertCode(get(orgPath(org)+"?limit=1002"), 422, "invalid_page")
+		assertCode(get(orgPath(org)+"?limit=1&after=bad"), 422, "invalid_page")
+		head := func(path string) int { return call(http.MethodHead, path, "", "token", "").Code }
+		remove := func(path string) int { return call(http.MethodDelete, path, "", "token", "").Code }
+		foreign := orgPath(otherOrg) + "/" + reply["id"]
+		if head(foreign) != 404 || remove(foreign) != 204 || head(resource) != 204 {
+			t.Fatal("foreign deletion changed the owner")
+		}
+		private := call(http.MethodPost, "/internal/v1/boxes/BoxListScope/secrets", encode(org, []wireSecret{second}), "token", "application/json")
+		var privateID string
+		if private.Code != 201 || pool.QueryRow(ctx, "SELECT id::text FROM secret WHERE box_id='BoxListScope'").Scan(&privateID) != nil {
+			t.Fatal("could not create private secret")
+		}
+		privatePath := orgPath(org) + "/" + privateID
+		if head(privatePath) != 404 || remove(privatePath) != 204 || get(orgPath(org)+"?limit=100").Body.String() != list.Body.String() {
+			t.Fatal("box-owned secret appeared in organization management")
+		}
+		var exists bool
+		if err := pool.QueryRow(ctx, "SELECT EXISTS (SELECT FROM secret WHERE id=$1)", privateID).Scan(&exists); err != nil || !exists {
+			t.Fatal("box-owned secret was deleted")
+		}
+		if remove(resource) != 204 || remove(resource) != 204 || head(resource) != 404 {
+			t.Fatal("expected idempotent scoped deletion")
+		}
+		recreated := request(org, "", string(data))
+		var replacement map[string]string
+		if recreated.Code != 201 || json.Unmarshal(recreated.Body.Bytes(), &replacement) != nil || replacement["id"] == reply["id"] || remove(resource) != 204 || request(org, "/resolve", resolve).Code != 200 {
+			t.Fatal("stale deletion affected recreated name")
+		}
+
 	})
 	t.Run("retirement is scoped and prevents delayed transfers", func(t *testing.T) {
 		const otherOrg = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"

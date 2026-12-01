@@ -37,6 +37,9 @@ func writeRoutes(pool *pgxpool.Pool, cipher *encryption.Cipher) http.Handler {
 	const metadataPath = "/internal/v1/secrets/{secret_id}"
 	const orgPath = "/internal/v1/organizations/{org_id}/secrets"
 	mux.HandleFunc("POST "+orgPath, a.createOrganizationSecret)
+	mux.HandleFunc("GET "+orgPath, a.listOrganizationSecrets)
+	mux.HandleFunc("HEAD "+orgPath+"/{secret_id}", a.checkOrganizationSecret)
+	mux.HandleFunc("DELETE "+orgPath+"/{secret_id}", a.deleteOrganizationSecret)
 	mux.HandleFunc("POST "+orgPath+"/resolve", a.resolveOrganizationSecrets)
 	mux.HandleFunc("POST "+transferPath, a.transfer)
 	mux.HandleFunc("GET "+metadataPath, a.metadata)

@@ -317,6 +317,34 @@ paths:
   # Boxes
   # -------------------------------------------------------------------------
   /secrets:
+    get:
+      operationId: listOrganizationSecrets
+      summary: List named secrets in the caller's organization
+      description: Requires read:secrets. Results are ordered by immutable secret ID.
+      parameters:
+        - $ref: "#/components/parameters/pageSize"
+        - $ref: "#/components/parameters/pageToken"
+      responses:
+        "200":
+          description: Organization secret identities
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [secrets]
+                properties:
+                  secrets:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/OrganizationSecretIdentity"
+                  next_page_token:
+                    type: string
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "403":
+          description: Caller lacks permission to list organization secrets
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
     post:
       operationId: createOrganizationSecret
       summary: Save a named secret for use by Boxes in the caller's organization
@@ -333,20 +361,39 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                required: [id, name]
-                properties:
-                  id:
-                    type: string
-                    format: uuid
-                  name:
-                    type: string
+                $ref: "#/components/schemas/OrganizationSecretIdentity"
         "400":
           $ref: "#/components/responses/BadRequestError"
         "403":
           description: Caller lacks permission to provision organization secrets
         "409":
           $ref: "#/components/responses/ConflictError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+
+  /secrets/{secret_id}:
+    delete:
+      operationId: deleteOrganizationSecret
+      summary: Delete an unused named secret by ID
+      description: Requires write:secrets. A stopped Box retains its reference until destruction.
+      parameters:
+        - name: secret_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Removal confirmed, including a repeated request by the owning organization
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "403":
+          description: Caller lacks permission to delete organization secrets
+        "404":
+          description: No organization secret with this ID belongs to the caller's organization
+        "409":
+          description: A Box still references the secret
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
 
@@ -4029,6 +4076,17 @@ components:
           minLength: 1
           maxLength: 64
           description: Name of a secret in the authenticated caller's organization.
+
+    OrganizationSecretIdentity:
+      type: object
+      required: [id, name]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
 
     SecretSpec:
       type: object

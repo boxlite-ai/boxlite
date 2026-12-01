@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import boxlite
 import pytest
@@ -69,6 +69,30 @@ def private_count(box_id, service):
     )
     require(proc.returncode == 0, "Secret Server database check failed")
     return int(proc.stdout.strip())
+
+
+def listed_secret(secret_id):
+    query = {"pageSize": 100}
+    while True:
+        status, page = request_json("GET", "/v1/secrets?" + urlencode(query))
+        require(status == 200, "organization secret listing failed")
+        for item in page["secrets"]:
+            require(set(item) == {"id", "name"}, "list exposed extra fields")
+            if item["id"] == secret_id:
+                return item
+        if "next_page_token" not in page:
+            return None
+        query["pageToken"] = page["next_page_token"]
+
+
+async def delete_after_destruction(path):
+    async with asyncio.timeout(180):
+        while True:
+            status, _ = request_json("DELETE", path)
+            if status == 204:
+                return
+            require(status == 409, "organization secret deletion failed")
+            await asyncio.sleep(1)
 
 
 @pytest.mark.e2e
@@ -141,7 +165,10 @@ async def test_named_secret_lifecycle(rt, image, e2e_auth):
                 path_prefix=foreign_prefix,
             )
         )
+        path = "/v1/secrets/" + identity["id"]
         async with AsyncExitStack() as boxes:
+            boxes.push_async_callback(delete_after_destruction, path)
+            assert listed_secret(identity["id"]) == identity
             try:
                 try:
                     unexpected = await other.create(
@@ -175,10 +202,14 @@ async def test_named_secret_lifecycle(rt, image, e2e_auth):
                 await a.stop()
                 await state(rt, a.id, "stopped")
                 assert private_count(a.id, service) == 1
+                require(request_json("DELETE", path)[0] == 409, "stopped Box lost its reference")
                 await a.start()
                 await state(rt, a.id, "running")
                 await verify(a, uri, mixed, original_values)
             async with asyncio.timeout(180):
                 while private_count(a.id, service):
                     await asyncio.sleep(1)
+            require(request_json("DELETE", path)[0] == 409, "Box B lost its shared reference")
             await verify(b, uri, [shared_policy], original_values)
+        require(request_json("DELETE", path)[0] == 204, "owner deletion retry failed")
+        assert listed_secret(identity["id"]) is None

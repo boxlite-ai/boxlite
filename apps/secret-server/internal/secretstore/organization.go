@@ -10,6 +10,31 @@ import (
 
 var ErrOrganizationNameConflict = errors.New("organization secret name already exists")
 
+type OrganizationSecretIdentity struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func ListOrganizationSecrets(ctx context.Context, db *pgxpool.Pool, org, after string, limit int) ([]OrganizationSecretIdentity, error) {
+	rows, err := db.Query(ctx, `SELECT id::text, name FROM secret
+		WHERE organization_id=$1 AND scope='org' AND (NULLIF($2::text,'') IS NULL OR id>NULLIF($2::text,'')::uuid)
+		ORDER BY id LIMIT $3`, org, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[OrganizationSecretIdentity])
+}
+
+func CheckOrganizationSecret(ctx context.Context, db *pgxpool.Pool, org, id string) error {
+	var exists bool
+	return db.QueryRow(ctx, "SELECT true FROM secret WHERE organization_id=$1 AND id=$2 AND scope='org'", org, id).Scan(&exists)
+}
+
+func DeleteOrganizationSecret(ctx context.Context, db *pgxpool.Pool, org, id string) error {
+	_, err := db.Exec(ctx, "DELETE FROM secret WHERE organization_id=$1 AND id=$2 AND scope='org'", org, id)
+	return err
+}
+
 func InsertOrganizationSecret(ctx context.Context, db *pgxpool.Pool, org string, s Secret) error {
 	m := s.Metadata
 	tag, err := db.Exec(ctx, `INSERT INTO secret

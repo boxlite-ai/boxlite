@@ -36,6 +36,18 @@ transfers and `GET /internal/v1/secrets/{secret_id}` for metadata. A successful
 transfer returns secret IDs without values. Identical retries return the same IDs;
 a changed value or policy returns `secret_conflict`.
 
+The write role serves the following operations under `/internal/v1/organizations/{org_id}/secrets`.
+
+| Method and path relative to the collection | Result |
+| --- | --- |
+| POST collection | Create a named credential. |
+| GET collection | Return IDs and names ordered by ID. Use `limit` (1–1001) and an optional UUID cursor `after`. |
+| POST `/resolve` | Resolve names to IDs and routing policy. |
+| HEAD `/{secret_id}` | Confirm organization ownership with 204 or return 404. |
+| DELETE `/{secret_id}` | Remove the organization's record. Repeat delivery returns 204. |
+
+The hosted API verifies Box references before sending a delete.
+
 The secret store serializes transfers for each box with a transaction-scoped lock.
 It checks the organization before names, and rolls back the batch if retry comparison
 fails. Metadata reads do not retrieve encrypted values.

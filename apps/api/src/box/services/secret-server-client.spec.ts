@@ -41,7 +41,7 @@ describe('SecretServerClient HTTP boundary', () => {
     server = createServer(async (request, response) => {
       const chunks: Buffer[] = []
       for await (const chunk of request) chunks.push(chunk)
-      const body = JSON.parse(Buffer.concat(chunks).toString())
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined
       requests.push({ path: request.url, authorization: request.headers.authorization, body })
       respond(response, body)
     })
@@ -87,6 +87,20 @@ describe('SecretServerClient HTTP boundary', () => {
         body: { created_by: 'creator', secret: { ...secrets[0], placeholder: '<BOXLITE_SECRET:first>' } },
       },
     ])
+  })
+
+  it('limits listing to IDs and names and rejects an invalid store response', async () => {
+    const item = { id: ids[1], name: 'second', headers: {}, value: 'extra' }
+    respond = (res) => res.end(JSON.stringify({ secrets: [item] }))
+    const store = client(url)
+    await expect(store.listOrganizationSecrets('org-a', ids[0], 2)).resolves.toEqual([{ id: ids[1], name: 'second' }])
+    expect(requests[0]).toEqual({
+      path: '/internal/v1/organizations/org-a/secrets?limit=2&after=' + ids[0],
+      authorization: 'Bearer dev-token',
+      body: undefined,
+    })
+    respond = (res) => res.end(JSON.stringify({ secrets: [{ name: 'unknown' }] }))
+    await expect(store.listOrganizationSecrets('org-a', undefined, 2)).rejects.toThrow('Invalid secret store response')
   })
 
   it('resolves only names and preserves mixed input order and saved policy', async () => {

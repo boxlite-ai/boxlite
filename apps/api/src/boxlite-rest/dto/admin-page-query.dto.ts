@@ -8,7 +8,7 @@ import { Type } from 'class-transformer'
 import { IsInt, IsString, Length, Max, Min, ValidateIf, isUUID } from 'class-validator'
 import { cursorFor, cursorValue } from '../../admin/utils/pagination'
 
-type Resource = 'users' | 'invites'
+type Resource = 'users' | 'invites' | 'secrets'
 
 export class AdminPageQuery {
   @Type(() => Number)
@@ -34,7 +34,7 @@ export class AdminPageQuery {
         cursor[2] !== resource ||
         typeof cursor[3] !== 'string' ||
         !cursor[3] ||
-        (resource === 'invites' && !isUUID(cursor[3]))
+        (resource !== 'users' && !isUUID(cursor[3]))
       ) {
         throw new Error('Invalid page token')
       }

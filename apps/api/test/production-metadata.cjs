@@ -32,7 +32,7 @@ test('production API bundle has valid PostgreSQL entity metadata', { timeout: 15
   console.log(`Validated PostgreSQL metadata for ${dataSource.entityMetadatas.length} production entities`)
 })
 
-test('production API discovers the organization permission and Box cleanup migrations', async () => {
+test('production API discovers the secret permission and lifecycle migrations', async () => {
   const dataSource = new DataSource({
     type: 'postgres',
     migrations: [join(__dirname, '../../dist/apps/api/migrations/*-migration.js')],
@@ -40,5 +40,7 @@ test('production API discovers the organization permission and Box cleanup migra
   await dataSource.buildMetadatas()
   const names = dataSource.migrations.map((migration) => migration.constructor.name)
   assert.ok(names.includes('AddSecretScope1795996800000'), 'missing permission migration')
+  assert.ok(names.includes('OrgSecretRetirement1796169600000'), 'missing organization secret retirement migration')
+  assert.ok(names.includes('AddSecretReadScope1796169600001'), 'missing read permission migration')
   assert.ok(names.includes('BoxSecretCleanup1796083200000'), 'missing cleanup migration')
 })

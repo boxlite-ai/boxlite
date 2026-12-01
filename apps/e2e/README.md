@@ -83,19 +83,18 @@ native stub checks do not satisfy this real VM/storage acceptance case.
 
 ### Named secret lifecycle
 
-Run `cases/test_named_secret_lifecycle.py` against a disposable deployment with the
-Secret Server write and fetch roles enabled, a registered Runner, and HTTPS
-preview access. The owner API key needs Box creation and `write:secrets`.
-Set `BOXLITE_E2E_FOREIGN_PROFILE` to a Box creator in a second organization on
-the same API. Set `BOXLITE_E2E_SECRET_PGSERVICE` to a libpq service with
-read access to the Secret Server's `secret` table. The test uses this connection
-from the test host to count Box-owned records. It creates one organization
-secret per run, which persists with the disposable organization.
+Run the named secret case against a disposable deployment with Secret Server write and fetch roles, a registered Runner, and HTTPS preview access.
+
+- Give the owner API key Box creation, `read:secrets`, and `write:secrets` permissions.
+- Set `BOXLITE_E2E_FOREIGN_PROFILE` to a Box creator in a second organization on the same API.
+- Set `BOXLITE_E2E_SECRET_PGSERVICE` to a libpq service that can count Box-owned rows in the Secret Server's `secret` table.
 
 With the checkout's Python SDK installed and the API profile configured, run
-`pytest apps/e2e/cases/test_named_secret_lifecycle.py -v` from the repository root. The case checks both
-Boxes through a verdict-only upstream, restarts Box A, deletes it, observes its
-private row disappear, then checks Box B again.
+`pytest apps/e2e/cases/test_named_secret_lifecycle.py -v` from the repository root.
+
+The test verifies that both secrets work after Box A restarts and that A's private row disappears after destruction.
+Box B still uses the shared credential and blocks deletion with 409.
+After B is destroyed, deletion returns 204 and the ID disappears from the list.
 
 ### Existing coverage
 

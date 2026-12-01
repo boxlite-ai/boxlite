@@ -55,4 +55,5 @@ export enum OrganizationResourcePermission {
   READ_MEMBERS = 'read:members',
   WRITE_MEMBERS = 'write:members',
   WRITE_SECRETS = 'write:secrets',
+  READ_SECRETS = 'read:secrets',
 }

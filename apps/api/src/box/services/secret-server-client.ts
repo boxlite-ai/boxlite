@@ -17,6 +17,7 @@ const TRANSFER_TIMEOUT_MS = 6000
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export type NamedSecret = { secret: string }
+export type OrganizationSecretIdentity = { id: string; name: string }
 
 function normalizedName(name: string): string {
   return name.replace(/[a-z]/g, (letter) => letter.toUpperCase()).replace(/[^A-Z0-9_]/gu, '_')
@@ -114,16 +115,22 @@ export class SecretServerClient {
     }
   }
 
-  private async organizationRequest(orgId: string, suffix: string, payload: unknown): Promise<unknown> {
+  private async organizationRequest(
+    orgId: string,
+    suffix: string,
+    method: 'POST' | 'GET' | 'HEAD' | 'DELETE',
+    status: number,
+    payload?: unknown,
+  ): Promise<unknown> {
     if (!this.config.get('secretServer.enabled')) throw new ServiceUnavailableException('Secret store unavailable')
     return this.withDeadline(async (signal) => {
       const path = `/internal/v1/organizations/${encodeURIComponent(orgId)}/secrets${suffix}`
-      const response = await this.request(path, payload, signal)
-      if (response.status !== (suffix ? 200 : 201)) {
+      const response = await this.request(path, payload, signal, method)
+      if (response.status !== status) {
         await response.body?.cancel()
         throw new SecretResponseError(response.status)
       }
-      return response.json()
+      if (status !== 204) return response.json()
     })
   }
 
@@ -132,7 +139,7 @@ export class SecretServerClient {
     creator: string,
     secret: BoxSecret,
   ): Promise<{ id: string; name: string }> {
-    const body = await this.organizationRequest(orgId, '', {
+    const body = await this.organizationRequest(orgId, '', 'POST', 201, {
       created_by: creator,
       secret: {
         name: secret.name,
@@ -155,6 +162,37 @@ export class SecretServerClient {
     return { id: body.id, name: secret.name }
   }
 
+  async listOrganizationSecrets(
+    org: string,
+    after: string | undefined,
+    limit: number,
+  ): Promise<OrganizationSecretIdentity[]> {
+    const query = new URLSearchParams({ limit: String(limit) })
+    if (after) query.set('after', after)
+    const body = await this.organizationRequest(org, '?' + query.toString(), 'GET', 200)
+    if (
+      !body ||
+      typeof body !== 'object' ||
+      !('secrets' in body) ||
+      !Array.isArray(body.secrets) ||
+      body.secrets.length > limit
+    )
+      throw new ServiceUnavailableException('Invalid secret store response')
+    return body.secrets.map((item) => {
+      if (!item || typeof item.id !== 'string' || !UUID.test(item.id) || typeof item.name !== 'string' || !item.name)
+        throw new ServiceUnavailableException('Invalid secret store response')
+      return { id: item.id, name: item.name }
+    })
+  }
+
+  async checkOrganizationSecret(org: string, id: string): Promise<void> {
+    await this.organizationRequest(org, '/' + encodeURIComponent(id), 'HEAD', 204)
+  }
+
+  async deleteOrganizationSecret(org: string, id: string): Promise<void> {
+    await this.organizationRequest(org, '/' + encodeURIComponent(id), 'DELETE', 204)
+  }
+
   async resolveForBox(orgId: string, entries: (BoxSecret | NamedSecret)[]): Promise<BoxSecret[]> {
     if (entries.some((entry) => 'secretId' in entry)) throw new BadRequestError('Secret IDs are server-assigned')
     const names = entries.filter((entry): entry is NamedSecret => 'secret' in entry)
@@ -165,7 +203,9 @@ export class SecretServerClient {
     const keys = entries.map((entry) => normalizedName('secret' in entry ? entry.secret : entry.name))
     if (keys.some((key) => !key || key.length > 64) || new Set(keys).size !== keys.length)
       throw new BadRequestError('Invalid or duplicate secret names')
-    const body = await this.organizationRequest(orgId, '/resolve', { names: names.map((entry) => entry.secret) })
+    const body = await this.organizationRequest(orgId, '/resolve', 'POST', 200, {
+      names: names.map((entry) => entry.secret),
+    })
     if (
       !body ||
       typeof body !== 'object' ||

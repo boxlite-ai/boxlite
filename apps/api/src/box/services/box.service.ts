@@ -557,6 +557,7 @@ export class BoxService {
 
       return this.toBoxDto(insertedBox)
     } catch (error) {
+      if (error.code === 'BS001') throw new ConflictException('Referenced secret is being deleted or has been deleted')
       if (error.code === '23505') {
         throw new ConflictException(
           createBoxDto.name

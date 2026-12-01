@@ -597,6 +597,55 @@ request's `secrets` array can be an inline secret or a reference such as
 `{"secret":"openai"}`. Resolution uses the authenticated organization and saves the
 ID and routing policy on the new Box. Multiple Boxes can reference the same row.
 
+Use `GET /api/v1/secrets` with `read:secrets` to list the authenticated
+organization's named secrets. Each entry contains only `id` and `name`.
+Use `pageSize` (default 100, maximum 1000) and pass the returned
+`next_page_token` as `pageToken` for the next page.
+
+Use `DELETE /api/v1/secrets/{secret_id}` with `write:secrets` to delete by ID.
+
+| Condition | HTTP result |
+| --- | --- |
+| A Box still references the ID, including a stopped Box or one awaiting destruction | 409 |
+| The ID is unknown, belongs to another organization, or identifies a Box-owned secret | 404 |
+| Secret Server confirms removal, or the owning organization repeats a completed deletion | 204 |
+
+Once the last referencing Box is destroyed, the API records the ID and requests removal from Secret Server.
+The API retries pending deliveries every 30 seconds. Repeating a deletion preserves any new secret created under the same name.
+
+Deletion reads Box references under `READ COMMITTED` so it sees any Box that committed while it waited for the lock.
+For Box writes under a fixed snapshot, the trigger tests the retirement table's unique key, which also detects newer committed deletions.
+If a stale binding returns 409, retry Box creation to resolve the name again.
+
+```mermaid
+sequenceDiagram
+    participant C as Box creator
+    participant A as Hosted API
+    participant D as API database
+    participant S as Secret Server
+    alt Box binding commits first
+        C->>A: Create Box using the named secret
+        A->>D: Lock secret ID and commit Box binding
+        A->>D: Delete locks the same ID and finds the Box
+        Note over A: Return 409
+    else Deletion commits first
+        A->>D: Lock ID, verify no Box uses it, commit retirement
+        C->>A: Publish a Box with the previously resolved ID
+        A->>D: Acquire lock and check retirement
+        Note over A: Reject the stale Box binding
+        A->>S: Delete by organization and immutable ID
+        alt Response received
+            S-->>A: Removal confirmed
+            A->>D: Record completion
+        else Response lost
+            A->>D: Keep the pending removal
+            A->>S: Retry the same organization and ID
+            S-->>A: Removal confirmed
+            A->>D: Record completion
+        end
+    end
+```
+
 Python and Node callers can put `{"secret": "openai"}` next to inline secrets in
 the existing `secrets` array. Go callers can combine `WithSecretReference("openai")`
 and `WithSecret(...)`. The C options builder provides `boxlite_options_add_secret_reference`.
