@@ -1302,6 +1302,195 @@ paths:
         "409":
           $ref: "#/components/responses/ConflictError"
 
+  /{prefix}/boxes/{box_id}/file-uploads:
+    parameters:
+      - $ref: "#/components/parameters/prefix"
+      - $ref: "#/components/parameters/boxId"
+    post:
+      operationId: createFileUpload
+      summary: Create an ordered file upload session
+      tags: [Files]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path:
+                  type: string
+                  minLength: 1
+                  description: Destination path inside the container
+                overwrite:
+                  type: boolean
+                  default: true
+      responses:
+        "201":
+          description: Upload session created
+          headers:
+            Location:
+              description: Origin-relative URL for the session
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [upload_id, upload_url, chunk_size_bytes]
+                properties:
+                  upload_id:
+                    type: string
+                    format: uuid
+                  upload_url:
+                    type: string
+                    description: Origin-relative URL for the session
+                  chunk_size_bytes:
+                    type: integer
+                    minimum: 1
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "429":
+          description: Upload capacity reached
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "501":
+          description: Chunk uploads unavailable before the session is created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /{prefix}/boxes/{box_id}/file-uploads/{upload_id}:
+    parameters:
+      - $ref: "#/components/parameters/prefix"
+      - $ref: "#/components/parameters/boxId"
+      - name: upload_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      operationId: getFileUpload
+      summary: Get the committed offset and upload state
+      tags: [Files]
+      responses:
+        "200":
+          description: Current upload state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [next_offset, state]
+                properties:
+                  next_offset:
+                    type: integer
+                    minimum: 0
+                    description: Bytes accepted by the Runner
+                  state:
+                    type: string
+                    enum: [receiving, completing, completed, failed, cancelled]
+                  error:
+                    $ref: "#/components/schemas/ErrorModel"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+    patch:
+      operationId: appendFileUploadChunk
+      summary: Append a binary chunk to an upload session
+      description: Send one request at a time, with an exact Content-Length and identity encoding.
+      tags: [Files]
+      parameters:
+        - name: Upload-Offset
+          in: header
+          required: true
+          schema:
+            type: integer
+            minimum: 0
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "204":
+          description: Chunk committed
+          headers:
+            Upload-Offset:
+              description: Next byte offset
+              schema:
+                type: integer
+                minimum: 0
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "413":
+          description: Chunk exceeds the advertised size
+        "415":
+          description: Unsupported media type or encoding
+    delete:
+      operationId: cancelFileUpload
+      summary: Cancel a receiving upload session
+      tags: [Files]
+      responses:
+        "204":
+          description: Session cancelled
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /{prefix}/boxes/{box_id}/file-uploads/{upload_id}/complete:
+    parameters:
+      - $ref: "#/components/parameters/prefix"
+      - $ref: "#/components/parameters/boxId"
+      - name: upload_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    post:
+      operationId: completeFileUpload
+      summary: Finish an upload and wait for the extraction result
+      tags: [Files]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [total_bytes]
+              properties:
+                total_bytes:
+                  type: integer
+                  minimum: 1
+      responses:
+        "204":
+          description: Archive extracted successfully
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
   # -------------------------------------------------------------------------
   # Network
   # -------------------------------------------------------------------------
@@ -3033,6 +3222,9 @@ components:
               type: boolean
               description: Server honors `ExecRequest.user`.
               example: true
+            file_upload_chunks_enabled:
+              type: boolean
+              description: The hosted API accepts new chunked upload sessions when the assigned Runner supports them.
             volume_read_only_enabled:
               type: boolean
               description: "Whether managed-volume mounts may set `read_only: true`."
