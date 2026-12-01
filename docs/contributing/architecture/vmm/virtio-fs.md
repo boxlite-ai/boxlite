@@ -323,17 +323,28 @@ it does not exercise a real hypervisor or physical slow storage.
 
 ## Freeze, save and restore
 
-A VM snapshot carries guest memory, and with it the guest's live FUSE session:
-the guest does not send another `FUSE_INIT` after a restore. The device therefore
-keeps its whole session across a snapshot instead of only its queues. Queue and
-transport state, the device section of the state file and the wiring that
-pauses, exports and restores a VM with devices are separate work; this section
-covers the device's own four hooks.
+A VM snapshot carries guest memory and the guest's live FUSE session, so the
+guest does not send another `FUSE_INIT` after restore. An active virtio-fs
+snapshot uses format `26`, version `3`, and preserves the session and both queue
+states, including their available and used cursors.
 
-The virtio-fs payload, detailed refusal variant and restore export directories
-are compiled only on Linux x86_64, matching the device module. Other targets
-retain the common device hooks and an empty `RestoreContext`; their devices
-continue to report snapshots as unsupported.
+```mermaid
+sequenceDiagram
+    participant C as VM control
+    participant V as vCPUs
+    participant W as Virtio workers
+    participant F as Fs
+    C->>V: Complete pending I/O and park
+    C->>W: Pause and wait for callbacks
+    C->>F: Quiesce and freeze exports
+    C->>F: Export session and both queues
+    C->>F: Resume and unfreeze exports
+    C->>W: Resume dispatch
+    C->>V: Reopen guest entry
+```
+
+The virtio-fs snapshot payload and cold restore are available on Linux x86_64,
+matching the device module and whole-VM snapshot support.
 
 `Fs::quiesce` freezes the namespace: it sets one flag on the aggregate and
 touches nothing else. The handshake, every node and every handle stay, and the
@@ -344,23 +355,22 @@ the session: reset keeps the export configuration, and drop unpublishes the tag
 first so a control operation that still holds an `Arc<AggregateFs>` cannot
 reach a dead device.
 
-The mount controller owns the mount state machine, which the device cannot
-read. An export registered with `register_fd` starts in `Preparing`, and
-`set_export_phase` is how a controller reports it `Mounted` or `Detaching`;
-exports built with the device are `Mounted` from the start. No controller calls
-`set_export_phase`, so a runtime export stays `Preparing` and refuses a save
-until that handoff exists.
+Exports configured at boot start in `Mounted`. Dynamic `register_fd` exports
+start in `Preparing` and refuse snapshots; the mount controller does not report
+phase transitions through `set_export_phase`.
 
-`Fs::save_state` is valid only on a frozen device, and only after the caller
-has stopped the vCPUs and the device's event dispatch, as `quiesce` requires.
-The freeze closes the export table alone; a FUSE request that still ran could
-change the session between the listing below and the host calls that follow it.
-It returns a `DeviceSnapshot { format, version, payload }` whose payload is a
-Postcard-encoded `FsState`:
+`Fs::save_state` requires an activated, quiesced device with frozen exports.
+The VM parks vCPUs and pauses worker dispatch before quiescing devices, then
+export captures device states. Freezing alone cannot prevent a running FUSE
+request from changing the session.
+
+The returned `DeviceSnapshot { format: 26, version: 3, payload }` contains a
+Postcard-encoded `FsSnapshot` with the `FsState` session and both queue states:
 
 | Group | What it keeps |
 | --- | --- |
 | Session | Device tag; whether `FUSE_INIT` completed, the negotiated options and the protocol version |
+| Queues | Both priority and request queue states, including available and used cursors and negotiated queue features |
 | Exports | Root number, visible inode number, name, read-only flag and the backend's two allocators |
 | Nodes | Number, visible inode number, lookups, backend number, path below the export or `Invalid`, host device and inode, and an optional file-system handle for a valid path |
 | Handles | Number, node, backend number, POSIX open flags and whether it is a directory handle |
@@ -376,10 +386,11 @@ matches again only when the export is restored from the same mount. The tables
 are listed under the two aggregate locks, and paths and file handles are read
 only after the locks are released.
 
-A save returns `SnapshotError::Refused` with the affected object and reason
-under these conditions:
+An unactivated device returns `SnapshotError::InvalidState`. An active save
+returns `SnapshotError::Refused` with the affected object and reason under
+these conditions:
 
-- The device has not been frozen.
+- The device has not been quiesced and frozen.
 - An export is `Preparing` or `Detaching`.
 - A live node belongs to an export that has been unmounted.
 - The host path of an export root cannot be read, so no node path can be made relative to it.
@@ -397,24 +408,42 @@ root, the save omits its file-system handle and restore checks only device and
 inode. `EOPNOTSUPP` and `ENOSYS` are silent. Any other error produces one
 warning with the node number, export name and errno.
 
-`Fs::restore_state` succeeds only on an inactive device built without exports.
-While restoring, it freezes the previous empty aggregate so concurrent control
-calls fail with `EBUSY` instead of registering into an aggregate about to be
-replaced; a failed restore restores the previous freeze state. `Fs::reset`
-clears the freeze flag together with the session so a reset cycle never leaves
-mount mutations permanently blocked.
+Cold restore uses `RestoreConfig.filesystem` with the boot `FsConfig` tag,
+share names and read-only policy. Share paths supply the saved export roots.
+The builder opens those roots with the boot flags and passes them to
+`Fs::restoring`, which starts without configured exports.
 
-`RestoreContext` carries one directory per export, keyed by export name. The
-reader treats the payload as untrusted: format, version, device tag and
-protocol version must match, a payload above the limits is refused before
-decoding, collection/path/handle bounds are enforced while deserializing,
-trailing bytes are refused, and the decoded tables must agree with each other
-(including rejecting reserved root identities and active nodes/handles on an
-uninitialized session) before one file is reopened. The limits are 64 MiB of
-payload, 65,536 exports, 1,048,576 nodes and handles, 4,194,304 identities,
-4096 bytes per path and 128 bytes per file handle, the kernel's `MAX_HANDLE_SZ`.
-The writer runs the same checks, so a save never produces a state this build
-would refuse. A new aggregate is then built beside the old one:
+`Fs::restore_state` requires a cold device and an active saved transport;
+inactive virtio-fs snapshots are refused. It restores the FUSE session and both
+queues before activation.
+
+While restoring, it freezes the previous empty aggregate so concurrent control
+calls fail with `EBUSY`; failure restores its previous freeze state.
+`Fs::reset` clears the freeze flag and session.
+
+The device retains one opened directory per export, keyed by export name.
+The reader treats the payload as untrusted and checks format, version, device
+tag and protocol version. It refuses oversized payloads before decoding.
+
+Deserialization enforces collection, path and handle bounds and refuses trailing
+bytes. Before reopening files, decoded tables must agree, including reserved
+root identities and initialized-session requirements for active nodes and handles.
+The writer applies the same checks.
+
+| Bound | Limit |
+| --- | --- |
+| Device payload | 64 MiB |
+| Exports | 65,536 |
+| Nodes and handles | 1,048,576 each |
+| Identities | 4,194,304 |
+| Path | 4096 bytes |
+| File handle | 128 bytes, the kernel's `MAX_HANDLE_SZ` |
+
+The MMIO envelope allows 4096 bytes plus the device's 64 MiB payload bound.
+Whole-VM `MachineState` encoding and decoding impose a stricter 32 MiB total
+limit. Oversized exports fail before either output file is created.
+
+A new aggregate is then built beside the old one:
 
 1. Match the supplied directories to all saved exports by count, name and
    read-only flag. Each directory must be usable and its root node present.

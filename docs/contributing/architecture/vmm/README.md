@@ -606,25 +606,37 @@ setup. Its empty disk registry makes `resize_disk()` return `InvalidInput`.
 ### Snapshot export
 
 `VmControl::export(state_path, memory_path)` reserves the control slot for a
-paused device-less VM on Linux x86_64. While export is pending or active,
-`request_pause`, `resume`, and another `export` are rejected. `Vm` currently has
-no public device-less constructor (`Vm::new_device_less` is crate-internal for
-tests). Once all vCPUs have completed pending I/O and parked, the driver saves
-the VM platform state.
-If this fails, the driver releases the slot and returns the error without
-dispatching vCPU capture. On success, each vCPU saves its state on its owning
-thread. The driver collects all replies, including failures, and writes the
-platform state and ID-ordered vCPU records only if every capture succeeds.
-Following `boxlite-hypervisor`'s capture exclusions, x86 machine state excludes
-nested virtualization, Hyper-V SynIC, and guest-debug state. Pausing stops
-vCPUs but not KVM's in-kernel timers, so platform capture is non-atomic; PIT
-restore loses sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
+paused, snapshot-capable VM on Linux x86_64. While export is pending or active,
+`request_pause`, `resume`, and another `export` are rejected.
 
-The state file has a 32-byte little-endian header containing the eight-byte
-magic `BXLVMST1`, `u32` version `1`, `u32` vCPU count, `u64` RAM length, and
-`u64` machine-state length. Postcard encodes the following vCPU and platform
-state. The memory file contains raw RAM from offset zero in `ram.ranges()`
-order, skipping `[3 GiB, 4 GiB)`. Its length equals the header's RAM length.
+Legacy devices, reporting balloon, virtio-blk and active virtio-fs support
+snapshots; net, vsock, virtio-console and virtio-mem remain unsupported.
+
+Pause parks vCPUs after pending I/O, pauses workers and quiesces devices.
+The driver captures device states, then VM platform state. If capture fails,
+the driver releases the slot and returns the error without dispatching vCPU capture.
+
+On success, each vCPU saves its state on its owning thread.
+The driver collects all replies, including failures. It writes platform state,
+device snapshots and ID-ordered vCPU records only if every capture succeeds.
+
+Following `boxlite-hypervisor`'s capture exclusions, x86 machine state excludes
+nested virtualization, Hyper-V SynIC, and guest-debug state. Pausing stops vCPUs
+and quiesces userspace devices, but KVM's in-kernel timers continue, so platform
+capture is non-atomic. PIT restore loses sub-tick phase and can re-arm one-shot
+modes (0, 1, and 4).
+
+The state file has a 32-byte little-endian header with eight-byte magic
+`BXLVMST1` and `u32` version `1`. Remaining fields are `u32` vCPU count, `u64`
+RAM length, and `u64` machine-state length. Postcard encodes the vCPU, platform
+and named device states.
+
+MMIO permits 4096 bytes plus each device's payload bound, including 64 MiB for
+fs. The complete `MachineState` encoding is capped at 32 MiB on write and read.
+Oversized exports fail before creating either file.
+
+The memory file contains raw RAM from offset zero in `ram.ranges()` order,
+skipping `[3 GiB, 4 GiB)`. Its length equals the header's RAM length.
 
 The driver creates both files exclusively with `create_new` and mode `0600`
 (subject to the process `umask`) and writes them synchronously without
@@ -646,12 +658,20 @@ by exporting into a temporary directory and atomically renaming it on success.
 
 ### Snapshot restore
 
-On Linux x86_64, `Vm::from_state(state_path, memory_path)` opens the two files
-produced by `VmControl::export`. It validates the v1 header, vCPU and IRQ chip
-order, RAM layout, and KVM GPA limit. Each file must end at its declared
-payload boundary. The constructor streams the RAM image into anonymous
-mappings, creates the host VM, and registers the mappings. A successful
-import returns a device-less VM in `Created`.
+On Linux x86_64,
+`Vm::from_state(state_path, memory_path, config: RestoreConfig, console)` opens
+the two files produced by `VmControl::export`. It validates the v1 header,
+vCPU and IRQ chip order, device configuration, RAM layout, and KVM GPA limit.
+Each file must end at its declared payload boundary.
+
+The constructor loads RAM into anonymous mappings, creates the host VM,
+registers RAM, and restores devices with worker dispatch paused.
+A successful import returns a VM in `Created`.
+
+`RestoreConfig.filesystem` supplies the boot `FsConfig` tag, share names and
+read-only policy. Roots open with the boot flags into `Fs::restoring`, which
+restores the session and both queue states before activation. Unactivated fs
+export, inactive fs restore and dynamic `register_fd` exports are refused.
 
 `Vm::run` installs the saved machine state in order.
 
@@ -662,7 +682,8 @@ import returns a device-less VM in `Created`.
    waits at the start gate.
 3. The driver handles queued terminal events first. Once every vCPU is ready,
    if the stop latch is clear, the driver calls `restore_after_vcpus` to restore
-   the IRQ chips and PIT. Only success opens the gate for guest entry.
+   the IRQ chips and PIT. The driver resumes devices and workers before opening
+   guest entry, unless an initial pause keeps them paused until `control.resume()`.
 
 A setup failure aborts guest entry. The driver joins every started vCPU and
 publishes `Exited`. A `control.request_pause()` reservation made in `Created` keeps
