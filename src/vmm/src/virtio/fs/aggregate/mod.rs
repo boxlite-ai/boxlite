@@ -109,6 +109,9 @@ struct Handle {
     directory: bool,
     flags: u32,
     stale: bool,
+    /// Set on a directory handle that a restore reopened: its saved cookie belongs to a
+    /// previous host open, so a read that does not start at offset 0 is refused.
+    resumed: AtomicBool,
 }
 
 impl Drop for Handle {
@@ -604,6 +607,7 @@ impl AggregateFs {
             directory,
             flags,
             stale: false,
+            resumed: AtomicBool::new(false),
         });
         let mut state = self.state.lock().unwrap();
         let id = allocate(&mut state.next_handle)?;
@@ -678,6 +682,20 @@ impl AggregateFs {
         let local = local.ok_or_else(|| errno(libc::EIO))?;
         let handle = self.add_handle(inode, Some(node), local, directory, flags)?;
         Ok((Some(handle), options))
+    }
+
+    /// A directory handle that a restore reopened continues no enumeration: the
+    /// cookie the guest saved belongs to a previous host open. Such a handle
+    /// answers `ESTALE` until a read from offset 0 restarts it.
+    fn restart_resumed(held: &Handle, offset: u64) -> io::Result<()> {
+        if !held.resumed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if offset != 0 {
+            return Err(errno(libc::ESTALE));
+        }
+        held.resumed.store(false, Ordering::Release);
+        Ok(())
     }
 
     fn directory_dots<F>(
@@ -1238,6 +1256,7 @@ impl FileSystem for AggregateFs {
             return self.root_directory(ctx, handle, size, offset, false, |dirent, _| add(dirent));
         }
         let held = self.handle(inode, handle, Some(true))?;
+        Self::restart_resumed(&held, offset)?;
         let node = held.node.as_ref().ok_or_else(|| errno(libc::EBADF))?;
         if size == 0 || !self.directory_dots(ctx, node, offset, |dirent, _| add(dirent))? {
             return Ok(());
@@ -1295,6 +1314,7 @@ impl FileSystem for AggregateFs {
             return self.root_directory(ctx, handle, size, offset, true, add);
         }
         let held = self.handle(inode, handle, Some(true))?;
+        Self::restart_resumed(&held, offset)?;
         let node = held.node.as_ref().ok_or_else(|| errno(libc::EBADF))?;
         if size == 0 || !self.directory_dots(ctx, node, offset, &mut add)? {
             return Ok(());

@@ -23,10 +23,12 @@ use crate::{
         EventSource, RestoreContext, RestoreExport, SnapshotError, SourceId, VirtioDevice,
         VirtioInterrupt,
         fs::{
-            ExportPhase, Share,
+            AggregateFs, ExportPhase, Share,
             device::Fs,
             fuse::*,
+            insert_aggregate,
             linux::passthrough,
+            lookup_aggregate, remove_aggregate,
             state::{self, ExportState, FileHandle, FsState, HandleState, NodeLocation, NodeState},
         },
         queue::VirtQueues,
@@ -54,7 +56,7 @@ impl Directory {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
-        let tag = path.to_str().unwrap().to_owned();
+        let tag = path.file_name().unwrap().to_str().unwrap().to_owned();
         Self { path, tag }
     }
     fn file(&self, name: &str, contents: &[u8]) -> PathBuf {
@@ -355,6 +357,24 @@ impl Guest {
             .as_slice(),
         );
     }
+
+    fn opendir(&mut self, node: u64) -> u64 {
+        obj::<OpenOut>(&self.ok(Opcode::Opendir, node, OpenIn::default().as_slice())).fh
+    }
+    fn readdir(&mut self, node: u64, fh: u64, offset: u64) -> Result<Vec<u8>, i32> {
+        let (error, reply) = self.call(
+            Opcode::Readdir,
+            node,
+            ReadIn {
+                fh,
+                offset,
+                size: 4096,
+                ..Default::default()
+            }
+            .as_slice(),
+        );
+        if error == 0 { Ok(reply) } else { Err(error) }
+    }
     fn save(&mut self) -> DeviceSnapshot {
         self.device.quiesce().unwrap();
         let snapshot = self.device.save_state();
@@ -419,6 +439,7 @@ fn consistent() -> FsState {
             flags: libc::O_RDONLY as u32,
             directory: false,
         }],
+        identities: Vec::new(),
         next_node: 4,
         next_identity: 4,
         next_handle: 2,
@@ -544,4 +565,149 @@ fn snapshot_open_beneath_rejects_symlink_escape() {
         .open_beneath(&[b"escape".to_vec(), b"secret".to_vec()])
         .unwrap_err();
     assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+}
+
+/// The offset and name of every entry in a READDIR reply.
+fn dirents(reply: &[u8]) -> Vec<(u64, Vec<u8>)> {
+    let mut entries = Vec::new();
+    let mut rest = reply;
+    while rest.len() >= size_of::<Dirent>() {
+        let dirent = obj::<Dirent>(rest);
+        let name_len = dirent.namelen as usize;
+        let name = rest[size_of::<Dirent>()..size_of::<Dirent>() + name_len].to_vec();
+        entries.push((dirent.off, name));
+        let record = size_of::<Dirent>() + name_len;
+        rest = &rest[record.div_ceil(8) * 8..];
+    }
+    entries
+}
+
+/// The names of the entries `dirents` returned.
+fn names(entries: &[(u64, Vec<u8>)]) -> Vec<&[u8]> {
+    entries.iter().map(|(_, name)| name.as_slice()).collect()
+}
+
+#[test]
+fn snapshot_restored_directory_handle_restarts_its_enumeration() {
+    let directory = Directory::new();
+    directory.file("a", b"");
+    directory.file("b", b"");
+    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
+    guest.init();
+    let root = guest.lookup(ROOT_ID, b"data").nodeid;
+    let fh = guest.opendir(root);
+
+    let snapshot = guest.save();
+    let mut restored = Guest::restore(
+        &directory.tag,
+        snapshot,
+        vec![directory.export("data", false)],
+    )
+    .unwrap();
+
+    // The reopened directory has no position for a cookie of the previous host open.
+    assert_eq!(restored.readdir(root, fh, 3).unwrap_err(), libc::ESTALE);
+    let entries = dirents(&restored.readdir(root, fh, 0).unwrap());
+    assert_eq!(names(&entries)[..2], [b".".as_slice(), b".."][..]);
+    let mut files = names(&entries)[2..].to_vec();
+    files.sort_unstable();
+    assert_eq!(files, [b"a".as_slice(), b"b"]);
+    // Once restarted, the handle resumes at a cookie it returned.
+    let resumed = dirents(&restored.readdir(root, fh, entries[1].0).unwrap());
+    let mut files = names(&resumed);
+    files.sort_unstable();
+    assert_eq!(files, [b"a".as_slice(), b"b"]);
+}
+
+#[test]
+fn snapshot_restore_keeps_the_registration_of_another_device() {
+    let directory = Directory::new();
+    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
+    guest.init();
+    let snapshot = guest.save();
+
+    // Another device is published under the same tag while this one is detached.
+    let owner = Arc::new(AggregateFs::new(Vec::new()).unwrap());
+    insert_aggregate(&directory.tag, owner.clone());
+    let mut detached = Guest::inactive(&directory.tag, Vec::new());
+    detached
+        .device
+        .restore_state(
+            snapshot,
+            restore_context(vec![directory.export("data", false)]),
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &lookup_aggregate(&directory.tag).unwrap(),
+        &owner
+    ));
+    // Dropping the detached device removes only a registration that still points at it.
+    drop(detached);
+    assert!(Arc::ptr_eq(
+        &lookup_aggregate(&directory.tag).unwrap(),
+        &owner
+    ));
+    remove_aggregate(&directory.tag, &owner);
+}
+
+#[test]
+fn snapshot_restore_keeps_a_frozen_device_frozen_until_resume() {
+    let directory = Directory::new();
+    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
+    guest.init();
+    let snapshot = guest.save();
+
+    let mut restored = Guest::inactive(&directory.tag, Vec::new());
+    restored.device.quiesce().unwrap();
+    restored
+        .device
+        .restore_state(
+            snapshot,
+            restore_context(vec![directory.export("data", false)]),
+        )
+        .unwrap();
+    assert!(restored.device.filesystem().is_frozen());
+    restored.device.resume().unwrap();
+    assert!(!restored.device.filesystem().is_frozen());
+}
+
+#[test]
+fn snapshot_save_restore_keeps_the_inode_number_of_a_forgotten_node() {
+    let directory = Directory::new();
+    directory.file("kept", b"hello");
+    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
+    guest.init();
+    let root = guest.lookup(ROOT_ID, b"data").nodeid;
+    let first = guest.lookup(root, b"kept");
+    guest.forget(first.nodeid, 1);
+
+    let snapshot = guest.save();
+    let mut restored = Guest::restore(
+        &directory.tag,
+        snapshot,
+        vec![directory.export("data", false)],
+    )
+    .unwrap();
+    assert_eq!(restored.lookup(root, b"kept").attr.ino, first.attr.ino);
+}
+
+#[test]
+fn snapshot_restore_refuses_two_directories_for_one_export() {
+    let directory = Directory::new();
+    let shares = vec![
+        directory.share("data", false),
+        directory.share("log", false),
+    ];
+    let mut guest = Guest::new(&directory.tag, shares);
+    guest.init();
+    let snapshot = guest.save();
+
+    let dirs = vec![
+        directory.export("data", false),
+        directory.export("data", false),
+    ];
+    assert!(matches!(
+        Guest::restore(&directory.tag, snapshot, dirs),
+        Err(DeviceError::Unsupported("virtio-fs restore_state"))
+    ));
 }

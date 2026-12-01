@@ -483,10 +483,33 @@ mod tests {
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let effective_gid = unsafe { libc::getegid() };
 
+        // virtio-fs snapshots ask for a file handle on every node they save.
+        // The probe asks the kernel only for the handle's size.
+        let file_handle = || {
+            let mut handle = std::mem::MaybeUninit::<libc::file_handle>::zeroed();
+            let mut mount_id: libc::c_int = 0;
+            // SAFETY: directory owns the descriptor and the literal is
+            // NUL-terminated; a zeroed handle only asks for the size.
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_name_to_handle_at,
+                    directory.as_raw_fd(),
+                    c"probe".as_ptr(),
+                    handle.as_mut_ptr(),
+                    &mut mount_id,
+                    0,
+                )
+            };
+            (ret != -1)
+                .then_some(())
+                .ok_or_else(|| unsafe { *libc::__errno_location() })
+        };
         // fork() so a SIGSYS from the `trap` default action kills only the child.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
+            // A kernel built without the syscall answers ENOSYS with or without the filter.
+            let unfiltered = file_handle();
             if apply_filter(vmm_filter).is_err() {
                 unsafe { libc::_exit(2) };
             }
@@ -519,25 +542,13 @@ mod tests {
             if ret == -1 {
                 unsafe { libc::_exit(6) };
             }
-            // virtio-fs snapshots ask for a file handle on every node they save.
-            let mut handle = std::mem::MaybeUninit::<libc::file_handle>::zeroed();
-            let mut mount_id: libc::c_int = 0;
-            // SAFETY: directory owns the descriptor and the literal is
-            // NUL-terminated; a zeroed handle only asks for the size.
-            let ret = unsafe {
-                libc::syscall(
-                    libc::SYS_name_to_handle_at,
-                    directory.as_raw_fd(),
-                    c"probe".as_ptr(),
-                    handle.as_mut_ptr(),
-                    &mut mount_id,
-                    0,
-                )
-            };
             // A size query ends in EOVERFLOW, or EOPNOTSUPP on a file system
-            // without handles. Any other errno is a filter denial.
-            let errno = unsafe { *libc::__errno_location() };
-            if ret == -1 && ![libc::EOPNOTSUPP, libc::EOVERFLOW].contains(&errno) {
+            // without handles. Any other errno is a filter denial, unless the
+            // unfiltered call failed the same way.
+            if let Err(errno) = file_handle()
+                && !matches!(errno, libc::EOPNOTSUPP | libc::EOVERFLOW)
+                && !(errno == libc::ENOSYS && unfiltered == Err(libc::ENOSYS))
+            {
                 unsafe { libc::_exit(7) };
             }
             // SAFETY: directory owns the fd and the literal is NUL-terminated.
