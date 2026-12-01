@@ -335,7 +335,7 @@ class SyncSimpleBox:
         Returns:
             SyncExecResult with exit_code, stdout, stderr, truncation flags, and error_message.
         """
-        if self._box is None:
+        if not self._started or self._box is None:
             raise RuntimeError("SimpleBox is not running")
 
         arg_list = list(args) if args else None

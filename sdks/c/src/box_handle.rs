@@ -35,6 +35,7 @@ pub struct BoxHandle {
     #[allow(dead_code)]
     pub box_id: BoxID,
     pub tokio_rt: Arc<TokioRuntime>,
+    pub liveness: Arc<RuntimeLiveness>,
     pub queue: Arc<EventQueue>,
     pub liveness: Arc<RuntimeLiveness>,
 }
@@ -165,6 +166,7 @@ unsafe fn create_box(
         let opts_handle = Box::from_raw(opts);
         let runtime_clone = runtime_ref.runtime.clone();
         let tokio_rt = runtime_ref.tokio_rt.clone();
+        let liveness = runtime_ref.liveness.clone();
         let queue = runtime_ref.queue.clone();
         let liveness = Arc::clone(&runtime_ref.liveness);
         let user_data_addr = user_data as usize;
@@ -181,6 +183,7 @@ unsafe fn create_box(
                         handle: Arc::new(handle),
                         box_id,
                         tokio_rt: task_tokio_rt,
+                        liveness,
                         queue: task_queue.clone(),
                         liveness,
                     });
@@ -228,6 +231,7 @@ unsafe fn get_or_create_box(
         let opts_handle = Box::from_raw(opts);
         let runtime_clone = runtime_ref.runtime.clone();
         let tokio_rt = runtime_ref.tokio_rt.clone();
+        let liveness = runtime_ref.liveness.clone();
         let queue = runtime_ref.queue.clone();
         let liveness = Arc::clone(&runtime_ref.liveness);
         let user_data_addr = user_data as usize;
@@ -244,6 +248,7 @@ unsafe fn get_or_create_box(
                         handle: Arc::new(handle),
                         box_id,
                         tokio_rt: task_tokio_rt,
+                        liveness,
                         queue: task_queue.clone(),
                         liveness,
                     });
@@ -324,6 +329,7 @@ unsafe fn attach_box(
         let runtime_ref = &*runtime;
         let runtime_clone = runtime_ref.runtime.clone();
         let tokio_rt = runtime_ref.tokio_rt.clone();
+        let liveness = runtime_ref.liveness.clone();
         let queue = runtime_ref.queue.clone();
         let liveness = Arc::clone(&runtime_ref.liveness);
         let user_data_addr = user_data as usize;
@@ -338,6 +344,7 @@ unsafe fn attach_box(
                         handle: Arc::new(handle),
                         box_id,
                         tokio_rt: task_tokio_rt,
+                        liveness,
                         queue: task_queue.clone(),
                         liveness,
                     });
