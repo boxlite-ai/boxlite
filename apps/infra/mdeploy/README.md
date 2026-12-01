@@ -313,9 +313,11 @@ The deployment defaults to an empty Runner registry and the API's default `SECRE
 Before enabling forwarding, populate `SECRET_SERVER_RUNNER_REGISTRY` in the stage's deploy group with
 `{"gcp_iit":{"<GCE numeric instance ID>":"<registered Runner ID>"}}` for the eligible machines.
 
-Cloud Monitoring sends decryption failures, API-confirmed replays and high successful fetch counts to the stage's
-incident.io Google Cloud alert source. Configure a Monitoring webhook channel named `incident.io` or set
-`SECRET_SERVER_INCIDENT_CHANNEL` in the deploy group to its `projects/<stage-project-id>/notificationChannels/<id>`.
+Cloud Run sends the write and fetch service logs to Cloud Logging. To enable Secret Server alerts in dev, set
+`SECRET_SERVER_INCIDENT_CHANNEL` in the deploy group to the incident.io webhook channel's
+`projects/<stage-project-id>/notificationChannels/<id>`. With this setting absent or empty, dev skips the channel lookup,
+the three log-based metrics and their alert policies. Stage and prod use the configured channel or look up the enabled
+channel named `incident.io`. Alerts cover decryption failures, API-confirmed replays and high successful fetch counts.
 The default volume threshold is 100 successful requests for one Runner in five minutes, summed across revisions.
 `SECRET_SERVER_FETCH_LIMIT` overrides that count. Fetch-side metrics start receiving events when the fetch handler is deployed.
 
@@ -326,7 +328,8 @@ The default volume threshold is 100 successful requests for one Runner in five m
    `prod` and a published stable GitHub Release containing the production-capable Secret Server image. Use the same
    release for preview and apply, with protected-stage confirmation on apply. Full rollbacks also need a compatible image.
 2. Preview `components=api+runner`. Check the plan for the dedicated database on the existing instance, the two internal services,
-   the per-service invokers, the secret references and the incident channel on each policy. Apply the reviewed revision using the same inputs.
+   the per-service invokers and the secret references. Where alerts are enabled, check the incident channel on each policy.
+   Apply the reviewed revision using the same inputs.
 3. Keep `SECRET_SERVER_ENABLED` absent or `false` on the deployed API revision. From the corresponding authorized workload in the VPC,
    request each service's `/ready` with a Google ID token for that service URL. Record only the status and revision.
    Cross-call using the other workload's identity and a fresh token for the destination to verify IAM denial.

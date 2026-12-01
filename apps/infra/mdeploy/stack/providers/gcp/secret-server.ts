@@ -151,12 +151,14 @@ export function deploySecretServer({
   }
   const write = service('write', 'SecretServerWrite', apiAccount)
   const fetch = service('fetch', 'SecretServerFetch', runnerAccount)
-  secretServerAlarms({
-    project,
-    api: name('api'),
-    fetch: fetch.name,
-    channel: settings.channel,
-    limit: settings.fetchLimit,
-  })
+  if (stage !== 'dev' || settings.channel) {
+    secretServerAlarms({
+      project,
+      api: name('api'),
+      fetch: fetch.name,
+      channel: settings.channel,
+      limit: settings.fetchLimit,
+    })
+  }
   return { writeUrl: write.url, fetchUrl: fetch.url }
 }

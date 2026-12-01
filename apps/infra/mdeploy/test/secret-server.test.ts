@@ -30,13 +30,16 @@ test('rejects invalid alert budgets and notification channels outside the stage'
   )
 })
 
-test('both production Cloud Run roles start on the separate SQL database with pinned secrets and distinct invokers', async () => {
+const project = 'boxlite-test'
+const region = 'us-east5'
+const channel = `projects/${project}/notificationChannels/123`
+const connectionName = `${project}:${region}:existing-instance`
+const alarms = ['SecretServerDecryptFailure', 'SecretServerReplay', 'SecretServerRunnerVolume']
+
+async function provision(stage: string, configuredChannel?: string) {
   process.env.MSTAGE_CONFIG ??= fileURLToPath(new URL('../../.mstage.config.example.json', import.meta.url))
   const inputs = new Map<string, Record<string, any>>()
-  const project = 'boxlite-test'
-  const region = 'us-east5'
-  const channel = `projects/${project}/notificationChannels/123`
-  const connectionName = `${project}:${region}:existing-instance`
+  const channelLookups: unknown[] = []
   await pulumi.runtime.setMocks(
     {
       newResource(args) {
@@ -57,17 +60,21 @@ test('both production Cloud Run roles start on the separate SQL database with pi
         }
         return { id, state }
       },
-      call: ({ token }) => {
+      call: ({ token, inputs: args }) => {
+        if (token.includes('getNotificationChannel')) {
+          channelLookups.push(args.displayName)
+          return { name: channel, enabled: true }
+        }
         assert.match(token, /getProject/)
         return { number: '12345' }
       },
     },
     'boxlite',
-    'prod',
+    stage,
   )
   installGlobals({
     app: 'boxlite',
-    stage: 'prod',
+    stage,
     modules: { pulumi, gcp, random, cloudflare: {}, command: {}, kubernetes: {} },
   })
   const apiAccount = $util.output('api@example.test')
@@ -94,15 +101,15 @@ test('both production Cloud Run roles start on the separate SQL database with pi
     const providers = gcpStackProviders({
       project,
       region,
-      stage: 'prod',
+      stage,
       appShort: 'bl',
       domain: 'example.test',
       zoneId: 'zone',
       artifactsBucket: 'artifacts',
       volumePrefix: 'volumes',
-      secretServer: { channel },
+      secretServer: { channel: configuredChannel },
     })
-    assert.ok(providers.secretServer, 'production must provision Secret Server')
+    assert.ok(providers.secretServer)
     const database = providers.database({ network })({
       name: 'boxlite',
       size: 'small',
@@ -113,6 +120,28 @@ test('both production Cloud Run roles start on the separate SQL database with pi
     return providers.secretServer({ network, database, image: 'candidate' })
   })
   await pulumi.runtime.disconnect()
+  return { inputs, endpoints, channelLookups }
+}
+
+test('dev without a channel deploys both Secret Server roles and skips alarm resources and channel lookup', async () => {
+  const { inputs, endpoints, channelLookups } = await provision('dev')
+  assert.ok(endpoints?.writeUrl && endpoints.fetchUrl)
+  assert.deepEqual(channelLookups, [])
+  for (const name of alarms) {
+    assert.equal(inputs.has(name), false, name)
+    assert.equal(inputs.has(name + 'Metric'), false, name + 'Metric')
+  }
+})
+
+test('dev with an explicit channel sends every Secret Server alert to it', async () => {
+  const { inputs, channelLookups } = await provision('dev', channel)
+  assert.deepEqual(channelLookups, [])
+  for (const name of alarms) assert.deepEqual(inputs.get(name)!.notificationChannels, [channel])
+})
+
+test('both production Cloud Run roles start on the separate SQL database with pinned secrets and distinct invokers', async () => {
+  const { inputs, endpoints, channelLookups } = await provision('prod')
+  assert.deepEqual(channelLookups, ['incident.io'])
   assert.equal(inputs.get('SecretServerDatabase')!.instance, inputs.get('DatabaseSchema')!.instance)
   const urlValue = inputs.get('SecretServerDatabaseUrlValue')!.secretData
   const url = new URL(typeof urlValue === 'string' ? urlValue : urlValue.value)
@@ -145,7 +174,7 @@ test('both production Cloud Run roles start on the separate SQL database with pi
     if (role === 'fetch') assert.equal(env.SECRET_SERVER_RUNNER_REGISTRY, '{}')
     else assert.equal(env.SECRET_SERVER_ALLOWED_CALLERS, 'api@example.test')
   }
-  for (const name of ['SecretServerDecryptFailure', 'SecretServerReplay', 'SecretServerRunnerVolume']) {
+  for (const name of alarms) {
     assert.deepEqual(inputs.get(name)!.notificationChannels, [channel])
   }
   const policy = inputs.get('SecretServerRunnerVolume')!.conditions[0].conditionThreshold
