@@ -358,30 +358,38 @@ Coverage runs bypass the cache.
 
 `POST /api/v1/checkpoints` accepts `source_box_id`, an optional `name` and an optional
 `kind` of `disk` or `full`. Omission selects `disk`. Explicit `null` returns HTTP 400.
-`full` returns HTTP 400 with `code: "unsupported"`.
+
+- `disk` requires an idle, `stopped` source Box. Stop the Box and wait for `stopped`
+  before capture.
+- `full` returns `400 Bad Request` with `code: "unsupported"` when checkpoints are
+  disabled, `MEMORY_CHECKPOINTS_ENABLED=true` is not set, or the source runner
+  lacks `memory_checkpoint`. When enabled, full capture requires an idle, running
+  (`started`) Box on a runner with `memory_checkpoint`. Its responses include
+  `kind: "full"` and omit `memory_size_bytes` while `creating`. Once `ready`, they
+  report the known memory size, including `0`.
+
+`GET /api/v1/config` reports `capabilities.memory_checkpoints_enabled: false` when
+full capture is disabled and `true` when it is enabled.
 
 `GET /api/v1/checkpoints` and `GET /api/v1/checkpoints/{id-or-name}` read the
-organization's records. Create, list and detail responses include `kind: "disk"`.
-List and detail responses omit stored environment values and internal object locations.
+organization's records. Create, list and detail responses include the checkpoint's
+`kind`. Disk checkpoints omit `memory_size_bytes`. List and detail responses omit
+stored environment values and internal object locations.
 
 The routes also accept the organization path prefix. Capture requires Box write
 permission, and reads require organization membership under the Box read policy.
-`GET /v1/config` (hosted at `/api/v1/config`) reports
-`capabilities.memory_checkpoints_enabled: false`.
-
 Checkpoint operations stay outside the MCP OAuth allowlist, like export/import.
 The `checkpoints` collection name is reserved and cannot be claimed as an application subdomain.
 
-A source must be stopped and idle on a ready v2 runner, without volumes or secrets.
-Stop the Box and wait for `stopped` before capture. A source state mismatch
-returns HTTP 409 with `code: "invalid_state"`.
-Checkpoint capture never stops the source automatically or uses hot export.
-Creating a checkpoint takes the source's `BOX` job slot
-until native export completes. The completion transaction clears its checkpoint
-ownership marker and creates an `UPLOAD_CHECKPOINT` job under `CHECKPOINT`;
-the source can then start while upload runs. Only a matching successful upload
-makes the checkpoint `ready`. Runner failures or invalid archive metadata make
-it `failed`; they do not recreate or destroy the source.
+Both kinds require a source on a ready v2 runner, without volumes or secrets.
+A source state mismatch returns HTTP 409 with `code: "invalid_state"`.
+Checkpoint capture does not automatically stop the source. Creating a checkpoint
+holds the source's `BOX` job slot until native export completes. The completion
+transaction clears its checkpoint ownership marker and creates an
+`UPLOAD_CHECKPOINT` job under `CHECKPOINT`, so upload does not hold the source's
+job slot. Only a matching successful upload makes the checkpoint `ready`. Runner
+failures or invalid archive metadata make it `failed`; they do not recreate or
+destroy the source.
 
 The checkpoint persists its captured execution settings and immutable archive
 identity. It has no source Box foreign key: deleting the source after export
@@ -495,7 +503,8 @@ deleting records all count. Quota and name checks run in the transaction that
 creates the export job. An unset prefix returns 503 before source mutation.
 
 Apply the checkpoint pre-deploy migration before API instances that map its
-archive, operation and coordination tables. Enable capture after compatible runners are
+archive, operation and coordination tables, and before enabling
+`MEMORY_CHECKPOINTS_ENABLED=true`. Enable capture after compatible runners are
 available. Rollback refuses while checkpoints or incomplete checkpoint jobs
 remain; it retains the additive, unused PostgreSQL job-resource enum value.
 

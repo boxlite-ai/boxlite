@@ -472,6 +472,7 @@ export const deployStack = ({
     S3_DEFAULT_BUCKET: storage.name,
     // Storage may precede runner rollout. Admission requires a separate opt-in.
     CHECKPOINTS_ENABLED: inputs.apiEnvironment.CHECKPOINTS_ENABLED ?? 'false',
+    MEMORY_CHECKPOINTS_ENABLED: inputs.apiEnvironment.MEMORY_CHECKPOINTS_ENABLED ?? 'false',
     // Supply the archive prefix wherever storage provides the dedicated bucket.
     ...(storage.checkpoints.active ? { CHECKPOINT_ARCHIVE_PREFIX: storage.checkpoints.archivePrefix } : {}),
   }

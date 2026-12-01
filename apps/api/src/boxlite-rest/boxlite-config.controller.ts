@@ -22,11 +22,13 @@ export class BoxliteConfigController {
 
   @Get('config')
   getConfig() {
+    const checkpointsEnabled =
+      this.config?.get('checkpoint.enabled') === true && !!this.config?.get('checkpoint.archivePrefix')
+
     return {
       capabilities: {
-        checkpoints_enabled:
-          this.config?.get('checkpoint.enabled') === true && !!this.config?.get('checkpoint.archivePrefix'),
-        memory_checkpoints_enabled: false,
+        checkpoints_enabled: checkpointsEnabled,
+        memory_checkpoints_enabled: checkpointsEnabled && this.config?.get('checkpoint.memoryEnabled') === true,
         object_storage_enabled: this.config ? isVolumeStorageConfigured(this.config) : false,
         filestore_enabled:
           this.config?.get('volume.filestoreSupported') !== false &&

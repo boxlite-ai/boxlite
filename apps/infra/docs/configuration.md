@@ -145,7 +145,10 @@ Groups in `mstage.env.json` define what each consumer may receive:
 
 `CHECKPOINTS_ENABLED` is an optional `api` key. After deploying a compatible runner,
 store `CHECKPOINTS_ENABLED=true` and redeploy the API to enable managed checkpoints.
-The API group forwards this value on AWS and GCP; an omitted key or `false` keeps
+`MEMORY_CHECKPOINTS_ENABLED` is an optional `api` key for full (memory + disk)
+checkpoints. Apply the database migrations and deploy memory-capable runners before
+storing `MEMORY_CHECKPOINTS_ENABLED=true` and redeploying the API. The API group
+forwards both values on AWS and GCP; an omitted key or `false` keeps the corresponding
 admission disabled. Changing the stage store alone does not update an existing API revision.
 
 An array group makes every key required. An object distinguishes `required` from `optional`.
