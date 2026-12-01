@@ -39,6 +39,7 @@ export class BoxliteConfigController {
         inbound_update_enabled: true,
         private_tunnels_enabled: true,
         exec_user_enabled: true,
+        file_upload_chunks_enabled: this.config?.get('fileUploadChunksEnabled') === true,
         idempotency_key_lifetime: REPLAY_LIFETIME,
         idempotency_operations: this.replayPolicy?.operations() ?? [],
       },
