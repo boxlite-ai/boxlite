@@ -12,6 +12,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use super::super::RestoreExport;
 use super::super::fuse::{KERNEL_MINOR_VERSION, KERNEL_VERSION};
 use super::super::linux::passthrough::{ExportedInode, InodeAltKey, PassthroughFs, file_handle};
 use super::super::state::{
@@ -19,7 +20,7 @@ use super::super::state::{
     refused,
 };
 use super::{AggregateFs, Export, ExportPhase, Handle, Node, NodeRecord, ROOT, StaleNode, errno};
-use crate::virtio::{RestoreExport, SnapshotError};
+use crate::virtio::SnapshotError;
 
 /// What a snapshot takes under the two locks. Every host call runs once they are released.
 struct Listed {

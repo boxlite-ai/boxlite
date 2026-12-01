@@ -109,8 +109,6 @@ fn restore_ctx_with(
         sender: EventLoop::new().unwrap().sender(),
         event_idx,
         indirect,
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        exports: Vec::new(),
     }
 }
 
