@@ -178,6 +178,12 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
         opts: CopyOptions,
     ) -> BoxliteResult<()>;
 
+    async fn require_chunked_upload_guest(&self) -> BoxliteResult<()> {
+        Err(BoxliteError::Unsupported(
+            "chunked upload guest checks require a local box".into(),
+        ))
+    }
+
     /// Raw tar operations own the backend so their futures can outlive a handle.
     async fn copy_in_stream(
         self: Arc<Self>,

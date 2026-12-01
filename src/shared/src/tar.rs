@@ -9,6 +9,8 @@ use futures::StreamExt;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -916,11 +918,33 @@ fn sanitize_entry_path(path: &Path) -> Option<PathBuf> {
 struct PipeReader {
     rx: mpsc::Receiver<io::Result<Vec<u8>>>,
     pending: Option<(Vec<u8>, usize)>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct CancelUnpackOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelUnpackOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl PipeReader {
+    fn check_cancelled(&self) -> io::Result<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "archive extraction cancelled",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Read for PipeReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
+            self.check_cancelled()?;
             if let Some((data, pos)) = &mut self.pending {
                 let remaining = &data[*pos..];
                 let n = remaining.len().min(buf.len());
@@ -931,7 +955,9 @@ impl Read for PipeReader {
                 }
                 return Ok(n);
             }
-            match self.rx.blocking_recv() {
+            let received = self.rx.blocking_recv();
+            self.check_cancelled()?;
+            match received {
                 Some(Ok(data)) => {
                     if data.is_empty() {
                         continue;
@@ -987,6 +1013,10 @@ where
             }
         }
     });
+    // Set cancellation before dropping the forwarder, so the blocking
+    // extractor stops even when its reader has already buffered archive data.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelUnpackOnDrop(Arc::clone(&cancelled));
     let unpack = tokio::task::spawn_blocking(move || {
         let owner = owner
             .map(|(rootfs, uid, gid)| {
@@ -999,7 +1029,11 @@ where
             })
             .transpose()
             .map_err(copy_unpack_error)?;
-        let mut reader = PipeReader { rx, pending: None };
+        let mut reader = PipeReader {
+            rx,
+            pending: None,
+            cancelled,
+        };
         let mut report = UnpackReport::default();
         land(
             &mut reader,

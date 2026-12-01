@@ -1291,6 +1291,17 @@ enum BoxliteErrorCode boxlite_copy_out_read(struct CBoxCopyOutStream *stream,
 // a read with this function.
 void boxlite_copy_out_free(struct CBoxCopyOutStream *stream);
 
+// Check the live guest capability for chunked file uploads without starting it.
+//
+// # Safety
+//
+// The handle and error storage must be valid for this call. The callback and
+// user data must remain valid until the runtime dispatches completion.
+enum BoxliteErrorCode boxlite_require_chunked_upload_guest(CBoxHandle *handle,
+                                                           CBoxCopyCb cb,
+                                                           void *user_data,
+                                                           CBoxliteError *out_error);
+
 // Begin a streaming copy-in, returning an opaque transfer handle. The
 // guest lands the archive by its first entry.
 struct CBoxCopyInStream *boxlite_copy_in_start(CBoxHandle *handle,
@@ -1324,6 +1335,14 @@ enum BoxliteErrorCode boxlite_copy_in_write(struct CBoxCopyInStream *stream,
                                             const uint8_t *data,
                                             size_t len,
                                             CBoxliteError *out_error);
+
+// Cancel the guest copy and wake writers waiting for space in its queue.
+//
+// # Safety
+//
+// The stream must remain live for this call. Cancellation may run during
+// write, close or abort. Free the stream after all those calls return.
+void boxlite_copy_in_cancel(const struct CBoxCopyInStream *stream);
 
 // Close the copy-in stream, signalling EOF to the guest. Idempotent.
 enum BoxliteErrorCode boxlite_copy_in_close(struct CBoxCopyInStream *stream,

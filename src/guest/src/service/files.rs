@@ -12,6 +12,7 @@ use boxlite_shared::{
 };
 use futures::StreamExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::sync::{mpsc, OwnedRwLockReadGuard};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
@@ -132,7 +133,7 @@ struct CopyTarget {
     mounts: Vec<PathBuf>,
     /// Keeps `Container.Mount` out until the copy ends, so `mounts` stays
     /// true for the whole transfer.
-    _mount_gate: OwnedRwLockReadGuard<Attacher>,
+    mount_gate: Arc<OwnedRwLockReadGuard<Attacher>>,
 }
 
 impl CopyTarget {
@@ -176,7 +177,7 @@ impl CopyTarget {
             in_container,
             on_rootfs,
             mounts,
-            _mount_gate: mount_gate,
+            mount_gate: Arc::new(mount_gate),
         })
     }
 
@@ -198,7 +199,10 @@ impl CopyTarget {
     fn payload_refusal(&self) -> impl Fn(&Path) -> Result<(), BoxliteError> + Send + Sync {
         let in_container = self.in_container.clone();
         let mounts = self.mounts.clone();
+        let mount_gate = Arc::clone(&self.mount_gate);
         move |relative: &Path| {
+            // The blocking extractor can outlive the RPC future on cancellation.
+            let _guard = &mount_gate;
             let landed = in_container.join(relative);
             match deepest_covering(&landed, &mounts) {
                 Some(mount) => Err(BoxliteError::Unsupported(unreachable_payload_message(
@@ -440,7 +444,6 @@ impl GuestServer {
 mod tests {
     use super::*;
     use boxlite_shared::tar;
-    use std::sync::Arc;
 
     /// `/etc` holds the `/etc/hosts` bind but is not itself a mount, so naming
     /// it is fine — only paths at or below a mount are unreachable.
@@ -474,9 +477,11 @@ mod tests {
             in_container: PathBuf::from(in_container),
             on_rootfs: PathBuf::from("/unused"),
             mounts: mounts.iter().map(PathBuf::from).collect(),
-            _mount_gate: Arc::new(tokio::sync::RwLock::new(Attacher::default()))
-                .try_read_owned()
-                .unwrap(),
+            mount_gate: Arc::new(
+                Arc::new(tokio::sync::RwLock::new(Attacher::default()))
+                    .try_read_owned()
+                    .unwrap(),
+            ),
         }
     }
 
@@ -505,7 +510,14 @@ mod tests {
             "a mount waits while the copy runs"
         );
 
+        let extraction = copy.payload_refusal();
         drop(copy);
+        assert!(
+            Arc::clone(&mount_lock).try_write_owned().is_err(),
+            "dropping the request must not release the guard while the extractor still owns it"
+        );
+
+        drop(extraction);
         assert!(
             mount_lock.try_write_owned().is_ok(),
             "and goes ahead once the copy ends"

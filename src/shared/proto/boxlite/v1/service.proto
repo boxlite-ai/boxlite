@@ -241,6 +241,8 @@ message PingResponse {
   // Records the mounts Container.Init makes for declared directories, so the
   // host can detach them with Container.Detach while the container runs.
   bool records_boot_mounts = 3;
+  // Keeps the mount guard until cancelled file extraction stops.
+  bool safe_chunked_upload_cancellation = 4;
 }
 
 message ShutdownRequest {}

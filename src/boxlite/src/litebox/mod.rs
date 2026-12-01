@@ -202,6 +202,11 @@ impl LiteBox {
             .await
     }
 
+    /// Check if the running guest can extract a chunked upload safely.
+    pub async fn require_chunked_upload_guest(&self) -> BoxliteResult<()> {
+        self.box_backend.require_chunked_upload_guest().await
+    }
+
     /// Stream tar bytes into the container at `container_dst`, landed by the
     /// archive's first entry, through either the local or REST backend.
     /// REST uploads reject `overwrite=false` before consuming the stream.
