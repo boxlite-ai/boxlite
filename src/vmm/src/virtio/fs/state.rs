@@ -383,8 +383,8 @@ fn check(state: &FsState, tag: &str) -> Result<(), SnapshotError> {
         );
     }
     let exports = check_exports(state)?;
-    check_identities(state, &exports)?;
     let (nodes, inodes) = check_nodes(state, &exports)?;
+    check_identities(state, &exports, &nodes)?;
     let handles = check_handles(state, &nodes)?;
     check_allocators(state, &nodes, &inodes, &handles)
 }
@@ -417,15 +417,29 @@ fn check_exports(state: &FsState) -> Result<BTreeMap<u64, u64>, SnapshotError> {
 }
 
 /// Checks that every identity belongs to an export, keeps the aggregate root's
-/// number free and maps one host inode to one visible number and back.
-fn check_identities(state: &FsState, exports: &BTreeMap<u64, u64>) -> Result<(), SnapshotError> {
+/// number free, maps one host inode to one visible number and back, and never
+/// disagrees with a saved node about which host inode carries a number.
+fn check_identities(
+    state: &FsState,
+    exports: &BTreeMap<u64, u64>,
+    nodes: &Nodes,
+) -> Result<(), SnapshotError> {
     bound(state.identities.len(), MAX_IDENTITIES, "identity")?;
     if !state.fuse_initialized && !state.identities.is_empty() {
         refuse!("uninitialized session cannot contain identities");
     }
+    let files: BTreeSet<(u64, u64, u64)> = nodes
+        .values()
+        .map(|node| (node.export_root, node.dev, node.ino))
+        .collect();
+    let carriers: BTreeMap<u64, (u64, u64, u64)> = nodes
+        .values()
+        .map(|node| (node.identity, (node.export_root, node.dev, node.ino)))
+        .collect();
     let mut keys = BTreeSet::new();
     let mut numbers = BTreeSet::new();
     for identity in &state.identities {
+        let file = (identity.export_root, identity.dev, identity.ino);
         if !exports.contains_key(&identity.export_root) {
             refuse!("an identity belongs to no export");
         }
@@ -446,6 +460,14 @@ fn check_identities(state: &FsState, exports: &BTreeMap<u64, u64>) -> Result<(),
         if !numbers.insert(identity.identity) {
             refuse!(
                 "two host inodes share the visible inode number {}",
+                identity.identity
+            );
+        }
+        if (files.contains(&file) || carriers.contains_key(&identity.identity))
+            && carriers.get(&identity.identity) != Some(&file)
+        {
+            refuse!(
+                "identity {} disagrees with a node about its host inode",
                 identity.identity
             );
         }

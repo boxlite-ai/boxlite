@@ -29,7 +29,10 @@ use crate::{
             insert_aggregate,
             linux::passthrough,
             lookup_aggregate, remove_aggregate,
-            state::{self, ExportState, FileHandle, FsState, HandleState, NodeLocation, NodeState},
+            state::{
+                self, ExportState, FileHandle, FsState, HandleState, IdentityState, NodeLocation,
+                NodeState,
+            },
         },
         queue::VirtQueues,
     },
@@ -478,6 +481,44 @@ fn snapshot_state_codec_validates_invariants() {
 
     let mut bad = saved.clone();
     bad.nodes[1].location = NodeLocation::Path(vec![Vec::new(); state::MAX_PATH_BYTES + 1]);
+    refuse(&bad);
+
+    let identity = |export_root, dev, ino, identity| IdentityState {
+        export_root,
+        dev,
+        ino,
+        mount_id: 3,
+        identity,
+    };
+    // A visible number the guest has seen travels with the state and comes back unchanged.
+    let mut seen = saved.clone();
+    seen.identities = vec![identity(2, 7, 102, 4)];
+    seen.next_identity = 5;
+    assert_eq!(state::decode(&unchecked(&seen), "boxlite").unwrap(), seen);
+
+    let mut bad = seen.clone();
+    bad.identities = vec![identity(9, 7, 102, 4)];
+    refuse(&bad);
+
+    let mut bad = seen.clone();
+    bad.identities = vec![identity(2, 7, 102, 1)];
+    refuse(&bad);
+
+    let mut bad = seen.clone();
+    bad.identities = vec![identity(2, 7, 102, 4), identity(2, 7, 102, 5)];
+    bad.next_identity = 6;
+    refuse(&bad);
+
+    let mut bad = seen.clone();
+    bad.identities = vec![identity(2, 7, 102, 4), identity(2, 7, 103, 4)];
+    refuse(&bad);
+
+    // A node's host inode and its visible number belong together.
+    let mut bad = seen.clone();
+    bad.identities = vec![identity(2, 7, 101, 4)];
+    refuse(&bad);
+    let mut bad = seen.clone();
+    bad.identities = vec![identity(2, 7, 102, 3)];
     refuse(&bad);
 }
 
