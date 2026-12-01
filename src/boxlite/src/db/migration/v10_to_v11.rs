@@ -1,22 +1,22 @@
 //! Migration v10 → v11: rewrite legacy box status strings.
 //!
 //! `BoxStatus` has dropped variants over time (`starting`, and the transient
-//! `snapshotting` / `restoring` / `exporting` / `cloning`). A stored row can
-//! still carry one of them, in the `box_state.status` column and in the
-//! `status` field of the state JSON.
+//! `snapshotting` / `restoring` / `exporting`). Builds that had those
+//! variants wrote them to the `box_state.status` column and to the `status`
+//! field of the state JSON, so a stored row can still carry one of them.
 //!
 //! `BoxStatus::from_str` still accepts those names, but a stored state is
 //! decoded by serde, which knows only the current variants. Startup recovery
 //! reads every box, so one such row would fail to load instead of being
 //! reconciled. Rewriting the rows once, here, keeps the decoder strict.
 //!
-//! Mapping, identical to the `from_str` compatibility arms:
+//! Mapping, matching the `from_str` compatibility arms:
 //! - `starting` → `configured`
-//! - `snapshotting`, `restoring`, `exporting`, `cloning` → `stopped`
+//! - `snapshotting`, `restoring`, `exporting` → `stopped`
 //!
-//! `detached` is also not a variant. Nothing is known to have written it, so
-//! there is no recorded intent to preserve; it becomes `unknown`, which
-//! recovery reconciles against the real process table.
+//! `cloning` (accepted by `from_str`) and `detached` (named in the
+//! `list_active` filter) are not rewritten: neither was ever a `BoxStatus`
+//! variant, so no stored row carries them.
 
 use std::path::Path;
 
@@ -33,8 +33,7 @@ pub(crate) struct NormalizeLegacyBoxStatus;
 fn current_status(legacy: &str) -> Option<&'static str> {
     match legacy {
         "starting" => Some("configured"),
-        "snapshotting" | "restoring" | "exporting" | "cloning" => Some("stopped"),
-        "detached" => Some("unknown"),
+        "snapshotting" | "restoring" | "exporting" => Some("stopped"),
         _ => None,
     }
 }
@@ -163,8 +162,6 @@ mod tests {
             ("snapshotting", "stopped"),
             ("restoring", "stopped"),
             ("exporting", "stopped"),
-            ("cloning", "stopped"),
-            ("detached", "unknown"),
         ];
         let jsons: Vec<String> = cases
             .iter()

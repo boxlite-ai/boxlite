@@ -4,6 +4,7 @@
 //! [`all_migrations`]. Migrations run sequentially on startup when the
 //! database schema version is older than the current version.
 
+mod v10_to_v11;
 mod v2_to_v3;
 mod v3_to_v4;
 mod v4_to_v5;
@@ -12,7 +13,6 @@ mod v6_to_v7;
 mod v7_to_v8;
 mod v8_to_v9;
 mod v9_to_v10;
-mod v10_to_v11;
 
 use std::path::Path;
 
