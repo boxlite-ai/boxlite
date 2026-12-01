@@ -665,13 +665,16 @@ device-less test helper returns
 
 `request_pause()` requires a snapshot-capable chipset (see
 [Exporting a paused VM](#exporting-a-paused-vm)). If the VM includes any
-unsupported device (`virtio-net`, `virtio-fs`, `vsock`, `virtio-console`, or
-`virtio-mem`), it returns `Error::Control` with
-`ControlReason::UnsupportedDevice`. In `Created`, the first `request_pause()`
-reserves the initial pause and returns immediately. The driver enters `Pausing`
-before releasing the vCPU start gate, so every vCPU parks before its first
-guest entry. The VM reports `Created` until `run` starts. A second reservation
-or a `resume()` in `Created` returns `InvalidState`.
+unsupported device (`virtio-net`, `vsock`, `virtio-console`, or `virtio-mem`),
+it returns `Error::Control` with
+`ControlReason::UnsupportedDevice`.
+
+In `Created`, the first `request_pause()` reserves the initial pause and
+returns immediately. The driver enters `Pausing` before releasing the vCPU start
+gate, so every vCPU parks before its first guest entry. The VM reports
+`Created` until `run` starts.
+
+A second reservation or a `resume()` in `Created` returns `InvalidState`.
 
 In `Running`, `request_pause()` enqueues `Running → Pausing → Paused`, wakes the
 driver, and returns immediately without waiting. `wait_paused(timeout)` waits
@@ -751,16 +754,21 @@ controls, including when the VM never ran.
 ### Exporting a paused VM
 
 On Linux x86_64, call `control.export(state_path, memory_path)` from a control
-thread while a snapshot-capable VM is paused. Snapshot support is determined by
-the composed chipset: `Serial8250`, `CmosRtc`, `I8042`, `VirtioBalloon`, and
-`VirtioBlk` (over raw or qcow2 images, including inactive `FEATURES_OK` without
-`DRIVER_OK` states) support stop-and-copy snapshots. VMs configured with
-`virtio-net`, `virtio-fs`, `vsock`, `virtio-console`, or `virtio-mem` reject
-`request_pause` and `export` with `ControlReason::UnsupportedDevice`. Other
-hosts return `ControlReason::Unsupported`. Other handles can observe the pause
-during capture and I/O. A competing `request_pause`, `resume`, or `export`
-returns `InvalidState`. Relative paths are resolved against the current working
-directory when the export is admitted.
+thread while a snapshot-capable VM is paused.
+
+Snapshot support is determined by the composed chipset: `Serial8250`, `CmosRtc`,
+`I8042`, `VirtioBalloon`, `VirtioBlk`, and active `Fs` support stop-and-copy
+snapshots. Block devices support raw or qcow2 images and inactive `FEATURES_OK`
+states without `DRIVER_OK`.
+
+Unactivated fs export and inactive fs restore are refused. VMs configured with
+`virtio-net`, `vsock`, `virtio-console`, or `virtio-mem` reject `request_pause`
+and `export` with `ControlReason::UnsupportedDevice`. Other hosts return
+`ControlReason::Unsupported`.
+
+Other handles can observe the pause during capture and I/O. A competing
+`request_pause`, `resume`, or `export` returns `InvalidState`. Relative paths
+are resolved against the current working directory when the export is admitted.
 
 Pausing proceeds in two phases without holding the lifecycle lock across device
 or worker operations: once all vCPUs park and complete pending I/O, the driver
@@ -804,8 +812,14 @@ for the vCPU thread to exit. If the VM is terminal at the final lifecycle check,
 The state file starts with a 32-byte little-endian header with the magic
 `BXLVMST1` and `u32` version `2`, followed by Postcard machine state with vCPU
 records in ID order and named device snapshots (`<= 32` devices, unique
-non-empty names, `<= 64 KiB` payload each). The memory file contains exactly the header's declared RAM byte
-count. Raw RAM starts at offset zero and follows guest physical address order,
+non-empty names).
+
+The MMIO payload bound is 4096 bytes plus the device's bound, including 64 MiB
+for fs. The `MachineState` writer and reader cap the complete encoding at
+32 MiB. Oversized exports fail before either output file is created.
+
+The memory file contains exactly the header's declared RAM byte count.
+Raw RAM starts at offset zero and follows guest physical address order,
 skipping the `[3 GiB, 4 GiB)` PCI hole. Machine state targets the same host
 and KVM environment.
 
@@ -815,16 +829,22 @@ On Linux x86_64,
 `Vm::from_state(state_path, memory_path, config: RestoreConfig, console)`
 imports the files written by `control.export(state_path, memory_path)`. The
 constructor checks the exact file boundaries, machine state, `RestoreConfig`
-disk layout, and KVM GPA limit, loads and registers RAM, attaches the
-restorable devices in the same slot order as `Vm::new` (legacy devices,
-`config.disks`, and reporting balloon, without rewriting kernel cmdline),
-pauses the virtio workers, and restores all saved device states while paused.
-Each active `virtio-blk` slot validates its saved `block_id` and disk geometry
-so swapped slots are rejected; verifying that each supplied disk copy or qcow2
-overlay belongs to the same checkpoint is the snapshot caller's responsibility,
-since `boxlite-vmm` does not hash image contents on pause or restore.
+disk and filesystem layout, and KVM GPA limit.
+The constructor loads and registers RAM, then attaches devices in boot slot
+order: legacy devices, `config.disks`, reporting balloon, and `config.filesystem`.
+It preserves the kernel command line, pauses virtio workers, and restores all
+saved device states while paused. Each active `virtio-blk` slot validates its
+saved `block_id` and disk geometry so swapped slots are rejected; verifying
+that each supplied disk copy or qcow2 overlay belongs to the same checkpoint
+is the snapshot caller's responsibility, since `boxlite-vmm` does not hash
+image contents on pause or restore.
 Image I/O, host VM creation, RAM registration, and device restoration errors are
 returned by the constructor.
+
+`RestoreConfig.filesystem` supplies the same `FsConfig` tag, share names and
+read-only policy as boot. The builder opens share roots with the boot flags
+into `Fs::restoring`; restoration installs the FUSE session and both queues
+before activation. An inactive saved fs transport is refused.
 
 During `vm.run()`, the driver calls `restore_before_vcpus` before starting
 the vCPU threads. Each vCPU calls `restore_state` and `notify_guest_stopped`
@@ -1382,10 +1402,13 @@ FORGET/BATCH_FORGET/DESTROY use zero reply
 bytes but still complete the descriptor. Reset clears session state and objects
 after the caller has stopped callbacks; it keeps export roots and ID counters.
 
-The device advertises `Stopped` snapshots. `quiesce` freezes the export table
-and keeps the FUSE session; `save_state` and `restore_state` carry that whole
-session. An export registered at runtime stays `Preparing` until the mount
-controller reports its phase, so a save refuses it.
+The device advertises `Stopped` snapshots. An activated, quiesced `Fs` saves
+format `26`, version `3`: the FUSE session and both queue states and cursors.
+
+VM pause parks vCPUs, pauses workers, then quiesces fs to freeze exports;
+export saves device state. Resume unfreezes fs, resumes worker dispatch, then
+reopens guest entry. Dynamic `register_fd` exports refuse snapshots.
+
 [Freeze, save and restore](../../docs/contributing/architecture/vmm/virtio-fs.md#freeze-save-and-restore)
 describes the saved state, the refusals and the restore checks.
 
