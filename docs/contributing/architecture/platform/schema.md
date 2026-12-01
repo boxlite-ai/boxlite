@@ -1141,7 +1141,7 @@ adding one would not help, because Postgres sequences can commit out of order
 and a `seq > cursor` reader would silently skip rows.
 
 The event key retains exact source quantities. Only the outbound payload's
-memory quantity rounds half-up to two decimal GiB places; allocation snapshots
+memory quantity rounds half-up to six decimal GiB places; allocation snapshots
 use the same rule. Existing outbox payloads are immutable across deployment.
 
 | Column        | Type                    | Notes                                                 |

@@ -132,11 +132,12 @@ describe('memory billing output contract', () => {
   })
 
   it.each([
-    [300, '0.29'],
-    [639, '0.62'],
-    [640, '0.63'],
-    [641, '0.63'],
-  ] as const)('rounds %s MiB half-up to %s GiB in both output paths', (mib, expected) => {
+    [128, '0.125'],
+    [384, '0.375'],
+    [640, '0.625'],
+    [300, '0.292969'],
+    [1, '0.000977'],
+  ] as const)('sends %s MiB as %s GiB in both output paths', (mib, expected) => {
     const source = period(mib / 1024)
     expect(toUsageEventDto(source).mem).toBe(expected)
     expect(toOpenAllocationDto(source).mem).toBe(expected)
@@ -144,10 +145,10 @@ describe('memory billing output contract', () => {
   })
 
   it('keeps exact source identities when billing quantities round together', () => {
-    const first = toUsageEventDto(period(300 / 1024))
-    const second = toUsageEventDto(period(301 / 1024))
+    const first = toUsageEventDto(period(0.1234561))
+    const second = toUsageEventDto(period(0.1234564))
     expect(first.mem).toBe(second.mem)
     expect(first.eventKey).not.toBe(second.eventKey)
-    expect(first.eventKey).toBe(usageEventKey(period(300 / 1024)))
+    expect(first.eventKey).toBe(usageEventKey(period(0.1234561)))
   })
 })

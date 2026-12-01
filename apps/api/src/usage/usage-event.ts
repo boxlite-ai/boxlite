@@ -166,10 +166,13 @@ export function toUsageEventDto(period: FinalizedUsagePeriod): UsageEventDto {
   }
 }
 
-/** Round half-up only at the billing boundary; identity and ledger retain exact GiB. */
+/**
+ * Round half-up to the six fractional digits Commerce stores, only at the billing boundary; identity and
+ * ledger retain exact GiB. Allocations in 0.125 GiB steps pass unchanged.
+ */
 export function billingMemoryString(gib: number): string {
   quantityString(gib, 'mem')
-  const rounded = Math.round(gib * 100) / 100
+  const rounded = Math.round(gib * 1_000_000) / 1_000_000
   if (gib > 0 && rounded === 0) throw new InvalidUsagePeriodError('mem is too small to bill without rounding away')
   return quantityString(rounded, 'mem')
 }

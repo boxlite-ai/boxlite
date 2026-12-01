@@ -67,14 +67,15 @@ The migration backfills existing rows with `mem * 1024`; readers use that fallba
 for null rows and checkpoints written by previous versions.
 Memory range filters, quotas, admin byte counts, and usage periods use the exact allocation.
 
-Billing event and open-allocation responses round memory GiB half-up to two decimal places:
+Billing event and open-allocation responses round memory GiB half-up to six decimal places,
+the precision Commerce stores. Allocations in 0.125 GiB steps are sent unchanged:
 
 | Requested memory | Exact GiB in the ledger | Billing `mem` string |
 | --- | --- | --- |
-| 300 MiB | 0.29296875 | `"0.29"` |
-| 512 MiB | 0.5 | `"0.5"` |
-| 640 MiB | 0.625 | `"0.63"` |
+| 128 MiB | 0.125 | `"0.125"` |
+| 640 MiB | 0.625 | `"0.625"` |
 | 1536 MiB | 1.5 | `"1.5"` |
+| 300 MiB | 0.29296875 | `"0.292969"` |
 
 Trailing zeros are omitted. Event identity uses the exact source quantity, so
 allocations that round to the same billing value retain distinct event keys.
