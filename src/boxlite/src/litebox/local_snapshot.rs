@@ -132,20 +132,25 @@ impl LocalSnapshotBackend {
             ));
         }
 
-        // Write crash-recovery marker before moving disks (point of no return).
+        let snapshot_dir = SnapshotManager::reserve_directory(box_home, name)?;
+        // Write the recovery marker before moving the disk into the reserved directory.
         let disks_dir = box_home.join("disks");
         let container_disk = disks_dir.join(disk_filenames::CONTAINER_DISK);
         let pending_marker = box_home.join(".snapshot_pending");
-        let snapshot_dir = box_home.join("snapshots").join(name);
         let marker_data = serde_json::json!({
-            "snapshot_dir": snapshot_dir.to_string_lossy(),
+            "snapshot_dir": snapshot_dir.path().to_string_lossy(),
             "container_disk": container_disk.to_string_lossy(),
         });
         std::fs::write(&pending_marker, marker_data.to_string()).map_err(|e| {
             BoxliteError::Storage(format!("Failed to write snapshot marker: {}", e))
         })?;
 
-        let result = snap_mgr.create(box_home, name, box_id);
+        // A partially completed fork can leave the original disk in this directory.
+        let snapshot_dir = snapshot_dir.keep();
+        let result = snap_mgr.create(box_home, &snapshot_dir, name, box_id);
+        if result.is_err() {
+            let _ = std::fs::remove_dir(&snapshot_dir);
+        }
 
         // The stopped snapshot call has returned.
         let _ = std::fs::remove_file(&pending_marker);

@@ -918,9 +918,20 @@ fn snapshot_restore_test_disk(bx: &BoxImpl) -> std::path::PathBuf {
     crate::disk::Qcow2Helper::create_disk(&disk, true)
         .unwrap()
         .leak();
+    let snapshot_dir = crate::litebox::snapshot_mgr::SnapshotManager::reserve_directory(
+        &bx.config.box_home,
+        "restore-point",
+    )
+    .unwrap()
+    .keep();
     bx.runtime
         .snapshot_mgr
-        .create(&bx.config.box_home, "restore-point", bx.id().as_str())
+        .create(
+            &bx.config.box_home,
+            &snapshot_dir,
+            "restore-point",
+            bx.id().as_str(),
+        )
         .unwrap();
     // Distinguish the current disk from the COW child restore would create.
     std::fs::write(&disk, b"current disk must survive rejected restore").unwrap();
@@ -1450,6 +1461,33 @@ async fn export_cancellation_and_phase_errors_release_admissions() {
         dest.is_file(),
         "phase failure must not prevent a later export"
     );
+}
+
+#[tokio::test]
+async fn stopped_snapshot_preserves_unregistered_destination() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let source = persistent_disk_test_box(&runtime).await;
+    let bx = disk_test_backend(&source);
+    let active_disk = create_disk_for_test(&bx);
+    let original_disk = std::fs::read(&active_disk).unwrap();
+    let existing_disk = bx.config.box_home.join("snapshots/point/disk.qcow2");
+    std::fs::create_dir_all(existing_disk.parent().unwrap()).unwrap();
+    std::fs::write(&existing_disk, b"interrupted copy").unwrap();
+
+    let snapshots = source.snapshots();
+    assert!(matches!(
+        snapshots.create(Default::default(), "point").await,
+        Err(BoxliteError::AlreadyExists(_))
+    ));
+    assert_eq!(std::fs::read(&existing_disk).unwrap(), b"interrupted copy");
+    assert_eq!(std::fs::read(&active_disk).unwrap(), original_disk);
+    assert!(snapshots.list().await.unwrap().is_empty());
+    assert!(!bx.config.box_home.join(".snapshot_pending").exists());
 }
 
 #[tokio::test]

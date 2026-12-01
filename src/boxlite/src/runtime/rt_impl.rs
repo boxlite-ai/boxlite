@@ -1672,15 +1672,6 @@ impl RuntimeImpl {
                 state.set_lock_id(lock_id);
             }
 
-            let disk_lock = self.disk_lock_manager.retrieve(state.lock_id.unwrap())?;
-            if let Some(_guard) = LockGuard::try_new(disk_lock.as_ref())
-                && let Err(error) = self
-                    .snapshot_mgr
-                    .clean_unpublished_copies(&config.box_home, box_id.as_str())
-            {
-                tracing::warn!(%box_id, %error, "Failed to clean up unpublished snapshot copies");
-            }
-
             let box_layout = self.layout.box_layout(box_id.as_str(), false)?;
             let pid_path = box_layout.pid_file_path();
             let exit_path = box_layout.exit_file_path();
