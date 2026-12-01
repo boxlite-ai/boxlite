@@ -66,8 +66,10 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       nestedVirtualizationEnabled: fresh && report.nestedVirtualizationEnabled === true,
       // The report row is the v2 healthcheck projection. Requiring freshness
       // prevents a runner that stopped advertising mount options from staying
-      // eligible through a stale capability.
+      // eligible through a stale capability, while preserving "unknown" as
+      // retryable rather than collapsing it into explicit non-support.
       capabilities: fresh ? (report.capabilities ?? []) : [],
+      capabilitiesKnown: fresh,
     }
   }
 

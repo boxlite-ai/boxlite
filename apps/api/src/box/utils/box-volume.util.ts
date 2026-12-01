@@ -6,24 +6,32 @@
 
 import type { BoxVolume, BoxVolumeFilestoreRef } from '../dto/box.dto'
 
-export function boxVolumeForDispatch(volume: BoxVolume): BoxVolume {
-  // A single trailing slash was accepted and effectively ignored by the old
-  // Runner path join. Normalize that legacy spelling before persistence so a
-  // later Runner does not reject metadata that this API previously accepted.
-  // A double slash is not normalized because it was always invalid.
-  const subpath =
-    typeof volume.subpath === 'string' &&
-    volume.subpath !== '' &&
-    !volume.subpath.startsWith('/') &&
-    volume.subpath.endsWith('/') &&
-    !volume.subpath.endsWith('//')
-      ? volume.subpath.slice(0, -1)
-      : volume.subpath
+/**
+ * Canonicalizes spellings accepted by the old Runner `filepath.Join` path:
+ * one trailing slash and "." components. Empty components and ".." survive so
+ * validation still rejects them; an all-"." path becomes the whole volume,
+ * matching the old join.
+ */
+export function normalizeLegacySubPath(subpath?: string): string | undefined {
+  if (subpath == null || subpath === '' || typeof subpath !== 'string') {
+    return subpath
+  }
+  if (subpath.startsWith('/') || subpath.endsWith('//')) {
+    return subpath
+  }
 
+  const value = subpath.endsWith('/') ? subpath.slice(0, -1) : subpath
+  return value
+    .split('/')
+    .filter((component) => component !== '.')
+    .join('/')
+}
+
+export function boxVolumeForDispatch(volume: BoxVolume): BoxVolume {
   return {
     volumeId: volume.volumeId,
     mountPath: volume.mountPath,
-    subpath,
+    subpath: normalizeLegacySubPath(volume.subpath),
     readOnly: volume.readOnly,
     ...(volume.filestore ? { filestore: volume.filestore } : {}),
   }

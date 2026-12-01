@@ -19,6 +19,24 @@ describe('box volume projections', () => {
     })
   })
 
+  it.each([
+    ['team/backend/', 'team/backend'],
+    ['a/./b', 'a/b'],
+    ['./team', 'team'],
+    ['team/.', 'team'],
+    ['.', ''],
+    ['./', ''],
+  ])('normalizes legacy join spelling %p to %p', (input, expected) => {
+    const volume = { volumeId: 'volume-1', mountPath: '/data', subpath: input } as any
+    expect(boxVolumeForDispatch(volume).subpath).toBe(expected)
+  })
+
+  it('keeps invalid empty components and traversal for validation to reject', () => {
+    for (const subpath of ['a//b', 'a//', 'team/../backend', '/team']) {
+      expect(boxVolumeForDispatch({ volumeId: 'volume-1', mountPath: '/data', subpath } as any).subpath).toBe(subpath)
+    }
+  })
+
   it('keeps readOnly in a public response but hides Filestore connection details', () => {
     const volume = {
       volumeId: 'volume-1',

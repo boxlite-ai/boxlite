@@ -379,11 +379,35 @@ func WithBindMountSubPath(hostRoot, guestTarget, subPath string, readOnly bool) 
 		c.volumes = append(c.volumes, volumeEntry{
 			hostPath:    hostRoot,
 			guestPath:   guestTarget,
-			subPath:     subPath,
+			subPath:     normalizeLegacyCloudSubPath(subPath),
 			readOnly:    readOnly,
 			cloudVolume: true,
 		})
 	}
+}
+
+// normalizeLegacyCloudSubPath canonicalizes spellings the old Runner
+// filepath.Join accepted: one trailing slash and "." components. Empty
+// components and ".." are preserved for validation; an all-dot path selects
+// the whole volume.
+func normalizeLegacyCloudSubPath(subPath string) string {
+	if subPath == "" || strings.HasPrefix(subPath, "/") || strings.HasSuffix(subPath, "//") {
+		return subPath
+	}
+
+	value := subPath
+	if strings.HasSuffix(value, "/") {
+		value = value[:len(value)-1]
+	}
+	parts := strings.Split(value, "/")
+	cleaned := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "." {
+			continue
+		}
+		cleaned = append(cleaned, part)
+	}
+	return strings.Join(cleaned, "/")
 }
 
 // validateCloudBindSubPath applies the same component rules as the Runner and
@@ -396,8 +420,7 @@ func validateCloudBindSubPath(subPath string) error {
 	if strings.ContainsRune(subPath, 0) ||
 		strings.HasPrefix(subPath, "/") ||
 		strings.HasSuffix(subPath, "/") ||
-		len(subPath) > 4096 ||
-		strings.Count(subPath, "/") > 63 {
+		len(subPath) > 4096 {
 		return fmt.Errorf("VOLUME_SUBPATH_INVALID: invalid subpath %q", subPath)
 	}
 	for _, component := range strings.Split(subPath, "/") {

@@ -449,7 +449,7 @@ func (c *Client) preflightRecoveryVolumes(ctx context.Context, volumes []dto.Vol
 		}
 
 		dataDir := filestoreDataDir(rootPath, vol.VolumeId)
-		info, err := os.Lstat(dataDir)
+		info, err := lstatBounded(ctx, dataDir)
 		if err != nil {
 			if os.IsNotExist(err) && !vol.ReadOnly {
 				// RW preparation creates the data directory after Create.
@@ -535,8 +535,7 @@ func validateCloudSubPath(subPath string) error {
 	if strings.ContainsRune(subPath, 0) ||
 		strings.HasPrefix(subPath, "/") ||
 		strings.HasSuffix(subPath, "/") ||
-		len(subPath) > 4096 ||
-		strings.Count(subPath, "/") > 63 {
+		len(subPath) > 4096 {
 		return fmt.Errorf("VOLUME_SUBPATH_INVALID: invalid subpath %q", subPath)
 	}
 	for _, component := range strings.Split(subPath, "/") {
@@ -565,18 +564,31 @@ func filestoreTarget(ref *dto.FilestoreRef) string {
 	return ref.Server + ":" + ref.Export
 }
 
-// normalizeLegacySubPath accepts the old one-trailing-slash spelling and
-// stores its equivalent clean relative path. The old join ignored the slash,
-// so an API upgrade must not turn a restartable box into VOLUME_SUBPATH_INVALID.
-// "a//" was always invalid and stays invalid.
+// normalizeLegacySubPath accepts spellings the old filepath.Join-based mount
+// accepted and stores their equivalent clean relative path. One trailing slash
+// was ignored; "." components were removed by Join. "a//b" and "a//" keep
+// their empty components so validation still rejects them, and ".." is never
+// normalized here because the old API rejected it before dispatch.
 func normalizeLegacySubPath(subPath *string) *string {
 	if subPath == nil || *subPath == "" ||
 		strings.HasPrefix(*subPath, "/") ||
-		!strings.HasSuffix(*subPath, "/") ||
 		strings.HasSuffix(*subPath, "//") {
 		return subPath
 	}
-	clean := (*subPath)[:len(*subPath)-1]
+
+	value := *subPath
+	if strings.HasSuffix(value, "/") {
+		value = value[:len(value)-1]
+	}
+	parts := strings.Split(value, "/")
+	cleaned := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "." {
+			continue
+		}
+		cleaned = append(cleaned, part)
+	}
+	clean := strings.Join(cleaned, "/")
 	return &clean
 }
 
@@ -699,8 +711,13 @@ func (c *Client) ensureVolumeFuseMounted(ctx context.Context, volumeId string, m
 	defer volumeMutex.Unlock()
 
 	// Check the mountpoint itself before probing or mounting through it. A
-	// pre-existing symlink must not become the volume boundary.
-	if info, err := os.Lstat(mountPath); err == nil && !info.IsDir() {
+	// pre-existing symlink must not become the volume boundary. The path may
+	// already be behind a cloud backend, so this probe must not run unbounded.
+	info, err := lstatBounded(ctx, mountPath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("VOLUME_ROOT_INVALID: cannot inspect volume mount point %s: %w", mountPath, err)
+	}
+	if info != nil && !info.IsDir() {
 		return fmt.Errorf("VOLUME_SUBPATH_INVALID: volume mount point %s is a symlink or not a directory", mountPath)
 	}
 
@@ -724,8 +741,12 @@ func (c *Client) ensureVolumeFuseMounted(ctx context.Context, volumeId string, m
 	// Re-check immediately before the external mount command. This narrows the
 	// replacement window; a symlink swapped in after MkdirAll must not become
 	// the mount target.
-	if info, err := os.Lstat(mountPath); err != nil || !info.IsDir() {
+	info, err = lstatBounded(ctx, mountPath)
+	if err != nil || !info.IsDir() {
 		c.cleanUpFailedMount(ctx, mountPath, dirExisted)
+		if err != nil {
+			return fmt.Errorf("VOLUME_ROOT_INVALID: cannot inspect volume mount point %s: %w", mountPath, err)
+		}
 		return fmt.Errorf("VOLUME_ROOT_INVALID: volume mount point %s is a symlink or not a directory", mountPath)
 	}
 
@@ -773,12 +794,14 @@ func (c *Client) ensureFilestoreMounted(ctx context.Context, ref *dto.FilestoreR
 		return err
 	}
 
-	if info, err := os.Lstat(mountRoot); err == nil {
-		if !info.IsDir() {
-			return fmt.Errorf("VOLUME_ROOT_INVALID: filestore mount root %s is a symlink or not a directory", mountRoot)
-		}
-	} else if !os.IsNotExist(err) {
+	// The mount root may already be a live NFS mount, so this probe must share
+	// the bounded deadline used by the mount and readiness probes.
+	info, err := lstatBounded(ctx, mountRoot)
+	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("VOLUME_ROOT_INVALID: cannot inspect filestore mount root %s: %w", mountRoot, err)
+	}
+	if info != nil && !info.IsDir() {
+		return fmt.Errorf("VOLUME_ROOT_INVALID: filestore mount root %s is a symlink or not a directory", mountRoot)
 	}
 
 	mounted, err := c.probeMounted(ctx, mountRoot)
@@ -801,8 +824,12 @@ func (c *Client) ensureFilestoreMounted(ctx context.Context, ref *dto.FilestoreR
 	if err = os.MkdirAll(mountRoot, 0755); err != nil {
 		return fmt.Errorf("failed to create filestore mount root %s: %s", mountRoot, err)
 	}
-	if info, err := os.Lstat(mountRoot); err != nil || !info.IsDir() {
+	info, err = lstatBounded(ctx, mountRoot)
+	if err != nil || !info.IsDir() {
 		c.cleanUpFailedMount(ctx, mountRoot, dirExisted)
+		if err != nil {
+			return fmt.Errorf("VOLUME_ROOT_INVALID: cannot inspect filestore mount root %s: %w", mountRoot, err)
+		}
 		return fmt.Errorf("VOLUME_ROOT_INVALID: filestore mount root %s is a symlink or not a directory", mountRoot)
 	}
 

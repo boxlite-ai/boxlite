@@ -315,7 +315,7 @@ impl LocalVolumeStore {
             .options
             .volumes
             .iter()
-            .any(|mount| mount.managed_volume.is_some())
+            .any(|mount| mount.managed_volume.is_some() && !mount.has_cloud_compat_marker())
             || config
                 .options
                 .mounts
@@ -336,6 +336,9 @@ impl LocalVolumeStore {
             }
             let mut volume_ids = std::collections::HashSet::new();
             for mount in &mut config.options.volumes {
+                if mount.has_cloud_compat_marker() {
+                    continue;
+                }
                 if let Some(selector) = mount.managed_volume.clone() {
                     let volume = self.resolve_selector(&selector, mode)?;
                     if !volume_ids.insert(volume.id.clone()) {
@@ -399,7 +402,7 @@ impl LocalVolumeStore {
         let has_managed = options
             .volumes
             .iter()
-            .any(|mount| mount.managed_volume.is_some())
+            .any(|mount| mount.managed_volume.is_some() && !mount.has_cloud_compat_marker())
             || options
                 .mounts
                 .iter()
@@ -411,6 +414,9 @@ impl LocalVolumeStore {
             let mut resolved = Vec::new();
             let mut volume_ids = std::collections::HashSet::new();
             for mount in &options.volumes {
+                if mount.has_cloud_compat_marker() {
+                    continue;
+                }
                 let Some(selector) = mount.managed_volume.as_deref() else {
                     continue;
                 };
@@ -1690,6 +1696,68 @@ mod tests {
             .get(&bad_id)
             .expect_err("the selected corrupt payload must still fail");
         assert!(matches!(error, BoxliteError::MetadataError(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn cloud_compat_marker_persists_and_boot_resolution_skips_the_registry() {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        let cloud_root = home.path().join("cloud-root");
+        std::fs::create_dir_all(&cloud_root).unwrap();
+        let box_id = crate::runtime::id::BoxIDMint::mint();
+        let mut config = BoxConfig {
+            id: box_id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: crate::litebox::config::ContainerRuntimeConfig {
+                id: crate::runtime::types::ContainerID::new(),
+            },
+            options: BoxOptions {
+                volumes: vec![VolumeSpec::cloud_bind_mount(
+                    cloud_root.to_string_lossy().to_string(),
+                    "/data",
+                    "team/backend",
+                    false,
+                )],
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Libkrun,
+            box_home: home.path().join("boxes").join(box_id.as_str()),
+        };
+
+        runtime
+            .local_volume_store
+            .add_box_with_resolved_volumes(
+                &mut config,
+                &BoxState::new(),
+                VolumeReferenceMode::Selector,
+            )
+            .expect("a cloud compat marker must not resolve against the local volume registry");
+        let (saved, _) = runtime
+            .box_manager
+            .box_by_id(&box_id)
+            .unwrap()
+            .expect("persist the cloud-backed box");
+        assert_eq!(
+            saved.options.volumes[0].managed_volume.as_deref(),
+            Some(""),
+            "the rollback sentinel must stay in the persisted contract"
+        );
+
+        let resolved = runtime
+            .local_volume_store
+            .resolve_for_boot(&saved.options)
+            .expect("boot resolution must skip the cloud compat marker");
+        assert!(
+            resolved.is_empty(),
+            "cloud mounts are resolved by the cloud branch, not the local volume registry"
+        );
+
+        runtime.box_manager.remove_box(&box_id).unwrap();
     }
 
     #[tokio::test]

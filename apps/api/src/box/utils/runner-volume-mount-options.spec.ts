@@ -20,6 +20,12 @@ describe('volume mount option admission', () => {
 
     runnerInfo.mockResolvedValue({ capabilities: [] })
     await expect(probeVolumeMountOptions({ runnerInfo }, 100)).resolves.toEqual({ status: 'unsupported' })
+
+    runnerInfo.mockResolvedValue({ capabilities: [], capabilitiesKnown: false })
+    const stale = await probeVolumeMountOptions({ runnerInfo }, 100)
+    expect(stale.status).toBe('unavailable')
+    if (stale.status !== 'unavailable') throw new Error('expected a stale probe to be unavailable')
+    expect(stale.error.message).toContain('stale or unknown')
   })
 
   it('bounds a hung runner probe as unavailable rather than unsupported', async () => {

@@ -124,6 +124,7 @@ import {
   requiresVolumeMountOptions,
   runnerSupportsVolumeMountOptions,
   VOLUME_MOUNT_OPTIONS_CAPABILITY,
+  VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
 } from '../utils/runner-volume-mount-options'
 import { SecretServerClient } from './secret-server-client'
 import { OutboundPolicy, setRunnerOutbound } from '../runner-adapter/network-policy'
@@ -1305,9 +1306,7 @@ export class BoxService {
     }
 
     if (requiresVolumeMountOptions(box.volumes) && !runnerSupportsVolumeMountOptions(runner)) {
-      throw new ForbiddenException(
-        'VOLUME_MOUNT_OPTIONS_UNSUPPORTED: runner does not support readOnly or subpath mounts',
-      )
+      throw new ForbiddenException(VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE)
     }
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
@@ -1319,9 +1318,7 @@ export class BoxService {
       )
       if (probe.status === 'unsupported') {
         this.logger.warn(`Runner ${runner.id} cannot recover box ${box.id}: missing ${VOLUME_MOUNT_OPTIONS_CAPABILITY}`)
-        throw new ForbiddenException(
-          'VOLUME_MOUNT_OPTIONS_UNSUPPORTED: runner does not support readOnly or subpath mounts',
-        )
+        throw new ForbiddenException(VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE)
       }
       if (probe.status === 'unavailable') {
         this.logger.warn(
@@ -1845,19 +1842,23 @@ export class BoxService {
   }
 
   private resolveVolumes(volumes: BoxVolume[]): BoxVolume[] {
+    // Canonicalize before validation: legacy "/" and "." spellings describe
+    // mounts the old Runner accepted, and every later path must validate the
+    // same persisted contract it will dispatch.
+    const canonicalVolumes = volumes.map(boxVolumeForDispatch)
     try {
-      validateMountPaths(volumes)
+      validateMountPaths(canonicalVolumes)
     } catch (error) {
       throw new BadRequestError(error instanceof Error ? error.message : 'Invalid volume mount configuration')
     }
 
     try {
-      validateSubpaths(volumes)
+      validateSubpaths(canonicalVolumes)
     } catch (error) {
       throw new BadRequestError(error instanceof Error ? error.message : 'Invalid volume subpath configuration')
     }
 
-    return volumes
+    return canonicalVolumes
   }
 }
 

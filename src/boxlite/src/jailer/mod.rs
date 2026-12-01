@@ -1135,6 +1135,41 @@ mod tests {
     }
 
     #[test]
+    fn test_build_path_access_cloud_compat_marker_matches_read_only() {
+        let dir = tempdir().unwrap();
+        let layout = test_layout(dir.path().to_path_buf());
+        let cloud_root = dir.path().join("cloud-root");
+        std::fs::create_dir_all(&cloud_root).unwrap();
+
+        let volumes = vec![
+            VolumeSpec::cloud_bind_mount(
+                cloud_root.to_string_lossy().to_string(),
+                "/rw",
+                "team",
+                false,
+            ),
+            VolumeSpec::cloud_bind_mount(
+                cloud_root.to_string_lossy().to_string(),
+                "/ro",
+                "team",
+                true,
+            ),
+        ];
+        let paths = build_path_access(&layout, &volumes, &[]);
+
+        let rw = paths
+            .iter()
+            .find(|access| access.path == cloud_root && access.writable)
+            .expect("grant the RW cloud root");
+        assert!(rw.writable);
+        let ro = paths
+            .iter()
+            .find(|access| access.path == cloud_root && !access.writable)
+            .expect("grant the RO cloud root read-only");
+        assert!(!ro.writable);
+    }
+
+    #[test]
     fn test_build_path_access_nonexistent_volume_skipped() {
         let dir = tempdir().unwrap();
         let layout = test_layout(dir.path().to_path_buf());

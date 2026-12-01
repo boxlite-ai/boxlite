@@ -27,6 +27,7 @@ import {
   requiresVolumeMountOptions,
   runnerSupportsVolumeMountOptions,
   VOLUME_MOUNT_OPTIONS_CAPABILITY,
+  VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
 } from '../../utils/runner-volume-mount-options'
 
 import { resolveNestedVirtualization } from '../../runner-adapter/nested-virtualization-policy'
@@ -94,23 +95,8 @@ export class BoxStartAction extends BoxAction {
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
 
-    if (requiresVolumeMountOptions(box.volumes)) {
-      const admission = await this.mountOptionsAdmission(
-        runner,
-        runnerAdapter,
-        this.configService.getOrThrow('runnerHealthTimeout') * 1000,
-      )
-      if (admission === 'retry') return DONT_SYNC_AGAIN
-      if (admission === 'blocked') {
-        await this.updateBoxState(
-          box,
-          BoxState.ERROR,
-          lockCode,
-          undefined,
-          'VOLUME_MOUNT_OPTIONS_UNSUPPORTED: runner does not support readOnly or subpath mounts',
-        )
-        return DONT_SYNC_AGAIN
-      }
+    if ((await this.admitVolumeMountOptions(box, runner, runnerAdapter, lockCode, false)) !== 'allowed') {
+      return DONT_SYNC_AGAIN
     }
 
     await runnerAdapter.createBox(
@@ -146,24 +132,8 @@ export class BoxStartAction extends BoxAction {
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
 
-    if (requiresVolumeMountOptions(box.volumes)) {
-      const admission = await this.mountOptionsAdmission(
-        runner,
-        runnerAdapter,
-        this.configService.getOrThrow('runnerHealthTimeout') * 1000,
-      )
-      if (admission === 'retry') return DONT_SYNC_AGAIN
-      if (admission === 'blocked') {
-        this.logger.warn(`Runner ${runner.id} cannot start box ${box.id}: missing ${VOLUME_MOUNT_OPTIONS_CAPABILITY}`)
-        await this.updateBoxState(
-          box,
-          BoxState.ERROR,
-          lockCode,
-          undefined,
-          'VOLUME_MOUNT_OPTIONS_UNSUPPORTED: runner does not support readOnly or subpath mounts',
-        )
-        return DONT_SYNC_AGAIN
-      }
+    if ((await this.admitVolumeMountOptions(box, runner, runnerAdapter, lockCode, true)) !== 'allowed') {
+      return DONT_SYNC_AGAIN
     }
 
     let volumes: Box['volumes']
@@ -212,13 +182,44 @@ export class BoxStartAction extends BoxAction {
   }
 
   /**
+   * One owner for the repeated start admission sequence. `warnBlocked` keeps
+   * the stopped-restart signal without letting the two start paths drift.
+   */
+  private async admitVolumeMountOptions(
+    box: Box,
+    runner: Runner,
+    runnerAdapter: {
+      runnerInfo(signal?: AbortSignal): Promise<{ capabilities?: string[]; capabilitiesKnown?: boolean }>
+    },
+    lockCode: LockCode,
+    warnBlocked: boolean,
+  ): Promise<'allowed' | 'retry' | 'blocked'> {
+    if (!requiresVolumeMountOptions(box.volumes)) return 'allowed'
+
+    const admission = await this.mountOptionsAdmission(
+      runner,
+      runnerAdapter,
+      this.configService.getOrThrow('runnerHealthTimeout') * 1000,
+    )
+    if (admission === 'blocked') {
+      if (warnBlocked) {
+        this.logger.warn(`Runner ${runner.id} cannot start box ${box.id}: missing ${VOLUME_MOUNT_OPTIONS_CAPABILITY}`)
+      }
+      await this.updateBoxState(box, BoxState.ERROR, lockCode, undefined, VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE)
+    }
+    return admission
+  }
+
+  /**
    * A stale capability row is not enough to change mount safety, and a probe
    * that cannot run is not the same answer as "unsupported". Explicitly absent
    * capability fails admission; a timeout or transport failure stays retryable.
    */
   private async mountOptionsAdmission(
     runner: Runner,
-    runnerAdapter: { runnerInfo(signal?: AbortSignal): Promise<{ capabilities?: string[] }> },
+    runnerAdapter: {
+      runnerInfo(signal?: AbortSignal): Promise<{ capabilities?: string[]; capabilitiesKnown?: boolean }>
+    },
     timeoutMs: number,
   ): Promise<'allowed' | 'blocked' | 'retry'> {
     if (!runnerSupportsVolumeMountOptions(runner)) return 'blocked'

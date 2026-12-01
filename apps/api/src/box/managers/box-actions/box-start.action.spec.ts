@@ -357,6 +357,46 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     expect(update.mock.calls[0][1].updateData.errorReason).toContain('VOLUME_MOUNT_OPTIONS_UNSUPPORTED')
   })
 
+  it('keeps a read-only restart retryable when the v2 capability report is stale', async () => {
+    const ownRunnerId = 'runner-own-1'
+    const box = new Box('region-1', 'readonly-stale-box')
+    box.runnerId = ownRunnerId
+    box.state = BoxState.STOPPED
+    box.desiredState = BoxDesiredState.STARTED
+    box.pending = true
+    box.volumes = [{ volumeId: 'volume-1', mountPath: '/data', readOnly: true }] as any
+
+    const startBox = jest.fn(async () => undefined)
+    const runnerInfo = jest.fn(async () => ({ capabilities: [], capabilitiesKnown: false }))
+    const lockCode = new LockCode('lock-readonly-stale')
+    const update = jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => {
+      Object.assign(box, opts.updateData)
+      return box
+    })
+    const action = new BoxStartAction(
+      {
+        findOneOrFail: jest.fn(async () => ({
+          id: ownRunnerId,
+          state: RunnerState.READY,
+          capabilities: ['volume-mount-options'],
+        })),
+      } as any,
+      { create: jest.fn(async () => ({ startBox, runnerInfo })) } as any,
+      { update } as any,
+      { findOne: jest.fn(async () => ({ boxMetadata: {} })) } as any,
+      { getOrThrow: () => 1 } as any,
+      { getCode: jest.fn(async () => lockCode) } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    )
+
+    await expect((action as BoxAction).run(box, lockCode)).resolves.toBe(DONT_SYNC_AGAIN)
+    expect(startBox).not.toHaveBeenCalled()
+    expect(update).not.toHaveBeenCalled()
+    expect(box.state).toBe(BoxState.STOPPED)
+  })
+
   it('keeps a read-only restart retryable when the live capability probe is unavailable', async () => {
     const ownRunnerId = 'runner-own-1'
     const box = new Box('region-1', 'readonly-probe-box')

@@ -104,10 +104,9 @@ pub fn resolve_user_volumes(
     let mut resolved = Vec::with_capacity(volumes.len() + mounts.len());
 
     for (i, vol) in volumes.iter().enumerate() {
-        if let Some(selector) = &vol.managed_volume {
-            if vol.has_cloud_compat_marker() {
-                continue;
-            }
+        if let Some(selector) = &vol.managed_volume
+            && !vol.has_cloud_compat_marker()
+        {
             let mount = managed_by_id.remove(selector).ok_or_else(|| {
                 BoxliteError::Internal(format!("volume {selector} was not resolved for boot"))
             })?;
@@ -133,7 +132,9 @@ pub fn resolve_user_volumes(
 
         let host_path = PathBuf::from(&vol.host_path);
 
-        if !host_path.exists() {
+        // Cloud roots are checked by the bounded no-follow probe below. A local
+        // path has no cloud backend, so the cheap existence guard stays here.
+        if !vol.cloud_volume && !host_path.exists() {
             return Err(BoxliteError::Config(format!(
                 "Volume host path does not exist: {}",
                 vol.host_path
@@ -143,17 +144,11 @@ pub fn resolve_user_volumes(
         // Cloud volume roots are boundary directories, not caller-owned paths.
         // lstat intentionally rejects a missing root or a symlink root before
         // the guest resolver runs. Read-only preparation must not create it.
-        let (source_path, kind, create_missing) = if vol.cloud_volume {
+        let (source_path, kind, create_missing, owner_metadata) = if vol.cloud_volume {
             let probe_path = host_path.clone();
             let metadata =
                 cloud_path_metadata_bounded(&host_path, CLOUD_PATH_PROBE_TIMEOUT, move || {
                     probe_path.symlink_metadata()
-                })
-                .map_err(|_| {
-                    BoxliteError::NotFound(format!(
-                        "Cloud volume host path does not exist: {}",
-                        vol.host_path
-                    ))
                 })?;
             if !metadata.is_dir() {
                 return Err(BoxliteError::InvalidArgument(format!(
@@ -165,6 +160,8 @@ pub fn resolve_user_volumes(
             // subpath may not exist until the guest creates it. Local named
             // volumes stat the selected directory instead; that difference is
             // intentional and keeps creation independent of host-side races.
+            // Reuse the bounded probe's metadata: a second stat would race the
+            // probe and could hang on a backend that wedged after it returned.
             let sub_path = vol.sub_path.as_deref().unwrap_or("");
             let kind = if sub_path.is_empty() {
                 ResolvedShareKind::ManagedDirectory
@@ -173,7 +170,7 @@ pub fn resolve_user_volumes(
                     sub_path: sub_path.to_owned(),
                 }
             };
-            (host_path.clone(), kind, !vol.read_only)
+            (host_path.clone(), kind, !vol.read_only, metadata)
         } else {
             let resolved_path = host_path.canonicalize().map_err(|e| {
                 BoxliteError::Config(format!(
@@ -198,7 +195,14 @@ pub fn resolve_user_volumes(
                     )));
                 }
             };
-            (source_path, kind, false)
+            let owner_metadata = std::fs::metadata(&source_path).map_err(|e| {
+                BoxliteError::Config(format!(
+                    "Failed to stat volume path '{}': {}",
+                    source_path.display(),
+                    e
+                ))
+            })?;
+            (source_path, kind, false, owner_metadata)
         };
 
         let tag = format!("uservol{}", i);
@@ -206,14 +210,7 @@ pub fn resolve_user_volumes(
         // Owner comes from the mount target itself (file or dir) for guest idmap.
         let (owner_uid, owner_gid) = {
             use std::os::unix::fs::MetadataExt;
-            let meta = std::fs::metadata(&source_path).map_err(|e| {
-                BoxliteError::Config(format!(
-                    "Failed to stat volume path '{}': {}",
-                    source_path.display(),
-                    e
-                ))
-            })?;
-            (meta.uid(), meta.gid())
+            (owner_metadata.uid(), owner_metadata.gid())
         };
 
         tracing::debug!(
@@ -307,11 +304,18 @@ where
     });
 
     match receiver.recv_timeout(timeout) {
-        Ok(result) => result.map_err(|_| {
-            BoxliteError::NotFound(format!(
-                "Cloud volume host path does not exist: {}",
-                path.display()
-            ))
+        Ok(result) => result.map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                BoxliteError::NotFound(format!(
+                    "Cloud volume host path does not exist: {}",
+                    path.display()
+                ))
+            } else {
+                BoxliteError::Storage(format!(
+                    "VOLUME_ROOT_INVALID: cannot inspect cloud path {}: {error}",
+                    path.display()
+                ))
+            }
         }),
         Err(RecvTimeoutError::Timeout) => Err(BoxliteError::Config(format!(
             "VOLUME_PROBE_TIMEOUT: cannot inspect cloud path {} within {}ms",
@@ -922,6 +926,79 @@ mod tests {
             "error_reason should round-trip BoxliteError::Display; got {reason:?}"
         );
     }
+    #[test]
+    fn resolve_cloud_compat_marker_through_the_cloud_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cloud_root = tmp.path().join("cloud-root");
+        std::fs::create_dir_all(cloud_root.join("team/backend")).unwrap();
+        let volumes = vec![VolumeSpec::cloud_bind_mount(
+            cloud_root.to_string_lossy().to_string(),
+            "/data",
+            "team/backend",
+            false,
+        )];
+        let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
+            crate::runtime::options::BoxliteOptions {
+                home_dir: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let resolved = resolve_user_volumes(&volumes, &[], &runtime.local_volume_store)
+            .expect("a cloud compat marker is a cloud mount, not a local selector");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].host_path, cloud_root);
+        assert_eq!(resolved[0].guest_path, "/data");
+        assert!(!resolved[0].read_only);
+        assert!(resolved[0].create_missing);
+        assert!(matches!(
+            resolved[0].kind,
+            ResolvedShareKind::ManagedSubDirectory { ref sub_path }
+                if sub_path == "team/backend"
+        ));
+    }
+
+    #[test]
+    fn resolve_read_only_cloud_compat_marker_without_creation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cloud_root = tmp.path().join("cloud-root");
+        std::fs::create_dir_all(cloud_root.join("team/backend")).unwrap();
+        let volumes = vec![VolumeSpec::cloud_bind_mount(
+            cloud_root.to_string_lossy().to_string(),
+            "/data",
+            "team/backend",
+            true,
+        )];
+        let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
+            crate::runtime::options::BoxliteOptions {
+                home_dir: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let resolved = resolve_user_volumes(&volumes, &[], &runtime.local_volume_store)
+            .expect("resolve a read-only cloud compat marker");
+        assert_eq!(resolved.len(), 1);
+        assert!(resolved[0].read_only);
+        assert!(!resolved[0].create_missing);
+    }
+
+    #[test]
+    fn cloud_path_metadata_preserves_non_not_found_io_errors() {
+        let error = cloud_path_metadata_bounded(
+            Path::new("/mnt/cloud-forbidden"),
+            Duration::from_millis(100),
+            || Err::<std::fs::Metadata, _>(io::Error::from(io::ErrorKind::PermissionDenied)),
+        )
+        .expect_err("a permission failure is not a missing path");
+
+        let message = error.to_string();
+        assert!(message.contains("VOLUME_ROOT_INVALID"), "{message}");
+        assert!(!message.contains("does not exist"), "{message}");
+    }
+
     #[test]
     fn cloud_path_metadata_bounded_times_out_a_wedged_backend() {
         let error = cloud_path_metadata_bounded(
