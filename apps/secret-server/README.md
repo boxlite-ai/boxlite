@@ -41,7 +41,7 @@ The write role serves the following operations under `/internal/v1/organizations
 | Method and path relative to the collection | Result |
 | --- | --- |
 | POST collection | Create a named credential. |
-| GET collection | Return IDs and names ordered by ID. Use `limit` (1–1001) and an optional UUID cursor `after`. |
+| GET collection | Return `id`, `name`, `hosts`, `headers` (stored templates), and `placeholder`, ordered by ID. Use `limit` (1–1001) and an optional UUID cursor `after`. |
 | POST `/resolve` | Resolve names to IDs and routing policy. |
 | HEAD `/{secret_id}` | Confirm organization ownership with 204 or return 404. |
 | DELETE `/{secret_id}` | Remove the organization's record. Repeat delivery returns 204. |

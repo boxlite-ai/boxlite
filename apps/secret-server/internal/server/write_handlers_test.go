@@ -167,10 +167,17 @@ func TestIntegration(t *testing.T) {
 		}
 		list := get(orgPath(org) + "?limit=1")
 		var page struct {
-			Secrets []map[string]string `json:"secrets"`
+			Secrets []map[string]json.RawMessage `json:"secrets"`
 		}
-		if list.Code != 200 || list.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(list.Body.Bytes(), &page) != nil || len(page.Secrets) != 1 || len(page.Secrets[0]) != 2 || page.Secrets[0]["id"] != reply["id"] || page.Secrets[0]["name"] != first.Name {
-			t.Fatal("expected the owner's identity only")
+		if list.Code != 200 || list.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(list.Body.Bytes(), &page) != nil || len(page.Secrets) != 1 {
+			t.Fatal("expected one organization secret")
+		}
+		want, err := json.Marshal(map[string]any{"id": reply["id"], "name": first.Name, "hosts": first.Hosts, "headers": first.Headers, "placeholder": first.Placeholder})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := json.Marshal(page.Secrets[0]); err != nil || !bytes.Equal(got, want) {
+			t.Fatal("expected exactly the stored identity, hosts, header templates and placeholder")
 		}
 		empty := get(orgPath(org) + "?limit=1&after=" + reply["id"])
 		if empty.Code != 200 || strings.TrimSpace(empty.Body.String()) != `{"secrets":[]}` {
@@ -207,6 +214,44 @@ func TestIntegration(t *testing.T) {
 		}
 
 	})
+	t.Run("organization secret request validation", func(t *testing.T) {
+		const collection = "/internal/v1/organizations/" + org + "/secrets"
+		const badOwner = "/internal/v1/organizations/bad/secrets"
+		const resolve = collection + "/resolve"
+		tooManyNames := `{"names":[` + strings.Repeat(`"a",`, 64) + `"a"]}`
+		for _, tc := range []struct {
+			name, method, path, body string
+			status                   int
+			code, field              string
+		}{
+			{"list invalid owner", "GET", badOwner + "?limit=1", "", 422, "org_id_invalid", "org_id"},
+			{"create invalid owner", "POST", badOwner, "{}", 422, "org_id_invalid", "org_id"},
+			{"check invalid ID", "HEAD", collection + "/bad", "", 422, "", ""},
+			{"delete invalid owner", "DELETE", badOwner + "/" + org, "", 422, "invalid_secret_owner", "path"},
+			{"create unexpected field", "POST", collection, `{"org_id":"other"}`, 400, "malformed_json", ""},
+			{"create missing creator", "POST", collection, `{"secret":{}}`, 422, "created_by_invalid", "created_by"},
+			{"resolve oversize body", "POST", resolve, strings.Repeat("x", maxTransferBody+1), 413, "payload_too_large", ""},
+			{"resolve unexpected field", "POST", resolve, `{"name":"a"}`, 400, "malformed_json", ""},
+			{"resolve empty batch", "POST", resolve, `{"names":[]}`, 422, "invalid_count", "names"},
+			{"resolve over 64 names", "POST", resolve, tooManyNames, 422, "invalid_count", "names"},
+			{"resolve empty name", "POST", resolve, `{"names":[""]}`, 422, "name_invalid", "names"},
+			{"resolve equivalent names", "POST", resolve, `{"names":["api-key","API_KEY"]}`, 422, "name_invalid", "names"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				w := call(tc.method, tc.path, tc.body, "token", "application/json")
+				if w.Code != tc.status {
+					t.Fatalf("status = %d, want %d", w.Code, tc.status)
+				}
+				if tc.method == http.MethodHead {
+					return
+				}
+				var problem struct{ Code, Field string }
+				if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil || problem.Code != tc.code || problem.Field != tc.field {
+					t.Fatalf("problem = %+v, error = %v; want %s %q", problem, err, tc.code, tc.field)
+				}
+			})
+		}
+	})
 	t.Run("retirement is scoped and prevents delayed transfers", func(t *testing.T) {
 		const otherOrg = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 		forget := func(boxID, orgID string) *httptest.ResponseRecorder {
@@ -218,6 +263,8 @@ func TestIntegration(t *testing.T) {
 			return w
 		}
 		const a, b = "BoxRetire001", "BoxRetire002"
+		assertCode(forget(a, ""), 422, "org_id_invalid")
+		assertCode(forget("bad", org), 422, "box_id_invalid")
 		write := func(id string) *httptest.ResponseRecorder {
 			return call(http.MethodPost, "/internal/v1/boxes/"+id+"/secrets", encode(org, []wireSecret{second}), "token", "application/json")
 		}
@@ -556,19 +603,45 @@ func TestIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("metadata masks database errors", func(t *testing.T) {
+	t.Run("secret routes mask database errors", func(t *testing.T) {
 		closed, err := pgxpool.NewWithConfig(ctx, pool.Config())
 		if err != nil {
 			t.Fatal(err)
 		}
 		closed.Close()
-		r := httptest.NewRequest(http.MethodGet, "/internal/v1/secrets/"+firstID, nil)
-		r.Header.Set("Authorization", "Bearer token")
-		w := httptest.NewRecorder()
-		routes(config, closed.Ping, nil, nil, writeRoutes(closed, cipher)).ServeHTTP(w, r)
-		var problem struct{ Code, Title string }
-		if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil || w.Code != 500 || problem.Code != "internal_error" || problem.Title != http.StatusText(500) {
-			t.Fatalf("metadata: status=%d problem=%+v decode error=%v", w.Code, problem, err)
+		handler := routes(config, closed.Ping, nil, nil, writeRoutes(closed, cipher))
+		const collection = "/internal/v1/organizations/" + org + "/secrets"
+		create, err := json.Marshal(map[string]any{"created_by": "creator", "secret": first})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ method, path, body string }{
+			{"GET", "/internal/v1/secrets/" + firstID, ""},
+			{"GET", collection + "?limit=1", ""},
+			{"HEAD", collection + "/" + firstID, ""},
+			{"DELETE", collection + "/" + firstID, ""},
+			{"POST", collection, string(create)},
+			{"POST", collection + "/resolve", `{"names":["api_key"]}`},
+			{"DELETE", path, ""},
+		} {
+			t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+				r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+				r.Header.Set("Authorization", "Bearer token")
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("X-Boxlite-Organization-Id", org)
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				if w.Code != 500 {
+					t.Fatalf("status = %d, want 500", w.Code)
+				}
+				if tc.method == http.MethodHead {
+					return
+				}
+				var problem struct{ Code, Title string }
+				if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil || problem.Code != "internal_error" || problem.Title != http.StatusText(500) {
+					t.Fatalf("problem = %+v, decode error = %v", problem, err)
+				}
+			})
 		}
 	})
 

@@ -598,7 +598,11 @@ request's `secrets` array can be an inline secret or a reference such as
 ID and routing policy on the new Box. Multiple Boxes can reference the same row.
 
 Use `GET /api/v1/secrets` with `read:secrets` to list the authenticated
-organization's named secrets. Each entry contains only `id` and `name`.
+organization's named secrets. Each entry contains `id`, `name`, the stored
+`hosts` list, the `headers` templates with their literal `{value}` marker, and
+the stored `placeholder`. Listing reads these metadata fields without decrypting
+the credential.
+
 Use `pageSize` (default 100, maximum 1000) and pass the returned
 `next_page_token` as `pageToken` for the next page.
 

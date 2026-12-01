@@ -3,10 +3,12 @@
 import { INestApplication } from '@nestjs/common'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { Test } from '@nestjs/testing'
+import { randomUUID } from 'node:crypto'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { OrgSecretRetirementService } from '../box/services/org-secret-retirement.service'
 import { SecretServerClient } from '../box/services/secret-server-client'
 import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
+import { TypedConfigService } from '../config/typed-config.service'
 import { OrganizationService } from '../organization/services/organization.service'
 import { OrganizationUserService } from '../organization/services/organization-user.service'
 import { BoxliteSecretController } from './boxlite-secret.controller'
@@ -23,12 +25,14 @@ describe('/api/v1/secrets', () => {
     hosts: ['upstream.example'],
     headers: { Authorization: 'Bearer {value}' },
   }
-  beforeAll(async () => {
+  async function startApi(
+    secretStore: Pick<SecretServerClient, 'createOrganizationSecret' | 'listOrganizationSecrets'>,
+  ) {
     const module = await Test.createTestingModule({
       controllers: [BoxliteSecretController],
       providers: [
         { provide: OrgSecretRetirementService, useValue: retirements },
-        { provide: SecretServerClient, useValue: store },
+        { provide: SecretServerClient, useValue: secretStore },
         {
           provide: OrganizationService,
           useValue: { findOne: async (id: string) => ({ id }), assertOrganizationIsNotSuspended: jest.fn() },
@@ -52,17 +56,21 @@ describe('/api/v1/secrets', () => {
       .overrideGuard(AuthenticatedRateLimitGuard)
       .useValue({ canActivate: () => true })
       .compile()
-    app = module.createNestApplication()
-    app.setGlobalPrefix('api')
-    await app.listen(0, '127.0.0.1')
+    const api = module.createNestApplication()
+    api.setGlobalPrefix('api')
+    await api.listen(0, '127.0.0.1')
+    return api
+  }
+  beforeAll(async () => {
+    app = await startApi(store)
   })
   beforeEach(() => {
     organizationId = 'org-a'
     jest.clearAllMocks()
   })
   afterAll(async () => app?.close())
-  async function create(body: unknown) {
-    return fetch((await app.getUrl()) + '/api/v1/secrets', {
+  async function create(body: unknown, api = app) {
+    return fetch((await api.getUrl()) + '/api/v1/secrets', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
@@ -83,14 +91,66 @@ describe('/api/v1/secrets', () => {
     expect(store.createOrganizationSecret).toHaveBeenCalledWith('org-a', 'creator', input)
   })
 
-  it('paginates secret identities and binds the token to the authenticated organization', async () => {
+  const live = process.env.SECRET_SERVER_URL && process.env.SECRET_SERVER_DEV_TOKEN ? it : it.skip
+  live('lists stored routing metadata through the public API for only the caller’s organization secrets', async () => {
+    const config = {
+      'secretServer.enabled': true,
+      'secretServer.url': process.env.SECRET_SERVER_URL,
+      'secretServer.devToken': process.env.SECRET_SERVER_DEV_TOKEN,
+    }
+    const client = new SecretServerClient({ get: (key: string) => config[key] } as TypedConfigService)
+    const api = await startApi(client)
+    const owner = randomUUID()
+    const foreign = randomUUID()
+    const boxId = randomUUID().replaceAll('-', '').slice(0, 12)
+    const policy = {
+      hosts: ['second.example', 'first.example'],
+      headers: { Authorization: 'Bearer {value}', 'X-Service-Key': 'prefix-{value}' },
+      placeholder: 'custom-list-marker',
+    }
+    permissions = ['read:secrets', 'write:secrets']
+    const value = randomUUID()
+    const secret = { name: 'openai', value, ...policy }
+    const created = new Map<string, string>()
+    try {
+      for (const org of [owner, foreign]) {
+        organizationId = org
+        const response = await create(secret, api)
+        expect(response.status).toBe(201)
+        const identity = await response.json()
+        created.set(org, identity.id)
+        expect(identity).toEqual({ id: expect.any(String), name: secret.name })
+      }
+      expect(created.get(owner)).not.toBe(created.get(foreign))
+      const [privateRef] = await client.storeBoxSecrets(boxId, owner, 'creator', [{ ...secret, name: 'private' }])
+      expect(privateRef.secretId).toEqual(expect.any(String))
+      for (const org of [owner, foreign]) {
+        organizationId = org
+        const response = await fetch((await api.getUrl()) + '/api/v1/secrets')
+        expect(response.status).toBe(200)
+        const body = await response.text()
+        expect(body).not.toContain(value)
+        expect(JSON.parse(body)).toEqual({ secrets: [{ id: created.get(org), name: secret.name, ...policy }] })
+      }
+    } finally {
+      try {
+        await client.retireBoxSecrets(owner, boxId)
+        for (const [org, id] of created) await client.deleteOrganizationSecret(org, id)
+      } finally {
+        await api.close()
+      }
+    }
+  })
+
+  it('paginates secret metadata and binds the token to the authenticated organization', async () => {
     const url = (await app.getUrl()) + '/api/v1/secrets'
     permissions = ['write:secrets']
     expect((await fetch(url)).status).toBe(403)
     expect(store.listOrganizationSecrets).not.toHaveBeenCalled()
     permissions = ['read:secrets']
-    const one = { id: '10000000-0000-4000-8000-000000000001', name: 'first' }
-    const two = { id: '20000000-0000-4000-8000-000000000002', name: 'second' }
+    const policy = { hosts: input.hosts, headers: input.headers, placeholder: 'custom' }
+    const one = { id: '10000000-0000-4000-8000-000000000001', name: 'first', ...policy }
+    const two = { id: '20000000-0000-4000-8000-000000000002', name: 'second', ...policy }
     store.listOrganizationSecrets.mockResolvedValueOnce([one, two]).mockResolvedValueOnce([two])
     const first = await fetch(url + '?pageSize=1')
     expect(first.status).toBe(200)

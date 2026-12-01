@@ -18,6 +18,11 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export type NamedSecret = { secret: string }
 export type OrganizationSecretIdentity = { id: string; name: string }
+type OrganizationSecretListItem = OrganizationSecretIdentity & {
+  hosts: string[]
+  headers: Record<string, string>
+  placeholder: string
+}
 
 function normalizedName(name: string): string {
   return name.replace(/[a-z]/g, (letter) => letter.toUpperCase()).replace(/[^A-Z0-9_]/gu, '_')
@@ -138,7 +143,7 @@ export class SecretServerClient {
     orgId: string,
     creator: string,
     secret: BoxSecret,
-  ): Promise<{ id: string; name: string }> {
+  ): Promise<OrganizationSecretIdentity> {
     const body = await this.organizationRequest(orgId, '', 'POST', 201, {
       created_by: creator,
       secret: {
@@ -166,7 +171,7 @@ export class SecretServerClient {
     org: string,
     after: string | undefined,
     limit: number,
-  ): Promise<OrganizationSecretIdentity[]> {
+  ): Promise<OrganizationSecretListItem[]> {
     const query = new URLSearchParams({ limit: String(limit) })
     if (after) query.set('after', after)
     const body = await this.organizationRequest(org, '?' + query.toString(), 'GET', 200)
@@ -179,9 +184,23 @@ export class SecretServerClient {
     )
       throw new ServiceUnavailableException('Invalid secret store response')
     return body.secrets.map((item) => {
-      if (!item || typeof item.id !== 'string' || !UUID.test(item.id) || typeof item.name !== 'string' || !item.name)
+      if (
+        !item ||
+        typeof item.id !== 'string' ||
+        !UUID.test(item.id) ||
+        typeof item.name !== 'string' ||
+        !item.name ||
+        !Array.isArray(item.hosts) ||
+        !item.hosts.every((host: unknown) => typeof host === 'string') ||
+        !item.headers ||
+        typeof item.headers !== 'object' ||
+        Array.isArray(item.headers) ||
+        !Object.values(item.headers).every((template) => typeof template === 'string') ||
+        typeof item.placeholder !== 'string'
+      )
         throw new ServiceUnavailableException('Invalid secret store response')
-      return { id: item.id, name: item.name }
+      const { id, name, hosts, headers, placeholder } = item
+      return { id, name, hosts, headers, placeholder }
     })
   }
 

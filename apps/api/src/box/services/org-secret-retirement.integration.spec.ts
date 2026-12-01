@@ -70,14 +70,15 @@ suite.each(['read committed', 'repeatable read'])(
       }
       const client = new SecretServerClient({ get: (key) => config[key] } as never)
       const removal = new OrgSecretRetirementService(db, client)
-      const secret = {
-        name: 'shared',
-        value: 'integration-value',
+      const policy = {
         hosts: ['service.example'],
         headers: { 'X-Key': '{value}' },
+        placeholder: 'shared-marker',
       }
+      const secret = { name: 'shared', value: 'integration-value', ...policy }
       const shared = await client.createOrganizationSecret(org, 'test', secret)
-      expect(await client.listOrganizationSecrets(org, undefined, 2)).toEqual([shared])
+      const listed = { ...shared, ...policy }
+      expect(await client.listOrganizationSecrets(org, undefined, 2)).toEqual([listed])
       expect(await client.listOrganizationSecrets(foreign, undefined, 2)).toEqual([])
       await expect(removal.remove(foreign, shared.id)).rejects.toMatchObject({ status: 404 })
       const boxID = 'A' + randomUUID().replaceAll('-', '').slice(0, 11)
@@ -89,7 +90,7 @@ suite.each(['read committed', 'repeatable read'])(
       await insert(boxID, [privateRef, ...sharedRef])
       await insert('B', await resolve())
       await expect(removal.remove(org, privateRef.secretId)).rejects.toMatchObject({ status: 404 })
-      expect(await client.listOrganizationSecrets(org, undefined, 10)).toEqual([shared])
+      expect(await client.listOrganizationSecrets(org, undefined, 10)).toEqual([listed])
       await db.query("UPDATE box SET state='stopped' WHERE id=$1", [boxID])
       await expect(removal.remove(org, shared.id)).rejects.toMatchObject({ status: 409 })
       await db.query("UPDATE box SET state='destroyed' WHERE id=$1", [boxID])
@@ -103,7 +104,7 @@ suite.each(['read committed', 'repeatable read'])(
       const replacement = await client.createOrganizationSecret(org, 'test', secret)
       expect(replacement.id).not.toBe(shared.id)
       await removal.remove(org, shared.id)
-      expect(await client.listOrganizationSecrets(org, undefined, 2)).toEqual([replacement])
+      expect(await client.listOrganizationSecrets(org, undefined, 2)).toEqual([{ ...replacement, ...policy }])
       await removal.remove(org, replacement.id)
     })
 

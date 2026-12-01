@@ -1087,9 +1087,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn secret_headers_binding_preserves_templates() {
-        let js = JsBoxOptions {
+    fn js_options_with_secrets(secrets: Vec<serde_json::Value>) -> JsBoxOptions {
+        JsBoxOptions {
             image: Some("python:slim".into()),
             rootfs_path: None,
             checkpoint: None,
@@ -1112,11 +1111,16 @@ mod tests {
             advanced: None,
             security: None,
             health_check: None,
-            secrets: Some(vec![serde_json::json!({
-                "name": "openai", "value":"sk-test","hosts":["api.openai.com"],
-                "headers":{"Authorization":"Bot {value}","X-Key":"{value}"}
-            })]),
-        };
+            secrets: Some(secrets),
+        }
+    }
+
+    #[test]
+    fn secret_headers_binding_preserves_templates() {
+        let js = js_options_with_secrets(vec![serde_json::json!({
+            "name": "openai", "value":"sk-test","hosts":["api.openai.com"],
+            "headers":{"Authorization":"Bot {value}","X-Key":"{value}"}
+        })]);
         let (_, entries) = CreateOptions::try_from(js).unwrap();
         let [boxlite::CreateSecret::Inline(secret)] = entries.as_slice() else {
             panic!("expected one inline secret")
@@ -1127,6 +1131,38 @@ mod tests {
         let wire = serde_json::to_value(secret).unwrap();
         assert_eq!(wire["headers"]["Authorization"], "Bot {value}");
         assert_eq!(wire["headers"]["X-Key"], "{value}");
+    }
+
+    #[test]
+    fn secret_binding_accepts_a_name_without_inline_fields() {
+        let js = js_options_with_secrets(vec![serde_json::json!({"secret": "shared"})]);
+        let (_, entries) = CreateOptions::try_from(js).unwrap();
+        assert!(
+            matches!(entries.as_slice(), [boxlite::CreateSecret::Named(name)] if name == "shared")
+        );
+    }
+
+    #[test]
+    fn secret_binding_rejects_ambiguous_and_malformed_entries() {
+        for (entry, expected) in [
+            (
+                serde_json::json!({"secret": 42}),
+                "a named secret takes only a string secret key",
+            ),
+            (
+                serde_json::json!({"secret": "shared", "value": "override"}),
+                "a named secret takes only a string secret key",
+            ),
+            (
+                serde_json::json!({"name": "inline"}),
+                "invalid inline secret",
+            ),
+        ] {
+            let result = CreateOptions::try_from(js_options_with_secrets(vec![entry]));
+            assert!(
+                matches!(result, Err(boxlite::BoxliteError::InvalidArgument(message)) if message == expected)
+            );
+        }
     }
 
     #[test]

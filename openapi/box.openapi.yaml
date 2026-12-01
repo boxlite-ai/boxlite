@@ -326,7 +326,7 @@ paths:
         - $ref: "#/components/parameters/pageToken"
       responses:
         "200":
-          description: Organization secret identities
+          description: Organization secrets with their stored routing policy and placeholder
           content:
             application/json:
               schema:
@@ -336,7 +336,7 @@ paths:
                   secrets:
                     type: array
                     items:
-                      $ref: "#/components/schemas/OrganizationSecretIdentity"
+                      $ref: "#/components/schemas/OrganizationSecretListItem"
                   next_page_token:
                     type: string
         "400":
@@ -4087,6 +4087,30 @@ components:
           format: uuid
         name:
           type: string
+
+    OrganizationSecretListItem:
+      type: object
+      required: [id, name, hosts, headers, placeholder]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        hosts:
+          type: array
+          items:
+            type: string
+          description: Stored list of hosts where the secret applies.
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: Stored header templates with the literal {value} substitution marker.
+        placeholder:
+          type: string
+          description: Stored guest placeholder, including any custom value supplied at creation.
 
     SecretSpec:
       type: object

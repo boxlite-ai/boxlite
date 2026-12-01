@@ -85,7 +85,38 @@ func TestSecretHeadersRestRequest(t *testing.T) {
 			if !reflect.DeepEqual(got.Headers, tc.want) {
 				t.Fatalf("REST headers = %v, want %v", got.Headers, tc.want)
 			}
+			boxWithRef, created, err := runtime.GetOrCreate(ctx, "alpine", WithSecretReference("shared"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer boxWithRef.Close()
+			var refs []map[string]string
+			if err := json.Unmarshal((<-requests)["secrets"], &refs); err != nil {
+				t.Fatal(err)
+			}
+			if !created || !reflect.DeepEqual(refs, []map[string]string{{"secret": "shared"}}) {
+				t.Fatalf("GetOrCreate: created=%t refs=%v", created, refs)
+			}
 		})
+	}
+}
+
+func TestSecretReferenceRejectsInvalidNameBeforeSending(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("invalid reference reached %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+	runtime, err := NewRest(BoxliteRestOptions{URL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+	for _, name := range []string{"", "shared\x00suffix", "\xff"} {
+		_, err := runtime.Create(context.Background(), "alpine", WithSecretReference(name))
+		if !IsInvalidArgument(err) || !strings.Contains(err.Error(), "invalid organization secret name") {
+			t.Errorf("Create with name %q: got %v", name, err)
+		}
 	}
 }
 
