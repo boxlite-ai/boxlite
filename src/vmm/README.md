@@ -1136,11 +1136,26 @@ took, and then announces that slot on the kernel command line.
   reuse that memory), flushes, and forgets the activation. The imago
   backend finishes every request inline, so its table is always empty; a
   bounded wait comes with the first asynchronous engine.
+- **Snapshots.** `VirtioBlk` advertises `SnapshotSupport::Stopped`.
+  `quiesce` rejects in-flight deferred chains with `DeviceError::Fatal` without
+  flushing; otherwise it flushes the backend while keeping the activation and
+  control doorbell intact. `save_state` requires an active device with no
+  deferred chains and encodes `BlkSnapshot` (`format = "VBLK"`, `version = 1`,
+  bounded to 256 payload bytes) containing negotiated features, `DiskInfo`
+  (`capacity_sectors`, `read_only`, `discard_sector_alignment`), and the single
+  `QueueSnapshot`. `restore_state` validates the cold state, envelope, strict
+  `postcard` payload (no trailing bytes), feature/`event_idx`/`indirect`
+  consistency, host `DiskInfo` match, `next_avail == next_used`, and queue
+  state before calling `attach_active`; if registering the control doorbell
+  fails, any registered backend source is deregistered and the device stays
+  cold. Same-process pause/resume keeps the existing control doorbell
+  registered so `DiskSender::grow` requests queued before or during a pause
+  run on resume; cold restore registers a fresh control doorbell on the
+  restored device.
 - **Known limits.** The imago backend runs on the shared worker thread, so
   a slow disk stalls every other virtio device while a request runs; a
   thread-pool or io_uring engine behind the same contract is a follow-up.
-  Discards on qcow2 do not return host space. Snapshots stay
-  `Unsupported`.
+  Discards on qcow2 do not return host space.
 
 ## Virtio console
 
