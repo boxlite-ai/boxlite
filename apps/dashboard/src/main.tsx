@@ -17,7 +17,9 @@ import { ThemeProvider } from './contexts/ThemeContext'
 import './index.css'
 import { ConfigProvider } from './providers/ConfigProvider'
 import { QueryProvider } from './providers/QueryProvider'
+import { captureSignupEntry } from './lib/signup-attribution'
 
+captureSignupEntry()
 const root = ReactDOM.createRoot(document.getElementById('root') as HTMLElement)
 
 async function enableMocking() {

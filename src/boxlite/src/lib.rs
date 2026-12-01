@@ -63,7 +63,9 @@ pub use litebox::{
     MountHandle, MountInfo, MountRequest, MountState, SyncExecResult, collect_sync_execution,
     validate_sync_exec,
 };
-pub use litebox::{SshAccount, SshCaConfig, SshConfig, SshHandle, SshStatus};
+pub use litebox::{
+    SshAccount, SshCaConfig, SshConfig, SshHandle, SshStatus, SshUsageBatch, SshUsageEvent,
+};
 pub use metrics::{BoxMetrics, RuntimeMetrics};
 pub use runtime::advanced_options::{
     AdvancedBoxOptions, ContainerCapabilities, HealthCheckOptions, NetworkRateLimit,

@@ -3,6 +3,7 @@
  * Modified by BoxLite AI, 2025-2026
  * SPDX-License-Identifier: AGPL-3.0
  */
+import { clearSignupSource } from './signup-attribution'
 import { RoutePath } from '@/enums/RoutePath'
 import { CI_CALLBACK_PATH, clearCiConnectSession } from './ci-connect'
 import { ORGANIZATION_SESSION_KEY } from './organization-session'
@@ -49,6 +50,7 @@ export function getSignInIntent(): SignInIntent | null {
 }
 
 export function markJustLoggedOut(returnTo?: unknown) {
+  clearSignupSource()
   clearPendingPlanUpgrade()
   sessionStorage.setItem(SIGN_IN_INTENT_KEY, JSON.stringify({ signedOut: true, returnTo: safeReturnTo(returnTo) }))
   sessionStorage.removeItem(ORGANIZATION_SESSION_KEY)

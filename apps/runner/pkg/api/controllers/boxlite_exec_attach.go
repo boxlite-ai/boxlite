@@ -613,8 +613,7 @@ func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachE
 type attachSessionReport struct {
 	boxId, execId string
 	reason        attachEndReason
-	// firstErr is the first failure any goroutine reported, nil when the
-	// exec finished normally.
+	// firstErr can include the peer's normal Close if the reader beat cancellation.
 	firstErr      error
 	connectedFor  time.Duration
 	outputs       [2]*attachOutput
@@ -648,10 +647,12 @@ func logAttachSessionEnd(r attachSessionReport) {
 		"execDone", r.execDone,
 		"exitFrameSent", r.exitFrameSent,
 	}
-	if r.firstErr != nil {
+	closeCode := clientCloseCode(r.firstErr)
+	normalExitClose := r.reason == attachEndExecDone && r.exitFrameSent && closeCode == websocket.CloseNormalClosure
+	if r.firstErr != nil && !normalExitClose {
 		args = append(args, "firstError", r.firstErr.Error())
-		if code := clientCloseCode(r.firstErr); code != 0 {
-			args = append(args, "clientCloseCode", code)
+		if closeCode != 0 {
+			args = append(args, "clientCloseCode", closeCode)
 		}
 	}
 	for _, o := range r.outputs {
