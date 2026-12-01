@@ -22,7 +22,6 @@ struct Qcow2HeaderInfo {
     size: u64,
     #[allow(dead_code)]
     cluster_bits: u32,
-    incompatible_features: u64,
 }
 
 /// Helper for qcow2 disk operations.
@@ -239,17 +238,6 @@ impl Qcow2Helper {
     #[allow(dead_code)]
     pub fn qcow2_virtual_size(path: &Path) -> BoxliteResult<u64> {
         let header = Self::read_qcow2_header(path)?;
-        Ok(header.size)
-    }
-
-    pub(crate) fn snapshot_copy_size(path: &Path) -> BoxliteResult<u64> {
-        let header = Self::read_qcow2_header(path)?;
-        // A copy has to own every byte that guest writes can change.
-        if header.version == 3 && header.incompatible_features & (1 << 2) != 0 {
-            return Err(BoxliteError::Unsupported(
-                "online snapshot requires a QCOW2 disk without an external data file".into(),
-            ));
-        }
         Ok(header.size)
     }
 
@@ -567,7 +555,6 @@ impl Qcow2Helper {
             version,
             size,
             cluster_bits,
-            incompatible_features: u64::from_be_bytes(header[72..80].try_into().unwrap()),
         })
     }
 

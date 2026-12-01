@@ -184,7 +184,7 @@ impl SnapshotManager {
         box_id: &str,
     ) -> BoxliteResult<SnapshotCopy> {
         let source = box_home.join("disks").join(disk_filenames::CONTAINER_DISK);
-        let disk_size = Qcow2Helper::snapshot_copy_size(&source)?;
+        let disk_size = Qcow2Helper::qcow2_virtual_size(&source)?;
         let backing = copy_backing(&source)?;
         let directory = Self::reserve_directory(box_home, name)?;
         let path = directory.path().join(disk_filenames::CONTAINER_DISK);
