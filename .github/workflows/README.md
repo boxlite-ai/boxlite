@@ -383,6 +383,8 @@ A `uses: ./...` action is resolved from the **checked-out tree**, not from the r
 workflow. Jobs that check out a caller-selected commit — `build-c` and `build-runner-binary`, when
 `deploy-infra` drives them — therefore need `.github/actions/` to exist in *that* commit. A commit
 predating these directories fails with `Can't find 'action.yml'`; select a newer one.
+Manual `deploy-infra` runs can restore caches for these builds. They receive read-only
+cache access because they run from `main` and can select an open PR for deployment.
 
 ## sccache
 

@@ -55,9 +55,29 @@ test('release dev approval uses only the release webhook', () => {
 
 const expression = (value) => value.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
 
+test('deploy-infra selectable-source builds receive read-only Actions cache access', () => {
+  const manual = readWorkflow('deploy-infra')
+  for (const id of ['build-c', 'build-runner']) {
+    const job = manual.jobs[id]
+    assert.equal(job['cache-mode'] ?? manual['cache-mode'] ?? 'write', 'read', 'deploy-infra / ' + id)
+  }
+})
+
+test('mbuild selectable-source builds receive read-only Actions cache access', () => {
+  const caller = release.jobs['standalone-build'] ?? release.jobs['build-c']
+  assert.equal(caller['cache-mode'] ?? release['cache-mode'] ?? 'write', 'read', 'standalone source')
+  assert.equal(release.jobs.resolve.outputs.sha, '${{ steps.ref.outputs.sha }}', 'release uses the tag verified on main')
+  assert.equal(caller.with.ref, '${{ needs.resolve.outputs.source_sha }}')
+  assert.equal(release.jobs.resolve.outputs.source_sha, '${{ steps.source.outputs.sha }}')
+  for (const [id, job] of Object.entries(release.jobs)) {
+    if (job.with?.build_plan !== '${{ needs.resolve.outputs.build_plan }}') continue
+    assert.equal(job.with.ref, '${{ needs.resolve.outputs.sha }}', id)
+    assert.equal(job['cache-mode'] ?? release['cache-mode'] ?? 'write', 'write', id)
+  }
+})
+
 test('release caller routes the pinned C SDK build to its qualified runner', () => {
   const sha = 'a'.repeat(40)
-  const caller = release.jobs['build-c']
   const callee = readWorkflow('build-c').jobs.build
   const platforms = JSON.parse(readFileSync(new URL('../../../.github/ci-config.json', import.meta.url))).platforms
   function evaluate(value, context) {
@@ -73,7 +93,11 @@ test('release caller routes the pinned C SDK build to its qualified runner', () 
     ['publish-runner', false, '', 'ubuntu-latest'],
   ]) {
     const { mode } = selectRelease(command, buildOnly, '', source)
-    const context = { inputs: { command, 'build-only': buildOnly }, needs: { resolve: { outputs: { sha, mode } } } }
+    const standalone = mode === 'build'
+    const caller = standalone ? readWorkflow('release-source-build').jobs['build-c'] : release.jobs['build-c']
+    const context = standalone
+      ? { inputs: { ref: sha, linux_x64_only: command === 'publish-runner' } }
+      : { inputs: { command }, needs: { resolve: { outputs: { sha, mode } } } }
     const inputs = Object.fromEntries(Object.entries(caller.with).map(([key, value]) => [key, evaluate(value, context)]))
     assert.equal(inputs.ref, sha, 'runner selection must preserve the resolved source commit')
     for (const { os, target } of platforms) {
@@ -631,16 +655,30 @@ test('single components select their producers and bypass rollout, including wit
       assert.equal(selection.group, group)
       const needs = Object.fromEntries(Object.keys(release.jobs).map(id => [id, { result: 'skipped', outputs: {} }]))
       needs.resolve = { result: 'success', outputs: { ...selection, builds: JSON.stringify(selection.builds) } }
-      const allows = id => {
-        const job = release.jobs[id]
+      const allows = (id, jobs = release.jobs, inputs = { command, 'build-only': buildOnly }, state = needs) => {
+        const job = jobs[id]
         const deps = [job.needs || []].flat()
         const condition = expression(job.if).replaceAll('needs.*.result', 'results').replace(/needs\.([\w]+-[\w-]+)/g, "needs['$1']")
-        const statuses = deps.map(dep => needs[dep].result)
+        const statuses = deps.map(dep => state[dep].result)
         if (!condition.includes('cancelled()') && statuses.some(result => result !== 'success')) return false
         const evaluate = new Function('needs','results','inputs','github','contains','fromJSON','cancelled','return ' + condition)
-        return Boolean(evaluate(needs, statuses, { command, 'build-only': buildOnly }, { ref: 'refs/heads/main' }, (a,b) => a.includes(b), JSON.parse, () => false))
+        return Boolean(evaluate(state, statuses, inputs, { ref: 'refs/heads/main' }, (a,b) => a.includes(b), JSON.parse, () => false))
       }
       const enabled = []
+      assert.equal(allows('standalone-build'), buildOnly)
+      if (buildOnly) {
+        const caller = release.jobs['standalone-build']
+        assert.equal(caller.with.builds, '${{ needs.resolve.outputs.builds }}')
+        const nested = readWorkflow(caller.uses.split('/').pop().replace('.yml', ''))
+        assert.deepEqual(Object.keys(nested.on), ['workflow_call'])
+        const inner = Object.fromEntries(Object.keys(nested.jobs).map(id => [id, { result: 'skipped' }]))
+        for (const [id, job] of Object.entries(nested.jobs)) {
+          assert.equal(job.uses, release.jobs[id].uses)
+          if (!allows(id, nested.jobs, needs.resolve.outputs, inner)) continue
+          enabled.push(id)
+          inner[id].result = 'success'
+        }
+      }
       for (const id of ['build-runtime','build-wheels','build-node','build-c','build-go','build-runner-binary','publish','publish-runner','distribution','accepted-candidate','dev','attach','npm','pypi','prod','finalize','tag-go-module','publish_crates']) {
         if (allows(id)) { enabled.push(id); needs[id].result = 'success' }
       }

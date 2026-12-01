@@ -79,6 +79,8 @@ If Go tagging fails on a draft, finish the full release first. On a public Relea
 
 For example, `gh workflow run mbuild-release.yml --ref main -f command=publish-wheels -f tag=v1.2.3` selects fresh wheel publication. Set `build-only=true` to keep a standalone build in Actions. Use `source-ref` to build a branch or commit. A complete `publish` with `build-only=true` stages the GHCR images and Runner.
 
+A standalone build can restore existing GitHub Actions caches and upload its artifacts. GitHub grants it read-only cache access because its source can be a PR branch even when the dispatch runs on `main`. A tagged full release can save verified outputs for another attempt of that run.
+
 Component builds can overlap while a full release waits for prod approval. Jobs writing the same Release assets take a per-tag lock. Package publishers take a lock per registry and version. GitHub allows up to 100 pending jobs per group with `queue: max`.
 
 On a full release retry, a rebuilt macOS wheel changes the distribution manifest. The run verifies all files again. It can reuse successful dev E2E if every tested Linux client hash and every deployment digest still matches the receipt.

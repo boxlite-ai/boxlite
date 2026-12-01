@@ -50,7 +50,8 @@ jobs:
       actions: read
     outputs:
       build_plan: ${{ steps.retry.outputs.plan }}
-      sha: ${{ steps.ref.outputs.sha || steps.source.outputs.sha }}
+      sha: ${{ steps.ref.outputs.sha }}
+      source_sha: ${{ steps.source.outputs.sha }}
       mode: ${{ steps.selection.outputs.mode }}
       builds: ${{ steps.selection.outputs.builds }}
       group: ${{ steps.selection.outputs.group }}
@@ -185,9 +186,24 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: node apps/infra/scripts/release-build-plan.mjs
 
+  standalone-build:
+    needs: resolve
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'build' }}
+    cache-mode: read
+    uses: ./.github/workflows/release-source-build.yml
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    with:
+      ref: ${{ needs.resolve.outputs.source_sha }}
+      builds: ${{ needs.resolve.outputs.builds }}
+      linux_x64_only: ${{ inputs.command == 'publish-runner' }}
+
   build-runtime:
     needs: resolve
-    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON(needs.resolve.outputs.builds), 'runtime') }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'runtime') }}
     uses: ./.github/workflows/build-runtime.yml
     permissions:
       contents: read
@@ -196,11 +212,11 @@ jobs:
     with:
       build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
-      tag: ${{ needs.resolve.outputs.mode != 'build' && inputs.tag || '' }}
+      tag: ${{ inputs.tag }}
 
   build-wheels:
     needs: resolve
-    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON(needs.resolve.outputs.builds), 'wheels') }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'wheels') }}
     uses: ./.github/workflows/build-wheels.yml
     with:
       build_plan: ${{ needs.resolve.outputs.build_plan }}
@@ -208,7 +224,7 @@ jobs:
 
   build-node:
     needs: resolve
-    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON(needs.resolve.outputs.builds), 'node') }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'node') }}
     uses: ./.github/workflows/build-node.yml
     with:
       build_plan: ${{ needs.resolve.outputs.build_plan }}
@@ -216,7 +232,7 @@ jobs:
 
   build-c:
     needs: resolve
-    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON(needs.resolve.outputs.builds), 'c') }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'c') }}
     uses: ./.github/workflows/build-c.yml
     with:
       build_plan: ${{ needs.resolve.outputs.build_plan }}
@@ -226,7 +242,7 @@ jobs:
 
   build-go:
     needs: [resolve, build-c]
-    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON(needs.resolve.outputs.builds), 'go') }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'go') }}
     permissions:
       contents: read
       actions: read
@@ -236,13 +252,13 @@ jobs:
 
   build-runner-binary:
     needs: [resolve, build-c]
-    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON(needs.resolve.outputs.builds), 'runner') }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'runner') }}
     uses: ./.github/workflows/build-runner-binary.yml
     with:
       build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
       libboxlite_source: artifact
-      release_tag: ${{ needs.resolve.outputs.mode != 'build' && inputs.tag || '' }}
+      release_tag: ${{ inputs.tag }}
 
   publish:
     concurrency:
