@@ -899,6 +899,35 @@ async fn test_online_clone_then_snapshot_preserves_original_data() {
 }
 
 #[tokio::test]
+async fn test_online_clone_data_survives_removing_intermediate_clone() {
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .unwrap();
+    let source = create_running_box(&runtime, "origin").await;
+    write_and_verify(&source, "/root/ancestor.txt", "from-origin").await;
+    let branch = source
+        .clone_box(Default::default(), Some("branch".into()))
+        .await
+        .unwrap();
+    branch.start().await.unwrap();
+    let leaf = branch.clone_box(Default::default(), None).await.unwrap();
+    runtime.remove("branch", true).await.unwrap();
+
+    leaf.start()
+        .await
+        .expect("the leaf's backing chain must survive deleting its parent");
+    assert_eq!(read_file(&leaf, "/root/ancestor.txt").await, "from-origin");
+    runtime
+        .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn test_two_snapshots_while_running() {
     let home = boxlite_test_utils::home::PerTestBoxHome::new();
     let runtime = BoxliteRuntime::new(BoxliteOptions {

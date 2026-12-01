@@ -64,6 +64,11 @@ Cloning a running box uses the same QCOW2 copy operation. A batch shares one
 base copy under `bases/`, and each clone writes to its own COW layer. The source
 box resumes writing its original disk before the base and clones are registered.
 
+Removing a box can reclaim its clone base when no registered box or managed
+disk still uses it. A clone being registered or an incomplete disk check leaves
+the base in place. If the batch fails before any clone registers, the base can
+remain on disk.
+
 ## File copy conflicts
 
 With `CopyOptions::no_overwrite()`, local copies add new files into existing

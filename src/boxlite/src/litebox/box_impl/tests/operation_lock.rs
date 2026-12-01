@@ -1105,6 +1105,198 @@ fn assert_disk_admission_released(bx: &BoxImpl) {
     assert!(LockGuard::try_new(lifecycle.as_ref()).is_some());
 }
 
+async fn remove_clone_while_sibling_is_registering(moved: bool) {
+    use crate::disk::{BackingFormat, Qcow2Helper, read_backing_chain};
+    use crate::lock::OwnedLockGuard;
+    use crate::runtime::options::VolumeSpec;
+    use crate::runtime::rt_impl::CloneDependency;
+
+    let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+    let bx = &fixture.box_impl;
+    let shim = ChildGuard(
+        std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap(),
+    );
+    bx.state.write().set_pid(Some(shim.0.id()));
+    bx.runtime
+        .box_manager
+        .save_box(bx.id(), &bx.state.read())
+        .unwrap();
+    create_disk_for_test(bx);
+    let clone = bx.clone_box(Default::default(), None).await.unwrap();
+    let child_disk = disk_test_backend(&clone)
+        .config
+        .box_home
+        .join("disks/disk.qcow2");
+    let base = read_backing_chain(&child_disk).pop().unwrap();
+    let record = bx
+        .runtime
+        .base_disk_mgr
+        .store()
+        .find_by_base_path(base.to_str().unwrap())
+        .unwrap()
+        .unwrap();
+    let source_admission = Arc::new(OwnedLockGuard::new_async(bx.disk_locker().unwrap()).await);
+    let stage = TempDir::new_in(bx.runtime.layout.boxes_dir()).unwrap();
+    let staged = stage.path().join("disks/disk.qcow2");
+    std::fs::create_dir(staged.parent().unwrap()).unwrap();
+    Qcow2Helper::create_cow_child_disk(
+        &base,
+        BackingFormat::Qcow2,
+        &staged,
+        record.container_disk_bytes(),
+    )
+    .unwrap()
+    .leak();
+
+    let volume = bx
+        .runtime
+        .local_volume_store
+        .create(Some("blocked"))
+        .unwrap();
+    let mut options = bx.config.options.clone();
+    options.volumes = vec![VolumeSpec::managed_volume(&volume.id, "/data")];
+    // The registry lock pauses the real persistence worker after the directory move.
+    let lock_file =
+        std::fs::File::open(bx.runtime.layout.volumes_dir().join(".registry.lock")).unwrap();
+    let gate = nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusive).unwrap();
+    let mut publish = Box::pin(bx.runtime.provision_box(
+        stage.path().to_owned(),
+        Some("sibling".into()),
+        options,
+        BoxStatus::Stopped,
+        None,
+        Some(CloneDependency {
+            base_disk_id: record.id().clone(),
+            source_admission: source_admission.clone(),
+        }),
+    ));
+    if moved {
+        assert!(futures::poll!(&mut publish).is_pending());
+    }
+    assert_eq!(staged.exists(), !moved);
+    bx.runtime.remove_box(clone.id(), false).unwrap();
+    assert!(
+        base.exists(),
+        "GC deleted a base while the creating source was admitted"
+    );
+
+    drop(gate);
+    let sibling = publish.await.unwrap();
+    let sibling_disk = disk_test_backend(&sibling)
+        .config
+        .box_home
+        .join("disks/disk.qcow2");
+    assert_eq!(read_backing_chain(&sibling_disk), vec![base.clone()]);
+    drop(source_admission);
+    bx.runtime.remove_box(sibling.id(), false).unwrap();
+    assert!(
+        !base.exists(),
+        "the last registered clone released the base"
+    );
+}
+
+#[tokio::test]
+async fn clone_gc_preserves_a_staged_siblings_base() {
+    remove_clone_while_sibling_is_registering(false).await;
+}
+
+#[tokio::test]
+async fn clone_gc_preserves_an_uncommitted_siblings_base() {
+    remove_clone_while_sibling_is_registering(true).await;
+}
+
+#[tokio::test]
+async fn clone_gc_preserves_a_base_used_only_by_another_base() {
+    let home = TempDir::new().unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let root = persistent_disk_test_box(&runtime).await;
+    create_disk_for_test(&disk_test_backend(&root));
+    let child = root.clone_box(Default::default(), None).await.unwrap();
+    let grandchild = child.clone_box(Default::default(), None).await.unwrap();
+    let disk = disk_test_backend(&grandchild)
+        .config
+        .box_home
+        .join("disks/disk.qcow2");
+    let chain = crate::disk::read_backing_chain(&disk);
+    assert_eq!(chain.len(), 2);
+
+    runtime.remove_box(root.id(), true).unwrap();
+    runtime.remove_box(child.id(), true).unwrap();
+
+    assert_eq!(
+        crate::disk::read_backing_chain(&disk),
+        chain,
+        "removing a clone broke the surviving grandchild's backing chain"
+    );
+    runtime.remove_box(grandchild.id(), false).unwrap();
+    assert!(chain.iter().all(|path| !path.exists()));
+}
+
+async fn remove_clone_with_snapshot_dependency(unreadable_header: bool) {
+    use crate::disk::{copy_qcow2, read_backing_chain};
+    use crate::litebox::snapshot_mgr::SnapshotManager;
+
+    let home = TempDir::new().unwrap();
+    let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let root = persistent_disk_test_box(&runtime).await;
+    create_disk_for_test(&disk_test_backend(&root));
+    let child = root.clone_box(Default::default(), None).await.unwrap();
+    let child_disk = disk_test_backend(&child)
+        .config
+        .box_home
+        .join("disks/disk.qcow2");
+
+    let keeper = persistent_disk_test_box(&runtime).await;
+    let keeper_home = &disk_test_backend(&keeper).config.box_home;
+    let keeper_disk = keeper_home.join("disks/disk.qcow2");
+    std::fs::create_dir_all(keeper_disk.parent().unwrap()).unwrap();
+    copy_qcow2(&child_disk, &keeper_disk).unwrap();
+    let copy = runtime
+        .snapshot_mgr
+        .prepare_copy(keeper_home, "saved", keeper.id().as_str())
+        .unwrap();
+    let copy = SnapshotManager::copy_disk(copy).unwrap();
+    let saved = runtime
+        .snapshot_mgr
+        .publish_copy(copy, &Default::default())
+        .unwrap();
+    std::fs::remove_file(&keeper_disk).unwrap();
+    create_disk_for_test(&disk_test_backend(&keeper));
+
+    let chain = read_backing_chain(saved.disk_info.as_path());
+    assert_eq!(chain.len(), 1);
+    if unreadable_header {
+        std::fs::write(saved.disk_info.as_path(), b"QFI\xfb").unwrap();
+    }
+    runtime.remove_box(child.id(), false).unwrap();
+    runtime.remove_box(root.id(), true).unwrap();
+    assert!(
+        chain[0].exists(),
+        "deleting the last registered user broke a retained snapshot"
+    );
+}
+
+#[tokio::test]
+async fn clone_gc_preserves_a_base_used_only_by_a_snapshot() {
+    remove_clone_with_snapshot_dependency(false).await;
+}
+
+#[tokio::test]
+async fn clone_gc_preserves_a_base_if_a_snapshot_header_is_unreadable() {
+    remove_clone_with_snapshot_dependency(true).await;
+}
+
 #[tokio::test]
 async fn batch_clone_shares_base_and_records_refs_until_last_removal() {
     enable_disk_operation_logs();

@@ -80,28 +80,6 @@ pub(crate) struct BaseDiskManager {
     store: BaseDiskStore,
 }
 
-/// Keep the copied base alive until the batch and any in-flight clone inserts finish.
-pub(crate) struct CloneBasePin {
-    manager: BaseDiskManager,
-    base_id: BaseDiskID,
-    source_box_id: String,
-}
-
-impl Drop for CloneBasePin {
-    fn drop(&mut self) {
-        match self
-            .manager
-            .store
-            .remove_ref(&self.base_id, &self.source_box_id)
-        {
-            Ok(()) => self.manager.try_gc_base(&self.base_id),
-            Err(error) => {
-                tracing::warn!(base_id = %self.base_id, %error, "Failed to release clone base reference")
-            }
-        }
-    }
-}
-
 impl BaseDiskManager {
     /// How long a base file must sit untouched before the orphan sweep may
     /// consider it. Covers the window between `install`'s rename and its insert.
@@ -145,7 +123,7 @@ impl BaseDiskManager {
         file: tempfile::NamedTempFile,
         disk_info: super::DiskInfo,
         source_box_id: &str,
-    ) -> BoxliteResult<(BaseDisk, CloneBasePin)> {
+    ) -> BoxliteResult<BaseDisk> {
         file.as_file().sync_all()?;
         fs::File::open(&self.bases_dir)?.sync_all()?;
         let (_, path) = file.keep().map_err(|error| error.error)?;
@@ -157,18 +135,52 @@ impl BaseDiskManager {
             disk_info,
             created_at: chrono::Utc::now().timestamp(),
         };
-        if let Err(error) = self.store.insert_with_source_ref(&base) {
+        if let Err(error) = self.store.insert(&base) {
             if matches!(self.store.find_by_id(&base.id), Ok(None)) {
                 let _ = fs::remove_file(path);
             }
             return Err(error);
         }
-        let pin = CloneBasePin {
-            manager: self.clone(),
-            base_id: base.id.clone(),
-            source_box_id: base.source_box_id.clone(),
-        };
-        Ok((base, pin))
+        Ok(base)
+    }
+
+    /// Caller holds disk admission for the boxes whose backing relationships can change.
+    /// A scan error leaves the candidate in place; an empty result must cover every root.
+    pub(crate) fn has_backing_dependency(
+        &self,
+        boxes_dir: &Path,
+        candidate: &Path,
+    ) -> BoxliteResult<bool> {
+        let candidate = candidate.canonicalize()?;
+        let boxes = walkdir::WalkDir::new(boxes_dir)
+            .min_depth(1)
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() != 2
+                    || entry.file_name() == "disks"
+                    || entry.file_name() == super::constants::dirs::SNAPSHOTS_DIR
+            });
+        let bases = walkdir::WalkDir::new(&self.bases_dir)
+            .min_depth(1)
+            .max_depth(1);
+        for entry in boxes.chain(bases) {
+            let entry = entry.map_err(std::io::Error::from)?;
+            let path = entry.path();
+            if entry.file_type().is_symlink() && fs::metadata(path)?.is_dir() {
+                return Err(boxlite_shared::errors::BoxliteError::Storage(format!(
+                    "Cannot verify disk dependencies beneath symlink {}",
+                    path.display()
+                )));
+            }
+            if path != candidate
+                && path.extension().is_some_and(|ext| ext == "qcow2")
+                && !entry.file_type().is_dir()
+                && super::qcow2::chain_references(path, &candidate)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Every base file something still depends on, following chains to the end.
@@ -399,8 +411,9 @@ impl BaseDiskManager {
     /// Attempt to garbage-collect a clone base by ID and cascade to parent.
     ///
     /// Queries the `base_disk_ref` table for dependents. If none exist,
-    /// deletes the base (DB record + file) and cascades to the parent base.
-    pub(crate) fn try_gc_base(&self, base_disk_id: &BaseDiskID) {
+    /// checks on-disk dependencies before deleting. The caller holds disk admissions
+    /// for the registered boxes throughout collection, including the parent cascade.
+    pub(crate) fn try_gc_base(&self, base_disk_id: &BaseDiskID, boxes_dir: &Path) {
         let record = match self.store.find_by_id(base_disk_id) {
             Ok(Some(r)) => r,
             _ => return,
@@ -418,11 +431,25 @@ impl BaseDiskManager {
 
         // Read parent BEFORE deleting file (we need the qcow2 header)
         let base_file = record.disk_info().to_path_buf();
+        match self.has_backing_dependency(boxes_dir, &base_file) {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(error) => {
+                tracing::debug!(%base_disk_id, %error, "Keeping base after incomplete disk inspection");
+                return;
+            }
+        }
         let parent = self.find_parent_base(&base_file);
 
         // Delete DB record and file
-        let _ = self.store.delete(record.id());
-        let _ = std::fs::remove_file(record.disk_info().as_path());
+        if let Err(error) = self.store.delete(record.id()) {
+            tracing::warn!(%base_disk_id, %error, "Could not remove base record");
+            return;
+        }
+        if let Err(error) = fs::remove_file(&base_file) {
+            tracing::warn!(%base_disk_id, %error, "Could not remove base file");
+            return;
+        }
 
         tracing::info!(
             base_disk_id = %record.id(),
@@ -434,7 +461,7 @@ impl BaseDiskManager {
             && let Ok(Some(parent_record)) =
                 self.store.find_by_base_path(&parent_path.to_string_lossy())
         {
-            self.try_gc_base(parent_record.id());
+            self.try_gc_base(parent_record.id(), boxes_dir);
         }
     }
 
@@ -496,6 +523,7 @@ mod tests {
         let db = Database::open(&db_path).unwrap();
         let bases_dir = dir.path().join("bases");
         std::fs::create_dir_all(&bases_dir).unwrap();
+        std::fs::create_dir(dir.path().join("boxes")).unwrap();
         let store = BaseDiskStore::new(db);
         let mgr = BaseDiskManager::new(bases_dir, store);
         (dir, mgr)
@@ -677,7 +705,7 @@ mod tests {
 
     #[test]
     fn test_try_gc_base_single_level() {
-        let (_dir, mgr) = setup();
+        let (dir, mgr) = setup();
 
         let base_file = mgr.bases_dir.join("base0001.qcow2");
         write_qcow2_with_backing(&base_file, None);
@@ -703,7 +731,7 @@ mod tests {
         mgr.store().remove_all_refs_for_box("clone-1").unwrap();
 
         // GC should delete the base (no dependents)
-        mgr.try_gc_base(&base_id("base0001"));
+        mgr.try_gc_base(&base_id("base0001"), &dir.path().join("boxes"));
 
         assert!(
             mgr.store()
@@ -716,7 +744,7 @@ mod tests {
 
     #[test]
     fn test_try_gc_base_cascade_nested() {
-        let (_dir, mgr) = setup();
+        let (dir, mgr) = setup();
 
         // Create base-1 (no parent)
         let base1_file = mgr.bases_dir.join("base0001.qcow2");
@@ -753,7 +781,7 @@ mod tests {
         mgr.store().insert(&bd2).unwrap();
 
         // No refs → GC base-2 → cascades to base-1
-        mgr.try_gc_base(&base_id("base0002"));
+        mgr.try_gc_base(&base_id("base0002"), &dir.path().join("boxes"));
 
         assert!(
             mgr.store()
@@ -776,7 +804,7 @@ mod tests {
 
     #[test]
     fn test_try_gc_base_skips_snapshots() {
-        let (_dir, mgr) = setup();
+        let (dir, mgr) = setup();
 
         let base_file = mgr.bases_dir.join("snap0001.qcow2");
         write_qcow2_with_backing(&base_file, None);
@@ -796,7 +824,7 @@ mod tests {
         mgr.store().insert(&disk).unwrap();
 
         // GC should NOT delete the snapshot (kind=Snapshot is excluded from GC)
-        mgr.try_gc_base(&base_id("snap0001"));
+        mgr.try_gc_base(&base_id("snap0001"), &dir.path().join("boxes"));
 
         assert!(
             mgr.store()
@@ -810,7 +838,7 @@ mod tests {
 
     #[test]
     fn test_try_gc_base_preserves_with_dependents() {
-        let (_dir, mgr) = setup();
+        let (dir, mgr) = setup();
 
         let base_file = mgr.bases_dir.join("shared01.qcow2");
         write_qcow2_with_backing(&base_file, None);
@@ -839,7 +867,7 @@ mod tests {
 
         // Remove clone-1's ref: base should survive (clone-2 still depends)
         mgr.store().remove_all_refs_for_box("clone-1").unwrap();
-        mgr.try_gc_base(&base_id("shared01"));
+        mgr.try_gc_base(&base_id("shared01"), &dir.path().join("boxes"));
 
         assert!(
             mgr.store()
@@ -852,7 +880,7 @@ mod tests {
 
         // Remove clone-2's ref: now base should be GC'd
         mgr.store().remove_all_refs_for_box("clone-2").unwrap();
-        mgr.try_gc_base(&base_id("shared01"));
+        mgr.try_gc_base(&base_id("shared01"), &dir.path().join("boxes"));
 
         assert!(
             mgr.store()

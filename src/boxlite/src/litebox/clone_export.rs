@@ -95,7 +95,7 @@ impl BoxImpl {
                 )));
             }
 
-            let (layer, base_pin) = self
+            let layer = self
                 .with_operation(async {
                     let status = self.state.read().status;
                     let base_manager = &rt.base_disk_mgr;
@@ -107,27 +107,19 @@ impl BoxImpl {
                                     crate::disk::copy_qcow2(&src_container, file.path())
                                 })
                                 .await?;
-                            let (base, pin) = base_manager.publish_clone_base(
-                                id,
-                                file,
-                                disk_info,
-                                self.id().as_str(),
-                            )?;
-                            Ok((base, Some(Arc::new(pin))))
+                            base_manager.publish_clone_base(id, file, disk_info, self.id().as_str())
                         }
                         BoxStatus::Paused | BoxStatus::Stopping | BoxStatus::Unknown => {
                             Err(BoxliteError::InvalidState(format!(
                                 "cannot clone a box in state {status}; stop the box first"
                             )))
                         }
-                        _ => base_manager
-                            .create_base_disk(
-                                &src_disks,
-                                BaseDiskKind::CloneBase,
-                                None,
-                                self.id().as_str(),
-                            )
-                            .map(|base| (base, None)),
+                        _ => base_manager.create_base_disk(
+                            &src_disks,
+                            BaseDiskKind::CloneBase,
+                            None,
+                            self.id().as_str(),
+                        ),
                     }
                 })
                 .await?;
@@ -185,7 +177,6 @@ impl BoxImpl {
                         Some(crate::runtime::rt_impl::CloneDependency {
                             base_disk_id: layer.id.clone(),
                             source_admission: Arc::clone(&source_admission),
-                            base_pin: base_pin.clone(),
                         }),
                     )
                     .await?;
