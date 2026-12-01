@@ -4,13 +4,13 @@ use std::sync::{Arc, Mutex};
 
 use boxlite::LiteBox;
 use boxlite::litebox::{BoxTunnel, SocketAddress, TunnelForwarder, TunnelOptions};
-use boxlite::net::{CompleteOutboundPolicy, OutboundRevision};
+use boxlite::net::{CompleteOutboundPolicy, OutboundPolicyError, OutboundRevision};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::options::{JsInboundNetworkSpec, JsOutboundNetworkSpec};
-use crate::util::{map_err, map_outbound_error};
+use crate::util::map_err;
 use boxlite::runtime::options::{InboundNetworkConfig, OutboundNetworkConfig};
 
 type ConnectionReader = boxlite::BoxReader;
@@ -49,6 +49,22 @@ pub struct JsTunnelOptions {
 pub struct TunnelTarget(SocketAddr);
 
 pub struct CompletePolicyArg(pub(crate) CompleteOutboundPolicy);
+
+pub(crate) fn map_outbound_error(error: OutboundPolicyError) -> Error {
+    match error {
+        OutboundPolicyError::Runtime(error) => map_err(error),
+        OutboundPolicyError::Request {
+            effect,
+            status,
+            code,
+            box_id,
+            message,
+        } => {
+            let details = serde_json::json!({"effect": effect, "status": status, "code": code, "box_id": box_id, "message": message});
+            Error::from_reason(format!("outbound_policy: {details}"))
+        }
+    }
+}
 
 impl TypeName for CompletePolicyArg {
     fn type_name() -> &'static str {

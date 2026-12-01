@@ -9,9 +9,9 @@ use crate::domains::JsDomainHandle;
 use crate::images::JsImageHandle;
 use crate::info::JsBoxInfo;
 use crate::metrics::JsRuntimeMetrics;
-use crate::network::CompletePolicyArg;
+use crate::network::{CompletePolicyArg, map_outbound_error};
 use crate::options::{JsBoxOptions, JsBoxliteRestOptions, JsOptions, js_options_into_core};
-use crate::util::{map_err, map_outbound_error};
+use crate::util::map_err;
 use crate::volumes::JsVolumeHandle;
 
 fn complete_create_options(options: JsBoxOptions) -> Result<BoxOptions> {

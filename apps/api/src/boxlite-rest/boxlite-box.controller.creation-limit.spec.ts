@@ -62,6 +62,7 @@ describe('BoxliteBoxController creation limit', () => {
     })
     expect(boxService.create).toHaveBeenCalledWith(expect.anything(), organization, expect.anything(), {
       maxCreatedBoxes: 3,
+      createdBy: authContext.userId,
       completeOutbound: { mode: 'enabled', allow_net: [], deny_net: [] },
     })
     expect(boxStateWaiter.waitForStarted).toHaveBeenCalledWith('box-1', organization.id, 30, true)
