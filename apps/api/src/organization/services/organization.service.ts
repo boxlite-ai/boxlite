@@ -68,7 +68,6 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
   private defaultBoxLimitedNetworkEgress: boolean
   private readonly nestedVirtualizationCache = new TtlLruCache<string, boolean>(1_000, 60_000)
   private readonly nestedVirtualizationSingleflight = new Singleflight()
-  @InjectRedis() private readonly redis: Redis
 
   constructor(
     @InjectRepository(Organization)

@@ -174,6 +174,7 @@ describe('BoxliteProxyController', () => {
     expect(hasNoEffect(error)).toBe(true)
     expect(autoResume.ensureReady).not.toHaveBeenCalled()
     expect(createProxyMiddleware).not.toHaveBeenCalled()
+  })
 
   it('does not wait for the activity write before proxying exec', async () => {
     const proxyHandler = jest.fn()
@@ -212,10 +213,10 @@ describe('BoxliteProxyController', () => {
 
     const pending = controller.proxyExec(
       activeAuth as never,
-      { id: 'box-uuid', runnerId: 'runner-1', autoResume: true, state: 'stopped', desiredState: 'stopped' } as never,
-      activeAuth.organization as never,
-      undefined,
-      requestTiming(),
+      'box-uuid',
+      { method: 'GET', params: {} } as never,
+      new EventEmitter() as never,
+      jest.fn(),
     )
     await new Promise((resolve) => setImmediate(resolve))
 
@@ -233,10 +234,10 @@ describe('BoxliteProxyController', () => {
 
     const pending = controller.proxyExec(
       activeAuth as never,
-      { id: 'box-uuid', runnerId: 'runner-1', autoResume: true, state: 'stopped', desiredState: 'stopped' } as never,
-      activeAuth.organization as never,
-      undefined,
-      requestTiming(),
+      'box-uuid',
+      { method: 'GET', params: {} } as never,
+      new EventEmitter() as never,
+      jest.fn(),
     )
     let settled = false
     void pending.finally(() => (settled = true)).catch(() => undefined)

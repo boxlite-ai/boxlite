@@ -708,7 +708,7 @@ export class BoxliteProxyController {
       pathRewrite: () => targetPathForRunnerBox(box.id),
       on: {
         proxyReq: (proxyReq: any, originalReq: any) => {
-          timing?.start?.(proxyReq, originalReq, targetUrl)
+          timingHandlers?.start?.(proxyReq, originalReq, targetUrl)
           upstream = startTimedOperation('box.runner_proxy_upstream', spanAttributes, metricAttributes, proxyContext)
           ttfb = startTimedOperation('box.runner_proxy_ttfb', spanAttributes, metricAttributes, proxyContext)
           connection = startRunnerConnectionInstrumentation(

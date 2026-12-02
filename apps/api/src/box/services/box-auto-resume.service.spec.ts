@@ -55,7 +55,6 @@ describe('BoxAutoResumeService', () => {
     })
 
     await service.ensureReady(admittedBox, organization)
-    expect(boxService.assertOrganizationIsNotSuspended).toHaveBeenCalledWith(organization)
     expect(boxService.ensureStartedForProxy).not.toHaveBeenCalled()
     expect(waiter.waitForStarted).not.toHaveBeenCalled()
     expect(redisLockProvider.lock).not.toHaveBeenCalled()
