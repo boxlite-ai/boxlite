@@ -29,6 +29,7 @@ import { AttachAuditSession } from './attach-audit-session'
 import { requestTiming } from '../common/utils/request-timing.util'
 import { propagation } from '@opentelemetry/api'
 import { startTimedOperation, TimedOperation } from '../common/decorators/otel.decorator'
+import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
 
 type RunnerUpgradeRequest = IncomingMessage & {
   __boxliteRunner?: Runner
@@ -38,6 +39,7 @@ type RunnerUpgradeRequest = IncomingMessage & {
   __boxliteExecutionId?: string
   __boxliteWsRoot?: TimedOperation
   __boxliteWsHandshake?: TimedOperation
+  __boxliteWsConnect?: TimedOperation
   __boxliteWsHandshakeSucceeded?: boolean
 }
 
@@ -116,6 +118,14 @@ export class BoxliteWsProxyService {
           const root = upgradeReq.__boxliteWsRoot
           if (root) {
             upgradeReq.__boxliteWsHandshakeSucceeded = false
+            const target = runner?.apiUrl || (runner as Runner & { proxyUrl?: string } | undefined)?.proxyUrl || ''
+            const protocol = target.toLowerCase().startsWith('https:') ? 'https' : 'http'
+            const handshakeMetrics: Record<string, string> = {
+              component: BoxliteWsProxyService.name,
+              method: 'upgrade',
+              protocol,
+              reused_socket: 'unknown',
+            }
             const handshake = startTimedOperation(
               'box.exec.ws_handshake',
               {
@@ -123,11 +133,32 @@ export class BoxliteWsProxyService {
                 method: 'upgrade',
                 box_id: upgradeReq.__boxliteRunnerBoxId ?? '',
                 execution_id: upgradeReq.__boxliteExecutionId ?? '',
+                'runner.protocol': protocol,
               },
-              { component: BoxliteWsProxyService.name, method: 'upgrade' },
+              handshakeMetrics,
               root.ctx,
             )
             upgradeReq.__boxliteWsHandshake = handshake
+            upgradeReq.__boxliteWsConnect = startRunnerConnectionInstrumentation(
+              'box.exec.ws_connect',
+              proxyReq,
+              protocol,
+              {
+                component: BoxliteWsProxyService.name,
+                method: 'upgrade',
+                box_id: upgradeReq.__boxliteRunnerBoxId ?? '',
+                execution_id: upgradeReq.__boxliteExecutionId ?? '',
+              },
+              handshakeMetrics,
+              handshake.ctx,
+            )
+            const recordSocket = () => {
+              const reused = proxyReq.reusedSocket === true
+              handshakeMetrics.reused_socket = String(reused)
+              handshake.setAttributes({ 'runner.reused_socket': reused })
+            }
+            proxyReq.once('socket', recordSocket)
+            if (proxyReq.socket) recordSocket()
             proxyReq.once('upgrade', (_proxyRes, proxySocket) => this.upgrades.set(proxySocket, upgradeReq))
             propagation.inject(handshake.ctx, {}, { set: (_carrier, key, value) => proxyReq.setHeader(key, value) })
           }
@@ -137,11 +168,13 @@ export class BoxliteWsProxyService {
         open: (proxySocket) => {
           const upgradeReq = this.upgrades.get(proxySocket)
           if (upgradeReq) upgradeReq.__boxliteWsHandshakeSucceeded = true
+          upgradeReq?.__boxliteWsConnect?.finish()
           upgradeReq?.__boxliteWsHandshake?.finish()
         },
         close: (_proxyRes, proxySocket) => {
           const upgradeReq = this.upgrades.get(proxySocket)
           if (!upgradeReq) return
+          upgradeReq.__boxliteWsConnect?.finish('error', new Error('runner socket closed during handshake'))
           upgradeReq.__boxliteWsHandshake?.finish('error', new Error('runner socket closed during handshake'))
           upgradeReq.__boxliteWsRoot?.finish(
             upgradeReq.__boxliteWsHandshakeSucceeded === false ? 'error' : 'success',
@@ -152,6 +185,7 @@ export class BoxliteWsProxyService {
         },
         error: (error, req) => {
           const upgradeReq = req as RunnerUpgradeRequest
+          upgradeReq.__boxliteWsConnect?.finish('error', error)
           upgradeReq.__boxliteWsHandshake?.finish('error', error)
           upgradeReq.__boxliteWsRoot?.finish('error', error)
         },
@@ -193,16 +227,20 @@ export class BoxliteWsProxyService {
         execution_id: match.execId,
       },
       { component: BoxliteWsProxyService.name, method: 'upgrade' },
+      undefined,
+      false,
     )
     upgradeReq.__boxliteExecutionId = match.execId
     upgradeReq.__boxliteWsRoot = root
     let socketError: unknown
     socket.once('error', (error) => {
       socketError = error
+      upgradeReq.__boxliteWsConnect?.finish('error', error)
       upgradeReq.__boxliteWsHandshake?.finish('error', error)
       root.finish('error', error)
     })
     socket.once('close', () => {
+      upgradeReq.__boxliteWsConnect?.finish('error', new Error('client socket closed during handshake'))
       upgradeReq.__boxliteWsHandshake?.finish('error', new Error('client socket closed during handshake'))
       const upgradeFailed = upgradeReq.__boxliteWsHandshakeSucceeded === false
       root.finish(
