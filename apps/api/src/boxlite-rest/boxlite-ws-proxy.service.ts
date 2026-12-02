@@ -4,16 +4,19 @@
  */
 
 import { Inject, Injectable, Logger } from '@nestjs/common'
-import type { ClientRequest, IncomingMessage } from 'http'
+import type { Agent, ClientRequest, IncomingMessage } from 'http'
 import type { Socket } from 'net'
 import { createProxyMiddleware, type RequestHandler } from 'http-proxy-middleware'
-import { ApiKeyService } from '../api-key/api-key.service'
+import { ApiKeyStrategy, type ApiKeyUserCache } from '../auth/api-key.strategy'
 import { JwtStrategy, jwtUserId } from '../auth/jwt.strategy'
 import { OrganizationUserService } from '../organization/services/organization-user.service'
 import { OrganizationService } from '../organization/services/organization.service'
 import { Organization } from '../organization/entities/organization.entity'
-import { UserService } from '../user/user.service'
-import type { User } from '../user/user.entity'
+import { User } from '../user/user.entity'
+import { InjectRedis } from '@nestjs-modules/ioredis'
+import Redis from 'ioredis'
+import { OrganizationAccessCache } from '../organization/services/organization-access-cache.service'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 import { SystemRole } from '../user/enums/system-role.enum'
 import type { ApiKey } from '../api-key/api-key.entity'
 import { BoxService } from '../box/services/box.service'
@@ -48,6 +51,11 @@ type AttachAuth = { organization: Organization; user: User; ticketBoxId?: string
 // needs the same box-write permission the HTTP exec routes now require.
 const ATTACH_REQUIRED_PERMISSIONS = [OrganizationResourcePermission.WRITE_BOXES]
 
+// Bounds only a reused runner-side socket's WebSocket upgrade: the agent handed
+// out a connection whose peer may already be gone, and waiting AttachHandshake's
+// full client-facing window on it would only delay the retry.
+const REUSED_RUNNER_HANDSHAKE_TIMEOUT_MS = 10_000
+
 /**
  * Singleton WebSocket proxy for `/attach` upgrades.
  *
@@ -56,29 +64,38 @@ const ATTACH_REQUIRED_PERMISSIONS = [OrganizationResourcePermission.WRITE_BOXES]
  * fires for actual WS upgrade requests — it's HTTP-only and gets bypassed.
  * Main.ts registers `server.on('upgrade', wsProxy.upgrade)` and routes
  * matching paths through this service, which mirrors the API-key half of
- * CombinedAuthGuard inline, resolves the runner, and hands off to a
- * shared `createProxyMiddleware({ ws: true, ... })` instance.
+ * CombinedAuthGuard inline, resolves the runner, and hands off to a shared
+ * `createProxyMiddleware({ ws: true, ... })` instance per target protocol.
  */
 @Injectable()
 export class BoxliteWsProxyService {
   private readonly logger = new Logger(BoxliteWsProxyService.name)
   private readonly proxy: RequestHandler
+  private tlsProxy?: RequestHandler
+  @InjectRedis() private readonly redis: Redis
+  private accessCache?: OrganizationAccessCache
 
   constructor(
-    private readonly apiKeyService: ApiKeyService,
+    private readonly apiKeyStrategy: ApiKeyStrategy,
     private readonly organizationUserService: OrganizationUserService,
     private readonly organizationService: OrganizationService,
     private readonly boxService: BoxService,
     private readonly runnerService: RunnerService,
     private readonly autoResume: BoxAutoResumeService,
-    private readonly userService: UserService,
     // Exported by AuthModule (already imported here). Resolves to `undefined`
     // when `skipConnections` is set, so the JWT path guards on it.
     @Inject(JwtStrategy) private readonly jwtStrategy: JwtStrategy | undefined,
     private readonly attachTickets: AttachTicketService,
     private readonly auditService: AuditService,
+    private readonly proxyAgents: RunnerProxyAgents,
   ) {
-    this.proxy = createProxyMiddleware({
+    this.proxy = this.createProxy(this.proxyAgents.http)
+  }
+
+  private createProxy(agent: Agent): RequestHandler {
+    return createProxyMiddleware({
+      agent,
+      secure: false,
       ws: true,
       changeOrigin: true,
       // Drop the public `/api/v1/` or `/api/v1/<tenant>/` prefix; runner mounts routes at `/v1/...`.
@@ -100,15 +117,49 @@ export class BoxliteWsProxyService {
       },
       on: {
         proxyReqWs: (proxyReq: ClientRequest, req: IncomingMessage) => {
-          const runner = (req as RunnerUpgradeRequest).__boxliteRunner
+          const upgradeReq = req as RunnerUpgradeRequest
+          const runner = upgradeReq.__boxliteRunner
           if (runner?.apiKey) {
             proxyReq.setHeader('Authorization', `Bearer ${runner.apiKey}`)
           }
-          ;(req as RunnerUpgradeRequest).__boxliteAttachAudit?.bind(proxyReq)
-          ;(req as RunnerUpgradeRequest).__boxliteAttachHandshake?.bind(proxyReq)
+          // A reused keep-alive socket whose peer went silent never completes the
+          // upgrade on its own; bound that wait so the client socket is released
+          // quickly. A fresh connection is left to AttachHandshake's wider deadline.
+          const bindReusedSocketDeadline = () => {
+            if (proxyReq.reusedSocket === true) this.bindRunnerHandshakeDeadline(proxyReq)
+          }
+          proxyReq.once('socket', bindReusedSocketDeadline)
+          if (proxyReq.socket) bindReusedSocketDeadline()
+          upgradeReq.__boxliteAttachAudit?.bind(proxyReq)
+          upgradeReq.__boxliteAttachHandshake?.bind(proxyReq)
         },
       },
     })
+  }
+
+  private bindRunnerHandshakeDeadline(proxyReq: ClientRequest): void {
+    const clear = () => {
+      clearTimeout(timer)
+      proxyReq.off('upgrade', clear)
+      proxyReq.off('response', clear)
+      proxyReq.off('error', clear)
+      proxyReq.off('close', clear)
+    }
+    const timer = setTimeout(() => {
+      clear()
+      proxyReq.destroy(new Error('runner websocket handshake timed out'))
+    }, REUSED_RUNNER_HANDSHAKE_TIMEOUT_MS)
+    timer.unref()
+    proxyReq.once('upgrade', clear)
+    proxyReq.once('response', clear)
+    proxyReq.once('error', clear)
+    proxyReq.once('close', clear)
+  }
+
+  private proxyFor(target: string): RequestHandler {
+    if (!target.toLowerCase().startsWith('https:')) return this.proxy
+    this.tlsProxy ??= this.createProxy(this.proxyAgents.https)
+    return this.tlsProxy
   }
 
   /**
@@ -188,29 +239,25 @@ export class BoxliteWsProxyService {
       const upgradeReq = req as RunnerUpgradeRequest
       upgradeReq.__boxliteRunner = runner
       upgradeReq.__boxliteRunnerBoxId = box.id
-      let session: AttachAuditSession | undefined
-      try {
-        session = await AttachAuditSession.start(
-          this.auditService,
-          socket,
-          {
-            actorId: auth.user.id,
-            actorEmail: auth.user.email ?? '',
-            organizationId: auth.organization.id,
-            targetId: box.id,
-          },
-          match.execId,
-        )
-      } catch {
-        this.logger.warn('Failed to create attach audit')
-        respondAndClose(socket, 500, 'Internal Server Error')
-        return
-      }
+      // The audit insert is queued behind the upgrade, never ahead of it: a slow
+      // audit write must not hold the client's handshake.
+      const session = AttachAuditSession.start(
+        this.auditService,
+        socket,
+        {
+          actorId: auth.user.id,
+          actorEmail: auth.user.email ?? '',
+          organizationId: auth.organization.id,
+          targetId: box.id,
+        },
+        match.execId,
+      )
       if (!session) return
       upgradeReq.__boxliteAttachAudit = session
       upgradeReq.__boxliteAttachHandshake = handshake
+      const proxy = this.proxyFor(runner.apiUrl || runner.proxyUrl || '')
       ;(
-        this.proxy as unknown as {
+        proxy as unknown as {
           upgrade: (req: IncomingMessage, socket: Socket, head: Buffer) => void
         }
       ).upgrade(req, socket, head)
@@ -246,9 +293,10 @@ export class BoxliteWsProxyService {
    * for a multi-org user. Authorization then applies identically to the API-key
    * path. `jwtStrategy` is absent when `skipConnections` is set.
    *
-   * Unlike the HTTP path, this does not consult the Redis cache used by
-   * ApiKeyStrategy / OrganizationAccessGuard. Upgrade frequency is low; if
-   * upgrade latency becomes a concern, add caching as a follow-up.
+   * API-key and user reads share ApiKeyStrategy's Redis entries without its
+   * last-used write or machine-credential fallbacks. Organization and membership
+   * reads share the OrganizationAccessGuard caches' keys, TTL and invalidation,
+   * and resolve concurrently.
    */
   private async authenticate(req: IncomingMessage, urlTenant?: string): Promise<AttachAuth | null> {
     try {
@@ -259,30 +307,25 @@ export class BoxliteWsProxyService {
       if (!token) return null
 
       // 1. API key — org comes from the key itself; the URL tenant is ignored, as
-      //    before. A *throw* means "not an API key", so it is caught here to fall
-      //    through to JWT rather than being rejected by the outer guard.
-      const apiKey = await this.apiKeyService.getApiKeyByValue(token).catch(() => null)
+      //    before. A *throw* means "not an API key" or "expired", so it is caught
+      //    here to fall through to JWT rather than being rejected by the outer guard.
+      const apiKey = await this.apiKeyStrategy.findApiKey(token).catch(() => null)
       if (apiKey) {
-        if (apiKey.expiresAt && apiKey.expiresAt < new Date()) return null
-        // The system role comes from the key's user, as ApiKeyStrategy resolves it
-        // on the HTTP path.
-        const user = await this.userService.findOne(apiKey.userId)
+        const user = await this.findUser(apiKey.userId)
         if (!user) return null
-        if (!(await this.authorizeAttach(user, apiKey.organizationId, apiKey))) return null
-        const organization = await this.organizationService.findOne(apiKey.organizationId)
+        const organization = await this.resolveAttachOrganization(user, apiKey.organizationId, apiKey)
         return organization ? { organization, user } : null
       }
 
-      // 2. JWT (OIDC) — org comes from the URL tenant; authorized per authorizeAttach.
+      // 2. JWT (OIDC) — org comes from the URL tenant; authorized per resolveAttachOrganization.
       if (!this.jwtStrategy) return null
       if (!urlTenant || urlTenant === 'default') return null
       const userId = jwtUserId(await this.jwtStrategy.verifyToken(token))
       if (!userId) return null
 
-      const user = await this.userService.findOne(userId)
+      const user = await this.findUser(userId)
       if (!user) return null
-      if (!(await this.authorizeAttach(user, urlTenant))) return null
-      const organization = await this.organizationService.findOne(urlTenant)
+      const organization = await this.resolveAttachOrganization(user, urlTenant)
       return organization ? { organization, user } : null
     } catch {
       // Any failure (invalid JWT signature, a DB error, …) → 401. This single
@@ -293,22 +336,52 @@ export class BoxliteWsProxyService {
     }
   }
 
+  private async findUser(userId: string): Promise<User | null> {
+    const cached = await this.apiKeyStrategy.findUser(userId)
+    return cached ? this.attachUser(cached) : null
+  }
+
+  private attachUser(cached: ApiKeyUserCache): User {
+    return Object.assign(Object.create(User.prototype), {
+      id: cached.userId,
+      role: cached.role,
+      email: cached.email,
+    }) as User
+  }
+
   /**
    * Authorize an attach upgrade with OrganizationResourceActionGuard's policy,
    * which the WS upgrade never reaches. A system admin is not organization-scoped
    * and is admitted without membership, exactly as OrganizationAccessGuard admits
    * it on the HTTP path. Everyone else must be a current member and must carry
    * write:boxes (an org owner without an API key is exempt). Attach streams to an
-   * execution's stdin, i.e. interactive exec.
+   * execution's stdin, i.e. interactive exec. Resolves the organization and the
+   * membership concurrently and returns the organization when admitted.
    */
-  private async authorizeAttach(user: User, organizationId: string, apiKey?: ApiKey): Promise<boolean> {
-    if (user.role === SystemRole.ADMIN) return true
-    const membership = await this.organizationUserService.findOne(organizationId, user.id)
-    if (!membership) return false
+  private async resolveAttachOrganization(
+    user: User,
+    organizationId: string,
+    apiKey?: ApiKey,
+  ): Promise<Organization | null> {
+    this.accessCache ??= new OrganizationAccessCache(this.redis)
+    const organization = this.accessCache.getOrganization(organizationId, () =>
+      this.organizationService.findOne(organizationId),
+    )
+    if (user.role === SystemRole.ADMIN) return organization
+
+    const [resolvedOrganization, membership] = await Promise.all([
+      organization,
+      this.accessCache.getOrganizationUser(organizationId, user.id, () =>
+        this.organizationUserService.findOne(organizationId, user.id),
+      ),
+    ])
+    if (!resolvedOrganization || !membership) return null
     return hasOrganizationResourcePermissions(
       { role: user.role, organizationUser: membership, apiKey },
       ATTACH_REQUIRED_PERMISSIONS,
     )
+      ? resolvedOrganization
+      : null
   }
 
   /**
@@ -316,8 +389,8 @@ export class BoxliteWsProxyService {
    * on first use whatever the outcome, must name this execution and, when the
    * URL names one, the URL's organization (a prefix-less or `default` URL was
    * resolved to the grant's org when the ticket was issued). Its credential
-   * must still pass `authorizeAttach`: the API key that bought it, which must
-   * still exist and be unexpired, or else the user, as on the JWT path.
+   * must still pass `resolveAttachOrganization`: the API key that bought it, which
+   * must still exist and be unexpired, or else the user, as on the JWT path.
    * Never throws, for the same reason as `authenticate`.
    */
   private async authenticateTicket(req: IncomingMessage, match: AttachMatch): Promise<AttachAuth | null> {
@@ -327,16 +400,14 @@ export class BoxliteWsProxyService {
       const grant = await this.attachTickets.consume(ticket)
       if (!grant || grant.execId !== match.execId) return null
       if (match.tenant && match.tenant !== 'default' && grant.organizationId !== match.tenant) return null
-      const user = await this.userService.findOne(grant.userId)
+      const user = await this.findUser(grant.userId)
       if (!user) return null
       let apiKey: ApiKey | undefined
       if (grant.apiKeyHash) {
-        apiKey = await this.apiKeyService.getApiKeyByHash(grant.apiKeyHash)
-        if (apiKey.expiresAt && apiKey.expiresAt < new Date()) return null
+        apiKey = await this.apiKeyStrategy.findApiKeyByHash(grant.apiKeyHash)
         if (apiKey.organizationId !== grant.organizationId || apiKey.userId !== grant.userId) return null
       }
-      if (!(await this.authorizeAttach(user, grant.organizationId, apiKey))) return null
-      const organization = await this.organizationService.findOne(grant.organizationId)
+      const organization = await this.resolveAttachOrganization(user, grant.organizationId, apiKey)
       return organization ? { organization, user, ticketBoxId: grant.boxId } : null
     } catch {
       return null
