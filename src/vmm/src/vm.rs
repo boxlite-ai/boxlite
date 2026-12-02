@@ -107,8 +107,8 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// block slot's `block_id` and disk geometry, while verifying that the
     /// underlying image bytes belong to the same checkpoint is the caller's
     /// responsibility (to avoid hashing multi-GiB images and to allow CoW
-    /// overlays). `config.virtio_console` must equal the source's
-    /// `VmConfig::virtio_console`; a restored port writes hvc0 output to
+    /// overlays). A snapshot that holds a virtio-console port restores it, and
+    /// the port writes hvc0 output to
     /// `console`, the same sink as COM1.
     /// Import allocates and fills anonymous host RAM sized by the snapshot header's
     /// logical `ram_len`, so callers should check their memory budget before importing.

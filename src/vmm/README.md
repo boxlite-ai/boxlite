@@ -819,9 +819,9 @@ imports the files written by `control.export(state_path, memory_path)`. The
 constructor checks the exact file boundaries, machine state, `RestoreConfig`
 disk layout, and KVM GPA limit, loads and registers RAM, attaches the
 restorable devices in the same slot order as `Vm::new` (legacy devices,
-`config.disks`, the reporting balloon and, when `config.virtio_console` is set,
-`virtio-console`, without rewriting kernel cmdline), pauses the virtio workers,
-and restores all saved device states while paused.
+`config.disks`, the reporting balloon, then `virtio-console` when the state
+file holds its snapshot, without rewriting kernel cmdline), pauses the virtio
+workers, and restores all saved device states while paused.
 Each active `virtio-blk` slot validates its saved `block_id` and disk geometry
 so swapped slots are rejected; verifying that each supplied disk copy or qcow2
 overlay belongs to the same checkpoint is the snapshot caller's responsibility,
@@ -1234,9 +1234,8 @@ port and shares `ConsoleWriter`/`ConsoleWorker` with COM1.
 - **Restore.** `restore_state` validates the envelope and strict `postcard`
   payload, requires a ready TX queue as activation does, and rebuilds the port
   over the restored queues. The saved cursors let it continue TX where the
-  source stopped. `RestoreConfig::virtio_console` must equal the source's
-  `VmConfig::virtio_console`, because the chipset restores device snapshots
-  by name.
+  source stopped. The chipset matches device snapshots by name, so a state
+  file holding a `virtio-console` snapshot rebuilds the port.
 - **Reset and release.** `reset` or drop releases queue and RAM references;
   reset also clears failed state for a new `DRIVER_OK`. The shared writer stays
   open, so serial output and later activations append to the same `console.log`.

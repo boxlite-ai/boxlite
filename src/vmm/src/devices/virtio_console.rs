@@ -30,9 +30,11 @@ const CHUNK_BYTES: usize = 4096;
 const SNAPSHOT_FORMAT: u32 = u32::from_le_bytes(*b"VCON");
 const SNAPSHOT_VERSION: u32 = 1;
 const MAX_SNAPSHOT_PAYLOAD_LEN: usize = 256;
+/// The chipset and snapshot name of the port.
+pub(crate) const NAME: &str = "virtio-console";
 const SPEC: DeviceSpec = DeviceSpec {
     device_id: 3,
-    name: "virtio-console",
+    name: NAME,
     features: 0,
     config_len: 12,
     queue_max: &[QUEUE_SIZE as u16, QUEUE_SIZE as u16],
@@ -116,6 +118,19 @@ impl VirtioConsole {
         self.broken = result.is_err();
         result.map(|_| ())
     }
+}
+
+/// Adds the port on `slot` over `writer`, the way `balloon::add` adds the
+/// balloon: the slot supplies the window and the interrupt line.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn add(
+    chipset: &mut crate::chipset::ChipsetBuilder,
+    ctx: &crate::virtio::DeviceContext<'_>,
+    slot: crate::virtio::mmio::Slot,
+    writer: ConsoleWriter,
+) -> crate::error::Result<()> {
+    let device = std::sync::Arc::new(std::sync::Mutex::new(VirtioConsole::new(writer)));
+    crate::virtio::mmio::add_device(chipset, ctx, NAME, slot, device)
 }
 
 impl VirtioDevice for VirtioConsole {
