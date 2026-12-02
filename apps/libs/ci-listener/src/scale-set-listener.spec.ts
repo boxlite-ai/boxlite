@@ -500,15 +500,6 @@ for (const storage of ['sqlite', 'postgres'])
           ])
         }
         let started = false
-        // These retries must keep the same execution owner while the GitHub session fails.
-        const retryWithSameOwner =
-          scenario === 'retries an offline assignment after a statless cancellation releases the other candidate' ||
-          scenario === 'requires spare quota to reacquire one of several ambiguous requests'
-        const useDefaultLease =
-          retryWithSameOwner ||
-          checksBackoff ||
-          checksJitRecovery ||
-          scenario === 'rejects a charged retry against a stale quota record'
         const start = (queued = true) => {
           const controller = new AbortController()
           listener = new Listener({
@@ -521,12 +512,20 @@ for (const storage of ['sqlite', 'postgres'])
                 return { limits: [{ maximum, domain: 'organization' }], checks: policyChecks }
               },
             },
-            timing: useDefaultLease ? { tickMs: 5 } : { tickMs: 5, leaseMs: 450 },
+            timing: { tickMs: 5 },
           })
           const initial = !started
           started = true
           const task = (async () => {
             if (initial && queued && !fixture.discoverCustom) await seedNotice(99999, 'boxlite')
+            if (!initial) {
+              // The previous listener has stopped. Allow the next owner to take over immediately.
+              await database.transaction('test', async (tx) => {
+                const lease = (await tx.get('@lease', true))!
+                const expired = { ...lease, version: randomUUID(), payload: { until: 0 } }
+                expect(await tx.put(expired, lease.version)).toBe(true)
+              })
+            }
             await listener.run(controller.signal)
           })()
           return async () => {
@@ -1966,13 +1965,7 @@ for (const storage of ['sqlite', 'postgres'])
             expect(fixture.requests).toContain('GET /orgs/owner/actions/runner-groups/5/repositories')
           }
           await stop()
-          if (checksJitRecovery) {
-            canConfirmJit = true
-            await database.transaction('test', async (tx) => {
-              const lease = (await tx.get('@lease', true))!
-              expect(await tx.put({ ...lease, version: randomUUID(), payload: { until: 0 } }, lease.version)).toBe(true)
-            })
-          }
+          if (checksJitRecovery) canConfirmJit = true
           stop = start()
           await until(() => fixture.sessions.length === 2)
           fixture.publish(1, 2)
