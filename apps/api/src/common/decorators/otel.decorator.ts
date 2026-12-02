@@ -9,6 +9,9 @@ import {
   context,
   metrics,
   SpanStatusCode,
+  SpanKind,
+  ROOT_CONTEXT,
+  propagation,
   Histogram,
   Attributes,
   Context as TelemetryContext,
@@ -246,6 +249,29 @@ export function startTimedOperation(
   metricAttributes: Record<string, string> = {},
   parent: TelemetryContext = context.active(),
   emitMetric = true,
+  kind = SpanKind.INTERNAL,
+): TimedOperation {
+  return startOperation(name, attributes, metricAttributes, parent, emitMetric, false, kind)
+}
+
+export function startTimedEvent(
+  name: string,
+  attributes: Attributes = {},
+  metricAttributes: Record<string, string> = {},
+  parent: TelemetryContext = context.active(),
+  emitMetric = true,
+): TimedOperation {
+  return startOperation(name, attributes, metricAttributes, parent, emitMetric, true, SpanKind.INTERNAL)
+}
+
+function startOperation(
+  name: string,
+  attributes: Attributes,
+  metricAttributes: Record<string, string>,
+  parent: TelemetryContext,
+  emitMetric: boolean,
+  asEvent: boolean,
+  kind: SpanKind,
 ): TimedOperation {
   const metricName = toSnakeCase(name)
   let histogram = emitMetric ? executionHistograms.get(metricName) : undefined
@@ -253,7 +279,8 @@ export function startTimedOperation(
     histogram = getMeter().createHistogram(`${metricName}_duration`, { unit: 'ms' })
     executionHistograms.set(metricName, histogram)
   }
-  const span = getTracer().startSpan(name, { attributes }, parent)
+  const span = asEvent ? undefined : getTracer().startSpan(name, { attributes, kind }, parent)
+  const eventAttributes = { ...attributes }
   const startedAt = performance.now()
   let finished = false
 
@@ -276,6 +303,101 @@ export function startTimedOperation(
       span.end()
       histogram?.record(performance.now() - startedAt, { ...metricAttributes, status })
     },
+  }
+}
+
+type RequestInstrumentationRequest = {
+  headers: Record<string, string | string[] | undefined>
+  method?: string
+  httpVersion?: string
+  baseUrl?: string
+  route?: { path?: unknown }
+  socket?: { encrypted?: boolean }
+}
+
+let serverRequestHistogram: Histogram | undefined
+
+export function withRequestInstrumentation(
+  request: RequestInstrumentationRequest,
+  response: ResponseInstrumentationResponse,
+  next: () => void,
+): void {
+  const method = request.method || 'GET'
+  const parent = propagation.extract(ROOT_CONTEXT, request.headers)
+  const span = getTracer().startSpan(
+    method,
+    {
+      kind: SpanKind.SERVER,
+      attributes: {
+        'http.request.method': method,
+        'url.scheme': request.socket?.encrypted ? 'https' : 'http',
+        ...(request.httpVersion ? { 'network.protocol.version': request.httpVersion } : {}),
+      },
+    },
+    parent,
+  )
+  const histogram = (serverRequestHistogram ??= getMeter().createHistogram('http.server.request.duration', {
+    description: 'Duration of inbound HTTP requests',
+    unit: 's',
+    advice: { explicitBucketBoundaries: [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10] },
+  }))
+  const startedAt = performance.now()
+  let finished = false
+
+  const finish = (error?: unknown, disconnected = false) => {
+    if (finished) return
+    finished = true
+    response.off('finish', onFinish)
+    response.off('close', onClose)
+    response.off('error', onError)
+
+    const route = typeof request.route?.path === 'string' ? `${request.baseUrl ?? ''}${request.route.path}` : undefined
+    const failed = error !== undefined || disconnected || response.statusCode >= 400
+    span.setAttributes({
+      'http.response.status_code': response.statusCode,
+      ...(route ? { 'http.route': route } : {}),
+      ...(error instanceof Error
+        ? { 'error.type': error.name }
+        : disconnected
+          ? { 'error.type': 'client_disconnect' }
+          : {}),
+    })
+    if (route) span.updateName(`${method} ${route}`)
+    if (failed) {
+      const failure = error instanceof Error ? error : disconnected ? new Error('client disconnected') : undefined
+      span.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: failure?.message ?? `HTTP ${response.statusCode}`,
+      })
+      if (failure) span.recordException(failure)
+    } else {
+      span.setStatus({ code: SpanStatusCode.OK })
+    }
+    span.end()
+    histogram.record((performance.now() - startedAt) / 1000, {
+      'http.request.method': method,
+      'http.response.status_code': response.statusCode,
+      'url.scheme': request.socket?.encrypted ? 'https' : 'http',
+      ...(route ? { 'http.route': route } : {}),
+      ...(error instanceof Error
+        ? { 'error.type': error.name }
+        : disconnected
+          ? { 'error.type': 'client_disconnect' }
+          : {}),
+    })
+  }
+  const onFinish = () => finish()
+  const onClose = () => finish(undefined, !response.writableFinished)
+  const onError = (error: unknown) => finish(error)
+
+  response.once('finish', onFinish)
+  response.once('close', onClose)
+  response.once('error', onError)
+  try {
+    context.with(trace.setSpan(parent, span), next)
+  } catch (error) {
+    finish(error)
+    throw error
   }
 }
 

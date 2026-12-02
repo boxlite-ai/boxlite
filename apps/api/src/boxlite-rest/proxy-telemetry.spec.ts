@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { context, metrics, propagation, SpanStatusCode, trace } from '@opentelemetry/api'
+import { context, metrics, propagation, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api'
 import { W3CTraceContextPropagator } from '@opentelemetry/core'
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
 import {
@@ -19,6 +19,7 @@ import { BoxliteProxyController } from './boxlite-proxy.controller'
 import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { startTimedOperation } from '../common/decorators/otel.decorator'
+import { otelSdk } from '../tracing'
 
 jest.mock('http-proxy-middleware', () => ({
   createProxyMiddleware: jest.fn(),
@@ -60,7 +61,9 @@ describe('runner proxy telemetry', () => {
     context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
     metrics.setGlobalMeterProvider(meterProvider)
     trace.setGlobalTracerProvider(tracerProvider)
-    propagation.setGlobalPropagator(new W3CTraceContextPropagator())
+    propagation.setGlobalPropagator(
+      (otelSdk as any)._configuration?.textMapPropagator ?? new W3CTraceContextPropagator(),
+    )
   })
   beforeEach(() => {
     metricExporter.reset()
@@ -280,6 +283,60 @@ describe('runner proxy telemetry', () => {
     clientSocket.emit('close')
     expect(spans('box.exec.ws')).toHaveLength(1)
     expect(await histogramPoints('box_exec_ws_duration')).toHaveLength(0)
+  })
+
+  it('merges cache lookups into their WS stages and keeps resource lookup hierarchy', async () => {
+    const { service } = wsHarness()
+    await service.upgrade(
+      {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer blk_live_test' },
+      } as any,
+      socket() as any,
+      Buffer.alloc(0),
+    )
+
+    expect(spans('auth.api_key_lookup')).toHaveLength(0)
+    expect(spans('auth.user_lookup')).toHaveLength(0)
+    expect(spans('organization.access_cache_read')).toHaveLength(0)
+    const cacheEvents = spans('box.exec.ws_auth')[0].events.filter((event) => event.name === 'cache.access')
+    expect(cacheEvents.map((event) => event.attributes)).toEqual(
+      expect.arrayContaining([
+        { 'cache.name': 'api_key', 'cache.result': 'hit' },
+        { 'cache.name': 'api_key_user', 'cache.result': 'hit' },
+        { 'cache.name': 'organization', 'cache.result': 'miss' },
+        { 'cache.name': 'organization_membership', 'cache.result': 'miss' },
+      ]),
+    )
+    expectSpanParent('box.lookup', 'box.exec.ws_lookup')
+    expect(await histogramPoints('auth_api_key_lookup_duration')).toHaveLength(1)
+    expect(await histogramPoints('auth_user_lookup_duration')).toHaveLength(1)
+    const organizationReads = await histogramPoints('organization_access_cache_read_duration')
+    expect(organizationReads).toHaveLength(1)
+    expect(organizationReads[0].value.count).toBe(2)
+  })
+
+  it('continues the client Cloud Trace context for an upgrade server root', async () => {
+    const { service } = wsHarness(false)
+    const traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
+    const spanId = '00f067aa0ba902b7'
+    await service.upgrade(
+      {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: {
+          authorization: 'Bearer bad',
+          'x-cloud-trace-context': `${traceId}/${BigInt(`0x${spanId}`).toString()};o=1`,
+        },
+      } as any,
+      socket() as any,
+      Buffer.alloc(0),
+    )
+
+    expect(spans('box.exec.ws')).toHaveLength(1)
+    expect(spans('box.exec.ws')[0].kind).toBe(SpanKind.SERVER)
+    expect(spans('box.exec.ws')[0].spanContext().traceId).toBe(traceId)
+    expect(spans('box.exec.ws')[0].parentSpanContext).toMatchObject({ traceId, spanId })
+    expect(spans('box.exec.ws_auth')[0].spanContext().traceId).toBe(traceId)
   })
 
   it('finishes authentication and the root span on denial', async () => {
