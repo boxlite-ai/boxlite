@@ -373,10 +373,12 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             });
         }
         if resizing && transfer.started.elapsed() >= WORKER_DEADLINE {
-            return Some(Err(unsettled(Error::Control {
-                operation: CPU_RESIZE,
-                reason: ControlReason::DeadlineTimeout,
-            })));
+            let vcpu = u32::from(id);
+            let reason = match transfer.kind {
+                TransferKind::Grant(_) => Error::GrantTimedOut { vcpu },
+                TransferKind::Revoke { .. } => Error::ParkTimedOut { vcpu },
+            };
+            return Some(Err(unsettled(reason)));
         }
 
         match &mut transfer.kind {

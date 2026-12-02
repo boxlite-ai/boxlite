@@ -109,12 +109,13 @@ fn with_test_vm(host_vm: MockVm, boot_count: u8, run: impl FnOnce(&mut TestVm<'_
     });
 }
 
-fn assert_deadline(reply: Receiver<Result<u8>>) {
-    assert!(matches!(
-        reply.try_recv(),
-        Ok(Err(Error::VcpuResizeUnsettled(reason))) if matches!(*reason,
-            Error::Control { reason: ControlReason::DeadlineTimeout, .. })
-    ));
+fn assert_deadline(reply: Receiver<Result<u8>>, expected: &str) -> Box<Error> {
+    let result = reply.try_recv().expect("resize reply");
+    let Err(Error::VcpuResizeUnsettled(reason)) = result else {
+        panic!("expected unsettled resize, got {result:?}");
+    };
+    assert_eq!(reason.to_string(), expected);
+    reason
 }
 
 #[test]
@@ -133,7 +134,8 @@ fn timed_out_revoke_retries_kick_and_joins_without_advancing_resize() {
         vm.drive();
         vm.expire_transfer();
         *kick_error.lock().unwrap() = None;
-        assert_deadline(reply);
+        let reason = assert_deadline(reply, "vCPU 3 revoke did not complete before the deadline");
+        assert!(matches!(*reason, Error::ParkTimedOut { vcpu: 3 }));
 
         vm.drive_until("timed-out revoke did not join CPU 3", |vm| {
             matches!(vm.driver.slots[3], Slot::Detached(_))
@@ -162,7 +164,8 @@ fn timed_out_grant_joins_without_authorizing_the_worker() {
         entered.recv_timeout(WAIT).unwrap();
         vm.expire_transfer();
         release.send(()).unwrap();
-        assert_deadline(reply);
+        let reason = assert_deadline(reply, "vCPU 2 grant did not complete before the deadline");
+        assert!(matches!(*reason, Error::GrantTimedOut { vcpu: 2 }));
 
         vm.drive_until("timed-out grant did not join CPU 2", |vm| {
             matches!(vm.driver.slots[2], Slot::Detached(_))

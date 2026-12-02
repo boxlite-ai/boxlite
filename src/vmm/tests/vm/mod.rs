@@ -2719,9 +2719,14 @@ mod vcpu_control {
         use crate::ControlReason;
         use crate::mock_vm::{CpuOperation, CpuPause};
 
-        for (operation, boot, target) in [
-            (CpuOperation::Bind, 1, 2),
-            (CpuOperation::ObservePark, 2, 1),
+        for (operation, boot, target, timeout_reason) in [
+            (CpuOperation::Bind, 1, 2, Error::GrantTimedOut { vcpu: 1 }),
+            (
+                CpuOperation::ObservePark,
+                2,
+                1,
+                Error::ParkTimedOut { vcpu: 1 },
+            ),
         ] {
             let (pause, entered, release) = CpuPause::new(1, operation);
             let vm = Running::start_with(MockVm::new().with_cpu_pause(pause), boot, 2);
@@ -2734,9 +2739,7 @@ mod vcpu_control {
             assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
             assert!(
                 matches!(&result, Err(Error::VcpuResizeUnsettled(reason))
-                if matches!(**reason, Error::Control {
-                    reason: ControlReason::DeadlineTimeout, ..
-                })),
+                    if reason.to_string() == timeout_reason.to_string()),
                 "{operation:?}: {result:?}"
             );
             assert!(

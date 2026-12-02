@@ -820,6 +820,10 @@ Guest confirmation remains the caller's source of online CPU state.
 Stop resolves queued and active resize calls before joining workers. A
 completed rollback preserves the previous grants.
 
+When a worker transfer reaches its deadline, `VcpuResizeUnsettled` wraps
+`GrantTimedOut` for a grant or `ParkTimedOut` for a revoke. Both causes name
+the affected vCPU.
+
 An unsettled transition closes resize admission and, if worker ownership is
 uncertain, prevents a pause from reporting completion. While the VM runs, the
 driver retries any pending transient revoke kick and collects the outstanding
