@@ -87,7 +87,7 @@ import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { nanoid } from 'nanoid'
-import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { validateMountPaths, validateSubpaths } from '../utils/volume-mount-path-validation.util'
 import { BoxRepository } from '../repositories/box.repository'
 import { Job } from '../entities/job.entity'
@@ -1338,8 +1338,9 @@ export class BoxService {
     return this.observePreviewOpen(boxId, lastActivityAt)
   }
 
-  @WithInstrumentation('box.activity_update')
   private async observePreviewOpen(boxId: string, lastActivityAt: Date): Promise<void> {
+    const attributes = { component: BoxService.name, method: 'observePreviewOpen' }
+    const timed = startTimedOperation('box.activity_update', attributes, attributes)
     const controller = new AbortController()
     const { signal } = controller
     let operation = 'update_activity'
@@ -1373,9 +1374,14 @@ export class BoxService {
           }, PREVIEW_ACTIVITY_TIMEOUT_MS)
         }),
       ])
+      timed.finish()
     } catch (error) {
       // Preserve activity-buffer failures; only preview observation/timeouts fail closed.
-      if (operation === 'update_activity' && !signal.aborted) throw error
+      if (operation === 'update_activity' && !signal.aborted) {
+        timed.finish('error', error)
+        throw error
+      }
+      timed.finish(signal.aborted ? 'timeout' : 'error', error)
       this.logger.warn('Preview activity observation could not be recorded', {
         boxId,
         operation,

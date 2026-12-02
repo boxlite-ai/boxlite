@@ -18,7 +18,7 @@ import { JobStateHandlerService } from './job-state-handler.service'
 import { propagation, context as otelContext } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
-import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
@@ -109,12 +109,15 @@ export class JobService {
   }
 
   /** Best-effort wake-up for a committed job; polling recovers missed notifications. */
-  @WithInstrumentation('box.job_notify')
   async notifyRunner(runnerId: string, jobId: string): Promise<void> {
+    const attributes = { component: JobService.name, method: 'notifyRunner' }
+    const timed = startTimedOperation('box.job_notify', attributes, attributes)
     try {
       await this.redis.lpush(runnerJobQueueKey(runnerId), jobId)
+      timed.finish()
       this.logger.debug(`Notified runner ${runnerId} about job ${jobId} via Redis`)
     } catch (error) {
+      timed.finish('error', error)
       this.logger.warn(`Failed to notify runner ${runnerId} via Redis: ${error.message}`)
       // Job is still in DB, runner will pick it up via fallback polling
     }

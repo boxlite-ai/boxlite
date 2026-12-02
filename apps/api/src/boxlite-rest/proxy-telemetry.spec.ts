@@ -271,6 +271,7 @@ describe('runner proxy telemetry', () => {
 
     const upstreamSocket = socket()
     upstreamReq.emit('upgrade', {}, upstreamSocket, Buffer.alloc(0))
+    expect(upstreamReq.listenerCount('upgrade')).toBe(0)
     options.on!.open!(upstreamSocket as any)
     expect(spans('box.exec.ws_handshake')).toHaveLength(1)
     expect(spans('box.exec.ws_handshake')[0].attributes).toMatchObject({
@@ -359,6 +360,44 @@ describe('runner proxy telemetry', () => {
 
     expect(spans('box.exec.ws_handshake')[0].status.code).toBe(SpanStatusCode.ERROR)
     expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
+  })
+
+  it('times out a stalled runner handshake once and destroys the upstream request', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, options } = wsHarness()
+      const clientSocket = socket()
+      const req = {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer blk_live_test' },
+      }
+      await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
+      const upstreamReq = proxyRequest()
+      options.on!.proxyReqWs!(upstreamReq as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
+
+      await jest.advanceTimersByTimeAsync(10_000)
+      jest.useRealTimers()
+
+      expect(upstreamReq.destroy).toHaveBeenCalledWith(
+        expect.objectContaining({ message: 'runner websocket handshake timed out' }),
+      )
+      const points = (await histogramPoints('box_exec_ws_handshake_duration')).filter(
+        (point) => point.attributes.status === 'timeout',
+      )
+      expect(points).toHaveLength(1)
+      expect(points[0].value.count).toBe(1)
+      expect(spans('box.exec.ws_handshake')[0].status.code).toBe(SpanStatusCode.ERROR)
+      expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
+
+      options.on!.error!(new Error('late failure'), req as any, {} as any)
+      const afterLateError = (await histogramPoints('box_exec_ws_handshake_duration')).filter(
+        (point) => point.attributes.status === 'timeout',
+      )
+      expect(afterLateError).toHaveLength(1)
+      expect(afterLateError[0].value.count).toBe(1)
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   it('uses a monotonic clock for timed operation durations', async () => {
