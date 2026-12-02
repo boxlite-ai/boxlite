@@ -229,6 +229,10 @@ duplicates converge; conflicting bodies/events or job identities are rejected.
 A new delivery updates record versions, so settlement using an older captured
 version fails rather than removing newer work. The API uses the same inbox through its binding-authorized PostgreSQL adapter.
 
+If the scheduler settles a wake during webhook admission, the inbox retries the
+whole transaction up to three times. Each attempt rechecks the binding and reads
+the current receipt, wake and job state.
+
 `ListenerState` stores durable records through either the host's PostgreSQL pool
 or the Node 24 SQLite adapter. PostgreSQL uses the single `ci_listener_state` table;
 the API migration creates it. SQLite keeps `listener.sqlite` and its WAL/SHM files

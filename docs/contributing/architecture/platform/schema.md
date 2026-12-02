@@ -1157,8 +1157,9 @@ periods, so the live table stays small. `endAt` is `NOT NULL` here.
 | `cpu` / `gpu` / `mem` / `disk` | `double precision`  |               |
 | `region`                       | `character varying` |               |
 
-**Index:** `(organizationId, endAt) INCLUDE (boxId, startAt)` for
-compute-bearing periods.
+**Indexes:** `(organizationId, endAt) INCLUDE (boxId, startAt)` for
+compute-bearing periods; `(boxId, organizationId, endAt)`, which the
+[box usage](api.md#box-usage) read uses.
 
 ### `box_usage_export_outbox`
 
@@ -1168,7 +1169,7 @@ adding one would not help, because Postgres sequences can commit out of order
 and a `seq > cursor` reader would silently skip rows.
 
 The event key retains exact source quantities. Only the outbound payload's
-memory quantity rounds half-up to two decimal GiB places; allocation snapshots
+memory quantity rounds half-up to six decimal GiB places; allocation snapshots
 use the same rule. Existing outbox payloads are immutable across deployment.
 
 | Column        | Type                    | Notes                                                 |

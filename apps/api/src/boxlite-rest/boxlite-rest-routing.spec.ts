@@ -31,6 +31,7 @@ import { ImageCatalogService } from '../image/services/image-catalog.service'
 import { BoxliteRegistryController } from './boxlite-registry.controller'
 import { RegistriesService } from '../registry/services/registries.service'
 import { CommerceBoxLimitService } from './commerce-box-limit.service'
+import { BoxUsageService } from '../usage/services/box-usage.service'
 import { AUDIT_CONTEXT_KEY, AuditContext } from '../audit/decorators/audit.decorator'
 import { RequestReplayPolicy } from './request-replay-policy'
 
@@ -90,6 +91,10 @@ describe('BoxLite REST routing', () => {
         {
           provide: CheckpointRecoverService,
           useValue: {},
+        },
+        {
+          provide: BoxUsageService,
+          useValue: { getUsage: jest.fn(async (...args) => args) },
         },
       ],
     )
@@ -226,6 +231,16 @@ describe('BoxLite REST routing', () => {
     expect(legacy.status).toBe(200)
     expect(await legacy.json()).toEqual({ boxes: [] })
   })
+
+  it.each(['/api/v1/boxes/aB3cD4eF5gH6/usage', '/api/v1/default/boxes/aB3cD4eF5gH6/usage'])(
+    'GET %s reads the usage for the authenticated organization',
+    async (path) => {
+      await startRoutingTestApp()
+      const response = await get(path)
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual(['aB3cD4eF5gH6', 'org-123'])
+    },
+  )
 
   it.each([
     ['/api/v1/boxes/box-1/network/inbound', 'enabled'],
