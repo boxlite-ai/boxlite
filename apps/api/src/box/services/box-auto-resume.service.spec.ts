@@ -52,8 +52,7 @@ describe('BoxAutoResumeService', () => {
       id: 'box-1',
       state: BoxState.STARTED,
       desiredState: BoxDesiredState.STARTED,
-    }
-    const { service, boxService, waiter, redisLockProvider } = makeHarness(box)
+    })
 
     await service.ensureReady(admittedBox, organization)
     expect(boxService.assertOrganizationIsNotSuspended).toHaveBeenCalledWith(organization)
