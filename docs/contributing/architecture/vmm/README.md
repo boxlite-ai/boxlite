@@ -24,12 +24,15 @@ Diagrams of this design:
 BoxLite line references are to commit `42ec1a2a6`. External citations name
 their project; their revisions are pinned under [References](#references).
 `libkrun/` is the vendored copy at `src/deps/libkrun-sys/vendor/libkrun/`
-(revision `27c8308`).
+(revision `a66775c`).
 
-This revision adds opt-in Transparent Huge Pages (THP) for Linux guest boot RAM
-([boxlite-ai/libkrun#17](https://github.com/boxlite-ai/libkrun/pull/17)) and
+This revision includes opt-in Transparent Huge Pages (THP) for Linux guest boot RAM
+([boxlite-ai/libkrun#17](https://github.com/boxlite-ai/libkrun/pull/17)),
 checkpoint vsock and musl fixes
-([boxlite-ai/libkrun#18](https://github.com/boxlite-ai/libkrun/pull/18)).
+([boxlite-ai/libkrun#18](https://github.com/boxlite-ai/libkrun/pull/18)), and
+virtio-net unixgram TX handling that keeps the backend open on single-frame
+internal errors such as macOS `EMSGSIZE` so subsequent frames continue to be
+delivered ([boxlite-ai/libkrun#19](https://github.com/boxlite-ai/libkrun/pull/19)).
 With bubblewrap enabled, `BwrapSandbox` passes `KRUN_USE_THP=1` to
 `boxlite-shim` after clearing the inherited environment. Only the exact value
 `1` in the host launcher environment is forwarded; unset or other values are
@@ -882,7 +885,7 @@ the M10 notes used these pinned sources:
 | [crosvm](https://github.com/google/crosvm/tree/4c88690f44c382e34bdff7ad18ca10f8f9de6aa2) | `4c88690` | `hypervisor/src/lib.rs`, `devices/src/bus.rs`, `aarch64/src/lib.rs` |
 | [OpenVMM](https://github.com/microsoft/openvmm/tree/998904f2debee98416c5d007a17f05be1b7dad34) | `998904f` | `vmm_core/virt_whp/src/`, `vmm_core/virt/src/irqcon.rs`, `vm/x86/x86emu/` |
 | [cloud-hypervisor](https://github.com/cloud-hypervisor/cloud-hypervisor/tree/c24527002473dec810ef98fe3befb558ff2d5ede) | `c245270` | `hypervisor/src/`, `vm-device/src/bus.rs`, `arch/src/*/layout.rs`, `README.md` |
-| [libkrun](https://github.com/boxlite-ai/libkrun/tree/27c830831ef4f253342a3b35e9c6f2f739d8cbd8) | `27c8308` | `src/hvf/src/lib.rs`, `src/vmm/src/builder.rs`, `init/init.c`, `src/devices/src/legacy/vcpu.rs`, `src/arch/src/x86_64/mod.rs`, `src/devices/src/fdt/aarch64.rs` |
+| [libkrun](https://github.com/boxlite-ai/libkrun/tree/a66775ca9f93a2662031c366a6c5d7b9da0e3bc3) | `a66775c` | `src/hvf/src/lib.rs`, `src/vmm/src/builder.rs`, `init/init.c`, `src/devices/src/legacy/vcpu.rs`, `src/arch/src/x86_64/mod.rs`, `src/devices/src/fdt/aarch64.rs` |
 | [alioth](https://github.com/google/alioth/tree/9d39a5d288fcd8630a24c5e762e4c31e97f1840f) | `9d39a5d` | `alioth/src/hv/hv.rs`, `alioth/src/arch/*/layout.rs` |
 | [hyperlight](https://github.com/hyperlight-dev/hyperlight/tree/398e7957c194ef6227d79fa729fd8dd43e5dc117) | `398e795` | `src/hyperlight_host/src/hypervisor/virtual_machine/mod.rs` |
 | [kvm-ioctls](https://github.com/rust-vmm/kvm-ioctls/tree/668b30b650c7032efcd1c3c82c065bd44036bea9) | `668b30b` | `kvm-ioctls/src/ioctls/vcpu.rs`, `kvm-ioctls/src/ioctls/vm.rs` |
