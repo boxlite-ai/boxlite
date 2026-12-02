@@ -149,8 +149,8 @@ jobs:
           unit: runtime-${{ matrix.target }}
           plan: ${{ inputs.build_plan }}
 
-      - name: Build cache receipt ${{ steps.saved.outputs.key }}
-        if: steps.saved.outputs.key != ''
+      - name: Build cache receipt ${{ steps.saved.outputs.record }}
+        if: steps.saved.outputs.record != ''
         run: echo 'Recorded build output digests for whole-run retries.'
 
   package:

@@ -111,7 +111,7 @@ test('only a full retry can restore, while fresh and selected jobs build and upl
   const action = load(readFileSync(new URL('../../../.github/actions/release-build-cache/action.yml', import.meta.url)))
   const guard = action.runs.steps.find(step => step.id === 'restore').if
   const unit = 'wheels-macos-15'
-  const plan = JSON.stringify({ attempt: 2, sources: { [unit]: 'verified-key' } })
+  const plan = JSON.stringify({ attempt: 2, sources: { [unit]: { key: 'verified-key' } } })
   for (const [attempt, buildPlan, expected] of [[2, plan, true], [3, plan, false], [1, '{"attempt":1,"sources":{}}', false]]) {
     const context = { github: { run_attempt: String(attempt) }, inputs: { mode: 'restore', plan: buildPlan, unit } }
     const ast = new Parser(new Lexer(guard).lex().tokens, Object.keys(context), []).parse()
