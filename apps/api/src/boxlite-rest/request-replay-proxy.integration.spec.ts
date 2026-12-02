@@ -267,8 +267,8 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
       boxService as never,
       dependency as never,
       autoResume as never,
-      dependency as never,
       undefined,
+      dependency as never,
       dependency as never,
       dependency as never,
     )
