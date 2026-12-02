@@ -23,13 +23,21 @@ import (
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 )
 
-// filestoreTestClient is testClient plus the per-key mutex map. volumeMutexFor
-// writes into that map on first use, and the map's zero value is nil — only
-// NewClient makes it, so a bare testClient would panic the first time an
-// ensure-mount or a reclaim takes the per-instance lock.
+func ordinaryBoxRESTClient(t *testing.T) *Client {
+	t.Helper()
+	return checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/boxes/") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		t.Errorf("unexpected native request: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+}
+
 func filestoreTestClient(t *testing.T) *Client {
 	t.Helper()
-	c := testClient(t)
+	c := ordinaryBoxRESTClient(t)
 	c.volumeMutexes = make(map[string]*sync.Mutex)
 	return c
 }
@@ -1432,7 +1440,10 @@ func TestStartReturnsFilestorePreparationFailureBeforeBoxLookup(t *testing.T) {
 	useVolumeMountBasePath(t, t.TempDir())
 	var nativeCalls atomic.Int32
 	c := checkpointRESTClient(t, func(w http.ResponseWriter, _ *http.Request) {
-		nativeCalls.Add(1)
+		if nativeCalls.Add(1) == 1 {
+			w.WriteHeader(http.StatusNotFound) // No protected allocation owns this Box.
+			return
+		}
 		http.Error(w, "native box lookup reached", http.StatusInternalServerError)
 	})
 	c.volumeMutexes = make(map[string]*sync.Mutex)
@@ -1446,7 +1457,7 @@ func TestStartReturnsFilestorePreparationFailureBeforeBoxLookup(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "mount target mismatch") {
 		t.Fatalf("Start returned %v, want the Filestore target mismatch", err)
 	}
-	if got := nativeCalls.Load(); got != 0 {
+	if got := nativeCalls.Load(); got != 1 {
 		t.Fatalf("Start made %d native box calls after the Filestore failure", got)
 	}
 }
@@ -1455,7 +1466,10 @@ func TestStartRejectsRecordedFilestoreWithoutReference(t *testing.T) {
 	useVolumeMountBasePath(t, t.TempDir())
 	var nativeCalls atomic.Int32
 	c := checkpointRESTClient(t, func(w http.ResponseWriter, _ *http.Request) {
-		nativeCalls.Add(1)
+		if nativeCalls.Add(1) == 1 {
+			w.WriteHeader(http.StatusNotFound) // No protected allocation owns this Box.
+			return
+		}
 		http.Error(w, "native box lookup reached", http.StatusInternalServerError)
 	})
 	if err := c.recordBoxVolumeMounts(context.Background(), "abc123def456", []volumeMount{{
@@ -1480,7 +1494,7 @@ func TestStartRejectsRecordedFilestoreWithoutReference(t *testing.T) {
 	if !isFilestoreVolumePreparationError(err) {
 		t.Fatalf("Start returned an untyped error: %v", err)
 	}
-	if got := nativeCalls.Load(); got != 0 {
+	if got := nativeCalls.Load(); got != 1 {
 		t.Fatalf("Start made %d native box calls after the missing Filestore reference", got)
 	}
 }
@@ -1489,7 +1503,10 @@ func TestStartRejectsUnreadableVolumeMountRecord(t *testing.T) {
 	useVolumeMountBasePath(t, t.TempDir())
 	var nativeCalls atomic.Int32
 	c := checkpointRESTClient(t, func(w http.ResponseWriter, _ *http.Request) {
-		nativeCalls.Add(1)
+		if nativeCalls.Add(1) == 1 {
+			w.WriteHeader(http.StatusNotFound) // No protected allocation owns this Box.
+			return
+		}
 		http.Error(w, "native box lookup reached", http.StatusInternalServerError)
 	})
 	boxID := "abc123def456"
@@ -1513,7 +1530,7 @@ func TestStartRejectsUnreadableVolumeMountRecord(t *testing.T) {
 	if !isFilestoreVolumePreparationError(err) {
 		t.Fatalf("Start returned an untyped error: %v", err)
 	}
-	if got := nativeCalls.Load(); got != 0 {
+	if got := nativeCalls.Load(); got != 1 {
 		t.Fatalf("Start made %d native box calls after the unreadable volume record", got)
 	}
 }
@@ -1522,7 +1539,10 @@ func TestStartPreservesObjectStorageMountFallback(t *testing.T) {
 	useVolumeMountBasePath(t, t.TempDir())
 	var nativeCalls atomic.Int32
 	c := checkpointRESTClient(t, func(w http.ResponseWriter, _ *http.Request) {
-		nativeCalls.Add(1)
+		if nativeCalls.Add(1) == 1 {
+			w.WriteHeader(http.StatusNotFound) // No protected allocation owns this Box.
+			return
+		}
 		http.Error(w, "native box lookup reached", http.StatusInternalServerError)
 	})
 	c.testProbeRunner = func(context.Context, string) (bool, error) {
@@ -1536,7 +1556,7 @@ func TestStartPreservesObjectStorageMountFallback(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), "injected object-storage preparation failure") {
 		t.Fatalf("Start returned %v, want native lookup after the object-storage fallback", err)
 	}
-	if got := nativeCalls.Load(); got == 0 {
+	if got := nativeCalls.Load(); got != 2 {
 		t.Fatal("object-storage preparation failure blocked the native box lookup")
 	}
 }

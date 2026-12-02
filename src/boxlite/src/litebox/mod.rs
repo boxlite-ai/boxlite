@@ -17,6 +17,8 @@ mod manager;
 pub(crate) mod mounts;
 mod network;
 pub(crate) mod ports;
+#[doc(hidden)]
+pub mod protected_boot;
 mod resize;
 mod snapshot;
 pub(crate) mod snapshot_mgr;
@@ -131,6 +133,79 @@ impl LiteBox {
         tokio::spawn(async move { backend.resize(options).await })
             .await
             .map_err(|error| BoxliteError::Internal(format!("resize task failed: {error}")))?
+    }
+
+    /// Launch through the local, trusted Runner's protected bootstrap path.
+    #[doc(hidden)]
+    pub async fn bootstrap_protected(
+        &self,
+        request: protected_boot::ProtectedBootRequest,
+    ) -> BoxliteResult<protected_boot::ProtectedBootReceipt> {
+        self.protected_backend()?.bootstrap_protected(request).await
+    }
+
+    /// Read the immutable local Runner allocation identity without starting a Guest.
+    #[doc(hidden)]
+    pub fn runner_allocation(&self) -> Option<crate::net::OutboundRevision> {
+        self.protected_backend()
+            .ok()
+            .and_then(|backend| backend.runner_allocation())
+    }
+
+    /// Observe exact durable and live bootstrap evidence without starting a Guest.
+    #[doc(hidden)]
+    pub async fn protected_boot_receipt(
+        &self,
+        key: &protected_boot::ProtectedBootKey,
+    ) -> BoxliteResult<protected_boot::ProtectedBootReceipt> {
+        self.protected_backend()?.protected_boot_receipt(key).await
+    }
+
+    /// Persist replay protection for an attempt whose child has terminated.
+    #[doc(hidden)]
+    pub async fn retire_protected_boot(
+        &self,
+        key: protected_boot::ProtectedBootKey,
+    ) -> BoxliteResult<protected_boot::ProtectedBootReceipt> {
+        self.protected_backend()?.retire_protected_boot(key).await
+    }
+
+    /// Stop and retire only the exact locally owned protected allocation.
+    #[doc(hidden)]
+    pub async fn stop_and_retire_protected(
+        &self,
+        key: protected_boot::ProtectedBootKey,
+    ) -> BoxliteResult<protected_boot::ProtectedBootReceipt> {
+        self.protected_backend()?
+            .stop_and_retire_protected(key)
+            .await
+    }
+
+    /// Remove the native allocation after the Runner journals this receipt.
+    #[doc(hidden)]
+    pub async fn remove_retired_allocation(
+        &self,
+        receipt: &protected_boot::ProtectedBootReceipt,
+    ) -> BoxliteResult<()> {
+        self.protected_backend()?
+            .remove_retired_allocation(receipt)
+            .await
+    }
+
+    /// Check whether legacy destructive entry points must defer to the coordinator.
+    #[doc(hidden)]
+    pub async fn has_protected_boot(&self) -> BoxliteResult<bool> {
+        self.protected_backend()?.has_protected_boot().await
+    }
+
+    fn protected_backend(&self) -> BoxliteResult<Arc<box_impl::BoxImpl>> {
+        self.box_backend
+            .clone()
+            .as_any_arc()
+            .downcast::<box_impl::BoxImpl>()
+            .map_err(|_| {
+                BoxliteError::Unsupported("Protected bootstrap requires the local backend".into())
+            })
     }
 
     pub async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution> {
