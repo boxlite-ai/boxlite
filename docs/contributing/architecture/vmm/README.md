@@ -671,7 +671,10 @@ A successful import returns a VM in `Created`.
 `RestoreConfig.filesystem` supplies the boot `FsConfig` tag, share names and
 read-only policy. Roots open with the boot flags into `Fs::restoring`, which
 restores the session and both queue states before activation. Unactivated fs
-export, inactive fs restore and dynamic `register_fd` exports are refused.
+export and inactive fs restore are refused.
+
+Exports added through `register_fd` are saved unless `Detaching` and restored
+as `Mounted`, so the configuration lists them as shares too.
 
 `Vm::run` installs the saved machine state in order.
 
