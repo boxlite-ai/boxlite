@@ -118,7 +118,7 @@ export class BoxliteWsProxyService {
           const root = upgradeReq.__boxliteWsRoot
           if (root) {
             upgradeReq.__boxliteWsHandshakeSucceeded = false
-            const target = runner?.apiUrl || (runner as Runner & { proxyUrl?: string } | undefined)?.proxyUrl || ''
+            const target = runner?.apiUrl || (runner as (Runner & { proxyUrl?: string }) | undefined)?.proxyUrl || ''
             const protocol = target.toLowerCase().startsWith('https:') ? 'https' : 'http'
             const handshakeMetrics: Record<string, string> = {
               component: BoxliteWsProxyService.name,

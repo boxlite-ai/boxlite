@@ -251,17 +251,7 @@ export function startTimedOperation(
   emitMetric = true,
   kind = SpanKind.INTERNAL,
 ): TimedOperation {
-  return startOperation(name, attributes, metricAttributes, parent, emitMetric, false, kind)
-}
-
-export function startTimedEvent(
-  name: string,
-  attributes: Attributes = {},
-  metricAttributes: Record<string, string> = {},
-  parent: TelemetryContext = context.active(),
-  emitMetric = true,
-): TimedOperation {
-  return startOperation(name, attributes, metricAttributes, parent, emitMetric, true, SpanKind.INTERNAL)
+  return startOperation(name, attributes, metricAttributes, parent, emitMetric, kind)
 }
 
 function startOperation(
@@ -270,7 +260,6 @@ function startOperation(
   metricAttributes: Record<string, string>,
   parent: TelemetryContext,
   emitMetric: boolean,
-  asEvent: boolean,
   kind: SpanKind,
 ): TimedOperation {
   const metricName = toSnakeCase(name)
@@ -279,8 +268,7 @@ function startOperation(
     histogram = getMeter().createHistogram(`${metricName}_duration`, { unit: 'ms' })
     executionHistograms.set(metricName, histogram)
   }
-  const span = asEvent ? undefined : getTracer().startSpan(name, { attributes, kind }, parent)
-  const eventAttributes = { ...attributes }
+  const span = getTracer().startSpan(name, { attributes, kind }, parent)
   const startedAt = performance.now()
   let finished = false
 

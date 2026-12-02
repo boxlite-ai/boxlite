@@ -55,6 +55,7 @@ export class GetRunnerParams {
   excludedRunnerIds?: string[]
   availabilityScoreThreshold?: number
   requiresPrivileged?: boolean
+  requiredCapability?: string
 }
 
 @Injectable()
@@ -1055,15 +1056,6 @@ export class RunnerService {
  * condition, and must not re-spell the string to recognise it.
  */
 export const NO_AVAILABLE_RUNNERS = 'No available runners'
-
-export class GetRunnerParams {
-  regions?: string[]
-  boxClass?: BoxClass
-  excludedRunnerIds?: string[]
-  availabilityScoreThreshold?: number
-  requiresPrivileged?: boolean
-  requiredCapability?: string
-}
 
 interface AvailabilityScoreParams {
   cpuLoadAverage: number

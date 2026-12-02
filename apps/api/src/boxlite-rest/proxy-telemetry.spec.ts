@@ -49,7 +49,7 @@ async function histogramPoints(name: string): Promise<any[]> {
 }
 
 function proxyRequest() {
-  return Object.assign(new EventEmitter(), { setHeader: jest.fn(), destroy: jest.fn() })
+  return Object.assign(new EventEmitter(), { setHeader: jest.fn(), destroy: jest.fn(), reusedSocket: false })
 }
 
 function socket() {
@@ -283,37 +283,6 @@ describe('runner proxy telemetry', () => {
     clientSocket.emit('close')
     expect(spans('box.exec.ws')).toHaveLength(1)
     expect(await histogramPoints('box_exec_ws_duration')).toHaveLength(0)
-  })
-
-  it('merges cache lookups into their WS stages and keeps resource lookup hierarchy', async () => {
-    const { service } = wsHarness()
-    await service.upgrade(
-      {
-        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
-        headers: { authorization: 'Bearer blk_live_test' },
-      } as any,
-      socket() as any,
-      Buffer.alloc(0),
-    )
-
-    expect(spans('auth.api_key_lookup')).toHaveLength(0)
-    expect(spans('auth.user_lookup')).toHaveLength(0)
-    expect(spans('organization.access_cache_read')).toHaveLength(0)
-    const cacheEvents = spans('box.exec.ws_auth')[0].events.filter((event) => event.name === 'cache.access')
-    expect(cacheEvents.map((event) => event.attributes)).toEqual(
-      expect.arrayContaining([
-        { 'cache.name': 'api_key', 'cache.result': 'hit' },
-        { 'cache.name': 'api_key_user', 'cache.result': 'hit' },
-        { 'cache.name': 'organization', 'cache.result': 'miss' },
-        { 'cache.name': 'organization_membership', 'cache.result': 'miss' },
-      ]),
-    )
-    expectSpanParent('box.lookup', 'box.exec.ws_lookup')
-    expect(await histogramPoints('auth_api_key_lookup_duration')).toHaveLength(1)
-    expect(await histogramPoints('auth_user_lookup_duration')).toHaveLength(1)
-    const organizationReads = await histogramPoints('organization_access_cache_read_duration')
-    expect(organizationReads).toHaveLength(1)
-    expect(organizationReads[0].value.count).toBe(2)
   })
 
   it('continues the client Cloud Trace context for an upgrade server root', async () => {

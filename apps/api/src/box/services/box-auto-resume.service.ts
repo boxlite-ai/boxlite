@@ -93,6 +93,7 @@ export class BoxAutoResumeService {
     }
   }
 
+  @WithInstrumentation('box.auto_resume_start')
   private async submitOrJoinStart(
     boxId: string,
     organization: Organization,

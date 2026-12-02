@@ -132,6 +132,7 @@ describe('API timing trace relationships', () => {
       {} as any,
       { resolveMaxCreatedBoxes: async () => undefined } as any,
       {} as any,
+      {} as any,
     )
 
     await controller.createBox(

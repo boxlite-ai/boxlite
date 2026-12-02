@@ -28,7 +28,6 @@ func (e *Executor) createBox(ctx context.Context, job *apiclient.Job) (any, erro
 	var payload createBoxJobPayload
 	err := e.parsePayload(job.Payload, &payload)
 	if err != nil {
-		prepareSpan.RecordError(err)
 		prepareSpan.SetStatus(codes.Error, "failed to unmarshal CREATE_BOX payload")
 		prepareSpan.End()
 		// JSON/type errors can include credential or policy contents.
