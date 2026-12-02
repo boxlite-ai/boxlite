@@ -576,10 +576,10 @@ describe('BoxliteWsProxyService', () => {
 
       it('closes a real runner connection and completes the audit when the runner stalls', async () => {
         fakeSetTimeoutOnly()
+        const runner = createTcpServer()
+        runner.listen(0, '127.0.0.1')
+        await once(runner, 'listening')
         try {
-          const runner = createTcpServer()
-          runner.listen(0, '127.0.0.1')
-          await once(runner, 'listening')
           const harness = buildAuthHarness()
           const { socket, errors } = await requestRunner(harness, (runner.address() as AddressInfo).port)
           const [runnerSocket] = await once(runner, 'connection')
@@ -592,30 +592,34 @@ describe('BoxliteWsProxyService', () => {
           expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('504 Gateway Timeout'))
           expect(errors.map((error) => error.message)).toEqual(['attach handshake timed out'])
           expect(harness.audit.updateLog).toHaveBeenCalledWith('audit-1', { statusCode: 0 }, 5000)
-          runner.close()
         } finally {
+          runner.close()
           jest.useRealTimers()
         }
       })
 
       it('keeps a real runner connection past the deadline once the runner answers 101', async () => {
         fakeSetTimeoutOnly()
+        const runner = createTcpServer()
+        runner.listen(0, '127.0.0.1')
+        await once(runner, 'listening')
+        // After the upgrade Node marks the request destroyed, so only its two sockets end the connection.
+        const sockets: Socket[] = []
         try {
-          const runner = createTcpServer((socket) =>
-            socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'),
-          )
-          runner.listen(0, '127.0.0.1')
-          await once(runner, 'listening')
           const { socket, proxyReq } = await requestRunner(buildAuthHarness(), (runner.address() as AddressInfo).port)
-          const [, runnerConnection] = await once(proxyReq, 'upgrade')
+          const [runnerSocket] = await once(runner, 'connection')
+          sockets.push(runnerSocket)
+          runnerSocket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+          const [, connection] = await once(proxyReq, 'upgrade')
+          sockets.push(connection)
 
           await jest.advanceTimersByTimeAsync(120_000)
 
           expect(socket.write).not.toHaveBeenCalled()
-          expect(runnerConnection.destroyed).toBe(false)
-          proxyReq.destroy()
-          runner.close()
+          expect(connection.destroyed).toBe(false)
         } finally {
+          sockets.forEach((socket) => socket.destroy())
+          runner.close()
           jest.useRealTimers()
         }
       })
