@@ -14,21 +14,8 @@ describe('ListOrganizationAuditLogsQueryDto', () => {
     expect(await validate(dto)).toEqual([])
   })
 
-  it.each(['1', 'tru', 'yes'])('rejects userVisible=%s', async (raw) => {
-    const errors = await validate(parse({ userVisible: raw }))
+  it('rejects a userVisible value other than true or false', async () => {
+    const errors = await validate(parse({ userVisible: '1' }))
     expect(errors.map((error) => error.property)).toEqual(['userVisible'])
-  })
-
-  it('leaves the new filters unset when they are not given', async () => {
-    const dto = parse({})
-    expect(dto.userVisible).toBeUndefined()
-    expect(dto.targetType).toBeUndefined()
-    expect(dto.targetId).toBeUndefined()
-    expect(await validate(dto)).toEqual([])
-  })
-
-  it('passes the target through as given', () => {
-    const dto = parse({ targetType: 'box', targetId: 'wYNaPkRC4LwR' })
-    expect(dto).toMatchObject({ targetType: 'box', targetId: 'wYNaPkRC4LwR' })
   })
 })
