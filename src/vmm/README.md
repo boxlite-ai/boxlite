@@ -819,9 +819,10 @@ VM creation, RAM registration, and device restoration errors are returned by the
 constructor.
 
 Restorable devices take the same slot order as `Vm::new`: legacy devices,
-`config.disks`, the reporting balloon and, when `config.virtio_console` is set,
-`virtio-console`. The kernel command line is not rewritten. The constructor
-pauses the virtio workers and restores every saved device state while paused.
+`config.disks`, the reporting balloon, then `virtio-console` when the state
+file holds its snapshot. The kernel command line is not rewritten. The
+constructor pauses the virtio workers and restores every saved device state
+while paused.
 
 During `vm.run()`, the driver calls `restore_before_vcpus` before starting
 the vCPU threads. Each vCPU calls `restore_state` and `notify_guest_stopped`
@@ -1224,9 +1225,8 @@ port and shares `ConsoleWriter`/`ConsoleWorker` with COM1.
 - **Restore.** `restore_state` validates the envelope and strict `postcard`
   payload, requires a ready TX queue as activation does, and rebuilds the port
   over the restored queues. The saved cursors let it continue TX where the
-  source stopped. `RestoreConfig::virtio_console` must equal the source's
-  `VmConfig::virtio_console`, because the chipset restores device snapshots
-  by name.
+  source stopped. The chipset matches device snapshots by name, so a state
+  file holding a `virtio-console` snapshot rebuilds the port.
 - **Reset and release.** `reset` or drop releases queue and RAM references;
   reset also clears failed state for a new `DRIVER_OK`. The shared writer stays
   open, so serial output and later activations append to the same `console.log`.
