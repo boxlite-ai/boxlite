@@ -31,13 +31,18 @@ function fakeRedis() {
     values,
     set: async (key: string, value: string) => (values.set(key, value), 'OK'),
     setex: async (key: string, _seconds: number, value: string) => (values.set(key, value), 'OK'),
-    get: async (key: string) => generations.get(key)?.toString() ?? values.get(key) ?? null,
+    get: jest.fn(async (key: string) => generations.get(key)?.toString() ?? values.get(key) ?? null),
     getdel: async (key: string) => {
       const value = values.get(key) ?? null
       values.delete(key)
       return value
     },
-    eval: async (_script: string, _keyCount: number, generationKey: string, valueKey: string, ...args: string[]) => {
+    eval: async (script: string, _keyCount: number, generationKey: string, valueKey: string, ...args: string[]) => {
+      if (script.includes("'PX'")) {
+        if (values.has(valueKey)) return 0
+        values.set(generationKey, args[0])
+        return 1
+      }
       if (args.length === 0) {
         generations.set(generationKey, (generations.get(generationKey) ?? 0) + 1)
         values.delete(valueKey)
@@ -170,7 +175,7 @@ describe('BoxliteWsProxyService', () => {
       const harness = buildAuthHarness()
       const req = authRequest('blk_live_test')
       req.headers['idempotency-key'] = key
-      const socket = { write: jest.fn(), destroy: jest.fn() }
+      const socket = Object.assign(new EventEmitter(), { write: jest.fn(), destroy: jest.fn() })
       const proxyHandler = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
       const consume = jest.spyOn(harness.attachTickets, 'consume')
 
@@ -291,10 +296,12 @@ describe('BoxliteWsProxyService', () => {
       organization: { id: 'org-1' },
       user: { id: 'user-1' },
     })
+    redis.get.mockClear()
     await expect(service.authenticate(authRequest('new-key'))).resolves.toMatchObject({
       organization: { id: 'org-1' },
     })
 
+    expect(redis.get).not.toHaveBeenCalled()
     expect(apiKeyService.getApiKeyByValue).toHaveBeenCalledTimes(1)
     expect(apiKeyService.updateLastUsedAt).not.toHaveBeenCalled()
     expect(organizationUserService.findOne).toHaveBeenCalledTimes(1)

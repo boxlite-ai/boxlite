@@ -235,17 +235,22 @@ describe('runner proxy telemetry', () => {
     jest.mocked(createProxyMiddleware).mockReturnValue({ upgrade: jest.fn() } as never)
     const service = new BoxliteWsProxyService(
       {
-        findApiKey: jest.fn().mockResolvedValue(
+        findApiKeyPrincipal: jest.fn().mockResolvedValue(
           authorized
             ? {
                 organizationId: 'org-1',
                 userId: 'user-1',
-                expiresAt: null,
-                permissions: [OrganizationResourcePermission.WRITE_BOXES],
+                role: 'user',
+                email: 'dev@acme.test',
+                apiKey: {
+                  organizationId: 'org-1',
+                  userId: 'user-1',
+                  expiresAt: null,
+                  permissions: [OrganizationResourcePermission.WRITE_BOXES],
+                },
               }
             : null,
         ),
-        findUser: jest.fn().mockResolvedValue({ userId: 'user-1', role: 'user', email: 'dev@acme.test' }),
       } as any,
       { findOne: jest.fn().mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' }) } as any,
       { findOne: jest.fn().mockResolvedValue({ id: 'org-1', suspended: false }) } as any,
@@ -337,7 +342,7 @@ describe('runner proxy telemetry', () => {
   it('runs authentication dependencies in the WS auth context', async () => {
     const { service } = wsHarness(false)
     let activeSpanName: string | undefined
-    jest.mocked((service as any).apiKeyStrategy.findApiKey).mockImplementation(async () => {
+    jest.mocked((service as any).apiKeyStrategy.findApiKeyPrincipal).mockImplementation(async () => {
       activeSpanName = (trace.getActiveSpan() as any)?.name
       return null
     })

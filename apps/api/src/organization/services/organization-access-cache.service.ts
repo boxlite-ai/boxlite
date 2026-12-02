@@ -15,6 +15,7 @@ import { OrganizationUser } from '../entities/organization-user.entity'
 const ORGANIZATION_CACHE_TTL_SECONDS = 72 * 60 * 60
 const ORGANIZATION_LOCAL_TTL_MS = 60_000
 const MEMBERSHIP_CACHE_TTL_SECONDS = 10
+const MEMBERSHIP_LOCAL_TTL_MS = MEMBERSHIP_CACHE_TTL_SECONDS * 1_000
 const logger = new Logger('OrganizationAccessCache')
 
 const SET_IF_GENERATION = `
@@ -85,6 +86,7 @@ export async function invalidateMembershipAccessCaches(
 export class OrganizationAccessCache {
   private readonly singleflight = new Singleflight()
   private readonly localOrganizations = new TtlLruCache<string, string>(1_000, ORGANIZATION_LOCAL_TTL_MS)
+  private readonly localMemberships = new TtlLruCache<string, string>(10_000, MEMBERSHIP_LOCAL_TTL_MS)
 
   constructor(private readonly redis: Redis) {}
 
@@ -118,6 +120,7 @@ export class OrganizationAccessCache {
       MEMBERSHIP_CACHE_TTL_SECONDS,
       loader,
       (raw) => JSON.parse(raw) as OrganizationUser,
+      this.localMemberships,
     )
   }
 
@@ -133,13 +136,13 @@ export class OrganizationAccessCache {
     parse: (raw: string) => T,
     localCache?: TtlLruCache<string, string>,
   ): Promise<T | null> {
+    const cacheName = cacheKey.startsWith('organization-user:') ? 'organization_membership' : 'organization'
     const local = localCache?.get(cacheKey)
     if (local !== undefined) {
-      recordApiModuleCacheAccess('organization', 'hit')
+      recordApiModuleCacheAccess(cacheName, 'hit')
       return parse(local)
     }
 
-    const cacheName = cacheKey.startsWith('organization-user:') ? 'organization_membership' : 'organization'
     const cached = await this.redis.get(cacheKey)
     recordApiModuleCacheAccess(cacheName, cached === null ? 'miss' : 'hit')
     if (cached !== null) {

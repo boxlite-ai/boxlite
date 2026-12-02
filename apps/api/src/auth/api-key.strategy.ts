@@ -35,7 +35,7 @@ export type ApiKeyUserCache = {
   email: string
 }
 
-type ApiKeyPrincipal = {
+export type ApiKeyPrincipal = {
   userId: string
   role: SystemRole
   email: string
@@ -124,34 +124,11 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     recordApiModuleCacheAccess('runner_auth', runnerCacheEnabled ? 'miss' : 'bypass')
 
     try {
-      const keyHash = generateApiKeyHash(token)
-      const cachedPrincipal = await this.getPrincipalCache(keyHash)
-      recordApiModuleCacheAccess('api_key_principal', cachedPrincipal ? 'hit' : 'miss')
-      if (cachedPrincipal) {
-        this.trackLastUsed(cachedPrincipal.apiKey)
-        return cachedPrincipal
+      const principal = await this.loadApiKeyPrincipal(token)
+      if (principal) {
+        this.trackLastUsed(principal.apiKey)
+        return principal
       }
-
-      const apiKey = await this.findApiKey(token)
-      this.trackLastUsed(apiKey)
-
-      const userCache = await this.findUser(apiKey.userId)
-      if (!userCache) {
-        this.logger.error(`Api key has invalid user: ${apiKey.keySuffix} - ${apiKey.userId}`)
-        throw new UnauthorizedException('User not found')
-      }
-
-      const result: ApiKeyPrincipal = {
-        userId: userCache.userId,
-        role: userCache.role,
-        email: userCache.email,
-        apiKey,
-        organizationId: apiKey.organizationId,
-      }
-      await this.cacheValidation(keyHash, apiKey, userCache)
-
-      this.logger.debug('Authentication successful', result)
-      return result
     } catch (error) {
       this.logger.debug('Error checking user API key:', error)
       // Continue to check runner API keys if user check fails
@@ -187,6 +164,35 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     }
 
     return null
+  }
+
+  async findApiKeyPrincipal(token: string): Promise<ApiKeyPrincipal | null> {
+    return this.validationSingleflight.run(generateApiKeyHash(token), () => this.loadApiKeyPrincipal(token))
+  }
+
+  private async loadApiKeyPrincipal(token: string): Promise<ApiKeyPrincipal | null> {
+    const keyHash = generateApiKeyHash(token)
+    const cachedPrincipal = await this.getPrincipalCache(keyHash)
+    recordApiModuleCacheAccess('api_key_principal', cachedPrincipal ? 'hit' : 'miss')
+    if (cachedPrincipal) return cachedPrincipal
+
+    const apiKey = await this.findApiKey(token)
+    const userCache = await this.findUser(apiKey.userId)
+    if (!userCache) {
+      this.logger.error(`Api key has invalid user: ${apiKey.keySuffix} - ${apiKey.userId}`)
+      throw new UnauthorizedException('User not found')
+    }
+
+    const principal: ApiKeyPrincipal = {
+      userId: userCache.userId,
+      role: userCache.role,
+      email: userCache.email,
+      apiKey,
+      organizationId: apiKey.organizationId,
+    }
+    await this.cacheValidation(keyHash, apiKey, userCache)
+    this.logger.debug('Authentication successful', principal)
+    return principal
   }
 
   private isRunnerAuthCacheEnabled(): boolean {

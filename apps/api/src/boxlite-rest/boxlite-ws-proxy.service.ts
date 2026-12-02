@@ -418,9 +418,10 @@ export class BoxliteWsProxyService {
    * for a multi-org user. Authorization then applies identically to the API-key
    * path. `jwtStrategy` is absent when `skipConnections` is set.
    *
-   * API-key and user reads share ApiKeyStrategy's Redis entries without its
-   * last-used write or machine-credential fallbacks. Organization and membership
-   * reads share OrganizationAccessCache's TTL, invalidation and generation checks.
+   * API-key principals share ApiKeyStrategy's local LRU, Redis entries and
+   * singleflight without its last-used write or machine-credential fallbacks.
+   * Organization and membership reads share OrganizationAccessCache's TTL,
+   * invalidation and generation checks.
    */
   private async authenticate(req: IncomingMessage, urlTenant?: string): Promise<AttachAuth | null> {
     try {
@@ -433,11 +434,10 @@ export class BoxliteWsProxyService {
       // 1. API key — org comes from the key itself; the URL tenant is ignored, as
       //    before. A *throw* means "not an API key", so it is caught here to fall
       //    through to JWT rather than being rejected by the outer guard.
-      const apiKey = await this.apiKeyStrategy.findApiKey(token).catch(() => null)
-      if (apiKey) {
-        const user = await this.findUser(apiKey.userId)
-        if (!user) return null
-        const organization = await this.resolveAttachOrganization(user, apiKey.organizationId, apiKey)
+      const principal = await this.apiKeyStrategy.findApiKeyPrincipal(token).catch(() => null)
+      if (principal) {
+        const user = this.attachUser(principal)
+        const organization = await this.resolveAttachOrganization(user, principal.organizationId, principal.apiKey)
         return organization ? { organization, user } : null
       }
 

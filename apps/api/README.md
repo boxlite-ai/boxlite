@@ -1744,15 +1744,16 @@ therefore be compared without connection identifiers or credentials in telemetry
 HTTP span starts when Node accepts the request; correlating it with an earlier LB receipt timestamp
 still requires joining the LB's own request log or a trusted ingress timestamp.
 
-WebSocket attach reads API keys and users through `ApiKeyStrategy`'s read-only lookup methods,
-including key-bound ticket lookup by hash. Misses backfill the same Redis entries and TTLs as
-ordinary HTTP authentication, but attach does not update `lastUsedAt` or try Runner/Region
-credentials. Organization and membership reads use `OrganizationAccessCache`, including its
-10-second membership TTL and local-60-second/shared-72-hour Organization TTLs, singleflight,
-explicit invalidation and generation check that prevents an in-flight stale load from overwriting
-invalidation. Membership and organization reads are
-independent and run concurrently. JWT verification, ticket GETDEL consumption and binding,
-expiry, administrator/owner exceptions, `write:boxes`, and organization isolation are unchanged.
+WebSocket attach resolves API-key principals through `ApiKeyStrategy`'s read-only principal path,
+sharing the same local LRU, Redis envelope and singleflight as ordinary HTTP authentication.
+Misses backfill those entries, but attach does not update `lastUsedAt` or try Runner/Region
+credentials; key-bound ticket lookup by hash remains read-only. Organization and membership reads
+use `OrganizationAccessCache`: Organization has local-60-second/shared-72-hour TTLs, while
+membership has 10-second positive local and shared TTLs. Local membership entries therefore add
+no longer staleness than the existing shared cache. Singleflight, explicit invalidation and the
+generation check apply to both, and Organization and membership resolution run concurrently. JWT
+verification, ticket GETDEL consumption and binding, expiry, administrator/owner exceptions,
+`write:boxes`, and organization isolation are unchanged.
 
 `BoxliteProxyController` and WebSocket attach share one `RunnerProxyAgents` provider per API
 process, containing one HTTP and one HTTPS Agent for Runner forwarding only. Each protocol is
