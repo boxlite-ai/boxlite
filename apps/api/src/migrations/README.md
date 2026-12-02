@@ -10,9 +10,9 @@ Future schema changes should use the expand-and-contract workflow below.
 
 ### Deprecated objects no entity maps
 
-These objects are still in the database, but no entity maps them any more. They are inert —
-nothing reads or writes them — and a post-deploy `DROP` migration should retire them once every
-deployed environment runs code that no longer maps them.
+These database objects have no mapping in the current API. Schedule their removal in a
+later release after all older instances that use them have stopped and the rollback window
+has closed.
 
 | Object                                               | Present in                                       | Left behind by                                                                 |
 | ---------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------ |
@@ -20,11 +20,14 @@ deployed environment runs code that no longer maps them.
 | `region.sshGatewayUrl`                               | same                                             | same                                                                           |
 | `region.sshGatewayApiKeyHash` (+ its unique index)   | same                                             | same                                                                           |
 | `organization.template_deactivation_timeout_minutes` | every database                                   | the image catalog, which unmapped it and deferred the drop                     |
+| `organization.referralCode` (and its unique constraint) | databases with migration `1789500000000`       | removal of the organization referral-code endpoint                             |
 
-The SSH objects are absent from fresh databases, so their drop needs `IF EXISTS`. The
-organization column is still created by the baseline, so a plain `DROP COLUMN` retires it
-everywhere; it is `NOT NULL DEFAULT 20160`, which is why inserts that omit it keep working until
-then.
+The SSH objects are absent from fresh databases, so their drop needs `IF EXISTS`.
+The baseline creates the template timeout column with `NOT NULL DEFAULT 20160`,
+so inserts can omit it until a later release drops it.
+
+Older API instances can still read and assign organization referral codes during rollout
+or after an image rollback. New API instances omit the nullable column on reads and writes.
 
 ## Overview
 
@@ -174,11 +177,37 @@ The new API should read from and write to `display_name` only. The trigger handl
 
 ## Migration Scripts
 
-Run these commands from the `apps/` workspace.
+API startup with `RUN_MIGRATIONS=true` and the migration CLI share the PostgreSQL
+session lock named `boxlite:typeorm:migrations`. A migrator holds one primary
+connection from acquiring the lock through the final journal write. A waiting
+migrator reads the journal only after acquiring the lock.
 
-The bundled API's `--migration-run` uses one transaction when all pending migrations use
-the default mode. When a pending migration declares its own mode, the command applies
-the per-migration transaction settings used at API startup.
+```mermaid
+sequenceDiagram
+    participant A as API startup
+    participant P as PostgreSQL
+    participant B as Migration CLI
+    A->>P: Acquire the session lock and read the journal
+    A->>P: Run pending DDL
+    B->>P: Try the lock in a short autocommit query
+    P-->>B: Lock held by API startup
+    A->>P: Record completed migrations and release the lock
+    B->>P: Acquire the lock and reread the journal
+```
+
+Lock acquisition waits up to five minutes. Each lock query has a five-second client
+and server limit.
+
+The migrator closes its connection when it cannot confirm acquiring or releasing the
+lock. After the migration commits, a release failure emits a warning and preserves
+the successful result so a caller does not retry a completed revert.
+Use a direct or session-pooled PostgreSQL connection.
+
+Automatic startup migration is the deployment default. For a release with a pending
+post-deploy migration, configure `RUN_MIGRATIONS=false` before deploying.
+
+Run the phase commands from the release's `apps` workspace with the target database
+configuration. Apply the post-deploy phase after the old API replicas retire.
 
 ### `npm run migration:run:init`
 
@@ -279,19 +308,25 @@ npm run migration:revert
 
 This reverts the **last executed migration** from either folder (based on the combined migration history in the database).
 
-When the last migration is `AddAdminUsageWindowIndexes1792470000000` or
-`IndexBoxOrganizationForProxy1795000000000`, use:
+When the last applied migration declares `transaction = false` and reverts with
+concurrent DDL, use:
 
 ```bash
 npm run migration:revert -- --transaction none
 ```
 
-TypeORM 0.3.31 starts a transaction for `undoLastMigration` in `each` mode despite
-the migration's `transaction = false`; concurrent index drops require `none`.
-Use the default transactional command for other migrations. If a concurrent index
-build or drop is interrupted, rerun it: valid completed indexes are retained,
-invalid build leftovers are removed and rebuilt, and missing indexes are skipped on drop.
-Concurrent DDL still waits for older transactions.
+For example, `AddAdminUsageWindowIndexes1792470000000`,
+`IndexBoxOrganizationForProxy1795000000000` and
+`AddBoxCreationQuotaIndex1795478400000` both drop their indexes concurrently.
+TypeORM `0.3.31` starts a transaction for `undoLastMigration` in `each` mode even
+when the migration declares `transaction = false`. Concurrent index drops require
+`none`. Use the default transactional command for other migrations.
+
+Rerun interrupted concurrent index builds or drops. A rerun retains valid indexes,
+rebuilds invalid indexes, and skips dropping indexes that are already absent.
+
+The migration lock serializes migration runners. Concurrent DDL can still wait for
+older application transactions. Account for those waits when planning production capacity.
 
 Application rollback must retain the Registry schema and binding protection. A schema
 revert requires a fenced stage and a Runner inventory that confirms no live or uncertain

@@ -67,7 +67,12 @@ describe('Admin API error contract', () => {
       expect(json).toHaveBeenCalledTimes(1)
       const body = json.mock.calls[0][0]
       expect(validate(body)).toBe(true)
-      expect(validate({ message: body.message })).toBe(false)
+      if (path.includes('/proxies')) {
+        expect(validate({ message: body.message })).toBe(false)
+      } else {
+        expect(validate({ error: { message: body.error.message } })).toBe(false)
+        expect(validate({ statusCode: status, error: 'Conflict', message: body.error.message })).toBe(false)
+      }
     },
   )
 

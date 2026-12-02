@@ -33,6 +33,8 @@ import type {
 export type {
   CheckpointHandle,
   CheckpointInfo,
+  CheckpointKind,
+  CheckpointOptions,
   Domain,
   DomainHandle,
   DomainList,
@@ -62,6 +64,7 @@ export type {
   JsImageRegistry,
   JsImageRegistryAuth,
   JsBoxInfo,
+  JsExportOptions,
   JsNetworkInfo,
   JsOptions,
   JsPublishedPort,

@@ -58,6 +58,7 @@ new JsBoxlite(options: JsOptions)
 | `close()` | `() => void` | Close runtime (no-op) |
 | `images` | getter `=> ImageHandle` | The images this runtime can boot from; see [`ImageHandle`](#imagehandle) |
 | `registries` | getter `=> RegistryHandle` | The server's registry logins; throws `unsupported` on a local runtime. See [`RegistryHandle`](#registryhandle) |
+| `checkpoints` | getter `=> CheckpointHandle` | Managed checkpoint archives. See [`CheckpointHandle`](#checkpointhandle) |
 
 #### Example
 
@@ -81,6 +82,27 @@ boxes.forEach(info => console.log(`${info.id}: ${info.state.status}`));
 ```
 
 ---
+
+### `CheckpointHandle`
+
+Use `runtime.checkpoints` to manage REST checkpoint archives. Operations on an
+embedded runtime reject with `unsupported`.
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `create` | `(source: string, name?: string \| null, options?: CheckpointOptions \| null) => Promise<CheckpointInfo>` | Capture a box by ID or name |
+| `list` | `() => Promise<CheckpointInfo[]>` | List checkpoints |
+| `get` | `(key: string) => Promise<CheckpointInfo>` | Get a checkpoint by ID or name |
+| `remove` | `(key: string, force?: boolean \| null) => Promise<void>` | Remove a checkpoint. With `force: true`, absence is treated as success. |
+
+`CheckpointOptions.kind` accepts `"disk"`, `"full"`, or `null`. Disk capture is
+the default. Full capture includes guest memory and VM state and requires the
+server to advertise `memory_checkpoints_enabled`.
+
+`CheckpointInfo` includes `id`, `name`, `sourceBoxId`, `createdAt`, `sizeBytes`,
+`state`, and optional `errorReason`. Its `kind` is a `CheckpointKind` (`"disk"`,
+`"full"`, or `"unknown"` for an unrecognized server value). `memorySizeBytes?: number`
+reports the archived guest memory size when available, including zero.
 
 ### `ImageHandle`
 
@@ -318,6 +340,18 @@ Handle to a running or stopped box.
 | `executions()` | `() => JsExecutionsHandle` | Live session inventory and recovery; never starts a box |
 | `stop()` | `() => Promise<void>` | Stop the box |
 | `metrics()` | `() => Promise<JsBoxMetrics>` | Get resource metrics |
+| `export()` | `(dest: string, options?: JsExportOptions \| null) => Promise<string>` | Export a `.boxlite` archive and return its path |
+
+`JsExportOptions` has one optional field, `includeMemory?: boolean`. Exports
+are disk-only by default. On an embedded runtime, `{ includeMemory: true }`
+requires a running box, including when a new handle from `get()` reconnects to
+a running detached VM. The VMM's full checkpoint hook is still a placeholder,
+so `export()` rejects with code `unsupported` in either case. Use
+`errorCode(err)` to read the code: `invalid_state` means the handle is valid but
+the box is not running; `stopped` means `stop()` invalidated the handle to a
+retained box; `not_found` means `stop()` automatically deleted the box.
+The REST client rejects `{ includeMemory: true }` with `unsupported` without
+sending an HTTP request.
 
 ---
 

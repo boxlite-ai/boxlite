@@ -14,12 +14,14 @@ mod executions;
 mod init;
 pub(crate) mod local_snapshot;
 mod manager;
+pub(crate) mod mounts;
 mod network;
 pub(crate) mod ports;
 #[doc(hidden)]
 pub mod protected_boot;
 #[doc(hidden)]
 pub mod protected_outbound;
+mod resize;
 mod snapshot;
 pub(crate) mod snapshot_mgr;
 mod ssh;
@@ -35,13 +37,15 @@ pub use exec::{
 };
 pub use executions::ExecutionsHandle;
 pub(crate) use manager::BoxManager;
+pub use mounts::{MountHandle, MountInfo, MountRequest, MountState};
 pub use network::{
     BoxConnection, BoxReader, BoxTunnel, BoxWriter, NetworkHandle, SocketAddress, TunnelForwarder,
     TunnelOptions,
 };
+pub use resize::ResizeOptions;
 pub use snapshot::SnapshotHandle;
 pub use ssh::{SshAccount, SshCaConfig, SshConfig, SshHandle, SshStatus};
-pub use state::{BoxState, BoxStatus, HealthState, HealthStatus};
+pub use state::{BoxResources, BoxState, BoxStatus, HealthState, HealthStatus};
 
 pub(crate) use box_impl::SharedBoxImpl;
 pub(crate) use init::BoxBuilder;
@@ -116,6 +120,21 @@ impl LiteBox {
     /// Also called implicitly by exec() if the box is not running.
     pub async fn start(&self) -> BoxliteResult<()> {
         self.box_backend.start().await
+    }
+
+    /// Grow a running native Linux box's root disk, or query its allocation.
+    ///
+    /// Explicit targets are 1–1024 GiB and cannot shrink the disk. The runtime
+    /// saves the target in box state after device and guest filesystem growth succeed.
+    ///
+    /// Retry the same target after a partial or uncertain result. The operation
+    /// continues if the caller cancels its wait.
+    pub async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
+        options.validate()?;
+        let backend = Arc::clone(&self.box_backend);
+        tokio::spawn(async move { backend.resize(options).await })
+            .await
+            .map_err(|error| BoxliteError::Internal(format!("resize task failed: {error}")))?
     }
 
     /// Launch through the local, trusted Runner's protected bootstrap path.
@@ -227,6 +246,11 @@ impl LiteBox {
         ExecutionsHandle::new(Arc::clone(&self.box_backend))
     }
 
+    /// Manage persistent host directories without starting the box. See [`MountHandle`].
+    pub fn mount(&self) -> MountHandle {
+        MountHandle::new(Arc::clone(&self.box_backend))
+    }
+
     /// Attach to a session in the box.
     ///
     /// [`AttachOptions::main`] follows the box's main command session (`run
@@ -282,10 +306,11 @@ impl LiteBox {
     }
 
     /// Stream tar bytes into the container at `container_dst`, landed by the
-    /// archive's first entry. Only the local backend supports this.
+    /// archive's first entry, through either the local or REST backend.
+    /// REST uploads reject `overwrite=false` before consuming the stream.
     ///
     /// Returns a `BoxFuture` (rather than being an `async fn`) so the future
-    /// owns the downcast backend and never borrows `&self` across an await —
+    /// owns the backend and never borrows `&self` across an await —
     /// which avoids an HRTB `Send` bound on `&LiteBox`.
     pub fn copy_in_stream<S>(
         &self,
@@ -296,39 +321,22 @@ impl LiteBox {
     where
         S: futures::Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static,
     {
-        let backend = self
-            .box_backend
-            .clone()
-            .as_any_arc()
-            .downcast::<box_impl::BoxImpl>();
+        let backend = self.box_backend.clone();
         let dst = container_dst.to_string();
-        Box::pin(async move {
-            let backend = backend.map_err(|_| {
-                BoxliteError::Unsupported("streaming copy-in requires the local backend".into())
-            })?;
-            backend.copy_in_stream(stream, dst, opts).await
-        })
+        Box::pin(async move { backend.copy_in_stream(Box::pin(stream), dst, opts).await })
     }
 
-    /// Download `container_src` as a tar byte stream. Only the local backend
-    /// supports this.
+    /// Download `container_src` as a tar byte stream through either backend.
+    /// REST downloads use the server's copy options; local downloads honor
+    /// `opts.follow_symlinks`.
     pub fn copy_out_stream(
         &self,
         container_src: &str,
         opts: copy::CopyOptions,
     ) -> futures::future::BoxFuture<'static, BoxliteResult<boxlite_shared::BoxByteStream>> {
-        let backend = self
-            .box_backend
-            .clone()
-            .as_any_arc()
-            .downcast::<box_impl::BoxImpl>();
+        let backend = self.box_backend.clone();
         let src = container_src.to_string();
-        Box::pin(async move {
-            let backend = backend.map_err(|_| {
-                BoxliteError::Unsupported("streaming copy-out requires the local backend".into())
-            })?;
-            backend.copy_out_stream(src, opts).await
-        })
+        Box::pin(async move { backend.copy_out_stream(src, opts).await })
     }
 
     /// Get the agent namespace without starting the Box.
