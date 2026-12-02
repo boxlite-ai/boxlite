@@ -126,10 +126,61 @@ describe('DatabaseTelemetry', () => {
     expect(child?.parentSpanContext?.spanId).toBe(parent.spanContext().spanId)
   })
 
-  it('preserves cache read errors and marks the span', async () => {
+  it('covers the complete TypeORM commit with a child transaction span', async () => {
+    const manager = {
+      transaction: jest.fn(async (operation: () => Promise<string>) => {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        return operation()
+      }),
+    }
+    new DatabaseTelemetry({
+      options: { type: 'postgres' },
+      driver: {},
+      manager,
+      queryResultCache: undefined,
+    } as any).onModuleInit()
+    const parent = trace.getTracer('test').startSpan('request')
+
+    await expect(
+      context.with(trace.setSpan(context.active(), parent), () => manager.transaction(async () => 'committed')),
+    ).resolves.toBe('committed')
+    parent.end()
+
+    const transaction = spanExporter.getFinishedSpans().find((span) => span.name === 'db.transaction')
+    expect(transaction).toBeDefined()
+    expect(transaction?.parentSpanContext?.spanId).toBe(parent.spanContext().spanId)
+    expect(transaction?.attributes).toMatchObject({ 'db.system': 'postgresql', 'db.transaction.outcome': 'commit' })
+    const duration = transaction?.duration ?? [0, 0]
+    expect(duration[0] * 1e3 + duration[1] / 1e6).toBeGreaterThanOrEqual(4)
+  })
+
+  it('ends the transaction span after rollback and preserves the error', async () => {
+    const failure = new Error('commit rejected')
+    const manager = {
+      transaction: jest.fn(async (operation: () => Promise<void>) => operation()),
+    }
+    new DatabaseTelemetry({
+      options: { type: 'postgres' },
+      driver: {},
+      manager,
+      queryResultCache: undefined,
+    } as any).onModuleInit()
+
+    await expect(manager.transaction(async () => Promise.reject(failure))).rejects.toBe(failure)
+
+    const transaction = spanExporter.getFinishedSpans().find((span) => span.name === 'db.transaction')
+    expect(transaction?.attributes['db.transaction.outcome']).toBe('rollback')
+    expect(transaction?.status).toMatchObject({ code: 2, message: 'commit rejected' })
+  })
+
+  it('preserves cache read errors on the parent event', async () => {
     const failure = new Error('cache unavailable')
     const cache = { getFromCache: jest.fn().mockRejectedValue(failure), isExpired: jest.fn() }
-    const telemetry = new DatabaseTelemetry({ options: { type: 'postgres' }, driver: {}, queryResultCache: cache } as any)
+    const telemetry = new DatabaseTelemetry({
+      options: { type: 'postgres' },
+      driver: {},
+      queryResultCache: cache,
+    } as any)
     telemetry.onModuleInit()
 
     await expect(cache.getFromCache({ duration: 1 } as any)).rejects.toBe(failure)

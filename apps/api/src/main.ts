@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { otelSdk } from './tracing'
+import './tracing'
 import { SECRET_CREDENTIAL_PATH } from './box/controllers/secret-credential.controller'
 import { installCiWebhookBodyParser } from './ci/ci-webhook-body'
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
@@ -49,6 +49,7 @@ import { ReplayValidationPipe } from './common/replay-validation.pipe'
 import { captureRequestTiming } from './common/utils/request-timing.util'
 import { CloudAppService } from './cloud-app/cloud-app.service'
 import { CloudAppWebsocket } from './cloud-app/cloud-app-websocket'
+import { withRequestInstrumentation } from './common/decorators/otel.decorator'
 
 // https options
 const httpsEnabled = process.env.CERT_PATH && process.env.CERT_KEY_PATH
@@ -58,9 +59,6 @@ const httpsOptions: HttpsOptions = {
 }
 
 async function bootstrap() {
-  if (process.env.OTEL_ENABLED === 'true') {
-    await otelSdk.start()
-  }
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     bufferLogs: true,
     rawBody: true,
@@ -70,6 +68,7 @@ async function bootstrap() {
     bodyParser: false,
   })
   app.use(captureRequestTiming)
+  if (process.env.OTEL_ENABLED === 'true') app.use(withRequestInstrumentation)
   installCiWebhookBodyParser(app)
   app.useLogger(app.get(PinoLogger))
   app.flushLogs()

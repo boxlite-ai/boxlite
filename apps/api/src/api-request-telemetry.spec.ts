@@ -1,0 +1,311 @@
+/*
+ * Copyright 2026 BoxLite AI
+ * SPDX-License-Identifier: AGPL-3.0
+ */
+
+import {
+  context,
+  metrics,
+  propagation,
+  SpanKind,
+  SpanStatusCode,
+  trace,
+  type TextMapPropagator,
+} from '@opentelemetry/api'
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
+import { registerInstrumentations } from '@opentelemetry/instrumentation'
+import {
+  AggregationTemporality,
+  InMemoryMetricExporter,
+  MeterProvider,
+  PeriodicExportingMetricReader,
+} from '@opentelemetry/sdk-metrics'
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
+import { setTimeout as delay } from 'node:timers/promises'
+import {
+  startTimedOperation,
+  WithInstrumentation,
+  withRequestInstrumentation,
+  withResponseInstrumentation,
+} from './common/decorators/otel.decorator'
+import { otelSdk } from './tracing'
+
+class RequestController {
+  @WithInstrumentation('box.create_http')
+  async create(_req: any, res: any) {
+    return res.status(201).json({ created: true })
+  }
+
+  @WithInstrumentation('box.create_simulate_http')
+  async simulate(_req: any, res: any) {
+    return res.status(200).json({ simulated: true })
+  }
+
+  async exec(_req: any, res: any) {
+    return withResponseInstrumentation('box.exec.http', res, async () => {
+      await delay(5)
+      res.status(201).json({ execution_id: 'exec-1' })
+    })
+  }
+}
+
+const spanExporter = new InMemorySpanExporter()
+const tracerProvider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(spanExporter)] })
+const metricExporter = new InMemoryMetricExporter(AggregationTemporality.DELTA)
+const metricReader = new PeriodicExportingMetricReader({ exporter: metricExporter, exportIntervalMillis: 600_000 })
+const meterProvider = new MeterProvider({ readers: [metricReader] })
+const configuration = (otelSdk as any)._configuration ?? {}
+const instrumentations = (otelSdk as any)._instrumentations ?? []
+const configuredPropagator = configuration.textMapPropagator as TextMapPropagator | undefined
+
+function finishedSpans() {
+  return spanExporter.getFinishedSpans()
+}
+
+function serverSpans() {
+  return finishedSpans().filter((span) => span.kind === SpanKind.SERVER)
+}
+
+function expectRequestDescendant(child: any, root: any) {
+  expect(child?.spanContext().traceId).toBe(root.spanContext().traceId)
+  const spansById = new Map(finishedSpans().map((span) => [span.spanContext().spanId, span]))
+  let parentId = child?.parentSpanContext?.spanId
+  while (parentId && parentId !== root.spanContext().spanId) {
+    parentId = spansById.get(parentId)?.parentSpanContext?.spanId
+  }
+  expect(parentId).toBe(root.spanContext().spanId)
+}
+
+async function histogramMetrics(name: string): Promise<any[]> {
+  await metricReader.forceFlush()
+  return metricExporter
+    .getMetrics()
+    .flatMap((resource) => resource.scopeMetrics)
+    .flatMap((scope) => scope.metrics)
+    .filter((metric) => metric.descriptor.name === name)
+}
+
+describe('API request telemetry', () => {
+  let server: any
+  let port: number
+  let http: typeof import('node:http')
+  let markSlowStarted: (() => void) | undefined
+
+  beforeAll(async () => {
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
+    trace.setGlobalTracerProvider(tracerProvider)
+    metrics.setGlobalMeterProvider(meterProvider)
+    if (configuredPropagator) propagation.setGlobalPropagator(configuredPropagator)
+    registerInstrumentations({ instrumentations })
+
+    http = require('node:http')
+    const express = require('express')
+    const app = express()
+    const controller = new RequestController()
+    app.use(withRequestInstrumentation)
+    app.use((req: any, _res: any, next: () => void) => {
+      const authentication = startTimedOperation('auth.api_key_validate')
+      context.with(authentication.ctx, () => {
+        next()
+        authentication.finish()
+      })
+    })
+    app.post('/api/v1/boxes', controller.create)
+    app.post('/api/v1/metrics', controller.create)
+    app.post('/api/v1/boxes/create-simulate', controller.simulate)
+    app.post('/api/v1/boxes/:boxId/exec', controller.exec)
+    app.get('/api/v1/error', () => {
+      throw new Error('request failed')
+    })
+    app.get('/api/v1/slow', async (_req: any, res: any) => {
+      markSlowStarted?.()
+      await delay(50)
+      if (!res.destroyed) res.json({ ok: true })
+    })
+    server = http.createServer(app)
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    port = server.address().port
+  })
+
+  beforeEach(() => {
+    spanExporter.reset()
+    metricExporter.reset()
+  })
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    for (const instrumentation of instrumentations) instrumentation.disable()
+    await meterProvider.shutdown()
+    await tracerProvider.shutdown()
+    metrics.disable()
+    trace.disable()
+    propagation.disable()
+    context.disable()
+  })
+
+  function request(path: string, headers: Record<string, string> = {}, method = 'POST') {
+    return new Promise<void>((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, path, method, headers }, (res) => {
+        res.resume()
+        res.once('end', resolve)
+      })
+      req.once('error', reject)
+      req.end()
+    })
+  }
+
+  it('joins a Cloud Trace client header to the complete server request and its children', async () => {
+    const traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
+    const spanId = '00f067aa0ba902b7'
+    await request('/api/v1/boxes', {
+      'x-cloud-trace-context': `${traceId}/${BigInt(`0x${spanId}`).toString()};o=1`,
+    })
+
+    const roots = serverSpans()
+    expect(roots).toHaveLength(1)
+    expect(roots[0].spanContext().traceId).toBe(traceId)
+    expect(roots[0].parentSpanContext).toMatchObject({ traceId, spanId })
+    expect(roots[0].attributes).toMatchObject({
+      'http.request.method': 'POST',
+      'http.response.status_code': 201,
+      'http.route': '/api/v1/boxes',
+    })
+    for (const name of ['auth.api_key_validate', 'box.create_http']) {
+      const child = finishedSpans().find((span) => span.name === name)
+      expectRequestDescendant(child, roots[0])
+    }
+  })
+
+  it('keeps W3C trace context ahead of Cloud Trace when both are present', () => {
+    if (!configuredPropagator) throw new Error('request propagator is not configured')
+    const w3cTraceId = '4bf92f3577b34da6a3ce929d0e0e4736'
+    const carrier = {
+      'x-cloud-trace-context': '105445aa7843bc8bf206b12000100000/1;o=1',
+      traceparent: `00-${w3cTraceId}-00f067aa0ba902b7-01`,
+    }
+
+    const extracted = configuredPropagator.extract(context.active(), carrier, {
+      keys: (value) => Object.keys(value),
+      get: (value, key) => value[key],
+    })
+
+    expect(trace.getSpan(extracted)?.spanContext().traceId).toBe(w3cTraceId)
+  })
+
+  it.each([
+    'not-a-trace',
+    '00000000000000000000000000000000/1;o=1',
+    '4BF92F3577B34DA6A3CE929D0E0E4736/1;o=1',
+    '4bf92f3577b34da6a3ce929d0e0e4736/0;o=1',
+    '4bf92f3577b34da6a3ce929d0e0e4736/18446744073709551616;o=1',
+  ])('ignores malformed Cloud Trace context %s', (header) => {
+    if (!configuredPropagator) throw new Error('request propagator is not configured')
+    const extracted = configuredPropagator.extract(
+      context.active(),
+      { 'x-cloud-trace-context': header },
+      {
+        keys: () => ['x-cloud-trace-context'],
+        get: () => header,
+      },
+    )
+
+    expect(trace.getSpan(extracted)).toBeUndefined()
+  })
+
+  it.each([
+    ['/api/v1/boxes', 'box.create_http'],
+    ['/api/v1/boxes/create-simulate', 'box.create_simulate_http'],
+    ['/api/v1/boxes/public-box/exec', 'box.exec.http'],
+  ])('exports one business span for %s', async (path, name) => {
+    await request(path, { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' })
+
+    expect(finishedSpans().filter((span) => span.name === name)).toHaveLength(1)
+    expect(serverSpans()).toHaveLength(1)
+  })
+
+  it('records the standard server duration with low-cardinality request attributes', async () => {
+    await request('/api/v1/metrics', { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' })
+
+    const metrics = await histogramMetrics('http.server.request.duration')
+    expect(metrics).toHaveLength(1)
+    expect(metrics[0].descriptor.unit).toBe('s')
+    const points = metrics
+      .flatMap((metric) => metric.dataPoints)
+      .filter((point) => point.attributes['http.route'] === '/api/v1/metrics')
+    expect(points).toHaveLength(1)
+    expect(points[0].attributes).toMatchObject({
+      'http.request.method': 'POST',
+      'http.response.status_code': 201,
+      'http.route': '/api/v1/metrics',
+    })
+    expect(points[0].attributes).not.toHaveProperty('box_id')
+    expect(points[0].attributes).not.toHaveProperty('execution_id')
+  })
+
+  it('omits framework duplicates but retains the root and business operation', async () => {
+    await request('/api/v1/boxes', { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' })
+
+    expect(finishedSpans().some((span) => span.name.startsWith('request handler - '))).toBe(false)
+    expect(finishedSpans().some((span) => span.name === 'middleware - <anonymous>')).toBe(false)
+    expect(finishedSpans().some((span) => span.name.startsWith('RequestController.'))).toBe(false)
+    expect(finishedSpans().some((span) => span.name === 'box.create_http')).toBe(true)
+    expect(serverSpans()).toHaveLength(1)
+  })
+
+  it('closes the root with an error status for a failed request', async () => {
+    await request('/api/v1/error', { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' }, 'GET')
+
+    expect(serverSpans()).toHaveLength(1)
+    expect(serverSpans()[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(serverSpans()[0].attributes['http.response.status_code']).toBe(500)
+  })
+
+  it.each([
+    ['publish', ['box.event.channel', '{}'], 'state_notification'],
+    ['del', ['box:box-1:state-change'], 'state_notification'],
+    ['get', ['api-key:validation:secret-hash'], 'cache'],
+    ['get', ['typeorm:region:60s:cache-entry'], 'cache'],
+    ['eval', ['return 1', '1', 'box:quota:{org-1}:ready'], 'quota'],
+    ['get', ['unclassified:key'], 'other'],
+  ])('classifies Redis %s without copying its key', (cmdName, cmdArgs, category) => {
+    const redis = instrumentations.find(
+      (instrumentation) => instrumentation.instrumentationName === '@opentelemetry/instrumentation-ioredis',
+    )
+    const setAttributes = jest.fn()
+    const hook = redis?.getConfig().requestHook
+    expect(hook).toBeDefined()
+
+    hook?.({ setAttributes } as any, { cmdName, cmdArgs })
+
+    expect(setAttributes).toHaveBeenCalledWith({ 'db.operation.category': category })
+    expect(JSON.stringify(setAttributes.mock.calls)).not.toContain(cmdArgs[0])
+  })
+
+  it('ends the root exactly once when the client disconnects', async () => {
+    const started = new Promise<void>((resolve) => (markSlowStarted = resolve))
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path: '/api/v1/slow',
+      method: 'GET',
+      headers: { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' },
+    })
+    const closed = new Promise<void>((resolve) => {
+      req.once('error', resolve)
+      req.once('close', resolve)
+    })
+    req.end()
+    await started
+    req.destroy()
+    await closed
+    await delay(70)
+    markSlowStarted = undefined
+
+    expect(serverSpans()).toHaveLength(1)
+    expect(serverSpans()[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(serverSpans()[0].attributes['error.type']).toBe('client_disconnect')
+    expect(serverSpans()[0].endTime[0] * 1e3 + serverSpans()[0].endTime[1] / 1e6).toBeGreaterThanOrEqual(
+      serverSpans()[0].startTime[0] * 1e3 + serverSpans()[0].startTime[1] / 1e6,
+    )
+  })
+})
