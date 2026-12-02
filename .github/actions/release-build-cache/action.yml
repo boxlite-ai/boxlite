@@ -8,48 +8,67 @@ inputs:
   dependency: { description: Local input file whose digest must match, default: '' }
   manifest: { description: Published OCI manifest hex digest, default: '' }
 outputs:
-  key:
-    description: Digest-bound key recorded by the successful build job
-    value: ${{ steps.pack.outputs.key }}
+  record:
+    description: JSON provenance recorded in the successful build job
+    value: ${{ steps.pack.outputs.record }}
   hit:
     description: All files and the optional input digest matched
     value: ${{ steps.verify.outputs.hit == 'true' && (inputs.registry-ref == '' || steps.registry.outputs.hit == 'true') }}
 runs:
   using: composite
   steps:
+    - id: select
+      if: inputs.mode == 'restore'
+      uses: actions/github-script@v8
+      env:
+        PLAN: ${{ inputs.plan }}
+        UNIT: ${{ inputs.unit }}
+      with:
+        script: |
+          const plan = JSON.parse(process.env.PLAN)
+          const unit = process.env.UNIT
+          if (plan.attempt !== Number(process.env.GITHUB_RUN_ATTEMPT) || !Object.hasOwn(plan.sources, unit)) return
+          const { key, receipt, manifest } = plan.sources[unit]
+          core.setOutput('key', key)
+          core.setOutput('receipt', receipt)
+          core.setOutput('manifest', manifest)
     - id: restore
-      if: inputs.mode == 'restore' && fromJSON(inputs.plan).attempt == github.run_attempt && fromJSON(inputs.plan).sources[inputs.unit] != ''
+      if: steps.select.outputs.key != ''
       continue-on-error: true
       uses: actions/cache/restore@v4
       with:
-        key: ${{ fromJSON(inputs.plan).sources[inputs.unit] }}
+        key: ${{ steps.select.outputs.key }}
         path: .release-build-cache
     - id: verify
       if: inputs.mode == 'restore' && steps.restore.outputs.cache-hit == 'true'
       uses: actions/github-script@v8
       env:
-        SOURCE: ${{ fromJSON(inputs.plan).sources[inputs.unit] }}
+        RECEIPT: ${{ steps.select.outputs.receipt }}
         UNIT: ${{ inputs.unit }}
         DEPENDENCY: ${{ inputs.dependency }}
         ACTION_DIR: ${{ github.action_path }}
       with:
         script: |
           const { restoreFiles } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/files.mjs').href)
-          const { UNIT, SOURCE, DEPENDENCY, GITHUB_WORKSPACE } = process.env
-          const hit = await restoreFiles({ root: GITHUB_WORKSPACE, unit: UNIT, dependency: DEPENDENCY, digest: SOURCE.split('.')[4] })
+          const { UNIT, RECEIPT, DEPENDENCY, GITHUB_WORKSPACE } = process.env
+          const hit = await restoreFiles({ root: GITHUB_WORKSPACE, unit: UNIT, dependency: DEPENDENCY, digest: RECEIPT })
           core.setOutput('hit', hit)
+    - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
+      if: steps.verify.outputs.hit == 'true' && inputs.registry-ref != ''
+      with:
+        version: 1.3.6
     - id: registry
       if: steps.verify.outputs.hit == 'true' && inputs.registry-ref != ''
       shell: bash
       env:
         REGISTRY_REF: ${{ inputs.registry-ref }}
-        SOURCE: ${{ fromJSON(inputs.plan).sources[inputs.unit] }}
+        MANIFEST: ${{ steps.select.outputs.manifest }}
         GH_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
         config="$RUNNER_TEMP/verify-ghcr-cache.json"
         printf '%s' "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin --registry-config "$config"
-        expected="sha256:${SOURCE##*.}"
+        expected="sha256:$MANIFEST"
         if current=$(oras resolve --registry-config "$config" "$REGISTRY_REF") && [[ "$current" == "$expected" ]]; then
           echo "hit=true" >> "$GITHUB_OUTPUT"
         else
@@ -59,7 +78,7 @@ runs:
       if: inputs.mode == 'save'
       uses: actions/github-script@v8
       env:
-        PREFIX: ${{ fromJSON(inputs.plan).key }}
+        PLAN: ${{ inputs.plan }}
         CHECK_ID: ${{ job.check_run_id }}
         MANIFEST: ${{ inputs.manifest }}
         UNIT: ${{ inputs.unit }}
@@ -70,7 +89,11 @@ runs:
           const { saveFiles } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/files.mjs').href)
           const { UNIT, DEPENDENCY, GITHUB_WORKSPACE } = process.env
           const receipt = await saveFiles({ root: GITHUB_WORKSPACE, unit: UNIT, dependency: DEPENDENCY })
-          core.setOutput('key', [process.env.PREFIX, UNIT, process.env.GITHUB_RUN_ATTEMPT, process.env.CHECK_ID, receipt, process.env.MANIFEST].join('.'))
+          const { cacheKey } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/record.mjs').href)
+          const record = JSON.stringify({ scope: JSON.parse(process.env.PLAN).key, unit: UNIT, attempt: Number(process.env.GITHUB_RUN_ATTEMPT),
+            check: process.env.CHECK_ID, receipt, manifest: process.env.MANIFEST })
+          core.setOutput('record', record)
+          core.setOutput('key', cacheKey(record))
     - if: inputs.mode == 'save'
       uses: actions/cache/save@v4
       with:

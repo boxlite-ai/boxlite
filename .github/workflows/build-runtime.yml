@@ -106,22 +106,34 @@ jobs:
           bash scripts/build/package-runtime.sh "$BOXLITE_CI_TARGET"
           command -v sccache &>/dev/null && sccache --show-stats || true
 
+      - name: Stage archive for runtime upload
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          archives=(boxlite-runtime-v*-"$TARGET".tar.gz)
+          [[ ${#archives[@]} == 1 ]]
+          mkdir runtime-upload
+          ln "${archives[0]}" runtime-upload/
+
       - name: Upload runtime artifact
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
           if-no-files-found: error
           name: runtime-${{ matrix.target }}
-          path: boxlite-runtime-v*-${{ matrix.target }}.tar.gz
+          path: runtime-upload/
           retention-days: 7
 
       - name: Package CLI binary
         if: steps.cache.outputs.hit != 'true'
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
           CLI_BIN="target/release/boxlite"
           [ -f "$CLI_BIN" ] || { echo "ERROR: CLI binary not found at $CLI_BIN"; exit 1; }
-          tar czf "boxlite-cli-v${VERSION}-${{ matrix.rust_target }}.tar.gz" -C target/release boxlite
+          tar czf "boxlite-cli-v${VERSION}-$RUST_TARGET.tar.gz" -C target/release boxlite
 
       - name: Record CLI build origin
         if: steps.cache.outputs.hit != 'true' && (inputs.tag && (inputs.build_plan || matrix.target == 'linux-x64-gnu'))
@@ -129,15 +141,25 @@ jobs:
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{sha:$sha,run:$run,attempt:$attempt}' > producer.json
 
+      - name: Stage archive for CLI upload
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          REQUIRE_ORIGIN: ${{ inputs.tag != '' && (inputs.build_plan != '' || matrix.target == 'linux-x64-gnu') }}
+        run: |
+          set -euo pipefail
+          archives=(boxlite-cli-v*-"$RUST_TARGET".tar.gz)
+          [[ ${#archives[@]} == 1 ]]
+          mkdir cli-upload
+          ln "${archives[0]}" cli-upload/
+          if [[ "$REQUIRE_ORIGIN" == true ]]; then ln producer.json cli-upload/; fi
+
       - name: Upload CLI artifact
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
           if-no-files-found: error
           name: cli-${{ matrix.target }}
-          path: |
-            boxlite-cli-v*-${{ matrix.rust_target }}.tar.gz
-            producer.json
+          path: cli-upload/
           retention-days: 7
 
       - name: Save release build cache
@@ -149,8 +171,8 @@ jobs:
           unit: runtime-${{ matrix.target }}
           plan: ${{ inputs.build_plan }}
 
-      - name: Build cache receipt ${{ steps.saved.outputs.key }}
-        if: steps.saved.outputs.key != ''
+      - name: Build cache receipt ${{ steps.saved.outputs.record }}
+        if: steps.saved.outputs.record != ''
         run: echo 'Recorded build output digests for whole-run retries.'
 
   package:
