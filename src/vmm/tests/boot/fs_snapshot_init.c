@@ -10,7 +10,10 @@
  *    checks held against the host content and reads the directory once.
  *    Prints SNAP_PHASE1_OK.
  * 2. Loops tick = 1..=30 (100 ms each): writes the tick to journal offset
- *    4096, fsyncs, reads it back, re-reads held and prints SNAP_TICK <tick>.
+ *    4096, fsyncs, reads it back, re-reads held, tries to read
+ *    /mnt/mount-1/note and prints SNAP_TICK <tick> hot=<0|1>. The host
+ *    registers mount-1 after the first tick; hot stays 0 until the note reads
+ *    back, and any later failure ends the loop.
  * 3. Rewinds the directory handle and enumerates it once more, prints
  *    SNAP_DONE, drains ttyS0 and restarts the machine.
  * Any failed step prints SNAP_FAIL <step> and exits. */
@@ -92,6 +95,11 @@ static const u8 HELD[64] = {
     'h', 'o', 's', 't', '-', 'h', 'e', 'l', 'd', '\n',
 };
 
+/* "note\n": the content the host writes below mount-1. */
+static const u8 NOTE[5] = {
+    'n', 'o', 't', 'e', '\n',
+};
+
 static void put_le64(u8 *dst, word val) {
     for (int b = 0; b < 8; b++) {
         dst[b] = (u8)((val >> (b * 8)) & 0xff);
@@ -126,6 +134,7 @@ __attribute__((used, noreturn)) void run(void) {
     u8 held[64];
     u8 tick[8];
     u8 back[8];
+    word hot_seen = 0;
 
     call(83, (long)"/mnt", 0755, 0, 0, 0, 0);
     if (call(165, (long)"snapfs", (long)"/mnt", (long)"virtiofs", 0, 0, 0) < 0)
@@ -185,8 +194,29 @@ __attribute__((used, noreturn)) void run(void) {
         if (!same(held, HELD, sizeof(held)))
             finish("SNAP_FAIL held_again\n", 21);
 
+        /* mount-1 appears while the VM runs. Until its note reads back the
+         * tick reports hot=0; after that, any failure is fatal. */
+        word hot = 0;
+        long note_fd = call(2, (long)"/mnt/mount-1/note", O_RDONLY, 0, 0, 0, 0);
+        if (note_fd >= 0) {
+            u8 note[sizeof(NOTE)];
+            int ok = pread_all(note_fd, note, sizeof(note), 0) == 0 &&
+                     same(note, NOTE, sizeof(note));
+            call(3, note_fd, 0, 0, 0, 0, 0);
+            if (ok) {
+                hot = 1;
+                hot_seen = 1;
+            } else if (hot_seen) {
+                finish("SNAP_FAIL note_content\n", 23);
+            }
+        } else if (hot_seen) {
+            finish("SNAP_FAIL open_note\n", 20);
+        }
+
         print("SNAP_TICK ", 10);
         print_uint(tick_no);
+        print(" hot=", 5);
+        print_uint(hot);
         print("\n", 1);
     }
 
