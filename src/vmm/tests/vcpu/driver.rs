@@ -1,0 +1,211 @@
+// Copyright 2026 BoxLite Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::Mutex;
+
+use boxlite_hypervisor::X86BootRegisters;
+
+use crate::{
+    VmControl,
+    chipset::ChipsetBuilder,
+    control::ControlRegistry,
+    events::EventLoop,
+    lifecycle::Lifecycle,
+    mock_vm::{Call, CpuOperation, CpuPause, MockVm},
+    vcpu::StartGate,
+};
+
+use super::*;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+struct TestVm<'scope, 'env: 'scope> {
+    driver: VcpuRun<'scope, 'env, MockVm>,
+    scope: &'scope Scope<'scope, 'env>,
+    events: EventLoop,
+    control: VmControl,
+}
+
+impl TestVm<'_, '_> {
+    fn drive(&mut self) {
+        self.driver.drive(self.scope);
+    }
+
+    fn drive_until(&mut self, message: &str, mut ready: impl FnMut(&Self) -> bool) {
+        let start = Instant::now();
+        while !ready(self) {
+            assert!(start.elapsed() < WAIT, "{message}");
+            assert!(
+                self.events
+                    .wait(Some(self.driver.interval()))
+                    .unwrap()
+                    .is_none()
+            );
+            self.drive();
+        }
+    }
+
+    fn expire_transfer(&mut self) {
+        self.driver.transfer.as_mut().unwrap().started -= WORKER_DEADLINE;
+        self.drive();
+    }
+
+    fn assert_resize_and_pause_closed(&self) {
+        assert!(matches!(
+            self.control.enqueue_vcpu_resize(2),
+            Err(Error::Control {
+                reason: ControlReason::InvalidState,
+                ..
+            })
+        ));
+        assert!(matches!(
+            self.control.request_pause(),
+            Err(Error::Control {
+                reason: ControlReason::InvalidState,
+                ..
+            })
+        ));
+    }
+}
+
+fn with_test_vm(host_vm: MockVm, boot_count: u8, run: impl FnOnce(&mut TestVm<'_, '_>)) {
+    let host_vm = Arc::new(host_vm);
+    let entries = host_vm.entries();
+    let events = EventLoop::new().unwrap();
+    let sender = events.sender();
+    let lifecycle = Arc::new(Lifecycle::new(sender.clone(), true));
+    let mut registry = ControlRegistry::default();
+    let requests = registry.register_cpu(4);
+    let control = registry.finish(Arc::clone(&lifecycle));
+    let chipset = ChipsetBuilder::new(host_vm.clone(), sender.clone())
+        .build()
+        .unwrap();
+    let workers = Workers {
+        host_vm: host_vm.as_ref(),
+        boot_count,
+        max_vcpus: 4,
+        boot_regs: &X86BootRegisters::default(),
+        chipset: &chipset,
+        sender: &sender,
+        lifecycle: &lifecycle,
+        gate: &StartGate::default(),
+    };
+    assert!(lifecycle.begin_run().unwrap());
+
+    thread::scope(|scope| {
+        let mut driver = VcpuRun::new(&workers, Some(requests));
+        driver.spawn_boot(scope).unwrap();
+        let mut vm = TestVm {
+            driver,
+            scope,
+            events,
+            control,
+        };
+        vm.drive_until("boot vCPU never entered the guest", |_| {
+            workers.gate.phase() == Startup::Checkpoint
+                && entries.lock().unwrap().contains(&u32::from(boot_count - 1))
+        });
+        run(&mut vm);
+    });
+}
+
+fn assert_deadline(reply: Receiver<Result<u8>>) {
+    assert!(matches!(
+        reply.try_recv(),
+        Ok(Err(Error::VcpuResizeUnsettled(reason))) if matches!(*reason,
+            Error::Control { reason: ControlReason::DeadlineTimeout, .. })
+    ));
+}
+
+#[test]
+fn timed_out_revoke_retries_kick_and_joins_without_advancing_resize() {
+    let kick_error = Arc::new(Mutex::new(None));
+    let host_vm = MockVm::new().with_kick_error(3, Arc::clone(&kick_error));
+
+    with_test_vm(host_vm, 4, |vm| {
+        let reply = vm.control.enqueue_vcpu_resize(2).unwrap();
+        vm.drive();
+        assert_eq!(
+            vm.driver.transfer.as_ref().map(|transfer| transfer.id),
+            Some(3)
+        );
+        *kick_error.lock().unwrap() = Some(ErrorKind::WouldBlock);
+        vm.drive();
+        vm.expire_transfer();
+        *kick_error.lock().unwrap() = None;
+        assert_deadline(reply);
+
+        vm.drive_until("timed-out revoke did not join CPU 3", |vm| {
+            matches!(vm.driver.slots[3], Slot::Detached(_))
+        });
+        assert_eq!(vm.driver.attached_mask(), 0b0111);
+        assert_eq!(vm.control.status(), VmStatus::Running);
+        vm.assert_resize_and_pause_closed();
+    });
+}
+
+#[test]
+fn timed_out_grant_joins_without_authorizing_the_worker() {
+    let (bind, entered, release) = CpuPause::new(2, CpuOperation::Bind);
+    let host_vm = MockVm::new().with_cpu_pause(bind);
+    let entries = host_vm.entries();
+    let calls = host_vm.log();
+
+    with_test_vm(host_vm, 1, move |vm| {
+        let reply = vm.control.enqueue_vcpu_resize(4).unwrap();
+        vm.drive_until("CPU 2 was never granted a transfer", |vm| {
+            vm.driver
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.id == 2)
+        });
+        entered.recv_timeout(WAIT).unwrap();
+        vm.expire_transfer();
+        release.send(()).unwrap();
+        assert_deadline(reply);
+
+        vm.drive_until("timed-out grant did not join CPU 2", |vm| {
+            matches!(vm.driver.slots[2], Slot::Detached(_))
+        });
+        assert_eq!(vm.driver.attached_mask(), 0b0011);
+        assert!(!entries.lock().unwrap().contains(&2));
+        assert!(!calls.lock().unwrap().contains(&Call::ResetVcpu { id: 3 }));
+        vm.assert_resize_and_pause_closed();
+    });
+}
+
+#[test]
+fn hard_revoke_kick_failure_keeps_the_worker_for_stop() {
+    let kick_error = Arc::new(Mutex::new(None));
+    let host_vm = MockVm::new().with_kick_error(3, Arc::clone(&kick_error));
+    let calls = host_vm.log();
+
+    with_test_vm(host_vm, 4, |vm| {
+        let reply = vm.control.enqueue_vcpu_resize(2).unwrap();
+        vm.drive();
+        *kick_error.lock().unwrap() = Some(ErrorKind::BrokenPipe);
+        vm.drive();
+        *kick_error.lock().unwrap() = None;
+        assert!(matches!(
+            reply.try_recv(),
+            Ok(Err(Error::VcpuResizeUnsettled(_)))
+        ));
+        vm.drive();
+        assert!(
+            matches!(
+                vm.driver.transfer.as_ref(),
+                Some(Transfer {
+                    id: 3,
+                    kind: TransferKind::Revoke {
+                        kick_pending: false
+                    },
+                    ..
+                })
+            ),
+            "hard revoke kick was left scheduled for retry"
+        );
+        vm.assert_resize_and_pause_closed();
+        vm.control.stop();
+    });
+    assert!(calls.lock().unwrap().contains(&Call::DropVcpu { id: 3 }));
+}

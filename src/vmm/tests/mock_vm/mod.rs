@@ -194,6 +194,8 @@ pub(crate) struct MockVm {
     fail_reset_read_once: Option<u32>,
     #[cfg(target_arch = "x86_64")]
     pause: Option<Arc<CpuPause>>,
+    #[cfg(target_arch = "x86_64")]
+    kick_error: Option<(u32, Arc<Mutex<Option<io::ErrorKind>>>)>,
     /// The id of each vCPU entry into the guest, in order.
     entries: Arc<Mutex<Vec<u32>>>,
 }
@@ -255,6 +257,16 @@ impl MockVm {
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn with_cpu_pause(mut self, pause: Arc<CpuPause>) -> Self {
         self.pause = Some(pause);
+        self
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn with_kick_error(
+        mut self,
+        id: u32,
+        error: Arc<Mutex<Option<io::ErrorKind>>>,
+    ) -> Self {
+        self.kick_error = Some((id, error));
         self
     }
 
@@ -383,7 +395,15 @@ impl Vm for MockVm {
             #[cfg(target_arch = "x86_64")]
             pause: self.pause.clone(),
             entries: Arc::clone(&self.entries),
-            kick: Arc::default(),
+            kick: Arc::new(Kick {
+                #[cfg(target_arch = "x86_64")]
+                error: self
+                    .kick_error
+                    .as_ref()
+                    .filter(|(target, _)| *target == id)
+                    .map(|(_, error)| Arc::clone(error)),
+                ..Kick::default()
+            }),
             data: [0; 4],
         })
     }
@@ -426,15 +446,30 @@ impl Drop for MockVcpu {
 pub(crate) struct Kick {
     pending: Mutex<bool>,
     changed: Condvar,
+    #[cfg(target_arch = "x86_64")]
+    error: Option<Arc<Mutex<Option<io::ErrorKind>>>>,
 }
 
 #[derive(Clone)]
-pub(crate) struct MockHandle(Arc<Kick>);
+pub(crate) struct MockHandle {
+    kick: Arc<Kick>,
+    #[cfg(target_arch = "x86_64")]
+    id: u32,
+}
 
 impl VcpuHandle for MockHandle {
     fn kick(&self) -> Result<()> {
-        *self.0.pending.lock().unwrap() = true;
-        self.0.changed.notify_all();
+        #[cfg(target_arch = "x86_64")]
+        if let Some(error) = &self.kick.error
+            && let Some(kind) = *error.lock().unwrap()
+        {
+            return Err(Error::KickVcpu {
+                id: self.id,
+                source: kind.into(),
+            });
+        }
+        *self.kick.pending.lock().unwrap() = true;
+        self.kick.changed.notify_all();
         Ok(())
     }
 }
@@ -485,7 +520,11 @@ impl Vcpu for MockVcpu {
     }
 
     fn handle(&self) -> MockHandle {
-        MockHandle(Arc::clone(&self.kick))
+        MockHandle {
+            kick: Arc::clone(&self.kick),
+            #[cfg(target_arch = "x86_64")]
+            id: self.id,
+        }
     }
 }
 

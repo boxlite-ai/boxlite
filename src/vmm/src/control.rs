@@ -143,6 +143,7 @@ impl VmControl {
     /// Grant before the guest onlines CPUs, and revoke after it offlines them.
     /// Startup and a reserved pause return a retryable busy error.
     /// An unsettled result closes CPU resize admission for this VM.
+    /// The driver continues cleaning up the outstanding worker transfer.
     #[cfg(target_arch = "x86_64")]
     pub fn set_online_vcpus(&self, count: u8) -> Result<u8> {
         self.enqueue_vcpu_resize(count)?

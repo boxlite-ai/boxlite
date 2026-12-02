@@ -130,6 +130,9 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
     pub(crate) fn interval(&self) -> Duration {
         if self.vcpus.gate.phase() != Startup::Checkpoint
             || self.active.is_some()
+            || self.transfer.as_ref().is_some_and(|transfer| {
+                matches!(transfer.kind, TransferKind::Revoke { kick_pending: true })
+            })
             || self.next_request.is_some()
             || self.pending_pause_kicks != 0
         {
@@ -222,6 +225,13 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
 
     fn drive_resize(&mut self, scope: &'scope Scope<'scope, 'env>) {
         if self.active.is_none() {
+            // The reply deadline ends the request. The VMM still owns the worker.
+            if self.transfer.is_some() {
+                if let Some(Err(error)) = self.poll_transfer() {
+                    tracing::warn!(%error, "vCPU transfer cleanup failed");
+                }
+                return;
+            }
             let Some(request) = self.next_request.take().or_else(|| self.receive_request()) else {
                 return;
             };
@@ -336,12 +346,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
     fn poll_transfer(&mut self) -> Option<Result<()>> {
         let transfer = self.transfer.as_mut()?;
         let id = transfer.id;
-        if !transfer.worker.thread.is_finished() && transfer.started.elapsed() >= WORKER_DEADLINE {
-            return Some(Err(unsettled(Error::Control {
-                operation: CPU_RESIZE,
-                reason: ControlReason::DeadlineTimeout,
-            })));
-        }
+        let resizing = self.active.is_some();
         if transfer.worker.thread.is_finished() {
             let transfer = self.transfer.take().expect("finished transfer");
             let slot = &mut self.slots[usize::from(id)];
@@ -360,21 +365,28 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
                 Err(error) => Err(error),
             };
             return Some(match transfer.kind {
-                TransferKind::Grant(_) => {
+                TransferKind::Grant(_) if resizing => {
                     result.and(Err(Error::VcpuNotRunning { vcpu: id.into() }))
                 }
-                TransferKind::Revoke { .. } => result.map_err(unsettled),
+                TransferKind::Revoke { .. } if resizing => result.map_err(unsettled),
+                _ => result,
             });
+        }
+        if resizing && transfer.started.elapsed() >= WORKER_DEADLINE {
+            return Some(Err(unsettled(Error::Control {
+                operation: CPU_RESIZE,
+                reason: ControlReason::DeadlineTimeout,
+            })));
         }
 
         match &mut transfer.kind {
-            TransferKind::Grant(authorize) => {
+            TransferKind::Grant(authorize) if resizing => {
+                let permit = authorize.as_ref()?;
                 transfer.worker.register_kick();
                 transfer.worker.kick.as_ref()?;
                 if !self.vcpus.sender.try_commit_control() {
                     return None;
                 }
-                let permit = authorize.take().expect("one grant authorization");
                 if permit.try_send(()).is_err() {
                     return Some(Err(unsettled(Error::VcpuNotRunning { vcpu: id.into() })));
                 }
@@ -382,13 +394,17 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
                 self.slots[usize::from(id)] = Slot::Attached(transfer.worker);
                 Some(Ok(()))
             }
+            TransferKind::Grant(_) => None,
             TransferKind::Revoke { kick_pending } => {
                 if *kick_pending {
                     let kick = transfer.worker.kick.as_ref().expect("attached worker kick");
                     match kick.kick() {
                         Ok(()) => *kick_pending = false,
                         Err(error) if retryable_kick(&error) => {}
-                        Err(error) => return Some(Err(unsettled(error.into()))),
+                        Err(error) => {
+                            *kick_pending = false;
+                            return Some(Err(unsettled(error.into())));
+                        }
                     }
                 }
                 None
@@ -531,3 +547,7 @@ fn retryable_kick(error: &boxlite_hypervisor::Error) -> bool {
 fn unsettled(error: Error) -> Error {
     Error::VcpuResizeUnsettled(Box::new(error))
 }
+
+#[cfg(test)]
+#[path = "../../tests/vcpu/driver.rs"]
+mod tests;

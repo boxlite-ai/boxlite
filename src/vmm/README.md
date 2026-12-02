@@ -818,9 +818,20 @@ non-halted vCPU produces a warning and can still be retired successfully.
 Guest confirmation remains the caller's source of online CPU state.
 
 Stop resolves queued and active resize calls before joining workers. A
-completed rollback preserves the previous grants. An unsettled transition
-closes resize admission and, if worker ownership is uncertain, prevents a
-pause from reporting completion.
+completed rollback preserves the previous grants.
+
+An unsettled transition closes resize admission and, if worker ownership is
+uncertain, prevents a pause from reporting completion. While the VM runs, the
+driver retries any pending transient revoke kick and collects the outstanding
+worker. Cleanup does not advance the failed resize to another vCPU.
+
+```text
+VMM     → CPU 3: kick returns a retryable error while shrinking 4 to 2
+VMM     → Caller: worker deadline expires, reply VcpuResizeUnsettled
+VMM     → CPU 3: retry the pending kick
+CPU 3   → VMM: exit with the detached vCPU
+VMM: join CPU 3 and recover its descriptor; CPU 2 remains attached
+```
 
 A guest write that outlives its RPC deadline keeps the resize permit, so a
 concurrent call returns `UNAVAILABLE`. Retry the same guest target and
