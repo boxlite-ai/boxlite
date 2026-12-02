@@ -17,6 +17,7 @@ import {
 } from 'typeorm'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxClass } from '../enums/box-class.enum'
 import { BoxSecret, BoxVolume } from '../dto/box.dto'
 import { nanoid } from 'nanoid'
@@ -239,6 +240,15 @@ export class Box {
 
   @Column({ default: false, type: 'boolean' })
   pending: boolean | undefined = false
+
+  @Column({ type: 'text', enum: BoxCreationAdmission, default: BoxCreationAdmission.ADMITTED })
+  creationAdmission: BoxCreationAdmission = BoxCreationAdmission.ADMITTED
+
+  @Column({ type: 'text', nullable: true })
+  creationAdmissionReason?: string | null
+
+  @Column({ type: 'timestamptz', default: () => 'now()' })
+  creationAdmissionUpdatedAt: Date = new Date()
 
   @Column({ type: 'character varying' })
   authToken = nanoid(32).toLowerCase()

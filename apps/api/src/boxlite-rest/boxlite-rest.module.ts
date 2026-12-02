@@ -43,6 +43,7 @@ import { RequestReplayModule } from './request-replay.module'
 import { AuditModule } from '../audit/audit.module'
 import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
 import { BoxReadinessInterceptor } from '../box/interceptors/box-readiness.interceptor'
+import { SpeculativeCreateAdmissionService } from './speculative-create-admission.service'
 
 @Module({
   imports: [
@@ -80,6 +81,7 @@ import { BoxReadinessInterceptor } from '../box/interceptors/box-readiness.inter
     BoxReadinessInterceptor,
     BoxliteWsProxyService,
     CommerceBoxLimitService,
+    SpeculativeCreateAdmissionService,
     CiConnectService,
     CiSettingsService,
     CiNativeState,

@@ -61,11 +61,14 @@ export class NotificationService {
     this.notificationEmitter.emitBoxDesiredStateUpdated(dto, event.oldDesiredState, event.newDesiredState)
   }
 
-  private publishBoxTransition(event: BoxStateUpdatedEvent | BoxDesiredStateUpdatedEvent): void {
+  @WithInstrumentation('box.state_notification_publish')
+  private async publishBoxTransition(event: BoxStateUpdatedEvent | BoxDesiredStateUpdatedEvent): Promise<void> {
     // Readiness waiters need the state as soon as it is observed, before dashboard metadata is loaded.
-    void this.redis.publish(BOX_EVENT_CHANNEL, JSON.stringify(event)).catch((error) => {
+    try {
+      await this.redis.publish(BOX_EVENT_CHANNEL, JSON.stringify(event))
+    } catch (error) {
       this.logger.error('Failed to publish box state for readiness waiters', error)
-    })
+    }
   }
 
   @OnEvent(VolumeEvents.CREATED)
