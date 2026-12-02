@@ -10,7 +10,6 @@ use crate::{CBoxliteError, CBoxliteOptions};
 
 pub struct OptionsHandle {
     pub options: BoxOptions,
-    pub(crate) secrets: Vec<boxlite::CreateSecret>,
     pub name: Option<String>,
     pub(crate) checkpoint_override: bool,
     pub(crate) checkpoint_selected: bool,
@@ -79,7 +78,6 @@ mod required_headers_tests {
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
-            secrets: Vec::new(),
         };
         let name = CString::new("x").unwrap();
         let value = CString::new("private-token").unwrap();
@@ -95,8 +93,7 @@ mod required_headers_tests {
             );
         }
         let executor = tokio::runtime::Runtime::new().unwrap();
-        let result =
-            executor.block_on(runtime.create_with_secrets(handle.options, None, handle.secrets));
+        let result = executor.block_on(runtime.create(handle.options, None));
         let message = result.err().map(|error| error.to_string());
         drop(runtime);
         std::fs::remove_dir_all(home).unwrap();
@@ -387,7 +384,9 @@ pub unsafe extern "C" fn boxlite_options_add_secret_reference(
         return BoxliteErrorCode::InvalidArgument;
     }
     opts.checkpoint_override = true;
-    opts.secrets.push(boxlite::CreateSecret::Named(name));
+    opts.options
+        .secrets
+        .push(boxlite::CreateSecret::Named(name));
     BoxliteErrorCode::Ok
 }
 
@@ -538,7 +537,6 @@ pub unsafe fn options_new(
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
-            secrets: Vec::new(),
         });
 
         *out_opts = Box::into_raw(handle);
@@ -813,6 +811,7 @@ pub unsafe fn options_add_secret_with_headers(
             Some(headers)
         };
         (*handle)
+            .options
             .secrets
             .push(boxlite::CreateSecret::Inline(Secret {
                 name,
@@ -922,7 +921,6 @@ mod headers_map_tests {
                 name: None,
                 checkpoint_override: false,
                 checkpoint_selected: false,
-                secrets: Vec::new(),
             };
             unsafe {
                 boxlite_options_add_secret_with_headers(
@@ -937,7 +935,7 @@ mod headers_map_tests {
                     1,
                 );
             }
-            let [boxlite::CreateSecret::Inline(secret)] = handle.secrets.as_slice() else {
+            let [boxlite::CreateSecret::Inline(secret)] = handle.options.secrets.as_slice() else {
                 panic!("expected one inline secret")
             };
             let wire = serde_json::to_value(secret).unwrap();

@@ -753,9 +753,7 @@ impl PyBoxOptions {
     }
 }
 
-pub(crate) type CreateOptions = (BoxOptions, Vec<boxlite::CreateSecret>);
-
-impl TryFrom<PyBoxOptions> for CreateOptions {
+impl TryFrom<PyBoxOptions> for BoxOptions {
     type Error = boxlite::BoxliteError;
 
     /// Validate optional input presence before applying the core defaults.
@@ -866,7 +864,7 @@ impl TryFrom<PyBoxOptions> for CreateOptions {
         }
 
         // Convert Python secrets to Rust secrets
-        let secrets = py_opts
+        opts.secrets = py_opts
             .secrets
             .into_iter()
             .map(|entry| match entry {
@@ -883,7 +881,7 @@ impl TryFrom<PyBoxOptions> for CreateOptions {
             })
             .collect();
 
-        Ok((opts, secrets))
+        Ok(opts)
     }
 }
 
@@ -1393,7 +1391,7 @@ mod tests {
             )
             .unwrap(),
         )];
-        let (_, entries) = CreateOptions::try_from(options).unwrap();
+        let entries = BoxOptions::try_from(options).unwrap().secrets;
         let boxlite::CreateSecret::Inline(secret) = &entries[0] else {
             panic!("inline expected")
         };
@@ -1418,9 +1416,8 @@ mod tests {
             capabilities: None,
         };
 
-        let opts = CreateOptions::try_from(py_box_options_with_advanced(advanced))
-            .expect("security-only options should convert")
-            .0;
+        let opts = BoxOptions::try_from(py_box_options_with_advanced(advanced))
+            .expect("security-only options should convert");
 
         assert!(
             opts.advanced.capabilities().is_none(),
@@ -1443,9 +1440,8 @@ mod tests {
             }),
         };
 
-        let opts = CreateOptions::try_from(py_box_options_with_advanced(advanced))
-            .expect("explicit capabilities should convert")
-            .0;
+        let opts = BoxOptions::try_from(py_box_options_with_advanced(advanced))
+            .expect("explicit capabilities should convert");
 
         let capabilities = opts
             .advanced
@@ -1462,9 +1458,7 @@ mod tests {
             health_check: None,
             capabilities: None,
         };
-        let opts = CreateOptions::try_from(py_box_options_with_advanced(advanced))
-            .unwrap()
-            .0;
+        let opts = BoxOptions::try_from(py_box_options_with_advanced(advanced)).unwrap();
         assert!(opts.advanced.privileged);
         assert!(opts.advanced.capabilities().is_none());
         assert_eq!(opts.advanced.security, SecurityOptions::default());
@@ -1587,9 +1581,8 @@ mod tests {
     /// terminal — the same class of silent drop this whole change closes.
     #[test]
     fn explicit_tty_reaches_core_box_options() {
-        let opts = CreateOptions::try_from(py_box_options_with_tty(Some(true)))
-            .expect("tty=True should convert")
-            .0;
+        let opts = BoxOptions::try_from(py_box_options_with_tty(Some(true)))
+            .expect("tty=True should convert");
 
         assert!(opts.tty, "expected tty to reach core BoxOptions");
     }
@@ -1598,9 +1591,8 @@ mod tests {
     /// than writing `false` over whatever the core decides.
     #[test]
     fn unset_tty_preserves_the_core_default() {
-        let opts = CreateOptions::try_from(py_box_options_with_tty(None))
-            .expect("tty=None should convert")
-            .0;
+        let opts =
+            BoxOptions::try_from(py_box_options_with_tty(None)).expect("tty=None should convert");
 
         assert_eq!(
             opts.tty,
@@ -1613,13 +1605,13 @@ mod tests {
         for cores in [0.125, 0.126, 1.5, 2.0] {
             let mut options = py_box_options_with_tty(None);
             options.cpus = Some(cores);
-            let core = CreateOptions::try_from(options).unwrap().0;
+            let core = BoxOptions::try_from(options).unwrap();
             assert_eq!(core.cpus, Some(cores));
         }
         for cores in [0.0, -0.5, 0.124, 0.1255, f64::NAN, f64::INFINITY] {
             let mut options = py_box_options_with_tty(None);
             options.cpus = Some(cores);
-            assert!(CreateOptions::try_from(options).is_err(), "{cores}");
+            assert!(BoxOptions::try_from(options).is_err(), "{cores}");
         }
     }
 }

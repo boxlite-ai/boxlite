@@ -126,7 +126,7 @@ fn test_secret_debug_never_leaks_value() {
 
     // Test BoxOptions with secrets - Debug should not leak
     let opts = BoxOptions {
-        secrets: vec![secret],
+        secrets: vec![secret.into()],
         ..Default::default()
     };
     let opts_debug = format!("{:?}", opts);

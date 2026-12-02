@@ -39,7 +39,7 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
             let network = match &ctx.config.options.network {
                 NetworkSpec::Enabled { allow_net } => Some((
                     allow_net.clone(),
-                    ctx.config.options.secrets.clone(),
+                    ctx.config.options.inline_secrets().cloned().collect(),
                     ctx.config.options.advanced.network_rate_limit,
                 )),
                 NetworkSpec::Disabled => None,

@@ -793,7 +793,7 @@ fn secret_reference_setter_rejects_missing_names_and_preserves_order() {
                 BoxliteErrorCode::InvalidArgument
             );
         }
-        assert!(opts.secrets.is_empty());
+        assert!(opts.options.secrets.is_empty());
         assert!(!opts.checkpoint_override);
 
         assert_eq!(
@@ -817,7 +817,7 @@ fn secret_reference_setter_rejects_missing_names_and_preserves_order() {
             BoxliteErrorCode::Ok
         );
         assert!(
-            matches!(opts.secrets.as_slice(), [Named(first), Inline(private), Named(last)]
+            matches!(opts.options.secrets.as_slice(), [Named(first), Inline(private), Named(last)]
             if first == "first" && private.name == "private" && last == "last")
         );
     }

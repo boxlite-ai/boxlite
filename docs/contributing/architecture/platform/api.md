@@ -653,8 +653,10 @@ sequenceDiagram
 Python and Node callers can put `{"secret": "openai"}` next to inline secrets in
 the existing `secrets` array. Go callers can combine `WithSecretReference("openai")`
 and `WithSecret(...)`. The C options builder provides `boxlite_options_add_secret_reference`.
-Rust callers can use `create_with_secrets(options, name, entries)` with
-`CreateSecret::Named("openai".into())` and `CreateSecret::Inline(secret)`.
+
+Rust callers pass the same list in `BoxOptions.secrets` to `create` or
+`get_or_create`. For example, `vec![secret.into(), CreateSecret::Named("openai".into())]`
+combines an inline `Secret` with the saved organization secret named `openai`.
 Named references require a hosted runtime.
 
 An inline transfer reserves the Box ID in the API database before writing the

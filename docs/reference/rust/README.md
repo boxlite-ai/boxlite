@@ -1067,8 +1067,8 @@ pub struct BoxOptions {
     /// Inbound reachability of exposed services
     pub inbound_network: NetworkSpec,
 
-    /// Secrets injected into a request header on outbound HTTPS requests
-    pub secrets: Vec<Secret>,
+    /// Inline secrets or hosted organization secrets, in request order
+    pub secrets: Vec<CreateSecret>,
 
     /// Port mappings
     pub ports: Vec<PortSpec>,
@@ -1087,6 +1087,18 @@ pub struct BoxOptions {
     /// Advanced options for expert users (capabilities, security, mount isolation).
     pub advanced: AdvancedBoxOptions,
 }
+```
+
+`create` and `get_or_create` both read `BoxOptions.secrets`. Convert each
+inline `Secret` with `.into()`. On a hosted runtime, the same list can include
+an organization secret by name:
+
+```rust
+let options = boxlite::BoxOptions {
+    secrets: vec![inline_secret.into(), boxlite::CreateSecret::Named("openai".into())],
+    ..Default::default()
+};
+let worker = runtime.create(options, Some("worker".into())).await?;
 ```
 
 #### Example

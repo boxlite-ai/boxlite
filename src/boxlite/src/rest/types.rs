@@ -195,7 +195,12 @@ impl CreateBoxRequest {
                 options
                     .secrets
                     .iter()
-                    .map(|s| SecretEntry::Inline(CreateBoxSecret::from(s)))
+                    .map(|entry| match entry {
+                        crate::CreateSecret::Inline(secret) => SecretEntry::Inline(secret.into()),
+                        crate::CreateSecret::Named(name) => SecretEntry::Named {
+                            secret: name.clone(),
+                        },
+                    })
                     .collect(),
             )
         };
@@ -1174,16 +1179,19 @@ mod tests {
             inbound_network: NetworkSpec::Enabled {
                 allow_net: Vec::new(),
             },
-            secrets: vec![Secret {
-                name: "openai".into(),
-                value: "sk-test".into(),
-                hosts: vec!["api.openai.com".into()],
-                placeholder: "<BOXLITE_SECRET:openai>".into(),
-                headers: Some(std::collections::BTreeMap::from([(
-                    "Authorization".into(),
-                    "Bearer {value}".into(),
-                )])),
-            }],
+            secrets: vec![
+                Secret {
+                    name: "openai".into(),
+                    value: "sk-test".into(),
+                    hosts: vec!["api.openai.com".into()],
+                    placeholder: "<BOXLITE_SECRET:openai>".into(),
+                    headers: Some(std::collections::BTreeMap::from([(
+                        "Authorization".into(),
+                        "Bearer {value}".into(),
+                    )])),
+                }
+                .into(),
+            ],
             volumes: vec![VolumeSpec::managed_volume("volume-123", "/data")],
             auto_stop: Some(1800),
             auto_delete: Some(604800),

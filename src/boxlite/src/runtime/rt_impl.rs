@@ -2802,7 +2802,7 @@ mod tests {
             .expect("create a box without secrets");
 
         let options = BoxOptions {
-            secrets: vec![secret_without_hosts()],
+            secrets: vec![secret_without_hosts().into()],
             ..Default::default()
         };
         let (_, created) = RuntimeBackend::get_or_create(&local, options, Some("replayed".into()))
@@ -2816,7 +2816,7 @@ mod tests {
         let (runtime, _dir) = create_test_runtime();
         let local = LocalRuntime(Arc::clone(&runtime));
         let options = BoxOptions {
-            secrets: vec![secret_without_hosts()],
+            secrets: vec![secret_without_hosts().into()],
             ..Default::default()
         };
         let error = RuntimeBackend::get_or_create(&local, options, Some("new-box".into()))
