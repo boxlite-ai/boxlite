@@ -165,6 +165,8 @@ during upgrades, and reduces macOS per-inode code-signature validation overhead.
 | Memory | RLIMIT_AS | Prevent OOM |
 | CPU time | RLIMIT_CPU | Prevent CPU monopolization |
 
+At startup, the jailer sets both `RLIMIT_NOFILE` limits to `ResourceLimits.max_open_files` (default `65536` for virtio-fs inode FDs), clamped to the host process's inherited `rlim_max` when finite so constrained hosts and macOS do not fail with `EPERM`. Inside the guest, container `init` and `exec` processes (both TTY and non-TTY) set `RLIMIT_NOFILE` to `1048576` / `1048576`.
+
 At startup, the jailer sets both `RLIMIT_FSIZE` limits to the configured
 `ResourceLimits.max_file_size` in bytes. If the setting is absent, the shim
 inherits both limits from the host launcher.

@@ -28,6 +28,21 @@ test('release deployment is a native dependency in the publisher run', () => {
   assert.equal(rollout.jobs.report, undefined, 'successful acceptance must not allocate a report runner')
 })
 
+test('each component can reach the draft before dev acceptance; the manifest waits for all uploads', () => {
+  const components = { runtime: 'build-runtime', wheels: 'build-wheels', node: 'build-node', c: 'build-c', runner: 'build-runner-binary' }
+  for (const [component, producer] of Object.entries(components)) {
+    const id = 'draft-' + component
+    const job = release.jobs[id]
+    assert.ok(job, 'Missing early draft upload for ' + component)
+    assert.deepEqual(job.needs, ['resolve', producer])
+    assert.ok(release.jobs.distribution.needs.includes(id))
+    assert.ok(!release.jobs.dev.needs.includes(id))
+  }
+  assert.ok(release.jobs.distribution.steps.some(step => step.run?.includes('release-candidate.mjs draft-manifest')))
+  assert.ok(release.jobs.attach.needs.includes('dev'))
+  assert.ok(release.jobs.finalize.needs.includes('attach'))
+})
+
 test('release dev approval uses only the release webhook', () => {
   const inputs = { stage: 'dev', apply: true, release_sha: 'a'.repeat(40) }
   const notices = rollout.jobs.resolve.steps.filter((s) => s.run?.endsWith('release-pipeline.mjs approval'))
@@ -40,9 +55,29 @@ test('release dev approval uses only the release webhook', () => {
 
 const expression = (value) => value.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
 
+test('deploy-infra selectable-source builds receive read-only Actions cache access', () => {
+  const manual = readWorkflow('deploy-infra')
+  for (const id of ['build-c', 'build-runner']) {
+    const job = manual.jobs[id]
+    assert.equal(job['cache-mode'] ?? manual['cache-mode'] ?? 'write', 'read', 'deploy-infra / ' + id)
+  }
+})
+
+test('mbuild selectable-source builds receive read-only Actions cache access', () => {
+  const caller = release.jobs['standalone-build'] ?? release.jobs['build-c']
+  assert.equal(caller['cache-mode'] ?? release['cache-mode'] ?? 'write', 'read', 'standalone source')
+  assert.equal(release.jobs.resolve.outputs.sha, '${{ steps.ref.outputs.sha }}', 'release uses the tag verified on main')
+  assert.equal(caller.with.ref, '${{ needs.resolve.outputs.source_sha }}')
+  assert.equal(release.jobs.resolve.outputs.source_sha, '${{ steps.source.outputs.sha }}')
+  for (const [id, job] of Object.entries(release.jobs)) {
+    if (job.with?.build_plan !== '${{ needs.resolve.outputs.build_plan }}') continue
+    assert.equal(job.with.ref, '${{ needs.resolve.outputs.sha }}', id)
+    assert.equal(job['cache-mode'] ?? release['cache-mode'] ?? 'write', 'write', id)
+  }
+})
+
 test('release caller routes the pinned C SDK build to its qualified runner', () => {
   const sha = 'a'.repeat(40)
-  const caller = release.jobs['build-c']
   const callee = readWorkflow('build-c').jobs.build
   const platforms = JSON.parse(readFileSync(new URL('../../../.github/ci-config.json', import.meta.url))).platforms
   function evaluate(value, context) {
@@ -58,13 +93,45 @@ test('release caller routes the pinned C SDK build to its qualified runner', () 
     ['publish-runner', false, '', 'ubuntu-latest'],
   ]) {
     const { mode } = selectRelease(command, buildOnly, '', source)
-    const context = { inputs: { command, 'build-only': buildOnly }, needs: { resolve: { outputs: { sha, mode } } } }
+    const standalone = mode === 'build'
+    const caller = standalone ? readWorkflow('release-source-build').jobs['build-c'] : release.jobs['build-c']
+    const context = standalone
+      ? { inputs: { ref: sha, linux_x64_only: command === 'publish-runner' } }
+      : { inputs: { command }, needs: { resolve: { outputs: { sha, mode } } } }
     const inputs = Object.fromEntries(Object.entries(caller.with).map(([key, value]) => [key, evaluate(value, context)]))
     assert.equal(inputs.ref, sha, 'runner selection must preserve the resolved source commit')
     for (const { os, target } of platforms) {
       const actual = evaluate(callee['runs-on'], { inputs, matrix: { os } })
       assert.equal(actual, target === 'linux-x64-gnu' ? linuxX64 : os, command + ' ' + mode + ' ' + target)
     }
+  }
+})
+
+test('only a full retry can restore, while fresh and selected jobs build and upload', () => {
+  const action = load(readFileSync(new URL('../../../.github/actions/release-build-cache/action.yml', import.meta.url)))
+  const guard = action.runs.steps.find(step => step.id === 'restore').if
+  const unit = 'wheels-macos-15'
+  const plan = JSON.stringify({ attempt: 2, sources: { [unit]: 'verified-key' } })
+  for (const [attempt, buildPlan, expected] of [[2, plan, true], [3, plan, false], [1, '{"attempt":1,"sources":{}}', false]]) {
+    const context = { github: { run_attempt: String(attempt) }, inputs: { mode: 'restore', plan: buildPlan, unit } }
+    const ast = new Parser(new Lexer(guard).lex().tokens, Object.keys(context), []).parse()
+    assert.equal(new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().value, expected)
+  }
+  const producers = [
+    ...[['runtime','build'],['node','build'],['c','build'],['wheels','build_wheels'],['runner-binary','build']].map(
+      ([file, id]) => readWorkflow('build-' + file).jobs[id]),
+    release.jobs.publish, release.jobs['publish-runner'],
+  ]
+  for (const producer of producers) {
+    const cache = producer.steps.find(step => step.id === 'cache')
+    const save = producer.steps.find(step => step.id === 'saved')
+    assert.equal(cache.with.unit, save.with.unit)
+    assert.equal(cache.with.dependency, save.with.dependency)
+    assert.match(cache.if, /build_plan != ''/)
+    assert.match(save.if, /steps.cache.outputs.hit != 'true'/)
+    for (const step of producer.steps.filter(step => step.uses?.startsWith('actions/upload-artifact@')))
+      assert.equal(step.if, undefined, 'publish current-attempt artifacts on either build or restore')
+    assert.ok(producer.steps.some(step => step.name?.startsWith('Build cache receipt ') && step.if))
   }
 })
 
@@ -187,7 +254,7 @@ test('prod may retry a previous attempt only with the exact dev acceptance recei
   )
   const sha = 'a'.repeat(40),
     digest = 'sha256:' + 'b'.repeat(64)
-  const accepted = { run: 44, attempt: 1, candidate: 77, digest, sha, tag: 'v1.2.3' }
+  const accepted = { status: 'passed', run: 44, attempt: 1, candidate: 77, digest, sha, tag: 'v1.2.3' }
   const env = {
     ...process.env,
     PATH: dir + ':' + process.env.PATH,
@@ -196,6 +263,8 @@ test('prod may retry a previous attempt only with the exact dev acceptance recei
     GITHUB_RUN_ATTEMPT: '2',
     GITHUB_RUN_ID: '44',
     GITHUB_REPOSITORY: 'boxlite-ai/boxlite',
+    E2E_WAIVED: 'false',
+    PINS: JSON.stringify({ images: { api: digest }, runner: { manifest: digest, archive: digest } }),
     ACCEPTED_ATTEMPT: '1',
     CANDIDATE: '77',
     DIGEST: digest,
@@ -216,6 +285,12 @@ test('prod may retry a previous attempt only with the exact dev acceptance recei
       writeFileSync(env.RECEIPT, JSON.stringify({ ...accepted, ...changed }))
       const result = spawnSync('bash', ['-c', guard.run], { env, encoding: 'utf8' })
       assert.equal(result.status === 0, expected === 0, 'receipt ' + JSON.stringify(changed) + ' ' + result.stderr)
+    }
+    const waived = { ...accepted, ...JSON.parse(env.PINS), status: 'waived', approval: { reviewer: 'operator', reason: 'known failure', evidence_id: '34' } }
+    for (const [changes, allowed] of [[{}, true], [{ status: 'passed' }, false], [{ approval: {} }, false], [{ images: {} }, false], [{ runner: {} }, false]]) {
+      writeFileSync(env.RECEIPT, JSON.stringify({ ...waived, ...changes }))
+      const result = spawnSync('bash', ['-c', guard.run], { env: { ...env, E2E_WAIVED: 'true' } })
+      assert.equal(result.status === 0, allowed, 'waived receipt ' + JSON.stringify(changes))
     }
   }
 })
@@ -343,7 +418,7 @@ test('build-only never enters deployment, checks, or reporting; failed E2E canno
   const summary = cloud.jobs.e2e.steps.at(-1)
   assert.equal(summary.id, 'acceptance')
   assert.equal(summary.if, 'always() && inputs.deployment_attempt')
-  assert.equal(summary.env.E2E_RESULT, '${{ job.status }}')
+  assert.equal(summary.env.E2E_RESULT, "${{ job.status == 'success' && steps.verdict.outputs.result || job.status }}")
   assert.match(release.jobs.report.if, /contains\(needs\.\*\.result, 'failure'\)/)
   assert.match(release.jobs.report.if, /contains\(needs\.\*\.result, 'cancelled'\)/)
   for (const job of ['dev','attach','finalize','pypi','npm','publish_crates']) assert.ok(release.jobs.report.needs.includes(job))
@@ -448,9 +523,9 @@ test('component repairs use the accepted candidate and package publishers stay i
   assert.ok(release.jobs.finalize.if.includes("inputs.command == 'publish'"))
 })
 
-test('GHCR pins unlock dev and dev acceptance independently unlocks prod and publication', () => {
+test('completed builds unlock dev and dev acceptance independently unlocks prod and publication', () => {
   const jobs = release.jobs
-  assert.deepEqual(jobs.dev.needs, ['resolve', 'publish', 'publish-runner'], 'dev must prepare as soon as GHCR producers finish')
+  assert.deepEqual(jobs.dev.needs, ['resolve', 'publish', 'publish-runner', 'build-runtime', 'build-c', 'build-wheels', 'build-node'], 'dev requires all client and registry producers')
   assert.equal(jobs.check, undefined)
   const prepare = rollout.jobs.resolve
   const validate = prepare.steps.findIndex((step) => step.run?.includes('release-candidate.mjs deployment'))
@@ -473,7 +548,7 @@ test('GHCR pins unlock dev and dev acceptance independently unlocks prod and pub
   }
   assert.equal(jobs.dev.with.release_images, '$' + '{{ needs.resolve.outputs.artifacts }}')
   assert.equal(prepare.steps[validate].env.IMAGES, '$' + '{{ inputs.release_images }}')
-  assert.deepEqual(jobs.prod.needs, ['resolve', 'dev'], 'prod waits for release finalization')
+  assert.deepEqual(jobs.prod.needs, ['resolve', 'dev', 'e2e-override'], 'prod can start as soon as dev passes or the failed candidate receives a waiver')
   assert.ok(jobs.attach.needs.includes('dev'))
   assert.ok(jobs.attach.needs.includes('distribution'))
   assert.ok(jobs.attach.needs.includes('build-go'))
@@ -588,16 +663,30 @@ test('single components select their producers and bypass rollout, including wit
       assert.equal(selection.group, group)
       const needs = Object.fromEntries(Object.keys(release.jobs).map(id => [id, { result: 'skipped', outputs: {} }]))
       needs.resolve = { result: 'success', outputs: { ...selection, builds: JSON.stringify(selection.builds) } }
-      const allows = id => {
-        const job = release.jobs[id]
+      const allows = (id, jobs = release.jobs, inputs = { command, 'build-only': buildOnly }, state = needs) => {
+        const job = jobs[id]
         const deps = [job.needs || []].flat()
         const condition = expression(job.if).replaceAll('needs.*.result', 'results').replace(/needs\.([\w]+-[\w-]+)/g, "needs['$1']")
-        const statuses = deps.map(dep => needs[dep].result)
+        const statuses = deps.map(dep => state[dep].result)
         if (!condition.includes('cancelled()') && statuses.some(result => result !== 'success')) return false
         const evaluate = new Function('needs','results','inputs','github','contains','fromJSON','cancelled','return ' + condition)
-        return Boolean(evaluate(needs, statuses, { command, 'build-only': buildOnly }, { ref: 'refs/heads/main' }, (a,b) => a.includes(b), JSON.parse, () => false))
+        return Boolean(evaluate(state, statuses, inputs, { ref: 'refs/heads/main' }, (a,b) => a.includes(b), JSON.parse, () => false))
       }
       const enabled = []
+      assert.equal(allows('standalone-build'), buildOnly)
+      if (buildOnly) {
+        const caller = release.jobs['standalone-build']
+        assert.equal(caller.with.builds, '${{ needs.resolve.outputs.builds }}')
+        const nested = readWorkflow(caller.uses.split('/').pop().replace('.yml', ''))
+        assert.deepEqual(Object.keys(nested.on), ['workflow_call'])
+        const inner = Object.fromEntries(Object.keys(nested.jobs).map(id => [id, { result: 'skipped' }]))
+        for (const [id, job] of Object.entries(nested.jobs)) {
+          assert.equal(job.uses, release.jobs[id].uses)
+          if (!allows(id, nested.jobs, needs.resolve.outputs, inner)) continue
+          enabled.push(id)
+          inner[id].result = 'success'
+        }
+      }
       for (const id of ['build-runtime','build-wheels','build-node','build-c','build-go','build-runner-binary','publish','publish-runner','distribution','accepted-candidate','dev','attach','npm','pypi','prod','finalize','tag-go-module','publish_crates']) {
         if (allows(id)) { enabled.push(id); needs[id].result = 'success' }
       }

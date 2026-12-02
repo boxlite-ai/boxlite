@@ -91,6 +91,7 @@ async function renderPanel(entry = '/dashboard/images/registries') {
 
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  Element.prototype.scrollIntoView = vi.fn()
   state.credentials = [CREDENTIAL]
   state.listError = null
   state.byId = new Map()
@@ -328,6 +329,44 @@ describe('connecting a registry', () => {
     expect(mocks.reset).toHaveBeenCalled()
   })
 
+  it('submits a custom registry typed into the hostname field', async () => {
+    await renderPanel()
+    open()
+
+    const registry = field('registry-host')
+    expect(registry).toBeInstanceOf(HTMLInputElement)
+    act(() => typeInto(registry, ' Registry.Example.com '))
+    expect(document.querySelector('label[for="registry-password"]')?.textContent).toBe('Password or access token')
+    await fillAndSubmit({ prefix: 'team/' })
+
+    expect(mocks.create).toHaveBeenCalledWith({
+      credential: {
+        registryHost: 'registry.example.com',
+        repositoryPrefix: 'team/',
+        username: 'acme-bot',
+        password: PASSWORD,
+      },
+      organizationId: 'org-1',
+    })
+  })
+
+  it('fills the editable hostname from the existing presets', async () => {
+    await renderPanel()
+    open()
+
+    const presets = document.querySelector('[aria-label="Registry presets"]')
+    expect(presets).not.toBeNull()
+    await act(async () => presets?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+    const gcr = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      (option) => option.textContent?.trim() === 'Google Container Registry (gcr.io)',
+    )
+    expect(gcr).toBeDefined()
+    await act(async () => gcr?.click())
+
+    expect(field('registry-host').value).toBe('gcr.io')
+    expect(document.body.textContent).toContain('oauth2accesstoken')
+  })
+
   // The API takes whole path segments ending in a slash; one left off is
   // completed rather than refused.
   it('completes a repository prefix typed without its trailing slash', async () => {
@@ -383,12 +422,19 @@ describe('connecting a registry', () => {
     await renderPanel('/dashboard/images/registries?connect=gcr.io')
 
     expect(field('registry-username')).not.toBeNull()
-    expect(document.body.textContent).toContain('Google Container Registry (gcr.io)')
+    expect(field('registry-host').value).toBe('gcr.io')
     expect(document.body.textContent).toContain('oauth2accesstoken')
   })
 
-  it('ignores a link naming a registry the API does not accept', async () => {
-    await renderPanel('/dashboard/images/registries?connect=evil.example.com')
+  it('opens a connect link for a custom registry with the hostname prefilled', async () => {
+    await renderPanel('/dashboard/images/registries?connect=registry.example.com')
+
+    expect(field('registry-host')?.value).toBe('registry.example.com')
+    expect(document.body.textContent).toContain('Bearer token endpoint on the same host')
+  })
+
+  it('ignores a connect link containing a URL instead of a hostname', async () => {
+    await renderPanel('/dashboard/images/registries?connect=https%3A%2F%2Fregistry.example.com')
 
     expect(document.getElementById('registry-username')).toBeNull()
   })

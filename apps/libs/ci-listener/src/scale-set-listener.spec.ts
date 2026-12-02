@@ -3,6 +3,7 @@ import { DataSource } from 'typeorm'
 import { PostgresStateDatabase, postgresStateTable } from './state/postgres'
 import { CredentialSource } from './credentials'
 import { GitHubAppSource, GitHubInstallation } from './github-app'
+import { GitHubRequestError } from './github'
 import { createHmac, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -21,6 +22,8 @@ import { ExecutionLease, ListenerState, StateCheck } from './state/store'
 import { ListenerInbox, verifyWebhook } from './webhook'
 import { ConfirmedWorkerAbsent, ConfirmedWorkerCreationRejected, WorkerExecutor, WorkerState } from './worker'
 
+type FixtureScaleSet = { id: number; name: string; labels: unknown[]; runnerGroupId: number }
+
 /** Public wire shapes. No external runner or installation is needed by this fixture. */
 class ActionsFixture {
   readonly repository = { id: 21, name: 'repo', owner: { id: 7, login: 'owner' }, private: true }
@@ -37,7 +40,7 @@ class ActionsFixture {
   readonly requests: string[] = []
   readonly acquired: number[][] = []
   discoverCustom = false
-  defaultSet?: { id: number; name: string; labels: unknown[]; runnerGroupId: number }
+  defaultSet?: FixtureScaleSet
   labels = ['boxlite']
   rejectAcquisition = new Set<number>()
   loseRetirementReply = false
@@ -48,7 +51,10 @@ class ActionsFixture {
   readonly throttledSets = new Map<number, number>()
   rejectNextPoll = false
   target = 0
-  definition?: { id: number; name: string; labels: unknown[]; runnerGroupId: number }
+  private readonly sets = new Map<number, FixtureScaleSet>()
+  get definition() {
+    return this.sets.get(9)
+  }
   installation?: GitHubInstallation
   private messages: (object | null)[] = []
   idle() {
@@ -143,15 +149,19 @@ class ActionsFixture {
       if (method === 'POST') {
         if (this.discoverCustom && data.labels.some((label: { name: string }) => label.name === 'boxlite'))
           return Response.json((this.defaultSet = { ...data, id: 8 }))
-        return Response.json((this.definition = { ...data, id: 9 }))
+        const set = { ...data, id: 9 + this.sets.size }
+        this.sets.set(set.id, set)
+        return Response.json(set)
       }
-      const sets = [this.definition, this.defaultSet].filter(
+      const sets = [...this.sets.values(), this.defaultSet].filter(
         (value) => value && value.name === addr.searchParams.get('name'),
       )
       return Response.json({ count: sets.length, value: sets })
     }
-    const setId = Number(path.match(/\/runnerscalesets\/(\d+)$/)?.[1])
-    if (method === 'GET' && this.throttledSets.has(setId)) {
+    const setRoute = path.match(/\/runnerscalesets\/(\d+)(\/.*)?$/)
+    const setId = Number(setRoute?.[1])
+    const suffix = setRoute?.[2]
+    if (method === 'GET' && !suffix && this.throttledSets.has(setId)) {
       this.throttledSets.set(setId, this.throttledSets.get(setId)! + 1)
       return new Response(null, { status: 429, headers: { 'retry-after': '60' } })
     }
@@ -174,12 +184,13 @@ class ActionsFixture {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true })
       })
     }
-    if (path.endsWith('/runnerscalesets/9') && method === 'GET')
+    const set = this.sets.get(setId)
+    if (set && !suffix && method === 'GET')
       return Response.json({
-        ...this.definition,
+        ...set,
         statistics: { totalAssignedJobs: this.target, totalAcquiredJobs: this.acquiredCount },
       })
-    if (path.endsWith('/9/sessions') && method === 'POST') {
+    if (set && suffix === '/sessions' && method === 'POST') {
       const sessionId = randomUUID()
       this.sessions.push(sessionId)
       return Response.json({
@@ -189,7 +200,7 @@ class ActionsFixture {
         statistics: { totalAssignedJobs: this.target, totalAcquiredJobs: this.initialAcquired },
       })
     }
-    if (method === 'DELETE' && path.includes('/9/sessions/')) return new Response(null, { status: 204 })
+    if (set && method === 'DELETE' && suffix?.startsWith('/sessions/')) return new Response(null, { status: 204 })
     if (path === '/messages' && method === 'GET') {
       if (this.rejectNextPoll) {
         this.rejectNextPoll = false
@@ -233,7 +244,7 @@ class ActionsFixture {
       return Response.json({ count: accepted.length, value: accepted })
     }
     if (path.endsWith('/generatejitconfig')) {
-      const runner = { id: 100 + this.runners.size, name: data.name, runnerScaleSetId: 9 }
+      const runner = { id: 100 + this.runners.size, name: data.name, runnerScaleSetId: setId }
       this.runners.set(data.name, runner)
       return Response.json({ runner, encodedJITConfig: Buffer.from(data.name).toString('base64') })
     }
@@ -365,7 +376,11 @@ for (const storage of ['sqlite', 'postgres'])
           await pg.query('CREATE SCHEMA ' + schema)
           await pg.query(postgresStateTable)
         }
-        const state = new ListenerState(db ?? new PostgresStateDatabase(pg!), 'test')
+        const pagedRestore =
+          scenario === 'gives every queued specification a turn beyond the session limit' ||
+          scenario === 'recovers an occupied label past a full page of sleeping registrations'
+        const database = db ?? new PostgresStateDatabase(pg!)
+        const state = new ListenerState(database, 'test', pagedRestore ? 1 : undefined)
         const journal = new ExecutionJournal(state)
         const fixture = new ActionsFixture()
         const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(fixture.fetch.bind(fixture))
@@ -412,13 +427,18 @@ for (const storage of ['sqlite', 'postgres'])
           fixture.labels = ['boxlite-1vcpu-1gbmem-10gbdisk']
           fixture.discoverCustom = true
         }
+        const checksBackoff = scenario.startsWith('backs off')
+        const checksJitRecovery = scenario === 'recovers an acknowledged JIT upload'
         const boxes = new Map<string, WorkerState>()
         const delivered = new Set<string>()
-        const recoverJit = jest.fn(async (name: string) =>
-          delivered.has(name) ? ('delivered' as const) : ('unknown' as const),
-        )
+        const confirmed = new Set<string>()
+        let canConfirmJit = !checksJitRecovery
         const workers: WorkerExecutor = {
-          recoverJit,
+          recoverJit: async (name) => {
+            if (!canConfirmJit || !delivered.has(name)) return 'unknown'
+            confirmed.add(name)
+            return 'delivered'
+          },
           create: jest.fn(async (launch) => {
             const box = { box_id: randomUUID(), status: 'running', recoverableJit: true }
             boxes.set(launch.name, box)
@@ -438,7 +458,7 @@ for (const storage of ['sqlite', 'postgres'])
           deliverJit: jest.fn(async (name, jit) => {
             expect(Buffer.from(jit, 'base64').toString()).toBe(name)
             delivered.add(name)
-            if (scenario === 'recovers an acknowledged JIT upload') throw Error('Lost Box upload reply')
+            if (checksJitRecovery) throw Error('Lost Box upload reply')
           }),
         }
         const errors: string[] = []
@@ -492,12 +512,20 @@ for (const storage of ['sqlite', 'postgres'])
                 return { limits: [{ maximum, domain: 'organization' }], checks: policyChecks }
               },
             },
-            timing: { tickMs: 5, leaseMs: 450 },
+            timing: { tickMs: 5 },
           })
           const initial = !started
           started = true
           const task = (async () => {
             if (initial && queued && !fixture.discoverCustom) await seedNotice(99999, 'boxlite')
+            if (!initial) {
+              // The previous listener has stopped. Allow the next owner to take over immediately.
+              await database.transaction('test', async (tx) => {
+                const lease = (await tx.get('@lease', true))!
+                const expired = { ...lease, version: randomUUID(), payload: { until: 0 } }
+                expect(await tx.put(expired, lease.version)).toBe(true)
+              })
+            }
             await listener.run(controller.signal)
           })()
           return async () => {
@@ -506,9 +534,9 @@ for (const storage of ['sqlite', 'postgres'])
           }
         }
         const until = async (predicate: () => boolean | Promise<boolean>) => {
-          const deadline = Date.now() + 4500
+          const deadline = performance.now() + 4500
           while (!(await predicate())) {
-            if (Date.now() > deadline)
+            if (performance.now() > deadline)
               throw new Error(
                 'Listener deadline: ' +
                   JSON.stringify({ errors: errors.slice(-4), requests: fixture.requests.slice(-8) }),
@@ -964,34 +992,34 @@ for (const storage of ['sqlite', 'postgres'])
             expect(fixture.requests).toEqual([])
             return
           }
-          if (
-            scenario === 'gives every queued specification a turn beyond the session limit' ||
-            scenario === 'recovers an occupied label past a full page of sleeping registrations'
-          ) {
-            const owner = (await state.acquire(randomUUID(), 600))!
-            const key = await journal.define(owner, scope)
+          if (pagedRestore) {
+            // Persist the previous deployment's registrations before the new listener scans for work.
+            const previous = new ListenerState(database, 'test')
+            const owner = (await previous.acquire(randomUUID(), 30_000))!
+            const key = await new ExecutionJournal(previous).define(owner, scope)
             const labels = Array.from({ length: 101 }, (_, index) => 'boxlite-1vcpu-1gbmem-' + (index + 1) + 'gbdisk')
             const recoveryLabel = [...labels].sort().at(-1)!
             const recovering = scenario === 'recovers an occupied label past a full page of sleeping registrations'
-            for (const label of labels) {
-              await state.commit(owner, [
-                {
-                  key: 'scale-set/' + key.slice(6) + '/' + label,
-                  expected: null,
-                  payload: {
-                    name: 'boxlite-' + randomUUID().replaceAll('-', ''),
-                    set: null,
-                    assigned: 0,
-                    held: recovering && label === recoveryLabel ? 1 : 0,
-                    pending: recovering && label === recoveryLabel ? [{ id: '123', phase: 'verify' }] : [],
-                    message: null,
-                    session: null,
-                  },
-                },
-              ])
-            }
+            const rows = labels.map((label) => ({
+              key: 'scale-set/' + key.slice(6) + '/' + label,
+              expected: null,
+              payload: {
+                name: 'boxlite-' + randomUUID().replaceAll('-', ''),
+                set: null,
+                assigned: 0,
+                held: recovering && label === recoveryLabel ? 1 : 0,
+                pending: recovering && label === recoveryLabel ? [{ id: '123', phase: 'verify' }] : [],
+                message: null,
+                session: null,
+              },
+            }))
+            await previous.commit(owner, rows.slice(0, 100))
+            await previous.commit(owner, rows.slice(100))
             if (recovering) {
-              expect(await ScaleSetController.recover(state, owner)).toEqual(new Map([[key, [recoveryLabel]]]))
+              expect(await ScaleSetController.recover(previous, owner)).toEqual(new Map([[key, [recoveryLabel]]]))
+            }
+            expect(await state.activate()).toBe(true)
+            if (recovering) {
               stop = start(false)
               await until(() => fixture.requests.includes('GET /messages'))
               expect(
@@ -1084,7 +1112,12 @@ for (const storage of ['sqlite', 'postgres'])
               fixture.publish(2, 1, [], [{ messageType: 'JobAssigned', runnerRequestId: 123 }])
               await until(() => jest.mocked(workers.create).mock.calls.length === 1)
               fixture.publish(3, undefined, [], [{ messageType: 'JobCompleted', runnerRequestId: 124 }])
-              await until(() => report.mock.calls.some((call) => call[1] === 'scale-set-session'))
+              await until(() =>
+                report.mock.calls.some(
+                  ([error, operation]) =>
+                    operation === 'scale-set-session' && error instanceof GitHubRequestError && error.status === 429,
+                ),
+              )
               expect(await journal.used(scope.organization)).toBe(1)
               reject()
               await until(() => delivered.size === 1)
@@ -1897,24 +1930,33 @@ for (const storage of ['sqlite', 'postgres'])
             for (const [launch] of (workers.create as jest.Mock).mock.calls)
               expect(launch).toMatchObject({ cpus: 1, memoryMiB: 1024, diskGiB: 10 })
           }
-          if (scenario.startsWith('backs off')) {
-            for (const box of boxes.values()) {
-              if (scenario === 'backs off failed Box startup') {
-                box.status = 'error'
-                box.exit_code = 1
-              } else box.status = 'stopped'
+          if (checksBackoff) {
+            const startedAt = Date.now()
+            const clock = jest.spyOn(Date, 'now').mockReturnValue(startedAt)
+            try {
+              for (const box of boxes.values()) {
+                if (scenario === 'backs off failed Box startup') {
+                  box.status = 'error'
+                  box.exit_code = 1
+                } else box.status = 'stopped'
+              }
+              await until(() => boxes.size === 0 || (workers.create as jest.Mock).mock.calls.length > 2)
+              expect(workers.create).toHaveBeenCalledTimes(2)
+              fixture.publish(2, 0, [126])
+              await until(() => fixture.acknowledged.includes(2))
+              expect(fixture.acquired).toEqual([[123, 124]])
+              clock.mockReturnValue(startedAt + 1999)
+              fixture.publish(3, 1)
+              await until(() => fixture.acknowledged.includes(3))
+              await fixture.completeIdlePoll(until)
+              expect(workers.create).toHaveBeenCalledTimes(2)
+              clock.mockReturnValue(startedAt + 2000)
+              fixture.idle()
+              await until(() => (workers.create as jest.Mock).mock.calls.length >= 3)
+              expect(workers.create).toHaveBeenCalledTimes(3)
+            } finally {
+              clock.mockRestore()
             }
-            await until(() => (workers.create as jest.Mock).mock.calls.length > 2 || boxes.size === 0)
-            await delay(300)
-            expect(workers.create).toHaveBeenCalledTimes(2)
-            fixture.publish(2, 0, [126])
-            await until(() => fixture.acknowledged.includes(2))
-            expect(fixture.acquired).toEqual([[123, 124]])
-            fixture.publish(3, 1)
-            await until(() => fixture.acknowledged.includes(3))
-            await delay(200)
-            expect(workers.create).toHaveBeenCalledTimes(2)
-            await until(() => (workers.create as jest.Mock).mock.calls.length === 3)
             return
           }
           if (scenario === 'checks an organization runner group') {
@@ -1923,15 +1965,16 @@ for (const storage of ['sqlite', 'postgres'])
             expect(fixture.requests).toContain('GET /orgs/owner/actions/runner-groups/5/repositories')
           }
           await stop()
+          if (checksJitRecovery) canConfirmJit = true
           stop = start()
           await until(() => fixture.sessions.length === 2)
           fixture.publish(1, 2)
           await until(() => fixture.acknowledged.filter((id) => id === 1).length === 2)
           expect(workers.create).toHaveBeenCalledTimes(2)
           expect(workers.deliverJit).toHaveBeenCalledTimes(2)
-          if (scenario === 'recovers an acknowledged JIT upload') {
-            await until(() => recoverJit.mock.calls.length >= 2)
-            expect(new Set(recoverJit.mock.calls.map(([name]) => name))).toEqual(delivered)
+          if (checksJitRecovery) {
+            await until(() => confirmed.size === 2)
+            expect(confirmed).toEqual(delivered)
           }
           fixture.publish(2, 0)
           await until(() => fixture.acknowledged.includes(2))

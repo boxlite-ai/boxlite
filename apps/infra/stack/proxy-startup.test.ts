@@ -60,8 +60,11 @@ test('native local proxy configuration uses the same hostname namespace as API t
 import json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from compose.native import _components, _Paths
-proxy = _components(_Paths(Path(sys.argv[2])))['proxy']
+from compose.config import InfraConfig
+from compose.native import _components, _paths
+root = Path(sys.argv[2])
+cfg = InfraConfig(repo_root=root, data_dir=root / 'data', boxlite_home=root / 'home')
+proxy = _components(_paths(cfg), cfg)['proxy']
 print(json.dumps({'domain': proxy.env.get('PROXY_DOMAIN')}))
 `,
       modulePath,

@@ -3,6 +3,10 @@ name: Build Node.js
 on:
   workflow_call:
     inputs:
+      build_plan:
+        description: Verified build plan for a full release run.
+        type: string
+        default: ''
       ref:
         required: true
         type: string
@@ -40,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.config.outputs.platforms) }}
+        include: ${{ fromJSON(needs.config.outputs.platforms) }}
 
     steps:
       - name: Check out BoxLite runner setup
@@ -60,23 +64,44 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
+      - name: Check out release cache tooling
+        if: inputs.build_plan != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout: .github/actions/release-build-cache
+          persist-credentials: false
+
+      - name: Restore release build cache
+        id: cache
+        if: inputs.build_plan != ''
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: restore
+          unit: node-${{ matrix.target }}
+          plan: ${{ inputs.build_plan }}
+
       - name: Set up Node.js
+        if: steps.cache.outputs.hit != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: ${{ needs.config.outputs.node-build-version }}
 
       - uses: ./.github/actions/setup-rust
+        if: steps.cache.outputs.hit != 'true'
         with:
           toolchain: ${{ needs.config.outputs.rust-toolchain }}
           cache: ${{ runner.os != 'Linux' }}
 
       - uses: ./.github/actions/sccache
+        if: steps.cache.outputs.hit != 'true'
 
       - uses: ./.github/actions/build-guest
-        if: runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'Linux')
 
       - name: Build Node.js package (Linux)
-        if: runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'Linux')
         uses: ./.github/actions/run-in-manylinux
         with:
           target: ${{ matrix.target }}
@@ -88,7 +113,7 @@ jobs:
             npm run artifacts
 
       - name: Build Node.js package (macOS)
-        if: runner.os == 'macOS'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'macOS')
         run: |
           make setup:build runtime
 
@@ -104,6 +129,7 @@ jobs:
       # GitHub Actions upload-artifact uses ZIP which doesn't preserve permissions.
       # See: https://github.com/actions/upload-artifact/issues/38
       - name: Create artifact tarball
+        if: steps.cache.outputs.hit != 'true'
         run: tar -cvf sdks/node/artifacts-${{ matrix.target }}.tar -C sdks/node native/boxlite.js npm/
 
       - name: Upload artifacts
@@ -116,6 +142,7 @@ jobs:
           retention-days: ${{ needs.config.outputs.artifact-retention-days }}
 
       - name: Pack the native package and the Linux acceptance clients
+        if: steps.cache.outputs.hit != 'true'
         working-directory: sdks/node
         env:
           TARGET: ${{ matrix.target }}
@@ -147,6 +174,19 @@ jobs:
           overwrite: true
           if-no-files-found: error
           path: sdks/node/packages/
+
+      - name: Save release build cache
+        id: saved
+        if: inputs.build_plan != '' && steps.cache.outputs.hit != 'true'
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: save
+          unit: node-${{ matrix.target }}
+          plan: ${{ inputs.build_plan }}
+
+      - name: Build cache receipt ${{ steps.saved.outputs.key }}
+        if: steps.saved.outputs.key != ''
+        run: echo 'Recorded build output digests for whole-run retries.'
 
   # ============================================================================
   # TEST

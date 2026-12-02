@@ -185,6 +185,18 @@ the Proxy and ClickStack backend `healthChecks` fields take the health-check res
 These fields are not arrays, despite their plural names. Kubernetes, firewall and forwarding-rule port lists retain their separate array contracts.
 The provider-shape regressions inspect actual constructor inputs; a successful preview must also be checked for type warnings before apply.
 
+### Private registry upstreams
+
+On GCP stages with a registry proxy, an organization's matching credential
+allows private pulls from a custom HTTPS registry with a same-host Bearer token
+endpoint. Deploy the registry proxy before the API when enabling custom private
+registries.
+
+The optional `REGISTRY_PROXY_UPSTREAM_HOSTS` setting in the stage's `deploy`
+group controls anonymous pulls through the proxy. A nonempty value replaces the
+default hosts. Anonymous pulls that go directly through a Runner use the API's
+separate `BOXLITE_IMAGE_REGISTRY_ALLOWLIST`.
+
 ## CI orchestration
 
 [mdeploy-all.yml](../../../.github/workflows/mdeploy-all.yml) resolves the requested ref, ensures
@@ -197,12 +209,13 @@ It is the public rollout entrypoint; the internal CLI receives the same `compone
 
 | Selection | GCP deployment scope |
 | --- | --- |
-| `api` | Existing Cloud Run `Api` service and API Secret Manager read grants; image/env changes create a new revision |
+| `api` | Existing Cloud Run `Api` and `CloudAppWorker` services and API Secret Manager read grants; image/env changes create new revisions |
 | `runner` | Existing Runner OS Policy assignments and artifact-read grant; retains canary-before-fleet rollout and waits |
 | `api+runner` (default) | Full infrastructure graph, including shared resources and topology changes |
 
 AWS/SST supports only `api+runner`; individual API/Runner selection fails before artifact preparation.
 GCP scoped updates require an existing workload and do not bootstrap a new stack.
+The first Cloud Apps deployment requires `api+runner` to create its worker and source-storage grants.
 Runner selection refuses changed host counts, labels or policy membership; reconcile those through a full deployment.
 Component routing handles each selection explicitly and checks exhaustiveness at compile time.
 Adding a scoped component requires its own target mapping; unknown runtime selections are rejected.

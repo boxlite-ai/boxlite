@@ -50,6 +50,9 @@ on:
         required: false
         type: string
 
+# This manual workflow can build a PR merge while running in main's cache scope.
+cache-mode: read
+
 permissions:
   contents: read
   id-token: write

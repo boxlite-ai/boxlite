@@ -125,7 +125,7 @@ func TestStartupRecoveryListsAllJobs(t *testing.T) {
 				}
 			}}
 			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-			e, err := executor.NewExecutor(&executor.ExecutorConfig{Backend: b, Logger: logger})
+			e, err := executor.NewExecutor(t.Context(), &executor.ExecutorConfig{Backend: b, Logger: logger})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -137,7 +137,7 @@ func TestStartupRecoveryListsAllJobs(t *testing.T) {
 			stopped := make(chan struct{})
 			go func() {
 				defer close(stopped)
-				service.Start(ctx)
+				service.Start(ctx, ctx)
 			}()
 			defer func() { cancel(); <-stopped }()
 

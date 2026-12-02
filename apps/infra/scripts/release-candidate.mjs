@@ -7,7 +7,6 @@ import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { copyFile, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
 const digestPattern = /^sha256:[a-f0-9]{64}$/
@@ -109,38 +108,12 @@ export function verifyAcceptedDistribution(candidate, acceptance, pins) {
   }
 }
 
-async function clientArtifactIds(tag) {
-  const groups = Object.keys(linuxClients(tag))
-  const run = numberId(process.env.GITHUB_RUN_ID)
-  const attempt = numberId(process.env.GITHUB_RUN_ATTEMPT)
-  const deadline = Date.now() + 120 * 60_000
-  const producers = ['Build Runtime (linux-x64-gnu)', 'Build (linux-x64-gnu)', 'Build wheels on ubuntu-latest']
-  while (Date.now() < deadline) {
-    const jobs = JSON.parse(
-      gh(
-        'api',
-        '--paginate',
-        '--slurp',
-        'repos/' +
-          process.env.GITHUB_REPOSITORY +
-          '/actions/runs/' +
-          run +
-          '/attempts/' +
-          attempt +
-          '/jobs?per_page=100',
-      ),
-    ).flatMap((page) => page.jobs)
-    const index = artifactIndex(run)
-    const missing = groups.filter((group) => !index.has(group))
-    const linuxJobs = jobs.filter((job) => producers.some((name) => job.name.endsWith(' / ' + name)))
-    const failed = linuxJobs.find((job) => ['failure', 'cancelled', 'timed_out'].includes(job.conclusion))
-    assert.ok(!failed, 'Linux client build failed: ' + failed?.name)
-    if (!missing.length && !linuxJobs.some((job) => job.status !== 'completed'))
-      return groups.map((group) => numberId(index.get(group))).join(',')
-    console.error('Waiting for Linux release clients: ' + (missing.join(', ') || 'producer completion'))
-    await delay(30_000)
-  }
-  throw new Error('Timed out waiting for Linux client artifacts from this run')
+function clientArtifactIds(tag) {
+  const index = artifactIndex(process.env.GITHUB_RUN_ID)
+  return Object.keys(linuxClients(tag)).map((name) => {
+    assert.ok(index.has(name), 'Missing Linux client artifact: ' + name)
+    return numberId(index.get(name))
+  }).join(',')
 }
 
 async function prepareClients(candidate, directory) {
@@ -205,7 +178,7 @@ async function stage(mode, component) {
     }
   }
   const candidate = { tag, sha, run, attempt, producers, assets }
-  if (mode === 'component' && component !== 'runner-linux-amd64') {
+  if (mode === 'draft-component' || (mode === 'component' && component !== 'runner-linux-amd64')) {
     assert.ok(Object.keys(assets).length, 'No files for selected component')
   } else {
     const images = {}
@@ -250,6 +223,18 @@ function releaseAssets(releaseId) {
     ),
   ).flat()
 }
+// Reserve product distribution filenames across platforms, including targets retired since the first draft.
+const managedAssets = [
+  /^(?:install\.sh(?:\.sha256)?|SHA256SUMS)$/,
+  /^boxlite-\d+\.\d+\.\d+-.+\.whl$/,
+  /^boxlite-(?:cli|runtime|runner|c)-v\d+\.\d+\.\d+-.+\.tar\.gz(?:\.sha256)?$/,
+  /^boxlite-ai-boxlite-(?:[a-z0-9-]+-)?\d+\.\d+\.\d+\.tgz$/,
+]
+function assertNoExtraManagedAssets(uploaded, expected) {
+  const extra = [...uploaded.keys()].filter(name => !Object.hasOwn(expected, name) && managedAssets.some(pattern => pattern.test(name)))
+  assert.ok(!extra.length, 'Release contains managed assets outside the candidate: ' + extra.sort().join(', '))
+}
+
 async function verifyPublicCArchives(tag, releaseId) {
   const release = api('releases/' + numberId(releaseId))
   assert.equal(release.tag_name, tag, 'Unexpected product release')
@@ -269,6 +254,43 @@ async function verifyPublicCArchives(tag, releaseId) {
     assert.equal('sha256:' + hash.digest('hex'), asset.digest, 'Public C SDK digest mismatch: ' + name)
   }
 }
+// Actions serializes writers per tag. UI publication requires operators to cancel and drain those writers first.
+async function syncDraft(candidate, releaseId, manifestOnly) {
+  const id = numberId(releaseId)
+  const assertDraft = () => {
+    const release = api('releases/' + id)
+    assert.ok(release.draft && release.tag_name === candidate.tag, 'Expected the matching draft release')
+  }
+  const inventory = () => new Map(releaseAssets(id).map(asset => [asset.name, asset]))
+  const matches = (asset, digest) => asset?.state === 'uploaded' && asset.digest === digest
+  const verify = (list, expected) => {
+    for (const [name, { digest }] of Object.entries(expected))
+      assert.ok(matches(list.get(name), digest), 'Draft asset missing or different: ' + name)
+  }
+  assertDraft()
+  const current = inventory()
+  let expected = candidate.assets
+  if (manifestOnly) {
+    assertNoExtraManagedAssets(current, expected)
+    verify(current, expected)
+    expected = { [metadata]: { digest: await fileDigest(join(bundle, metadata)) } }
+  }
+  const changed = Object.entries(expected).filter(([name, { digest }]) => !matches(current.get(name), digest))
+  if (!changed.length) return
+  // A manifest certifies the entire set. Invalidate it before updating any member.
+  if (current.has(metadata)) {
+    assertDraft()
+    gh('api', '--method', 'DELETE', 'repos/' + process.env.GITHUB_REPOSITORY + '/releases/assets/' + numberId(current.get(metadata).id))
+  }
+  for (const [name] of changed) {
+    assertDraft()
+    const args = ['release', 'upload', candidate.tag, join(bundle, name), '--repo', process.env.GITHUB_REPOSITORY]
+    if (name !== metadata && current.has(name)) args.push('--clobber')
+    gh(...args)
+  }
+  verify(inventory(), expected)
+}
+
 async function publishFiles(candidate, id, scope, finalize = false) {
   const release = api('releases/' + numberId(id))
   assert.equal(release.tag_name, candidate.tag)
@@ -281,6 +303,7 @@ async function publishFiles(candidate, id, scope, finalize = false) {
   const uploadedAssets = () => new Map(releaseAssets(id).map((entry) => [entry.name, entry]))
   if (!finalize) {
     const existing = uploadedAssets()
+    if (!scope) assertNoExtraManagedAssets(existing, files)
     const missing = []
     for (const [name, { digest }] of Object.entries(files)) {
       if (existing.has(name))
@@ -291,6 +314,7 @@ async function publishFiles(candidate, id, scope, finalize = false) {
       gh('release', 'upload', candidate.tag, join(bundle, name), '--repo', process.env.GITHUB_REPOSITORY)
   }
   const uploaded = uploadedAssets()
+  if (!scope) assertNoExtraManagedAssets(uploaded, files)
   for (const [name, { digest }] of Object.entries(files)) {
     assert.equal(uploaded.get(name)?.state, 'uploaded', 'Incomplete upload ' + name)
     assert.equal(uploaded.get(name)?.digest, digest, 'Uploaded asset differs from candidate: ' + name)
@@ -312,14 +336,16 @@ async function main(command) {
   if (command === 'verify-public-c') return verifyPublicCArchives(tag, RELEASE_ID)
   if (command === 'client-ids') {
     await tagIdentity(tag, sha)
-    console.log(await clientArtifactIds(tag))
+    console.log(clientArtifactIds(tag))
     return
   }
-  if (['stage', 'deployment', 'component'].includes(command)) {
-    const group = command === 'component' ? process.env.COMPONENT_GROUP : ''
-    if (command === 'component')
+  if (['stage', 'deployment', 'component', 'draft-component'].includes(command)) {
+    const component = command === 'component' || command === 'draft-component'
+    const group = component ? process.env.COMPONENT_GROUP : ''
+    if (component)
       assert.ok(['runtime-distribution', 'wheels-', 'node-packages', 'c-sdk-', 'runner-linux-amd64'].includes(group), 'Unknown component group')
-    await stage(command, group)
+    const candidate = await stage(command, group)
+    if (command === 'draft-component') await syncDraft(candidate, RELEASE_ID, false)
     console.log(await fileDigest(join(bundle, metadata)))
     return
   }
@@ -328,12 +354,21 @@ async function main(command) {
   if (command === 'clients') return prepareClients(candidate, process.env.CLIENT_ARTIFACT_DIR)
   if (command === 'check-acceptance') {
     const acceptance = await readJson(process.env.ACCEPTANCE_FILE)
+    assert.equal(acceptance.status, process.env.E2E_WAIVED === 'true' ? 'waived' : 'passed')
+    const pins = JSON.parse(process.env.DEPLOYMENT_PINS)
+    if (acceptance.status === 'waived') {
+      assert.ok(acceptance.approval?.reviewer && acceptance.approval.reason)
+      assert.match(acceptance.approval.evidence_id, /^[1-9]\d*$/)
+      assert.deepEqual(acceptance.images, pins.images)
+      assert.deepEqual(acceptance.runner, pins.runner)
+    }
     assert.equal(acceptance.digest, process.env.DEPLOYMENT_DIGEST)
     assert.equal(acceptance.candidate, numberId(process.env.DEPLOYMENT_ID))
     assert.equal(acceptance.attempt, numberId(process.env.ACCEPTED_ATTEMPT))
-    return verifyAcceptedDistribution(candidate, acceptance, JSON.parse(process.env.DEPLOYMENT_PINS))
+    return verifyAcceptedDistribution(candidate, acceptance, pins)
   }
   await tagIdentity(tag, sha)
+  if (command === 'draft-manifest') return syncDraft(candidate, RELEASE_ID, true)
   if (command === 'attach') return publishFiles(candidate, RELEASE_ID, process.env.REPAIR_GROUP)
   if (command === 'finalize') return publishFiles(candidate, RELEASE_ID, undefined, true)
   throw new Error('Unknown release candidate operation ' + command)

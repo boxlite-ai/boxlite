@@ -6,7 +6,7 @@
 Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
 **name** | **string** | The name of the API key | [default to undefined]
-**permissions** | **Array&lt;string&gt;** | The list of organization resource permissions explicitly assigned to the API key | [default to undefined]
+**permissions** | **Array&lt;string&gt;** | When omitted, requests all non-App permissions and the App Hosting permissions enabled for the organization. The caller must be allowed to grant every requested permission. | [optional] [default to undefined]
 **expiresAt** | **Date** | When the API key expires | [optional] [default to undefined]
 
 ## Example

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -55,10 +55,24 @@ test('stage binds candidate files and GHCR pins to the tagged commit and produce
 case "$*" in
   *commits/refs%2Ftags%2F*) printf '{"sha":"%s"}\\n' "$SHA" ;;
   *actions/runs/10/artifacts*) cat index.json ;;
-  *attempts/2/jobs*) cat jobs.json ;;
   *releases/7/assets*) jq -s '[.]' uploads.jsonl ;;
-  *releases/7) printf '{"tag_name":"v1.2.3","draft":true}' ;;
-  'release upload '*) name=$(basename "$4"); digest=$(shasum -a 256 "$4" | cut -d' ' -f1); jq -nc --arg name "$name" --arg digest "sha256:$digest" '{name:$name,digest:$digest,state:"uploaded"}' >>uploads.jsonl ;;
+  'api --method PATCH '*) touch public ;;
+  *releases/7) if test -f public; then printf '{"tag_name":"v1.2.3","draft":false}'; else printf '{"tag_name":"v1.2.3","draft":true}'; fi ;;
+  'api --method DELETE '*)
+    id=$(basename "$4")
+    jq -sc --argjson id "$id" '.[]|select(.id != $id)' uploads.jsonl > next
+    mv next uploads.jsonl
+    echo "delete $id" >>changes ;;
+  'release upload '*)
+    name=$(basename "$4")
+    digest=$(shasum -a 256 "$4" | cut -d' ' -f1)
+    if test "$7" = '--clobber'; then
+      jq -sc --arg name "$name" '.[]|select(.name != $name)' uploads.jsonl > next
+      mv next uploads.jsonl
+    fi
+    echo "upload $name" >>changes
+    id=$(wc -l <changes)
+    jq -nc --argjson id "$id" --arg name "$name" --arg digest "sha256:$digest" '{id:$id,name:$name,digest:$digest,state:"uploaded"}' >>uploads.jsonl ;;
   *) exit 2 ;;
 esac
 `,
@@ -108,6 +122,65 @@ esac
     const names = readFileSync(join(dir, 'uploads.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line).name)
     assert.deepEqual(names.sort(), Object.keys(runtime).sort(), 'Each runtime file, including install.sh.sha256, uploads exactly once across retries')
   }
+  const draft = (group, output) => stage(output, 'draft-component', { COMPONENT_GROUP: group, IMAGES: '[]', RELEASE_ID: '7' })
+  const seal = () => stage('candidate', 'draft-manifest', { CANDIDATE_DIGEST: fingerprint, RELEASE_ID: '7' })
+  const assets = () => readFileSync(join(dir, 'uploads.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+  writeFileSync(join(dir, 'uploads.jsonl'), '')
+  const first = draft('runtime-distribution', 'early-runtime')
+  assert.equal(first.status, 0, first.stderr)
+  assert.deepEqual(assets().map(asset => asset.name).sort(), runtimeNames.sort())
+  assert.match(seal().stderr, /Draft asset missing or different/)
+  for (const [n, group] of ['wheels-', 'node-packages', 'c-sdk-', 'runner-linux-amd64'].entries()) {
+    const partial = draft(group, 'early-' + n)
+    assert.equal(partial.status, 0, partial.stderr)
+  }
+  // An older wheel was attached by a successful build but is absent from this candidate.
+  const staleWheel = 'boxlite-' + version + '-cp311-cp311-macosx_11_0_arm64.whl'
+  const obsolete = join(dir, 'staged/wheels-macos-15', staleWheel)
+  writeFileSync(obsolete, 'previous wheel')
+  const previousWheels = draft('wheels-', 'previous-wheels')
+  assert.equal(previousWheels.status, 0, previousWheels.stderr)
+  rmSync(obsolete)
+  const replaced = draft('wheels-', 'current-wheels')
+  assert.equal(replaced.status, 0, replaced.stderr)
+  const unrelated = { id: 501, name: 'maintainer-notes.pdf', state: 'uploaded', digest: hash('notes') }
+  appendFileSync(join(dir, 'uploads.jsonl'), JSON.stringify(unrelated) + '\n')
+  const extra = assets().find(asset => asset.name === staleWheel)
+  const setAssets = list => writeFileSync(join(dir, 'uploads.jsonl'), list.map(item => JSON.stringify(item)).join('\n') + '\n')
+  await t.test('seal names an obsolete managed attachment before writing the manifest', () => {
+    const changes = readFileSync(join(dir, 'changes'), 'utf8')
+    const rejected = seal()
+    assert.notEqual(rejected.status, 0, 'sealed a draft containing a stale wheel')
+    assert.ok(rejected.stderr.includes(staleWheel), rejected.stderr)
+    assert.equal(readFileSync(join(dir, 'changes'), 'utf8'), changes)
+  })
+  setAssets(assets().filter(asset => asset.name !== staleWheel && asset.name !== 'release-candidate.json'))
+  const sealed = seal()
+  assert.equal(sealed.status, 0, sealed.stderr)
+  assert.equal(assets().at(-1).name, 'release-candidate.json')
+  assert.ok(assets().some(asset => asset.name === unrelated.name))
+  await t.test('finalize checks the live assets again before making the draft public', () => {
+    appendFileSync(join(dir, 'uploads.jsonl'), JSON.stringify(extra) + '\n')
+    const final = stage('candidate', 'finalize', { CANDIDATE_DIGEST: fingerprint, RELEASE_ID: '7' })
+    assert.notEqual(final.status, 0, 'published a stale wheel added after sealing')
+    assert.ok(final.stderr.includes(staleWheel), final.stderr)
+    assert.equal(existsSync(join(dir, 'public')), false)
+  })
+  setAssets(assets().filter(asset => asset.name !== staleWheel))
+  const old = assets().at(-1)
+  writeFileSync(join(dir, 'public'), '')
+  const original = readFileSync(join(runtimeDir, 'install.sh'))
+  writeFileSync(join(runtimeDir, 'install.sh'), 'rebuilt installer')
+  assert.match(draft('runtime-distribution', 'public-refused').stderr, /Expected the matching draft release/)
+  assert.equal(assets().at(-1).id, old.id)
+  rmSync(join(dir, 'public'))
+  const updated = draft('runtime-distribution', 'replaced-draft')
+  assert.equal(updated.status, 0, updated.stderr)
+  assert.deepEqual(readFileSync(join(dir, 'changes'), 'utf8').trim().split('\n').slice(-2), ['delete ' + old.id, 'upload install.sh'])
+  assert.ok(!assets().some(asset => asset.name === 'release-candidate.json'))
+  assert.equal(assets().find(asset => asset.name === 'install.sh').digest, hash('rebuilt installer'))
+  assert.match(seal().stderr, /Draft asset missing or different: install.sh/)
+  writeFileSync(join(runtimeDir, 'install.sh'), original)
   const e2e = join(dir, 'linux-clients')
   const clients = {}
   for (const [group, files] of Object.entries(linuxClients(tag))) {
@@ -157,23 +230,16 @@ esac
     if (!index.some((item) => item.name === name)) index.push({ name, id: index.length + 1, expired: false })
   }
   writeFileSync(join(dir, 'index.json'), JSON.stringify([{ artifacts: index }]))
-  writeFileSync(
-    join(dir, 'jobs.json'),
-    JSON.stringify([{ jobs: [{ name: 'build-runtime / Build Runtime (darwin-arm64)', status: 'in_progress' }] }]),
-  )
   const ready = stage('unused', 'client-ids')
   assert.equal(ready.status, 0, ready.stderr)
   assert.deepEqual(
     ready.stdout.trim().split(',').map(Number),
     Object.keys(linuxClients(tag)).map((name) => index.find((item) => item.name === name).id),
   )
-  writeFileSync(
-    join(dir, 'jobs.json'),
-    JSON.stringify([
-      { jobs: [{ name: 'build-node / Build (linux-x64-gnu)', status: 'completed', conclusion: 'failure' }] },
-    ]),
-  )
-  assert.match(stage('unused', 'client-ids').stderr, /Linux client build failed/)
+  const incomplete = index.filter(({ name }) => name !== 'npm-linux-x64-gnu')
+  writeFileSync(join(dir, 'index.json'), JSON.stringify([{ artifacts: incomplete }]))
+  assert.match(stage('unused', 'client-ids').stderr, /Missing Linux client artifact: npm-linux-x64-gnu/)
+  writeFileSync(join(dir, 'index.json'), JSON.stringify([{ artifacts: index }]))
   writeFileSync(join(dir, 'candidate', archive), 'different')
   await assert.rejects(verifyCandidate(join(dir, 'candidate'), { tag, sha, fingerprint }), /Changed release asset/)
   writeFileSync(join(runtimeDir, 'producer.json'), JSON.stringify({ run: 99, attempt: 1, sha }))

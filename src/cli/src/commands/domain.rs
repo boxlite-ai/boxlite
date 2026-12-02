@@ -1,7 +1,7 @@
 //! `boxlite domain {bind,ls,unbind}` — the organization's domains.
 //!
-//! A domain is the organization's, not a box's: `bind` routes one to a box
-//! port using its owned full hostname, `ls` shows every held domain with what it routes
+//! `bind` routes an organization-owned hostname to a box port or a hosted App
+//! environment. `ls` shows every held domain with what it routes
 //! to, unbound ones included, and `unbind` stops routing one while the
 //! organization keeps it. Domains are a REST-runtime capability; the embedded
 //! runtime answers "not supported".
@@ -53,11 +53,20 @@ pub struct BindArgs {
     /// The guest port inside the box; required for --type box
     #[arg(long, value_name = "PORT", required_if_eq("target_type", "box"), value_parser = clap::value_parser!(u16).range(1..))]
     pub port: Option<u16>,
+
+    /// Hosted App id or name.
+    #[arg(long, required_if_eq("target_type", "app"), conflicts_with_all = ["box_ref", "port"])]
+    pub app: Option<String>,
+
+    /// Hosted App environment. Defaults to main.
+    #[arg(long, requires = "app", conflicts_with_all = ["box_ref", "port"])]
+    pub env: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum BindTargetType {
     Box,
+    App,
 }
 
 #[derive(Args, Debug)]
@@ -126,6 +135,18 @@ async fn bind(args: BindArgs, global: &GlobalFlags) -> Result<()> {
             let port = args.port.context("--port is required for --type box")?;
             let destination = format!("{box_ref}:{port}");
             (DomainTarget::Box { box_ref, port }, destination)
+        }
+        BindTargetType::App => {
+            let app = args.app.context("--app is required for --type app")?;
+            let env = args.env.as_deref().unwrap_or("main");
+            let api = super::app::Api::connect(global, None).await?;
+            let request = api
+                .request(reqwest::Method::PUT, &["domains", &args.domain, "target"])?
+                .json(&serde_json::json!({"type":"app", "app":app, "environment":env}));
+            let domain: Domain = super::app::send(request).await?.json().await?;
+            println!("{} → {app}/{env}", domain.hostname);
+            println!("{}", domain.url);
+            return Ok(());
         }
     };
     let runtime = global.create_runtime()?;
@@ -225,6 +246,28 @@ mod tests {
                 "3000",
             ][..],
             &["bind", "demo1.apps.example", "--type", "app"][..],
+            &[
+                "bind",
+                "demo1.apps.example",
+                "--type",
+                "app",
+                "--app",
+                "shop",
+                "--port",
+                "3000",
+            ][..],
+            &[
+                "bind",
+                "demo1.apps.example",
+                "--type",
+                "box",
+                "--box",
+                "shop",
+                "--port",
+                "3000",
+                "--env",
+                "qa",
+            ][..],
             &["bind", "demo1.apps.example", "--type", "unknown"][..],
             &["bind", "demo1.apps.example", "--type", "box"][..],
             &[

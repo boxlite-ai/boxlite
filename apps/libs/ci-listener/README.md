@@ -229,6 +229,10 @@ duplicates converge; conflicting bodies/events or job identities are rejected.
 A new delivery updates record versions, so settlement using an older captured
 version fails rather than removing newer work. The API uses the same inbox through its binding-authorized PostgreSQL adapter.
 
+If the scheduler settles a wake during webhook admission, the inbox retries the
+whole transaction up to three times. Each attempt rechecks the binding and reads
+the current receipt, wake and job state.
+
 `ListenerState` stores durable records through either the host's PostgreSQL pool
 or the Node 24 SQLite adapter. PostgreSQL uses the single `ci_listener_state` table;
 the API migration creates it. SQLite keeps `listener.sqlite` and its WAL/SHM files
@@ -974,6 +978,14 @@ test database snapshot because the lease can expire during shutdown. To test own
 turnover, commit the initial records under a valid lease, then expire it in test
 storage before checking renewal, takeover and recovery under the new owner.
 
+The scale-set integration tests run with the default execution lease. When a
+scenario restarts the Listener, the fixture waits for shutdown, then expires the
+stored lease so the next owner can take over immediately.
+
+To check the backoff after two startup
+failures, advance the test clock to 1,999 ms and then 2,000 ms after failure.
+Use a monotonic clock for test deadlines so a paused wall clock cannot hide a hang.
+
 Build and test from the repository root:
 
 ```sh
@@ -1017,3 +1029,13 @@ Scopes carry explicit Public and Private decisions. Standalone configuration kee
 its Public switch and always permits Private, while hosted policy always permits
 Public and requires explicit Private consent. Existing scope hashes are incompatible:
 finish cleanup with the old Listener and start a fresh journal before upgrading.
+
+## Hosted CI usage
+
+The hosted API uses GitHub's signed `workflow_job` webhooks after inbox admission for a connected organization.
+A valid BoxLite resource label on `queued` emits `cloud.ci.request`. For an assigned JIT runner,
+`in_progress` and `completed` emit `cloud.feature.use` with `runner_started` and `runner_completed` respectively.
+
+The three phases share an opaque Job correlation ID and use GitHub's phase timestamps.
+Each accepted delivery, including a redelivery, generates a separate observation. Count distinct correlation IDs for unique Jobs.
+Analytics uses the existing organization binding and the signed payload without reading worker allocations, polling GitHub, or writing scheduler state.

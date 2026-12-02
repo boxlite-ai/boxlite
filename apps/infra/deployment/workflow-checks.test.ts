@@ -129,7 +129,14 @@ test('Linux x64 wheel packaging initializes the host Python used by cibuildwheel
   const python = steps.findIndex((step: any) => step.uses?.startsWith('actions/setup-python@'))
   const build = steps.findIndex((step: any) => step.uses?.startsWith('pypa/cibuildwheel@'))
   assert.ok(python >= 0 && python < build, 'prepare the host interpreter before invoking cibuildwheel')
-  assert.equal(steps[python].if, "matrix.os == 'ubuntu-latest'")
+  const guard = new Parser(new Lexer(steps[python].if).lex().tokens, ['matrix', 'steps'], []).parse()
+  for (const os of ['ubuntu-latest', 'ubuntu-24.04-arm', 'macos-15']) {
+    for (const hit of ['true', '']) {
+      const context = { matrix: { os }, steps: { cache: { outputs: { hit } } } }
+      const actual = new Evaluator(guard, JSON.parse(JSON.stringify(context), data.reviver)).evaluate()
+      assert.equal(actual.coerceString(), String(os === 'ubuntu-latest' && hit !== 'true'))
+    }
+  }
   assert.equal(steps[python].with['python-version'], '3.11 - 3.13')
 })
 
@@ -526,6 +533,8 @@ test('a change to codecov.yml selects the suite that checks codecov.yml', () => 
 test('every test source is ignored, so a test-only change still qualifies for the empty upload', () => {
   const production = [
     '.github/workflows/test.yml',                    // runs the suites, is not one
+    'apps/api/src/cloud-app/engine/spec.ts',          // resolves an App deployment spec
+    'apps/dashboard/src/components/apps/spec.tsx',    // renders the App spec editor
     'apps/libs/api-client-go/model_inbound_network_spec.go',   // generated client model
     'apps/libs/api-client-go/model_outbound_network_spec.go',  // generated client model
     'apps/libs/api-client/src/models/inbound-network-spec.ts', // generated client model

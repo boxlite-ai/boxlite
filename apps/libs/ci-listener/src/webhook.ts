@@ -1,6 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
-import { ListenerState } from './state/store'
+import { IngressTransaction, ListenerState } from './state/store'
 import { Json, StateConflict, StateCorrupt } from './state/database'
 import { parseResourceLabels } from './resource-labels'
 import { JobIdentityConflict, JobObservation, jobObservationChanges } from './job-observation'
@@ -86,6 +86,7 @@ export function ciWakeHint(event: string, value: unknown): WakeHint | null {
   return { installationId: body.installation.id, accountId: body.installation.account.id, repositoryId: 0, job: null }
 }
 export interface VerifiedWebhook {
+  jobTiming?: { createdAt: string; occurredAt: string }
   observation?: JobObservation
   /** Trusted host provenance; verifyWebhook never reads this field from the body. */
   application?: string
@@ -93,6 +94,27 @@ export interface VerifiedWebhook {
   digest: string
   event: string
   hint: WakeHint
+}
+const utcTimestamp = (value: unknown): value is string =>
+  typeof value === 'string' &&
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value) &&
+  Number.isFinite(Date.parse(value))
+
+/** Optional analytics evidence. The inbox accepts other signed job observations for scheduling. */
+function jobTiming(job: Record<string, unknown>, observation: JobObservation): VerifiedWebhook['jobTiming'] {
+  const createdAt = job.created_at
+  if (!utcTimestamp(createdAt)) return undefined
+  if (observation.status === 'queued') return { createdAt, occurredAt: createdAt }
+  if (!observation.runner || typeof job.runner_name !== 'string' || !/^ci-jit-[a-f0-9]{32}$/.test(job.runner_name))
+    return undefined
+  const occurredAt = observation.status === 'in_progress' ? job.started_at : job.completed_at
+  if (!utcTimestamp(occurredAt) || Date.parse(occurredAt) < Date.parse(createdAt)) return undefined
+  try {
+    if (parseResourceLabels(observation.labels)) return { createdAt, occurredAt }
+  } catch {
+    // Conflicting resource labels cannot establish BoxLite usage.
+  }
+  return undefined
 }
 export function verifyWebhook(
   input: { raw: Buffer; signature: string; delivery: string; event: string },
@@ -116,23 +138,32 @@ export function verifyWebhook(
     throw new WebhookError(400, 'Invalid webhook JSON')
   }
   const hint = ciWakeHint(event, value)
-  return hint
-    ? {
-        delivery: input.delivery.toLowerCase(),
-        digest: createHash('sha256').update(raw).digest('hex'),
-        event,
-        hint,
-        ...(event === 'workflow_job'
-          ? {
-              observation: {
-                status: (value as { workflow_job: { status: JobObservation['status'] } }).workflow_job.status,
-                labels: [...(value as { workflow_job: { labels: string[] } }).workflow_job.labels],
-                runner: (value as { workflow_job: { runner_id?: number | null } }).workflow_job.runner_id || null,
-              },
-            }
-          : {}),
-      }
-    : null
+  if (!hint) return null
+  const verified = {
+    delivery: input.delivery.toLowerCase(),
+    digest: createHash('sha256').update(raw).digest('hex'),
+    event,
+    hint,
+  }
+  if (event !== 'workflow_job') return verified
+  // ciWakeHint validated the signed workflow job before this projection.
+  const job = (value as { workflow_job: Record<string, unknown> }).workflow_job
+  const observation: JobObservation = {
+    status: job.status as JobObservation['status'],
+    labels: job.labels as string[],
+    runner: (job.runner_id as number | undefined) || null,
+  }
+  return { ...verified, observation, jobTiming: jobTiming(job, observation) }
+}
+
+async function retryStateConflict<T>(operation: () => Promise<T>): Promise<T> {
+  for (let retries = 0; ; retries++) {
+    try {
+      return await operation()
+    } catch (error) {
+      if (!(error instanceof StateConflict) || retries === 3) throw error
+    }
+  }
 }
 
 /** Both hosts use this inbox. Its database adapter must enforce the live binding in the ingress transaction. */
@@ -143,7 +174,7 @@ export class ListenerInbox {
     const { installationId, accountId } = supplied
     if (!id(installationId) || !id(accountId)) throw new WebhookError(400, 'Invalid inventory identity')
     const key = `wake/${installationId}/0`
-    for (let attempt = 0; attempt < 4; attempt++) {
+    await retryStateConflict(async () => {
       const [prior] = await this.state.read([key])
       if (
         prior &&
@@ -153,15 +184,10 @@ export class ListenerInbox {
           prior.payload.repositoryId !== 0)
       )
         throw new StateCorrupt()
-      try {
-        await this.state.ingest([
-          { key, expected: prior?.version ?? null, payload: { installationId, accountId, repositoryId: 0 } },
-        ])
-        return
-      } catch (error) {
-        if (!(error instanceof StateConflict) || attempt === 3) throw error
-      }
-    }
+      await this.state.ingest([
+        { key, expected: prior?.version ?? null, payload: { installationId, accountId, repositoryId: 0 } },
+      ])
+    })
   }
   async receive(notification: VerifiedWebhook): Promise<'stored' | 'duplicate'> {
     const observation = notification.observation
@@ -196,7 +222,7 @@ export class ListenerInbox {
     const receipt = `receipt/${delivery}`,
       wake = `wake/${hint.installationId}/${hint.repositoryId}`,
       notice = hint.job ? `notice/${hint.installationId}/${hint.job.id}` : undefined
-    return this.state.ingress(`${hint.installationId}/${hint.repositoryId}`, async (tx) => {
+    const persist = async (tx: IngressTransaction): Promise<'stored' | 'duplicate'> => {
       const fact = hint.job ? `job-fact/${hint.installationId}/${hint.job.id}` : undefined
       const rows = new Map(
         (await tx.read([receipt, wake, ...(notice && fact ? [notice, fact] : [])])).map((row) => [row.key, row]),
@@ -266,6 +292,7 @@ export class ListenerInbox {
             : []),
       ])
       return 'stored'
-    })
+    }
+    return retryStateConflict(() => this.state.ingress(`${hint.installationId}/${hint.repositoryId}`, persist))
   }
 }

@@ -5,6 +5,10 @@ on:
     - cron: '0 1 * * 1'
   workflow_call:
     inputs:
+      build_plan:
+        description: Verified build plan for a full release run.
+        type: string
+        default: ''
       ref:
         required: true
         type: string
@@ -31,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.config.outputs.platforms) }}
+        include: ${{ fromJSON(needs.config.outputs.platforms) }}
 
     steps:
       - name: Check out BoxLite runner setup
@@ -51,22 +55,42 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
+      - name: Check out release cache tooling
+        if: inputs.build_plan != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout: .github/actions/release-build-cache
+          persist-credentials: false
+
+      - name: Restore release build cache
+        id: cache
+        if: inputs.build_plan != ''
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: restore
+          unit: runtime-${{ matrix.target }}
+          plan: ${{ inputs.build_plan }}
+
       - uses: ./.github/actions/setup-rust
+        if: steps.cache.outputs.hit != 'true'
         with:
           toolchain: ${{ needs.config.outputs.rust-toolchain }}
           cache: ${{ runner.os != 'Linux' }}
 
       - uses: ./.github/actions/sccache
+        if: steps.cache.outputs.hit != 'true'
         with:
           tolerate-failure: ${{ github.event_name != 'schedule' }}
 
       - uses: ./.github/actions/build-guest
-        if: runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'Linux')
         with:
           show-sccache-stats: ${{ github.event_name == 'schedule' }}
 
       - name: Build and package runtime (Linux)
-        if: runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'Linux')
         uses: ./.github/actions/run-in-manylinux
         with:
           target: ${{ matrix.target }}
@@ -74,7 +98,7 @@ jobs:
             bash scripts/build/package-runtime.sh "$BOXLITE_CI_TARGET"
 
       - name: Build and package runtime (macOS)
-        if: runner.os == 'macOS'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'macOS')
         env:
           BOXLITE_CI_TARGET: ${{ matrix.target }}
         run: |
@@ -92,6 +116,7 @@ jobs:
           retention-days: 7
 
       - name: Package CLI binary
+        if: steps.cache.outputs.hit != 'true'
         run: |
           VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
           CLI_BIN="target/release/boxlite"
@@ -99,7 +124,7 @@ jobs:
           tar czf "boxlite-cli-v${VERSION}-${{ matrix.rust_target }}.tar.gz" -C target/release boxlite
 
       - name: Record CLI build origin
-        if: inputs.tag && matrix.target == 'linux-x64-gnu'
+        if: steps.cache.outputs.hit != 'true' && (inputs.tag && (inputs.build_plan || matrix.target == 'linux-x64-gnu'))
         run: |
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{sha:$sha,run:$run,attempt:$attempt}' > producer.json
@@ -115,9 +140,22 @@ jobs:
             producer.json
           retention-days: 7
 
+      - name: Save release build cache
+        id: saved
+        if: inputs.build_plan != '' && steps.cache.outputs.hit != 'true'
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: save
+          unit: runtime-${{ matrix.target }}
+          plan: ${{ inputs.build_plan }}
+
+      - name: Build cache receipt ${{ steps.saved.outputs.key }}
+        if: steps.saved.outputs.key != ''
+        run: echo 'Recorded build output digests for whole-run retries.'
+
   package:
     name: Stage runtime distribution
-    needs: build
+    needs: [config, build]
     runs-on: boxlite
     if: inputs.tag != ''
     permissions:
@@ -137,7 +175,7 @@ jobs:
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: "@(runtime|cli)-*"
+          pattern: ${{ format('@(runtime|cli)-@({0})', join(fromJSON(needs.config.outputs.platforms).*.target, '|')) }}
           path: dist
           merge-multiple: true
 

@@ -40,6 +40,8 @@ const Billing = React.lazy(() => import('./pages/Billing'))
 const BillingPlanChange = React.lazy(() => import('./pages/BillingPlanChange'))
 const Volumes = React.lazy(() => import('./pages/Volumes'))
 const Domains = React.lazy(() => import('./pages/Domains'))
+const Apps = React.lazy(() => import('./pages/Apps'))
+const AppDetails = React.lazy(() => import('./components/apps/AppDetails'))
 const FirstBoxWelcome = React.lazy(() => import('./components/first-run/FirstBoxWelcome'))
 const FirstBoxQuickstart = React.lazy(() =>
   import('./components/first-run/FirstBoxOnboarding').then((m) => ({ default: m.FirstBoxQuickstart })),
@@ -94,10 +96,7 @@ function App() {
 
   useEffect(() => {
     if (isAuthenticated && user && posthog?.get_distinct_id() !== user.profile.sub) {
-      posthog?.identify(user.profile.sub, {
-        email: user.profile.email,
-        name: user.profile.name,
-      })
+      posthog?.identify(user.profile.sub)
     }
     if (import.meta.env.PROD && config.pylonAppId && isAuthenticated && user) {
       initPylon(config.pylonAppId, {
@@ -111,15 +110,6 @@ function App() {
       })
     }
   }, [isAuthenticated, user, posthog, config.pylonAppId])
-
-  // Hack for tracking PostHog pageviews in SPAs
-  useEffect(() => {
-    if (import.meta.env.PROD) {
-      posthog?.capture('$pageview', {
-        $current_url: window.location.href,
-      })
-    }
-  }, [location, posthog])
 
   if (authError && location.pathname !== RoutePath.LOGOUT) return <LandingPage />
 
@@ -141,10 +131,6 @@ function App() {
       <Route path={RoutePath.REDEEM} element={<Redeem />} />
       <Route path={RoutePath.DOCS} element={<DocsRedirect />} />
       <Route path={RoutePath.SLACK} element={<SlackRedirect />} />
-      <Route
-        path={RoutePath.ACCOUNT_SETTINGS}
-        element={<Navigate to={`${RoutePath.BOXES}${location.search}`} replace />}
-      />
       <Route
         path={RoutePath.DASHBOARD}
         element={
@@ -172,6 +158,8 @@ function App() {
         <Route index element={<Navigate to={boxesRedirect} replace />} />
         <Route path={getRouteSubPath(RoutePath.KEYS)} element={<Keys />} />
         <Route path={getRouteSubPath(RoutePath.BOXES)} element={<Boxes />} />
+        <Route path={getRouteSubPath(RoutePath.APPS)} element={<Apps />} />
+        <Route path={getRouteSubPath(RoutePath.APP_DETAILS)} element={<AppDetails />} />
         <Route path={getRouteSubPath(RoutePath.WELCOME)} element={<FirstBoxWelcome />} />
         <Route path={getRouteSubPath(RoutePath.QUICKSTART)} element={<FirstBoxQuickstart />} />
         <Route path={getRouteSubPath(RoutePath.VOLUMES)} element={<Volumes />} />

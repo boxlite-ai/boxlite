@@ -23,8 +23,12 @@ on:
       - 'apps/tsconfig.base.json'
       - 'apps/openapitools.json'
       - 'openapi/box.openapi.yaml'
+      - 'openapi/apps.openapi.yaml'
+      - 'src/cli/src/commands/app/operations.rs'
+      - 'make/build.mk'
       - '.github/actions/setup-boxlite-runner/**'
       - '.github/actions/setup-go/**'
+      - '.github/actions/setup-rust/**'
       - '.github/workflows/api-client-drift.yml'
       - '!**/*.md'
 
@@ -64,6 +68,10 @@ jobs:
       - uses: ./.github/actions/setup-go
         with:
           cache: 'false'
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: rustfmt
+          cache: 'false'
 
       # corepack must be enabled before setup-node's yarn cache probe runs
       - name: Enable corepack (yarn 4)
@@ -84,6 +92,12 @@ jobs:
         env:
           YARN_NETWORK_CONCURRENCY: '4'
         run: yarn install --immutable
+
+      - name: Check App operations and mounted routes
+        working-directory: .
+        run: |
+          make check:app-operations
+          make test:apps:api TEST_FILES=cloud-app-openapi.spec
 
       - name: Prepare offline app env
         run: |
