@@ -25,6 +25,7 @@ import { RegionService } from '../../region/services/region.service'
 import { BoxService } from '../../box/services/box.service'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
+import { context } from '@opentelemetry/api'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { OnAsyncEvent } from '../../common/decorators/on-async-event.decorator'
 import { OrganizationEvents } from '../../organization/constants/organization-events.constant'
@@ -73,13 +74,15 @@ export class NotificationService {
     const attributes = { component: NotificationService.name, method: 'publishBoxTransition' }
     const timed = startTimedOperation('box.state_notification_publish', attributes, attributes)
     // Readiness waiters need the state as soon as it is observed, before dashboard metadata is loaded.
-    try {
-      await this.redis.publish(BOX_EVENT_CHANNEL, JSON.stringify(event))
-      timed.finish()
-    } catch (error) {
-      timed.finish('error', error)
-      this.logger.error('Failed to publish box state for readiness waiters', error)
-    }
+    return context.with(timed.ctx, async () => {
+      try {
+        await this.redis.publish(BOX_EVENT_CHANNEL, JSON.stringify(event))
+        timed.finish()
+      } catch (error) {
+        timed.finish('error', error)
+        this.logger.error('Failed to publish box state for readiness waiters', error)
+      }
+    })
   }
 
   @OnEvent(VolumeEvents.CREATED)

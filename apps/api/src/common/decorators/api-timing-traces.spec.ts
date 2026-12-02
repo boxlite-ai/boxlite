@@ -194,6 +194,59 @@ describe('API timing trace relationships', () => {
     expectSpanParent('box.job_notify', 'box.job_create')
   })
 
+  it('keeps best-effort child operations under their manual timing spans', async () => {
+    const activeParents: Record<string, string | undefined> = {}
+    const notification = new NotificationService(
+      { emitBoxStateUpdated: jest.fn() } as any,
+      {} as any,
+      { toBoxDto: jest.fn(async (box) => box) } as any,
+      {
+        publish: jest.fn(async () => {
+          activeParents.notification = trace.getSpan(context.active())?.spanContext().spanId
+          throw new Error('Redis unavailable')
+        }),
+      } as any,
+    )
+    await notification.handleBoxStateUpdated(
+      new BoxStateUpdatedEvent({ id: 'box-1' } as any, BoxState.CREATING, BoxState.STARTED),
+    )
+    await new Promise(setImmediate)
+
+    const jobs = new JobService(
+      {} as any,
+      {
+        lpush: jest.fn(async () => {
+          activeParents.job = trace.getSpan(context.active())?.spanContext().spanId
+          throw new Error('Redis unavailable')
+        }),
+      } as any,
+      {} as any,
+    )
+    await jobs.notifyRunner('runner-1', 'job-1')
+
+    const boxes = Object.assign(Object.create(BoxService.prototype), {
+      boxActivityService: {
+        updateLastActivityAt: jest.fn(async () => {
+          activeParents.preview = trace.getSpan(context.active())?.spanContext().spanId
+        }),
+      },
+      redis: { set: jest.fn().mockResolvedValue(null) },
+    })
+    await boxes.updateLastActivityAt('box-1', new Date(), true)
+
+    for (const [key, spanName] of [
+      ['notification', 'box.state_notification_publish'],
+      ['job', 'box.job_notify'],
+      ['preview', 'box.activity_update'],
+    ]) {
+      const operation = finishedSpans().find((span) => span.name === spanName)
+      expect(operation).toBeDefined()
+      expect(activeParents[key]).toBe(operation?.spanContext().spanId)
+    }
+    await metricReader.forceFlush()
+    metricExporter.reset()
+  })
+
   it('keeps timeout DTO enrichment under the original wait span', async () => {
     jest.useFakeTimers()
     try {
