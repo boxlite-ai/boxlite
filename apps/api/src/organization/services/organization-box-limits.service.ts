@@ -31,7 +31,6 @@ export class OrganizationBoxLimitsService {
     @InjectRedis() private readonly redis: Redis,
   ) {}
 
-  @WithInstrumentation('commerce.box_resource_limits_resolve')
   async resolve(organization: PerBoxLimits & { id: string }): Promise<PerBoxLimits> {
     const { maxCpuPerBox, maxMemoryPerBox, maxDiskPerBox } = organization
     const stored = { maxCpuPerBox, maxMemoryPerBox, maxDiskPerBox }
@@ -67,6 +66,7 @@ export class OrganizationBoxLimitsService {
     return Object.entries(DEFAULT_LIMITS).every(([key, value]) => limits[key] === value)
   }
 
+  @WithInstrumentation('commerce.box_resource_limits_resolve')
   private async resolveFromCacheOrCommerce(
     organizationId: string,
     cacheKey: string,

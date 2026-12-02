@@ -43,6 +43,7 @@ import { VolumeService } from '../../box/services/volume.service'
 import { VolumeState } from '../../box/enums/volume-state.enum'
 import { SecretCredentialService } from '../../box/services/secret-credential.service'
 import { CuratedImagePinService } from '../../image/services/curated-image-pin.service'
+import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 
 const exporter = new InMemoryMetricExporter(AggregationTemporality.DELTA)
 const reader = new PeriodicExportingMetricReader({ exporter, exportIntervalMillis: 600_000 })
@@ -61,14 +62,18 @@ async function expectHistograms(...names: string[]): Promise<void> {
   expect(await histogramNames()).toEqual(expect.arrayContaining(names))
 }
 
-async function histogramCount(name: string): Promise<number> {
+async function histogramPoints(name: string): Promise<any[]> {
   await reader.forceFlush()
-  const points = exporter
+  return exporter
     .getMetrics()
     .flatMap((resource) => resource.scopeMetrics)
     .flatMap((scope) => scope.metrics)
     .filter((metric) => metric.descriptor.name === name)
-    .flatMap((metric): any[] => metric.dataPoints as any[]) as Array<{ value: { count?: number } }>
+    .flatMap((metric): any[] => metric.dataPoints as any[])
+}
+
+async function histogramCount(name: string): Promise<number> {
+  const points = await histogramPoints(name)
   return points.reduce<number>((count, point) => count + (point.value.count ?? 0), 0)
 }
 
@@ -290,6 +295,93 @@ describe('create box instrumentation contracts', () => {
     completeRead('limit:8')
     await expect(Promise.all([first, joined])).resolves.toEqual([8, 8])
     expect(await histogramCount('commerce_box_limit_resolve_duration')).toBe(1)
+  })
+
+  it('times only the resource-limit loader when another request joins its singleflight', async () => {
+    let completeRead!: (value: string | null) => void
+    const limits = new OrganizationBoxLimitsService(
+      {
+        get: (key: string) =>
+          ({ billingApiUrl: 'https://commerce.test/api/billing', 'usageExport.token': 'token' })[key],
+      } as any,
+      {
+        get: jest.fn(() => new Promise<string | null>((resolve) => (completeRead = resolve))),
+        set: jest.fn().mockResolvedValue('OK'),
+      } as any,
+    )
+    const grant = { maxCpuPerBox: 16, maxMemoryPerBox: 32, maxDiskPerBox: 100 }
+    jest.spyOn(axios, 'get').mockResolvedValue({ data: { plan: { perBoxLimits: grant } } })
+    const organization = { id: 'org-join', maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
+
+    const first = limits.resolve(organization)
+    const joined = limits.resolve(organization)
+    completeRead(null)
+    await expect(Promise.all([first, joined])).resolves.toEqual([grant, grant])
+    expect(await histogramCount('commerce_box_resource_limits_resolve_duration')).toBe(1)
+  })
+
+  it('records a resource-limit loader error when the public path fails open', async () => {
+    const limits = new OrganizationBoxLimitsService(
+      {
+        get: (key: string) =>
+          ({ billingApiUrl: 'https://commerce.test/api/billing', 'usageExport.token': 'token' })[key],
+      } as any,
+      { get: jest.fn().mockResolvedValue(null), set: jest.fn().mockResolvedValue('OK') } as any,
+    )
+    jest.spyOn(axios, 'get').mockRejectedValue(new Error('Commerce unavailable'))
+
+    await expect(
+      limits.resolve({ id: 'org-error', maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+    ).resolves.toEqual({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 })
+    const points = await histogramPoints('commerce_box_resource_limits_resolve_duration')
+    expect(points).toHaveLength(1)
+    expect(points[0].attributes.status).toBe('error')
+  })
+
+  it('records best-effort notification and job publication failures as errors', async () => {
+    const notification = new NotificationService(
+      { emitBoxStateUpdated: jest.fn() } as any,
+      {} as any,
+      { toBoxDto: jest.fn(async (box) => box) } as any,
+      { publish: jest.fn().mockRejectedValue(new Error('Redis unavailable')) } as any,
+    )
+    await notification.handleBoxStateUpdated(
+      new BoxStateUpdatedEvent({ id: 'box-1' } as any, BoxState.CREATING, BoxState.STARTED),
+    )
+    await new Promise(setImmediate)
+
+    const jobs = new JobService(
+      {} as any,
+      { lpush: jest.fn().mockRejectedValue(new Error('Redis unavailable')) } as any,
+      {} as any,
+    )
+    await jobs.notifyRunner('runner-1', 'job-1')
+
+    for (const name of ['box_state_notification_publish_duration', 'box_job_notify_duration']) {
+      const points = await histogramPoints(name)
+      expect(points).toHaveLength(1)
+      expect(points[0].attributes.status).toBe('error')
+    }
+  })
+
+  it('records preview observation deadlines as timeouts', async () => {
+    jest.useFakeTimers()
+    try {
+      const service = Object.assign(Object.create(BoxService.prototype), {
+        boxActivityService: { updateLastActivityAt: jest.fn(() => new Promise<void>(() => undefined)) },
+        logger: { warn: jest.fn() },
+      })
+      const observing = service.updateLastActivityAt('box-1', new Date(), true)
+      await jest.advanceTimersByTimeAsync(2_000)
+      await observing
+      jest.useRealTimers()
+
+      const points = await histogramPoints('box_activity_update_duration')
+      expect(points).toHaveLength(1)
+      expect(points[0].attributes.status).toBe('timeout')
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   it('records secret, Filestore, image, volume and credential boundaries', async () => {

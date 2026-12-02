@@ -29,7 +29,7 @@ import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { OnAsyncEvent } from '../../common/decorators/on-async-event.decorator'
 import { OrganizationEvents } from '../../organization/constants/organization-events.constant'
 import { OrganizationUserRemovedEvent } from '../../organization/events/organization-user-removed.event'
-import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 @Injectable()
 export class NotificationService {
@@ -69,12 +69,15 @@ export class NotificationService {
     this.notificationEmitter.emitBoxDesiredStateUpdated(dto, event.oldDesiredState, event.newDesiredState)
   }
 
-  @WithInstrumentation('box.state_notification_publish')
   private async publishBoxTransition(event: BoxStateUpdatedEvent | BoxDesiredStateUpdatedEvent): Promise<void> {
+    const attributes = { component: NotificationService.name, method: 'publishBoxTransition' }
+    const timed = startTimedOperation('box.state_notification_publish', attributes, attributes)
     // Readiness waiters need the state as soon as it is observed, before dashboard metadata is loaded.
     try {
       await this.redis.publish(BOX_EVENT_CHANNEL, JSON.stringify(event))
+      timed.finish()
     } catch (error) {
+      timed.finish('error', error)
       this.logger.error('Failed to publish box state for readiness waiters', error)
     }
   }

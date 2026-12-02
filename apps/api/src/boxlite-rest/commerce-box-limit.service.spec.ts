@@ -7,16 +7,19 @@ jest.mock('axios', () => ({
   __esModule: true,
   default: { get: jest.fn() },
 }))
+jest.mock('../common/utils/cache-metrics.util', () => ({ recordApiModuleCacheAccess: jest.fn() }))
 
 import axios from 'axios'
 import { HttpStatus } from '@nestjs/common'
 import { CommerceBoxLimitService } from './commerce-box-limit.service'
+import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
 import {
   BOX_CREATION_ADMISSION_UNAVAILABLE_CODE,
   BoxCreationAdmissionUnavailableError,
 } from '../box/errors/box-creation-limit.error'
 
 const get = axios.get as jest.Mock
+const cacheAccess = jest.mocked(recordApiModuleCacheAccess)
 
 type RedisMock = {
   get: jest.Mock
@@ -58,6 +61,7 @@ function expectUnavailable(error: unknown): void {
 
 beforeEach(() => {
   get.mockReset()
+  cacheAccess.mockClear()
 })
 
 describe('CommerceBoxLimitService', () => {
@@ -80,6 +84,16 @@ describe('CommerceBoxLimitService', () => {
     expect(redis.get).toHaveBeenCalledWith('commerce:box-limit:v1:org-1')
     expect(redis.set).not.toHaveBeenCalled()
     expect(get).not.toHaveBeenCalled()
+    expect(cacheAccess).toHaveBeenCalledWith('commerce_box_limit', 'hit')
+  })
+
+  it('counts invalid cached limits as misses before consulting Commerce', async () => {
+    get.mockResolvedValueOnce({ data: catalog }).mockResolvedValueOnce({ data: { plan: { planId: 'pro' } } })
+    const { service } = makeService({}, { get: jest.fn().mockResolvedValue('limit:not-a-number') })
+
+    await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
+    expect(cacheAccess).toHaveBeenCalledTimes(1)
+    expect(cacheAccess).toHaveBeenCalledWith('commerce_box_limit', 'miss')
   })
 
   it('fetches the catalog and organization plan in parallel and resolves the subscribed limit', async () => {
@@ -139,6 +153,8 @@ describe('CommerceBoxLimitService', () => {
     expect(redis.get).toHaveBeenCalledTimes(1)
     expect(get).toHaveBeenCalledTimes(2)
     expect(redis.set).toHaveBeenCalledTimes(1)
+    expect(cacheAccess).toHaveBeenCalledTimes(1)
+    expect(cacheAccess).toHaveBeenCalledWith('commerce_box_limit', 'miss')
   })
 
   it('falls back to Commerce when Redis reads or writes fail', async () => {
@@ -153,6 +169,7 @@ describe('CommerceBoxLimitService', () => {
 
     await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
     expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 30)
+    expect(cacheAccess).toHaveBeenCalledWith('commerce_box_limit', 'miss')
   })
 
   it.each([
