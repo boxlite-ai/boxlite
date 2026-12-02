@@ -226,8 +226,13 @@ describe('BoxRepository creation admission', () => {
   it('shares one lock budget across the lane, shared key, and fallback without charging the count', async () => {
     const { boxRepository, entityManager } = makeRepository(993)
     const random = mockAdmissionLanes(0)
-    const clock = jest.spyOn(performance, 'now')
-    for (const ms of [0, 1200, 1200, 3100, 9000, 9001]) clock.mockReturnValueOnce(ms)
+    let now = 0
+    const clock = jest.spyOn(performance, 'now').mockImplementation(() => now)
+    const lockWaits = [1200, 1900, 7100]
+    entityManager.query.mockImplementation(async () => {
+      now += lockWaits.shift() ?? 0
+      return []
+    })
 
     try {
       await boxRepository.insert(box(), 1000)
@@ -247,7 +252,12 @@ describe('BoxRepository creation admission', () => {
 
   it('does not start another lock wait once the admission budget is exhausted', async () => {
     const { boxRepository, entityManager, transaction } = makeRepository()
-    const clock = jest.spyOn(performance, 'now').mockReturnValueOnce(0).mockReturnValue(5000)
+    let now = 0
+    const clock = jest.spyOn(performance, 'now').mockImplementation(() => now)
+    entityManager.query.mockImplementation(async () => {
+      now = 5000
+      return []
+    })
 
     try {
       await expect(boxRepository.insert(box(), 100)).rejects.toBeInstanceOf(BoxCreationAdmissionUnavailableError)
