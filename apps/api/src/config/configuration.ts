@@ -940,6 +940,12 @@ const configuration = {
     validationCacheTtlSeconds: parseInt(process.env.API_KEY_VALIDATION_CACHE_TTL_SECONDS || '10', 10),
     userCacheTtlSeconds: parseInt(process.env.API_KEY_USER_CACHE_TTL_SECONDS || '60', 10),
   },
+  runnerAuthCache: {
+    enabled: process.env.ENABLE_RUNNER_AUTH_CACHE !== 'false',
+  },
+  apiModuleCache: {
+    enabled: process.env.ENABLE_API_MODULE_CACHE !== 'false',
+  },
   runnerHealthTimeout: parseInt(process.env.RUNNER_HEALTH_TIMEOUT_SECONDS || '3', 10),
   warmPool: {
     candidateLimit: parseInt(process.env.WARM_POOL_CANDIDATE_LIMIT || '300', 10),
