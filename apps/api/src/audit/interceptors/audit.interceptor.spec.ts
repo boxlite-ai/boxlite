@@ -189,9 +189,7 @@ describe('AuditInterceptor', () => {
 
   it('measures audit preparation separately from a failing downstream handler', async () => {
     const exporter = new InMemorySpanExporter()
-    trace.setGlobalTracerProvider(
-      new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] }),
-    )
+    trace.setGlobalTracerProvider(new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] }))
     const auditContext: AuditContext = { action: AuditAction.CREATE, targetType: AuditTarget.BOX }
     const auditService = {
       createLog: jest.fn().mockResolvedValue({ id: 'audit-1' }),

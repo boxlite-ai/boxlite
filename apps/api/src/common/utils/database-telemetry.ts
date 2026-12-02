@@ -9,7 +9,7 @@ import { context, metrics } from '@opentelemetry/api'
 import { DataSource, EntityManager } from 'typeorm'
 import { QueryResultCache } from 'typeorm/cache/QueryResultCache'
 import { QueryResultCacheOptions } from 'typeorm/cache/QueryResultCacheOptions'
-import { startTimedEvent, startTimedOperation } from '../decorators/otel.decorator'
+import { startTimedOperation } from '../decorators/otel.decorator'
 
 type PostgresPool = {
   totalCount: number
