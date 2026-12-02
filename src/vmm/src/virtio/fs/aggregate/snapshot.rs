@@ -145,7 +145,9 @@ impl AggregateFs {
                     .get(&export.root)
                     .copied()
                     .unwrap_or(ExportPhase::Preparing);
-                if phase != ExportPhase::Mounted {
+                // Only an export the guest is unmounting loses its nodes; a
+                // `Preparing` export is saved and restored as `Mounted`.
+                if phase == ExportPhase::Detaching {
                     refuse!("export {} is {phase:?}", export.name.to_string_lossy());
                 }
             }

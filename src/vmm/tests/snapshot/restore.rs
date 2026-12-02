@@ -1210,11 +1210,22 @@ fn read_disk_sector(path: &Path, format: crate::DiskFormat, offset: u64) -> Vec<
     buf
 }
 
+/// The highest tick a `SNAP_TICK` line reports, whatever follows the number.
 fn highest_snap_tick(log: &str) -> Option<u64> {
     log.lines()
         .filter_map(|line| line.strip_prefix("SNAP_TICK "))
-        .filter_map(|num| num.trim().parse::<u64>().ok())
+        .filter_map(|rest| rest.split_whitespace().next())
+        .filter_map(|num| num.parse::<u64>().ok())
         .max()
+}
+
+/// The `hot` flag of every `SNAP_TICK <n> hot=<flag>` line, in print order.
+fn hot_flags(log: &str) -> Vec<u8> {
+    log.lines()
+        .filter_map(|line| line.strip_prefix("SNAP_TICK "))
+        .filter_map(|rest| rest.split_once(" hot="))
+        .filter_map(|(_, hot)| hot.parse().ok())
+        .collect()
 }
 
 fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
@@ -1458,6 +1469,15 @@ fn fs_export_directory(dir: &Path) -> (PathBuf, Vec<u8>) {
     (export, held)
 }
 
+/// The export the host adds while the source VM runs, holding the note the
+/// guest reads back each tick.
+fn fs_hot_directory(dir: &Path) -> PathBuf {
+    let hot = dir.join("hot");
+    fs::create_dir(&hot).unwrap();
+    fs::write(hot.join("note"), b"note\n").unwrap();
+    hot
+}
+
 fn journal_offset_4096(path: &Path) -> u64 {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -1497,14 +1517,28 @@ fn run_fs_snapshot_e2e() {
     )
     .unwrap();
     let (export, held) = fs_export_directory(dir.path());
+    let hot = fs_hot_directory(dir.path());
     let journal = export.join("journal");
+    let shared = crate::FsShareConfig {
+        name: "shared".into(),
+        path: export.clone(),
+        read_only: false,
+    };
     let filesystem = crate::FsConfig {
         tag: "snapfs".into(),
-        shares: vec![crate::FsShareConfig {
-            name: "shared".into(),
-            path: export.clone(),
-            read_only: false,
-        }],
+        shares: vec![shared.clone()],
+    };
+    // The saved session lists `mount-1` beside the boot share.
+    let restored_filesystem = crate::FsConfig {
+        tag: "snapfs".into(),
+        shares: vec![
+            shared,
+            crate::FsShareConfig {
+                name: "mount-1".into(),
+                path: hot.clone(),
+                read_only: false,
+            },
+        ],
     };
 
     let source_log = SerialSink::default();
@@ -1518,7 +1552,7 @@ fn run_fs_snapshot_e2e() {
             cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
             initramfs: Some(initramfs_path.clone()),
             disks: vec![],
-            filesystem: Some(filesystem.clone()),
+            filesystem: Some(filesystem),
             vsock: None,
             network: None,
             virtio_console: false,
@@ -1538,6 +1572,22 @@ fn run_fs_snapshot_e2e() {
             &source_log,
             |log| log.contains("SNAP_PHASE1_OK") && highest_snap_tick(log).is_some(),
             "SNAP_PHASE1_OK and a tick",
+        );
+
+        // A mount added while the VM runs. No controller reports it `Mounted`,
+        // so the export is still `Preparing` when the snapshot takes it.
+        let aggregate = crate::lookup_aggregate("snapfs").unwrap();
+        aggregate
+            .register_fd("mount-1".into(), File::open(&hot).unwrap(), false)
+            .unwrap();
+        assert_eq!(
+            aggregate.export_phase("mount-1").unwrap(),
+            crate::ExportPhase::Preparing
+        );
+        wait_for_guest(
+            &source_log,
+            |log| hot_flags(log).contains(&1),
+            "a hot=1 tick",
         );
 
         source_control.request_pause().unwrap();
@@ -1591,6 +1641,7 @@ fn run_fs_snapshot_e2e() {
     let source_text = source_log.text();
     assert_eq!(highest_snap_tick(&source_text), Some(30), "{source_text}");
     assert!(!source_text.contains("SNAP_FAIL"), "{source_text}");
+    assert!(hot_flags(&source_text).contains(&1), "{source_text}");
     assert_eq!(journal_offset_4096(&journal), 30);
 
     // The saved session is too large for the transport's 4096-byte envelope.
@@ -1612,7 +1663,7 @@ fn run_fs_snapshot_e2e() {
         &snap_files.memory,
         crate::RestoreConfig {
             disks: vec![],
-            filesystem: Some(filesystem.clone()),
+            filesystem: Some(restored_filesystem),
         },
         Box::new(restored_log.clone()),
     )
@@ -1640,6 +1691,12 @@ fn run_fs_snapshot_e2e() {
         "restored guest did not advance past snap_tick={tick_at_snap}:\n{restored_text}"
     );
     assert!(!restored_text.contains("SNAP_FAIL"), "{restored_text}");
+    // Every restored tick reads the mount the source guest had not mounted.
+    let restored_hot = hot_flags(&restored_text);
+    assert!(
+        !restored_hot.is_empty() && restored_hot.iter().all(|&hot| hot == 1),
+        "{restored_text}"
+    );
     drop(restored_vm);
     assert_eq!(
         highest_snap_tick(&restored_text),
