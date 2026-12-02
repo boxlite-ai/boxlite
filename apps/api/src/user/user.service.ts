@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, NotFoundException } from '@nestjs/common'
+import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common'
+import { InjectRedis } from '@nestjs-modules/ioredis'
+import Redis from 'ioredis'
 import { InjectRepository } from '@nestjs/typeorm'
 import { User } from './user.entity'
 import { DataSource, ILike, In, QueryFailedError, Repository } from 'typeorm'
@@ -20,14 +22,19 @@ import { Organization } from '../organization/entities/organization.entity'
 import { Context } from '../common/context/context'
 import { normalizeRegistrationEmail } from './registration-email'
 import { UserAlreadyExistsException } from './user-already-exists.exception'
+import { ApiKey } from '../api-key/api-key.entity'
+import { apiKeyValidationCacheKey } from '../common/utils/api-key'
 
 @Injectable()
 export class UserService {
+  private readonly logger = new Logger(UserService.name)
+
   constructor(
     @InjectRepository(User)
     private readonly userRepository: Repository<User>,
     private readonly eventEmitter: EventEmitter2,
     private readonly dataSource: DataSource,
+    @Optional() @InjectRedis() private readonly redis?: Redis,
   ) {}
 
   /** Records the user.registration events of the new user, started by ctx. */
@@ -151,12 +158,33 @@ export class UserService {
 
     if (updateUserDto.emailVerified) {
       user.emailVerified = updateUserDto.emailVerified
-      await this.dataSource.transaction(async (em) => {
+      const verification = await this.dataSource.transaction(async (em) => {
         await em.save(user)
-        await this.eventEmitter.emitAsync(UserEvents.EMAIL_VERIFIED, new UserEmailVerifiedEvent(em, user.id))
+        const event = new UserEmailVerifiedEvent(em, user.id)
+        await this.eventEmitter.emitAsync(UserEvents.EMAIL_VERIFIED, event)
+        return event
       })
+      await verification.runAfterCommitTasks()
     }
 
-    return this.userRepository.save(user)
+    const saved = await this.userRepository.save(user)
+    await this.invalidateAuthenticationCache(userId)
+    return saved
+  }
+
+  private async invalidateAuthenticationCache(userId: string): Promise<void> {
+    if (!this.redis) return
+    try {
+      const apiKeys = await this.dataSource.getRepository(ApiKey).find({
+        where: { userId },
+        select: { keyHash: true },
+      })
+      await this.redis.del(
+        `api-key:user:${userId}`,
+        ...apiKeys.map((apiKey) => apiKeyValidationCacheKey(apiKey.keyHash)),
+      )
+    } catch (error) {
+      this.logger.warn(`Failed to invalidate user authentication cache for ${userId}: ${error}`)
+    }
   }
 }

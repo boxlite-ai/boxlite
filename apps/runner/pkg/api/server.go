@@ -26,6 +26,7 @@ import (
 
 	"github.com/boxlite-ai/runner/cmd/runner/config"
 	"github.com/boxlite-ai/runner/internal"
+	"github.com/boxlite-ai/runner/internal/timing"
 	"github.com/boxlite-ai/runner/pkg/api/controllers"
 	"github.com/boxlite-ai/runner/pkg/api/docs"
 	"github.com/boxlite-ai/runner/pkg/api/middlewares"
@@ -45,37 +46,40 @@ import (
 )
 
 type ApiServerConfig struct {
-	Logger      *slog.Logger
-	ApiPort     int
-	ApiToken    string
-	TLSCertFile string
-	TLSKeyFile  string
-	EnableTLS   bool
-	LogRequests bool
+	Logger               *slog.Logger
+	ApiPort              int
+	ApiToken             string
+	TLSCertFile          string
+	TLSKeyFile           string
+	EnableTLS            bool
+	LogRequests          bool
+	DirectCreateExecutor controllers.DirectCreateExecutor
 }
 
 func NewApiServer(config ApiServerConfig) *ApiServer {
 	return &ApiServer{
-		logger:      config.Logger.With(slog.String("component", "server")),
-		apiPort:     config.ApiPort,
-		apiToken:    config.ApiToken,
-		tlsCertFile: config.TLSCertFile,
-		tlsKeyFile:  config.TLSKeyFile,
-		enableTLS:   config.EnableTLS,
-		logRequests: config.LogRequests,
+		logger:               config.Logger.With(slog.String("component", "server")),
+		apiPort:              config.ApiPort,
+		apiToken:             config.ApiToken,
+		tlsCertFile:          config.TLSCertFile,
+		tlsKeyFile:           config.TLSKeyFile,
+		enableTLS:            config.EnableTLS,
+		logRequests:          config.LogRequests,
+		directCreateExecutor: config.DirectCreateExecutor,
 	}
 }
 
 type ApiServer struct {
-	logger      *slog.Logger
-	apiPort     int
-	apiToken    string
-	tlsCertFile string
-	tlsKeyFile  string
-	enableTLS   bool
-	httpServer  *http.Server
-	router      *gin.Engine
-	logRequests bool
+	logger               *slog.Logger
+	apiPort              int
+	apiToken             string
+	tlsCertFile          string
+	tlsKeyFile           string
+	enableTLS            bool
+	httpServer           *http.Server
+	router               *gin.Engine
+	logRequests          bool
+	directCreateExecutor controllers.DirectCreateExecutor
 }
 
 func (a *ApiServer) Start(ctx context.Context) error {
@@ -120,6 +124,14 @@ func (a *ApiServer) Start(ctx context.Context) error {
 
 	protected := a.router.Group("/")
 	protected.Use(middlewares.AuthMiddleware(a.apiToken))
+	protected.GET("/timing/:box_id", func(ctx *gin.Context) {
+		boxID := ctx.Param("box_id")
+		ctx.Header("Cache-Control", "no-store")
+		ctx.JSON(http.StatusOK, gin.H{"box_id": boxID, "events": timing.Snapshot(boxID)})
+	})
+	if a.directCreateExecutor != nil {
+		protected.POST("/internal/jobs/:jobId/direct-create", controllers.DirectCreate(a.directCreateExecutor))
+	}
 
 	metricsController := protected.Group("/metrics")
 	{

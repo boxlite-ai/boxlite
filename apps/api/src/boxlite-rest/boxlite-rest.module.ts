@@ -27,6 +27,7 @@ import { UserModule } from '../user/user.module'
 import { BoxliteMeController } from './boxlite-me.controller'
 import { BoxliteConfigController } from './boxlite-config.controller'
 import { BoxliteBoxController } from './boxlite-box.controller'
+import { BoxliteTimingController } from './boxlite-timing.controller'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
 import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
 import { BoxliteVolumeController } from './boxlite-volume.controller'
@@ -42,6 +43,9 @@ import { RequestReplayModule } from './request-replay.module'
 import { AuditModule } from '../audit/audit.module'
 import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
 import { BoxReadinessInterceptor } from '../box/interceptors/box-readiness.interceptor'
+import { RunnerProxyAgents } from './runner-proxy-agents'
+import { HostForStatService } from './host-for-stat.service'
+import { SpeculativeCreateAdmissionService } from './speculative-create-admission.service'
 
 @Module({
   imports: [
@@ -67,6 +71,7 @@ import { BoxReadinessInterceptor } from '../box/interceptors/box-readiness.inter
     BoxliteMeController,
     BoxliteConfigController,
     BoxliteBoxController,
+    BoxliteTimingController,
     BoxliteProxyController,
     BoxliteVolumeController,
     BoxliteRegistryController,
@@ -76,8 +81,11 @@ import { BoxReadinessInterceptor } from '../box/interceptors/box-readiness.inter
   ],
   providers: [
     BoxReadinessInterceptor,
+    RunnerProxyAgents,
     BoxliteWsProxyService,
+    HostForStatService,
     CommerceBoxLimitService,
+    SpeculativeCreateAdmissionService,
     CiConnectService,
     CiSettingsService,
     CiNativeState,

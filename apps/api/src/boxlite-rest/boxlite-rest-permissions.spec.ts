@@ -33,6 +33,7 @@ const reflector = new Reflector()
 const EXPECTED: Record<string, OrganizationResourcePermission[] | null> = {
   // box controller
   createBox: [WRITE_BOXES],
+  createSimulate: [WRITE_BOXES],
   listBoxes: null,
   getBox: null,
   getBoxUsage: null,
@@ -104,7 +105,7 @@ describe('execution inventory authorization', () => {
       } as never,
       reflector,
     )
-    Object.assign(guard, { redis: { get: async () => null, set: async () => 'OK' } })
+    Object.assign(guard, { redis: { get: async () => null, set: async () => 'OK', eval: async () => 1 } })
     return guard
   }
 

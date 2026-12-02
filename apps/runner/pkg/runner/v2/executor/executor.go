@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -23,6 +24,7 @@ import (
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	"github.com/boxlite-ai/common-go/pkg/utils"
 	"github.com/boxlite-ai/runner/internal/metrics"
+	"github.com/boxlite-ai/runner/internal/timing"
 	runnerapiclient "github.com/boxlite-ai/runner/pkg/apiclient"
 	"github.com/boxlite-ai/runner/pkg/backend"
 	"github.com/boxlite-ai/runner/pkg/storage"
@@ -53,6 +55,7 @@ type Executor struct {
 	operationMu       sync.Mutex
 	boxOperations     map[string]*boxOperation
 	secretFetcher     *secretFetcher
+	jobcache          *jobCache
 }
 
 type boxOperation struct {
@@ -112,8 +115,49 @@ func (e *Executor) Recover(ctx context.Context, job *apiclient.Job) {
 	e.Execute(context.WithValue(ctx, startupRecoveryKey{}, true), job)
 }
 
-// Execute processes a job and updates its status.
+func (e *Executor) directJobCache() *jobCache {
+	e.operationMu.Lock()
+	defer e.operationMu.Unlock()
+	if e.jobcache == nil {
+		e.jobcache = newJobCache(defaultJobCacheTTL, defaultJobCacheCapacity, time.Now)
+	}
+	return e.jobcache
+}
+
+// AcceptDirectCreate atomically registers a direct CREATE_BOX and returns without waiting for native work.
+func (e *Executor) AcceptDirectCreate(ctx context.Context, job *apiclient.Job) error {
+	ctx = context.WithoutCancel(ctx)
+	cache := e.directJobCache()
+	entry, isNew, err := cache.register(job.GetId())
+	if err != nil {
+		return err
+	}
+	if isNew {
+		go e.execute(ctx, job, entry)
+		return nil
+	}
+
+	done, result, reported := cache.snapshot(entry)
+	if done && !reported {
+		go e.retryDirectReport(ctx, job, entry, result)
+	}
+	return nil
+}
+
+func (e *Executor) retryDirectReport(ctx context.Context, job *apiclient.Job, entry *jobCacheEntry, result *jobResult) {
+	ctx = e.extractTraceContext(ctx, job)
+	if err := e.updateJobStatus(ctx, job.GetId(), result.status, result.resultMetadata, result.errorMessage); err != nil {
+		e.log.ErrorContext(ctx, "Failed to retry direct job status", "job_id", job.GetId(), "error", err)
+		return
+	}
+	e.directJobCache().markReported(entry)
+}
+
 func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
+	e.execute(ctx, job, nil)
+}
+
+func (e *Executor) execute(ctx context.Context, job *apiclient.Job, directEntry *jobCacheEntry) {
 	if job.Type == apiclient.JOBTYPE_EXPORT_CHECKPOINT || job.Type == apiclient.JOBTYPE_UPLOAD_CHECKPOINT || job.Type == apiclient.JOBTYPE_IMPORT_CHECKPOINT {
 		// Native export cancellation stops waiting, not capture. The accepted
 		// job owns its files and BOX slot until native work actually returns.
@@ -121,6 +165,27 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 	}
 	// Extract trace context from job to continue distributed trace
 	ctx = e.extractTraceContext(ctx, job)
+	jobAttributes := []attribute.KeyValue{
+		attribute.String("job.id", job.GetId()),
+		attribute.String("job.type", string(job.GetType())),
+	}
+	if job.GetResourceType() == "BOX" {
+		jobAttributes = append(jobAttributes, attribute.String("box_id", job.GetResourceId()))
+	}
+	tracer := otel.Tracer("runner")
+	now := time.Now()
+	startedAt, hasCreatedAt := jobWaitStartedAt(job.GetCreatedAt(), now)
+	jobSpanOptions := []trace.SpanStartOption{trace.WithAttributes(jobAttributes...)}
+	if hasCreatedAt {
+		jobSpanOptions = append(jobSpanOptions, trace.WithTimestamp(startedAt))
+	}
+	ctx, jobSpan := tracer.Start(ctx, "job", jobSpanOptions...)
+	defer jobSpan.End()
+	if hasCreatedAt {
+		waitAttributes := append(jobAttributes, attribute.String("job.enqueued_at", job.GetCreatedAt()))
+		_, waitSpan := tracer.Start(ctx, "job.wait", trace.WithTimestamp(startedAt), trace.WithAttributes(waitAttributes...))
+		waitSpan.End(trace.WithTimestamp(now))
+	}
 
 	// Build log fields
 	jobLog := e.log.With(
@@ -146,8 +211,30 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 
 	jobLog.InfoContext(ctx, "Executing job")
 
+	var op string
+	switch job.GetType() {
+	case apiclient.JOBTYPE_CREATE_BOX:
+		op = "create"
+	case apiclient.JOBTYPE_DESTROY_BOX:
+		op = "destroy"
+	}
+	ids := timing.IDs{BoxID: job.GetResourceId(), JobID: job.GetId()}
+
 	// Execute the job based on type
-	resultMetadata, err := e.executeJob(ctx, job)
+	jobCtx := ctx
+	var destroySkipped *bool
+	if op == "destroy" {
+		jobCtx, destroySkipped = timing.WithDestroySkipped(ctx)
+	}
+	jobStart := time.Now()
+	resultMetadata, err := e.executeJob(jobCtx, job)
+	if op != "" {
+		status := timing.Status(err)
+		if err == nil && destroySkipped != nil && *destroySkipped {
+			status = timing.Skipped
+		}
+		timing.Emit(op, op+".finished", status, jobStart, ids)
+	}
 
 	// Update job status
 	status := apiclient.JOBSTATUS_COMPLETED
@@ -156,24 +243,46 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 		status = apiclient.JOBSTATUS_FAILED
 		errMsg := err.Error()
 		errorMessage = &errMsg
+		jobSpan.RecordError(err)
+		jobSpan.SetStatus(codes.Error, "job execution failed")
 		jobLog.ErrorContext(ctx, "Job failed", "error", err)
 	} else {
 		jobLog.InfoContext(ctx, "Job completed successfully")
+	}
+
+	if directEntry != nil {
+		e.directJobCache().complete(directEntry, &jobResult{
+			status:         status,
+			resultMetadata: resultMetadata,
+			errorMessage:   errorMessage,
+		})
 	}
 
 	if e.reportCtx.Err() != nil {
 		return
 	}
 	reportCtx := trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(ctx))
-	if err := e.updateJobStatus(reportCtx, job.GetId(), status, resultMetadata, errorMessage); err != nil {
-		jobLog.ErrorContext(ctx, "Failed to update job status", "error", err)
+	// Report status to API
+	reportStart := time.Now()
+	reportErr := e.updateJobStatus(reportCtx, job.GetId(), status, resultMetadata, errorMessage)
+	if op != "" {
+		timing.Emit(op, op+".job_status", timing.Status(reportErr), reportStart, ids)
+	}
+	if reportErr != nil {
+		jobSpan.RecordError(reportErr)
+		jobSpan.SetStatus(codes.Error, "update job status failed")
+		jobLog.ErrorContext(ctx, "Failed to update job status", "error", reportErr)
 	} else {
+		if directEntry != nil {
+			e.directJobCache().markReported(directEntry)
+		}
 		e.acknowledgeCheckpointUpload(ctx, job)
 	}
 }
 
 // executeJob dispatches to the appropriate handler based on job type
 func (e *Executor) executeJob(ctx context.Context, job *apiclient.Job) (any, error) {
+	dispatchStart := time.Now()
 	if job.ResourceType == "BOX" {
 		unlock := e.lockBox(job.ResourceId)
 		defer unlock()
@@ -202,13 +311,15 @@ func (e *Executor) executeJob(ctx context.Context, job *apiclient.Job) (any, err
 	var err error
 	switch job.GetType() {
 	case apiclient.JOBTYPE_CREATE_BOX:
-		resultMetadata, err = e.createBox(ctx, job)
+		ids := timing.IDs{BoxID: job.GetResourceId(), JobID: job.GetId()}
+		timing.Emit("create", "create.dispatched", timing.OK, timing.ReceiptOr(ctx, dispatchStart), ids)
+		resultMetadata, err = e.createBox(timing.WithJobID(ctx, ids.JobID), job)
 	case apiclient.JOBTYPE_START_BOX:
 		resultMetadata, err = e.startBox(ctx, job)
 	case apiclient.JOBTYPE_STOP_BOX:
 		resultMetadata, err = e.stopBox(ctx, job)
 	case apiclient.JOBTYPE_DESTROY_BOX:
-		resultMetadata, err = e.destroyBox(ctx, job)
+		resultMetadata, err = e.destroyBox(timing.WithJobID(ctx, job.GetId()), job)
 	case apiclient.JOBTYPE_EXPORT_BOX:
 		resultMetadata, err = e.exportBox(ctx, job)
 	case apiclient.JOBTYPE_IMPORT_BOX:
@@ -292,6 +403,14 @@ func (e *Executor) updateJobStatus(ctx context.Context, jobID string, status api
 	}
 
 	return err
+}
+
+func jobWaitStartedAt(createdAt string, now time.Time) (time.Time, bool) {
+	startedAt, err := time.Parse(time.RFC3339Nano, createdAt)
+	if err != nil || startedAt.After(now) {
+		return time.Time{}, false
+	}
+	return startedAt, true
 }
 
 // parsePayload is a helper to parse job payload into a specific type

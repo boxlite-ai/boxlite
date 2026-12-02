@@ -10,7 +10,9 @@ import { HTTP_CODE_METADATA, METHOD_METADATA, PATH_METADATA, ROUTE_ARGS_METADATA
 import { Reflector } from '@nestjs/core'
 import { createProxyMiddleware } from 'http-proxy-middleware'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 import { hasNoEffect } from '../common/replay-no-effect'
+import { requestTiming } from '../common/utils/request-timing.util'
 import { Context } from '../common/context/context'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
@@ -40,7 +42,7 @@ function makeHarness() {
     getNetworkTunnelUrl: jest.fn().mockResolvedValue('https://3000-box.proxy.test'),
   }
   const runnerService = {
-    findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
+    findProxyTarget: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
   }
   const autoResume = { ensureReady: jest.fn().mockResolvedValue(undefined) }
   const tunnelService = {
@@ -52,8 +54,9 @@ function makeHarness() {
     runnerService as never,
     autoResume as never,
     tunnelService as never,
+    new RunnerProxyAgents() as never,
   )
-  return { controller, boxService, autoResume, tunnelService }
+  return { controller, boxService, runnerService, autoResume, tunnelService }
 }
 
 describe('BoxliteProxyController', () => {
@@ -172,6 +175,82 @@ describe('BoxliteProxyController', () => {
     expect(autoResume.ensureReady).not.toHaveBeenCalled()
     expect(createProxyMiddleware).not.toHaveBeenCalled()
   })
+
+  it('does not wait for the activity write before proxying exec', async () => {
+    const proxyHandler = jest.fn()
+    jest.mocked(createProxyMiddleware).mockReturnValue(proxyHandler as never)
+    const { controller, boxService, runnerService } = makeHarness()
+    boxService.updateLastActivityAt.mockReturnValue(new Promise<void>(() => undefined))
+
+    let settled = false
+    const pending = controller
+      .proxyExec(
+        activeAuth as never,
+        'public-box',
+        { method: 'GET', params: {} } as never,
+        new EventEmitter() as never,
+        jest.fn(),
+      )
+      .then(() => {
+        settled = true
+      })
+    await new Promise(setImmediate)
+
+    expect(settled).toBe(true)
+    expect(runnerService.findProxyTarget).toHaveBeenCalledWith('runner-1')
+    await pending
+  })
+
+  it('looks up the runner while auto-resume is still pending', async () => {
+    jest.mocked(createProxyMiddleware).mockReturnValue(jest.fn() as never)
+    const { controller, runnerService, autoResume } = makeHarness()
+    let finishResume: () => void
+    autoResume.ensureReady.mockReturnValue(
+      new Promise<void>((resolve) => {
+        finishResume = resolve
+      }),
+    )
+
+    const pending = controller.proxyExec(
+      activeAuth as never,
+      'box-uuid',
+      { method: 'GET', params: {} } as never,
+      new EventEmitter() as never,
+      jest.fn(),
+    )
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect(runnerService.findProxyTarget).toHaveBeenCalledWith('runner-1')
+    finishResume!()
+    await pending
+  })
+
+  it('waits for both parallel failures and reports the auto-resume error first', async () => {
+    const { controller, runnerService, autoResume } = makeHarness()
+    let rejectResume!: (error: Error) => void
+    let rejectRunner!: (error: Error) => void
+    autoResume.ensureReady.mockReturnValue(new Promise((_resolve, reject) => (rejectResume = reject)))
+    runnerService.findProxyTarget.mockReturnValue(new Promise((_resolve, reject) => (rejectRunner = reject)))
+
+    const pending = controller.proxyExec(
+      activeAuth as never,
+      'box-uuid',
+      { method: 'GET', params: {} } as never,
+      new EventEmitter() as never,
+      jest.fn(),
+    )
+    let settled = false
+    void pending.finally(() => (settled = true)).catch(() => undefined)
+    await new Promise(setImmediate)
+    rejectRunner(new Error('runner lookup failed'))
+    await new Promise(setImmediate)
+    expect(settled).toBe(false)
+    rejectResume(new Error('resume failed'))
+
+    await expect(pending).rejects.toThrow('resume failed')
+    expect(createProxyMiddleware).not.toHaveBeenCalled()
+  })
+
   it('lists a stopped box without resuming it or extending its idle lifetime', async () => {
     jest.mocked(createProxyMiddleware).mockReturnValue(jest.fn() as never)
     const { controller, boxService, autoResume } = makeHarness()

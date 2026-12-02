@@ -5,6 +5,7 @@ package controllers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,12 +21,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/boxlite-ai/runner/internal/timing"
 	"github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 // stubAttachExec is a substitutable attachExec for unit-testing the
@@ -280,15 +286,25 @@ func readNextDataFrame(t *testing.T, conn *websocket.Conn, deadline time.Duratio
 }
 
 func TestBoxliteExecAttach_StdinAndExit(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	defer func() {
+		otel.SetTracerProvider(previous)
+		_ = provider.Shutdown(context.Background())
+	}()
+
 	stub := newStubAttachExec()
 	stub.exitCode = 42
-	cleanup := withStubExec(t, "exec-1", stub)
+	execID := uuid.NewString()
+	cleanup := withStubExec(t, execID, stub)
 	defer cleanup()
 
 	srv := newAttachServer(t)
 	defer srv.Close()
 
-	conn, resp, err := dialAttach(t, srv, "exec-1")
+	conn, resp, err := dialAttach(t, srv, execID)
 	if err != nil {
 		t.Fatalf("dial attach: %v (resp=%v)", err, resp)
 	}
@@ -388,6 +404,36 @@ func TestBoxliteExecAttach_StdinAndExit(t *testing.T) {
 	}
 	if stub.disconnect.Load() == 0 {
 		t.Fatal("expected MarkDisconnected to be called")
+	}
+	checkAttachTiming(t, execID, timing.OK, timing.OK)
+
+	var exitSpan sdktrace.ReadOnlySpan
+	var resolveSeen, acceptSeen bool
+	for _, span := range recorder.Ended() {
+		switch span.Name() {
+		case "box.exec.ws_resolve":
+			resolveSeen = true
+		case "box.exec.ws_accept":
+			acceptSeen = true
+		case "box.exec.exit_frame":
+			exitSpan = span
+		}
+	}
+	if !resolveSeen || !acceptSeen {
+		t.Fatalf("missing attach handshake spans: resolve=%v accept=%v", resolveSeen, acceptSeen)
+	}
+	if exitSpan == nil {
+		t.Fatal("missing exit-frame span")
+	}
+	foundExitCode := false
+	for _, attr := range exitSpan.Attributes() {
+		if attr.Key == "exit_code" && attr.Value.AsInt64() == 42 {
+			foundExitCode = true
+			break
+		}
+	}
+	if !foundExitCode {
+		t.Fatalf("exit-frame span attributes = %v, want exit_code=42", exitSpan.Attributes())
 	}
 }
 
@@ -646,13 +692,14 @@ func TestBoxliteExecAttach_PongTimeoutEvictsDeadClient(t *testing.T) {
 	defer restore()
 
 	stub := newStubAttachExec()
-	cleanup := withStubExec(t, "exec-deadpong", stub)
+	execID := uuid.NewString()
+	cleanup := withStubExec(t, execID, stub)
 	defer cleanup()
 
 	srv := newAttachServer(t)
 	defer srv.Close()
 
-	conn, _, err := dialAttach(t, srv, "exec-deadpong")
+	conn, _, err := dialAttach(t, srv, execID)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -679,7 +726,8 @@ func TestBoxliteExecAttach_PongTimeoutEvictsDeadClient(t *testing.T) {
 	deadline := time.After(1500 * time.Millisecond)
 	for {
 		if stub.disconnect.Load() > 0 {
-			return // success: handler tore down and released the slot
+			checkAttachTiming(t, execID, timing.Skipped, timing.Error)
+			return
 		}
 		select {
 		case <-deadline:
@@ -687,6 +735,20 @@ func TestBoxliteExecAttach_PongTimeoutEvictsDeadClient(t *testing.T) {
 				stub.disconnect.Load(), tryReceive(readErr))
 		case <-time.After(20 * time.Millisecond):
 		}
+	}
+}
+
+func checkAttachTiming(t *testing.T, execID, drainStatus, attachStatus string) {
+	t.Helper()
+	var got []timing.Event
+	for _, event := range timing.Snapshot("box") {
+		if event.ExecID == execID {
+			got = append(got, event)
+		}
+	}
+	if len(got) != 2 || got[0].Stage != "exec.output_drained" || got[0].Status != drainStatus ||
+		got[1].Stage != "exec.attach_done" || got[1].Status != attachStatus {
+		t.Fatalf("attach timings for %s = %+v; want output_drained:%s then attach_done:%s", execID, got, drainStatus, attachStatus)
 	}
 }
 

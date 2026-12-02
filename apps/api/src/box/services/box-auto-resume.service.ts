@@ -16,6 +16,7 @@ import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { beginBoxOperation } from '../utils/box-operation.util'
 import { RequestTiming, requestTiming } from '../../common/utils/request-timing.util'
+import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 export const AUTO_RESUME_TIMEOUT_SECONDS = 30
 
@@ -48,34 +49,33 @@ export class BoxAutoResumeService {
   ) {}
 
   /** Submit or join Start and return only after the Box is actually STARTED. */
+  @WithInstrumentation('box.auto_resume')
   async ensureReady(
     admittedBox: ResumeBox,
     organization: Organization,
     admit?: ProxyAdmission,
     timing: RequestTiming = requestTiming(),
   ): Promise<void> {
+    if (isReady(admittedBox)) return
+
     const boxId = admittedBox.id
     let confirmedAt: number | undefined
     const onStarted = () => {
       confirmedAt = performance.now()
     }
-    const begin = () =>
-      beginBoxOperation({
-        kind: 'resume',
-        organizationId: organization.id,
-        ctx: Context.platform(PlatformReason.AUTO_RESUME),
-        scope: 'proxy_api',
-        boxId,
-        timing,
-      })
-    let finish = isReady(admittedBox) ? undefined : begin()
+    const finish = beginBoxOperation({
+      kind: 'resume',
+      organizationId: organization.id,
+      ctx: Context.platform(PlatformReason.AUTO_RESUME),
+      scope: 'proxy_api',
+      boxId,
+      timing,
+    })
     try {
       let box = await this.submitOrJoinStart(boxId, organization, admit, onStarted)
       const stopping =
         box.state === BoxState.STOPPING ||
         (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STOPPED)
-      if (isReady(box) && !finish) return
-      finish ??= begin()
       if (stopping) {
         await this.boxStateWaiter.waitForStopped(box.id, organization.id, AUTO_RESUME_TIMEOUT_SECONDS)
         box = await this.submitOrJoinStart(box.id, organization, admit, onStarted)
@@ -85,7 +85,6 @@ export class BoxAutoResumeService {
       }
       finish({ outcome: 'success', boxId: box.id, confirmedAt })
     } catch (error) {
-      finish ??= begin()
       finish({ outcome: 'exception', error })
       throw error
     }

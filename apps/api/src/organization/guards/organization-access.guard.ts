@@ -11,18 +11,25 @@ import { AuthContext, OrganizationAuthContext } from '../../common/interfaces/au
 import { SystemRole } from '../../user/enums/system-role.enum'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
+import { Singleflight } from '../../common/utils/singleflight.util'
 import { Organization } from '../entities/organization.entity'
+import { OrganizationUser } from '../entities/organization-user.entity'
+import { OrganizationAccessCache } from '../services/organization-access-cache.service'
+import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 @Injectable()
 export class OrganizationAccessGuard implements CanActivate {
   protected readonly logger = new Logger(OrganizationAccessGuard.name)
   @InjectRedis() private readonly redis: Redis
+  private accessCache?: OrganizationAccessCache
+  private membershipSingleflight = new Singleflight()
 
   constructor(
     private readonly organizationService: OrganizationService,
     private readonly organizationUserService: OrganizationUserService,
   ) {}
 
+  @WithInstrumentation('auth.organization_access')
   async canActivate(context: ExecutionContext, currentPermissions = false): Promise<boolean> {
     const request = context.switchToHttp().getRequest()
     // TODO: initialize authContext safely
@@ -88,6 +95,10 @@ export class OrganizationAccessGuard implements CanActivate {
       return true
     }
 
+    if (authContext.apiKey && authContext.apiKey.organizationId === organizationId && !currentPermissions) {
+      return true
+    }
+
     // Machine credentials (runner, proxy, health check, ...) carry no user, and TypeORM
     // drops a where condition whose value is undefined: looking up their membership
     // would return an arbitrary member of the organization.
@@ -96,7 +107,7 @@ export class OrganizationAccessGuard implements CanActivate {
       return false
     }
 
-    const organizationUser = await this.organizationUserService.findOneCached(organizationId, authContext.userId)
+    const organizationUser = await this.getCachedOrganizationUser(organizationId, authContext.userId)
 
     if (!organizationUser) {
       this.logger.warn(
@@ -124,22 +135,26 @@ export class OrganizationAccessGuard implements CanActivate {
 
   private async getCachedOrganization(organizationId: string): Promise<Organization | null> {
     try {
-      const cachedOrganization = await this.redis.get(`organization:${organizationId}`)
-      if (cachedOrganization) {
-        const organization = JSON.parse(cachedOrganization)
-        if (organization.suspendedUntil != null) {
-          organization.suspendedUntil = new Date(organization.suspendedUntil)
-        }
-        return organization
-      }
-      const organization = await this.organizationService.findOne(organizationId)
-      if (organization) {
-        await this.redis.set(`organization:${organizationId}`, JSON.stringify(organization), 'EX', 10)
-        return organization
-      }
-      return null
+      this.accessCache ??= new OrganizationAccessCache(this.redis)
+      return await this.accessCache.getOrganization(organizationId, () =>
+        this.organizationService.findOne(organizationId),
+      )
     } catch (error) {
       this.logger.error('Error getting cached organization:', error)
+      return null
+    }
+  }
+
+  private async getCachedOrganizationUser(organizationId: string, userId: string): Promise<OrganizationUser | null> {
+    try {
+      this.accessCache ??= new OrganizationAccessCache(this.redis)
+      return await this.membershipSingleflight.run(`membership:${organizationId}:${userId}`, () =>
+        this.accessCache!.getOrganizationUser(organizationId, userId, () =>
+          this.organizationUserService.findOne(organizationId, userId),
+        ),
+      )
+    } catch (ex) {
+      this.logger.error('Error getting cached organization user:', ex)
       return null
     }
   }

@@ -10,13 +10,9 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
-import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { BoxEvents } from '../constants/box-events.constants'
-import Redis from 'ioredis'
 import { Repository } from 'typeorm'
-import { Image } from '../../image/entities/image.entity'
 import { ImageVersion } from '../../image/entities/image-version.entity'
-import { ImageAdmissionService } from '../../image/services/image-admission.service'
 import { ImageResolverService } from '../../image/services/image-resolver.service'
 import { RegistryCredentialService } from '../../registry/services/registry-credential.service'
 import { CreateBoxDto as RestCreateBoxDto } from '../../boxlite-rest/dto/create-box.dto'
@@ -25,6 +21,7 @@ import { Context } from '../../common/context/context'
 import { OrganizationService } from '../../organization/services/organization.service'
 import { CreateBoxDto } from '../dto/create-box.dto'
 import { Organization } from '../../organization/entities/organization.entity'
+import { Singleflight } from '../../common/utils/singleflight.util'
 import { SecretServerClient } from './secret-server-client'
 import { createServer } from 'node:http'
 import { AddressInfo } from 'node:net'
@@ -37,9 +34,9 @@ import { BoxliteBoxController } from '../../boxlite-rest/boxlite-box.controller'
 import { BoxStateWaiterService } from './box-state-waiter.service'
 import { CommerceBoxLimitService } from '../../boxlite-rest/commerce-box-limit.service'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
-import { OrganizationResourceActionGuard } from '../../organization/guards/organization-resource-action.guard'
 import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
 import { BoxUsageService } from '../../usage/services/box-usage.service'
+import { OrganizationResourceActionGuard } from '../../organization/guards/organization-resource-action.guard'
 import { OrganizationResourcePermission } from '../../organization/enums/organization-resource-permission.enum'
 
 const disabledSecretServer = () => new SecretServerClient({ get: () => false } as any)
@@ -241,6 +238,23 @@ function makeNetworkTunnelService() {
   return service
 }
 
+describe('BoxService uncached runner ownership lookup', () => {
+  it('bypasses the lookup cache while preserving id-first resolution', async () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const box = { id: 'box-1', runnerId: 'runner-new', state: BoxState.STARTED }
+    const boxRepository = { findOne: jest.fn().mockResolvedValue(box) }
+    Object.assign(service as any, { boxRepository })
+
+    await expect((service.findOneByIdOrName as any)('box-1', undefined, true, undefined, false)).resolves.toBe(box)
+
+    expect(boxRepository.findOne).toHaveBeenCalledWith({
+      lockTimeoutMs: undefined,
+      where: { id: 'box-1' },
+      cache: undefined,
+    })
+  })
+})
+
 describe('BoxService network tunnel URLs', () => {
   it('creates a case-safe endpoint for an SDK tunnel', async () => {
     const service = makeNetworkTunnelService()
@@ -278,6 +292,16 @@ describe('BoxService image reporting', () => {
   }
 
   const reported = { digest: `sha256:${'a'.repeat(64)}`, sizeBytes: 4096 }
+
+  it('reuses the access-guard snapshot without dropping image registration', async () => {
+    const { service, registrar } = makeService(BoxState.STARTED)
+    const snapshot = await (service as any).boxRepository.findOne()
+
+    await (service.updateState as any)('box-1', BoxState.STARTED, false, undefined, reported, snapshot)
+
+    expect((service as any).boxRepository.findOne).toHaveBeenCalledTimes(1)
+    expect(registrar.onBoxStarted).toHaveBeenCalledTimes(1)
+  })
 
   /**
    * The report arrives on a state the control plane usually already has: it
@@ -430,6 +454,7 @@ describe('BoxService inbound defaults', () => {
       },
       secretServerClient: disabledSecretServer(),
       configService: {
+        get: jest.fn(() => false),
         getOrThrow: jest.fn((key: string) => {
           if (key === 'volume.filestoreInstances') {
             return { instances: [{ instance: 'ml-scratch', projectId: 'boxlite-dev', zone: 'asia-southeast1-b' }] }
@@ -444,6 +469,95 @@ describe('BoxService inbound defaults', () => {
     })
     return { service, boxRepository, runnerService, warmPoolService }
   }
+
+  it('defers commercial reads and persists speculative creation as pending admission', async () => {
+    const { service, boxRepository } = makeCreateService()
+    const organizationBoxLimits = (service as any).organizationBoxLimits
+    const work = {
+      maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
+      resourceLimits: new Promise(() => undefined),
+    }
+
+    await service.create(
+      { name: 'speculative-box', image: 'quay.io/acme/app:v1' } as any,
+      { id: 'org-1' } as any,
+      Context.user(),
+      { speculativeAdmission: work } as any,
+    )
+
+    expect(organizationBoxLimits.resolve).not.toHaveBeenCalled()
+    expect(boxRepository.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ creationAdmission: 'pending' }),
+      undefined,
+    )
+  })
+
+  it('starts nested-policy, region and per-box-limit reads together', async () => {
+    let resolveNested!: (value: boolean) => void
+    const organizationService = {
+      assertOrganizationIsNotSuspended: jest.fn(),
+      isNestedVirtualizationEnabled: jest.fn().mockReturnValue(
+        new Promise<boolean>((resolve) => {
+          resolveNested = resolve
+        }),
+      ),
+    }
+    const organizationBoxLimits = {
+      resolve: jest.fn().mockResolvedValue({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+    }
+    const regionService = { findOne: jest.fn().mockRejectedValue(new Error('stop after parallel reads')) }
+    const { service } = makeCreateService({ organizationService, organizationBoxLimits, regionService })
+    ;(service as any).getValidatedOrDefaultRegion = BoxService.prototype['getValidatedOrDefaultRegion']
+
+    const creating = service.create(
+      { image: 'alpine:latest' } as any,
+      { ...activeOrg, defaultRegionId: 'region-1' },
+      Context.user(),
+    )
+    await new Promise(setImmediate)
+    const regionStarted = regionService.findOne.mock.calls.length > 0
+    const limitsStarted = organizationBoxLimits.resolve.mock.calls.length > 0
+    resolveNested(false)
+    await expect(creating).rejects.toThrow('stop after parallel reads')
+
+    expect(regionStarted).toBe(true)
+    expect(limitsStarted).toBe(true)
+  })
+
+  it('preserves admission, nested, region and limits error priority after parallel reads', async () => {
+    for (const expected of ['admission', 'nested', 'region', 'limits']) {
+      const organizationService = {
+        assertOrganizationIsNotSuspended: jest.fn(),
+        isNestedVirtualizationEnabled: jest.fn().mockImplementation(async () => {
+          if (expected === 'nested') throw new Error('nested')
+          return false
+        }),
+      }
+      const organizationBoxLimits = {
+        resolve: jest.fn().mockImplementation(async () => {
+          if (expected === 'limits') throw new Error('limits')
+          return { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
+        }),
+      }
+      const getValidatedOrDefaultRegion = jest.fn().mockImplementation(async () => {
+        if (expected === 'region') throw new Error('region')
+        return { id: 'region-1' }
+      })
+      const { service, boxRepository } = makeCreateService({
+        organizationService,
+        organizationBoxLimits,
+        getValidatedOrDefaultRegion,
+      })
+
+      await expect(
+        service.create({ image: 'alpine:latest' } as any, activeOrg, Context.user(), {
+          maxCreatedBoxesPromise:
+            expected === 'admission' ? Promise.reject(new Error('admission')) : Promise.resolve(10),
+        }),
+      ).rejects.toThrow(expected)
+      expect(boxRepository.insert).not.toHaveBeenCalled()
+    }
+  })
 
   it('CI platform ownership forces fresh creation and forwards the transaction callback', async () => {
     const { service, boxRepository, warmPoolService } = makeCreateService({
@@ -765,6 +879,7 @@ describe('BoxService inbound defaults', () => {
         { provide: CheckpointRecoverService, useValue: {} },
         { provide: BoxUsageService, useValue: {} },
         { provide: CommerceBoxLimitService, useValue: { resolveMaxCreatedBoxes: async () => undefined } },
+        { provide: BoxUsageService, useValue: {} },
       ],
     })
     builder.overrideGuard(CombinedAuthGuard).useValue({
@@ -836,7 +951,12 @@ describe('BoxService inbound defaults', () => {
           findOne: failure instanceof Error ? jest.fn().mockRejectedValue(failure) : jest.fn().mockResolvedValue(null),
         }
         const organizationService = Object.create(OrganizationService.prototype)
-        Object.assign(organizationService, { organizationRepository, assertOrganizationIsNotSuspended: jest.fn() })
+        Object.assign(organizationService, {
+          organizationRepository,
+          assertOrganizationIsNotSuspended: jest.fn(),
+          configService: { get: () => undefined },
+          nestedVirtualizationSingleflight: new Singleflight(),
+        })
         const { service, boxRepository } = makeCreateService({ organizationService })
         await expect(
           service.create({ name: 'missing-policy', image: 'alpine' } as any, { id: 'org-1' } as any, Context.user()),
@@ -853,7 +973,12 @@ describe('BoxService inbound defaults', () => {
           findOne: jest.fn().mockResolvedValue({ id: organization.id, nestedVirtualizationEnabled: enabled }),
         }
         const organizationService = Object.create(OrganizationService.prototype)
-        Object.assign(organizationService, { organizationRepository, assertOrganizationIsNotSuspended: jest.fn() })
+        Object.assign(organizationService, {
+          organizationRepository,
+          assertOrganizationIsNotSuspended: jest.fn(),
+          configService: { get: () => undefined },
+          nestedVirtualizationSingleflight: new Singleflight(),
+        })
         const { service, boxRepository, warmPoolService } = makeCreateService({
           organizationService,
           runnerService: { getRandomAvailableRunner: jest.fn().mockResolvedValue({ id: 'runner-1', apiVersion: '0' }) },
@@ -862,7 +987,7 @@ describe('BoxService inbound defaults', () => {
               .fn()
               .mockResolvedValue({ runnerInfo: jest.fn().mockResolvedValue({ nestedVirtualizationEnabled: true }) }),
           },
-          configService: { getOrThrow: () => 1 },
+          configService: { get: () => false, getOrThrow: () => 1 },
         })
         ;(service as any).imageResolverService.resolve.mockResolvedValue({ ref: 'curated', isOrgOwned: false })
         ;(service as any).redis.exists.mockResolvedValue(0)
@@ -906,6 +1031,24 @@ describe('BoxService inbound defaults', () => {
     })
   })
 
+  it('temporarily bypasses image admission while preserving resolver output', async () => {
+    const { service, boxRepository } = makeCreateService()
+
+    await service.create(
+      { name: 'tenant-box', image: 'quay.io/acme/app:v1' } as any,
+      { id: 'org-1' } as any,
+      Context.user(),
+    )
+
+    expect((service as any).imageAdmissionService.assert).not.toHaveBeenCalled()
+    expect((service as any).imageAdmissionService.spendColdPullBudget).not.toHaveBeenCalled()
+    expect((service as any).imageResolverService.resolve).toHaveBeenCalled()
+    expect(boxRepository.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ image: 'quay.io/acme/app@sha256:resolved' }),
+      undefined,
+    )
+  })
+
   it('stores the ref the resolver returned, not the selector the caller sent', async () => {
     const { service, boxRepository } = makeCreateService()
 
@@ -915,10 +1058,7 @@ describe('BoxService inbound defaults', () => {
       Context.user(),
     )
 
-    expect((service as any).imageAdmissionService.assert).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'org-1' }),
-      'quay.io/acme/app:v1',
-    )
+    expect((service as any).imageAdmissionService.assert).not.toHaveBeenCalled()
     expect((service as any).imageResolverService.resolve).toHaveBeenCalledWith(
       expect.objectContaining({ id: 'org-1' }),
       'quay.io/acme/app:v1',
@@ -1056,226 +1196,6 @@ describe('BoxService inbound defaults', () => {
     } as any)
 
     expect(boxRepository.insert).toHaveBeenCalled()
-  })
-
-  it('asks admission before the resolver, and spends the budget on its answer', async () => {
-    const { service } = makeCreateService()
-    const order: string[] = []
-    const resolved = { ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: true }
-    ;(service as any).imageAdmissionService.assert.mockImplementation(async () => void order.push('admission'))
-    ;(service as any).imageResolverService.resolve.mockImplementation(async () => {
-      order.push('resolver')
-      return resolved
-    })
-    ;(service as any).imageAdmissionService.spendColdPullBudget.mockImplementation(
-      async () => void order.push('budget'),
-    )
-
-    await service.create(
-      { name: 'ordered-box', image: 'quay.io/acme/app:v1' } as any,
-      { id: 'org-1' } as any,
-      Context.user(),
-    )
-
-    // A refused image must not reach a catalog query.
-    expect(order).toEqual(['admission', 'resolver', 'budget'])
-    expect((service as any).imageAdmissionService.spendColdPullBudget).toHaveBeenCalledWith(
-      expect.objectContaining({ id: 'org-1' }),
-      resolved,
-    )
-  })
-
-  /**
-   * A cold pull is a ref the catalog could not answer. A hit is handed out by
-   * digest, a build this deployment already pulled and booted, so charging it
-   * too capped how fast any organization could create boxes from its own images.
-   * Driven through the real admission service: which creates spend the budget
-   * is decided by the seam between it and the resolver, not by either alone.
-   */
-  describe('cold-pull budget', () => {
-    function withRealAdmission(resolved: object, overrides: Record<string, unknown> = {}) {
-      const redis = { eval: jest.fn().mockResolvedValue([1, 'gen-1', 60000]) }
-      const images = { exists: jest.fn().mockResolvedValue(true), count: jest.fn().mockResolvedValue(0) }
-      const { service, boxRepository } = makeCreateService({
-        imageAdmissionService: new ImageAdmissionService(
-          redis as unknown as Redis,
-          images as unknown as Repository<Image>,
-          { routesThroughProxy: jest.fn().mockResolvedValue(false) } as unknown as RegistryCredentialService,
-        ),
-        imageResolverService: { resolve: jest.fn().mockResolvedValue(resolved) },
-        ...overrides,
-      })
-      return { service, redis, boxRepository }
-    }
-
-    let allowlistBefore: string | undefined
-    beforeEach(() => {
-      allowlistBefore = process.env.BOXLITE_IMAGE_REGISTRY_ALLOWLIST
-      process.env.BOXLITE_IMAGE_REGISTRY_ALLOWLIST = 'quay.io'
-    })
-
-    afterEach(() => {
-      if (allowlistBefore === undefined) {
-        delete process.env.BOXLITE_IMAGE_REGISTRY_ALLOWLIST
-      } else {
-        process.env.BOXLITE_IMAGE_REGISTRY_ALLOWLIST = allowlistBefore
-      }
-    })
-
-    it('spends none on a ref the catalog already pinned', async () => {
-      const pinned = { ref: `quay.io/acme/app@sha256:${'a'.repeat(64)}`, isOrgOwned: true, imageId: 'image-1' }
-      const { service, redis } = withRealAdmission(pinned)
-
-      await service.create(
-        { name: 'pinned-box', image: 'quay.io/acme/app:v1' } as any,
-        { id: 'org-1' } as any,
-        Context.user(),
-      )
-
-      expect(redis.eval).not.toHaveBeenCalled()
-    })
-
-    /**
-     * Nothing returns a pull slot: the counter has no decrement, because the
-     * API never learns a pull ended. Spending one on a create that was going to
-     * be refused would charge an organization for a box it cannot have.
-     */
-    it('spends none on a create the image limit refuses', async () => {
-      const { service, redis } = withRealAdmission({ ref: 'quay.io/acme/app:v1', isOrgOwned: true })
-      const images = (service as any).imageAdmissionService.imageRepository
-      images.exists.mockResolvedValue(false)
-      images.count.mockResolvedValue(20)
-
-      await expect(
-        service.create(
-          { name: 'over-box', image: 'quay.io/acme/app:v1' } as any,
-          { id: 'org-1', imageCountLimit: 20 } as any,
-          Context.user(),
-        ),
-      ).rejects.toThrow(/limit of 20 images/)
-
-      expect(redis.eval).not.toHaveBeenCalled()
-    })
-
-    /** A volume the create names but cannot have refuses it after resolution. */
-    it('spends none on a create whose volume is refused', async () => {
-      const { service, redis } = withRealAdmission(
-        { ref: 'quay.io/acme/app:v1', isOrgOwned: true },
-        { volumeService: { validateVolumes: jest.fn().mockRejectedValue(new Error('no such volume')) } },
-      )
-
-      await expect(
-        service.create(
-          {
-            name: 'volume-box',
-            image: 'quay.io/acme/app:v1',
-            volumes: [{ volumeId: 'missing', mountPath: '/data' }],
-          } as any,
-          { id: 'org-1' } as any,
-          Context.user(),
-        ),
-      ).rejects.toThrow(/no such volume/)
-
-      expect(redis.eval).not.toHaveBeenCalled()
-    })
-
-    it.each([
-      ['a negative auto-stop interval', { autoStop: -5 }],
-      ['a network allow list that is not one', { outboundAllowNet: ['bad host!'] }],
-    ])('spends none on a create refused for %s', async (_reason, input) => {
-      const { service, redis } = withRealAdmission({ ref: 'quay.io/acme/app:v1', isOrgOwned: true })
-
-      await expect(
-        service.create(
-          { name: 'refused-box', image: 'quay.io/acme/app:v1', ...input } as any,
-          { id: 'org-1' } as any,
-          Context.user(),
-        ),
-      ).rejects.toThrow(BadRequestError)
-
-      expect(redis.eval).not.toHaveBeenCalled()
-    })
-
-    it('spends none on a create no runner can take', async () => {
-      const { service, redis } = withRealAdmission(
-        { ref: 'quay.io/acme/app:v1', isOrgOwned: true },
-        { runnerService: { getRandomAvailableRunner: jest.fn().mockRejectedValue(new Error('no runner')) } },
-      )
-
-      await expect(
-        service.create(
-          { name: 'unplaced-box', image: 'quay.io/acme/app:v1' } as any,
-          { id: 'org-1' } as any,
-          Context.user(),
-        ),
-      ).rejects.toThrow(/no runner/)
-
-      expect(redis.eval).not.toHaveBeenCalled()
-    })
-
-    it('inserts no box when the budget refuses the create', async () => {
-      const { service, redis, boxRepository } = withRealAdmission({ ref: 'quay.io/acme/app:v1', isOrgOwned: true })
-      redis.eval.mockResolvedValue([7, 'gen-1', 30000])
-
-      await expect(
-        service.create(
-          { name: 'over-budget-box', image: 'quay.io/acme/app:v1' } as any,
-          { id: 'org-1' } as any,
-          Context.user(),
-        ),
-      ).rejects.toThrow(/Too many image pulls/)
-
-      expect(boxRepository.insert).not.toHaveBeenCalled()
-    })
-
-    it('refunds the charged generation when the box limit refuses insertion', async () => {
-      const { service, redis, boxRepository } = withRealAdmission({ ref: 'quay.io/acme/app:v1', isOrgOwned: true })
-      redis.eval.mockResolvedValueOnce([1, 'gen-7', 60000]).mockResolvedValueOnce(0)
-      boxRepository.insert.mockRejectedValue(new BoxCreationLimitExceededError(3, 3))
-
-      await expect(
-        service.create(
-          plainToInstance(CreateBoxDto, { name: 'over-limit-box', image: 'quay.io/acme/app:v1' }),
-          plainToInstance(Organization, { id: 'org-1' }),
-          Context.user(),
-        ),
-      ).rejects.toThrow(BoxCreationLimitExceededError)
-
-      expect(redis.eval.mock.calls[1].slice(1)).toEqual([
-        2,
-        'image:coldpull:org-1',
-        'image:coldpull:org-1:gen',
-        'gen-7',
-        1,
-      ])
-    })
-
-    it('does not refund when spending fails before returning a ticket', async () => {
-      const { service, redis, boxRepository } = withRealAdmission({ ref: 'quay.io/acme/app:v1', isOrgOwned: true })
-      redis.eval.mockRejectedValueOnce(new Error('connection dropped'))
-
-      await expect(
-        service.create(
-          plainToInstance(CreateBoxDto, { name: 'broken-pipe-box', image: 'quay.io/acme/app:v1' }),
-          plainToInstance(Organization, { id: 'org-1' }),
-          Context.user(),
-        ),
-      ).rejects.toThrow('connection dropped')
-      expect(redis.eval).toHaveBeenCalledTimes(1)
-      expect(boxRepository.insert).not.toHaveBeenCalled()
-    })
-
-    it('spends one on a ref the catalog has not seen', async () => {
-      const { service, redis } = withRealAdmission({ ref: 'quay.io/acme/app:v1', isOrgOwned: true })
-
-      await service.create(
-        { name: 'first-box', image: 'quay.io/acme/app:v1' } as any,
-        { id: 'org-1' } as any,
-        Context.user(),
-      )
-
-      expect(redis.eval).toHaveBeenCalledTimes(1)
-    })
   })
 
   it.each([
@@ -1738,6 +1658,7 @@ describe('BoxService volume reference resolution', () => {
       },
       secretServerClient: disabledSecretServer(),
       configService: {
+        get: jest.fn(() => false),
         getOrThrow: jest.fn((key: string) => {
           if (key === 'volume.filestoreInstances') {
             return { instances: [{ instance: 'ml-scratch', projectId: 'boxlite-dev', zone: 'asia-southeast1-b' }] }

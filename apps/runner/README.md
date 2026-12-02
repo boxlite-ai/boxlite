@@ -100,8 +100,8 @@ If you want the formal API schema, see
 │                              CLIENT SIDE                                  │
 │                                                                          │
 │   Python / Node / Rust SDKs            NestJS API (control plane)        │
-│   • interactive boxes                  • issues jobs to runner via       │
-│   • /attach WebSockets                   v2 long-poll                    │
+│   • interactive boxes                  • issues jobs by v2 poll/direct │
+│   • /attach WebSockets                   and the direct-create POC       │
 │   • file I/O, artifact ops, metrics    • collects healthchecks          │
 └─────────────────────┬───────────────────────────────────┬────────────────┘
                       │                                   │
@@ -343,6 +343,35 @@ pkg/boxlite/exec_manager.go
 ├─ execHandle (interface)                     Signal | Kill | ResizeTTY | Wait | Close
 └─ sdkExec (struct)                           adapter → *boxlite.Execution (FFI to Rust)
 ```
+
+#### Timing spans
+
+The runner emits OpenTelemetry spans at the real job and SDK seams, without adding
+success-path logs or per-output-frame telemetry:
+
+| Span | Start → end | Attributes |
+| --- | --- | --- |
+| `job` | Accepted job execution → completion report returns | `job.id`, `job.type`, `box_id` for box jobs |
+| `job.wait` | Job `createdAt` → runner `Execute` starts; invalid/future timestamps are skipped | Inherited job context |
+| `job.prepare` | CREATE_BOX payload decoding start → backend create begins | `box_id` |
+| `box.create_prepare` | `Client.Create` validation/options/volume preparation → native lookup begins | `box_id` |
+| `box.get_or_create` | Immediately around `Runtime.GetOrCreate` | `box_id` |
+| `box.start` | Immediately around `Box.Start`; includes image pull and total VM startup | `box_id` |
+| `update_job_status` | Job status report → API response/retry outcome | `job.id`, `job.status` |
+| `box.exec.start_execution` | Immediately around `Box.StartExecution`, not map registration | `box_id`, `execution_id` |
+| `box.exec.ws_resolve` | Attach execution lookup/adoption → resolution outcome | `box_id`, `execution_id` |
+| `box.exec.ws_accept` | Single-attach claim and WebSocket Upgrade → 101 or rejection | `box_id`, `execution_id` |
+| `box.exec.attach_output` | Immediately around the SDK output-reader attach | `box_id`, `execution_id` |
+| `box.exec.wait` | Execution `Wait` start → process exit/error | `box_id`, `execution_id`, `exit_code` |
+| `box.exec.exit_frame` | Exit JSON write start → WebSocket write outcome | `box_id`, `execution_id`, `exit_code` |
+
+`job` is the parent of job execution and `update_job_status`. The `Wait` goroutine uses a
+context explicitly captured from `StartExecution`, so returning the execution ID does not
+detach its lifetime from the trace. `box.exec.wait` measures process completion; the API's
+`box.exec.http` histogram measures execution acceptance through the API response finishing,
+not command completion. No Rust/VMM change
+or new metric reader is required: durations come from the existing tracing pipeline and
+are stored in `otel_traces` when the collector exports to ClickHouse.
 
 #### Execution lifecycle
 
@@ -748,6 +777,75 @@ Unmount the stale path or reboot the host before retrying.
   old runner before dispatch. An API older than its runners simply dispatches
   no filestore volumes at all, which is harmless.
 
+## Runner TTI timing
+
+`GET /timing/:box_id` returns this runner's retained events, oldest first. It
+uses the same runner Bearer token as `/boxes`: send
+`Authorization: Bearer <runner-token>` (or `X-BoxLite-Authorization` with the
+same value format). An unknown box, or one with no retained events, returns
+HTTP 200 with `{"box_id":"<id>","events":[]}`. The endpoint does not query
+box state, so the history remains readable after deletion until eviction.
+
+```json
+{"box_id":"box-1","events":[{"op":"create","stage":"create.finished","status":"ok","dur_ms":42,"box_id":"box-1","job_id":"job-1","ts":"2026-01-01T00:00:00.042Z"}]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `op` | `create`, `exec`, or `destroy` |
+| `stage` | Measured boundary (see below) |
+| `status` | `ok`, `error`, or `skipped`, relative to the phase |
+| `dur_ms` | Elapsed whole milliseconds from a monotonic clock; intervals can overlap |
+| `box_id` | Control-plane box ID; events without it are not retained in memory |
+| `job_id` | Control-plane job ID, omitted when unknown or not applicable |
+| `exec_id` | Execution ID, omitted when unknown or not applicable |
+| `ts` | UTC RFC3339Nano observation time |
+
+History is in memory only and is lost on restart. Each box keeps up to 256
+records, overwriting the oldest. At 1,024 boxes, adding a new box evicts the
+box least recently **updated**; reads do not refresh retention. At full
+capacity (262,144 slots), 64-bit Go uses about 32 MiB for the ring slots and
+index, plus retained string data. With typical 36-byte IDs and 30-byte
+timestamps, budget roughly 80 MiB total if all fields are populated and
+backed by separate allocations; actual usage depends on ID lengths and reuse.
+If the history lock is busy, the in-memory append is dropped rather than
+blocking the operation.
+
+Both stdout and the in-memory ring are always enabled. Each best-effort JSON
+line on stdout has the same shape as an event in the HTTP response and can
+include events without a box ID. On a systemd runner, use the `{"op":"`
+prefix to distinguish timing events from tint text logs:
+
+```sh
+journalctl -u boxlite-runner -o cat | grep '^{"op":"'
+```
+
+| Stage | Interval |
+| --- | --- |
+| `create.received` | Receipt marker before launching the executor (including replays) |
+| `create.dispatched` | Poller receipt to create-handler dispatch, including the executor's box lock; starts at executor dispatch entry if there is no poller receipt |
+| `create.runtime_getorcreate` | Runner call into SDK `GetOrCreate`, when called |
+| `create.started` | Runner call into SDK `Start`; `skipped` for `SkipStart`, not a readiness signal |
+| `create.client` | BoxLite client method entry to return |
+| `create.finished` | Executor job body, excluding job-status reporting |
+| `create.job_status`, `destroy.job_status` | Status-report call including retries; result of reporting, not of the job body |
+| `exec.request`, `exec.manager_start` | Exec HTTP handler through response and, separately, its manager `Start` call |
+| `exec.started`, `exec.exited` | SDK execution start and, separately, SDK wait; wait error or nonzero exit is `error` |
+| `exec.output_drained`, `exec.attach_done` | Output drain after exec completion (`skipped` if the attach loop exits before draining) and, separately, attach loop through the exit-frame write or failure, excluding the close handshake |
+| `destroy.dispatched` | Destroy job handler entry through dispatch to the backend, including checkpoint retirement; `error` if retirement prevents dispatch |
+| `destroy.runtime` | Each SDK `ForceRemove` call; `status: skipped` for a missing native target or if no SDK call was reached |
+| `destroy.client` | BoxLite client method entry to return; `status: skipped` if all native targets were already absent or the method was not reached. For both phases, use `status`, not `dur_ms`, to tell whether the phase was skipped. |
+| `destroy.finished` | Executor job body excluding job-status reporting; `skipped` if all native targets were already absent, without failing the job |
+
+The dispatch and finish events are specific to executor jobs. Direct client
+calls (including `POST /boxes/:boxId/destroy`) produce the client and runtime
+phases only.
+
+The probes only observe: they do not change HTTP, WebSocket, or job contracts
+or business results. They record no commands, output, or credentials. A
+failed write or a full logging queue only affects the stdout copy. Runtime
+internals are not instrumented by these runner events.
+
 ## Background services
 
 ### Box state sync
@@ -938,9 +1036,12 @@ After the handler returns, `updateJobStatus` reports `COMPLETED` or
 extracted from the job's `traceContext` map so the runner's spans chain
 under the API-side trace.
 
+A v2 Runner also declares `direct-create-v1`. When the API's global direct-create POC is enabled, it can send a fresh IN_PROGRESS CREATE_BOX Job to the authenticated internal `POST /internal/jobs/:jobId/direct-create` route. The route accepts only CREATE_BOX whose body ID matches the path, atomically registers the job ID, and returns 202 without waiting for native Create or Start. Execution uses the same Executor, per-Box lock, payload decoding, trace extraction, and terminal HTTP callback as polled work. The accepted context is detached from request cancellation with `context.WithoutCancel`, so returning 202 does not cancel preparation.
+
+The direct job cache defaults to a 300-second TTL and 1,024 entries. It is atomic for concurrent registrations, never expires running work, and evicts completed entries under TTL/capacity pressure. A running duplicate does not execute again. A completed duplicate whose callback was confirmed does nothing; if confirmation failed, it retries only the saved status/result/error callback. Cache entries do not retain the Job or its secret payload. Capacity with no evictable completed entry rejects new direct work with 503. This is process-local duplicate suppression, not persistent execution storage: after a restart, the existing IN_PROGRESS ListJobs replay and runtime GetOrCreate remain the recovery mechanism. The PENDING poller and startup replay still call the ordinary Executor entry point and are not claimed through this cache.
+
 This is the production path. The HTTP routes under `/boxes/` and
-`/artifacts/` exist for direct/SDK use; v2 turns those into pull-based
-job execution.
+`/artifacts/` exist for direct/SDK use; v2 executes their work through jobs.
 
 #### Secret credentials on CREATE_BOX
 
@@ -1145,6 +1246,7 @@ the Swagger UI (development only).
 | -------- | -------------------------------------------- | ----------------------------------------------------------------------------------- |
 | `GET`    | `/`                                          | Health check (public)                                                               |
 | `GET`    | `/info`                                      | Runner metrics + service health                                                     |
+| `POST`   | `/internal/jobs/:jobId/direct-create`        | Register an IN_PROGRESS CREATE_BOX; return 202 before native execution              |
 | `GET`    | `/metrics`                                   | Prometheus scrape                                                                   |
 | `POST`   | `/boxes`                                     | Create box                                                                          |
 | `GET`    | `/boxes/:id`                                 | Box info (state + backup state + runtime version)                                   |

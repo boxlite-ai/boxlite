@@ -9,6 +9,11 @@ import axios from 'axios'
 import { Redis } from 'ioredis'
 import { TypedConfigService } from '../config/typed-config.service'
 import { BoxCreationAdmissionUnavailableError } from '../box/errors/box-creation-limit.error'
+import { WithInstrumentation } from '../common/decorators/otel.decorator'
+import { fetchCommerceOrganizationPlan } from '../common/utils/commerce-organization-plan.util'
+import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
+
+export { withCommerceOrganizationPlanScope } from '../common/utils/commerce-organization-plan.util'
 
 const COMMERCE_REQUEST_TIMEOUT_MS = 2_000
 const COMMERCE_BOX_LIMIT_CACHE_KEY_PREFIX = 'commerce:box-limit:v1:'
@@ -75,6 +80,7 @@ export class CommerceBoxLimitService {
     return resolution
   }
 
+  @WithInstrumentation('commerce.box_limit_resolve')
   private async resolveFromCacheOrCommerce(
     organizationId: string,
     cacheKey: string,
@@ -93,19 +99,23 @@ export class CommerceBoxLimitService {
     return resolution.maxCreatedBoxes
   }
 
+  @WithInstrumentation('commerce.box_limit_cache_read')
   private async getCachedLimit(cacheKey: string): Promise<CachedBoxLimit> {
     let cached: string | null
     try {
       cached = await this.redis.get(cacheKey)
     } catch {
       this.logger.warn(`Failed to read Commerce box limit cache for ${cacheKey}; falling back to Commerce`)
+      recordApiModuleCacheAccess('commerce_box_limit', 'miss')
       return { hit: false }
     }
 
     if (cached === null) {
+      recordApiModuleCacheAccess('commerce_box_limit', 'miss')
       return { hit: false }
     }
     if (cached === UNLIMITED_CACHE_VALUE) {
+      recordApiModuleCacheAccess('commerce_box_limit', 'hit')
       return { hit: true, maxCreatedBoxes: undefined }
     }
 
@@ -113,11 +123,13 @@ export class CommerceBoxLimitService {
       const rawLimit = cached.slice(LIMIT_CACHE_VALUE_PREFIX.length)
       const limit = Number(rawLimit)
       if (/^(0|[1-9]\d*)$/.test(rawLimit) && Number.isSafeInteger(limit)) {
+        recordApiModuleCacheAccess('commerce_box_limit', 'hit')
         return { hit: true, maxCreatedBoxes: limit }
       }
     }
 
     this.logger.warn(`Ignoring invalid Commerce box limit cache value for ${cacheKey}`)
+    recordApiModuleCacheAccess('commerce_box_limit', 'miss')
     return { hit: false }
   }
 
@@ -132,6 +144,7 @@ export class CommerceBoxLimitService {
     }
   }
 
+  @WithInstrumentation('commerce.box_limit_fetch')
   private async fetchMaxCreatedBoxes(
     organizationId: string,
     baseUrl: string,
@@ -146,7 +159,7 @@ export class CommerceBoxLimitService {
     try {
       responses = await Promise.all([
         axios.get<unknown>(`${baseUrl}/plan`, requestConfig),
-        axios.get<unknown>(`${baseUrl}/organization/${encodeURIComponent(organizationId)}/plan`, requestConfig),
+        fetchCommerceOrganizationPlan(baseUrl, organizationId, token),
       ])
     } catch (error) {
       if (this.isTemporarilyUnavailable(error)) {

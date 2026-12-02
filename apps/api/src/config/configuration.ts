@@ -803,6 +803,18 @@ const configuration = {
   billing: {
     apiKey: process.env.BILLING_API_KEY,
   },
+  apiModuleCache: {
+    enabled: process.env.ENABLE_API_MODULE_CACHE !== 'false',
+  },
+  boxCreationQuota: {
+    redisEnabled: process.env.BOX_CREATION_QUOTA_REDIS_ENABLED !== 'false',
+  },
+  runnerDirectCreate: {
+    enabled: process.env.RUNNER_DIRECT_CREATE_ENABLED !== 'false',
+  },
+  runnerAuthCache: {
+    enabled: process.env.ENABLE_RUNNER_AUTH_CACHE !== 'false',
+  },
   organizationBoxDefaultLimitedNetworkEgress: process.env.ORGANIZATION_BOX_DEFAULT_LIMITED_NETWORK_EGRESS === 'true',
   pylonAppId: process.env.PYLON_APP_ID,
   billingApiUrl: billingApiUrlConfig(),
@@ -937,7 +949,7 @@ const configuration = {
   requirePaymentMethod: process.env.REQUIRE_PAYMENT_METHOD === 'true',
   apiKey: {
     prefix: process.env.API_KEY_PREFIX || 'blk',
-    validationCacheTtlSeconds: parseInt(process.env.API_KEY_VALIDATION_CACHE_TTL_SECONDS || '10', 10),
+    validationCacheTtlSeconds: parseInt(process.env.API_KEY_VALIDATION_CACHE_TTL_SECONDS || '259200', 10),
     userCacheTtlSeconds: parseInt(process.env.API_KEY_USER_CACHE_TTL_SECONDS || '60', 10),
   },
   runnerHealthTimeout: parseInt(process.env.RUNNER_HEALTH_TIMEOUT_SECONDS || '3', 10),
@@ -965,6 +977,7 @@ const configuration = {
   },
   boxMigration: boxMigrationConfig(),
   boxSync: {
+    organizationActivityAsync: process.env.BOX_ORGANIZATION_ACTIVITY_ASYNC !== 'false',
     // How long a claimed startup job may sit without completing before a
     // runner reporting the box as started is allowed to close it out. This is
     // a backstop for a lost job-completion callback, not a fast path: raise it

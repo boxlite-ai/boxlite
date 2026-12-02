@@ -1,0 +1,424 @@
+/*
+ * Copyright 2026 BoxLite AI
+ * SPDX-License-Identifier: AGPL-3.0
+ */
+
+import { context, metrics, propagation, SpanKind, SpanStatusCode, trace } from '@opentelemetry/api'
+import { W3CTraceContextPropagator } from '@opentelemetry/core'
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
+import {
+  AggregationTemporality,
+  InMemoryMetricExporter,
+  MeterProvider,
+  PeriodicExportingMetricReader,
+} from '@opentelemetry/sdk-metrics'
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
+import { EventEmitter } from 'node:events'
+import { createProxyMiddleware, errorResponsePlugin } from 'http-proxy-middleware'
+import { BoxliteProxyController } from './boxlite-proxy.controller'
+import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
+import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
+import { startTimedOperation } from '../common/decorators/otel.decorator'
+import { otelSdk } from '../tracing'
+
+jest.mock('http-proxy-middleware', () => ({
+  createProxyMiddleware: jest.fn(),
+  errorResponsePlugin: jest.fn(),
+  fixRequestBody: jest.fn(),
+}))
+jest.mock('uuid', () => ({ v4: jest.fn(() => 'mock-uuid'), validate: jest.fn(() => true) }))
+
+const metricExporter = new InMemoryMetricExporter(AggregationTemporality.DELTA)
+const metricReader = new PeriodicExportingMetricReader({ exporter: metricExporter, exportIntervalMillis: 600_000 })
+const meterProvider = new MeterProvider({ readers: [metricReader] })
+const spanExporter = new InMemorySpanExporter()
+const tracerProvider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(spanExporter)] })
+
+function spans(name: string) {
+  return spanExporter.getFinishedSpans().filter((span) => span.name === name)
+}
+
+async function histogramPoints(name: string): Promise<any[]> {
+  await metricReader.forceFlush()
+  return metricExporter
+    .getMetrics()
+    .flatMap((resource) => resource.scopeMetrics)
+    .flatMap((scope) => scope.metrics)
+    .filter((metric) => metric.descriptor.name === name)
+    .flatMap((metric): any[] => metric.dataPoints as any[])
+}
+
+function expectSpanParent(childName: string, parentName: string): void {
+  const child = spans(childName)[0]
+  const parent = spans(parentName)[0]
+  expect(child).toBeDefined()
+  expect(parent).toBeDefined()
+  expect(child?.parentSpanContext?.spanId).toBe(parent?.spanContext().spanId)
+  expect(child?.spanContext().traceId).toBe(parent?.spanContext().traceId)
+}
+
+function proxyRequest() {
+  return Object.assign(new EventEmitter(), { setHeader: jest.fn(), destroy: jest.fn(), reusedSocket: false })
+}
+
+function socket() {
+  return Object.assign(new EventEmitter(), { write: jest.fn(), destroy: jest.fn() })
+}
+
+describe('runner proxy telemetry', () => {
+  beforeAll(() => {
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
+    metrics.setGlobalMeterProvider(meterProvider)
+    trace.setGlobalTracerProvider(tracerProvider)
+    propagation.setGlobalPropagator(
+      (otelSdk as any)._configuration?.textMapPropagator ?? new W3CTraceContextPropagator(),
+    )
+  })
+  beforeEach(() => {
+    metricExporter.reset()
+    spanExporter.reset()
+    jest.clearAllMocks()
+  })
+  afterEach(() => jest.useRealTimers())
+  afterAll(async () => {
+    await meterProvider.shutdown()
+    await tracerProvider.shutdown()
+    metrics.disable()
+    trace.disable()
+    propagation.disable()
+    context.disable()
+  })
+
+  async function httpHarness() {
+    jest.mocked(createProxyMiddleware).mockReturnValue(jest.fn() as never)
+    const controller = new BoxliteProxyController(
+      {
+        findOneByIdOrName: jest.fn().mockResolvedValue({
+          id: 'box-uuid',
+          organizationId: 'org-1',
+          runnerId: 'runner-1',
+          autoResume: false,
+          autoStop: 0,
+          state: 'started',
+          desiredState: 'started',
+        }),
+        updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
+      } as any,
+      { findProxyTarget: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }) } as any,
+      { ensureReady: jest.fn() } as any,
+      {} as any,
+      { forTarget: () => ({}) } as any,
+    )
+    const req = {
+      method: 'POST',
+      url: '/exec',
+      user: { userId: 'user-1', role: 'user', email: 'user@boxlite.dev', apiKey: {}, organizationId: 'org-1' },
+      get: () => undefined,
+    }
+    const res = Object.assign(new EventEmitter(), {
+      statusCode: 201,
+      writableFinished: false,
+      destroyed: false,
+      closed: false,
+    })
+    await controller.proxyExec(
+      { organizationId: 'org-1', organization: { id: 'org-1', suspended: false } } as any,
+      'public-box',
+      req as any,
+      res as any,
+      jest.fn(),
+    )
+    return { options: jest.mocked(createProxyMiddleware).mock.calls[0][0], req, res }
+  }
+
+  it('preserves default proxy error responses while recording failures', async () => {
+    const { options } = await httpHarness()
+
+    expect(options.plugins).toEqual([errorResponsePlugin])
+  })
+
+  it('measures upstream TTFB and the complete response while propagating traceparent', async () => {
+    const { options, req, res } = await httpHarness()
+    const upstreamReq = proxyRequest()
+    options.on!.proxyReq!(upstreamReq as any, req as any, res as any, {} as any)
+    upstreamReq.reusedSocket = true
+    upstreamReq.emit('socket', socket())
+
+    const traceparent = upstreamReq.setHeader.mock.calls.find(([name]) => name === 'traceparent')?.[1]
+    expect(traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/)
+    expect(spans('box.runner_proxy_ttfb')).toHaveLength(0)
+
+    const upstreamRes = Object.assign(new EventEmitter(), { statusCode: 201, readableEnded: false })
+    options.on!.proxyRes!(upstreamRes as any, req as any, res as any)
+    upstreamRes.emit('data', Buffer.from('{"execution_id":'))
+    upstreamRes.emit('data', Buffer.from('"exec-1"}'))
+    expect(spans('box.runner_proxy_ttfb')).toHaveLength(1)
+    expect(spans('box.runner_proxy_upstream')).toHaveLength(0)
+
+    upstreamRes.readableEnded = true
+    upstreamRes.emit('end')
+    upstreamRes.emit('close')
+
+    expect(spans('box.runner_proxy_connect')).toHaveLength(1)
+    expect(spans('box.runner_proxy_connect')[0].attributes).toMatchObject({
+      'runner.connect_stage': 'reuse',
+      'runner.reused_socket': true,
+    })
+    expect(spans('box.runner_proxy_upstream')).toHaveLength(1)
+    expect(spans('box.runner_proxy_upstream')[0].attributes.box_id).toBe('box-uuid')
+    expect(spans('box.runner_proxy_upstream')[0].attributes).toMatchObject({
+      'http.status_code': 201,
+      'runner.protocol': 'http',
+      'runner.reused_socket': true,
+    })
+    expect(JSON.stringify(spans('box.runner_proxy_upstream')[0].attributes)).not.toContain('runner-key')
+    expect(traceparent).toContain(spans('box.runner_proxy_upstream')[0].spanContext().traceId)
+    const points = await histogramPoints('box_runner_proxy_upstream_duration')
+    expect(points).toHaveLength(1)
+    expect(points[0].attributes).toMatchObject({
+      status: 'success',
+      protocol: 'http',
+      reused_socket: 'true',
+    })
+    expect(points[0].attributes).not.toHaveProperty('box_id')
+    expect(points[0].attributes).not.toHaveProperty('execution_id')
+    expect(await histogramPoints('box_runner_proxy_ttfb_duration')).toHaveLength(1)
+    expect(spans('box.exec.http')).toHaveLength(0)
+  })
+
+  it('separates a new TCP connection from runner response time', async () => {
+    const { options, req, res } = await httpHarness()
+    const upstreamReq = proxyRequest()
+    options.on!.proxyReq!(upstreamReq as any, req as any, res as any, {} as any)
+    const upstreamSocket = Object.assign(new EventEmitter(), { connecting: true })
+    upstreamReq.emit('socket', upstreamSocket)
+    upstreamSocket.emit('lookup', null, '127.0.0.1', 4, 'runner.local')
+
+    expect(spans('box.runner_proxy_connect')).toHaveLength(0)
+    upstreamSocket.emit('connect')
+
+    expect(spans('box.runner_proxy_connect')).toHaveLength(1)
+    expect(spans('box.runner_proxy_connect')[0].attributes).toMatchObject({
+      'runner.connect_stage': 'tcp',
+      'runner.reused_socket': false,
+    })
+    expect(spans('box.runner_proxy_connect')[0].attributes['runner.agent_wait_duration_ms']).toEqual(expect.any(Number))
+    expect(spans('box.runner_proxy_connect')[0].attributes['runner.dns_duration_ms']).toEqual(expect.any(Number))
+    expect(spans('box.runner_proxy_connect')[0].attributes['runner.tcp_duration_ms']).toEqual(expect.any(Number))
+    expect(upstreamSocket.listenerCount('connect')).toBe(0)
+    expect(spans('box.runner_proxy_ttfb')).toHaveLength(0)
+  })
+
+  it.each([
+    ['error', 'connection reset'],
+    ['timeout', 'socket timeout'],
+  ])('records an upstream %s once across terminal callbacks', async (status, message) => {
+    const { options, req, res } = await httpHarness()
+    const upstreamReq = proxyRequest()
+    options.on!.proxyReq!(upstreamReq as any, req as any, res as any, {} as any)
+    const error = Object.assign(new Error(message), { code: status === 'timeout' ? 'ETIMEDOUT' : 'ECONNRESET' })
+    if (status === 'timeout') upstreamReq.emit('timeout')
+    options.on!.error!(error, req as any, res as any)
+    options.on!.error!(error, req as any, res as any)
+
+    expect(spans('box.runner_proxy_upstream')).toHaveLength(1)
+    expect(spans('box.runner_proxy_upstream')[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(spans('box.runner_proxy_connect')).toHaveLength(1)
+    expect(spans('box.runner_proxy_connect')[0].attributes['runner.reused_socket']).toBeUndefined()
+    const points = (await histogramPoints('box_runner_proxy_upstream_duration')).filter(
+      (point) => point.attributes.status === status,
+    )
+    expect(points).toHaveLength(1)
+  })
+
+  function wsHarness(authorized = true) {
+    jest.mocked(createProxyMiddleware).mockReturnValue({ upgrade: jest.fn() } as never)
+    const service = new BoxliteWsProxyService(
+      {
+        findApiKey: jest.fn().mockResolvedValue(
+          authorized
+            ? {
+                organizationId: 'org-1',
+                userId: 'user-1',
+                expiresAt: null,
+                permissions: [OrganizationResourcePermission.WRITE_BOXES],
+              }
+            : null,
+        ),
+        findUser: jest.fn().mockResolvedValue({ userId: 'user-1', role: 'user', email: 'dev@acme.test' }),
+      } as any,
+      { findOne: jest.fn().mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' }) } as any,
+      { findOne: jest.fn().mockResolvedValue({ id: 'org-1', suspended: false }) } as any,
+      {
+        findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-uuid', runnerId: 'runner-1', autoResume: false }),
+        updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
+      } as any,
+      { findProxyTarget: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }) } as any,
+      { ensureReady: jest.fn() } as any,
+      undefined,
+      {} as any,
+      { createLog: jest.fn().mockResolvedValue({ id: 'audit-1' }), updateLog: jest.fn().mockResolvedValue({}) } as any,
+      { http: {}, https: {} } as any,
+    )
+    Object.assign(service, { redis: { get: jest.fn().mockResolvedValue(null), eval: jest.fn().mockResolvedValue(1) } })
+    return { service, options: jest.mocked(createProxyMiddleware).mock.calls[0][0] }
+  }
+
+  it('traces the real upgrade, runner handshake and socket lifetime', async () => {
+    const { service, options } = wsHarness()
+    const clientSocket = socket()
+    const req = {
+      url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+      headers: { authorization: 'Bearer blk_live_test' },
+    }
+    await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
+
+    expect(spans('box.exec.ws_auth')).toHaveLength(1)
+    expect(spans('box.exec.ws_lookup')).toHaveLength(1)
+    expect(spans('box.exec.ws')).toHaveLength(0)
+
+    const upstreamReq = proxyRequest()
+    options.on!.proxyReqWs!(upstreamReq as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
+    upstreamReq.reusedSocket = true
+    upstreamReq.emit('socket', socket())
+    const traceparent = upstreamReq.setHeader.mock.calls.find(([name]) => name === 'traceparent')?.[1]
+    expect(traceparent).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/)
+    expect(spans('box.exec.ws_connect')).toHaveLength(1)
+    expect(spans('box.exec.ws_connect')[0].attributes).toMatchObject({
+      'runner.connect_stage': 'reuse',
+      'runner.reused_socket': true,
+    })
+    expect(spans('box.exec.ws_handshake')).toHaveLength(0)
+
+    const upstreamSocket = socket()
+    upstreamReq.emit('upgrade', {}, upstreamSocket, Buffer.alloc(0))
+    options.on!.open!(upstreamSocket as any)
+    expect(spans('box.exec.ws_handshake')).toHaveLength(1)
+    expect(spans('box.exec.ws_handshake')[0].attributes).toMatchObject({
+      box_id: 'box-uuid',
+      execution_id: 'exec-1',
+      'runner.protocol': 'http',
+      'runner.reused_socket': true,
+    })
+    expect(JSON.stringify(spans('box.exec.ws_handshake')[0].attributes)).not.toContain('runner-key')
+    expect(traceparent).toContain(spans('box.exec.ws_handshake')[0].spanContext().traceId)
+    const handshakePoints = await histogramPoints('box_exec_ws_handshake_duration')
+    expect(handshakePoints[0].attributes).toMatchObject({ protocol: 'http', reused_socket: 'true' })
+
+    options.on!.close!({} as any, upstreamSocket as any, Buffer.alloc(0))
+    clientSocket.emit('close')
+    expect(spans('box.exec.ws')).toHaveLength(1)
+    expect(await histogramPoints('box_exec_ws_duration')).toHaveLength(0)
+  })
+
+  it('continues the client Cloud Trace context for an upgrade server root', async () => {
+    const { service } = wsHarness(false)
+    const traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
+    const spanId = '00f067aa0ba902b7'
+    await service.upgrade(
+      {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: {
+          authorization: 'Bearer bad',
+          'x-cloud-trace-context': `${traceId}/${BigInt(`0x${spanId}`).toString()};o=1`,
+        },
+      } as any,
+      socket() as any,
+      Buffer.alloc(0),
+    )
+
+    expect(spans('box.exec.ws')).toHaveLength(1)
+    expect(spans('box.exec.ws')[0].kind).toBe(SpanKind.SERVER)
+    expect(spans('box.exec.ws')[0].spanContext().traceId).toBe(traceId)
+    expect(spans('box.exec.ws')[0].parentSpanContext).toMatchObject({ traceId, spanId })
+    expect(spans('box.exec.ws_auth')[0].spanContext().traceId).toBe(traceId)
+  })
+
+  it('finishes authentication and the root span on denial', async () => {
+    const { service } = wsHarness(false)
+    const clientSocket = socket()
+    await service.upgrade(
+      {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer bad' },
+      } as any,
+      clientSocket as any,
+      Buffer.alloc(0),
+    )
+
+    expect(spans('box.exec.ws_auth')[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(spans('box.exec.ws')).toHaveLength(1)
+    expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(spans('box.exec.ws')[0].attributes).toMatchObject({ box_id: 'public-box', execution_id: 'exec-1' })
+  })
+
+  it('closes handshake and root spans on a socket error without open or close events', async () => {
+    const { service, options } = wsHarness()
+    const clientSocket = socket()
+    const req = {
+      url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+      headers: { authorization: 'Bearer blk_live_test' },
+    }
+    await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
+    options.on!.proxyReqWs!(proxyRequest() as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
+
+    clientSocket.emit('error', new Error('client vanished'))
+    clientSocket.emit('close')
+
+    expect(spans('box.exec.ws_handshake')).toHaveLength(1)
+    expect(spans('box.exec.ws_handshake')[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(spans('box.exec.ws')).toHaveLength(1)
+    expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
+  })
+
+  it('marks the root as failed when the runner never completes the upgrade', async () => {
+    const { service, options } = wsHarness()
+    const clientSocket = socket()
+    const req = {
+      url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+      headers: { authorization: 'Bearer blk_live_test' },
+    }
+    await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
+    options.on!.proxyReqWs!(proxyRequest() as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
+
+    clientSocket.emit('close')
+
+    expect(spans('box.exec.ws_handshake')[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
+  })
+
+  it('destroys a runner upgrade that has not completed by the handshake deadline', async () => {
+    jest.useFakeTimers()
+    const { service, options } = wsHarness()
+    const clientSocket = socket()
+    const req = {
+      url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+      headers: { authorization: 'Bearer blk_live_test' },
+    }
+    await service.upgrade(req as any, clientSocket as any, Buffer.alloc(0))
+    const upstreamReq = proxyRequest()
+    options.on!.proxyReqWs!(upstreamReq as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
+
+    jest.advanceTimersByTime(9_999)
+    expect(upstreamReq.destroy).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(1)
+
+    expect(upstreamReq.destroy).toHaveBeenCalledWith(expect.any(Error))
+  })
+
+  it('uses a monotonic clock for timed operation durations', async () => {
+    let wallClock = 5_000
+    const dateNow = jest.spyOn(Date, 'now').mockImplementation(() => wallClock)
+    try {
+      const operation = startTimedOperation('box.monotonic_test')
+      wallClock = 4_000
+      operation.finish()
+    } finally {
+      dateNow.mockRestore()
+    }
+
+    const points = await histogramPoints('box_monotonic_test_duration')
+    expect(points).toHaveLength(1)
+    expect(points[0].value.sum).toBeGreaterThanOrEqual(0)
+  })
+})
