@@ -109,6 +109,7 @@ pub(crate) struct ServerCapabilities {
     pub exec_user_enabled: Option<bool>,
     pub volume_read_only_enabled: Option<bool>,
     pub typed_mounts_enabled: Option<bool>,
+    pub outbound_proxy_registry_enabled: Option<bool>,
 }
 
 // ============================================================================

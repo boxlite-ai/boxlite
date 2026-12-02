@@ -36,6 +36,7 @@ type Runtime struct {
 	agentStreamsMu sync.Mutex
 	agentStreams   map[uintptr]*agentSubscription
 	agentBuffers   map[*agentSubscription]struct{}
+	proxyMu        sync.RWMutex
 
 	drainMu   sync.Mutex
 	drainOnce sync.Once
@@ -138,12 +139,14 @@ func (r *Runtime) Close() error {
 		for _, h := range handles {
 			h.release()
 		}
+		r.proxyMu.Lock()
 		r.agentMu.Lock()
 		if r.handle != nil {
 			C.boxlite_runtime_free(r.handle)
 			r.handle = nil
 		}
 		r.agentMu.Unlock()
+		r.proxyMu.Unlock()
 		// Native destruction drops untransferred opens; their tokens are safe
 		// to release only after no further native callback can be dispatched.
 		for _, s := range r.agentStreamSnapshot() {

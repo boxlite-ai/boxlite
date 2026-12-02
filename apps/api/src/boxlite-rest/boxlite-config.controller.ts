@@ -41,6 +41,7 @@ export class BoxliteConfigController {
         exec_user_enabled: true,
         idempotency_key_lifetime: REPLAY_LIFETIME,
         idempotency_operations: this.replayPolicy?.operations() ?? [],
+        outbound_proxy_registry_enabled: process.env.OUTBOUND_PROXY_REGISTRY_ENABLED === 'true',
       },
     }
   }
