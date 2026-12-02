@@ -310,9 +310,9 @@ export class BoxliteWsProxyService {
       root.ctx,
     )
     // Browsers cannot set `Authorization` on a WebSocket; they send a ticket.
-    const auth = req.headers['authorization']
-      ? await this.authenticate(req, match.tenant)
-      : await this.authenticateTicket(req, match)
+    const auth = await context.with(authentication.ctx, () =>
+      req.headers['authorization'] ? this.authenticate(req, match.tenant) : this.authenticateTicket(req, match),
+    )
 
     if (socket.destroyed) return
     if (!auth) {
@@ -333,7 +333,9 @@ export class BoxliteWsProxyService {
       root.ctx,
     )
     try {
-      const box = await this.boxService.findOneByIdOrName(match.boxId, auth.organization.id)
+      const box = await context.with(lookup.ctx, () =>
+        this.boxService.findOneByIdOrName(match.boxId, auth.organization.id),
+      )
       if (socket.destroyed) return
       if (!box?.runnerId) {
         lookup.finish('error', new Error('box or runner not found'))
@@ -351,7 +353,7 @@ export class BoxliteWsProxyService {
         return
       }
       if (box.autoResume) {
-        await this.autoResume.ensureReady(box, auth.organization, undefined, timing)
+        await context.with(lookup.ctx, () => this.autoResume.ensureReady(box, auth.organization, undefined, timing))
         if (socket.destroyed) return
       }
       // Opening a WS attach is user activity,
@@ -360,7 +362,7 @@ export class BoxliteWsProxyService {
       this.boxService
         .updateLastActivityAt(box.id, new Date())
         .catch((err) => this.logger.warn(`updateLastActivityAt failed for ${box.id}: ${err}`))
-      const runner = await this.runnerService.findProxyTarget(box.runnerId)
+      const runner = await context.with(lookup.ctx, () => this.runnerService.findProxyTarget(box.runnerId))
       if (socket.destroyed) return
       if (!runner) {
         lookup.finish('error', new Error('runner not found'))
