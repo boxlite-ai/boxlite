@@ -29,6 +29,7 @@ import { AuditService } from '../audit/services/audit.service'
 import { AttachAuditSession } from './attach-audit-session'
 import { requestTiming } from '../common/utils/request-timing.util'
 import { propagation } from '@opentelemetry/api'
+import { context, propagation, SpanKind } from '@opentelemetry/api'
 import { startTimedOperation, TimedOperation } from '../common/decorators/otel.decorator'
 import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
 
@@ -255,6 +256,7 @@ export class BoxliteWsProxyService {
       return
     }
     const upgradeReq = req as RunnerUpgradeRequest
+    const parent = propagation.extract(context.active(), req.headers)
     const root = startTimedOperation(
       'box.exec.ws',
       {
@@ -262,10 +264,15 @@ export class BoxliteWsProxyService {
         method: 'upgrade',
         box_id: match.boxId,
         execution_id: match.execId,
+        'http.request.method': req.method ?? 'GET',
+        'http.route': match.tenant
+          ? '/api/v1/:prefix/boxes/:boxId/executions/:execId/attach'
+          : '/api/v1/boxes/:boxId/executions/:execId/attach',
       },
       { component: BoxliteWsProxyService.name, method: 'upgrade' },
-      undefined,
+      parent,
       false,
+      SpanKind.SERVER,
     )
     upgradeReq.__boxliteExecutionId = match.execId
     upgradeReq.__boxliteWsRoot = root

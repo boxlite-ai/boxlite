@@ -191,7 +191,8 @@ func (e *Executor) execute(ctx context.Context, job *apiclient.Job, directEntry 
 	ctx, jobSpan := tracer.Start(ctx, "job", jobSpanOptions...)
 	defer jobSpan.End()
 	if hasCreatedAt {
-		_, waitSpan := tracer.Start(ctx, "job.wait", trace.WithTimestamp(startedAt))
+		waitAttributes := append(jobAttributes, attribute.String("job.enqueued_at", job.GetCreatedAt()))
+		_, waitSpan := tracer.Start(ctx, "job.wait", trace.WithTimestamp(startedAt), trace.WithAttributes(waitAttributes...))
 		waitSpan.End(trace.WithTimestamp(now))
 	}
 

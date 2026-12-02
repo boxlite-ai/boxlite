@@ -1,0 +1,96 @@
+# API request telemetry
+
+2026-12-02
+
+## Problem
+
+Create, exec, and attach need one server-side request timeline shared by authentication, authorization,
+controller instrumentation, database calls, Redis calls, and runner forwarding. Controller decorators alone start
+after the API preamble and cannot provide that timeline. The observed gaps are compounded by late SDK startup,
+missing Cloud Trace header extraction, and duplicate framework spans.
+
+This change concerns telemetry only. It does not change the exporter or collector, log correlation, the runner job
+trace payload, request admission, or database query performance.
+
+## Request model
+
+Start the OpenTelemetry SDK while `tracing.ts` is evaluated, before the application imports load Express and Nest.
+Register one request middleware before body parsers and all application middleware. Its `SERVER` span is the single
+HTTP request root; automatic incoming HTTP spans are disabled so they cannot duplicate it. The root starts at the
+Express entry point and ends at the response terminal event. This covers parsing, middleware, guards, interceptors,
+and handlers while remaining comparable with the Cloud Run request envelope.
+
+Use a composite propagator in this order:
+
+1. Extract `x-cloud-trace-context` when it is valid.
+2. Extract W3C `traceparent` and `tracestate`, taking precedence when both formats are present.
+3. Extract W3C baggage.
+
+Injection remains W3C-only. Existing runner propagation therefore keeps its current contract, while clients that
+send only Cloud Trace headers can join the API trace. The Cloud Trace parser accepts a 32-character lowercase trace
+ID and a decimal, non-zero 64-bit span ID; `o=1` means sampled. Malformed headers are ignored.
+
+Express supplies `http.route` after routing. The request middleware fills it from `req.baseUrl` and `req.route.path`
+before ending the root and recording its metric. Route templates, methods, and status codes are low-cardinality
+attributes; resource and identity IDs remain on business spans and never become metric attributes.
+
+Node `upgrade` events bypass the HTTP request instrumentation. The attach proxy explicitly extracts the same
+propagation context before starting `box.exec.ws` as a `SERVER` root. That root ends when the upgraded socket closes;
+its lifetime is deliberately separate from HTTP POST duration. Existing authentication, lookup, connect, and
+handshake spans remain children.
+
+## Metrics
+
+Record the standard `http.server.request.duration` histogram in the request middleware for create, exec, simulate,
+and other HTTP requests. It uses the semantic-convention unit of seconds and HTTP latency bucket boundaries. Its
+method, route, status code, protocol, and error dimensions support latency percentiles without a second e2e timer.
+Existing `box.create_http_duration`, `box.exec_http_duration`, and `box.create_simulate_http_duration` metrics continue
+to measure the business handler or proxied response stage.
+Existing WS handshake metrics measure setup; no full-socket-lifetime histogram is added because interactive session
+length is not request latency.
+
+The useful comparisons are:
+
+- `http.server.request.duration`: complete API request.
+- `box.*_http_duration`: controller/proxy stage, excluding the API preamble.
+- `auth.api_key_validate_duration` and organization/audit metrics: preamble components.
+- `db_transaction_duration`: transaction wall time, including begin, commit, or rollback.
+- `box.exec.ws_handshake_duration`: attach setup only.
+
+## Span structure
+
+Keep a request root and meaningful business stages. Express request-handler fragments and anonymous middleware
+spans are ignored, while named middleware can remain visible. The Nest controller decorator instrumentation is
+disabled because the explicit `box.*` operation spans already describe the business work. This removes duplicate
+`Class.method` layers without removing authentication, organization, audit, or service spans.
+
+`job.wait` carries the runner's existing `job.id`, `job.type`, optional `box_id`, and the job creation timestamp used
+as its start time. The timestamp attribute permits queue-delay analysis even when a backend normalizes span start
+timestamps.
+
+`DatabaseTelemetry` wraps the default TypeORM entity manager's `transaction` method. A `db.transaction` span starts
+before TypeORM issues `START` and ends after `COMMIT` or `ROLLBACK`, with an outcome attribute. Queries in the
+callback inherit that span through the active OpenTelemetry context. Nested calls use the same mechanism and remain
+explicit rather than being collapsed into an ambiguous timer.
+
+The ioredis request hook adds `db.operation.category` without copying keys into a new attribute. Known state-change
+channels/keys are `state_notification`; API-key, organization, runner, region, and TypeORM cache keys are `cache`;
+box quota/admission keys are `quota`; and unrecognized commands are `other`. Existing command names and
+`db.statement` remain intact.
+
+## Acceptance mapping
+
+| Check | Implementation and proof |
+| --- | --- |
+| A1, A6 | Early SDK startup, one HTTP `SERVER` root, terminal response events, route attributes, and a real HTTP request test |
+| A2 | Existing decorator/response tests plus real HTTP requests assert one create, exec, or simulate span per request |
+| A3, A4 | Composite propagation and active context tests join authentication and business spans to the client trace |
+| A5 | Standard e2e duration minus business-stage duration; child spans replace the residual-only preamble analysis |
+| A7 | Runner test checks wait identity and enqueue timestamp attributes |
+| A8 | TypeORM transaction tests cover commit and rollback boundaries |
+| A9 | ioredis hook tests cover all category decisions without exposing key contents |
+| A10 | Real HTTP tests reject Express request-handler/anonymous fragments and Nest controller duplicates |
+
+Local tests prove instrumentation behavior and parentage. The stage-only numeric thresholds—envelope delta below
+10 ms p50, at least 95 of 100 requests joined, and residual agreement within 20 ms—require a deployed load-test run
+and are not claimed by unit tests.
