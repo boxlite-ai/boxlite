@@ -1,9 +1,13 @@
 // Copyright 2026 BoxLite Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <linux/vm_sockets.h>
+
 /* Freestanding CPU scaling init: no shell, libc, or guest service.
- * It plays the guest agent's part through sysfs and prints one marker per
- * step; the host test answers CPU_WAIT_GRANT and CPU_OFFLINED. */
+ * It uses sysfs for CPU state and waits for the host's revoke ACK over vsock. */
 typedef unsigned long word;
 static long call(long n, long a, long b, long c, long d, long e, long f) {
     register long r10 __asm__("r10") = d;
@@ -59,6 +63,25 @@ static void show_online(const char *marker) {
     text[count] = 0;
     print(marker); print(" "); print(text);
 }
+static void wait_for_revoke(void) {
+    const struct sockaddr_vm host = {
+        .svm_family = AF_VSOCK,
+        .svm_port = 2700,
+        .svm_cid = VMADDR_CID_HOST,
+    };
+    long fd = call(SYS_socket, AF_VSOCK, SOCK_STREAM, 0, 0, 0, 0);
+    if (fd < 0 || call(SYS_connect, fd, (long)&host, sizeof(host), 0, 0, 0) != 0)
+        finish("connect revoke ACK");
+
+    show_online("CPU_OFFLINED");
+    struct pollfd waiting = {.fd = (int)fd, .events = POLLIN};
+    if (call(SYS_poll, (long)&waiting, 1, 20000, 0, 0, 0) != 1)
+        finish("wait for revoke ACK");
+    char ack;
+    if (call(SYS_read, fd, (long)&ack, 1, 0, 0, 0) != 1 || ack != 'R')
+        finish("read revoke ACK");
+    call(SYS_close, fd, 0, 0, 0, 0, 0);
+}
 /* Onlines an ungranted CPU as guest root would, and reports how it failed. */
 static void bypass(const char *marker, int cpu) {
     word start = millis();
@@ -83,8 +106,7 @@ __attribute__((noreturn)) void run(void) {
     show_online("CPU_GROWN");
     for (int cpu = 3; cpu >= 2; cpu--)
         if (set_cpu(cpu, "0") != 0) finish("offline");
-    show_online("CPU_OFFLINED");
-    sleep_millis(2000); /* the host revokes on the marker */
+    wait_for_revoke();
     bypass("CPU_BYPASS_REVOKED", 3);
     finish(0);
 }

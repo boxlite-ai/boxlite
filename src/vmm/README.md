@@ -822,6 +822,11 @@ Guest confirmation remains the caller's source of online CPU state.
 Stop resolves queued and active resize calls before joining workers. A
 completed rollback preserves the previous grants.
 
+If reset fails after attempting a KVM write, or if binding fails, that
+CPU slot stays `Unavailable` for the life of the VM. Later resize targets
+that include that CPU ID fail. A reset failure that returns the detached
+descriptor allows a later grant to retry.
+
 When a worker transfer reaches its deadline, `VcpuResizeUnsettled` wraps
 `GrantTimedOut` for a grant or `ParkTimedOut` for a revoke. Both causes name
 the affected vCPU.

@@ -6,15 +6,20 @@
 //! sysfs, and guest root cannot online a vCPU the host has not granted.
 
 use std::{
-    fs, thread,
+    fs,
+    io::Write as _,
+    os::unix::net::UnixListener,
+    thread,
     time::{Duration, Instant},
 };
 
 use super::{CONSOLE_CMDLINE, SerialLog, TempFile, linux_config, newc_archive, run_with_watchdog};
-use crate::{VmConfig, VmExit};
+use crate::{VmConfig, VmExit, VsockConfig};
 
 /// Enough for two 10-second refused onlines plus the boot.
 const TIMEOUT: Duration = Duration::from_secs(90);
+const REVOKE_ACK_PORT: u32 = 2700;
+const REVOKE_ACK: u8 = b'R';
 
 /// What the host saw at each step of the guest's script.
 #[derive(Debug, Default)]
@@ -55,7 +60,7 @@ fn wait_for(log: &SerialLog, marker: &str, deadline: Instant) -> bool {
 
 /// Answers the guest's markers: grant every vCPU when it waits, revoke two
 /// once it has offlined them, and count vCPU threads after each step.
-fn drive(log: &SerialLog, control: &crate::VmControl) -> HostSteps {
+fn drive(log: &SerialLog, control: &crate::VmControl, ack_listener: UnixListener) -> HostSteps {
     let deadline = Instant::now() + TIMEOUT;
     let mut steps = HostSteps::default();
     if !wait_for(log, "CPU_BOOT", deadline) {
@@ -75,9 +80,26 @@ fn drive(log: &SerialLog, control: &crate::VmControl) -> HostSteps {
     if !wait_for(log, "CPU_OFFLINED", deadline) {
         return steps;
     }
+    // Model a host that needs several seconds to start processing the revoke.
+    assert!(
+        !wait_for(
+            log,
+            "CPU_BYPASS_REVOKED ",
+            Instant::now() + Duration::from_secs(3),
+        ),
+        "guest tried to online CPU 3 before the host started revoke:\n{}",
+        log.text()
+    );
+    // The guest establishes the connection before it prints CPU_OFFLINED.
+    let (mut peer, _) = ack_listener.accept().expect("accept revoke ACK socket");
+    peer.set_write_timeout(Some(Duration::from_secs(2)))
+        .expect("set revoke ACK write timeout");
     let started = Instant::now();
     steps.revoke = Some((control.set_online_vcpus(2), started.elapsed()));
     steps.threads_after_revoke = vcpu_threads();
+    if matches!(steps.revoke, Some((Ok(2), _))) {
+        peer.write_all(&[REVOKE_ACK]).expect("send revoke ACK");
+    }
     steps
 }
 
@@ -107,15 +129,24 @@ fn grants_and_revokes_vcpus_while_a_real_guest_onlines_and_offlines_them() {
     )
     .unwrap();
     let initramfs = TempFile::new("cpu-scaling.cpio", &newc_archive("init", &init));
+    let socket_dir = tempfile::tempdir().unwrap();
+    let ack_path = socket_dir.path().join("revoke.sock");
+    let ack_listener = UnixListener::bind(&ack_path).unwrap();
+    ack_listener.set_nonblocking(true).unwrap();
     let log = SerialLog::default();
     let config = VmConfig {
         max_vcpus: 4,
+        vsock: Some(VsockConfig {
+            cid: 3,
+            listen: Vec::new(),
+            connect: vec![(REVOKE_ACK_PORT, ack_path)],
+        }),
         ..linux_config(1, CONSOLE_CMDLINE, Some(initramfs.0.clone()))
     };
     let mut vm = crate::Vm::new(config, Box::new(log.clone())).unwrap();
     let host = {
         let (log, control) = (log.clone(), vm.control());
-        thread::spawn(move || drive(&log, &control))
+        thread::spawn(move || drive(&log, &control, ack_listener))
     };
 
     let (exit, elapsed) = run_with_watchdog(&mut vm, TIMEOUT);
