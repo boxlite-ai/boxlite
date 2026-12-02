@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -630,5 +631,237 @@ func TestRestCmdSyncExecConcurrentCloseBoundary(t *testing.T) {
 	}
 	if got := len(server.received()); got != sent {
 		t.Fatalf("Cmd.Exec after Close sent %d request(s)", got-sent)
+	}
+}
+
+func TestRestCmdSyncExecCanceledWhileWaitingForAgentMuSkipsHTTP(t *testing.T) {
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":0,"stdout":"ok","stderr":"","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
+	box := server.box(t)
+
+	box.runtime.agentMu.Lock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		cmd := box.Command("echo", "canceled")
+		cmd.Sync = true
+		_, err := cmd.Exec(ctx)
+		errCh <- err
+	}()
+
+	deadline := time.After(5 * time.Second)
+	for box.mu.TryLock() {
+		box.mu.Unlock()
+		select {
+		case err := <-errCh:
+			box.runtime.agentMu.Unlock()
+			t.Fatalf("Cmd.Exec returned unexpectedly before cancel: %v", err)
+		case <-deadline:
+			box.runtime.agentMu.Unlock()
+			t.Fatal("timed out waiting for Cmd.Exec to acquire box.mu and block on agentMu")
+		default:
+			runtime.Gosched()
+		}
+	}
+
+	cancel()
+	box.runtime.agentMu.Unlock()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Cmd.Exec: got %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled Cmd.Exec")
+	}
+
+	cmd2 := box.Command("echo", "ok")
+	cmd2.Sync = true
+	res, err := cmd2.Exec(context.Background())
+	if err != nil {
+		t.Fatalf("subsequent Cmd.Exec failed: %v", err)
+	}
+	if res == nil || res.Stdout != "ok" {
+		t.Fatalf("subsequent Cmd.Exec = %+v, want stdout \"ok\"", res)
+	}
+	if got := len(server.received()); got != 1 {
+		t.Fatalf("expected exactly 1 /exec HTTP request (canceled call must not submit), got %d", got)
+	}
+}
+
+func TestRestCmdSyncTruncationContract(t *testing.T) {
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	// 1. Output with stdout truncated
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":0,"stdout":"partial-out","stderr":"ignored","stdout_truncated":true,"stderr_truncated":false,"error_message":null}`)
+	// 2. Output with only stderr truncated (stderr not requested)
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":0,"stdout":"full-out","stderr":"partial-err","stdout_truncated":false,"stderr_truncated":true,"error_message":null}`)
+	// 3. CombinedOutput with stdout truncated
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":0,"stdout":"o1","stderr":"e1","stdout_truncated":true,"stderr_truncated":false,"error_message":null}`)
+	// 4. CombinedOutput with stderr truncated
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":0,"stdout":"o2","stderr":"e2","stdout_truncated":false,"stderr_truncated":true,"error_message":null}`)
+	// 5. Run with Stdout writer and stdout truncated
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":0,"stdout":"o3","stderr":"","stdout_truncated":true,"stderr_truncated":false,"error_message":null}`)
+	// 6. Run with Stderr writer and stderr truncated
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":0,"stdout":"","stderr":"e4","stdout_truncated":false,"stderr_truncated":true,"error_message":null}`)
+	// 7. Run with both writers and both truncated
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":0,"stdout":"o5","stderr":"e5","stdout_truncated":true,"stderr_truncated":true,"error_message":null}`)
+	// 8. Run with no writers and both truncated
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":0,"stdout":"o6","stderr":"e6","stdout_truncated":true,"stderr_truncated":true,"error_message":null}`)
+
+	box := server.box(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	cmdOut1 := box.Command("sh")
+	cmdOut1.Sync = true
+	out1, err := cmdOut1.Output(ctx)
+	if string(out1) != "partial-out" {
+		t.Fatalf("Output stdout truncated bytes = %q, want %q", string(out1), "partial-out")
+	}
+	if !errors.Is(err, ErrOutputTruncated) {
+		t.Fatalf("Output with stdout_truncated=true: got %v, want ErrOutputTruncated", err)
+	}
+
+	cmdOut2 := box.Command("sh")
+	cmdOut2.Sync = true
+	out2, err := cmdOut2.Output(ctx)
+	if err != nil {
+		t.Fatalf("Output with only stderr_truncated=true returned %v, want nil", err)
+	}
+	if string(out2) != "full-out" {
+		t.Fatalf("Output stderr truncated bytes = %q, want %q", string(out2), "full-out")
+	}
+
+	cmdComb1 := box.Command("sh")
+	cmdComb1.Sync = true
+	comb1, err := cmdComb1.CombinedOutput(ctx)
+	if string(comb1) != "o1e1" {
+		t.Fatalf("CombinedOutput stdout truncated bytes = %q, want %q", string(comb1), "o1e1")
+	}
+	if !errors.Is(err, ErrOutputTruncated) {
+		t.Fatalf("CombinedOutput with stdout_truncated=true: got %v, want ErrOutputTruncated", err)
+	}
+
+	cmdComb2 := box.Command("sh")
+	cmdComb2.Sync = true
+	comb2, err := cmdComb2.CombinedOutput(ctx)
+	if string(comb2) != "o2e2" {
+		t.Fatalf("CombinedOutput stderr truncated bytes = %q, want %q", string(comb2), "o2e2")
+	}
+	if !errors.Is(err, ErrOutputTruncated) {
+		t.Fatalf("CombinedOutput with stderr_truncated=true: got %v, want ErrOutputTruncated", err)
+	}
+
+	var buf5 bytes.Buffer
+	cmdRun1 := box.Command("sh")
+	cmdRun1.Sync = true
+	cmdRun1.Stdout = &buf5
+	if err := cmdRun1.Run(ctx); !errors.Is(err, ErrOutputTruncated) {
+		t.Fatalf("Run with Stdout writer and stdout_truncated=true: got %v, want ErrOutputTruncated", err)
+	}
+	if buf5.String() != "o3" {
+		t.Fatalf("Run buf5 = %q, want %q", buf5.String(), "o3")
+	}
+
+	var buf6 bytes.Buffer
+	cmdRun2 := box.Command("sh")
+	cmdRun2.Sync = true
+	cmdRun2.Stderr = &buf6
+	if err := cmdRun2.Run(ctx); !errors.Is(err, ErrOutputTruncated) {
+		t.Fatalf("Run with Stderr writer and stderr_truncated=true: got %v, want ErrOutputTruncated", err)
+	}
+	if buf6.String() != "e4" {
+		t.Fatalf("Run buf6 = %q, want %q", buf6.String(), "e4")
+	}
+
+	var buf7a, buf7b bytes.Buffer
+	cmdRun3 := box.Command("sh")
+	cmdRun3.Sync = true
+	cmdRun3.Stdout = &buf7a
+	cmdRun3.Stderr = &buf7b
+	if err := cmdRun3.Run(ctx); !errors.Is(err, ErrOutputTruncated) {
+		t.Fatalf("Run with both writers and both truncated: got %v, want ErrOutputTruncated", err)
+	}
+	if buf7a.String() != "o5" || buf7b.String() != "e5" {
+		t.Fatalf("Run buf7a=%q buf7b=%q, want %q and %q", buf7a.String(), buf7b.String(), "o5", "e5")
+	}
+
+	cmdRun4 := box.Command("sh")
+	cmdRun4.Sync = true
+	if err := cmdRun4.Run(ctx); err != nil {
+		t.Fatalf("Run with no writers and truncated output returned %v, want nil", err)
+	}
+}
+
+func TestRestCmdSyncWriterErrorsBothStreams(t *testing.T) {
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":5,"stdout":"out-bytes","stderr":"diagnostic","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":6,"stdout":"out-bytes","stderr":"err-bytes","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":7,"stdout":"out-bytes","stderr":"err-bytes","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":8,"stdout":"partial-out","stderr":"err-bytes","stdout_truncated":true,"stderr_truncated":false,"error_message":null}`)
+
+	box := server.box(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stdoutBoom := errors.New("stdout write failed")
+	stderrBoom := errors.New("stderr write failed")
+
+	var stderrBuf bytes.Buffer
+	cmd1 := box.Command("sh")
+	cmd1.Sync = true
+	cmd1.Stdout = syncExecFailWriter{err: stdoutBoom}
+	cmd1.Stderr = &stderrBuf
+	_, err := cmd1.Exec(ctx)
+	if err != stdoutBoom {
+		t.Fatalf("stdout write error: got %#v, want exact %#v", err, stdoutBoom)
+	}
+	if stderrBuf.String() != "diagnostic" {
+		t.Fatalf("stderr buffer = %q, want %q even when stdout write failed", stderrBuf.String(), "diagnostic")
+	}
+
+	cmd2 := box.Command("sh")
+	cmd2.Sync = true
+	cmd2.Stdout = syncExecFailWriter{err: stdoutBoom}
+	cmd2.Stderr = syncExecFailWriter{err: stderrBoom}
+	_, err = cmd2.Exec(ctx)
+	if !errors.Is(err, stdoutBoom) || !errors.Is(err, stderrBoom) {
+		t.Fatalf("both writers failed: got %v, want errors matching both %v and %v", err, stdoutBoom, stderrBoom)
+	}
+
+	cmd3 := box.Command("sh")
+	cmd3.Sync = true
+	cmd3.Stdout = syncExecFailWriter{err: stdoutBoom}
+	cmd3.Stderr = syncExecFailWriter{err: stderrBoom}
+	err = cmd3.Run(ctx)
+	if !errors.Is(err, stdoutBoom) || !errors.Is(err, stderrBoom) {
+		t.Fatalf("Run with both writers failed: got %v, want errors matching both %v and %v", err, stdoutBoom, stderrBoom)
+	}
+
+	cmd4 := box.Command("sh")
+	cmd4.Sync = true
+	cmd4.Stderr = syncExecFailWriter{err: stderrBoom}
+	out4, err := cmd4.Output(ctx)
+	if string(out4) != "partial-out" {
+		t.Fatalf("Output with stderr writer failure + stdout truncation bytes = %q, want %q", string(out4), "partial-out")
+	}
+	if !errors.Is(err, stderrBoom) || !errors.Is(err, ErrOutputTruncated) {
+		t.Fatalf("Output with stderr writer failure + stdout truncation: got %v, want both stderrBoom and ErrOutputTruncated", err)
 	}
 }
