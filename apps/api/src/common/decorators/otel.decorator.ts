@@ -251,7 +251,17 @@ export function startTimedOperation(
   emitMetric = true,
   kind = SpanKind.INTERNAL,
 ): TimedOperation {
-  return startOperation(name, attributes, metricAttributes, parent, emitMetric, kind)
+  return startOperation(name, attributes, metricAttributes, parent, emitMetric, false, kind)
+}
+
+export function startTimedEvent(
+  name: string,
+  attributes: Attributes = {},
+  metricAttributes: Record<string, string> = {},
+  parent: TelemetryContext = context.active(),
+  emitMetric = true,
+): TimedOperation {
+  return startOperation(name, attributes, metricAttributes, parent, emitMetric, true, SpanKind.INTERNAL)
 }
 
 function startOperation(
@@ -260,6 +270,7 @@ function startOperation(
   metricAttributes: Record<string, string>,
   parent: TelemetryContext,
   emitMetric: boolean,
+  asEvent: boolean,
   kind: SpanKind,
 ): TimedOperation {
   const metricName = toSnakeCase(name)
@@ -268,28 +279,48 @@ function startOperation(
     histogram = getMeter().createHistogram(`${metricName}_duration`, { unit: 'ms' })
     executionHistograms.set(metricName, histogram)
   }
-  const span = getTracer().startSpan(name, { attributes, kind }, parent)
+  const span = asEvent ? undefined : getTracer().startSpan(name, { attributes, kind }, parent)
+  const eventAttributes = { ...attributes }
   const startedAt = performance.now()
   let finished = false
 
   return {
-    ctx: trace.setSpan(parent, span),
-    setAttributes: (attributes) => span.setAttributes(attributes),
+    ctx: span ? trace.setSpan(parent, span) : parent,
+    setAttributes: (attributes) => {
+      if (span) span.setAttributes(attributes)
+      else Object.assign(eventAttributes, attributes)
+    },
     finish: (status = 'success', error, attributes = {}) => {
       if (finished) return
       finished = true
-      span.setAttributes(attributes)
-      if (status === 'success') {
-        span.setStatus({ code: SpanStatusCode.OK })
+      const duration = performance.now() - startedAt
+      if (span) {
+        span.setAttributes(attributes)
+        if (status === 'success') {
+          span.setStatus({ code: SpanStatusCode.OK })
+        } else {
+          span.setStatus({
+            code: SpanStatusCode.ERROR,
+            message: error instanceof Error ? error.message : error === undefined ? status : String(error),
+          })
+          if (error !== undefined) span.recordException(error instanceof Error ? error : new Error(String(error)))
+        }
+        span.end()
       } else {
-        span.setStatus({
-          code: SpanStatusCode.ERROR,
-          message: error instanceof Error ? error.message : error === undefined ? status : String(error),
+        trace.getSpan(parent)?.addEvent(name, {
+          ...eventAttributes,
+          ...attributes,
+          status,
+          duration_ms: duration,
+          ...(error !== undefined
+            ? {
+                'exception.type': error instanceof Error ? error.constructor.name : typeof error,
+                'exception.message': error instanceof Error ? error.message : String(error),
+              }
+            : {}),
         })
-        if (error !== undefined) span.recordException(error instanceof Error ? error : new Error(String(error)))
       }
-      span.end()
-      histogram?.record(performance.now() - startedAt, { ...metricAttributes, status })
+      histogram?.record(duration, { ...metricAttributes, status })
     },
   }
 }

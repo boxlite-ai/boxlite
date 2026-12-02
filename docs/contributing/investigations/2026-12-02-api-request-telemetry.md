@@ -30,6 +30,11 @@ Injection remains W3C-only. Existing runner propagation therefore keeps its curr
 send only Cloud Trace headers can join the API trace. The Cloud Trace parser accepts a 32-character lowercase trace
 ID and a decimal, non-zero 64-bit span ID; `o=1` means sampled. Malformed headers are ignored.
 
+The API uses `AlwaysOnSampler` so an unsampled remote parent cannot suppress the complete API request tree.
+This is deliberate for full-request validation: metrics and traces both cover every request, at the cost of increased
+trace export and storage. Production sampling policy must be evaluated separately rather than inferred from this
+validation setting.
+
 Express supplies `http.route` after routing. The request middleware fills it from `req.baseUrl` and `req.route.path`
 before ending the root and recording its metric. Route templates, methods, and status codes are low-cardinality
 attributes; resource and identity IDs remain on business spans and never become metric attributes.
@@ -59,14 +64,13 @@ The useful comparisons are:
 
 ## Span structure
 
-Keep a request root and meaningful business stages. Express request-handler fragments and anonymous middleware
-spans are ignored, while named middleware can remain visible. The Nest controller decorator instrumentation is
-disabled because the explicit `box.*` operation spans already describe the business work. This removes duplicate
-`Class.method` layers without removing authentication, organization, audit, or service spans.
+Keep a request root and meaningful business stages. Express request-handler and middleware spans are ignored;
+explicit authentication, organization, audit, and service spans provide the useful stages. The Nest controller
+decorator instrumentation is disabled because the explicit `box.*` operation spans already describe the business
+work. This removes duplicate `Class.method` layers and framework noise.
 
-`job.wait` carries the runner's existing `job.id`, `job.type`, optional `box_id`, and the job creation timestamp used
-as its start time. The timestamp attribute permits queue-delay analysis even when a backend normalizes span start
-timestamps.
+`job.wait` carries only the low-cardinality `job.type`. Its start timestamp is the job creation time. Job and box IDs
+remain available on the parent `job` span, avoiding duplicate high-cardinality attributes on every wait span.
 
 `DatabaseTelemetry` wraps the default TypeORM entity manager's `transaction` method. A `db.transaction` span starts
 before TypeORM issues `START` and ends after `COMMIT` or `ROLLBACK`, with an outcome attribute. Queries in the
@@ -86,10 +90,10 @@ box quota/admission keys are `quota`; and unrecognized commands are `other`. Exi
 | A2 | Existing decorator/response tests plus real HTTP requests assert one create or exec span per request |
 | A3, A4 | Composite propagation and active context tests join authentication and business spans to the client trace |
 | A5 | Standard e2e duration minus business-stage duration; child spans replace the residual-only preamble analysis |
-| A7 | Runner test checks wait identity and enqueue timestamp attributes |
+| A7 | Runner test checks wait type and start time while IDs stay on the parent job span |
 | A8 | TypeORM transaction tests cover commit and rollback boundaries |
 | A9 | ioredis hook tests cover all category decisions without exposing key contents |
-| A10 | Real HTTP tests reject Express request-handler/anonymous fragments and Nest controller duplicates |
+| A10 | Real HTTP tests reject Express request-handler/middleware fragments and Nest controller duplicates |
 
 Local tests prove instrumentation behavior and parentage. The stage-only numeric thresholds—envelope delta below
 10 ms p50, at least 95 of 100 requests joined, and residual agreement within 20 ms—require a deployed load-test run

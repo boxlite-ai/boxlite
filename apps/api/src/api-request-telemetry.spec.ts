@@ -14,6 +14,7 @@ import {
 } from '@opentelemetry/api'
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
 import { registerInstrumentations } from '@opentelemetry/instrumentation'
+import { ExpressLayerType } from '@opentelemetry/instrumentation-express'
 import {
   AggregationTemporality,
   InMemoryMetricExporter,
@@ -44,14 +45,17 @@ class RequestController {
   }
 }
 
-const spanExporter = new InMemorySpanExporter()
-const tracerProvider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(spanExporter)] })
-const metricExporter = new InMemoryMetricExporter(AggregationTemporality.DELTA)
-const metricReader = new PeriodicExportingMetricReader({ exporter: metricExporter, exportIntervalMillis: 600_000 })
-const meterProvider = new MeterProvider({ readers: [metricReader] })
 const configuration = (otelSdk as any)._configuration ?? {}
 const instrumentations = (otelSdk as any)._instrumentations ?? []
 const configuredPropagator = configuration.textMapPropagator as TextMapPropagator | undefined
+const spanExporter = new InMemorySpanExporter()
+const tracerProvider = new BasicTracerProvider({
+  spanProcessors: [new SimpleSpanProcessor(spanExporter)],
+  ...(configuration.sampler ? { sampler: configuration.sampler } : {}),
+})
+const metricExporter = new InMemoryMetricExporter(AggregationTemporality.DELTA)
+const metricReader = new PeriodicExportingMetricReader({ exporter: metricExporter, exportIntervalMillis: 600_000 })
+const meterProvider = new MeterProvider({ readers: [metricReader] })
 
 function finishedSpans() {
   return spanExporter.getFinishedSpans()
@@ -170,6 +174,22 @@ describe('API request telemetry', () => {
     }
   })
 
+  it.each([';o=0', ''])('exports the complete request tree for an unsampled remote parent %s', async (option) => {
+    const traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
+    await request('/api/v1/boxes', {
+      'x-cloud-trace-context': `${traceId}/67905974051840${option}`,
+    })
+
+    const roots = serverSpans()
+    expect(roots).toHaveLength(1)
+    expect(roots[0].spanContext().traceId).toBe(traceId)
+    expect(finishedSpans().filter((span) => span.name === 'box.create_http')).toHaveLength(1)
+    expectRequestDescendant(
+      finishedSpans().find((span) => span.name === 'auth.api_key_validate'),
+      roots[0],
+    )
+  })
+
   it('keeps W3C trace context ahead of Cloud Trace when both are present', () => {
     if (!configuredPropagator) throw new Error('request propagator is not configured')
     const w3cTraceId = '4bf92f3577b34da6a3ce929d0e0e4736'
@@ -233,6 +253,16 @@ describe('API request telemetry', () => {
     })
     expect(points[0].attributes).not.toHaveProperty('box_id')
     expect(points[0].attributes).not.toHaveProperty('execution_id')
+  })
+
+  it('suppresses the complete Express middleware and request-handler span classes', () => {
+    const express = instrumentations.find(
+      (instrumentation) => instrumentation.instrumentationName === '@opentelemetry/instrumentation-express',
+    )
+
+    expect(express?.getConfig().ignoreLayersType).toEqual(
+      expect.arrayContaining([ExpressLayerType.REQUEST_HANDLER, ExpressLayerType.MIDDLEWARE]),
+    )
   })
 
   it('omits framework duplicates but retains the root and business operation', async () => {

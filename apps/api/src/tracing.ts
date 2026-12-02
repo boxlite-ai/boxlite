@@ -7,7 +7,7 @@
 import { NodeSDK } from '@opentelemetry/sdk-node'
 import { HttpInstrumentation } from '@opentelemetry/instrumentation-http'
 import { ExpressInstrumentation, ExpressLayerType } from '@opentelemetry/instrumentation-express'
-import { BatchSpanProcessor } from '@opentelemetry/sdk-trace-base'
+import { AlwaysOnSampler, BatchSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http'
 import { resourceFromAttributes } from '@opentelemetry/resources'
 import { ATTR_SERVICE_NAME } from '@opentelemetry/semantic-conventions'
@@ -50,6 +50,7 @@ function redisOperationCategory(cmdName: string, cmdArgs: unknown[]): string {
 }
 
 const otelSdk = new NodeSDK({
+  sampler: new AlwaysOnSampler(),
   textMapPropagator: new CompositePropagator({
     propagators: [new GcpTraceContextExtractor(), new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
   }),
@@ -64,8 +65,7 @@ const otelSdk = new NodeSDK({
     new PinoInstrumentation(),
     new HttpInstrumentation({ requireParentforOutgoingSpans: true, disableIncomingRequestInstrumentation: true }),
     new ExpressInstrumentation({
-      ignoreLayersType: [ExpressLayerType.REQUEST_HANDLER],
-      ignoreLayers: ['<anonymous>'],
+      ignoreLayersType: [ExpressLayerType.REQUEST_HANDLER, ExpressLayerType.MIDDLEWARE],
     }),
     new IORedisInstrumentation({
       requireParentSpan: true,
