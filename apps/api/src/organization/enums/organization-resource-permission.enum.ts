@@ -54,6 +54,22 @@ export enum OrganizationResourcePermission {
   // Tenant membership, invitations and key revocation; appended to match the database enums.
   READ_MEMBERS = 'read:members',
   WRITE_MEMBERS = 'write:members',
+  READ_APPS = 'read:apps',
+  WRITE_APPS = 'write:apps',
+  DELETE_APPS = 'delete:apps',
   WRITE_SECRETS = 'write:secrets',
   READ_SECRETS = 'read:secrets',
+}
+
+export const APP_HOSTING_PERMISSIONS = [
+  OrganizationResourcePermission.READ_APPS,
+  OrganizationResourcePermission.WRITE_APPS,
+  OrganizationResourcePermission.DELETE_APPS,
+]
+
+export function organizationAllowsPermission(
+  permission: OrganizationResourcePermission,
+  enabled: OrganizationResourcePermission[] = [],
+): boolean {
+  return !APP_HOSTING_PERMISSIONS.includes(permission) || enabled.includes(permission)
 }

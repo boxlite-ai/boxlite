@@ -244,6 +244,26 @@ func TestCheckpointUploadCleansOnlyAfterTerminalCallbackIsAcknowledged(t *testin
 	}
 }
 
+func TestCheckpointUploadKeepsArchiveOnShutdown(t *testing.T) {
+	h, _, export := checkpointHarness(t)
+	h.executor.Execute(t.Context(), export)
+	artifact := capturedArtifact(t, h, export)
+	h.store.onUpload = h.stopReporting
+	h.executor.Execute(t.Context(), uploadJob(t, artifact))
+
+	if h.store.uploadedKey != artifact.ArcPath {
+		t.Fatal("accepted upload did not finish")
+	}
+	if _, err := os.Stat(artifactPath(h, artifact)); err != nil {
+		t.Errorf("unacknowledged archive unavailable for recovery: %v", err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.reported) != 1 {
+		t.Fatalf("received %d status callbacks, want only the earlier export", len(h.reported))
+	}
+}
+
 type blockedCheckpointStore struct {
 	storage.ArchiveStore
 	entered chan struct{}

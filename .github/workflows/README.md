@@ -67,12 +67,14 @@ PRODUCT RELEASE (dispatch from main)    mbuild-release creates or selects the dr
                                         │                                              ├─ build-go
                                         │                                              └─ build-runner-binary
                                         └─ publish images to GHCR
-                                        Runner archive to GHCR ──▶ verify pins ──▶ approved dev deployment
-                                                                                  └─▶ dev E2E with Linux clients
-                                                                                          ├─▶ prod approval + deployment
-                                   complete distribution + Go tests + successful dev E2E ─┴─▶ attach files
-                                         ──▶ PyPI and npm ──▶ publish GitHub Release ──┬─▶ crates.io
-                                                                                       └─▶ verify public C SDK downloads → Go tag
+                                        Each finished release component ──▶ its draft attachments
+                                        All draft attachments + GHCR pins ──▶ release-candidate.json
+                                        GHCR pins + runtime, wheels, Node, C ──▶ approved dev apply → dev E2E pass or approved waiver
+                                                                                    ├─▶ prod approval + deployment
+                                                  complete distribution + Go tests ─┴─▶ certify accepted files
+                                                       ──▶ PyPI and npm ──▶ publish GitHub Release
+                                                                              ├─▶ crates.io
+                                                                              └─▶ verify public C SDK downloads → Go tag
 
 SINGLE COMPONENT (dispatch from main)   mbuild-release ──▶ component build + tests ──▶ component publication
                                         build-only ──▶ artifacts from the selected source
@@ -101,7 +103,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `test.yml` | push, PR, merge_group, weekly, dispatch | — | Lightweight draft checks; SDK tests and combined Rust/CLI coverage on ready PRs. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
 | `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title; other PRs and merge groups skip the job |
 | `codeql.yml` | push, PR, dispatch, weekly | — | CodeQL advanced setup, so fork PRs are scanned |
-| `api-client-drift.yml` | PR | — | Fails if the committed generated clients no longer match their specs. It regenerates through the `generate:api-client` targets, `apps/hack` post-steps included, so regenerate with those targets rather than the bare generator |
+| `api-client-drift.yml` | PR | — | Regenerates the product API clients and checks their committed output. For hosted Apps it installs `rustfmt` to compare the generated Rust CLI bindings, then tests the public methods, paths, permissions and response schemas against the mounted API. |
 | `author-review.yml` | PR (target), issue_comment, merge_group | — | Converts unacknowledged PRs to draft, posts author instructions, and publishes `Author reviewed the PR` on the current head. Merge queues carry forward the required PR admission check |
 | `build-runtime.yml` | weekly, `workflow_call` | yes | Builds runtime and CLI archives. The release build also stages the installer and checksums. |
 | `build-c.yml` | `workflow_call` | yes | Stages the platform C SDK archives, including the static library used by Go and Runner. |
@@ -129,7 +131,7 @@ Set `TAG` to the existing stable version tag and start the product release from 
 gh workflow run mbuild-release.yml --ref main -f tag="$TAG"
 ```
 
-The parent creates or selects the draft, gathers the build outputs in Actions Artifacts and requests dev approval. Successful dev E2E allows the attachment job to upload the verified files. Once the attachments, PyPI and npm jobs succeed, the parent makes the Release public.
+The parent uploads each completed component to the draft and writes the verified manifest once every component is present. A passing dev E2E or an [explicit waiver for that failed candidate](../../apps/infra/docs/release.md#review-a-failed-dev-e2e) gates automatic publication. After attachment verification and successful PyPI and npm publication, the parent makes the Release public. For emergency publication from the GitHub UI, follow the [manual draft publication procedure](../../apps/infra/docs/release.md#resume-from-a-complete-draft).
 
 Both full releases and standalone Go publication verify anonymous downloads of the versioned C SDK archives before pushing the Go module tag.
 
@@ -161,6 +163,11 @@ emits `pull_request.stacked`, which starts Test with the existing suite and draf
 GitHub evaluates native stack PRs against the stack's trunk, so `branches: [main]`
 covers upper layers when the trunk is `main`; every layer needs `Test (conclusion)`.
 Adding the trigger does not retroactively start missing runs for PRs already in a stack.
+
+On ready PRs that change the runner, the Linux x64 Go job enables KVM and
+requires the runner SIGTERM test to execute. It merges that coverage with the
+ordinary Go test profile. Other hosts run the process test when they can
+initialize a native runtime.
 
 Draft PRs defer the Rust, Python, Node and Go SDK coverage matrices, including Go
 vet and golangci-lint, which reuse the Go job's native build. The Lint and Format
@@ -358,7 +365,7 @@ Run them with `make test:apps:mdeploy`; workflow lint alone does not exercise lo
 | `build-staged-runner` | 1 | mdeploy-all Runner preparation |
 | `mdeploy` | 2 | mdeploy-all release apply and commit deploy |
 | `ci-config` | 3 | config, lint, test |
-| `setup-rust` | 11 | build-c, build-node, build-runtime, build-wheels, mbuild-release, lint ×2, test ×4 |
+| `setup-rust` | 14 | api-client-drift, build-c, build-node, build-runtime, build-wheels, codeql, lint ×2, mbuild-release, test ×5 |
 | `sccache` | 7 | build-c, build-node, build-runtime, build-wheels, lint, test ×2 |
 | `build-guest` | 4 | build-c, build-node, build-runtime, build-wheels |
 | `release-candidate` | 5 | e2e-cloud and the release attachment, npm, PyPI and finalization jobs |
@@ -382,6 +389,8 @@ A `uses: ./...` action is resolved from the **checked-out tree**, not from the r
 workflow. Jobs that check out a caller-selected commit — `build-c` and `build-runner-binary`, when
 `deploy-infra` drives them — therefore need `.github/actions/` to exist in *that* commit. A commit
 predating these directories fails with `Can't find 'action.yml'`; select a newer one.
+Manual `deploy-infra` runs can restore caches for these builds. They receive read-only
+cache access because they run from `main` and can select an open PR for deployment.
 
 ## sccache
 

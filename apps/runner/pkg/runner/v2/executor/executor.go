@@ -44,6 +44,7 @@ type ExecutorConfig struct {
 type Executor struct {
 	log               *slog.Logger
 	client            *apiclient.APIClient
+	reportCtx         context.Context
 	backend           backend.BoxBackend
 	collector         *metrics.Collector
 	archiveStore      storage.ArchiveStore
@@ -83,8 +84,8 @@ func (e *Executor) lockBox(id string) func() {
 	}
 }
 
-// NewExecutor creates a new job executor
-func NewExecutor(cfg *ExecutorConfig) (*Executor, error) {
+// NewExecutor uses reportCtx for terminal callbacks until runner shutdown begins.
+func NewExecutor(reportCtx context.Context, cfg *ExecutorConfig) (*Executor, error) {
 	apiClient, err := runnerapiclient.GetApiClient()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create API client: %w", err)
@@ -93,6 +94,7 @@ func NewExecutor(cfg *ExecutorConfig) (*Executor, error) {
 	return &Executor{
 		log:               cfg.Logger.With(slog.String("component", "executor")),
 		client:            apiClient,
+		reportCtx:         reportCtx,
 		backend:           cfg.Backend,
 		collector:         cfg.Collector,
 		archiveStore:      cfg.ArchiveStore,
@@ -159,8 +161,11 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 		jobLog.InfoContext(ctx, "Job completed successfully")
 	}
 
-	// Report status to API
-	if err := e.updateJobStatus(ctx, job.GetId(), status, resultMetadata, errorMessage); err != nil {
+	if e.reportCtx.Err() != nil {
+		return
+	}
+	reportCtx := trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(ctx))
+	if err := e.updateJobStatus(reportCtx, job.GetId(), status, resultMetadata, errorMessage); err != nil {
 		jobLog.ErrorContext(ctx, "Failed to update job status", "error", err)
 	} else {
 		e.acknowledgeCheckpointUpload(ctx, job)

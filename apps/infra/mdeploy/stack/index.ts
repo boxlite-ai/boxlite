@@ -395,17 +395,15 @@ export const deployStack = ({
    * exists, so nothing of the API's is needed to build it. Until the API
    * answers, a caller is told to retry, as during any restart of it.
    *
-   * Its whole environment is the stack's. The logins it presents upstream are
-   * read from the credential store at pull time rather than delivered here,
-   * and it reads nothing a stage would tune, so there is no store group for it
-   * — one with nothing in it would be a place for a stale copy to sit. It is
-   * told which store and which registries, as the API is, so the two cannot
-   * name different ones.
+   * The proxy reads organization logins from the credential store and uses
+   * its configured host list for anonymous pulls.
    *
    * Telemetry on, for the reason the edge proxy's note further down gives: the
    * binary declares both switches without a default, and one left unset ships
    * nothing while looking healthy.
    */
+  const { [REGISTRY_PROXY_UPSTREAM_HOSTS_VARIABLE]: anonymousUpstreamHosts, ...baseApiEnvironment } =
+    inputs.apiEnvironment
   const registryProxy: RegistryProxy = providers.registryProxy({
     network,
     dependsOn: placed,
@@ -419,7 +417,7 @@ export const deployStack = ({
       ENVIRONMENT: inputs.stage,
       [REGISTRY_PROXY_PORT_VARIABLE]: String(REGISTRY_PROXY_PORT),
       [REGISTRY_PROXY_CONTROL_PLANE_VARIABLE]: runnerApiUrl(`https://${publicHostsFor({ domain: inputs.domain }).api}`),
-      [REGISTRY_PROXY_UPSTREAM_HOSTS_VARIABLE]: REGISTRY_PROXY_UPSTREAM_HOSTS.join(','),
+      [REGISTRY_PROXY_UPSTREAM_HOSTS_VARIABLE]: anonymousUpstreamHosts || REGISTRY_PROXY_UPSTREAM_HOSTS.join(','),
       ...registryCredentialEnvironment(registryCredentials),
     },
   })
@@ -438,7 +436,7 @@ export const deployStack = ({
   const platformDomain = inputs.userDomain?.domain ?? null
 
   const apiEnvironment = {
-    ...inputs.apiEnvironment,
+    ...baseApiEnvironment,
     // The first host's token, which is the one row the API seeds itself. Every
     // later host is registered explicitly — see `runner-registration.ts`.
     [API_RUNNER_TOKEN_VARIABLE]: defaultRunnerToken,
@@ -450,7 +448,6 @@ export const deployStack = ({
     ...(registryProxyHost
       ? {
           [REGISTRY_PROXY_HOST_VARIABLE]: registryProxyHost,
-          [REGISTRY_PROXY_UPSTREAM_HOSTS_VARIABLE]: REGISTRY_PROXY_UPSTREAM_HOSTS.join(','),
         }
       : {}),
     /*
@@ -475,8 +472,12 @@ export const deployStack = ({
     S3_DEFAULT_BUCKET: storage.name,
     // Storage may precede runner rollout. Admission requires a separate opt-in.
     CHECKPOINTS_ENABLED: inputs.apiEnvironment.CHECKPOINTS_ENABLED ?? 'false',
+    MEMORY_CHECKPOINTS_ENABLED: inputs.apiEnvironment.MEMORY_CHECKPOINTS_ENABLED ?? 'false',
     // Supply the archive prefix wherever storage provides the dedicated bucket.
     ...(storage.checkpoints.active ? { CHECKPOINT_ARCHIVE_PREFIX: storage.checkpoints.archivePrefix } : {}),
+    CLOUD_APP_SOURCE_BUCKET: storage.name,
+    CLOUD_APP_SOURCE_BACKEND: storage.binding.cloud === 'gcp' ? 'gcs' : 's3',
+    CLOUD_APP_SOURCE_PREFIX: 'cloud-apps',
   }
   assertOneChannelPerName({
     workload: 'API',
@@ -671,6 +672,7 @@ export const capabilitiesFor = ({
     ? ([{ kind: 'manage-checkpoint-archives', checkpoints: storage.checkpoints }] as ApiCapability[])
     : []),
   ...(resizeRunnerDisks ? ([{ kind: 'resize-runner-disks' }] as ApiCapability[]) : []),
+  { kind: 'manage-app-source', storage },
   ...(filestoreProjects.length
     ? ([{ kind: 'read-filestore-instances', projects: filestoreProjects }] as ApiCapability[])
     : []),

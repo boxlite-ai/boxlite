@@ -476,12 +476,15 @@ async fn prepare_disk_rootfs(
 mod tests {
     use super::{
         apply_user_overrides, image_for_new_disk, image_for_restart, names_one_build, pinned_ref,
-        records_resolved_image,
+        records_resolved_image, run_container_rootfs,
     };
     use crate::db::Database;
-    use crate::images::test_support::{registry_answering, seed_cached_build};
+    use crate::images::test_support::{registry_answering, registry_serving, seed_cached_build};
     use crate::images::{ContainerImageConfig, ImageManager, ResolvedImage};
-    use crate::runtime::options::{ImageRegistry, RootfsSpec};
+    use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
+    use crate::runtime::options::{BoxliteOptions, ImageRegistry, RootfsSpec};
+    use crate::runtime::rt_impl::RuntimeImpl;
+    use sha2::{Digest, Sha256};
 
     const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const FIRST: &str = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee0";
@@ -613,6 +616,84 @@ mod tests {
             .unwrap();
 
         assert_eq!(image.manifest_digest(), NEWER);
+    }
+
+    #[tokio::test]
+    async fn an_old_box_with_a_cold_cache_repulls_its_digest_at_the_saved_endpoint() {
+        const MANIFEST_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+        let config = br#"{"architecture":"amd64","os":"linux","config":{"Cmd":["saved-build"]},"rootfs":{"type":"layers","diff_ids":[]}}"#;
+        let digest_of = |bytes: &[u8]| format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let config_digest = digest_of(config);
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": MANIFEST_TYPE,
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config.len(),
+            },
+            "layers": [],
+        })
+        .to_string()
+        .into_bytes();
+        let digest = digest_of(&manifest);
+
+        // The fixture serves only the recorded digest under the saved path.
+        for repository in [
+            "team/app",
+            "0aaa0000-0000-4000-8000-000000000001/ghcr.io/team/app",
+        ] {
+            let host = registry_serving(vec![
+                (
+                    format!("/v2/{repository}/manifests/{digest}"),
+                    200,
+                    MANIFEST_TYPE,
+                    manifest.clone(),
+                ),
+                (
+                    format!("/v2/{repository}/blobs/{config_digest}"),
+                    200,
+                    "application/json",
+                    config.to_vec(),
+                ),
+            ])
+            .await;
+            let home = tempfile::tempdir().unwrap();
+            let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+                home_dir: home.path().join("runtime"),
+                image_registries: vec![ImageRegistry::http(&host)],
+                ..Default::default()
+            })
+            .unwrap();
+            let layout = BoxFilesystemLayout::new(
+                home.path().join("box"),
+                FsLayoutConfig::without_bind_mount(),
+                false,
+            );
+            let disk_path = layout.disk_path();
+            std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
+            std::fs::write(&disk_path, b"existing disk").unwrap();
+
+            let (image_config, _disk, build) = run_container_rootfs(
+                &RootfsSpec::Image(format!("{host}/{repository}:v1")),
+                &[],
+                &runtime,
+                &layout,
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&recorded(&digest)),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{repository} did not recover: {err}"));
+
+            assert_eq!(image_config.final_cmd(), ["saved-build"]);
+            assert_eq!(std::fs::read(&disk_path).unwrap(), b"existing disk");
+            assert!(build.is_none());
+        }
     }
 
     /// A recorded build this host can no longer read — gone from the cache,

@@ -23,6 +23,9 @@ const SCOPES_BEFORE = [
   'write:images',
   'read:members',
   'write:members',
+  'read:apps',
+  'write:apps',
+  'delete:apps',
 ] as const
 
 const SCOPE_ENUMS = [

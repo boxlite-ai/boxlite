@@ -4,11 +4,15 @@
   "sourceRoot": "api/src",
   "projectType": "application",
   "tags": [],
+  "namedInputs": {
+    "openapiAssets": [{ "runtime": "cksum ../openapi/*.openapi.yaml" }]
+  },
   "targets": {
     "build": {
       "inputs": [
         "production",
         "^production",
+        "openapiAssets",
         "{workspaceRoot}/shared/filestore-instances.ts",
         {
           "dependentTasksOutputFiles": "**/*",
@@ -34,7 +38,7 @@
           },
           {
             "input": "../openapi",
-            "glob": "{box,admin}.openapi.yaml",
+            "glob": "{box,admin,apps}.openapi.yaml",
             "output": "./assets/openapi/"
           }
         ]
@@ -118,7 +122,7 @@
         { "env": "REDIS_PORT" },
         { "env": "REDIS_USERNAME" },
         { "env": "REDIS_PASSWORD" },
-        { "runtime": "git hash-object ../openapi/box.openapi.yaml ../openapi/admin.openapi.yaml" }
+        "openapiAssets"
       ],
       "options": {
         "jestConfig": "api/jest.config.mjs",

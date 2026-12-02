@@ -3,6 +3,10 @@
 The web console at `app.boxlite.ai`. A Vite + React app, built and tested
 through Nx as the `dashboard` project.
 
+From `apps/`, `npm run start:dev` starts the local console at
+`http://localhost:3000` and proxies `/api` to the dev control plane. An unset or
+empty `VITE_BASE_API_URL` uses the current origin's `/api` prefix.
+
 ## Create Box sizing
 
 New Box presents six named presets from 0.125 to 4 vCPU, retaining the existing
@@ -56,6 +60,78 @@ PAYG recommendations use the same documented numeric Box limits as the Billing
 benefits table. Unknown tiers or configurations beyond those limits do not get a
 plan-specific quote. View plans opens a separate tab, preserving the mounted create
 draft without storing environment variables or triggering payment or creation.
+
+## App hosting
+
+See the [UI walkthrough and screenshots](app-hosting-ui.md) for the current mock experience.
+
+Every organization sees **Applications → Applet**. The App list and the early access
+page both use **Applet** as their title. If the organization lacks `read:apps`,
+both the menu and direct App links open the early access page.
+Select **Get early access** to ask the BoxLite team to contact you at your
+account email. Backoffice grants access separately.
+
+Members with effective `read:apps` go directly to the App list or the linked App
+and environment. In an invited organization, members who lack App read permission
+see a prompt to contact their organization administrator.
+Creating and editing Apps requires effective `write:apps`. Deleting an entire
+App requires effective `delete:apps`. API key creation offers the App scopes
+enabled for the organization that the current member can grant.
+
+In mock mode, `/dashboard/apps?appHosting=enabled` opens the sample Apps list
+directly. Use `?appHosting=restricted` to try the early access request. With
+`VITE_MOCK_MULTIPLE_ORGANIZATIONS=true`, select **Research Collective** to try
+the request flow for an uninvited organization.
+
+App hosting uses the Console's shared resource headings, buttons and type scale.
+UI text uses Inter; code, URLs, paths and technical values use Commit Mono.
+Applications appear in a responsive card grid. Each card opens its detail page;
+the open-app and menu actions are independent. Screenshots use a neutral app
+BoxLite illustration until loaded, including when the preview request fails.
+App names identify applications; their platform address is assigned automatically
+using an environment identifier, not the app name. Mock addresses also use generated IDs.
+Detail actions use shared Console buttons, and secondary screens use keyboard-accessible
+segmented tabs. App detail spacing uses a single 16px rhythm between identity,
+primary navigation and content; tab wrappers add no extra vertical margins. The early-access illustration follows the idea → code → hosted app flow in a
+4.8-second entrance sequence, then settles. Undeployed cards show an unassembled outline Box and draft window, distinct from the
+filled cloud-app illustration used when a deployed app has no screenshot.
+Card illustrations occupy the central 64% of the preview area, leaving a quiet
+margin around the artwork; actual screenshots fill the preview area.
+Card placeholders stay static;
+reduced-motion preferences disable the sequence. The early access page reuses the
+agent handoff logos to show compatible coding agents below the product description.
+
+**Applet** appears immediately after CI in Applications. It uses the same OIDC session,
+organization switcher and resource permissions. Its management requests go to
+`/api/v1/{organizationId}/apps` through the shared `ApiClient`; the App detail
+projection is `GET /apps/{appId}/view` within that organization namespace.
+Deployments, environments, services, authentication, database, volumes,
+variables and logs remain within the selected organization and environment.
+
+The Apps list, App details and environment list show the URL after the environment's
+first healthy deployment. The BoxLite preview URL uses none of the organization's
+platform-domain allowance. To attach a name the organization holds, open the
+environment's **Domains** tab and choose **Bind domain**.
+
+Deleting an active App moves it to **Recently deleted** for seven days. Choose
+**Restore** to bring it back, or **Delete** beside Restore to remove it permanently
+before the retention period ends. Enter the App name to confirm. Permanent deletion
+removes the App's Boxes, volumes, database project and stored source. Its name
+becomes available again when cleanup finishes.
+
+The App overview gives your coding agent the organization URL, App name and
+environment. Install the [BoxLite CLI](../../docs/reference/cli/README.md#installation--verification). Run the `boxlite auth login` command in the
+instructions to sign in with your account or an organization key. Then run
+`boxlite app init --app <name> --env <environment>` in the project directory.
+To create an organization key for deployments, open **API Keys → New API key →
+Adjust permissions** and select Apps read and write access.
+
+App query keys include the organization. Switching organizations resets open
+forms and takes the user back from App details to the App list.
+Mutations retain their originating organization and environment, so a late
+response refreshes only that scope. Source archives, exports and previews use
+the platform bearer, and opening a private App uses a one-time browser ticket.
+No separate console login, cookie client or production mock backend is required.
 
 ## New-account email policy
 
@@ -145,10 +221,10 @@ See [Checkpoint controls and recovery](#checkpoint-controls-and-recovery) for re
 
 ## Managed volumes
 
-**Volumes → New Volume** selects Standard storage by default. Performance storage is offered only when the
-API advertises `filestore_enabled`; unsupported deployments keep the option disabled. The API
-assigns the underlying Filestore instance. Creation and Box failures retain the server reason plus non-sensitive
-HTTP status, error code and Box ID when available.
+**Volumes → New Volume** selects Standard storage by default in the shared themed selector. Performance storage
+is labeled `Performance (Low-Latency IO) · Contact to apply` and offered only when the API advertises `filestore_enabled`;
+unsupported deployments keep the option disabled. The API assigns the underlying Filestore instance. Creation and
+Box failures retain the server reason plus non-sensitive HTTP status, error code and Box ID when available.
 
 ## SSH access
 
@@ -373,6 +449,13 @@ in `src/mocks`, with no backend and no login. Its `VITE_BASE_API_URL` must end i
 `/api`: `ConfigProvider` appends routes to that base directly, while the
 handlers are mounted under `VITE_API_URL`. When the two disagree, `/config`
 goes unanswered and the console never leaves its loading screen.
+
+The Apps preview includes a live `demo-shop` and a draft `starter`. Create an App
+or open its detail tabs to explore it. Deleting an App moves it to **Recently
+deleted**. Choose **Restore** there or **Undo** in the notification to bring it
+back, or choose **Delete** to permanently remove it from the current preview.
+Reloading the preview resets the sample data. Runtime operations require
+the Cloud Apps API.
 
 The image catalog mock answers the way the API does, so the console can be
 judged against real refusals rather than happy paths: a tenant image is listed
@@ -608,9 +691,15 @@ where it has to be right. It is built per registry: GitHub, Docker Hub, Quay
 and each Container Registry host get their own steps (where to make the token,
 which scope, what the username is), and the scope a credential will cover is
 shown as it is typed (`ghcr.io/acme/*`), with an unterminated prefix completed
-rather than refused. The registries offered are the API's default
-`REGISTRY_PROXY_UPSTREAM_HOSTS`; a stack configured with others needs
-`PROVIDERS` changed with it.
+rather than refused.
+
+Select a provider from **Presets** or type a hostname in
+**Registry**. For a custom registry, enter its lowercase domain name and the
+username and pull token it issued. The registry must use HTTPS and serve its
+Bearer token endpoint on the same host.
+
+The **Connect a registry** link on a Box with a failed private pull opens the
+form with the registry hostname filled in, including custom hostnames.
 
 Refusals are named in the reader's terms: a duplicate says which scope already
 has a credential, and a removal refused because boxes pull through it names
@@ -643,10 +732,30 @@ duplicates, updates with fixed scope, write permissions, and refusals named by b
 
 ## Console API key permissions and expiration
 
-**New API key** defaults to **Operate boxes** (`write:boxes`) and **30 days**.
-The Access preset selector offers Operate boxes, Manage box lifecycle (adds Box deletion),
-and Use boxes with volumes (adds Volume read and write). A preset requires every
-scope in its bundle; unavailable presets explain the missing capabilities.
+**New API key** defaults to **All available permissions** and **30 days**.
+This selects every grant the signed-in member can choose in the current
+organization. Owners can choose every permission in the API key schema.
+
+The Console includes new schema permissions when it is built with the updated
+API client.
+
+To issue a narrower key, select **Operate boxes**, **Manage box lifecycle** or
+**Use boxes with volumes**. Each of these presets requires every scope in its
+bundle, and an unavailable preset lists the missing scopes.
+
+**Adjust permissions** shows each grant in its resource group. Permissions
+without a dedicated group appear under **Other permissions**. Manual changes
+select **Custom access**, and technical scope identifiers are available in
+expandable details.
+
+A permissions refresh keeps the draft grants. If the available set changes,
+reselect **All available permissions** to update the selection.
+
+Empty and revoked selections block creation. Creation also waits for permissions
+to load, and a refresh is available after a failure.
+
+Permissions apply across the organization.
+
 Each named option shows its permission count. Selecting a valid preset displays
 **This preset includes N permissions** and its constituent permission labels without
 opening advanced settings. For example, **Use boxes with volumes · 3 permissions**
@@ -655,8 +764,6 @@ the selected bundle; it does not accumulate permissions from earlier choices.
 Preset previews: [desktop](../../docs/contributing/investigations/assets/api-key-access-presets/desktop.png)
 and [390px viewport](../../docs/contributing/investigations/assets/api-key-access-presets/narrow.png).
 
-**All available permissions** explicitly selects every supported permission the
-current member can grant in this organization; it does not change the default.
 Custom access and All available permissions summaries, plus resource groups, show selected/available counts, such as
 **13/13 permissions selected** and **3/3 selected**. Implicit Box reading is excluded.
 
@@ -670,18 +777,13 @@ Loading and errors hide stale counts.
 Selection completeness previews: [before](../../docs/contributing/investigations/assets/api-key-all-permissions/before.png),
 [all selected](../../docs/contributing/investigations/assets/api-key-all-permissions/after.png),
 and [390px viewport](../../docs/contributing/investigations/assets/api-key-all-permissions/narrow.png).
-
-Adjust permissions opens resource groups for independent choices within the
-signed-in member's available scopes. Manual changes mark the choice Custom access;
-technical scope identifiers live in expandable details. Deleting Boxes and member management require explicit selection.
-
-Without
-Box-write permission the form starts with no selection; empty or revoked selections
-cannot be submitted. Permission loading and failures block creation and failures
-provide refresh. Permissions apply across the selected organization, not a single Box.
-
 Box reading is implicit and cannot be disabled in this form. Managing image aliases
 includes alias deletion; using an image does not automatically require catalog access.
+
+The Apps group offers independent read, write and delete access. For example,
+`boxlite app status` needs read access and `boxlite app deploy` also needs write
+access. Permission labels and the key inventory summarize these grants with the
+same Apps group.
 
 Users can explicitly select **No expiration**, 90 days or one year. Existing keys
 and Quickstart defaults are unchanged. A successful creation displays the returned
@@ -792,30 +894,39 @@ See [Cloud sandbox sizes](../../docs/guides/resource-limits.md#cloud-sandbox-siz
 
 **Domains** is a primary navigation page alongside Images and Volumes. It lists
 the selected organization's full hostnames and Box/port, App, or unbound targets.
-The filter matches hostnames and target names/IDs. Request domain lives in the
-resource toolbar; each row can copy its full hostname with explicit clipboard
-feedback. Empty, filtered-empty, permission and load-error states are distinct.
-Associated with links Box targets to their existing details page. App targets
-remain text because the console has no App details route; unbound targets show —.
+The filter matches hostnames and target names/IDs.
+
+Request domain lives in the resource toolbar, and each row can copy its full
+hostname with explicit clipboard feedback. Empty, filtered-empty, permission
+and load-error states are distinct.
+
+Associated with links Box targets to their details page and displays the App and
+environment for App targets. Unbound targets show —.
 The page and request dialog use the shared console buttons and square surfaces.
-Use **Request domain** to enter a short name and preview the full hostname; a
-successful request holds the name without binding it. Quota and Box write
-permission apply. Bind acquired full hostnames through the CLI or SDK; binding
-does not request names, and App binding remains reserved. Unbinding retains
-ownership and consumes the same quota slot.
+
+Use **Request domain** to enter a short name and reserve the full hostname shown
+in the dialog. For an App, open the
+environment's **Domains** tab and choose **Bind domain**. Unbinding retains
+ownership and keeps the name in the organization's allowance.
 
 The request dialog explains reservation versus binding; the list has no separate
 connection-help footer. Successful requests clear filtering and show a reservation confirmation.
 Late results from a previous organization invalidate that organization's cache
 without showing a success notification in the current organization.
 
-The **Managed domain** tab lists only platform hostnames, including its filter, count and allowance.
+The **Managed domain** tab lists platform hostnames and the organization's allowance.
+New organizations can hold one platform hostname by default, and names acquired
+with **Request domain** count toward that allowance. BoxLite App preview URLs use
+no domain allowance.
+
+Organizations retain their stored allowances and existing names on upgrade.
 **Custom domain** includes draft and replaced configurations.
 Its separate one-domain allowance excludes replaced configurations.
 
 Both tabs use underline navigation and the same Domain, Target type, Associated with, Port and Actions columns.
-Actions copies the hostname; select a custom hostname to view DNS/HTTPS status, retry configuration or delete it.
-Binding and unbinding use the CLI or SDK.
+Actions copies the hostname. Select a custom hostname to view DNS/HTTPS status, retry configuration or delete it.
+
+Bind and unbind Box targets through the CLI or SDK.
 
 Deploy the API returning domain `kind` before this dashboard version.
 
@@ -1527,7 +1638,8 @@ The server remains responsible for authorizing every organization API request.
 Switching validates membership without changing the current permission context,
 saves the session, then performs a full document navigation. This discards in-memory
 query state and connections. Resource lists retain their section without query/hash;
-Box and Image details return to their lists. Settings and billing switches land on
+Box, Image and App details return to their lists. In Applet, the destination shows
+the selected organization's Apps or its access request page. Settings and billing switches land on
 Boxes, avoiding a destination that may require permissions the new member lacks.
 Non-list pages ask before discarding edits or terminal connections. Running Boxes
 continue running. This conservative route warning is not general form-dirty tracking;

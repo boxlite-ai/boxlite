@@ -185,9 +185,10 @@ the in-process TTL caches under `pkg/cache/`.
 4. **`api.ApiServer.Start`** registers routes and binds the HTTP
    listener. Synchronous; blocks the main goroutine until SIGTERM.
 
-On `SIGTERM` the API server is given 5 s to drain (`Shutdown`), the
-context cancels, every background loop returns, and `boxlite.Client.Close()`
-tears down the Rust runtime.
+On `SIGTERM` or interrupt, the runner stops v2 job intake and status reporting, requests a
+graceful VM shutdown and gives the HTTP server 5 s to drain. The outstanding
+job poll can finish during that shutdown. At process exit the root context is
+canceled and the BoxLite client closes the runtime.
 
 ---
 
@@ -909,6 +910,18 @@ long-polls `JobsAPI.PollJobs` with `(timeout, limit)`. HTTP `408`
 returns are treated as "no work yet" (normal long-poll behavior); any
 other error backs off 5 s and retries.
 
+A long poll commits a claim before returning its response. During an orderly
+restart, the retiring runner lets an outstanding poll finish and leaves any
+batch received after intake closed in `IN_PROGRESS` for the replacement's
+startup scan. Jobs already running can finish locally, but the runner stops
+sending both `COMPLETED` and `FAILED` and cancels status requests and retries.
+The API keeps any result it already accepted. A job still in `IN_PROGRESS`
+can run again, even if its earlier attempt completed the local operation.
+
+With the default 30 s poll, an idle restart may wait for the remainder of that
+poll. The wait ends 45 s after the stop signal and overlaps VM and HTTP shutdown.
+A forced kill, transport error or expired deadline can still leave a late claim.
+
 Each job is dispatched to a goroutine and handled in
 [`pkg/runner/v2/executor/executor.go`](pkg/runner/v2/executor/executor.go).
 Supported job types:
@@ -1282,7 +1295,10 @@ Upgrade all Runners and matching native libraries before enabling fractional cre
 
 ## Cloud feature usage
 
-Runner drains accepted SSH authentication evidence only from running Cloud Boxes, using an independent native handle per read.
+SSH usage collection is disabled by default. Set `BOXLITE_SSH_USAGE_ENABLED=true` to enable
+collection and reporting at Runner startup. The setting applies only to usage telemetry.
+
+When enabled, Runner drains accepted SSH authentication evidence only from running Cloud Boxes, using an independent native handle per read.
 Its background collector polls every five seconds, reads at most 64 Boxes per round with four workers,
 and applies a one-second deadline to each read. Larger inventories rotate between rounds.
 No read starts a VM. Older Guests are skipped with a diagnostic; the local SDK never uploads analytics automatically.

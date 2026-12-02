@@ -23,6 +23,8 @@ on:
       candidate_digest: { required: false, type: string }
       registry_digests: { required: false, type: string }
       release_sha: { required: true, type: string }
+      allow_e2e_override: { required: false, type: boolean, default: false }
+      e2e_waived: { required: false, type: boolean, default: false }
       accepted_attempt: { required: false, type: string }
       components: { required: true, type: string }
       apply: { required: true, type: boolean }
@@ -46,6 +48,12 @@ on:
       accepted_attempt:
         description: Release deployment attempt that passed cloud acceptance
         value: ${{ jobs.e2e.outputs.release_result == 'success' && jobs.plan.outputs.deployment_attempt || '' }}
+      failure_evidence_id:
+        description: Immutable failure evidence from a completed release test
+        value: ${{ jobs.e2e.outputs.failure_evidence_id }}
+      deployment_attempt:
+        description: Attempt that applied the dev release candidate
+        value: ${{ jobs.plan.outputs.deployment_attempt }}
       e2e_result:
         description: Dev cloud acceptance outcome for release failure reporting
         value: ${{ jobs.e2e.outputs.release_result }}
@@ -396,6 +404,8 @@ jobs:
         name: Verify dev acceptance for the production candidate
         if: inputs.release_sha && inputs.stage == 'prod'
         env:
+          E2E_WAIVED: ${{ inputs.e2e_waived }}
+          PINS: ${{ inputs.registry_digests }}
           ACCEPTED_ATTEMPT: ${{ inputs.accepted_attempt }}
           CANDIDATE: ${{ inputs.candidate_id }}
           DIGEST: ${{ inputs.candidate_digest }}
@@ -407,9 +417,14 @@ jobs:
           [[ "$ACCEPTED_ATTEMPT" =~ ^[1-9][0-9]*$ && "$ACCEPTED_ATTEMPT" -le "$GITHUB_RUN_ATTEMPT" ]]
           receipt=$(mktemp -d "$RUNNER_TEMP/acceptance.XXXXXX")
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "dev-accepted-$CANDIDATE" --dir "$receipt"
-          jq -e --argjson run "$GITHUB_RUN_ID" --argjson id "$CANDIDATE" --argjson attempt "$ACCEPTED_ATTEMPT" \
+          decision=passed
+          if [[ "$E2E_WAIVED" == true ]]; then decision=waived; fi
+          jq -e --arg decision "$decision" --argjson pins "$PINS" --argjson run "$GITHUB_RUN_ID" --argjson id "$CANDIDATE" --argjson attempt "$ACCEPTED_ATTEMPT" \
             --arg digest "$DIGEST" --arg tag "$TAG" --arg sha "$SHA" \
-            '.run == $run and .candidate == $id and .attempt == $attempt and .digest == $digest and .tag == $tag and .sha == $sha' \
+            '.status == $decision and (.status == "passed" or (
+              all(.approval.reviewer, .approval.reason; type == "string" and length > 0) and
+              (.approval.evidence_id | test("^[1-9][0-9]*$")) and .images == $pins.images and .runner == $pins.runner
+            )) and .run == $run and .candidate == $id and .attempt == $attempt and .digest == $digest and .tag == $tag and .sha == $sha' \
             "$receipt/acceptance.json" >/dev/null
 
       - name: Read immutable release image and Runner digests
@@ -455,6 +470,7 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           DEPLOY_ENVIRONMENT: ${{ inputs.stage }}
           APPROVAL_PHASE: Release deployment approval
+          E2E_WAIVED: ${{ inputs.e2e_waived }}
           ACCEPTED_TAG: ${{ inputs.stage == 'prod' && inputs.accepted_attempt && inputs.ref || '' }}
         run: node apps/infra/scripts/release-pipeline.mjs approval
 
@@ -749,6 +765,7 @@ jobs:
       tag: ${{ inputs.ref }}
       candidate_id: ${{ needs.resolve.outputs.candidate_id }}
       candidate_digest: ${{ needs.resolve.outputs.candidate_digest }}
+      allow_e2e_override: ${{ inputs.allow_e2e_override }}
       deployment_attempt: ${{ needs.plan.outputs.deployment_attempt || 'missing' }}
     secrets:
       BOXLITE_DEV_API_KEY: ${{ secrets.BOXLITE_DEV_API_KEY }}

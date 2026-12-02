@@ -46,18 +46,20 @@ func TestStartupRecoveryReadFailures(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
+			intake, stopIntake := context.WithCancel(ctx)
+			defer stopIntake()
 			var count atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				next := int(count.Add(1))
 				if next > len(tc.replies) {
 					t.Errorf("unexpected extra request %s", r.URL)
-					cancel()
+					stopIntake()
 					return
 				}
 				response := tc.replies[next-1]
 				if r.URL.Path != response.path {
 					t.Errorf("request %d path = %q, want %q", next, r.URL.Path, response.path)
-					cancel()
+					stopIntake()
 					return
 				}
 				if r.URL.Path == "/jobs" && r.URL.Query().Get("afterId") != "00000000-0000-0000-0000-000000000000" {
@@ -69,16 +71,16 @@ func TestStartupRecoveryReadFailures(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(response.body)
 				}
 				if next == len(tc.replies) {
-					cancel()
+					stopIntake()
 				}
 			}))
 			cfg := apiclient.NewConfiguration()
 			cfg.Servers = apiclient.ServerConfigurations{{URL: server.URL}}
 			service := &Service{log: slog.New(slog.NewTextHandler(io.Discard, nil)), client: apiclient.NewAPIClient(cfg)}
 			if len(tc.replies) == 0 {
-				cancel()
+				stopIntake()
 			}
-			service.Start(ctx)
+			service.Start(ctx, intake)
 			server.Close()
 			if got := int(count.Load()); got != len(tc.replies) {
 				t.Errorf("received %d requests, want %d", got, len(tc.replies))

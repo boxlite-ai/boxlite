@@ -6,6 +6,7 @@ import { AddImageCatalogApi1787400000000 } from './1787400000000-add-image-catal
 import { AddRegistryReadScope1790500000000 } from './1790500000000-add-registry-read-scope-migration'
 import { AddImageWriteScope1790700000000 } from './1790700000000-add-image-write-scope-migration'
 import { RenameMemberScopes1792728000000 } from './1792728000000-rename-member-scopes-migration'
+import { AddCloudAppScopes1793780000000 } from './1793780000000-add-cloud-app-scopes-migration'
 import { AddSecretScope1795996800000 } from './1795996800000-add-secret-scope-migration'
 import { AddSecretReadScope1796169600001 } from './1796169600001-add-secret-read-scope-migration'
 import { AddTenantScopes1792497600000 } from './1792497600000-add-tenant-scopes-migration'
@@ -168,6 +169,9 @@ describeIfDatabase('AddTenantScopes1792497600000 (integration, real Postgres)', 
   it('upgrades write-only secret grants and rolls back read without removing write', async () => {
     await migrate('up')
     await new RenameMemberScopes1792728000000().up(queryRunner)
+    await new AddCloudAppScopes1793780000000().up(queryRunner)
+    const appScopes = ['read:apps', 'write:apps', 'delete:apps']
+    await seed('app-manager', appScopes)
     const write = new AddSecretScope1795996800000()
     const read = new AddSecretReadScope1796169600001()
     await write.up(queryRunner)
@@ -180,6 +184,7 @@ describeIfDatabase('AddTenantScopes1792497600000 (integration, real Postgres)', 
         ...scopesBefore,
         'read:members',
         'write:members',
+        ...appScopes,
         'write:secrets',
         'read:secrets',
       ])
@@ -187,12 +192,14 @@ describeIfDatabase('AddTenantScopes1792497600000 (integration, real Postgres)', 
     await read.down(queryRunner)
     for (const table of tables) {
       expect(await grants(table)).toContainEqual({ name: 'both', permissions: ['write:secrets'] })
+      expect(await grants(table)).toContainEqual({ name: 'app-manager', permissions: appScopes })
       expect(await scopes(table)).not.toContain('read:secrets')
     }
     await write.down(queryRunner)
     for (const table of tables) {
       expect(await grants(table)).toContainEqual({ name: 'writer', permissions: [] })
-      expect(await scopes(table)).toEqual([...scopesBefore, 'read:members', 'write:members'])
+      expect(await grants(table)).toContainEqual({ name: 'app-manager', permissions: appScopes })
+      expect(await scopes(table)).toEqual([...scopesBefore, 'read:members', 'write:members', ...appScopes])
     }
   })
 

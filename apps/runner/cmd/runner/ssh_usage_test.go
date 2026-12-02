@@ -18,9 +18,18 @@ import (
 	"github.com/boxlite-ai/runner/cmd/runner/config"
 )
 
-type sshEvidence struct{}
+type sshEvidence struct {
+	inventoryRead chan struct{}
+}
 
-func (sshEvidence) ListInfo(context.Context) ([]boxlite.BoxInfo, error) {
+func (s sshEvidence) ListInfo(context.Context) ([]boxlite.BoxInfo, error) {
+	if s.inventoryRead != nil {
+		select {
+		case s.inventoryRead <- struct{}{}:
+		default:
+		}
+		return nil, nil
+	}
 	return []boxlite.BoxInfo{{ID: "native", Name: "CloudBox1234", Running: true}}, nil
 }
 func (sshEvidence) TakeSSHUsage(context.Context, string) (*boxlite.SSHUsageBatch, error) {
@@ -42,7 +51,7 @@ func TestSSHUsageStartupDeliversEvidenceThroughReporter(t *testing.T) {
 	}))
 	defer server.Close()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	stop := startSSHUsage(context.Background(), &config.Config{BoxliteApiUrl: server.URL, ApiToken: "test-token"}, sshEvidence{}, logger)
+	stop := startSSHUsage(context.Background(), &config.Config{BoxliteApiUrl: server.URL, ApiToken: "test-token", SSHUsageEnabled: true}, sshEvidence{}, logger)
 	defer stop()
 	select {
 	case events := <-received:
@@ -55,8 +64,24 @@ func TestSSHUsageStartupDeliversEvidenceThroughReporter(t *testing.T) {
 }
 
 func TestSSHUsageStartupDisablesInvalidOrAbsentConfiguration(t *testing.T) {
-	for _, cfg := range []config.Config{{}, {BoxliteApiUrl: "invalid", ApiToken: "test-token"}} {
+	for _, cfg := range []config.Config{
+		{SSHUsageEnabled: true},
+		{BoxliteApiUrl: "invalid", ApiToken: "test-token", SSHUsageEnabled: true},
+	} {
 		stop := startSSHUsage(context.Background(), &cfg, nil, slog.Default())
 		stop()
+	}
+}
+
+func TestSSHUsageStartupSkipsCollectionByDefault(t *testing.T) {
+	inventoryRead := make(chan struct{}, 1)
+	cfg := &config.Config{BoxliteApiUrl: "http://127.0.0.1", ApiToken: "test-token"}
+	stop := startSSHUsage(t.Context(), cfg, sshEvidence{inventoryRead: inventoryRead}, slog.Default())
+	defer stop()
+
+	select {
+	case <-inventoryRead:
+		t.Fatal("SSH usage collector read Box inventory without an explicit opt-in")
+	case <-time.After(time.Second):
 	}
 }

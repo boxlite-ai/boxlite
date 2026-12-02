@@ -163,7 +163,9 @@ export const releaseReport = ({ repo, tag, runId, results }) => {
   if (results.dev && results.dev.result !== 'skipped') {
     const e2e = results.dev.outputs?.e2e_result
     if (!e2e || e2e === 'skipped') rows.push(['Dev deployment and acceptance', results.dev.result])
-    if (e2e) rows.push(['E2E cloud', e2e])
+    const waiver = results['e2e-override']?.result
+    if (e2e) rows.push(['E2E cloud', waiver === 'success' ? 'failure (waived)' : e2e])
+    if (waiver && waiver !== 'skipped') rows.push(['E2E waiver', waiver])
   }
   for (const [job, label] of Object.entries({
     attach: 'Draft attachments', pypi: 'PyPI', npm: 'npm', 'tag-go-module': 'Go module tag',
@@ -282,10 +284,30 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
           ],
         },
       })
+    } else if (process.argv[2] === 'override-request') {
+      const { TAG, EVIDENCE_ID, DEPLOYMENT_ATTEMPT, GITHUB_REPOSITORY, GITHUB_RUN_ID } = process.env
+      const title = TAG + ': dev E2E failed · release review required'
+      const actions = runButton(GITHUB_REPOSITORY, GITHUB_RUN_ID, 'Review E2E waiver')
+      const review = actions.elements[0]
+      actions.elements.unshift({
+        type: 'button', text: { type: 'plain_text', text: 'View failed E2E logs' },
+        url: review.url + '/attempts/' + id(Number(DEPLOYMENT_ATTEMPT)),
+      })
+      const instruction = 'Approve release-e2e-override with the comment: waive ' + id(Number(EVIDENCE_ID)) + ' <reason>'
+      if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, '`' + instruction + '`\n')
+      await sendRunSlack({
+        environment: 'release-e2e-override', phase: 'E2E waiver requested',
+        payload: { text: title, blocks: [
+          { type: 'header', text: { type: 'plain_text', text: title } },
+          { type: 'section', text: { type: 'plain_text', text: instruction } },
+          actions,
+        ] },
+      })
     } else if (process.argv[2] === 'approval') {
       const { DEPLOY_ENVIRONMENT, APPROVAL_PHASE, GITHUB_RUN_ID, ACCEPTED_TAG } = process.env
+      const acceptance = process.env.E2E_WAIVED === 'true' ? 'dev E2E failed · waived' : 'dev E2E passed'
       const title = ACCEPTED_TAG
-        ? ACCEPTED_TAG + ': dev E2E passed · review prod deployment'
+        ? ACCEPTED_TAG + ': ' + acceptance + ' · review prod deployment'
         : 'Deployment review requested'
       try {
         await notifyApproval(GITHUB_RUN_ID, DEPLOY_ENVIRONMENT, APPROVAL_PHASE, title)

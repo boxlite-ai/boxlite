@@ -115,6 +115,10 @@ boxlite run python:slim python -c 'print("Hello from BoxLite!")'
 
 Installs to `$HOME/.local/bin/boxlite`, runtime embedded — no extra setup. Alternatives (`cargo install boxlite-cli`, version pinning, verification) → [CLI reference](./docs/reference/cli/README.md#installation--verification).
 
+For an organization with App Hosting enabled, the same CLI can deploy a linked project
+with `boxlite app deploy` and follow its logs with `boxlite app logs --follow`.
+[Sign in and link a project](./src/cli/README.md#hosted-apps).
+
 ### 3 · Deploy it — a standalone server
 
 <details>

@@ -2,7 +2,7 @@ import { TypedConfigService } from '../config/typed-config.service'
 import { BoxliteConfigController } from './boxlite-config.controller'
 
 function createConfig(values: {
-  checkpoint?: { archivePrefix?: string; enabled?: boolean }
+  checkpoint?: { archivePrefix?: string; enabled?: boolean; memoryEnabled?: boolean }
   objectStorageConfigured?: boolean
   filestoreSupported?: boolean
   filestoreInstanceCount?: number
@@ -10,6 +10,7 @@ function createConfig(values: {
   return {
     get: (key: string) => {
       if (key === 'checkpoint.enabled') return values.checkpoint?.enabled
+      if (key === 'checkpoint.memoryEnabled') return values.checkpoint?.memoryEnabled
       if (key === 'checkpoint.archivePrefix') return values.checkpoint?.archivePrefix
       if (key === 's3.endpoint') return values.objectStorageConfigured ? 'http://object-storage.test' : undefined
       if (key === 'volume.filestoreSupported') return values.filestoreSupported ?? true
@@ -40,6 +41,15 @@ describe('checkpoint capability discovery', () => {
     expect(controller.getConfig().capabilities.checkpoints_enabled).toBe(expected)
     expect(controller.getConfig().capabilities.memory_checkpoints_enabled).toBe(false)
     expect(controller.getConfig().capabilities.import_enabled).toBe(false)
+  })
+
+  it.each([
+    { enabled: true, memoryEnabled: true, archivePrefix: undefined, expected: false },
+    { enabled: false, memoryEnabled: true, archivePrefix: 'gs://checkpoint-test/archives/', expected: false },
+    { enabled: true, memoryEnabled: true, archivePrefix: 'gs://checkpoint-test/archives/', expected: true },
+  ])('advertises memory checkpoints only when fully enabled: %j', ({ expected, ...checkpoint }) => {
+    const controller = new BoxliteConfigController(createConfig({ checkpoint }))
+    expect(controller.getConfig().capabilities.memory_checkpoints_enabled).toBe(expected)
   })
 })
 

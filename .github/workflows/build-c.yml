@@ -4,6 +4,10 @@ name: Build C SDK
 on:
   workflow_call:
     inputs:
+      build_plan:
+        description: Verified build plan for a full release run.
+        type: string
+        default: ''
       ref:
         description: 'Full commit SHA to build. Defaults to the event commit.'
         required: false
@@ -83,7 +87,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(inputs.linux_x64_only && '[{"os":"ubuntu-latest","target":"linux-x64-gnu","rust_target":"x86_64-unknown-linux-gnu"}]' || needs.resolve-ref.outputs.platforms) }}
+        include: ${{ fromJSON(inputs.linux_x64_only && '[{"os":"ubuntu-latest","target":"linux-x64-gnu","rust_target":"x86_64-unknown-linux-gnu"}]' || needs.resolve-ref.outputs.platforms) }}
 
     steps:
       - name: Install BoxLite worker build tools
@@ -104,18 +108,38 @@ jobs:
           ref: ${{ needs.resolve-ref.outputs.sha }}
           submodules: recursive
 
+      - name: Check out release cache tooling
+        if: inputs.build_plan != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout: .github/actions/release-build-cache
+          persist-credentials: false
+
+      - name: Restore release build cache
+        id: cache
+        if: inputs.build_plan != ''
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: restore
+          unit: c-${{ matrix.target }}
+          plan: ${{ inputs.build_plan }}
+
       - uses: ./.github/actions/setup-rust
+        if: steps.cache.outputs.hit != 'true'
         with:
           toolchain: ${{ needs.resolve-ref.outputs.rust-toolchain }}
           cache: ${{ runner.os != 'Linux' }}
 
       - uses: ./.github/actions/sccache
+        if: steps.cache.outputs.hit != 'true'
 
       - uses: ./.github/actions/build-guest
-        if: runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'Linux')
 
       - name: Build C SDK (Linux)
-        if: runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'Linux')
         uses: ./.github/actions/run-in-manylinux
         with:
           target: ${{ matrix.target }}
@@ -127,7 +151,7 @@ jobs:
             bash scripts/build/fix-go-symbols.sh target/release/libboxlite.a
 
       - name: Build C SDK (macOS)
-        if: runner.os == 'macOS'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'macOS')
         run: |
           make setup:build runtime
 
@@ -140,6 +164,7 @@ jobs:
           command -v sccache &>/dev/null && sccache --show-stats || true
 
       - name: Package C SDK archive
+        if: steps.cache.outputs.hit != 'true'
         run: |
           VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
           ARCHIVE_DIR="boxlite-c-v${VERSION}-${{ matrix.target }}"
@@ -159,6 +184,7 @@ jobs:
           rm -rf "${ARCHIVE_DIR}"
 
       - name: Record build origin
+        if: steps.cache.outputs.hit != 'true'
         working-directory: .
         run: |
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
@@ -174,3 +200,16 @@ jobs:
             boxlite-c-v*-${{ matrix.target }}.tar.gz
             ./producer.json
           retention-days: ${{ needs.resolve-ref.outputs.artifact-retention-days }}
+
+      - name: Save release build cache
+        id: saved
+        if: inputs.build_plan != '' && steps.cache.outputs.hit != 'true'
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: save
+          unit: c-${{ matrix.target }}
+          plan: ${{ inputs.build_plan }}
+
+      - name: Build cache receipt ${{ steps.saved.outputs.key }}
+        if: steps.saved.outputs.key != ''
+        run: echo 'Recorded build output digests for whole-run retries.'

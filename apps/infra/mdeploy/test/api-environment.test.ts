@@ -13,38 +13,53 @@ const groups = (api: string[], secret?: string[]): GroupDeclaration => ({
 })
 
 const base = { STACK_DOMAIN: 'dev.boxlite.ai', OIDC_ISSUER_BASE_URL: 'https://auth.dev.boxlite.ai' }
+const appSecretKeys = ['CLOUD_APP_SESSION_SECRET', 'CLOUD_APP_IDENTITY_PRIVATE_KEY']
+const appSecretAddresses = (home: 'aws' | 'gcp') =>
+  Object.fromEntries(
+    appSecretKeys.map((key) => [
+      key,
+      JSON.stringify({
+        address:
+          home === 'gcp'
+            ? `projects/test-cloud/secrets/${key}`
+            : `arn:aws:ssm:us-east-1:123456789012:parameter/boxlite/dev/${key}`,
+      }),
+    ]),
+  )
 
 const assemble = (environment: Record<string, string | undefined>, declaration = groups([])) =>
   apiEnvironmentFrom({ environment, declaration, region: 'ap-southeast-1', stage: 'dev', home: 'aws' })
 
 for (const home of ['aws', 'gcp'] as const) {
-  for (const enabled of [undefined, 'false', 'true']) {
-    test(`${home} delivers checkpoint admission ${enabled ?? '(unset)'} through the stage API group`, () => {
-      const path = new URL('../../mstage.env.json', import.meta.url)
-      const declared = parseBase(path.pathname, readFileSync(path, 'utf8'))
-      const required = Object.fromEntries(
-        declared.envSelectGroup
-          .api!.filter((name) => !declared.envOptional.api!.includes(name))
-          .map((name) => [name, 'fixture']),
-      )
-      const selected = valuesOfGroup({
-        group: 'api',
-        groups: declared.envSelectGroup,
-        optional: declared.envOptional.api,
-        where: path.pathname,
-        values: { ...required, ...(enabled === undefined ? {} : { CHECKPOINTS_ENABLED: enabled }) },
+  for (const key of ['CHECKPOINTS_ENABLED', 'MEMORY_CHECKPOINTS_ENABLED'] as const) {
+    for (const enabled of [undefined, 'false', 'true']) {
+      test(`${home} delivers ${key}=${enabled ?? '(unset)'} through the stage API group`, () => {
+        const path = new URL('../../mstage.env.json', import.meta.url)
+        const declared = parseBase(path.pathname, readFileSync(path, 'utf8'))
+        const required = Object.fromEntries(
+          declared.envSelectGroup
+            .api!.filter((name) => !declared.envOptional.api!.includes(name))
+            .map((name) => [name, 'fixture']),
+        )
+        const selected = valuesOfGroup({
+          group: 'api',
+          groups: declared.envSelectGroup,
+          optional: declared.envOptional.api,
+          where: path.pathname,
+          values: { ...required, ...appSecretAddresses(home), ...(enabled === undefined ? {} : { [key]: enabled }) },
+        })
+        const { environment, secrets } = apiEnvironmentFrom({
+          environment: { ...base, ...selected },
+          declaration: { groups: declared.envSelectGroup, optional: declared.envOptional, where: path.pathname },
+          region: home === 'aws' ? 'us-east-1' : 'us-east1',
+          stage: 'dev',
+          home,
+        })
+        assert.equal(environment[key], enabled)
+        assert.equal(Object.hasOwn(environment, key), enabled !== undefined)
+        assert.equal(Object.hasOwn(secrets, key), false)
       })
-      const { environment, secrets } = apiEnvironmentFrom({
-        environment: { ...base, ...selected },
-        declaration: { groups: declared.envSelectGroup, optional: declared.envOptional, where: path.pathname },
-        region: home === 'aws' ? 'us-east-1' : 'us-east1',
-        stage: 'dev',
-        home,
-      })
-      assert.equal(environment.CHECKPOINTS_ENABLED, enabled)
-      assert.equal(Object.hasOwn(environment, 'CHECKPOINTS_ENABLED'), enabled !== undefined)
-      assert.equal(Object.hasOwn(secrets, 'CHECKPOINTS_ENABLED'), false)
-    })
+    }
   }
 }
 
@@ -69,7 +84,7 @@ for (const home of ['aws', 'gcp'] as const) {
       groups: declared.envSelectGroup,
       optional: declared.envOptional.api,
       where: path.pathname,
-      values: { ...required, FILESTORE_INSTANCES: instances },
+      values: { ...required, ...appSecretAddresses(home), FILESTORE_INSTANCES: instances },
     })
     const { environment, secrets } = apiEnvironmentFrom({
       environment: { ...base, ...selected },
@@ -97,7 +112,7 @@ for (const home of ['aws', 'gcp'] as const) {
       groups: declared.envSelectGroup,
       optional: declared.envOptional.api,
       where: path.pathname,
-      values: { ...required },
+      values: { ...required, ...appSecretAddresses(home) },
     })
     const { environment } = apiEnvironmentFrom({
       environment: { ...base, ...selected },
@@ -135,7 +150,7 @@ for (const home of ['aws', 'gcp'] as const) {
         groups: declared.envSelectGroup,
         optional: declared.envOptional.api,
         where: path.pathname,
-        values: { ...required, ...(value === undefined ? {} : { [key]: value }) },
+        values: { ...required, ...appSecretAddresses(home), ...(value === undefined ? {} : { [key]: value }) },
       })
       const { environment, secrets } = apiEnvironmentFrom({
         environment: { ...base, ...selected },
@@ -304,6 +319,74 @@ test('hosted CI refuses standalone file inputs', () => {
   assert.throws(() => assemble({ ...base, [key]: '/private/key.pem' }, groups([key])), /self-hosted file input/)
 })
 
+test('the stage delivers Cloud App provider credentials and runtime settings', () => {
+  const path = new URL('../../mstage.env.json', import.meta.url)
+  const declared = parseBase(path.pathname, readFileSync(path, 'utf8'))
+  const apiKeys = declared.envSelectGroup.api!
+  const optionalKeys = declared.envOptional.api!
+  const required = Object.fromEntries(
+    apiKeys.filter((key) => !optionalKeys.includes(key)).map((key) => [key, 'fixture']),
+  )
+  const settings = {
+    NEON_API_KEY: JSON.stringify({ address: 'projects/test-cloud/secrets/neon-api' }),
+    NEON_ORG_ID: 'test-neon-org',
+    NEON_REGION: 'aws-us-east-2',
+    CLOUD_APP_SESSION_SECRET: JSON.stringify({ address: 'projects/test-cloud/secrets/session' }),
+    CLOUD_APP_IDENTITY_PRIVATE_KEY: JSON.stringify({ address: 'projects/test-cloud/secrets/identity-key' }),
+    CLOUD_APP_OAUTH_CLIENTS: JSON.stringify({ address: 'projects/test-cloud/secrets/oauth' }),
+    CLOUD_APP_ARTIFACT_VERSION: '0.3.14',
+  }
+  const { environment, secrets } = apiEnvironmentFrom({
+    environment: { ...base, ...required, ...settings },
+    declaration: { groups: declared.envSelectGroup, optional: declared.envOptional, where: path.pathname },
+    region: 'us-east5',
+    stage: 'dev',
+    home: 'gcp',
+  })
+  for (const [key, value] of Object.entries(settings)) {
+    if (declared.envSelectGroup.secret?.includes(key)) {
+      assert.equal(secrets[key], JSON.parse(value).address, key)
+      assert.equal(environment[key], undefined, key)
+    } else assert.equal(environment[key], value, key)
+  }
+})
+
+test('the declared App secrets are required before a preview or rollout assembles the API', () => {
+  const path = new URL('../../mstage.env.json', import.meta.url)
+  const declared = parseBase(path.pathname, readFileSync(path, 'utf8'))
+  const declaration = { groups: declared.envSelectGroup, optional: declared.envOptional, where: path.pathname }
+  const required = Object.fromEntries(
+    declared.envSelectGroup
+      .api!.filter((key) => !declared.envOptional.api!.includes(key) && !appSecretKeys.includes(key))
+      .map((key) => [key, 'fixture']),
+  )
+  assert.throws(
+    () => assemble({ ...base, ...required }, declaration),
+    (error: Error) => {
+      assert.match(error.message, /CLOUD_APP_SESSION_SECRET/)
+      assert.match(error.message, /CLOUD_APP_IDENTITY_PRIVATE_KEY/)
+      return true
+    },
+  )
+  assert.throws(
+    () =>
+      assemble(
+        {
+          ...base,
+          ...required,
+          CLOUD_APP_SESSION_SECRET: 'plaintext-fixture',
+          CLOUD_APP_IDENTITY_PRIVATE_KEY: 'plaintext-fixture',
+        },
+        declaration,
+      ),
+    (error: Error) => {
+      assert.match(error.message, /CLOUD_APP_SESSION_SECRET/)
+      assert.ok(!error.message.includes('plaintext-fixture'))
+      return true
+    },
+  )
+})
+
 test('the declared API group delivers the organization invitation lifetime on both clouds', () => {
   const path = new URL('../../mstage.env.json', import.meta.url)
   const declared = parseBase(path.pathname, readFileSync(path, 'utf8'))
@@ -316,11 +399,7 @@ test('the declared API group delivers the organization invitation lifetime on bo
   )
   for (const home of ['aws', 'gcp'] as const) {
     const { environment } = apiEnvironmentFrom({
-      environment: {
-        ...base,
-        ...required,
-        ORGANIZATION_INVITATION_TTL_SECONDS: '3600',
-      },
+      environment: { ...base, ...required, ...appSecretAddresses(home), ORGANIZATION_INVITATION_TTL_SECONDS: '3600' },
       declaration: { groups: declared.envSelectGroup, optional: declared.envOptional, where: path.pathname },
       region: 'us-east1',
       stage: 'dev',

@@ -172,7 +172,7 @@ const { status, data } = await apiInstance.pollJobs(
 ### HTTP response details
 | Status code | Description | Response headers |
 |-------------|-------------|------------------|
-|**200** | List of jobs for the runner |  -  |
+|**200** | Returned jobs have been claimed as IN_PROGRESS. A replacement runner can find them at startup with GET /jobs?status&#x3D;IN_PROGRESS. |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 

@@ -24,6 +24,7 @@ import {
   ForbiddenException,
   HttpException,
 } from '@nestjs/common'
+import { SkipThrottle } from '@nestjs/throttler'
 import { ApiTags, ApiBearerAuth, ApiResponse, ApiExcludeController } from '@nestjs/swagger'
 import { Request, Response } from 'express'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
@@ -34,7 +35,9 @@ import {
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { AuthContext } from '../common/decorators/auth-context.decorator'
+import { ThrottlerScope } from '../common/decorators/throttler-scope.decorator'
 import { UserContext } from '../common/decorators/user-context.decorator'
+import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
 import { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
 import { BoxService } from '../box/services/box.service'
 import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
@@ -50,6 +53,8 @@ import { Audit, AUDIT_TARGET_ID, MASKED_AUDIT_VALUE, TypedRequest } from '../aud
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
 import { CommerceBoxLimitService } from './commerce-box-limit.service'
+import { BoxUsageDto } from '../usage/dto/box-usage.dto'
+import { BoxUsageService } from '../usage/services/box-usage.service'
 import { ReplayValidationPipe } from '../common/replay-validation.pipe'
 import { noEffect } from '../common/replay-no-effect'
 import { Context } from '../common/context/context'
@@ -89,6 +94,7 @@ export class BoxliteBoxController {
     private readonly boxStateWaiter: BoxStateWaiterService,
     private readonly commerceBoxLimitService: CommerceBoxLimitService,
     private readonly checkpointRecoverService: CheckpointRecoverService,
+    private readonly boxUsageService: BoxUsageService,
   ) {}
 
   @Post()
@@ -299,6 +305,18 @@ export class BoxliteBoxController {
     const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     const dto = await this.boxService.toBoxDtoWithExitCode(box)
     return boxToBoxResponse(dto)
+  }
+
+  // Polling usage must not use up the quota the organization's other requests share.
+  @Get(':boxId/usage')
+  @UseGuards(AuthenticatedRateLimitGuard)
+  @ThrottlerScope('box-usage')
+  @SkipThrottle({ authenticated: true })
+  async getBoxUsage(
+    @AuthContext() authContext: OrganizationAuthContext,
+    @Param('boxId') boxId: string,
+  ): Promise<BoxUsageDto> {
+    return this.boxUsageService.getUsage(boxId, authContext.organizationId)
   }
 
   @Head(':boxId')

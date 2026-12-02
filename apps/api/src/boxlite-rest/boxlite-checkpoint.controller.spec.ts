@@ -26,6 +26,8 @@ import { OrganizationService } from '../organization/services/organization.servi
 import { OrganizationUserService } from '../organization/services/organization-user.service'
 import { SystemRole } from '../user/enums/system-role.enum'
 import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
+import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
+import { BoxUsageService } from '../usage/services/box-usage.service'
 import { CommerceBoxLimitService } from './commerce-box-limit.service'
 import { BoxliteBoxController } from './boxlite-box.controller'
 import { BoxService } from '../box/services/box.service'
@@ -113,6 +115,7 @@ describe('Checkpoint REST authentication and request admission', () => {
         { provide: BoxService, useValue: boxes },
         { provide: BoxStateWaiterService, useValue: waiter },
         { provide: CommerceBoxLimitService, useValue: limits },
+        { provide: BoxUsageService, useValue: {} },
         { provide: getRedisConnectionToken(), useValue: redis },
         { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
         {
@@ -145,7 +148,10 @@ describe('Checkpoint REST authentication and request admission', () => {
             ),
         },
       ],
-    }).compile()
+    })
+      .overrideGuard(AuthenticatedRateLimitGuard)
+      .useValue({ canActivate: () => true })
+      .compile()
     app = module.createNestApplication()
     app.setGlobalPrefix('api')
     app.useGlobalInterceptors(
@@ -260,7 +266,7 @@ describe('Checkpoint REST authentication and request admission', () => {
       })
     }
     expect(checkpoints.create.mock.calls).toEqual(
-      Array.from({ length: 3 }, () => [organizationId, 'source-id', 'base']),
+      Array.from({ length: 3 }, () => [organizationId, 'source-id', 'base', 'disk']),
     )
   })
 
@@ -271,7 +277,7 @@ describe('Checkpoint REST authentication and request admission', () => {
     })
     expect(result.status).toBe(201)
     expect(await result.json()).toMatchObject({ id: record.id, kind: 'disk' })
-    expect(checkpoints.create).toHaveBeenCalledWith(organizationId, 'source-id', undefined)
+    expect(checkpoints.create).toHaveBeenCalledWith(organizationId, 'source-id', undefined, 'disk')
   })
 
   it('preserves the invalid_state code from a checkpoint source state conflict', async () => {
@@ -298,14 +304,58 @@ describe('Checkpoint REST authentication and request admission', () => {
     expect(body).not.toHaveProperty('code')
   })
 
-  it('rejects full capture before calling the service', async () => {
+  it('passes full capture to the service and preserves its unsupported error', async () => {
+    checkpoints.create.mockRejectedValueOnce(
+      new BadRequestException({ message: 'Full checkpoints are not supported', code: 'unsupported' }),
+    )
     const result = await request('/v1/checkpoints', 'checkpoint-write-key', {
       source_box_id: 'source-id',
       kind: 'full',
     })
     expect(result.status).toBe(400)
     expect(await result.json()).toMatchObject({ code: 'unsupported' })
-    expect(checkpoints.create).not.toHaveBeenCalled()
+    expect(checkpoints.create).toHaveBeenCalledWith(organizationId, 'source-id', undefined, 'full')
+  })
+
+  it.each([0, 42])(
+    'omits a known memory size of %i bytes while creating a full checkpoint',
+    async (memorySizeBytes) => {
+      checkpoints.create.mockResolvedValueOnce({ ...record, kind: 'full', memorySizeBytes })
+      const result = await request('/v1/checkpoints', 'checkpoint-write-key', {
+        source_box_id: 'source-id',
+        kind: 'full',
+      })
+      expect(result.status).toBe(201)
+      const body = await result.json()
+      expect(body).toMatchObject({ kind: 'full', state: 'creating' })
+      expect(body).not.toHaveProperty('memory_size_bytes')
+    },
+  )
+
+  it.each([0, 42])('returns a known memory size of %i bytes for a ready full checkpoint', async (memorySizeBytes) => {
+    checkpoints.get.mockResolvedValueOnce({ ...record, kind: 'full', state: 'ready', memorySizeBytes })
+    const result = await request('/v1/checkpoints/base', 'checkpoint-read-key')
+    expect(result.status).toBe(200)
+    expect(await result.json()).toMatchObject({ kind: 'full', state: 'ready', memory_size_bytes: memorySizeBytes })
+  })
+
+  it.each([
+    ['disk', 42],
+    ['full', null],
+    ['full', undefined],
+  ])('omits memory_size_bytes for a ready %s checkpoint with memorySizeBytes=%p', async (kind, memorySizeBytes) => {
+    checkpoints.get.mockResolvedValueOnce({
+      ...record,
+      kind,
+      state: 'ready',
+      memorySizeBytes,
+      archive: { sizeBytes: 100, memorySizeBytes: 42 },
+    })
+    const result = await request('/v1/checkpoints/base', 'checkpoint-read-key')
+    expect(result.status).toBe(200)
+    const body = await result.json()
+    expect(body).toMatchObject({ kind, state: 'ready', size_bytes: 100 })
+    expect(body).not.toHaveProperty('memory_size_bytes')
   })
 
   it.each([null, 'bogus', 123])('rejects invalid checkpoint kind %j before calling the service', async (kind) => {
