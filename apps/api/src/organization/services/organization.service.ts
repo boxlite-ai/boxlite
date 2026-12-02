@@ -154,6 +154,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     }
   }
 
+  @WithInstrumentation('organization.nested_virtualization')
   async isNestedVirtualizationEnabled(organizationId: string): Promise<boolean> {
     const organization = await this.organizationRepository.findOne({
       where: { id: organizationId },
