@@ -175,6 +175,11 @@ func (b *Box) execSync(
 		return nil, ErrRuntimeClosed
 	default:
 	}
+	if err := ctx.Err(); err != nil {
+		b.runtime.agentMu.RUnlock()
+		unlock()
+		return nil, err
+	}
 	b.runtime.ensureDrainRunning()
 
 	ch := make(chan syncExecResultMsg, 1)
