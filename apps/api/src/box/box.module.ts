@@ -5,9 +5,12 @@
  */
 
 import { Module } from '@nestjs/common'
+import { SecretCredentialService } from './services/secret-credential.service'
+import { SecretCredentialController } from './controllers/secret-credential.controller'
 import { DataSource } from 'typeorm'
 import { BoxController } from './controllers/box.controller'
 import { BoxService } from './services/box.service'
+import { SecretServerClient } from './services/secret-server-client'
 import { BoxExitCodeService } from './services/box-exit-code.service'
 import { TypeOrmModule } from '@nestjs/typeorm'
 import { Box } from './entities/box.entity'
@@ -27,6 +30,7 @@ import { WarmPool } from './entities/warm-pool.entity'
 import { PreviewController } from './controllers/preview.controller'
 import { VolumeController } from './controllers/volume.controller'
 import { VolumeService } from './services/volume.service'
+import { FilestoreInstanceResolver } from './services/filestore-instance.resolver'
 import { VolumeManager } from './managers/volume.manager'
 import { Volume } from './entities/volume.entity'
 import { VolumeSubscriber } from './subscribers/volume.subscriber'
@@ -116,6 +120,7 @@ import { ManagedOutboundCoordinator } from './services/managed-outbound.coordina
     ]),
   ],
   controllers: [
+    SecretCredentialController,
     BoxController,
     RunnerController,
     ProtectedBootstrapController,
@@ -126,6 +131,8 @@ import { ManagedOutboundCoordinator } from './services/managed-outbound.coordina
     CustomDomainMaintenanceController,
   ],
   providers: [
+    SecretCredentialService,
+    SecretServerClient,
     {
       provide: ProxyRegistryStore,
       inject: [DataSource],
@@ -153,6 +160,7 @@ import { ManagedOutboundCoordinator } from './services/managed-outbound.coordina
     BoxLookupCacheInvalidationService,
     RedisLockProvider,
     VolumeService,
+    FilestoreInstanceResolver,
     VolumeManager,
     VolumeSubscriber,
     RunnerSubscriber,

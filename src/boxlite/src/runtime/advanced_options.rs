@@ -232,7 +232,7 @@ impl Default for SecurityOptions {
             env_allowlist: vec!["RUST_LOG".to_string()],
             resource_limits: ResourceLimits {
                 max_open_files: Some(1024),
-                max_file_size: Some(1024 * 1024 * 1024), // 1GB
+                max_file_size: None,
                 // Per-box cgroup `pids.max` — the fork-bomb cap for the box's
                 // host-side process tree (bwrap + shim + libkrun/gvproxy
                 // threads), which sits well under this. Deliberately does NOT
@@ -983,6 +983,22 @@ impl AdvancedBoxOptions {
             }
         } else {
             self.capabilities.clone().unwrap_or_default()
+        }
+    }
+
+    /// Aggregate delivery needs a mount namespace the workload cannot modify.
+    /// Match the guest's capability resolution: with `add=ALL`, named drops win.
+    pub(crate) fn permits_aggregate_mounts(&self) -> bool {
+        let caps = self.effective_capabilities();
+        let has = |names: &[String], capability: &str| {
+            names
+                .iter()
+                .any(|name| canonical_capability_name(name) == capability)
+        };
+        if has(&caps.add, "ALL") {
+            has(&caps.drop, "SYS_ADMIN")
+        } else {
+            !has(&caps.add, "SYS_ADMIN")
         }
     }
 

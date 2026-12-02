@@ -340,6 +340,7 @@ export const gcpProgram =
         userDomain: stackEnvironment.userDomain,
         runnerBinary: selection?.runner ?? runnerBinary,
         runnerFleet: stackEnvironment.runnerFleet,
+        filestoreProjects: stackEnvironment.filestoreProjects,
         apiEnvironment: stackEnvironment.apiEnvironment,
         apiSecrets: stackEnvironment.apiSecrets,
         proxyEnvironment: stackEnvironment.proxyEnvironment,

@@ -25,7 +25,8 @@ import type { Scope } from 'mstage/scope'
 import { windowFor } from './credential-window.ts'
 import { TEARDOWN_GROUPS, rolloutGroups } from './env.ts'
 import type { DeployRequest, DeployTarget, Intent } from './deploy.ts'
-import { fleetFrom } from './stack-env.ts'
+import { deploymentComponents } from './components.ts'
+import { runnerFleetFrom } from './stack-env.ts'
 import { verifyAwsProxyRollout } from './aws-proxy-rollout.ts'
 import { spawnWith } from './upgrade-runners.ts'
 
@@ -87,13 +88,14 @@ export const awsTarget = ({
     await verifyAwsProxyRollout({ app, stage, region, tag, run: spawnWith({ ...process.env, ...credentials }) })
     log('==> the selected ECS API tasks are serving and prior tasks and targets have retired')
     return {
-      runners: fleetFrom({ app, stage, environment: stageEnvironment }).map(
+      runners: runnerFleetFrom({ app, stage, environment: stageEnvironment }).map(
         ({ controlPlaneRunnerName }) => controlPlaneRunnerName,
       ),
     }
   },
 
-  async run({ intent = 'deploy', stageEnvironment = {}, log }: DeployRequest): Promise<number> {
+  async run({ intent = 'deploy', components, stageEnvironment = {}, log }: DeployRequest): Promise<number> {
+    deploymentComponents({ value: components, home: 'aws', intent })
     await identity.assertUsableFor(windowFor(intent))
 
     const { env: credentials, expiresAt } = await childEnvironment({ scope, identity })

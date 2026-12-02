@@ -70,6 +70,7 @@ export async function deployWithProxyAdmission(
     )
   }
   const open = { ...request, stageEnvironment: { ...stageEnvironment, [flag]: 'true' } }
+  const closed: DeployRequest = { ...request, stageEnvironment: { ...stageEnvironment, [flag]: 'false' } }
 
   const origin = apiOrigin(stageEnvironment)
   const initial = ci?.handoff ? undefined : await readAdmission(origin, fetchWith)
@@ -81,10 +82,13 @@ export async function deployWithProxyAdmission(
     }
     return status
   }
+  if (request.components && request.components !== 'api+runner') {
+    request.log('==> proxy admission remains closed until an API and Runner deployment')
+    return target.run(closed)
+  }
   const verifyRollout = target.verifyProxyRollout?.bind(target)
   if (!verifyRollout) throw new Error('This deployment target did not provide rollout completion evidence')
 
-  const closed: DeployRequest = { ...request, stageEnvironment: { ...stageEnvironment, [flag]: 'false' } }
   const marker = (phase: 'closed' | 'open' | 'rollback') => `${ci?.prefix}-${ci?.attempt}-${phase}`
   const readRelease = target.readProxyRelease?.bind(target)
   if (ci && !readRelease) throw new Error('This target does not support resuming proxy admission')

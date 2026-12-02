@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import type { DeployRequest, DeployTarget, ProxyReleaseState } from '../src/deploy.ts'
 import { deployWithProxyAdmission, type ProxyAdmissionCI } from '../src/proxy-admission.ts'
 import { pauseStoppedGcpRunners, readStoppedRunnerSlots } from '../src/gcp-runner-rollout.ts'
-import { fleetFrom } from '../src/stack-env.ts'
+import { runnerFleetFrom } from '../src/stack-env.ts'
 import { verifyGcpProxyRollout } from '../src/gcp-proxy-rollout.ts'
 import { verifyAwsProxyRollout } from '../src/aws-proxy-rollout.ts'
 import { awsTarget } from '../src/sst.ts'
@@ -53,6 +53,14 @@ test('subsequent releases keep V2 admission open with one apply', async () => {
   const { actions, request, target, read } = fixture(true)
   assert.equal(await deployWithProxyAdmission(target, request, read), 0)
   assert.deepEqual(actions, ['apply-open'])
+})
+
+test('a scoped deployment preserves the existing admission state', async () => {
+  for (const opened of [false, true]) {
+    const { actions, request, target, read } = fixture(opened)
+    assert.equal(await deployWithProxyAdmission(target, { ...request, components: 'api' }, read), 0)
+    assert.deepEqual(actions, [opened ? 'apply-open' : 'apply-closed'])
+  }
 })
 
 test('an API with only legacy V0 admission upgrades with protected dispatch closed', async () => {
@@ -547,7 +555,7 @@ test('GCP verifies and returns only the Runner slots selected for this rollout',
   const { input } = gcpFixture()
   const reportedHosts = new Set<string>()
   const environment = { RUNNERS: '4' }
-  const fleet = fleetFrom({ app: input.app, stage: input.stage, environment })
+  const fleet = runnerFleetFrom({ app: input.app, stage: input.stage, environment })
   const stoppedRunnerSlots = readStoppedRunnerSlots({
     fleet,
     project: input.project,
@@ -665,7 +673,7 @@ test('GCP only reads registrations in the deployment region before pausing a sto
 test('GCP can observe a stopped primary Runner for a preview', () => {
   assert.deepEqual(
     readStoppedRunnerSlots({
-      fleet: fleetFrom({ app: 'boxlite', stage: 'dev', environment: {} }),
+      fleet: runnerFleetFrom({ app: 'boxlite', stage: 'dev', environment: {} }),
       project: 'stage-project',
       zone: 'region-a',
       run: () => ({

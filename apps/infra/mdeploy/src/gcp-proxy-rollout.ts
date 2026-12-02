@@ -1,7 +1,7 @@
 import { setTimeout } from 'node:timers/promises'
 import { instanceFor } from 'naming'
 import { runnerPolicyBatches } from '../stack/runners.ts'
-import { fleetFrom } from './stack-env.ts'
+import { runnerFleetFrom } from './stack-env.ts'
 import type { RunCommand } from './upgrade-runners.ts'
 
 export const GCP_ROLLOUT_COMMAND_TIMEOUT_MS = 30_000
@@ -89,7 +89,7 @@ function readRunnerPolicies(
   },
   coordinates: string[],
 ) {
-  const batches = (apiOnly ? [] : runnerPolicyBatches({ app, stage }, fleetFrom({ app, stage, environment })))
+  const batches = (apiOnly ? [] : runnerPolicyBatches({ app, stage }, runnerFleetFrom({ app, stage, environment })))
     .map((batch) => ({
       ...batch,
       hosts: batch.hosts.filter(({ resourceName }) => !stoppedRunnerSlots.has(resourceName)),

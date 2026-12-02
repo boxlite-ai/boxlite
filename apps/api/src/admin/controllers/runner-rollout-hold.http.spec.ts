@@ -121,8 +121,13 @@ describe('Runner rollout hold HTTP boundary', () => {
         actorId: SystemRole.ADMIN,
         metadata: { body: { proxyRolloutHold: true, held: false, legacy: false, revision: '111' } },
       }),
+      5000,
     )
-    expect(audit.updateLog).toHaveBeenCalledWith('audit', expect.objectContaining({ statusCode: 200, targetId: id }))
+    expect(audit.updateLog).toHaveBeenCalledWith(
+      'audit',
+      expect.objectContaining({ statusCode: 200, targetId: id }),
+      5000,
+    )
   })
 
   it.each([false, true])('audits holding a Runner with legacy handoff set to %s', async (legacy) => {
@@ -130,6 +135,7 @@ describe('Runner rollout hold HTTP boundary', () => {
     expect(response.status).toBe(200)
     expect(audit.createLog).toHaveBeenCalledWith(
       expect.objectContaining({ targetId: id, metadata: { body: { proxyRolloutHold: true, held: true, legacy } } }),
+      5000,
     )
     expect(audit.createLog.mock.invocationCallOrder[0]).toBeLessThan(
       runners.updateProxyRolloutHold.mock.invocationCallOrder[0],

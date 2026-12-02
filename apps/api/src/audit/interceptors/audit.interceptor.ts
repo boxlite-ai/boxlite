@@ -14,6 +14,7 @@ import {
   InternalServerErrorException,
   HttpException,
   HttpStatus,
+  ServiceUnavailableException,
 } from '@nestjs/common'
 import { Reflector } from '@nestjs/core'
 import { Request, Response } from 'express'
@@ -23,6 +24,7 @@ import { AuditLog, AuditLogMetadata } from '../entities/audit-log.entity'
 import { AuditService, PendingAuditLease } from '../services/audit.service'
 import { AuthContextType, isAuthContext } from '../../common/interfaces/auth-context.interface'
 import { CustomHeaders } from '../../common/constants/header.constants'
+import { AUDIT_WRITE_TIMEOUT_MS, remainingAuditTime } from '../audit-write-deadline'
 
 type RequestWithUser = Request & {
   user?: AuthContextType
@@ -69,19 +71,23 @@ export class AuditInterceptor implements NestInterceptor {
     observer: Subscriber<any>,
   ): Promise<void> {
     try {
+      const deadline = performance.now() + AUDIT_WRITE_TIMEOUT_MS
       const actor = this.resolveActor(request.user)
-      const auditLog = await this.auditService.createLog({
-        actorId: actor.actorId,
-        actorEmail: actor.actorEmail,
-        organizationId: this.resolveOrganizationId(auditContext, request) ?? actor.organizationId,
-        action: auditContext.action,
-        targetType: auditContext.targetType,
-        targetId: this.resolveTargetId(auditContext, request),
-        ipAddress: request.ip,
-        userAgent: request.get('user-agent'),
-        source: request.get(CustomHeaders.SOURCE.name),
-        metadata: this.resolveRequestMetadata(auditContext, request),
-      })
+      const auditLog = await this.auditService.createLog(
+        {
+          actorId: actor.actorId,
+          actorEmail: actor.actorEmail,
+          organizationId: this.resolveOrganizationId(auditContext, request) ?? actor.organizationId,
+          action: auditContext.action,
+          targetType: auditContext.targetType,
+          targetId: this.resolveTargetId(auditContext, request),
+          ipAddress: request.ip,
+          userAgent: request.get('user-agent'),
+          source: request.get(CustomHeaders.SOURCE.name),
+          metadata: this.resolveRequestMetadata(auditContext, request),
+        },
+        remainingAuditTime(deadline),
+      )
 
       const completeResponse =
         auditContext.completion === 'response'
@@ -90,9 +96,15 @@ export class AuditInterceptor implements NestInterceptor {
               auditLog,
               request,
               response,
-              await this.auditService.keepPendingLogAlive(auditLog.id),
+              await this.auditService.keepPendingLogAlive(auditLog.id, remainingAuditTime(deadline)),
             )
           : undefined
+      try {
+        remainingAuditTime(deadline)
+      } catch (error) {
+        completeResponse?.(0, 'Audit deadline exceeded before execution.')
+        throw error
+      }
       try {
         // A client can disconnect while the initial audit insert is pending.
         if (completeResponse && response.destroyed) {
@@ -104,7 +116,11 @@ export class AuditInterceptor implements NestInterceptor {
         const result = await firstValueFrom(next.handle())
 
         const organizationId = this.resolveOrganizationId(auditContext, request, result)
-        const targetId = this.resolveTargetId(auditContext, request, result)
+        if (!request[AUDIT_TARGET_ID] && auditContext.targetIdFromResult && result) {
+          const resultTargetId = this.normalizeTargetId(auditContext.targetIdFromResult(result))
+          if (resultTargetId) request[AUDIT_TARGET_ID] = resultTargetId
+        }
+        const targetId = this.resolveTargetId(auditContext, request)
         const statusCode = response.statusCode || HttpStatus.NO_CONTENT
         if (!completeResponse) await this.recordHandlerSuccess(auditLog, organizationId, targetId, statusCode)
 
@@ -125,7 +141,9 @@ export class AuditInterceptor implements NestInterceptor {
       }
     } catch (createLogError) {
       this.logger.error('Failed to create audit log:', createLogError)
-      observer.error(new InternalServerErrorException())
+      observer.error(
+        createLogError instanceof ServiceUnavailableException ? createLogError : new InternalServerErrorException(),
+      )
     }
   }
 
@@ -163,7 +181,7 @@ export class AuditInterceptor implements NestInterceptor {
           targetId: this.resolveTargetId(context, request),
           organizationId: this.resolveOrganizationId(context, request),
         })
-        .catch(() => this.logger.error(`Failed to record response result for audit ${log.id}`))
+        .catch((error) => this.logger.error(`Failed to record response result for audit ${log.id}`, error))
     }
     response.once('finish', finish)
     response.once('close', close)
@@ -201,16 +219,10 @@ export class AuditInterceptor implements NestInterceptor {
   /**
    * Resolves the identifier of the target resource from the initial request or the response object.
    *
-   * Prioritizes resolving the ID from the response object as the request may not include a unique resource identifier (e.g. delete box by name).
+   * A resource ID resolved by the handler or its result takes precedence over the request target.
    */
-  private resolveTargetId(auditContext: AuditContext, request: RequestWithUser, result?: any): string | null {
+  private resolveTargetId(auditContext: AuditContext, request: RequestWithUser): string | null {
     if (request[AUDIT_TARGET_ID]) return request[AUDIT_TARGET_ID]
-    if (auditContext.targetIdFromResult && result) {
-      const targetId = this.normalizeTargetId(auditContext.targetIdFromResult(result))
-      if (targetId) {
-        return targetId
-      }
-    }
 
     if (auditContext.targetIdFromRequest) {
       const targetId = this.normalizeTargetId(auditContext.targetIdFromRequest(request))
@@ -256,11 +268,15 @@ export class AuditInterceptor implements NestInterceptor {
     statusCode: number,
   ): Promise<void> {
     try {
-      await this.auditService.updateLog(auditLog.id, {
-        organizationId,
-        targetId,
-        statusCode,
-      })
+      await this.auditService.updateLog(
+        auditLog.id,
+        {
+          organizationId,
+          targetId,
+          statusCode,
+        },
+        AUDIT_WRITE_TIMEOUT_MS,
+      )
     } catch (error) {
       this.logger.error('Failed to record handler result:', error)
     }
@@ -273,11 +289,15 @@ export class AuditInterceptor implements NestInterceptor {
     targetId?: string,
   ): Promise<void> {
     try {
-      await this.auditService.updateLog(auditLog.id, {
-        errorMessage,
-        statusCode,
-        ...(targetId ? { targetId } : {}),
-      })
+      await this.auditService.updateLog(
+        auditLog.id,
+        {
+          errorMessage,
+          statusCode,
+          ...(targetId ? { targetId } : {}),
+        },
+        AUDIT_WRITE_TIMEOUT_MS,
+      )
     } catch (error) {
       this.logger.error('Failed to record handler error:', error)
     }

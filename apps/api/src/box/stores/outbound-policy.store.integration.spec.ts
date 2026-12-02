@@ -876,6 +876,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       { getCode: jest.fn().mockResolvedValue(lock) } as never,
       {} as never,
       {} as never,
+      {} as never,
       bootstrap,
     )
 
@@ -1572,6 +1573,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       organizationService as never,
       {} as never,
       { getCode: async () => lock } as never,
+      {} as never,
       {} as never,
       {} as never,
       bootstrap,
