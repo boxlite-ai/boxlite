@@ -206,13 +206,24 @@ func BoxliteExecAttach(ctx *gin.Context) {
 	boxId := ctx.Param("boxId")
 	execId := ctx.Param("execId")
 
+	_, resolveSpan := otel.Tracer("runner").Start(ctx.Request.Context(), "box.exec.ws_resolve")
+	resolveSpan.SetAttributes(attribute.String("box_id", boxId), attribute.String("execution_id", execId))
 	target, err := resolveAttachExec(ctx, execId, boxId)
 	if err != nil {
+		resolveSpan.RecordError(err)
+		resolveSpan.SetStatus(codes.Error, "failed to resolve attach execution")
+		resolveSpan.End()
 		ctx.JSON(classifyExecError(err), gin.H{"error": err.Error()})
 		return
 	}
+	resolveSpan.SetStatus(codes.Ok, "")
+	resolveSpan.End()
 
+	_, acceptSpan := otel.Tracer("runner").Start(ctx.Request.Context(), "box.exec.ws_accept")
+	acceptSpan.SetAttributes(attribute.String("box_id", boxId), attribute.String("execution_id", execId))
 	if !target.MarkConnected() {
+		acceptSpan.SetStatus(codes.Error, "execution already attached")
+		acceptSpan.End()
 		logAttachRefused(boxId, execId, target)
 		// Refuse BEFORE upgrade so the client gets a real HTTP 409.
 		ctx.JSON(http.StatusConflict, gin.H{
@@ -223,6 +234,9 @@ func BoxliteExecAttach(ctx *gin.Context) {
 
 	conn, err := attachUpgrader.Upgrade(ctx.Writer, ctx.Request, nil)
 	if err != nil {
+		acceptSpan.RecordError(err)
+		acceptSpan.SetStatus(codes.Error, "WebSocket upgrade failed")
+		acceptSpan.End()
 		// Upgrade already wrote an error response on its own.
 		common.ExecAttachSessions.WithLabelValues(string(attachEndUpgradeFailed)).Inc()
 		slog.Warn("boxlite exec attach upgrade failed",
@@ -231,6 +245,8 @@ func BoxliteExecAttach(ctx *gin.Context) {
 		target.MarkDisconnected()
 		return
 	}
+	acceptSpan.SetStatus(codes.Ok, "")
+	acceptSpan.End()
 
 	runAttachLoop(ctx.Request.Context(), conn, target, boxId, execId)
 }

@@ -262,10 +262,34 @@ describe('create box instrumentation contracts', () => {
       'commerce_box_limit_resolve_duration',
       'commerce_box_limit_cache_read_duration',
       'commerce_box_limit_fetch_duration',
-      'commerce_box_limit_cache_write_duration',
       'audit_create_duration',
       'audit_update_duration',
     )
+    expect(await histogramNames()).not.toContain('commerce_box_limit_cache_write_duration')
+  })
+
+  it('times only the Commerce loader when another request joins its singleflight', async () => {
+    let completeRead!: (value: string) => void
+    const commerce = new CommerceBoxLimitService(
+      {
+        get: (key: string) =>
+          ({
+            billingApiUrl: 'https://commerce.test/api/billing',
+            'usageExport.token': 'token',
+          })[key],
+      } as any,
+      { get: jest.fn(() => new Promise<string>((resolve) => (completeRead = resolve))) } as any,
+    )
+
+    jest
+      .spyOn(axios, 'get')
+      .mockResolvedValueOnce({ data: [{ id: 'pro', concurrencyLimit: 8 }] })
+      .mockResolvedValueOnce({ data: { plan: { planId: 'pro' } } })
+    const first = commerce.resolveMaxCreatedBoxes('org-join')
+    const joined = commerce.resolveMaxCreatedBoxes('org-join')
+    completeRead('limit:8')
+    await expect(Promise.all([first, joined])).resolves.toEqual([8, 8])
+    expect(await histogramCount('commerce_box_limit_resolve_duration')).toBe(1)
   })
 
   it('records secret, Filestore, image, volume and credential boundaries', async () => {
