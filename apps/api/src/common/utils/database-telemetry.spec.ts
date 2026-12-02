@@ -173,6 +173,118 @@ describe('DatabaseTelemetry', () => {
     expect(transaction?.status).toMatchObject({ code: 2, message: 'commit rejected' })
   })
 
+  it.each([
+    ['region:30s:region-1', 'region_30s'],
+    ['region:60s:region-1', 'region_60s'],
+    ['runner:lookup:runner-1', 'runner_lookup'],
+    ['runner:proxy-target:runner-1', 'runner_proxy_target'],
+    ['other-cache-key', 'other'],
+  ])('classifies cache %s without exposing its identifier', async (identifier, cacheName) => {
+    const cached = { time: 1, duration: 60_000, result: [] }
+    const cache = { getFromCache: jest.fn().mockResolvedValue(cached), isExpired: jest.fn().mockReturnValue(false) }
+    new DatabaseTelemetry({
+      options: { type: 'postgres' },
+      driver: {},
+      queryResultCache: cache,
+    } as any).onModuleInit()
+
+    await cache.getFromCache({ identifier } as any)
+
+    const operation = spanExporter.getFinishedSpans().find((span) => span.name === 'typeorm.query_cache_read')
+    expect(operation?.attributes).toMatchObject({ 'cache.name': cacheName, 'cache.result': 'hit' })
+    expect(Object.values(operation?.attributes ?? {})).not.toContain(identifier)
+  })
+
+  it('skips pool, cache, and transaction patches for non-PostgreSQL data sources', () => {
+    const meter = jest.spyOn(metrics, 'getMeter')
+
+    expect(() =>
+      new DatabaseTelemetry({
+        options: { type: 'sqlite' },
+        driver: {},
+        queryResultCache: undefined,
+      } as any).onModuleInit(),
+    ).not.toThrow()
+    expect(meter).not.toHaveBeenCalled()
+  })
+
+  it('preserves synchronous pool results and thrown acquisition errors while recording their status', () => {
+    const record = jest.fn()
+    jest.spyOn(metrics, 'getMeter').mockReturnValue({
+      createObservableGauge: () => ({ addCallback: jest.fn() }),
+      createHistogram: () => ({ record }),
+    } as any)
+    const client = { query: jest.fn() }
+    const failure = new Error('pool closed')
+    const pool = {
+      totalCount: 0,
+      idleCount: 0,
+      waitingCount: 0,
+      connect: jest
+        .fn()
+        .mockReturnValueOnce(client)
+        .mockImplementationOnce(() => {
+          throw failure
+        }),
+    }
+    new DatabaseTelemetry({
+      options: { type: 'postgres' },
+      driver: { master: pool },
+      queryResultCache: undefined,
+    } as any).onModuleInit()
+
+    expect(pool.connect()).toBe(client)
+    expect(() => pool.connect()).toThrow(failure)
+    expect(record.mock.calls.map(([, attributes]) => attributes.status)).toEqual(['success', 'error'])
+  })
+
+  it('records callback-style pool acquisition errors', () => {
+    const record = jest.fn()
+    jest.spyOn(metrics, 'getMeter').mockReturnValue({
+      createObservableGauge: () => ({ addCallback: jest.fn() }),
+      createHistogram: () => ({ record }),
+    } as any)
+    const failure = new Error('acquisition failed')
+    const pool = {
+      totalCount: 0,
+      idleCount: 0,
+      waitingCount: 0,
+      connect: jest.fn((callback: (error: Error) => void) => callback(failure)),
+    }
+    new DatabaseTelemetry({
+      options: { type: 'postgres' },
+      driver: { master: pool },
+      queryResultCache: undefined,
+    } as any).onModuleInit()
+
+    pool.connect(jest.fn())
+
+    expect(record).toHaveBeenCalledWith(expect.any(Number), { status: 'error' })
+  })
+
+  it('records rejected promise pool acquisitions', async () => {
+    const record = jest.fn()
+    jest.spyOn(metrics, 'getMeter').mockReturnValue({
+      createObservableGauge: () => ({ addCallback: jest.fn() }),
+      createHistogram: () => ({ record }),
+    } as any)
+    const failure = new Error('pool rejected')
+    const pool = {
+      totalCount: 0,
+      idleCount: 0,
+      waitingCount: 0,
+      connect: jest.fn().mockRejectedValue(failure),
+    }
+    new DatabaseTelemetry({
+      options: { type: 'postgres' },
+      driver: { master: pool },
+      queryResultCache: undefined,
+    } as any).onModuleInit()
+
+    await expect(pool.connect()).rejects.toBe(failure)
+    expect(record).toHaveBeenCalledWith(expect.any(Number), { status: 'error' })
+  })
+
   it('preserves cache read errors on the parent event', async () => {
     const failure = new Error('cache unavailable')
     const cache = { getFromCache: jest.fn().mockRejectedValue(failure), isExpired: jest.fn() }
