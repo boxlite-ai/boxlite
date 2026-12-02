@@ -138,6 +138,8 @@ const PREVIEW_ACTIVITY_TIMEOUT_MS = 1500
 export type BoxCreationOptions = {
   onStarted?: () => void
   maxCreatedBoxes?: number
+  /** Kicked off by the caller so admission resolves alongside the other create reads. */
+  maxCreatedBoxesPromise?: Promise<number | undefined>
   /** Authenticated creator, supplied by the caller rather than the request DTO. */
   createdBy?: string
   /** Internal transactional admission/ownership; never accepted from a public DTO. */
@@ -328,17 +330,32 @@ export class BoxService {
     ctx: Context,
     options: BoxCreationOptions = {},
   ): Promise<BoxDto> {
-    // Authentication caches organizations; admission must use the current policy.
-    const nestedVirtualizationEnabled = await this.organizationService.isNestedVirtualizationEnabled(organization.id)
+    // Admission's Commerce plan read is the slowest leg; the caller starts it
+    // so all four independent reads below resolve concurrently.
+    const admissionPromise = Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
+    const nestedPromise = this.organizationService.isNestedVirtualizationEnabled(organization.id)
+    const regionPromise = this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
+    const limitsPromise = this.organizationBoxLimits.resolve(organization)
+    const [admission, nested, regionResult, limitsResult] = await Promise.allSettled([
+      admissionPromise,
+      nestedPromise,
+      regionPromise,
+      limitsPromise,
+    ])
+
+    if (admission.status === 'rejected') throw admission.reason
+    const maxCreatedBoxes = admission.value
+    if (nested.status === 'rejected') throw nested.reason
     organization = Object.assign(Object.create(Object.getPrototypeOf(organization)) as Organization, organization, {
-      nestedVirtualizationEnabled,
+      nestedVirtualizationEnabled: nested.value,
     })
     validateSecrets(createBoxDto.secrets)
     const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
     if (hasDisabledOutboundRules(outboundEnabled ? 'enabled' : 'disabled', createBoxDto.outboundAllowNet)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
     }
-    const region = await this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
+    if (regionResult.status === 'rejected') throw regionResult.reason
+    const region = regionResult.value
 
     try {
       const boxClass = this.getValidatedOrDefaultClass(createBoxDto.class)
@@ -350,8 +367,8 @@ export class BoxService {
       const gpu = createBoxDto.gpu ?? DEFAULT_BOX_GPU
       // Reject over-limit requests at the boundary (the "security option"
       // per-box ceilings) rather than persisting out-of-range values.
-      const limits = await this.organizationBoxLimits.resolve(organization)
-      assertWithinPerBoxLimits(cpu, mem, disk, limits)
+      if (limitsResult.status === 'rejected') throw limitsResult.reason
+      assertWithinPerBoxLimits(cpu, mem, disk, limitsResult.value)
       this.organizationService.assertOrganizationIsNotSuspended(organization)
 
       // Admission decides whether this organization may boot from this image at
@@ -526,8 +543,8 @@ export class BoxService {
         coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
         const insert = () =>
           options.onPersist
-            ? this.boxRepository.insert(box, options.maxCreatedBoxes, options.onPersist)
-            : this.boxRepository.insert(box, options.maxCreatedBoxes)
+            ? this.boxRepository.insert(box, maxCreatedBoxes, options.onPersist)
+            : this.boxRepository.insert(box, maxCreatedBoxes)
         return createBoxDto.name
           ? insert()
           : persistWithGeneratedBoxName(box.id, (name) => {

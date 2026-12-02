@@ -148,12 +148,13 @@ export class BoxliteBoxController {
     if (dto.volumes?.length) this.assertCanAttachVolumes(authContext)
     const organization = authContext.organization
     const createBoxDto = createBoxToCreateBox(dto)
-    const maxCreatedBoxes = await this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
+    const maxCreatedBoxes = this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
+    void maxCreatedBoxes.catch(() => undefined)
 
     let boxId: string | undefined
     try {
       let box = await this.boxService.create(createBoxDto, organization, ctx, {
-        maxCreatedBoxes,
+        maxCreatedBoxesPromise: maxCreatedBoxes,
         createdBy: authContext.userId,
         onStarted: request?.[ON_BOX_STARTED],
       })

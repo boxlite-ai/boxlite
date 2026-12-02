@@ -181,6 +181,9 @@ export class BoxRepository extends BaseRepository<Box> {
     box.assertValid()
     box.enforceInvariants()
 
+    // A bare insert needs neither callbacks nor the registry credential lock, so
+    // the row and its activity marker go in as one statement and one round trip.
+    const combinedInsert = onPersist === undefined && initialize === undefined && afterInsert === undefined
     await this.withCreationAdmission(
       box.organizationId,
       maxCreatedBoxes,
@@ -189,13 +192,18 @@ export class BoxRepository extends BaseRepository<Box> {
         // initialization before insertion so checkpoint use can hold its row lock.
         await initialize?.(entityManager)
         await this.lockRegistryCredential(box, entityManager)
-        await entityManager.insert(Box, box)
+        if (combinedInsert) {
+          await this.insertBoxWithActivity(entityManager, box)
+        } else {
+          await entityManager.insert(Box, box)
+        }
         // Resource ownership and admission must commit with the Box itself.
         await onPersist?.(entityManager, box)
         await afterInsert?.(entityManager)
-        await this.upsertLastActivity(entityManager, box.id, box.createdAt)
+        if (!combinedInsert) await this.upsertLastActivity(entityManager, box.id, box.createdAt)
       },
-      onPersist === undefined && initialize === undefined && afterInsert === undefined,
+      combinedInsert,
+      combinedInsert && !this.requiresRegistryCredentialLock(box),
     )
 
     this.invalidateLookupCacheOnInsert(box)
@@ -204,9 +212,13 @@ export class BoxRepository extends BaseRepository<Box> {
     return box
   }
 
-  private async lockRegistryCredential(box: Box, manager: EntityManager): Promise<void> {
+  private requiresRegistryCredentialLock(box: Box): boolean {
     const proxy = registryProxyHost()
-    if (!proxy || !box.image?.startsWith(`${proxy}/${box.organizationId}/`)) return
+    return !!proxy && !!box.image?.startsWith(`${proxy}/${box.organizationId}/`)
+  }
+
+  private async lockRegistryCredential(box: Box, manager: EntityManager): Promise<void> {
+    if (!this.requiresRegistryCredentialLock(box)) return
 
     const { host, repository } = parseImageRef(upstreamRefOf(box.image))
     try {
@@ -229,6 +241,23 @@ export class BoxRepository extends BaseRepository<Box> {
       }
       throw error
     }
+  }
+
+  private async insertBoxWithActivity(entityManager: EntityManager, box: Box): Promise<void> {
+    const [insert, parameters] = await entityManager
+      .createQueryBuilder()
+      .insert()
+      .into(Box)
+      .values(box)
+      .returning(['id', 'createdAt'])
+      .getQueryAndParameters()
+    await entityManager.query(
+      `WITH inserted_box AS (${insert})
+       INSERT INTO box_last_activity ("boxId", "lastActivityAt")
+       SELECT id, "createdAt" FROM inserted_box
+       ON CONFLICT ("boxId") DO UPDATE SET "lastActivityAt"=EXCLUDED."lastActivityAt"`,
+      parameters,
+    )
   }
 
   /**
@@ -307,9 +336,10 @@ export class BoxRepository extends BaseRepository<Box> {
     maxCreatedBoxes: number | undefined,
     persist: (entityManager: EntityManager) => Promise<void>,
     singleInsertWithoutCallbacks = false,
+    withoutTransaction = false,
   ): Promise<void> {
     if (maxCreatedBoxes === undefined) {
-      return this.dataSource.transaction(persist)
+      return withoutTransaction ? persist(this.dataSource.manager) : this.dataSource.transaction(persist)
     }
 
     const budget = { remainingMs: CREATION_ADMISSION_LOCK_TIMEOUT_MS }
