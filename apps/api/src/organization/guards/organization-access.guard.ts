@@ -95,6 +95,10 @@ export class OrganizationAccessGuard implements CanActivate {
       return true
     }
 
+    if (authContext.apiKey && authContext.apiKey.organizationId === organizationId && !currentPermissions) {
+      return true
+    }
+
     // Machine credentials (runner, proxy, health check, ...) carry no user, and TypeORM
     // drops a where condition whose value is undefined: looking up their membership
     // would return an arbitrary member of the organization.
@@ -103,7 +107,7 @@ export class OrganizationAccessGuard implements CanActivate {
       return false
     }
 
-    const organizationUser = await this.organizationUserService.findOneCached(organizationId, authContext.userId)
+    const organizationUser = await this.getCachedOrganizationUser(organizationId, authContext.userId)
 
     if (!organizationUser) {
       this.logger.warn(
@@ -150,7 +154,7 @@ export class OrganizationAccessGuard implements CanActivate {
       this.accessCache ??= new OrganizationAccessCache(this.redis)
       return await this.membershipSingleflight.run(`membership:${organizationId}:${userId}`, () =>
         this.accessCache!.getOrganizationUser(organizationId, userId, () =>
-          this.organizationUserService.findOneCached(organizationId, userId),
+          this.organizationUserService.findOne(organizationId, userId),
         ),
       )
     } catch (ex) {

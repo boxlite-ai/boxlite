@@ -105,6 +105,18 @@ export function apiKeyValidationCacheKey(keyHash: string): string {
   return `api-key:validation:${keyHash}`
 }
 
+export function apiKeyOrganizationBlockedCacheKey(organizationId: string): string {
+  return `api-key:org-blocked:${organizationId}`
+}
+
+export const SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE = `
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  return 0
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+return 1
+`
+
 /**
  * Non-secret prefix used for masked display (`blk_live_••••abc`). Returns the
  * `{prefix}_{class}_` head for current keys; for legacy single-segment values

@@ -859,10 +859,10 @@ const configuration = {
     enabled: process.env.ENABLE_API_MODULE_CACHE !== 'false',
   },
   boxCreationQuota: {
-    redisEnabled: process.env.BOX_CREATION_QUOTA_REDIS_ENABLED === 'true',
+    redisEnabled: process.env.BOX_CREATION_QUOTA_REDIS_ENABLED !== 'false',
   },
   runnerDirectCreate: {
-    enabled: process.env.RUNNER_DIRECT_CREATE_ENABLED === 'true',
+    enabled: process.env.RUNNER_DIRECT_CREATE_ENABLED !== 'false',
   },
   runnerAuthCache: {
     enabled: process.env.ENABLE_RUNNER_AUTH_CACHE !== 'false',
@@ -1001,7 +1001,7 @@ const configuration = {
   requirePaymentMethod: process.env.REQUIRE_PAYMENT_METHOD === 'true',
   apiKey: {
     prefix: process.env.API_KEY_PREFIX || 'blk',
-    validationCacheTtlSeconds: parseInt(process.env.API_KEY_VALIDATION_CACHE_TTL_SECONDS || '10', 10),
+    validationCacheTtlSeconds: parseInt(process.env.API_KEY_VALIDATION_CACHE_TTL_SECONDS || '259200', 10),
     userCacheTtlSeconds: parseInt(process.env.API_KEY_USER_CACHE_TTL_SECONDS || '60', 10),
   },
   runnerAuthCache: {

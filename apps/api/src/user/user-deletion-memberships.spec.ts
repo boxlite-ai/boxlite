@@ -133,6 +133,10 @@ async function createServices(sharedDefault: boolean) {
       {
         provide: getRedisConnectionToken(),
         useValue: {
+          set: async (key: string) => {
+            timeline.push(`block ${key}`)
+            return 'OK'
+          },
           del: async (key: string) => {
             timeline.push(`del ${key}`)
             return 1

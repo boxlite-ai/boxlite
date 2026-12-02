@@ -22,6 +22,8 @@ import { Organization } from '../organization/entities/organization.entity'
 import { Context } from '../common/context/context'
 import { normalizeRegistrationEmail } from './registration-email'
 import { UserAlreadyExistsException } from './user-already-exists.exception'
+import { ApiKey } from '../api-key/api-key.entity'
+import { apiKeyValidationCacheKey } from '../common/utils/api-key'
 
 import { CommerceInternalClient } from '../commerce/commerce-internal.client'
 import { CommerceUnavailableError } from '../commerce/commerce.errors'
@@ -211,15 +213,19 @@ export class UserService {
     return saved
   }
 
-  /**
-   * The API-key user entry is consulted by HTTP authentication and WS attach for up
-   * to a minute, and a cached system role bypasses membership checks there, so a
-   * profile change or deletion must not leave the previous entry behind.
-   */
   private async invalidateAuthenticationCache(userId: string): Promise<void> {
     if (!this.redis) return
-    await this.redis.del(`api-key:user:${userId}`).catch((error) => {
-      this.logger.warn(`Could not evict cached user ${userId}: ${error}`)
-    })
+    try {
+      const apiKeys = await this.dataSource.getRepository(ApiKey).find({
+        where: { userId },
+        select: { keyHash: true },
+      })
+      await this.redis.del(
+        `api-key:user:${userId}`,
+        ...apiKeys.map((apiKey) => apiKeyValidationCacheKey(apiKey.keyHash)),
+      )
+    } catch (error) {
+      this.logger.warn(`Failed to invalidate user authentication cache for ${userId}: ${error}`)
+    }
   }
 }

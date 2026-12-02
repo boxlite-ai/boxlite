@@ -1945,6 +1945,7 @@ commit, without retries.
 ## Direct CREATE_BOX dispatch POC
 
 ## Runner forwarding connections
+`RUNNER_DIRECT_CREATE_ENABLED` defaults to true and can be set to false for emergency rollback. Only an ordinary fresh CREATE_BOX assigned to a READY v2 Runner whose latest scheduling record declares `direct-create-v1` and has an `apiUrl` uses direct dispatch. Other job types, checkpoint recovery, unsupported Runners, and disabled configurations retain PENDING insertion, Redis notification, and long-poll claiming.
 
 WebSocket attach authenticates through `ApiKeyStrategy`'s read-only lookups: the
 bearer's key and its user come from the same Redis entries and TTLs that HTTP
@@ -1991,6 +1992,108 @@ deadline that destroys the runner request, after which the handshake's normal er
 path closes the client socket. A fresh runner connection keeps the 120-second
 client-facing deadline and its `504 Gateway Timeout`. Established WebSockets have no
 deadline, and proxying does not retry non-idempotent POSTs.
+`ENABLE_API_MODULE_CACHE` controls the organization nested-virtualization and region metadata
+caches and defaults to true. Set it to false to bypass their reads and writes. Both use a
+60-second TTL; the nested-policy cache is an in-process LRU, while region lookup uses the
+existing TypeORM query cache. Administrator changes can therefore take up to 60 seconds to
+reach every API instance. The switch does not disable other existing caches.
+`isEnableApiModuleCache` also accepts an organization ID so a future organization-specific
+override can supersede the global default.
+
+Runner bearer-token authentication has a separate in-process, 60-second LRU keyed by the
+SHA-256 token hash. A hit bypasses both the user-key miss and Runner lookup; revocation or
+rotation can take up to 60 seconds and each API instance has its own cache. Set
+`ENABLE_RUNNER_AUTH_CACHE=false` to bypass both cache reads and writes independently of the
+metadata-cache switch. Existing explicit `findOne(id, true)` region lookups retain their
+original 30-second TTL and use cache keys separate from the switch-enabled 60-second path.
+Runner IDs, region lookups and organization policy must not be used as a substitute for the
+required organization-suspension check on proxy execution.
+
+User API-key authentication caches the complete principal (`apiKey`, user ID, role, email, and
+organization ID) in a 10,000-entry local LRU for 60 seconds and in Redis for 72 hours. Both are
+capped by `expiresAt` with a five-second safety margin; invalid keys and failures are not cached.
+`API_KEY_VALIDATION_CACHE_TTL_SECONDS` can lower the shared TTL. A local hit performs no Redis or
+PostgreSQL lookup, and `lastUsedAt` updates asynchronously. The existing
+`api-key:validation:<hash>` namespace holds either the legacy API-key JSON or `{apiKey,user}`, so
+key revocation, membership removal, account deletion, and User updates invalidate the same entries.
+Other API instances can retain local entries for up to 60 seconds. As with other DEL-based caches,
+a final Redis invalidation failure can leave an entry until its TTL.
+
+Organization snapshots use a 1,000-entry local LRU for 60 seconds and Redis for 72 hours.
+Organization-scoped API keys with matching permissions skip membership loading; JWT requests keep
+the existing membership path. Name, default Region, network, suspension, and experimental-config
+writes invalidate the shared snapshot. Organization deletion removes all of its API keys in the
+same current PostgreSQL operation, then sets `api-key:org-blocked:<orgId>` for seven days and
+deletes their validation entries. A Lua write barrier prevents a pre-delete in-flight lookup from
+repopulating Redis. The transaction is a current-storage implementation detail, not a requirement
+for a future store that provides idempotent deletion and compensation.
+
+HTTP runner proxying and WebSocket attach use `RunnerService.findProxyTarget`, which caches only
+`id`, `apiUrl`, `proxyUrl`, and `apiKey` for 60 seconds. The positive-result LRU holds 10,000
+entries per API process and has a separate TypeORM cache key from full Runner entities. CPU,
+memory, disk, Box-count, availability, and health updates do not invalidate this narrow cache;
+endpoint or key changes and Runner deletion do. Other API instances expire their local entries
+within the same 60-second bound. Full Runner lookups retain their existing cache and dynamic
+fields for scheduling and lifecycle callers.
+
+API-key validation, nested-policy reads, Region lookups, Runner lookups, and organization or
+membership cache misses share one in-flight Promise per resource key within each API process.
+This coalesces concurrent cold reads without a Redis distributed lock. Completed loads are
+removed from the in-flight map and failures are not memoized, so later requests can retry.
+Runner and Region callers receive independent entity objects rather than a shared mutable ORM
+instance. Cache hits do not require singleflight and multiple API instances can still each
+perform one backfill.
+
+Create entry tracing separates `auth.api_key_validate`, organization access/permission guards,
+`audit.request_prepare`, image and warm-pool work, Runner selection, and `box.repository_insert`; the
+existing `box.create_http`, `box.service_create`, and dispatch spans remain their parents or
+neighbors. Cache reads add `cache.name` and `cache.result` (`hit`, `miss`, or `bypass`) to the
+active span. TypeORM query-cache reads use `typeorm.query_cache_read` and report the actual result
+as `hit`, `miss`, or `stale`, rather than treating a singleflight join as a cache hit. PG, Redis,
+and HTTP automatic instrumentation remains enabled under the active parent span.
+
+`DatabaseTelemetry` exposes the current `pg.Pool` counts as `db_pool_connections_total`,
+`db_pool_connections_idle`, and `db_pool_requests_waiting`. Its `db_pool_connection_wait_duration`
+histogram wraps both Promise and Callback forms of `pool.connect()`, measuring connection checkout
+rather than SQL execution. Pool occupancy, checkout latency, and the query/create-entry spans can
+therefore be compared without connection identifiers or credentials in telemetry. The automatic
+HTTP span starts when Node accepts the request; correlating it with an earlier LB receipt timestamp
+still requires joining the LB's own request log or a trusted ingress timestamp.
+
+WebSocket attach reads API keys and users through `ApiKeyStrategy`'s read-only lookup methods,
+including key-bound ticket lookup by hash. Misses backfill the same Redis entries and TTLs as
+ordinary HTTP authentication, but attach does not update `lastUsedAt` or try Runner/Region
+credentials. Organization and membership reads use `OrganizationAccessCache`, including its
+10-second membership TTL and local-60-second/shared-72-hour Organization TTLs, singleflight,
+explicit invalidation and generation check that prevents an in-flight stale load from overwriting
+invalidation. Membership and organization reads are
+independent and run concurrently. JWT verification, ticket GETDEL consumption and binding,
+expiry, administrator/owner exceptions, `write:boxes`, and organization isolation are unchanged.
+
+`BoxliteProxyController` and WebSocket attach share one `RunnerProxyAgents` provider per API
+process, containing one HTTP and one HTTPS Agent for Runner forwarding only. Each protocol is
+capped at 512 total sockets (1,024 combined), with at most 64 sockets and 16 free sockets per
+Runner origin. These counts include active file transfers, streaming exec and upgraded
+WebSockets; an upgraded socket is detached from the free pool for its lifetime. Only free
+sockets are destroyed after 45 seconds idle, rather than using an Agent activity timeout.
+Reassignment clears that socket's idle timer, and module shutdown clears all pending timers and
+destroys the pools. Runner WS handshakes have a separate absolute 10-second deadline; established
+WebSockets have no such deadline. Proxying does not automatically retry non-idempotent POSTs.
+Existing proxy spans and duration metrics carry `runner.protocol`/`protocol` and
+`runner.reused_socket`/`reused_socket` from the actual socket-allocation event, together with
+the existing outcome, so new and reused connections can be compared without recording credentials.
+
+Box organization lookups use a 10,000-entry, 120-second positive-result LRU in each API process.
+ID and name entries are separate, and name keys include the organization ID. Missing Boxes are
+not cached. Rename, deletion, destruction, and warm-pool organization assignment clear the local
+and shared query-cache variants; other API instances age out local entries within 120 seconds.
+This cache does not contain `runnerId` or mutable runtime state. Complete Box lookups retain
+their separate 10-second cache.
+
+`BOX_SYNC_STATES_CRON` controls the compensating state scan and defaults to one minute.
+Set it to `*/10 * * * * *` to restore the previous ten-second interval. Ordinary runner
+callbacks and events still update state immediately; the interval only bounds recovery of
+missed work, subject to backlog and lock contention.
 
 Proxy execution starts its initial Redis activity write without awaiting it. A valid request
 counts as activity even if runner forwarding later fails, and activity failure is logged without
@@ -2002,8 +2105,8 @@ write but is not a strict barrier: Redis failure or process exit can still lose 
 
 ### Redis Box creation quota POC
 
-`BOX_CREATION_QUOTA_REDIS_ENABLED=true` selects Redis admission for organization Box
-creation limits. The default is false and retains the PostgreSQL advisory-lock and COUNT
+`BOX_CREATION_QUOTA_REDIS_ENABLED` defaults to true and can be set to false for emergency rollback.
+The explicit false setting retains the PostgreSQL advisory-lock and COUNT
 path. Redis mode initializes an organization from its counted PostgreSQL Box IDs, then uses
 one atomic Lua operation to reserve a Box ID with INCR. Over-limit reservations are
 immediately decremented and never enter the Box persistence transaction. Successful creates
@@ -2037,6 +2140,39 @@ direction when bounded recovery time and continuous repair are required.
 
 Run `make test:apps:api TEST_FILES='box-creation-quota'` with `DB_*` and `REDIS_*` set for the
 real PostgreSQL/Redis admission, concurrency, rollback, recovery, and reconciliation tests.
+
+### Speculative commercial admission
+
+Speculative commercial admission applies when Redis Box creation quota is enabled. Ordinary fresh
+and warm-pool creates persist `creationAdmission=pending`,
+dispatch Runner creation, and resolve Commerce concurrency and per-box limits concurrently with
+startup. Checkpoint creates and deployments without Redis quota retain synchronous admission.
+A successful HTTP response still requires both `admitted` and
+`STARTED`; this mode does not return a Box before startup.
+
+Post-dispatch quota uses the same atomic Redis reservation as synchronous admission. A terminal
+Box state observed after tracking releases the reservation, closing the race where CREATE fails
+before commercial admission finishes. A rejected request is marked `rejected` and scheduled for
+compensation without waiting for destruction. CREATE-in-progress Boxes are destroyed only after
+the existing CREATE callback settles; the existing DESTROY job, secret cleanup, and events are
+then reused. CREATED and subsequent DESTROYED events both remain visible to downstream consumers,
+and already established exec/WebSocket connections are not forcibly cut by admission.
+
+The compensation module coalesces duplicate request/callback/cron work per Box and runs at most
+16 concurrent cleanups per API process, with at most 128 locally queued Box IDs. Overflow remains
+persisted as `rejected` and is retried by cron rather than retained as another local Promise. A
+ten-second cron retries rejected Boxes while excluding already-destroyed history, exposes rejected
+backlog and oldest-age gauges, and rejects pending admissions older than five minutes so process
+exit cannot leave them indefinitely. There is deliberately no pre-dispatch speculative quota cap:
+invalid commercial requests can consume Runner work, image pulls, and warm-pool inventory until
+compensation completes.
+
+The create path currently skips registry admission, catalog limits, and cold-pull budget spending
+as a temporary workaround, but always retains image resolution and the resolved ref/digest. This
+workaround is replaced by the formal image-admission change when that lands.
+
+Run the focused unit coverage with
+`make test:apps:api TEST_FILES='speculative-create-admission|box-creation-compensation|creation-admission|boxlite-box.controller.creation-limit|box-state-waiter|box.service'`.
 
 ## Mutation auditing
 

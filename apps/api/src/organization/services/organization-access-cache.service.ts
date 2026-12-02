@@ -6,14 +6,14 @@
 import { Logger } from '@nestjs/common'
 import Redis from 'ioredis'
 import { Singleflight } from '../../common/utils/singleflight.util'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
 import { Organization } from '../entities/organization.entity'
 import { OrganizationUser } from '../entities/organization-user.entity'
 
-// Shares the `organization:<id>` key with OrganizationAccessGuard's inline cache,
-// so the TTL matches its window: whichever writer lands last sets the expiry.
-const ORGANIZATION_CACHE_TTL_SECONDS = 10
+const ORGANIZATION_CACHE_TTL_SECONDS = 72 * 60 * 60
+const ORGANIZATION_LOCAL_TTL_MS = 60_000
 const MEMBERSHIP_CACHE_TTL_SECONDS = 10
 const logger = new Logger('OrganizationAccessCache')
 
@@ -105,6 +105,7 @@ export async function invalidateMembershipAccessCaches(
 
 export class OrganizationAccessCache {
   private readonly singleflight = new Singleflight()
+  private readonly localOrganizations = new TtlLruCache<string, string>(1_000, ORGANIZATION_LOCAL_TTL_MS)
 
   constructor(private readonly redis: Redis) {}
 
@@ -113,7 +114,7 @@ export class OrganizationAccessCache {
     loader: () => Promise<Organization | null>,
   ): Promise<Organization | null> {
     return this.read(
-      `organization:${canonicalOrganizationId(organizationId)}`,
+      `organization:${organizationId}`,
       ORGANIZATION_CACHE_TTL_SECONDS,
       loader,
       (raw) => {
@@ -124,6 +125,7 @@ export class OrganizationAccessCache {
         }
         return organization
       },
+      this.localOrganizations,
     )
   }
 
@@ -150,28 +152,43 @@ export class OrganizationAccessCache {
     ttlSeconds: number,
     loader: () => Promise<T | null>,
     parse: (raw: string) => T,
+    localCache?: TtlLruCache<string, string>,
   ): Promise<T | null> {
-    // Redis is an accelerator here: a read or write that fails falls back to the
-    // loader or the loaded value instead of turning a transient cache error into
-    // a denied request.
-    const cached = await this.readEntry(cacheKey)
-    if (cached !== null) {
-      try {
-        return parse(cached)
-      } catch (error) {
-        logger.warn(`Discarding unreadable cache entry ${cacheKey}: ${error}`)
-      }
+    const local = localCache?.get(cacheKey)
+    if (local !== undefined) {
+      recordApiModuleCacheAccess('organization', 'hit')
+      return parse(local)
     }
 
-    const generation = (await this.readGeneration(generationKey(cacheKey))) ?? '0'
-    const serialized = await this.singleflight.run<string | null>(`${cacheKey}:generation:${generation}`, async () => {
-      const value = await loader()
-      if (!value) return null
-      const raw = JSON.stringify(value)
-      await this.writeEntry(cacheKey, generation, raw, ttlSeconds)
-      return raw
-    })
-    return serialized === null ? null : parse(serialized)
+    const cacheName = cacheKey.startsWith('organization-user:') ? 'organization_membership' : 'organization'
+    const cached = await this.redis.get(cacheKey)
+    recordApiModuleCacheAccess(cacheName, cached === null ? 'miss' : 'hit')
+    if (cached !== null) {
+      localCache?.set(cacheKey, cached)
+      return parse(cached)
+    }
+
+    const generation = (await this.redis.get(generationKey(cacheKey))) ?? '0'
+    const result = await this.singleflight.run<{ raw: string | null; cacheable: boolean }>(
+      `${cacheKey}:generation:${generation}`,
+      async () => {
+        const value = await loader()
+        if (!value) return { raw: null, cacheable: false }
+        const raw = JSON.stringify(value)
+        const stored = await this.redis.eval(
+          SET_IF_GENERATION,
+          2,
+          generationKey(cacheKey),
+          cacheKey,
+          generation,
+          raw,
+          ttlSeconds,
+        )
+        return { raw, cacheable: stored === 1 }
+      },
+    )
+    if (result.raw !== null && result.cacheable) localCache?.set(cacheKey, result.raw)
+    return result.raw === null ? null : parse(result.raw)
   }
 
   private async readEntry(cacheKey: string): Promise<string | null> {

@@ -94,6 +94,21 @@ describe('OrganizationService nested virtualization cache', () => {
   })
 })
 
+describe('OrganizationService configuration cache invalidation', () => {
+  it('invalidates the long-lived organization snapshot after renaming', async () => {
+    const { service, redis } = makeService(organization())
+
+    await service.updateName('org-1', 'new-name')
+
+    expect(redis.eval).toHaveBeenCalledWith(
+      expect.any(String),
+      2,
+      'organization-access:generation:organization:org-1',
+      'organization:org-1',
+    )
+  })
+})
+
 describe('OrganizationService.unsuspend', () => {
   it('unsuspends unconditionally when no ifReason is given', async () => {
     const { service, organizationRepository } = makeService(
@@ -328,6 +343,7 @@ describe('OrganizationService.assertOrganizationIsNotSuspended', () => {
         organization({ suspended: true, suspendedUntil, suspensionReason: 'flagged for suspected abuse by support' }),
       )
       const guard = new OrganizationAccessGuard(service, {
+        findOne: jest.fn().mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' }),
         findOneCached: jest.fn().mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' }),
       } as any)
       const cache = new Map<string, string>()

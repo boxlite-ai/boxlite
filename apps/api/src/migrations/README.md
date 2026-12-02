@@ -207,6 +207,15 @@ Runs only migrations in the `post-deploy/` folder. Use this:
 - **After** the new API version is fully deployed
 - As part of your CI/CD pipeline, after the rolling update completes
 
+### Speculative create admission
+
+Pre-deploy migration `1796083200000` adds `creationAdmission`, an optional rejection reason, and
+its update timestamp to `box`. Existing and old-writer rows default to `admitted`; the additive
+CHECK accepts `pending`, `admitted`, and `rejected`. A partial index on non-admitted rows orders
+compensation by `creationAdmissionUpdatedAt`. Admission transitions update only these columns, so
+they do not conflict with concurrent Runner lifecycle updates. Rollback drops the partial index,
+CHECK, and three columns.
+
 ## Member Scopes and Invitation Retries
 
 The historical tenant-scope migration remains in the chain. The Admin migration

@@ -43,6 +43,7 @@ function createGuard() {
     findOne: jest.fn().mockResolvedValue(organization),
   }
   const organizationUserService = {
+    findOne: jest.fn().mockResolvedValue(organizationUser),
     findOneCached: jest.fn().mockResolvedValue(organizationUser),
   }
 
@@ -72,12 +73,13 @@ describe('OrganizationAccessGuard', () => {
     await expect(guard.canActivate(httpContext(request))).resolves.toBe(true)
 
     expect(mocks.organizationService.findOne).toHaveBeenCalledWith('org-123')
-    expect(mocks.organizationUserService.findOneCached).toHaveBeenCalledWith('org-123', 'user-1')
+    expect(mocks.organizationUserService.findOne).not.toHaveBeenCalled()
+    expect(mocks.organizationUserService.findOneCached).not.toHaveBeenCalled()
     expect(request.user).toMatchObject({
       organizationId: 'org-123',
       organization: { id: 'org-123' },
-      organizationUser: { organizationId: 'org-123', userId: 'user-1' },
     })
+    expect(request.user).not.toHaveProperty('organizationUser')
   })
 
   it('still rejects explicit organization prefixes that do not match the API key', async () => {
@@ -111,7 +113,6 @@ describe('OrganizationAccessGuard', () => {
         email: 'user@example.com',
         role: SystemRole.USER,
         organizationId: 'org-123',
-        apiKey: { organizationId: 'org-123' },
       },
     })
 
@@ -121,7 +122,8 @@ describe('OrganizationAccessGuard', () => {
 
     await expect(Promise.all([first, second])).resolves.toEqual([true, true])
     expect(mocks.organizationService.findOne).toHaveBeenCalledTimes(1)
-    expect(mocks.organizationUserService.findOneCached).toHaveBeenCalledTimes(2)
+    expect(mocks.organizationUserService.findOne).toHaveBeenCalledTimes(1)
+    expect(mocks.organizationUserService.findOneCached).not.toHaveBeenCalled()
   })
 
   // The membership lookup answers for any user: TypeORM drops a where condition

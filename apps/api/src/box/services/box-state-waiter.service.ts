@@ -65,8 +65,9 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     timeoutSeconds: number,
     onStarted?: () => void,
     initialBox?: InitialWaitBox,
+    signal?: AbortSignal,
   ): Promise<BoxDto> {
-    return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, onStarted, initialBox)
+    return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, onStarted, initialBox, signal)
   }
 
   waitForStopped(boxId: string, organizationId: string, timeoutSeconds: number): Promise<BoxDto> {
@@ -81,7 +82,9 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     timeoutSeconds: number,
     onReached?: () => void,
     initialBox?: InitialWaitBox,
+    signal?: AbortSignal,
   ): Promise<BoxDto> {
+    if (signal?.aborted) throw this.abortError()
     const current = initialBox ?? (await this.boxService.findOneByIdOrName(boxId, organizationId))
     if (current.state === targetState) {
       onReached?.()
@@ -103,6 +106,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
         callbacks?.delete(handleStateUpdated)
         if (callbacks?.size === 0) this.callbacks.delete(boxId)
         clearTimeout(timeout)
+        signal?.removeEventListener('abort', abort)
       }
       const finish = async (eventBox: BoxStateUpdatedEvent['box']) => {
         if (finished) return
@@ -121,6 +125,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
         cleanup()
         reject(error)
       }
+      const abort = () => fail(this.abortError())
       const handleStateUpdated = (event: BoxStateUpdatedEvent) => {
         if (event.box.state === targetState) {
           finish(event.box).catch(fail)
@@ -136,6 +141,11 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       const callbacks = this.callbacks.get(boxId) ?? new Set()
       callbacks.add(handleStateUpdated)
       this.callbacks.set(boxId, callbacks)
+      signal?.addEventListener('abort', abort, { once: true })
+      if (signal?.aborted) {
+        abort()
+        return
+      }
 
       // Re-read after subscribing so an event between the first read and
       // registration cannot leave this waiter sleeping until timeout.
@@ -195,6 +205,12 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     // Startup outlives this wait. Keep its identity even if the progress read
     // failed so callers can inspect the existing box without creating another.
     return new RequestTimeoutException({ message, boxId })
+  }
+
+  private abortError(): Error {
+    const error = new Error('Box state wait aborted')
+    error.name = 'AbortError'
+    return error
   }
 
   private assertNotFailed(boxId: string, state: BoxState, errorReason?: string | null) {

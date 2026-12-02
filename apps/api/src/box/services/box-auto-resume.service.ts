@@ -57,28 +57,26 @@ export class BoxAutoResumeService {
     timing: RequestTiming = requestTiming(),
     activeReplacement = false,
   ): Promise<void> {
+    if (isReady(admittedBox)) return
+
     const boxId = admittedBox.id
     let confirmedAt: number | undefined
     const onStarted = () => {
       confirmedAt = performance.now()
     }
-    const begin = () =>
-      beginBoxOperation({
-        kind: 'resume',
-        organizationId: organization.id,
-        ctx: Context.platform(PlatformReason.AUTO_RESUME),
-        scope: 'proxy_api',
-        boxId,
-        timing,
-      })
-    let finish = isReady(admittedBox) ? undefined : begin()
+    const finish = beginBoxOperation({
+      kind: 'resume',
+      organizationId: organization.id,
+      ctx: Context.platform(PlatformReason.AUTO_RESUME),
+      scope: 'proxy_api',
+      boxId,
+      timing,
+    })
     try {
       let box = await this.submitOrJoinStart(boxId, organization, admit, onStarted, activeReplacement)
       const stopping =
         box.state === BoxState.STOPPING ||
         (box.state === BoxState.STARTED && box.desiredState === BoxDesiredState.STOPPED)
-      if (isReady(box) && !finish) return
-      finish ??= begin()
       if (stopping) {
         await this.boxStateWaiter.waitForStopped(box.id, organization.id, AUTO_RESUME_TIMEOUT_SECONDS)
         box = await this.submitOrJoinStart(box.id, organization, admit, onStarted, activeReplacement)
@@ -88,7 +86,6 @@ export class BoxAutoResumeService {
       }
       finish({ outcome: 'success', boxId: box.id, confirmedAt })
     } catch (error) {
-      finish ??= begin()
       finish({ outcome: 'exception', error })
       throw error
     }

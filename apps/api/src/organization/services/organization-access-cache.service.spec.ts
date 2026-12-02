@@ -3,11 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import {
-  invalidateMembershipAccessCache,
-  invalidateOrganizationAccessCache,
-  OrganizationAccessCache,
-} from './organization-access-cache.service'
+import { invalidateMembershipAccessCache, OrganizationAccessCache } from './organization-access-cache.service'
 import { Organization } from '../entities/organization.entity'
 
 class FakeRedis {
@@ -44,7 +40,7 @@ class FakeRedis {
 }
 
 describe('OrganizationAccessCache', () => {
-  it('coalesces organization loads and returns independent objects with a 10-second TTL', async () => {
+  it('coalesces organization loads and returns independent objects with a 72-hour Redis TTL', async () => {
     const redis = new FakeRedis()
     const cache = new OrganizationAccessCache(redis as any)
     let release!: (value: Record<string, unknown>) => void
@@ -60,7 +56,39 @@ describe('OrganizationAccessCache', () => {
     expect(left).toEqual(right)
     expect(left).not.toBe(right)
     expect(left).toBeInstanceOf(Organization)
-    expect(redis.expirations).toContainEqual({ key: 'organization:org-1', seconds: 10 })
+    expect(redis.expirations).toContainEqual({ key: 'organization:org-1', seconds: 259200 })
+  })
+
+  it('serves a hot organization from the local LRU without another Redis read', async () => {
+    const redis = new FakeRedis()
+    const cache = new OrganizationAccessCache(redis as any)
+    const get = jest.spyOn(redis, 'get')
+    const loader = jest.fn().mockResolvedValue({ id: 'org-1', suspended: false })
+
+    const first = await cache.getOrganization('org-1', loader as any)
+    const redisCalls = get.mock.calls.length
+    const second = await cache.getOrganization('org-1', jest.fn().mockRejectedValue(new Error('unexpected reload')))
+
+    expect(get).toHaveBeenCalledTimes(redisCalls)
+    expect(loader).toHaveBeenCalledTimes(1)
+    expect(second).toEqual(first)
+    expect(second).not.toBe(first)
+  })
+
+  it('expires the local organization entry after 60 seconds', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+    const redis = new FakeRedis()
+    const cache = new OrganizationAccessCache(redis as any)
+    try {
+      await cache.getOrganization('org-1', async () => ({ id: 'org-1', suspended: false }) as any)
+      now.mockReturnValue(61_001)
+      redis.values.delete('organization:org-1')
+      await cache.getOrganization('org-1', async () => ({ id: 'org-1', suspended: true }) as any)
+      const local = await cache.getOrganization('org-1', jest.fn().mockRejectedValue(new Error('unexpected reload')))
+      expect(local).toMatchObject({ suspended: true })
+    } finally {
+      now.mockRestore()
+    }
   })
 
   it('does not write an old organization result after invalidation', async () => {

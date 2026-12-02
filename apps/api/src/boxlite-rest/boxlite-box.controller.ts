@@ -69,6 +69,7 @@ import { withCommerceOrganizationPlanScope } from '../common/utils/commerce-orga
 import { SkipOrganizationActivity } from '../auth/organization-activity.interceptor'
 import { CreateSimulateDto } from './dto/create-simulate.dto'
 import { HostForStatService } from './host-for-stat.service'
+import { SpeculativeCreateAdmissionService } from './speculative-create-admission.service'
 
 const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
@@ -106,6 +107,7 @@ export class BoxliteBoxController {
     private readonly boxUsageService: BoxUsageService,
     @Optional() private readonly config?: ConfigService,
     @Optional() private readonly hostForStatService?: HostForStatService,
+    @Optional() private readonly speculativeAdmission?: SpeculativeCreateAdmissionService,
   ) {}
 
   @Post('create-simulate')
@@ -222,33 +224,67 @@ export class BoxliteBoxController {
       if (dto.volumes?.length) this.assertCanAttachVolumes(authContext)
       const organization = authContext.organization
       const createBoxDto = createBoxToCreateBox(dto)
-      const maxCreatedBoxes = this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
+      const speculativeWork =
+        typeof this.speculativeAdmission?.isEnabled === 'function' && this.speculativeAdmission.isEnabled()
+          ? this.speculativeAdmission.start(organization)
+          : undefined
+      if (speculativeWork) {
+        void speculativeWork.maxCreatedBoxes.catch(() => undefined)
+        void speculativeWork.resourceLimits.catch(() => undefined)
+      }
+      const maxCreatedBoxes =
+        speculativeWork?.maxCreatedBoxes ?? this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
       void maxCreatedBoxes.catch(() => undefined)
 
       let boxId: string | undefined
       try {
         let box = await this.boxService.create(createBoxDto, organization, ctx, {
-          maxCreatedBoxesPromise: maxCreatedBoxes,
+          ...(speculativeWork
+            ? { speculativeAdmission: speculativeWork }
+            : { maxCreatedBoxesPromise: maxCreatedBoxes }),
           createdBy: authContext.userId,
           onStarted: request?.[ON_BOX_STARTED],
         })
         boxId = box.id
         if (request) request[AUDIT_TARGET_ID] = box.id
-        if (box.state !== BoxState.STARTED) {
+
+        const waitForStarted = async (signal?: AbortSignal) => {
           const waitStartedAt = startTiming()
           let status: 'ok' | 'error' = 'error'
           try {
-            box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED], {
-              id: box.id,
-              state: box.state,
-              errorReason: box.errorReason,
-            })
+            const started = await this.boxStateWaiter.waitForStarted(
+              box.id,
+              organization.id,
+              30,
+              request?.[ON_BOX_STARTED],
+              undefined,
+              signal,
+            )
             status = 'ok'
+            return started
           } finally {
             try {
               emitTiming('create', 'create.wait_started', status, waitStartedAt, { box_id: boxId })
             } catch {}
           }
+        }
+
+        if (speculativeWork) {
+          const abort = new AbortController()
+          const admission = this.speculativeAdmission!.finalize(box, speculativeWork, {
+            cpu: box.cpu,
+            mem: box.memory,
+            disk: box.disk,
+          }).catch(async (error) => {
+            abort.abort()
+            await this.speculativeAdmission!.reject(box, error)
+            throw error
+          })
+          const started = box.state === BoxState.STARTED ? Promise.resolve(box) : waitForStarted(abort.signal)
+          const [, startedBox] = await Promise.all([admission, started])
+          box = startedBox
+        } else if (box.state !== BoxState.STARTED) {
+          box = await waitForStarted()
         }
         return boxToBoxResponse(box)
       } catch (error) {

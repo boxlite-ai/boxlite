@@ -24,11 +24,13 @@ const jwtToken = 'eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJib3hsaXRlIn0.signature'
 function createStrategy() {
   const redis = {
     get: jest.fn().mockResolvedValue(null),
+    set: jest.fn(),
     setex: jest.fn(),
+    eval: jest.fn().mockResolvedValue(1),
   }
   const apiKeyService = {
     getApiKeyByValue: jest.fn().mockRejectedValue(new Error('not found')),
-    updateLastUsedAt: jest.fn(),
+    updateLastUsedAt: jest.fn().mockResolvedValue(undefined),
   }
   const userService = {
     findOne: jest.fn(),
@@ -62,6 +64,65 @@ function createStrategy() {
 describe('ApiKeyStrategy', () => {
   beforeEach(() => {
     jest.mocked(recordApiModuleCacheAccess).mockClear()
+  it('serves the complete user principal locally without Redis or PostgreSQL on the second validation', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      userId: 'owner',
+      organizationId: 'org-1',
+      name: 'key',
+      keyHash: 'hash',
+      permissions: ['write:boxes'],
+      expiresAt: null,
+    })
+    mocks.userService.findOne.mockResolvedValue({ id: 'owner', email: 'owner@example.com', role: 'user' })
+
+    const first = await strategy.validate('user-key')
+    const redisCalls = mocks.redis.get.mock.calls.length
+    const second = await strategy.validate('user-key')
+
+    expect(second).toEqual(first)
+    expect(mocks.redis.get).toHaveBeenCalledTimes(redisCalls)
+    expect(mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledTimes(1)
+    expect(mocks.userService.findOne).toHaveBeenCalledTimes(1)
+  })
+
+  it('caps the shared principal cache by the API key expiry', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      userId: 'owner',
+      organizationId: 'org-1',
+      name: 'key',
+      keyHash: 'hash',
+      permissions: ['write:boxes'],
+      expiresAt: new Date(Date.now() + 30_000),
+    })
+    mocks.userService.findOne.mockResolvedValue({ id: 'owner', email: 'owner@example.com', role: 'user' })
+
+    await strategy.validate('user-key')
+
+    expect(mocks.redis.eval).toHaveBeenCalled()
+    const call = mocks.redis.eval.mock.calls.at(-1)
+    expect(call?.[2]).toBe(`api-key:validation:${generateApiKeyHash('user-key')}`)
+    expect(call?.[3]).toBe('api-key:org-blocked:org-1')
+    expect(call?.[5]).toBeGreaterThan(0)
+    expect(call?.[5]).toBeLessThanOrEqual(30_000)
+  })
+
+  it('does not write a late API key result after its organization was deleted', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.redis.eval.mockResolvedValue(0)
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      userId: 'owner',
+      organizationId: 'org-1',
+      name: 'key',
+      keyHash: 'hash',
+      permissions: ['write:boxes'],
+      expiresAt: null,
+    })
+    mocks.userService.findOne.mockResolvedValue({ id: 'owner', email: 'owner@example.com', role: 'user' })
+
+    await expect(strategy.validate('user-key')).resolves.toBeNull()
+    expect(mocks.redis.set).not.toHaveBeenCalled()
   })
 
   it('translates historical cached grants without separating the revocation cache', async () => {
@@ -84,10 +145,12 @@ describe('ApiKeyStrategy', () => {
     expect(principal).toMatchObject({ apiKey: { permissions: ['read:members', 'write:members', 'write:boxes'] } })
     expect(mocks.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
 
-    // The unchanged invalidation key is also used by old API and identity-link instances.
+    // Local revocation remains bounded by the accepted 60-second LRU window.
     cache.delete(key)
-    await expect(strategy.validate('cached-key')).resolves.toBeNull()
-    expect(mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledWith('cached-key')
+    const fresh = createStrategy()
+    fresh.mocks.redis.get.mockImplementation(async (name: string) => cache.get(name) ?? null)
+    await expect(fresh.strategy.validate('cached-key')).resolves.toBeNull()
+    expect(fresh.mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledWith('cached-key')
   })
 
   it('caches runner authentication before the user API-key lookup', async () => {
