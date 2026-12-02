@@ -6,19 +6,21 @@ use std::{collections::HashSet, io};
 use boxlite_hypervisor::{X86VcpuState, X86VmState};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, bus::NamedDeviceSnapshot, config::MAX_VCPUS};
+use crate::{Error, Result, bus::NamedDeviceSnapshot, config::MAX_VCPUS, hotplug::HotplugSnapshot};
 
 const CR0_PG: u64 = 1 << 31;
 const CR4_PAE: u64 = 1 << 5;
 const EFER_LMA: u64 = 1 << 10;
 const MAX_DEVICES: usize = 32;
 const MAX_DEVICE_PAYLOAD_BYTES: usize = 64 * 1024;
+const VERSION_V1: u32 = 1;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct MachineState {
     pub(crate) vcpus: Vec<VcpuRecord>,
     pub(crate) platform: X86VmState,
     pub(crate) devices: Vec<NamedDeviceSnapshot>,
+    pub(crate) hotplug: Option<HotplugSnapshot>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -29,10 +31,15 @@ pub(crate) struct VcpuRecord {
 
 impl MachineState {
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
-        postcard::to_allocvec(self).map_err(|error| Error::Snapshot(std::io::Error::other(error)))
+        if self.hotplug.is_some() {
+            postcard::to_allocvec(self)
+        } else {
+            postcard::to_allocvec(&(&self.vcpus, &self.platform, &self.devices))
+        }
+        .map_err(|error| Error::Snapshot(std::io::Error::other(error)))
     }
 
-    pub(crate) fn decode(bytes: &[u8], expected: u32) -> Result<Self> {
+    pub(crate) fn decode(bytes: &[u8], expected: u32, version: u32) -> Result<Self> {
         let invalid = |reason| Error::Snapshot(io::Error::new(io::ErrorKind::InvalidData, reason));
         let decode_error =
             |error| Error::Snapshot(io::Error::new(io::ErrorKind::InvalidData, error));
@@ -41,7 +48,25 @@ impl MachineState {
         if !(1..=usize::from(MAX_VCPUS)).contains(&count) || count != expected as usize {
             return Err(invalid("invalid machine vCPU count"));
         }
-        let (state, trailing) = postcard::take_from_bytes::<Self>(bytes).map_err(decode_error)?;
+        let (state, trailing) = if version == VERSION_V1 {
+            let ((vcpus, platform, devices), trailing) = postcard::take_from_bytes::<(
+                Vec<VcpuRecord>,
+                X86VmState,
+                Vec<NamedDeviceSnapshot>,
+            )>(bytes)
+            .map_err(decode_error)?;
+            (
+                Self {
+                    vcpus,
+                    platform,
+                    devices,
+                    hotplug: None,
+                },
+                trailing,
+            )
+        } else {
+            postcard::take_from_bytes::<Self>(bytes).map_err(decode_error)?
+        };
         if !trailing.is_empty() {
             return Err(invalid("trailing bytes in machine state"));
         }
@@ -79,6 +104,18 @@ impl MachineState {
             if entry.state.payload.len() > MAX_DEVICE_PAYLOAD_BYTES {
                 return Err(invalid("device snapshot payload exceeds limit"));
             }
+        }
+        let has_virtio_mem = state.devices.iter().any(|entry| entry.name == "virtio-mem");
+        if version != VERSION_V1 && state.hotplug.is_none() {
+            return Err(invalid("v2 snapshot missing hotplug state"));
+        }
+        if state.hotplug.is_some() != has_virtio_mem {
+            return Err(invalid(
+                "hotplug snapshot does not match virtio-mem device presence",
+            ));
+        }
+        if let Some(hotplug) = &state.hotplug {
+            hotplug.validate_static().map_err(Error::Snapshot)?;
         }
         Ok(state)
     }

@@ -62,6 +62,7 @@ fn machine(count: u8) -> MachineState {
             clock: Default::default(),
         },
         devices: vec![],
+        hotplug: None,
     }
 }
 
@@ -69,7 +70,7 @@ fn snapshot(count: u32, payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let ram = GuestRam::new(&[(GuestAddress(0), PAGE)]).unwrap();
     let mut state = Vec::new();
     let mut memory = Vec::new();
-    image::write_to(&mut state, &mut memory, count, payload, &ram).unwrap();
+    image::write_to(&mut state, &mut memory, count, payload, &ram, None).unwrap();
     (state, memory)
 }
 
@@ -181,7 +182,7 @@ fn malformed_headers_and_machine_records_fail_before_host_preparation() {
     let (valid, _) = snapshot(2, &payload);
     for (offset, value) in [
         (0, 0),   // magic
-        (8, 2),   // version
+        (8, 3),   // version
         (12, 0),  // zero vCPUs
         (12, 65), // too many vCPUs
         (12, 1),  // count disagrees with Postcard
@@ -455,4 +456,62 @@ fn host_creation_and_failed_registration_are_constructor_errors() {
         calls.lock().unwrap().as_slice(),
         [Call::Map { .. }, Call::Unmap { .. }]
     ));
+}
+
+#[test]
+fn hotplug_cross_validation_and_v2_header_rules_fail_before_prepare() {
+    use crate::{
+        bus::{DeviceSnapshot, NamedDeviceSnapshot},
+        hotplug::HotplugSnapshot,
+    };
+
+    let valid_hp = HotplugSnapshot {
+        base: 1 << 32,
+        slot_bitmaps: vec![0b1],
+    };
+    let dummy_mem_dev = NamedDeviceSnapshot {
+        name: "virtio-mem".into(),
+        state: DeviceSnapshot {
+            format: 1,
+            version: 1,
+            payload: vec![],
+        },
+    };
+
+    // v2 without hotplug is rejected.
+    let mut m_no_hp = machine(1);
+    m_no_hp.devices.push(dummy_mem_dev.clone());
+    let (mut s_v2, _) = snapshot(1, &postcard::to_allocvec(&m_no_hp).unwrap());
+    s_v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        reject_before_host_prepare(s_v2.as_slice()).kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // v1 with virtio-mem device (missing hotplug metadata) is rejected.
+    let (s_v1_mem, _) = snapshot(1, &m_no_hp.encode().unwrap());
+    assert_eq!(
+        reject_before_host_prepare(s_v1_mem.as_slice()).kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // v2 with hotplug but without virtio-mem device is rejected.
+    let mut m_orphan_hp = machine(1);
+    m_orphan_hp.hotplug = Some(valid_hp.clone());
+    let (mut s_orphan, _) = snapshot(1, &m_orphan_hp.encode().unwrap());
+    s_orphan[8..12].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        reject_before_host_prepare(s_orphan.as_slice()).kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // v1 with trailing hotplug bytes in memory is rejected before host_vm creation.
+    let (s_v1, m_v1) = snapshot(1, &machine(1).encode().unwrap());
+    let mut m_trailing = m_v1.clone();
+    m_trailing.extend_from_slice(&[0u8; 64]);
+    let err = from_readers::<MockVm, _>(&mut s_v1.as_slice(), &mut m_trailing.as_slice(), |_| {
+        Ok(|| Ok(MockVm::new()))
+    })
+    .unwrap_err();
+    assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
 }

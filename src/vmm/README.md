@@ -42,7 +42,7 @@ boxlite-vmm
 | `error` | VMM errors that keep the hypervisor's cause chain, including a virtio device that cannot continue |
 | `memory` | `GuestRam`: owned guest RAM, the RAM layout, and the registration lifetime rules |
 | `hotplug` | `HotplugMemory` places a window after boot RAM, plugs 2 MiB blocks and maps 128 MiB slots |
-| `snapshot` | Linux x86_64 whole-VM snapshot export and cold restore, including machine state, named device snapshots, and packed boot RAM |
+| `snapshot` | Linux x86_64 whole-VM snapshot export and cold restore, including machine state, named device snapshots, packed boot RAM, and plugged `virtio-mem` blocks |
 | `cpu_features` | x86_64 guest-memory capability preflight, CPUID for each vCPU, and the boot MSRs |
 | `vcpu` | x86_64 vCPU workers create and configure each vCPU, hold them at a start gate, check for pause or stop before guest entry, and dispatch guest exits |
 | `chipset` | `ChipsetBuilder`, the one registry of ranges and interrupt lines, and `Chipset`, the read-only machine it builds |
@@ -302,7 +302,10 @@ Caller kernel parameters can override these defaults. Arguments after
 
 `vm.control().set_memory_target_mib(256, timeout)` publishes a target of 256 MiB
 above boot RAM and notifies the guest, which plugs or unplugs blocks afterward.
-Targets are multiples of 128 MiB up to the configured capacity.
+Targets are multiples of 128 MiB up to the configured capacity. While the VM is
+`Paused` (or while a cold-restored VM is in `Created` or reserved-pause),
+`set_memory_target_mib` and `memory_status` return `WouldBlock` immediately;
+admission reopens when the device resumes.
 
 Use `memory_status(timeout)` to read the capacity, target, plugged and mapped
 MiB. Shrinking is best effort, so the plugged size may stay above the target.
@@ -665,9 +668,9 @@ device-less test helper returns
 
 `request_pause()` requires a snapshot-capable chipset (see
 [Exporting a paused VM](#exporting-a-paused-vm)). If the VM includes any
-unsupported device (`virtio-net`, `virtio-fs`, `vsock`, `virtio-console`, or
-`virtio-mem`), it returns `Error::Control` with
-`ControlReason::UnsupportedDevice`. In `Created`, the first `request_pause()`
+unsupported device (`virtio-net`, `virtio-fs`, `vsock`, or `virtio-console`), it
+returns `Error::Control` with `ControlReason::UnsupportedDevice`. In `Created`,
+the first `request_pause()`
 reserves the initial pause and returns immediately. The driver enters `Pausing`
 before releasing the vCPU start gate, so every vCPU parks before its first
 guest entry. The VM reports `Created` until `run` starts. A second reservation
@@ -751,10 +754,11 @@ controls, including when the VM never ran.
 
 On Linux x86_64, call `control.export(state_path, memory_path)` from a control
 thread while a snapshot-capable VM is paused. Snapshot support is determined by
-the composed chipset: `Serial8250`, `CmosRtc`, `I8042`, `VirtioBalloon`, and
+the composed chipset: `Serial8250`, `CmosRtc`, `I8042`, `VirtioBalloon`,
 `VirtioBlk` (over raw or qcow2 images, including inactive `FEATURES_OK` without
-`DRIVER_OK` states) support stop-and-copy snapshots. VMs configured with
-`virtio-net`, `virtio-fs`, `vsock`, `virtio-console`, or `virtio-mem` reject
+`DRIVER_OK` states), and `VirtioMem` (preserving the hotplug window, plugged
+2 MiB blocks, and `requested` target) support stop-and-copy snapshots. VMs
+configured with `virtio-net`, `virtio-fs`, `vsock`, or `virtio-console` reject
 `request_pause` and `export` with `ControlReason::UnsupportedDevice`. Other
 hosts return `ControlReason::Unsupported`. Other handles can observe the pause
 during capture and I/O. A competing `request_pause`, `resume`, or `export`
@@ -801,12 +805,16 @@ for the vCPU thread to exit. If the VM is terminal at the final lifecycle check,
 `finish_export` returns `TerminalOutcome`.
 
 The state file starts with a 32-byte little-endian header with the magic
-`BXLVMST1`, followed by Postcard machine state with vCPU records in ID order and
+`BXLVMST1` (`version = 1` without hotplug, `version = 2` with `virtio-mem`
+hotplug), followed by Postcard machine state with vCPU records in ID order,
 named device snapshots (`<= 32` devices, unique non-empty names, `<= 64 KiB`
-payload each). The memory file contains exactly the header's declared RAM byte
-count. Raw RAM starts at offset zero and follows guest physical address order,
-skipping the `[3 GiB, 4 GiB)` PCI hole. Machine state targets the same host
-and KVM environment.
+payload each), and (in v2) the `HotplugSnapshot` window base and per-128 MiB-slot
+plugged-block bitmaps. The memory file contains the header's declared boot RAM
+byte count in guest physical address order (skipping the `[3 GiB, 4 GiB)` PCI
+hole), followed in v2 by the plugged 2 MiB hotplug blocks in ascending
+`(slot, block)` order (leaving unplugged blocks in partially filled slots as
+untouched zero pages and empty slots unmapped). Machine state targets the same
+host and KVM environment.
 
 ### Restoring a snapshot
 
@@ -814,10 +822,12 @@ On Linux x86_64,
 `Vm::from_state(state_path, memory_path, config: RestoreConfig, console)`
 imports the files written by `control.export(state_path, memory_path)`. The
 constructor checks the exact file boundaries, machine state, `RestoreConfig`
-disk layout, and KVM GPA limit, loads and registers RAM, attaches the
+disk layout, and KVM GPA/slot limits, loads and registers boot RAM, attaches the
 restorable devices in the same slot order as `Vm::new` (legacy devices,
-`config.disks`, and reporting balloon, without rewriting kernel cmdline),
-pauses the virtio workers, and restores all saved device states while paused.
+`config.disks`, reporting balloon, and optional `virtio-mem`, without rewriting
+kernel cmdline), maps and publishes any restored hotplug slots into
+`GuestMemoryView`, pauses the virtio workers, and restores all saved device
+states while paused (so virtqueues residing in hotplug memory pass validation).
 Image I/O, host VM creation, RAM registration, and device restoration errors are
 returned by the constructor.
 

@@ -69,7 +69,15 @@ mod linux {
         let mut state_writer = RecordingWriter::default();
         let mut memory_writer = RecordingWriter::default();
 
-        write_to(&mut state_writer, &mut memory_writer, 2, machine, &ram).unwrap();
+        write_to(
+            &mut state_writer,
+            &mut memory_writer,
+            2,
+            machine,
+            &ram,
+            None,
+        )
+        .unwrap();
 
         assert!(state_writer.flushed && memory_writer.flushed);
         assert_eq!(state_writer.writes, [32, machine.len()]);
@@ -92,7 +100,7 @@ mod linux {
         let ram = GuestRam::new(&[(GuestAddress(0), PAGE)]).unwrap();
         let mut state = Vec::new();
         let mut memory = Vec::new();
-        write_to(&mut state, &mut memory, 2, b"state", &ram).unwrap();
+        write_to(&mut state, &mut memory, 2, b"state", &ram, None).unwrap();
         let header = Header::read(&mut state.as_slice()).unwrap();
         assert_eq!(
             (header.vcpus, header.ram_len, header.machine_len),
@@ -105,7 +113,7 @@ mod linux {
         ));
         for (field, value) in [
             (0..1, &[0][..]), // magic
-            (8..9, &[2]),     // version
+            (8..9, &[3]),     // version
             (12..13, &[0]),   // zero vCPUs
             (12..13, &[65]),
             (16..24, &0u64.to_le_bytes()), // RAM length
@@ -166,7 +174,7 @@ mod linux {
                 fail_flush,
             };
             assert!(matches!(
-                write_to(&mut state, &mut memory, 1, b"state", &ram),
+                write_to(&mut state, &mut memory, 1, b"state", &ram, None),
                 Err(Error::Snapshot(error)) if error.to_string() == message
             ));
             drop((state, memory));
@@ -211,7 +219,7 @@ mod linux {
                 writer: create_new_file(&memory_path).unwrap(),
                 stop: stop_during_write.then_some(&lifecycle),
             };
-            let result = write_to(&mut state, &mut memory, 1, b"state", &ram);
+            let result = write_to(&mut state, &mut memory, 1, b"state", &ram, None);
             assert!(result.is_ok());
             drop((state, memory));
             if !stop_during_write {
@@ -230,6 +238,65 @@ mod linux {
                 (MIB + PAGE) as u64
             );
         }
+    }
+
+    #[test]
+    fn v2_image_streams_only_plugged_hotplug_blocks() {
+        use crate::{
+            hotplug::{BLOCK_SIZE, HotplugMemory, HotplugSnapshot, HotplugWindow},
+            mock_vm::MockVm,
+        };
+        use std::sync::Arc;
+        use vm_memory::GuestAddressSpace;
+
+        let ram = GuestRam::new(&[(GuestAddress(0), PAGE)]).unwrap();
+        let window = HotplugWindow::plan(&[(GuestAddress(0), PAGE)], 256, 1 << 36, 16).unwrap();
+        let mut hotplug = HotplugMemory::new(Arc::new(MockVm::new()), ram.memory().clone(), window);
+        let base = hotplug.base();
+        // Plug block 0 and block 2 in slot 0 (leaving block 1 unplugged), slot 1 empty.
+        hotplug.plug(hotplug.blocks(base, 1).unwrap()).unwrap();
+        hotplug
+            .plug(hotplug.blocks(base + 2 * BLOCK_SIZE, 1).unwrap())
+            .unwrap();
+        // Fill block 0 with 0xaa and block 2 with 0xbb.
+        ram.memory()
+            .memory()
+            .write_slice(&vec![0xaa; BLOCK_SIZE as usize], GuestAddress(base))
+            .unwrap();
+        ram.memory()
+            .memory()
+            .write_slice(
+                &vec![0xbb; BLOCK_SIZE as usize],
+                GuestAddress(base + 2 * BLOCK_SIZE),
+            )
+            .unwrap();
+        let snap: HotplugSnapshot = hotplug.snapshot();
+        assert_eq!(snap.slot_bitmaps, [0b101, 0]);
+
+        let mut state = Vec::new();
+        let mut memory = Vec::new();
+        write_to(&mut state, &mut memory, 1, b"state", &ram, Some(&snap)).unwrap();
+        assert_eq!(&state[8..12], &2u32.to_le_bytes());
+        assert_eq!(memory.len(), PAGE + 2 * BLOCK_SIZE as usize);
+        assert_eq!(
+            &memory[PAGE..PAGE + BLOCK_SIZE as usize],
+            vec![0xaa; BLOCK_SIZE as usize].as_slice()
+        );
+        assert_eq!(
+            &memory[PAGE + BLOCK_SIZE as usize..],
+            vec![0xbb; BLOCK_SIZE as usize].as_slice()
+        );
+
+        // 0 plugged blocks writes 0 extra bytes even in v2.
+        let empty_snap = HotplugSnapshot {
+            base,
+            slot_bitmaps: vec![0, 0],
+        };
+        let mut state0 = Vec::new();
+        let mut mem0 = Vec::new();
+        write_to(&mut state0, &mut mem0, 1, b"state", &ram, Some(&empty_snap)).unwrap();
+        assert_eq!(&state0[8..12], &2u32.to_le_bytes());
+        assert_eq!(mem0.len(), PAGE);
     }
 }
 
