@@ -54,6 +54,7 @@ function makeHarness() {
     runnerService as never,
     autoResume as never,
     tunnelService as never,
+    { forTarget: () => ({}) } as never,
   )
   return { controller, boxService, autoResume, tunnelService, proxyHandler }
 }

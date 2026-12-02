@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import type { Agent } from 'node:http'
 import { Audit, AUDIT_TARGET_ID } from '../audit/decorators/audit.decorator'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
@@ -45,6 +46,7 @@ import { reportedBoxState } from '../box/utils/box-state.util'
 import { Box } from '../box/entities/box.entity'
 import { TunnelService } from '../box/services/tunnel.service'
 import { PrepareTunnelDto } from '../box/dto/tunnel.dto'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 import { requestTiming } from '../common/utils/request-timing.util'
 import { requestContext, UserContext } from '../common/decorators/user-context.decorator'
 import { Context } from '../common/context/context'
@@ -55,7 +57,7 @@ import { trackReplayUpstream } from './request-replay-response'
 
 const RUNNER_ROUTE = Symbol('runnerRoute')
 type RunnerProxyRequest = Request & {
-  [RUNNER_ROUTE]: { target: string; path: string; apiKey: string; timeout: number }
+  [RUNNER_ROUTE]: { target: string; agent: Agent; path: string; apiKey: string; timeout: number }
 }
 
 type ProxyActivityPolicy = { activity: boolean; autoResume: boolean }
@@ -126,6 +128,7 @@ export class BoxliteProxyController {
     router: (req, _res, options) => {
       // The middleware gives each request its own options copy before routing.
       options.proxyTimeout = req[RUNNER_ROUTE].timeout
+      options.agent = req[RUNNER_ROUTE].agent
       return req[RUNNER_ROUTE].target
     },
     pathRewrite: (_path, req) => req[RUNNER_ROUTE].path,
@@ -143,6 +146,7 @@ export class BoxliteProxyController {
     private readonly runnerService: RunnerService,
     private readonly autoResume: BoxAutoResumeService,
     private readonly tunnelService: TunnelService,
+    private readonly proxyAgents: RunnerProxyAgents,
   ) {}
 
   @All(':boxId/exec')
@@ -609,6 +613,7 @@ export class BoxliteProxyController {
     const request = Object.assign(req, {
       [RUNNER_ROUTE]: {
         target: targetUrl,
+        agent: this.proxyAgents.forTarget(targetUrl),
         path: targetPathForRunnerBox(box.id),
         apiKey: runner.apiKey,
         timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
