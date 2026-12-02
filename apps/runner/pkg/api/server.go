@@ -157,6 +157,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 	}
 
 	// BoxLite REST API — exec, files, metrics
+	protected.GET("/v1/attach-mux", controllers.BoxliteExecAttachMux)
 	boxliteApi := protected.Group("/v1/boxes")
 	{
 		boxliteApi.POST("/:boxId/exec", controllers.BoxliteExec)

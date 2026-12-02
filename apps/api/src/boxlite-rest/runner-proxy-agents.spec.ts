@@ -10,10 +10,7 @@ import type { AddressInfo, Socket } from 'node:net'
 import { WebSocket, WebSocketServer } from 'ws'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
 import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
-import {
-  RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS,
-  RunnerProxyAgents,
-} from './runner-proxy-agents'
+import { RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS, RunnerProxyAgents } from './runner-proxy-agents'
 
 jest.mock('http-proxy-middleware', () =>
   process.getBuiltinModule('node:module').createRequire(__filename)('http-proxy-middleware'),
@@ -222,9 +219,7 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
     for (const socket of sockets) socket.destroy()
     agents.onModuleDestroy()
     await Promise.all(
-      [frontend, runner, otherRunner].map(
-        (server) => new Promise<void>((resolve) => server.close(() => resolve())),
-      ),
+      [frontend, runner, otherRunner].map((server) => new Promise<void>((resolve) => server.close(() => resolve()))),
     )
   })
 
@@ -351,8 +346,8 @@ describe('RunnerProxyAgents idle socket lifecycle', () => {
     expect((agents.https as any).options).toMatchObject({ keepAlive: true })
     expect(agents.http.maxSockets).toBe(64)
     expect(agents.https.maxSockets).toBe(64)
-    expect(agents.http.maxFreeSockets).toBe(16)
-    expect(agents.https.maxFreeSockets).toBe(16)
+    expect(agents.http.maxFreeSockets).toBe(32)
+    expect(agents.https.maxFreeSockets).toBe(32)
     expect(agents.http.maxTotalSockets).toBe(512)
     expect(agents.https.maxTotalSockets).toBe(512)
 

@@ -184,6 +184,17 @@ func validateInbandSignal(sig int) error {
 	return nil
 }
 
+type attachConn interface {
+	SetReadLimit(int64)
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
+	SetPongHandler(func(string) error)
+	ReadMessage() (int, []byte, error)
+	WriteMessage(int, []byte) error
+	WriteControl(int, []byte, time.Time) error
+	Close() error
+}
+
 var attachUpgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
@@ -419,7 +430,7 @@ func logAttachRefused(boxId, execId string, exec attachExec) {
 // unbounded allocation.
 const maxAttachFrameBytes = 1 * 1024 * 1024 // 1 MiB
 
-func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachExec, boxId, execId string, ids timing.IDs) {
+func runAttachLoop(parentCtx context.Context, conn attachConn, exec attachExec, boxId, execId string, ids timing.IDs) {
 	attachStartedAt := time.Now()
 	attachDone := func(status string) { timing.Emit("exec", "exec.attach_done", status, attachStartedAt, ids) }
 	conn.SetReadLimit(maxAttachFrameBytes)
@@ -723,7 +734,7 @@ const attachSubscriberBuffer = 256
 // WebSocket, prefixing each with the channel byte and counting what it
 // managed to send. Exits cleanly on ctx cancellation, channel close
 // (broadcaster ended / unsubscribed), or write error.
-func (o *attachOutput) pump(ctx context.Context, conn *websocket.Conn, writeMu *sync.Mutex, fail func(error)) {
+func (o *attachOutput) pump(ctx context.Context, conn attachConn, writeMu *sync.Mutex, fail func(error)) {
 	ch := o.stream.Chan()
 	for {
 		select {
@@ -751,7 +762,7 @@ func (o *attachOutput) pump(ctx context.Context, conn *websocket.Conn, writeMu *
 // runAttachLoop; we additionally bump the deadline on every successful
 // data/control read so an active session stays alive without depending on
 // the pong cadence alone.
-func readClientFrames(ctx context.Context, conn *websocket.Conn, exec attachExec, writeMu *sync.Mutex, pongWait time.Duration, fail func(error)) {
+func readClientFrames(ctx context.Context, conn attachConn, exec attachExec, writeMu *sync.Mutex, pongWait time.Duration, fail func(error)) {
 	for {
 		mt, data, err := conn.ReadMessage()
 		if err != nil {
@@ -801,7 +812,7 @@ func readClientFrames(ctx context.Context, conn *websocket.Conn, exec attachExec
 	}
 }
 
-func handleControlFrame(conn *websocket.Conn, writeMu *sync.Mutex, exec attachExec, data []byte) {
+func handleControlFrame(conn attachConn, writeMu *sync.Mutex, exec attachExec, data []byte) {
 	var msg struct {
 		Type string `json:"type"`
 		Cols int    `json:"cols"`
@@ -834,7 +845,7 @@ func handleControlFrame(conn *websocket.Conn, writeMu *sync.Mutex, exec attachEx
 	}
 }
 
-func runKeepalive(ctx context.Context, conn *websocket.Conn, writeMu *sync.Mutex, fail func(error)) {
+func runKeepalive(ctx context.Context, conn attachConn, writeMu *sync.Mutex, fail func(error)) {
 	// Snapshot the interval once at goroutine start. Tests mutate the
 	// package var around setup/teardown; reading it inside the loop
 	// would race with their cleanup defers.
@@ -863,7 +874,7 @@ func runKeepalive(ctx context.Context, conn *websocket.Conn, writeMu *sync.Mutex
 
 // --- thread-safe write helpers (gorilla/websocket forbids concurrent writes) ---
 
-func writeBinaryFrame(conn *websocket.Conn, mu *sync.Mutex, payload []byte) error {
+func writeBinaryFrame(conn attachConn, mu *sync.Mutex, payload []byte) error {
 	mu.Lock()
 	defer mu.Unlock()
 	if err := conn.SetWriteDeadline(time.Now().Add(wsWriteDeadline)); err != nil {
@@ -872,7 +883,7 @@ func writeBinaryFrame(conn *websocket.Conn, mu *sync.Mutex, payload []byte) erro
 	return conn.WriteMessage(websocket.BinaryMessage, payload)
 }
 
-func writeJSONFrame(conn *websocket.Conn, mu *sync.Mutex, msg any) error {
+func writeJSONFrame(conn attachConn, mu *sync.Mutex, msg any) error {
 	payload, err := json.Marshal(msg)
 	if err != nil {
 		return err
@@ -885,11 +896,11 @@ func writeJSONFrame(conn *websocket.Conn, mu *sync.Mutex, msg any) error {
 	return conn.WriteMessage(websocket.TextMessage, payload)
 }
 
-func writeErrorFrame(conn *websocket.Conn, mu *sync.Mutex, message string) error {
+func writeErrorFrame(conn attachConn, mu *sync.Mutex, message string) error {
 	return writeJSONFrame(conn, mu, map[string]any{"type": "error", "message": message})
 }
 
-func writeCloseFrame(conn *websocket.Conn, mu *sync.Mutex, code int, reason string) error {
+func writeCloseFrame(conn attachConn, mu *sync.Mutex, code int, reason string) error {
 	mu.Lock()
 	defer mu.Unlock()
 	deadline := time.Now().Add(wsWriteDeadline)
@@ -899,7 +910,7 @@ func writeCloseFrame(conn *websocket.Conn, mu *sync.Mutex, code int, reason stri
 // awaitPeerClose completes the closing handshake started by our own Close
 // frame: it holds the connection until the peer answers, drops the socket, or
 // wsPeerCloseWait elapses. See the constant for why the wait exists at all.
-func awaitPeerClose(conn *websocket.Conn, readerDone <-chan struct{}) {
+func awaitPeerClose(conn attachConn, readerDone <-chan struct{}) {
 	// A peer Close frame, a FIN and a reset all surface in the reader's
 	// ReadMessage, so the reader ending is the handshake completing. Nothing
 	// extends this deadline once the loop is cancelled — neither the reader nor

@@ -98,3 +98,23 @@ box quota/admission keys are `quota`; and unrecognized commands are `other`. Exi
 Local tests prove instrumentation behavior and parentage. The stage-only numeric thresholds—envelope delta below
 10 ms p50, at least 95 of 100 requests joined, and residual agreement within 20 ms—require a deployed load-test run
 and are not claimed by unit tests.
+
+## Exec attach optimization POC
+
+The attach path keeps the public exec and attach protocols intact while reducing upstream setup work. An
+`x-boxlite-attach-ticket` response header can carry a 30-second HMAC grant. API Pods validate the grant in memory
+using `BOXLITE_ATTACH_GRANT_SECRET` (or the proxy key as a fallback), avoiding another user and organization lookup.
+The grant contains only the execution, box, organization, role, and expiry; it does not contain runner credentials or
+email. It is a short-lived capability, not a stateless replay-prevention mechanism. Existing opaque Redis tickets
+and bearer authentication remain supported.
+
+API-to-runner attach multiplexing uses the `boxlite-attach-mux-v1` subprotocol. The API maps each public attach to a
+logical execution channel on a shared upstream connection. Connection establishment is singleflight, and an idle
+connection closes after 30 seconds without channels. Output, exit, and close frames are queued until the public
+client finishes its upgrade, preserving short-command behavior. The old attach proxy remains the fallback when the
+runner does not advertise mux support.
+
+Runner status updates use a five-millisecond, 32-item in-memory batch per API Pod. A single PostgreSQL statement
+applies all updates and returns rows. Only returned jobs are acknowledged and passed to completion handling; invalid
+or missing jobs retain their previous errors. The batch does not move job state to Redis or acknowledge work before
+PostgreSQL commits. Shared runner agents retain up to 32 idle sockets per origin to reduce fresh handshakes.
