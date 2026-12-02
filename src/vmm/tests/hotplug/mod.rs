@@ -312,3 +312,174 @@ fn unplug_after_a_poisoned_view_lock_still_removes_the_slot_everywhere() {
     assert_eq!(memory.mapped_bytes(), 0);
     assert!(!view.memory().address_in_range(GuestAddress(HOTPLUG_START)));
 }
+
+#[test]
+fn snapshot_validation_rejects_boundary_and_alignment_errors() {
+    let valid = HotplugSnapshot {
+        base: HOTPLUG_START,
+        slot_bitmaps: vec![0b101],
+    };
+    valid.validate_static().unwrap();
+    assert_eq!(valid.plugged_bytes(), 2 * BLOCK_SIZE);
+
+    let invalid_static = [
+        HotplugSnapshot {
+            base: HOTPLUG_START,
+            slot_bitmaps: vec![],
+        },
+        HotplugSnapshot {
+            base: HOTPLUG_START,
+            slot_bitmaps: vec![0; MAX_HOTPLUG_SLOTS + 1],
+        },
+        HotplugSnapshot {
+            base: HOTPLUG_START - SLOT_SIZE,
+            slot_bitmaps: vec![0],
+        },
+        HotplugSnapshot {
+            base: HOTPLUG_START + BLOCK_SIZE,
+            slot_bitmaps: vec![0],
+        },
+        HotplugSnapshot {
+            base: GUEST_PLUGGABLE_END - SLOT_SIZE,
+            slot_bitmaps: vec![0, 0],
+        },
+        HotplugSnapshot {
+            base: !(SLOT_SIZE - 1),
+            slot_bitmaps: vec![0, 0],
+        },
+    ];
+    for snap in invalid_static {
+        assert_eq!(
+            snap.validate_static().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    let boot_low = [(GuestAddress(0), 0x1_0000)];
+    HotplugWindow::validate_restored(&valid, &boot_low, 1 << 36, 4).unwrap();
+    // Overlaps high boot RAM.
+    let high_boot = [(GuestAddress(HOTPLUG_START), SLOT)];
+    assert!(HotplugWindow::validate_restored(&valid, &high_boot, 1 << 36, 4).is_err());
+    // Insufficient KVM slots.
+    assert!(HotplugWindow::validate_restored(&valid, &boot_low, 1 << 36, 0).is_err());
+    // Exceeds physical_end.
+    assert!(HotplugWindow::validate_restored(&valid, &boot_low, HOTPLUG_START, 4).is_err());
+    // >= 64 GiB boot RAM requires scaled alignment.
+    let boot_64g = [(GuestAddress(1 << 36), SLOT)];
+    assert!(HotplugWindow::validate_restored(&valid, &boot_64g, 1 << 40, 4).is_err());
+    let aligned_64g = HotplugSnapshot {
+        base: 1 << 37,
+        slot_bitmaps: vec![0; 1024],
+    };
+    assert!(HotplugWindow::validate_restored(&aligned_64g, &boot_64g, 1 << 40, 2048).is_ok());
+}
+
+#[test]
+fn restore_slots_streams_sparse_blocks_and_rolls_back_on_failure() {
+    let snap = HotplugSnapshot {
+        base: HOTPLUG_START,
+        slot_bitmaps: vec![0b101, 0, 0b10],
+    };
+    let mut bytes = Vec::with_capacity(3 * BLOCK_SIZE as usize);
+    bytes.extend(vec![0x11u8; BLOCK_SIZE as usize]);
+    bytes.extend(vec![0x22u8; BLOCK_SIZE as usize]);
+    bytes.extend(vec![0x33u8; BLOCK_SIZE as usize]);
+
+    // Truncated stream fails before any VM interaction.
+    let err = RestoredHotplug::read_image(snap.clone(), &mut &bytes[..bytes.len() - 1])
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+    let restored = RestoredHotplug::read_image(snap.clone(), &mut bytes.as_slice()).unwrap();
+    let (vm, view, mut memory) = window(MockVm::new(), 384);
+    memory.restore_slots(restored).unwrap();
+    assert_eq!(memory.snapshot(), snap);
+    assert_eq!(memory.plugged_bytes(), 3 * BLOCK_SIZE);
+    assert_eq!(memory.mapped_bytes(), 2 * SLOT_SIZE);
+    assert_eq!(
+        slot_calls(&vm),
+        [
+            (true, HOTPLUG_START, SLOT),
+            (true, HOTPLUG_START + 2 * SLOT_SIZE, SLOT),
+        ]
+    );
+    let view_mem = view.memory();
+    #[cfg(target_os = "linux")]
+    {
+        // Before touching unplugged block 1, verify its pages are not resident (0 RSS).
+        let region = memory.slots[0].as_ref().unwrap();
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let pages = (BLOCK_SIZE as usize) / page_size;
+        let mut vec = vec![0u8; pages];
+        let ptr = unsafe { region.as_ptr().add(BLOCK_SIZE as usize) };
+        let rc = unsafe { libc::mincore(ptr.cast(), BLOCK_SIZE as usize, vec.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        assert!(vec.iter().all(|&b| b & 1 == 0));
+    }
+    assert_eq!(view_mem.read_obj::<u8>(block_addr(0)).unwrap(), 0x11);
+    assert_eq!(view_mem.read_obj::<u8>(block_addr(1)).unwrap(), 0);
+    assert_eq!(view_mem.read_obj::<u8>(block_addr(2)).unwrap(), 0x22);
+    assert!(view_mem.read_obj::<u8>(GuestAddress(SECOND_SLOT)).is_err());
+    assert_eq!(
+        view_mem
+            .read_obj::<u8>(GuestAddress(HOTPLUG_START + 2 * SLOT_SIZE + BLOCK_SIZE))
+            .unwrap(),
+        0x33
+    );
+
+    // 0 plugged blocks allocates no slots and maps nothing.
+    let zero_snap = HotplugSnapshot {
+        base: HOTPLUG_START,
+        slot_bitmaps: vec![0, 0],
+    };
+    let restored_zero = RestoredHotplug::read_image(zero_snap.clone(), &mut io::empty()).unwrap();
+    let (vm_zero, _, mut mem_zero) = window(MockVm::new(), 256);
+    mem_zero.restore_slots(restored_zero).unwrap();
+    assert_eq!(mem_zero.snapshot(), zero_snap);
+    assert_eq!((mem_zero.plugged_bytes(), mem_zero.mapped_bytes()), (0, 0));
+    assert!(slot_calls(&vm_zero).is_empty());
+
+    // Mismatched window size or non-empty target fails before mapping.
+    let restored_mismatch = RestoredHotplug::read_image(zero_snap, &mut io::empty()).unwrap();
+    let (_, _, mut mem_small) = window(MockVm::new(), 128);
+    assert_eq!(
+        mem_small
+            .restore_slots(restored_mismatch)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let restored_nonempty =
+        RestoredHotplug::read_image(snap.clone(), &mut bytes.as_slice()).unwrap();
+    assert_eq!(
+        memory.restore_slots(restored_nonempty).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // Failure on the third slot map_memory rolls back slots 1 then 0 in reverse order.
+    let three_slot_snap = HotplugSnapshot {
+        base: HOTPLUG_START,
+        slot_bitmaps: vec![0b1, 0b1, 0b1],
+    };
+    let restored_three =
+        RestoredHotplug::read_image(three_slot_snap, &mut bytes.as_slice()).unwrap();
+    let (vm_fail, view_fail, mut mem_fail) = window(MockVm::failing_at(&[2]), 384);
+    assert!(mem_fail.restore_slots(restored_three).is_err());
+    assert_eq!(
+        slot_calls(&vm_fail),
+        [
+            (true, HOTPLUG_START, SLOT),
+            (true, SECOND_SLOT, SLOT),
+            (true, HOTPLUG_START + 2 * SLOT_SIZE, SLOT),
+            (false, SECOND_SLOT, SLOT),
+            (false, HOTPLUG_START, SLOT),
+        ]
+    );
+    assert_eq!((mem_fail.plugged_bytes(), mem_fail.mapped_bytes()), (0, 0));
+    assert!(
+        !view_fail
+            .memory()
+            .address_in_range(GuestAddress(HOTPLUG_START))
+    );
+}

@@ -285,3 +285,235 @@ fn a_plug_request_through_the_queue_maps_the_slot_and_answers_ack() {
     assert_eq!(mem.status().plugged_mib, 2);
     assert!(view.memory().address_in_range(GuestAddress(block(0))));
 }
+
+fn restore_ctx(view: &GuestMemoryView, event_idx: bool, indirect: bool) -> RestoreContext {
+    let act = context(view, Arc::default());
+    RestoreContext {
+        memory: act.memory,
+        interrupt: act.interrupt,
+        events: act.events,
+        waker: act.waker,
+        sender: act.sender,
+        event_idx,
+        indirect,
+    }
+}
+
+#[test]
+fn snapshot_round_trip_preserves_requested_and_shrink_state() {
+    let (view, mut mem) = device(256);
+    assert!(matches!(
+        mem.save_state(),
+        Err(SnapshotError::InvalidState(_))
+    ));
+
+    mem.set_features(UNPLUGGED_INACCESSIBLE).unwrap();
+    mem.activate(context(&view, Arc::default())).unwrap();
+    mem.set_target(256).unwrap();
+    // Simulate a shrink where plugged_bytes > requested is valid.
+    mem.memory
+        .plug(mem.memory.blocks(block(0), 65).unwrap())
+        .unwrap();
+    mem.set_target(128).unwrap();
+    let hp = mem.hotplug_state().unwrap();
+    assert_eq!(hp.slot_bitmaps, [u64::MAX, 1]);
+    let saved = mem.save_state().unwrap();
+    assert_eq!(saved.format, SNAPSHOT_FORMAT);
+    assert_eq!(saved.version, SNAPSHOT_VERSION);
+
+    let (view2, mut mem2) = device(256);
+    mem2.set_features(UNPLUGGED_INACCESSIBLE).unwrap();
+    mem2.quiesce().unwrap();
+    mem2.restore_state(saved, restore_ctx(&view2, false, false))
+        .unwrap();
+    assert_eq!(mem2.status().requested_mib, 128);
+    assert!(mem2.active.is_some());
+    mem2.resume().unwrap();
+}
+
+#[test]
+fn restore_state_rejects_corrupt_snapshots_without_mutating_requested() {
+    let (view, mut mem) = device(128);
+    mem.set_features(UNPLUGGED_INACCESSIBLE).unwrap();
+    mem.activate(context(&view, Arc::default())).unwrap();
+    mem.set_target(128).unwrap();
+    let valid = mem.save_state().unwrap();
+
+    // Already active.
+    assert!(
+        mem.restore_state(valid.clone(), restore_ctx(&view, false, false))
+            .is_err()
+    );
+
+    let mut bad_fmt = valid.clone();
+    bad_fmt.format = 0;
+    let mut bad_ver = valid.clone();
+    bad_ver.version = 2;
+    let mut oversized = valid.clone();
+    oversized.payload.resize(MAX_SNAPSHOT_PAYLOAD_LEN + 1, 0);
+    let mut trailing = valid.clone();
+    trailing.payload.push(0);
+    let bad_req = DeviceSnapshot {
+        format: SNAPSHOT_FORMAT,
+        version: SNAPSHOT_VERSION,
+        payload: postcard::to_allocvec(&MemSnapshot {
+            negotiated_features: UNPLUGGED_INACCESSIBLE,
+            requested: 256 * MIB,
+            queue: postcard::from_bytes::<MemSnapshot>(&valid.payload)
+                .unwrap()
+                .queue,
+        })
+        .unwrap(),
+    };
+    let mut bad_avail = postcard::from_bytes::<MemSnapshot>(&valid.payload).unwrap();
+    bad_avail.queue.next_avail = 1;
+    let bad_queue = DeviceSnapshot {
+        format: SNAPSHOT_FORMAT,
+        version: SNAPSHOT_VERSION,
+        payload: postcard::to_allocvec(&bad_avail).unwrap(),
+    };
+
+    let base_snap = postcard::from_bytes::<MemSnapshot>(&valid.payload).unwrap();
+    let bad_req_unaligned = DeviceSnapshot {
+        format: SNAPSHOT_FORMAT,
+        version: SNAPSHOT_VERSION,
+        payload: postcard::to_allocvec(&MemSnapshot {
+            negotiated_features: UNPLUGGED_INACCESSIBLE,
+            requested: BLOCK_SIZE,
+            queue: base_snap.queue,
+        })
+        .unwrap(),
+    };
+    let bad_features = DeviceSnapshot {
+        format: SNAPSHOT_FORMAT,
+        version: SNAPSHOT_VERSION,
+        payload: postcard::to_allocvec(&MemSnapshot {
+            negotiated_features: 0,
+            requested: 0,
+            queue: base_snap.queue,
+        })
+        .unwrap(),
+    };
+    let bad_postcard = DeviceSnapshot {
+        format: SNAPSHOT_FORMAT,
+        version: SNAPSHOT_VERSION,
+        payload: vec![0xff, 0xff],
+    };
+    let mut oob_snap = base_snap;
+    oob_snap.queue.desc_table = 0xdead_0000_0000;
+    let bad_queue_mem = DeviceSnapshot {
+        format: SNAPSHOT_FORMAT,
+        version: SNAPSHOT_VERSION,
+        payload: postcard::to_allocvec(&oob_snap).unwrap(),
+    };
+
+    for bad in [
+        bad_fmt,
+        bad_ver,
+        oversized,
+        trailing,
+        bad_req,
+        bad_req_unaligned,
+        bad_features,
+        bad_postcard,
+        bad_queue,
+        bad_queue_mem,
+    ] {
+        let (v, mut m) = device(128);
+        m.set_features(UNPLUGGED_INACCESSIBLE).unwrap();
+        assert!(m.restore_state(bad, restore_ctx(&v, false, false)).is_err());
+        assert_eq!(m.status().requested_mib, 0);
+        assert!(m.active.is_none());
+    }
+
+    // Missing UNPLUGGED_INACCESSIBLE on the target device itself.
+    let (v, mut m) = device(128);
+    m.set_features(0).unwrap();
+    assert!(
+        m.restore_state(valid.clone(), restore_ctx(&v, false, false))
+            .is_err()
+    );
+
+    let (v, mut m) = device(128);
+    m.set_features(UNPLUGGED_INACCESSIBLE).unwrap();
+    assert!(
+        m.restore_state(valid.clone(), restore_ctx(&v, true, false))
+            .is_err()
+    );
+    assert!(
+        m.restore_state(valid, restore_ctx(&v, false, true))
+            .is_err()
+    );
+}
+
+#[test]
+fn halted_device_reactivation_after_pause_reopens_control_endpoint() {
+    let view = view();
+    let window = HotplugWindow::plan(&[(GuestAddress(0), 0x1_0000)], 128, 1 << 36, 16).unwrap();
+    let memory = HotplugMemory::new(Arc::new(MockVm::new()), view.clone(), window);
+    let mut registry = crate::control::ControlRegistry::default();
+    let mut mem = VirtioMem::new(memory, registry.register_memory().unwrap());
+    let control = registry.finish(Arc::new(crate::lifecycle::Lifecycle::new(
+        EventLoop::new().unwrap().sender(),
+        false,
+    )));
+    let sources = Arc::new(Sources::default());
+    let mut ctx = context(&view, Arc::default());
+    ctx.events = sources.clone();
+    mem.set_features(UNPLUGGED_INACCESSIBLE).unwrap();
+    mem.activate(ctx).unwrap();
+    sources.0.lock().unwrap().as_mut().unwrap().worker_started();
+
+    // Pause marks endpoint paused; reset simulates halted/re-probe without resume().
+    mem.quiesce().unwrap();
+    mem.reset().unwrap();
+    let mut ctx2 = context(&view, Arc::default());
+    ctx2.events = sources.clone();
+    mem.set_features(UNPLUGGED_INACCESSIBLE).unwrap();
+    mem.activate(ctx2).unwrap();
+    sources.0.lock().unwrap().as_mut().unwrap().worker_started();
+
+    // Control request must be admitted (TimedOut waiting for worker, not WouldBlock).
+    assert_eq!(
+        control.memory_status(Duration::ZERO).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+}
+
+#[test]
+fn chipset_hotplug_state_collects_single_and_rejects_multiple() {
+    use crate::{bus::BusDevice, chipset::ChipsetBuilder};
+
+    struct DummyHotplug(HotplugSnapshot);
+    impl BusDevice for DummyHotplug {
+        fn read(&mut self, _: u64, _: &mut [u8]) {}
+        fn write(&mut self, _: u64, _: &[u8]) {}
+        fn hotplug_state(&self) -> crate::Result<Option<HotplugSnapshot>> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    let snap = HotplugSnapshot {
+        base: 1 << 32,
+        slot_bitmaps: vec![0b1],
+    };
+    let events = EventLoop::new().unwrap();
+    let host = Arc::new(MockVm::new());
+
+    let mut single = ChipsetBuilder::new(host.clone(), events.sender());
+    single
+        .add("hp0", |_| Ok(DummyHotplug(snap.clone())))
+        .unwrap();
+    assert_eq!(
+        single.build().unwrap().hotplug_state().unwrap(),
+        Some(snap.clone())
+    );
+
+    let mut double = ChipsetBuilder::new(host, events.sender());
+    double
+        .add("hp0", |_| Ok(DummyHotplug(snap.clone())))
+        .unwrap();
+    double.add("hp1", |_| Ok(DummyHotplug(snap))).unwrap();
+    let err = double.build().unwrap().hotplug_state().unwrap_err();
+    assert!(matches!(err, crate::Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
+}
