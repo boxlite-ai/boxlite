@@ -1607,6 +1607,18 @@ export class BoxService {
       return
     }
 
+    // A stale runner snapshot can say a box that is already up is still
+    // creating: a configured-but-never-booted local record folds into
+    // Creating. Believing it walks STARTED back to CREATING, leaves
+    // desiredState at STARTED, and the pending invariant then blocks destroy
+    // with "state change in progress". The report is stale, not the box —
+    // acknowledge it without writing, so an older runner gains nothing from
+    // retrying. Real runtime exits (STOPPED, ERROR) are unaffected below.
+    if (box.state === BoxState.STARTED && newState === BoxState.CREATING) {
+      this.logger.debug(`Ignoring stale creating report for started box ${boxId}`)
+      return
+    }
+
     //  only allow updating the state of started | stopped boxes
     if (![BoxState.STARTED, BoxState.STOPPED].includes(box.state)) {
       // One exception: a runner reporting STARTED for a box we still show as
