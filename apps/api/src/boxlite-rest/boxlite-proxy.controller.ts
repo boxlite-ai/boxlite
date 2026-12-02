@@ -45,6 +45,7 @@ import { reportedBoxState } from '../box/utils/box-state.util'
 import { Box } from '../box/entities/box.entity'
 import { TunnelService } from '../box/services/tunnel.service'
 import { PrepareTunnelDto } from '../box/dto/tunnel.dto'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 import { requestTiming } from '../common/utils/request-timing.util'
 import { requestContext, UserContext } from '../common/decorators/user-context.decorator'
 import { Context } from '../common/context/context'
@@ -119,6 +120,7 @@ export class BoxliteProxyController {
     private readonly runnerService: RunnerService,
     private readonly autoResume: BoxAutoResumeService,
     private readonly tunnelService: TunnelService,
+    private readonly proxyAgents: RunnerProxyAgents,
   ) {}
 
   @All(':boxId/exec')
@@ -584,6 +586,7 @@ export class BoxliteProxyController {
 
     const proxyOptions: Options = {
       target: targetUrl,
+      agent: this.proxyAgents.forTarget(targetUrl),
       secure: false,
       changeOrigin: true,
       autoRewrite: true,

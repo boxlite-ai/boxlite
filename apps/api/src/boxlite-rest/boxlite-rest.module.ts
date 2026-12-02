@@ -42,6 +42,7 @@ import { RequestReplayModule } from './request-replay.module'
 import { AuditModule } from '../audit/audit.module'
 import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
 import { BoxReadinessInterceptor } from '../box/interceptors/box-readiness.interceptor'
+import { RunnerProxyAgents } from './runner-proxy-agents'
 
 @Module({
   imports: [
@@ -75,6 +76,7 @@ import { BoxReadinessInterceptor } from '../box/interceptors/box-readiness.inter
     BoxliteInvitationController,
   ],
   providers: [
+    RunnerProxyAgents,
     BoxReadinessInterceptor,
     BoxliteWsProxyService,
     CommerceBoxLimitService,
