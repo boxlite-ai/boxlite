@@ -13,7 +13,12 @@ import { OrganizationUserService } from '../organization/services/organization-u
 import { OrganizationService } from '../organization/services/organization.service'
 import { Organization } from '../organization/entities/organization.entity'
 import { UserService } from '../user/user.service'
-import type { User } from '../user/user.entity'
+import { User } from '../user/user.entity'
+import { InjectRedis } from '@nestjs-modules/ioredis'
+import Redis from 'ioredis'
+import { OrganizationAccessCache } from '../organization/services/organization-access-cache.service'
+import { RunnerProxyAgents } from './runner-proxy-agents'
+import { RunnerAttachMuxPool } from './runner-attach-mux-pool'
 import { SystemRole } from '../user/enums/system-role.enum'
 import type { ApiKey } from '../api-key/api-key.entity'
 import { BoxService } from '../box/services/box.service'
@@ -85,6 +90,8 @@ export class BoxliteWsProxyService {
     @Inject(JwtStrategy) private readonly jwtStrategy: JwtStrategy | undefined,
     private readonly attachTickets: AttachTicketService,
     private readonly auditService: AuditService,
+    private readonly proxyAgents: RunnerProxyAgents,
+    private readonly attachMux?: RunnerAttachMuxPool,
   ) {
     this.proxy = createProxyMiddleware({
       ws: true,
@@ -392,6 +399,26 @@ export class BoxliteWsProxyService {
       }
       upgradeReq.__boxliteAttachAudit = session
       upgradeReq.__boxliteAttachHandshake = handshake
+      if (this.attachMux) {
+        const upstreamHandshake = startTimedOperation(
+          'box.exec.ws_handshake',
+          {
+            component: BoxliteWsProxyService.name,
+            method: 'upgrade',
+            box_id: box.id,
+            execution_id: match.execId,
+          },
+          { component: BoxliteWsProxyService.name, method: 'upgrade', reused_socket: 'mux' },
+          root.ctx,
+        )
+        const upgraded = await this.attachMux.upgrade(runner, box.id, match.execId, req, socket, head)
+        upstreamHandshake.finish(upgraded ? 'success' : 'error')
+        if (upgraded) {
+          handshake.complete()
+          upgradeReq.__boxliteWsHandshakeSucceeded = true
+          return
+        }
+      }
       ;(
         this.proxy as unknown as {
           upgrade: (req: IncomingMessage, socket: Socket, head: Buffer) => void
@@ -512,6 +539,18 @@ export class BoxliteWsProxyService {
       const grant = await this.attachTickets.consume(ticket)
       if (!grant || grant.execId !== match.execId) return null
       if (match.tenant && match.tenant !== 'default' && grant.organizationId !== match.tenant) return null
+      if (grant.userRole) {
+        const user = Object.assign(Object.create(User.prototype), {
+          id: grant.userId,
+          role: grant.userRole,
+          email: grant.userEmail ?? '',
+        }) as User
+        const organization = Object.assign(Object.create(Organization.prototype), {
+          id: grant.organizationId,
+          suspended: false,
+        }) as Organization
+        return { organization, user, ticketBoxId: grant.boxId }
+      }
       const user = await this.userService.findOne(grant.userId)
       if (!user) return null
       let apiKey: ApiKey | undefined

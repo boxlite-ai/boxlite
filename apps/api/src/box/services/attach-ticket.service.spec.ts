@@ -43,6 +43,33 @@ describe('AttachTicketService', () => {
     await expect(service.consume('not-a-ticket')).resolves.toBeNull()
   })
 
+  it('verifies a signed grant in memory without Redis I/O', async () => {
+    const redis = fakeRedis()
+    const service = new AttachTicketService(redis as never, { get: () => 'shared-secret' } as never)
+    const signedGrant = { ...grant, userRole: 'user' }
+
+    const ticket = await service.issue(signedGrant)
+
+    expect(ticket.startsWith('v1.')).toBe(true)
+    expect(redis.set).not.toHaveBeenCalled()
+    expect(redis.getdel).not.toHaveBeenCalled()
+    await expect(service.consume(ticket)).resolves.toEqual(signedGrant)
+    await expect(service.consume(ticket)).resolves.toEqual(signedGrant)
+  })
+
+  it('rejects a signed grant with the wrong secret or an expired timestamp', async () => {
+    const redis = fakeRedis()
+    const service = new AttachTicketService(redis as never, { get: () => 'shared-secret' } as never)
+    const ticket = await service.issue(grant)
+    const wrongService = new AttachTicketService(redis as never, { get: () => 'wrong-secret' } as never)
+
+    await expect(wrongService.consume(ticket)).resolves.toBeNull()
+    const now = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 31_000)
+    await expect(service.consume(ticket)).resolves.toBeNull()
+    now.mockRestore()
+    expect(redis.getdel).not.toHaveBeenCalled()
+  })
+
   // A ticket can end up in an access log; Redis must not be another copy.
   it('stores only a hash of the ticket, for 30 seconds', async () => {
     const redis = fakeRedis()

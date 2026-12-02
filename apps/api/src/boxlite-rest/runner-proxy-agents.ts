@@ -10,7 +10,7 @@ import type { Socket } from 'node:net'
 
 export const RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS = 45_000
 const MAX_SOCKETS_PER_ORIGIN = 64
-const MAX_FREE_SOCKETS_PER_ORIGIN = 16
+const MAX_FREE_SOCKETS_PER_ORIGIN = 32
 const MAX_TOTAL_SOCKETS_PER_PROTOCOL = 512
 
 @Injectable()
