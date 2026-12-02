@@ -308,15 +308,16 @@ pkg/api/controllers/boxlite_exec.go
 pkg/api/controllers/boxlite_exec_attach.go
 └─ BoxliteExecAttach(ctx)                     GET /attach   (WebSocket upgrade)
    ├─ ManagedExec.MarkConnected()             409 if slot already taken
-   └─ runAttachLoop(parentCtx, conn, exec)    4 goroutines, fail-fast cancel
+   └─ runAttachLoop(parentCtx, conn, exec, boxId, execId)  4 goroutines, fail-fast cancel
       ├─ conn.SetReadDeadline(now + 45s)      45s = 3 × Ping interval; trips ReadMessage on dead peer
       ├─ conn.SetPongHandler(reset deadline)  each Pong pushes it out — until the loop is cancelled
-      ├─ pumpSubscriberChannel() × {1,2}      stdout 0x01 / stderr 0x02 frames (subscribed to ManagedExec broadcaster)
+      ├─ attachOutput.pump() × {1,2}          stdout 0x01 / stderr 0x02 frames (subscribed to ManagedExec broadcaster)
       ├─ readClientFrames()                   binary → stdin; text JSON → control; drains past cancel
       │  └─ handleControlFrame()              resize | signal (whitelist) | stdin_eof
       ├─ runKeepalive()                       WS Ping every 15s
       ├─ (on exec.Done) writeJSONFrame()      sends {"type":"exit",...} + Close
-      └─ awaitPeerClose(conn, readerDone)     RFC 6455 §5.5.1: hold TCP for the peer's Close, ≤ 5 s
+      ├─ awaitPeerClose(conn, readerDone)     RFC 6455 §5.5.1: hold TCP for the peer's Close, ≤ 5 s
+      └─ logAttachSessionEnd()                one line per session + exec_attach_sessions_total
 
 pkg/boxlite/exec_manager.go
 ├─ ExecManager (struct)                       map[id]*ManagedExec + cleanupLoop
@@ -435,10 +436,53 @@ Notable properties:
   intermediary still relaying the `101`, which an external load balancer
   reports as a failed upgrade rather than as the clean exit it was.
 - **Single-attach.** A second `/attach` to an already-attached exec
-  returns HTTP 409 _before_ the WS upgrade. The client should respect
-  this and surface a "session busy" error rather than retry. The slot is
-  held until the close handshake above finishes, so it can outlive the
-  exit frame by up to that bound.
+  returns HTTP 409 _before_ the WS upgrade. The slot is held until the
+  close handshake above finishes, so it can outlive the exit frame by up
+  to that bound, and a client that gives a connection up on its own has
+  to close it — Close frame, then the socket — before it reconnects, or
+  its first reconnect lands on a slot the old session still holds. The
+  server only notices a silent client when its Pings go unanswered for
+  45 s; a client that reads but never answers is told apart from a dead
+  one by the `pong_timeout` reason below. The SDK does both (it Pings on
+  connect and closes before reconnecting); a client that gets a 409
+  should surface it as "session busy" rather than retry in a tight loop.
+
+#### Attach session logs and metrics
+
+Every attach session leaves exactly one log line when it ends, and every
+refused attach one more. They are what lets two sides of a disconnect be
+matched: the SDK logs its side of the same event (see the Rust SDK's
+`attach_ws_pump`), and the timestamps and reasons line up. Only byte
+counts are logged — never headers, the request URL, stdin or output.
+
+| Line | Level | When |
+| --- | --- | --- |
+| `boxlite exec attach session ended` | DEBUG for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once |
+| `boxlite exec attach refused` | WARN | Every 409 |
+| `boxlite exec attach upgrade failed` | WARN | Upgrade rejected after the slot was claimed |
+
+The session-end line carries `boxId`, `execId`, `reason`, the first
+error's text, the client's Close status code when there was one, how long
+the socket was up, per-stream replayed / sent / dropped bytes, whether the
+exit frame was sent, whether the exec had finished, and how many sessions
+the exec has had. `reason` is one of:
+
+| Reason | Meaning |
+| --- | --- |
+| `exec_done` | The exec finished; the exit frame was sent (or its drain timed out). |
+| `client_close` | The client sent a WebSocket Close frame. |
+| `pong_timeout` | No frame from the client for 45 s (3 × keepalive). On a still-running exec this means the client stopped reading. |
+| `read_error` | Any other read failure: a dropped socket, a reset, a killed client process. These cannot be told apart from a network cut. |
+| `write_failed` | An output frame or a keepalive Ping could not be written. |
+| `upgrade_failed` | The WebSocket upgrade itself failed. |
+| `panic` | A goroutine of the attach loop panicked. The slot is still released. |
+| `server_shutdown` | The server shut the connection down with no error reported and the exec still running. |
+
+Two counters expose the same on `/metrics`: `exec_attach_sessions_total{reason}`
+and `exec_attach_refusals_total{reason}` (`slot_occupied` or `reaping`). A
+healthy runner only adds to `exec_done` and `client_close`; a steady
+`pong_timeout` rate on its own is a client that stopped reading, not a
+network problem.
 
 #### Reaping policy
 
@@ -487,12 +531,20 @@ a feature.
 
 | Method | Path | Controller | Purpose |
 | --- | --- | --- | --- |
-| `PUT` | `/v1/boxes/:boxId/files?path=<dest>` | `BoxliteFileUpload` | Stream tar body → temp file → `CopyInto(box, tmp, dest)` |
-| `GET` | `/v1/boxes/:boxId/files?path=<src>` | `BoxliteFileDownload` | `CopyOut(box, src, tmpDir)` → walk dir, write `application/x-tar` |
+| `PUT` | `/v1/boxes/:boxId/files?path=<dest>&overwrite=false` | `BoxliteFileUpload` | Stream tar through Go/C to guest extraction |
+| `GET` | `/v1/boxes/:boxId/files?path=<src>` | `BoxliteFileDownload` | Stream guest tar as `application/x-tar` |
 
-Tar framing is used in both directions so a single endpoint can move
-files, directories, and symlinks uniformly. Temp files live under
-`os.TempDir()` and are cleaned up before the response returns.
+Uploads default to `overwrite=true`. With `overwrite=false`, existing directories
+can receive new files, but an occupied file, symlink or incompatible directory
+entry fails with HTTP 409 (`already_exists`) without replacing existing contents.
+New entries written before a conflict can remain; uploads do not roll back.
+Malformed boolean values return 400. For example, an archive containing `new.txt`
+then an existing `keep.txt` can leave `new.txt` behind when `keep.txt` conflicts.
+
+Uploads stream to the guest and land according to the archive's first entry,
+with or without a `source_is_dir` hint. The guest ignores that hint. REST SDK
+`copy_into(overwrite=false)` refuses safely when remote support is unknown,
+since older runners ignore the query parameter.
 
 ### 5. Per-box metrics
 
@@ -552,6 +604,140 @@ the counters maintained in `pkg/common/` (operation counts, etc.).
   nothing retries it.
 
 ---
+
+## GCP Filestore volumes
+
+A box mounts a **Filestore volume** — a Volume row whose data directory lives
+on a Filestore NFS instance, created through the volume API with
+`storageBackend: "performance"` and an optional `instance` field. It is mounted
+by the same `managed_volume` selector as bucket-backed volumes. The reference
+carries the instance's **logical name**; the API resolves the address from GCP
+Filestore and dispatches it to the runner with the mount, so recreating an
+instance under the same name reuses the same logical identity without a change
+to historical boxes.
+
+### Instance configuration (API side)
+
+`FILESTORE_INSTANCES` is an environment variable of the **API** deployment —
+a JSON object list declaring which GCP Filestore instances a create may
+auto-assign to or a mount dispatch may resolve to:
+
+```bash
+FILESTORE_INSTANCES='[{"instance":"boxlite-filestore-stage","project_id":"boxlite-dev-project","zone":"us-east4-a"}]'
+```
+
+Validation runs when the API starts: invalid JSON, a duplicate instance, a name
+outside `^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$`, or invalid project/zone values refuse to
+start the API. Until removed, an unset variable temporarily defaults to
+`boxlite-dev-shared` in `boxlite-dev-project`, zone `us-east5-a`; stage deployments
+instead default to `boxlite-filestore-stage`, zone `us-east4-a`. An explicit
+empty value disables Filestore. A volume create naming an instance outside the
+list fails loudly; the runner configures no instances of its own and mounts the
+resolved target the dispatch carries.
+
+`instance` is the logical mount identity, while `server` and `export` identify
+the NFS target. The runner validates all three on every reference before
+per-call mount deduplication, requires one target per instance within a request,
+and rejects Filestore `subpath` instead of silently ignoring it.
+
+### How it mounts
+
+- One NFSv4.1 mount per instance is shared by every box referencing it. The
+  runner creates it on demand and reclaims it when no box record references it.
+  An existing mount is reused only after `findmnt` confirms NFSv4 and the exact
+  `server:export` source; a different target fails with a mount mismatch.
+- A box binds to `/mnt/boxlite-filestore-<instance>/<volume_id>`. The directory
+  is named by volume ID, so boxes sharing a volume share data. It is created
+  with `chmod 0777` — NFS permissions are real, unlike the FUSE backends'
+  faked ones.
+- Per-instance mutexes serialize mount, record, and reclaim decisions. Create
+  rolls back records written before a later volume or final record write fails.
+  After a successful record rollback, it immediately reclaims any resulting
+  unreferenced Filestore mounts, independently of scheduled cleanup and its
+  dry-run mode. A record rollback failure skips reclaim because references
+  cannot be verified. New mounts create the empty record directory before
+  starting the mount command. If Create exits while mounting or directory
+  preparation is still running, completion triggers reference-aware reclaim
+  after the pending marker clears. Rollback reclaim uses a bounded context
+  detached from caller cancellation. Existing mounts with no records retain the
+  missing-records guard. Reclaim rechecks references and pending operations
+  under the instance lock instead of stating a potentially unreachable NFS root
+  for a recency check; start replay retains existing entries until replacements
+  are durable.
+- Prepare failures return `FILESTORE_VOLUME_PREPARE_FAILED` with box, volume,
+  and instance IDs plus the mount error. Logs do not include box environment
+  variables, secrets, authorization headers, or job payloads.
+- Destroy unbinds only: the data directory and its data survive, exactly as a
+  bucket survives a destroy — reachable again through the volume id. A stopped
+  Filestore Box waiting for a restart can be deleted without resolving its
+  configured instance; deletion cancels the waiting start intent and proceeds
+  with runner cleanup without removing the NFS data.
+- Volume removal follows the same async path as bucket volumes — in-use
+  refusal, then PENDING_DELETE until the manager lands the row DELETED (the
+  name is released by the same `name-deleted` rename). The NFS data
+  directory itself is left in place for ops cleanup.
+
+### Runner/API version skew
+
+The runner declares `capabilities: ["filestore"]` in its healthcheck; the API
+persists the declaration on the runner row and refuses (loudly, at dispatch)
+to hand a filestore volume to a v2 runner that has not declared it. A runner
+binary predating capability reporting declares nothing, so during a rolling
+upgrade a filestore volume can only land on an upgraded runner. Upgrade order
+that keeps filestore creates working: runners first, API second — an upgraded
+runner with the old API is idle for filestore (the old API never creates
+filestore volumes), while the reverse order would put filestore creates on
+runners the API does not yet trust. Before replaying start metadata, an upgraded
+runner also checks the Box's persisted mount record. If an old API replica omits
+the Filestore reference, Start fails with `FILESTORE_VOLUME_REFERENCE_MISSING`
+before trying the object-storage fallback or starting the Box. An unreadable
+mount record fails with `FILESTORE_VOLUME_RECORD_UNREADABLE` instead of guessing
+that the Box has no Filestore mounts. This guard uses only the local record, not
+a GCP lookup or a rollout feature flag. Rolling back
+the runner to a binary without Filestore support remains unsupported while
+Filestore Boxes exist. The dispatch check re-reads the runner row instead of
+trusting an API replica's lookup cache. A rejection logs the Box ID,
+runner ID, runner version, declared capabilities and
+`FILESTORE_CAPABILITY_MISSING`; the create response carries the reason, Box ID
+and `BOX_STATE_TRANSITION_FAILED`, which the Dashboard displays with the HTTP
+status. The reason also reports whether the runner row exists, its state,
+protocol and binary versions, observed capabilities, last healthcheck time and
+age, and confirms that no create job was dispatched. A runner-side prepare
+failure adds `FILESTORE_VOLUME_PREPARE_FAILED`,
+Box/Volume/instance IDs and, when available, the mount process exit code. API
+job-insert failures similarly log `job.create.failed` with the job, runner,
+resource and database error code. Final reconciliation failures log
+`box.sync.failed` with the Box ID, error name and database code. Both events
+omit the raw database error, so logs do not include Box environment variables,
+secrets, authorization headers, SQL parameters or job payloads.
+
+### Troubleshooting
+
+Start returns Filestore preparation errors, including target mismatches, before
+starting the box, and the `START_BOX` job reports that failure. Object-storage-
+only boxes retain the existing fallback: mount replay failures are logged and
+Start proceeds, so a box started while object storage is unreachable can show an
+empty guest directory; stop it, restore connectivity, and start it again. NFS
+`hard` mounts block I/O while the network is down.
+
+If a later request resolves the same logical instance to another server or
+export, the runner rejects the target mismatch instead of binding the old share.
+Unmount the stale path or reboot the host before retrying.
+
+### Ops prerequisites
+
+- Filestore instance: zonal, NFSv4.1, 1 TiB minimum, same VPC as the runner,
+  port 2049 open. Capacity exhaustion shows up in the box as ENOSPC.
+- Host: NFS client package (`nfs-utils` on RHEL-family, `nfs-common` on
+  Debian-family) and util-linux for `mountpoint` and `findmnt`. No autofs; the
+  runner mounts explicitly. The cloud boot script
+  ([`runner-boot.ts`](../infra/mdeploy/stack/runner-boot.ts)) installs
+  `nfs-common` on fresh hosts automatically. GCP deployments also declare the
+  package through OS Config, so existing runner hosts converge without SSH or
+  a rerun of the boot script.
+- **Deploy order: runners before the API.** The capability check refuses an
+  old runner before dispatch. An API older than its runners simply dispatches
+  no filestore volumes at all, which is harmless.
 
 ## Background services
 

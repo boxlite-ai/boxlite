@@ -4,7 +4,7 @@ use std::{path::PathBuf, process::Child, sync::Mutex, time::Instant};
 
 use crate::{
     BoxID,
-    runtime::layout::BoxFilesystemLayout,
+    runtime::layout::{BoxFilesystemLayout, FilesystemLayout},
     vmm::{InstanceSpec, VmmKind},
 };
 
@@ -378,6 +378,7 @@ impl VmmController for ShimController {
             memory_mib: config.memory_mib,
             kernel: config.kernel.clone(),
             fs_shares: config.fs_shares.clone(),
+            volume_access: Vec::new(),
             block_devices: config.block_devices.clone(),
             guest_entrypoint,
             transport: config.transport.clone(),
@@ -427,7 +428,9 @@ impl VmmController for ShimController {
             self.box_id.as_str(),
             &self.options,
         )
-        .with_nested_virtualization(config.nested_virtualization);
+        .with_shim_cache_dir(FilesystemLayout::shims_dir_for(&config.home_dir))
+        .with_nested_virtualization(config.nested_virtualization)
+        .with_volume_access(config.volume_access.clone());
         let spawned = match protected {
             Some(start) => {
                 spawner

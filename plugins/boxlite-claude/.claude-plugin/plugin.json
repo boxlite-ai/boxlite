@@ -1,0 +1,30 @@
+{
+  "name": "boxlite",
+  "version": "0.2.0",
+  "description": "Run BoxLite with Cloud OAuth, Cloud API key, or an independent local runtime.",
+  "author": {
+    "name": "BoxLite",
+    "url": "https://boxlite.ai"
+  },
+  "homepage": "https://docs.boxlite.ai",
+  "repository": "https://github.com/boxlite-ai/boxlite",
+  "license": "Apache-2.0",
+  "icon": "./assets/boxlite-icon.png",
+  "privacyPolicyUrl": "https://boxlite.ai/legal/privacy",
+  "keywords": [
+    "boxlite",
+    "cloud",
+    "local",
+    "mcp",
+    "skills"
+  ],
+  "userConfig": {
+    "api_key": {
+      "type": "string",
+      "title": "BoxLite API key",
+      "description": "Optional credential for the Cloud API key connection.",
+      "sensitive": true,
+      "required": false
+    }
+  }
+}

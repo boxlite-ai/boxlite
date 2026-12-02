@@ -36,6 +36,8 @@ use crate::runtime::types::BoxStatus;
 use crate::vmm::controller::VmmHandler;
 use crate::{BoxID, BoxInfo};
 
+#[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+pub(super) mod mounts;
 mod operations;
 pub(crate) mod outbound;
 mod protected;
@@ -50,6 +52,10 @@ use operations::{StopCommit, StopReason};
 /// Shared reference to BoxImpl.
 pub type SharedBoxImpl = Arc<BoxImpl>;
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "box_impl/tests/resize.rs"]
+mod resize_tests;
+
 // ============================================================================
 // LIVE STATE
 // ============================================================================
@@ -61,7 +67,7 @@ pub type SharedBoxImpl = Arc<BoxImpl>;
 pub(crate) struct LiveState {
     // VM process control
     handler: std::sync::Mutex<Box<dyn VmmHandler>>,
-    guest_session: GuestSession,
+    pub(super) guest_session: GuestSession,
 
     /// Host-side network control backend (gvproxy ServicesMux client), owned
     /// beside `guest_session`. `None` when the box was created network-disabled.
@@ -808,19 +814,33 @@ impl BoxImpl {
                 self.config.id
             )));
         }
-        self.with_operation(async {
-            if self.shutdown_token.is_cancelled() || self.state.read().status != BoxStatus::Running
-            {
-                return Err(BoxliteError::InvalidState(format!(
-                    "Box {} is not running",
-                    self.id()
-                )));
-            }
-            self.live
-                .get_or_try_init(|| self.init_live_state(false, None))
-                .await
-        })
-        .await
+        self.with_operation(self.existing_live_state_locked()).await
+    }
+
+    /// Caller holds lifecycle admission; attaching here must never boot a new VM.
+    pub(super) async fn existing_live_state_locked(&self) -> BoxliteResult<&LiveState> {
+        if self.shutdown_token.is_cancelled() || self.state.read().status != BoxStatus::Running {
+            return Err(BoxliteError::InvalidState(format!(
+                "Box {} is not running",
+                self.id()
+            )));
+        }
+        self.live
+            .get_or_try_init(|| self.init_live_state(false, None))
+            .await
+    }
+
+    /// Caller holds lifecycle admission. Reattach to a running VM if needed, never boot one.
+    pub(super) async fn capture_memory_checkpoint(
+        &self,
+        dest_dir: &std::path::Path,
+    ) -> BoxliteResult<()> {
+        let live = self.existing_live_state_locked().await?;
+        let handler = live
+            .handler
+            .lock()
+            .map_err(|e| BoxliteError::Internal(format!("handler lock poisoned: {e}")))?;
+        handler.capture_memory_checkpoint(dest_dir)
     }
 
     pub(crate) async fn metrics(&self) -> BoxliteResult<BoxMetrics> {
@@ -1064,7 +1084,8 @@ impl BoxImpl {
         self.ensure_usable_without_rerunning_main("copy into")?;
 
         // Ensure box is running
-        let live = self.live_state().await?;
+        let session = self.live_state().await?.guest_session.clone();
+        let cid = self.container_id().to_string();
 
         if host_src.is_dir() {
             opts.validate_for_dir()?;
@@ -1076,20 +1097,8 @@ impl BoxImpl {
             ));
         }
 
-        // `TempPath` owns the deletion. Refusing an unreachable destination is
-        // a routine outcome now, and every refusal returns through the `?` on
-        // `upload_tar` — which used to leave the staged tar in the temp dir for
-        // good.
-        let temp_tar = tempfile::Builder::new()
-            .prefix(&format!("cp-in-{}-", self.config.id.as_str()))
-            .suffix(".tar")
-            .tempfile_in(self.runtime.layout.temp_dir())
-            .map_err(|e| BoxliteError::Storage(format!("failed to stage copy archive: {e}")))?
-            .into_temp_path();
-
-        boxlite_shared::tar::pack(
+        let stream = boxlite_shared::tar::pack_stream(
             host_src.to_path_buf(),
-            temp_tar.to_path_buf(),
             boxlite_shared::tar::PackContext {
                 follow_symlinks: opts.follow_symlinks,
                 include_parent: !boxlite_shared::tar::specifies_current_dir(host_src.as_os_str()),
@@ -1097,16 +1106,17 @@ impl BoxImpl {
         )
         .await?;
 
-        let mut files_iface = live.guest_session.files().await?;
-        files_iface
-            .upload_tar(
-                &temp_tar,
-                container_dst,
-                Some(self.container_id()),
-                true,
-                opts.overwrite,
-            )
-            .await?;
+        let mut files_iface = session.files().await?;
+        // Isolate the upload future's Send bounds from VM startup's borrowed
+        // future; otherwise async_trait triggers a higher-ranked lifetime error.
+        futures::FutureExt::boxed(files_iface.upload_stream(
+            stream,
+            container_dst,
+            Some(&cid),
+            true,
+            opts.overwrite,
+        ))
+        .await?;
 
         for listener in &self.event_listeners {
             listener.on_file_copied_in(
@@ -1149,33 +1159,22 @@ impl BoxImpl {
             return Err(BoxliteError::Config("source path cannot be empty".into()));
         }
 
-        // Same as `copy_into`: a refused source and a failed extraction both
-        // return through a `?`, so the deletion belongs to the value, not to
-        // the one path that reaches the end.
-        let temp_tar = tempfile::Builder::new()
-            .prefix(&format!("cp-out-{}-", self.config.id.as_str()))
-            .suffix(".tar")
-            .tempfile_in(self.runtime.layout.temp_dir())
-            .map_err(|e| BoxliteError::Storage(format!("failed to stage copy archive: {e}")))?
-            .into_temp_path();
-
         let mut files_iface = live.guest_session.files().await?;
-        files_iface
-            .download_tar(
+        let stream = files_iface
+            .download_stream(
                 container_src,
                 Some(self.container_id()),
                 opts.follow_symlinks,
-                &temp_tar,
             )
             .await?;
 
-        boxlite_shared::tar::unpack(
-            temp_tar.to_path_buf(),
+        boxlite_shared::tar::unpack_stream(
+            stream,
             host_dst.to_path_buf(),
             boxlite_shared::tar::UnpackContext {
                 overwrite: opts.overwrite,
                 mkdir_parents: true,
-                force_directory: false,
+                force_directory: host_dst.as_os_str().to_string_lossy().ends_with('/'),
             },
         )
         .await?;
@@ -1199,9 +1198,8 @@ impl BoxImpl {
     }
 
     /// Stream tar bytes into the guest at `container_dst`, landed by the
-    /// archive's first entry. This is the streaming counterpart to
-    /// [`Self::copy_into`] — no temp archive file. The bytes are the
-    /// caller's, so `opts.recursive` is not checked against them.
+    /// archive's first entry. The caller supplies the archive, so
+    /// `opts.recursive` is not checked against its entries.
     pub(crate) async fn copy_in_stream<S>(
         self: std::sync::Arc<Self>,
         stream: S,
@@ -1222,19 +1220,22 @@ impl BoxImpl {
                 "destination path cannot be empty".into(),
             ));
         }
-        // Materialise borrowed strings before the first await so the future
-        // never holds `&BoxImpl` across an await point (avoids an HRTB `Send`
-        // bound that trips tokio::spawn).
+        // Own the session and id across stream polling; boxing the upload
+        // isolates its Send bounds from VM startup, as in copy_into.
         let cid = self.container_id().to_string();
-        let live = self.live_state().await?;
-        let mut files_iface = live.guest_session.files().await?;
-        files_iface
-            .upload_stream(stream, &container_dst, Some(&cid), true, opts.overwrite)
-            .await
+        let session = self.live_state().await?.guest_session.clone();
+        let mut files_iface = session.files().await?;
+        futures::FutureExt::boxed(files_iface.upload_stream(
+            stream,
+            &container_dst,
+            Some(&cid),
+            true,
+            opts.overwrite,
+        ))
+        .await
     }
 
-    /// Download `container_src` as a tar byte stream. This is the streaming
-    /// counterpart to [`Self::copy_out`] — no temp archive file.
+    /// Download `container_src` as a tar byte stream for the caller to consume.
     pub(crate) async fn copy_out_stream(
         self: std::sync::Arc<Self>,
         container_src: String,
@@ -1528,17 +1529,17 @@ impl BoxImpl {
         // New and restarted VMs remain guarded until DB persistence succeeds.
         // Running adoption disarms cleanup before reconnecting to the live VM.
         let mut state = state;
-        state.outbound_policy = self
-            .runtime
-            .box_manager
-            .update_box(&self.config.id)?
-            .outbound_policy;
-        let builder = BoxBuilder::new(Arc::clone(&self.runtime), self.config.clone(), state)?
+        let persisted = self.runtime.box_manager.update_box(self.id())?;
+        state.outbound_policy = persisted.outbound_policy;
+        let mut config = self.config.clone();
+        config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
+        let builder = BoxBuilder::new(Arc::clone(&self.runtime), config, state)?
             .with_protected_launch(protected_box, protected);
         let crate::litebox::init::BuiltBox {
             live: live_state,
             guard: mut cleanup_guard,
             resolved_image,
+            mounts,
         } = builder.build().await?;
 
         // The box is up. If we adopted one whose init was already running, that
@@ -1617,8 +1618,21 @@ impl BoxImpl {
                 state.init_health_status();
             }
 
-            // Save to DB (cache for queries and recovery)
-            self.runtime.box_manager.save_box(&self.config.id, &state)?;
+            // Save to DB (cache for queries and recovery). A new native VM
+            // writes the mounts its start confirmed in the same transaction;
+            // every other start only saves the state.
+            if adopting_running || self.config.engine_kind != crate::vmm::VmmKind::Native {
+                self.runtime.box_manager.save_box(&self.config.id, &state)?;
+            } else {
+                self.runtime.box_manager.store().update_mounts(
+                    self.config.id.as_str(),
+                    |recorded| {
+                        recorded.state = state.clone();
+                        recorded.progress = mounts;
+                        Ok(())
+                    },
+                )?;
+            }
 
             // Arm the watcher under the *same* lock that publishes Running+pid.
             // A concurrent handout runs `arm_watcher(None)`, which reads the state
@@ -1863,6 +1877,10 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         self.start().await
     }
 
+    async fn resize(&self, options: crate::ResizeOptions) -> BoxliteResult<crate::BoxResources> {
+        self.resize(options).await
+    }
+
     async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution> {
         self.exec(command).await
     }
@@ -1877,6 +1895,32 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
 
     async fn attach(&self, options: AttachOptions) -> BoxliteResult<Execution> {
         self.attach(options).await
+    }
+
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    async fn mount_add(
+        &self,
+        request: crate::litebox::mounts::MountRequest,
+    ) -> BoxliteResult<crate::litebox::mounts::MountInfo> {
+        BoxImpl::mount_add(self, request).await
+    }
+
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    async fn mount_remove(&self, target: &std::path::Path) -> BoxliteResult<()> {
+        BoxImpl::mount_remove(self, target).await
+    }
+
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    async fn mount_list(&self) -> BoxliteResult<Vec<crate::litebox::mounts::MountInfo>> {
+        BoxImpl::mount_list(self).await
+    }
+
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    async fn mount_get(
+        &self,
+        target: &std::path::Path,
+    ) -> BoxliteResult<Option<crate::litebox::mounts::MountInfo>> {
+        BoxImpl::mount_get(self, target).await
     }
 
     async fn metrics(&self) -> BoxliteResult<BoxMetrics> {
@@ -1903,6 +1947,23 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         opts: CopyOptions,
     ) -> BoxliteResult<()> {
         self.copy_out(container_src, host_dst, opts).await
+    }
+
+    async fn copy_in_stream(
+        self: std::sync::Arc<Self>,
+        stream: boxlite_shared::BoxByteStream,
+        container_dst: String,
+        opts: CopyOptions,
+    ) -> BoxliteResult<()> {
+        BoxImpl::copy_in_stream(self, stream, container_dst, opts).await
+    }
+
+    async fn copy_out_stream(
+        self: std::sync::Arc<Self>,
+        container_src: String,
+        opts: CopyOptions,
+    ) -> BoxliteResult<boxlite_shared::BoxByteStream> {
+        BoxImpl::copy_out_stream(self, container_src, opts).await
     }
 
     async fn clone_box(
@@ -2016,7 +2077,9 @@ mod tests {
     use crate::litebox::config::ContainerRuntimeConfig;
     use crate::net::{NetworkBackendConfig, NetworkBackendFactory};
     use crate::runtime::id::BoxIDMint;
-    use crate::runtime::options::{BoxOptions, BoxliteOptions, PortProtocol, PortSpec, RootfsSpec};
+    use crate::runtime::options::{
+        BoxOptions, BoxliteOptions, ExportOptions, PortProtocol, PortSpec, RootfsSpec,
+    };
     use crate::runtime::rt_impl::RuntimeImpl;
     use crate::runtime::types::{ContainerID, PublishedPort};
     use crate::util::{PidFileWriter, PidRecord, ShimPidRecord, is_process_alive};
@@ -2089,6 +2152,136 @@ mod tests {
         }
     }
 
+    #[test]
+    fn default_vmm_memory_checkpoint_is_unsupported() {
+        let error = InfoTestHandler(0)
+            .capture_memory_checkpoint(std::path::Path::new("unused"))
+            .unwrap_err();
+        assert!(matches!(error, BoxliteError::Unsupported(message)
+            if message == "full memory checkpoint capture is not supported by this VMM backend"));
+    }
+
+    struct CheckpointTestHandler {
+        expected_temp_root: std::path::PathBuf,
+        captured_dir: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+        succeeds: bool,
+    }
+
+    impl CheckpointTestHandler {
+        fn install(
+            fixture: &mut StartFixture,
+            succeeds: bool,
+        ) -> Arc<std::sync::Mutex<Option<std::path::PathBuf>>> {
+            let box_impl = Arc::get_mut(&mut fixture.box_impl).unwrap();
+            let captured_dir = Arc::new(std::sync::Mutex::new(None));
+            *box_impl.live.get_mut().unwrap().handler.get_mut().unwrap() = Box::new(Self {
+                expected_temp_root: box_impl.runtime.layout.temp_dir(),
+                captured_dir: Arc::clone(&captured_dir),
+                succeeds,
+            });
+            captured_dir
+        }
+    }
+
+    impl VmmHandler for CheckpointTestHandler {
+        fn stop(&mut self) -> BoxliteResult<()> {
+            Ok(())
+        }
+
+        fn metrics(&self) -> BoxliteResult<VmmMetrics> {
+            Ok(VmmMetrics::default())
+        }
+
+        fn is_running(&self) -> bool {
+            true
+        }
+
+        fn pid(&self) -> u32 {
+            0
+        }
+
+        fn capture_memory_checkpoint(&self, dest_dir: &std::path::Path) -> BoxliteResult<()> {
+            assert!(dest_dir.is_dir());
+            assert!(dest_dir.starts_with(&self.expected_temp_root));
+            *self.captured_dir.lock().unwrap() = Some(dest_dir.to_path_buf());
+            if self.succeeds {
+                std::fs::write(dest_dir.join("memory"), b"checkpoint").unwrap();
+                Ok(())
+            } else {
+                Err(BoxliteError::Unsupported("checkpoint test handler".into()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn full_checkpoint_export_requires_running_box() {
+        let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+        let mut state = fixture.box_impl.state.read().clone();
+        state.status = BoxStatus::Stopped;
+        fixture
+            .box_impl
+            .runtime
+            .box_manager
+            .save_box(fixture.box_impl.id(), &state)
+            .unwrap();
+        let error = fixture
+            .box_impl
+            .export_box(ExportOptions::full(), fixture._temp_dir.path())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BoxliteError::InvalidState(message)
+            if message == "full checkpoint export requires a running box"));
+    }
+
+    #[tokio::test]
+    async fn full_checkpoint_export_routes_to_vmm_handler() {
+        let mut fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+        CheckpointTestHandler::install(&mut fixture, false);
+        let dest = fixture._temp_dir.path().join("checkpoint.boxlite");
+        let error = fixture
+            .box_impl
+            .export_box(ExportOptions::full(), &dest)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BoxliteError::Unsupported(message)
+            if message == "checkpoint test handler"));
+    }
+
+    #[tokio::test]
+    async fn full_checkpoint_export_rejects_cancelled_shutdown_token() {
+        let mut fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+        let captured_dir = CheckpointTestHandler::install(&mut fixture, false);
+        fixture.box_impl.shutdown_token.cancel();
+        let dest = fixture.box_impl.runtime.layout.temp_dir();
+        let error = fixture
+            .box_impl
+            .export_box(ExportOptions::full(), &dest)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, BoxliteError::Stopped(message)
+                if message == "Handle invalidated after stop(). Use runtime.get() to get a new handle."),
+            "unexpected error: {error:?}"
+        );
+        assert!(captured_dir.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn full_checkpoint_export_fails_closed_when_handler_succeeds() {
+        let mut fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+        let captured_dir = CheckpointTestHandler::install(&mut fixture, true);
+        let dest = fixture._temp_dir.path().join("checkpoint.boxlite");
+        let error = fixture
+            .box_impl
+            .export_box(ExportOptions::full(), &dest)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BoxliteError::Unsupported(message)
+            if message == "full memory checkpoint archive creation is not supported"));
+        let captured_dir = captured_dir.lock().unwrap().take().expect("handler called");
+        assert!(!captured_dir.exists());
+    }
+
     struct StartGate {
         calls: AtomicUsize,
         should_fail: AtomicBool,
@@ -2155,6 +2348,13 @@ mod tests {
             &self,
             _: Request<boxlite_shared::ContainerMountRequest>,
         ) -> Result<Response<boxlite_shared::ContainerMountResponse>, Status> {
+            Err(Status::unimplemented("not used by these tests"))
+        }
+
+        async fn detach(
+            &self,
+            _: Request<boxlite_shared::ContainerDetachRequest>,
+        ) -> Result<Response<boxlite_shared::ContainerDetachResponse>, Status> {
             Err(Status::unimplemented("not used by these tests"))
         }
     }

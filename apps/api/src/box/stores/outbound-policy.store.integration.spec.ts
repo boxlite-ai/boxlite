@@ -400,6 +400,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       { getCode: jest.fn().mockResolvedValue(lock) } as never,
       {} as never,
       {} as never,
+      {} as never,
       bootstrap,
     )
 
