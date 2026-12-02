@@ -112,15 +112,17 @@ export class JobService {
   async notifyRunner(runnerId: string, jobId: string): Promise<void> {
     const attributes = { component: JobService.name, method: 'notifyRunner' }
     const timed = startTimedOperation('box.job_notify', attributes, attributes)
-    try {
-      await this.redis.lpush(runnerJobQueueKey(runnerId), jobId)
-      timed.finish()
-      this.logger.debug(`Notified runner ${runnerId} about job ${jobId} via Redis`)
-    } catch (error) {
-      timed.finish('error', error)
-      this.logger.warn(`Failed to notify runner ${runnerId} via Redis: ${error.message}`)
-      // Job is still in DB, runner will pick it up via fallback polling
-    }
+    return otelContext.with(timed.ctx, async () => {
+      try {
+        await this.redis.lpush(runnerJobQueueKey(runnerId), jobId)
+        timed.finish()
+        this.logger.debug(`Notified runner ${runnerId} about job ${jobId} via Redis`)
+      } catch (error) {
+        timed.finish('error', error)
+        this.logger.warn(`Failed to notify runner ${runnerId} via Redis: ${error.message}`)
+        // Job is still in DB, runner will pick it up via fallback polling
+      }
+    })
   }
 
   async findOne(jobId: string): Promise<Job | null> {

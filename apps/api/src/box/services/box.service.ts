@@ -88,6 +88,7 @@ import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { nanoid } from 'nanoid'
 import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { context as otelContext } from '@opentelemetry/api'
 import { validateMountPaths, validateSubpaths } from '../utils/volume-mount-path-validation.util'
 import { BoxRepository } from '../repositories/box.repository'
 import { Job } from '../entities/job.entity'
@@ -1364,16 +1365,18 @@ export class BoxService {
       })
     }
     try {
-      await Promise.race([
-        observe(),
-        new Promise<never>((_, reject) => {
-          timeout = setTimeout(() => {
-            const error = new Error('Preview activity deadline exceeded')
-            controller.abort(error)
-            reject(error)
-          }, PREVIEW_ACTIVITY_TIMEOUT_MS)
-        }),
-      ])
+      await otelContext.with(timed.ctx, () =>
+        Promise.race([
+          observe(),
+          new Promise<never>((_, reject) => {
+            timeout = setTimeout(() => {
+              const error = new Error('Preview activity deadline exceeded')
+              controller.abort(error)
+              reject(error)
+            }, PREVIEW_ACTIVITY_TIMEOUT_MS)
+          }),
+        ]),
+      )
       timed.finish()
     } catch (error) {
       // Preserve activity-buffer failures; only preview observation/timeouts fail closed.
