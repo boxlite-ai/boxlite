@@ -27,12 +27,17 @@ import { AttachHandshake, respondAndClose } from './attach-handshake'
 import { AuditService } from '../audit/services/audit.service'
 import { AttachAuditSession } from './attach-audit-session'
 import { requestTiming } from '../common/utils/request-timing.util'
+import { propagation } from '@opentelemetry/api'
+import { startTimedOperation, TimedOperation } from '../common/decorators/otel.decorator'
 
 type RunnerUpgradeRequest = IncomingMessage & {
   __boxliteRunner?: Runner
   __boxliteRunnerBoxId?: string
   __boxliteAttachAudit?: AttachAuditSession
   __boxliteAttachHandshake?: AttachHandshake
+  __boxliteExecutionId?: string
+  __boxliteWsRoot?: TimedOperation
+  __boxliteWsHandshake?: TimedOperation
 }
 
 // Matches /api/v1/boxes/<id>/executions/<id>/attach and the
@@ -63,6 +68,7 @@ const ATTACH_REQUIRED_PERMISSIONS = [OrganizationResourcePermission.WRITE_BOXES]
 export class BoxliteWsProxyService {
   private readonly logger = new Logger(BoxliteWsProxyService.name)
   private readonly proxy: RequestHandler
+  private readonly upgrades = new WeakMap<Socket, RunnerUpgradeRequest>()
 
   constructor(
     private readonly apiKeyService: ApiKeyService,
@@ -100,12 +106,43 @@ export class BoxliteWsProxyService {
       },
       on: {
         proxyReqWs: (proxyReq: ClientRequest, req: IncomingMessage) => {
-          const runner = (req as RunnerUpgradeRequest).__boxliteRunner
+          const upgradeReq = req as RunnerUpgradeRequest
+          const runner = upgradeReq.__boxliteRunner
           if (runner?.apiKey) {
             proxyReq.setHeader('Authorization', `Bearer ${runner.apiKey}`)
           }
-          ;(req as RunnerUpgradeRequest).__boxliteAttachAudit?.bind(proxyReq)
-          ;(req as RunnerUpgradeRequest).__boxliteAttachHandshake?.bind(proxyReq)
+          const root = upgradeReq.__boxliteWsRoot
+          if (root) {
+            const handshake = startTimedOperation(
+              'box.exec.ws_handshake',
+              {
+                component: BoxliteWsProxyService.name,
+                method: 'upgrade',
+                box_id: upgradeReq.__boxliteRunnerBoxId ?? '',
+                execution_id: upgradeReq.__boxliteExecutionId ?? '',
+              },
+              { component: BoxliteWsProxyService.name, method: 'upgrade' },
+              root.ctx,
+            )
+            upgradeReq.__boxliteWsHandshake = handshake
+            proxyReq.once('upgrade', (_proxyRes, proxySocket) => this.upgrades.set(proxySocket, upgradeReq))
+            propagation.inject(handshake.ctx, {}, { set: (_carrier, key, value) => proxyReq.setHeader(key, value) })
+          }
+          upgradeReq.__boxliteAttachAudit?.bind(proxyReq)
+          upgradeReq.__boxliteAttachHandshake?.bind(proxyReq)
+        },
+        open: (proxySocket) => {
+          this.upgrades.get(proxySocket)?.__boxliteWsHandshake?.finish()
+        },
+        close: (_proxyRes, proxySocket) => {
+          const upgradeReq = this.upgrades.get(proxySocket)
+          upgradeReq?.__boxliteWsHandshake?.finish('error', new Error('runner socket closed during handshake'))
+          upgradeReq?.__boxliteWsRoot?.finish()
+        },
+        error: (error, req) => {
+          const upgradeReq = req as RunnerUpgradeRequest
+          upgradeReq.__boxliteWsHandshake?.finish('error', error)
+          upgradeReq.__boxliteWsRoot?.finish('error', error)
         },
       },
     })
@@ -135,6 +172,29 @@ export class BoxliteWsProxyService {
       socket.destroy()
       return
     }
+    const upgradeReq = req as RunnerUpgradeRequest
+    const root = startTimedOperation(
+      'box.exec.ws',
+      {
+        component: BoxliteWsProxyService.name,
+        method: 'upgrade',
+        box_id: match.boxId,
+        execution_id: match.execId,
+      },
+      { component: BoxliteWsProxyService.name, method: 'upgrade' },
+    )
+    upgradeReq.__boxliteExecutionId = match.execId
+    upgradeReq.__boxliteWsRoot = root
+    let socketError: unknown
+    socket.once('error', (error) => {
+      socketError = error
+      upgradeReq.__boxliteWsHandshake?.finish('error', error)
+      root.finish('error', error)
+    })
+    socket.once('close', () => {
+      upgradeReq.__boxliteWsHandshake?.finish('error', new Error('client socket closed during handshake'))
+      root.finish(socketError === undefined ? 'success' : 'error', socketError)
+    })
 
     if (req.headers['idempotency-key'] !== undefined) {
       respondAndClose(socket, 400, 'Bad Request')
@@ -143,6 +203,12 @@ export class BoxliteWsProxyService {
     // Node removes the HTTP server's socket `error` listener before emitting `upgrade`,
     // and the proxy installs its own only once the runner request starts.
     const handshake = new AttachHandshake(socket)
+    const authentication = startTimedOperation(
+      'box.exec.ws_auth',
+      { component: BoxliteWsProxyService.name, method: 'upgrade' },
+      { component: BoxliteWsProxyService.name, method: 'upgrade' },
+      root.ctx,
+    )
     // Browsers cannot set `Authorization` on a WebSocket; they send a ticket.
     const auth = req.headers['authorization']
       ? await this.authenticate(req, match.tenant)
@@ -150,22 +216,37 @@ export class BoxliteWsProxyService {
 
     if (socket.destroyed) return
     if (!auth) {
+      authentication.finish('error', new Error('unauthorized'))
+      root.finish('error', new Error('unauthorized'))
       respondAndClose(socket, 401, 'Unauthorized')
       return
     }
+    authentication.finish()
     // The runner authenticates the proxy, not the ticket. Drop it before
     // anything below can log the URL or forward it to the runner.
     req.url = withoutTicket(req.url ?? '')
 
+    const lookup = startTimedOperation(
+      'box.exec.ws_lookup',
+      { component: BoxliteWsProxyService.name, method: 'upgrade', execution_id: match.execId },
+      { component: BoxliteWsProxyService.name, method: 'upgrade' },
+      root.ctx,
+    )
     try {
       const box = await this.boxService.findOneByIdOrName(match.boxId, auth.organization.id)
       if (socket.destroyed) return
       if (!box?.runnerId) {
+        lookup.finish('error', new Error('box or runner not found'))
+        root.finish('error', new Error('box or runner not found'))
         respondAndClose(socket, 404, 'Not Found')
         return
       }
+      root.setAttributes({ box_id: box.id })
+      lookup.setAttributes({ box_id: box.id })
       // A ticket names the box it was issued for, by id; the URL may use a name.
       if (auth.ticketBoxId !== undefined && auth.ticketBoxId !== box.id) {
+        lookup.finish('error', new Error('ticket box mismatch'))
+        root.finish('error', new Error('ticket box mismatch'))
         respondAndClose(socket, 401, 'Unauthorized')
         return
       }
@@ -182,10 +263,12 @@ export class BoxliteWsProxyService {
       const runner = await this.runnerService.findOne(box.runnerId)
       if (socket.destroyed) return
       if (!runner) {
+        lookup.finish('error', new Error('runner not found'))
+        root.finish('error', new Error('runner not found'))
         respondAndClose(socket, 404, 'Not Found')
         return
       }
-      const upgradeReq = req as RunnerUpgradeRequest
+      lookup.finish()
       upgradeReq.__boxliteRunner = runner
       upgradeReq.__boxliteRunnerBoxId = box.id
       let session: AttachAuditSession | undefined
@@ -203,10 +286,14 @@ export class BoxliteWsProxyService {
         )
       } catch {
         this.logger.warn('Failed to create attach audit')
+        root.finish('error', new Error('failed to create attach audit'))
         respondAndClose(socket, 500, 'Internal Server Error')
         return
       }
-      if (!session) return
+      if (!session) {
+        root.finish()
+        return
+      }
       upgradeReq.__boxliteAttachAudit = session
       upgradeReq.__boxliteAttachHandshake = handshake
       ;(
@@ -215,6 +302,8 @@ export class BoxliteWsProxyService {
         }
       ).upgrade(req, socket, head)
     } catch (err) {
+      lookup.finish('error', err)
+      root.finish('error', err)
       this.logger.warn(`upgrade failed for ${req.url}: ${(err as Error).message}`)
       respondAndClose(socket, 404, 'Not Found')
     }
