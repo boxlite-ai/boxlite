@@ -14,7 +14,7 @@ import { load } from 'js-yaml'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const yaml = (path: string): any => load(readFileSync(join(root, '.github', path), 'utf8'))
 
-test('Go tests wait only for their host build and its matching guest architecture', (t) => {
+test('Go tests wait for matching native inputs and the Rust matrix starts after selection', (t) => {
   const jobs = yaml('workflows/test.yml').jobs
   const { platforms } = JSON.parse(readFileSync(join(root, '.github/ci-config.json'), 'utf8'))
   const goJobs = Object.entries<any>(jobs).filter(([, job]) => job.name?.startsWith('Go Tests'))
@@ -52,10 +52,14 @@ test('Go tests wait only for their host build and its matching guest architectur
     for (const required of [id, host, guest]) assert.ok(jobs['test-conclusion'].needs.includes(required), required)
   }
   assert.deepEqual(targets.sort(), platforms.map((p: any) => p.target).sort())
-  for (const [id, job] of Object.entries<any>(jobs).filter(([, j]) => j.name?.startsWith('Rust Tests'))) {
-    assert.deepEqual(job.needs, platform(id) === 'linux-x64-gnu' ? ['changes', 'build-test-runtime'] : 'changes')
-    assert.ok(jobs['test-conclusion'].needs.includes(id))
-  }
+  const rust = jobs.rust
+  assert.equal(rust.needs, 'changes')
+  const config = { outputs: { platforms: JSON.stringify(platforms) } }
+  const configured = evaluate(jobs.changes.outputs.platforms, { steps: { config } }).coerceString()
+  const matrix = evaluate(rust.strategy.matrix.platform, { needs: { changes: { outputs: { platforms: configured } } } }) as data.Array
+  assert.deepEqual(matrix.values().map(p => (p as data.Dictionary).get('target')?.coerceString()).sort(), targets.sort())
+  assert.equal(rust.strategy['fail-fast'], false)
+  assert.ok(jobs['test-conclusion'].needs.includes('rust'))
 })
 
 test('real VM suites share the runtime from their build job', () => {
@@ -65,13 +69,21 @@ test('real VM suites share the runtime from their build job', () => {
   assert.ok(producer.needs.includes('build-test-guest'))
   assert.equal(jobs['build-test-guest'].steps.find((s: any) => s.uses?.startsWith('actions/upload-artifact')).with.name,
     producer.steps.find((s: any) => s.uses?.startsWith('actions/download-artifact')).with.name)
-  for (const job of ['rust', 'go', 'serve-rest-e2e']) {
+  for (const job of ['rust-copy-vm', 'go', 'serve-rest-e2e']) {
+    assert.ok(jobs[job], job)
     const restore = jobs[job].steps.find((s: any) => s.uses === './.github/actions/restore-debug-runtime')
     assert.ok(restore, job + ' still assembles its own x64 runtime')
     assert.ok(jobs[job].needs.includes('build-test-runtime'))
     assert.equal(restore.with.name, job === 'go' ? upload.with.name : upload.with.name.replace('${{ matrix.platform.target }}', 'linux-x64-gnu'))
-    if (job === 'rust') assert.match(restore.if, /matrix\.platform\.target == 'linux-x64-gnu'/)
   }
+  const copy = jobs['rust-copy-vm']
+  const run = copy.steps.findIndex((s: any) => s.run === 'make coverage:copy:vm')
+  const uploadCoverage = copy.steps.findIndex((s: any) => s.uses?.startsWith('codecov/') &&
+    s.with.files === 'target/coverage/lcov.info' && s.with.flags === 'rust-unit' && s.with.fail_ci_if_error)
+  assert.ok(run > copy.steps.findIndex((s: any) => s.uses === './.github/actions/restore-debug-runtime') && uploadCoverage > run)
+  assert.equal(copy.if, jobs.rust.if)
+  assert.ok(!jobs.rust.steps.some((s: any) => s.run?.includes('make coverage:copy:vm') || s.uses === './.github/actions/restore-debug-runtime'))
+  assert.ok(jobs['test-conclusion'].needs.includes('rust-copy-vm'))
   assert.ok(jobs['test-conclusion'].needs.includes('build-test-runtime'))
   assert.ok(jobs['test-conclusion'].needs.includes('build-test-guest'))
   for (const [consumer, name] of [['go', 'test-go-${{ matrix.platform.target }}'], ['serve-rest-e2e', 'test-rest-linux-x64-gnu']]) {

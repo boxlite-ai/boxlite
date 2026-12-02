@@ -90,16 +90,17 @@ test('a failed native producer blocks only tests that need its artifacts', () =>
   const linuxArm = 'linux-arm64-gnu'
   const macArm = 'darwin-arm64'
   const targets = [x64, linuxArm, macArm]
-  for (const [producer, target, blockedGo, blockedRust] of [
-    ['Build Linux guest', x64, [x64], [x64]],
-    ['Build Linux guest', linuxArm, [linuxArm, macArm], []],
-    ['Build native test inputs', x64, [x64], [x64]],
-    ['Build native test inputs', linuxArm, [linuxArm], []],
-    ['Build native test inputs', macArm, [macArm], []],
+  for (const [producer, target, blockedGo] of [
+    ['Build Linux guest', x64, [x64]],
+    ['Build Linux guest', linuxArm, [linuxArm, macArm]],
+    ['Build native test inputs', x64, [x64]],
+    ['Build native test inputs', linuxArm, [linuxArm]],
+    ['Build native test inputs', macArm, [macArm]],
   ] as const) {
     const failed = jobId(producer, target)
     assert.deepEqual(targets.filter(t => waitsFor(jobId('Go Tests', t), failed)), blockedGo, failed)
-    assert.deepEqual(targets.filter(t => waitsFor(jobId('Rust Tests', t), failed)), blockedRust, failed)
+    assert.equal(waitsFor('rust', failed), false, failed)
+    assert.equal(waitsFor('rust-copy-vm', failed), target === x64, failed)
     assert.equal(waitsFor('serve-rest-e2e', failed), target === x64, failed)
     assert.ok(waitsFor('test-conclusion', failed), failed)
   }

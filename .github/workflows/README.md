@@ -289,7 +289,16 @@ Each host build waits for the guest of its architecture, and each Go suite waits
 If the x64 guest fails, both ARM64 hosts can still build and test using the shared ARM64 guest.
 The required Test conclusion includes each producer and test job.
 
-LLVM coverage uses its own instrumented builds. Script regressions run once in the infrastructure job.
+When Rust is selected, the unit matrix and the Linux x64 guest build can start together.
+
+```text
+Path selection ┬─ Rust Tests (Linux x64, Linux ARM64, macOS ARM64) ──────────→ Codecov (rust-unit)
+               └─ Linux x64 guest → Linux x64 runtime → VM file-copy tests → Codecov (rust-unit)
+```
+
+Each Rust job compiles its instrumented tests and uploads its own LCOV report.
+
+Script regressions run once in the infrastructure job.
 
 Each producer owns a target-specific artifact name within the run. A failed consumer downloads the successful producer's artifact, retained for seven days.
 

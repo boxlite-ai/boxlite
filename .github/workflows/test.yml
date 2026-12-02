@@ -108,6 +108,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      platforms: ${{ steps.config.outputs.platforms }}
       linux-x64: ${{ steps.native.outputs.linux-x64-gnu }}
       linux-arm64: ${{ steps.native.outputs.linux-arm64-gnu }}
       darwin-arm64: ${{ steps.native.outputs.darwin-arm64 }}
@@ -566,16 +567,19 @@ jobs:
   # Merge core, shared, REST, CLI, native VMM and Linux guest coverage.
   # Codecov gates changed lines at 90% and reports total coverage separately.
   rust:
-    name: Rust Tests (linux-x64-gnu)
-    needs: [changes, build-test-runtime]
+    name: Rust Tests (${{ matrix.platform.target }})
+    needs: changes
     if: &rust-selected ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.rust == 'true' }}
     runs-on: ${{ matrix.platform.os }}
-    strategy: *linux-x64-platform
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.changes.outputs.platforms) }}
 
     permissions: &coverage-permissions
       contents: read
       id-token: write
-    steps: &rust-test-steps
+    steps:
       - name: Checkout code
         uses: actions/checkout@v5
 
@@ -675,19 +679,6 @@ jobs:
           CI_SCRIPT_TESTS_SEPARATE: '1'
         run: make coverage:bindings:external
 
-      - uses: ./.github/actions/restore-debug-runtime
-        if: matrix.platform.target == 'linux-x64-gnu'
-        with:
-          name: test-runtime-linux-x64-gnu
-
-      - name: Measure file-copy workflows with a real guest
-        if: matrix.platform.target == 'linux-x64-gnu' && needs.changes.outputs.rust == 'true'
-        timeout-minutes: 20
-        run: |
-          make setup:submodules
-          make setup:build
-          make coverage:copy:vm
-
       - name: Run OpenAPI reference-server unit tests
         # Keyed on BoxliteError's Display text (src/shared/src/errors.rs, in this
         # filter), so a new variant must add its row there before the reference
@@ -698,7 +689,8 @@ jobs:
         if: runner.os == 'Linux'
         run: make test:guest-perms
 
-      - name: Upload coverage to Codecov
+      - &upload-rust-coverage
+        name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
         with:
           files: target/coverage/lcov.info
@@ -717,23 +709,37 @@ jobs:
           disable_search: true
           fail_ci_if_error: true
 
-  rust-linux-arm64:
-    name: Rust Tests (linux-arm64-gnu)
-    needs: changes
+  rust-copy-vm:
+    name: Rust VM file-copy coverage (Linux x64)
+    needs: [changes, build-test-runtime]
     if: *rust-selected
     runs-on: ${{ matrix.platform.os }}
-    strategy: *linux-arm64-platform
+    strategy: *linux-x64-platform
+    timeout-minutes: 45
     permissions: *coverage-permissions
-    steps: *rust-test-steps
-
-  rust-darwin-arm64:
-    name: Rust Tests (darwin-arm64)
-    needs: changes
-    if: *rust-selected
-    runs-on: ${{ matrix.platform.os }}
-    strategy: *darwin-arm64-platform
-    permissions: *coverage-permissions
-    steps: *rust-test-steps
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: make setup:submodules
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: ${{ needs.changes.outputs.rust-toolchain }}
+      - uses: ./.github/actions/setup-go
+      - run: make setup:build
+      - run: sudo apt-get install -y -o Acquire::Retries=3 libseccomp-dev
+      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Enable KVM and unprivileged user namespaces
+        run: |
+          sudo chmod a+rw /dev/kvm
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - uses: ./.github/actions/restore-debug-runtime
+        with:
+          name: test-runtime-linux-x64-gnu
+      - name: Measure file-copy workflows with a real guest
+        run: make coverage:copy:vm
+      - *upload-rust-coverage
 
   # The volume REST lifecycle needs a real server process and its runtime
   # artifacts, but not a VM or persistent E2E runner.
@@ -1341,8 +1347,7 @@ jobs:
       - build-test-runtime-linux-arm64
       - build-test-runtime-darwin-arm64
       - rust
-      - rust-linux-arm64
-      - rust-darwin-arm64
+      - rust-copy-vm
       - serve-rest-e2e
       - python
       - node
