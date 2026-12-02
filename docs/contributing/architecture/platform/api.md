@@ -159,10 +159,130 @@ enabling consumers of this contract.
 | --- | --- | --- |
 | `GET` | `/admin/organizations` | Lists registration metadata, counts and impact without usage reads; `include=memberEmails` adds up to 200 emails per organization. |
 | `GET` | `/admin/organizations/{organizationId}` | Flat registration, member, Box and impact detail; `include=usage,activation` selects optional sections. |
+| `GET`, `PUT` | `/admin/organizations/{organizationId}/app-hosting-permissions` | A system administrator reads or replaces `appHostingPermissions`. Supply an array of the read, write and delete App scopes. An empty array closes access. Both operations return the saved scopes in read, write, delete order. |
 
 The [removal-release notes](../../../../apps/api/README.md#retired-cloud-operations) list retired operations and their remaining alternatives.
 
 ## Control-plane API
+
+### Cloud Apps
+
+The [hosted Apps OpenAPI document](../../../../openapi/apps.openapi.yaml) describes the
+organization-scoped HTTP operations, deployment and log event streams, and PostgreSQL
+WebSocket used by `boxlite app`. Each API server serves the contract at
+`/api/apps.openapi.yaml`. Select **Hosted Apps** in the Swagger UI at `/api` to browse it.
+The Rust CLI’s private request builders travel with the
+crate. Run `make generate:app-operations` after changing the contract. CI compares the
+builders with the document and checks each operation against its mounted API route and
+permission. The Dashboard also uses internal projections such as
+`GET /apps/{app}/envs/{env}/db/view`.
+
+Cloud Apps share the platform login, selected organization and API-key system. The dashboard
+entry is `/dashboard/apps`, in Applications after CI and at the same level. Management requests use
+`Authorization: Bearer <platform JWT or API key>` with `read:apps`, `write:apps`, or
+`delete:apps` permissions. Organization API keys can manage multiple Apps and other resources
+according to their explicit grants. Their issuer must remain an organization member. Each request
+requires both the organization's current grant and the caller's permission, including for owners
+and administrators. Removing a grant takes effect on the next request or DB connection.
+Existing Apps, deployments and stored key grants survive. Restoring a grant restores access
+to the same App. Signed-in site visitors follow the site's access policy. An organization
+key presented to the site needs effective `read:apps`.
+
+Every organization can open **Applet** in the Dashboard. The Dashboard reads the
+invitation from `appHostingPermissions`. When the organization lacks `read:apps`,
+the list and detail URLs show the App hosting introduction. **Get early access**
+submits the organization's request. Members with effective `read:apps` open the
+list or the linked App directly.
+The organization member list marks the authenticated administrator's own entry with
+`isSystemAdmin: true`, so the Dashboard applies the same ceiling to an administrator
+who holds an ordinary member role in that organization.
+
+The Dashboard submits `POST /api/organizations/{organizationId}/experimental-feature-requests`
+with its user JWT and a JSON body such as `{"feature":"App Hosting"}`. Any user
+with access to the organization can submit a single-line feature name of 1–80
+characters. The API resolves the organization and contact email from the authenticated
+request. It returns `400` for an invalid body and `422` for a missing account email.
+Each accepted request emits one WARN and returns `204 No Content`. Search logs by
+`event.name=experimental_feature.requested`. The attributes include `organization.id`,
+`user.id`, `user.email`, `feature.name` and the server's UTC `event.timestamp`.
+Backoffice grants App scopes through the existing Admin API.
+
+Ordinary Open app and SQL in read mode require `read:apps`. Writing SQL, connecting to
+the DB with `?write=1`, opening as a test user, reading the resolved runtime environment,
+restoring an App and deleting a preview environment require `write:apps`. Soft deletion
+and permanent deletion of the entire App require `delete:apps`.
+
+| Method | Path | Behavior |
+| --- | --- | --- |
+| `GET`, `POST` | `/v1/{organizationId}/apps` | List or create Apps in the selected organization. Creation returns an App with `url: null` and an initialization prompt. |
+| `GET` | `/v1/{organizationId}/apps/{app}/view` | Dashboard projection, including environments, deployment, services, data and configuration. |
+| `DELETE` | `/v1/{organizationId}/apps/{app}` | Soft-delete the App and start its seven-day retention period. |
+| `GET` | `/v1/{organizationId}/apps/deleted` | List retained Apps and their purge dates. |
+| `POST` | `/v1/{organizationId}/apps/deleted/{name}/restore` | Restore a retained App. |
+| `DELETE` | `/v1/{organizationId}/apps/deleted/{name}` | Permanently purge a soft-deleted App in this organization. Requires `delete:apps` and returns `204` when resource cleanup completes. |
+| `GET` | `/v1/{organizationId}/apps/{app}` | CLI status for an explicitly selected App. |
+| `GET` | `/v1/{organizationId}/apps/{app}/handoff` | Initialization instructions without issuing or exposing credentials. |
+| `GET` | `/v1/me` | Organization identity for CLI login and `whoami`; App selection is local to the CLI. |
+| `POST`, `PUT` | `/v1/{organizationId}/apps/{app}/uploads/...` | Upload a source manifest and missing source objects to platform object storage. |
+| `POST` | `/v1/{organizationId}/apps/{app}/envs/{env}/plan` | Compare desired manifest with current environment. |
+| `POST` | `/v1/{organizationId}/apps/{app}/envs/{env}/deployments` | Queue `deploy`, `apply` or `rollback` in PostgreSQL for the App worker. |
+| `POST` | `/v1/{organizationId}/apps/{app}/envs/{env}/domains` | Bind a platform hostname already held by the organization. |
+| `GET` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes` | List the environment's volume declarations. |
+| `GET`, `PUT`, `DELETE` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes/{name}/files` | List or stream a mounted path with `read:apps`. Upload and delete require `write:apps`. |
+| `GET` / WebSocket | `/v1/{organizationId}/apps/{app}/envs/{env}/db/connect` | Opens a read-only PostgreSQL session by default. Writes require `write=1` and write permission. The proxy authenticates to the hosted database over TLS using SCRAM-SHA-256 or password authentication. |
+| HTTP / WebSocket | `/internal/apps/ingress/{environmentId}/...` | Proxy-authenticated App ingress. Validates the preview or bound hostname, then applies App access and end-user authentication. |
+| HTTP | `/internal/apps/sv/v1/...` | Environment-token-authenticated Supervisor callbacks and release data. |
+| HTTP | `/internal/apps/auth/...` | Organization-aware App OAuth flow; independent of the dashboard's OIDC session. |
+| `GET` | `/internal/apps/artifacts/{version}/{file}` | Agent instructions and Supervisor binaries bundled with the API image. |
+
+An early purge closes the restore window before resource cleanup starts. If cleanup
+fails partway through, retry the same request or let the App worker retry on its
+next maintenance pass. The App name stays reserved until cleanup succeeds.
+
+App and environment creation leave the organization's platform-domain allowance available.
+The first healthy release publishes a stable BoxLite preview URL outside that allowance.
+Before then, the App, environment, and deployment views return `url: null`.
+
+The App gateway uses the preview hostname or a manually bound domain to route requests to the
+environment's private Box tunnel. A manually bound domain serves the same release as the preview URL.
+
+Box creation and volume allocation use the platform services and organization limits. App metadata, deployment state,
+logs and callback status live in the platform PostgreSQL schema `cloud_app`; source content lives
+in the configured GCS/S3 bucket. Neon remains the application database provider, through its official API.
+
+Sleeping an environment stops its running Boxes, including workers. An already sleeping environment
+accepts another sleep request. A failed Box from a previous deployment remains available for cleanup.
+Volume file operations from the CLI and Console start the Box if it is asleep.
+Uploads create files by default. To replace an existing file, send `overwrite=1`.
+The Supervisor checks the upload size before publishing the file on a managed S3 volume.
+
+```mermaid
+sequenceDiagram
+    participant Client as CLI or Console
+    participant API as Cloud Apps API
+    participant Proxy as Private tunnel Proxy
+    participant Preview as Preview API
+    participant SV as Box Supervisor
+    Client->>API: Request a volume file operation
+    API->>API: Check organization and App permissions
+    API->>Proxy: Send tunnel token and control credential
+    Proxy->>Preview: Submit tunnel token for verification
+    Preview-->>Proxy: Grant tunnel access
+    Proxy->>SV: Forward with the control credential
+    SV->>SV: Verify control credential and access mounted path
+```
+
+`boxlite api GET /apps/APP/envs/ENV/volumes` lists the environment’s mounts. To read a directory from
+the running Box, use `boxlite api GET "/apps/APP/envs/ENV/volumes/uploads/files?path=/avatars"`.
+
+API replicas only enqueue publications. A separate worker uses renewable Redis environment locks
+and persisted PostgreSQL state. Interrupted publications become failed when the next worker recovers
+the environment; users can publish again. Schedules and retention cleanup run in the worker.
+
+Deployment configuration and the dev rollout command are documented in
+[Cloud Apps configuration](../../../../apps/infra/docs/configuration.md#cloud-apps). Existing prototype data is not imported.
+
+### Existing platform routes
 
 **Service:** `apps/api` · **Base URL:** `https://api.<domain>` · **Port:** `3000` in
 deployments (`PORT` environment variable; no in-code default)
@@ -186,11 +306,15 @@ serves and the events it emits are catalogued below alongside its routes.
 | `DELETE` | `/api-keys/{name}`          | Deletes the caller's API key by name.                          |
 | `DELETE` | `/api-keys/{userId}/{name}` | Deletes a named API key belonging to a specified user.         |
 
-Key creation takes an explicit `permissions` array. When authenticated with an API key,
-the requested permissions must be a subset of that key's permissions, including for
-owners and system admins; broader grants return 403 before a key is created.
-The user's existing grantability checks still apply. An owner using a user JWT
-can create a key with any supported permission.
+Omitting `permissions` requests all supported non-App scopes and the App scopes enabled for the
+organization. Explicit arrays retain their meaning, including `[]` for a key with no permissions.
+The Go constructor `NewCreateApiKey(name, permissions)` omits the field for a nil slice and sends
+`[]` for an empty slice.
+
+The issuer must be allowed to grant every requested scope, including when requesting the default
+set. An API key may delegate only scopes it holds. Owners and system administrators are also
+subject to the organization's App grants. A request exceeding either limit returns 403 before
+the key is created. Existing keys retain their stored grants.
 
 Both DELETE routes require `write:members` when authenticated with an API key,
 including owner/admin keys and revocation of the calling key itself. A
@@ -292,7 +416,7 @@ for metadata precedence and membership-cache timing.
 | `POST` | `/preview/{boxId}/tunnels/{port}/access`                            | Proxy-only active tunnel policy, token verification and browser-user revalidation; returns no token verifier. |
 | `GET`  | `/preview/{boxId}/tunnels/{port}/session`                            | Checks a user JWT and returns the tunnel grant and user ID for browser login. |
 | `POST` | `/preview/tunnel-handoff`                                          | Proxy-only issue or single-use consumption of a 30-second browser login handoff. |
-| `GET`  | `/preview/domains/{hostname}`                                       | Resolves a platform or eligible custom hostname to `{boxId, port}` for the proxy; `404` unless it may be forwarded now. |
+| `GET`  | `/preview/domains/{hostname}`                                       | Resolves a platform or eligible custom hostname to `{boxId, port}` or `{type:"app", environmentId}` for the proxy; `404` when its target cannot route. |
 | `POST` | `/preview/{boxId}/ensure-ready`                                     | Wakes a stopped box for the proxy, by auto-resume rules. |
 | `GET`  | `/preview/{boxId}/access`                                           | Checks whether the caller may preview a box.          |
 
@@ -417,7 +541,7 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 </details>
 
 <details>
-<summary><b>Health and API documentation</b> · 5 routes</summary>
+<summary><b>Health and API documentation</b> · 6 routes</summary>
 
 | Method | Path                | What it does                                                  |
 | ------ | ------------------- | ------------------------------------------------------------- |
@@ -426,6 +550,7 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 | `GET`  | `/api`              | Serves the interactive Swagger UI.                            |
 | `GET`  | `/api-json`         | Returns the generated product OpenAPI document as JSON.       |
 | `GET`  | `/api-yaml`         | Returns the generated product OpenAPI document as YAML.       |
+| `GET`  | `/api/apps.openapi.yaml` | Downloads the hosted Apps OpenAPI contract as YAML. |
 
 </details>
 
@@ -843,7 +968,7 @@ for storage and lifecycle details.
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/network/tunnel?port={port}` | Prepares a tunnel with optional `isPublic` (default true); returns `uri`, `isPublic`, `token`. Private tokens are complete once, then masked. |
 | `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/network/tunnel?port={port}` | Revokes either access mode; `204`, idempotent. |
 | `GET`    | `/v1[/{prefix}]/domains`                                  | Lists all full hostnames, URLs, typed targets and the platform-only allowance; no short `name` field. |
-| `PUT`    | `/v1[/{prefix}]/domains/{domain}/target`                  | Routes an owned full hostname to a box port using `{"type":"box","box":"<id-or-name>","port":3000}`; replaces any existing binding without declaring the port public. |
+| `PUT`    | `/v1[/{prefix}]/domains/{domain}/target`                  | Routes an owned full hostname to a Box port or App environment (`{"type":"app","app":"<id-or-name>","environment":"main"}`); does not declare Box ports public. |
 | `DELETE` | `/v1[/{prefix}]/domains/{domain}/target`                  | Requires the full held hostname; stops routing it and keeps ownership; `204`, idempotent. |
 | `PUT`    | `/v1[/{prefix}]/boxes/{boxId}/network/inbound`            | Enables or disables a box's inbound access.             |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/ssh`                        | Replaces guest SSH configuration once; counts as activity and may auto-resume a box. |

@@ -1029,3 +1029,8 @@ test\:integration\:vmm\:m2\:list test\:integration\:vmm\:m3\:list:
 
 test\:integration\:vmm\:m2\:run test\:integration\:vmm\:m3\:run:
 	@cargo nextest run $(MATRIX_TEST_ARGS) --no-fail-fast --retries 0 --success-output final
+
+PHONY_TARGETS += test\:apps\:cloud-app-supervisor
+
+test\:apps\:cloud-app-supervisor:
+	@$(MAKE) -C apps/cloud-app-supervisor test

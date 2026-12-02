@@ -126,6 +126,7 @@ const APPLICATION_NAV_ITEMS: NavItem[] = [
     icon: 'ci',
     path: RoutePath.CI,
   },
+  { label: 'Applet', icon: 'app', path: RoutePath.APPS },
 ]
 const NAV_SECTIONS = [
   { label: 'Infrastructure', items: PRIMARY_NAV_ITEMS },
