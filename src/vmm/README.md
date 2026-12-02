@@ -1407,7 +1407,8 @@ format `26`, version `3`: the FUSE session and both queue states and cursors.
 
 VM pause parks vCPUs, pauses workers, then quiesces fs to freeze exports;
 export saves device state. Resume unfreezes fs, resumes worker dispatch, then
-reopens guest entry. Dynamic `register_fd` exports refuse snapshots.
+reopens guest entry. A save refuses only an export that is `Detaching`; an
+export added through `register_fd` is saved and restored as `Mounted`.
 
 [Freeze, save and restore](../../docs/contributing/architecture/vmm/virtio-fs.md#freeze-save-and-restore)
 describes the saved state, the refusals and the restore checks.
