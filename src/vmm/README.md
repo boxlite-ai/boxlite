@@ -808,8 +808,8 @@ The state file starts with a 32-byte little-endian header with the magic
 `BXLVMST1` (`version = 1` without hotplug, `version = 2` with `virtio-mem`
 hotplug), followed by Postcard machine state with vCPU records in ID order,
 named device snapshots (`<= 32` devices, unique non-empty names, `<= 64 KiB`
-payload each), and (in v2) the `HotplugSnapshot` window base and per-128 MiB-slot
-plugged-block bitmaps. The memory file contains the header's declared boot RAM
+payload each), and (in v2) the `HotplugSnapshot` window base, `requested`
+target, and per-128 MiB-slot plugged-block bitmaps. The memory file contains the header's declared boot RAM
 byte count in guest physical address order (skipping the `[3 GiB, 4 GiB)` PCI
 hole), followed in v2 by the plugged 2 MiB hotplug blocks in ascending
 `(slot, block)` order (leaving unplugged blocks in partially filled slots as

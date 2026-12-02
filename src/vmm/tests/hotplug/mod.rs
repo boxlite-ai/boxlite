@@ -317,6 +317,7 @@ fn unplug_after_a_poisoned_view_lock_still_removes_the_slot_everywhere() {
 fn snapshot_validation_rejects_boundary_and_alignment_errors() {
     let valid = HotplugSnapshot {
         base: HOTPLUG_START,
+        requested: SLOT_SIZE,
         slot_bitmaps: vec![0b101],
     };
     valid.validate_static().unwrap();
@@ -325,27 +326,43 @@ fn snapshot_validation_rejects_boundary_and_alignment_errors() {
     let invalid_static = [
         HotplugSnapshot {
             base: HOTPLUG_START,
+            requested: 0,
             slot_bitmaps: vec![],
         },
         HotplugSnapshot {
             base: HOTPLUG_START,
+            requested: 0,
             slot_bitmaps: vec![0; MAX_HOTPLUG_SLOTS + 1],
         },
         HotplugSnapshot {
             base: HOTPLUG_START - SLOT_SIZE,
+            requested: 0,
             slot_bitmaps: vec![0],
         },
         HotplugSnapshot {
             base: HOTPLUG_START + BLOCK_SIZE,
+            requested: 0,
             slot_bitmaps: vec![0],
         },
         HotplugSnapshot {
             base: GUEST_PLUGGABLE_END - SLOT_SIZE,
+            requested: 0,
             slot_bitmaps: vec![0, 0],
         },
         HotplugSnapshot {
             base: !(SLOT_SIZE - 1),
+            requested: 0,
             slot_bitmaps: vec![0, 0],
+        },
+        HotplugSnapshot {
+            base: HOTPLUG_START,
+            requested: BLOCK_SIZE,
+            slot_bitmaps: vec![0],
+        },
+        HotplugSnapshot {
+            base: HOTPLUG_START,
+            requested: 2 * SLOT_SIZE,
+            slot_bitmaps: vec![0],
         },
     ];
     for snap in invalid_static {
@@ -354,6 +371,21 @@ fn snapshot_validation_rejects_boundary_and_alignment_errors() {
             io::ErrorKind::InvalidData
         );
     }
+
+    // Bounded deserialization rejects > MAX_HOTPLUG_SLOTS before allocating.
+    #[derive(serde::Serialize)]
+    struct RawHotplugSnapshot {
+        base: u64,
+        requested: u64,
+        slot_bitmaps: Vec<u64>,
+    }
+    let oversized_bytes = postcard::to_allocvec(&RawHotplugSnapshot {
+        base: HOTPLUG_START,
+        requested: 0,
+        slot_bitmaps: vec![0; MAX_HOTPLUG_SLOTS + 1],
+    })
+    .unwrap();
+    assert!(postcard::from_bytes::<HotplugSnapshot>(&oversized_bytes).is_err());
 
     let boot_low = [(GuestAddress(0), 0x1_0000)];
     HotplugWindow::validate_restored(&valid, &boot_low, 1 << 36, 4).unwrap();
@@ -369,6 +401,7 @@ fn snapshot_validation_rejects_boundary_and_alignment_errors() {
     assert!(HotplugWindow::validate_restored(&valid, &boot_64g, 1 << 40, 4).is_err());
     let aligned_64g = HotplugSnapshot {
         base: 1 << 37,
+        requested: 0,
         slot_bitmaps: vec![0; 1024],
     };
     assert!(HotplugWindow::validate_restored(&aligned_64g, &boot_64g, 1 << 40, 2048).is_ok());
@@ -378,6 +411,7 @@ fn snapshot_validation_rejects_boundary_and_alignment_errors() {
 fn restore_slots_streams_sparse_blocks_and_rolls_back_on_failure() {
     let snap = HotplugSnapshot {
         base: HOTPLUG_START,
+        requested: 3 * SLOT_SIZE,
         slot_bitmaps: vec![0b101, 0, 0b10],
     };
     let mut bytes = Vec::with_capacity(3 * BLOCK_SIZE as usize);
@@ -392,9 +426,10 @@ fn restore_slots_streams_sparse_blocks_and_rolls_back_on_failure() {
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
     let restored = RestoredHotplug::read_image(snap.clone(), &mut bytes.as_slice()).unwrap();
+    assert_eq!(restored.requested(), 3 * SLOT_SIZE);
     let (vm, view, mut memory) = window(MockVm::new(), 384);
     memory.restore_slots(restored).unwrap();
-    assert_eq!(memory.snapshot(), snap);
+    assert_eq!(memory.snapshot(3 * SLOT_SIZE), snap);
     assert_eq!(memory.plugged_bytes(), 3 * BLOCK_SIZE);
     assert_eq!(memory.mapped_bytes(), 2 * SLOT_SIZE);
     assert_eq!(
@@ -431,12 +466,13 @@ fn restore_slots_streams_sparse_blocks_and_rolls_back_on_failure() {
     // 0 plugged blocks allocates no slots and maps nothing.
     let zero_snap = HotplugSnapshot {
         base: HOTPLUG_START,
+        requested: 0,
         slot_bitmaps: vec![0, 0],
     };
     let restored_zero = RestoredHotplug::read_image(zero_snap.clone(), &mut io::empty()).unwrap();
     let (vm_zero, _, mut mem_zero) = window(MockVm::new(), 256);
     mem_zero.restore_slots(restored_zero).unwrap();
-    assert_eq!(mem_zero.snapshot(), zero_snap);
+    assert_eq!(mem_zero.snapshot(0), zero_snap);
     assert_eq!((mem_zero.plugged_bytes(), mem_zero.mapped_bytes()), (0, 0));
     assert!(slot_calls(&vm_zero).is_empty());
 
@@ -460,10 +496,11 @@ fn restore_slots_streams_sparse_blocks_and_rolls_back_on_failure() {
     // Failure on the third slot map_memory rolls back slots 1 then 0 in reverse order.
     let three_slot_snap = HotplugSnapshot {
         base: HOTPLUG_START,
+        requested: 0,
         slot_bitmaps: vec![0b1, 0b1, 0b1],
     };
     let restored_three =
-        RestoredHotplug::read_image(three_slot_snap, &mut bytes.as_slice()).unwrap();
+        RestoredHotplug::read_image(three_slot_snap.clone(), &mut bytes.as_slice()).unwrap();
     let (vm_fail, view_fail, mut mem_fail) = window(MockVm::failing_at(&[2]), 384);
     assert!(mem_fail.restore_slots(restored_three).is_err());
     assert_eq!(
@@ -481,5 +518,35 @@ fn restore_slots_streams_sparse_blocks_and_rolls_back_on_failure() {
         !view_fail
             .memory()
             .address_in_range(GuestAddress(HOTPLUG_START))
+    );
+
+    // Failure in publish_added (e.g., overlapping view region) rolls back all mapped slots.
+    let restored_pub_fail =
+        RestoredHotplug::read_image(three_slot_snap, &mut bytes.as_slice()).unwrap();
+    let vm_pub = Arc::new(MockVm::new());
+    let overlap_view = GuestMemoryView::new(
+        GuestMemoryMmap::from_ranges(&[
+            (GuestAddress(0), 0x1_0000),
+            (GuestAddress(SECOND_SLOT), SLOT),
+        ])
+        .unwrap(),
+    );
+    let win_pub = HotplugWindow::plan(&[(GuestAddress(0), 0x1_0000)], 384, 1 << 36, 16).unwrap();
+    let mut mem_pub_fail = HotplugMemory::new(Arc::clone(&vm_pub), overlap_view, win_pub);
+    assert!(mem_pub_fail.restore_slots(restored_pub_fail).is_err());
+    assert_eq!(
+        slot_calls(&vm_pub),
+        [
+            (true, HOTPLUG_START, SLOT),
+            (true, SECOND_SLOT, SLOT),
+            (true, HOTPLUG_START + 2 * SLOT_SIZE, SLOT),
+            (false, HOTPLUG_START + 2 * SLOT_SIZE, SLOT),
+            (false, SECOND_SLOT, SLOT),
+            (false, HOTPLUG_START, SLOT),
+        ]
+    );
+    assert_eq!(
+        (mem_pub_fail.plugged_bytes(), mem_pub_fail.mapped_bytes()),
+        (0, 0)
     );
 }

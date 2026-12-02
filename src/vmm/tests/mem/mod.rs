@@ -316,12 +316,16 @@ fn snapshot_round_trip_preserves_requested_and_shrink_state() {
         .unwrap();
     mem.set_target(128).unwrap();
     let hp = mem.hotplug_state().unwrap();
+    assert_eq!(hp.requested, 128 * MIB);
     assert_eq!(hp.slot_bitmaps, [u64::MAX, 1]);
     let saved = mem.save_state().unwrap();
     assert_eq!(saved.format, SNAPSHOT_FORMAT);
     assert_eq!(saved.version, SNAPSHOT_VERSION);
 
     let (view2, mut mem2) = device(256);
+    let block_bytes = vec![0u8; 65 * BLOCK_SIZE as usize];
+    let restored_hp = RestoredHotplug::read_image(hp, &mut &block_bytes[..]).unwrap();
+    mem2.install_restored_memory(restored_hp).unwrap();
     mem2.set_features(UNPLUGGED_INACCESSIBLE).unwrap();
     mem2.quiesce().unwrap();
     mem2.restore_state(saved, restore_ctx(&view2, false, false))
@@ -353,19 +357,8 @@ fn restore_state_rejects_corrupt_snapshots_without_mutating_requested() {
     oversized.payload.resize(MAX_SNAPSHOT_PAYLOAD_LEN + 1, 0);
     let mut trailing = valid.clone();
     trailing.payload.push(0);
-    let bad_req = DeviceSnapshot {
-        format: SNAPSHOT_FORMAT,
-        version: SNAPSHOT_VERSION,
-        payload: postcard::to_allocvec(&MemSnapshot {
-            negotiated_features: UNPLUGGED_INACCESSIBLE,
-            requested: 256 * MIB,
-            queue: postcard::from_bytes::<MemSnapshot>(&valid.payload)
-                .unwrap()
-                .queue,
-        })
-        .unwrap(),
-    };
-    let mut bad_avail = postcard::from_bytes::<MemSnapshot>(&valid.payload).unwrap();
+    let base_snap = postcard::from_bytes::<MemSnapshot>(&valid.payload).unwrap();
+    let mut bad_avail = base_snap;
     bad_avail.queue.next_avail = 1;
     let bad_queue = DeviceSnapshot {
         format: SNAPSHOT_FORMAT,
@@ -373,23 +366,11 @@ fn restore_state_rejects_corrupt_snapshots_without_mutating_requested() {
         payload: postcard::to_allocvec(&bad_avail).unwrap(),
     };
 
-    let base_snap = postcard::from_bytes::<MemSnapshot>(&valid.payload).unwrap();
-    let bad_req_unaligned = DeviceSnapshot {
-        format: SNAPSHOT_FORMAT,
-        version: SNAPSHOT_VERSION,
-        payload: postcard::to_allocvec(&MemSnapshot {
-            negotiated_features: UNPLUGGED_INACCESSIBLE,
-            requested: BLOCK_SIZE,
-            queue: base_snap.queue,
-        })
-        .unwrap(),
-    };
     let bad_features = DeviceSnapshot {
         format: SNAPSHOT_FORMAT,
         version: SNAPSHOT_VERSION,
         payload: postcard::to_allocvec(&MemSnapshot {
             negotiated_features: 0,
-            requested: 0,
             queue: base_snap.queue,
         })
         .unwrap(),
@@ -412,8 +393,6 @@ fn restore_state_rejects_corrupt_snapshots_without_mutating_requested() {
         bad_ver,
         oversized,
         trailing,
-        bad_req,
-        bad_req_unaligned,
         bad_features,
         bad_postcard,
         bad_queue,
@@ -425,6 +404,23 @@ fn restore_state_rejects_corrupt_snapshots_without_mutating_requested() {
         assert_eq!(m.status().requested_mib, 0);
         assert!(m.active.is_none());
     }
+
+    // install_restored_memory rejects capacity mismatch without mutating requested.
+    let (_, mut m) = device(128);
+    let oversized_hp = RestoredHotplug::read_image(
+        HotplugSnapshot {
+            base: HOTPLUG_START,
+            requested: 256 * MIB,
+            slot_bitmaps: vec![0, 0],
+        },
+        &mut std::io::empty(),
+    )
+    .unwrap();
+    assert_eq!(
+        m.install_restored_memory(oversized_hp).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(m.status().requested_mib, 0);
 
     // Missing UNPLUGGED_INACCESSIBLE on the target device itself.
     let (v, mut m) = device(128);
@@ -495,6 +491,7 @@ fn chipset_hotplug_state_collects_single_and_rejects_multiple() {
 
     let snap = HotplugSnapshot {
         base: 1 << 32,
+        requested: 0,
         slot_bitmaps: vec![0b1],
     };
     let events = EventLoop::new().unwrap();
@@ -516,4 +513,134 @@ fn chipset_hotplug_state_collects_single_and_rejects_multiple() {
     double.add("hp1", |_| Ok(DummyHotplug(snap))).unwrap();
     let err = double.build().unwrap().hotplug_state().unwrap_err();
     assert!(matches!(err, crate::Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
+}
+
+#[test]
+fn reset_before_snapshot_preserves_requested_size_on_cold_restore() {
+    use crate::{
+        bus::BusDevice,
+        irq::IrqLine,
+        lifecycle::Lifecycle,
+        virtio::{
+            interrupt::MmioInterrupt,
+            mmio::{MmioResources, MmioTransport},
+            worker::VirtioWorkers,
+        },
+    };
+
+    const ACKNOWLEDGE: u32 = 1;
+    const DRIVER: u32 = 2;
+    const DRIVER_OK: u32 = 4;
+    const FEATURES_OK: u32 = 8;
+    const VIRTIO_F_VERSION_1_HIGH: u32 = 1;
+
+    let build_transport = |view: &GuestMemoryView| {
+        let events = EventLoop::new().unwrap();
+        let workers = VirtioWorkers::new(events.sender()).unwrap();
+        let vm = Arc::new(MockVm::new());
+        let irq = Arc::new(MmioInterrupt::new(IrqLine::new(vm.clone(), 5)));
+        let window = HotplugWindow::plan(&[(GuestAddress(0), 0x1_0000)], 256, 1 << 36, 16).unwrap();
+        let memory = HotplugMemory::new(vm, view.clone(), window);
+        let mut registry = crate::control::ControlRegistry::default();
+        let mem = Arc::new(Mutex::new(VirtioMem::new(
+            memory,
+            registry.register_memory().unwrap(),
+        )));
+        let control = registry.finish(Arc::new(Lifecycle::new(events.sender(), false)));
+        let worker = workers.add(
+            Arc::clone(&mem) as Arc<Mutex<dyn VirtioDevice>>,
+            Arc::clone(&irq) as Arc<dyn VirtioInterrupt>,
+        );
+        let transport = MmioTransport::new(
+            Arc::clone(&mem) as Arc<Mutex<dyn VirtioDevice>>,
+            irq,
+            MmioResources {
+                memory: view.clone(),
+                sender: events.sender(),
+                worker,
+            },
+        )
+        .unwrap();
+        (events, workers, mem, control, transport)
+    };
+
+    let activate_transport = |transport: &mut MmioTransport| {
+        let set_status = |t: &mut MmioTransport, bits: u32| {
+            t.write(0x070, &bits.to_le_bytes());
+        };
+        set_status(transport, ACKNOWLEDGE);
+        set_status(transport, ACKNOWLEDGE | DRIVER);
+        // Word 0: UNPLUGGED_INACCESSIBLE (bit 1); Word 1: VIRTIO_F_VERSION_1.
+        transport.write(0x024, &0u32.to_le_bytes());
+        transport.write(0x020, &(UNPLUGGED_INACCESSIBLE as u32).to_le_bytes());
+        transport.write(0x024, &1u32.to_le_bytes());
+        transport.write(0x020, &VIRTIO_F_VERSION_1_HIGH.to_le_bytes());
+        set_status(transport, ACKNOWLEDGE | DRIVER | FEATURES_OK);
+        transport.write(0x030, &0u32.to_le_bytes());
+        transport.write(0x038, &8u32.to_le_bytes());
+        transport.write(0x080, &(DESC as u32).to_le_bytes());
+        transport.write(0x084, &((DESC >> 32) as u32).to_le_bytes());
+        transport.write(0x090, &(AVAIL as u32).to_le_bytes());
+        transport.write(0x094, &((AVAIL >> 32) as u32).to_le_bytes());
+        transport.write(0x0a0, &(USED as u32).to_le_bytes());
+        transport.write(0x0a4, &((USED >> 32) as u32).to_le_bytes());
+        transport.write(0x044, &1u32.to_le_bytes());
+        set_status(transport, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+    };
+
+    let read_config_u64 = |transport: &mut MmioTransport, offset: u64| {
+        let mut lo = [0u8; 4];
+        let mut hi = [0u8; 4];
+        transport.read(0x100 + offset, &mut lo);
+        transport.read(0x100 + offset + 4, &mut hi);
+        u64::from(u32::from_le_bytes(lo)) | (u64::from(u32::from_le_bytes(hi)) << 32)
+    };
+
+    let view1 = view();
+    let (_events1, workers1, mem1, control1, mut transport1) = build_transport(&view1);
+    activate_transport(&mut transport1);
+    control1
+        .set_memory_target_mib(128, Duration::from_secs(1))
+        .unwrap();
+    {
+        let mut guard = mem1.lock().unwrap();
+        let blocks = guard.memory.blocks(block(0), 1).unwrap();
+        guard.memory.plug(blocks).unwrap();
+    }
+
+    // Guest resets the device (Status = 0) before snapshot export.
+    transport1.write(0x070, &0u32.to_le_bytes());
+    workers1.pause().unwrap();
+    let saved_transport = transport1.save_state().unwrap();
+    let saved_hotplug = BusDevice::hotplug_state(&transport1).unwrap().unwrap();
+    assert!(!saved_transport.active);
+    assert_eq!(read_config_u64(&mut transport1, 40), BLOCK_SIZE);
+    assert_eq!(read_config_u64(&mut transport1, 48), 128 * MIB);
+
+    // Cold restore into a fresh device/transport.
+    let view2 = view();
+    let (_events2, workers2, mem2, control2, mut transport2) = build_transport(&view2);
+    let block_bytes = vec![0u8; BLOCK_SIZE as usize];
+    let restored_hp = RestoredHotplug::read_image(saved_hotplug, &mut &block_bytes[..]).unwrap();
+    mem2.lock()
+        .unwrap()
+        .install_restored_memory(restored_hp)
+        .unwrap();
+    workers2.pause().unwrap();
+    transport2.restore_state(saved_transport).unwrap();
+    workers2.resume().unwrap();
+
+    // Config space offsets 40 (plugged_size) and 48 (requested_size) must match source.
+    assert_eq!(read_config_u64(&mut transport2, 40), BLOCK_SIZE);
+    assert_eq!(read_config_u64(&mut transport2, 48), 128 * MIB);
+
+    // Re-activating the restored device preserves the target in memory_status().
+    activate_transport(&mut transport2);
+    assert_eq!(
+        control2
+            .memory_status(Duration::from_secs(1))
+            .unwrap()
+            .requested_mib,
+        128
+    );
 }

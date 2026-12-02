@@ -467,6 +467,7 @@ fn hotplug_cross_validation_and_v2_header_rules_fail_before_prepare() {
 
     let valid_hp = HotplugSnapshot {
         base: 1 << 32,
+        requested: 0,
         slot_bitmaps: vec![0b1],
     };
     let dummy_mem_dev = NamedDeviceSnapshot {
@@ -513,5 +514,14 @@ fn hotplug_cross_validation_and_v2_header_rules_fail_before_prepare() {
         Ok(|| Ok(MockVm::new()))
     })
     .unwrap_err();
+    assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
+
+    // MachineState::decode accepts v2 and rejects unknown snapshot versions explicitly.
+    let mut m_valid_v2 = machine(1);
+    m_valid_v2.devices.push(dummy_mem_dev);
+    m_valid_v2.hotplug = Some(valid_hp);
+    let encoded_v2 = m_valid_v2.encode().unwrap();
+    assert!(MachineState::decode(&encoded_v2, 1, 2).is_ok());
+    let err = MachineState::decode(&encoded_v2, 1, 3).unwrap_err();
     assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
 }

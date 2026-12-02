@@ -22,8 +22,8 @@ use crate::{
 };
 
 pub(super) const MAGIC: &[u8; 8] = b"BXLVMST1";
-pub(super) const VERSION_V1: u32 = 1;
-pub(super) const VERSION_V2: u32 = 2;
+pub(crate) const VERSION_V1: u32 = 1;
+pub(crate) const VERSION_V2: u32 = 2;
 pub(super) const HEADER_LEN: usize = 32;
 pub(super) const CHUNK: usize = 1 << 20;
 // Bound allocation before decoding, with room for 64 vCPUs at the decoder's
