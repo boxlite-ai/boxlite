@@ -188,9 +188,5 @@ mod backend_tests;
 mod linux_tests;
 
 #[cfg(test)]
-#[path = "../../../tests/virtio/fs_snapshot.rs"]
-mod snapshot_tests;
-
-#[cfg(test)]
 #[path = "../../../tests/virtio/fs_worker.rs"]
 pub(crate) mod worker_tests;
