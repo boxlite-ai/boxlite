@@ -27,11 +27,15 @@ func TestAttachMuxSharesConnectionAndRoutesExecutionChannels(t *testing.T) {
 	defer server.Close()
 	dialer := *websocket.DefaultDialer
 	dialer.HandshakeTimeout = 3 * time.Second
-	conn, _, err := dialer.Dial(strings.Replace(server.URL, "http://", "ws://", 1)+"/v1/attach-mux", nil)
+	dialer.Subprotocols = []string{attachMuxProtocol}
+	conn, response, err := dialer.Dial(strings.Replace(server.URL, "http://", "ws://", 1)+"/v1/attach-mux", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	if got := response.Header.Get("Sec-WebSocket-Protocol"); got != attachMuxProtocol {
+		t.Fatalf("mux subprotocol = %q, want %q", got, attachMuxProtocol)
+	}
 	for _, value := range []muxWire{
 		{Type: "attach", ChannelID: "channel-1", BoxID: "box", ExecID: "exec-mux-1"},
 		{Type: "attach", ChannelID: "channel-2", BoxID: "box", ExecID: "exec-mux-2"},
