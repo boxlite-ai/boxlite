@@ -34,6 +34,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Dialog, DialogTitle } from '@/components/ui/dialog'
 import { HardDrive, Plus, Trash } from '@/components/ui/icon'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { useCreateVolumeMutation } from '@/hooks/mutations/useCreateVolumeMutation'
 import { useDeleteVolumeMutation } from '@/hooks/mutations/useDeleteVolumeMutation'
 import { queryKeys } from '@/hooks/queries/queryKeys'
@@ -416,19 +417,22 @@ const Volumes: React.FC = () => {
               />
               <div className="mt-4">
                 <div className="form-field-label">Volume storage</div>
-                <select
+                <Select
                   value={selectedStorageBackend}
-                  onChange={(event) => setNewStorageBackend(event.target.value as CreateVolumeStorageBackendEnum)}
-                  aria-label="Volume storage"
-                  className="form-field-input"
+                  onValueChange={(value) => setNewStorageBackend(value as CreateVolumeStorageBackendEnum)}
                 >
-                  <option value={CreateVolumeStorageBackendEnum.STANDARD} disabled={!objectStorageAvailable}>
-                    Standard
-                  </option>
-                  <option value={CreateVolumeStorageBackendEnum.PERFORMANCE} disabled={!filestoreAvailable}>
-                    Performance
-                  </option>
-                </select>
+                  <SelectTrigger aria-label="Volume storage" className="form-field-input font-mono">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={CreateVolumeStorageBackendEnum.STANDARD} disabled={!objectStorageAvailable}>
+                      Standard
+                    </SelectItem>
+                    <SelectItem value={CreateVolumeStorageBackendEnum.PERFORMANCE} disabled={!filestoreAvailable}>
+                      Performance (Low-Latency IO) · Contact to apply
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
               </div>
               {storageCapabilitiesError ? (
                 <ResourceErrorNotice
