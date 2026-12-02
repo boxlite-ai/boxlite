@@ -790,14 +790,7 @@ impl TryFrom<PyBoxOptions> for CreateBoxOptions {
         }
         let auto_remove = py_opts.auto_remove;
         let auto_delete = py_opts.auto_delete;
-        let mut volumes = Vec::with_capacity(py_opts.volumes.len());
-        let mut mounts = Vec::new();
-        for volume in py_opts.volumes {
-            match volume.into_core()? {
-                PyCoreMount::Volume(spec) => volumes.push(spec),
-                PyCoreMount::Mount(spec) => mounts.push(spec),
-            }
-        }
+        let (volumes, mounts) = split_py_volumes(py_opts.volumes)?;
 
         let (network, inbound_network) = match py_opts.network {
             Some(spec) => <(NetworkSpec, NetworkSpec)>::try_from(spec)?,
@@ -937,6 +930,47 @@ impl PyVolumeSpec {
             ..spec
         }))
     }
+}
+
+/// Re-express a plain volume entry under the typed mount contract, keeping its
+/// origin, target, and read-only flag exactly as requested.
+fn typed_mount_from_volume(spec: VolumeSpec) -> MountSpec {
+    let mut mount = match spec.managed_volume {
+        Some(managed_volume) => {
+            MountSpec::volume_mount(managed_volume, spec.guest_path.clone())
+        }
+        None => MountSpec::bind_mount(spec.host_path.clone(), spec.guest_path.clone()),
+    };
+    mount.read_only = spec.read_only;
+    mount
+}
+
+/// Split the requested volume entries into the wire's two lists.
+///
+/// The wire rejects requests that fill both lists, so one typed mount entry
+/// promotes every entry to the typed contract: managed volumes keep their id
+/// or name as the mount source and host binds keep their path. A request with
+/// no typed entry stays on the legacy `volumes` list unchanged.
+fn split_py_volumes(
+    entries: Vec<PyVolumeSpec>,
+) -> Result<(Vec<VolumeSpec>, Vec<MountSpec>), boxlite::BoxliteError> {
+    let converted = entries
+        .into_iter()
+        .map(PyVolumeSpec::into_core)
+        .collect::<Result<Vec<_>, _>>()?;
+    let typed = converted
+        .iter()
+        .any(|mount| matches!(mount, PyCoreMount::Mount(_)));
+    let mut volumes = Vec::with_capacity(if typed { 0 } else { converted.len() });
+    let mut mounts = Vec::new();
+    for entry in converted {
+        match entry {
+            PyCoreMount::Mount(spec) => mounts.push(spec),
+            PyCoreMount::Volume(spec) if typed => mounts.push(typed_mount_from_volume(spec)),
+            PyCoreMount::Volume(spec) => volumes.push(spec),
+        }
+    }
+    Ok((volumes, mounts))
 }
 
 impl<'a, 'py> pyo3::FromPyObject<'a, 'py> for PyVolumeSpec {
@@ -1733,5 +1767,87 @@ mod tests {
             options.cpus = Some(cores);
             assert!(CreateBoxOptions::try_from(options).is_err(), "{cores}");
         }
+    }
+
+    fn py_volume(
+        managed_volume: Option<&str>,
+        host_path: &str,
+        guest_path: &str,
+        read_only: bool,
+        sub_path: Option<&str>,
+    ) -> PyVolumeSpec {
+        PyVolumeSpec {
+            managed_volume: managed_volume.map(str::to_string),
+            host_path: host_path.to_string(),
+            guest_path: guest_path.to_string(),
+            read_only,
+            sub_path: sub_path.map(str::to_string),
+        }
+    }
+
+    /// The documented mixed request — a whole managed volume next to a
+    /// `sub_path` one — must land entirely in the typed contract: the wire
+    /// rejects requests that fill both lists, so the split encoding could
+    /// never reach the server.
+    #[test]
+    fn mixed_managed_volumes_all_reach_the_typed_contract() {
+        let (volumes, mounts) = split_py_volumes(vec![
+            py_volume(Some("my-data"), "", "/data", false, None),
+            py_volume(
+                Some("vol_01K2EXAMPLE"),
+                "",
+                "/workspace",
+                true,
+                Some("team/backend"),
+            ),
+        ])
+        .expect("mixed managed volumes should convert");
+
+        assert!(volumes.is_empty(), "volumes = {volumes:?}");
+        assert_eq!(mounts.len(), 2, "mounts = {mounts:?}");
+        assert_eq!(mounts[0].source.as_deref(), Some("my-data"));
+        assert_eq!(mounts[0].target, "/data");
+        assert!(!mounts[0].read_only);
+        assert_eq!(mounts[0].sub_path, None);
+        assert_eq!(mounts[1].source.as_deref(), Some("vol_01K2EXAMPLE"));
+        assert_eq!(mounts[1].target, "/workspace");
+        assert!(mounts[1].read_only);
+        assert_eq!(mounts[1].sub_path.as_deref(), Some("team/backend"));
+    }
+
+    /// A host bind in a typed request keeps its path as a bind mount source:
+    /// the bind type is the typed contract's spelling for host paths.
+    #[test]
+    fn host_bind_in_a_typed_request_stays_a_bind() {
+        let (volumes, mounts) = split_py_volumes(vec![
+            py_volume(Some("workspace"), "", "/workspace", false, Some("nested")),
+            py_volume(None, "/host/config", "/etc/app/config", false, None),
+        ])
+        .expect("host bind next to a typed mount should convert");
+
+        assert!(volumes.is_empty(), "volumes = {volumes:?}");
+        assert_eq!(mounts.len(), 2, "mounts = {mounts:?}");
+        assert_eq!(mounts[0].source.as_deref(), Some("workspace"));
+        assert_eq!(mounts[0].sub_path.as_deref(), Some("nested"));
+        assert_eq!(mounts[1].source.as_deref(), Some("/host/config"));
+        assert_eq!(mounts[1].target, "/etc/app/config");
+        assert_eq!(mounts[1].sub_path, None);
+    }
+
+    /// Without a typed entry the legacy `volumes` list stays untouched — the
+    /// promotion must not rewrite requests that never needed it.
+    #[test]
+    fn request_without_typed_entries_stays_on_volumes() {
+        let (volumes, mounts) = split_py_volumes(vec![
+            py_volume(Some("my-data"), "", "/data", false, None),
+            py_volume(None, "/host/config", "/etc/app/config", true, None),
+        ])
+        .expect("legacy volumes should convert");
+
+        assert!(mounts.is_empty(), "mounts = {mounts:?}");
+        assert_eq!(volumes.len(), 2, "volumes = {volumes:?}");
+        assert_eq!(volumes[0].managed_volume.as_deref(), Some("my-data"));
+        assert_eq!(volumes[1].host_path, "/host/config");
+        assert!(volumes[1].read_only);
     }
 }
