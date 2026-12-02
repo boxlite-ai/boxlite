@@ -36,11 +36,6 @@ class RequestController {
     return res.status(201).json({ created: true })
   }
 
-  @WithInstrumentation('box.create_simulate_http')
-  async simulate(_req: any, res: any) {
-    return res.status(200).json({ simulated: true })
-  }
-
   async exec(_req: any, res: any) {
     return withResponseInstrumentation('box.exec.http', res, async () => {
       await delay(5)
@@ -112,7 +107,6 @@ describe('API request telemetry', () => {
     })
     app.post('/api/v1/boxes', controller.create)
     app.post('/api/v1/metrics', controller.create)
-    app.post('/api/v1/boxes/create-simulate', controller.simulate)
     app.post('/api/v1/boxes/:boxId/exec', controller.exec)
     app.get('/api/v1/error', () => {
       throw new Error('request failed')
@@ -214,7 +208,6 @@ describe('API request telemetry', () => {
 
   it.each([
     ['/api/v1/boxes', 'box.create_http'],
-    ['/api/v1/boxes/create-simulate', 'box.create_simulate_http'],
     ['/api/v1/boxes/public-box/exec', 'box.exec.http'],
   ])('exports one business span for %s', async (path, name) => {
     await request(path, { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' })

@@ -41,11 +41,11 @@ handshake spans remain children.
 
 ## Metrics
 
-Record the standard `http.server.request.duration` histogram in the request middleware for create, exec, simulate,
-and other HTTP requests. It uses the semantic-convention unit of seconds and HTTP latency bucket boundaries. Its
-method, route, status code, protocol, and error dimensions support latency percentiles without a second e2e timer.
-Existing `box.create_http_duration`, `box.exec_http_duration`, and `box.create_simulate_http_duration` metrics continue
-to measure the business handler or proxied response stage.
+Record the standard `http.server.request.duration` histogram in the request middleware for create, exec, and other
+HTTP requests. It uses the semantic-convention unit of seconds and HTTP latency bucket boundaries. Its method, route,
+status code, protocol, and error dimensions support latency percentiles without a second e2e timer. Existing
+`box.create_http_duration` and `box.exec_http_duration` metrics continue to measure the business handler or proxied
+response stage.
 Existing WS handshake metrics measure setup; no full-socket-lifetime histogram is added because interactive session
 length is not request latency.
 
@@ -83,7 +83,7 @@ box quota/admission keys are `quota`; and unrecognized commands are `other`. Exi
 | Check | Implementation and proof |
 | --- | --- |
 | A1, A6 | Early SDK startup, one HTTP `SERVER` root, terminal response events, route attributes, and a real HTTP request test |
-| A2 | Existing decorator/response tests plus real HTTP requests assert one create, exec, or simulate span per request |
+| A2 | Existing decorator/response tests plus real HTTP requests assert one create or exec span per request |
 | A3, A4 | Composite propagation and active context tests join authentication and business spans to the client trace |
 | A5 | Standard e2e duration minus business-stage duration; child spans replace the residual-only preamble analysis |
 | A7 | Runner test checks wait identity and enqueue timestamp attributes |
