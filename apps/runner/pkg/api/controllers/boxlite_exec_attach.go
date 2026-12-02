@@ -198,6 +198,7 @@ type attachConn interface {
 var attachUpgrader = websocket.Upgrader{
 	ReadBufferSize:  4096,
 	WriteBufferSize: 4096,
+	Subprotocols:  []string{attachMuxProtocol},
 	// CheckOrigin: attach is auth-protected by the runner middleware
 	// chain; CSRF surface is the auth token, not browser origin.
 	CheckOrigin: func(r *http.Request) bool { return true },
