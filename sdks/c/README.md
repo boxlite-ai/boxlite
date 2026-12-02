@@ -631,6 +631,14 @@ BoxliteErrorCode boxlite_execution_resize_tty(CExecutionHandle* execution, int r
 void boxlite_execution_free(CExecutionHandle* execution);
 ```
 
+> **Strict `BoxliteCommand` validation:** Both `boxlite_box_exec` (streaming)
+> and `boxlite_box_exec_sync` (sync) reject `NULL` or invalid UTF-8 `command`,
+> negative `argc`/`env_count` (or positive counts with `NULL` pointers, including
+> `env_count == 1`), any `NULL` or invalid UTF-8 entry in `args[0..argc)` or
+> paired `env_pairs[0..env_count-(env_count%2))` (`env_count` counts string
+> entries, not pairs, and an odd trailing element is not read), and invalid
+> UTF-8 `workdir`/`user` with `InvalidArgument` before starting the command.
+
 **Example: structured command with options**
 
 ```c

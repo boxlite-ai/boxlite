@@ -8,6 +8,8 @@ import "C"
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"runtime/cgo"
 	"sort"
@@ -629,15 +631,19 @@ func (c *Cmd) Exec(ctx context.Context) (*ExecResult, error) {
 		}
 		c.exitCode = res.ExitCode
 		c.done = true
+		var writeErr error
 		if c.Stdout != nil && res.Stdout != "" {
 			if _, werr := io.WriteString(c.Stdout, res.Stdout); werr != nil {
-				return res, werr
+				writeErr = joinErrors(writeErr, werr)
 			}
 		}
 		if c.Stderr != nil && res.Stderr != "" {
 			if _, werr := io.WriteString(c.Stderr, res.Stderr); werr != nil {
-				return res, werr
+				writeErr = joinErrors(writeErr, werr)
 			}
+		}
+		if writeErr != nil {
+			return res, writeErr
 		}
 		return res, nil
 	}
@@ -709,6 +715,8 @@ func (c *Cmd) Exec(ctx context.Context) (*ExecResult, error) {
 }
 
 // Run executes the command. If Stdout/Stderr are set, output is written to them.
+// When Sync is true, Run returns an error wrapping ErrOutputTruncated if any
+// requested output stream (non-nil Stdout or Stderr) was truncated by MaxOutputBytes.
 func (c *Cmd) Run(ctx context.Context) error {
 	if c == nil || c.box == nil {
 		return errBoxClosed
@@ -720,8 +728,11 @@ func (c *Cmd) Run(ctx context.Context) error {
 		}
 	}
 	if c.Sync {
-		_, err := c.Exec(ctx)
-		return err
+		res, err := c.Exec(ctx)
+		if res == nil {
+			return err
+		}
+		return joinErrors(err, c.syncTruncationError(res))
 	}
 
 	execution, err := c.box.StartExecution(ctx, c.Path, c.Args, &ExecutionOptions{
@@ -748,6 +759,9 @@ func (c *Cmd) Run(ctx context.Context) error {
 }
 
 // Output runs the command and returns its standard output.
+// When Sync is true, it returns the captured bytes along with an error
+// wrapping ErrOutputTruncated if stdout (or a pre-configured Stderr writer)
+// was truncated by MaxOutputBytes.
 func (c *Cmd) Output(ctx context.Context) ([]byte, error) {
 	var buf bytes.Buffer
 	c.Stdout = &buf
@@ -756,6 +770,8 @@ func (c *Cmd) Output(ctx context.Context) ([]byte, error) {
 }
 
 // CombinedOutput runs the command and returns combined stdout and stderr.
+// When Sync is true, it returns the captured bytes along with an error
+// wrapping ErrOutputTruncated if either stdout or stderr was truncated by MaxOutputBytes.
 func (c *Cmd) CombinedOutput(ctx context.Context) ([]byte, error) {
 	var buf bytes.Buffer
 	c.Stdout = &buf
@@ -803,4 +819,29 @@ func (e *errCaptureWriter) firstErr() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.err
+}
+
+func (c *Cmd) syncTruncationError(res *ExecResult) error {
+	outTrunc := c.Stdout != nil && res.StdoutTruncated
+	errTrunc := c.Stderr != nil && res.StderrTruncated
+	switch {
+	case outTrunc && errTrunc:
+		return fmt.Errorf("%w (stdout and stderr)", ErrOutputTruncated)
+	case outTrunc:
+		return fmt.Errorf("%w (stdout)", ErrOutputTruncated)
+	case errTrunc:
+		return fmt.Errorf("%w (stderr)", ErrOutputTruncated)
+	default:
+		return nil
+	}
+}
+
+func joinErrors(a, b error) error {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	return errors.Join(a, b)
 }
