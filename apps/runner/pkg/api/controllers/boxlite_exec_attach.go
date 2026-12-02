@@ -20,6 +20,9 @@ import (
 	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 // wsKeepaliveInterval is how often the server sends a WebSocket Ping on
@@ -574,12 +577,27 @@ func runAttachLoop(parentCtx context.Context, conn *websocket.Conn, exec attachE
 		}
 
 		if drained {
-			if err := writeJSONFrame(conn, &writeMu, map[string]any{
+			_, exitSpan := otel.Tracer("runner").Start(parentCtx, "box.exec.exit_frame")
+			exitCode := exec.ExitCodeValue()
+			exitSpan.SetAttributes(
+				attribute.Int("exit_code", exitCode),
+				attribute.String("execution_id", execId),
+				attribute.String("box_id", boxId),
+			)
+			frameErr := writeJSONFrame(conn, &writeMu, map[string]any{
 				"type":      "exit",
-				"exit_code": exec.ExitCodeValue(),
-			}); err == nil {
+				"exit_code": exitCode,
+			})
+			if frameErr == nil {
 				exitFrameSent = true
 			}
+			if frameErr != nil {
+				exitSpan.RecordError(frameErr)
+				exitSpan.SetStatus(codes.Error, "failed to write exit frame")
+			} else {
+				exitSpan.SetStatus(codes.Ok, "")
+			}
+			exitSpan.End()
 			closeWS(websocket.CloseNormalClosure, "")
 		} else {
 			closeWS(websocket.CloseInternalServerErr, "pump drain timed out")

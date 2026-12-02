@@ -30,6 +30,8 @@ import {
 import { ApiTags, ApiBearerAuth, ApiExcludeController } from '@nestjs/swagger'
 import { createProxyMiddleware, fixRequestBody } from 'http-proxy-middleware'
 import { Request, Response, NextFunction } from 'express'
+import type { IncomingMessage } from 'node:http'
+import { context } from '@opentelemetry/api'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
@@ -52,7 +54,12 @@ import { recordBusinessEvent, recordOutcomes } from '../common/utils/business-ev
 import { noEffect } from '../common/replay-no-effect'
 import { ReplayParseIntPipe, ReplayValidationPipe } from '../common/replay-validation.pipe'
 import { trackReplayUpstream } from './request-replay-response'
-import { WithInstrumentation, withResponseInstrumentation } from '../common/decorators/otel.decorator'
+import {
+  startTimedOperation,
+  TimedOperation,
+  WithInstrumentation,
+  withResponseInstrumentation,
+} from '../common/decorators/otel.decorator'
 
 const RUNNER_ROUTE = Symbol('runnerRoute')
 type RunnerProxyRequest = Request & {
@@ -120,6 +127,8 @@ function requireSshRunning(box: Box, boxId: string): void {
 export class BoxliteProxyController {
   private readonly logger = new Logger(BoxliteProxyController.name)
 
+  private readonly proxyTimings = new WeakMap<Request, { upstream: TimedOperation; ttfb: TimedOperation }>()
+
   private readonly runnerProxy = createProxyMiddleware<RunnerProxyRequest, Response>({
     secure: false,
     changeOrigin: true,
@@ -132,10 +141,49 @@ export class BoxliteProxyController {
     pathRewrite: (_path, req) => req[RUNNER_ROUTE].path,
     on: {
       proxyReq: (outgoing, req) => {
+        const attributes = {
+          component: BoxliteProxyController.name,
+          method: 'proxyToRunner',
+          box_id: req.params.boxId,
+          ...(typeof req.params.execId === 'string' ? { execution_id: req.params.execId } : {}),
+        }
+        const metricAttributes = { component: BoxliteProxyController.name, method: 'proxyToRunner' }
+        const parent = context.active()
+        this.proxyTimings.set(req, {
+          upstream: startTimedOperation('box.runner_proxy_upstream', attributes, metricAttributes, parent),
+          ttfb: startTimedOperation('box.runner_proxy_ttfb', attributes, metricAttributes, parent),
+        })
         outgoing.setHeader('Authorization', `Bearer ${req[RUNNER_ROUTE].apiKey}`)
         fixRequestBody(outgoing, req)
       },
-      proxyRes: trackReplayUpstream,
+      proxyRes: (proxyRes, request, response) => {
+        const timing = this.proxyTimings.get(request)
+        this.proxyTimings.delete(request)
+        const responseAttributes = { 'http.status_code': proxyRes.statusCode ?? 0 }
+        trackReplayUpstream(proxyRes, request, response)
+        timing?.ttfb.finish((proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success', undefined, responseAttributes)
+        proxyRes.once('end', () => {
+          timing?.upstream.finish((proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success', undefined, responseAttributes)
+        })
+        proxyRes.once('error', (error) => {
+          timing?.ttfb.finish('error', error)
+          timing?.upstream.finish('error', error)
+        })
+        proxyRes.once('close', () => {
+          if (!proxyRes.readableEnded) {
+            const error = new Error('upstream response closed early')
+            timing?.ttfb.finish('error', error)
+            timing?.upstream.finish('error', error)
+          }
+        })
+      },
+      error: (error: Error & { code?: string }, req) => {
+        const timing = this.proxyTimings.get(req)
+        this.proxyTimings.delete(req)
+        const status = error.code === 'ETIMEDOUT' ? 'timeout' : 'error'
+        timing?.ttfb.finish(status, error)
+        timing?.upstream.finish(status, error)
+      },
     },
   })
 
