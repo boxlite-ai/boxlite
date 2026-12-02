@@ -373,6 +373,26 @@ describe('runner proxy telemetry', () => {
     expect(spans('box.exec.ws_auth')[0].spanContext().traceId).toBe(traceId)
   })
 
+  it('runs authentication dependencies in the WS auth context', async () => {
+    const { service } = wsHarness(false)
+    let activeSpanName: string | undefined
+    jest.mocked((service as any).apiKeyService.getApiKeyByValue).mockImplementation(async () => {
+      activeSpanName = (trace.getActiveSpan() as any)?.name
+      return null
+    })
+
+    await service.upgrade(
+      {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer bad' },
+      } as any,
+      socket() as any,
+      Buffer.alloc(0),
+    )
+
+    expect(activeSpanName).toBe('box.exec.ws_auth')
+  })
+
   it('finishes authentication and the root span on denial', async () => {
     const { service } = wsHarness(false)
     const clientSocket = socket()

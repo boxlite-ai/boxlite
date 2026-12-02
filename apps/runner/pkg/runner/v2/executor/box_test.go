@@ -73,14 +73,13 @@ func TestCreateBoxJobTracesWaitPreparationAndCompletionReport(t *testing.T) {
 		for _, item := range ended["job.wait"].Attributes() {
 			attributes[string(item.Key)] = item.Value.AsString()
 		}
-		if attributes["job.id"] != testJobId || attributes["box_id"] != testBoxId {
-			t.Errorf("job.wait identity attributes = %v", attributes)
-		}
 		if attributes["job.type"] != string(apiclient.JOBTYPE_CREATE_BOX) {
 			t.Errorf("job.wait job.type = %q", attributes["job.type"])
 		}
-		if attributes["job.enqueued_at"] != job.GetCreatedAt() {
-			t.Errorf("job.wait job.enqueued_at = %q, want %q", attributes["job.enqueued_at"], job.GetCreatedAt())
+		for _, name := range []string{"job.id", "box_id", "job.enqueued_at"} {
+			if _, present := attributes[name]; present {
+				t.Errorf("job.wait repeats high-cardinality attribute %s: %v", name, attributes)
+			}
 		}
 	}
 	if ended["job"] != nil && ended["job.wait"] != nil && ended["job"].StartTime().After(ended["job.wait"].StartTime()) {
