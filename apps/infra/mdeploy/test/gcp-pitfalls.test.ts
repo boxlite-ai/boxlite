@@ -456,6 +456,11 @@ test('the API is told to apply its own schema, as the incumbent stack tells it',
   }
 })
 
+test('a phased rollout keeps API startup migrations disabled', () => {
+  assert.equal(apiEnvironment('gcp', { RUN_MIGRATIONS: 'false' }).RUN_MIGRATIONS, 'false')
+  assert.throws(() => apiEnvironment('gcp', { RUN_MIGRATIONS: 'fales' }), /RUN_MIGRATIONS/)
+})
+
 // ── who may invoke the control plane ────────────────────────────────────────
 
 test('the API is invocable by the load balancer, which carries no identity', () => {
@@ -1179,6 +1184,8 @@ test('every runner size states a data disk GCP will create and its machine can u
     'n4-standard-4': { iops: 30_000, throughputMiBps: 240 },
     'n4-standard-8': { iops: 30_000, throughputMiBps: 480 },
     'n4-standard-16': { iops: 80_000, throughputMiBps: 1_200 },
+    'n4-standard-32': { iops: 100_000, throughputMiBps: 1_600 },
+    'n4-standard-64': { iops: 160_000, throughputMiBps: 2_400 },
   }
   for (const [size, machine] of Object.entries(RUNNER_MACHINE)) {
     const disk = DATA_DISK[size as keyof typeof DATA_DISK]
