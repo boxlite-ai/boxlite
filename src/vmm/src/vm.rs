@@ -103,7 +103,9 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// `state_path` and `memory_path` must come from the same successful export and
     /// remain unchanged during import. `config.disks` must match the snapshot's
     /// disk slot order, using copies of the disk images (or qcow2 overlays)
-    /// captured while the source VM was paused.
+    /// captured while the source VM was paused. `config.network` must repeat the
+    /// source's MAC over a fresh gvproxy instance: gvproxy serves one VM, so
+    /// the source's path refuses a second connection.
     /// Import allocates and fills anonymous host RAM sized by the snapshot header's
     /// logical `ram_len`, so callers should check their memory budget before importing.
     ///

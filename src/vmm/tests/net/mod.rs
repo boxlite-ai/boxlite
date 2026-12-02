@@ -350,7 +350,7 @@ fn configuration_features_and_device_activation() {
         harness.net.read_config(2, &mut config).unwrap();
         assert_eq!(config, mac[2..]);
         let _peer = harness.activate(8);
-        assert_eq!(harness.net.spec().snapshot, SnapshotSupport::Unsupported);
+        assert_eq!(harness.net.spec().snapshot, SnapshotSupport::Stopped);
     }
 }
 
@@ -1056,12 +1056,13 @@ fn backend_events_use_registrar_ids_and_idle_polling_does_not_spin() {
     assert!(h.registrar.state.lock().unwrap().sources.is_empty());
 }
 
+mod snapshot;
+
 #[test]
-fn quiesce_succeeds_and_snapshots_are_explicitly_unsupported() {
+fn quiesce_succeeds_and_an_active_device_cannot_restore() {
     let (mut h, _peer) = Harness::connected();
-    assert_eq!(h.net.spec().snapshot, SnapshotSupport::Unsupported);
+    assert_eq!(h.net.spec().snapshot, SnapshotSupport::Stopped);
     assert_eq!(h.net.quiesce(), Ok(()));
-    assert_eq!(h.net.save_state(), Err(SnapshotError::Unsupported));
     assert_eq!(
         h.net.restore_state(
             DeviceSnapshot {
@@ -1079,8 +1080,9 @@ fn quiesce_succeeds_and_snapshots_are_explicitly_unsupported() {
                 indirect: false,
             }
         ),
-        Err(DeviceError::Unsupported("restore_state"))
+        Err(DeviceError::NeedsReset("net device is already active"))
     );
+    assert!(h.net.active.is_some());
 }
 
 #[test]
