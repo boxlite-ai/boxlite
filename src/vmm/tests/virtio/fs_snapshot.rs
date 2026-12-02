@@ -816,3 +816,53 @@ fn snapshot_save_restore_keeps_queue_positions() {
     assert_eq!(restored.getattr(root), 0);
     assert_eq!(restored.used[1], guest.used[1] + 1);
 }
+
+#[test]
+fn snapshot_saves_an_export_the_guest_has_not_mounted() {
+    let directory = Directory::new();
+    let late = Directory::new();
+    late.file("note", b"late note");
+    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
+    guest.init();
+    let fs = guest.device.filesystem();
+    // No mount controller reports the export, so it stays `Preparing`.
+    fs.register_fd("late".into(), File::open(&late.path).unwrap(), false)
+        .unwrap();
+    assert_eq!(fs.export_phase("late").unwrap(), ExportPhase::Preparing);
+    let late_root = guest.lookup(ROOT_ID, b"late").nodeid;
+    let note = guest.lookup(late_root, b"note").nodeid;
+
+    let snapshot = guest.save();
+    let mut restored = Guest::restore(
+        &guest,
+        &directory.tag,
+        snapshot,
+        vec![directory.export("data", false), late.export("late", false)],
+    )
+    .unwrap();
+    let fs = restored.device.filesystem();
+    assert_eq!(fs.export_phase("late").unwrap(), ExportPhase::Mounted);
+    assert_eq!(restored.lookup(late_root, b"note").nodeid, note);
+    let fh = restored.open(note, libc::O_RDONLY);
+    assert_eq!(restored.read(note, fh).unwrap(), b"late note");
+}
+
+#[test]
+fn snapshot_still_refuses_a_detaching_export() {
+    let directory = Directory::new();
+    let mut guest = Guest::new(&directory.tag, vec![directory.share("data", false)]);
+    guest.init();
+    guest
+        .device
+        .filesystem()
+        .set_export_phase("data", ExportPhase::Detaching)
+        .unwrap();
+
+    guest.device.quiesce().unwrap();
+    let refused = guest.device.save_state().unwrap_err();
+    guest.device.resume().unwrap();
+    assert!(matches!(
+        refused,
+        SnapshotError::Refused(reason) if reason == "export data is Detaching"
+    ));
+}
