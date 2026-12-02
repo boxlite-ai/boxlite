@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -49,13 +50,29 @@ type Client struct {
 	// What each freshly created box's image resolved to, until it has been
 	// reported once. Held in memory only: an entry lost to a runner restart is
 	// simply gone, and the control plane re-resolves on the next create.
-	pendingImageReports         map[string]PulledImage
-	awsRegion                   string
-	awsEndpointUrl              string
-	awsAccessKeyId              string
-	awsSecretAccessKey          string
-	volumeBackend               string
+	pendingImageReports map[string]PulledImage
+	awsRegion           string
+	awsEndpointUrl      string
+	awsAccessKeyId      string
+	awsSecretAccessKey  string
+	volumeBackend       string
+	// testMountRunner and testProbeRunner are the test seams for the NFS mount path:
+	// the concurrency test counts mount commands without a real server, and
+	// the readiness probe reads a host binary (mountpoint) a dev machine may
+	// not have. nil means the real exec runs — every production path lands
+	// there because NewClient sets neither.
+	testMountRunner func(*exec.Cmd) error
+	testProbeRunner func(context.Context, string) (bool, error)
+	// writeRecordSeam replaces the box volume mount record write when set —
+	// the same posture as testMountRunner replacing the mount exec: a test uses
+	// it to fail one specific record write without touching the filesystem.
+	// nil means the real write runs — every production path lands there
+	// because NewClient sets none of the seams.
+	writeRecordSeam             func(ctx context.Context, boxID string, record boxVolumeMountRecord) error
+	prepareRunner               func(dataDir string) error
+	clearPublishedRunner        func() error
 	volumeMutexes               map[string]*sync.Mutex
+	volumePending               map[string]int
 	volumeMutexesMutex          sync.Mutex
 	volumeCleanupMutex          sync.Mutex
 	lastVolumeCleanup           time.Time
@@ -485,6 +502,18 @@ func (c *Client) createBox(ctx context.Context, boxDto dto.CreateBoxDTO, prepara
 	if err := validateRecreatableSecrets(boxDto.Secrets); err != nil {
 		return "", "", err
 	}
+
+	// Also before any side effect: the box id becomes part of filesystem
+	// paths — volume mount records ({id}.json) and the runtime's own box
+	// name. The control plane mints ids from
+	// [0-9A-Za-z]{12}, which cannot carry separators or '..', but this
+	// boundary must not lean on that: a traversal-shaped id is rejected
+	// before any mount or record work runs. The literal Contains checks stay
+	// inline so static analysis sees the validation on every path.
+	if strings.ContainsAny(boxDto.Id, "/\\") || strings.Contains(boxDto.Id, "..") {
+		return "", "", fmt.Errorf("invalid box id %q: must not contain path separators or '..'", boxDto.Id)
+	}
+
 	operation, err := c.checkpointOperations().Lock(ctx, boxDto.Id)
 	if err != nil {
 		return "", "", err
@@ -607,8 +636,24 @@ func (c *Client) createBox(ctx context.Context, boxDto dto.CreateBoxDTO, prepara
 		opts = append(opts, boxlite.WithAdvancedOptions(advanced))
 	}
 
+	var priorVolumeRecord *boxVolumeMountRecord
+	if allocation == nil && hasFilestoreRef(boxDto.Volumes) {
+		priorVolumeRecord, err = c.readBoxVolumeMountRecord(boxDto.Id)
+		if err != nil {
+			return "", "", fmt.Errorf("failed to read existing volume mount record: %w", err)
+		}
+	}
+
 	volumeMounts, err := c.prepareBoxVolumeMounts(ctx, nativeName, boxDto.Volumes, allocation != nil)
 	if err != nil {
+		// A filestore volume earlier in the list may already have written its
+		// record entry inside the instance critical section. The failed create
+		// must not leave it behind: no box ever exists to destroy, so the
+		// dangling entry would count a reference forever and keep the NFS
+		// mount from reclaiming.
+		if allocation == nil && hasFilestoreRef(boxDto.Volumes) {
+			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
+		}
 		return "", "", err
 	}
 	for _, vol := range volumeMounts {
@@ -625,7 +670,9 @@ func (c *Client) createBox(ctx context.Context, boxDto dto.CreateBoxDTO, prepara
 		if len(volumeMounts) > 0 {
 			cleanupCtx, cancel := cleanupContext(ctx)
 			defer cancel()
-			if cleanupErr := c.removeBoxVolumeMountRecord(cleanupCtx, nativeName); cleanupErr != nil {
+			if allocation == nil {
+				c.rollbackVolumeMountRecord(cleanupCtx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
+			} else if cleanupErr := c.removeBoxVolumeMountRecord(cleanupCtx, nativeName); cleanupErr != nil {
 				c.logger.WarnContext(cleanupCtx, "failed to remove cancelled box volume mount record", "box", boxDto.Id, "error", cleanupErr)
 			}
 		}
@@ -653,17 +700,30 @@ func (c *Client) createBox(ctx context.Context, boxDto dto.CreateBoxDTO, prepara
 	if allocation == nil {
 		id, err := c.nativeBoxID(boxDto.Id)
 		if err != nil {
+			if len(volumeMounts) > 0 && hasFilestoreRef(boxDto.Volumes) {
+				c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
+			}
 			return "", "", err
 		}
 		if id != boxDto.Id || reservedName {
 			bx, err = c.runtime.Get(ctx, id)
 			if err != nil && (reservedName || !boxlite.IsNotFound(err)) {
+				if len(volumeMounts) > 0 && hasFilestoreRef(boxDto.Volumes) {
+					c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
+				}
 				return "", "", err
 			}
 		}
 	}
-	if bx == nil {
-		if err := operation.ClearPublished(); err != nil {
+	if bx == nil && (err == nil || boxlite.IsNotFound(err)) {
+		clearPublished := operation.ClearPublished
+		if c.clearPublishedRunner != nil {
+			clearPublished = c.clearPublishedRunner
+		}
+		if err := clearPublished(); err != nil {
+			if allocation == nil && len(volumeMounts) > 0 && hasFilestoreRef(boxDto.Volumes) {
+				c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
+			}
 			return "", "", err
 		}
 		bx, _, err = c.runtime.GetOrCreate(ctx, boxDto.Image, opts...)
@@ -676,9 +736,7 @@ func (c *Client) createBox(ctx context.Context, boxDto dto.CreateBoxDTO, prepara
 			}
 		}
 		if allocation == nil && len(volumeMounts) > 0 {
-			if cleanupErr := c.removeBoxVolumeMountRecord(ctx, boxDto.Id); cleanupErr != nil {
-				c.logger.WarnContext(ctx, "failed to remove box volume mount record after create failure", "box", boxDto.Id, "error", cleanupErr)
-			}
+			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, priorVolumeRecord)
 		}
 		return "", "", fmt.Errorf("failed to create box: %w", err)
 	}
@@ -773,18 +831,29 @@ func (c *Client) recordPulledImage(ctx context.Context, boxId string, bx boxInfo
 
 // Start starts a stopped box and returns the runtime version.
 func (c *Client) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
+	// Same boundary check as Create: Start replays the volume mount record
+	// write from metadata and looks the box up by name, so a
+	// traversal-shaped id is rejected before any of that runs.
+	if strings.ContainsAny(boxId, "/\\") || strings.Contains(boxId, "..") {
+		return "", fmt.Errorf("invalid box id %q: must not contain path separators or '..'", boxId)
+	}
+
 	operation, err := c.lockCheckpointTarget(ctx, boxId)
 	if err != nil {
 		return "", err
 	}
 	defer operation.Close()
 	ctx = context.WithoutCancel(ctx)
+	if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, metadata); err != nil {
+		if isFilestoreVolumePreparationError(err) {
+			return "", err
+		}
+		c.logger.ErrorContext(ctx, "failed to ensure volume mounts", "box", boxId, "error", err)
+	}
+
 	bx, err := c.getOrFetchBox(ctx, boxId)
 	if err != nil {
 		return "", err
-	}
-	if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, metadata); err != nil {
-		c.logger.ErrorContext(ctx, "failed to ensure volume FUSE mounts", "error", err)
 	}
 
 	if err := bx.Start(ctx); err != nil {
@@ -818,6 +887,13 @@ func (c *Client) Stop(ctx context.Context, boxId string, force bool) error {
 
 // Destroy removes a box entirely.
 func (c *Client) Destroy(ctx context.Context, boxId string) error {
+	// Same boundary check as Create/Start: the runtime removal and the
+	// volume mount record paths below all key off boxId, so a
+	// traversal-shaped id is rejected before any of them runs.
+	if strings.ContainsAny(boxId, "/\\") || strings.Contains(boxId, "..") {
+		return fmt.Errorf("invalid box id %q: must not contain path separators or '..'", boxId)
+	}
+
 	operation, err := c.checkpointOperations().Lock(ctx, boxId)
 	if err != nil {
 		return err
@@ -852,8 +928,15 @@ func (c *Client) Destroy(ctx context.Context, boxId string) error {
 		}
 	}
 
-	if err := c.removeBoxVolumeMountRecord(ctx, boxId); err != nil {
-		c.logger.WarnContext(ctx, "failed to remove box volume mount record", "box", boxId, "error", err)
+	// The record deletion takes each referenced instance's mutex so it cannot
+	// interleave with an in-flight reclaim decision for those instances
+	// (design §4.5.3); the orphan cleanup that follows reclaims their mounts.
+	instances, readErr := c.readFilestoreInstancesFromRecord(boxId)
+	if readErr != nil {
+		c.logger.WarnContext(ctx, "failed to read box volume mount record", "box", boxId, "error", readErr)
+	}
+	if cleanupErr := c.removeBoxVolumeMountRecordLocked(ctx, boxId, instances); cleanupErr != nil {
+		c.logger.WarnContext(ctx, "failed to remove box volume mount record", "box", boxId, "error", cleanupErr)
 	}
 	c.CleanupOrphanedVolumeMounts(ctx)
 
@@ -970,12 +1053,12 @@ func (c *Client) CopyOut(ctx context.Context, boxId string, guestSrc, hostDst st
 }
 
 // CopyInStream streams raw tar bytes from r into guestDst without staging.
-func (c *Client) CopyInStream(ctx context.Context, boxId, guestDst string, r io.Reader) error {
+func (c *Client) CopyInStream(ctx context.Context, boxId, guestDst string, r io.Reader, options ...boxlite.CopyInOption) error {
 	bx, err := c.getOrFetchBox(ctx, boxId)
 	if err != nil {
 		return err
 	}
-	return bx.CopyInStream(ctx, guestDst, r)
+	return bx.CopyInStream(ctx, guestDst, r, options...)
 }
 
 // CopyOutStream streams a tar of guestSrc to w without staging.

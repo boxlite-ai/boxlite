@@ -12,6 +12,7 @@ PHONY_TARGETS += _local-registry
 PHONY_TARGETS += _guest-boot-probe
 PHONY_TARGETS += test\:apps\:infra\:mdeploy test\:apps\:infra\:mstage
 PHONY_TARGETS += test\:integration\:c\:agents
+PHONY_TARGETS += test\:integration\:agent-sdk-parity
 PHONY_TARGETS += test\:integration\:lifecycle-race
 
 # Mirrors GitHub Actions strategy.fail-fast. Default false: aggregator
@@ -306,8 +307,8 @@ _ensure-kvm:
 test\:integration\:vmm\:kvm: _ensure-kvm
 	@cargo test -p boxlite-hypervisor -p boxlite-vmm --lib --no-run
 	@status=0; \
-	timeout 60s cargo test -p boxlite-hypervisor --lib kvm::vm::tests:: -- --ignored --test-threads=1 || status=1; \
-	timeout 60s cargo test -p boxlite-vmm --lib -- --ignored --test-threads=1 vm::tests:: tests::kvm:: || status=1; \
+	timeout 60s cargo test -p boxlite-hypervisor --lib kvm:: -- --ignored --test-threads=1 || status=1; \
+	timeout 60s cargo test -p boxlite-vmm --lib -- --ignored --test-threads=1 vm::tests:: tests::kvm:: snapshot::execution_tests::kvm_ || status=1; \
 	exit $$status
 
 # make vmm:boot produces this kernel by default.
@@ -318,7 +319,18 @@ export VMM_KERNEL
 VMM_BALLOON_INIT ?= $(CURDIR)/target/vmm/boot/balloon-init
 export VMM_BALLOON_INIT
 
+# Freestanding guest that watches its disk grow while it runs.
+VMM_DISK_GROW_INIT ?= $(CURDIR)/target/vmm/boot/disk-grow-init
+export VMM_DISK_GROW_INIT
+
+# Freestanding virtio-mem grow and shrink scenario.
+VMM_HOTPLUG_INIT ?= $(CURDIR)/target/vmm/boot/hotplug-init
+export VMM_HOTPLUG_INIT
+
 $(VMM_BALLOON_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/balloon_init.c
+$(VMM_DISK_GROW_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/disk_grow_init.c
+$(VMM_HOTPLUG_INIT): $(PROJECT_ROOT)/src/vmm/tests/boot/hotplug_init.c
+$(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_HOTPLUG_INIT):
 	@mkdir -p "$(@D)"
 	$(CC) -O2 -nostdlib -static -fno-pie -no-pie -fno-stack-protector -fno-builtin -Wl,--build-id=none "$<" -o "$@"
 
@@ -339,7 +351,7 @@ VMM_BOOT_TESTS_TIMEOUT ?= 900s
 # Boot the real kernel on KVM and the legacy devices, on one and four vCPUs: up to its root-mount
 # panic, up to the panic when a generated init exits, and on a ttyS0 console until a generated
 # init restarts, once through the public Vm::new as the M1 smoke test.
-test\:integration\:vmm\:linux: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT)
+test\:integration\:vmm\:linux: _ensure-kvm _ensure-vmm-kernel $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_HOTPLUG_INIT)
 	@cargo test -p boxlite-vmm --lib --no-run
 	@timeout $(VMM_BOOT_TESTS_TIMEOUT) cargo test -p boxlite-vmm --lib boot::tests:: -- --ignored --test-threads=1 --nocapture --skip boot::tests::guest_mounts::
 
@@ -360,10 +372,17 @@ export VMM_GUEST VMM_GUEST_PROBE
 _guest-boot-probe: $(if $(SETUP_DONE),,runtime\:debug)
 	@bash "$(SCRIPT_DIR)/test/build-guest-boot-probe.sh"
 
-test\:integration\:vmm\:native: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE),,runtime\:debug) _guest-boot-probe
+test\:integration\:vmm\:native: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE),,runtime\:debug) _guest-boot-probe $(VMM_DISK_GROW_INIT)
 	@cargo test -p boxlite --features native --lib --no-run
 	@timeout 300s cargo test -p boxlite --features native --lib vmm::native::tests:: -- --ignored --test-threads=1
-	@timeout 600s cargo test -p boxlite --features krun,gvproxy,native --test native_vmm -- --ignored --test-threads=1
+	@timeout 600s cargo test -p boxlite --test native_vmm -- --ignored --test-threads=1
+
+# PR2 primitives: descriptor registration, guest RPC attach/detach, and reference lifetime.
+PHONY_TARGETS += test\:integration\:vmm\:mount-delivery
+test\:integration\:vmm\:mount-delivery: export BOXLITE_TEST_ENGINE := native
+test\:integration\:vmm\:mount-delivery: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE),,runtime\:debug)
+	@cargo test -p boxlite --features native --test native_mount_delivery --no-run
+	@timeout 180s cargo test -p boxlite --features native --test native_mount_delivery -- --ignored --test-threads=1 --nocapture
 
 # A host without Hypervisor.framework must fail HVF qualification, not report skipped tests as a pass.
 _ensure-hvf:
@@ -533,6 +552,43 @@ test\:integration\:c\:agents:
 	@BOXLITE_C_AGENT_VM_BIN="$(PROJECT_ROOT)/sdks/c/tests/build/test_agents_opencode" \
 		cargo test -p boxlite-c --lib c_opencode_vm_matches_rust -- --ignored --test-threads=1 --nocapture
 
+# Local, three-language acceptance with the shared scripted OpenCode model.
+# Kept separate from archive integration and hosted CI.
+test\:integration\:go\:agents:
+	@test -n "$$BOXLITE_TEST_OPENCODE_BINARY" || { \
+		echo "❌ Set BOXLITE_TEST_OPENCODE_BINARY to the OpenCode 2.2.2 glibc Linux binary"; exit 1; }
+	@$(MAKE) dev:go GO_CARGO_FEATURES="--features test-support"
+	@mkdir -p sdks/c/tests/build
+	@cd sdks/c/tests/build && cmake .. -DBOXLITE_LIB_DIR="$(if $(CARGO_TARGET_DIR),$(abspath $(CARGO_TARGET_DIR)),$(PROJECT_ROOT)/target)/debug"
+	@cd sdks/c/tests/build && cmake --build . --target test_agents_opencode -j
+	@cd sdks/go && $(GO_DEV_ENV) go test -c -tags $(GO_DEV_TAGS),boxlite_agent_vm -o "$(GO_DEBUG_DIR)/go-agent-vm"
+	@BOXLITE_C_AGENT_VM_BIN="$(PROJECT_ROOT)/sdks/c/tests/build/test_agents_opencode" \
+		BOXLITE_GO_AGENT_VM_BIN="$(GO_DEBUG_DIR)/go-agent-vm" \
+		cargo test -p boxlite-c --lib go_opencode_vm_matches_rust -- --ignored --test-threads=1 --nocapture
+	@BOXLITE_GO_AGENT_VM_BIN="$(GO_DEBUG_DIR)/go-agent-vm" \
+		cargo test -p boxlite-c --lib go_opencode_vm_parity -- --ignored --test-threads=1 --nocapture
+
+# Rerun the scenario matrix without repeating the C/Go/Rust result comparison.
+test\:integration\:go\:agents\:parity:
+	@test -n "$$BOXLITE_TEST_OPENCODE_BINARY" || { \
+		echo "❌ Set BOXLITE_TEST_OPENCODE_BINARY to the OpenCode 2.2.2 glibc Linux binary"; exit 1; }
+	@$(MAKE) dev:go GO_CARGO_FEATURES="--features test-support"
+	@cd sdks/go && $(GO_DEV_ENV) go test -c -tags $(GO_DEV_TAGS),boxlite_agent_vm -o "$(GO_DEBUG_DIR)/go-agent-vm"
+	@BOXLITE_GO_AGENT_VM_BIN="$(GO_DEBUG_DIR)/go-agent-vm" \
+		cargo test -p boxlite-c --lib go_opencode_vm_parity -- --ignored --test-threads=1 --nocapture
+
+# Run the same OpenCode scenario in Rust, Python and Node, comparing each SDK
+# result with the Rust result produced in this invocation.
+test\:integration\:agent-sdk-parity: $(if $(SETUP_DONE),,runtime\:debug)
+	@test -n "$$BOXLITE_TEST_OPENCODE_BINARY" || { echo "Set BOXLITE_TEST_OPENCODE_BINARY" >&2; exit 1; }
+	@set -eu; parity_dir="$$(mktemp -d "$${TMPDIR:-/tmp}/boxlite-agent-parity.XXXXXXXX")"; \
+	trap 'rm -rf "$$parity_dir"' EXIT; \
+	export BOXLITE_AGENT_RUST_BASELINE="$$parity_dir/rust.json"; \
+	$(MAKE) test:integration:agents SETUP_DONE=1 CARGOTEST_FILTER=opencode_agent_creates_sends_streams_and_waits NEXTEST_FILTER="-E 'test(opencode_agent_creates_sends_streams_and_waits)' --no-tests=pass"; \
+	test -s "$$BOXLITE_AGENT_RUST_BASELINE"; \
+	$(MAKE) test:integration:python SETUP_DONE=1 PYTEST_FILTER='-k python_agent_opencode_flow'; \
+	$(MAKE) test:integration:node SETUP_DONE=1 VITEST_FILTER='tests/agents-opencode.integration.test.ts'
+
 test\:unit\:ffi:
 	@echo "🧪 Running BoxLite C SDK unit tests..."
 	@if command -v cargo-nextest >/dev/null 2>&1; then \
@@ -557,6 +613,7 @@ test\:unit\:gvproxy:
 # error mapping checks. The server target supplies its own Python dependencies.
 test\:unit\:openapi:
 	@$(MAKE) test:unit:openapi:server
+	@. .venv/bin/activate && uv run --with pyyaml --with jsonschema --python .venv/bin/python python -m unittest discover -s openapi/tests -p 'test_*.py' -v
 	@echo "🧪 Running OpenAPI reference-server unit tests..."
 	@python3 -m unittest discover -s openapi/reference-server/tests -p 'test_error*.py' -v
 
@@ -632,7 +689,8 @@ test\:all\:python:
 # Node.js SDK unit tests.
 test\:unit\:node: _ensure-node-deps
 	@echo "🧪 Running Node.js SDK unit tests..."
-	@cd sdks/node && npm test -- $(VITEST_FILTER)
+	@cargo build -p boxlite-node --example agent_record_fixture
+	@cd sdks/node && BOXLITE_AGENT_FIXTURE_DIR="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/examples" npm test -- $(VITEST_FILTER)
 	@echo "🧪 Running Node.js binding (Rust) unit tests..."
 	@cargo test -p boxlite-node --lib $(CARGOTEST_FILTER)
 
@@ -671,8 +729,8 @@ test\:all\:c:
 # Go SDK unit tests.
 test\:unit\:go:
 	@echo "🧪 Running Go SDK unit tests..."
-	@$(MAKE) dev:go
-	@cd sdks/go && go test -tags boxlite_dev $(GOTEST_RACE) -v $(GOTEST_FILTER) ./...
+	@$(MAKE) dev:go GO_CARGO_FEATURES="--features test-support"
+	@cd sdks/go && $(GO_DEV_ENV) go test -a -count=1 -tags $(GO_DEV_TAGS),boxlite_agent_test $(GOTEST_RACE) -v $(GOTEST_FILTER) ./...
 
 # Native Go archive import/export tests require a supported host.
 # Keep them in the VM-capable integration workflow, outside hosted unit coverage.
@@ -711,6 +769,11 @@ test\:apps\:infra: _ensure-infra-deps
 	@cd apps/infra && npm run --silent typecheck:tooling
 	@echo "🧪 Running infrastructure script tests..."
 	@cd apps/infra && npm test
+
+PHONY_TARGETS += test\:apps\:infra\:auth0
+test\:apps\:infra\:auth0: _ensure-infra-deps
+	@cd apps/infra && npm run --silent typecheck:tooling
+	@cd apps/infra && node --import tsx --test bootstrap/auth0*.test.ts bootstrap/configure-auth0-login.test.ts
 
 test\:apps\:mdeploy: _ensure-infra-deps
 	@cd apps/infra && npm run --silent typecheck:mdeploy
@@ -762,6 +825,19 @@ PHONY_TARGETS += test\:apps\:secret-server
 test\:apps\:secret-server:
 	@cd apps/secret-server && GOWORK=off go test -race ./... $(GOTEST_FILTER)
 
+PHONY_TARGETS += run\:apps\:secret-server
+run\:apps\:secret-server:
+	@cd apps/secret-server && ENVIRONMENT=local SECRET_SERVER_ROLE=$${SECRET_SERVER_ROLE:-write} SECRET_SERVER_AUTH_MODE=dev SECRET_SERVER_ATTESTORS=$${SECRET_SERVER_ATTESTORS:-dev} GOWORK=off go run ./cmd/secret-server
+
+SECRET_SERVER_INTEGRATION_PACKAGES := ./internal/database ./internal/server ./internal/testdb ./cmd/secret-server
+SECRET_SERVER_INTEGRATION_TESTS := ^Test(Integration|MigrateSIGTERM|StartupRejectsWrongPersistentKey|PostgresStartupAndReadiness|WrongKeyDoesNotStartServer|RunRejectsOccupiedPort|StartupClosesPoolWhenValidatorConstructionFails|RunBoundsDatabaseCleanup|FetchRuntimeRequiresAttestation|FetchRuntimeRequiresGCPRunnerRegistry|StartupWaitsForMigrationLock|CreateOverridesDatabaseQuery)$$
+PHONY_TARGETS += _require-secret-test-database test\:apps\:secret-server\:integration
+_require-secret-test-database:
+	@test -n "$$SECRET_TEST_DATABASE_URL" || { echo "Set SECRET_TEST_DATABASE_URL to a disposable PostgreSQL server before running Secret Server integration tests." >&2; exit 1; }
+
+test\:apps\:secret-server\:integration: _require-secret-test-database
+	@cd apps/secret-server && GOWORK=off go test -race -count=1 $(SECRET_SERVER_INTEGRATION_PACKAGES) -run '$(SECRET_SERVER_INTEGRATION_TESTS)'
+
 test\:apps: _ensure-apps-deps dev\:go
 	@echo "🧪 Running apps workspace test matrix..."
 	@$(MAKE) test:apps:infra
@@ -778,6 +854,13 @@ test\:rest\:e2e:
 
 test\:rest\:report:
 	@python3 scripts/test/rest/report.py
+
+# Validate the production server against a real Rust REST client. Run
+# SETUP_DONE=1 make test:e2e:serve:volume after preparing runtime artifacts.
+PHONY_TARGETS += test\:e2e\:serve\:volume
+test\:e2e\:serve\:volume:
+	@echo "🧪 Starting boxlite serve and exercising volume REST CRUD..."
+	@$(MAKE) test:integration:cli FILTER=volume_crud_over_rest
 
 # Validate acceptance-client invocation without a running cloud or VM.
 test\:e2e\:drivers:
@@ -834,8 +917,6 @@ test\:e2e\:deps\:node:
 test\:e2e\:build\:python:
 	@"$(E2E_PYTHON)" -m uv pip install --python "$(E2E_PYTHON)" --no-deps --no-build-isolation --config-settings 'build-args=--locked --profile dev' --editable sdks/python
 
-test\:e2e\:build\:minio:
-	@python3 apps/e2e/minio.py --state-dir "$(E2E_STATE_DIR)"
 
 # Go's build cache does not track external CGO archives.
 test\:e2e\:build\:runner:
