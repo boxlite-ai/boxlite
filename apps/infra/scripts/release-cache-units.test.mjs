@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 BoxLite AI
 import assert from 'node:assert/strict'
-import { globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chownSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { data, Evaluator, Lexer, Parser } from '@actions/expressions'
 import { createRequire } from 'node:module'
@@ -113,7 +113,6 @@ test('platform artifact uploads select the literal archive with its required ori
   const target = 'linux.[ab]+_x64'
   const cases = [
     ['c', 'Upload artifact', 'boxlite-c-v1.2.3-' + target + '.tar.gz', true],
-    ['runtime', 'Upload runtime artifact', 'boxlite-runtime-v1.2.3-' + target + '.tar.gz', false],
     ['runtime', 'Upload CLI artifact', 'boxlite-cli-v1.2.3-' + target + '.tar.gz', true],
     ['node', 'Upload artifacts', 'sdks/node/artifacts-' + target + '.tar', false],
   ]
@@ -154,4 +153,33 @@ test('platform artifact uploads select the literal archive with its required ori
       assert.notEqual(prepare().status, 0, 'a missing archive must stop the upload')
     })
   }
+})
+
+test('runtime uploads the single readable archive directly from its build location', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'runtime-upload-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const steps = load(readFileSync(new URL('.github/workflows/build-runtime.yml', root))).jobs.build.steps
+  const index = steps.findIndex(step => step.name === 'Upload runtime artifact')
+  const upload = steps[index].with
+  const target = 'linux.[ab]+_arm64'
+  const archive = 'boxlite-runtime-v0.16.1-' + target + '.tar.gz'
+  // manylinux creates the archive as root. The host runner owns the workspace.
+  const runner = process.platform === 'linux' && process.getuid() === 0 ? { uid: 65534, gid: 65534 } : {}
+  if (runner.uid !== undefined) chownSync(dir, runner.uid, runner.gid)
+  writeFileSync(join(dir, archive), 'runtime', { mode: 0o644 })
+  writeFileSync(join(dir, 'producer.json'), '{}')
+  const verify = () => spawnSync('bash', ['-e', '-c', steps[index - 1].run], {
+    cwd: dir, env: { ...process.env, TARGET: target }, ...runner, encoding: 'utf8',
+  })
+  const result = verify()
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(globSync(upload.path, { cwd: dir }), [archive])
+  assert.deepEqual(readdirSync(dir).sort(), [archive, 'producer.json'], 'upload must use the original file')
+  const other = 'boxlite-runtime-v0.16.1-linux.a+_arm64.tar.gz'
+  writeFileSync(join(dir, other), 'other')
+  assert.notEqual(verify().status, 0, 'ambiguous upload')
+  rmSync(join(dir, archive))
+  assert.notEqual(verify().status, 0, 'wrong target')
+  rmSync(join(dir, other))
+  assert.notEqual(verify().status, 0, 'missing archive')
 })
