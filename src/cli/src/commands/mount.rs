@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use boxlite::{BoxliteError, MountInfo, MountRequest, experimental::ExperimentalFeature};
+use boxlite::{BoxliteError, MountInfo, MountOptions, experimental::ExperimentalFeature};
 use clap::{Args, Subcommand};
 use tabled::Tabled;
 
@@ -136,7 +136,7 @@ pub async fn execute(args: MountArgs, global: &GlobalFlags) -> anyhow::Result<()
             ..
         } => {
             let info = mount
-                .add(MountRequest {
+                .add(MountOptions {
                     source,
                     target: box_path,
                     read_only,

@@ -142,17 +142,18 @@ Directory mounts require a Linux x86_64 native Box and the `native-vmm` experime
 Reopen an existing Box after its creator releases the runtime home, or connect through REST when `boxlite serve` owns that home; see [creating a native Box](../../docs/guides/native-vmm.md).
 
 ```typescript
-import { JsBoxlite } from "@boxlite-ai/boxlite";
+import { JsBoxlite, type MountOptions } from "@boxlite-ai/boxlite";
 
 const runtime = new JsBoxlite({}, "native-vmm,custom-kernel");
 const box = await runtime.get("dev");
 if (!box) throw new Error("Native Box 'dev' was not found");
 
-const mounted = await box.mount.add({
+const options: MountOptions = {
   source: "/srv/projects/demo",
   target: "/workspace",
   readOnly: true,
-});
+};
+const mounted = await box.mount.add(options);
 const current = await box.mount.get("/workspace"); // null when absent
 const mounts = await box.mount.list();
 await box.mount.remove("/workspace");

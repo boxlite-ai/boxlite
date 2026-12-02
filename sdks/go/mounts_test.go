@@ -18,7 +18,7 @@ import (
 func TestRuntimeMountsRoundTrip(t *testing.T) {
 	const target = "/mount name & more"
 	const base = "/v1/boxes/box1/mounts"
-	request := MountRequest{Source: "/host/source", Target: target, ReadOnly: true}
+	options := MountOptions{Source: "/host/source", Target: target, ReadOnly: true}
 	for _, tc := range []struct {
 		status string
 		added  MountState
@@ -40,7 +40,7 @@ func TestRuntimeMountsRoundTrip(t *testing.T) {
 				case mountTestMetadataFor(w, r, tc.status):
 				case r.URL.Path == base && r.Method == http.MethodPost:
 					var info MountInfo
-					want := MountInfo{Source: request.Source, Target: target, ReadOnly: true}
+					want := MountInfo{Source: options.Source, Target: target, ReadOnly: true}
 					if err := json.NewDecoder(r.Body).Decode(&info); err != nil || info != want {
 						t.Errorf("unexpected mount request: %+v, %v", info, err)
 						w.WriteHeader(400)
@@ -79,8 +79,8 @@ func TestRuntimeMountsRoundTrip(t *testing.T) {
 			defer cancel()
 			runtime, mount := openTestMount(t, ctx, server.URL)
 			defer runtime.Close()
-			added, err := mount.Add(ctx, request)
-			want := MountInfo{Source: request.Source, Target: target, ReadOnly: true, State: tc.added}
+			added, err := mount.Add(ctx, options)
+			want := MountInfo{Source: options.Source, Target: target, ReadOnly: true, State: tc.added}
 			if err != nil || added != want {
 				t.Fatalf("Add = %+v, %v; want %+v", added, err, want)
 			}
@@ -128,8 +128,8 @@ func TestRuntimeMountsRefuseAddAfterShutdown(t *testing.T) {
 	if err := runtime.Shutdown(ctx, time.Second); err != nil {
 		t.Fatal(err)
 	}
-	request := MountRequest{Source: "/host/source", Target: "/workspace"}
-	if _, err := mount.Add(ctx, request); !IsStopped(err) {
+	options := MountOptions{Source: "/host/source", Target: "/workspace"}
+	if _, err := mount.Add(ctx, options); !IsStopped(err) {
 		t.Fatalf("Add after Shutdown = %v, want stopped", err)
 	}
 }
@@ -201,8 +201,8 @@ func TestRuntimeMountsRejectUnusablePathsBeforeTheNativeCall(t *testing.T) {
 	// Without a box, a path that passes validation would report a closed box.
 	mount := new(Mount)
 	for _, path := range []string{"/bad\x00path", "/bad\xff"} {
-		_, source := mount.Add(ctx, MountRequest{Source: path, Target: "/workspace"})
-		_, target := mount.Add(ctx, MountRequest{Source: "/host", Target: path})
+		_, source := mount.Add(ctx, MountOptions{Source: path, Target: "/workspace"})
+		_, target := mount.Add(ctx, MountOptions{Source: "/host", Target: path})
 		_, get := mount.Get(ctx, path)
 		for operation, err := range map[string]error{
 			"add source": source, "add target": target, "get": get, "remove": mount.Remove(ctx, path),

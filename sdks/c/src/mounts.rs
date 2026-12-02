@@ -2,7 +2,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::ptr;
 use std::sync::Arc;
 
-use boxlite::{BoxliteError, MountRequest};
+use boxlite::{BoxliteError, MountOptions};
 use serde::Serialize;
 
 use crate::archive::{TokioRuntimeDropGuard, parse_required_string};
@@ -19,7 +19,7 @@ pub(crate) type MountsFn = extern "C" fn(*const c_char, *const CBoxliteError, *m
 pub type CBoxMountCb = Option<extern "C" fn(*const c_char, *const CBoxliteError, *mut c_void)>;
 
 enum MountOp {
-    Add(MountRequest),
+    Add(MountOptions),
     Remove(String),
     List,
     Get(String),
@@ -111,7 +111,7 @@ pub unsafe extern "C" fn boxlite_box_mount_add(
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
     let op = unsafe { parse_required_string(source, "source") }.and_then(|source| {
-        Ok(MountOp::Add(MountRequest {
+        Ok(MountOp::Add(MountOptions {
             source: source.into(),
             target: unsafe { parse_required_string(target, "target") }?.into(),
             read_only,

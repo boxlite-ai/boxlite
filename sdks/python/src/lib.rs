@@ -69,7 +69,7 @@ fn boxlite_python(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBoxlite>()?;
     m.add_class::<PyBox>()?;
     m.add_class::<mounts::PyMountHandle>()?;
-    m.add_class::<mounts::PyMountRequest>()?;
+    m.add_class::<mounts::PyMountOptions>()?;
     m.add_class::<mounts::PyMountInfo>()?;
     m.add_class::<PyExecution>()?;
     m.add_class::<PyExecutions>()?;

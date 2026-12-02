@@ -1,17 +1,17 @@
-use boxlite::{MountHandle, MountInfo, MountRequest};
+use boxlite::{MountHandle, MountInfo, MountOptions};
 use pyo3::prelude::*;
 
 use crate::util::map_err;
 
-#[pyclass(name = "MountRequest", get_all, set_all)]
-pub(crate) struct PyMountRequest {
+#[pyclass(name = "MountOptions", get_all, set_all)]
+pub(crate) struct PyMountOptions {
     source: String,
     target: String,
     read_only: bool,
 }
 
 #[pymethods]
-impl PyMountRequest {
+impl PyMountOptions {
     #[new]
     #[pyo3(signature = (*, source, target, read_only = false))]
     fn new(source: String, target: String, read_only: bool) -> Self {
@@ -57,16 +57,16 @@ impl PyMountHandle {
     ///
     /// A running box answers once the guest confirmed the mount. A stopped
     /// box saves it for its next start and answers `configured`.
-    fn add<'py>(&self, py: Python<'py>, request: &PyMountRequest) -> PyResult<Bound<'py, PyAny>> {
+    fn add<'py>(&self, py: Python<'py>, options: &PyMountOptions) -> PyResult<Bound<'py, PyAny>> {
         let mount = self.0.clone();
-        let request = MountRequest {
-            source: (&request.source).into(),
-            target: (&request.target).into(),
-            read_only: request.read_only,
+        let options = MountOptions {
+            source: (&options.source).into(),
+            target: (&options.target).into(),
+            read_only: options.read_only,
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             mount
-                .add(request)
+                .add(options)
                 .await
                 .map(PyMountInfo::from)
                 .map_err(map_err)

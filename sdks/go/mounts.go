@@ -15,8 +15,8 @@ import (
 	"unsafe"
 )
 
-// MountRequest delivers Source from the runtime host at Target in the box.
-type MountRequest struct {
+// MountOptions delivers Source from the runtime host at Target in the box.
+type MountOptions struct {
 	Source   string
 	Target   string
 	ReadOnly bool
@@ -48,22 +48,22 @@ type Mount struct{ box *Box }
 // Mount returns the mount namespace without starting the box.
 func (b *Box) Mount() *Mount { return &Mount{box: b} }
 
-// Add delivers a directory and reports the mount for that request, confirmed
+// Add delivers a directory and reports the mount for those options, confirmed
 // as MountMounted by a running box. A stopped box is never started: it saves
 // the mount and reports MountConfigured.
-func (m *Mount) Add(ctx context.Context, request MountRequest) (MountInfo, error) {
-	if err := validateMountPath(request.Source); err != nil {
+func (m *Mount) Add(ctx context.Context, options MountOptions) (MountInfo, error) {
+	if err := validateMountPath(options.Source); err != nil {
 		return MountInfo{}, err
 	}
-	if err := validateMountPath(request.Target); err != nil {
+	if err := validateMountPath(options.Target); err != nil {
 		return MountInfo{}, err
 	}
 	return callMounts[MountInfo](ctx, m.box, func(box *C.CBoxHandle, data unsafe.Pointer, cerr *C.CBoxliteError) C.enum_BoxliteErrorCode {
-		source := toCString(request.Source)
+		source := toCString(options.Source)
 		defer C.free(unsafe.Pointer(source))
-		target := toCString(request.Target)
+		target := toCString(options.Target)
 		defer C.free(unsafe.Pointer(target))
-		return C.boxlite_box_mount_add(box, source, target, C.bool(request.ReadOnly), C.cbMount(), data, cerr)
+		return C.boxlite_box_mount_add(box, source, target, C.bool(options.ReadOnly), C.cbMount(), data, cerr)
 	})
 }
 

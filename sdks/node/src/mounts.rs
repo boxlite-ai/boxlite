@@ -1,11 +1,11 @@
-use boxlite::{MountHandle, MountInfo, MountRequest};
+use boxlite::{MountHandle, MountInfo, MountOptions};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 use crate::util::map_err;
 
 #[napi(object)]
-pub struct JsMountRequest {
+pub struct JsMountOptions {
     pub source: String,
     pub target: String,
     pub read_only: Option<bool>,
@@ -46,12 +46,12 @@ impl JsMountHandle {
     /// A running box answers once the guest confirmed the mount. A stopped
     /// box saves it for its next start and answers `configured`.
     #[napi]
-    pub async fn add(&self, request: JsMountRequest) -> Result<JsMountInfo> {
+    pub async fn add(&self, options: JsMountOptions) -> Result<JsMountInfo> {
         self.0
-            .add(MountRequest {
-                source: request.source.into(),
-                target: request.target.into(),
-                read_only: request.read_only.unwrap_or_default(),
+            .add(MountOptions {
+                source: options.source.into(),
+                target: options.target.into(),
+                read_only: options.read_only.unwrap_or_default(),
             })
             .await
             .map(JsMountInfo::from)

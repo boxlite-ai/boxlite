@@ -44,7 +44,7 @@ pub use info::{
     JsBoxInfo, JsBoxStateInfo, JsHealthState, JsHealthStatus, JsNetworkInfo, JsPublishedPort,
 };
 pub use metrics::{JsBoxMetrics, JsRuntimeMetrics};
-pub use mounts::{JsMountHandle, JsMountInfo, JsMountRequest};
+pub use mounts::{JsMountHandle, JsMountInfo, JsMountOptions};
 pub use network::{
     JsBoxConnection, JsBoxTunnel, JsNetworkHandle, JsSocketAddress, JsTunnelForwarder,
 };

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::*;
-use crate::{MountRequest, MountState};
+use crate::{MountOptions, MountState};
 use serde_json::{Value, json};
 
 #[test]
@@ -21,7 +21,7 @@ fn mount_state_keeps_pr3_storage_and_public_json_compatible() {
         assert_eq!(serde_json::to_value(state).unwrap(), stored);
         assert_eq!(state.to_string(), public);
     }
-    let request: MountRequest = serde_json::from_value(json!({
+    let request: MountOptions = serde_json::from_value(json!({
         "source": "/srv/data", "target": "/work",
     }))
     .unwrap();
@@ -59,7 +59,7 @@ async fn rest_runtime_mounts_preserve_paths_and_three_distinct_outcomes() {
     let target = "/mount a&b";
     let requests = tokio::time::timeout(Duration::from_secs(10), async {
         let mounts = runtime.get("named").await.unwrap().unwrap().mount();
-        let request = MountRequest {
+        let request = MountOptions {
             source: "/host/data".into(),
             target: target.into(),
             read_only: true,

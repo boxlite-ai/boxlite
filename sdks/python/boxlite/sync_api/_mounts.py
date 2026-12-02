@@ -1,7 +1,7 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ..boxlite import MountInfo, MountRequest
+    from ..boxlite import MountInfo, MountOptions
     from ._box import SyncBox
 
 __all__ = ["SyncMountHandle"]
@@ -19,9 +19,9 @@ class SyncMountHandle:
     def __init__(self, box: "SyncBox") -> None:
         self._box = box
 
-    def add(self, request: "MountRequest") -> "MountInfo":
+    def add(self, options: "MountOptions") -> "MountInfo":
         """Deliver a directory; a stopped Box saves it and answers ``configured``."""
-        return self._box._sync(self._box._box.mount.add(request))
+        return self._box._sync(self._box._box.mount.add(options))
 
     def remove(self, target: str) -> None:
         """Lazily detach the mount at target, or drop it while still saved.

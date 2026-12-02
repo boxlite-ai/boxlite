@@ -9,7 +9,7 @@ import pytest
 native_present = importlib.util.find_spec("boxlite.boxlite") is not None
 sync_present = False
 if native_present:
-    from boxlite import Boxlite, BoxliteRestOptions, MountRequest, SimpleBox
+    from boxlite import Boxlite, BoxliteRestOptions, MountOptions, SimpleBox
     from boxlite.errors import NotFoundError, UnsupportedError
 
     # greenlet is an optional dependency of the sync API. An environment with
@@ -122,7 +122,7 @@ async def test_runtime_mounts_async_and_simple_box(mount_server):
         image="alpine:latest", runtime=runtime, name=BOX, reuse_existing=True
     ) as simple:
         mount = simple.mount
-        added = await mount.add(MountRequest(source="/host/project", target=TARGET))
+        added = await mount.add(MountOptions(source="/host/project", target=TARGET))
         assert fields(added) == ("/host/project", TARGET, False, "mounted")
         assert posted_mount(requests) == {
             "source": "/host/project",
@@ -150,10 +150,10 @@ def test_runtime_mounts_sync_and_simple_box(mount_server):
             image="alpine:latest", runtime=runtime, name=BOX, reuse_existing=True
         ) as simple:
             mount = simple.mount
-            request = MountRequest(
+            options = MountOptions(
                 source="/host/readonly", target=TARGET, read_only=True
             )
-            assert fields(mount.add(request)) == (
+            assert fields(mount.add(options)) == (
                 "/host/readonly",
                 TARGET,
                 True,
@@ -178,7 +178,7 @@ async def test_stopped_add_saves_a_configured_mount_without_starting(mount_serve
     runtime = Boxlite.rest(BoxliteRestOptions(url=url))
     box = await runtime.get(BOX)
 
-    added = await box.mount.add(MountRequest(source="/host/project", target=TARGET))
+    added = await box.mount.add(MountOptions(source="/host/project", target=TARGET))
 
     assert fields(added) == ("/host/project", TARGET, False, "configured")
     assert posted_mount(requests) == {

@@ -578,13 +578,14 @@ state representation.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `add` | `async fn add(&self, request: MountRequest) -> BoxliteResult<MountInfo>` | Save a directory and deliver it immediately if the container is running |
+| `add` | `async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo>` | Save a directory and deliver it immediately if the container is running |
 | `remove` | `async fn remove(&self, target: impl AsRef<Path>) -> BoxliteResult<()>` | Remove a declaration and lazily detach its live mount |
 | `list` | `async fn list(&self) -> BoxliteResult<Vec<MountInfo>>` | Read saved directories and current delivery progress |
 | `get` | `async fn get(&self, target: impl AsRef<Path>) -> BoxliteResult<Option<MountInfo>>` | Read one entry by normalized container path, or `None` if absent |
 
-A `MountRequest` takes an absolute host directory, a UTF-8 target below `/`,
-and `read_only`. The target may omit intermediate directories and must exclude
+`MountOptions` configures an absolute host directory, a UTF-8 target below `/`,
+and `read_only`, using the same `Options` naming as snapshot, clone, and export.
+The target may omit intermediate directories and must exclude
 `..`. A directory added at runtime, and a saved one at its next start, lands
 on a target the guest creates when missing; a target with entries, or one
 reached through a symbolic link, is refused. Adding at an occupied target
@@ -646,7 +647,7 @@ configured with `auto_delete: Some(0)`, save a read-only workspace and start it.
 ```rust
 let mounts = litebox.mount();
 let info = mounts
-    .add(MountRequest {
+    .add(MountOptions {
         source: "/srv/project".into(),
         target: "/workspace".into(),
         read_only: true,

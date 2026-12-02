@@ -384,7 +384,7 @@ a directory on the server host.
 
 ```go
 mount := box.Mount()
-info, err := mount.Add(ctx, boxlite.MountRequest{
+info, err := mount.Add(ctx, boxlite.MountOptions{
     Source: "/srv/projects/demo", Target: "/workspace", ReadOnly: true,
 })
 ```

@@ -49,7 +49,7 @@ export type {
   ImageVersion,
   MountHandle,
   MountInfo,
-  MountRequest,
+  MountOptions,
   MountState,
   NewRegistryCredential,
   RegistryCredential,

@@ -26,7 +26,7 @@ pub(crate) mod tests;
 
 /// A host directory and its destination in the container.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MountRequest {
+pub struct MountOptions {
     /// Host directory to deliver. A symbolic link is refused at open.
     pub source: PathBuf,
     /// Absolute container path below `/`, without `..`. Missing directories
@@ -89,7 +89,7 @@ pub struct MountInfo {
 /// Last committed progress of one mount in one VM run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct MountProgress {
-    pub request: MountRequest,
+    pub request: MountOptions,
     pub state: MountState,
     /// The request that owns the entry. A step of any other request leaves it alone.
     pub request_id: [u8; 16],
@@ -100,7 +100,7 @@ pub(crate) struct MountProgress {
     pub delivered_at_start: bool,
 }
 
-impl MountRequest {
+impl MountOptions {
     /// The request as callers see it in `state`.
     pub(crate) fn info(&self, state: MountState) -> MountInfo {
         MountInfo {
@@ -146,8 +146,8 @@ impl MountHandle {
 
     /// Save a directory declaration. A stopped box returns [`MountState::Configured`].
     /// A running box returns [`MountState::Mounted`] after guest confirmation and commit.
-    pub async fn add(&self, request: MountRequest) -> BoxliteResult<MountInfo> {
-        self.backend.mount_add(request).await
+    pub async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo> {
+        self.backend.mount_add(options).await
     }
 
     /// Remove the declaration at `target`. On a running box the guest detaches the

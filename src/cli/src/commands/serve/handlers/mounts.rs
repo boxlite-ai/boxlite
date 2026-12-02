@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use boxlite::experimental::{ExperimentalFeature, ExperimentalFeatures};
-use boxlite::{BoxliteError, MountHandle, MountRequest};
+use boxlite::{BoxliteError, MountHandle, MountOptions};
 use percent_encoding::percent_decode_str;
 
 use super::super::types::ListMountsResponse;
@@ -57,7 +57,7 @@ async fn with_mounts<T: IntoResponse>(
 pub(in crate::commands::serve) async fn add(
     State(state): State<Arc<AppState>>,
     Path(box_id): Path<String>,
-    body: Result<Json<MountRequest>, JsonRejection>,
+    body: Result<Json<MountOptions>, JsonRejection>,
 ) -> Response {
     let request = match body {
         Ok(Json(request)) => request,

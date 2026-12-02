@@ -20,7 +20,7 @@ use crate::litebox::copy::CopyOptions;
 use crate::litebox::snapshot_mgr::SnapshotInfo;
 use crate::litebox::{
     AttachOptions, BoxCommand, BoxConnection, BoxTunnel, ExecResult, ExecStderr, ExecStdin,
-    ExecStdout, Execution, MountInfo, MountRequest, SshConfig, SshStatus, SyncExecResult,
+    ExecStdout, Execution, MountInfo, MountOptions, SshConfig, SshStatus, SyncExecResult,
     TunnelOptions,
 };
 use crate::metrics::BoxMetrics;
@@ -725,12 +725,12 @@ impl BoxBackend for RestBox {
         Ok(crate::runtime::options::BoxArchive::new(output_path))
     }
 
-    async fn mount_add(&self, request: MountRequest) -> BoxliteResult<MountInfo> {
+    async fn mount_add(&self, options: MountOptions) -> BoxliteResult<MountInfo> {
         self.client.require_runtime_mounts_enabled().await?;
-        mount_path(&request.source, "source")?;
-        mount_path(&request.target, "target")?;
+        mount_path(&options.source, "source")?;
+        mount_path(&options.target, "target")?;
         self.client
-            .post(&format!("/boxes/{}/mounts", self.id), &request)
+            .post(&format!("/boxes/{}/mounts", self.id), &options)
             .await
     }
 

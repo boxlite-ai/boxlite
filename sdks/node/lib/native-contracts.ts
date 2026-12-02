@@ -643,7 +643,7 @@ export interface JsSshHandle {
   disable(): Promise<JsSshStatus>;
 }
 
-export interface MountRequest {
+export interface MountOptions {
   source: string;
   target: string;
   readOnly?: boolean;
@@ -666,7 +666,7 @@ export interface MountInfo {
 /** Runtime directory mounts of one box, reached as `box.mount`. */
 export interface MountHandle {
   /** Deliver a directory; a stopped box saves it for its next start. */
-  add(request: MountRequest): Promise<MountInfo>;
+  add(options: MountOptions): Promise<MountInfo>;
   /** Fails with code `not_found` when no mount is at `target`. */
   remove(target: string): Promise<void>;
   list(): Promise<MountInfo[]>;

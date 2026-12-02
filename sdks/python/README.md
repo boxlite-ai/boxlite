@@ -264,7 +264,7 @@ Directory mounts require a Linux x86_64 native Box and the `native-vmm` experime
 Reopen an existing Box after its creator releases the runtime home, or connect through REST when `boxlite serve` owns that home; see [creating a native Box](../../docs/guides/native-vmm.md).
 
 ```python
-from boxlite import Boxlite, MountRequest, Options
+from boxlite import Boxlite, MountOptions, Options
 
 runtime = Boxlite(Options(), experimental_features="native-vmm,custom-kernel")
 box = await runtime.get("dev")
@@ -272,7 +272,7 @@ if box is None:
     raise LookupError("native Box 'dev' was not found")
 
 mounted = await box.mount.add(
-    MountRequest(source="/srv/projects/demo", target="/workspace", read_only=True)
+    MountOptions(source="/srv/projects/demo", target="/workspace", read_only=True)
 )
 current = await box.mount.get("/workspace")  # None when absent
 mounts = await box.mount.list()

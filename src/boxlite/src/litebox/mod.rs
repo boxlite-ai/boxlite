@@ -35,7 +35,7 @@ pub use exec::{
 };
 pub use executions::ExecutionsHandle;
 pub(crate) use manager::BoxManager;
-pub use mounts::{MountHandle, MountInfo, MountRequest, MountState};
+pub use mounts::{MountHandle, MountInfo, MountOptions, MountState};
 pub use network::{
     BoxConnection, BoxReader, BoxTunnel, BoxWriter, NetworkHandle, SocketAddress, TunnelForwarder,
     TunnelOptions,

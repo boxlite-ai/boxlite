@@ -64,8 +64,8 @@ describe("runtime mounts on a REST runtime", () => {
   });
 
   test("runtime mounts share the Node and SimpleBox REST contract", async () => {
-    const request = { source: "/host/project", target };
-    const mount = { ...request, read_only: false, state: "mounted" };
+    const options = { source: "/host/project", target };
+    const mount = { ...options, read_only: false, state: "mounted" };
     replies.set("GET /v1/config", {
       status: 200,
       body: { capabilities: { runtime_mounts_enabled: true } },
@@ -88,8 +88,8 @@ describe("runtime mounts on a REST runtime", () => {
     expect(() => simple.mount).toThrow("Box has not been created");
     expect(await simple.getId()).toBe(boxId);
     const box = (await runtime.get(boxId))!;
-    expect(await simple.mount.add(request)).toEqual({
-      ...request,
+    expect(await simple.mount.add(options)).toEqual({
+      ...options,
       readOnly: false,
       state: "mounted",
     });
@@ -97,12 +97,12 @@ describe("runtime mounts on a REST runtime", () => {
       ({ route }) => route === `POST ${collection}`,
     );
     expect(posted.map(({ body }) => JSON.parse(body))).toEqual([
-      { ...request, read_only: false },
+      { ...options, read_only: false },
     ]);
     mount.state = "detaching";
     expect((await box.mount.get(target))?.state).toBe("detaching");
     expect(await simple.mount.list()).toEqual([
-      { ...request, readOnly: false, state: "detaching" },
+      { ...options, readOnly: false, state: "detaching" },
     ]);
     await simple.mount.remove(target);
     replies.set(`GET ${detail}`, { status: 200, body: null });
@@ -134,8 +134,8 @@ describe("runtime mounts on a REST runtime", () => {
   });
 
   test("a stopped box saves a configured mount without starting", async () => {
-    const request = { source: "/host/project", target };
-    const saved = { ...request, read_only: false, state: "configured" };
+    const options = { source: "/host/project", target };
+    const saved = { ...options, read_only: false, state: "configured" };
     replies.set("GET /v1/config", {
       status: 200,
       body: { capabilities: { runtime_mounts_enabled: true } },
@@ -160,8 +160,8 @@ describe("runtime mounts on a REST runtime", () => {
     });
     expect(await simple.getId()).toBe(boxId);
     const box = (await runtime.get(boxId))!;
-    const expected = { ...request, readOnly: false, state: "configured" };
-    expect(await simple.mount.add(request)).toEqual(expected);
+    const expected = { ...options, readOnly: false, state: "configured" };
+    expect(await simple.mount.add(options)).toEqual(expected);
     expect(await box.mount.get(target)).toEqual(expected);
     expect(await simple.mount.list()).toEqual([expected]);
     await box.mount.remove(target);
