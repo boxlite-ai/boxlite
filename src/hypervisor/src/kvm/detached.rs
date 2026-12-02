@@ -8,7 +8,10 @@
 //! thread that later resumes it would run from that stale SIPI vector.
 //! [`DetachedKvmVcpu::reset`] drops them first.
 
-use kvm_bindings::{KVM_MP_STATE_HALTED, KVM_MP_STATE_UNINITIALIZED, KVM_VCPUEVENT_VALID_SMM};
+use kvm_bindings::{
+    KVM_MP_STATE_HALTED, KVM_MP_STATE_INIT_RECEIVED, KVM_MP_STATE_UNINITIALIZED,
+    KVM_VCPUEVENT_VALID_SMM,
+};
 use std::os::fd::AsRawFd;
 
 use super::{KvmVcpu, kick::WorkerSignal, vcpu::UnboundVcpu};
@@ -30,14 +33,17 @@ impl DetachedKvmVcpu {
         }
     }
 
-    /// Whether the guest left the vCPU halted, as Linux leaves an offlined CPU.
-    pub fn is_halted(&self) -> Result<bool> {
-        let state = self
-            .state
+    fn mp_state(&self) -> Result<u32> {
+        self.state
             .fd
             .get_mp_state()
-            .map_err(self.failure("read MP state"))?;
-        Ok(state.mp_state == KVM_MP_STATE_HALTED)
+            .map(|state| state.mp_state)
+            .map_err(self.failure("read MP state"))
+    }
+
+    /// Whether KVM reports the vCPU as HALTED.
+    pub fn is_halted(&self) -> Result<bool> {
+        Ok(self.mp_state()? == KVM_MP_STATE_HALTED)
     }
 
     /// Clears a latched INIT, then returns the vCPU to waiting for INIT, which
@@ -93,6 +99,13 @@ impl crate::X86DetachedVcpu for DetachedKvmVcpu {
 
     fn is_halted(&self) -> Result<bool> {
         Self::is_halted(self)
+    }
+
+    fn is_quiescent(&self) -> Result<bool> {
+        Ok(matches!(
+            self.mp_state()?,
+            KVM_MP_STATE_HALTED | KVM_MP_STATE_UNINITIALIZED | KVM_MP_STATE_INIT_RECEIVED
+        ))
     }
 
     fn reset(&mut self) -> std::result::Result<(), VcpuResetError> {

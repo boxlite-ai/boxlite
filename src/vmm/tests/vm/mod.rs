@@ -8,8 +8,7 @@
 use std::{
     cell::Cell,
     error::Error as _,
-    fmt::{self, Write as _},
-    io,
+    fmt, io,
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -17,7 +16,6 @@ use std::{
 };
 
 use boxlite_hypervisor::{Error as HypervisorError, MemoryRegion, Vm as HostVm};
-use tracing::{Event, Level, Metadata, Subscriber, field::Field, span};
 use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemoryBackend};
 
 use super::{BootRegisters, Vm};
@@ -28,7 +26,7 @@ use crate::{
     error::Error,
     irq::IrqLine,
     memory::{GuestMemoryMmap, GuestRam, RAM_START, ram_ranges},
-    mock_vm::{Call, MockVm},
+    mock_vm::{Call, MockVm, capture_warnings},
     virtio::{
         DeviceContext, DeviceError, VirtioDevice, VirtioInterrupt, WorkerContext,
         worker::{ShutdownError, SlotId, VirtioWorkers, WorkerRuntime},
@@ -326,42 +324,6 @@ fn assert_boot_error(error: Error) {
         Error::WriteBootData { what: "boot data", source }
             if source.kind() == io::ErrorKind::InvalidData
     ));
-}
-
-fn capture_warnings<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
-    struct Warnings(Arc<Mutex<Vec<String>>>);
-
-    impl Subscriber for Warnings {
-        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-            *metadata.level() == Level::WARN
-        }
-
-        fn event(&self, event: &Event<'_>) {
-            if self.enabled(event.metadata()) {
-                let mut warning = String::new();
-                event.record(&mut |field: &Field, value: &dyn fmt::Debug| {
-                    write!(warning, "{}={value:?} ", field.name()).unwrap();
-                });
-                self.0.lock().unwrap().push(warning);
-            }
-        }
-
-        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-            span::Id::from_u64(1)
-        }
-
-        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
-        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-        fn enter(&self, _: &span::Id) {}
-        fn exit(&self, _: &span::Id) {}
-    }
-
-    let warnings = Arc::new(Mutex::new(Vec::new()));
-    // Keep callsite interest independent of which test thread registers it first.
-    let _dispatcher = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
-    let result = tracing::subscriber::with_default(Warnings(warnings.clone()), run);
-    let warnings = std::mem::take(&mut *warnings.lock().unwrap());
-    (result, warnings)
 }
 
 struct DropCheckedVm {

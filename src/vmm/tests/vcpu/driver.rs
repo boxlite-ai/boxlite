@@ -3,7 +3,7 @@
 
 use std::sync::Mutex;
 
-use boxlite_hypervisor::X86BootRegisters;
+use boxlite_hypervisor::{Vm as _, X86BootRegisters};
 
 use crate::{
     VmControl,
@@ -11,7 +11,7 @@ use crate::{
     control::ControlRegistry,
     events::EventLoop,
     lifecycle::Lifecycle,
-    mock_vm::{Call, CpuOperation, CpuPause, MockVm},
+    mock_vm::{Call, CpuOperation, CpuPause, MockMpState, MockVm, capture_warnings},
     vcpu::StartGate,
 };
 
@@ -116,6 +116,46 @@ fn assert_deadline(reply: Receiver<Result<u8>>, expected: &str) -> Box<Error> {
     };
     assert_eq!(reason.to_string(), expected);
     reason
+}
+
+#[test]
+fn revoke_diagnostic_distinguishes_startup_and_runnable_states() {
+    for (state, warning_count) in [
+        (MockMpState::AwaitingStartup, 0),
+        (MockMpState::Runnable, 1),
+    ] {
+        with_test_vm(MockVm::new().with_mp_state(state), 4, |vm| {
+            let workers = vm.driver.vcpus;
+            let vcpu = workers.host_vm.create_vcpu(3).unwrap();
+            let (output, warnings) = capture_warnings(|| workers.detach(vcpu, 3, true).unwrap());
+            assert!(matches!(output, WorkerOutput::Detached(_, Ok(()))));
+            assert_eq!(warnings.len(), warning_count, "{state:?}: {warnings:?}");
+
+            let reply = vm.control.enqueue_vcpu_resize(3).unwrap();
+            vm.drive_until("CPU 3 did not retire", |vm| {
+                matches!(vm.driver.slots[3], Slot::Detached(_))
+            });
+            assert_eq!(reply.try_recv().unwrap().unwrap(), 3);
+        });
+    }
+    with_test_vm(
+        MockVm::new().with_mp_state(MockMpState::ReadFailed),
+        4,
+        |vm| {
+            let reply = vm.control.enqueue_vcpu_resize(3).unwrap();
+            vm.drive_until("CPU 3 did not detach", |vm| {
+                matches!(vm.driver.slots[3], Slot::Detached(_))
+            });
+            let result = reply.try_recv().unwrap();
+            assert!(matches!(
+                result,
+                Err(Error::VcpuResizeUnsettled(reason))
+                    if matches!(*reason, Error::Hypervisor(boxlite_hypervisor::Error::ConfigureVcpu {
+                        id: 3, operation: "read MP state", ..
+                    }))
+            ));
+        },
+    );
 }
 
 #[test]

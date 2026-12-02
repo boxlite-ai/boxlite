@@ -145,7 +145,8 @@ The resulting `X86DetachedVcpu` can move between threads.
 - `reset` clears latched INIT and SIPI. A read failure before mutation
   allows reuse. If a write was attempted, the caller treats the CPU ID as
   unavailable for this VM.
-- `is_halted` reports KVM's MP state as a diagnostic.
+- `is_halted` reports whether KVM observes `HALTED`. The revoke diagnostic
+  uses `is_quiescent`, which also accepts `UNINITIALIZED` and `INIT_RECEIVED`.
 - `bind` installs a new kick reservation on the calling thread. A new
   thread inherits its creator's signal mask, so its creator must hold no
   kick reservation. The fd, XSAVE metadata and snapshot eligibility stay

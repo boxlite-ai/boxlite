@@ -17,14 +17,34 @@ use std::{
     time::Duration,
 };
 
-use kvm_bindings::{kvm_regs, kvm_segment};
+use kvm_bindings::{
+    KVM_MP_STATE_HALTED, KVM_MP_STATE_INIT_RECEIVED, KVM_MP_STATE_RUNNABLE,
+    KVM_MP_STATE_UNINITIALIZED, kvm_mp_state, kvm_regs, kvm_segment,
+};
 
 use super::*;
-use crate::{KvmVm, MemoryRegion, VcpuExit, VcpuHandle};
+use crate::{KvmVm, MemoryRegion, VcpuExit, VcpuHandle, X86DetachedVcpu};
 
 const RAM: usize = 0x10000;
 const REPORT_PORT: u16 = 0xe9;
 const DONE_PORT: u8 = 0x10;
+
+#[test]
+#[ignore = "requires Linux x86_64 with access to /dev/kvm"]
+fn quiescence_accepts_halt_and_startup_wait_states() {
+    let machine = Machine::new();
+    let ap = machine.park_new_ap();
+    for (mp_state, quiescent) in [
+        (KVM_MP_STATE_UNINITIALIZED, true),
+        (KVM_MP_STATE_INIT_RECEIVED, true),
+        (KVM_MP_STATE_HALTED, true),
+        (KVM_MP_STATE_RUNNABLE, false),
+    ] {
+        ap.state.fd.set_mp_state(kvm_mp_state { mp_state }).unwrap();
+        assert_eq!(ap.state.fd.get_mp_state().unwrap().mp_state, mp_state);
+        assert_eq!(ap.is_quiescent().unwrap(), quiescent, "MP state {mp_state}");
+    }
+}
 
 struct Ram(NonNull<u8>);
 

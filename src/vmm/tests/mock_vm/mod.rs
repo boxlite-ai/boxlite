@@ -7,6 +7,7 @@
 
 use std::{
     collections::{HashSet, VecDeque},
+    fmt::{self, Write as _},
     io,
     sync::{Arc, Condvar, Mutex},
 };
@@ -17,6 +18,43 @@ use boxlite_hypervisor::{
 
 #[cfg(target_arch = "x86_64")]
 use std::sync::mpsc;
+use tracing::{Event, Level, Metadata, Subscriber, field::Field, span};
+
+pub(crate) fn capture_warnings<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl Subscriber for Warnings {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() == Level::WARN
+        }
+
+        fn event(&self, event: &Event<'_>) {
+            if self.enabled(event.metadata()) {
+                let mut warning = String::new();
+                event.record(&mut |field: &Field, value: &dyn fmt::Debug| {
+                    write!(warning, "{}={value:?} ", field.name()).unwrap();
+                });
+                self.0.lock().unwrap().push(warning);
+            }
+        }
+
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    // Keep callsite interest independent of which test thread registers it first.
+    let _dispatcher = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let result = tracing::subscriber::with_default(Warnings(warnings.clone()), run);
+    let warnings = std::mem::take(&mut *warnings.lock().unwrap());
+    (result, warnings)
+}
 
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +63,16 @@ pub(crate) enum CpuOperation {
     Reset,
     Bind,
     ObservePark,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum MockMpState {
+    #[default]
+    Halted,
+    AwaitingStartup,
+    Runnable,
+    ReadFailed,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -195,6 +243,8 @@ pub(crate) struct MockVm {
     #[cfg(target_arch = "x86_64")]
     pause: Option<Arc<CpuPause>>,
     #[cfg(target_arch = "x86_64")]
+    mp_state: MockMpState,
+    #[cfg(target_arch = "x86_64")]
     kick_error: Option<(u32, Arc<Mutex<Option<io::ErrorKind>>>)>,
     /// The id of each vCPU entry into the guest, in order.
     entries: Arc<Mutex<Vec<u32>>>,
@@ -257,6 +307,12 @@ impl MockVm {
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn with_cpu_pause(mut self, pause: Arc<CpuPause>) -> Self {
         self.pause = Some(pause);
+        self
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn with_mp_state(mut self, state: MockMpState) -> Self {
+        self.mp_state = state;
         self
     }
 
@@ -394,6 +450,8 @@ impl Vm for MockVm {
             fail_reset_read_once: self.fail_reset_read_once == Some(id),
             #[cfg(target_arch = "x86_64")]
             pause: self.pause.clone(),
+            #[cfg(target_arch = "x86_64")]
+            mp_state: self.mp_state,
             entries: Arc::clone(&self.entries),
             kick: Arc::new(Kick {
                 #[cfg(target_arch = "x86_64")]
@@ -424,6 +482,8 @@ pub(crate) struct MockVcpu {
     fail_reset_read_once: bool,
     #[cfg(target_arch = "x86_64")]
     pause: Option<Arc<CpuPause>>,
+    #[cfg(target_arch = "x86_64")]
+    mp_state: MockMpState,
     entries: Arc<Mutex<Vec<u32>>>,
     kick: Arc<Kick>,
     data: [u8; 4],
@@ -578,14 +638,35 @@ impl boxlite_hypervisor::X86Vcpu for MockVcpu {
 pub(crate) struct ParkedMockVcpu(MockVcpu);
 
 #[cfg(target_arch = "x86_64")]
+impl ParkedMockVcpu {
+    fn mp_state(&self) -> Result<MockMpState> {
+        if let Some(pause) = &self.0.pause {
+            pause.pause(self.0.id, CpuOperation::ObservePark);
+        }
+        match self.0.mp_state {
+            MockMpState::ReadFailed => Err(Error::ConfigureVcpu {
+                id: self.0.id,
+                operation: "read MP state",
+                source: io::ErrorKind::Interrupted.into(),
+            }),
+            state => Ok(state),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 impl boxlite_hypervisor::X86DetachedVcpu for ParkedMockVcpu {
     type Vcpu = MockVcpu;
 
     fn is_halted(&self) -> Result<bool> {
-        if let Some(pause) = &self.0.pause {
-            pause.pause(self.0.id, CpuOperation::ObservePark);
-        }
-        Ok(true)
+        Ok(matches!(self.mp_state()?, MockMpState::Halted))
+    }
+
+    fn is_quiescent(&self) -> Result<bool> {
+        Ok(matches!(
+            self.mp_state()?,
+            MockMpState::Halted | MockMpState::AwaitingStartup
+        ))
     }
 
     fn reset(&mut self) -> std::result::Result<(), boxlite_hypervisor::VcpuResetError> {

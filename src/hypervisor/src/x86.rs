@@ -746,8 +746,14 @@ pub trait X86DetachedVcpu: Send {
     /// The thread-bound vCPU that [`bind`](Self::bind) returns.
     type Vcpu;
 
-    /// Whether the guest left the vCPU halted, as an offlined CPU does.
+    /// Whether the backend reports the vCPU as halted.
     fn is_halted(&self) -> Result<bool>;
+
+    /// Whether the backend reports a halt or a state waiting for startup.
+    /// Use the guest CPU operation to confirm the CPU's online state.
+    fn is_quiescent(&self) -> Result<bool> {
+        self.is_halted()
+    }
 
     /// Drops any INIT and SIPI received while parked; the vCPU then waits for
     /// a fresh INIT, as a CPU that never ran does.

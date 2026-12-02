@@ -241,14 +241,17 @@ impl<H: X86Vm> Workers<'_, H> {
         }
     }
 
-    fn detach(&self, vcpu: H::Vcpu, id: u8, check_offline: bool) -> Result<WorkerOutput<H>> {
+    fn detach(&self, vcpu: H::Vcpu, id: u8, check_quiescent: bool) -> Result<WorkerOutput<H>> {
         let detached = vcpu.detach().map_err(|(_vcpu, error)| Error::from(error))?;
-        let result = if check_offline {
+        let result = if check_quiescent {
             detached
-                .is_halted()
-                .map(|halted| {
-                    if !halted {
-                        tracing::warn!(vcpu = id, "retired a vCPU the guest had not offlined");
+                .is_quiescent()
+                .map(|quiescent| {
+                    if !quiescent {
+                        tracing::warn!(
+                            vcpu = id,
+                            "retired a vCPU with an unexpected execution state"
+                        );
                     }
                 })
                 .map_err(Error::from)

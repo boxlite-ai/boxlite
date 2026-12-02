@@ -813,8 +813,10 @@ CPU 0 and CPU 1    → drain I/O and acknowledge      → Paused
 Resume            → the same two workers continue
 ```
 
-When shrinking, the host checks KVM's halted state after detaching. A
-non-halted vCPU produces a warning and can still be retired successfully.
+When shrinking, the host checks KVM's execution state after detaching.
+`HALTED`, `UNINITIALIZED`, and `INIT_RECEIVED` are quiet. Other states
+produce a warning, and the vCPU can still be retired successfully.
+
 Guest confirmation remains the caller's source of online CPU state.
 
 Stop resolves queued and active resize calls before joining workers. A
