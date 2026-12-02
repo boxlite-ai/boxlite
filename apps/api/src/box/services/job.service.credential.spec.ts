@@ -6,7 +6,13 @@ import { Job } from '../entities/job.entity'
 describe('Credential job lifecycle', () => {
   it('preserves non-CREATE_BOX database failures', async () => {
     const failure = new Error('storage unavailable')
-    const service = new JobService({ insert: jest.fn().mockRejectedValue(failure) } as any, {} as any, {} as any)
+    const manager = {
+      findOne: jest.fn().mockResolvedValue({ id: 'box', runnerId: 'runner' }),
+      query: jest.fn().mockResolvedValue([]),
+      insert: jest.fn().mockRejectedValue(failure),
+    }
+    const repository = { manager: { transaction: (run: (tx: typeof manager) => unknown) => run(manager) } }
+    const service = new JobService(repository as any, {} as any, {} as any)
     const log = jest.spyOn(Logger.prototype, 'error').mockImplementation()
     try {
       await expect(service.createJob(null, JobType.START_BOX, 'runner', ResourceType.BOX, 'box', {})).rejects.toBe(

@@ -69,7 +69,7 @@ describe('JobService.claimPendingJobs', () => {
     expect(claimed[0].status).toBe(JobStatus.IN_PROGRESS)
 
     expect(jobRepository.update).toHaveBeenCalledWith(
-      { id: In(['job-1']), status: JobStatus.PENDING },
+      { id: In(['job-1']), status: JobStatus.PENDING, type: In(Object.values(JobType)) },
       expect.objectContaining({ status: JobStatus.IN_PROGRESS }),
       { returning: ['id'] },
     )

@@ -24,7 +24,17 @@
 
 import { readStackEnvironment } from '../src/stack-env.ts'
 import { gcpRunnerArtifactsBucket, resolveRunnerBinary } from '../stack/runner-binary.ts'
+import type { ResolvedRunnerBinary } from '../stack/runner-binary.ts'
 import type { deployStack } from '../stack/index.ts'
+import type { ProxyReleaseArtifacts } from '../src/deploy.ts'
+
+export const proxyArtifacts = (selection: {
+  apiImage: string
+  runner: ResolvedRunnerBinary
+}): ProxyReleaseArtifacts => ({
+  apiImage: selection.apiImage,
+  runner: JSON.stringify([selection.runner.tarballUrl, selection.runner.digest]),
+})
 
 export class PulumiProgramError extends Error {
   constructor(message: string) {
@@ -61,6 +71,7 @@ export type PulumiModules = {
     jsonStringify: unknown
     all: unknown
     secret: unknown
+    runtime: { isDryRun: () => boolean }
   }
   gcp: object
   random: object
@@ -172,6 +183,15 @@ export type ProgramInput = {
    * the store is the one place a stage's configuration comes from.
    */
   environment: NodeJS.ProcessEnv
+  stoppedRunnerSlots?: ReadonlySet<string>
+  holdAttempt?: string
+  proxyReleaseMarker?: string
+  beforeApply?: () => Promise<void>
+  prepareRelease?: (selection: {
+    apiImage: string
+    runner: ResolvedRunnerBinary
+    preview: boolean
+  }) => Promise<{ apiImage: string; runner: ResolvedRunnerBinary; legacyHoldIds?: Record<string, string> }>
   /** Where `mdeploy.config.json` is found. Defaults to the process's own directory. */
   cwd?: string
   loadModules?: ModuleLoader
@@ -200,6 +220,11 @@ export const gcpProgram =
     project,
     zone = null,
     environment,
+    stoppedRunnerSlots,
+    holdAttempt,
+    proxyReleaseMarker,
+    beforeApply,
+    prepareRelease,
     cwd,
     loadModules: load = loadModules,
     deployStackWith,
@@ -215,6 +240,8 @@ export const gcpProgram =
      * the code is cheaper than a comment asking the next person to preserve it.
      */
     const { loadDeployConfig } = await import('../src/config.ts')
+    const { loadBuildConfig } = await import('mbuild/config')
+    const { addressesFor, resolveRegistry } = await import('mbuild/address')
     const { loadConfig: loadStageConfig } = await import('mstage/config')
     const { deployStack: realDeployStack } = await import('../stack/index.ts')
     const deployStack = deployStackWith ?? realDeployStack
@@ -257,7 +284,22 @@ export const gcpProgram =
       staging: { cloud: 'gcp', bucket: artifactsBucket },
     })
 
-    const outputs = deployStack({
+    const buildConfig = loadBuildConfig({ cwd: config.root })
+    const preview = modules.pulumi.runtime.isDryRun()
+    const selection =
+      prepareRelease &&
+      (await prepareRelease({
+        apiImage: addressesFor({
+          config: buildConfig,
+          registry: resolveRegistry({ config: buildConfig, stage, region, project }),
+          tag: stackEnvironment.tag,
+        }).api!,
+        runner: runnerBinary,
+        preview,
+      }))
+    if (beforeApply && !preview) await beforeApply()
+
+    const { proxyRevision, proxyFleet, ...outputs } = deployStack({
       providers: gcpStackProviders({
         stage,
         region,
@@ -271,6 +313,12 @@ export const gcpProgram =
         zoneId: stackEnvironment.dnsZoneId,
         relayHost: stackEnvironment.mailRelayHost,
         artifactsBucket,
+        stoppedRunnerSlots,
+        holdAttempt,
+        proxyReleaseMarker,
+        buildConfig,
+        apiImage: selection?.apiImage,
+        legacyHoldIds: selection?.legacyHoldIds,
         // The hosts are bounded by the same prefix the storage module bounds
         // the API with, so it is read from the one declaration of it.
         volumePrefix: config.storage.volumePrefix,
@@ -290,7 +338,7 @@ export const gcpProgram =
         internetEgress: true,
         senderDomain: stackEnvironment.senderDomain,
         userDomain: stackEnvironment.userDomain,
-        runnerBinary,
+        runnerBinary: selection?.runner ?? runnerBinary,
         runnerFleet: stackEnvironment.runnerFleet,
         filestoreProjects: stackEnvironment.filestoreProjects,
         apiEnvironment: stackEnvironment.apiEnvironment,
@@ -304,5 +352,16 @@ export const gcpProgram =
       },
     })
 
-    return { ...outputs }
+    if (!proxyReleaseMarker) return outputs
+    if (!selection || !proxyRevision || !proxyFleet)
+      throw new PulumiProgramError('Proxy release requires deployment outputs')
+    return {
+      ...outputs,
+      proxyRelease: {
+        marker: proxyReleaseMarker,
+        ...proxyArtifacts(selection),
+        revision: proxyRevision,
+        fleet: proxyFleet,
+      },
+    }
   }

@@ -255,6 +255,8 @@ const clickHouseRetentionFor = (mode: ClickHouseMode, configured: number | null)
 
 /** What the deploy reports, and what a post-deploy check reads. */
 export type StackOutputs = {
+  proxyRevision?: $util.Output<string>
+  proxyFleet?: $util.Output<string>
   apiUrl: $util.Output<string>
   proxyUrl: $util.Output<string>
   databaseId: $util.Output<string>
@@ -626,6 +628,9 @@ export const deployStack = ({
     clickHouseId: clickhouse.active ? clickhouse.id : null,
     registryProxyUrl: registryProxy.active ? registryProxy.url : null,
     runnerIds: runners.ids,
+    ...(api.deploymentRevision && runners.policyRevisions
+      ? { proxyRevision: api.deploymentRevision, proxyFleet: $jsonStringify(runners.policyRevisions) }
+      : {}),
   }
 }
 

@@ -502,8 +502,10 @@ paths:
         Initializes the VM and starts its main command. A running VM can have
         an unstarted container; this call starts it. It is not a read-only check.
         Transitions: configured → running, stopped → running.
-        A stopped proxy-bound Box assigned to a V2 Runner returns 503 with
-        `runner_proxy_unsupported` in `diagnostic.code` before scheduling start.
+        A stopped proxy-bound Box can restart on its owning V2 Runner when
+        that Runner has fresh proxy capability. A different or incompatible
+        V2 Runner returns 503 with `runner_proxy_unsupported` in
+        `diagnostic.code` before scheduling start.
       tags: [Boxes]
       parameters:
         - $ref: "#/components/parameters/idempotencyKey"
@@ -4050,7 +4052,8 @@ components:
           description: |
             A BoxLite Cloud proxy registration selected by name. Omission on
             create leaves the Box unbound. Explicit null is an unbind on update.
-            Binding requires a compatible BoxLite Cloud V0 Runner.
+            Binding requires a compatible BoxLite Cloud Runner. V0 uses
+            HTTPS bootstrap and V2 uses the versioned Runner job protocol.
 
     OutboundSnapshot:
       type: object

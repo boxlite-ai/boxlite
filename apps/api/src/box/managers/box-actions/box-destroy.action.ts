@@ -71,7 +71,7 @@ export class BoxDestroyAction extends BoxAction {
 
       const needsTransition = box.state !== BoxState.DESTROYING
       if (needsTransition || boxInfo.failedDestroyJob) {
-        await runnerAdapter.destroyBox(box.id)
+        await runnerAdapter.destroyBox(box.id, lockCode)
         if (needsTransition) await this.updateBoxState(box, BoxState.DESTROYING, lockCode)
       }
 

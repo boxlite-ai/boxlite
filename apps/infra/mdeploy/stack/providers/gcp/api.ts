@@ -315,6 +315,7 @@ const bindingsFor = ({
 export const gcpApiProvider =
   ({
     dependencies,
+    proxyReleaseMarker,
     project,
     region,
     zone,
@@ -326,6 +327,7 @@ export const gcpApiProvider =
     runnerAccount,
   }: {
     dependencies: ApiDependencies
+    proxyReleaseMarker?: string
     project: string
     region: string
     /** The zone the runner data disks live in, which the disk grant is bounded to. */
@@ -487,6 +489,7 @@ export const gcpApiProvider =
           : {}),
         template: {
           ...(maxInstanceCount !== undefined ? { scaling: { maxInstanceCount } } : {}),
+          ...(proxyReleaseMarker ? { labels: { 'boxlite-proxy-release': proxyReleaseMarker } } : {}),
           serviceAccount: placement.serviceAccount,
           /*
            * The Cloud SQL proxy the platform builds in, as a volume.
@@ -1050,6 +1053,9 @@ export const gcpApiProvider =
       // from, and where the control plane is called.
       url: $util.output(`https://${hosts.dashboard}`),
       address: $util.output(`https://${apiHost}`),
+      ...(proxyReleaseMarker
+        ? { deploymentRevision: service.latestReadyRevision.apply((name: string) => name.split('/').at(-1)!) }
+        : {}),
       identity: placement.serviceAccount,
       // A log-based metric filters on the service's own name, which is what
       // this cloud's monitoring knows it by.

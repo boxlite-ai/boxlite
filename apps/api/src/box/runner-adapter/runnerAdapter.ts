@@ -14,6 +14,8 @@ import { BoxState } from '../enums/box-state.enum'
 import { RunnerServiceInfo } from '../common/runner-service-info'
 import type { ManagedCommand, ManagedReceipt } from './protected-outbound'
 import type { ProtectedBootCapability, ProtectedBootControl } from './protected-runner'
+import type { EntityManager } from 'typeorm'
+import type { LockCode } from '../common/redis-lock.provider'
 
 export interface RunnerBoxInfo {
   state: BoxState
@@ -64,15 +66,17 @@ export interface RunnerAdapter {
     image: string,
     metadata?: { [key: string]: string },
     nestedVirtualization?: boolean,
+    lockOwner?: LockCode,
   ): Promise<StartBoxResponse | undefined>
   startBox(
     boxId: string,
     authToken: string,
     metadata?: { [key: string]: string },
     skipStart?: boolean,
+    lockOwner?: LockCode,
   ): Promise<StartBoxResponse | undefined>
-  stopBox(boxId: string, force?: boolean): Promise<void>
-  destroyBox(boxId: string): Promise<void>
+  stopBox(boxId: string, force?: boolean, lockOwner?: LockCode): Promise<void>
+  destroyBox(boxId: string, lockOwner?: LockCode, manager?: EntityManager): Promise<void>
 
   updateNetworkSettings(
     boxId: string,

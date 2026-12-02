@@ -13,11 +13,12 @@ describe('Runner capability declarations', () => {
     'persists declaration %p verbatim, absent as null',
     async (capabilities) => {
       const service = Object.create(RunnerService.prototype) as RunnerService
-      const write = jest.fn().mockResolvedValue(true)
+      const write = jest.fn().mockResolvedValue({ affected: 1 })
       Object.assign(service, {
         logger: { debug: jest.fn() },
         findOne: jest.fn().mockResolvedValue({ id: 'runner', state: RunnerState.READY }),
-        updateRunnerUnlessDecommissioned: write,
+        runnerRepository: { update: write },
+        dataSource: {},
         eventEmitter: { emit: jest.fn() },
       })
       await service.updateRunnerHealth('runner', undefined, undefined, undefined, undefined, undefined, 'dev', false, {
@@ -34,7 +35,7 @@ describe('Runner capability declarations', () => {
         'Runner health persisted',
       )
       expect(write).toHaveBeenCalledWith(
-        'runner',
+        expect.objectContaining({ id: 'runner' }),
         expect.objectContaining({
           capabilities: capabilities ?? null,
         }),
@@ -44,11 +45,12 @@ describe('Runner capability declarations', () => {
 
   it('does not replace capabilities after an info-read failure', async () => {
     const service = Object.create(RunnerService.prototype) as RunnerService
-    const write = jest.fn().mockResolvedValue(true)
+    const write = jest.fn().mockResolvedValue({ affected: 1 })
     Object.assign(service, {
       logger: { debug: jest.fn() },
       findOne: jest.fn().mockResolvedValue({ id: 'runner', state: RunnerState.READY }),
-      updateRunnerUnlessDecommissioned: write,
+      runnerRepository: { update: write },
+      dataSource: {},
       eventEmitter: { emit: jest.fn() },
     })
     await service.updateRunnerHealth(
@@ -65,13 +67,14 @@ describe('Runner capability declarations', () => {
     expect(write.mock.calls[0][1]).not.toHaveProperty('capabilities')
   })
 
-  it.each([null, 'filestore', 1, ['filestore', 1]])('rejects invalid capabilities %p on the heartbeat boundary', (value) => {
-    const dto = Object.assign(new RunnerHealthcheckDto(), {
-      appVersion: 'dev',
-      capabilities: value,
-    })
-    expect(validateSync(dto).map((error) => error.property)).toEqual(
-      expect.arrayContaining(['capabilities']),
-    )
-  })
+  it.each([null, 'filestore', 1, ['filestore', 1]])(
+    'rejects invalid capabilities %p on the heartbeat boundary',
+    (value) => {
+      const dto = Object.assign(new RunnerHealthcheckDto(), {
+        appVersion: 'dev',
+        capabilities: value,
+      })
+      expect(validateSync(dto).map((error) => error.property)).toEqual(expect.arrayContaining(['capabilities']))
+    },
+  )
 })

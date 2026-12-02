@@ -26,6 +26,7 @@ describe('RunnerAdapterV2 createBox', () => {
       ResourceType.BOX,
       'box-cpu',
       expect.objectContaining({ cpuQuota: cpu }),
+      undefined,
     )
   })
   it.each([false, true])('forwards persisted guest privilege %s to the create job', async (privileged) => {
@@ -43,6 +44,7 @@ describe('RunnerAdapterV2 createBox', () => {
       ResourceType.BOX,
       'box-1',
       expect.objectContaining({ privileged }),
+      undefined,
     )
   })
 
@@ -63,7 +65,8 @@ describe('RunnerAdapterV2 createBox', () => {
     async (capabilities) => {
       const jobService = { createJob: jest.fn().mockResolvedValue(undefined) } as any
       const adapter = new RunnerAdapterV2({} as any, {} as any, jobService)
-      Object.assign(adapter as any, { config: { get: () => false },
+      Object.assign(adapter as any, {
+        config: { get: () => false },
         runnerRepository: { findOne: jest.fn().mockResolvedValue({ id: 'runner-1', capabilities }) },
       })
       await adapter.init({ id: 'runner-1', capabilities } as any)
@@ -118,7 +121,8 @@ describe('RunnerAdapterV2 createBox', () => {
     const lastChecked = new Date('2026-11-14T02:00:00Z')
     const jobService = { createJob: jest.fn().mockResolvedValue(undefined) } as any
     const adapter = new RunnerAdapterV2({} as any, {} as any, jobService)
-    Object.assign(adapter as any, { config: { get: () => false },
+    Object.assign(adapter as any, {
+      config: { get: () => false },
       runnerRepository: {
         findOne: jest.fn().mockResolvedValue({
           id: 'runner-1',
@@ -184,7 +188,8 @@ describe('RunnerAdapterV2 createBox', () => {
   it('dispatches a filestore volume when the runner declared the capability', async () => {
     const jobService = { createJob: jest.fn().mockResolvedValue(undefined) } as any
     const adapter = new RunnerAdapterV2({} as any, {} as any, jobService)
-    Object.assign(adapter as any, { config: { get: () => false },
+    Object.assign(adapter as any, {
+      config: { get: () => false },
       runnerRepository: { findOne: jest.fn().mockResolvedValue({ id: 'runner-1', capabilities: ['filestore'] }) },
     })
     await adapter.init({ id: 'runner-1', capabilities: ['filestore'] } as any)
@@ -217,6 +222,7 @@ describe('RunnerAdapterV2 createBox', () => {
           }),
         ],
       }),
+      undefined,
     )
   })
 
@@ -270,6 +276,7 @@ describe('RunnerAdapterV2 createBox', () => {
           },
         ],
       }),
+      undefined,
     )
   })
 
@@ -290,6 +297,7 @@ describe('RunnerAdapterV2 createBox', () => {
       ResourceType.BOX,
       'box-1',
       expect.objectContaining({ image: pinned }),
+      undefined,
     )
   })
 
@@ -317,6 +325,7 @@ describe('RunnerAdapterV2 createBox', () => {
       ResourceType.BOX,
       'box-1',
       expect.objectContaining({ outboundEnabled: true, outboundAllowNet: ['api.openai.com'] }),
+      undefined,
     )
     expect(jobService.createJob.mock.calls[0][5]).not.toHaveProperty('networkBlockAll')
   })

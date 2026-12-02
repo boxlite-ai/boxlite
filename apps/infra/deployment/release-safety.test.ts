@@ -2179,7 +2179,7 @@ test('every workflow and composite session-checking step receives its caller tok
   }
   // Plan read; grouped image check; Runner check/build; two apply callers;
   // and the reusable image wrapper's session check.
-  assert.equal(checked, 9, `expected every session-checking step swept, saw ${checked}`)
+  assert.equal(checked, 10, `expected every session-checking step swept, saw ${checked}`)
 })
 
 test('API publishing builds once and promotes that exact image without rebuilding', () => {

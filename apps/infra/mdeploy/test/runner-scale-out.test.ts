@@ -29,16 +29,23 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
       previous ? Object.defineProperty(globalThis, key, previous) : Reflect.deleteProperty(globalThis, key),
     )
   }
-  const provider = gcpRunnerProvider({
-    project: 'project',
-    zone: 'us-east5-a',
-    volumePrefix: 'boxlite-volume',
-    artifactsBucket: 'artifacts',
-    adminApiKey: 'admin',
-    regionId: 'region',
-    dependsOn: [],
-    placement: { cloud: 'gcp', subnetwork: output('subnet'), serviceAccount: output('runner@example.test') } as any,
-  })
+  const stoppedRunnerSlots = new Set<string>()
+  const providerFor = (holdAttempt: string) => {
+    const input = {
+      project: 'project',
+      zone: 'us-east5-a',
+      volumePrefix: 'boxlite-volume',
+      artifactsBucket: 'artifacts',
+      stoppedRunnerSlots,
+      holdAttempt,
+      adminApiKey: 'admin',
+      regionId: 'region',
+      dependsOn: [],
+      placement: { cloud: 'gcp', subnetwork: output('subnet'), serviceAccount: output('runner@example.test') } as any,
+    }
+    return gcpRunnerProvider(input)
+  }
+  const provider = providerFor('first')
   const requestFor = (count: number): RunnerRequest => ({
     size: 'small',
     rootDiskGb: 100,
@@ -97,6 +104,28 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
       assert.equal(fleet.args.skipAwaitRollout, false)
       assert.ok(fleet.options.dependsOn.includes(canary.resource))
       assert.deepEqual(fleet.args.osPolicies, canary.args.osPolicies)
+    }
+  })
+  await t.test('GCP keeps stopped instances but targets only running slots in their batch', () => {
+    resources.clear()
+    stoppedRunnerSlots.add('Runner-runner-3')
+    stoppedRunnerSlots.add('Runner-runner-4')
+    try {
+      provider(requestFor(4))
+      assert.ok(resources.has('Runner-runner-3'))
+      assert.ok(resources.has('Runner-runner-4'))
+      const registration = resources.get('RegisterExtraRunners')!
+      assert.equal(registration.args.environment.STOPPED_RUNNERS, '["runner-3","runner-4"]')
+      assert.ok(resources.get('RunnerBinaryFleet')?.options.dependsOn.includes(registration.resource))
+      assert.deepEqual(resources.get('RunnerBinaryFleet')?.args.instanceFilter.inclusionLabels, [
+        { labels: { 'boxlite-runner': 'runner-2', 'boxlite-stage': 'dev' } },
+      ])
+      resources.clear()
+      providerFor('second')(requestFor(4))
+      const next = resources.get('RegisterExtraRunners')!
+      assert.notDeepEqual(next.args.triggers, registration.args.triggers, 'the hold must run on the next Apply')
+    } finally {
+      stoppedRunnerSlots.clear()
     }
   })
   await t.test('GCP policies select only their own stage in a shared project', () => {

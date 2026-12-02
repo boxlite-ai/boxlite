@@ -67,7 +67,6 @@ const memoryBackend = () => {
       readCheckpoint: () => Promise.reject(new Error('the in-memory backend keeps no checkpoint')),
       writeCheckpoint: () => Promise.reject(new Error('the in-memory backend keeps no checkpoint')),
       readLock: () => Promise.reject(new Error('the in-memory backend takes no lock')),
-      removeLock: () => Promise.reject(new Error('the in-memory backend takes no lock')),
     },
   }
   return { backend, calls, objects }

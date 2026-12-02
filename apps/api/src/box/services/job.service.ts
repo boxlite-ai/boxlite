@@ -7,7 +7,7 @@
 import { ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
 import { JobConflictError } from '../errors/job-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
-import { Repository, LessThan, In, EntityManager } from 'typeorm'
+import { Repository, LessThan, In, EntityManager, FindOptionsWhere } from 'typeorm'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { ResourceTypeForJobType } from '../dto/job-type-map.dto'
@@ -18,10 +18,16 @@ import { JobStateHandlerService } from './job-state-handler.service'
 import { propagation, context as otelContext } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
+import { STATE_CHANGE_JOB_OWNER } from '../constants/protected-job'
+import type { LockCode } from '../common/redis-lock.provider'
+import { lockOrdinaryBox } from '../stores/outbound-policy.store'
 
 const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
 const DEFAULT_STALE_TIMEOUT_MINUTES = 10
+
+const ordinaryJobType = In(Object.values(JobType))
+const ordinaryLifecycle = new Set([JobType.CREATE_BOX, JobType.START_BOX, JobType.STOP_BOX, JobType.DESTROY_BOX])
 
 @Injectable()
 export class JobService {
@@ -47,12 +53,14 @@ export class JobService {
     resourceType: ResourceTypeForJobType<T>,
     resourceId: string,
     payload?: string | Record<string, any>,
+    lockOwner?: LockCode,
   ): Promise<Job> {
     // Use provided manager if available, otherwise use default repository
     const repo = manager ? manager.getRepository(Job) : this.jobRepository
 
     // Capture current OpenTelemetry trace context for distributed tracing
-    const traceContext = this.captureTraceContext()
+    const trace = this.captureTraceContext()
+    const traceContext = lockOwner ? { ...trace, [STATE_CHANGE_JOB_OWNER]: lockOwner.getCode() } : trace
 
     const encodedPayload = typeof payload === 'string' ? payload : payload ? JSON.stringify(payload) : undefined
 
@@ -67,7 +75,16 @@ export class JobService {
         traceContext,
       })
 
-      await repo.insert(job)
+      if (ordinaryLifecycle.has(type)) {
+        const insert = async (transaction: EntityManager) => {
+          await lockOrdinaryBox(transaction, resourceId, runnerId, type === JobType.DESTROY_BOX)
+          await transaction.insert(Job, job)
+        }
+        if (manager) await insert(manager)
+        else await repo.manager.transaction(insert)
+      } else {
+        await repo.insert(job)
+      }
 
       // Log with context-specific info
       const contextInfo = resourceId ? `${resourceType} ${resourceId}` : 'N/A'
@@ -118,7 +135,7 @@ export class JobService {
   }
 
   async findOne(jobId: string): Promise<Job | null> {
-    return this.jobRepository.findOneBy({ id: jobId })
+    return this.jobRepository.findOneBy({ id: jobId, type: ordinaryJobType })
   }
 
   async pollJobs(runnerId: string, limit = 10, timeoutSeconds = 30, abortSignal?: AbortSignal): Promise<JobDto[]> {
@@ -243,7 +260,7 @@ export class JobService {
   ): Promise<Job> {
     const updatedJob = await this.jobRepository.manager.transaction(async (manager) => {
       const job = await manager.findOne(Job, {
-        where: { id: jobId },
+        where: { id: jobId, type: ordinaryJobType },
         lock: { mode: 'pessimistic_write' },
       })
       if (!job) {
@@ -298,6 +315,7 @@ export class JobService {
       where: {
         runnerId,
         status: JobStatus.PENDING,
+        type: ordinaryJobType,
       },
       order: {
         createdAt: 'ASC',
@@ -307,7 +325,7 @@ export class JobService {
   }
 
   async findJobsForRunner(runnerId: string, status?: JobStatus, page = 1, limit = 100): Promise<PaginatedList<JobDto>> {
-    const whereCondition: { runnerId: string; status?: JobStatus } = { runnerId }
+    const whereCondition: FindOptionsWhere<Job> = { runnerId, type: ordinaryJobType }
 
     if (status) {
       whereCondition.status = status
@@ -339,6 +357,7 @@ export class JobService {
       where: {
         resourceType,
         resourceId,
+        type: ordinaryJobType,
       },
       order: {
         createdAt: 'DESC',
@@ -416,7 +435,7 @@ export class JobService {
       const staleJobs = await this.jobRepository.find({
         where: {
           status: JobStatus.IN_PROGRESS,
-          type: In(Object.values(JobType)),
+          type: ordinaryJobType,
           updatedAt: LessThan(threshold),
         },
         take: 500,
@@ -460,6 +479,7 @@ export class JobService {
       where: {
         runnerId,
         status: JobStatus.PENDING,
+        type: ordinaryJobType,
       },
       order: {
         createdAt: 'ASC',
@@ -479,6 +499,7 @@ export class JobService {
       {
         id: In(jobs.map((job) => job.id)),
         status: JobStatus.PENDING,
+        type: ordinaryJobType,
       },
       {
         status: JobStatus.IN_PROGRESS,

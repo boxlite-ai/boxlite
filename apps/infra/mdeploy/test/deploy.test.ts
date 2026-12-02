@@ -12,7 +12,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { resolveDeployTarget } from '../src/deploy.ts'
-import { pulumiDeploy } from '../src/pulumi.ts'
+import { gcpTarget, pulumiDeploy } from '../src/pulumi.ts'
+import { deployWithProxyAdmission, type ProxyAdmissionCI } from '../src/proxy-admission.ts'
 import { DnsAuthorizationError } from '../src/dns-authorization.ts'
 import { DEPLOY_GROUP, PULUMI_GROUP, SERVICE_GROUPS } from '../src/env.ts'
 import { REQUIRED_CREDENTIAL_SECONDS, REQUIRED_PREVIEW_SECONDS, windowFor } from '../src/credential-window.ts'
@@ -154,7 +155,13 @@ test('a refresh reaches the engine as a refresh, not as the preview it resembles
  * anything. A guard that can refuse every GCP apply is worth exercising through
  * the function that calls it rather than only beside it.
  */
-const applying = ({ held, intent = 'deploy' as const }: { held: { name: string; domain: string }[]; intent?: 'deploy' | 'diff' }) => {
+const applying = ({
+  held,
+  intent = 'deploy' as const,
+}: {
+  held: { name: string; domain: string }[]
+  intent?: 'deploy' | 'diff'
+}) => {
   const started: string[] = []
   return {
     started,
@@ -195,6 +202,123 @@ test('a preview is not refused, because it creates nothing to be refused about',
   })
   await run().catch(() => {})
   assert.deepEqual(started, ['engine'], 'a preview must still reach the engine')
+})
+
+test('a locked stack cannot change stopped Runner scheduling', async (t) => {
+  const admin = t.mock.method(globalThis, 'fetch', async () =>
+    Response.json([{ id: 'stopped', name: 'runner-2', unschedulable: false }]),
+  )
+  const lines: string[] = []
+  const result = await pulumiDeploy({
+    config,
+    scope: scope({ home: 'gcp', project: 'boxlite-dev-project' }),
+    identity: identity('gcp') as any,
+    state: { bucket: 'boxlite-state' },
+    stageEnvironment: {
+      PULUMI_CONFIG_PASSPHRASE: 'passphrase',
+      STACK_DOMAIN: 'dev.boxlite.ai',
+      ADMIN_API_KEY: 'fixture-admin',
+      RUNNERS: '2',
+    },
+    stoppedRunnerSlots: new Set(['Runner-runner-2']),
+    lookupAuthorizations: () => ({ ok: true, held: [] }),
+    log: (line) => lines.push(line),
+    createStackWith: async () => ({
+      setAllConfig: async () => {},
+      up: async () => {
+        throw new Error('the stack is currently locked')
+      },
+      preview: async () => {},
+      destroy: async () => {},
+      refresh: async () => {},
+    }),
+  })
+  assert.equal(result, 1)
+  assert.ok(
+    lines.some((line) => line.includes('the stack is currently locked')),
+    lines.join('\n'),
+  )
+  assert.equal(admin.mock.callCount(), 0, 'the rejected apply already contacted the Runner admin API')
+})
+
+test('resuming closed or committed GCP admission refuses a lock or pending checkpoint before any write', async () => {
+  const prefix = 'r101-201-501'
+  const closed = {
+    marker: `${prefix}-1-closed`,
+    apiImage: 'registry.example.com/api@sha256:fixed',
+    runner: 'runner-checksum',
+    revision: 'closed-revision',
+    fleet: 'runner-policy',
+  }
+  const ci: ProxyAdmissionCI = {
+    prefix,
+    attempt: '2',
+    handoff: closed,
+    configurationChanged: async () => undefined,
+    publish: async () => assert.fail('a failed resume must not publish'),
+  }
+
+  for (const phase of ['closed', 'open']) {
+    for (const locked of [true, false]) {
+      const calls: string[] = []
+      const checkpoint = Buffer.from(
+        JSON.stringify({
+          version: 3,
+          checkpoint: {
+            latest: {
+              pending_operations: [{ type: 'updating' }],
+              resources: [
+                {
+                  type: 'pulumi:pulumi:Stack',
+                  outputs: {
+                    proxyRelease: { ...closed, marker: `${prefix}-1-${phase}`, revision: `${phase}-revision` },
+                  },
+                },
+              ],
+            },
+          },
+        }),
+      )
+      const target = gcpTarget({
+        config,
+        scope: scope({ home: 'gcp', project: 'boxlite-dev-project' }),
+        identity: {
+          ...identity('gcp'),
+          childEnvironment: async () => assert.fail('a refused resume must not reach gcloud'),
+        },
+        stateBucket: async () => assert.fail('a refused resume must not start an Apply'),
+        backend: {
+          home: 'gcp',
+          state: {
+            readLock: async () => {
+              calls.push('lock')
+              return locked
+                ? { payload: Buffer.from('held'), remove: async () => assert.fail('must not clear a lock') }
+                : null
+            },
+            readCheckpoint: async () => {
+              calls.push('checkpoint')
+              return checkpoint
+            },
+          },
+        } as Parameters<typeof gcpTarget>[0]['backend'],
+      })
+      await assert.rejects(
+        deployWithProxyAdmission(
+          target,
+          {
+            intent: 'deploy',
+            stageEnvironment: { STACK_DOMAIN: 'example.com', OUTBOUND_PROXY_REGISTRY_ENABLED: 'true' },
+            log: () => {},
+          },
+          async () => assert.fail('a refused resume must not contact the serving API'),
+          ci,
+        ),
+        locked ? /stage is locked/ : /deployment state needs reconciliation/,
+      )
+      assert.deepEqual(calls, locked ? ['lock'] : ['lock', 'checkpoint'])
+    }
+  }
 })
 
 /*

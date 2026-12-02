@@ -247,28 +247,7 @@ func (c ProtectedBootConfig) handleBoot(operation sdk.ProtectedBootOperation, na
 			}
 			normalizeProtectedKey(&route.Key)
 			key = route.Key
-			payload = runnerbox.ProtectedStart{
-				Restart: route.Restart,
-				Adopt:   route.Key.RegistrationID == nil,
-				Volumes: route.Volumes,
-				Payload: func(granted *runnerbox.ProtectedProxyRoute) (any, error) {
-					if route.Generation != "" {
-						if (route.Key.RegistrationID != nil) != (granted != nil) {
-							return nil, errProtectedAuthorization
-						}
-						route.Scheme, route.Host, route.Port, route.Credential = "", "", 0, nil
-						if granted != nil {
-							route.Scheme, route.Host, route.Port, route.Credential = granted.Scheme, granted.Host, granted.Port, granted.Credential
-						}
-					}
-					route.Volumes = nil
-					return struct {
-						protectedBootRoute
-						DoHURL     string `json:"doh_url"`
-						DoHAddress string `json:"doh_address"`
-					}{route, protectedDoHURL, protectedDoHAddress}, nil
-				},
-			}
+			payload = protectedStartPayload(route)
 		} else if _, err := readProtectedPayload(ctx, &key); err != nil {
 			ctx.Status(http.StatusBadRequest)
 			return
@@ -296,6 +275,31 @@ func (c ProtectedBootConfig) handleBoot(operation sdk.ProtectedBootOperation, na
 			return
 		}
 		ctx.JSON(http.StatusOK, gin.H{"box_id": boxID, "receipt": result})
+	}
+}
+
+func protectedStartPayload(route protectedBootRoute) runnerbox.ProtectedStart {
+	return runnerbox.ProtectedStart{
+		Restart: route.Restart,
+		Adopt:   route.Key.RegistrationID == nil,
+		Volumes: route.Volumes,
+		Payload: func(granted *runnerbox.ProtectedProxyRoute) (any, error) {
+			if route.Generation != "" {
+				if (route.Key.RegistrationID != nil) != (granted != nil) {
+					return nil, errProtectedAuthorization
+				}
+				route.Scheme, route.Host, route.Port, route.Credential = "", "", 0, nil
+				if granted != nil {
+					route.Scheme, route.Host, route.Port, route.Credential = granted.Scheme, granted.Host, granted.Port, granted.Credential
+				}
+			}
+			route.Volumes = nil
+			return struct {
+				protectedBootRoute
+				DoHURL     string `json:"doh_url"`
+				DoHAddress string `json:"doh_address"`
+			}{route, protectedDoHURL, protectedDoHAddress}, nil
+		},
 	}
 }
 

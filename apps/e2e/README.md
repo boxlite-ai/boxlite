@@ -816,10 +816,10 @@ bootstrap capability. Hold an old API or worker across the traffic switch and
 verify that managed admission stays closed. Check from the deployment provider
 that the old workloads have exited and their routes and schedules are retired.
 
-Open admission in the same CI run after the deployment checks pass, then verify
-the serving configuration and a managed create. Record the results of the
-ordinary V0 and V2 probes throughout. Leave credentials and request payloads
-out of the evidence.
+Open admission in the same CI run after the deployment checks pass and verify
+the serving configuration. Run managed create and the ordinary V0 and V2
+probes in the dev acceptance after deployment. Leave credentials and request
+payloads out of the evidence.
 
 Capture exact launch and gate-release receipts for a successful managed create.
 Record the original Box ID and outcome when a held prepare response resumes.
@@ -959,8 +959,14 @@ release check. The local bridge results establish only the Runtime behavior.
 
 Run the protected Runner adapter and outbound store suites against a private
 loopback PostgreSQL instance. They cover refusal before Box persistence on
-HTTP-only V0 and V2-only placement. They also check that a stopped Box with
-a V0 proxy binding cannot dispatch a legacy V2 job.
+HTTP-only V0 and legacy V2 placement. They also exercise V2 queue authorization
+and require a fresh epoch before releasing a volume-backed restart.
+
+After deploying dev, run `test_v2_managed_proxy_update_and_restart_keep_volume_and_route`
+against its fixture with V2 capacity for the test organization. The case checks
+the actual V2 assignment in PostgreSQL and updates the running guest’s route.
+After restart it checks the new epoch, saved volume contents, and guest DNS and
+TCP through the updated proxy.
 
 ```bash
 make test:apps:api TEST_FILES='protected-runner.spec.ts|outbound-policy.store.integration.spec.ts'

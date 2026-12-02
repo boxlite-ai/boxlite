@@ -247,6 +247,7 @@ export const fetchStageEnvironment = async ({
   backend,
   groups = ROLLOUT_GROUPS,
   readStore = readEnvironment,
+  versionId,
 }: {
   config: MstageConfig
   scope: Scope
@@ -256,13 +257,14 @@ export const fetchStageEnvironment = async ({
   groups?: readonly string[]
   /** The store read, injectable so the narrowing can be tested without AWS. */
   readStore?: typeof readEnvironment
+  versionId?: string
 }): Promise<StageEnvironment> => {
   const app = scope.app as string
   const stage = scope.stage as string
   // One read narrowed per group, rather than one read each: two reads can
   // straddle an edit, and a deploy that shipped the deploy group from before it
   // and a service group from after would be a stage nobody configured.
-  const stored = await readStore({ clients: backend, app, stage })
+  const stored = await readStore({ clients: backend, app, stage, ...(versionId ? { versionId } : {}) })
   const narrow = (group: string): Record<string, string> =>
     valuesOfGroup({
       group,

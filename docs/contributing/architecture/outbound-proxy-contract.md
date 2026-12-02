@@ -100,9 +100,10 @@ exact-epoch validation.
 For example, `{"mode":"enabled","allow_net":["packages.example.com"],"proxy":"build-egress"}`
 selects `build-egress` for allowed traffic. Failure to use the proxy ends the attempt.
 
-The first release requires an HTTPS V0 Runner with proxy bootstrap, staging, and
-readback support for every binding. Bound create skips the warm pool. Ineligible placements
-fail before dispatch or credential delivery, including HTTP-only and V2 Runners.
+A proxy binding requires either an HTTPS V0 Runner with protected bootstrap and
+readback or an authenticated V2 Runner with fresh protected queue readiness.
+Bound create skips the warm pool. Ineligible placements fail before dispatch or
+credential delivery.
 
 A protected Box can unbind only if its assigned Runner can attest the exact unbound state.
 If the Runner cannot do so, refuse before reservation or dispatch and retain the existing
@@ -292,9 +293,10 @@ with `code: outbound_create_rejected` and no Box ID. Its `diagnostic.code` is
 `runner_proxy_unsupported` otherwise. Inconclusive capability checks retain the
 generic capacity response.
 
-A stopped bound Box on V2 returns the unsupported diagnostic before writing
-start intent. Proxy-triggered auto-resume uses the same guard before writing
-the intent. Guest applications receive native network failures.
+A stopped bound V2 Box can restart on its owning Runner after it proves
+readiness. A legacy V2 Runner or a different owner returns the unsupported
+diagnostic before writing start intent. Proxy-triggered auto-resume uses the
+same guard.
 
 ## Protected Runner bootstrap
 
@@ -392,6 +394,28 @@ An eligible unbound Box uses the same managed bridge with an explicit unbound ro
 The rollout worker scans due work every 30 seconds. A tick claims up to 16 Boxes, checks up to 16 registry markers, and backs off unreachable Boxes by desired version. Registry PATCH returns the new registry revision while the committed and installed Box versions may still reflect the prior route.
 
 For stop, deletion, or reassignment, Cloud saves proof that egress is fenced before settling termination. Planned stop retains the native Box and its volumes, while deletion and reassignment wait for exact closure. The existing PR06 retirement journal persists evidence so a lost removal reply can be retried.
+
+For V2, the API commits each retirement command before waiting, and the Runner
+result commits in an independent transaction. Reconciliation uses exact evidence
+from each completed command to authorize the next step.
+
+```mermaid
+sequenceDiagram
+    participant W as API retirement waiter
+    participant DB as Box and Job transactions
+    participant R as V2 Runner and Runtime
+    W->>DB: Commit the seal Job
+    Note over W: Wait without holding the Box lock
+    R->>DB: Claim Job and commit exact seal receipt through result API
+    W->>DB: Record seal evidence and commit the termination Job
+    R->>DB: Commit exact termination receipt through result API
+    W->>DB: Settle termination and queue removal for delete or reassignment
+    R->>DB: Commit exact removal receipt through result API
+```
+
+[Controller-runtime](https://pkg.go.dev/sigs.k8s.io/controller-runtime/pkg/controller)
+also uses per-key workqueue reconciliation. BoxLite uses durable Jobs and a
+Runner-local journal to recover exact effects on VMs and volumes after a lost reply.
 
 Read `GET /boxes/{box_id}/network/outbound/status` for the desired, committed, pending, and installed proxy identities. An unknown readback leaves the installed identity empty, and the policy fields retain Cloud's last committed view. With the Rust REST SDK, use `create_with_outbound_proxy` or `update_outbound_proxy` for a name or explicit unbind.
 
@@ -540,3 +564,61 @@ The [PR01 design](https://github.com/boxlite-ai/boxlite/issues/2861) describes t
 The [overall design](https://github.com/boxlite-ai/boxlite/issues/2734) tracks dependencies and
 the [detailed proposal](https://github.com/boxlite-ai/boxlite/issues/2832) records the planned
 recovery and credential mechanisms.
+
+## V2 Runner queue
+
+V2 Runners receive versioned proxy commands on their existing control-plane
+connection. The protected partition uses the existing Job rows and authenticates
+the assigned Runner using its existing Bearer identity. Current and newly
+registered V2 Runners become eligible after reporting the supported protocol,
+a responsive native Runtime and a successful resolver TLS check.
+
+An ordinary V2 poll wakes protected dispatch after the API commits a Job.
+The independent recovery scan reads in-progress commands every five seconds.
+Only a poll that can claim a pending protected command locks the Runner row.
+
+The API commits each start or update claim before a Runner can retrieve pinned
+proxy credentials. The queue carries identifiers and redacted results. Prepare
+completion records the native allocation and queues start in the same transaction.
+
+If the API waiter exits, reconciliation follows the launch Job ID stored with
+the Box attempt. The Runner replays exact Runtime evidence after a loss of
+contact, and the API retains ownership and proxy pins until settlement.
+
+A volume-backed restart gets a new epoch. The egress gate remains closed until
+the API commits confirmation for that epoch. A late receipt for an expired
+attempt can inform retirement of that allocation and its owned volumes.
+
+```mermaid
+sequenceDiagram
+    participant API as Control plane
+    participant DB as Box and Job store
+    participant Runner as V2 Runner
+    participant Runtime as Local Runtime
+    API->>DB: Commit restart reservation and Job
+    Runner->>API: Finish ordinary poll, then claim protected Job
+    Runner->>API: Authorize exact restart under the local lease
+    API->>DB: Commit launch claim
+    API-->>Runner: Return pinned credentials
+    Runner->>Runtime: Restart with the existing volume and sealed egress
+    Runtime-->>Runner: Return new epoch and exact receipt
+    Runner->>API: Submit receipt
+    API->>DB: Commit confirmation and queue release
+    Runner->>Runtime: Release egress for the confirmed epoch
+```
+
+```mermaid
+sequenceDiagram
+    participant API as Update coordinator
+    participant DB as Box and Job store
+    participant Runner as V2 Runner
+    participant Runtime as Local Runtime
+    API->>DB: Commit update claim, revision pins and Apply Job
+    Runner->>API: Poll for the protected command
+    Runner->>API: Request exact versions
+    API->>DB: Recheck claim and load pinned revisions under the Box lock
+    API-->>Runner: Return candidate and predecessor
+    Runner->>Runtime: Apply candidate or restore predecessor
+    Runner->>API: Submit installed route evidence
+    API->>DB: Settle the Job and binding in one transaction
+```

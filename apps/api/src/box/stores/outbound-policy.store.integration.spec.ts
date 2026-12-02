@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { execFileSync, spawn } from 'node:child_process'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { Agent } from 'node:https'
@@ -14,6 +15,8 @@ import { Context } from '../../common/context/context'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { JobStatus } from '../enums/job-status.enum'
+import { ResourceType } from '../enums/resource-type.enum'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { ApiKeyStrategy } from '../../auth/api-key.strategy'
 import { RunnerState } from '../enums/runner-state.enum'
@@ -38,6 +41,9 @@ import { OutboundPolicyCoordinator } from '../services/outbound-policy.coordinat
 import { BoxRepository } from '../repositories/box.repository'
 import { ProtectedBootstrapService } from '../services/protected-bootstrap.service'
 import { ProtectedBootstrapController } from '../controllers/protected-bootstrap.controller'
+import { ProtectedJobQueue } from '../services/protected-job-queue.service'
+import { PROTECTED_JOB_TYPE, type ProtectedJobCommand } from '../constants/protected-job'
+import { Job } from '../entities/job.entity'
 import { RunnerAdapterV0 } from '../runner-adapter/runnerAdapter.v0'
 import { RunnerAdapterV2 } from '../runner-adapter/runnerAdapter.v2'
 import { ProxyCredentialCipher } from '../outbound-proxy/proxy-credential-cipher'
@@ -84,7 +90,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
       schema,
-      entities: [Box, BoxLastActivity, Runner],
+      entities: [Box, BoxLastActivity, Runner, Job],
       synchronize: false,
       entitySkipConstructor: true,
       ssl: false as const,
@@ -196,6 +202,8 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     http.closeAllConnections()
     await new Promise<void>((resolve) => http.close(() => resolve()))
     jest.restoreAllMocks()
+    await primary.query('DELETE FROM outbound_proxy_reference WHERE box_id = $1', [box.id])
+    await primary.query('UPDATE box SET "outboundControl" = NULL WHERE id = $1', [box.id])
   })
 
   it('reserves before bound startup and promotes on exact readback before releasing the gate', async () => {
@@ -367,6 +375,460 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(outboundRecord(current).bootstrap).toBeUndefined()
     expect(outboundRecord(current).bootstrapRetirement?.key.attempt_id).toBe(installed.key.attempt_id)
   })
+
+  it('ignores abandoned readiness challenges without relaxing downgrade checks for Box jobs', async () => {
+    const runner = await primary
+      .getRepository(Runner)
+      .save(new Runner({ name: randomUUID(), apiKey: randomUUID(), apiVersion: '2', region: org }))
+    const jobs = primary.getRepository(Job)
+    for (const status of [JobStatus.PENDING, JobStatus.IN_PROGRESS]) {
+      const challenge = randomUUID()
+      const job = new Job({
+        type: PROTECTED_JOB_TYPE,
+        resourceType: ResourceType.ARTIFACT,
+        runnerId: runner.id,
+        resourceId: challenge,
+        status,
+        payload: JSON.stringify({ operation: 'readiness', challenge }),
+      })
+      job.createdAt = new Date(Date.now() - 60_000)
+      await jobs.insert(job)
+    }
+    const queue = new ProtectedJobQueue(primary)
+    const token = ['Bearer', runner.apiKey].join(' ')
+    expect(await queue.poll(runner.id, token, false, false)).toEqual([])
+    expect(await queue.poll(runner.id, token)).toEqual([])
+
+    const flag = process.env.OUTBOUND_PROXY_REGISTRY_ENABLED
+    try {
+      process.env.OUTBOUND_PROXY_REGISTRY_ENABLED = 'false'
+      await expect(queue.ensureDowngradeReady()).resolves.toBeUndefined()
+      const operation = new Job({
+        type: PROTECTED_JOB_TYPE,
+        resourceType: ResourceType.BOX,
+        runnerId: runner.id,
+        resourceId: box.id,
+      })
+      await jobs.insert(operation)
+      try {
+        await expect(queue.ensureDowngradeReady()).rejects.toThrow('still require compatible artifacts')
+      } finally {
+        await jobs.delete(operation.id)
+      }
+    } finally {
+      if (flag === undefined) delete process.env.OUTBOUND_PROXY_REGISTRY_ENABLED
+      else process.env.OUTBOUND_PROXY_REGISTRY_ENABLED = flag
+    }
+  })
+
+  it.each(['ownership', 'credential reference'])(
+    'rejects downgrade with %s after Runner registration disappears',
+    async (kind) => {
+      jest.replaceProperty(process, 'env', { ...process.env, OUTBOUND_PROXY_REGISTRY_ENABLED: 'false' })
+      const queue = new ProtectedJobQueue(primary)
+      const runner = await primary
+        .getRepository(Runner)
+        .save(new Runner({ name: randomUUID(), apiKey: randomUUID(), apiVersion: '2', region: org }))
+      await primary.getRepository(Box).update(box.id, { runnerId: runner.id })
+      if (kind === 'ownership') {
+        await primary.query('UPDATE box SET "outboundControl" = $1 WHERE id = $2', [
+          JSON.stringify({ version: 1, managed: { runnerId: runner.id } }),
+          box.id,
+        ])
+      } else {
+        const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
+        const name = `proxy-${randomUUID()}`
+        await registry.create(org, { name, url: 'https://fixture-proxy.example.com' })
+        await registry.reserveBootstrapReference(
+          {
+            organizationId: org,
+            boxId: box.id,
+            runnerId: runner.id,
+            attemptId: 'lost-registration',
+          },
+          name,
+        )
+      }
+      try {
+        await expect(queue.ensureDowngradeReady()).rejects.toThrow('still require compatible artifacts')
+        await primary.getRepository(Runner).delete(runner.id)
+        await expect(queue.ensureDowngradeReady()).rejects.toThrow('still require compatible artifacts')
+      } finally {
+        await primary.query('DELETE FROM outbound_proxy_reference WHERE box_id = $1', [box.id])
+        await primary.query('UPDATE box SET "outboundControl" = NULL WHERE id = $1', [box.id])
+      }
+      await expect(queue.ensureDowngradeReady()).resolves.toBeUndefined()
+    },
+  )
+
+  it('commits V2 launch and update authority before Runner callbacks and publishes exact evidence', async () => {
+    const runners = primary.getRepository(Runner)
+    const owner = await runners.save(
+      new Runner({ name: randomUUID(), apiKey: randomUUID(), apiVersion: '2', region: org }),
+    )
+    const other = await runners.save(
+      new Runner({ name: randomUUID(), apiKey: randomUUID(), apiVersion: '2', region: org }),
+    )
+    const bearer = (runner: Runner) => ['Bearer', runner.apiKey].join(' ')
+    const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
+    const repository = new BoxRepository(primary, { emit: jest.fn() } as never, { invalidate: jest.fn() } as never)
+    const lifecycle = new ManagedOutboundBootstrap(primary, registry, repository)
+    const authority = new ProtectedBootstrapService(primary, repository, registry)
+    const queue = new ProtectedJobQueue(primary, { get: async () => 'ready', lpush: async () => 1 } as never)
+    const waitForJob = queue.wait.bind(queue)
+    jest
+      .spyOn(queue, 'wait')
+      .mockImplementation((job, deadline) => waitForJob(job, Math.min(deadline, Date.now() + 3_000)))
+    const adapter = new RunnerAdapterV2(repository, primary.getRepository(Job), {} as never, queue, authority)
+    await adapter.init(owner)
+    const name = `proxy-${randomUUID()}`
+    await registry.create(org, { name, url: 'http://proxy.example.test' })
+    await primary.transaction(async (manager) => {
+      Object.assign(box, { state: BoxState.UNKNOWN, runnerId: owner.id, pending: true })
+      await manager.update(Box, box.id, { state: box.state, runnerId: owner.id, pending: true })
+      await lifecycle.seed(manager, box, name)
+    })
+    const placement = { image: 'test/image', metadata: {}, nested: false }
+
+    const next = async (operation: ProtectedJobCommand['operation']) => {
+      const deadline = Date.now() + 2_500
+      while (Date.now() < deadline) {
+        const jobs = await queue.poll(owner.id, bearer(owner))
+        const job = jobs.find(({ command }) => command.operation === operation)
+        if (job) return job
+        await delay(20)
+      }
+      throw new Error(`Runner did not receive ${operation}`)
+    }
+    const fingerprint = ({ body, nonce }: { body: string; nonce: string }) =>
+      createHmac('sha256', Buffer.from(nonce, 'base64url')).update(body).digest('hex')
+    // A lost API process cannot consume the preparation result or dispatch start.
+    let stopWaiter: () => void
+    jest.spyOn(queue, 'wait').mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          stopWaiter = () => reject(new Error('API process exited'))
+        }),
+    )
+    const interrupted = lifecycle.start(box, adapter, placement)
+    const prepare = await next('prepare')
+    const nativeId = 'queued-native-allocation'
+    const preparedFingerprint = fingerprint(prepare.command as { body: string; nonce: string })
+    await expect(
+      authority.authorizeQueued(other.id, bearer(other), prepare.id, box.id, preparedFingerprint),
+    ).rejects.toThrow('assigned')
+    await authority.authorizeQueued(owner.id, bearer(owner), prepare.id, box.id, preparedFingerprint)
+    await queue.finish(owner.id, bearer(owner), box.id, prepare.id, { box_id: box.id, native_id: nativeId })
+
+    const start = await next('start')
+    const command = start.command as Extract<ProtectedJobCommand, { operation: 'prepare' | 'start' }>
+    const startFingerprint = fingerprint(command)
+    expect(JSON.parse(command.body)).not.toHaveProperty('route')
+    const grant = () => authority.authorizeQueued(owner.id, bearer(owner), start.id, box.id, startFingerprint, nativeId)
+    await expect(grant()).resolves.toMatchObject({ start_claimed: true, route: { host: 'proxy.example.test' } })
+    await expect(grant()).rejects.toThrow('reservation')
+    await expect(
+      authority.authorizeQueued(owner.id, bearer(owner), start.id, box.id, undefined, nativeId, true),
+    ).resolves.not.toHaveProperty('route')
+    const receipt = {
+      key: command.key,
+      nativeId,
+      generation: JSON.parse(command.body).recovery_generation,
+      epoch: 'queued-runtime-epoch',
+      outcome: 'confirmed',
+    }
+    const evidence = { box_id: box.id, receipt }
+    await queue.finish(owner.id, bearer(owner), box.id, start.id, evidence)
+    await queue.finish(owner.id, bearer(owner), box.id, start.id, evidence)
+
+    const resumed = new ManagedOutboundBootstrap(primary, registry, repository)
+    const boot = resumed.start(box, adapter)
+    const release = await next('release-gate')
+    expect((await store.read(box.id, org)).state).not.toBe(BoxState.STARTED)
+    await authority.authorizeQueued(owner.id, bearer(owner), release.id, box.id)
+    await queue.finish(owner.id, bearer(owner), box.id, release.id, {
+      box_id: box.id,
+      native_id: nativeId,
+      receipt: {
+        boot: receipt,
+        generation: receipt.generation,
+        closed: false,
+        sealed: false,
+        outbound: (release.command as { outbound: unknown }).outbound,
+      },
+    })
+    await expect(boot).resolves.toBe('ready')
+    stopWaiter()
+    await expect(interrupted).resolves.toBe('pending')
+    const started = await store.read(box.id, org)
+    expect(started.state).toBe(BoxState.STARTED)
+
+    const routes = new ManagedOutboundCoordinator(primary, registry, queue)
+    const control = async () => new RunnerOutboundControl(owner, box.id, adapter.managedOutbound.bind(adapter, box.id))
+    const current = { snapshot: persistedOutbound(started), binding: outboundRecord(started).managed.binding }
+    const nextPolicy = { mode: 'enabled' as const, allow_net: ['example.test'] }
+    const replacing = routes.replace(box.id, org, nextPolicy, name, control)
+    const result = (durable = current, pendingAttempt: string | null = null) => ({
+      box_id: box.id,
+      receipt: {
+        runner_id: owner.id,
+        epoch: receipt.epoch,
+        durable,
+        installed: durable,
+        pending_attempt: pendingAttempt,
+        unbind_settlement: null,
+        rollback: null,
+        retired_attempt: null,
+      },
+    })
+    const nextRoute = async (operation: string) => {
+      const job = await next('managed-route')
+      const command = job.command as Extract<ProtectedJobCommand, { operation: 'managed-route' }>
+      expect(command.command.operation).toBe(operation)
+      return { ...job, command }
+    }
+    const inspect = await nextRoute('inspect')
+    await queue.finish(owner.id, bearer(owner), box.id, inspect.id, result())
+    const pendingInspect = await nextRoute('inspect')
+    await queue.finish(owner.id, bearer(owner), box.id, pendingInspect.id, result())
+    const marker = await nextRoute('prepare')
+    const update = (marker.command.command as Extract<ManagedCommand, { operation: 'prepare' }>).update
+    await queue.finish(owner.id, bearer(owner), box.id, marker.id, result(current, update.attempt_id))
+    const apply = await nextRoute('apply')
+    expect(apply.command.command).toEqual({ operation: 'apply', attempt_id: update.attempt_id })
+    expect(outboundRecord(await store.read(box.id, org)).managed.claim).toBe(apply.command.claim)
+    await expect(authority.authorizeQueued(owner.id, bearer(owner), apply.id, box.id)).resolves.toMatchObject({
+      candidate_route: { host: 'proxy.example.test' },
+      predecessor_route: { host: 'proxy.example.test' },
+    })
+    await queue.finish(owner.id, bearer(owner), box.id, apply.id, result(update.candidate))
+    const updated = await replacing
+    expect(persistedOutbound(updated).policy).toEqual(nextPolicy)
+    expect(outboundRecord(updated).managed.pending).toBeUndefined()
+    const durable = { snapshot: persistedOutbound(updated), binding: outboundRecord(updated).managed.binding }
+
+    const rotation = routes.replace(box.id, org, { mode: 'enabled', allow_net: ['rotated.test'] }, name, control)
+    const rejected = expect(rotation).rejects.toMatchObject({ status: 409 })
+    const firstRotationRead = await nextRoute('inspect')
+    await queue.finish(owner.id, bearer(owner), box.id, firstRotationRead.id, result(durable))
+    const pendingRotationRead = await nextRoute('inspect')
+    await queue.finish(owner.id, bearer(owner), box.id, pendingRotationRead.id, result(durable))
+    const preparedRotation = await nextRoute('prepare')
+    const superseded = (preparedRotation.command.command as Extract<ManagedCommand, { operation: 'prepare' }>).update
+    await registry.update(org, name, { url: 'http://rotated.example.test', credential: null })
+    await queue.finish(owner.id, bearer(owner), box.id, preparedRotation.id, result(durable, superseded.attempt_id))
+    const retiredRotation = await nextRoute('retire_prepared')
+    const retiredResult = result(durable)
+    await queue.finish(owner.id, bearer(owner), box.id, retiredRotation.id, {
+      ...retiredResult,
+      receipt: { ...retiredResult.receipt, retired_attempt: superseded.attempt_id },
+    })
+    await rejected
+    expect(outboundRecord(await store.read(box.id, org)).managed).toMatchObject({ binding: durable.binding })
+
+    const desired = primary.getRepository(Box)
+    await desired.update(box.id, { desiredState: BoxDesiredState.STOPPED, pending: true })
+    const stopping = lifecycle.retire(updated, adapter, 'stop')
+    const seal = await next('seal-gate')
+    await queue.finish(owner.id, bearer(owner), box.id, seal.id, {
+      box_id: box.id,
+      native_id: nativeId,
+      receipt: {
+        boot: receipt,
+        generation: receipt.generation,
+        closed: true,
+        sealed: true,
+        evidence: {
+          durable,
+          installed: durable,
+          pending: null,
+          rollback: null,
+          ordinary_pending: false,
+          unbind_settlement: null,
+        },
+      },
+    })
+    const retire = await next('retire')
+    await expect(authority.authorizeQueued(owner.id, bearer(owner), retire.id, box.id)).resolves.toMatchObject({
+      preserve_allocation: true,
+    })
+    await queue.finish(owner.id, bearer(owner), box.id, retire.id, {
+      box_id: box.id,
+      receipt: { ...receipt, outcome: 'retired' },
+    })
+    await expect(stopping).resolves.toBe(true)
+
+    const volumes = [{ volumeId: 'persisted-volume', mountPath: '/data', subpath: 'logs' }]
+    await desired.update(box.id, {
+      state: BoxState.STOPPED,
+      pending: false,
+      volumes,
+    })
+    expect(await queue.poll(owner.id, bearer(owner))).toEqual([])
+    const admission = process.env.OUTBOUND_PROXY_REGISTRY_ENABLED
+    try {
+      process.env.OUTBOUND_PROXY_REGISTRY_ENABLED = 'false'
+      await expect(queue.ensureDowngradeReady()).rejects.toThrow('Box ownership still require compatible artifacts')
+    } finally {
+      if (admission === undefined) delete process.env.OUTBOUND_PROXY_REGISTRY_ENABLED
+      else process.env.OUTBOUND_PROXY_REGISTRY_ENABLED = admission
+    }
+    await desired.update(box.id, {
+      desiredState: BoxDesiredState.STARTED,
+      pending: true,
+    })
+    const restarting = lifecycle.start(await store.read(box.id, org), adapter)
+    const restart = await next('start')
+    const restartCommand = restart.command as Extract<ProtectedJobCommand, { operation: 'start' | 'prepare' }>
+    const restartPayload = JSON.parse(restartCommand.body)
+    expect(restartPayload).toMatchObject({ restart: true, restart_volumes: volumes })
+    expect(restartCommand.key.attempt_id).not.toBe(receipt.key.attempt_id)
+    await expect(
+      authority.authorizeQueued(owner.id, bearer(owner), restart.id, box.id, fingerprint(restartCommand), nativeId),
+    ).resolves.toMatchObject({ route: { host: 'proxy.example.test' } })
+    const newBoot = {
+      ...receipt,
+      key: restartCommand.key,
+      epoch: 'restarted-runtime-epoch',
+      generation: restartPayload.recovery_generation,
+    }
+    expect((await queue.poll(owner.id, bearer(owner))).map(({ command }) => command.operation)).toEqual(['start'])
+    expect((await store.read(box.id, org)).state).toBe(BoxState.STOPPED)
+    await queue.finish(owner.id, bearer(owner), box.id, restart.id, { box_id: box.id, receipt: newBoot })
+    const restartRelease = await next('release-gate')
+    expect(restartRelease.command).toMatchObject({ epoch: newBoot.epoch, generation: newBoot.generation })
+    const releaseEnvelope = {
+      box_id: box.id,
+      native_id: nativeId,
+      receipt: {
+        boot: newBoot,
+        generation: newBoot.generation,
+        closed: false,
+        sealed: false,
+        outbound: (restartRelease.command as { outbound: unknown }).outbound,
+      },
+    }
+    await expect(
+      queue.finish(owner.id, bearer(owner), box.id, restartRelease.id, {
+        ...releaseEnvelope,
+        receipt: { ...releaseEnvelope.receipt, boot: receipt },
+      }),
+    ).rejects.toThrow('exact protected bootstrap evidence')
+    expect((await store.read(box.id, org)).state).toBe(BoxState.STOPPED)
+    await queue.finish(owner.id, bearer(owner), box.id, restartRelease.id, releaseEnvelope)
+    await expect(restarting).resolves.toBe('ready')
+    expect(await store.read(box.id, org)).toMatchObject({ state: BoxState.STARTED, volumes })
+  }, 12_000)
+
+  it('probes V2 Runner readiness with a single primary connection', async () => {
+    const runner = await primary
+      .getRepository(Runner)
+      .save(new Runner({ name: randomUUID(), apiKey: randomUUID(), apiVersion: '2', region: org }))
+    const options = primary.options as PostgresConnectionOptions
+    const single = await new DataSource({
+      ...options,
+      poolSize: 1,
+      extra: { ...options.extra, connectionTimeoutMillis: 400 },
+    }).initialize()
+    const queue = new ProtectedJobQueue(single)
+    const token = ['Bearer', runner.apiKey].join(' ')
+    const answer = async () => {
+      const deadline = Date.now() + 2_500
+      while (Date.now() < deadline) {
+        const [job] = await queue.poll(runner.id, token)
+        if (job?.command.operation === 'readiness') {
+          const { challenge } = job.command
+          await queue.finish(runner.id, token, challenge, job.id, { challenge, process: randomUUID(), ready: true })
+          return
+        }
+        await delay(20)
+      }
+      throw new Error('Runner did not receive the readiness challenge')
+    }
+    try {
+      const [probe, worker] = await Promise.allSettled([queue.probeFleet([runner.name]), answer()])
+      expect(probe).toMatchObject({ status: 'fulfilled', value: [{ runner_id: runner.id, name: runner.name }] })
+      expect(worker.status).toBe('fulfilled')
+    } finally {
+      await single.destroy()
+    }
+  })
+
+  it('reserves V2 restoration from the exact queued result if Cloud publication fails', async () => {
+    const runner = await primary
+      .getRepository(Runner)
+      .save(new Runner({ name: randomUUID(), apiKey: randomUUID(), apiVersion: '2', region: org }))
+    const key = ['Bearer', runner.apiKey].join(' ')
+    const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
+    const repository = new BoxRepository(primary, { emit: jest.fn() } as never, { invalidate: jest.fn() } as never)
+    const authority = new ProtectedBootstrapService(primary, repository, registry)
+    const queue = new ProtectedJobQueue(primary, undefined, registry)
+    const adapter = new RunnerAdapterV2(repository, primary.getRepository(Job), {} as never, queue, authority)
+    await adapter.init(runner)
+    const routes = new ManagedOutboundCoordinator(primary, registry, queue)
+    const resolve = async () => new RunnerOutboundControl(runner, box.id, adapter.managedOutbound.bind(adapter, box.id))
+    const name = `proxy-${randomUUID()}`
+    const epoch = 'fixture-v2-publication'
+    await registry.create(org, { name, url: 'https://candidate.example.test' })
+    await primary.getRepository(Box).update(box.id, { runnerId: runner.id })
+    await store.locked(box.id, org, ({ write }) =>
+      write({ version: 1, revision: live.revision, managed: { runnerId: runner.id, epoch, binding: null } }, live),
+    )
+    const predecessor = { snapshot: live, binding: null }
+    const result = (snapshot = predecessor, pending: string | null = null) => ({
+      box_id: box.id,
+      receipt: {
+        runner_id: runner.id,
+        epoch,
+        durable: snapshot,
+        installed: snapshot,
+        pending_attempt: pending,
+        unbind_settlement: null,
+        retired_attempt: null,
+        rollback: null,
+      },
+    })
+    const next = async (operation: ManagedCommand['operation']) => {
+      const deadline = Date.now() + 3_000
+      while (Date.now() < deadline) {
+        const [job] = await queue.poll(runner.id, key)
+        if (job?.command.operation === 'managed-route') {
+          expect(job.command.command.operation).toBe(operation)
+          return { id: job.id, command: job.command.command }
+        }
+        await delay(20)
+      }
+      throw new Error(`Runner did not receive ${operation}`)
+    }
+    const replacing = routes.replace(box.id, org, candidate.policy, name, resolve)
+    const rejected = expect(replacing).rejects.toMatchObject({ status: 409 })
+    for (let read = 0; read < 2; read++) {
+      const inspect = await next('inspect')
+      await queue.finish(runner.id, key, box.id, inspect.id, result())
+    }
+    const preparation = await next('prepare')
+    const { update } = preparation.command as Extract<ManagedCommand, { operation: 'prepare' }>
+    await queue.finish(runner.id, key, box.id, preparation.id, result(predecessor, update.attempt_id))
+    const apply = await next('apply')
+    await authority.authorizeQueued(runner.id, key, apply.id, box.id)
+    const evidence = result(update.candidate)
+    await refuseDisabledPublication(async () => {
+      await expect(queue.finish(runner.id, key, box.id, apply.id, evidence)).resolves.toBeUndefined()
+    })
+    await rejected
+
+    const current = await store.read(box.id, org)
+    expect(persistedOutbound(current)).toEqual(live)
+    expect(outboundRecord(current).managed).toMatchObject({
+      pending: update,
+      restoration: {
+        predecessor: update.candidate,
+        candidate: { binding: null, snapshot: { policy: live.policy } },
+      },
+    })
+    expect(outboundRecord(current).managed.claim).toBeUndefined()
+    await expect(queue.finish(runner.id, key, box.id, apply.id, evidence)).resolves.toBeUndefined()
+  }, 12_000)
 
   it('commits managed readiness after exact release and publishes one state notification across replay', async () => {
     const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
@@ -1469,6 +1931,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       controllers: [ProtectedBootstrapController],
       providers: [
         { provide: ProtectedBootstrapService, useValue: bootstrap },
+        { provide: ProtectedJobQueue, useValue: new ProtectedJobQueue(transport) },
         { provide: ApiKeyStrategy, useValue: strategy },
       ],
     }).compile()

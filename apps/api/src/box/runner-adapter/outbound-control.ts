@@ -17,6 +17,7 @@ export interface OutboundControl {
   status(): Promise<OutboundStatus>
   replace(expected: string, candidate: OutboundSnapshot): Promise<'applied' | 'precondition_failed'>
   managed?: (epoch: string, command: ManagedCommand) => Promise<ManagedReceipt>
+  readonly usesProtectedQueue?: boolean
 }
 
 export function validOutboundRevision(value: unknown): value is string {
@@ -62,7 +63,7 @@ function phase(value: unknown): value is OutboundPhase {
 
 /** A bounded, revision-required control channel; a transport error has an unknown application outcome. */
 export class RunnerOutboundControl implements OutboundControl {
-  private readonly url: string
+  private readonly url?: string
 
   constructor(
     private readonly runner: Runner,
@@ -70,8 +71,12 @@ export class RunnerOutboundControl implements OutboundControl {
     readonly managed?: (epoch: string, command: ManagedCommand) => Promise<ManagedReceipt>,
   ) {
     const endpoint = runner.apiUrl || runner.proxyUrl
-    if (!endpoint) throw new ServiceUnavailableException('Runner has no control endpoint')
-    this.url = `${endpoint.replace(/\/$/, '')}/v1/boxes/${encodeURIComponent(boxId)}/network/outbound`
+    if (!endpoint && !this.usesProtectedQueue) throw new ServiceUnavailableException('Runner has no control endpoint')
+    if (endpoint) this.url = `${endpoint.replace(/\/$/, '')}/v1/boxes/${encodeURIComponent(boxId)}/network/outbound`
+  }
+
+  get usesProtectedQueue(): boolean {
+    return this.runner.apiVersion === '2'
   }
 
   async status(): Promise<OutboundStatus> {
@@ -148,6 +153,7 @@ export class RunnerOutboundControl implements OutboundControl {
   }
 
   private async request(path: string, method: string, init: { headers?: Record<string, string>; body?: string } = {}) {
+    if (!this.url) throw new ServiceUnavailableException('Runner has no control endpoint')
     const controller = new AbortController()
     const deadline = setTimeout(() => controller.abort(), 10000)
     try {

@@ -11,13 +11,18 @@ const workflow = load(
   readFileSync(new URL('../../../../.github/workflows/mdeploy-all.yml', import.meta.url), 'utf8'),
 ) as any
 
-const approvedJobs = (stage: string, version: string) => {
+const approvedJobs = (stage: string, version: string, firstAdmission = false) => {
   const inputs = { stage, apply: true, confirm: true }
   const github = { ref: 'refs/heads/main' }
   const needs = {
     resolve: { result: 'success', outputs: { version } },
     plan: {
       result: 'success',
+      outputs: { proxy_admission: firstAdmission && version ? 'sealed' : '' },
+    },
+    deploy: {
+      result: version ? 'skipped' : 'success',
+      outputs: { proxy_admission: firstAdmission && !version ? 'sealed' : '' },
     },
   }
   return Object.entries<any>(workflow.jobs)
@@ -43,12 +48,20 @@ test('published releases require one target Environment approval for verificatio
   for (const stage of ['dev', 'prod']) assert.deepEqual(approvedJobs(stage, 'v0.13.1'), ['plan'])
 })
 
+test('first admission uses one separate approval after either successful deploy path', () => {
+  assert.deepEqual(approvedJobs('dev', '', true), ['plan', 'deploy', 'proxy-admission'])
+  assert.deepEqual(approvedJobs('prod', 'v0.13.1', true), ['plan', 'proxy-admission'])
+})
+
 test('apply notices precede each protected batch and never fall back to another stage secret', () => {
   const { resolve, plan, deploy, 'notify-deploy': second } = workflow.jobs
   const notices = resolve.steps.filter((step: any) => step.run?.endsWith('release-pipeline.mjs approval'))
   const devSecret = '${{ secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL }}'
   const prodSecret = '${{ secrets.SLACK_WEBHOOK_URL }}'
-  assert.deepEqual(notices.map((step: any) => step.env.SLACK_WEBHOOK_URL), [devSecret, prodSecret])
+  assert.deepEqual(
+    notices.map((step: any) => step.env.SLACK_WEBHOOK_URL),
+    [devSecret, prodSecret],
+  )
   assert.deepEqual(resolve.steps.slice(-2), notices)
   for (const step of notices) assert.equal(step['continue-on-error'], true)
   assert.deepEqual(plan.needs, ['resolve'])
@@ -70,7 +83,10 @@ test('apply notices precede each protected batch and never fall back to another 
     for (const apply of [false, true]) {
       const selected = notices.filter((step: any) => new Function('inputs', 'return ' + step.if)({ stage, apply }))
       const expected = apply && stage !== 'stage' ? [stage === 'dev' ? devSecret : prodSecret] : []
-      assert.deepEqual(selected.map((step: any) => step.env.SLACK_WEBHOOK_URL), expected)
+      assert.deepEqual(
+        selected.map((step: any) => step.env.SLACK_WEBHOOK_URL),
+        expected,
+      )
       for (const version of ['', 'v1.2.3']) {
         const needs = { resolve: { outputs: { version } }, plan: { result: 'success' } }
         assert.equal(next({ stage, apply }, needs), stage === 'dev' && apply && !version)
@@ -93,7 +109,10 @@ test('apply notices precede each protected batch and never fall back to another 
       plan: { result: 'success' },
       'notify-deploy': { result },
     }
-    assert.equal(applyJob({ stage: 'dev' }, { ref: 'refs/heads/main' }, needs, () => false), true)
+    assert.equal(
+      applyJob({ stage: 'dev' }, { ref: 'refs/heads/main' }, needs, () => false),
+      true,
+    )
   }
 })
 
@@ -133,13 +152,17 @@ test('failure and cancellation prevent the separate commit apply job', () => {
   assert.equal(release.if, "needs.resolve.outputs.version != ''")
   assert.equal(release['continue-on-error'], undefined)
   for (const result of ['success', 'failure', 'cancelled', 'skipped']) {
-    assert.equal(evaluate(
-      { stage: 'dev' },
-      { ref: 'refs/heads/main' },
-      { resolve: { result: 'success', outputs: { version: '' } }, plan: { result } },
-      () => result === 'cancelled',
-      () => result === 'failure',
-    ), result === 'success', `preparation ${result}`)
+    assert.equal(
+      evaluate(
+        { stage: 'dev' },
+        { ref: 'refs/heads/main' },
+        { resolve: { result: 'success', outputs: { version: '' } }, plan: { result } },
+        () => result === 'cancelled',
+        () => result === 'failure',
+      ),
+      result === 'success',
+      `preparation ${result}`,
+    )
   }
 })
 
@@ -166,7 +189,10 @@ test('composite boolean strings preserve preview and protected confirmation argu
       assert.equal(result.status, 0, result.stderr)
       assert.equal(
         readFileSync(calls, 'utf8').trim(),
-        'run mdeploy -- --stage ' + stage + ' --components ' + components +
+        'run mdeploy -- --stage ' +
+          stage +
+          ' --components ' +
+          components +
           (apply === 'false' ? ' --diff' : confirm === 'true' ? ' --confirm' : ''),
       )
     }

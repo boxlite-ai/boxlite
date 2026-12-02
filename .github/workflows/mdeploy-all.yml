@@ -372,6 +372,8 @@ jobs:
   # Each commit artifact plans/builds on its own runner; releases use one apply leg.
   plan:
     name: ${{ matrix.component == 'release' && 'deploy release' || format('plan and build {0}', matrix.component) }} ${{ inputs.stage }}
+    outputs:
+      proxy_admission: ${{ steps.release.outputs.proxy-admission }}
     permissions:
       contents: read
       id-token: write
@@ -539,6 +541,7 @@ jobs:
           sha: ${{ needs.resolve.outputs.sha }}
 
       - name: Deploy the released version
+        id: release
         if: needs.resolve.outputs.version != ''
         uses: ./.github/actions/mdeploy
         with:
@@ -557,6 +560,7 @@ jobs:
           api-route: ${{ steps.plan.outputs.api }}
           apply: ${{ inputs.apply }}
           confirm: ${{ inputs.confirm }}
+          defer-first-proxy-admission: 'true'
 
   notify-deploy:
     name: Notify reviewers of the commit deployment
@@ -590,14 +594,15 @@ jobs:
       && (github.ref == 'refs/heads/main' || inputs.stage == 'dev' || inputs.stage == 'stage') }}
     environment: ${{ inputs.stage }}
     runs-on: ubuntu-latest
+    outputs:
+      proxy_admission: ${{ steps.apply.outputs.proxy-admission }}
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
           fetch-depth: 0
       - uses: ./.github/actions/mdeploy
-        env:
-          BOXLITE_ROLLOUT_TEST_API_KEY: ${{ (inputs.stage == 'dev' && secrets.BOXLITE_DEV_API_KEY) || (inputs.stage == 'stage' && secrets.BOXLITE_STAGE_API_KEY) || (inputs.stage == 'prod' && secrets.BOXLITE_PROD_API_KEY) || '' }}
+        id: apply
         with:
           stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
           aws-account-id: ${{ vars.AWS_ACCOUNT_ID }}
@@ -614,3 +619,55 @@ jobs:
           api-route: skip
           apply: ${{ inputs.apply }}
           confirm: ${{ inputs.confirm }}
+          defer-first-proxy-admission: 'true'
+
+  proxy-admission:
+    name: open proxy admission in ${{ inputs.stage }}
+    needs: [resolve, plan, deploy]
+    if: >-
+      ${{ !cancelled() && inputs.apply && needs.resolve.result == 'success' && needs.plan.result == 'success'
+          && (github.ref == 'refs/heads/main' || inputs.stage == 'dev' || inputs.stage == 'stage')
+          && ((needs.resolve.outputs.version == '' && needs.deploy.result == 'success' && needs.deploy.outputs.proxy_admission != '')
+              || (needs.resolve.outputs.version != '' && needs.deploy.result == 'skipped' && needs.plan.outputs.proxy_admission != '')) }}
+    permissions:
+      contents: read
+      id-token: write
+    environment: ${{ inputs.stage }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-infra
+        with:
+          stages: ${{ inputs.stage }}
+          stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Verify stage configuration
+        working-directory: apps/infra
+        run: npm run --silent mstage env digest -- --stage "${{ inputs.stage }}"
+      - name: Verify and open admission for the deployed release
+        working-directory: apps/infra
+        env:
+          BOXLITE_PROXY_ADMISSION_PHASE: resume
+          BOXLITE_PROXY_ADMISSION_HANDOFF: ${{ needs.resolve.outputs.version == '' && needs.deploy.outputs.proxy_admission || needs.plan.outputs.proxy_admission }}
+          BOXLITE_IMAGE_TAG: ${{ needs.resolve.outputs.image_tag }}
+          RUNNER_ARTIFACT_SOURCE: ${{ needs.resolve.outputs.version == '' && 'build' || 'release' }}
+          RUNNER_ARTIFACT_REF: ${{ needs.resolve.outputs.version == '' && needs.resolve.outputs.sha || '' }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: npm run mdeploy -- --stage "${{ inputs.stage }}" ${{ inputs.confirm && '--confirm' || '' }}
+      - name: Report proxy admission
+        if: always()
+        env:
+          ADMISSION_RESULT: ${{ job.status }}
+        run: |
+          if [ "$ADMISSION_RESULT" = success ]; then
+            echo 'Proxy admission is open.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Artifacts deployed. See the admission check for the serving state. Re-run failed jobs to check the original release again.' >> "$GITHUB_STEP_SUMMARY"
+          fi

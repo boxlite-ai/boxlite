@@ -353,7 +353,11 @@ describe('Protected Runner TLS and placement', () => {
       record({ id: `v2-${i}`, apiVersion: '2', availabilityScore: 100 + i }),
     )
     const anotherV0 = record({ id: 'wrong-runner-id', availabilityScore: 201 })
-    const factory = { create: jest.fn(adapter) }
+    const factory = {
+      create: jest.fn(async (runner: Runner) =>
+        runner.apiVersion === '2' ? { protectedBootstrapCapability: async () => 'unverified' } : adapter(runner),
+      ),
+    }
     const service = new RunnerService(
       { find: jest.fn().mockResolvedValue([...higher, anotherV0, best]) } as any,
       factory as any,
@@ -366,17 +370,17 @@ describe('Protected Runner TLS and placement', () => {
       {} as any,
     )
     await expect(service.getRandomAvailableRunner({ requiresProtectedProxyBootstrap: true })).resolves.toBe(best)
-    expect(factory.create).toHaveBeenCalledTimes(2)
+    expect(factory.create).toHaveBeenCalledTimes(higher.length + 2)
     expect(factory.create).toHaveBeenCalledWith(best)
-    expect(factory.create).not.toHaveBeenCalledWith(higher[0])
+    expect(factory.create).toHaveBeenCalledWith(higher[0])
   })
 
   it.each([
     ['runner_proxy_tls_unsupported', ['0', '2']],
     ['runner_proxy_unsupported', ['2']],
-  ])('refuses an incompatible placement with %s without probing', async (code, versions) => {
+  ])('refuses an incompatible placement with %s', async (code, versions) => {
     const runners = versions.map((apiVersion) => record({ apiVersion, apiUrl: 'http://localhost:8080' }))
-    const create = jest.fn(adapter)
+    const create = jest.fn(async () => ({ protectedBootstrapCapability: async () => 'unverified' }))
     const service = new RunnerService(
       { find: jest.fn().mockResolvedValue(runners) } as any,
       { create } as any,
@@ -394,20 +398,35 @@ describe('Protected Runner TLS and placement', () => {
       response: { code: 'outbound_create_rejected' },
       diagnostic: code,
     })
-    expect(create).not.toHaveBeenCalled()
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(create).toHaveBeenCalledWith(runners.find(({ apiVersion }) => apiVersion === '2'))
   })
 
   it('keeps the generic capacity error if any candidate is inconclusive', async () => {
     const service = Object.create(RunnerService.prototype) as RunnerService
     Object.assign(service, {
       runnerRepository: { find: async () => [record({ apiVersion: '2' }), record({ id: 'wrong-runner-id' })] },
-      runnerAdapterFactory: { create: adapter },
+      runnerAdapterFactory: {
+        create: async (runner: Runner) =>
+          runner.apiVersion === '2' ? { protectedBootstrapCapability: async () => 'unverified' } : adapter(runner),
+      },
       configService: { getOrThrow: () => 1 },
     })
     await expect(service.getRandomAvailableRunner({ requiresProtectedProxyBootstrap: true })).rejects.toMatchObject({
       status: 400,
       response: 'No available runners',
     })
+  })
+
+  it('admits a freshly capable V2 Runner without an inbound API endpoint', async () => {
+    const runner = record({ apiVersion: '2', apiUrl: null, proxyUrl: null })
+    const service = Object.create(RunnerService.prototype) as RunnerService
+    Object.assign(service, {
+      runnerRepository: { find: async () => [runner] },
+      runnerAdapterFactory: { create: async () => ({ protectedBootstrapCapability: async () => 'supported' }) },
+      configService: { getOrThrow: () => 1 },
+    })
+    await expect(service.getRandomAvailableRunner({ requiresProtectedProxyBootstrap: true })).resolves.toBe(runner)
   })
 
   it.each([

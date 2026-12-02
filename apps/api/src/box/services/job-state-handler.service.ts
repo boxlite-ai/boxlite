@@ -14,13 +14,14 @@ import { sanitizeBoxError } from '../utils/sanitize-error.util'
 import { recordBoxJobOutcome } from '../utils/box-business-event.util'
 import { BoxRepository } from '../repositories/box.repository'
 import { Box } from '../entities/box.entity'
-import { RedisLockProvider } from '../common/redis-lock.provider'
+import { LockCode, RedisLockProvider } from '../common/redis-lock.provider'
 import { ResourceType } from '../enums/resource-type.enum'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { BoxMigrationJobReceiver, isMigrationJobType } from './box-migration-job-receiver.service'
 import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
 import { CheckpointJobReceiver, isCheckpointJobType } from './checkpoint-job-receiver.service'
+import { PROTECTED_JOB_TYPE, STATE_CHANGE_JOB_OWNER } from '../constants/protected-job'
 
 /**
  * Service for handling entity state updates based on job completion (v2 runners only).
@@ -43,6 +44,7 @@ export class JobStateHandlerService {
    * Called when a job status is updated to COMPLETED or FAILED.
    */
   async handleJobCompletion(job: Job): Promise<void> {
+    if (job.type === PROTECTED_JOB_TYPE) return
     if (job.status !== JobStatus.COMPLETED && job.status !== JobStatus.FAILED) {
       return
     }
@@ -79,19 +81,14 @@ export class JobStateHandlerService {
         if (!(await this.handleDestroyBoxJobCompletion(job))) return
         break
       default:
-        break
+        return
     }
 
-    switch (job.resourceType) {
-      case ResourceType.BOX: {
-        const lockKey = getStateChangeLockKey(job.resourceId)
-        this.redisLockProvider
-          .unlock(lockKey)
-          .catch((error) => this.logger.error(`Error unlocking Redis lock for box ${job.resourceId}:`, error)) // Clean up lock after job completion
-        break
-      }
-      default:
-        break
+    const owner = job.traceContext?.[STATE_CHANGE_JOB_OWNER]
+    if (job.resourceType === ResourceType.BOX && owner) {
+      await this.redisLockProvider
+        .releaseLease(getStateChangeLockKey(job.resourceId), new LockCode(owner))
+        .catch((error) => this.logger.error(`Failed to release the state-change lock for Box ${job.resourceId}`, error))
     }
   }
 
@@ -133,7 +130,7 @@ export class JobStateHandlerService {
         updateData.recoverable = recoverable
       }
 
-      await this.boxRepository.update(boxId, { updateData, entity: box })
+      await this.boxRepository.update(boxId, { updateData, entity: box, ordinaryJobRunnerId: job.runnerId })
       // Warm-pool top-up creates stock no one requested; the claim records
       // that box's box.create pair instead (BoxService.assignWarmPoolBox).
       if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
@@ -182,7 +179,7 @@ export class JobStateHandlerService {
         updateData.recoverable = recoverable
       }
 
-      await this.boxRepository.update(boxId, { updateData, entity: box })
+      await this.boxRepository.update(boxId, { updateData, entity: box, ordinaryJobRunnerId: job.runnerId })
       recordBoxJobOutcome('box.start', job.status, box)
     } catch (error) {
       this.logger.error(`Error handling START_BOX job completion for box ${boxId}:`, error)
@@ -221,7 +218,7 @@ export class JobStateHandlerService {
         updateData.recoverable = recoverable
       }
 
-      await this.boxRepository.update(boxId, { updateData, entity: box })
+      await this.boxRepository.update(boxId, { updateData, entity: box, ordinaryJobRunnerId: job.runnerId })
       recordBoxJobOutcome('box.stop', job.status, box)
     } catch (error) {
       this.logger.error(`Error handling STOP_BOX job completion for box ${boxId}:`, error)
@@ -254,7 +251,7 @@ export class JobStateHandlerService {
         updateData.recoverable = recoverable
       }
 
-      await this.boxRepository.update(boxId, { updateData, entity: box })
+      await this.boxRepository.update(boxId, { updateData, entity: box, ordinaryJobRunnerId: job.runnerId })
       recordBoxJobOutcome('box.delete', job.status, box)
       return true
     } catch (error) {

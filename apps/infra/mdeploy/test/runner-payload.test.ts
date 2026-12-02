@@ -16,7 +16,17 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -90,6 +100,16 @@ test('the binary-mode asterisk sha256sum writes is part of the format', digestsL
   assert.equal(verify((digest) => `${digest} *${TARBALL}\n`).code, 0)
 })
 
+test('a verified archive pin rejects a different manifest even when it matches the bytes', digestsLocally, (t) => {
+  const files = fixture((observed) => `${observed}  ${TARBALL}\n`)
+  t.after(() => rmSync(join(files.tarball, '..'), { recursive: true, force: true }))
+  const rendered = (digest: string) => bash(verifyAgainstManifest({ ...files, tarballName: TARBALL, digest }))
+  assert.equal(rendered(files.digest).code, 0)
+  const mismatch = rendered('0'.repeat(64))
+  assert.equal(mismatch.code, 1)
+  assert.match(mismatch.out, /checksum changed after Apply/)
+})
+
 test('a manifest naming another file is refused, however valid its digest', digestsLocally, () => {
   // The case a digest comparison alone cannot catch, and the reason the awk
   // pattern is anchored on the filename at all.
@@ -159,7 +179,9 @@ const target = (overrides: Partial<UpgradeTarget> = {}): UpgradeTarget => ({
 const guard = (current: string, wanted: string, { allowDowngrade = false } = {}) => {
   const payload = renderUpgradePayload(target({ identity: wanted, allowDowngrade }))
   const fragment = payload.slice(payload.indexOf('live_is_newer() {'), payload.indexOf('WORK=$(mktemp -d)'))
-  return bash(`TARGET="${wanted}"\nCURRENT="${current}"\nALLOW_DOWNGRADE="${allowDowngrade ? '1' : ''}"\n${fragment}\necho ok`)
+  return bash(
+    `TARGET="${wanted}"\nCURRENT="${current}"\nALLOW_DOWNGRADE="${allowDowngrade ? '1' : ''}"\n${fragment}\necho ok`,
+  )
 }
 
 test('a host behind the target is upgraded', () => {
@@ -232,7 +254,12 @@ test('the same rendered lines guard both install paths', () => {
     renderRunnerBoot({
       apiUrl: 'https://api.invalid/',
       otlpUrl: 'http://collector:4318',
-      binary: { tarballUrl: 'https://x/t.tar.gz', checksumUrl: 'https://x/t.tar.gz.sha256', tarballName: TARBALL, transport: 'https' },
+      binary: {
+        tarballUrl: 'https://x/t.tar.gz',
+        checksumUrl: 'https://x/t.tar.gz.sha256',
+        tarballName: TARBALL,
+        transport: 'https',
+      },
       port: 3003,
       environment: {},
       platform: {
@@ -422,7 +449,15 @@ test('a host pointed at a name this stage no longer serves is rewritten once', (
  * stub commands: `blkid` answers `probe`, and `mkfs.ext4` and `mount` only
  * record that they were called. `cmp`, `awk` and `ls` are the real ones.
  */
-const mountDataDisk = ({ work, probe, device = join(work, 'disk') }: { work: string; probe: number; device?: string }) => {
+const mountDataDisk = ({
+  work,
+  probe,
+  device = join(work, 'disk'),
+}: {
+  work: string
+  probe: number
+  device?: string
+}) => {
   const bin = join(work, 'bin')
   mkdirSync(bin, { recursive: true })
   const stub = (name: string, body: string) => {
@@ -438,10 +473,14 @@ const mountDataDisk = ({ work, probe, device = join(work, 'disk') }: { work: str
   const fstab = join(work, 'fstab')
   const home = join(work, 'home')
   const calls = join(work, 'calls')
-  const result = spawnSync('bash', ['-c', `set -euo pipefail\n${renderDataDiskMount({ device, mountPoint: home, fstab })}`], {
-    encoding: 'utf8',
-    env: { PATH: `${bin}:/usr/bin:/bin`, PROBE: String(probe), CALLS: calls, MOUNTED: join(work, 'mounted') },
-  })
+  const result = spawnSync(
+    'bash',
+    ['-c', `set -euo pipefail\n${renderDataDiskMount({ device, mountPoint: home, fstab })}`],
+    {
+      encoding: 'utf8',
+      env: { PATH: `${bin}:/usr/bin:/bin`, PROBE: String(probe), CALLS: calls, MOUNTED: join(work, 'mounted') },
+    },
+  )
   return {
     code: result.status,
     out: `${result.stdout}${result.stderr}`,

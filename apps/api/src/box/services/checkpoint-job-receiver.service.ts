@@ -24,7 +24,7 @@ import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidati
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
 import { recordBoxJobOutcome } from '../utils/box-business-event.util'
 
-export function isCheckpointJobType(type: JobType): boolean {
+export function isCheckpointJobType(type: Job['type']): boolean {
   return type === JobType.EXPORT_CHECKPOINT || type === JobType.UPLOAD_CHECKPOINT || type === JobType.IMPORT_CHECKPOINT
 }
 

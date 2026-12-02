@@ -211,13 +211,18 @@ export const awsBackend = (clients: AwsClients): StoreBackend => ({
       )
     },
 
-    readLock: ({ app, stage }) => readObject(clients, lockKey(app, stage)),
-
-    async removeLock({ app, stage }) {
-      const bucket = await readStateBucket(clients)
-      // S3 deletes a key that was never there without complaint, so whether a
-      // lock existed is the caller's question and is answered by reading first.
-      await clients.s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: lockKey(app, stage) }))
+    async readLock({ app, stage }) {
+      const key = lockKey(app, stage)
+      const payload = await readObject(clients, key)
+      if (!payload) return null
+      return {
+        payload,
+        async remove() {
+          const bucket = await readStateBucket(clients)
+          await clients.s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+          return true
+        },
+      }
     },
   },
 })

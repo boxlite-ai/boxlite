@@ -4,6 +4,7 @@
  */
 
 import { ConflictException, Logger, ServiceUnavailableException } from '@nestjs/common'
+import { In } from 'typeorm'
 import { Job } from '../entities/job.entity'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { JobService } from './job.service'
@@ -55,7 +56,12 @@ describe('JobService creation diagnostics', () => {
       query: 'INSERT INTO job VALUES (?)',
       parameters: ['do-not-log'],
     })
-    const jobRepository = { insert: jest.fn().mockRejectedValue(failure) }
+    const manager = {
+      findOne: jest.fn().mockResolvedValue({ id: 'box-1', runnerId: 'runner-1' }),
+      query: jest.fn().mockResolvedValue([]),
+      insert: jest.fn().mockRejectedValue(failure),
+    }
+    const jobRepository = { manager: { transaction: (run: (tx: typeof manager) => unknown) => run(manager) } }
     const service = new JobService(jobRepository as any, {} as any, {} as any)
     const log = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
 
@@ -94,7 +100,7 @@ describe('JobService.updateJobStatus transaction boundary', () => {
 
     expect(jobRepository.manager.transaction).toHaveBeenCalledTimes(1)
     expect(entityManager.findOne).toHaveBeenCalledWith(Job, {
-      where: { id: job.id },
+      where: { id: job.id, type: In(Object.values(JobType)) },
       lock: { mode: 'pessimistic_write' },
     })
     expect(entityManager.save).toHaveBeenCalledWith(Job, job)

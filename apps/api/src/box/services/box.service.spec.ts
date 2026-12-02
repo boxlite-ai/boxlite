@@ -286,6 +286,21 @@ describe('BoxService image reporting', () => {
     )
   })
 
+  it('records a protected Box image without treating the report as launch evidence', async () => {
+    const { service, registrar } = makeService(BoxState.STOPPED)
+    const internals = service as any
+    internals.outboundBootstrap = { isProtected: jest.fn().mockResolvedValue(true) }
+
+    await service.updateState('box-1', BoxState.STARTED, false, undefined, reported)
+
+    expect(registrar.onBoxStarted).toHaveBeenCalledWith(
+      'org-1',
+      { ref: 'quay.io/acme/app:v1', isOrgOwned: true, runnerId: 'runner-1' },
+      reported,
+    )
+    expect(internals.boxRepository.updateWhere).not.toHaveBeenCalled()
+  })
+
   /**
    * The registrar is told whose image this is rather than deciding, and what it
    * is told is what the box recorded when it was created. Passing the recorded

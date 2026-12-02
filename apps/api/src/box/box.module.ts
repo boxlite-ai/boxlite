@@ -20,6 +20,7 @@ import { Runner } from './entities/runner.entity'
 import { RunnerController } from './controllers/runner.controller'
 import { ProtectedBootstrapController } from './controllers/protected-bootstrap.controller'
 import { ProtectedBootstrapService } from './services/protected-bootstrap.service'
+import { ProtectedJobQueue } from './services/protected-job-queue.service'
 import { BoxManager } from './managers/box.manager'
 import { BoxMigrationManager } from './managers/box-migration.manager'
 import { RedisLockProvider } from './common/redis-lock.provider'
@@ -155,6 +156,7 @@ import { ManagedOutboundCoordinator } from './services/managed-outbound.coordina
     BoxWarmPoolService,
     RunnerService,
     ProtectedBootstrapService,
+    ProtectedJobQueue,
     BoxLookupCacheInvalidationService,
     RedisLockProvider,
     VolumeService,
@@ -194,15 +196,20 @@ import { ManagedOutboundCoordinator } from './services/managed-outbound.coordina
     ProxyGuard,
     {
       provide: BoxRepository,
-      inject: [DataSource, EventEmitter2, BoxLookupCacheInvalidationService],
+      inject: [DataSource, EventEmitter2, BoxLookupCacheInvalidationService, ProtectedJobQueue],
       useFactory: (
         dataSource: DataSource,
         eventEmitter: EventEmitter2,
         boxLookupCacheInvalidationService: BoxLookupCacheInvalidationService,
-      ) => new BoxRepository(dataSource, eventEmitter, boxLookupCacheInvalidationService),
+        protectedJobs: ProtectedJobQueue,
+      ) =>
+        new BoxRepository(dataSource, eventEmitter, boxLookupCacheInvalidationService, (runnerId) =>
+          protectedJobs.ready(runnerId),
+        ),
     },
   ],
   exports: [
+    ProtectedJobQueue,
     ProxyRegistryStore,
     CheckpointService,
     CheckpointRecoverService,

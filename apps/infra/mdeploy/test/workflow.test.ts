@@ -415,8 +415,8 @@ test('both deployment paths reuse one ordered set of apply gates', () => {
   const protectedJobs = Object.entries<any>(parsed.jobs)
     .filter(([, job]) => job.environment)
     .map(([name]) => name)
-  assert.deepEqual(protectedJobs, ['plan', 'deploy'])
-  for (const name of protectedJobs) {
+  assert.deepEqual(protectedJobs, ['plan', 'deploy', 'proxy-admission'])
+  for (const name of ['plan', 'deploy']) {
     assert.equal(parsed.jobs[name].steps.filter((step: any) => step.uses === './.github/actions/mdeploy').length, 1)
   }
   const steps = actionSteps('mdeploy')
@@ -429,6 +429,19 @@ test('both deployment paths reuse one ordered set of apply gates', () => {
     const index = steps.findIndex((step) => step.name === check)
     assert.ok(index >= 0 && index < apply, check)
   }
+  const admission = rawWorkflow.slice(rawWorkflow.indexOf('\n  proxy-admission:'))
+  assert.match(admission, /needs: \[resolve, plan, deploy\]/)
+  assert.match(admission, /needs\.deploy\.result == 'success' && needs\.deploy\.outputs\.proxy_admission != ''/)
+  assert.match(admission, /BOXLITE_PROXY_ADMISSION_PHASE: resume/)
+  assert.match(admission, /needs\.plan\.outputs\.proxy_admission/)
+  assert.match(
+    admission,
+    /BOXLITE_PROXY_ADMISSION_HANDOFF:.*needs\.deploy\.outputs\.proxy_admission.*needs\.plan\.outputs\.proxy_admission/,
+  )
+  assert.match(admission, /service_account: \$\{\{ vars\.GCP_DEPLOYER \}\}/)
+  assert.match(admission, /env digest[\s\S]+npm run mdeploy/)
+  assert.match(admission, /npm run mdeploy .*inputs\.confirm/)
+  assert.doesNotMatch(admission, /mbuild|runner:build/)
 })
 
 test('the failure summary renders for a run that failed before it addressed anything', () => {

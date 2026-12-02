@@ -46,6 +46,13 @@ inputs:
   gcp-image-publisher:
     description: Target GCP image publisher service account
     default: ''
+  defer-first-proxy-admission:
+    description: Hand off first GCP admission to the caller after a full Apply
+    default: 'false'
+outputs:
+  proxy-admission:
+    description: Fixed deployment record for the caller's admission job
+    value: ${{ steps.apply.outputs.proxy_admission }}
 runs:
   using: composite
   steps:
@@ -236,8 +243,10 @@ runs:
     # worth reading. Clearing it by hand is a first-class command:
     # `npm run mstage state unlock -- --stage <stage>`.
     - name: Apply
+      id: apply
       working-directory: apps/infra
       env:
+        BOXLITE_PROXY_ADMISSION_PHASE: ${{ inputs.defer-first-proxy-admission == 'true' && inputs.apply == 'true' && inputs.components == 'api+runner' && steps.config.outputs.kind == 'artifact-registry' && 'deploy' || '' }}
         COMPONENTS: ${{ inputs.components }}
       shell: bash
       run: |
@@ -263,6 +272,7 @@ runs:
     - name: Report
       if: always()
       env:
+        PROXY_ADMISSION: ${{ steps.apply.outputs.proxy_admission }}
         LINE: ${{ inputs.line }}
         SHA: ${{ inputs.sha }}
       shell: bash
@@ -301,6 +311,10 @@ runs:
           echo "| intent | \`${{ inputs.apply == 'true' && 'apply' || 'preview' }}\` |"
           echo "| result | \`${{ job.status }}\` |"
           echo
+          if [ -n "${PROXY_ADMISSION:-}" ]; then
+            echo 'Artifacts deployed. Proxy admission has a separate job.'
+            echo
+          fi
           echo "From a checkout:"
           echo
           echo '```'

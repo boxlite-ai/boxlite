@@ -121,6 +121,18 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
     return store.create(org, proxyCreate(registration))
   }
 
+  it('initializes a sole key while admission is closed and preserves it when more keys are configured', async () => {
+    await db.query('UPDATE outbound_proxy_key_selector SET key_id = NULL')
+    const sole = new ProxyRegistryStore(db, new ProxyCredentialCipher(JSON.stringify({ b: keyB })), false)
+    await sole.onModuleInit()
+    const selected = () => db.query('SELECT key_id FROM outbound_proxy_key_selector')
+    expect(await selected()).toEqual([{ key_id: 'b' }])
+    await store.onModuleInit()
+    expect(await selected()).toEqual([{ key_id: 'b' }])
+    const missing = new ProxyRegistryStore(db, new ProxyCredentialCipher(JSON.stringify({ a: keyA })), false)
+    await expect(missing.onModuleInit()).rejects.toMatchObject({ status: 503 })
+  })
+
   it('schedules protected previous-Runner cleanup and keeps ownership and its pin', async () => {
     await create()
     await store.reserveReference(owner, registration.name)

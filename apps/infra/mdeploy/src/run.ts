@@ -7,13 +7,16 @@
  * What is left is the deploy itself.
  */
 
+import { createHash } from 'node:crypto'
+import { appendFile } from 'node:fs/promises'
 import { parseInvocation, type Options } from 'mstage/cli'
-import { loadConfig } from 'mstage/config'
+import { loadConfig, stageIn } from 'mstage/config'
+import { currentVersion } from 'mstage/env'
 import { resolveScope } from 'mstage/scope'
 import { run as mstage } from 'mstage/run'
 import { resolveDeployTarget } from './deploy.ts'
-import { deployWithProxyAdmission } from './proxy-admission.ts'
-import type { Intent } from './deploy.ts'
+import { deployWithProxyAdmission, type ProxyAdmissionCI } from './proxy-admission.ts'
+import type { Intent, ProxyReleaseState } from './deploy.ts'
 import { deploymentComponents } from './components.ts'
 import { ambientEnvironment, assertAddressesAreNotSpent, fetchStageEnvironment, type StageEnvironment } from './env.ts'
 
@@ -132,6 +135,72 @@ export const run = async ({
   // the command rather than the deploy that spends what it fetched.
   assertAddressesAreNotSpent(config)
 
+  const phase = environment.BOXLITE_PROXY_ADMISSION_PHASE
+  let ci: ProxyAdmissionCI | undefined
+  let versionId: string | undefined
+  if (phase) {
+    const { GITHUB_REPOSITORY_ID, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_OUTPUT } = environment
+    const ids = [GITHUB_REPOSITORY_ID, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT]
+    if (
+      target.cloud !== 'gcp' ||
+      intent !== 'deploy' ||
+      components !== 'api+runner' ||
+      options['local-env'] ||
+      !ids.every((id) => id && /^[1-9][0-9]{0,19}$/.test(id)) ||
+      (phase !== 'deploy' && phase !== 'resume')
+    )
+      throw new UsageError('Proxy admission phases require a managed GCP CI deployment')
+    const key = { app: scope.app as string, stage: scope.stage as string, clients: target.backend }
+    const declaration = createHash('sha256')
+      .update(JSON.stringify(stageIn(config, key.stage)))
+      .digest('hex')
+    const run = `r${GITHUB_REPOSITORY_ID}-${GITHUB_RUN_ID}`
+    let handoff: ProxyReleaseState | undefined
+    if (phase === 'resume') {
+      const record = JSON.parse(environment.BOXLITE_PROXY_ADMISSION_HANDOFF ?? 'null') as
+        | (ProxyReleaseState & { run: string; stage: string; configuration: string; declaration: string })
+        | null
+      if (
+        record?.run !== run ||
+        record.stage !== key.stage ||
+        ![record.apiImage, record.runner, record.revision, record.fleet, record.marker].every(
+          (item) => typeof item === 'string' && item,
+        ) ||
+        typeof record.configuration !== 'string' ||
+        !/^[1-9][0-9]{0,19}$/.test(record.configuration)
+      )
+        throw new UsageError('Missing or mismatched proxy admission deployment record')
+      if (record.declaration !== declaration) throw new UsageError('Stage declaration changed; start a new release')
+      handoff = record
+      versionId = record.configuration
+    } else {
+      versionId = (await currentVersion(key)) ?? undefined
+    }
+    if (!versionId) throw new UsageError('Proxy admission requires a versioned stage configuration')
+    const configuration = versionId
+    const prefix = `${run}-${configuration}`
+    if (handoff && (!handoff.marker.startsWith(`${prefix}-`) || !handoff.marker.endsWith('-closed')))
+      throw new UsageError('The deployment record did not originate from this CI run')
+    if (`${prefix}-${GITHUB_RUN_ATTEMPT}-rollback`.length > 63)
+      throw new UsageError('Proxy admission release label is too long')
+    ci = {
+      prefix,
+      attempt: GITHUB_RUN_ATTEMPT!,
+      handoff,
+      configurationChanged: async () => {
+        const pending = await currentVersion(key)
+        return pending === configuration ? undefined : { applied: configuration, pending }
+      },
+      publish: async (release) => {
+        if (!GITHUB_OUTPUT) throw new UsageError('CI deployment output is unavailable')
+        await appendFile(
+          GITHUB_OUTPUT,
+          `proxy_admission=${JSON.stringify({ ...release, run, stage: key.stage, configuration, declaration })}\n`,
+        )
+      },
+    }
+  }
+
   const stageEnvironment: StageEnvironment =
     options['local-env'] === true
       ? ambientEnvironment()
@@ -140,15 +209,12 @@ export const run = async ({
           scope,
           backend: target.backend,
           groups: target.environmentGroups(intent, config),
+          ...(versionId ? { versionId } : {}),
         })
   const names = Object.keys(stageEnvironment.values)
   // Names, never values: this is the line that would otherwise put the store
   // into a CI log.
   log(`environment from ${stageEnvironment.source}${names.length > 0 ? `: ${names.join(', ')}` : ''}`)
 
-  return deployWithProxyAdmission(
-    target,
-    { intent, components, stageEnvironment: stageEnvironment.values, log },
-    environment.BOXLITE_ROLLOUT_TEST_API_KEY,
-  )
+  return deployWithProxyAdmission(target, { intent, components, stageEnvironment: stageEnvironment.values, log }, fetch, ci)
 }

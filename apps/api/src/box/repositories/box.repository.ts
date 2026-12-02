@@ -37,7 +37,7 @@ import { parseImageRef, upstreamRefOf } from '../../image/utils/image-ref.util'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
 import { OutboundControl } from '../runner-adapter/outbound-control'
 import { OutboundPolicyCoordinator, OutboundPrecondition } from '../services/outbound-policy.coordinator'
-import { OutboundPolicyStore, persistedOutbound } from '../stores/outbound-policy.store'
+import { lockOrdinaryBox, OutboundPolicyStore, persistedOutbound } from '../stores/outbound-policy.store'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 
 function ordinaryLifecycleCondition(update: Partial<Box>): FindOptionsWhere<Box> {
@@ -134,7 +134,7 @@ export class BoxRepository extends BaseRepository<Box> {
   /** Keep the previous assignment while an outbound reference can still belong to it. */
   async cleanupPreviousRunner(
     assignment: Pick<Box, 'id' | 'organizationId' | 'runnerId' | 'prevRunnerId'>,
-    destroyLegacy: (runnerId: string) => Promise<void>,
+    destroyLegacy: (runnerId: string, manager: EntityManager) => Promise<void>,
   ): Promise<void> {
     const { id, organizationId, runnerId, prevRunnerId } = assignment
     if (!runnerId || !prevRunnerId || runnerId === prevRunnerId) return
@@ -163,7 +163,7 @@ export class BoxRepository extends BaseRepository<Box> {
         return
       }
 
-      await destroyLegacy(prevRunnerId)
+      await destroyLegacy(prevRunnerId, manager)
       await manager.query('UPDATE box SET "prevRunnerId" = NULL, "updatedAt" = now() WHERE id = $1', [id])
     })
   }
@@ -194,6 +194,7 @@ export class BoxRepository extends BaseRepository<Box> {
     @InjectDataSource() dataSource: DataSource,
     eventEmitter: EventEmitter2,
     private readonly boxLookupCacheInvalidationService: BoxLookupCacheInvalidationService,
+    private readonly protectedRunnerReady: ((runnerId: string) => Promise<boolean>) | undefined = undefined,
   ) {
     super(dataSource, eventEmitter, Box)
   }
@@ -282,15 +283,15 @@ export class BoxRepository extends BaseRepository<Box> {
    */
   async update(
     id: string,
-    params: { updateData: Partial<Box>; entity?: Box; maxCreatedBoxes?: number },
+    params: { updateData: Partial<Box>; entity?: Box; maxCreatedBoxes?: number; ordinaryJobRunnerId?: string },
     raw?: false,
   ): Promise<Box>
   async update(
     id: string,
-    params: { updateData: Partial<Box>; entity?: Box; maxCreatedBoxes?: number },
+    params: { updateData: Partial<Box>; entity?: Box; maxCreatedBoxes?: number; ordinaryJobRunnerId?: string },
     raw = false,
   ): Promise<Box | void> {
-    const { updateData, entity, maxCreatedBoxes } = params
+    const { updateData, entity, maxCreatedBoxes, ordinaryJobRunnerId } = params
 
     if (raw) {
       await this.repository.update({ id, ...ordinaryLifecycleCondition(updateData) }, updateData)
@@ -309,6 +310,7 @@ export class BoxRepository extends BaseRepository<Box> {
     const invariantChanges = box.enforceInvariants()
 
     await this.withCreationAdmission(box.organizationId, maxCreatedBoxes, async (entityManager) => {
+      if (ordinaryJobRunnerId !== undefined) await lockOrdinaryBox(entityManager, id, ordinaryJobRunnerId)
       const result = await entityManager.update(
         Box,
         {
@@ -530,9 +532,10 @@ export class BoxRepository extends BaseRepository<Box> {
       updateData: Partial<Box>
       whereCondition: FindOptionsWhere<Box>
       lockTimeoutMs?: number
+      ordinaryJobRunnerId?: string
     },
   ): Promise<Box> {
-    const { updateData, whereCondition, lockTimeoutMs } = params
+    const { updateData, whereCondition, lockTimeoutMs, ordinaryJobRunnerId } = params
 
     const [updatedBox, previousBox] = await this.manager.transaction(async (entityManager) => {
       if (lockTimeoutMs !== undefined) {
@@ -554,6 +557,7 @@ export class BoxRepository extends BaseRepository<Box> {
       if (!box) {
         throw new BoxConflictError()
       }
+      if (ordinaryJobRunnerId !== undefined) await lockOrdinaryBox(entityManager, id, ordinaryJobRunnerId)
 
       if (box.state === BoxState.STOPPED && updateData.desiredState === BoxDesiredState.STARTED && box.runnerId) {
         await this.assertManagedStartSupported(entityManager, box.id)
@@ -588,18 +592,34 @@ export class BoxRepository extends BaseRepository<Box> {
     // The caller holds the Box write lock. Read the protected binding and
     // current assignment together, including metadata hidden from normal reads.
     const accepting = process.env.OUTBOUND_PROXY_REGISTRY_ENABLED === 'true'
-    const bound = manager
+    const bound = await manager
       .createQueryBuilder(Box, 'box')
       .innerJoin(Runner, 'runner', 'runner.id = box.runnerId')
+      .select('runner.id', 'runnerId')
+      .addSelect('runner.apiVersion', 'version')
+      .addSelect(
+        `COALESCE(
+        box."outboundControl" #>> '{bootstrap,key,runner_id}',
+        box."outboundControl" #>> '{managed,runnerId}'
+      )`,
+        'owner',
+      )
       .where('box.id = :id', { id })
       .andWhere(
         `(box."outboundControl" #>> '{managed,binding,registration_id}' IS NOT NULL
           OR box."outboundControl" #>> '{bootstrap,key,registration_id}' IS NOT NULL)`,
       )
-    if (accepting) bound.andWhere('runner.apiVersion = :version', { version: '2' })
-    if (!(await bound.getExists())) return
-    if (accepting) throw new ProxyPlacementError('runner_proxy_unsupported', 'start')
-    throw new ConflictException({ message: 'Managed outbound proxy is unavailable', code: 'outbound_update_blocked' })
+      .getRawOne<{ runnerId: string; owner: string; version: string }>()
+    if (!bound) return
+    if (!accepting) {
+      throw new ConflictException({ message: 'Managed outbound proxy is unavailable', code: 'outbound_update_blocked' })
+    }
+    if (
+      bound.version === '2' &&
+      (bound.owner !== bound.runnerId || !(await this.protectedRunnerReady?.(bound.runnerId)))
+    ) {
+      throw new ProxyPlacementError('runner_proxy_unsupported', 'start')
+    }
   }
 
   /**
@@ -737,6 +757,7 @@ export class BoxRepository extends BaseRepository<Box> {
       .andWhere('box.state = :state', { state: BoxState.STOPPED })
       .andWhere('box.desiredState = :desiredState', { desiredState: BoxDesiredState.STOPPED })
       .andWhere('box.pending = false')
+      .andWhere(`NOT (COALESCE(box."outboundControl", '{}'::jsonb) ?| ARRAY['bootstrap', 'managed'])`)
       .andWhere(`NOT EXISTS ${migrationInFlight.getQuery()}`)
       .setParameter('claimable', BoxMigrationState.COMPLETED)
       .setLock('pessimistic_write')

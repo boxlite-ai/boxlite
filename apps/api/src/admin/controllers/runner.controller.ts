@@ -6,11 +6,14 @@
 
 import {
   Body,
+  BadRequestException,
   Controller,
   Delete,
   Get,
+  Header,
   HttpCode,
   NotFoundException,
+  Optional,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -18,7 +21,16 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common'
-import { ApiBearerAuth, ApiOAuth2, ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger'
+import {
+  ApiBearerAuth,
+  ApiExcludeEndpoint,
+  ApiOAuth2,
+  ApiOperation,
+  ApiParam,
+  ApiQuery,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger'
 import { AdminCreateRunnerDto } from '../dto/create-runner.dto'
 import { AdminRunnerDto } from '../dto/admin-runner.dto'
 import { Audit, MASKED_AUDIT_VALUE, TypedRequest } from '../../audit/decorators/audit.decorator'
@@ -32,6 +44,10 @@ import { CreateRunnerResponseDto } from '../../box/dto/create-runner-response.dt
 import { RunnerDto } from '../../box/dto/runner.dto'
 import { RunnerService } from '../../box/services/runner.service'
 import { SystemRole } from '../../user/enums/system-role.enum'
+import { ProtectedJobQueue } from '../../box/services/protected-job-queue.service'
+
+const schedulingRevision = (value: unknown) =>
+  typeof value === 'string' && /^[0-9]{1,10}$/.test(value) ? value : undefined
 
 @ApiTags('admin')
 @Controller('admin/runners')
@@ -43,7 +59,36 @@ export class AdminRunnerController {
   constructor(
     private readonly runnerService: RunnerService,
     private readonly regionService: RegionService,
+    @Optional() private readonly protectedJobs?: ProtectedJobQueue,
   ) {}
+
+  @Post('proxy-rollout-readiness')
+  @ApiExcludeEndpoint()
+  @HttpCode(200)
+  async proxyRolloutReadiness(@Body('runners') names: unknown, @Body('regionId') regionId?: unknown) {
+    if (
+      !Array.isArray(names) ||
+      !names.length ||
+      names.length > 100 ||
+      new Set(names).size !== names.length ||
+      names.some((name) => typeof name !== 'string' || !/^[A-Za-z0-9_.-]{2,255}$/.test(name))
+    ) {
+      throw new BadRequestException('Invalid expected V2 Runner names')
+    }
+    const region = typeof regionId === 'string' && /^[A-Za-z0-9_.-]{1,255}$/.test(regionId) ? regionId : undefined
+    if (regionId !== undefined && region === undefined) {
+      throw new BadRequestException('Invalid V2 Runner rollout region')
+    }
+    return { runners: await this.protectedJobs.probeFleet(names, region) }
+  }
+
+  @Get('proxy-downgrade-readiness')
+  @ApiExcludeEndpoint()
+  @Header('x-boxlite-proxy-downgrade-contract', 'v1')
+  @HttpCode(204)
+  async proxyDowngradeReadiness() {
+    await this.protectedJobs.ensureDowngradeReady()
+  }
 
   @Post()
   @HttpCode(201)
@@ -160,6 +205,43 @@ export class AdminRunnerController {
     @Body('unschedulable') unschedulable: boolean,
   ): Promise<void> {
     await this.runnerService.updateSchedulingStatus(id, unschedulable)
+  }
+
+  @Get(':id/proxy-rollout-hold')
+  @ApiExcludeEndpoint()
+  async proxyRolloutHold(@Param('id', ParseUUIDPipe) id: string) {
+    return this.runnerService.getProxyRolloutHold(id)
+  }
+
+  @Patch(':id/proxy-rollout-hold')
+  @ApiExcludeEndpoint()
+  @HttpCode(200)
+  @Audit({
+    action: AuditAction.UPDATE_SCHEDULING,
+    targetType: AuditTarget.RUNNER,
+    targetIdFromRequest: (req) => req.params.id,
+    requestMetadata: {
+      body: (req: TypedRequest<{ held?: unknown; legacy?: unknown; revision?: unknown }>) => ({
+        proxyRolloutHold: true,
+        held: typeof req.body?.held === 'boolean' ? req.body.held : undefined,
+        legacy: req.body?.legacy === true,
+        revision: schedulingRevision(req.body?.revision),
+      }),
+    },
+  })
+  async updateProxyRolloutHold(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body('held') held: unknown,
+    @Body('revision') revision: unknown,
+    @Body('legacy') legacy?: unknown,
+  ) {
+    if (typeof held !== 'boolean' || (legacy !== undefined && (legacy !== true || !held))) {
+      throw new BadRequestException('Invalid Runner rollout hold')
+    }
+    const expectedRevision = schedulingRevision(revision)
+    if (!held && !expectedRevision) throw new BadRequestException('A reviewed Runner scheduling revision is required')
+    if (legacy) await this.protectedJobs.ensureDowngradeReady()
+    return { changed: await this.runnerService.updateProxyRolloutHold(id, held, expectedRevision, legacy === true) }
   }
 
   @Delete(':id')

@@ -37,6 +37,7 @@ type ExecutorConfig struct {
 	ArchiveStore      storage.ArchiveStore
 	MigrateWorkDir    string
 	CheckpointWorkDir string
+	AuthorizeCreate   func(ctx context.Context, jobID, boxID string) error
 }
 
 // Executor handles job execution
@@ -48,6 +49,7 @@ type Executor struct {
 	archiveStore      storage.ArchiveStore
 	migrateWorkDir    string
 	checkpointWorkDir string
+	authorizeCreate   func(ctx context.Context, jobID, boxID string) error
 	operationMu       sync.Mutex
 	boxOperations     map[string]*boxOperation
 }
@@ -96,6 +98,7 @@ func NewExecutor(cfg *ExecutorConfig) (*Executor, error) {
 		archiveStore:      cfg.ArchiveStore,
 		migrateWorkDir:    cfg.MigrateWorkDir,
 		checkpointWorkDir: cfg.CheckpointWorkDir,
+		authorizeCreate:   cfg.AuthorizeCreate,
 	}, nil
 }
 

@@ -44,28 +44,126 @@ Use [mbuild](../mbuild/README.md) and the [runner runbook](../docs/runners.md) t
 
 ## First managed proxy release
 
-When the stage sets `OUTBOUND_PROXY_REGISTRY_ENABLED=true`, the first compatible
-release applies the selected API and Runner artifacts with admission closed.
-mdeploy waits for the current Runner rollout and previous API retirement. It
-then uses the existing stage E2E key to verify a compatible HTTPS V0 Runner
-for the smoke create's default placement before opening the same flag.
+Configure `OUTBOUND_PROXY_REGISTRY_KEYS` as a fixed-version secret reference.
+The first V2 release applies the selected API and Runner artifacts with
+admission closed, including when the stage previously enabled V0 proxies.
+It verifies rollout completion and sends a fresh queue challenge to every
+expected V2 Runner using the existing stage admin key.
 
-The workflow uses the existing stage E2E key for a managed create and removes
-its test Box and registration through the API. If the invocation that opens
-admission fails its managed create check, it reapplies the same artifacts with
-admission closed.
+GCP keeps stopped Runner instances and holds their placement in the stage's
+control-plane region. The hold uses the Runner's existing disabled state, so
+disk recovery can clear its own pause without returning the Runner to placement.
+Stopped secondary Runners stay outside the OS Config batch and V2 readiness challenge.
 
-CI runs the managed create check when admission is already open, including
-when retrying a release interrupted after it opened the flag. These invocations
-keep the configured flag and report a failed check as a failed release.
+A stopped primary Runner must start before Apply so it can serve as canary.
+A preview can still show the plan.
+
+```mermaid
+sequenceDiagram
+    participant Deploy as Deploy job
+    participant Admission as Admission job
+    participant Stack as Pulumi stack
+    participant API as Stage API
+    participant Runner as Selected Runners
+    Deploy->>Stack: Apply and acquire the stack lock
+    Stack->>API: Deploy the closed API and hold stopped Runners
+    Stack->>Runner: Update the selected OS Config batches
+    Stack-->>Deploy: Finish Apply and return the deployment record
+    Deploy-->>Admission: Retain the original artifacts and configuration
+    Admission->>API: Check retirement of earlier revisions
+    Admission->>Runner: Verify OS Config and V2 readiness
+    Note over Admission: After a timeout, rerun this job with the same deployment record
+    Admission->>Stack: Begin the opening Apply and acquire the lock
+    Stack->>API: Recheck deployment and regional Runner process identities
+    Stack->>API: Open V2 admission only if the evidence still matches
+```
+
+Start a held Runner before a later rollout so OS Config can update it. After
+verifying compliance, read `GET /api/admin/runners/{id}/proxy-rollout-hold` and
+review the Runner's scheduling history.
+
+Send the reviewed revision and `held=false` to
+`PATCH /api/admin/runners/{id}/proxy-rollout-hold`. A newer scheduling write
+requires a fresh review. The Runner needs a fresh heartbeat, and any independent
+scheduling hold still applies.
+
+On the first full GCP CI release, the deploy job reports **Artifacts deployed**
+after its closed Apply. An API-only or Runner-only deploy keeps the current
+admission state. The following admission job verifies retirement and readiness
+before opening admission. If the wait ends with admission pending, use
+**Re-run failed jobs** on that run to continue from the admission check.
+
+The admission job uses the original API image, Runner archive and stage configuration
+generation. It also checks the deployment declaration restored from the GitHub
+Environment against the fingerprint from the deploy job. A changed deployment or
+configuration requires a new release.
+
+If a failed opening owns the serving revision, mdeploy closes admission under
+the stage lock. It uses the same artifacts and verifies the result. An unresolved
+or locked state requires the existing state recovery procedure.
+
+AWS and manual deployments open admission in the same invocation and verify the
+serving configuration. Subsequent releases keep V2 admission open.
+
+After deploying dev, run [managed outbound acceptance](../../e2e/README.md#managed-outbound-proxy-acceptance)
+with its controlled proxy fixture. The release itself uses deployment credentials
+and completes without creating a test registration or Box.
+
 On GCP, the existing deployment service account reads Runner compliance
 reports through the OS Policy Assignment Report Viewer role provisioned by
 bootstrap.
+GCP rollout verification has an 18-minute deadline. Each cloud command has
+up to 30 seconds within that window, and a timeout stops the Apply before
+admission can open.
 
-Keep the existing proxy keyring reference when closing admission for rollback.
+On AWS, mdeploy checks the selected ECS task definition and waits for prior
+tasks and load balancer targets to retire before it challenges the V2 fleet.
+
+For rollback, set `OUTBOUND_PROXY_REGISTRY_ENABLED=false` and keep the keyring reference.
 The current API continues exact retirement and pin reconciliation while closed.
-Follow the [deployed rollback checks](../../e2e/README.md#https-v0-rollout-and-rollback)
-before replacing either binary.
+Finish reconciliation for protected V2 Jobs and for live and stopped Boxes
+before replacing these binaries with a release that uses the ordinary queue
+without protected commands.
+With admission closed, the existing admin identity can verify the downgrade
+through `GET /api/admin/runners/proxy-downgrade-readiness`. It returns 204
+when protected V2 work and ownership have cleared, including references whose
+Runner registration disappeared.
+
+On GCP, use mdeploy for an older API or Runner artifact. Apply verifies the API
+image digest and the Runner archive checksum independently. Keep the proxy keyring
+configured and admission explicitly closed for this rollback.
+
+If either source predates the rollout contract, Apply acquires the stack lock
+before checking API retirement and ownership in the primary database. The
+scheduling handoff also runs under that lock before installing the old artifacts.
+
+```mermaid
+sequenceDiagram
+    participant Apply as Apply holding the stack lock
+    participant Compatible as Compatible API
+    participant Serving as API serving after cutover
+    Apply->>Apply: Verify pinned artifacts and retirement of earlier API revisions
+    Apply->>Compatible: Recheck closed admission and retained ownership
+    alt Admission is closed and ownership is settled
+        Apply->>Compatible: Transfer stopped Runner holds and record their IDs
+        Apply->>Serving: Install the selected artifacts
+        Apply->>Serving: Verify the same Runner IDs remain paused
+    else Ownership is still retained
+        Apply->>Apply: Stop before resources are updated
+    end
+```
+
+The compatible API records an ordinary scheduling pause on each stopped Runner.
+The deployment checks the exact registrations and their pauses again after the
+old API takes over. The ordinary pause survives legacy heartbeat and disk
+recovery, blocks new placement and remains under operator control.
+
+A Box with an existing Runner keeps its ordinary assigned work and ownership rules.
+
+[Styx](https://doi.org/10.1007/s00778-026-00971-x) replays outcomes within a
+controlled state and output pipeline. A Runner's VM, volume and proxy effects
+have their own persistence boundary. The downgrade check therefore requires exact
+settlement from the existing owner before switching artifacts.
 
 ## Hosted GitHub CI Listener
 

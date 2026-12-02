@@ -48,6 +48,10 @@ export class ProxyCredentialCipher {
     this.key(id)
   }
 
+  get keyIds(): readonly string[] {
+    return [...this.keys.keys()]
+  }
+
   private key(id: string): Buffer {
     const key = this.keys.get(id)
     if (!key) throw unavailable()

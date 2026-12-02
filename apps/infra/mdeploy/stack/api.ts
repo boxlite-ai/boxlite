@@ -103,6 +103,7 @@ export type ApiDependencies = {
 }
 
 export type Api = {
+  deploymentRevision?: $util.Output<string>
   /** The origin the dashboard is served from, with no trailing slash. */
   url: $util.Output<string>
   /** Where the proxy and the runner reach it, which is not always the same. */

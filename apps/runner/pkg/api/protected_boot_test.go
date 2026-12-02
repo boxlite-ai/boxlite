@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"crypto/tls"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,36 @@ import (
 	"github.com/boxlite-ai/runner/pkg/api/middlewares"
 	"github.com/gin-gonic/gin"
 )
+
+func TestProtectedReadinessRequiresNativeRuntime(t *testing.T) {
+	const challenge = "8137cc0d-5d3f-43b8-aa32-b9304740269e"
+	results := make(chan bool, 1)
+	control := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var result struct {
+			Ready bool `json:"ready"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&result); err != nil {
+			t.Error(err)
+		}
+		results <- result.Ready
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer control.Close()
+	cfg := NewProtectedBootConfig(control.URL+"/api", "test-token")
+	cfg.client.Transport = control.Client().Transport
+	job := protectedJob{ID: challenge, BoxID: challenge}
+	job.Command.Operation = "readiness"
+	job.Command.Challenge = challenge
+	cfg.runProtectedJob(context.Background(), nil, job, true, challenge)
+	select {
+	case ready := <-results:
+		if ready {
+			t.Fatal("the Runner advertised readiness without a native runtime")
+		}
+	default:
+		t.Fatal("the Runner did not return the readiness result")
+	}
+}
 
 type unreadBody struct{ t *testing.T }
 

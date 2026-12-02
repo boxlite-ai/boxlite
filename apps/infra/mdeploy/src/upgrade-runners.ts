@@ -79,7 +79,7 @@ const RETRYABLE_SESSION_ERRORS =
 const SSH_CONNECT_FAILURE = 255
 
 export type CommandResult = { ok: boolean; status: number | null; stdout: string; stderr: string }
-export type RunCommand = (file: string, args: string[]) => CommandResult
+export type RunCommand = (file: string, args: string[], timeoutMs?: number) => CommandResult
 
 /**
  * The CLI runner, with the environment the credentials live in.
@@ -90,12 +90,18 @@ export type RunCommand = (file: string, args: string[]) => CommandResult
  * handed the one mstage resolved.
  */
 export const spawnWith =
-  (environment: NodeJS.ProcessEnv = process.env): RunCommand =>
-  (file, args) => {
-    const result = spawnSync(file, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, env: environment })
+  (environment: NodeJS.ProcessEnv = process.env, defaultTimeoutMs?: number): RunCommand =>
+  (file, args, timeoutMs = defaultTimeoutMs) => {
+    const result = spawnSync(file, args, {
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+      env: environment,
+      ...(timeoutMs === undefined ? {} : { timeout: timeoutMs, killSignal: 'SIGKILL' }),
+    })
     if (result.error) {
       const code = (result.error as NodeJS.ErrnoException).code
       if (code === 'ENOENT') throw new Error(`the \`${file}\` CLI is required but was not found on PATH`)
+      if (code === 'ETIMEDOUT') throw new Error(`the \`${file}\` CLI exceeded its timeout`)
       throw new Error(`could not launch ${file}: ${result.error.message}`)
     }
     return {

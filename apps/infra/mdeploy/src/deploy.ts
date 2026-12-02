@@ -50,7 +50,27 @@ export type DeployRequest = {
   intent?: Intent
   /** The stage's configuration, handed to the engine rather than written anywhere. */
   stageEnvironment?: Record<string, string>
+  beforeProxyOpen?: () => Promise<void>
+  proxyRelease?: {
+    marker: string
+    check?: (artifacts: ProxyReleaseArtifacts) => Promise<void>
+    record?: (release: ProxyReleaseState) => Promise<void>
+  }
+  legacyRollbackRequested?: boolean
   log: (line: string) => void
+}
+
+export type ProxyReleaseArtifacts = { apiImage: string; runner: string }
+
+export type ProxyReleaseState = ProxyReleaseArtifacts & {
+  marker: string
+  revision: string
+  fleet: string
+}
+
+export type ProxyRolloutEvidence = {
+  runners: readonly string[]
+  deployment?: string
 }
 
 /**
@@ -77,7 +97,8 @@ export type DeployTarget = {
    */
   environmentGroups: (intent: Intent, config: Pick<MstageConfig, 'envSelectGroup'>) => readonly string[]
   run: (request: DeployRequest) => Promise<number>
-  verifyProxyRollout?: (request: DeployRequest) => Promise<void>
+  verifyProxyRollout?: (request: DeployRequest) => Promise<ProxyRolloutEvidence | void>
+  readProxyRelease?: (request: DeployRequest, underLock?: boolean) => Promise<ProxyReleaseState>
 }
 
 export type DeployTargetInput = {

@@ -1443,6 +1443,47 @@ The Runner rejects malformed `restart_volumes` arrays before admitting the boot 
 
 A confirmed startup or readback queues its resolved image digest and size for BoxSync.
 
+### V2 protected outbound queue
+
+V2 Runners submit their existing Runner Bearer token over HTTPS to the control
+plane. Protected operations use versioned internal routes under
+`/api/runners/protected-bootstrap/jobs/v1`. Ordinary jobs keep their existing
+polling and result endpoints.
+
+| Method | Suffix | Contract |
+| --- | --- | --- |
+| `GET` | `/poll` | Claim pending V2 protected jobs and recover the assigned active set. |
+| `GET` | `/recover` | Return the assigned active set without claiming pending jobs. |
+| `POST` | `/{jobId}/authorize` | Check the authenticated Runner, Box, Job and current attempt before granting exact operation authority. |
+| `POST` | `/{jobId}/result` | Validate and commit redacted evidence. Repeating an accepted result requires the same evidence. |
+| `POST` | `/{jobId}/ordinary-create` | Check that the claimed ordinary create still owns the assignment before native startup. |
+
+Stage admins use the following deployment routes under `/api/admin/runners`.
+
+| Method | Suffix | Contract |
+| --- | --- | --- |
+| `POST` | `/proxy-rollout-readiness` | Challenge named V2 Runners. An optional `regionId` restricts the matching registrations to that region. |
+| `GET` | `/proxy-downgrade-readiness` | Return `204` when admission is closed and protected V2 work and ownership have settled. |
+| `GET` | `/{id}/proxy-rollout-hold` | Read the V2 Runner's `held` and `unschedulable` states and its scheduling `revision`. |
+| `PATCH` | `/{id}/proxy-rollout-hold` | Apply `held=true` to pause a Runner. Releasing with `held=false` requires the reviewed `revision`. |
+
+The downgrade route identifies the contract with `X-BoxLite-Proxy-Downgrade-Contract: v1`.
+Unknown Runner registrations with retained ownership or credential references
+block downgrade. Releasing a rollout hold checks the current scheduling revision
+and preserves independent pauses.
+
+Hold mutations use the existing Runner scheduling audit. The record includes
+the hold operation, the reviewed revision when supplied, and whether the
+request transfers the hold for legacy rollback. The API refuses the mutation
+if it cannot insert the audit record.
+
+Using `legacy=true` with `held=true` requires downgrade readiness. It transfers
+the hold to the ordinary scheduling pause so later health reports can restore
+existing-owner work while new placement remains blocked.
+
+The serving `GET /api/v1/config` reports the compatible Job protocol in its
+`X-BoxLite-Protected-Job-Protocol` header so CI can distinguish legacy admission.
+
 ## Preview proxy API
 
 **Service:** `apps/proxy` · **Base host:** `proxy.<domain>` and

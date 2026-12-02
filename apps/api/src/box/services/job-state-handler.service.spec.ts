@@ -9,6 +9,8 @@ import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
+import { LockCode } from '../common/redis-lock.provider'
+import { STATE_CHANGE_JOB_OWNER } from '../constants/protected-job'
 
 describe('JobStateHandlerService migration job routing', () => {
   function makeService() {
@@ -17,7 +19,7 @@ describe('JobStateHandlerService migration job routing', () => {
       update: jest.fn().mockResolvedValue(undefined),
     } as any
     const redisLockProvider = {
-      unlock: jest.fn().mockResolvedValue(undefined),
+      releaseLease: jest.fn().mockResolvedValue(undefined),
     } as any
     const boxMigrationJobReceiver = {
       handleJobCompletion: jest.fn().mockResolvedValue(undefined),
@@ -53,7 +55,7 @@ describe('JobStateHandlerService migration job routing', () => {
       await h.service.handleJobCompletion(job)
       expect(h.checkpointJobReceiver.handleJobCompletion).toHaveBeenCalledWith(job)
       expect(h.boxMigrationJobReceiver.handleJobCompletion).not.toHaveBeenCalled()
-      expect(h.redisLockProvider.unlock).not.toHaveBeenCalled()
+      expect(h.redisLockProvider.releaseLease).not.toHaveBeenCalled()
     },
   )
 
@@ -80,10 +82,10 @@ describe('JobStateHandlerService migration job routing', () => {
     await h.service.handleJobCompletion(job)
 
     expect(h.boxMigrationJobReceiver.handleJobCompletion).toHaveBeenCalledWith(job)
-    expect(h.redisLockProvider.unlock).not.toHaveBeenCalledWith(getStateChangeLockKey('box-1'))
+    expect(h.redisLockProvider.releaseLease).not.toHaveBeenCalled()
   })
 
-  it('still releases the state-change lock for a box lifecycle job', async () => {
+  it('only releases the originating state-change lock for a box lifecycle job', async () => {
     const h = makeService()
     const job = new Job({
       id: 'job-2',
@@ -95,9 +97,15 @@ describe('JobStateHandlerService migration job routing', () => {
     })
 
     await h.service.handleJobCompletion(job)
+    expect(h.redisLockProvider.releaseLease).not.toHaveBeenCalled()
+    job.traceContext = { [STATE_CHANGE_JOB_OWNER]: 'original-lock-owner' }
+    await h.service.handleJobCompletion(job)
 
     expect(h.boxMigrationJobReceiver.handleJobCompletion).not.toHaveBeenCalled()
-    expect(h.redisLockProvider.unlock).toHaveBeenCalledWith(getStateChangeLockKey('box-1'))
+    expect(h.redisLockProvider.releaseLease).toHaveBeenCalledWith(
+      getStateChangeLockKey('box-1'),
+      new LockCode('original-lock-owner'),
+    )
   })
 })
 

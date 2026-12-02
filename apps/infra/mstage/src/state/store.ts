@@ -43,9 +43,10 @@ export type StageLock = {
   /**
    * What tells one lock from another, whatever engine wrote it. Neither field
    * set can: an unrecognised engine leaves them all null, making any two such
-   * locks equal. A digest of the bytes is the identity every engine has.
+   * locks equal. Use the bytes and the backend version when available.
    */
   identity: string
+  remove: () => Promise<boolean>
 }
 
 type Stage = { backend: StoreBackend; app: string; stage: string }
@@ -58,8 +59,9 @@ const text = (value: unknown): string | null => (typeof value === 'string' && va
  * empty rather than as a failure that would also block removing it.
  */
 export const readLock = async ({ backend, app, stage }: Stage): Promise<StageLock | null> => {
-  const payload = await backend.state.readLock({ app, stage })
-  if (!payload) return null
+  const lock = await backend.state.readLock({ app, stage })
+  if (!lock) return null
+  const { payload, version, remove } = lock
   let held: Record<string, unknown> = {}
   try {
     const parsed: unknown = JSON.parse(payload.toString('utf8'))
@@ -76,7 +78,11 @@ export const readLock = async ({ backend, app, stage }: Stage): Promise<StageLoc
     hostname: text(held.hostname),
     pid: typeof held.pid === 'number' ? held.pid : null,
     timestamp: text(held.timestamp),
-    identity: createHash('sha256').update(payload).digest('hex'),
+    identity: createHash('sha256')
+      .update(payload)
+      .update(version ?? '')
+      .digest('hex'),
+    remove,
   }
 }
 
@@ -91,7 +97,7 @@ export const describeLock = ({ app, stage, lock }: { app: string; stage: string;
     lock.runID ? ` in run ${lock.runID}` : '',
     lock.updateID ? `, update ${lock.updateID}` : '',
     lock.pid === null ? '' : `, pid ${lock.pid}`,
-    lock.created ?? lock.timestamp ? `, since ${lock.created ?? lock.timestamp}` : '',
+    (lock.created ?? lock.timestamp) ? `, since ${lock.created ?? lock.timestamp}` : '',
   ].join('')
 
 /** What SST calls a command, Pulumi calls a person on a machine. */
@@ -124,8 +130,7 @@ export const clearLock = async ({
       `${describeLock({ app, stage, lock: held })}, which is not the lock that was just reported. Nothing was removed`,
     )
   }
-  await backend.state.removeLock({ app, stage })
-  return true
+  return held.remove()
 }
 
 /** The checkpoint as stored. A stage nothing has ever deployed into has none. */

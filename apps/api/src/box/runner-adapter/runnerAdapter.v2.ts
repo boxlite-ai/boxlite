@@ -4,11 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Inject, Injectable, Logger } from '@nestjs/common'
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { SecretCredentialService } from '../services/secret-credential.service'
 import { InjectRepository } from '@nestjs/typeorm'
-import { Repository, IsNull } from 'typeorm'
+import { Repository, IsNull, EntityManager } from 'typeorm'
 import { RunnerAdapter, RunnerInfo, RunnerBoxInfo, StartBoxResponse } from './runnerAdapter'
 import { Runner } from '../entities/runner.entity'
 import { Box } from '../entities/box.entity'
@@ -22,6 +22,11 @@ import { JobService } from '../services/job.service'
 import { BoxRepository } from '../repositories/box.repository'
 import { RunnerState } from '../enums/runner-state.enum'
 import { boxVolumeForDispatch } from '../utils/box-volume.util'
+import { QueuedProtectedRunner } from './queued-protected-runner'
+import { ProtectedJobQueue } from '../services/protected-job-queue.service'
+import { ProtectedBootstrapService } from '../services/protected-bootstrap.service'
+import type { ManagedCommand } from './protected-outbound'
+import type { LockCode } from '../common/redis-lock.provider'
 
 /**
  * RunnerAdapterV2 implements RunnerAdapter for v2 runners.
@@ -37,6 +42,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
   private readonly credentials: SecretCredentialService
   private readonly logger = new Logger(RunnerAdapterV2.name)
   private runner: Runner
+  protectedBootstrap?: QueuedProtectedRunner
 
   @InjectRepository(Runner)
   private readonly runnerRepository: Repository<Runner>
@@ -46,10 +52,38 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     @InjectRepository(Job)
     private readonly jobRepository: Repository<Job>,
     private readonly jobService: JobService,
+    @Optional() private readonly protectedJobs?: ProtectedJobQueue,
+    @Optional() private readonly bootstrapAuthority?: ProtectedBootstrapService,
   ) {}
 
   async init(runner: Runner): Promise<void> {
     this.runner = runner
+    if (this.protectedJobs && this.bootstrapAuthority) {
+      this.protectedBootstrap = new QueuedProtectedRunner(
+        runner.id,
+        this.protectedJobs,
+        this.bootstrapAuthority,
+        ({ box, image, metadata, nested }) => ({
+          ...this.createParameters(box, image, metadata, nested),
+          outboundEnabled: false,
+          outboundAllowNet: undefined,
+          skipStart: true,
+        }),
+      )
+    }
+  }
+
+  async supportsProtectedBootstrap(): Promise<boolean> {
+    return (await this.protectedBootstrap?.supportsProtectedBootstrap()) ?? false
+  }
+
+  async protectedBootstrapCapability() {
+    return (await this.supportsProtectedBootstrap()) ? ('supported' as const) : ('unverified' as const)
+  }
+
+  async managedOutbound(boxId: string, epoch: string, command: ManagedCommand, claim?: string) {
+    if (!this.protectedBootstrap) throw new Error('Protected Runner control is unavailable')
+    return this.protectedBootstrap.managedOutbound(boxId, epoch, command, claim)
   }
 
   async healthCheck(_signal?: AbortSignal): Promise<void> {
@@ -174,7 +208,40 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     image: string,
     metadata?: { [key: string]: string },
     nestedVirtualization = false,
+    lockOwner?: LockCode,
   ): Promise<StartBoxResponse | undefined> {
+    await this.assertFilestoreVolumeSupport(box)
+    const payload = this.createParameters(box, image, metadata, nestedVirtualization)
+    const enabled = this.config.get('secretServer.enabled')
+    const secrets = box.secrets ?? []
+    if (enabled && secrets.length) {
+      const job = await this.jobRepository.manager.transaction(async (manager) => {
+        const secretCredential = await this.credentials.issue(
+          {
+            runnerId: this.runner.id,
+            boxId: box.id,
+            organizationId: box.organizationId,
+            secretIds: secrets.map((secret) => secret.secretId),
+          },
+          manager,
+        )
+        return this.jobService.createJob(manager, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, {
+          ...payload,
+          secretCredential,
+        }, lockOwner)
+      })
+      await this.jobService.notifyRunner(job.runnerId, job.id)
+    } else {
+      await this.jobService.createJob(null, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, payload, lockOwner)
+    }
+
+    this.logger.debug(`Created CREATE_BOX job for box ${box.id} on runner ${this.runner.id}`)
+
+    // Daemon version is set in the job result metadata once the runner completes the job.
+    return undefined
+  }
+
+  private createParameters(box: Box, image: string, metadata?: Record<string, string>, nestedVirtualization = false) {
     if (!image) {
       throw new Error(`Box ${box.id} has no image; cannot create on runner`)
     }
@@ -191,8 +258,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       throw new Error('Secret Server requires secret references; migrate inline secrets before enabling')
     }
 
-    await this.assertFilestoreVolumeSupport(box)
-    const payload = {
+    return {
       id: box.id,
       ...(nestedVirtualization ? { nestedVirtualization: true } : {}),
       image,
@@ -222,43 +288,27 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       organizationId: box.organizationId,
       regionId: box.region,
     }
-
-    if (enabled && secrets.length) {
-      const job = await this.jobRepository.manager.transaction(async (manager) => {
-        const secretCredential = await this.credentials.issue(
-          {
-            runnerId: this.runner.id,
-            boxId: box.id,
-            organizationId: box.organizationId,
-            secretIds: secrets.map((secret) => secret.secretId),
-          },
-          manager,
-        )
-        return this.jobService.createJob(manager, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, {
-          ...payload,
-          secretCredential,
-        })
-      })
-      await this.jobService.notifyRunner(job.runnerId, job.id)
-    } else {
-      await this.jobService.createJob(null, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, payload)
-    }
-
-    this.logger.debug(`Created CREATE_BOX job for box ${box.id} on runner ${this.runner.id}`)
-
-    //  Daemon version is set in the job result metadata once the runner completes the job.
-    return undefined
   }
 
   async startBox(
     boxId: string,
     authToken: string,
     metadata?: { [key: string]: string },
+    _skipStart?: boolean,
+    lockOwner?: LockCode,
   ): Promise<StartBoxResponse | undefined> {
-    await this.jobService.createJob(null, JobType.START_BOX, this.runner.id, ResourceType.BOX, boxId, {
-      authToken,
-      metadata,
-    })
+    await this.jobService.createJob(
+      null,
+      JobType.START_BOX,
+      this.runner.id,
+      ResourceType.BOX,
+      boxId,
+      {
+        authToken,
+        metadata,
+      },
+      lockOwner,
+    )
 
     this.logger.debug(`Created START_BOX job for box ${boxId} on runner ${this.runner.id}`)
 
@@ -266,16 +316,32 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     return undefined
   }
 
-  async stopBox(boxId: string, force?: boolean): Promise<void> {
-    await this.jobService.createJob(null, JobType.STOP_BOX, this.runner.id, ResourceType.BOX, boxId, {
-      force,
-    })
+  async stopBox(boxId: string, force?: boolean, lockOwner?: LockCode): Promise<void> {
+    await this.jobService.createJob(
+      null,
+      JobType.STOP_BOX,
+      this.runner.id,
+      ResourceType.BOX,
+      boxId,
+      {
+        force,
+      },
+      lockOwner,
+    )
 
     this.logger.debug(`Created STOP_BOX job for box ${boxId} on runner ${this.runner.id}`)
   }
 
-  async destroyBox(boxId: string): Promise<void> {
-    await this.jobService.createJob(null, JobType.DESTROY_BOX, this.runner.id, ResourceType.BOX, boxId)
+  async destroyBox(boxId: string, lockOwner?: LockCode, manager?: EntityManager): Promise<void> {
+    await this.jobService.createJob(
+      manager ?? null,
+      JobType.DESTROY_BOX,
+      this.runner.id,
+      ResourceType.BOX,
+      boxId,
+      undefined,
+      lockOwner,
+    )
 
     this.logger.debug(`Created DESTROY_BOX job for box ${boxId} on runner ${this.runner.id}`)
   }

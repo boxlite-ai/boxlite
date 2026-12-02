@@ -8,6 +8,7 @@ import { DataSource, Repository } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { Runner } from '../entities/runner.entity'
 import { RunnerState } from '../enums/runner-state.enum'
+import { RunnerUnschedulableReason } from '../enums/runner-unschedulable-reason.enum'
 import { RunnerService } from './runner.service'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
@@ -113,6 +114,77 @@ describeIfDatabase('RunnerService privilege capability (integration, real Postgr
     await readyRunner('unsupported', false)
 
     await expect(service.getRandomAvailableRunner({ requiresPrivileged: true })).rejects.toThrow('No available runners')
+  })
+
+  it('keeps a rollout-disabled Runner out of placement after its disk pause clears and it reports health', async () => {
+    const runner = await readyRunner('rollout-held')
+    await runners.update(runner.id, {
+      unschedulable: true,
+      unschedulableReason: RunnerUnschedulableReason.DISK_EXPAND_EXHAUSTED,
+    })
+    expect(await service.updateProxyRolloutHold(runner.id, true)).toBe(true)
+    expect(await service.updateProxyRolloutHold(runner.id, true)).toBe(false)
+    expect(await runners.findOneByOrFail({ id: runner.id })).toMatchObject({
+      state: RunnerState.DISABLED,
+      unschedulableReason: RunnerUnschedulableReason.DISK_EXPAND_EXHAUSTED,
+    })
+    await runners.update(
+      { id: runner.id, unschedulableReason: RunnerUnschedulableReason.DISK_EXPAND_EXHAUSTED },
+      { unschedulable: false, unschedulableReason: null },
+    )
+    await service.updateRunnerHealth(runner.id)
+    expect(await service.findAvailableRunners({})).toEqual([])
+    expect(await runners.findOneByOrFail({ id: runner.id })).toMatchObject({
+      state: RunnerState.DISABLED,
+      unschedulable: false,
+    })
+    await service.updateSchedulingStatus(runner.id, true)
+    const { revision } = await service.getProxyRolloutHold(runner.id)
+    expect(await service.updateProxyRolloutHold(runner.id, false, revision)).toBe(true)
+    await service.updateRunnerHealth(runner.id)
+    expect(await runners.findOneByOrFail({ id: runner.id })).toMatchObject({
+      state: RunnerState.READY,
+      unschedulable: true,
+    })
+    expect(await service.findAvailableRunners({})).toEqual([])
+  })
+
+  it('hands a stopped Runner pause to legacy scheduling without making it clearable by disk recovery', async () => {
+    const runner = await readyRunner('legacy-rollout-handoff')
+    await runners.update(runner.id, {
+      unschedulable: true,
+      unschedulableReason: RunnerUnschedulableReason.DISK_EXPAND_EXHAUSTED,
+    })
+    expect(await service.updateProxyRolloutHold(runner.id, true)).toBe(true)
+    expect(await service.updateProxyRolloutHold(runner.id, true, undefined, true)).toBe(true)
+    expect(await service.updateProxyRolloutHold(runner.id, true, undefined, true)).toBe(false)
+    const recovery = await runners.update(
+      { id: runner.id, unschedulableReason: RunnerUnschedulableReason.DISK_EXPAND_EXHAUSTED },
+      { unschedulable: false, unschedulableReason: null },
+    )
+    expect(recovery.affected).toBe(0)
+    await service.updateRunnerHealth(runner.id)
+    expect(await runners.findOneByOrFail({ id: runner.id })).toMatchObject({
+      state: RunnerState.READY,
+      unschedulable: true,
+      unschedulableReason: null,
+    })
+    expect(await service.findAvailableRunners({})).toEqual([])
+  })
+
+  it('rejects a reviewed rollout pause release after a new maintenance request for the same state', async () => {
+    const runner = await readyRunner('rollout-and-maintenance')
+    await service.updateSchedulingStatus(runner.id, true)
+    await service.updateProxyRolloutHold(runner.id, true)
+    const { revision } = await service.getProxyRolloutHold(runner.id)
+    await service.updateSchedulingStatus(runner.id, true)
+    await expect(service.updateProxyRolloutHold(runner.id, false, revision)).rejects.toThrow(
+      'Runner scheduling changed',
+    )
+    expect(await runners.findOneByOrFail({ id: runner.id })).toMatchObject({
+      state: RunnerState.DISABLED,
+      unschedulable: true,
+    })
   })
 
   it.each([undefined, false])('clears prior privilege support when the next report is %s', async (reported) => {

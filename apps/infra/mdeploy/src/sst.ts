@@ -26,6 +26,9 @@ import { windowFor } from './credential-window.ts'
 import { TEARDOWN_GROUPS, rolloutGroups } from './env.ts'
 import type { DeployRequest, DeployTarget, Intent } from './deploy.ts'
 import { deploymentComponents } from './components.ts'
+import { runnerFleetFrom } from './stack-env.ts'
+import { verifyAwsProxyRollout } from './aws-proxy-rollout.ts'
+import { spawnWith } from './upgrade-runners.ts'
 
 /** What each intent is called while it runs. */
 const NARRATION: Record<Intent, string> = {
@@ -76,10 +79,19 @@ export const awsTarget = ({
   // a passphrase, so there is no engine group here to add.
   environmentGroups: (intent, declaration) => (intent === 'remove' ? TEARDOWN_GROUPS : rolloutGroups(declaration)),
 
-  async verifyProxyRollout({ log }) {
-    // The API's ECS service waits for steady state, and the Runner upgrade commands
-    // are part of the same successful apply.
-    log('==> the ECS rollout and ordered Runner upgrades completed')
+  async verifyProxyRollout({ stageEnvironment = {}, log }) {
+    const { app, stage, region } = scope
+    const tag = (stageEnvironment.BOXLITE_IMAGE_TAG ?? process.env.BOXLITE_IMAGE_TAG)?.trim()
+    if (!app || !stage || !region || !tag)
+      throw new Error('AWS proxy rollout requires an app, stage, region and API tag')
+    const { env: credentials } = await childEnvironment({ scope, identity })
+    await verifyAwsProxyRollout({ app, stage, region, tag, run: spawnWith({ ...process.env, ...credentials }) })
+    log('==> the selected ECS API tasks are serving and prior tasks and targets have retired')
+    return {
+      runners: runnerFleetFrom({ app, stage, environment: stageEnvironment }).map(
+        ({ controlPlaneRunnerName }) => controlPlaneRunnerName,
+      ),
+    }
   },
 
   async run({ intent = 'deploy', components, stageEnvironment = {}, log }: DeployRequest): Promise<number> {

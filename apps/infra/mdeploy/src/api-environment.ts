@@ -25,6 +25,7 @@ import { API_PORT, publicHostsFor, type PublicHosts } from '../stack/api.ts'
 import { SECRET_GROUP } from 'mstage/secret-address'
 import type { Cloud } from 'mstage/config'
 import { FilestoreConfigurationError, parseFilestoreInstances } from '../../../shared/filestore-instances.ts'
+import { splitSecretRef } from '../stack/providers/gcp/secret-env.ts'
 
 export class ApiEnvironmentError extends Error {
   constructor(message: string) {
@@ -387,6 +388,13 @@ export const apiEnvironmentFrom = ({
       ? values
       : Object.fromEntries(Object.entries(values).filter(([key]) => key !== 'FILESTORE_INSTANCES'))
   if (values.OUTBOUND_PROXY_REGISTRY_ENABLED !== undefined) flag(values, 'OUTBOUND_PROXY_REGISTRY_ENABLED')
+  if (
+    home === 'gcp' &&
+    addresses.OUTBOUND_PROXY_REGISTRY_KEYS &&
+    !/^[1-9][0-9]*$/.test(splitSecretRef(addresses.OUTBOUND_PROXY_REGISTRY_KEYS).version)
+  ) {
+    throw new ApiEnvironmentError('OUTBOUND_PROXY_REGISTRY_KEYS requires a fixed Secret Manager version')
+  }
 
   return {
     filestoreProjects,

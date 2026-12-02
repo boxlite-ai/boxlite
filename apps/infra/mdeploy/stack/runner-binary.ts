@@ -68,6 +68,8 @@ export type RunnerArtifact = {
   tarballName: string
   tarballUrl: string
   checksumUrl: string
+  /** Verified during Apply and checked again when the host installs. */
+  digest?: string
   /** Public HTTPS, or an object only this stage's own identity may read. */
   transport: 'https' | 's3' | 'gcs'
 }
@@ -97,6 +99,8 @@ export type ResolvedRunnerBinary = RunnerArtifact & {
    */
   identity: string
 }
+
+export const RUNNER_ARCHIVE_DIGEST = '/usr/local/bin/boxlite-runner.archive-sha256'
 
 const trimmed = (environment: NodeJS.ProcessEnv, key: string): string | null => environment[key]?.trim() || null
 
@@ -337,7 +341,9 @@ export const artifactFetchCommand = ({
     return `gcloud storage cp "${url}" "${destination}"`
   }
   if (!AWS_REGION_NAME.test(region ?? '')) {
-    throw new RunnerBinaryError(`reading ${url} needs the region that bucket lives in, got ${JSON.stringify(region ?? '')}`)
+    throw new RunnerBinaryError(
+      `reading ${url} needs the region that bucket lives in, got ${JSON.stringify(region ?? '')}`,
+    )
   }
   return `aws --cli-connect-timeout 10 --cli-read-timeout 300 s3 cp --region ${region} "${url}" "${destination}"`
 }
@@ -360,13 +366,17 @@ export const verifyAgainstManifest = ({
   tarballName,
   tarball,
   manifest,
+  digest,
 }: {
   tarballName: string
   /** Shell path of the downloaded tarball. */
   tarball: string
   /** Shell path of the downloaded `.sha256` sidecar. */
   manifest: string
+  digest?: string
 }): string => {
+  if (digest !== undefined && !/^[a-f0-9]{64}$/.test(digest))
+    throw new RunnerBinaryError('Invalid pinned Runner digest')
   const pattern = tarballName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   return `EXPECTED=$(awk '$2 ~ /^\\*?${pattern}$/ {print $1}' "${manifest}")
 [ -n "$EXPECTED" ] || { echo "FATAL: the checksum manifest does not name ${tarballName}" >&2; exit 1; }
@@ -374,7 +384,7 @@ case "$EXPECTED" in
   *[!0-9a-f]* | "") echo "FATAL: the checksum manifest names no lowercase sha256 for ${tarballName}" >&2; exit 1 ;;
 esac
 [ \${#EXPECTED} -eq 64 ] || { echo "FATAL: the checksum manifest digest is not 64 hex characters" >&2; exit 1; }
-ACTUAL=$(sha256sum "${tarball}" | awk '{print $1}')
+${digest ? `[ "$EXPECTED" = "${digest}" ] || { echo "FATAL: the Runner archive checksum changed after Apply" >&2; exit 1; }\n` : ''}ACTUAL=$(sha256sum "${tarball}" | awk '{print $1}')
 [ "$EXPECTED" = "$ACTUAL" ] || {
   echo "FATAL: runner checksum mismatch (want $EXPECTED got $ACTUAL)" >&2
   exit 1

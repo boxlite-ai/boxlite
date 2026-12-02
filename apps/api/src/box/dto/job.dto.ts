@@ -7,6 +7,7 @@
 import { ApiProperty, ApiPropertyOptional, ApiSchema } from '@nestjs/swagger'
 import { IsEnum, IsObject, IsOptional, IsString } from 'class-validator'
 import { JobType } from '../enums/job-type.enum'
+import { PROTECTED_JOB_TYPE, STATE_CHANGE_JOB_OWNER } from '../constants/protected-job'
 import { JobStatus } from '../enums/job-status.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { Job } from '../entities/job.entity'
@@ -95,13 +96,17 @@ export class JobDto {
   updatedAt?: string
 
   constructor(job: Job) {
+    if (job.type === PROTECTED_JOB_TYPE) throw new Error('Protected outbound jobs require their versioned protocol')
     this.id = job.id
     this.type = job.type
     this.status = job.status
     this.resourceType = job.resourceType
     this.resourceId = job.resourceId
     this.payload = job.payload || undefined
-    this.traceContext = job.traceContext || undefined
+    if (job.traceContext) {
+      const { [STATE_CHANGE_JOB_OWNER]: _owner, ...traceContext } = job.traceContext
+      if (Object.keys(traceContext).length) this.traceContext = traceContext
+    }
     this.errorMessage = job.errorMessage || undefined
     this.createdAt = job.createdAt.toISOString()
     this.updatedAt = job.updatedAt?.toISOString()

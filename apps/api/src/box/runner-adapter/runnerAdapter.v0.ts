@@ -7,7 +7,6 @@
 import axios, { AxiosError, AxiosInstance, AxiosRequestConfig } from 'axios'
 import axiosDebug from 'axios-debug-log'
 import axiosRetry from 'axios-retry'
-import { createHmac, randomBytes } from 'node:crypto'
 import { Agent } from 'node:https'
 
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common'
@@ -36,15 +35,15 @@ import {
   ProtectedBootKey,
   ProtectedBootPlacement,
   ProtectedBootRoute,
+  checkedGateChange,
+  protectedCommand,
 } from './protected-runner'
 import {
   checkedManagedReceipt,
-  checkedManagedSnapshot,
   checkedSealedEvidence,
   ManagedCommand,
   ManagedReceipt,
   ManagedSnapshot,
-  sameManagedSnapshot,
 } from './protected-outbound'
 
 const isDebugEnabled = process.env.DEBUG === 'true'
@@ -55,13 +54,6 @@ const RUNNER_NON_JSON_ERROR_CODE = 'runner_non_json_error'
 const NON_JSON_SNIPPET_MAX_LENGTH = 180
 
 type ProtectedRequestConfig = AxiosRequestConfig & { launchDeadlineMs?: number }
-
-function protectedCommand(payload: unknown) {
-  const body = JSON.stringify(payload)
-  const requestKey = randomBytes(32)
-  const fingerprint = createHmac('sha256', requestKey).update(body).digest('hex')
-  return { body, fingerprint, headers: { 'X-BoxLite-Bootstrap-Key': requestKey.toString('base64url') } }
-}
 
 function statusCodeFrom(error: AxiosError): number | undefined {
   return error.response?.status || (error as any).status
@@ -545,34 +537,7 @@ export class RunnerAdapterV0 implements RunnerAdapter {
       outbound,
       lease_mode: 'try',
     })
-    const response = evidence as {
-      box_id?: unknown
-      native_id?: unknown
-      receipt?: {
-        boot?: unknown
-        generation?: unknown
-        closed?: unknown
-        sealed?: unknown
-        outbound?: unknown
-        evidence?: unknown
-      }
-    } | null
-    const receipt = response?.receipt
-    const boot = checkedBootReceipt({ box_id: response?.box_id, receipt: receipt?.boot }, boxId, key, epoch)
-    const sealing = action === 'seal'
-    const terminated = sealing && receipt?.sealed === false && checkedSealedEvidence(receipt.evidence, epoch).terminated
-    if (
-      boot.outcome !== 'confirmed' ||
-      typeof response?.native_id !== 'string' ||
-      !response.native_id ||
-      receipt?.generation !== generation ||
-      receipt.closed !== sealing ||
-      (receipt.sealed !== sealing && !terminated) ||
-      (outbound && !sameManagedSnapshot(checkedManagedSnapshot(receipt.outbound, epoch), outbound))
-    ) {
-      throw new Error('Runner did not confirm the exact protected recovery gate change')
-    }
-    return { receipt, nativeId: response.native_id }
+    return checkedGateChange(evidence, boxId, key, epoch, generation, action, outbound)
   }
 
   private async sendProtectedCommand(
