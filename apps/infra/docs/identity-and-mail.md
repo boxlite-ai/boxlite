@@ -297,8 +297,12 @@ identities and an attempt ID. The API returns the operation ID and dispatch
 deadline. The Action reports a confirmed result to `POST /api/auth/link/result`.
 
 BoxLite moves resources and consent after confirmation from the Action or its
-read-only Auth0 lookup. A later sign-in can retry the same unresolved pair
-after the dispatch window and a negative lookup.
+read-only Auth0 lookup. When consent moves, BoxLite preserves the recorded
+accepting identity. For older records with an empty accepting identity, BoxLite
+records the source account as the accepting identity during the transfer.
+
+A later sign-in can retry the same unresolved pair after the dispatch window
+and a negative lookup.
 
 The Action signs each call with an endpoint-specific HS256 audience and a
 one-minute lifetime. `GET /api/auth/link/status` reports whether BoxLite knows

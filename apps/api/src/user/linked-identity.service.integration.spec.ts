@@ -336,7 +336,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       })
       await dataSource.query('UPDATE "account_link_consent_job" SET "next_check_at" = now()')
       await worker.reconcile()
-      expect(await records.findOneBy({ userId: PRIMARY })).toMatchObject({ acceptedByUserId: null })
+      expect(await records.findOneBy({ userId: PRIMARY })).toMatchObject({ acceptedByUserId: SOCIAL })
       expect(token).toHaveBeenCalledTimes(1)
       expect(lookup).toHaveBeenLastCalledWith(
         `https://identity.example/api/v2/users/${encodeURIComponent(PRIMARY)}`,

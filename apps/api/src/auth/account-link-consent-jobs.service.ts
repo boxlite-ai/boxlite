@@ -248,7 +248,10 @@ export class AccountLinkConsentJobs {
         if (target) {
           const targetConsent = await em.existsBy(RegistrationConsent, { userId: target.id })
           if (source && !targetConsent) {
-            await em.update(RegistrationConsent, { id: source.id }, { userId: target.id })
+            await em.update(RegistrationConsent, { id: source.id }, {
+              userId: target.id,
+              acceptedByUserId: source.acceptedByUserId ?? source.userId,
+            })
           }
           if (target.registrationConsentPending && (targetConsent || source)) {
             await em.update(User, { id: target.id }, { registrationConsentPending: false })
