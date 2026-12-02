@@ -226,9 +226,20 @@ It rejects QCOW2 layers with `extended_l2` (subcluster bitmaps) enabled and QCOW
 backing chains with mismatched `cluster_size` across layers before creating the output
 image.
 
-Snapshot, clone, and export execute in the caller's future, so cancellation does not guarantee
-completion of disk work or resume/thaw cleanup: a blocking worker may continue
-after the caller drops its guards.
+Online snapshot and clone capture run in an owned task that holds disk and lifecycle
+admission through resume and guest thaw. The task awaits the QCOW2 copy on Tokio's
+blocking pool and runs cleanup even when the copy returns an error or its worker panics.
+
+```text
+Clone caller     acquire disk → acquire lifecycle → start capture → await
+Capture task     freeze guest → SIGSTOP → await blocking copy → SIGCONT → thaw
+Capture result
+  caller waiting → publish base → provision boxes
+  caller gone    → discard temporary copy → release capture locks
+```
+
+Export executes in the caller's future. Cancellation during export can release its
+guards while a blocking worker is still running and skip resume or thaw.
 Lifecycle-read/disk-write composition is not provided.
 
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=operation_lock` for host

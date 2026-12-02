@@ -26,6 +26,8 @@ struct GuestGate {
     entered: Semaphore,
     release: Semaphore,
     completed: Semaphore,
+    hold_quiesce_reply: AtomicBool,
+    thawed: Semaphore,
     disk_replacement_on_thaw: OnceLock<(PathBuf, Weak<BoxImpl>)>,
 }
 
@@ -40,6 +42,8 @@ impl GuestGate {
             entered: Semaphore::new(0),
             release: Semaphore::new(0),
             completed: Semaphore::new(0),
+            hold_quiesce_reply: AtomicBool::new(false),
+            thawed: Semaphore::new(0),
             disk_replacement_on_thaw: OnceLock::new(),
         })
     }
@@ -79,6 +83,10 @@ impl Guest for ResizeGuest {
         &self,
         _: Request<QuiesceRequest>,
     ) -> Result<Response<QuiesceResponse>, Status> {
+        if self.0.hold_quiesce_reply.load(Ordering::SeqCst) {
+            self.0.entered.add_permits(1);
+            self.0.release.acquire().await.unwrap().forget();
+        }
         Ok(Response::new(QuiesceResponse { frozen_count: 0 }))
     }
     async fn thaw(&self, _: Request<ThawRequest>) -> Result<Response<ThawResponse>, Status> {
@@ -99,6 +107,7 @@ impl Guest for ResizeGuest {
                 .save_outbound(source.id(), &policy)
                 .map_err(|error| Status::internal(error.to_string()))?;
         }
+        self.0.thawed.add_permits(1);
         Ok(Response::new(ThawResponse { thawed_count: 0 }))
     }
     async fn sync_clock(
@@ -335,6 +344,11 @@ async fn copy_fixture() -> (Fixture, tokio::process::Child) {
         .set((replacement, Arc::downgrade(&fixture.inner)))
         .unwrap();
 
+    let shim = test_shim(&fixture);
+    (fixture, shim)
+}
+
+fn test_shim(fixture: &Fixture) -> tokio::process::Child {
     let shim = tokio::process::Command::new("sleep")
         .arg("300")
         .kill_on_drop(true)
@@ -348,8 +362,7 @@ async fn copy_fixture() -> (Fixture, tokio::process::Child) {
         .box_manager
         .save_box(fixture.inner.id(), &state)
         .unwrap();
-    drop(state);
-    (fixture, shim)
+    shim
 }
 
 fn restore_source_network(fixture: &Fixture) {
@@ -426,6 +439,70 @@ async fn clone_copy_uses_latest_saved_disk_size() {
         &config.box_home.join("disks").join(CONTAINER_DISK),
         &config.options,
     );
+}
+
+#[tokio::test]
+async fn online_capture_thaws_after_clone_caller_cancels() {
+    let gate = GuestGate::new();
+    gate.hold_quiesce_reply.store(true, Ordering::SeqCst);
+    let fixture = fixture(gate.clone(), VmmKind::Libkrun).await;
+    let _shim = test_shim(&fixture);
+    let bx = fixture.bx.clone();
+    let caller = tokio::spawn(async move { bx.clone_box(Default::default(), None).await });
+    gate.entered().await;
+    caller.abort();
+    assert!(matches!(caller.await, Err(error) if error.is_cancelled()));
+
+    let disk_locker = fixture.inner.disk_locker().unwrap();
+    let lock_id = fixture.inner.state.read().lock_id.unwrap();
+    let lifecycle = fixture
+        .inner
+        .runtime
+        .lock_manager
+        .retrieve(lock_id)
+        .unwrap();
+    let disk_held = LockGuard::try_new(&*disk_locker).is_none();
+    let lifecycle_held = LockGuard::try_new(&*lifecycle).is_none();
+    gate.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), gate.thawed.acquire())
+        .await
+        .expect("the cancelled clone must thaw its source")
+        .unwrap()
+        .forget();
+    assert!(
+        disk_held && lifecycle_held,
+        "capture must keep both source locks"
+    );
+    let _disk = LockGuard::new_async(&*disk_locker).await;
+    assert_eq!(fixture.inner.state.read().status, BoxStatus::Running);
+    let rt = &fixture.inner.runtime;
+    assert_eq!(rt.box_manager.all_boxes(false).unwrap().len(), 1);
+    assert_eq!(std::fs::read_dir(rt.layout.bases_dir()).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn online_capture_clones_from_local_set() {
+    let (fixture, _shim) = copy_fixture().await;
+    let local = tokio::task::LocalSet::new();
+    let clone = local
+        .run_until(fixture.bx.clone_box(Default::default(), None))
+        .await
+        .unwrap();
+    assert_ne!(fixture.bx.id(), clone.id());
+    assert_eq!(fixture.inner.state.read().status, BoxStatus::Running);
+}
+
+#[tokio::test]
+async fn online_capture_restores_source_after_copy_panic() {
+    let gate = GuestGate::new();
+    let fixture = fixture(gate.clone(), VmmKind::Libkrun).await;
+    let _shim = test_shim(&fixture);
+    let copy = fixture
+        .inner
+        .copy_with_quiesce(|| -> BoxliteResult<()> { panic!("injected disk copy failure") });
+    assert!(fixture.inner.with_operation(copy).await.is_err());
+    assert_eq!(fixture.inner.state.read().status, BoxStatus::Running);
+    assert!(gate.thawed.try_acquire().is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
