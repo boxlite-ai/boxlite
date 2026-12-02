@@ -140,10 +140,12 @@ const apiInstance = new JobsApi(configuration);
 
 let timeout: number; //Timeout in seconds for long polling (default: 30, max: 60) (optional) (default to undefined)
 let limit: number; //Maximum number of jobs to return (default: 10, max: 100) (optional) (default to undefined)
+let capabilities: string; //Comma-separated capabilities the polling runner binary itself provides (e.g. filestore,volume-mount-options). Jobs that require a capability only return to a poll that declares it. (optional) (default to undefined)
 
 const { status, data } = await apiInstance.pollJobs(
     timeout,
-    limit
+    limit,
+    capabilities
 );
 ```
 
@@ -153,6 +155,7 @@ const { status, data } = await apiInstance.pollJobs(
 |------------- | ------------- | ------------- | -------------|
 | **timeout** | [**number**] | Timeout in seconds for long polling (default: 30, max: 60) | (optional) defaults to undefined|
 | **limit** | [**number**] | Maximum number of jobs to return (default: 10, max: 100) | (optional) defaults to undefined|
+| **capabilities** | [**string**] | Comma-separated capabilities the polling runner binary itself provides (e.g. filestore,volume-mount-options). Jobs that require a capability only return to a poll that declares it. | (optional) defaults to undefined|
 
 
 ### Return type

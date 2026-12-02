@@ -936,9 +936,7 @@ impl PyVolumeSpec {
 /// origin, target, and read-only flag exactly as requested.
 fn typed_mount_from_volume(spec: VolumeSpec) -> MountSpec {
     let mut mount = match spec.managed_volume {
-        Some(managed_volume) => {
-            MountSpec::volume_mount(managed_volume, spec.guest_path.clone())
-        }
+        Some(managed_volume) => MountSpec::volume_mount(managed_volume, spec.guest_path.clone()),
         None => MountSpec::bind_mount(spec.host_path.clone(), spec.guest_path.clone()),
     };
     mount.read_only = spec.read_only;

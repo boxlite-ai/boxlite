@@ -341,9 +341,7 @@ impl JsVolumeSpec {
 /// origin, target, and read-only flag exactly as requested.
 fn typed_mount_from_volume(spec: VolumeSpec) -> MountSpec {
     let mut mount = match spec.managed_volume {
-        Some(managed_volume) => {
-            MountSpec::volume_mount(managed_volume, spec.guest_path.clone())
-        }
+        Some(managed_volume) => MountSpec::volume_mount(managed_volume, spec.guest_path.clone()),
         None => MountSpec::bind_mount(spec.host_path.clone(), spec.guest_path.clone()),
     };
     mount.read_only = spec.read_only;
@@ -1456,7 +1454,13 @@ mod tests {
     fn request_without_typed_entries_stays_on_volumes() {
         let (volumes, mounts) = split_js_volumes(vec![
             js_volume(Some("my-data"), None, "/data", None, None),
-            js_volume(None, Some("/host/config"), "/etc/app/config", Some(true), None),
+            js_volume(
+                None,
+                Some("/host/config"),
+                "/etc/app/config",
+                Some(true),
+                None,
+            ),
         ])
         .expect("legacy volumes should convert");
 
