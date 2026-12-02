@@ -1643,17 +1643,13 @@ impl BoxImpl {
         self.with_operation(self.quiesce_inner(fut)).await
     }
 
-    /// The capture task holds lifecycle admission through resume and guest thaw.
-    pub(super) async fn copy_with_quiesce<R: Send + 'static>(
+    /// The caller holds lifecycle admission. A synchronous copy keeps SIGSTOP
+    /// and SIGCONT in the same poll of the calling task.
+    pub(super) async fn copy_with_quiesce<R>(
         &self,
-        copy: impl FnOnce() -> BoxliteResult<R> + Send + 'static,
+        copy: impl FnOnce() -> BoxliteResult<R>,
     ) -> BoxliteResult<R> {
-        self.quiesce_inner(async move {
-            tokio::task::spawn_blocking(copy)
-                .await
-                .map_err(|error| BoxliteError::Internal(format!("disk copy task: {error}")))?
-        })
-        .await
+        self.quiesce_inner(async { copy() }).await
     }
 
     async fn quiesce_inner<Fut, R>(&self, fut: Fut) -> BoxliteResult<R>
@@ -1948,20 +1944,20 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
     }
 
     async fn clone_box(
-        self: Arc<Self>,
+        &self,
         options: crate::runtime::options::CloneOptions,
         name: Option<String>,
     ) -> BoxliteResult<crate::LiteBox> {
-        BoxImpl::clone_box(&self, options, name).await
+        BoxImpl::clone_box(self, options, name).await
     }
 
     async fn clone_boxes(
-        self: Arc<Self>,
+        &self,
         options: crate::runtime::options::CloneOptions,
         count: usize,
         names: Vec<String>,
     ) -> BoxliteResult<Vec<crate::LiteBox>> {
-        BoxImpl::clone_boxes(&self, options, count, names).await
+        BoxImpl::clone_boxes(self, options, count, names).await
     }
 
     async fn export_box(

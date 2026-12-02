@@ -64,9 +64,11 @@ Cloning a running box uses the same QCOW2 copy operation. A batch shares one
 base copy under `bases/`, and each clone writes to its own COW layer. The source
 box resumes writing its original disk before the base and clones are registered.
 
-If the caller stops waiting during the online copy, BoxLite finishes the copy,
-resumes the source, and attempts to thaw any filesystems it froze. It discards
-the temporary base before provisioning any clones from that request.
+```text
+Attempt guest freeze → SIGSTOP → synchronous QCOW2 copy → SIGCONT → thaw if frozen
+```
+
+On a single-threaded Tokio runtime, other tasks on that thread wait for the copy to finish.
 
 Removing a box can reclaim its clone base when no registered box or managed
 disk still uses it. A clone being registered or an incomplete disk check leaves

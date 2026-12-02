@@ -28,6 +28,7 @@ async fn disk_lock_serializes_snapshot_markers_across_handles() {
     assert!(!Arc::ptr_eq(&a.box_backend, &b.box_backend));
     let bx = b
         .box_backend
+        .clone()
         .as_any_arc()
         .downcast::<BoxImpl>()
         .ok()
@@ -44,9 +45,8 @@ async fn disk_lock_serializes_snapshot_markers_across_handles() {
     let writer = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
-    let snapshots = a.snapshots();
-    let mut first = Box::pin(snapshots.create(Default::default(), "first"));
-    assert!(futures::poll!(&mut first).is_pending());
+    let first =
+        tokio::spawn(async move { a.snapshots().create(Default::default(), "first").await });
     tokio::time::timeout(Duration::from_secs(10), async {
         while !first_disk.exists() {
             tokio::task::yield_now().await;
@@ -57,9 +57,8 @@ async fn disk_lock_serializes_snapshot_markers_across_handles() {
 
     let locker = bx.disk_locker().unwrap();
     assert!(LockGuard::try_new(locker.as_ref()).is_none());
-    let other = LocalSnapshotBackend::new(bx);
-    // Poll the worker itself so Pending means it reached admission.
-    let mut second = Box::pin(other.create_admitted("second", CancellationToken::new()));
+    let snapshots = b.snapshots();
+    let mut second = Box::pin(snapshots.create(Default::default(), "second"));
     assert!(futures::poll!(&mut second).is_pending());
     let pending: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
@@ -68,7 +67,7 @@ async fn disk_lock_serializes_snapshot_markers_across_handles() {
 
     writer.commit().unwrap();
     let (first, second) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::try_join!(first, second)
+        tokio::try_join!(async { first.await.unwrap() }, second)
     })
     .await
     .expect("snapshot requests stalled after releasing the database writer")

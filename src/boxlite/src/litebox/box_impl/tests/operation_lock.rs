@@ -1212,10 +1212,7 @@ async fn remove_clone_with_snapshot_dependency(unreadable_header: bool) {
         .prepare_copy(keeper_home, "saved", keeper.id().as_str())
         .unwrap();
     let copy = SnapshotManager::copy_disk(copy).unwrap();
-    let saved = runtime
-        .snapshot_mgr
-        .publish_copy(copy, &Default::default())
-        .unwrap();
+    let saved = runtime.snapshot_mgr.publish_copy(copy).unwrap();
     std::fs::remove_file(&keeper_disk).unwrap();
     create_disk_for_test(&disk_test_backend(&keeper));
 

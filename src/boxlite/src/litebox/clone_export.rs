@@ -6,9 +6,9 @@ use std::time::Instant;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::box_impl::BoxImpl;
+use crate::disk::BaseDiskKind;
 use crate::disk::constants::filenames as disk_filenames;
-use crate::disk::{BackingFormat, BaseDisk, BaseDiskKind, Qcow2Helper};
-use crate::lock::OwnedLockGuard;
+use crate::disk::{BackingFormat, Qcow2Helper};
 use crate::runtime::types::BoxStatus;
 
 // ============================================================================
@@ -44,7 +44,7 @@ impl BoxImpl {
     }
 
     pub(crate) async fn clone_box(
-        self: &Arc<Self>,
+        &self,
         options: crate::runtime::options::CloneOptions,
         name: Option<String>,
     ) -> BoxliteResult<crate::LiteBox> {
@@ -57,59 +57,12 @@ impl BoxImpl {
         Ok(clones.remove(0))
     }
 
-    async fn create_clone_base(
-        self: &Arc<Self>,
-        disk_admission: Arc<OwnedLockGuard>,
-    ) -> BoxliteResult<BaseDisk> {
-        let disks = self.config.box_home.join("disks");
-        let container = disks.join(disk_filenames::CONTAINER_DISK);
-        if !container.exists() {
-            return Err(BoxliteError::Storage(format!(
-                "Container disk not found at {}",
-                container.display()
-            )));
-        }
-
-        let lifecycle = self.acquire_operation().await?;
-        let manager = &self.runtime.base_disk_mgr;
-        let status = self.state.read().status;
-        match status {
-            BoxStatus::Running => {
-                let (id, file) = manager.reserve_clone_base()?;
-                let source = Arc::clone(self);
-                // Transfer both locks with the copy so cancellation during capture
-                // leaves the task responsible for resuming and thawing the source.
-                let (copy, _guards) = tokio::spawn(async move {
-                    let copy = source
-                        .copy_with_quiesce(move || {
-                            let info = crate::disk::copy_qcow2(&container, file.path())?;
-                            Ok((file, info))
-                        })
-                        .await;
-                    (copy, (lifecycle, disk_admission))
-                })
-                .await
-                .map_err(|error| BoxliteError::Internal(format!("clone capture task: {error}")))?;
-                let (file, info) = copy?;
-                manager.publish_clone_base(id, file, info, self.id().as_str())
-            }
-            BoxStatus::Paused | BoxStatus::Stopping | BoxStatus::Unknown => {
-                Err(BoxliteError::InvalidState(format!(
-                    "cannot clone a box in state {status}; stop the box first"
-                )))
-            }
-            _ => {
-                manager.create_base_disk(&disks, BaseDiskKind::CloneBase, None, self.id().as_str())
-            }
-        }
-    }
-
     /// Batch clone: create N clones sharing a single base disk layer.
     ///
     /// Copy the running box's top layer under quiesce, or fork the disk of a stopped box.
     /// Then create N thin overlays and provision each clone with its layer dependency.
     pub(crate) async fn clone_boxes(
-        self: &Arc<Self>,
+        &self,
         _options: crate::runtime::options::CloneOptions,
         count: usize,
         names: Vec<String>,
@@ -127,12 +80,48 @@ impl BoxImpl {
         }
 
         let t0 = Instant::now();
-        let source_admission = Arc::new(OwnedLockGuard::new_async(self.disk_locker()?).await);
+        let source_admission =
+            Arc::new(crate::lock::OwnedLockGuard::new_async(self.disk_locker()?).await);
         self.ensure_box_exists()?;
         (async {
             let rt = Arc::clone(&self.runtime);
+            let src_disks = self.config.box_home.join("disks");
+            let src_container = src_disks.join(disk_filenames::CONTAINER_DISK);
+
+            if !src_container.exists() {
+                return Err(BoxliteError::Storage(format!(
+                    "Container disk not found at {}",
+                    src_container.display()
+                )));
+            }
+
             let layer = self
-                .create_clone_base(Arc::clone(&source_admission))
+                .with_operation(async {
+                    let status = self.state.read().status;
+                    let base_manager = &rt.base_disk_mgr;
+                    match status {
+                        BoxStatus::Running => {
+                            let (id, file) = base_manager.reserve_clone_base()?;
+                            let disk_info = self
+                                .copy_with_quiesce(|| {
+                                    crate::disk::copy_qcow2(&src_container, file.path())
+                                })
+                                .await?;
+                            base_manager.publish_clone_base(id, file, disk_info, self.id().as_str())
+                        }
+                        BoxStatus::Paused | BoxStatus::Stopping | BoxStatus::Unknown => {
+                            Err(BoxliteError::InvalidState(format!(
+                                "cannot clone a box in state {status}; stop the box first"
+                            )))
+                        }
+                        _ => base_manager.create_base_disk(
+                            &src_disks,
+                            BaseDiskKind::CloneBase,
+                            None,
+                            self.id().as_str(),
+                        ),
+                    }
+                })
                 .await?;
 
             // base_path is a flat file (e.g., bases/{nanoid}.qcow2)

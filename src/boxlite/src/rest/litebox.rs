@@ -641,7 +641,7 @@ impl BoxBackend for RestBox {
     }
 
     async fn clone_box(
-        self: Arc<Self>,
+        &self,
         options: CloneOptions,
         name: Option<String>,
     ) -> BoxliteResult<crate::LiteBox> {
@@ -665,7 +665,7 @@ impl BoxBackend for RestBox {
     }
 
     async fn clone_boxes(
-        self: Arc<Self>,
+        &self,
         options: CloneOptions,
         count: usize,
         names: Vec<String>,
@@ -673,7 +673,7 @@ impl BoxBackend for RestBox {
         let mut results = Vec::with_capacity(count);
         for i in 0..count {
             let name = names.get(i).cloned();
-            let litebox = Arc::clone(&self).clone_box(options.clone(), name).await?;
+            let litebox = self.clone_box(options.clone(), name).await?;
             results.push(litebox);
         }
         Ok(results)

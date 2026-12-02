@@ -6,7 +6,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
@@ -31,21 +30,6 @@ impl LocalSnapshotBackend {
         _opts: SnapshotOptions,
     ) -> BoxliteResult<SnapshotInfo> {
         validate_snapshot_name(name)?;
-        let backend = Self::new(self.inner.clone());
-        let name = name.to_owned();
-        let cancelled = CancellationToken::new();
-        let _cancel_on_drop = cancelled.clone().drop_guard();
-        // The admitted task must resume the shim even if the caller drops its future.
-        tokio::spawn(async move { backend.create_admitted(&name, cancelled).await })
-            .await
-            .map_err(|error| BoxliteError::Internal(format!("snapshot task exited: {error}")))?
-    }
-
-    async fn create_admitted(
-        &self,
-        name: &str,
-        cancelled: CancellationToken,
-    ) -> BoxliteResult<SnapshotInfo> {
         let t0 = Instant::now();
         self.inner
             .with_disk_admission(self.inner.with_operation(async {
@@ -61,16 +45,11 @@ impl LocalSnapshotBackend {
                 }
 
                 let status = self.inner.state.read().status;
-                if cancelled.is_cancelled() {
-                    return Err(BoxliteError::InvalidState(
-                        "snapshot request cancelled".into(),
-                    ));
-                }
                 let info = match status {
                     BoxStatus::Running
                         if self.inner.config.engine_kind == crate::vmm::VmmKind::Libkrun =>
                     {
-                        self.create_online(name, cancelled).await?
+                        self.create_online(name).await?
                     }
                     BoxStatus::Running
                     | BoxStatus::Paused
@@ -95,22 +74,15 @@ impl LocalSnapshotBackend {
             .await
     }
 
-    async fn create_online(
-        &self,
-        name: &str,
-        cancelled: CancellationToken,
-    ) -> BoxliteResult<SnapshotInfo> {
-        let runtime = self.inner.runtime.clone();
-        let copy = runtime.snapshot_mgr.prepare_copy(
-            &self.inner.config.box_home,
-            name,
-            self.inner.id().as_str(),
-        )?;
+    async fn create_online(&self, name: &str) -> BoxliteResult<SnapshotInfo> {
+        let manager = &self.inner.runtime.snapshot_mgr;
+        let copy =
+            manager.prepare_copy(&self.inner.config.box_home, name, self.inner.id().as_str())?;
         let copy = self
             .inner
             .copy_with_quiesce(|| SnapshotManager::copy_disk(copy))
             .await?;
-        runtime.snapshot_mgr.publish_copy(copy, &cancelled)
+        manager.publish_copy(copy)
     }
 
     fn create_offline(&self, name: &str) -> BoxliteResult<SnapshotInfo> {

@@ -195,20 +195,11 @@ impl SnapshotManager {
         Ok(copy)
     }
 
-    pub(crate) fn publish_copy(
-        &self,
-        copy: SnapshotCopy,
-        cancelled: &tokio_util::sync::CancellationToken,
-    ) -> BoxliteResult<SnapshotInfo> {
+    pub(crate) fn publish_copy(&self, copy: SnapshotCopy) -> BoxliteResult<SnapshotInfo> {
         File::open(copy.info.disk_info.as_path())?.sync_all()?;
         // Persist the entry at each level up to the already-created box directory.
         for dir in copy.directory.path().ancestors().take(3) {
             File::open(dir)?.sync_all()?;
-        }
-        if cancelled.is_cancelled() {
-            return Err(BoxliteError::InvalidState(
-                "snapshot request cancelled".into(),
-            ));
         }
 
         let directory = copy.directory.keep();
@@ -451,8 +442,7 @@ mod tests {
             .unwrap();
         let copy = SnapshotManager::copy_disk(copy).unwrap();
         assert!(manager.get("box", "published").unwrap().is_none());
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let published = manager.publish_copy(copy, &cancel).unwrap();
+        let published = manager.publish_copy(copy).unwrap();
         assert_eq!(
             published.disk_info.as_path(),
             home.path().join("snapshots/published/disk.qcow2")
@@ -492,8 +482,7 @@ mod tests {
             .unwrap();
         let copy = SnapshotManager::copy_disk(copy).unwrap();
         let cancelled_path = copy.info.disk_info.to_path_buf();
-        cancel.cancel();
-        assert!(manager.publish_copy(copy, &cancel).is_err());
+        drop(copy);
         assert!(manager.get("box", "cancelled").unwrap().is_none());
         assert!(!cancelled_path.exists());
         assert!(source.exists());
