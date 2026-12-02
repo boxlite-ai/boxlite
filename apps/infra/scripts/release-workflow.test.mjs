@@ -254,7 +254,7 @@ test('prod may retry a previous attempt only with the exact dev acceptance recei
   )
   const sha = 'a'.repeat(40),
     digest = 'sha256:' + 'b'.repeat(64)
-  const accepted = { run: 44, attempt: 1, candidate: 77, digest, sha, tag: 'v1.2.3' }
+  const accepted = { status: 'passed', run: 44, attempt: 1, candidate: 77, digest, sha, tag: 'v1.2.3' }
   const env = {
     ...process.env,
     PATH: dir + ':' + process.env.PATH,
@@ -263,6 +263,8 @@ test('prod may retry a previous attempt only with the exact dev acceptance recei
     GITHUB_RUN_ATTEMPT: '2',
     GITHUB_RUN_ID: '44',
     GITHUB_REPOSITORY: 'boxlite-ai/boxlite',
+    E2E_WAIVED: 'false',
+    PINS: JSON.stringify({ images: { api: digest }, runner: { manifest: digest, archive: digest } }),
     ACCEPTED_ATTEMPT: '1',
     CANDIDATE: '77',
     DIGEST: digest,
@@ -283,6 +285,12 @@ test('prod may retry a previous attempt only with the exact dev acceptance recei
       writeFileSync(env.RECEIPT, JSON.stringify({ ...accepted, ...changed }))
       const result = spawnSync('bash', ['-c', guard.run], { env, encoding: 'utf8' })
       assert.equal(result.status === 0, expected === 0, 'receipt ' + JSON.stringify(changed) + ' ' + result.stderr)
+    }
+    const waived = { ...accepted, ...JSON.parse(env.PINS), status: 'waived', approval: { reviewer: 'operator', reason: 'known failure', evidence_id: '34' } }
+    for (const [changes, allowed] of [[{}, true], [{ status: 'passed' }, false], [{ approval: {} }, false], [{ images: {} }, false], [{ runner: {} }, false]]) {
+      writeFileSync(env.RECEIPT, JSON.stringify({ ...waived, ...changes }))
+      const result = spawnSync('bash', ['-c', guard.run], { env: { ...env, E2E_WAIVED: 'true' } })
+      assert.equal(result.status === 0, allowed, 'waived receipt ' + JSON.stringify(changes))
     }
   }
 })
@@ -410,7 +418,7 @@ test('build-only never enters deployment, checks, or reporting; failed E2E canno
   const summary = cloud.jobs.e2e.steps.at(-1)
   assert.equal(summary.id, 'acceptance')
   assert.equal(summary.if, 'always() && inputs.deployment_attempt')
-  assert.equal(summary.env.E2E_RESULT, '${{ job.status }}')
+  assert.equal(summary.env.E2E_RESULT, "${{ job.status == 'success' && steps.verdict.outputs.result || job.status }}")
   assert.match(release.jobs.report.if, /contains\(needs\.\*\.result, 'failure'\)/)
   assert.match(release.jobs.report.if, /contains\(needs\.\*\.result, 'cancelled'\)/)
   for (const job of ['dev','attach','finalize','pypi','npm','publish_crates']) assert.ok(release.jobs.report.needs.includes(job))
@@ -540,7 +548,7 @@ test('completed builds unlock dev and dev acceptance independently unlocks prod 
   }
   assert.equal(jobs.dev.with.release_images, '$' + '{{ needs.resolve.outputs.artifacts }}')
   assert.equal(prepare.steps[validate].env.IMAGES, '$' + '{{ inputs.release_images }}')
-  assert.deepEqual(jobs.prod.needs, ['resolve', 'dev'], 'prod waits for release finalization')
+  assert.deepEqual(jobs.prod.needs, ['resolve', 'dev', 'e2e-override'], 'prod can start as soon as dev passes or the failed candidate receives a waiver')
   assert.ok(jobs.attach.needs.includes('dev'))
   assert.ok(jobs.attach.needs.includes('distribution'))
   assert.ok(jobs.attach.needs.includes('build-go'))

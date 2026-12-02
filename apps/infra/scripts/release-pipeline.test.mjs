@@ -321,3 +321,26 @@ test('asset preflight rejects an invalid webhook before reading GitHub and works
   assert.equal(assets.status, 0, assets.stderr)
   assert.equal(assets.requests.length, 2)
 })
+
+test('release webhook links the failed attempt and its approval with a candidate-specific instruction', t => {
+  const cli = cliHarness(t)
+  const request = cli('override-request', { EVIDENCE_ID: '809', DEPLOYMENT_ATTEMPT: '2' })
+  assert.equal(request.status, 0, request.stderr)
+  const notice = request.requests.find(r => r.url === webhook).body
+  assert.match(JSON.stringify(notice), /waive 809/)
+  assert.deepEqual(notice.blocks.at(-1).elements.map(b => b.text.text), ['View failed E2E logs', 'Review E2E waiver'])
+  const run = 'https://github.com/' + repo + '/actions/runs/10'
+  assert.deepEqual(notice.blocks.at(-1).elements.map(b => b.url), [run + '/attempts/2', run])
+  assert.match(request.summary, /waive 809 <reason>/)
+  const rejected = cli('report', { RELEASE_RESULTS: JSON.stringify({
+    dev: { result: 'success', outputs: { e2e_result: 'failure' } }, 'e2e-override': { result: 'failure' },
+  }) })
+  assert.match(rejected.summary, /E2E waiver \| failure/)
+  assert.equal(rejected.requests.find(r => r.url === webhook).body.blocks.at(-1).elements[0].url, run)
+})
+
+test('prod review of a waived candidate never announces a passing test suite', t => {
+  const result = cliHarness(t)('approval', { DEPLOY_ENVIRONMENT: 'prod', ACCEPTED_TAG: tag, E2E_WAIVED: 'true' })
+  const message = result.requests.find(req => req.url === webhook).body
+  assert.match(message.text, /failed.*waived.*prod/i)
+})

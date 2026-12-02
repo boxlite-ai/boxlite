@@ -619,6 +619,7 @@ jobs:
     uses: ./.github/workflows/mdeploy-all.yml
     with:
       stage: dev
+      allow_e2e_override: true
       ref: ${{ inputs.tag }}
       release_sha: ${{ needs.resolve.outputs.sha }}
       release_images: ${{ needs.resolve.outputs.artifacts }}
@@ -630,6 +631,71 @@ jobs:
       BOXLITE_DEV_API_KEY: ${{ secrets.BOXLITE_DEV_API_KEY }}
       BOXLITE_DEV_P2_API_KEY: ${{ secrets.BOXLITE_DEV_P2_API_KEY }}
       BOXLITE_DEV_P2_READONLY_API_KEY: ${{ secrets.BOXLITE_DEV_P2_READONLY_API_KEY }}
+
+  request-e2e-override:
+    name: Request review of failed dev E2E
+    needs: [resolve, dev]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' &&
+      needs.dev.result == 'success' && needs.dev.outputs.e2e_result == 'failure' &&
+      needs.dev.outputs.failure_evidence_id != '' && needs.dev.outputs.deployment_attempt != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Notify release reviewers of failed tests
+        continue-on-error: true
+        env:
+          TAG: ${{ inputs.tag }}
+          EVIDENCE_ID: ${{ needs.dev.outputs.failure_evidence_id }}
+          DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: node apps/infra/scripts/release-pipeline.mjs override-request
+
+  e2e-override:
+    name: Review failed dev E2E
+    needs: [resolve, dev, request-e2e-override]
+    if: github.ref == 'refs/heads/main' && needs.request-e2e-override.result == 'success'
+    environment: release-e2e-override
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      attempt: ${{ steps.grant.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.dev.outputs.failure_evidence_id }}
+          merge-multiple: true
+          path: e2e-evidence
+      - name: Verify the failed candidate and record its review
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          CANDIDATE: ${{ needs.dev.outputs.candidate_id }}
+          DIGEST: ${{ needs.dev.outputs.candidate_digest }}
+          PINS: ${{ needs.dev.outputs.registry_digests }}
+          EVIDENCE_ID: ${{ needs.dev.outputs.failure_evidence_id }}
+          DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
+        run: node apps/infra/scripts/release-e2e-override.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dev-accepted-${{ needs.dev.outputs.candidate_id }}
+          path: acceptance.json
+          overwrite: true
+          if-no-files-found: error
+      - id: grant
+        env:
+          DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
+        run: echo "attempt=$DEPLOYMENT_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   accepted-candidate:
     name: Locate the previously accepted candidate
@@ -667,8 +733,8 @@ jobs:
       group: mbuild-release-assets-${{ inputs.tag }}
       queue: max
     name: Attach verified release files
-    needs: [resolve, distribution, build-go, dev, accepted-candidate]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((needs.dev.outputs.accepted_attempt != '' && needs.distribution.result == 'success' && needs.build-go.result == 'success') || needs.accepted-candidate.result == 'success' || (needs.resolve.outputs.mode == 'component' && needs.distribution.result == 'success')) }}
+    needs: [resolve, distribution, build-go, dev, e2e-override, accepted-candidate]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((needs.dev.result == 'success' && (needs.dev.outputs.accepted_attempt != '' || (needs.e2e-override.result == 'success' && needs.e2e-override.outputs.attempt != '')) && needs.distribution.result == 'success' && needs.build-go.result == 'success') || needs.accepted-candidate.result == 'success' || (needs.resolve.outputs.mode == 'component' && needs.distribution.result == 'success')) }}
     outputs:
       candidate: ${{ needs.distribution.outputs.candidate_id || needs.accepted-candidate.outputs.id }}
       digest: ${{ needs.distribution.outputs.digest || needs.accepted-candidate.outputs.digest }}
@@ -697,7 +763,8 @@ jobs:
           DEPLOYMENT_ID: ${{ needs.dev.outputs.candidate_id }}
           DEPLOYMENT_DIGEST: ${{ needs.dev.outputs.candidate_digest }}
           DEPLOYMENT_PINS: ${{ needs.dev.outputs.registry_digests }}
-          ACCEPTED_ATTEMPT: ${{ needs.dev.outputs.accepted_attempt }}
+          E2E_WAIVED: ${{ needs.e2e-override.result == 'success' }}
+          ACCEPTED_ATTEMPT: ${{ needs.dev.outputs.accepted_attempt || needs.e2e-override.outputs.attempt }}
         run: |
           set -euo pipefail
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "dev-accepted-$DEPLOYMENT_ID" --dir "$RUNNER_TEMP/dev-receipt"
@@ -709,11 +776,12 @@ jobs:
           DIGEST: ${{ needs.distribution.outputs.digest }}
           TAG: ${{ inputs.tag }}
           SHA: ${{ needs.resolve.outputs.sha }}
-          ACCEPTED: ${{ needs.dev.outputs.accepted_attempt }}
+          ACCEPTED: ${{ needs.dev.outputs.accepted_attempt || needs.e2e-override.outputs.attempt }}
         run: |
-          jq -n --argjson run "$GITHUB_RUN_ID" --argjson attempt "$ACCEPTED" --argjson id "$CANDIDATE" \
+          jq --argjson run "$GITHUB_RUN_ID" --argjson attempt "$ACCEPTED" --argjson id "$CANDIDATE" \
             --arg digest "$DIGEST" --arg tag "$TAG" --arg sha "$SHA" \
-            '{run: $run, attempt: $attempt, candidate: $id, digest: $digest, tag: $tag, sha: $sha}' > acceptance.json
+            '(. | {status, approval}) + {run: $run, attempt: $attempt, candidate: $id, digest: $digest, tag: $tag, sha: $sha}' \
+            "$RUNNER_TEMP/dev-receipt/acceptance.json" > acceptance.json
       - uses: actions/upload-artifact@v4
         if: inputs.command == 'publish'
         with:
@@ -1044,8 +1112,11 @@ jobs:
 
   prod:
     name: Production deployment
-    needs: [resolve, dev]
-    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' && needs.dev.outputs.accepted_attempt != '' }}
+    needs: [resolve, dev, e2e-override]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' &&
+      needs.dev.result == 'success' && (needs.dev.outputs.accepted_attempt != '' ||
+      (needs.e2e-override.result == 'success' && needs.e2e-override.outputs.attempt != '')) }}
     permissions: *rollout-permissions
     uses: ./.github/workflows/mdeploy-all.yml
     with:
@@ -1055,7 +1126,8 @@ jobs:
       candidate_id: ${{ needs.dev.outputs.candidate_id }}
       candidate_digest: ${{ needs.dev.outputs.candidate_digest }}
       registry_digests: ${{ needs.dev.outputs.registry_digests }}
-      accepted_attempt: ${{ needs.dev.outputs.accepted_attempt }}
+      accepted_attempt: ${{ needs.dev.outputs.accepted_attempt || needs.e2e-override.outputs.attempt }}
+      e2e_waived: ${{ needs.e2e-override.result == 'success' }}
       components: api+runner
       apply: true
       confirm: true
@@ -1064,7 +1136,7 @@ jobs:
 
   report:
     name: Report release failure
-    needs: [resolve, build-runtime, build-wheels, build-node, build-c, build-go, build-runner-binary, publish, publish-runner, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner, distribution, dev, accepted-candidate, attach, pypi, npm, tag-go-module, finalize, publish_crates]
+    needs: [resolve, build-runtime, build-wheels, build-node, build-c, build-go, build-runner-binary, publish, publish-runner, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner, distribution, dev, request-e2e-override, e2e-override, accepted-candidate, attach, pypi, npm, tag-go-module, finalize, publish_crates]
     if: ${{ always() && !inputs['build-only'] && github.ref == 'refs/heads/main' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     permissions:
       contents: read

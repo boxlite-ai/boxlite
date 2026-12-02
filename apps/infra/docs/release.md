@@ -21,12 +21,24 @@ The run creates the draft or selects the existing draft for that tag. Configure 
 | Fill the draft | Each completed Runtime, wheels, Node, C or Runner component uploads its verified assets to the draft. The complete distribution job checks all asset digests and writes `release-candidate.json` last. |
 | Prepare dev | `mbuild publish` pushes the declared images to GHCR. The Runner job uploads the original tarball as an OCI layer. Once the GHCR producers and the Runtime, C, wheels and Node build workflows finish, dev preparation verifies the image and Runner digests, saves the deployment candidate and requests approval. A failed prerequisite stops dev before it acquires the stage lock. |
 | Dev approval and E2E | Approve the dev Environment in the run. The cloud suite reads only the Linux x64 CLI, Python wheel, C SDK and two npm tarballs from this run. It records their checksums with the accepted deployment digests. |
-| Publish | Dev E2E success opens prod approval immediately. In parallel, publication waits for the complete distribution and Go tests, compares the tested client bytes against the draft and records the accepted candidate. The top-level PyPI and npm jobs publish the accepted packages. |
+| Publish | A passing dev E2E or a recorded [waiver](#review-a-failed-dev-e2e) opens prod approval immediately. In parallel, publication waits for the complete distribution and Go tests, compares the tested client bytes against the draft and records the accepted candidate. The top-level PyPI and npm jobs publish the accepted packages. |
 | Release and prod | When those publishers succeed, the workflow marks the draft public. Rust crates can then publish, and the Go job verifies the public C SDK downloads before tagging the tested commit. Approved prod deployment uses the same GHCR digests and can finish while the release is still a draft. |
 
 The C SDK and Runner workflows each load CI configuration and validate the build commit in one preparation job. A regular release skips the lookup for a previous acceptance receipt. Once its own attachments succeed, npm and PyPI can start. Finalization requires both to succeed.
 
 The Runner package at `ghcr.io/boxlite-ai/boxlite/runner` must allow anonymous pulls from hosts. First boot and in-place upgrade verify the OCI manifest against the release tag, source commit and archive digest before extracting the binary. Dev and prod receive those pins from the candidate. A version-only manual rollout reads the same pins from the published `release-candidate.json`.
+
+### Review a failed dev E2E
+
+During a full release on `main`, all three dev test lanes must produce JUnit results. If a test fails, the release webhook sends **View failed E2E logs** and **Review E2E waiver** to Release Slack. A deployment failure, missing client, missing report, pytest setup error or cancellation stops the release.
+
+1. Inspect the failed attempt, then open **Review deployments → release-e2e-override** in the same run.
+2. To proceed, enter `waive <evidence-ID> <reason>` in the review comment and approve. Copy the evidence ID from Slack or the run summary, for example `waive 809 known failure tracked in #123`. Rejecting the request blocks automatic publication and prod.
+3. The workflow records the GitHub reviewer and reason against the tested artifacts, then starts publication and requests the separate prod approval. The prod webhook reports **dev E2E failed · waived**.
+
+The waiver Environment requires reviewers, allows the `main` branch only, and has no cloud credentials. The dev deployment lock is free while reviewers decide. To retest, cancel the waiting run and choose **Re-run all jobs** so the same attempt deploys and tests the candidate.
+
+A new failure artifact needs its own approval. Standalone E2E runs keep their normal failure behavior.
 
 ### Retries
 
@@ -112,4 +124,4 @@ Approve each cloud Environment in the parent run. The dev deployment and E2E sha
 | Standalone dev and stage rollout results | Dev Slack |
 | Standalone prod approval and rollout result | Release Slack |
 
-Deployment results include a button to the originating run. The prod approval message includes successful dev acceptance. For standalone deployments, use the [deployment runbook](deployment.md#deploy-through-github-actions).
+Deployment results include a button to the originating run. The prod approval message shows whether dev E2E passed or a reviewer waived the failure. For standalone deployments, use the [deployment runbook](deployment.md#deploy-through-github-actions).

@@ -69,7 +69,7 @@ PRODUCT RELEASE (dispatch from main)    mbuild-release creates or selects the dr
                                         └─ publish images to GHCR
                                         Each finished release component ──▶ its draft attachments
                                         All draft attachments + GHCR pins ──▶ release-candidate.json
-                                        GHCR pins + runtime, wheels, Node, C ──▶ approved dev apply → dev E2E
+                                        GHCR pins + runtime, wheels, Node, C ──▶ approved dev apply → dev E2E pass or approved waiver
                                                                                     ├─▶ prod approval + deployment
                                                   complete distribution + Go tests ─┴─▶ certify accepted files
                                                        ──▶ PyPI and npm ──▶ publish GitHub Release
@@ -131,7 +131,7 @@ Set `TAG` to the existing stable version tag and start the product release from 
 gh workflow run mbuild-release.yml --ref main -f tag="$TAG"
 ```
 
-The parent uploads each completed component to the draft and writes the verified manifest once every component is present. Dev E2E gates automatic publication. After attachment verification and successful PyPI and npm publication, the parent makes the Release public. For emergency publication from the GitHub UI, follow the [manual draft publication procedure](../../apps/infra/docs/release.md#resume-from-a-complete-draft).
+The parent uploads each completed component to the draft and writes the verified manifest once every component is present. A passing dev E2E or an [explicit waiver for that failed candidate](../../apps/infra/docs/release.md#review-a-failed-dev-e2e) gates automatic publication. After attachment verification and successful PyPI and npm publication, the parent makes the Release public. For emergency publication from the GitHub UI, follow the [manual draft publication procedure](../../apps/infra/docs/release.md#resume-from-a-complete-draft).
 
 Both full releases and standalone Go publication verify anonymous downloads of the versioned C SDK archives before pushing the Go module tag.
 

@@ -354,10 +354,18 @@ async function main(command) {
   if (command === 'clients') return prepareClients(candidate, process.env.CLIENT_ARTIFACT_DIR)
   if (command === 'check-acceptance') {
     const acceptance = await readJson(process.env.ACCEPTANCE_FILE)
+    assert.equal(acceptance.status, process.env.E2E_WAIVED === 'true' ? 'waived' : 'passed')
+    const pins = JSON.parse(process.env.DEPLOYMENT_PINS)
+    if (acceptance.status === 'waived') {
+      assert.ok(acceptance.approval?.reviewer && acceptance.approval.reason)
+      assert.match(acceptance.approval.evidence_id, /^[1-9]\d*$/)
+      assert.deepEqual(acceptance.images, pins.images)
+      assert.deepEqual(acceptance.runner, pins.runner)
+    }
     assert.equal(acceptance.digest, process.env.DEPLOYMENT_DIGEST)
     assert.equal(acceptance.candidate, numberId(process.env.DEPLOYMENT_ID))
     assert.equal(acceptance.attempt, numberId(process.env.ACCEPTED_ATTEMPT))
-    return verifyAcceptedDistribution(candidate, acceptance, JSON.parse(process.env.DEPLOYMENT_PINS))
+    return verifyAcceptedDistribution(candidate, acceptance, pins)
   }
   await tagIdentity(tag, sha)
   if (command === 'draft-manifest') return syncDraft(candidate, RELEASE_ID, true)

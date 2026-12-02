@@ -1461,7 +1461,12 @@ test('cloud E2E requires the dev identity lane and forwards its scoped credentia
   assert.equal(identity.env.BOXLITE_E2E_REQUIRE_IDENTITIES, '1')
   assertShellLine(identity.run, /make test:rest:e2e.*FILTER=preview_private_identity_permissions/)
   assertShellLine(identity.run, /unset BOXLITE_E2E_API_URL BOXLITE_E2E_API_KEY BOXLITE_E2E_PREFIX/)
-  assert.equal(identity['continue-on-error'], undefined)
+  assert.equal(
+    identity['continue-on-error'],
+    "${{ inputs.allow_e2e_override && inputs.stage == 'dev' && inputs.candidate_id != '' && inputs.deployment_attempt != '' }}",
+  )
+  assert.equal(workflow.on.workflow_call.inputs.allow_e2e_override.default, false)
+  assert.equal(steps.find((step: any) => step.id === 'verdict').env.IDENTITY_RESULT, '${{ steps.identity.outcome }}')
 
   const configure = steps.find((step: any) => step.name === 'Configure pytest profiles')
   assert.ok(configure)
@@ -1844,7 +1849,7 @@ test('every workflow that selects a deployment Environment does so from an allow
     // line. Listed here deliberately: the point of pinning the set is that a
     // seventh deploy workflow is a reviewed addition rather than one that
     // appeared.
-    ['build-apps-api-image.yml', 'deploy-infra.yml', 'deploy-release.yml', 'mbuild.yml', 'mdeploy-all.yml', 'publish-plugins.yml'],
+    ['build-apps-api-image.yml', 'deploy-infra.yml', 'deploy-release.yml', 'mbuild-release.yml', 'mbuild.yml', 'mdeploy-all.yml', 'publish-plugins.yml'],
     'the swept set no longer matches the deployment workflows',
   )
 })
