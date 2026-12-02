@@ -6,7 +6,7 @@ import { ExecutionScope } from '../execution/model'
 import { GitHubRequestError } from '../github'
 import { SqliteStateDatabase } from '../state/sqlite'
 import { ListenerState } from '../state/store'
-import { RepositoryCompensation, RepositoryScanSession } from './scanner'
+import { GitHubRepositoryScanner, RepositoryCompensation, RepositoryScanSession } from './scanner'
 import { RepositoryScanQueue, ScanClaim } from './queue'
 
 const deferred = () => {
@@ -54,6 +54,85 @@ describe('CI independent compensation lanes', () => {
   const run = (open: (claim: ScanClaim, signal: AbortSignal) => Promise<RepositoryScanSession>) =>
     new RepositoryCompensation({ queue, open, report, wake: jest.fn(), tickMs: 1, intervalMs: 300000 })
 
+  it('confirms only departed jobs and keeps unknown jobs for another scan', async () => {
+    const pat = new ListenerState(database, 'pat')
+    await pat.initialize()
+    const main = (await pat.acquire('scheduler', 300000))!
+    const repository = { id: 21, owner: { id: 7, login: 'owner' }, name: 'repo', private: true }
+    const scope: ExecutionScope = {
+      binding: 'personal-token',
+      generation: 1,
+      organization: 'tenant',
+      actor: 'actor',
+      installation: { id: 0, account: { ...repository.owner, type: 'User' } },
+      runners: { kind: 'repository', repository, allowPrivate: true, allowPublic: false },
+    }
+    const scans = pat.scans()
+    await scans.synchronize(main, 'personal-token', scope.binding, [scope])
+    const jobs = [100, 101, 102, 103, 104].map((job) => ({
+      repository: repository.id,
+      run: 55,
+      job,
+      labels: ['boxlite'],
+      runner: null,
+      status: 'queued' as const,
+    }))
+    const initial = (await scans.claim('seed-scanner'))!
+    await scans.publish(initial, jobs, ['boxlite'])
+    await scans.finish(initial, { success: true, intervalMs: 1 })
+    await new Promise((done) => setTimeout(done, 5))
+    const claim = (await scans.claim('scanner'))!
+    const scanner = new GitHubRepositoryScanner({
+      queue: scans,
+      claim,
+      source: { kind: 'pat', repository: repository.id, token: () => 'test-pat' },
+      authorize: async () => {},
+      publish: (jobs) => scans.publish(claim, jobs, ['boxlite']),
+    })
+    const checked: number[] = []
+    let hiddenStatus = 404
+    const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname
+      if (path === '/repositories/21') return Response.json(repository)
+      const match = /^\/repos\/owner\/repo\/actions\/jobs\/(\d+)$/.exec(path)
+      if (!match) throw new Error('Unexpected GitHub request ' + path)
+      const id = Number(match[1])
+      checked.push(id)
+      if (id === 104) return new Response(null, { status: hiddenStatus })
+      const status = id === 101 ? 'in_progress' : id === 102 ? 'completed' : 'queued'
+      return Response.json({
+        id,
+        run_id: 55,
+        labels: ['boxlite'],
+        runner_id: null,
+        status,
+        conclusion: status === 'completed' ? 'cancelled' : null,
+        completed_at: status === 'completed' ? '2026-01-01T00:00:00Z' : null,
+      })
+    })
+    try {
+      await scanner.reconcile(jobs, stop.signal)
+      expect(fetch).not.toHaveBeenCalled()
+      await scanner.reconcile(jobs.slice(0, 1), stop.signal)
+      expect(checked.sort()).toEqual([101, 102, 103, 104])
+      const keys = jobs.map(({ job }) => 'notice/0/' + job)
+      const remaining = await pat.read(keys)
+      expect(remaining.map((row) => row.key)).toEqual([keys[0], keys[3], keys[4]])
+      expect((await pat.read(['job-fact/0/101', 'job-fact/0/102'])).map((row) => row.payload)).toMatchObject([
+        { status: 'in_progress' },
+        { status: 'completed' },
+      ])
+      hiddenStatus = 429
+      await expect(scanner.reconcile([jobs[0], jobs[3]], stop.signal)).rejects.toMatchObject({ status: 429 })
+      expect(await pat.read(keys)).toEqual(remaining)
+      hiddenStatus = 404
+      await scanner.reconcile([jobs[0], jobs[3]], stop.signal)
+      expect(await pat.read(keys)).toEqual(remaining)
+    } finally {
+      await scanner.close()
+      fetch.mockRestore()
+    }
+  })
   it('holds at most two scans, claims the third only after release, and closes all sessions on stop', async () => {
     const entered = deferred(),
       third = deferred(),

@@ -9,6 +9,7 @@ import { parseFilestoreInstances } from './filestore-instances'
 import { checkpointConfig } from './checkpoint-config'
 import { customDomainConfig } from './custom-domain-config'
 import { secretServerConfig } from './secret-server-config'
+import { cloudAppConfig } from './cloud-app-config'
 
 /**
  * A whole number at least 1, or a hard failure.
@@ -622,6 +623,7 @@ const configuration = {
   turnstile: turnstileConfig(),
   checkpoint: checkpointConfig(),
   customDomains: customDomainConfig(),
+  cloudApps: cloudAppConfig(),
   production: process.env.NODE_ENV === 'production',
   version: process.env.VERSION || '0.0.0-dev',
   environment: process.env.ENVIRONMENT,
@@ -656,6 +658,11 @@ const configuration = {
     apiKey: process.env.POSTHOG_API_KEY,
     host: process.env.POSTHOG_HOST,
     environment: process.env.POSTHOG_ENVIRONMENT,
+    consentBacklogLimit: requiredCount(
+      process.env.POSTHOG_CONSENT_BACKLOG_LIMIT,
+      1000,
+      'POSTHOG_CONSENT_BACKLOG_LIMIT',
+    ),
   },
   oidc: {
     clientId: process.env.OIDC_CLIENT_ID || process.env.OID_CLIENT_ID,
@@ -898,6 +905,10 @@ const configuration = {
       limit: process.env.RATE_LIMIT_BOX_LIFECYCLE_LIMIT
         ? parseInt(process.env.RATE_LIMIT_BOX_LIFECYCLE_LIMIT, 10)
         : undefined,
+    },
+    boxUsage: {
+      ttl: process.env.RATE_LIMIT_BOX_USAGE_TTL ? parseInt(process.env.RATE_LIMIT_BOX_USAGE_TTL, 10) : undefined,
+      limit: process.env.RATE_LIMIT_BOX_USAGE_LIMIT ? parseInt(process.env.RATE_LIMIT_BOX_USAGE_LIMIT, 10) : undefined,
     },
   },
   log: {

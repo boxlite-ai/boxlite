@@ -1,4 +1,6 @@
 pub mod agent;
+pub mod api;
+pub mod app;
 pub mod attach;
 pub mod auth;
 pub mod checkpoint;

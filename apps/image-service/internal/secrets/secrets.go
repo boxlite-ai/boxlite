@@ -36,7 +36,7 @@ type Reader interface {
 
 // NewReader returns the reader store names: "gcp" for Secret Manager, "file"
 // for a directory on a local stack. An empty store returns nil, which leaves
-// private registries off and every pull anonymous.
+// private registries off and permits only configured anonymous upstreams.
 func NewReader(ctx context.Context, store, directory string) (Reader, error) {
 	switch store {
 	case "":

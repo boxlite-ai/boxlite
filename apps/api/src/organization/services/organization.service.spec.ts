@@ -164,7 +164,7 @@ describe('OrganizationService.assertOrganizationIsNotSuspended', () => {
         organization({ suspended: true, suspendedUntil, suspensionReason: 'flagged for suspected abuse by support' }),
       )
       const guard = new OrganizationAccessGuard(service, {
-        findOne: jest.fn().mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' }),
+        findOneCached: jest.fn().mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' }),
       } as any)
       const cache = new Map<string, string>()
       ;(guard as any).redis = {

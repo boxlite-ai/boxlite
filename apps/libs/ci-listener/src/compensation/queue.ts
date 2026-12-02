@@ -1,8 +1,9 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { createHash, randomUUID } from 'node:crypto'
 import { decodeScope, ExecutionScope, object, positive, scopeKey } from '../execution/model'
-import { jobMatches, WorkflowJob } from '../jobs'
-import { repositories } from '../scheduling'
+import { jobObservationChanges } from '../job-observation'
+import { jobMatches, JobNotice, WorkflowJob } from '../jobs'
+import { matches, pendingJob, repositories } from '../scheduling'
 import {
   Json,
   LeaseLost,
@@ -20,7 +21,10 @@ export interface ScanClaim extends ExecutionLease {
   application: string
   scope: ExecutionScope
   repository: number
+  notices: (JobNotice & { version: string })[]
 }
+export type ScannedJob = WorkflowJob & { noticeVersion?: string }
+
 interface Catalog {
   revision: string
   fingerprint: string
@@ -41,6 +45,7 @@ interface Task {
   epoch: number
   until: number
   failures: number
+  noticeAfter?: string
 }
 interface Installation {
   owner: string
@@ -49,6 +54,7 @@ interface Installation {
   until: number
   retryAt: number
 }
+const noticePageSize = 8
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const json = (value: unknown) => value as Json
 const record = (key: string, payload: unknown): StateRecord => ({
@@ -322,7 +328,10 @@ export class RepositoryScanQueue {
           return undefined
         }
         if (task.epoch === Number.MAX_SAFE_INTEGER) throw new StateCorrupt()
-        const next = { ...task, owner, epoch: task.epoch + 1, until: now + ttlMs }
+        const scope = await this.scope(tx, task)
+        const rows = await tx.page(task.noticeAfter ?? '', noticePageSize, `notice/${scope.installation.id}/`)
+        const noticeAfter = rows.length === noticePageSize ? rows[rows.length - 1].key : ''
+        const next = { ...task, owner, epoch: task.epoch + 1, until: now + ttlMs, noticeAfter }
         await this.reschedule(tx, entry.id, row, next, next.until)
         await this.put(
           tx,
@@ -337,8 +346,12 @@ export class RepositoryScanQueue {
           id: entry.id,
           revision: catalog.revision,
           application: task.application,
-          scope: await this.scope(tx, task),
+          scope,
           repository: task.repository,
+          notices: rows
+            .map(pendingJob)
+            .filter((entry) => matches(scope, entry) && entry.notice.repository === task.repository)
+            .map(({ notice, record }) => ({ ...notice, version: record.version })),
         }
       })
       if (claim) return claim
@@ -353,7 +366,7 @@ export class RepositoryScanQueue {
 
   async publish(
     original: ScanClaim,
-    jobs: readonly WorkflowJob[],
+    jobs: readonly ScannedJob[],
     labels: readonly string[],
     checks: readonly StateCheck[] = [],
   ): Promise<void> {
@@ -368,11 +381,39 @@ export class RepositoryScanQueue {
         if ((await tx.get(check.key, true))?.version !== check.version) throw new StateConflict()
       }
       await this.assert(tx, claim)
+      // Webhook ingress takes this same repository lock, including for an absent job fact or notice.
+      if (tx.lock) await tx.lock(`ingress/${claim.scope.installation.id}/${claim.repository}`)
+      else await tx.get('@anchor', true)
       for (const job of captured) {
         if (job.repository !== claim.repository || !positive(job.job) || !positive(job.run)) throw new StateCorrupt()
-        if (!jobMatches(job, supported)) continue
-        const key = `notice/${claim.scope.installation.id}/${job.job}`
+        const confirmed = job.status === 'in_progress' || job.status === 'completed'
+        if (!confirmed && !jobMatches(job, supported)) continue
+        const installation = claim.scope.installation
+        const key = `notice/${installation.id}/${job.job}`
         let prior = await tx.get(key, true)
+        const factKey = `job-fact/${installation.id}/${job.job}`
+        const fact = await tx.get(factKey)
+        if (job.status === 'completed' || job.status === 'in_progress') {
+          if (!prior || prior.version !== job.noticeVersion) continue
+          const original = pendingJob(prior)
+          if (
+            !matches(claim.scope, original) ||
+            original.notice.repository !== job.repository ||
+            original.notice.run !== job.run
+          )
+            throw new StateCorrupt()
+          const hint = {
+            installationId: installation.id,
+            accountId: installation.account.id,
+            repositoryId: job.repository,
+            job: { id: job.job, runId: job.run },
+          }
+          const [change] = jobObservationChanges(fact, hint, { ...job, status: job.status })
+          if (change) await this.put(tx, factKey, change.payload, fact)
+          await this.remove(tx, prior)
+          continue
+        }
+        if (fact && (!object(fact.payload) || fact.payload.status !== 'queued')) continue
         if (!prior) {
           const next = record(key, {
             installationId: claim.scope.installation.id,

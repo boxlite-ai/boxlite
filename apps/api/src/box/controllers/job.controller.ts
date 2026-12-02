@@ -39,6 +39,12 @@ export class JobController {
     description: 'Returns a paginated list of jobs for the runner, optionally filtered by status.',
   })
   @ApiQuery({
+    name: 'afterId',
+    required: false,
+    schema: { type: 'string', format: 'uuid' },
+    description: 'List jobs in ascending ID order after this UUID. Start with the nil UUID.',
+  })
+  @ApiQuery({
     name: 'status',
     required: false,
     enum: JobStatus,
@@ -67,7 +73,13 @@ export class JobController {
     @RunnerContextDecorator() runnerContext: RunnerContext,
     @Query() query: ListJobsQueryDto,
   ): Promise<PaginatedJobsDto> {
-    return await this.jobService.findJobsForRunner(runnerContext.runnerId, query.status, query.page, query.limit)
+    return await this.jobService.findJobsForRunner(
+      runnerContext.runnerId,
+      query.status,
+      query.page,
+      query.limit,
+      query.afterId,
+    )
   }
 
   @Get('poll')
@@ -91,7 +103,8 @@ export class JobController {
   })
   @ApiResponse({
     status: 200,
-    description: 'List of jobs for the runner',
+    description:
+      'Returned jobs have been claimed as IN_PROGRESS. A replacement runner can find them at startup with GET /jobs?status=IN_PROGRESS.',
     type: PollJobsResponseDto,
   })
   async pollJobs(

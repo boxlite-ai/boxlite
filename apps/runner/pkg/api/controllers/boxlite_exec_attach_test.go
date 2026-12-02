@@ -1368,6 +1368,40 @@ func TestBoxliteExecAttach_SessionEndLog_ExecDone(t *testing.T) {
 	}
 }
 
+func TestBoxliteExecAttach_SessionEndLog_PeerCloseAtExit(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		exitSent    bool
+		peerCode    int
+		wantFailure bool
+	}{
+		{"normal close after exit", true, websocket.CloseNormalClosure, false},
+		{"exit frame unsent", false, websocket.CloseNormalClosure, true},
+		{"protocol error after exit", true, websocket.CloseProtocolError, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureAttachLogs(t)
+			logAttachSessionEnd(attachSessionReport{
+				execId:        tc.name,
+				reason:        attachEndExecDone,
+				execDone:      true,
+				exitFrameSent: tc.exitSent,
+				firstErr:      fmt.Errorf("read client frame: %w", &websocket.CloseError{Code: tc.peerCode}),
+				outputs: [2]*attachOutput{
+					{stream: &stubStream{}, channel: chanStdout},
+					{stream: &stubStream{}, channel: chanStderr},
+				},
+			})
+			match := []string{`"reason":"exec_done"`, fmt.Sprintf(`"execId":%q`, tc.name)}
+			if tc.wantFailure {
+				assertLogHas(t, logs, match, []string{`"firstError":`, fmt.Sprintf(`"clientCloseCode":%d`, tc.peerCode)})
+			} else {
+				assertLogHas(t, logs, match, nil, `"firstError":`, `"clientCloseCode":`)
+			}
+		})
+	}
+}
+
 // A client Close frame is the normal end of a session that the client ends
 // itself — what the SDK does before it reconnects.
 func TestBoxliteExecAttach_SessionEndLog_ClientClose(t *testing.T) {

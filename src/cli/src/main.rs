@@ -33,13 +33,15 @@ fn main() {
         process::exit(0);
     }
 
-    cli.global.experimental_features = match cli::experimental_features_from_env() {
-        Ok(features) => features,
-        Err(error) => {
-            eprintln!("Error: {error}");
-            process::exit(1);
-        }
-    };
+    if !matches!(cli.command, cli::Commands::App(_) | cli::Commands::Api(_)) {
+        cli.global.experimental_features = match cli::experimental_features_from_env() {
+            Ok(features) => features,
+            Err(error) => {
+                eprintln!("Error: {error}");
+                process::exit(1);
+            }
+        };
+    }
 
     // Start tokio runtime manually to ensure environment is set up safely
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -65,7 +67,18 @@ fn main() {
 /// Unit-success commands map to zero; shell/session commands retain their exit
 /// status. Errors print their cause chain and return one without exiting early.
 async fn run_cli(mut cli: Cli) -> i32 {
-    if let Err(error) = contexts::initialize(&mut cli) {
+    let initialization = contexts::initialize(&mut cli);
+    if let cli::Commands::App(args) = cli.command {
+        let json = args.json;
+        if let Err(error) = initialization {
+            return commands::app::report(error, json);
+        }
+        return match commands::app::execute(args, &cli.global).await {
+            Ok(()) => 0,
+            Err(error) => commands::app::report(error, json),
+        };
+    }
+    if let Err(error) = initialization {
         eprintln!("Error: {error:#}");
         return 1;
     }
@@ -115,6 +128,11 @@ async fn run_cli(mut cli: Cli) -> i32 {
     // Session commands return their own exit codes; adapt unit-success commands
     // at the call site without adding an exit-code concept to their APIs.
     let result: anyhow::Result<i32> = match cli.command {
+        cli::Commands::App(_) => unreachable!("hosted App commands already dispatched"),
+        cli::Commands::Api(args) => match commands::api::execute(args, &global).await {
+            Ok(()) => Ok(0),
+            Err(error) => Ok(commands::app::report(error, true)),
+        },
         cli::Commands::Ci(args) => commands::ci::execute(args, &global).await.map(|_| 0),
         cli::Commands::Run(args) => commands::run::execute(args, &global).await,
         cli::Commands::Exec(args) => commands::exec::execute(args, &global).await,

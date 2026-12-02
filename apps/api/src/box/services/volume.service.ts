@@ -6,6 +6,7 @@
 
 import {
   ConflictException,
+  ForbiddenException,
   Injectable,
   Logger,
   NotFoundException,
@@ -15,7 +16,8 @@ import {
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, Not, In, FindOptionsWhere } from 'typeorm'
-import { Volume } from '../entities/volume.entity'
+import { Volume, type AppVolumeTarget } from '../entities/volume.entity'
+import { appForEnvironment } from './app-environment'
 import { VolumeState } from '../enums/volume-state.enum'
 import { CreateVolumeDto } from '../dto/create-volume.dto'
 import { v4 as uuidv4 } from 'uuid'
@@ -53,11 +55,16 @@ export class VolumeService {
     private readonly filestoreInstanceResolver: FilestoreInstanceResolver,
   ) {}
 
-  async create(organization: Organization, createVolumeDto: CreateVolumeDto, ctx: Context): Promise<Volume> {
+  async create(
+    organization: Organization,
+    createVolumeDto: CreateVolumeDto,
+    ctx: Context,
+    target?: AppVolumeTarget,
+  ): Promise<Volume> {
     const volumeId = uuidv4()
     return recordOutcomes(
       { name: 'volume.create', organizationId: organization.id, correlationId: volumeId, ctx },
-      () => this.enqueueCreation(organization, createVolumeDto, volumeId),
+      () => this.enqueueCreation(organization, createVolumeDto, volumeId, target),
       mutationFailureType,
     )
   }
@@ -66,6 +73,7 @@ export class VolumeService {
     organization: Organization,
     createVolumeDto: CreateVolumeDto,
     volumeId: string,
+    target?: AppVolumeTarget,
   ): Promise<Volume> {
     const isFilestore = createVolumeDto.storageBackend === 'performance'
     if (isFilestore && this.configService.get('volume.filestoreSupported') === false) {
@@ -111,6 +119,13 @@ export class VolumeService {
 
     const filestoreInstance = await this.selectFilestoreInstance(createVolumeDto, volumeId)
     volume.organizationId = organization.id
+    if (target) {
+      const appId = await appForEnvironment(this.volumeRepository.manager, organization.id, target.environmentId)
+      if (appId !== target.appId) throw new NotFoundException('App environment not found')
+      volume.targetType = 'app'
+      volume.appId = appId
+      volume.environmentId = target.environmentId
+    }
     volume.instance = filestoreInstance || undefined
 
     // Filestore volumes have no API-side provisioning step: the data
@@ -249,6 +264,18 @@ export class VolumeService {
     })
   }
 
+  async findAllForApp(organizationId: string, target: AppVolumeTarget): Promise<Volume[]> {
+    return this.volumeRepository.find({
+      where: {
+        organizationId,
+        targetType: 'app',
+        appId: target.appId,
+        environmentId: target.environmentId,
+        state: Not(VolumeState.DELETED),
+      },
+    })
+  }
+
   /**
    * Resolve each selector to the volume it names, or throw.
    *
@@ -261,7 +288,11 @@ export class VolumeService {
    * need only the id derive it from the entity; the entity also carries the
    * filestore instance a box's mount dispatch must hand the runner.
    */
-  async validateVolumes(organizationId: string, volumeIdOrNames: string[]): Promise<Map<string, Volume>> {
+  async validateVolumes(
+    organizationId: string,
+    volumeIdOrNames: string[],
+    appEnvironmentId?: string,
+  ): Promise<Map<string, Volume>> {
     if (!volumeIdOrNames.length) {
       return new Map()
     }
@@ -294,6 +325,18 @@ export class VolumeService {
         throw new NotFoundException(`Volume '${selector}' not found`)
       }
       selected.set(selector, volume)
+    }
+
+    const appVolumes = [...new Set(selected.values())].filter((volume) => volume.targetType === 'app')
+    if (appVolumes.length) {
+      const appId = appEnvironmentId
+        ? await appForEnvironment(this.volumeRepository.manager, organizationId, appEnvironmentId)
+        : null
+      for (const volume of appVolumes) {
+        if (!appId || volume.appId !== appId) {
+          throw new ForbiddenException(`Volume '${volume.name}' belongs to App '${volume.appId}'`)
+        }
+      }
     }
 
     // Readiness is checked on the volumes actually selected, not on every row

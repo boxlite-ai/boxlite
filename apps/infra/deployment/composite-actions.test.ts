@@ -275,6 +275,8 @@ for (const cached of [true, false]) {
       const args = readFileSync(join(dir, 'args'), 'utf8').trim().split('\n')
       assert.ok(args.includes(`${dir}:/work`), 'workspace mount must remain a single argument')
       assert.ok(args.includes('quay.io/pypa/manylinux_2_28_aarch64'))
+      assert.ok(args.some((arg, index) => arg === '-e' && args[index + 1] === 'npm_config_fetch_retries'),
+        'forward the host npm download retry setting to the Linux SDK build')
       assert.equal(args.includes('SCCACHE_DIR=/cache/sccache'), cached)
       assert.equal(args.includes('SCCACHE_GHA_ENABLED=false'), cached)
       assert.equal(args.includes('RUSTC_WRAPPER=sccache'), cached)

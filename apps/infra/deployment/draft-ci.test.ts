@@ -29,7 +29,7 @@ function context(event: string, draft = false, selected = true) {
     String(evaluate(spec[suite], { github, steps: { filter: { outputs: filter } } }))]))
   outputs['sdk-tests-enabled'] = String(evaluate(spec['sdk-tests-enabled'] ?? 'true', { github }))
   outputs.infra = String(selected)
-  return { github, needs: { changes: { result: 'success', outputs } } }
+  return { github, cancelled: () => false, needs: { changes: { result: 'success', outputs } } }
 }
 
 test('joining a native stack starts the required Test workflow', () => {
@@ -59,6 +59,52 @@ for (const [event, draft, expected] of [
     }
   })
 }
+
+test('Go and Rust selection follows the artifacts each suite uses', () => {
+  const jobs = workflow().jobs
+  const ctx = context('pull_request')
+  ctx.needs.changes.outputs.rust = 'false'
+  const native = Object.entries<any>(jobs).filter(([id]) => id.startsWith('build-test-') || id === 'go' || id.startsWith('go-'))
+  for (const [id, job] of native) {
+    assert.equal(evaluate(job.if, ctx), true, id)
+    assert.equal(evaluate(job.if, context('pull_request', true)), false, id)
+  }
+  ctx.needs.changes.outputs.rust = 'true'
+  ctx.needs.changes.outputs.go = 'false'
+  for (const [id, job] of native) {
+    assert.equal(evaluate(job.if, ctx), ['build-test-guest', 'build-test-runtime'].includes(id), id)
+  }
+})
+
+test('a failed native producer blocks only tests that need its artifacts', () => {
+  const jobs = workflow().jobs
+  const jobId = (name: string, target: string) => {
+    const match = Object.keys(jobs).find(id =>
+      jobs[id].name?.replace('${{ matrix.platform.target }}', target) === `${name} (${target})`)
+    assert.ok(match, `${name} (${target})`)
+    return match
+  }
+  const waitsFor = (id: string, failed: string): boolean =>
+    id === failed || [jobs[id].needs ?? []].flat().some(parent => waitsFor(parent, failed))
+  const x64 = 'linux-x64-gnu'
+  const linuxArm = 'linux-arm64-gnu'
+  const macArm = 'darwin-arm64'
+  const targets = [x64, linuxArm, macArm]
+  for (const [producer, target, blockedGo] of [
+    ['Build Linux guest', x64, [x64]],
+    ['Build Linux guest', linuxArm, [linuxArm, macArm]],
+    ['Build native test inputs', x64, [x64]],
+    ['Go Tests', linuxArm, [linuxArm]],
+    ['Go Tests', macArm, [macArm]],
+  ] as const) {
+    const failed = jobId(producer, target)
+    assert.deepEqual(targets.filter(t => waitsFor(jobId('Go Tests', t), failed)), blockedGo, failed)
+    assert.equal(waitsFor('rust', failed), false, failed)
+    assert.equal(waitsFor('rust-copy-vm', failed), target === x64, failed)
+    assert.equal(waitsFor('serve-rest-e2e', failed), target === x64, failed)
+    assert.ok(waitsFor('test-conclusion', failed), failed)
+  }
+})
 
 test('returning to draft cancels the same PR run instead of leaving the SDK matrix active', () => {
   const concurrency = workflow().concurrency
@@ -91,6 +137,11 @@ test('workflow and infrastructure changes run hosted regressions even on drafts'
   const filter = spec.jobs.changes.steps.find((step: any) => step.uses?.startsWith('dorny/paths-filter'))
   const matches = picomatch((loadYaml(filter.with.filters) as any).infra)
   for (const path of ['apps/infra/deployment/draft-ci.test.ts', '.github/workflows/test.yml', '.github/actions/setup-go/action.yml', '.github/ci-config.json', 'Makefile', 'make/test.mk', 'make/coverage.mk', 'make/changes.mk']) {
+    assert.equal(matches(path), true, path)
+  }
+  assert.ok(infra.steps.some((step: any) => step.run === 'make test:unit:scripts'))
+  for (const path of ['scripts/build/download-archive.sh', 'scripts/build/build-libseccomp.sh', 'scripts/build/retry-fetch.sh',
+    'scripts/build/install-apk.sh', 'scripts/setup/setup-common.sh', 'apps/proxy/Dockerfile', 'scripts/util.sh']) {
     assert.equal(matches(path), true, path)
   }
   for (const path of ['docs/README.md', '.github/workflows/README.md', 'sdks/go/options.go']) {

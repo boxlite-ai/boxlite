@@ -1922,13 +1922,7 @@ test('the registry proxy can read registry passwords and write none', () => {
   assert.match(grants[0], /condition: registryCredentials\.binding\.condition,/, 'the read is not bounded')
 })
 
-test('the proxy, the API and the runner read the same registries and the same host', () => {
-  /*
-   * Said four times: here, in the proxy's config, in the API's fallback, and
-   * in the runner's config. The stack writes both variables, so the defaults
-   * matter where it writes nothing — a local stack — and a mismatch there is a
-   * login the API accepts for a registry the proxy then refuses.
-   */
+test('the proxy has stable anonymous defaults and the API and runner agree on the proxy host variable', () => {
   const service = fileURLToPath(new URL('../../../image-service/', import.meta.url))
   const api = fileURLToPath(new URL('../../../api/src/', import.meta.url))
   const runner = fileURLToPath(new URL('../../../runner/', import.meta.url))
@@ -1939,13 +1933,6 @@ test('the proxy, the API and the runner read the same registries and the same ho
   )
   assert.equal(proxyDefault?.[1], REGISTRY_PROXY_UPSTREAM_HOSTS.join(','))
   const apiProxy = readFileSync(`${api}registry/utils/registry-proxy.util.ts`, 'utf8')
-  assert.match(apiProxy, new RegExp(`'${REGISTRY_PROXY_UPSTREAM_HOSTS_VARIABLE}'`))
-  // However the formatter wraps the array: the same hosts, in the same order.
-  const fallback = apiProxy.match(/FALLBACK_CREDENTIALED_HOSTS = \[([^\]]*)\]/)
-  assert.deepEqual(
-    [...(fallback?.[1] ?? '').matchAll(/'([^']*)'/g)].map((quoted) => quoted[1]),
-    REGISTRY_PROXY_UPSTREAM_HOSTS,
-  )
   assert.match(apiProxy, new RegExp(`'${REGISTRY_PROXY_HOST_VARIABLE}'`))
   assert.match(
     readFileSync(`${runner}cmd/runner/config/config.go`, 'utf8'),
