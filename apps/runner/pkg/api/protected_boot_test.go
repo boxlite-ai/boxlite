@@ -137,7 +137,7 @@ func TestProtectedBootEpochRoutesRejectBeforeReadingBody(t *testing.T) {
 				}
 			})
 			registerProtectedBoot(engine.Group("/", middlewares.AuthMiddleware(token)), cfg, test.version, true)
-			for _, suffix := range []string{"/bootstrap/release-gate", "/bootstrap/seal-gate", "/managed-route"} {
+			for _, suffix := range []string{"/bootstrap/prepare", "/bootstrap/retire", "/bootstrap/release-gate", "/bootstrap/seal-gate", "/managed-route"} {
 				req := httptest.NewRequest(http.MethodPost, test.scheme+"://runner.example/v1/boxes/597da250-c3f6-4276-a0c2-25657a8fdeda/network/outbound"+suffix, unreadBody{t})
 				req.Header.Set("Authorization", "Bearer "+test.token)
 				res := httptest.NewRecorder()

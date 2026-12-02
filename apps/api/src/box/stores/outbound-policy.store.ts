@@ -1,5 +1,5 @@
 import { ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
-import { DataSource, EntityManager } from 'typeorm'
+import { DataSource, EntityManager, Raw } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BootstrapIntent, OutboundControlRecord } from '../entities/outbound-control-record'
 import { BoxState } from '../enums/box-state.enum'
@@ -12,6 +12,19 @@ export class OutboundCommitUnknown extends Error {
   constructor(cause: unknown) {
     super('Outbound transaction commit was not acknowledged', { cause })
   }
+}
+
+export class OutboundConfirmationExpired extends Error {
+  constructor() {
+    super('Protected launch confirmation expired')
+  }
+}
+
+export async function primaryClockMs(manager: EntityManager): Promise<number> {
+  const [{ milliseconds }] = await manager.query(
+    'SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::double precision AS milliseconds',
+  )
+  return milliseconds
 }
 
 export function outboundRecord(box: Box): OutboundControlRecord {
@@ -54,6 +67,7 @@ export type LockedOutboundBox = {
     confirmed?: OutboundSnapshot,
     dueAt?: Date | null,
     state?: BoxState,
+    confirmBeforeMs?: number,
   ): Promise<void>
   writeBootstrap(
     intent: BootstrapIntent | undefined,
@@ -95,8 +109,25 @@ export class OutboundPolicyStore {
   async read(id: string, organizationId: string): Promise<Box> {
     const runner = this.dataSource.createQueryRunner('master')
     try {
-      return await this.find(runner.manager, id, organizationId, false)
+      return await this.find(runner.manager, id, organizationId)
     } finally {
+      await runner.release()
+    }
+  }
+
+  async readForDiagnostic(id: string, organizationId: string): Promise<Box | undefined> {
+    const runner = this.dataSource.createQueryRunner('master')
+    try {
+      await runner.startTransaction()
+      await runner.query('LOCK TABLE box IN ROW SHARE MODE NOWAIT')
+      const box = await this.find(runner.manager, id, organizationId, 'pessimistic_read')
+      await runner.commitTransaction()
+      return box
+    } catch (error) {
+      if (error instanceof NotFoundException || (error as { code?: string }).code === '55P03') return undefined
+      throw error
+    } finally {
+      if (runner.isTransactionActive) await runner.rollbackTransaction()
       await runner.release()
     }
   }
@@ -110,7 +141,7 @@ export class OutboundPolicyStore {
     try {
       await runner.startTransaction('REPEATABLE READ')
       await runner.query('SET TRANSACTION READ ONLY')
-      const result = await read(await this.find(runner.manager, id, organizationId, false), runner.manager)
+      const result = await read(await this.find(runner.manager, id, organizationId), runner.manager)
       await runner.commitTransaction()
       return result
     } finally {
@@ -130,12 +161,12 @@ export class OutboundPolicyStore {
       await runner.connect()
       await runner.startTransaction()
       await runner.query("SET LOCAL lock_timeout = '5s'")
-      const box = await this.find(runner.manager, id, organizationId, true)
+      const box = await this.find(runner.manager, id, organizationId, 'pessimistic_write')
       const criteria = { id, organizationId: box.organizationId }
       const result = await operation({
         box,
         manager: runner.manager,
-        write: async (control, confirmed, dueAt, state) => {
+        write: async (control, confirmed, dueAt, state, confirmBeforeMs) => {
           const existing = outboundRecord(box).bootstrap
           if (existing && !existing.generation) {
             throw new ConflictException('Ordinary outbound policy is fenced by protected bootstrap')
@@ -163,7 +194,19 @@ export class OutboundPolicyStore {
                   ...(state === BoxState.STARTED ? { errorReason: null } : {}),
                 }),
           }
-          const result = await runner.manager.update(Box, criteria, update)
+          const confirmation =
+            confirmBeforeMs === undefined
+              ? criteria
+              : {
+                  ...criteria,
+                  outboundControl: Raw(
+                    (column) => `clock_timestamp() < to_timestamp(:confirmBeforeMs / 1000.0)
+                AND ${column} #>> '{bootstrap,key,attempt_id}' = :attemptId`,
+                    { confirmBeforeMs, attemptId: existing?.key.attempt_id },
+                  ),
+                }
+          const result = await runner.manager.update(Box, confirmation, update)
+          if (result.affected === 0 && confirmBeforeMs !== undefined) throw new OutboundConfirmationExpired()
           if (result.affected !== 1) throw new NotFoundException('Box not found')
           if (dueAt !== undefined) {
             await runner.query('UPDATE box SET "outboundControlDueAt" = $3 WHERE id = $1 AND "organizationId" = $2', [
@@ -216,11 +259,12 @@ export class OutboundPolicyStore {
     manager: EntityManager,
     id: string,
     organizationId: string | undefined,
-    lock: boolean,
+    lock?: 'pessimistic_read' | 'pessimistic_write',
   ): Promise<Box> {
     const query = manager.createQueryBuilder(Box, 'box').addSelect('box.outboundControl').where('box.id = :id', { id })
     if (organizationId !== undefined) query.andWhere('box.organizationId = :organizationId', { organizationId })
-    if (lock) query.setLock('pessimistic_write')
+    if (lock) query.setLock(lock)
+    if (lock === 'pessimistic_read') query.setOnLocked('nowait')
     const box = await query.getOne()
     if (!box) throw new NotFoundException('Box not found')
     persistedOutbound(box)

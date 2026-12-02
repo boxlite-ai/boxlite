@@ -126,6 +126,7 @@ export class ManagedOutboundCoordinator {
       receipt.unbind_settlement === null &&
       installedProxy !== undefined &&
       this.confirms(receipt, { snapshot, binding: managed.binding })
+    const diagnostic = confirmed && receipt ? await this.readDiagnostic(id, org, receipt) : undefined
     return {
       persisted: snapshot,
       runtime_persisted: receipt?.durable.snapshot ?? snapshot,
@@ -142,8 +143,39 @@ export class ManagedOutboundCoordinator {
             ? { policy_revision: installed.snapshot.revision, proxy: installedProxy }
             : null,
         runtime_readback: receipt ? 'authenticated' : 'unknown',
+        ...(diagnostic ? { diagnostic: { code: diagnostic } } : {}),
       },
     }
+  }
+
+  private async readDiagnostic(id: string, org: string, receipt: ManagedReceipt) {
+    if (!receipt.proxy_diagnostic) return undefined
+    const box = await this.store.readForDiagnostic(id, org)
+    if (
+      !box ||
+      box.runnerId !== receipt.runner_id ||
+      box.prevRunnerId ||
+      box.pending ||
+      box.state !== BoxState.STARTED ||
+      box.desiredState !== BoxDesiredState.STARTED
+    )
+      return undefined
+    const record = outboundRecord(box)
+    const managed = record.managed
+    if (
+      record.bootstrap ||
+      record.pending ||
+      !managed?.binding ||
+      managed.runnerId !== receipt.runner_id ||
+      managed.epoch !== receipt.epoch ||
+      managed.pending ||
+      managed.restoration ||
+      managed.retirement ||
+      managed.unbindRelease ||
+      !this.confirms(receipt, { snapshot: persistedOutbound(box), binding: managed.binding })
+    )
+      return undefined
+    return receipt.proxy_diagnostic
   }
 
   private view(id: string, org: string) {
@@ -261,7 +293,9 @@ export class ManagedOutboundCoordinator {
     lifecycle?: (box: Box) => Promise<boolean>,
   ): Promise<number> {
     const pending = await this.store.claimManagedWork(workBatchSize / 2)
-    const rollout = await this.registry.claimRolloutWork(workBatchSize - pending.length)
+    const rollout = this.registry.acceptsNewWork
+      ? await this.registry.claimRolloutWork(workBatchSize - pending.length)
+      : []
     pending.push(...(await this.store.claimManagedWork(workBatchSize - pending.length - rollout.length)))
     const work = await Promise.allSettled([
       ...pending.map(async ({ id, organizationId }) => {
@@ -277,7 +311,7 @@ export class ManagedOutboundCoordinator {
         }),
       ),
     ])
-    await this.registry.completeRollouts()
+    if (this.registry.acceptsNewWork) await this.registry.completeRollouts()
     return work.filter(({ status }) => status === 'rejected').length
   }
 

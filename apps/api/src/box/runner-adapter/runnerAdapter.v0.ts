@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import axios, { AxiosError, AxiosInstance } from 'axios'
+import axios, { AxiosError, AxiosInstance, AxiosRequestConfig } from 'axios'
 import axiosDebug from 'axios-debug-log'
 import axiosRetry from 'axios-retry'
 import { createHmac, randomBytes } from 'node:crypto'
@@ -31,6 +31,7 @@ import { ProtectedBootstrapService } from '../services/protected-bootstrap.servi
 import { OutboundCommitUnknown } from '../stores/outbound-policy.store'
 import {
   checkedBootReceipt,
+  ProtectedBootCapability,
   ProtectedBootControl,
   ProtectedBootKey,
   ProtectedBootPlacement,
@@ -52,6 +53,8 @@ const isDebugEnabled = process.env.DEBUG === 'true'
 const RETRYABLE_NETWORK_ERROR_CODES = ['ECONNRESET', 'ETIMEDOUT']
 const RUNNER_NON_JSON_ERROR_CODE = 'runner_non_json_error'
 const NON_JSON_SNIPPET_MAX_LENGTH = 180
+
+type ProtectedRequestConfig = AxiosRequestConfig & { launchDeadlineMs?: number }
 
 function protectedCommand(payload: unknown) {
   const body = JSON.stringify(payload)
@@ -212,6 +215,26 @@ export class RunnerAdapterV0 implements RunnerAdapter {
             timeout: 120_000,
           })
         : undefined
+    if (this.bootstrapApi) {
+      this.bootstrapApi.interceptors.request.use((config) => {
+        const { launchDeadlineMs } = config as ProtectedRequestConfig
+        if (launchDeadlineMs !== undefined) {
+          const remaining = launchDeadlineMs - Date.now()
+          if (remaining <= 0) throw new Error('Protected Runner launch expired')
+          config.timeout = Math.min(config.timeout || remaining, remaining)
+        }
+        return config
+      })
+      axiosRetry(this.bootstrapApi, {
+        retries: 3,
+        // Keep the request body, fingerprint and timeout budget on the same preparation.
+        retryCondition: (error) =>
+          error.config?.method === 'post' &&
+          error.config.url?.endsWith('/network/outbound/bootstrap/prepare') === true &&
+          !error.response &&
+          error.code === 'ECONNRESET',
+      })
+    }
 
     const axiosInstance = axios.create({
       baseURL: runner.apiUrl,
@@ -291,7 +314,11 @@ export class RunnerAdapterV0 implements RunnerAdapter {
   }
 
   async supportsProtectedBootstrap(recovery = false, volumeRestart = false): Promise<boolean> {
-    if (!this.bootstrapApi) return false
+    return (await this.protectedBootstrapCapability(recovery, volumeRestart)) === 'supported'
+  }
+
+  async protectedBootstrapCapability(recovery = false, volumeRestart = false): Promise<ProtectedBootCapability> {
+    if (!this.bootstrapApi) return 'unverified'
     try {
       const { data } = await this.bootstrapApi.get('/v1/outbound-proxy/bootstrap', { timeout: 3000 })
       const required = recovery
@@ -307,14 +334,17 @@ export class RunnerAdapterV0 implements RunnerAdapter {
           ]
         : ['prepare', 'start', 'receipt', 'retire']
       if (volumeRestart) required.push('restart-volumes')
-      return (
-        data.runner_id === this.runner.id &&
-        data.version === 1 &&
-        Array.isArray(data.operations) &&
-        required.every((operation) => data.operations.includes(operation))
-      )
+      if (
+        data?.runner_id !== this.runner.id ||
+        data.version !== 1 ||
+        !Array.isArray(data.operations) ||
+        !data.operations.every((operation: unknown) => typeof operation === 'string')
+      ) {
+        return 'unverified'
+      }
+      return required.every((operation) => data.operations.includes(operation)) ? 'supported' : 'unsupported'
     } catch {
-      return false
+      return 'unverified'
     }
   }
 
@@ -353,18 +383,35 @@ export class RunnerAdapterV0 implements RunnerAdapter {
           },
         })
       : undefined
-    await this.bootstrapAuthority.armManagedAttempt(boxId, key, start.fingerprint, prepare?.fingerprint)
+    const launchDeadlineMs = await this.bootstrapAuthority.armManagedAttempt(
+      boxId,
+      key,
+      start.fingerprint,
+      prepare?.fingerprint,
+    )
     if (prepare) {
-      const prepared = (await this.sendProtectedCommand(boxId, '/prepare', key, prepare.body, prepare.headers)) as {
-        box_id?: string
-        native_id?: string
+      try {
+        const prepared = (await this.sendProtectedCommand(
+          boxId,
+          '/prepare',
+          key,
+          prepare.body,
+          prepare.headers,
+          launchDeadlineMs,
+        )) as {
+          box_id?: string
+          native_id?: string
+        }
+        if (prepared?.box_id !== boxId || typeof prepared.native_id !== 'string' || !prepared.native_id) {
+          throw new Error('Runner did not confirm the prepared native Box')
+        }
+        await this.bootstrapAuthority.prepared(boxId, key, prepared.native_id)
+      } catch (error) {
+        await this.bootstrapAuthority.beginRetirement(boxId, key, undefined, true).catch(() => undefined)
+        throw error
       }
-      if (prepared?.box_id !== boxId || typeof prepared.native_id !== 'string' || !prepared.native_id) {
-        throw new Error('Runner did not confirm the prepared native Box')
-      }
-      await this.bootstrapAuthority.prepared(boxId, key, prepared.native_id)
     }
-    const evidence = await this.sendProtectedCommand(boxId, '', key, start.body, start.headers)
+    const evidence = await this.sendProtectedCommand(boxId, '', key, start.body, start.headers, launchDeadlineMs)
     const receipt = checkedBootReceipt(evidence, boxId, key)
     if (receipt.outcome !== 'confirmed' || receipt.generation !== generation || !receipt.nativeId) {
       throw new Error('Runner did not attest the exact protected launch')
@@ -534,13 +581,17 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     key: ProtectedBootKey,
     body: unknown,
     headers?: Record<string, string>,
+    launchDeadlineMs?: number,
   ): Promise<unknown> {
     if (!this.bootstrapApi || key.runner_id !== this.runner.id)
       throw new Error('Protected bootstrap requires the assigned Runner HTTPS endpoint')
     try {
       const path = `/v1/boxes/${encodeURIComponent(boxId)}/network/outbound/bootstrap${suffix}`
-      return (await this.bootstrapApi.post(path, body, { headers: { 'Content-Type': 'application/json', ...headers } }))
-        .data
+      const config: ProtectedRequestConfig = {
+        headers: { 'Content-Type': 'application/json', ...headers },
+        launchDeadlineMs,
+      }
+      return (await this.bootstrapApi.post(path, body, config)).data
     } catch {
       // Axios errors retain the request body, including the proxy credential.
       throw new Error('Protected Runner bootstrap outcome is unconfirmed')

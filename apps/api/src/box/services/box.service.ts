@@ -13,6 +13,7 @@ import {
   Logger,
   NotFoundException,
   ConflictException,
+  ServiceUnavailableException,
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import {
@@ -332,6 +333,16 @@ export class BoxService {
     return this.persistOnAvailableRunner(box, { regions: [box.region], boxClass: box.class }, () =>
       this.boxRepository.insert(box),
     )
+  }
+
+  async verifyDefaultProxyPlacement(organization: Organization): Promise<void> {
+    const region = await this.getValidatedOrDefaultRegion(organization)
+    const eligible = await this.runnerService.findAvailableRunners({
+      regions: [region.id],
+      boxClass: this.getValidatedOrDefaultClass(),
+      requiresProtectedProxyBootstrap: true,
+    })
+    if (!eligible.length) throw new ServiceUnavailableException('No compatible HTTPS V0 Runner is ready')
   }
 
   async create(
@@ -1523,7 +1534,7 @@ export class BoxService {
     return region
   }
 
-  private getValidatedOrDefaultClass(boxClass: BoxClass): BoxClass {
+  private getValidatedOrDefaultClass(boxClass?: BoxClass): BoxClass {
     if (!boxClass) {
       return BoxClass.SMALL
     }
@@ -1584,7 +1595,7 @@ export class BoxService {
 
   @Cron(CronExpression.EVERY_30_SECONDS, { name: 'reconcile-managed-outbound', waitForCompletion: true })
   async reconcileManagedOutbound(): Promise<void> {
-    if (process.env.OUTBOUND_PROXY_REGISTRY_ENABLED !== 'true' || !this.outboundCoordinator) return
+    if (!this.outboundCoordinator) return
     const errors = await this.outboundCoordinator.poll(
       (box, manager) => this.outboundControl(box, manager),
       async (box) => {

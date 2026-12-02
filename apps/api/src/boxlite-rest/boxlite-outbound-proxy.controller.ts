@@ -12,6 +12,7 @@ import { AuditTarget } from '../audit/enums/audit-target.enum'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { proxyCreate, proxyName, proxyPatch } from '../box/outbound-proxy/proxy-registration.input'
 import { ProxyRegistryStore } from '../box/outbound-proxy/proxy-registry.store'
+import { BoxService } from '../box/services/box.service'
 import { AuthContext } from '../common/decorators/auth-context.decorator'
 import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
 import { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
@@ -23,7 +24,17 @@ import { OrganizationResourceActionGuard } from '../organization/guards/organiza
 @ApiExcludeController()
 @UseGuards(CombinedAuthGuard, OrganizationResourceActionGuard, AuthenticatedRateLimitGuard)
 export class BoxliteOutboundProxyController {
-  constructor(private readonly proxies: ProxyRegistryStore) {}
+  constructor(
+    private readonly proxies: ProxyRegistryStore,
+    private readonly boxes: BoxService,
+  ) {}
+
+  @Get('_/rollout-readiness')
+  @HttpCode(204)
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_PROXIES])
+  rolloutReadiness(@AuthContext() caller: OrganizationAuthContext) {
+    return this.boxes.verifyDefaultProxyPlacement(caller.organization)
+  }
 
   @Get()
   async list(@AuthContext() caller: OrganizationAuthContext) {

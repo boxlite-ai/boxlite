@@ -12,6 +12,7 @@ import { loadConfig } from 'mstage/config'
 import { resolveScope } from 'mstage/scope'
 import { run as mstage } from 'mstage/run'
 import { resolveDeployTarget } from './deploy.ts'
+import { deployWithProxyAdmission } from './proxy-admission.ts'
 import type { Intent } from './deploy.ts'
 import { deploymentComponents } from './components.ts'
 import { ambientEnvironment, assertAddressesAreNotSpent, fetchStageEnvironment, type StageEnvironment } from './env.ts'
@@ -145,5 +146,9 @@ export const run = async ({
   // into a CI log.
   log(`environment from ${stageEnvironment.source}${names.length > 0 ? `: ${names.join(', ')}` : ''}`)
 
-  return target.run({ intent, components, stageEnvironment: stageEnvironment.values, log })
+  return deployWithProxyAdmission(
+    target,
+    { intent, components, stageEnvironment: stageEnvironment.values, log },
+    environment.BOXLITE_ROLLOUT_TEST_API_KEY,
+  )
 }

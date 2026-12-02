@@ -17,6 +17,7 @@ import {
   OutboundCommitUnknown,
   OutboundPolicyStore,
   persistedOutbound,
+  primaryClockMs,
 } from '../stores/outbound-policy.store'
 
 type Authorization = {
@@ -58,14 +59,37 @@ export class ProtectedBootstrapService {
     this.store = new OutboundPolicyStore(source)
   }
 
-  async identity(runnerId: string, authorization: string | undefined): Promise<{ runner_id: string }> {
+  async identity(runnerId: string, authorization: string | undefined) {
     const connection = this.source.createQueryRunner('master')
     try {
       await this.requireUniqueRunner(connection.manager, runnerId, authorization)
-      return { runner_id: runnerId }
+      return { runner_id: runnerId, ordinary_create: true }
     } finally {
       await connection.release()
     }
+  }
+
+  async authorizeOrdinaryCreate(runnerId: string, authorization: string | undefined, boxId: string) {
+    return this.store.locked(boxId, undefined, async ({ box, manager }) => {
+      await this.requireUniqueRunner(manager, runnerId, authorization)
+      const { bootstrap, bootstrapGeneration, bootstrapRetirement, managed } = outboundRecord(box)
+      if (
+        box.runnerId !== runnerId ||
+        box.prevRunnerId ||
+        bootstrap ||
+        managed ||
+        bootstrapGeneration ||
+        bootstrapRetirement
+      ) {
+        throw new ForbiddenException('Ordinary create is unavailable for this assignment')
+      }
+      const [reference] = await manager.query(
+        'SELECT 1 FROM outbound_proxy_reference WHERE organization_id = $1 AND box_id = $2 LIMIT 1',
+        [box.organizationId, box.id],
+      )
+      if (reference) throw new ForbiddenException('Ordinary create is unavailable for this assignment')
+      return { runner_id: runnerId, box_id: box.id }
+    })
   }
 
   async authorize(runnerId: string, authorization: string | undefined, request: Authorization) {
@@ -78,13 +102,19 @@ export class ProtectedBootstrapService {
 
       switch (request.operation) {
         case 'prepare':
-          this.requireCurrentReservation(locked, intent)
+          if (this.proxyRegistry && !this.proxyRegistry.acceptsNewWork) {
+            throw new ForbiddenException('Managed outbound proxy is unavailable')
+          }
+          await this.requireCurrentReservation(locked, intent)
           if (!matchesFingerprint(intent.prepareFingerprint, request.fingerprint)) {
             throw new ForbiddenException('Protected preparation does not match its reservation')
           }
           break
         case 'start':
-          this.requireCurrentReservation(locked, intent)
+          if (this.proxyRegistry && !this.proxyRegistry.acceptsNewWork) {
+            throw new ForbiddenException('Managed outbound proxy is unavailable')
+          }
+          await this.requireCurrentReservation(locked, intent)
           if (intent.restart && !nativeId) nativeId = request.native_id
           if (
             !nativeId ||
@@ -112,6 +142,7 @@ export class ProtectedBootstrapService {
               intent.retainedProxyRevision,
             )
           }
+          await this.requireCurrentReservation(locked, intent)
           await locked.writeBootstrap({ ...intent, nativeId, phase: 'claimed', startClaimed: true })
           break
         case 'receipt':
@@ -146,8 +177,8 @@ export class ProtectedBootstrapService {
     key: ProtectedBootKey,
     startFingerprint: string,
     prepareFingerprint?: string,
-  ): Promise<void> {
-    await this.store.locked(boxId, undefined, async (locked) => {
+  ): Promise<number | undefined> {
+    return this.store.locked(boxId, undefined, async (locked) => {
       const intent = exactIntent(locked, key)
       if (!intent.generation || !intent.claim || intent.phase || intent.epoch) {
         throw new ForbiddenException('Protected launch is already armed')
@@ -159,8 +190,9 @@ export class ProtectedBootstrapService {
         startFingerprint,
         prepareFingerprint,
       }
-      this.requireCurrentReservation(locked, armed)
+      await this.requireCurrentReservation(locked, armed)
       await locked.writeBootstrap(armed)
+      return armed.launchDeadlineMs
     })
   }
 
@@ -178,7 +210,7 @@ export class ProtectedBootstrapService {
         return
       }
       const intent = { key, prepareFingerprint, startFingerprint, phase: 'reserved' as const, startClaimed: false }
-      this.requireCurrentReservation(locked, intent)
+      await this.requireCurrentReservation(locked, intent)
       if (
         record.bootstrap ||
         record.bootstrapGeneration === key.attempt_id ||
@@ -195,7 +227,7 @@ export class ProtectedBootstrapService {
   async prepared(boxId: string, key: ProtectedBootKey, nativeId: string): Promise<void> {
     await this.store.locked(boxId, undefined, async (locked) => {
       const intent = exactIntent(locked, key)
-      this.requireCurrentReservation(locked, intent)
+      await this.requireCurrentReservation(locked, intent)
       if (intent.nativeId && intent.nativeId !== nativeId) throw new ConflictException('Prepared native Box differs')
       await locked.writeBootstrap({ ...intent, nativeId })
     })
@@ -280,13 +312,14 @@ export class ProtectedBootstrapService {
     }
   }
 
-  private requireCurrentReservation(locked: LockedOutboundBox, intent: BootstrapIntent): void {
+  private async requireCurrentReservation(locked: LockedOutboundBox, intent: BootstrapIntent): Promise<void> {
     if (
       intent.phase !== 'reserved' ||
       locked.box.runnerId !== intent.key.runner_id ||
       locked.box.prevRunnerId ||
       locked.box.desiredState !== BoxDesiredState.STARTED ||
-      outboundRecord(locked.box).pending
+      outboundRecord(locked.box).pending ||
+      (intent.launchDeadlineMs !== undefined && (await primaryClockMs(locked.manager)) >= intent.launchDeadlineMs)
     ) {
       throw new ForbiddenException('Protected bootstrap reservation is unavailable')
     }

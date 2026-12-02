@@ -26,6 +26,8 @@ import {
   type LookupAuthorizations,
 } from './dns-authorization.ts'
 import { spawnWith } from './upgrade-runners.ts'
+import { verifyGcpProxyRollout } from './gcp-proxy-rollout.ts'
+import { zoneIn } from '../stack/providers/gcp/index.ts'
 import type { Identity } from 'mstage/identity'
 import type { MstageConfig } from 'mstage/config'
 import type { StoreBackend } from 'mstage/env'
@@ -350,6 +352,22 @@ export const gcpTarget = ({
     ...(intent === 'remove' ? TEARDOWN_GROUPS : rolloutGroups(declaration)),
     PULUMI_GROUP,
   ],
+
+  async verifyProxyRollout({ stageEnvironment = {}, log }) {
+    const { app, stage, project, region, zone } = scope
+    if (!app || !stage || !project || !region) throw new Error('GCP proxy rollout requires a stage, project and region')
+    const { env } = await identity.childEnvironment()
+    await verifyGcpProxyRollout({
+      app,
+      stage,
+      project,
+      region,
+      zone: zoneIn(region, zone),
+      environment: stageEnvironment,
+      run: spawnWith({ ...process.env, ...env }),
+      log,
+    })
+  },
 
   async run({ intent, components, stageEnvironment, log }: DeployRequest): Promise<number> {
     return pulumiDeploy({

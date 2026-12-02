@@ -61,6 +61,10 @@ export class ProxyRegistryStore implements OnModuleInit {
     private readonly enabled: boolean,
   ) {}
 
+  get acceptsNewWork(): boolean {
+    return this.enabled
+  }
+
   async onModuleInit(): Promise<void> {
     if (!this.enabled) return
     await this.transaction(async (tx) => {
@@ -548,7 +552,6 @@ export class ProxyRegistryStore implements OnModuleInit {
 
   /** Callers hold the primary Box lock first. Registration locks last through dispatch and finalization. */
   async lockVersions(tx: RegistryTransaction, org: string, ids: string[]): Promise<Map<string, number>> {
-    if (!this.enabled) throw unavailable()
     const ordered = [...new Set(ids)].sort()
     if (ordered.length === 0) return new Map()
     const rows: { id: string; current_revision: number }[] = await tx.query(
@@ -566,7 +569,6 @@ export class ProxyRegistryStore implements OnModuleInit {
     id: string,
     revision: number,
   ): Promise<ProtectedBootRoute> {
-    if (!this.enabled) throw unavailable()
     const [row] = await tx.query(
       'SELECT url, envelope FROM outbound_proxy_revision WHERE organization_id = $1 AND registration_id = $2 AND revision = $3',
       [org, id, revision],

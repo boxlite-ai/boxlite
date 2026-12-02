@@ -380,7 +380,7 @@ export const readStackEnvironment = ({
     // that holds the key with nothing in it.
     senderDomain: optional(environment, 'MAIL_DOMAIN'),
     userDomain: userDomainFrom(environment),
-    runnerFleet: fleetFrom({ environment, app, stage }),
+    runnerFleet: runnerFleetFrom({ environment, app, stage }),
     managedClickHouse: managedClickHouseFrom(environment),
     clickHouseRetentionHours:
       optional(environment, 'CLICKHOUSE_RETENTION_HOURS') === null ? null : clickHouseRetentionHours(environment),

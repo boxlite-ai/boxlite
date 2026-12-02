@@ -139,7 +139,7 @@ import { ManagedOutboundCoordinator } from './services/managed-outbound.coordina
         const enabled = process.env.OUTBOUND_PROXY_REGISTRY_ENABLED === 'true'
         return new ProxyRegistryStore(
           source,
-          new ProxyCredentialCipher(enabled ? process.env.OUTBOUND_PROXY_REGISTRY_KEYS : undefined),
+          new ProxyCredentialCipher(process.env.OUTBOUND_PROXY_REGISTRY_KEYS),
           enabled,
         )
       },

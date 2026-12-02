@@ -187,6 +187,31 @@ describe('BoxLite REST routing', () => {
     expect(waitForStarted).toHaveBeenCalledTimes(2)
   })
 
+  it.each([408, 422])('preserves the admitted Box ID when managed create returns %d', async (status) => {
+    const boxId = 'admitted-proxy-box'
+    const create = jest.fn().mockResolvedValue({ id: boxId, state: BoxState.CREATING })
+    const waitForStarted = jest.fn().mockRejectedValue(new HttpException('Fixture wait outcome', status))
+    await startApp(
+      [BoxliteBoxController],
+      [
+        { provide: BoxService, useValue: { create } },
+        { provide: BoxStateWaiterService, useValue: { waitForStarted } },
+        { provide: CommerceBoxLimitService, useValue: { resolveMaxCreatedBoxes: jest.fn() } },
+      ],
+      new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never),
+    )
+    const address = app.getHttpServer().address() as AddressInfo
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/v1/boxes`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ image: 'alpine', network: { outbound: { mode: 'enabled', proxy: 'fixture-proxy' } } }),
+    })
+    expect(response.status).toBe(status)
+    expect(await response.json()).toMatchObject({ code: 'outbound_create_admitted', boxId })
+    expect(waitForStarted).toHaveBeenCalledWith(boxId, expect.any(String), 30)
+    expect(create).toHaveBeenCalledTimes(1)
+  })
+
   afterEach(async () => {
     await app?.close()
   })

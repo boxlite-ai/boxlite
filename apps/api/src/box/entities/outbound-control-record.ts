@@ -13,6 +13,7 @@ export type BootstrapIntent = {
   generation?: string
   proxyName?: string | null
   claim?: string
+  launchDeadlineMs?: number
   epoch?: string
   restart?: boolean
   retainedProxyRevision?: true

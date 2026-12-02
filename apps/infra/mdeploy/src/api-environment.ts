@@ -386,6 +386,7 @@ export const apiEnvironmentFrom = ({
     home === 'gcp'
       ? values
       : Object.fromEntries(Object.entries(values).filter(([key]) => key !== 'FILESTORE_INSTANCES'))
+  if (values.OUTBOUND_PROXY_REGISTRY_ENABLED !== undefined) flag(values, 'OUTBOUND_PROXY_REGISTRY_ENABLED')
 
   return {
     filestoreProjects,

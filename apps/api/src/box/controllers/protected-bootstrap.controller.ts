@@ -19,6 +19,19 @@ export class ProtectedBootstrapController {
     return this.bootstrap.identity(context.runnerId, authorization)
   }
 
+  @Post('ordinary-create')
+  @HttpCode(200)
+  async ordinaryCreate(
+    @RunnerContextDecorator() context: RunnerContext,
+    @Headers('authorization') authorization: string | undefined,
+    @Body('box_id') boxId: unknown,
+  ) {
+    if (typeof boxId !== 'string' || !(isBoxId(boxId) || isUuid(boxId))) {
+      throw new BadRequestException('Invalid ordinary create Box')
+    }
+    return this.bootstrap.authorizeOrdinaryCreate(context.runnerId, authorization, boxId)
+  }
+
   @Post('authorize')
   @HttpCode(200)
   async authorize(

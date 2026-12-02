@@ -21,6 +21,9 @@ import {
   BoxliteOutboundProxyController,
   BoxlitePrefixedOutboundProxyController,
 } from '../../boxlite-rest/boxlite-outbound-proxy.controller'
+import { BoxClass } from '../enums/box-class.enum'
+import { BoxService } from '../services/box.service'
+import { GetRunnerParams, RunnerService } from '../services/runner.service'
 import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
 import { getPinoRequestOptions } from '../../common/utils/pino.util'
 import { useApiBodyParsers } from '../../mcp/mcp-body'
@@ -215,6 +218,17 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
   })
 
   it('enforces HTTP scopes and redacts credentials from responses, logs, audits and OTLP records', async () => {
+    const defaultRegionId = 'fixture-default-region'
+    const eligible = [
+      { id: 'wrong-region-runner', region: 'fixture-other-region', boxClass: BoxClass.SMALL },
+      { id: 'wrong-class-runner', region: defaultRegionId, boxClass: BoxClass.MEDIUM },
+    ]
+    const findAvailableRunners = jest.fn(async ({ regions, boxClass }: GetRunnerParams) =>
+      eligible.filter(
+        (runner) =>
+          (!regions?.length || regions.includes(runner.region)) && (!boxClass || runner.boxClass === boxClass),
+      ),
+    )
     const createLog = jest.fn().mockResolvedValue({ id: randomUUID() })
     const updateLog = jest.fn().mockResolvedValue(undefined)
     const responses: string[] = []
@@ -233,7 +247,17 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
       controllers: [BoxliteOutboundProxyController, BoxlitePrefixedOutboundProxyController],
       providers: [
         { provide: ProxyRegistryStore, useValue: store },
-        { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
+        { provide: RunnerService, useValue: { findAvailableRunners } },
+        {
+          provide: BoxService,
+          inject: [RunnerService],
+          useFactory: (runnerService: RunnerService) =>
+            Object.assign(Object.create(BoxService.prototype), {
+              runnerService,
+              regionService: { findOne: async (id: string) => ({ id }) },
+            }),
+        },
+        { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id, defaultRegionId }) } },
         {
           provide: OrganizationUserService,
           useValue: {
@@ -291,6 +315,20 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
         headers: { 'content-type': 'application/json', 'x-test-access': access },
         body,
       })
+      const readiness = '/proxies/_/rollout-readiness'
+      expect((await request(readiness)).status).toBe(403)
+      expect(findAvailableRunners).not.toHaveBeenCalled()
+      const writer = { headers: { 'x-test-access': 'writer' } }
+      expect((await request(readiness, writer)).status).toBe(503)
+      expect(findAvailableRunners).toHaveBeenLastCalledWith({
+        regions: [defaultRegionId],
+        boxClass: BoxClass.SMALL,
+        requiresProtectedProxyBootstrap: true,
+      })
+      eligible.push({ id: owner.runnerId, region: defaultRegionId, boxClass: BoxClass.SMALL })
+      const ready = await request(readiness, writer)
+      expect(ready.status).toBe(204)
+      expect(await ready.text()).toBe('')
       expect((await request('/proxies', write('member'))).status).toBe(403)
       const created = await request(`/${org}/proxies`, write('writer'))
       expect(created.status).toBe(201)

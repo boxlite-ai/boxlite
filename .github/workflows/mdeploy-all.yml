@@ -596,6 +596,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: ./.github/actions/mdeploy
+        env:
+          BOXLITE_ROLLOUT_TEST_API_KEY: ${{ (inputs.stage == 'dev' && secrets.BOXLITE_DEV_API_KEY) || (inputs.stage == 'stage' && secrets.BOXLITE_STAGE_API_KEY) || (inputs.stage == 'prod' && secrets.BOXLITE_PROD_API_KEY) || '' }}
         with:
           stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
           aws-account-id: ${{ vars.AWS_ACCOUNT_ID }}

@@ -59,6 +59,8 @@ func (c *Client) ControlProtectedEpoch(ctx context.Context, boxID string, operat
 
 type ProtectedBootAdmission struct {
 	RunnerID           string               `json:"runner_id"`
+	BoxID              string               `json:"box_id,omitempty"`
+	OrdinaryCreate     bool                 `json:"ordinary_create,omitempty"`
 	NativeID           string               `json:"native_id"`
 	StartClaimed       bool                 `json:"start_claimed"`
 	Epoch              string               `json:"epoch"`

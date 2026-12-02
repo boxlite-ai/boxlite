@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { Agent, createServer, Server } from 'node:https'
+import type { ServerResponse } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -28,6 +29,10 @@ describe('Protected Runner TLS and placement', () => {
   let trustedKey: Buffer
   let healthCalls: number
   let volumeRestarts: boolean
+  let managedDiagnostic: unknown
+  let prepareResets: number
+  let holdPreparation: ((response: ServerResponse) => void) | undefined
+  const prepareProofs: Array<{ body: string; authorization: string | string[] | undefined }> = []
   const received: { path: string; body: any }[] = []
   const boxId = '597da250-c3f6-4276-a0c2-25657a8fdeda'
   const bootPath = `/v1/boxes/${boxId}/network/outbound/bootstrap`
@@ -60,7 +65,7 @@ describe('Protected Runner TLS and placement', () => {
     return { cert: readFileSync(crt), key: readFileSync(key) }
   }
   const bootstrapStub = () => ({
-    armManagedAttempt: jest.fn(async () => undefined),
+    armManagedAttempt: jest.fn(async (): Promise<number | undefined> => undefined),
     reserve: jest.fn(),
     prepared: jest.fn(),
     settle: jest.fn(),
@@ -110,8 +115,6 @@ describe('Protected Runner TLS and placement', () => {
               'seal-gate',
               'managed-route',
               'nonblocking-epoch-control',
-              'unbound-start',
-              'remove-retired',
               ...(volumeRestarts ? ['restart-volumes'] : []),
             ],
           }),
@@ -132,6 +135,18 @@ describe('Protected Runner TLS and placement', () => {
         request.on('end', () => {
           const body = JSON.parse(incoming)
           received.push({ path: request.url!, body })
+          if (request.url === `${bootPath}/prepare`) {
+            prepareProofs.push({ body: incoming, authorization: request.headers['x-boxlite-bootstrap-key'] })
+            if (holdPreparation) {
+              holdPreparation(response)
+              return
+            }
+            if (prepareResets > 0) {
+              prepareResets--
+              response.destroy()
+              return
+            }
+          }
           if (request.url?.endsWith('/managed-route')) {
             const route = {
               binding: null,
@@ -146,6 +161,7 @@ describe('Protected Runner TLS and placement', () => {
                   epoch: 'fixture-epoch',
                   durable: route,
                   installed: route,
+                  proxy_diagnostic: managedDiagnostic,
                   pending_attempt: null,
                   unbind_settlement: 'unbind-attempt',
                   rollback: null,
@@ -193,6 +209,10 @@ describe('Protected Runner TLS and placement', () => {
   beforeEach(() => {
     healthCalls = 0
     volumeRestarts = false
+    managedDiagnostic = undefined
+    prepareResets = 0
+    holdPreparation = undefined
+    prepareProofs.length = 0
     received.length = 0
     deploymentCA = trusted
     server.setSecureContext({ key: trustedKey, cert: trusted })
@@ -351,6 +371,60 @@ describe('Protected Runner TLS and placement', () => {
     expect(factory.create).not.toHaveBeenCalledWith(higher[0])
   })
 
+  it.each([
+    ['runner_proxy_tls_unsupported', ['0', '2']],
+    ['runner_proxy_unsupported', ['2']],
+  ])('refuses an incompatible placement with %s without probing', async (code, versions) => {
+    const runners = versions.map((apiVersion) => record({ apiVersion, apiUrl: 'http://localhost:8080' }))
+    const create = jest.fn(adapter)
+    const service = new RunnerService(
+      { find: jest.fn().mockResolvedValue(runners) } as any,
+      { create } as any,
+      {} as any,
+      {} as any,
+      { getOrThrow: () => 1 } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    )
+
+    await expect(service.getRandomAvailableRunner({ requiresProtectedProxyBootstrap: true })).rejects.toMatchObject({
+      status: 503,
+      response: { code: 'outbound_create_rejected' },
+      diagnostic: code,
+    })
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it('keeps the generic capacity error if any candidate is inconclusive', async () => {
+    const service = Object.create(RunnerService.prototype) as RunnerService
+    Object.assign(service, {
+      runnerRepository: { find: async () => [record({ apiVersion: '2' }), record({ id: 'wrong-runner-id' })] },
+      runnerAdapterFactory: { create: adapter },
+      configService: { getOrThrow: () => 1 },
+    })
+    await expect(service.getRandomAvailableRunner({ requiresProtectedProxyBootstrap: true })).rejects.toMatchObject({
+      status: 400,
+      response: 'No available runners',
+    })
+  })
+
+  it.each([
+    [undefined, undefined],
+    [{ code: 'proxy_timeout' }, undefined],
+    ['future_error', undefined],
+    ['proxy_timeout', 'proxy_timeout'],
+  ])('decodes optional Runner diagnostic %p independently of installed evidence', async (wire, expected) => {
+    managedDiagnostic = wire
+    const chosen = await adapter(record())
+    const receipt = await chosen.managedOutbound(boxId, 'fixture-epoch', { operation: 'inspect' })
+    expect(receipt.installed).toEqual(receipt.durable)
+    expect(receipt.installed?.snapshot.revision).toBe('live-revision')
+    if (expected) expect(receipt.proxy_diagnostic).toBe(expected)
+    else expect(receipt).not.toHaveProperty('proxy_diagnostic')
+  })
+
   it('only loads the credential after the selected Runner proves bootstrap capability', async () => {
     const box = { id: boxId, runnerId, mem: 1, outboundEnabled: true } as Box
     const key: ProtectedBootKey = {
@@ -420,6 +494,107 @@ describe('Protected Runner TLS and placement', () => {
     ).rejects.toThrow('exact protected bootstrap evidence')
   })
 
+  it.each([1, 5])('limits exact preparation replay after %d resets', async (resets) => {
+    prepareResets = resets
+    const bootstrap = bootstrapStub()
+    const chosen = await adapter(record(), bootstrap)
+    const box = { id: boxId, runnerId, mem: 1 } as Box
+    const key: ProtectedBootKey = {
+      runner_id: runnerId,
+      attempt_id: 'fixture-prepare-attempt',
+      registration_id: 'fixture-registration',
+      registration_revision: '1',
+      policy: { revision: 'fixture-policy', policy: { mode: 'enabled', allow_net: [] } },
+    }
+    const launch = chosen.startProtectedBox(boxId, key, 'fixture-generation', false, undefined, {
+      box,
+      image: 'alpine',
+      metadata: {},
+      nested: false,
+    })
+    if (resets === 1) {
+      await expect(launch).resolves.toMatchObject({ key, nativeId: 'prepared-box', outcome: 'confirmed' })
+      expect(received.map(({ path }) => path)).toEqual([`${bootPath}/prepare`, `${bootPath}/prepare`, bootPath])
+      expect(bootstrap.prepared).toHaveBeenCalledTimes(1)
+      expect(prepareProofs).toHaveLength(2)
+    } else {
+      await expect(launch).rejects.toThrow('Protected Runner bootstrap outcome is unconfirmed')
+      expect(received.every(({ path }) => path === `${bootPath}/prepare`)).toBe(true)
+      expect(bootstrap.prepared).not.toHaveBeenCalled()
+      expect(prepareProofs).toHaveLength(4)
+    }
+    expect(bootstrap.armManagedAttempt).toHaveBeenCalledTimes(1)
+    expect(prepareProofs.every((proof) => proof.body === prepareProofs[0].body)).toBe(true)
+    expect(prepareProofs.every((proof) => proof.authorization === prepareProofs[0].authorization)).toBe(true)
+  })
+
+  it('sends no preparation after the exact attempt has expired', async () => {
+    const bootstrap = bootstrapStub()
+    bootstrap.armManagedAttempt.mockResolvedValue(Date.now() - 1)
+    const chosen = await adapter(record(), bootstrap)
+    const box = { id: boxId, runnerId, mem: 1 } as Box
+    const key: ProtectedBootKey = {
+      runner_id: runnerId,
+      attempt_id: 'expired-prepare-attempt',
+      registration_id: 'fixture-registration',
+      registration_revision: '1',
+      policy: { revision: 'fixture-policy', policy: { mode: 'enabled', allow_net: [] } },
+    }
+    await expect(
+      chosen.startProtectedBox(boxId, key, 'fixture-generation', false, undefined, {
+        box,
+        image: 'alpine',
+        metadata: {},
+        nested: false,
+      }),
+    ).rejects.toThrow('Protected Runner bootstrap outcome is unconfirmed')
+    expect(received).toHaveLength(0)
+    expect(bootstrap.prepared).not.toHaveBeenCalled()
+    expect(bootstrap.beginRetirement).toHaveBeenCalledWith(boxId, key, undefined, true)
+  })
+
+  it.each([200, 422])('settles one held preparation with HTTP %d', async (status) => {
+    const bootstrap = bootstrapStub()
+    bootstrap.armManagedAttempt.mockResolvedValue(Date.now() + 30_000)
+    const chosen = await adapter(record(), bootstrap)
+    const box = { id: boxId, runnerId, mem: 1 } as Box
+    const key: ProtectedBootKey = {
+      runner_id: runnerId,
+      attempt_id: 'fixture-held-prepare',
+      registration_id: 'fixture-registration',
+      registration_revision: '1',
+      policy: { revision: 'fixture-policy', policy: { mode: 'enabled', allow_net: [] } },
+    }
+    const held = new Promise<ServerResponse>((resolve) => {
+      holdPreparation = resolve
+    })
+    const launch = chosen.startProtectedBox(boxId, key, 'fixture-generation', false, undefined, {
+      box,
+      image: 'alpine',
+      metadata: {},
+      nested: false,
+    })
+    const response = await Promise.race([
+      held,
+      launch.then(() => {
+        throw new Error('prepare was never held')
+      }),
+    ])
+    expect(bootstrap.prepared).not.toHaveBeenCalled()
+    response.writeHead(status).end(JSON.stringify({ box_id: boxId, native_id: 'prepared-box' }))
+
+    if (status === 200) {
+      await expect(launch).resolves.toMatchObject({ key, nativeId: 'prepared-box', outcome: 'confirmed' })
+      expect(bootstrap.prepared).toHaveBeenCalledWith(boxId, key, 'prepared-box')
+      expect(received.map(({ path }) => path)).toEqual([`${bootPath}/prepare`, bootPath])
+    } else {
+      await expect(launch).rejects.toThrow('Protected Runner bootstrap outcome is unconfirmed')
+      expect(bootstrap.beginRetirement).toHaveBeenCalledWith(boxId, key, undefined, true)
+      expect(received.map(({ path }) => path)).toEqual([`${bootPath}/prepare`])
+    }
+    expect(prepareProofs).toHaveLength(1)
+  })
+
   it('arms the managed attempt and sends only its proxy reference over V0 HTTPS', async () => {
     const bootstrap = bootstrapStub()
     const chosen = await adapter(record(), bootstrap)
@@ -433,6 +608,7 @@ describe('Protected Runner TLS and placement', () => {
     }
     bootstrap.armManagedAttempt.mockImplementationOnce(async () => {
       expect(received).toHaveLength(0)
+      return undefined
     })
     const generation = 'fixture-generation'
     await expect(

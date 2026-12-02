@@ -8,6 +8,7 @@ import { randomInt } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, Not, Raw } from 'typeorm'
 import { Box } from '../entities/box.entity'
+import { Runner } from '../entities/runner.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
 import { Checkpoint } from '../entities/checkpoint.entity'
@@ -18,6 +19,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { BoxConflictError } from '../errors/box-conflict.error'
+import { ProxyPlacementError } from '../errors/proxy-placement.error'
 import { InjectDataSource } from '@nestjs/typeorm'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { BaseRepository } from '../../common/repositories/base.repository'
@@ -140,7 +142,8 @@ export class BoxRepository extends BaseRepository<Box> {
     await this.manager.transaction(async (manager) => {
       await manager.query("SET LOCAL lock_timeout = '5s'")
       const [current] = await manager.query(
-        `SELECT "outboundControl" -> 'managed' AS managed FROM box
+        `SELECT "outboundControl" -> 'managed' AS managed,
+          "outboundControl" #>> '{bootstrap,key,runner_id}' AS bootstrap_runner_id FROM box
         WHERE id = $1 AND "organizationId" = $2 AND "runnerId" = $3 AND "prevRunnerId" = $4 AND state = $5
         FOR UPDATE`,
         [id, organizationId, runnerId, prevRunnerId, BoxState.STARTED],
@@ -152,7 +155,7 @@ export class BoxRepository extends BaseRepository<Box> {
         WHERE organization_id = $1 AND box_id = $2 AND runner_id = $3 LIMIT 1`,
         [organizationId, id, prevRunnerId],
       )
-      if (reference || current.managed) {
+      if (reference || current.managed || current.bootstrap_runner_id === prevRunnerId) {
         await manager.query(
           `UPDATE box SET "outboundControlDueAt" = LEAST("outboundControlDueAt", now()) WHERE id = $1`,
           [id],
@@ -552,6 +555,9 @@ export class BoxRepository extends BaseRepository<Box> {
         throw new BoxConflictError()
       }
 
+      if (box.state === BoxState.STOPPED && updateData.desiredState === BoxDesiredState.STARTED && box.runnerId) {
+        await this.assertManagedStartSupported(entityManager, box.id)
+      }
       const previousBox = { ...box }
 
       Object.assign(box, updateData)
@@ -578,8 +584,27 @@ export class BoxRepository extends BaseRepository<Box> {
     return updatedBox
   }
 
+  private async assertManagedStartSupported(manager: EntityManager, id: string): Promise<void> {
+    // The caller holds the Box write lock. Read the protected binding and
+    // current assignment together, including metadata hidden from normal reads.
+    const accepting = process.env.OUTBOUND_PROXY_REGISTRY_ENABLED === 'true'
+    const bound = manager
+      .createQueryBuilder(Box, 'box')
+      .innerJoin(Runner, 'runner', 'runner.id = box.runnerId')
+      .where('box.id = :id', { id })
+      .andWhere(
+        `(box."outboundControl" #>> '{managed,binding,registration_id}' IS NOT NULL
+          OR box."outboundControl" #>> '{bootstrap,key,registration_id}' IS NOT NULL)`,
+      )
+    if (accepting) bound.andWhere('runner.apiVersion = :version', { version: '2' })
+    if (!(await bound.getExists())) return
+    if (accepting) throw new ProxyPlacementError('runner_proxy_unsupported', 'start')
+    throw new ConflictException({ message: 'Managed outbound proxy is unavailable', code: 'outbound_update_blocked' })
+  }
+
   /**
    * Conditionally transitions a stable stopped Box into a start intent.
+   * Rejects an unsupported managed start while holding the Box lock.
    * @throws DB errors other than lock-timeout (not wrapped) — caller decides
    *   whether to swallow.
    */
@@ -593,6 +618,21 @@ export class BoxRepository extends BaseRepository<Box> {
         // literal), hence the interpolation.
         await entityManager.query(`SET LOCAL lock_timeout = '${PROXY_START_LOCK_TIMEOUT_MS}ms'`)
 
+        const box = await entityManager.findOne(Box, {
+          select: { id: true, runnerId: true },
+          where: {
+            id: boxId,
+            organizationId,
+            pending: false,
+            state: BoxState.STOPPED,
+            desiredState: BoxDesiredState.STOPPED,
+          },
+          lock: { mode: 'pessimistic_write' },
+          loadEagerRelations: false,
+        })
+        if (!box) return null
+        if (box.runnerId) await this.assertManagedStartSupported(entityManager, box.id)
+
         const result = await entityManager
           .createQueryBuilder()
           .update(Box)
@@ -601,11 +641,7 @@ export class BoxRepository extends BaseRepository<Box> {
             desiredState: BoxDesiredState.STARTED,
             updatedAt: new Date(),
           })
-          .where('id = :id', { id: boxId })
-          .andWhere('"organizationId" = :org', { org: organizationId })
-          .andWhere('pending = false')
-          .andWhere('state = :s', { s: BoxState.STOPPED })
-          .andWhere('"desiredState" = :d', { d: BoxDesiredState.STOPPED })
+          .where('id = :id', { id: box.id })
           .returning('*')
           .execute()
 

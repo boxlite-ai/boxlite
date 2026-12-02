@@ -42,6 +42,31 @@ See [configuration](../docs/configuration.md) for writing and verifying each inp
 The environment describes the desired deployment; setting a tag does not build an artifact.
 Use [mbuild](../mbuild/README.md) and the [runner runbook](../docs/runners.md) to prepare it first.
 
+## First managed proxy release
+
+When the stage sets `OUTBOUND_PROXY_REGISTRY_ENABLED=true`, the first compatible
+release applies the selected API and Runner artifacts with admission closed.
+mdeploy waits for the current Runner rollout and previous API retirement. It
+then uses the existing stage E2E key to verify a compatible HTTPS V0 Runner
+for the smoke create's default placement before opening the same flag.
+
+The workflow uses the existing stage E2E key for a managed create and removes
+its test Box and registration through the API. If the invocation that opens
+admission fails its managed create check, it reapplies the same artifacts with
+admission closed.
+
+CI runs the managed create check when admission is already open, including
+when retrying a release interrupted after it opened the flag. These invocations
+keep the configured flag and report a failed check as a failed release.
+On GCP, the existing deployment service account reads Runner compliance
+reports through the OS Policy Assignment Report Viewer role provisioned by
+bootstrap.
+
+Keep the existing proxy keyring reference when closing admission for rollback.
+The current API continues exact retirement and pin reconciliation while closed.
+Follow the [deployed rollback checks](../../e2e/README.md#https-v0-rollout-and-rollback)
+before replacing either binary.
+
 ## Hosted GitHub CI Listener
 
 Personal and Organization Apps use separate credentials and webhook URLs. Add

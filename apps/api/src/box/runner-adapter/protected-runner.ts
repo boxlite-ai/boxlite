@@ -40,6 +40,9 @@ export type ProtectedBootPlacement = {
   nested: boolean
 }
 
+export type ProtectedBootCapability = 'supported' | 'unsupported' | 'unverified'
+export const PROTECTED_PREPARATION_TIMEOUT_MS = 120_000
+
 export interface ProtectedBootControl {
   supportsProtectedBootstrap(recovery?: boolean, volumeRestart?: boolean): Promise<boolean>
   startProtectedBox(
@@ -80,6 +83,10 @@ export function validBootstrapIntent(value: unknown): boolean {
     (input.generation !== undefined && !validOutboundRevision(input.generation)) ||
     !validOutboundSnapshot(key.policy) ||
     (input.claim !== undefined && !validOutboundRevision(input.claim)) ||
+    (input.launchDeadlineMs !== undefined &&
+      (typeof input.launchDeadlineMs !== 'number' ||
+        !Number.isSafeInteger(input.launchDeadlineMs) ||
+        input.launchDeadlineMs <= 0)) ||
     (input.epoch !== undefined && !validOutboundRevision(input.epoch)) ||
     (input.restart !== undefined && typeof input.restart !== 'boolean') ||
     (input.retainedProxyRevision !== undefined &&

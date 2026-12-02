@@ -15,6 +15,7 @@ import (
 	"time"
 
 	runnerbox "github.com/boxlite-ai/runner/pkg/boxlite"
+	"github.com/containerd/errdefs"
 )
 
 var errProtectedAuthorization = errors.New("protected bootstrap authorization unavailable")
@@ -87,6 +88,23 @@ func (c ProtectedBootConfig) authorize(ctx context.Context, request protectedGra
 		return runnerbox.ProtectedBootAdmission{}, errProtectedAuthorization
 	}
 	return grant, nil
+}
+
+func (c ProtectedBootConfig) authorizeOrdinaryCreate(ctx context.Context, boxID string) error {
+	body, err := json.Marshal(map[string]string{"box_id": boxID})
+	if err != nil {
+		return err
+	}
+	grant, err := c.call(ctx, http.MethodPost, "ordinary-create", bytes.NewReader(body))
+	if err != nil || grant.BoxID != boxID {
+		return errdefs.ErrFailedPrecondition.WithMessage("ordinary create assignment is unconfirmed")
+	}
+	return nil
+}
+
+func (c ProtectedBootConfig) ordinaryCreateAvailable(ctx context.Context) bool {
+	grant, err := c.call(ctx, http.MethodGet, "identity", nil)
+	return err == nil && grant.OrdinaryCreate
 }
 
 func requestFingerprint(body []byte, encodedKey string) (string, error) {

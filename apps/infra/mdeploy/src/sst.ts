@@ -76,6 +76,12 @@ export const awsTarget = ({
   // a passphrase, so there is no engine group here to add.
   environmentGroups: (intent, declaration) => (intent === 'remove' ? TEARDOWN_GROUPS : rolloutGroups(declaration)),
 
+  async verifyProxyRollout({ log }) {
+    // The API's ECS service waits for steady state, and the Runner upgrade commands
+    // are part of the same successful apply.
+    log('==> the ECS rollout and ordered Runner upgrades completed')
+  },
+
   async run({ intent = 'deploy', components, stageEnvironment = {}, log }: DeployRequest): Promise<number> {
     deploymentComponents({ value: components, home: 'aws', intent })
     await identity.assertUsableFor(windowFor(intent))

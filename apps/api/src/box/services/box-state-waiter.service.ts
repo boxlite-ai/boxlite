@@ -5,11 +5,12 @@
  */
 
 import { InjectRedis } from '@nestjs-modules/ioredis'
-import { BadRequestException, Injectable, Logger, OnModuleDestroy, RequestTimeoutException } from '@nestjs/common'
+import { BadRequestException, Injectable, Logger, OnModuleDestroy, RequestTimeoutException, UnprocessableEntityException } from '@nestjs/common'
 import Redis from 'ioredis'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { BoxDto } from '../dto/box.dto'
 import { BoxPreparingImageTimeoutError } from '../errors/box-preparing-image-timeout.error'
+import { UNCONFIRMED_PROTECTED_PLACEHOLDER } from '../errors/protected-placeholder.error'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { BoxService } from './box.service'
@@ -167,6 +168,9 @@ export class BoxStateWaiterService implements OnModuleDestroy {
 
   private assertNotFailed(boxId: string, state: BoxState, errorReason?: string | null) {
     if (state === BoxState.ERROR) {
+      if (errorReason === UNCONFIRMED_PROTECTED_PLACEHOLDER) {
+        throw new UnprocessableEntityException({ message: errorReason, boxId })
+      }
       throw new BadRequestException({
         message: `Box state transition failed: ${errorReason || 'Unknown error'}`,
         code: 'BOX_STATE_TRANSITION_FAILED',

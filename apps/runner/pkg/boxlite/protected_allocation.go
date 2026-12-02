@@ -49,7 +49,7 @@ func (c *Client) AllocateProtectedPlaceholder(ctx context.Context, request dto.C
 	request.SkipStart = &stop
 	request.OutboundEnabled = &outbound
 	request.OutboundAllowNet = nil
-	id, _, err := c.createBox(ctx, request, &preparation)
+	id, _, err := c.createBox(ctx, request, &preparation, nil)
 	return id, err
 }
 

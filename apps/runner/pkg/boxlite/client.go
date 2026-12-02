@@ -477,10 +477,15 @@ func (c *Client) NestedVirtualizationEnabled() bool {
 // Create creates a new box (VM) from the given image and configuration.
 // Returns the box ID and runtime version.
 func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, string, error) {
-	return c.createBox(ctx, boxDto, nil)
+	return c.CreateWithAuthority(ctx, boxDto, nil)
 }
 
-func (c *Client) createBox(ctx context.Context, boxDto dto.CreateBoxDTO, preparation *ProtectedPreparation) (string, string, error) {
+// CreateWithAuthority verifies assignment under the Box lease before native work.
+func (c *Client) CreateWithAuthority(ctx context.Context, boxDto dto.CreateBoxDTO, authorize func(context.Context, string) error) (string, string, error) {
+	return c.createBox(ctx, boxDto, nil, authorize)
+}
+
+func (c *Client) createBox(ctx context.Context, boxDto dto.CreateBoxDTO, preparation *ProtectedPreparation, authorize func(context.Context, string) error) (string, string, error) {
 	reservedName := strings.HasPrefix(boxDto.Id, checkpoint.ProtectedAllocationPrefix)
 	if reservedName && preparation != nil {
 		return "", "", errdefs.ErrInvalidArgument.WithMessage("reserved protected allocation name")
@@ -521,6 +526,11 @@ func (c *Client) createBox(ctx context.Context, boxDto dto.CreateBoxDTO, prepara
 	defer operation.Close()
 	if err := operation.CheckIdle(); err != nil {
 		return "", "", err
+	}
+	if authorize != nil {
+		if err := authorize(ctx, boxDto.Id); err != nil {
+			return "", "", err
+		}
 	}
 	nativeName := boxDto.Id
 	var allocation *checkpoint.ProtectedAllocation

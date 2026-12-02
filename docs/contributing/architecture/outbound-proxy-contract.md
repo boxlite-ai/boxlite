@@ -277,11 +277,24 @@ destructive recovery likewise refuses before destruction unless the exact assign
 epoch are clear of binding and recovery state. Clear unbound Boxes use the existing controls.
 
 The outbound status resource separates desired, committed, pending, and installed identities.
-It reports redacted diagnostics such as `proxy_unreachable`, `proxy_auth_failed`,
-`proxy_handshake_failed`, and `proxy_timeout`.
+For the current confirmed installation, `proxy.diagnostic.code` can report the last
+terminal business TCP proxy failure as `proxy_unreachable`, `proxy_auth_failed`,
+`proxy_handshake_failed`, or `proxy_timeout`.
 
-Ineligible placements report `runner_proxy_unsupported` or `runner_proxy_tls_unsupported`.
-Guest applications receive native network failures.
+DNS-only failures and locally refused destinations leave the sample intact.
+A replacement starts with an empty sample.
+If state is changing or the Box row cannot be read without waiting, ordinary status
+remains available and omits the diagnostic.
+
+When every placement candidate is known incompatible, a bound create returns HTTP 503
+with `code: outbound_create_rejected` and no Box ID. Its `diagnostic.code` is
+`runner_proxy_tls_unsupported` if an HTTP V0 candidate exists and
+`runner_proxy_unsupported` otherwise. Inconclusive capability checks retain the
+generic capacity response.
+
+A stopped bound Box on V2 returns the unsupported diagnostic before writing
+start intent. Proxy-triggered auto-resume uses the same guard before writing
+the intent. Guest applications receive native network failures.
 
 ## Protected Runner bootstrap
 
@@ -309,6 +322,20 @@ Cloud reserves the exact attempt before sending its preparation and launch reque
 The Runner checks TLS and Bearer authentication, then authorizes each request with
 Cloud under the Box's local admission lease. Cloud checks the assigned Runner,
 attempt and request fingerprint against the primary Box record.
+
+The initial create has a 120-second launch budget. Cloud repeats the same
+preparation at most four times after a connection reset before the response.
+The public 30-second wait can return the admitted Box ID while the attempt is
+still active.
+
+Cloud records launch confirmation using a deadline comparison on the primary
+in the conditional write for that attempt. A write admitted before the cutoff
+can commit later. Cloud waits for the exact committed row before releasing the
+gate.
+
+A receipt from an attempt that missed the cutoff only identifies what to
+retire. Cloud keeps the proxy reference until the Runner proves closure, native
+absence, and removal of that attempt's volume records.
 
 Preparation persists the allocation owner before creating the native Box with
 startup and networking disabled. Runtime rejects ordinary or implicit startup
