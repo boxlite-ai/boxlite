@@ -285,23 +285,42 @@ function startOperation(
   let finished = false
 
   return {
-    ctx: trace.setSpan(parent, span),
-    setAttributes: (attributes) => span.setAttributes(attributes),
+    ctx: span ? trace.setSpan(parent, span) : parent,
+    setAttributes: (attributes) => {
+      if (span) span.setAttributes(attributes)
+      else Object.assign(eventAttributes, attributes)
+    },
     finish: (status = 'success', error, attributes = {}) => {
       if (finished) return
       finished = true
-      span.setAttributes(attributes)
-      if (status === 'success') {
-        span.setStatus({ code: SpanStatusCode.OK })
+      const duration = performance.now() - startedAt
+      if (span) {
+        span.setAttributes(attributes)
+        if (status === 'success') {
+          span.setStatus({ code: SpanStatusCode.OK })
+        } else {
+          span.setStatus({
+            code: SpanStatusCode.ERROR,
+            message: error instanceof Error ? error.message : error === undefined ? status : String(error),
+          })
+          if (error !== undefined) span.recordException(error instanceof Error ? error : new Error(String(error)))
+        }
+        span.end()
       } else {
-        span.setStatus({
-          code: SpanStatusCode.ERROR,
-          message: error instanceof Error ? error.message : error === undefined ? status : String(error),
+        trace.getSpan(parent)?.addEvent(name, {
+          ...eventAttributes,
+          ...attributes,
+          status,
+          duration_ms: duration,
+          ...(error !== undefined
+            ? {
+                'exception.type': error instanceof Error ? error.constructor.name : typeof error,
+                'exception.message': error instanceof Error ? error.message : String(error),
+              }
+            : {}),
         })
-        if (error !== undefined) span.recordException(error instanceof Error ? error : new Error(String(error)))
       }
-      span.end()
-      histogram?.record(performance.now() - startedAt, { ...metricAttributes, status })
+      histogram?.record(duration, { ...metricAttributes, status })
     },
   }
 }

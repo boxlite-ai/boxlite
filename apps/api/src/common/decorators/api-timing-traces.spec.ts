@@ -34,7 +34,7 @@ import { BoxAutoResumeService } from '../../box/services/box-auto-resume.service
 import { BoxDesiredState } from '../../box/enums/box-desired-state.enum'
 import { createProxyMiddleware } from 'http-proxy-middleware'
 import { AuditService } from '../../audit/services/audit.service'
-import { withResponseInstrumentation } from './otel.decorator'
+import { startTimedEvent, withResponseInstrumentation } from './otel.decorator'
 
 jest.mock('http-proxy-middleware', () => ({
   createProxyMiddleware: jest.fn(),
@@ -168,7 +168,8 @@ describe('API timing trace relationships', () => {
       {},
       { resolveMaxCreatedBoxes: async () => undefined },
       {},
-      {}, { get: async () => '203.0.113.10' },
+      {},
+      { get: async () => '203.0.113.10' },
     )
 
     await expect(
@@ -378,10 +379,9 @@ describe('API timing trace relationships', () => {
       boxService: { assertOrganizationIsNotSuspended: jest.fn() },
     })
 
-    await autoResume.ensureReady(
-      { id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED },
-      { id: 'org-1' } as any,
-    )
+    await autoResume.ensureReady({ id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED }, {
+      id: 'org-1',
+    } as any)
 
     expect(await histogramPoints('box_proxy_start_duration')).toHaveLength(0)
     expect(finishedSpans().some((span) => span.name === 'box.proxy_start')).toBe(false)
@@ -443,6 +443,27 @@ describe('API timing trace relationships', () => {
     expect(response.listenerCount('finish')).toBe(0)
     expect(response.listenerCount('close')).toBe(0)
     expect(response.listenerCount('error')).toBe(0)
+  })
+
+  it('records a timed event on its parent without dereferencing a child span', async () => {
+    const parent = trace.getTracer('test').startSpan('parent')
+    await context.with(trace.setSpan(context.active(), parent), async () => {
+      const operation = startTimedEvent('cache.access', { 'cache.name': 'api_key' })
+      operation.setAttributes({ 'cache.result': 'hit' })
+      operation.finish('success', undefined, { duration_ms: 1 })
+    })
+    parent.end()
+
+    expect(finishedSpans().some((span) => span.name === 'cache.access')).toBe(false)
+    const event = finishedSpans()
+      .find((span) => span.spanContext().spanId === parent.spanContext().spanId)
+      ?.events.find((event) => event.name === 'cache.access')
+    expect(event?.attributes).toMatchObject({
+      'cache.name': 'api_key',
+      'cache.result': 'hit',
+      status: 'success',
+      duration_ms: expect.any(Number),
+    })
   })
 
   it('uses a monotonic clock for response durations', async () => {
