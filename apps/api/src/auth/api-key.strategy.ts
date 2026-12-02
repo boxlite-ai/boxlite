@@ -19,6 +19,7 @@ import { RunnerService } from '../box/services/runner.service'
 import { apiKeyValidationCacheKey, generateApiKeyHash } from '../common/utils/api-key'
 import { RegionService } from '../region/services/region.service'
 import { JWT_REGEX } from './constants/jwt-regex.constant'
+import { WithInstrumentation } from '../common/decorators/otel.decorator'
 
 type UserCache = {
   userId: string
@@ -46,6 +47,7 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     this.logger.log('ApiKeyStrategy initialized')
   }
 
+  @WithInstrumentation('auth.api_key_validate')
   async validate(token: string): Promise<AuthContextType | null> {
     this.logger.debug('Validate method called')
     this.logger.debug(`Validating API key: ${token.substring(0, 8)}...`)
