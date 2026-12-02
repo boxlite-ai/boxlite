@@ -130,7 +130,16 @@ jobs:
       # See: https://github.com/actions/upload-artifact/issues/38
       - name: Create artifact tarball
         if: steps.cache.outputs.hit != 'true'
-        run: tar -cvf sdks/node/artifacts-${{ matrix.target }}.tar -C sdks/node native/boxlite.js npm/
+        env:
+          TARGET: ${{ matrix.target }}
+        run: tar -cvf "sdks/node/artifacts-$TARGET.tar" -C sdks/node native/boxlite.js npm/
+
+      - name: Stage archive for Node upload
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir node-upload
+          ln "sdks/node/artifacts-$TARGET.tar" node-upload/
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -138,7 +147,7 @@ jobs:
           overwrite: true
           if-no-files-found: error
           name: artifacts-${{ matrix.target }}
-          path: sdks/node/artifacts-${{ matrix.target }}.tar
+          path: node-upload/
           retention-days: ${{ needs.config.outputs.artifact-retention-days }}
 
       - name: Pack the native package and the Linux acceptance clients
@@ -242,7 +251,9 @@ jobs:
 
       # Extract tar to restore file permissions (see build job comment)
       - name: Extract artifacts
-        run: tar -xvf sdks/node/artifacts-${{ matrix.platform.target }}.tar -C sdks/node
+        env:
+          TARGET: ${{ matrix.platform.target }}
+        run: tar -xvf "sdks/node/artifacts-$TARGET.tar" -C sdks/node
 
       - name: Test package
         run: |

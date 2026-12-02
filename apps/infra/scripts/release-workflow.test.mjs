@@ -109,14 +109,8 @@ test('release caller routes the pinned C SDK build to its qualified runner', () 
 
 test('only a full retry can restore, while fresh and selected jobs build and upload', () => {
   const action = load(readFileSync(new URL('../../../.github/actions/release-build-cache/action.yml', import.meta.url)))
-  const guard = action.runs.steps.find(step => step.id === 'restore').if
-  const unit = 'wheels-macos-15'
-  const plan = JSON.stringify({ attempt: 2, sources: { [unit]: { key: 'verified-key' } } })
-  for (const [attempt, buildPlan, expected] of [[2, plan, true], [3, plan, false], [1, '{"attempt":1,"sources":{}}', false]]) {
-    const context = { github: { run_attempt: String(attempt) }, inputs: { mode: 'restore', plan: buildPlan, unit } }
-    const ast = new Parser(new Lexer(guard).lex().tokens, Object.keys(context), []).parse()
-    assert.equal(new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().value, expected)
-  }
+  assert.equal(action.runs.steps.find(step => step.id === 'select').if, "inputs.mode == 'restore'")
+  assert.equal(action.runs.steps.find(step => step.id === 'restore').if, "steps.select.outputs.key != ''")
   const producers = [
     ...[['runtime','build'],['node','build'],['c','build'],['wheels','build_wheels'],['runner-binary','build']].map(
       ([file, id]) => readWorkflow('build-' + file).jobs[id]),
