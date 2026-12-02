@@ -27,6 +27,21 @@ function makeWaiter(initialState = BoxState.STARTING, toBoxDto?: (box: any) => P
 }
 
 describe('BoxStateWaiterService', () => {
+  it('aborts a pending wait and removes its callback and timer', async () => {
+    const { waiter } = makeWaiter()
+    const controller = new AbortController()
+    const pending = waiter
+      .waitForStarted('box-1', 'org-1', 30, undefined, undefined, controller.signal)
+      .catch((error) => error)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect((waiter as any).callbacks.get('box-1')?.size).toBe(1)
+    controller.abort()
+
+    expect((await pending).name).toBe('AbortError')
+    expect((waiter as any).callbacks.has('box-1')).toBe(false)
+  })
+
   it('resolves concurrent waiters for the same box from one state event', async () => {
     const { waiter, subscriber } = makeWaiter()
     const first = waiter.waitForStarted('box-1', 'org-1', 5)
