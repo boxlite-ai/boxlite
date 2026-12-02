@@ -51,6 +51,7 @@ describe('checkpoint Commerce plan sharing', () => {
       { waitForStarted: jest.fn().mockImplementation(async (box) => box) } as never,
       commerce,
       checkpoint as never,
+      {} as never,
     )
 
     await controller.createBox(
