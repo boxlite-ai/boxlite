@@ -234,6 +234,7 @@ import { BoxEvents } from '../constants/box-events.constants'
     let atNotification: { jobs: number; boxLocked: boolean } | undefined
     const jobs = new JobService(
       db.getRepository(Job),
+      { find: async () => [] } as any,
       {
         lpush: async () => {
           const observer = db.createQueryRunner()
@@ -312,6 +313,7 @@ import { BoxEvents } from '../constants/box-events.constants'
   it('retains a discoverable committed job when Redis notification fails', async () => {
     const jobs = new JobService(
       db.getRepository(Job),
+      { find: async () => [] } as any,
       {
         lpush: jest.fn().mockRejectedValue(new Error('Redis unavailable')),
         del: jest.fn(),
