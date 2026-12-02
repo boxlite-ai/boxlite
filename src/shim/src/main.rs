@@ -14,6 +14,7 @@
 //! shim subprocess, not the main boxlite process.
 
 mod crash_capture;
+mod timesync;
 
 #[cfg(test)]
 #[path = "tests/outbound_bootstrap.rs"]
@@ -208,6 +209,7 @@ fn run_shim(
     // Save detach/transport before config is moved into engine.create()
     let detach = config.detach;
     let transport = config.transport.clone();
+    let engine_kind = config.engine;
 
     // Initialize engine options with defaults
     let options = VmmConfig::default();
@@ -230,6 +232,9 @@ fn run_shim(
     timing("instance created (krun FFI calls done)");
 
     tracing::info!("Box instance created, handing over process control to Box");
+
+    // Owned by the shim so detached Boxes keep synchronizing after creator exit.
+    timesync::spawn(engine_kind, transport.clone());
 
     // Install SIGTERM handler for graceful shutdown (all boxes, detached or not).
     // When SIGTERM is received: Guest.Shutdown() RPC (flush qcow2) → re-raise SIGTERM.

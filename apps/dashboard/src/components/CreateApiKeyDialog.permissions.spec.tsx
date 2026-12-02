@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CreateApiKeyPermissionsEnum as P } from '@boxlite-ai/api-client'
 import { CreateApiKeyDialog } from './CreateApiKeyDialog'
+import { API_KEY_PERMISSION_GROUPS } from '@/lib/api-key-permissions'
 
 const mocks = vi.hoisted(() => ({ create: vi.fn() }))
 vi.mock('@/hooks/mutations/useCreateApiKeyMutation', () => ({
@@ -158,16 +159,151 @@ describe('API key permission contract', () => {
 async function chooseAccess(label: string) {
   await act(async () =>
     document
-      .querySelector('[aria-label="Access"]')!
+      .querySelector('[aria-label="Access preset"]')!
       .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })),
   )
   const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
-    (item) => item.textContent?.trim() === label,
+    (item) => item.textContent?.trim() === label || item.textContent?.trim().startsWith(`${label} · `),
   )!
   expect(option).toBeTruthy()
   await act(async () => option.click())
 }
+describe('API key selection completeness', () => {
+  const supported = API_KEY_PERMISSION_GROUPS.flatMap((group) => group.permissions)
+  const summary = () => document.querySelector('[aria-live="polite"]')!.textContent
+  async function toggle(label: string) {
+    const field = [...document.querySelectorAll('label')].find((item) => item.textContent?.startsWith(label))!
+    await act(async () => document.getElementById(field.htmlFor)!.click())
+  }
+  it('shows selected/available counts globally and in resource groups', async () => {
+    await render()
+    await open()
+    expect(summary()).toContain('This preset includes 1 permission')
+    await act(async () => button('Adjust permissions').click())
+    expect([...document.querySelectorAll('summary')].map((item) => item.textContent)).toEqual(
+      expect.arrayContaining(['Boxes1/2 selected', 'Members0/1 selected']),
+    )
+  })
+  it.each([supported, [P.WRITE_BOXES, P.READ_VOLUMES, P.WRITE_VOLUMES]])(
+    'selects exactly the currently available set %#',
+    async (...permissions) => {
+      await render(permissions)
+      await open()
+      await chooseAccess('All available permissions')
+      expect(summary()).toContain(`${permissions.length}/${permissions.length} permissions selected`)
+      expect(summary()).toContain('All available permissions selected')
+      await submit()
+      expect(mocks.create.mock.calls[0][0].permissions.sort()).toEqual([...permissions].sort())
+    },
+  )
+  it('deduplicates supported grants and excludes unsupported scopes', async () => {
+    await render([P.WRITE_BOXES, P.WRITE_BOXES, 'read:boxes' as P])
+    await open()
+    await chooseAccess('All available permissions')
+    expect(summary()).toContain('1/1 permissions selected')
+    await submit()
+    expect(mocks.create.mock.calls[0][0].permissions).toEqual([P.WRITE_BOXES])
+  })
+  it('recognizes manual completeness and clears it when one permission is removed', async () => {
+    await render([P.WRITE_BOXES, P.DELETE_BOXES])
+    await open()
+    await chooseAccess('Custom access')
+    await toggle('Delete boxes')
+    expect(summary()).toContain('All available permissions selected')
+    expect(document.querySelector('[aria-label="Access preset"]')!.textContent).toBe('Custom access')
+    await toggle('Operate boxes')
+    expect(summary()).toContain('1/2 permissions selected')
+    expect(summary()).not.toContain('All available permissions selected')
+    await toggle('Delete boxes')
+    expect(summary()).toContain('0/2 permissions selected')
+    await submit()
+    expect(mocks.create).not.toHaveBeenCalled()
+  })
+  it('keeps an all-selection snapshot when new grants become available', async () => {
+    await render([P.WRITE_BOXES])
+    await open()
+    await chooseAccess('All available permissions')
+    await render([P.WRITE_BOXES, P.DELETE_BOXES])
+    expect(summary()).toContain('1/2 permissions selected')
+    expect(document.querySelector('[aria-label="Access preset"]')!.textContent).toBe('Custom access')
+    await submit()
+    expect(mocks.create.mock.calls[0][0].permissions).toEqual([P.WRITE_BOXES])
+  })
+  it('excludes revoked selections from counts and blocks creation until removed', async () => {
+    await render([P.WRITE_BOXES, P.DELETE_BOXES])
+    await open()
+    await chooseAccess('All available permissions')
+    await render([P.WRITE_BOXES])
+    expect(summary()).toContain('1/1 permissions selected')
+    expect(summary()).not.toContain('All available permissions selected')
+    expect(document.querySelector('[aria-label="Access preset"]')!.textContent).toBe('Custom access')
+    expect(document.querySelector('summary')!.textContent).toBe('Boxes1/1 selected')
+    await submit()
+    expect(mocks.create).not.toHaveBeenCalled()
+    await toggle('Delete boxes')
+    expect(summary()).toContain('All available permissions selected')
+    await submit()
+    expect(mocks.create.mock.calls[0][0].permissions).toEqual([P.WRITE_BOXES])
+  })
+  it.each(['loading', 'error'] as const)('hides stale completeness while permissions are %s', async (status) => {
+    await render()
+    await open()
+    await chooseAccess('All available permissions')
+    await act(async () =>
+      root.render(
+        <CreateApiKeyDialog organizationId="org-1" apiUrl="" availablePermissions={all} permissionsStatus={status} />,
+      ),
+    )
+    expect(summary()).not.toContain('permissions selected')
+    expect(document.querySelector('[aria-label="Access preset"]')!.textContent).toBe('Custom access')
+    await submit()
+    expect(mocks.create).not.toHaveBeenCalled()
+  })
+  it('does not describe an empty grantable set as all selected', async () => {
+    await render([])
+    await open()
+    expect(summary()).toContain('0/0 permissions selected')
+    expect(summary()).not.toContain('All available permissions selected')
+    await act(async () =>
+      document
+        .querySelector('[aria-label="Access preset"]')!
+        .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })),
+    )
+    const option = [...document.querySelectorAll('[role="option"]')].find(
+      (item) => item.textContent === 'All available permissions',
+    )!
+    expect(option.getAttribute('aria-disabled')).toBe('true')
+  })
+  it('replaces all with a narrower preset and resets on organization switch', async () => {
+    await render(supported)
+    await open()
+    await chooseAccess('All available permissions')
+    await chooseAccess('Operate boxes')
+    expect(summary()).toContain('This preset includes 1 permission')
+    await chooseAccess('All available permissions')
+    await render(supported, 'org-2')
+    expect(summary()).toContain('This preset includes 1 permission')
+    expect(document.querySelector('[aria-label="Access preset"]')!.textContent).toBe('Operate boxes · 1 permission')
+  })
+})
 describe('API key access presets', () => {
+  it('explains the preset bundle without opening advanced settings', async () => {
+    await render([...all, P.READ_VOLUMES, P.WRITE_VOLUMES])
+    await open()
+    await chooseAccess('Operate boxes')
+    await chooseAccess('Manage box lifecycle')
+    await chooseAccess('Use boxes with volumes')
+    expect(document.body.textContent).toContain('This preset includes 3 permissions')
+    const included = document.querySelector('[aria-label="Included permissions"]')!
+    expect([...included.querySelectorAll('li')].map((item) => item.textContent)).toEqual([
+      'Operate boxes',
+      'View volumes',
+      'Manage volumes',
+    ])
+    expect(button('Adjust permissions').getAttribute('aria-expanded')).toBe('false')
+    await submit()
+    expect(mocks.create.mock.calls[0][0].permissions).toEqual([P.WRITE_BOXES, P.READ_VOLUMES, P.WRITE_VOLUMES])
+  })
   it.each([
     ['Manage box lifecycle', [P.WRITE_BOXES, P.DELETE_BOXES]],
     ['Use boxes with volumes', [P.WRITE_BOXES, P.READ_VOLUMES, P.WRITE_VOLUMES]],
@@ -183,7 +319,7 @@ describe('API key access presets', () => {
     await open()
     await act(async () =>
       document
-        .querySelector('[aria-label="Access"]')!
+        .querySelector('[aria-label="Access preset"]')!
         .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })),
     )
     const option = [...document.querySelectorAll('[role="option"]')].find((item) =>
@@ -201,7 +337,7 @@ describe('API key access presets', () => {
     await act(async () => button('Adjust permissions').click())
     const label = [...document.querySelectorAll('label')].find((item) => item.textContent?.startsWith('Delete boxes'))!
     await act(async () => document.getElementById(label.htmlFor)!.click())
-    expect(document.querySelector('[aria-label="Access"]')!.textContent).toBe('Custom access')
+    expect(document.querySelector('[aria-label="Access preset"]')!.textContent).toBe('Custom access')
     await chooseAccess('Operate boxes')
     await submit()
     expect(mocks.create.mock.calls[0][0].permissions).toEqual([P.WRITE_BOXES])

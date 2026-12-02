@@ -46,7 +46,7 @@ import { AdminModule } from './admin/admin.module'
 import { ClickHouseModule } from './clickhouse/clickhouse.module'
 import { BoxliteRestModule } from './boxlite-rest/boxlite-rest.module'
 import { McpModule } from './mcp/mcp.module'
-import { MigrationDataSource, MigrationLockTimeoutError } from './migrations/migration-data-source'
+import { MigrationDataSource } from './migrations/migration-data-source'
 
 @Module({
   imports: [
@@ -81,10 +81,10 @@ import { MigrationDataSource, MigrationLockTimeoutError } from './migrations/mig
           password: configService.getOrThrow('database.password'),
           database: configService.getOrThrow('database.database'),
           autoLoadEntities: true,
+          installExtensions: false,
           migrations: [join(__dirname, 'migrations/**/*-migration.{ts,js}')],
           migrationsTransactionMode: 'each',
           migrationsRun: configService.get('runMigrations') || !configService.getOrThrow('production'),
-          toRetry: (error: unknown) => !(error instanceof MigrationLockTimeoutError),
           namingStrategy: new CustomNamingStrategy(),
           manualInitialization: configService.get('skipConnections'),
           ssl: configService.get('database.tls.enabled')
