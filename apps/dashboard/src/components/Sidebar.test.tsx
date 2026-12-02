@@ -44,7 +44,7 @@ const organizationState = vi.hoisted(() => {
     personal,
     organizations: [personal],
     onSelectOrganization: vi.fn(async () => true),
-    permissions: new Set<string>(['read:audit_logs']),
+    permissions: new Set<string>(['read:apps', 'read:audit_logs']),
   }
 })
 vi.mock('@/hooks/useSelectedOrganization', () => ({
@@ -88,7 +88,7 @@ describe('Sidebar primary navigation', () => {
     vi.useRealTimers()
     // A test that adds organizations must not leak them into the next one.
     organizationState.organizations = [organizationState.personal]
-    organizationState.permissions = new Set(['read:audit_logs'])
+    organizationState.permissions = new Set(['read:apps', 'read:audit_logs'])
   })
 
   function renderRoute(path: string) {
@@ -498,7 +498,7 @@ describe('Sidebar primary navigation', () => {
     ['Boxes', '[aria-label="Expand navigation"]', '[aria-label="Toggle Images navigation"]'],
     ['Images', '[aria-label="Toggle Boxes navigation"]', 'aside a[href="/dashboard/volumes"]'],
     // SidebarBalance is omitted by this suite's mock, so onboarding is the next available control.
-    ['Management', 'aside a[href="/dashboard/ci"]', '[aria-label="Open onboarding guide"]'],
+    ['Management', 'aside a[href="/dashboard/apps"]', '[aria-label="Open onboarding guide"]'],
   ])('lets Tab leave both edges of the %s popover', async (label, previous, next) => {
     renderRoute('/dashboard/ci')
     for (const edgeName of ['last', 'first', 'container']) {
@@ -600,8 +600,31 @@ describe('Sidebar primary navigation', () => {
     const applications = document.querySelector('[role="group"][aria-label="Applications"]')
     expect(applications).not.toBeNull()
     expect(applications?.querySelector('a[href="/dashboard/ci"]')?.getAttribute('aria-current')).toBe('page')
-    expect(applications?.querySelectorAll('a')).toHaveLength(1)
+    expect(applications?.querySelectorAll('a[href^="/dashboard/ci"]')).toHaveLength(1)
     expect(applications?.querySelector('[aria-label="Toggle CI navigation"]')).toBeNull()
+  })
+
+  it('selects Applet immediately after CI in Applications', () => {
+    renderRoute('/dashboard/apps/demo')
+    const infrastructure = document.querySelector('[role="group"][aria-label="Infrastructure"]')!
+    const applications = document.querySelector('[role="group"][aria-label="Applications"]')!
+    expect(infrastructure.querySelector('a[href="/dashboard/apps"]')).toBeNull()
+    const link = applications.querySelector('a[href="/dashboard/apps"]')!
+    expect([...applications.querySelectorAll('a')].map((item) => item.getAttribute('href'))).toEqual([
+      '/dashboard/ci',
+      '/dashboard/apps',
+    ])
+    expect(link.textContent).toBe('Applet')
+    expect(link.querySelector('[data-icon="app"]')?.getAttribute('data-selected')).toBe('true')
+    expect(link.getAttribute('aria-current')).toBe('page')
+    expect(document.querySelectorAll('a[href="/dashboard/apps"]')).toHaveLength(1)
+  })
+
+  it('shows the Applet link without effective read permission', () => {
+    organizationState.permissions.delete('read:apps')
+    renderRoute('/dashboard/boxes')
+    expect(document.querySelector('a[href="/dashboard/apps"]')?.textContent).toBe('Applet')
+    expect(document.querySelector('a[href="/dashboard/ci"]')).not.toBeNull()
   })
 
   it('keeps Volumes in primary navigation', () => {

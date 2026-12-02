@@ -88,6 +88,6 @@ import { BoxReadinessInterceptor } from '../box/interceptors/box-readiness.inter
     CiSecretsService,
     CiWebhookService,
   ],
-  exports: [BoxliteWsProxyService],
+  exports: [BoxliteWsProxyService, CommerceBoxLimitService],
 })
 export class BoxliteRestModule {}

@@ -858,7 +858,10 @@ test\:rest\:cli:
 	@bash scripts/test/rest/run_cli_matrix.sh "$${AUTH:-oidc}" "$${SCOPE:-smoke}"
 
 test\:rest\:e2e:
-	@cd apps/e2e && BOXLITE_E2E_AUTH=$${AUTH:-api-key} python3 -m pytest cases/ -v $(PYTEST_FILTER)
+	@cd apps/e2e || exit 1; status=0; \
+	 BOXLITE_E2E_AUTH=$${AUTH:-api-key} python3 -m pytest cases/ -v $(PYTEST_FILTER) || status=$$?; \
+	 if [ -n "$${BOXLITE_E2E_EXIT_FILE:-}" ]; then printf '%s\n' "$$status" > "$$BOXLITE_E2E_EXIT_FILE" || exit 1; fi; \
+	 exit "$$status"
 
 test\:rest\:report:
 	@python3 scripts/test/rest/report.py
@@ -1026,3 +1029,8 @@ test\:integration\:vmm\:m2\:list test\:integration\:vmm\:m3\:list:
 
 test\:integration\:vmm\:m2\:run test\:integration\:vmm\:m3\:run:
 	@cargo nextest run $(MATRIX_TEST_ARGS) --no-fail-fast --retries 0 --success-output final
+
+PHONY_TARGETS += test\:apps\:cloud-app-supervisor
+
+test\:apps\:cloud-app-supervisor:
+	@$(MAKE) -C apps/cloud-app-supervisor test

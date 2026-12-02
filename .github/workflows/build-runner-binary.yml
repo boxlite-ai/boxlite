@@ -3,6 +3,10 @@ name: Build Runner Binary
 on:
   workflow_call:
     inputs:
+      build_plan:
+        description: Verified build plan for a full release run.
+        type: string
+        default: ''
       release_tag:
         description: Product release whose runner is assembled from the same-run C artifact.
         required: false
@@ -145,17 +149,39 @@ jobs:
           # failed this step with the library sitting right there.
           cp "/tmp/$(basename "$archive" .tar.gz)/lib/libboxlite.a" sdks/go/libboxlite.a
 
+      - name: Check out release cache tooling
+        if: inputs.build_plan != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout: .github/actions/release-build-cache
+          persist-credentials: false
+
+      - name: Restore release build cache
+        id: cache
+        if: inputs.build_plan != ''
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: restore
+          unit: runner
+          plan: ${{ inputs.build_plan }}
+          dependency: sdks/go/libboxlite.a
+
       - name: Rewrite go.work for minimal modules
+        if: steps.cache.outputs.hit != 'true'
         run: |
           printf 'go 1.25.4\n\nuse (\n\t./runner\n\t./libs/common-go\n\t./libs/api-client-go\n\t../sdks/go\n)\n' > apps/go.work
 
       - name: Download Go dependencies
+        if: steps.cache.outputs.hit != 'true'
         run: |
           go -C apps/runner mod download
           go -C apps/libs/common-go mod download
           go -C apps/libs/api-client-go mod download
 
       - name: Build runner
+        if: steps.cache.outputs.hit != 'true'
         env:
           VERSION_IDENTITY: ${{ steps.artifact.outputs.identity }}
         run: |
@@ -166,6 +192,7 @@ jobs:
             ./runner/cmd/runner/
 
       - name: Package runner binary
+        if: steps.cache.outputs.hit != 'true'
         env:
           ARCHIVE: ${{ steps.artifact.outputs.archive }}
         run: |
@@ -175,6 +202,7 @@ jobs:
           sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
 
       - name: Record build origin
+        if: steps.cache.outputs.hit != 'true'
         working-directory: .
         run: |
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
@@ -191,3 +219,17 @@ jobs:
             boxlite-runner-*-linux-amd64.tar.gz.sha256
             producer.json
           retention-days: ${{ needs.resolve-ref.outputs.artifact-retention-days }}
+
+      - name: Save release build cache
+        id: saved
+        if: inputs.build_plan != '' && steps.cache.outputs.hit != 'true'
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: save
+          unit: runner
+          plan: ${{ inputs.build_plan }}
+          dependency: sdks/go/libboxlite.a
+
+      - name: Build cache receipt ${{ steps.saved.outputs.key }}
+        if: steps.saved.outputs.key != ''
+        run: echo 'Recorded build output digests for whole-run retries.'

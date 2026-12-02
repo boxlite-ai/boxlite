@@ -10,6 +10,7 @@ export default {
   displayName: 'boxlite',
   preset: '../jest.preset.js',
   testEnvironment: 'node',
+  testMatch: ['<rootDir>/src/**/*.spec.ts', '<rootDir>/src/**/*.test.ts'],
   transform: {
     '^.+\\.[tj]s$': ['ts-jest', { tsconfig: '<rootDir>/tsconfig.spec.json' }],
   },
@@ -17,6 +18,7 @@ export default {
   // from transformation, so let ts-jest down-level them.
   transformIgnorePatterns: ['/node_modules/(?!(?:uuid|nanoid)/)', '/test/disposable-email-domains\\.cjs$'],
   moduleNameMapper: {
+    '^@boxlite-ai/cloud-app-shared$': '<rootDir>/../libs/cloud-app-shared/src/index.ts',
     '^@visulima/disposable-email-domains/edge$': '<rootDir>/test/disposable-email-domains.cjs',
   },
   moduleFileExtensions: ['ts', 'js', 'html'],

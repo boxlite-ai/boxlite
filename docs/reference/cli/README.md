@@ -14,6 +14,8 @@ For a quick start, see [`src/cli/README.md`](../../../src/cli/README.md).
 - [Environment Variables](#environment-variables)
 - [Connecting to the cloud](#connecting-to-the-cloud)
 - [Commands](#commands)
+  - [`boxlite app`](#boxlite-app)
+  - [`boxlite api`](#boxlite-api)
   - [`boxlite context`](#boxlite-context)
   - [`boxlite auth login`](#boxlite-auth-login)
   - [`boxlite auth logout`](#boxlite-auth-logout)
@@ -217,6 +219,61 @@ and [`boxlite auth whoami`](#boxlite-auth-whoami) for the full command surface.
 ---
 
 ## Commands
+
+### `boxlite app`
+
+`boxlite [--context NAME] app [--app NAME] [--env ENV] COMMAND` manages hosted
+Apps with the [BoxLite CLI](#installation--verification).
+Place platform selectors before `app`. Use `boxlite app --help` for commands
+and `boxlite app deploy --help` for deployment options.
+
+| Task | Example |
+|------|---------|
+| Sign in to the platform in CI | `printf '%s\n' "$KEY" \| boxlite auth login --api-key-stdin` |
+| Discover Apps in this organization | `boxlite app list --json` |
+| Link an existing App to the working directory | `boxlite app init --app shop --env staging` |
+| Validate, preview changes and publish | `boxlite app deploy --check`, `boxlite app deploy --dry-run`, `boxlite app deploy -m "First release"` |
+| Query PostgreSQL with JSON output | `boxlite app psql --query "select 1" --json` |
+| Forward a local Postgres port | `boxlite app psql --proxy --env staging` |
+| Inspect the hosted site's sign-in configuration | `boxlite api GET /apps/shop/envs/main/auth` |
+
+A new App or environment reports `url: null` until its first healthy deployment.
+`boxlite app deploy` prints the stable preview URL, which uses no platform-domain slot.
+To bind a named domain, claim it in the Dashboard and run
+`boxlite domain bind HOST --type app --app shop --env staging`.
+
+Organization keys carry `read:apps`, `write:apps` and `delete:apps` permissions.
+`--app` and `.boxlite/link.json` select the resource. The API enforces the
+caller's permissions. Use `boxlite auth whoami` for the active identity and
+`boxlite app status --json` for the selected App, environment and available sign-in
+providers. Use `boxlite auth logout` to sign out of the platform context.
+
+For automation, supply `BOXLITE_API_KEY` and the server and organization selectors.
+See the [App command reference](app.md).
+
+### `boxlite api`
+
+`boxlite api METHOD PATH` sends an authenticated management request in the current
+organization and streams the response body to stdout. Start `PATH` with `/` and
+quote paths that contain query parameters. Select the server and organization
+with the same platform context used for App commands.
+
+```sh
+boxlite --context work api GET /apps/shop/envs/main/db/schema
+boxlite api GET "/apps/shop/envs/main/probe?path=/health"
+boxlite api POST /apps/shop/notes --input note.json
+boxlite api GET /apps/shop/preview --accept image/jpeg > preview.jpg
+```
+
+| Option | Effect |
+| --- | --- |
+| `-i, --input FILE` | Send a file as the request body. Use `-` for stdin. |
+| `--content-type TYPE` | Set the request body's media type, default `application/json`. |
+| `--accept TYPE` | Request that response media type, default `application/json`. |
+| `-H, --header 'NAME: VALUE'` | Add a request header. May be repeated. The platform context supplies the host and credential. |
+
+Management requests execute the specified HTTP method. For workload HTTP checks,
+use `boxlite app request PATH` against the selected App environment.
 
 ### `boxlite context`
 
@@ -1246,23 +1303,20 @@ volume after its id, which stays mountable.
 **Synopsis:** `boxlite domain <bind|ls|unbind>`
 
 The domains your organization holds: names under the platform domain
-(`demo.apps.example`) routed to a box port. A domain is the organization's,
-not a box's. Hosted runtimes only; the embedded runtime answers "not
-supported". See [Domains](../../concepts/networking.md#domains).
+(`demo.apps.example`) route to a Box port or a hosted App environment.
+Domain management requires a hosted runtime. See [Domains](../../concepts/networking.md#domains).
 
 | Subcommand | Synopsis | Notes |
 |---|---|---|
-| `bind` | `boxlite domain bind DOMAIN --type TYPE [target options]` | `--type` is required; currently only `box`, which requires `--box BOX --port PORT` |
+| `bind` | `boxlite domain bind DOMAIN --type TYPE [target options]` | `--type box --box BOX --port PORT` or `--type app --app NAME [--env ENV]` |
 | `ls` (`list`) | `boxlite domain ls [-q \| --format FORMAT]` | Every full hostname and its target (`-` while unbound); table adds the allowance footer, JSON/YAML return an array of domain rows, quiet prints full hostnames |
 | `unbind` | `boxlite domain unbind HOSTNAME` | Full hostname required; it stays with the organization |
 
 For `bind`, `DOMAIN` is an owned full hostname (`demo1.apps.example`).
 Request it first in **Dashboard → Domains** using a short name; the page shows
 the full hostname and its binding. Select the
-target with `--type`: currently only `box` is supported, with `--box` (an id
-or name) and `--port` (1–65535) required for that type. The CLI rejects missing
-or unsupported types before sending a request. Scripts using the previous
-implicit Box syntax must add `--type box`. Binding prints the target and URL.
+target with `--type`. For a Box, supply its ID or name and port (1–65535).
+For a hosted App, supply its name and environment (default `main`).
 `unbind` accepts only a full hostname returned by `ls`; bare labels are rejected.
 `bind` never requests a name: an unowned hostname returns `404 domain_not_owned`
 and asks you to use Dashboard → Domains. Binding moves a held name from another
@@ -1278,6 +1332,7 @@ survive Box deletion; deleting the owning organization releases its names.
 ```bash
 boxlite domain bind demo1.apps.example --type box --box web-a --port 3000   # demo1.apps.example → web-a:3000
 boxlite domain bind demo1.apps.example --type box --box web-b --port 3000   # move it, same URL
+boxlite domain bind shop.apps.example --type app --app shop --env staging
 boxlite domain ls
 boxlite domain unbind demo1.apps.example
 ```

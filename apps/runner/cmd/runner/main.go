@@ -333,6 +333,10 @@ func run() int {
 
 // Stop both workers before the Runner closes the native BoxLite client.
 func startSSHUsage(ctx context.Context, cfg *config.Config, source sshusage.Source, logger *slog.Logger) func() {
+	if !cfg.SSHUsageEnabled {
+		logger.Info("SSH usage collection disabled")
+		return func() {}
+	}
 	if cfg.BoxliteApiUrl == "" || cfg.ApiToken == "" {
 		return func() {}
 	}
