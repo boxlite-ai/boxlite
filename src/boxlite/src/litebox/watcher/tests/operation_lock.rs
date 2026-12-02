@@ -333,7 +333,7 @@ async fn health_delivery_and_repeated_exit_use_the_box_facade() {
         runtime.box_manager.update_box(&id).unwrap().status,
         BoxStatus::Running
     );
-    // A later user handle may arm another observer; duplicate exit reports are idempotent.
+    // A user handle can arrive between reports; repeated exit delivery is idempotent.
     let handle = runtime.get(id.as_str()).await.unwrap().unwrap();
     watcher.on_shim_exit().await;
     let stopped = runtime.box_manager.update_box(&id).unwrap();

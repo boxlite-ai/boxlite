@@ -3,6 +3,7 @@
 //! Monitoring and guest probes do not hold lifecycle locks. The facade owns
 //! admission, run identity checks, state persistence, and exit cleanup.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use boxlite_shared::errors::BoxliteError;
 
 use super::box_impl::{BoxEvent, BoxImpl, BoxRun};
+use super::{BoxState, BoxStatus};
 use crate::portal::interfaces::GuestInterface;
 use crate::runtime::rt_impl::RuntimeImpl;
 use crate::{BoxID, HealthCheckOptions, HealthState};
@@ -72,6 +74,67 @@ impl HealthProbe {
     }
 }
 
+/// A runtime keeps observing a run between short-lived SDK handle handouts.
+#[derive(Default)]
+pub(crate) struct BoxWatchers {
+    tasks: parking_lot::Mutex<HashMap<(BoxID, BoxRun), JoinHandle<()>>>,
+}
+
+impl BoxWatchers {
+    pub(crate) fn arm(&self, bx: &BoxImpl, state: &BoxState, health: Option<HealthProbe>) {
+        if state.status != BoxStatus::Running || bx.shutdown_token.is_cancelled() {
+            return;
+        }
+        let Some(key) = Self::key(bx.id(), state) else {
+            return;
+        };
+        self.tasks.lock().entry(key.clone()).or_insert_with(|| {
+            let run = key.1;
+            let watcher = BoxWatcher::new(bx, run.pid, run.started_at, health);
+            let registration = WatchRegistration {
+                runtime: watcher.runtime.clone(),
+                key,
+            };
+            tokio::spawn(async move {
+                let _registration = registration;
+                watcher.run().await;
+            })
+        });
+    }
+
+    pub(crate) fn abort(&self, id: &BoxID, state: &BoxState) {
+        if let Some(key) = Self::key(id, state)
+            && let Some(task) = self.tasks.lock().get(&key)
+        {
+            task.abort();
+        }
+    }
+
+    fn key(id: &BoxID, state: &BoxState) -> Option<(BoxID, BoxRun)> {
+        Some((
+            id.clone(),
+            BoxRun {
+                pid: state.pid?,
+                started_at: state.started_at,
+            },
+        ))
+    }
+}
+
+// The task owns its entry through exit cleanup, including cancellation before its first poll.
+struct WatchRegistration {
+    runtime: Weak<RuntimeImpl>,
+    key: (BoxID, BoxRun),
+}
+
+impl Drop for WatchRegistration {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.upgrade() {
+            runtime.watchers.tasks.lock().remove(&self.key);
+        }
+    }
+}
+
 /// A single task that observes one box's process for its whole life.
 pub(crate) struct BoxWatcher {
     shim_pid: u32,
@@ -109,6 +172,7 @@ impl BoxWatcher {
 
     /// Spawn the watcher onto the current tokio runtime. Must be called from a
     /// tokio context.
+    #[cfg(test)]
     pub(crate) fn spawn(self) -> JoinHandle<()> {
         tokio::spawn(self.run())
     }

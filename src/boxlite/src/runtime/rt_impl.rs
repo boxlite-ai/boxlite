@@ -32,7 +32,7 @@ fn litebox_from_impl(box_impl: SharedBoxImpl) -> LiteBox {
     // (`boxlite serve`, the cloud), and without it such a box would run to
     // completion entirely unobserved and be reported Running forever: exactly
     // the lie the watcher exists to stop telling.
-    box_impl.arm_watcher(None);
+    box_impl.watch_running_box();
 
     let box_backend: Arc<dyn crate::runtime::backend::BoxBackend> = box_impl.clone();
     let network_backend: Arc<dyn crate::runtime::backend::BoxNetworkBackend> = box_impl.clone();
@@ -126,6 +126,7 @@ pub struct RuntimeImpl {
     /// Acquire this BEFORE accessing box_manager/image_manager
     /// when you need atomicity across multiple operations.
     pub(crate) sync_state: RwLock<SynchronizedState>,
+    pub(crate) watchers: crate::litebox::BoxWatchers,
 
     // ========================================================================
     // COORDINATION REQUIRED: Acquire sync_state lock for multi-step operations
@@ -394,6 +395,7 @@ impl RuntimeImpl {
                 active_boxes_by_id: HashMap::new(),
                 active_boxes_by_name: HashMap::new(),
             }),
+            watchers: Default::default(),
             box_manager,
             local_volume_store,
             image_manager,

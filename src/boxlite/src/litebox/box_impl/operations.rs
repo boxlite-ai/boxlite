@@ -4,7 +4,7 @@ use super::*;
 use crate::lock::LockGuard;
 use crate::runtime::rt_impl::RuntimeImpl;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct BoxRun {
     pub pid: u32,
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,

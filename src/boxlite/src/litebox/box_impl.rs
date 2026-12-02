@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 use tokio::sync::OnceCell;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
@@ -158,12 +157,6 @@ pub(crate) struct BoxImpl {
     // --- Lazily initialized ---
     live: OnceCell<LiveState>,
 
-    /// The box's [`BoxWatcher`](super::watcher::BoxWatcher) task. Set once, on the
-    /// first arm — `arm_watcher` is called on every handle the runtime hands out
-    /// (and on start), so the `OnceLock` makes "one watcher per box" race-free,
-    /// exactly as [`Self::live`] does for the VM. Held so `stop()` can abort it.
-    watcher: std::sync::OnceLock<JoinHandle<()>>,
-
     /// Runs the container's init exactly once. Booting only *creates* the
     /// container now (docker's create); running its init is a separate step so a
     /// client can attach first. This single-flights that step across every
@@ -212,7 +205,6 @@ impl BoxImpl {
             auto_removed: AtomicBool::new(false),
             event_listeners: Vec::new(), // populated from runtime options
             live: OnceCell::new(),
-            watcher: std::sync::OnceLock::new(),
             container_start: Arc::new(OnceCell::new()),
             #[cfg(test)]
             background_starts_finished: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -221,45 +213,9 @@ impl BoxImpl {
         }
     }
 
-    /// Watch this box's main command, if it is running and nobody is watching it
-    /// yet.
-    ///
-    /// Armed both when we start a box — with `health` = a guest probe when a
-    /// HEALTHCHECK is configured — and when the runtime adopts one already
-    /// running (`health` = None: adopted boxes are watched exit-only by design;
-    /// only a fresh boot installs a probe). Without the second case, a long-lived
-    /// runtime that never touches such a box (`boxlite serve` after a restart,
-    /// the cloud) would keep reporting it Running behind a main command that
-    /// exited hours ago — the lie [`BoxWatcher`](super::watcher::BoxWatcher)
-    /// exists to stop telling.
-    ///
-    /// Must be called from a tokio context.
-    pub(crate) fn arm_watcher(&self, health: Option<super::watcher::HealthProbe>) {
-        let state = self.state.read();
-        let Some(shim_pid) = state.pid else {
-            return;
-        };
-        if state.status != BoxStatus::Running {
-            return;
-        }
-        self.spawn_watcher_once(shim_pid, state.started_at, health);
-    }
-
-    /// Spawn the box's watcher exactly once, whatever `health` the caller brings —
-    /// the `OnceLock` makes it race-free across the many `arm_watcher` calls the
-    /// runtime makes (one per handle handout, plus start), the same "init once"
-    /// the `live` cell gives the VM. `init_live_state` calls this directly, under
-    /// the state lock that publishes Running, so a concurrent exit-only handout
-    /// cannot win the cell ahead of it and strand the health probe.
-    fn spawn_watcher_once(
-        &self,
-        shim_pid: u32,
-        started_at: Option<chrono::DateTime<chrono::Utc>>,
-        health: Option<super::watcher::HealthProbe>,
-    ) {
-        self.watcher.get_or_init(|| {
-            super::watcher::BoxWatcher::new(self, shim_pid, started_at, health).spawn()
-        });
+    /// Adopted runs need exit observation even after callers release their handles.
+    pub(crate) fn watch_running_box(&self) {
+        self.runtime.watchers.arm(self, &self.state.read(), None);
     }
 
     // ========================================================================
@@ -881,26 +837,12 @@ impl BoxImpl {
             return Ok(());
         }
 
-        // Abort the box watcher (if armed) so it does not run past stop().
-        // `stop()` also cancels the shutdown token the watcher selects on, but the
-        // abort stops it immediately even if it is mid-probe. `abort` takes `&self`,
-        // so the `OnceLock` need not be emptied.
-        if let Some(task) = self.watcher.get() {
-            tracing::debug!(
-                box_id = %self.config.id,
-                "Aborting box watcher"
-            );
-            task.abort();
-        }
-
-        // Clear health status (box is no longer running)
         {
             let mut state = self.state.write();
+            self.shutdown_token.cancel();
+            self.runtime.watchers.abort(self.id(), &state);
             state.clear_health_status();
         }
-
-        // Cancel the token - signals all in-flight operations to abort
-        self.shutdown_token.cancel();
 
         // Only attempt graceful shutdown for boxes that should have a live
         // shim. Calling live_state() on Configured/Failed would route
@@ -1503,7 +1445,7 @@ impl BoxImpl {
         // Only a *fresh boot* (Configured/Stopped → start) gets a health probe.
         // An adopted box — already Running when we reached here — was armed
         // exit-only by the handout that first observed it, so a probe built here
-        // would be stranded (the watcher's cell is already taken). Adopted boxes
+        // would be discarded because the run already has a watcher. Adopted boxes
         // are exit-only by design; see [`BoxWatcher`](super::watcher::BoxWatcher).
         // Gating here also skips a guest fetch whose result we would discard.
         //
@@ -1529,8 +1471,7 @@ impl BoxImpl {
             // operation and this publish: the exit-only watcher armed when the
             // box was first handed out records `Stopped` here first. Publishing
             // `Running` over that would report a live box with a dead PID, and
-            // the watcher's cell is already taken — nothing would observe the
-            // death again. A fresh start always publishes from `Configured` or
+            // its exit has already been observed. A fresh start always publishes from `Configured` or
             // `Stopped`, so this check is adoption-only; its cleanup guard is
             // already disarmed, so returning here does not tear the box down.
             if adopting_running && state.status != BoxStatus::Running {
@@ -1578,7 +1519,7 @@ impl BoxImpl {
             }
 
             // Arm the watcher under the *same* lock that publishes Running+pid.
-            // A concurrent handout runs `arm_watcher(None)`, which reads the state
+            // A concurrent handout runs `watch_running_box`, which reads the state
             // first: it either sees a not-yet-Running box and skips, or blocks
             // here and finds the watcher already armed. So it can never slip an
             // exit-only watcher in ahead of us and strand the health probe.
@@ -1593,7 +1534,7 @@ impl BoxImpl {
                         .expect("guest is fetched only when a health check is configured"),
                 )
             });
-            self.spawn_watcher_once(pid, state.started_at, health);
+            self.runtime.watchers.arm(self, &state, health);
 
             tracing::debug!(
                 box_id = %self.config.id,
@@ -2059,6 +2000,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use tempfile::TempDir;
     use tokio::sync::{Notify, Semaphore};
+    use tokio::task::JoinHandle;
     use tonic::transport::{Endpoint, Server};
     use tonic::{Request, Response, Status};
 
@@ -2981,9 +2923,9 @@ mod tests {
         drop(child);
     }
 
-    /// The watcher reports shim exit through the facade's lifecycle admission.
+    /// Short-lived handles share one exit watcher even when the facade is recreated.
     #[tokio::test]
-    async fn box_watcher_records_stopped_with_exit_code_when_the_shim_dies() {
+    async fn box_watcher_survives_handle_churn_and_records_shim_exit() {
         let temp_dir = TempDir::new_in("/tmp").expect("create temp dir");
         let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
             home_dir: temp_dir.path().to_path_buf(),
@@ -2994,12 +2936,16 @@ mod tests {
 
         let (child, id, pid) = running_box_with_standin(&runtime, false, 7, Vec::new());
 
-        // Handing out a handle arms the watcher (adopt path, health = None).
-        let litebox = runtime
-            .get(id.as_str())
-            .await
-            .expect("get box")
-            .expect("box exists");
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline = metrics.num_alive_tasks();
+        for _ in 0..8 {
+            drop(runtime.get(id.as_str()).await.unwrap().unwrap());
+        }
+        assert_eq!(
+            metrics.num_alive_tasks() - baseline,
+            1,
+            "repeated handle handouts for the same live shim must share one task"
+        );
 
         // The shim dies: the watcher's `wait_for_exit` fires and records the exit.
         assert!(crate::util::kill_process(pid), "kill the stand-in shim");
@@ -3021,7 +2967,7 @@ mod tests {
             "and deliver the exit code the guest recorded, not invent one"
         );
 
-        drop((litebox, child));
+        drop(child);
     }
 
     /// A remove-on-stop box is cleaned up by the watcher after its shim dies —
