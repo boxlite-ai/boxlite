@@ -1,0 +1,43 @@
+import { BoxRepository } from './box.repository'
+import { BoxConflictError } from '../errors/box-conflict.error'
+
+describe('BoxRepository creation admission', () => {
+  function makeRepository(rows: Record<string, unknown>[]) {
+    const query = jest.fn().mockResolvedValue([rows, rows.length])
+    const repository = Object.create(BoxRepository.prototype) as BoxRepository
+    Object.assign(repository as any, { repository: { manager: { query } } })
+    return { repository, query }
+  }
+
+  it('changes only admission columns under an expected-state guard', async () => {
+    const { repository, query } = makeRepository([{ id: 'box-1', creationAdmission: 'admitted' }])
+
+    const updated = await repository.transitionCreationAdmission('box-1', 'pending' as any, 'admitted' as any)
+
+    expect(updated).toMatchObject({ id: 'box-1', creationAdmission: 'admitted' })
+    const [sql, parameters] = query.mock.calls[0]
+    expect(sql).toContain('WHERE id = $1 AND "creationAdmission" = $2')
+    expect(sql).not.toContain('"state" =')
+    expect(parameters).toEqual(['box-1', 'pending', 'admitted', null])
+  })
+
+  it('rejects a stale or duplicate admission transition', async () => {
+    const { repository } = makeRepository([])
+
+    await expect(
+      repository.transitionCreationAdmission('box-1', 'pending' as any, 'rejected' as any, 'quota'),
+    ).rejects.toBeInstanceOf(BoxConflictError)
+  })
+
+  it('excludes destroyed Boxes from the rejected compensation scan', async () => {
+    const { repository } = makeRepository([])
+    const find = jest.fn().mockResolvedValue([])
+    ;(repository as any).repository.find = find
+
+    await repository.findRejectedForCompensation()
+
+    const options = find.mock.calls[0][0]
+    expect(options.where.creationAdmission).toBe('rejected')
+    expect(options.where.state).toBeDefined()
+  })
+})

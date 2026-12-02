@@ -131,6 +131,10 @@ async function createServices(sharedDefault: boolean) {
       {
         provide: getRedisConnectionToken(),
         useValue: {
+          set: async (key: string) => {
+            timeline.push(`block ${key}`)
+            return 'OK'
+          },
           del: async (key: string) => {
             timeline.push(`del ${key}`)
             return 1
@@ -188,7 +192,7 @@ describe('review regressions: account deletion', () => {
             'invalidate organization-user:invited:deleted',
             ...(sharedDefault
               ? ['invalidate organization-user:default:remaining']
-              : ['invalidate organization:default']),
+              : ['invalidate organization:default', 'block api-key:org-blocked:default']),
             'leave default:deleted',
             'leave invited:deleted',
           ].sort(),
