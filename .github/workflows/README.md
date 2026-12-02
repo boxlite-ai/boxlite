@@ -279,13 +279,15 @@ PRs and merge groups build the inputs for the selected suites once per workflow 
 | Artifact | Built on | Consumed by |
 | --- | --- | --- |
 | Static Linux guest and filesystem tools | Linux x64 or ARM64 | Native runtime builds of the same architecture, including macOS ARM64 |
-| Debug runtime with links resolved | Each selected host OS and architecture | Matching Go tests, Linux x64 Rust file-copy and REST volume tests |
-| Symbol-adjusted Go test-support archive | Each host selected for Go | Go coverage and the Linux x64 analyzers |
+| Debug runtime with links resolved | Linux x64 | Linux x64 Go tests, Rust file-copy and REST volume tests |
+| Symbol-adjusted Go test-support archive | Linux x64 when Go is selected | Linux x64 Go coverage and analyzers |
 | CLI and `volumes_rest` nextest archive | Linux x64 when Rust is selected | REST volume lifecycle on a separate runner |
 
 Rust-only changes need the x64 runtime. Go changes build native inputs for Linux x64, Linux ARM64 and macOS ARM64.
 
-Each host build waits for the guest of its architecture, and each Go suite waits for its host build.
+Linux ARM64 and macOS ARM64 Go jobs download the same ARM64 guest and build their host runtime and Go archive on the test runner.
+Rerunning either Go job rebuilds those local inputs and reuses the guest artifact.
+
 If the x64 guest fails, both ARM64 hosts can still build and test using the shared ARM64 guest.
 The required Test conclusion includes each producer and test job.
 

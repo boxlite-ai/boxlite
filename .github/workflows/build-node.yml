@@ -162,19 +162,23 @@ jobs:
             npx --no-install napi create-npm-dirs --npm-dir npm
             npm run build
             npm pack --pack-destination "$dest"
-            echo "dist=$PWD/dist" >> "$GITHUB_OUTPUT"
           fi
           test -s "npm/$TARGET/boxlite.$TARGET.node"
           npm pack "./npm/$TARGET" --ignore-scripts --pack-destination "$dest"
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{sha:$sha,run:$run,attempt:$attempt}' > "$dest/producer.json"
 
+      - name: Extract the compiled SDK from the main npm package
+        if: matrix.target == 'linux-x64-gnu'
+        working-directory: sdks/node
+        run: tar -xzf packages/boxlite-ai-boxlite-[0-9]*.tgz --strip-components=1 package/dist
+
       - name: Upload the compiled SDK for smoke tests
         if: matrix.target == 'linux-x64-gnu'
         uses: actions/upload-artifact@v4
         with:
           name: node-sdk-dist
-          path: ${{ steps.pack.outputs.dist }}
+          path: sdks/node/dist
           if-no-files-found: error
           overwrite: true
           retention-days: ${{ needs.config.outputs.artifact-retention-days }}

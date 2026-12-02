@@ -94,8 +94,8 @@ test('a failed native producer blocks only tests that need its artifacts', () =>
     ['Build Linux guest', x64, [x64]],
     ['Build Linux guest', linuxArm, [linuxArm, macArm]],
     ['Build native test inputs', x64, [x64]],
-    ['Build native test inputs', linuxArm, [linuxArm]],
-    ['Build native test inputs', macArm, [macArm]],
+    ['Go Tests', linuxArm, [linuxArm]],
+    ['Go Tests', macArm, [macArm]],
   ] as const) {
     const failed = jobId(producer, target)
     assert.deepEqual(targets.filter(t => waitsFor(jobId('Go Tests', t), failed)), blockedGo, failed)

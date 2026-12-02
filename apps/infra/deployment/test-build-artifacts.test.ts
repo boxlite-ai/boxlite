@@ -18,8 +18,6 @@ test('Go tests wait for matching native inputs and the Rust matrix starts after 
   const jobs = yaml('workflows/test.yml').jobs
   const { platforms } = JSON.parse(readFileSync(join(root, '.github/ci-config.json'), 'utf8'))
   const goJobs = Object.entries<any>(jobs).filter(([, job]) => job.name?.startsWith('Go Tests'))
-  const hosts = goJobs.map(([, job]) => job.needs.filter((id: string) => id !== 'changes'))
-  assert.equal(new Set(hosts.flat()).size, platforms.length, 'a failed host build must not gate another platform’s Go tests')
   const select = jobs.changes.steps.find((s: any) => s.id === 'native').run
   const work = mkdtempSync(join(tmpdir(), 'native-matrix-'))
   t.after(() => rmSync(work, { recursive: true, force: true }))
@@ -40,16 +38,23 @@ test('Go tests wait for matching native inputs and the Rust matrix starts after 
   }
   const targets = []
   for (const [id, job] of goJobs) {
-    const [, host] = job.needs
-    const [, guest] = jobs[host].needs
     const target = platform(id)
     targets.push(target)
-    assert.deepEqual(job.needs, ['changes', host])
-    assert.deepEqual(jobs[host].needs, ['changes', guest])
+    const x64 = target === 'linux-x64-gnu'
+    const guest = x64 ? 'build-test-guest' : 'build-test-guest-arm64'
+    assert.deepEqual(job.needs, ['changes', x64 ? 'build-test-runtime' : guest], target)
     assert.equal(jobs[guest].needs, 'changes')
-    assert.equal(platform(host), target)
     assert.equal(platform(guest), target === 'darwin-arm64' ? 'linux-arm64-gnu' : target)
-    for (const required of [id, host, guest]) assert.ok(jobs['test-conclusion'].needs.includes(required), required)
+    for (const required of [id, guest]) assert.ok(jobs['test-conclusion'].needs.includes(required), required)
+    if (!x64) {
+      const transfers = job.steps.filter((step: any) => /actions\/(upload|download)-artifact@/.test(step.uses ?? ''))
+      const sharedGuest = jobs[guest].steps.find((step: any) => step.uses?.startsWith('actions/upload-artifact@'))
+      assert.deepEqual(transfers.map((step: any) => step.with.name), [sharedGuest.with.name])
+      const assemble = job.steps.findIndex((step: any) => step.run?.includes('SKIP_GUEST_BUILD=1 make runtime:debug'))
+      const archive = job.steps.findIndex((step: any) => step.run?.includes('make build:go:archive'))
+      const coverage = job.steps.findIndex((step: any) => step.run === 'make coverage:go' && step.env.GO_TEST_ARCHIVE_READY === '1')
+      assert.ok(job.steps.indexOf(transfers[0]) < assemble && assemble < archive && archive < coverage, id)
+    }
   }
   assert.deepEqual(targets.sort(), platforms.map((p: any) => p.target).sort())
   const rust = jobs.rust
@@ -124,7 +129,7 @@ test('runtime transfer preserves linked binaries after the build tree disappears
   assert.throws(() => run(unpack), 'a partial archive must fail before consumers skip setup')
 })
 
-test('Node smoke tests reuse the TypeScript compiled for the Linux x64 npm package', () => {
+test('Node smoke tests reuse the TypeScript in the packed or restored Linux x64 npm package', (t) => {
   const jobs = yaml('workflows/build-node.yml').jobs
   const steps = Object.values<any>(jobs).flatMap(job => job.steps ?? [])
   const compilers = steps.filter(step => /^\s*npm run build\s*$/m.test(step.run ?? ''))
@@ -137,6 +142,22 @@ test('Node smoke tests reuse the TypeScript compiled for the Linux x64 npm packa
   const upload = jobs.build.steps.find((s: any) => s.uses?.startsWith('actions/upload-artifact') && s.with.name === download.with.name)
   assert.ok(upload)
   assert.equal(upload.if, "matrix.target == 'linux-x64-gnu'")
+  const extract = jobs.build.steps.find((s: any) => s.run?.includes('package/dist'))
+  assert.ok(extract, 'a restored npm package must supply the smoke test files even when packing is skipped')
+  assert.equal(extract.if, upload.if)
+  assert.ok(jobs.build.steps.indexOf(compilers[0]) < jobs.build.steps.indexOf(extract))
+  assert.ok(jobs.build.steps.indexOf(extract) < jobs.build.steps.indexOf(upload))
+  const work = mkdtempSync(join(tmpdir(), 'node-package-dist-'))
+  t.after(() => rmSync(work, { recursive: true, force: true }))
+  const sdk = join(work, extract['working-directory'])
+  mkdirSync(join(sdk, 'packages'), { recursive: true })
+  symlinkSync(join(root, 'sdks/node/package.json'), join(sdk, 'package.json'))
+  mkdirSync(join(sdk, 'dist'))
+  writeFileSync(join(sdk, 'dist/index.js'), 'compiled SDK')
+  execFileSync('npm', ['pack', '--ignore-scripts', '--pack-destination', 'packages'], { cwd: sdk, stdio: 'pipe' })
+  rmSync(join(sdk, 'dist'), { recursive: true })
+  execFileSync('bash', ['-eu', '-c', extract.run], { cwd: sdk })
+  assert.equal(readFileSync(join(work, upload.with.path, 'index.js'), 'utf8'), 'compiled SDK')
 })
 
 test('release Runner retries only the failed module download up to three times', (t) => {
