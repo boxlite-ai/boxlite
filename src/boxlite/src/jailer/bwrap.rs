@@ -351,6 +351,29 @@ fn inspect_system_dirs(root: &Path) -> Vec<SystemDir> {
         .collect()
 }
 
+/// Resolve the deepest existing ancestor of `dest` through symlinks and
+/// re-append any non-existent suffix, returning `None` on dangling symlinks or
+/// non-`NotFound` metadata errors.
+fn resolve_destination(dest: &Path) -> Option<PathBuf> {
+    let dest: PathBuf = dest.components().collect();
+    for ancestor in dest.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let canonical = ancestor.canonicalize().ok()?;
+                let suffix = dest.strip_prefix(ancestor).ok()?;
+                return Some(if suffix.as_os_str().is_empty() {
+                    canonical
+                } else {
+                    canonical.join(suffix)
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Builder for constructing bwrap command arguments.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -420,6 +443,17 @@ impl BwrapCommand {
     }
 
     fn add_system_dirs(&mut self, dirs: &[SystemDir], extra_destinations: &[&Path]) -> &mut Self {
+        let resolved_destinations: Vec<_> = extra_destinations
+            .iter()
+            .map(|dest| {
+                let resolved = (dest.is_absolute()
+                    && !dest.components().any(|part| part == Component::ParentDir))
+                .then(|| resolve_destination(dest))
+                .flatten();
+                (*dest, resolved)
+            })
+            .collect();
+
         for dir in dirs {
             match dir {
                 SystemDir::Bind(path) => self.ro_bind(path, path),
@@ -427,12 +461,16 @@ impl BwrapCommand {
                     let absolute_target = Path::new("/").join(target);
                     // An explicit mount on either side can change one view but not
                     // the other. Keep independent binds when that is possible.
-                    let conflicts = extra_destinations.iter().any(|dest| {
-                        !dest.is_absolute()
-                            || dest.components().any(|part| part == Component::ParentDir)
-                            || [path.as_path(), &absolute_target]
-                                .iter()
-                                .any(|alias| dest.starts_with(alias) || alias.starts_with(dest))
+                    let conflicts = resolved_destinations.iter().any(|(dest, resolved)| {
+                        let Some(resolved) = resolved else {
+                            return true;
+                        };
+                        [path.as_path(), &absolute_target].iter().any(|alias| {
+                            dest.starts_with(alias)
+                                || alias.starts_with(dest)
+                                || resolved.starts_with(alias)
+                                || alias.starts_with(resolved)
+                        })
                     });
                     if conflicts {
                         self.ro_bind(path, path)
@@ -763,70 +801,6 @@ mod tests {
     }
 
     #[test]
-    fn inspect_system_dirs_distinguishes_usrmerge_aliases_from_binds() {
-        use std::fs;
-        use std::os::unix::fs::symlink;
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        for name in ["usr/lib", "usr/bin", "opt/tools"] {
-            fs::create_dir_all(root.join(name)).unwrap();
-        }
-        symlink("usr/lib", root.join("lib")).unwrap();
-        symlink("/usr/bin", root.join("bin")).unwrap();
-        symlink("opt/tools", root.join("sbin")).unwrap();
-        symlink("usr/lib64", root.join("lib64")).unwrap();
-
-        let dirs = inspect_system_dirs(&root);
-        assert!(
-            matches!(
-                dirs.as_slice(),
-                [SystemDir::Bind(usr), SystemDir::UsrAlias { path: lib, target: lib_target },
-                 SystemDir::UsrAlias { path: bin, target: bin_target }, SystemDir::Bind(sbin)]
-                if usr == Path::new("/usr")
-                    && lib == Path::new("/lib") && lib_target == Path::new("usr/lib")
-                    && bin == Path::new("/bin") && bin_target == Path::new("/usr/bin")
-                    && sbin == Path::new("/sbin")
-            ),
-            "unexpected system directories: {dirs:?}"
-        );
-    }
-
-    #[test]
-    fn add_system_dirs_uses_binds_when_mount_destinations_overlap_aliases() {
-        let dirs = [
-            SystemDir::Bind("/usr".into()),
-            SystemDir::UsrAlias {
-                path: "/lib".into(),
-                target: "usr/lib".into(),
-            },
-        ];
-
-        let mut bwrap = BwrapCommand::new();
-        bwrap.add_system_dirs(&dirs, &[Path::new("/usr/libexec"), Path::new("/lib64")]);
-        assert_eq!(
-            bwrap.get_args(),
-            ["--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib"]
-        );
-
-        for destination in [
-            "/lib/extra",
-            "/usr/lib/extra",
-            "/usr",
-            "relative",
-            "/tmp/../lib",
-        ] {
-            let mut bwrap = BwrapCommand::new();
-            bwrap.add_system_dirs(&dirs, &[Path::new(destination)]);
-            assert_eq!(
-                bwrap.get_args(),
-                ["--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib"],
-                "destination: {destination}"
-            );
-        }
-    }
-
-    #[test]
     fn test_bwrap_available() {
         // This test will pass if bwrap is installed
         let available = is_available();
@@ -940,3 +914,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/bwrap_system_dirs.rs"]
+mod system_dir_tests;
