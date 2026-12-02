@@ -12,6 +12,8 @@ on:
         type: string
 
 env:
+  PIP_RETRIES: '3'
+  UV_HTTP_RETRIES: '3'
   SKIP_INSTALL_NODEJS: '1'
   CARGO_INCREMENTAL: '0'
 

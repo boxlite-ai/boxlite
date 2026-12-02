@@ -68,6 +68,8 @@ runs:
       if: steps.modules.outputs.cache-hit != 'true'
       shell: bash
       working-directory: apps/infra
+      env:
+        npm_config_fetch_retries: '3'
       run: npm ci
 
     # A caller may check out another commit after this action returns.

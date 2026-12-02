@@ -24,7 +24,7 @@ The connection needs permission to register workers and quota for the requested
 | `boxlite-2vcpu-8gbmem-30gbdisk` | Dashboard tests and API client drift |
 | `boxlite-4vcpu-8gbmem-30gbdisk` | Go CodeQL autobuild |
 | `boxlite-4vcpu-16gbmem-30gbdisk` | Go SDK release checks, Node SDK release tests and Node release packaging |
-| `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |
+| `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, the shared Linux x64 debug runtime build, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |
 | GitHub-hosted Ubuntu | API tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
 
 Each Node build packs its platform archive. The Node packaging job collects those archives, and `mbuild-release` attaches the verified release files on GitHub-hosted Ubuntu.
@@ -165,9 +165,11 @@ covers upper layers when the trunk is `main`; every layer needs `Test (conclusio
 Adding the trigger does not retroactively start missing runs for PRs already in a stack.
 
 On ready PRs that change the runner, the Linux x64 Go job enables KVM and
-requires the runner SIGTERM test to execute. It merges that coverage with the
-ordinary Go test profile. Other hosts run the process test when they can
-initialize a native runtime.
+requires the runner SIGTERM test to execute during hardware qualification.
+Other hosts run the process test when they can initialize a native runtime.
+
+Changing only `sdks/python/pyproject.toml` selects the infrastructure checks
+for Linux wheel packaging, including on draft PRs.
 
 Draft PRs defer the Rust, Python, Node and Go SDK coverage matrices, including Go
 vet and golangci-lint, which reuse the Go job's native build. The Lint and Format
@@ -208,10 +210,9 @@ so SSH guest tests can create private user/mount namespaces. This temporarily di
 Ubuntu's AppArmor user-namespace restriction, as the Nix job does for its jailer.
 Namespace setup failures remain test errors.
 
-`make coverage:bindings:external` runs `make test:unit:scripts` before collecting
-native SDK profiles. The infra job also runs `make test:unit:scripts` whenever
-`tests/scripts/` or a script it drives (`scripts/ci/`, `scripts/test/coverage-bindings.sh`)
-changes. A relative `CARGO_TARGET_DIR` is resolved from the repository
+Locally, `make coverage:bindings:external` runs `make test:unit:scripts` before collecting
+native SDK profiles. In CI the infra job owns those script tests whenever the scripts or native coverage are selected.
+A relative `CARGO_TARGET_DIR` is resolved from the repository
 root once, so Python and Node builds share the report's object directory.
 
 Linux x64 also runs the native KVM hardware tests and adds their profiles before
@@ -271,7 +272,54 @@ groups, require `codecov/patch` from the Codecov app in the main ruleset alongsi
 `Test (conclusion)`. Deploy the workflow before enabling that requirement so
 existing documentation-only PRs do not wait for a status they cannot publish.
 
-Go vet and golangci-lint run after Linux x64 Go coverage, reusing its native SDK build.
+### Shared test builds
+
+PRs and merge groups build the inputs for the selected suites once per workflow run.
+
+| Artifact | Built on | Consumed by |
+| --- | --- | --- |
+| Static Linux guest and filesystem tools | Linux x64 or ARM64 | Native runtime builds of the same architecture, including macOS ARM64 |
+| Debug runtime with links resolved | Linux x64 | Linux x64 Go tests, Rust file-copy and REST volume tests |
+| Symbol-adjusted Go test-support archive | Linux x64 when Go is selected | Linux x64 Go coverage and analyzers |
+| CLI and `volumes_rest` nextest archive | Linux x64 when Rust is selected | REST volume lifecycle on a separate runner |
+
+Rust-only changes need the x64 runtime. Go changes build native inputs for Linux x64, Linux ARM64 and macOS ARM64.
+
+Linux ARM64 and macOS ARM64 Go jobs download the same ARM64 guest and build their host runtime and Go archive on the test runner.
+Rerunning either Go job rebuilds those local inputs and reuses the guest artifact.
+
+If the x64 guest fails, both ARM64 hosts can still build and test using the shared ARM64 guest.
+The required Test conclusion includes each producer and test job.
+
+When Rust is selected, the unit matrix and the Linux x64 guest build can start together.
+
+```text
+Path selection ┬─ Rust Tests (Linux x64, Linux ARM64, macOS ARM64) ──────────→ Codecov (rust-unit)
+               └─ Linux x64 guest → Linux x64 runtime → VM file-copy tests → Codecov (rust-unit)
+```
+
+Each Rust job compiles its instrumented tests and uploads its own LCOV report.
+
+Script regressions run once in the infrastructure job.
+
+Each producer owns a target-specific artifact name within the run. A failed consumer downloads the successful producer's artifact, retained for seven days.
+
+After expiry, rerun the producers and consumers together. A new merge-group checkout starts a fresh run.
+
+The guest build used by release packages and the staged runner image retries pinned native downloads up to three times.
+Concurrent builds sharing `BOXLITE_CACHE` verify firmware in separate temporary files before publishing the archive under its SHA-256.
+
+Linux release containers inherit the workflow's download retry settings for npm, pip and uv.
+Go module and Git downloads retry the fetch; extraction, checksums, tests and publication keep their own failure status.
+
+In `build-node.yml`, the Linux x64 build compiles TypeScript once and packs the main npm package.
+Each Node/platform smoke job downloads that build's `dist` and imports it beside the matching native addon.
+After the matrix passes, the packaging job collects the staged npm tarballs for release.
+
+Linux x64 runs each full Go suite once with the default device permissions. It defers the named native metadata, configured-box SSH usage and runner SIGTERM tests to a KVM step.
+That step reuses the Go build, adds its results to the SDK and runner coverage profiles, and restores the original device permissions.
+The SSH usage drain must return an empty batch without starting the box.
+Go vet and golangci-lint then reuse its native SDK build.
 Go module-download caches hash the repository's nested `go.mod` and `go.sum` files;
 there is no root `go.sum`, and the SDK needs its `go.mod` included even without a
 checksum file. The Go build cache is not restored because it cannot detect changes
@@ -280,8 +328,7 @@ Formatting-only jobs disable module caching. Go test jobs initialize
 submodules before Rust cache setup and retain build state for both the root Cargo
 workspace and vendored libkrun. They retain workspace compilation outputs, while
 still invoking `make coverage:go` to rebuild changed code and current Git metadata.
-On Linux x64, a second Go coverage pass enables KVM and exercises nested runtime metadata and the local SSH usage drain. The drain must return an empty batch for a configured Box and leave its PID at zero. Both Go coverage passes contribute to the patch report.
-Finished native libraries are not reused without Cargo's freshness checks.
+The Go job builds its CGO archive with Cargo’s freshness checks.
 The Go lint job retains formatting checks. SDK and API test filters exclude Markdown and select
 the Make recipes they execute; the changes job still parses every Make include with `make -n help`.
 Client drift and VM E2E triggers also exclude Markdown-only changes.

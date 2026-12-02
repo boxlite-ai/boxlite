@@ -179,6 +179,10 @@ test('SDK test documentation does not rebuild SDKs: sdks/python/tests/README.md'
   assert.deepEqual(testSuites(['sdks/python/tests/README.md']), [])
 })
 
+test('changing only the Python packaging configuration selects the Python and infra suites', () => {
+  assert.deepEqual(testSuites(['sdks/python/pyproject.toml']), ['python', 'infra'])
+})
+
 // The infra job runs the script tests on any tests/scripts change; that
 // directory's prose still builds no SDK.
 test('script test documentation selects only the infra suite: tests/scripts/README.md', () => {
@@ -743,6 +747,15 @@ test('invalid image selections fail before any Docker invocation', () => {
     const { result, builds } = buildImages(selection)
     assert.equal(result.status, 1, selection)
     assert.deepEqual(builds, [], selection)
+  }
+})
+
+test('Linux wheel containers receive the release workflow download retries', () => {
+  const project = parseToml(readFileSync(join(REPO_ROOT, 'sdks/python/pyproject.toml'), 'utf8')) as any
+  const pass = project.tool.cibuildwheel.linux['environment-pass'] as string[]
+  for (const name of ['PIP_RETRIES', 'UV_HTTP_RETRIES']) {
+    assert.equal(workflow('build-wheels.yml').env[name], '3')
+    assert.ok(pass.includes(name), `wheel container must inherit ${name}`)
   }
 })
 

@@ -81,7 +81,7 @@ extract_kernel() {
     if [[ ! -f $tarball ]]; then
         # Download beside the cache entry so the final move is an atomic rename.
         partial="$cache/.linux-$KERNEL_VERSION.tar.xz.part.$$"
-        curl --fail --location --no-progress-meter --show-error --retry 3 \
+        curl --fail --location --no-progress-meter --show-error --retry 3 --retry-all-errors \
             --connect-timeout 30 --max-time 600 --retry-max-time 900 \
             "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KERNEL_VERSION.tar.xz" \
             --output "$partial"

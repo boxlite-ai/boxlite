@@ -94,6 +94,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '3'
+  npm_config_fetch_retries: '3'
+  UV_HTTP_RETRIES: '3'
+  PIP_RETRIES: '3'
+  YARN_HTTP_RETRY: '3'
 
 jobs:
   # Detect which files changed to conditionally run tests
@@ -104,7 +109,11 @@ jobs:
       pull-requests: read
     outputs:
       platforms: ${{ steps.config.outputs.platforms }}
+      linux-x64: ${{ steps.native.outputs.linux-x64-gnu }}
+      linux-arm64: ${{ steps.native.outputs.linux-arm64-gnu }}
+      darwin-arm64: ${{ steps.native.outputs.darwin-arm64 }}
       rust-toolchain: ${{ steps.config.outputs.rust-toolchain }}
+      artifact-retention-days: ${{ steps.config.outputs.artifact-retention-days }}
       python-test-matrix: ${{ steps.config.outputs.python-test-matrix }}
       node-test-matrix: ${{ steps.config.outputs.node-test-matrix }}
       # Keep file selection separate: deferred SDK coverage is not an empty diff.
@@ -164,6 +173,7 @@ jobs:
               - 'sdks/python/tests/**/!(*.md)'
               - 'sdks/go/**/!(*.md)'
               - 'scripts/test/coverage-bindings.sh'
+              - '.github/actions/restore-debug-runtime/**/!(*.md)'
               - 'tests/scripts/**/!(*.md)'
               - 'sdks/node/src/**/!(*.md)'
               - 'sdks/node/build.rs'
@@ -254,6 +264,7 @@ jobs:
               - '.github/actions/ci-config/**/!(*.md)'
               - '.github/workflows/test.yml'
             go:
+              - '.github/actions/restore-debug-runtime/**/!(*.md)'
               - '.github/actions/setup-boxlite-runner/**/!(*.md)'
               - 'sdks/go/**/!(*.md)'
               - 'src/deps/libgvproxy-sys/**/!(*.md)'
@@ -323,6 +334,7 @@ jobs:
             setup:
               - '.gitmodules'
               - 'scripts/setup/setup-submodules.sh'
+              - 'scripts/build/retry-fetch.sh'
               - 'scripts/test/test-setup-submodules.sh'
               - 'make/setup.mk'
               - 'make/test.mk'
@@ -330,6 +342,7 @@ jobs:
             infra:
               - 'apps/infra/**/!(*.md)'
               - '.github/**/!(*.md)'
+              - 'sdks/python/pyproject.toml'
               - 'Makefile'
               - 'make/test.mk'
               - 'make/coverage.mk'
@@ -337,15 +350,30 @@ jobs:
               # tests/scripts and the scripts it drives.
               - 'tests/scripts/**'
               - 'scripts/ci/**/!(*.md)'
+              - 'scripts/build/download-archive.sh'
+              - 'scripts/build/retry-fetch.sh'
+              - 'scripts/build/install-apk.sh'
+              - 'scripts/build/build-libseccomp.sh'
+              - 'scripts/setup/setup-*.sh'
+              - 'apps/{api,proxy,image-service,otel-collector,runner}/Dockerfile'
+              - 'apps/runner/packaging/dev-artifact.Dockerfile'
+              - 'scripts/util.sh'
               - 'scripts/test/coverage-bindings.sh'
               # The infra suite asserts Codecov's ignore list covers every test
               # source, so a change to it has to run that suite.
               - 'codecov.yml'
 
+      - name: Read per-platform test matrices
+        id: native
+        env:
+          PLATFORMS: ${{ steps.config.outputs.platforms }}
+        run: |
+          jq -r '.[] | "\(.target)=\([.] | tojson)"' <<< "$PLATFORMS" >> "$GITHUB_OUTPUT"
+
   infra:
     name: Workflow and infrastructure checks
     needs: changes
-    if: ${{ needs.changes.outputs.infra == 'true' }}
+    if: ${{ needs.changes.outputs.infra == 'true' || (needs.changes.outputs['sdk-tests-enabled'] == 'true' && needs.changes.outputs.rust == 'true') }}
     runs-on: boxlite
     timeout-minutes: 10
     permissions:
@@ -355,7 +383,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-boxlite-runner
       - name: Install CI script test dependencies
-        run: sudo apt-get install -y --no-install-recommends gcc libc6-dev patchelf python3-venv
+        run: sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends gcc libc6-dev patchelf python3-venv
       - uses: ./.github/actions/setup-rust
         with:
           cache: 'false'
@@ -365,8 +393,10 @@ jobs:
           cache: npm
           cache-dependency-path: apps/infra/package-lock.json
       - name: Type-check and test infrastructure scripts and workflows with coverage
+        if: needs.changes.outputs.infra == 'true'
         run: make coverage:infra
       - name: Upload infrastructure coverage to Codecov
+        if: needs.changes.outputs.infra == 'true'
         uses: codecov/codecov-action@v5
         with:
           files: target/coverage/infra/lcov.info
@@ -377,19 +407,161 @@ jobs:
       - name: Test CI and coverage scripts against fake tools
         run: make test:unit:scripts
 
+  # Each host waits for its own artifacts. The two ARM64 hosts share one guest.
+  build-test-guest:
+    name: Build Linux guest (linux-x64-gnu)
+    needs: changes
+    if: &native-x64-selected ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.go == 'true') }}
+    runs-on: &native-runner ${{ matrix.platform.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.platform.os }}
+    strategy: &linux-x64-platform
+      matrix:
+        platform: ${{ fromJSON(needs.changes.outputs.linux-x64) }}
+    timeout-minutes: 45
+    permissions: &read-contents
+      contents: read
+    steps: &guest-build-steps
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-boxlite-runner
+        if: runner.environment == 'self-hosted'
+        with:
+          native-build: 'true'
+      - uses: ./.github/actions/setup-go
+      - run: make setup:submodules
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: ${{ needs.changes.outputs.rust-toolchain }}
+      - run: make setup:build
+      - uses: ./.github/actions/sccache
+      - run: make guest PROFILE=debug
+      - name: Pack static guest executables
+        run: tar -czf "$RUNNER_TEMP/guest.tar.gz" -C "target/$(scripts/util.sh --target)/debug" boxlite-guest mke2fs resize2fs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-guest-${{ runner.arch }}
+          path: ${{ runner.temp }}/guest.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: ${{ needs.changes.outputs.artifact-retention-days }}
+
+  build-test-guest-arm64:
+    name: Build Linux guest (linux-arm64-gnu)
+    needs: changes
+    if: &go-selected ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.go == 'true' }}
+    runs-on: *native-runner
+    strategy: &linux-arm64-platform
+      matrix:
+        platform: ${{ fromJSON(needs.changes.outputs.linux-arm64) }}
+    timeout-minutes: 45
+    permissions: *read-contents
+    steps: *guest-build-steps
+
+  build-test-runtime:
+    name: Build native test inputs (linux-x64-gnu)
+    needs: [changes, build-test-guest]
+    if: *native-x64-selected
+    runs-on: *native-runner
+    strategy: *linux-x64-platform
+    timeout-minutes: 60
+    env: &firmware-cache
+      BOXLITE_CACHE: ${{ github.workspace }}/target/native
+    permissions: *read-contents
+    steps:
+      - &checkout-native
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-boxlite-runner
+        if: runner.environment == 'self-hosted'
+        with:
+          native-build: 'true'
+      - &setup-native-go
+        uses: ./.github/actions/setup-go
+      - &native-submodules
+        run: make setup:submodules
+      - &setup-native-rust
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain: ${{ needs.changes.outputs.rust-toolchain }}
+          cache-workspaces: |
+            . -> target
+            src/deps/libkrun-sys/vendor/libkrun -> target
+          cache-workspace-crates: 'true'
+      - &setup-native-build
+        run: make setup:build
+      - &native-sccache
+        uses: ./.github/actions/sccache
+      - &download-test-guest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: test-guest-${{ runner.arch }}
+          path: ${{ runner.temp }}
+      - &assemble-test-runtime
+        name: Assemble runtime from the matching Linux guest
+        run: |
+          guest="target/$(scripts/util.sh --target)/debug"
+          mkdir -p "$guest"
+          tar -xzf "$RUNNER_TEMP/guest.tar.gz" -C "$guest" boxlite-guest mke2fs resize2fs
+          SKIP_GUEST_BUILD=1 make runtime:debug
+      - name: Pack standalone runtime files
+        id: pack
+        run: |
+          # The stable runtime directory links into multiple Cargo target trees.
+          tar --zstd -chf "$RUNNER_TEMP/runtime.tar.zst" -C target/debug/runtime .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-runtime-${{ matrix.platform.target }}
+          overwrite: true
+          path: ${{ runner.temp }}/runtime.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ needs.changes.outputs.artifact-retention-days }}
+
+      - name: Build symbol-adjusted Go test library
+        if: needs.changes.outputs.go == 'true'
+        run: &build-go-archive make build:go:archive GO_CARGO_FEATURES="--features test-support"
+      - name: Compress Go test library
+        if: needs.changes.outputs.go == 'true'
+        run: zstd -T0 -q target/debug/libboxlite.a -o "$RUNNER_TEMP/libboxlite.a.zst"
+      - uses: actions/upload-artifact@v4
+        if: needs.changes.outputs.go == 'true'
+        with:
+          name: test-go-${{ matrix.platform.target }}
+          path: ${{ runner.temp }}/libboxlite.a.zst
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: ${{ needs.changes.outputs.artifact-retention-days }}
+      - uses: taiki-e/install-action@nextest
+        if: needs.changes.outputs.rust == 'true' && matrix.platform.target == 'linux-x64-gnu'
+      - name: Archive REST volume test and CLI
+        if: needs.changes.outputs.rust == 'true' && matrix.platform.target == 'linux-x64-gnu'
+        run: make build:test:rest
+      - uses: actions/upload-artifact@v4
+        if: needs.changes.outputs.rust == 'true' && matrix.platform.target == 'linux-x64-gnu'
+        with:
+          name: test-rest-linux-x64-gnu
+          path: target/volumes-rest.tar.zst
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: ${{ needs.changes.outputs.artifact-retention-days }}
+
   # Merge core, shared, REST, CLI, native VMM and Linux guest coverage.
   # Codecov gates changed lines at 90% and reports total coverage separately.
   rust:
     name: Rust Tests (${{ matrix.platform.target }})
     needs: changes
-    if: ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.rust == 'true' }}
+    if: &rust-selected ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.rust == 'true' }}
     runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJson(needs.changes.outputs.platforms) }}
+        platform: ${{ fromJSON(needs.changes.outputs.platforms) }}
 
-    permissions:
+    permissions: &coverage-permissions
       contents: read
       id-token: write
     steps:
@@ -405,7 +577,7 @@ jobs:
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y jq libseccomp-dev protobuf-compiler util-linux
+        run: sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && sudo apt-get install -y -o Acquire::Retries=3 jq libseccomp-dev protobuf-compiler util-linux
 
       # SSH guest tests need user/mount namespaces; Ubuntu's AppArmor blocks
       # them by default. This setting lasts only for the disposable runner.
@@ -426,7 +598,7 @@ jobs:
       - name: Check out vendored libkrun
         # net::socket_path's vendor-pin unit test reads the libkrun source.
         # The libkrun build itself stays stubbed below.
-        run: git submodule update --init --depth 1 -- src/deps/libkrun-sys/vendor/libkrun
+        run: sh scripts/build/retry-fetch.sh git submodule update --init --depth 1 -- src/deps/libkrun-sys/vendor/libkrun
 
       - name: Run Rust unit tests with coverage
         # The core crate's dev-dependency boxlite-test-utils re-enables its
@@ -450,7 +622,7 @@ jobs:
         if: matrix.platform.target == 'linux-x64-gnu' && needs.changes.outputs.vmm == 'true' && steps.vmm-kernel.outputs.cache-hit != 'true'
         timeout-minutes: 20
         run: |
-          sudo apt-get install -y build-essential bc bison flex curl xz-utils libelf-dev \
+          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils libelf-dev \
             gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu
           make vmm:boot:host
 
@@ -466,7 +638,7 @@ jobs:
       - name: Prepare real-guest test toolchain
         if: matrix.platform.target == 'linux-x64-gnu'
         run: |
-          sudo apt-get install -y musl-tools gperf
+          sudo apt-get install -y -o Acquire::Retries=3 musl-tools gperf
           rustup target add x86_64-unknown-linux-musl
 
       - name: Run real-kernel boot tests with coverage
@@ -489,15 +661,8 @@ jobs:
         if: matrix.platform.target == 'linux-x64-gnu'
         env:
           BOXLITE_DEPS_STUB: '1'
+          CI_SCRIPT_TESTS_SEPARATE: '1'
         run: make coverage:bindings:external
-
-      - name: Measure file-copy workflows with a real guest
-        if: matrix.platform.target == 'linux-x64-gnu' && needs.changes.outputs.rust == 'true'
-        timeout-minutes: 20
-        run: |
-          make setup:submodules
-          make setup:build
-          make coverage:copy:vm
 
       - name: Run OpenAPI reference-server unit tests
         # Keyed on BoxliteError's Display text (src/shared/src/errors.rs, in this
@@ -509,7 +674,8 @@ jobs:
         if: runner.os == 'Linux'
         run: make test:guest-perms
 
-      - name: Upload coverage to Codecov
+      - &upload-rust-coverage
+        name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
         with:
           files: target/coverage/lcov.info
@@ -528,11 +694,43 @@ jobs:
           disable_search: true
           fail_ci_if_error: true
 
+  rust-copy-vm:
+    name: Rust VM file-copy coverage (Linux x64)
+    needs: [changes, build-test-runtime]
+    if: *rust-selected
+    runs-on: ${{ matrix.platform.os }}
+    strategy: *linux-x64-platform
+    timeout-minutes: 45
+    permissions: *coverage-permissions
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: make setup:submodules
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: ${{ needs.changes.outputs.rust-toolchain }}
+      - uses: ./.github/actions/setup-go
+      - run: make setup:build
+      - run: sudo apt-get install -y -o Acquire::Retries=3 libseccomp-dev
+      - uses: taiki-e/install-action@nextest
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Enable KVM and unprivileged user namespaces
+        run: |
+          sudo chmod a+rw /dev/kvm
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - uses: ./.github/actions/restore-debug-runtime
+        with:
+          name: test-runtime-linux-x64-gnu
+      - name: Measure file-copy workflows with a real guest
+        run: make coverage:copy:vm
+      - *upload-rust-coverage
+
   # The volume REST lifecycle needs a real server process and its runtime
   # artifacts, but not a VM or persistent E2E runner.
   serve-rest-e2e:
     name: REST Server E2E (Linux)
-    needs: changes
+    needs: [changes, build-test-runtime]
     if: ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.rust == 'true' }}
     runs-on: boxlite-4vcpu-16gbmem-64gbdisk
     timeout-minutes: 45
@@ -548,14 +746,6 @@ jobs:
         with:
           native-build: 'true'
 
-      - uses: ./.github/actions/setup-go
-        with:
-          cache: 'false'
-
-      - uses: ./.github/actions/setup-rust
-        with:
-          toolchain: ${{ needs.changes.outputs.rust-toolchain }}
-
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
@@ -570,14 +760,18 @@ jobs:
       - name: Enable KVM access for the runtime warm-up
         run: sudo chmod a+rw /dev/kvm
 
-      - name: Prepare runtime dependencies
-        run: |
-          make setup:submodules
-          make setup:build
+      - uses: ./.github/actions/restore-debug-runtime
+        with:
+          name: test-runtime-linux-x64-gnu
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: test-rest-linux-x64-gnu
+          path: target
 
       - name: Run volume REST lifecycle E2E
         timeout-minutes: 20
-        run: make test:e2e:serve:volume
+        run: make test:rest:archive
 
   # Python SDK unit tests
   python:
@@ -704,7 +898,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-boxlite-runner
       - name: Install Go race detector dependencies
-        run: sudo apt-get install -y --no-install-recommends gcc libc6-dev
+        run: sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends gcc libc6-dev
       - uses: ./.github/actions/setup-go
       - name: Run Secret Server PostgreSQL integration tests
         env:
@@ -721,72 +915,64 @@ jobs:
 
   # Go SDK unit tests
   go:
-    name: Go Tests (${{ matrix.platform.target }})
-    needs: changes
-    if: ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.go == 'true' }}
+    name: Go Tests (linux-x64-gnu)
+    needs: [changes, build-test-runtime]
+    if: *go-selected
     runs-on: ${{ matrix.platform.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: ${{ fromJson(needs.changes.outputs.platforms) }}
+    strategy: *linux-x64-platform
 
-    permissions:
-      contents: read
-      id-token: write
+    permissions: *coverage-permissions
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
 
       - uses: ./.github/actions/setup-go
 
-      - name: Check out native dependency workspaces
-        # Cargo's cache action reads the nested workspace metadata during setup.
-        run: make setup:submodules
-
-      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/restore-debug-runtime
         with:
-          toolchain: ${{ needs.changes.outputs.rust-toolchain }}
-          cache-workspaces: |
-            . -> target
-            src/deps/libkrun-sys/vendor/libkrun -> target
-          cache-workspace-crates: 'true'
+          name: test-runtime-${{ matrix.platform.target }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: test-go-${{ matrix.platform.target }}
+          path: ${{ runner.temp }}
+      - name: Restore native Go library
+        run: |
+          mkdir -p target/debug
+          zstd -dq "$RUNNER_TEMP/libboxlite.a.zst" -o target/debug/libboxlite.a
 
-      - name: Install build dependencies
-        run: make setup:build
+      - &fetch-go-deps
+        name: Fetch Go test dependencies
+        run: |
+          for module in sdks/go src/deps/libgvproxy-sys/gvproxy-bridge apps/runner apps/image-service apps/secret-server; do
+            if [[ "$module" == apps/secret-server ]]; then
+              GOWORK=off sh scripts/build/retry-fetch.sh go -C "$module" mod download
+            else
+              sh scripts/build/retry-fetch.sh go -C "$module" mod download
+            fi
+          done
 
-      - uses: ./.github/actions/sccache
-
-      - name: Run Go SDK, networking and app tests with coverage
+      - &run-go-coverage
+        name: Run Go SDK, networking and app tests with coverage
+        env:
+          GO_TEST_ARCHIVE_READY: '1'
+          GO_SDK_COVERAGE_TAGS: ${{ matrix.platform.target == 'linux-x64-gnu' && 'boxlite_runner,boxlite_ssh_usage_test' || 'boxlite_runner' }}
+          GO_COVERAGE_DEFER_KVM: ${{ matrix.platform.target == 'linux-x64-gnu' && '1' || '' }}
         run: make coverage:go
 
-      - name: Qualify native runtime metadata, SSH usage, and runner shutdown with KVM coverage
-        id: nested-runtime-coverage
+      - name: Run native metadata, SSH usage and runner shutdown tests with KVM
         if: matrix.platform.target == 'linux-x64-gnu'
         timeout-minutes: 5
         env:
           BOXLITE_REQUIRE_NESTED_RUNTIME_TESTS: '1'
           BOXLITE_REQUIRE_RUNNER_SHUTDOWN_TEST: '1'
         run: |
-          mkdir -p target/coverage/full-go
-          for module in go-sdk gvproxy runner image-service secret-server; do
-            cp "target/coverage/$module.out" "target/coverage/full-go/$module.out"
-          done
+          mode=$(stat -c '%a' /dev/kvm)
+          trap 'sudo chmod "$mode" /dev/kvm' EXIT
           sudo chmod a+rw /dev/kvm
           make _ensure-kvm
-          make coverage:go GO_SDK_COVERAGE_TAGS=boxlite_runner,boxlite_integration GOTEST_FILTER="-count=1 -run 'NestedVirtualization|SSHUsageConfiguredLocal|TestRunnerDrainsPollOnSIGTERM'"
-          # Both passes instrument this checkout with the same atomic mode.
-          # Keep the complete suite's blocks as well as the hardware pass.
-          for module in go-sdk gvproxy runner image-service secret-server; do
-            report="target/coverage/$module.out"
-            full="target/coverage/full-go/$module.out"
-            if [[ "$(head -n 1 "$report")" != 'mode: atomic' || "$(head -n 1 "$full")" != 'mode: atomic' ]]; then
-              echo "Expected atomic coverage profiles for $module" >&2
-              exit 1
-            fi
-            tail -n +2 "$full" >> "$report"
-          done
+          make _coverage-go-kvm
 
-      # coverage:go has already built the native library needed by both analyzers.
+      # Both analyzers link the same library as coverage.
       - name: Run Go vet
         if: matrix.platform.target == 'linux-x64-gnu'
         run: make lint:go
@@ -798,7 +984,8 @@ jobs:
           working-directory: sdks/go
           args: --timeout=5m --build-tags boxlite_dev
 
-      - name: Upload Go coverage to Codecov
+      - &upload-go-coverage
+        name: Upload Go coverage to Codecov
         uses: codecov/codecov-action@v5
         with:
           files: target/coverage/go-sdk.out,target/coverage/gvproxy.out,target/coverage/runner.out,target/coverage/image-service.out,target/coverage/secret-server.out
@@ -806,6 +993,43 @@ jobs:
           use_oidc: true
           disable_search: true
           fail_ci_if_error: true
+
+  go-linux-arm64:
+    name: Go Tests (linux-arm64-gnu)
+    needs: [changes, build-test-guest-arm64]
+    if: *go-selected
+    runs-on: ${{ matrix.platform.os }}
+    strategy: *linux-arm64-platform
+    permissions: *coverage-permissions
+    env: *firmware-cache
+    steps: &arm-go-steps
+      - *checkout-native
+      - *setup-native-go
+      - *native-submodules
+      - *setup-native-rust
+      - *setup-native-build
+      - *native-sccache
+      - *download-test-guest
+      - *assemble-test-runtime
+      - name: Build symbol-adjusted Go test library
+        run: *build-go-archive
+      - name: Use the local debug runtime for Go tests
+        run: printf 'BOXLITE_RUNTIME_DIR=%s\nSETUP_DONE=1\n' "$GITHUB_WORKSPACE/target/debug/runtime" >> "$GITHUB_ENV"
+      - *fetch-go-deps
+      - *run-go-coverage
+      - *upload-go-coverage
+
+  go-darwin-arm64:
+    name: Go Tests (darwin-arm64)
+    needs: [changes, build-test-guest-arm64]
+    if: *go-selected
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      matrix:
+        platform: ${{ fromJSON(needs.changes.outputs.darwin-arm64) }}
+    permissions: *coverage-permissions
+    env: *firmware-cache
+    steps: *arm-go-steps
 
   guest_artifacts:
     name: Guest Artifacts (${{ matrix.os }} / ${{ matrix.target }} / ${{ matrix.profile }})
@@ -991,7 +1215,7 @@ jobs:
       - name: Install app dependencies
         run: "yarn install --immutable"
       - name: Install isolated Redis test dependency
-        run: sudo apt-get update && sudo apt-get install -y redis-server
+        run: sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && sudo apt-get install -y -o Acquire::Retries=3 redis-server
       - name: Run API unit tests
         run: "yarn nx run api:test --coverage --skip-nx-cache"
       - name: Run shared and standalone CI Listener tests
@@ -1024,7 +1248,7 @@ jobs:
           persist-credentials: ${{ false }}
       - uses: ./.github/actions/setup-boxlite-runner
       - name: Install native Node build dependencies
-        run: sudo apt-get install -y --no-install-recommends build-essential python3
+        run: sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends build-essential python3
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -1121,7 +1345,27 @@ jobs:
   # NOTE: keep `needs` in sync with the jobs above when adding/removing jobs.
   test-conclusion:
     name: Test (conclusion)
-    needs: [changes, infra, rust, serve-rest-e2e, python, node, go, secret-server-postgres, setup, api, dashboard, plugins, guest_artifacts, coverage-empty]
+    needs:
+      - changes
+      - infra
+      - build-test-guest
+      - build-test-guest-arm64
+      - build-test-runtime
+      - rust
+      - rust-copy-vm
+      - serve-rest-e2e
+      - python
+      - node
+      - go
+      - go-linux-arm64
+      - go-darwin-arm64
+      - secret-server-postgres
+      - setup
+      - api
+      - dashboard
+      - plugins
+      - guest_artifacts
+      - coverage-empty
     if: ${{ !cancelled() }}
     runs-on: boxlite
     permissions: {}

@@ -123,8 +123,10 @@ test('only a full retry can restore, while fresh and selected jobs build and upl
     assert.equal(cache.with.dependency, save.with.dependency)
     assert.match(cache.if, /build_plan != ''/)
     assert.match(save.if, /steps.cache.outputs.hit != 'true'/)
-    for (const step of producer.steps.filter(step => step.uses?.startsWith('actions/upload-artifact@')))
-      assert.equal(step.if, undefined, 'publish current-attempt artifacts on either build or restore')
+    for (const step of producer.steps.filter(step => step.uses?.startsWith('actions/upload-artifact@'))) {
+      const platform = step.with.name === 'node-sdk-dist' ? "matrix.target == 'linux-x64-gnu'" : undefined
+      assert.equal(step.if, platform, 'publish every applicable artifact on both fresh builds and cache hits')
+    }
     assert.ok(producer.steps.some(step => step.name?.startsWith('Build cache receipt ') && step.if))
   }
 })

@@ -873,6 +873,13 @@ test\:e2e\:serve\:volume:
 	@echo "🧪 Starting boxlite serve and exercising volume REST CRUD..."
 	@$(MAKE) test:integration:cli FILTER=volume_crud_over_rest
 
+PHONY_TARGETS += build\:test\:rest test\:rest\:archive
+build\:test\:rest:
+	@cargo nextest archive -p boxlite-cli --test volumes_rest --archive-file target/volumes-rest.tar.zst
+
+test\:rest\:archive:
+	@cargo-nextest nextest run --archive-file target/volumes-rest.tar.zst --workspace-remap "$(PROJECT_ROOT)" --profile vm --no-tests=fail -E 'test(=volume_crud_over_rest)'
+
 # Validate acceptance-client invocation without a running cloud or VM.
 test\:e2e\:drivers:
 	@cargo test --locked -p boxlite-e2e-rust $(CARGOTEST_FILTER)
