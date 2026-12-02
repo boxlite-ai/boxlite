@@ -606,10 +606,7 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 		// host-bind consumer even though the box is mounting a managed volume.
 		// hostPath stays at the volume root; subPath and readOnly remain part
 		// of the mount configuration so guest resolution can enforce them.
-		opts = append(
-			opts,
-			boxlite.WithBindMountSubPath(vol.hostPath, vol.mountPath, vol.subPath, vol.readOnly),
-		)
+		opts = append(opts, bindMountOption(vol))
 	}
 
 	if len(volumeMounts) > 0 {

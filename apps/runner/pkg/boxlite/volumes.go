@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/common-go/pkg/log"
 	"github.com/boxlite-ai/runner/cmd/runner/config"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
@@ -67,6 +68,21 @@ type volumeMount struct {
 	// destroy (destroy unbinds, never deletes data).
 	dataDir           string
 	filestoreInstance string
+}
+
+// bindMountOption picks the persisted mount shape for one prepared cloud
+// volume. A whole-volume read-write mount keeps the plain bind form the
+// pre-mount-options runtime wrote: its semantics are identical on both sides,
+// so a rolled-back runner must still be able to restart the box. The typed
+// cloud form only behaves differently across a rollback when a subPath
+// narrows the view or readOnly changes writability — exactly the mounts whose
+// persisted marker makes an old runtime refuse to start rather than silently
+// mount the whole root writable.
+func bindMountOption(vol volumeMount) boxlite.BoxOption {
+	if vol.subPath == "" && !vol.readOnly {
+		return boxlite.WithBindMount(vol.hostPath, vol.mountPath)
+	}
+	return boxlite.WithBindMountSubPath(vol.hostPath, vol.mountPath, vol.subPath, vol.readOnly)
 }
 
 // boxVolumeMountEntry is one volume of one box in the box's mount record.

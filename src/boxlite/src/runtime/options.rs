@@ -2010,6 +2010,43 @@ mod tests {
             .expect_err("a mount option this runtime does not understand must fail closed");
     }
 
+    /// A whole-volume read-write mount behaves identically on both runtime
+    /// generations, so it must persist in the pre-mount-options shape: no
+    /// `managed_volume` key for the old runtime's "both origins" rule to trip
+    /// over. This is what lets a rolled-back runner restart a box that was
+    /// created without any of the new mount options.
+    #[test]
+    fn whole_volume_rw_binds_persist_in_the_rollback_compatible_shape() {
+        let plain = VolumeSpec::bind_mount("/volume-root", "/data");
+        let json = serde_json::to_value(&plain).unwrap();
+        assert_eq!(json["host_path"], "/volume-root");
+        assert_eq!(json["guest_path"], "/data");
+        assert_eq!(json["read_only"], false);
+        assert!(json.get("managed_volume").is_none(), "{json}");
+        assert_eq!(json["cloud_volume"], false);
+        assert!(json.get("sub_path").is_none(), "{json}");
+        plain
+            .validate()
+            .expect("the new runtime accepts a plain host bind");
+
+        // Model the old runtime's schema: it never learned sub_path or
+        // cloud_volume, so serde drops them, and the surviving shape is a
+        // plain host bind with no origin conflict.
+        #[derive(serde::Deserialize, Debug)]
+        struct OldVolumeSpec {
+            #[serde(default)]
+            managed_volume: Option<String>,
+            #[serde(default)]
+            host_path: String,
+        }
+        let old: OldVolumeSpec = serde_json::from_value(json).unwrap();
+        assert!(
+            old.managed_volume.is_none(),
+            "no marker may reach the old runtime: {old:?}"
+        );
+        assert!(!old.host_path.is_empty());
+    }
+
     /// Boxes written before `mounts` existed have no such key in their config;
     /// they must load with no mounts rather than fail to load.
     #[test]

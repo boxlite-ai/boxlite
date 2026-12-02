@@ -364,6 +364,29 @@ func TestWithBindMountSubPathKeepsCloudVolumeOptions(t *testing.T) {
 	}
 }
 
+// The runner persists whole-volume read-write cloud mounts through
+// WithBindMount exactly so a rolled-back runtime can restart them: the legacy
+// volume entry stays off the typed cloud contract, which is what an old
+// runtime's persisted-config validation rejects.
+func TestWithBindMountKeepsTheLegacyPersistedShape(t *testing.T) {
+	cfg := &boxConfig{}
+	WithBindMount("/volume-root", "/data")(cfg)
+
+	if len(cfg.volumes) != 1 {
+		t.Fatalf("volumes: got %d, want one", len(cfg.volumes))
+	}
+	vol := cfg.volumes[0]
+	if vol.cloudVolume {
+		t.Errorf("plain bind must stay off the typed cloud contract: %#v", vol)
+	}
+	if vol.hostPath != "/volume-root" || vol.guestPath != "/data" || vol.subPath != "" || vol.readOnly {
+		t.Errorf("plain bind option: got %#v", vol)
+	}
+	if !cfg.checkpointOverride {
+		t.Error("plain bind must still override the checkpoint, got checkpointOverride=false")
+	}
+}
+
 func TestWithSecretPreservesHeaders(t *testing.T) {
 	secret := Secret{Name: "test", Value: "value", Hosts: []string{"api.example.com"}, Headers: map[string]string{"x-goog-api-key": "{value}"}}
 	config := &boxConfig{}
