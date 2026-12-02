@@ -68,6 +68,21 @@ func TestCreateBoxJobTracesWaitPreparationAndCompletionReport(t *testing.T) {
 	if ended["job.wait"] != nil && time.Since(ended["job.wait"].StartTime()) < 500*time.Millisecond {
 		t.Errorf("job.wait did not start at the job creation timestamp: %v", ended["job.wait"].StartTime())
 	}
+	if ended["job.wait"] != nil {
+		attributes := make(map[string]string)
+		for _, item := range ended["job.wait"].Attributes() {
+			attributes[string(item.Key)] = item.Value.AsString()
+		}
+		if attributes["job.id"] != testJobId || attributes["box_id"] != testBoxId {
+			t.Errorf("job.wait identity attributes = %v", attributes)
+		}
+		if attributes["job.type"] != string(apiclient.JOBTYPE_CREATE_BOX) {
+			t.Errorf("job.wait job.type = %q", attributes["job.type"])
+		}
+		if attributes["job.enqueued_at"] != job.GetCreatedAt() {
+			t.Errorf("job.wait job.enqueued_at = %q, want %q", attributes["job.enqueued_at"], job.GetCreatedAt())
+		}
+	}
 	if ended["job"] != nil && ended["job.wait"] != nil && ended["job"].StartTime().After(ended["job.wait"].StartTime()) {
 		t.Errorf("job parent starts after job.wait: job=%v wait=%v", ended["job"].StartTime(), ended["job.wait"].StartTime())
 	}

@@ -6,10 +6,10 @@
 import { Injectable, OnModuleInit } from '@nestjs/common'
 import { InjectDataSource } from '@nestjs/typeorm'
 import { context, metrics } from '@opentelemetry/api'
-import { DataSource } from 'typeorm'
+import { DataSource, EntityManager } from 'typeorm'
 import { QueryResultCache } from 'typeorm/cache/QueryResultCache'
 import { QueryResultCacheOptions } from 'typeorm/cache/QueryResultCacheOptions'
-import { startTimedOperation } from '../decorators/otel.decorator'
+import { startTimedEvent, startTimedOperation } from '../decorators/otel.decorator'
 
 type PostgresPool = {
   totalCount: number
@@ -34,6 +34,26 @@ export class DatabaseTelemetry implements OnModuleInit {
   onModuleInit(): void {
     this.instrumentPool()
     this.instrumentQueryCache()
+    this.instrumentTransactions()
+  }
+
+  private instrumentTransactions(): void {
+    if (this.dataSource.options.type !== 'postgres' || !this.dataSource.manager) return
+    const manager = this.dataSource.manager
+    const transaction = manager.transaction.bind(manager) as (...args: any[]) => Promise<unknown>
+    manager.transaction = ((...args: any[]) => {
+      const operation = startTimedOperation('db.transaction', { 'db.system': 'postgresql' })
+      return context.with(operation.ctx, async () => {
+        try {
+          const result = await transaction(...args)
+          operation.finish('success', undefined, { 'db.transaction.outcome': 'commit' })
+          return result
+        } catch (error) {
+          operation.finish('error', error, { 'db.transaction.outcome': 'rollback' })
+          throw error
+        }
+      })
+    }) as EntityManager['transaction']
   }
 
   private instrumentPool(): void {
@@ -53,8 +73,7 @@ export class DatabaseTelemetry implements OnModuleInit {
     const connect = pool.connect.bind(pool)
     pool.connect = (...args: any[]) => {
       const startedAt = performance.now()
-      const record = (status: 'success' | 'error') =>
-        waitDuration.record(performance.now() - startedAt, { status })
+      const record = (status: 'success' | 'error') => waitDuration.record(performance.now() - startedAt, { status })
       const callback = args[0]
       if (typeof callback === 'function') {
         return connect((error: unknown, ...rest: unknown[]) => {
