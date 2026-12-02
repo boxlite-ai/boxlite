@@ -25,7 +25,7 @@ function makePendingJob(id: string): Job {
   } as unknown as Job
 }
 
-function makeService(pendingJobs: Job[], claimMatches: (id: string) => boolean) {
+function makeService(pendingJobs: Job[], claimMatches: (id: string) => boolean, mountOptionsBoxIds: string[] = []) {
   const jobRepository = {
     find: jest.fn().mockResolvedValue(pendingJobs),
     update: jest.fn(async () => ({
@@ -35,14 +35,19 @@ function makeService(pendingJobs: Job[], claimMatches: (id: string) => boolean) 
     create: jest.fn((row: Job) => row),
     save: jest.fn(),
   }
+  const boxRepository = {
+    find: jest.fn().mockResolvedValue(mountOptionsBoxIds.map((id) => ({ id }))),
+  }
 
-  const service = new JobService(jobRepository as any, {} as any, {} as any)
-  return { service, jobRepository }
+  const service = new JobService(jobRepository as any, boxRepository as any, {} as any, {} as any)
+  return { service, jobRepository, boxRepository }
 }
 
 // claimPendingJobs is private; poll routing is exercised elsewhere.
-function claimPendingJobs(service: JobService, runnerId: string, limit: number) {
-  return (service as any).claimPendingJobs(runnerId, limit) as Promise<Array<{ id: string; status: JobStatus }>>
+function claimPendingJobs(service: JobService, runnerId: string, limit: number, capabilities: string[] = []) {
+  return (service as any).claimPendingJobs(runnerId, limit, capabilities) as Promise<
+    Array<{ id: string; status: JobStatus }>
+  >
 }
 
 describe('JobService.claimPendingJobs', () => {
@@ -93,12 +98,53 @@ describe('JobService.claimPendingJobs', () => {
 
     await expect(claimPendingJobs(service, 'runner-1', 10)).rejects.toThrow('deadlock detected')
   })
+
+  // A runner id survives binary rollbacks, and the stored capability report
+  // can outlive the binary that wrote it. The claim must therefore trust the
+  // poll's own declaration, not the report: a rolled-back binary polls without
+  // declaring volume-mount-options, and its queued read-only creates stay
+  // pending instead of being executed writable.
+  it('leaves a mount-options job pending when the poll does not declare the capability', async () => {
+    const jobs = [makePendingJob('job-1')]
+    const { service, boxRepository } = makeService(jobs, () => true, ['box-job-1'])
+
+    const claimed = await claimPendingJobs(service, 'runner-1', 10)
+
+    expect(claimed).toEqual([])
+    expect(boxRepository.find).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ requiresVolumeMountOptions: true }) }),
+    )
+  })
+
+  it('claims a mount-options job when the poll itself declares the capability', async () => {
+    const jobs = [makePendingJob('job-1')]
+    const { service, boxRepository } = makeService(jobs, () => true, ['box-job-1'])
+
+    const claimed = await claimPendingJobs(service, 'runner-1', 10, ['volume-mount-options'])
+
+    expect(claimed.map((job) => job.id)).toEqual(['job-1'])
+    expect(boxRepository.find).toHaveBeenCalledTimes(1)
+  })
+
+  it('still claims ordinary jobs from a poll that declares no capabilities', async () => {
+    const jobs = [makePendingJob('job-gated'), makePendingJob('job-plain')]
+    const { service, jobRepository } = makeService(jobs, () => true, ['box-job-gated'])
+
+    const claimed = await claimPendingJobs(service, 'runner-1', 10)
+
+    expect(claimed.map((job) => job.id)).toEqual(['job-plain'])
+    expect(jobRepository.update).toHaveBeenCalledWith(
+      { id: In(['job-plain']), status: JobStatus.PENDING },
+      expect.objectContaining({ status: JobStatus.IN_PROGRESS }),
+      { returning: ['id'] },
+    )
+  })
 })
 
 describe('JobService.findJobsForRunner', () => {
   it('keeps numbered pages and seeks by immutable ID for cursor requests', async () => {
     const repository = { findAndCount: jest.fn().mockResolvedValue([[], 0]) }
-    const service = new JobService(repository as any, {} as any, {} as any)
+    const service = new JobService(repository as any, { find: async () => [] } as any, {} as any, {} as any)
     const status = JobStatus.IN_PROGRESS
     const runnerId = 'runner-1'
     await service.findJobsForRunner(runnerId)

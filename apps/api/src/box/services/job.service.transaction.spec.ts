@@ -44,7 +44,7 @@ function makeService(transactionalJob: Job) {
       return Promise.resolve()
     }),
   }
-  const service = new JobService(jobRepository as any, {} as any, jobStateHandlerService as any)
+  const service = new JobService(jobRepository as any, { find: async () => [] } as any, {} as any, jobStateHandlerService as any)
   return { entityManager, jobRepository, jobStateHandlerService, service }
 }
 
@@ -56,7 +56,7 @@ describe('JobService creation diagnostics', () => {
       parameters: ['do-not-log'],
     })
     const jobRepository = { insert: jest.fn().mockRejectedValue(failure) }
-    const service = new JobService(jobRepository as any, {} as any, {} as any)
+    const service = new JobService(jobRepository as any, { find: async () => [] } as any, {} as any, {} as any)
     const log = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
 
     try {
