@@ -117,8 +117,13 @@ describe('BoxLite REST routing', () => {
         canActivate: (context: any) => {
           context.switchToHttp().getRequest().user = {
             organizationId: 'org-123',
-            organization: { id: 'org-123' },
+            organization: {
+              id: 'org-123',
+              appHostingPermissions: ['read:apps', 'write:apps', 'delete:apps'],
+            },
             organizationUser: {
+              organizationId: 'org-123',
+              userId: 'user-1',
               role: 'member',
               assignedRoles: [{ permissions: [OrganizationResourcePermission.WRITE_BOXES] }],
             },
@@ -242,7 +247,6 @@ describe('BoxLite REST routing', () => {
     expect(await legacy.json()).toEqual({ boxes: [] })
   })
 
-<<<<<<< HEAD
   it.each(['/api/v1/boxes/aB3cD4eF5gH6/usage', '/api/v1/default/boxes/aB3cD4eF5gH6/usage'])(
     'GET %s reads the usage for the authenticated organization',
     async (path) => {
@@ -250,7 +254,9 @@ describe('BoxLite REST routing', () => {
       const response = await get(path)
       expect(response.status).toBe(200)
       expect(await response.json()).toEqual(['aB3cD4eF5gH6', 'org-123'])
-=======
+    },
+  )
+
   it.each(['/api/v1/boxes/create-simulate', '/api/v1/default/boxes/create-simulate'])(
     'POST %s runs simulation without creating a Box',
     async (path) => {
@@ -281,7 +287,6 @@ describe('BoxLite REST routing', () => {
         host_for_stat: expect.any(String),
       })
       expect(simulateCreate).toHaveBeenCalledWith(expect.objectContaining({ image: 'base' }), { id: 'org-123' })
->>>>>>> 270b1b8e3 (feat(api): add read-only create simulation endpoint)
     },
   )
 

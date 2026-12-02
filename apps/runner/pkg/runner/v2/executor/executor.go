@@ -124,15 +124,6 @@ func (e *Executor) directJobCache() *jobCache {
 	return e.jobcache
 }
 
-func (e *Executor) directJobCache() *jobCache {
-	e.operationMu.Lock()
-	defer e.operationMu.Unlock()
-	if e.jobcache == nil {
-		e.jobcache = newJobCache(defaultJobCacheTTL, defaultJobCacheCapacity, time.Now)
-	}
-	return e.jobcache
-}
-
 // AcceptDirectCreate atomically registers a direct CREATE_BOX and returns without waiting for native work.
 func (e *Executor) AcceptDirectCreate(ctx context.Context, job *apiclient.Job) error {
 	ctx = context.WithoutCancel(ctx)

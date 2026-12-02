@@ -11,6 +11,7 @@ import { AuthContext, OrganizationAuthContext } from '../../common/interfaces/au
 import { SystemRole } from '../../user/enums/system-role.enum'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
+import { Singleflight } from '../../common/utils/singleflight.util'
 import { Organization } from '../entities/organization.entity'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { OrganizationAccessCache } from '../services/organization-access-cache.service'
@@ -21,6 +22,7 @@ export class OrganizationAccessGuard implements CanActivate {
   protected readonly logger = new Logger(OrganizationAccessGuard.name)
   @InjectRedis() private readonly redis: Redis
   private accessCache?: OrganizationAccessCache
+  private membershipSingleflight = new Singleflight()
 
   constructor(
     private readonly organizationService: OrganizationService,
@@ -146,11 +148,14 @@ export class OrganizationAccessGuard implements CanActivate {
   private async getCachedOrganizationUser(organizationId: string, userId: string): Promise<OrganizationUser | null> {
     try {
       this.accessCache ??= new OrganizationAccessCache(this.redis)
-      return await this.accessCache.getOrganizationUser(organizationId, userId, () =>
-        this.organizationUserService.findOne(organizationId, userId),
+      return await this.membershipSingleflight.run(`membership:${organizationId}:${userId}`, () =>
+        this.accessCache!.getOrganizationUser(organizationId, userId, () =>
+          this.organizationUserService.findOneCached(organizationId, userId),
+        ),
       )
     } catch (ex) {
       this.logger.error('Error getting cached organization user:', ex)
       return null
     }
+  }
 }

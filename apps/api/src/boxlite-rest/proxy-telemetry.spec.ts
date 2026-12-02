@@ -50,6 +50,15 @@ async function histogramPoints(name: string): Promise<any[]> {
     .flatMap((metric): any[] => metric.dataPoints as any[])
 }
 
+function expectSpanParent(childName: string, parentName: string): void {
+  const child = spans(childName)[0]
+  const parent = spans(parentName)[0]
+  expect(child).toBeDefined()
+  expect(parent).toBeDefined()
+  expect(child?.parentSpanContext?.spanId).toBe(parent?.spanContext().spanId)
+  expect(child?.spanContext().traceId).toBe(parent?.spanContext().traceId)
+}
+
 function proxyRequest() {
   return Object.assign(new EventEmitter(), { setHeader: jest.fn(), destroy: jest.fn(), reusedSocket: false })
 }

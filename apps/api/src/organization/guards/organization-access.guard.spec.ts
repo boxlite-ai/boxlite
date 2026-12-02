@@ -24,10 +24,20 @@ function httpContext(request: Record<string, unknown>): ExecutionContext {
 function createGuard() {
   const organization = { id: 'org-123' }
   const organizationUser = { organizationId: 'org-123', userId: 'user-1' }
+  const store = new Map<string, string>()
   const redis = {
-    get: jest.fn().mockResolvedValue(null),
-    set: jest.fn().mockResolvedValue('OK'),
-    eval: jest.fn().mockResolvedValue(1),
+    get: jest.fn(async (key: string) => store.get(key) ?? null),
+    set: jest.fn(async (key: string, value: string) => {
+      store.set(key, value)
+      return 'OK'
+    }),
+    eval: jest.fn(async (_script: string, numKeys: number, generationKey: string, cacheKey: string) => {
+      const current = store.get(generationKey) ?? '0'
+      const generation = store.get(`${cacheKey}:generation`) ?? '0'
+      if (current !== generation) return 0
+      store.set(generationKey, generation)
+      return 1
+    }),
   }
   const organizationService = {
     findOne: jest.fn().mockResolvedValue(organization),
@@ -111,7 +121,7 @@ describe('OrganizationAccessGuard', () => {
 
     await expect(Promise.all([first, second])).resolves.toEqual([true, true])
     expect(mocks.organizationService.findOne).toHaveBeenCalledTimes(1)
-    expect(mocks.organizationUserService.findOne).toHaveBeenCalledTimes(1)
+    expect(mocks.organizationUserService.findOneCached).toHaveBeenCalledTimes(2)
   })
 
   // The membership lookup answers for any user: TypeORM drops a where condition

@@ -57,9 +57,6 @@ export class BoxAutoResumeService {
     timing: RequestTiming = requestTiming(),
     activeReplacement = false,
   ): Promise<void> {
-    this.boxService.assertOrganizationIsNotSuspended(organization)
-    // The caller just read this snapshot; a ready box needs no lock or second read.
-    if (isReady(admittedBox)) return
     const boxId = admittedBox.id
     let confirmedAt: number | undefined
     const onStarted = () => {
