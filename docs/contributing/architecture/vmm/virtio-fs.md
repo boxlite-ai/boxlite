@@ -383,8 +383,9 @@ first so a control operation that still holds an `Arc<AggregateFs>` cannot
 reach a dead device.
 
 Exports configured at boot start in `Mounted`. Dynamic `register_fd` exports
-start in `Preparing` and refuse snapshots; the mount controller does not report
-phase transitions through `set_export_phase`.
+start in `Preparing` and are saved with the session; cold restore records them
+as `Mounted`. The mount controller does not report phase transitions through
+`set_export_phase`.
 
 `Fs::save_state` requires an activated, quiesced device with frozen exports.
 The VM parks vCPUs and pauses worker dispatch before quiescing devices, then
@@ -418,7 +419,7 @@ returns `SnapshotError::Refused` with the affected object and reason under
 these conditions:
 
 - The device has not been quiesced and frozen.
-- An export is `Preparing` or `Detaching`.
+- An export is `Detaching`: the guest is unmounting it and its nodes are leaving the session.
 - A live node belongs to an export that has been unmounted.
 - The host path of an export root cannot be read, so no node path can be made relative to it.
 
@@ -439,6 +440,10 @@ Cold restore uses `RestoreConfig.filesystem` with the boot `FsConfig` tag,
 share names and read-only policy. Share paths supply the saved export roots.
 The builder opens those roots with the boot flags and passes them to
 `Fs::restoring`, which starts without configured exports.
+
+Exports added through `register_fd` are listed as shares with their
+directories; a session whose exports do not match the supplied directories is
+refused.
 
 `Fs::restore_state` requires a cold device and an active saved transport;
 inactive virtio-fs snapshots are refused. It restores the FUSE session and both
