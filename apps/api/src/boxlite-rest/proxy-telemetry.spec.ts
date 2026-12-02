@@ -19,6 +19,7 @@ import { BoxliteProxyController } from './boxlite-proxy.controller'
 import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { startTimedOperation } from '../common/decorators/otel.decorator'
+import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
 import { otelSdk } from '../tracing'
 
 jest.mock('http-proxy-middleware', () => ({
@@ -187,6 +188,69 @@ describe('runner proxy telemetry', () => {
     expect(spans('box.runner_proxy_connect')[0].attributes['runner.tcp_duration_ms']).toEqual(expect.any(Number))
     expect(upstreamSocket.listenerCount('connect')).toBe(0)
     expect(spans('box.runner_proxy_ttfb')).toHaveLength(0)
+  })
+
+  it('finishes immediately for a reused socket already assigned to the request', () => {
+    const request = Object.assign(proxyRequest(), { socket: socket(), reusedSocket: true })
+
+    startRunnerConnectionInstrumentation('box.preallocated_connect', request as any, 'http')
+
+    expect(spans('box.preallocated_connect')).toHaveLength(1)
+    expect(spans('box.preallocated_connect')[0].attributes).toMatchObject({
+      'runner.connect_stage': 'reuse',
+      'runner.reused_socket': true,
+    })
+    expect(request.listenerCount('socket')).toBe(0)
+  })
+
+  it('measures direct IP connections without inventing a DNS phase', () => {
+    const request = proxyRequest()
+    const upstreamSocket = socket()
+    startRunnerConnectionInstrumentation('box.ip_connect', request as any, 'http')
+    request.emit('socket', upstreamSocket)
+
+    upstreamSocket.emit('connect')
+
+    expect(spans('box.ip_connect')).toHaveLength(1)
+    expect(spans('box.ip_connect')[0].attributes['runner.tcp_duration_ms']).toEqual(expect.any(Number))
+    expect(spans('box.ip_connect')[0].attributes).not.toHaveProperty('runner.dns_duration_ms')
+  })
+
+  it('ends connection telemetry on DNS failure and removes socket listeners', () => {
+    const request = proxyRequest()
+    const upstreamSocket = socket()
+    const operation = startRunnerConnectionInstrumentation('box.dns_failure', request as any, 'http')
+    request.emit('socket', upstreamSocket)
+
+    upstreamSocket.emit('lookup', new Error('DNS lookup failed'))
+    operation.finish()
+
+    expect(spans('box.dns_failure')).toHaveLength(1)
+    expect(spans('box.dns_failure')[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(upstreamSocket.listenerCount('lookup')).toBe(0)
+    expect(upstreamSocket.listenerCount('connect')).toBe(0)
+    expect(request.listenerCount('error')).toBe(0)
+  })
+
+  it('separates TCP from TLS establishment for HTTPS connections', () => {
+    const request = proxyRequest()
+    const upstreamSocket = socket()
+    startRunnerConnectionInstrumentation('box.tls_connect', request as any, 'https')
+    request.emit('socket', upstreamSocket)
+    upstreamSocket.emit('lookup', null, '127.0.0.1', 4, 'runner.local')
+    upstreamSocket.emit('connect')
+
+    expect(spans('box.tls_connect')).toHaveLength(0)
+    upstreamSocket.emit('secureConnect')
+
+    expect(spans('box.tls_connect')).toHaveLength(1)
+    expect(spans('box.tls_connect')[0].attributes).toMatchObject({
+      'runner.connect_stage': 'tls',
+      'runner.reused_socket': false,
+    })
+    expect(spans('box.tls_connect')[0].attributes['runner.tls_duration_ms']).toEqual(expect.any(Number))
+    expect(spans('box.tls_connect')[0].attributes['runner.tcp_duration_ms']).toEqual(expect.any(Number))
+    expect(upstreamSocket.listenerCount('secureConnect')).toBe(0)
   })
 
   it.each([
