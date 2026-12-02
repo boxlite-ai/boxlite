@@ -191,6 +191,7 @@ func TestIntegrationProtectedBootTCPPaths(t *testing.T) {
 	}()
 	const boxID = "597da250-c3f6-4276-a0c2-25657a8fdeda"
 	const attemptID = "1eaf8827-d376-4736-acf0-63d6c57b934d"
+	const generation = "1b61cf5c-f1d1-439e-9cce-419eb6b521f3"
 	attempt := fmt.Sprintf(`{"runner_id":%q,"attempt_id":%q,"registration_id":"fixture-registration","registration_revision":"7","policy":{"revision":"fixture-policy","policy":{"mode":"enabled","allow_net":["11.23.0.2","inspect.test","protected.test"]}}}`, bootRunnerID, attemptID)
 	cpu := 1.0
 	nativeID, err := client.AllocateProtectedPlaceholder(ctx, dto.CreateBoxDTO{
@@ -217,9 +218,16 @@ func TestIntegrationProtectedBootTCPPaths(t *testing.T) {
 			t.Logf("stop fixture Box: %v", err)
 		}
 	}()
-	https, runnerURL := startProtectedBootListener(t, client, cert, key, nativeID)
+	proxyRoute := &blclient.ProtectedProxyRoute{
+		Scheme: "http", Host: bootProxyIP, Port: uint16(proxyPort),
+		Credential: &struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}{Username: "fixture-user", Password: "fixture-password"},
+	}
+	https, runnerURL := startProtectedBootListener(t, client, cert, key, nativeID, proxyRoute)
 	path := runnerURL + "/v1/boxes/" + boxID + "/network/outbound/bootstrap"
-	request := fmt.Sprintf(`{"key":%s,"scheme":"http","host":%q,"port":%d,"credential":{"username":"fixture-user","password":"fixture-password"}}`, attempt, bootProxyIP, proxyPort)
+	request := fmt.Sprintf(`{"key":%s,"recovery_generation":%q}`, attempt, generation)
 	for _, tt := range []struct {
 		token, runnerID string
 		status          int
@@ -237,14 +245,20 @@ func TestIntegrationProtectedBootTCPPaths(t *testing.T) {
 		t.Fatalf("denied HTTP requests must leave startup unconfirmed: %v", err)
 	}
 	receipt := postProtectedBoot(t, ctx, https, path, bootAPIToken, bootRunnerID, request, http.StatusOK)
-	var evidence struct{ Epoch, Outcome string }
-	if err := json.Unmarshal(receipt, &evidence); err != nil || evidence.Epoch == "" || evidence.Outcome != "confirmed" {
+	var evidence struct{ Epoch, Outcome, Generation string }
+	if err := json.Unmarshal(receipt, &evidence); err != nil || evidence.Epoch == "" || evidence.Outcome != "confirmed" || evidence.Generation != generation {
 		t.Fatalf("unexpected startup evidence: %s (%v)", receipt, err)
 	}
 	observed := postProtectedBoot(t, ctx, https, path+"/receipt", bootAPIToken, bootRunnerID, attempt, http.StatusOK)
 	if string(observed) != string(receipt) {
 		t.Fatalf("read back exact startup evidence: %s", observed)
 	}
+	beforeRelease, err := client.Exec(ctx, boxID, "curl", "--noproxy", "*", "--max-time", "2", "http://"+bootPlainIP+"/plain")
+	if err != nil || beforeRelease.ExitCode == 0 {
+		t.Fatalf("unreleased generation allowed Guest traffic: %+v (%v)", beforeRelease, err)
+	}
+	gate := fmt.Sprintf(`{"key":%s,"epoch":%q,"generation":%q}`, attempt, evidence.Epoch, generation)
+	postProtectedBoot(t, ctx, https, path+"/release-gate", bootAPIToken, bootRunnerID, gate, http.StatusOK)
 	guestEnv, err := client.Exec(ctx, boxID, "env")
 	if err != nil || guestEnv.ExitCode != 0 {
 		t.Fatalf("read Guest environment: %v", err)
@@ -315,6 +329,17 @@ func TestIntegrationProtectedBootTCPPaths(t *testing.T) {
 	client, err = blclient.NewClient(ctx, blclient.ClientConfig{HomeDir: home})
 	if err != nil {
 		t.Fatal(err)
+	}
+	fenced, exactID, err := client.ControlProtectedEpoch(ctx, boxID, boxlite.ProtectedBootSealGate, json.RawMessage(gate))
+	var closure struct {
+		Generation string
+		Closed     bool
+		Sealed     bool
+		Evidence   struct{ Terminated bool }
+	}
+	if err != nil || exactID != nativeID || json.Unmarshal(fenced, &closure) != nil ||
+		closure.Generation != generation || !closure.Closed || closure.Sealed || !closure.Evidence.Terminated {
+		t.Fatalf("proof after shim exited before seal: %s (%v)", fenced, err)
 	}
 	retire := func(client *blclient.Client) (json.RawMessage, error) {
 		return client.AuthorizedProtectedBoot(ctx, boxID, attemptID, boxlite.ProtectedBootRetire,
@@ -422,7 +447,7 @@ func killProtectedFixtureShim(t *testing.T, home, nativeID string) {
 	}
 }
 
-func startProtectedBootListener(t *testing.T, runtime *blclient.Client, cert, key, nativeID string) (*http.Client, string) {
+func startProtectedBootListener(t *testing.T, runtime *blclient.Client, cert, key, nativeID string, route *blclient.ProtectedProxyRoute) (*http.Client, string) {
 	t.Helper()
 	controlCert, err := tls.LoadX509KeyPair(cert, key)
 	if err != nil {
@@ -444,9 +469,13 @@ func startProtectedBootListener(t *testing.T, runtime *blclient.Client, cert, ke
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(blclient.ProtectedBootAdmission{
+		grant := blclient.ProtectedBootAdmission{
 			RunnerID: bootRunnerID, NativeID: nativeID, StartClaimed: claimed.Load(),
-		})
+		}
+		if message.Operation == "start" {
+			grant.Route = route
+		}
+		_ = json.NewEncoder(w).Encode(grant)
 	}))
 	control.TLS = &tls.Config{Certificates: []tls.Certificate{controlCert}, MinVersion: tls.VersionTLS12}
 	control.StartTLS()

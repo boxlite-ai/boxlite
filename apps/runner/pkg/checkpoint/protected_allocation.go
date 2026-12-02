@@ -21,19 +21,36 @@ const ProtectedAllocationPrefix = "protected-allocation-"
 
 // ProtectedAllocation records the native instance independent of its boot attempts.
 type ProtectedAllocation struct {
-	BoxID       string `json:"box_id"`
-	AttemptID   string `json:"attempt_id"`
-	NativeID    string `json:"native_id,omitempty"`
-	Fingerprint string `json:"fingerprint,omitempty"`
-	CreatorPID  int    `json:"creator_pid"`
-	InFlight    bool   `json:"in_flight,omitempty"`
-	BootAttempt string `json:"boot_attempt,omitempty"`
-	Booted      bool   `json:"booted,omitempty"`
+	BoxID        string `json:"box_id"`
+	AttemptID    string `json:"attempt_id"`
+	NativeID     string `json:"native_id,omitempty"`
+	Fingerprint  string `json:"fingerprint,omitempty"`
+	CreatorPID   int    `json:"creator_pid"`
+	InFlight     bool   `json:"in_flight,omitempty"`
+	BootAttempt  string `json:"boot_attempt,omitempty"`
+	Booted       bool   `json:"booted,omitempty"`
+	ExistingName string `json:"existing_name,omitempty"`
 }
 
 func (a ProtectedAllocation) NativeName() string {
+	if a.ExistingName != "" {
+		return a.ExistingName
+	}
 	digest := sha256.Sum256([]byte(a.BoxID + "\x00" + a.AttemptID))
 	return ProtectedAllocationPrefix + hex.EncodeToString(digest[:16])
+}
+
+func (a ProtectedAllocation) NativeMarker() string {
+	if a.ExistingName != "" {
+		return ""
+	}
+	return a.AttemptID
+}
+
+func (a ProtectedAllocation) validExistingName() bool {
+	return a.ExistingName == "" || (a.NativeID != "" && filepath.IsLocal(a.ExistingName) &&
+		filepath.Base(a.ExistingName) == a.ExistingName && !strings.HasPrefix(a.ExistingName, ProtectedAllocationPrefix) &&
+		!strings.ContainsRune(a.ExistingName, 0))
 }
 
 func validAllocationAttempt(attempt string) bool {
@@ -74,7 +91,8 @@ func (o Operations) ProtectedAllocationBindings() (map[string]string, error) {
 }
 
 func (l *TargetLease) SaveProtectedAllocation(record ProtectedAllocation) error {
-	if record.BoxID != l.target || !validAllocationAttempt(record.AttemptID) || record.CreatorPID < 2 {
+	if record.BoxID != l.target || !validAllocationAttempt(record.AttemptID) || record.CreatorPID < 2 ||
+		!record.validExistingName() {
 		return fmt.Errorf("invalid protected allocation owner")
 	}
 	dir := allocationDirectory(l.path)
@@ -197,6 +215,7 @@ func readProtectedAllocation(path, target string) (*ProtectedAllocation, error) 
 	var record ProtectedAllocation
 	if len(document) > 4096 || json.Unmarshal(document, &record) != nil || record.BoxID == "" ||
 		(target != "" && record.BoxID != target) || !validAllocationAttempt(record.AttemptID) || record.CreatorPID < 2 ||
+		!record.validExistingName() ||
 		(record.BootAttempt != "" && !validAllocationAttempt(record.BootAttempt)) ||
 		(record.Booted && (record.BootAttempt == "" || record.NativeID == "")) {
 		return nil, fmt.Errorf("invalid protected allocation record")

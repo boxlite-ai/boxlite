@@ -22,6 +22,38 @@ import (
 	"github.com/containerd/errdefs"
 )
 
+func TestProtectedGateReturnsWhenTargetLeaseIsBusy(t *testing.T) {
+	client := &Client{homeDir: t.TempDir()}
+	const boxID = "597da250-c3f6-4276-a0c2-25657a8fdeda"
+	lease, err := client.checkpointOperations().Lock(t.Context(), boxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := lease.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	for _, gate := range []struct {
+		name      string
+		operation sdk.ProtectedBootOperation
+	}{
+		{name: "release", operation: sdk.ProtectedBootReleaseGate},
+		{name: "seal", operation: sdk.ProtectedBootSealGate},
+	} {
+		t.Run(gate.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+
+			_, _, err := client.ControlProtectedEpoch(ctx, boxID, gate.operation, nil)
+			if !errdefs.IsUnavailable(err) {
+				t.Fatalf("%s must report a busy target before the lease is released, got %v", gate.name, err)
+			}
+		})
+	}
+}
+
 func TestProtectedRetirementReplaysAfterRunnerReopen(t *testing.T) {
 	ctx := t.Context()
 	t.Setenv("ENVIRONMENT", "development")
@@ -162,6 +194,105 @@ func TestProtectedRetirementReplaysAfterRunnerReopen(t *testing.T) {
 		AttemptID: attempt, Fingerprint: "fixture-prepare", Authorize: func(context.Context) error { return nil },
 	}); err == nil {
 		t.Fatal("late preparation reopened a retired allocation")
+	}
+}
+
+func TestProtectedRestartAuthorizesExistingNativeAllocation(t *testing.T) {
+	const oldAttempt = "1eaf8827-d376-4736-acf0-63d6c57b934d"
+	const newAttempt = "eac56cdc-f7dc-4fab-a069-4f85dfdce0ac"
+	const boxID = "597da250-c3f6-4276-a0c2-25657a8fdeda"
+	const nativeID = "existing-native-box"
+	client := &Client{homeDir: t.TempDir()}
+	ctx := t.Context()
+	lease, err := client.checkpointOperations().Lock(ctx, boxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.SaveProtectedAllocation(checkpoint.ProtectedAllocation{
+		BoxID: boxID, AttemptID: oldAttempt, BootAttempt: oldAttempt, NativeID: nativeID,
+		CreatorPID: os.Getpid(), Booted: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.SaveProtectedRetirement(oldAttempt, checkpoint.ProtectedRetirement{
+		NativeID: nativeID,
+		Receipt:  json.RawMessage(`{"outcome":"retired","epoch":"previous-epoch"}`),
+		Complete: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rejected := errors.New("fixture stops after the authorization boundary")
+	_, err = client.AuthorizedProtectedBoot(ctx, boxID, newAttempt, sdk.ProtectedBootStart, json.RawMessage(`{"restart":true}`),
+		func(_ context.Context, current string) (ProtectedBootAdmission, error) {
+			if current != nativeID {
+				t.Errorf("restart authorizes native Box %q, want %q", current, nativeID)
+			}
+			return ProtectedBootAdmission{}, rejected
+		})
+	if !errors.Is(err, rejected) {
+		t.Fatalf("restart authorization did not run: %v", err)
+	}
+}
+
+func TestProtectedRestartRetirementBeforeLocalBootPreservesNativeAllocation(t *testing.T) {
+	t.Run("same Runner", func(t *testing.T) { checkRetirementBeforeLocalRestart(t, true) })
+	t.Run("reassigned", func(t *testing.T) { checkRetirementBeforeLocalRestart(t, false) })
+}
+
+func checkRetirementBeforeLocalRestart(t *testing.T, preserveAllocation bool) {
+	t.Helper()
+	const boxID = "597da250-c3f6-4276-a0c2-25657a8fdeda"
+	const previousAttempt = "1eaf8827-d376-4736-acf0-63d6c57b934d"
+	const restartAttempt = "eac56cdc-f7dc-4fab-a069-4f85dfdce0ac"
+	const nativeID = "existing-native-box"
+	ctx := t.Context()
+	client := &Client{homeDir: t.TempDir()}
+	lease, err := client.checkpointOperations().Lock(ctx, boxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	owner := checkpoint.ProtectedAllocation{
+		BoxID: boxID, AttemptID: previousAttempt, BootAttempt: previousAttempt, NativeID: nativeID,
+		CreatorPID: os.Getpid(), Booted: true,
+	}
+	if err := lease.SaveProtectedAllocation(owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.SaveProtectedRetirement(previousAttempt, checkpoint.ProtectedRetirement{
+		NativeID: nativeID, Receipt: json.RawMessage(`{"outcome":"retired","epoch":"previous-epoch"}`), Complete: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.Close(); err != nil {
+		t.Fatal(err)
+	}
+	key := json.RawMessage(`{"attempt_id":"` + restartAttempt + `"}`)
+	grant := func(context.Context, string) (ProtectedBootAdmission, error) {
+		return ProtectedBootAdmission{NativeID: nativeID, StartClaimed: true, PreserveAllocation: preserveAllocation}, nil
+	}
+	result, err := client.AuthorizedProtectedBoot(ctx, boxID, restartAttempt, sdk.ProtectedBootRetire, key, grant)
+	var receipt protectedEvidence
+	if err != nil || json.Unmarshal(result, &receipt) != nil || receipt.Outcome != "retired" ||
+		!receipt.NoSpawn || receipt.AllocationClosed || receipt.NativeID != nativeID {
+		t.Fatalf("retirement must preserve the existing allocation and prove no spawn: %s, %v", result, err)
+	}
+	replay, err := client.AuthorizedProtectedBoot(ctx, boxID, restartAttempt, sdk.ProtectedBootRetire, key, grant)
+	if err != nil || string(replay) != string(result) {
+		t.Fatalf("retirement did not replay exact proof: %s, %v", replay, err)
+	}
+	lease, err = client.checkpointOperations().Lock(ctx, boxID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	retained, err := lease.ProtectedAllocation()
+	if err != nil || retained == nil || retained.NativeID != nativeID || retained.BootAttempt != previousAttempt {
+		t.Fatalf("retirement changed the owner: %+v, %v", retained, err)
 	}
 }
 

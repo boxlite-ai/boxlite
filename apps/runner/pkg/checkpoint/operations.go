@@ -30,7 +30,19 @@ type TargetLease struct {
 	target string
 }
 
+// ErrTargetBusy indicates that another operation holds the target lease.
+var ErrTargetBusy = errors.New("checkpoint target lease is busy")
+
 func (o Operations) Lock(ctx context.Context, target string) (*TargetLease, error) {
+	return o.lock(ctx, target, true)
+}
+
+// TryLock reports contention without waiting for the current lease holder.
+func (o Operations) TryLock(ctx context.Context, target string) (*TargetLease, error) {
+	return o.lock(ctx, target, false)
+}
+
+func (o Operations) lock(ctx context.Context, target string, wait bool) (*TargetLease, error) {
 	if o.Root == "" || target == "" || len(target) > 128 || strings.ContainsRune(target, 0) {
 		return nil, fmt.Errorf("checkpoint operation requires a work directory and valid target")
 	}
@@ -66,6 +78,10 @@ func (o Operations) Lock(ctx context.Context, target string) (*TargetLease, erro
 		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
 			file.Close()
 			return nil, err
+		}
+		if !wait {
+			file.Close()
+			return nil, ErrTargetBusy
 		}
 		select {
 		case <-ctx.Done():

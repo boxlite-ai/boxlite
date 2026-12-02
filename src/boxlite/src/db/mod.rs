@@ -73,6 +73,7 @@ impl Database {
         ))?;
 
         Self::init_schema(&conn, db_path)?;
+        db_err!(conn.execute_batch(schema::PROTECTED_BOOT_RETIREMENT_TABLE))?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -140,9 +141,9 @@ impl Database {
         Ok(())
     }
 
-    /// Apply full schema for new database.
+    /// Apply the versioned schema for a new database.
     fn apply_full_schema(conn: &Connection) -> BoxliteResult<()> {
-        for sql in schema::all_schemas() {
+        for sql in schema::core_schemas() {
             db_err!(conn.execute_batch(sql))?;
         }
 
@@ -170,6 +171,49 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let db_path = temp_dir.path().join("test.db");
         let _db = Database::open(&db_path).unwrap();
+    }
+
+    #[test]
+    fn test_open_v10_initializes_retirement_table_without_upgrading_schema() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            for sql in schema::core_schemas() {
+                if sql != schema::PROTECTED_BOOT_RETIREMENT_TABLE {
+                    conn.execute_batch(sql).unwrap();
+                }
+            }
+            conn.execute(
+                "INSERT INTO schema_version (id, version, updated_at) VALUES (1, 10, ?1)",
+                [Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+
+        for _ in 0..2 {
+            let db = Database::open(&db_path).unwrap();
+            let conn = db.conn();
+            let version: i32 = conn
+                .query_row(
+                    "SELECT version FROM schema_version WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                version, 10,
+                "a prior Runner must still be able to open the database"
+            );
+
+            conn.prepare("SELECT receipts FROM protected_boot_retirement WHERE box_id = ?1")
+                .unwrap();
+            conn.prepare(
+                "SELECT receipts FROM protected_boot_retirement
+                 INDEXED BY protected_boot_retirement_name_idx WHERE box_name = ?1",
+            )
+            .unwrap();
+        }
     }
 
     #[test]

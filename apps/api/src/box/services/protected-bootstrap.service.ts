@@ -1,15 +1,16 @@
-import { ConflictException, ForbiddenException, Injectable } from '@nestjs/common'
+import { ConflictException, ForbiddenException, Injectable, Optional } from '@nestjs/common'
 import { timingSafeEqual } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { DataSource, EntityManager } from 'typeorm'
 import { validate as isUuid } from 'uuid'
 import { Box } from '../entities/box.entity'
-import { ProtectedBootstrapIntent } from '../entities/outbound-control-record'
+import { BootstrapIntent } from '../entities/outbound-control-record'
 import { Runner } from '../entities/runner.entity'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
+import { ProxyRegistryStore } from '../outbound-proxy/proxy-registry.store'
 import { BoxRepository } from '../repositories/box.repository'
-import { checkedBootReceipt, ProtectedBootKey } from '../runner-adapter/protected-runner'
+import { checkedBootReceipt, ProtectedBootKey, ProtectedBootRoute } from '../runner-adapter/protected-runner'
 import {
   LockedOutboundBox,
   outboundRecord,
@@ -26,15 +27,19 @@ type Authorization = {
   native_id?: string
 }
 
-function exactIntent({ box }: LockedOutboundBox, key: ProtectedBootKey): ProtectedBootstrapIntent {
-  const intent = outboundRecord(box).bootstrap
-  if (!intent || !isDeepStrictEqual(intent.key, key)) throw new ForbiddenException('Protected bootstrap owner differs')
-  return intent
+function exactIntent({ box }: LockedOutboundBox, key: ProtectedBootKey): BootstrapIntent {
+  const { bootstrap, managed } = outboundRecord(box)
+  if (bootstrap && isDeepStrictEqual(bootstrap.key, key)) return bootstrap
+  if (managed?.retirement && managed.launch && isDeepStrictEqual(managed.launch.key, key)) {
+    return { ...managed.launch, epoch: managed.epoch, phase: 'retiring', startClaimed: true }
+  }
+  throw new ForbiddenException('Protected bootstrap owner differs')
 }
 
-function matchesFingerprint(expected: string, value: unknown): boolean {
+function matchesFingerprint(expected: string | undefined, value: unknown): boolean {
   return (
     typeof value === 'string' &&
+    typeof expected === 'string' &&
     /^[0-9a-f]{64}$/.test(value) &&
     /^[0-9a-f]{64}$/.test(expected) &&
     timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(value, 'hex'))
@@ -48,6 +53,7 @@ export class ProtectedBootstrapService {
   constructor(
     private readonly source: DataSource,
     private readonly boxes: BoxRepository,
+    @Optional() private readonly proxyRegistry?: ProxyRegistryStore,
   ) {
     this.store = new OutboundPolicyStore(source)
   }
@@ -67,6 +73,8 @@ export class ProtectedBootstrapService {
       await this.requireUniqueRunner(locked.manager, runnerId, authorization)
       const intent = exactIntent(locked, request.key)
       if (intent.key.runner_id !== runnerId) throw new ForbiddenException('Protected bootstrap owner differs')
+      let nativeId = intent.nativeId
+      let route: ProtectedBootRoute | undefined
 
       switch (request.operation) {
         case 'prepare':
@@ -77,14 +85,34 @@ export class ProtectedBootstrapService {
           break
         case 'start':
           this.requireCurrentReservation(locked, intent)
+          if (intent.restart && !nativeId) nativeId = request.native_id
           if (
-            !intent.nativeId ||
-            intent.nativeId !== request.native_id ||
+            !nativeId ||
+            nativeId !== request.native_id ||
             !matchesFingerprint(intent.startFingerprint, request.fingerprint)
           ) {
             throw new ForbiddenException('Protected start does not match its reservation')
           }
-          await locked.writeBootstrap({ ...intent, phase: 'claimed', startClaimed: true })
+          if (intent.generation && intent.key.registration_id !== null) {
+            if (!this.proxyRegistry) throw new ForbiddenException('Protected proxy registry is unavailable')
+            route = await this.proxyRegistry.loadBootstrapRoute(
+              locked.manager,
+              {
+                organizationId: locked.box.organizationId,
+                boxId: locked.box.id,
+                runnerId,
+                attemptId: intent.key.attempt_id,
+                runtimeEpoch: null,
+                registrationId: intent.key.registration_id,
+                revision: Number(intent.key.registration_revision),
+              },
+              intent.recovery?.binding
+                ? { runnerId: intent.recovery.runnerId, binding: intent.recovery.binding }
+                : undefined,
+              intent.retainedProxyRevision,
+            )
+          }
+          await locked.writeBootstrap({ ...intent, nativeId, phase: 'claimed', startClaimed: true })
           break
         case 'receipt':
           break
@@ -96,10 +124,43 @@ export class ProtectedBootstrapService {
       }
       return {
         runner_id: runnerId,
-        native_id: intent.nativeId,
-        start_claimed: intent.startClaimed,
+        native_id: nativeId,
+        start_claimed: request.operation === 'start' || !!intent.startClaimed,
         epoch: intent.epoch,
+        ...(route ? { route } : {}),
+        ...(request.operation === 'retire' &&
+        intent.generation &&
+        locked.box.runnerId === runnerId &&
+        !locked.box.prevRunnerId &&
+        ((intent.restart && locked.box.desiredState !== BoxDesiredState.DESTROYED) ||
+          (locked.box.desiredState === BoxDesiredState.STOPPED &&
+            outboundRecord(locked.box).managed?.launch?.key.attempt_id === intent.key.attempt_id))
+          ? { preserve_allocation: true }
+          : {}),
       }
+    })
+  }
+
+  async armManagedAttempt(
+    boxId: string,
+    key: ProtectedBootKey,
+    startFingerprint: string,
+    prepareFingerprint?: string,
+  ): Promise<void> {
+    await this.store.locked(boxId, undefined, async (locked) => {
+      const intent = exactIntent(locked, key)
+      if (!intent.generation || !intent.claim || intent.phase || intent.epoch) {
+        throw new ForbiddenException('Protected launch is already armed')
+      }
+      const armed: BootstrapIntent = {
+        ...intent,
+        phase: 'reserved',
+        startClaimed: false,
+        startFingerprint,
+        prepareFingerprint,
+      }
+      this.requireCurrentReservation(locked, armed)
+      await locked.writeBootstrap(armed)
     })
   }
 
@@ -148,13 +209,15 @@ export class ProtectedBootstrapService {
   ): Promise<string | undefined> {
     return this.store.locked(boxId, undefined, async (locked) => {
       const intent = exactIntent(locked, key)
-      if (onlyUnsettled && intent.phase === 'confirmed') {
+      if (onlyUnsettled && (intent.phase === 'confirmed' || intent.epoch)) {
         throw new ConflictException('Protected startup already settled')
       }
       if (expectedEpoch !== undefined && intent.epoch !== expectedEpoch) {
         throw new ConflictException('Runner did not return exact protected bootstrap evidence')
       }
-      if (intent.phase !== 'retiring') await locked.writeBootstrap({ ...intent, phase: 'retiring' })
+      if (intent.phase !== 'retiring') {
+        await locked.writeBootstrap({ ...intent, phase: 'retiring', startClaimed: !!intent.startClaimed })
+      }
       return intent.epoch
     })
   }
@@ -165,6 +228,7 @@ export class ProtectedBootstrapService {
       await this.store.locked(boxId, undefined, async (locked) => {
         const intent = exactIntent(locked, key)
         const receipt = checkedBootReceipt(evidence, boxId, key, intent.epoch)
+        if (intent.generation) return
         const commit = async (...updates: Parameters<LockedOutboundBox['writeBootstrap']>) => {
           const previous = { ...locked.box }
           await locked.writeBootstrap(...updates)
@@ -216,10 +280,11 @@ export class ProtectedBootstrapService {
     }
   }
 
-  private requireCurrentReservation(locked: LockedOutboundBox, intent: ProtectedBootstrapIntent): void {
+  private requireCurrentReservation(locked: LockedOutboundBox, intent: BootstrapIntent): void {
     if (
       intent.phase !== 'reserved' ||
       locked.box.runnerId !== intent.key.runner_id ||
+      locked.box.prevRunnerId ||
       locked.box.desiredState !== BoxDesiredState.STARTED ||
       outboundRecord(locked.box).pending
     ) {

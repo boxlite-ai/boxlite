@@ -177,6 +177,7 @@ describe('outbound policy HTTP authorization', () => {
     token?: string,
     status = false,
     headers: Record<string, string> = {},
+    payload: object = { mode: 'disabled' },
   ): Promise<Response> {
     return fetch(
       `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/api/v1${prefix}/boxes/box1/network/outbound${status ? '/status' : ''}`,
@@ -187,7 +188,7 @@ describe('outbound policy HTTP authorization', () => {
           ...(token ? { authorization: `Bearer ${token}` } : {}),
           ...headers,
         },
-        ...(method === 'PUT' ? { body: JSON.stringify({ mode: 'disabled' }) } : {}),
+        ...(method === 'PUT' ? { body: JSON.stringify(payload) } : {}),
       },
     )
   }
@@ -225,6 +226,25 @@ describe('outbound policy HTTP authorization', () => {
       expect(matches('other')).toBe(false)
     }
   })
+
+  it.each([undefined, null, 'build-egress'])(
+    'preserves the proxy replacement value %s on the public route',
+    async (proxy) => {
+      const outbound = { mode: 'disabled', ...(proxy === undefined ? {} : { proxy }) }
+      for (const headers of [{}, { 'if-match': '"rev-a"' }]) {
+        const response = await request('PUT', '', 'outbound-write-key', false, headers, outbound)
+        expect(response.status).toBe(200)
+        expect(await response.json()).toEqual({ ...outbound, allow_net: [] })
+      }
+      expect(setPolicy).toHaveBeenCalledTimes(2)
+      for (const [index, request] of setPolicy.mock.calls.entries()) {
+        expect(request.slice(0, 3)).toEqual(['box1', { mode: 'disabled', allow_net: [] }, organizationId])
+        if (index === 0) expect(request[3]).toBeUndefined()
+        else expect(request[3]('rev-a')).toBe(true)
+        expect(request.slice(4)).toEqual(proxy === undefined ? [] : [proxy])
+      }
+    },
+  )
 
   // This Service double captures the production predicate; PostgreSQL integration checks its mutation outcome.
   it.each<[string, string, boolean, boolean]>([

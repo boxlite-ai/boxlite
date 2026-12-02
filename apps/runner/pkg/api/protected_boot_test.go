@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/boxlite-ai/runner/pkg/api/middlewares"
@@ -16,6 +17,37 @@ type unreadBody struct{ t *testing.T }
 func (b unreadBody) Read([]byte) (int, error) {
 	b.t.Error("request body was read before transport authority was established")
 	return 0, io.EOF
+}
+
+type trackedBootBody struct {
+	io.Reader
+	read bool
+}
+
+func (b *trackedBootBody) Read(p []byte) (int, error) {
+	b.read = true
+	return b.Reader.Read(p)
+}
+
+func TestProtectedBootAcceptsCloudBoxIdentifier(t *testing.T) {
+	const token = "fixture"
+	cfg := NewProtectedBootConfig("https://control.example/api", token)
+	engine := gin.New()
+	registerProtectedBoot(engine.Group("/", middlewares.AuthMiddleware(token)), cfg, 0, true)
+	for _, boxID := range []string{"aB0cD1eF2gH3", "597da250-c3f6-4276-a0c2-25657a8fdeda", "invalid!id"} {
+		t.Run(boxID, func(t *testing.T) {
+			body := &trackedBootBody{Reader: strings.NewReader(`{`)}
+			req := httptest.NewRequest(http.MethodPost, "https://runner.example.com/v1/boxes/"+boxID+"/network/outbound/bootstrap", body)
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("X-BoxLite-Runner-Id", "8137cc0d-5d3f-43b8-aa32-b9304740269e")
+			res := httptest.NewRecorder()
+			engine.ServeHTTP(res, req)
+			wantRead := boxID != "invalid!id"
+			if res.Code != http.StatusBadRequest || body.read != wantRead {
+				t.Fatalf("HTTP status %d, read body %t, want %d and %t", res.Code, body.read, http.StatusBadRequest, wantRead)
+			}
+		})
+	}
 }
 
 func TestProtectedBootRejectsBeforeReadingRoute(t *testing.T) {
@@ -80,5 +112,40 @@ func TestProtectedBootCapabilityUsesOrdinaryRunnerIdentity(t *testing.T) {
 		if res.Code != status {
 			t.Fatalf("capability for %s returned %d, want %d", id, res.Code, status)
 		}
+	}
+}
+
+func TestProtectedBootEpochRoutesRejectBeforeReadingBody(t *testing.T) {
+	const token = "fixture"
+	cfg := NewProtectedBootConfig("https://control.example/api", token)
+	for _, test := range []struct {
+		name, scheme string
+		version      int
+		token        string
+		status       int
+	}{
+		{"plaintext", "http", 0, token, http.StatusForbidden},
+		{"wrong token", "https", 0, "wrong", http.StatusUnauthorized},
+		{"V2", "https", 2, token, http.StatusNotFound},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			engine := gin.New()
+			engine.Use(func(ctx *gin.Context) {
+				ctx.Next()
+				if len(ctx.Errors) > 0 && !ctx.Writer.Written() {
+					ctx.Status(http.StatusUnauthorized)
+				}
+			})
+			registerProtectedBoot(engine.Group("/", middlewares.AuthMiddleware(token)), cfg, test.version, true)
+			for _, suffix := range []string{"/bootstrap/release-gate", "/bootstrap/seal-gate", "/managed-route"} {
+				req := httptest.NewRequest(http.MethodPost, test.scheme+"://runner.example/v1/boxes/597da250-c3f6-4276-a0c2-25657a8fdeda/network/outbound"+suffix, unreadBody{t})
+				req.Header.Set("Authorization", "Bearer "+test.token)
+				res := httptest.NewRecorder()
+				engine.ServeHTTP(res, req)
+				if res.Code != test.status {
+					t.Errorf("%s returned %d, want %d", suffix, res.Code, test.status)
+				}
+			}
+		})
 	}
 }

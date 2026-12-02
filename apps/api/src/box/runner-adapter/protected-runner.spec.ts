@@ -27,6 +27,7 @@ describe('Protected Runner TLS and placement', () => {
   let otherKey: Buffer
   let trustedKey: Buffer
   let healthCalls: number
+  let volumeRestarts: boolean
   const received: { path: string; body: any }[] = []
   const boxId = '597da250-c3f6-4276-a0c2-25657a8fdeda'
   const bootPath = `/v1/boxes/${boxId}/network/outbound/bootstrap`
@@ -59,6 +60,7 @@ describe('Protected Runner TLS and placement', () => {
     return { cert: readFileSync(crt), key: readFileSync(key) }
   }
   const bootstrapStub = () => ({
+    armManagedAttempt: jest.fn(async () => undefined),
     reserve: jest.fn(),
     prepared: jest.fn(),
     settle: jest.fn(),
@@ -96,12 +98,31 @@ describe('Protected Runner TLS and placement', () => {
         request.headers['x-boxlite-runner-id'] === runnerId
       ) {
         response.end(
-          JSON.stringify({ runner_id: runnerId, version: 1, operations: ['prepare', 'start', 'receipt', 'retire'] }),
+          JSON.stringify({
+            runner_id: runnerId,
+            version: 1,
+            operations: [
+              'prepare',
+              'start',
+              'receipt',
+              'retire',
+              'release-gate',
+              'seal-gate',
+              'managed-route',
+              'nonblocking-epoch-control',
+              'unbound-start',
+              'remove-retired',
+              ...(volumeRestarts ? ['restart-volumes'] : []),
+            ],
+          }),
         )
       } else if (
         request.method === 'POST' &&
         request.headers.authorization === 'Bearer test-bearer' &&
-        [bootPath, `${bootPath}/prepare`, `${bootPath}/receipt`, `${bootPath}/retire`].includes(request.url ?? '')
+        (request.url === `/v1/boxes/${boxId}/network/outbound/managed-route` ||
+          ['', '/prepare', '/receipt', '/retire', '/release-gate', '/seal-gate'].some(
+            (suffix) => request.url === bootPath + suffix,
+          ))
       ) {
         let incoming = ''
         request.setEncoding('utf8')
@@ -111,17 +132,52 @@ describe('Protected Runner TLS and placement', () => {
         request.on('end', () => {
           const body = JSON.parse(incoming)
           received.push({ path: request.url!, body })
+          if (request.url?.endsWith('/managed-route')) {
+            const route = {
+              binding: null,
+              snapshot: { revision: 'live-revision', policy: { mode: 'enabled', allow_net: [] } },
+              diagnostic: 'synthetic-private-field',
+            }
+            response.end(
+              JSON.stringify({
+                box_id: boxId,
+                receipt: {
+                  runner_id: runnerId,
+                  epoch: 'fixture-epoch',
+                  durable: route,
+                  installed: route,
+                  pending_attempt: null,
+                  unbind_settlement: 'unbind-attempt',
+                  rollback: null,
+                  retired_attempt: null,
+                },
+              }),
+            )
+            return
+          }
+          const seal = request.url === `${bootPath}/seal-gate`
+          const gate = seal || request.url === `${bootPath}/release-gate`
+          const boot = {
+            key: request.url === bootPath || gate ? body.key : body,
+            epoch: 'fixture-epoch',
+            outcome: request.url?.endsWith('/retire') ? 'retired' : 'confirmed',
+            ...(body.recovery_generation ? { nativeId: 'prepared-box', generation: body.recovery_generation } : {}),
+          }
           response.end(
             JSON.stringify(
               request.url === `${bootPath}/prepare`
                 ? { box_id: boxId, native_id: 'prepared-box' }
                 : {
                     box_id: boxId,
-                    receipt: {
-                      key: request.url === bootPath ? body.key : body,
-                      epoch: 'fixture-epoch',
-                      outcome: request.url?.endsWith('/retire') ? 'retired' : 'confirmed',
-                    },
+                    ...(gate ? { native_id: 'prepared-box' } : {}),
+                    receipt: gate
+                      ? {
+                          boot,
+                          generation: 'fixture-generation',
+                          sealed: seal,
+                          closed: seal,
+                        }
+                      : boot,
                   },
             ),
           )
@@ -136,6 +192,7 @@ describe('Protected Runner TLS and placement', () => {
 
   beforeEach(() => {
     healthCalls = 0
+    volumeRestarts = false
     received.length = 0
     deploymentCA = trusted
     server.setSecureContext({ key: trustedKey, cert: trusted })
@@ -245,6 +302,14 @@ describe('Protected Runner TLS and placement', () => {
     expect(bootstrap.beginRetirement).toHaveBeenCalledWith(box.id, key, undefined, true)
   })
 
+  it('distinguishes volume-backed restarts from the existing protected boot operations', async () => {
+    const runner = await adapter(record())
+    await expect(runner.supportsProtectedBootstrap(true)).resolves.toBe(true)
+    await expect(runner.supportsProtectedBootstrap(true, true)).resolves.toBe(false)
+    volumeRestarts = true
+    await expect(runner.supportsProtectedBootstrap(true, true)).resolves.toBe(true)
+  })
+
   it('rejects TLS outside the deployment trust store', async () => {
     deploymentCA = untrusted
     const bad = await adapter(record())
@@ -332,5 +397,79 @@ describe('Protected Runner TLS and placement', () => {
       epoch: 'fixture-epoch',
       outcome: 'retired',
     })
+  })
+
+  it('requires exact epoch, generation and gate state in the Runner receipt', async () => {
+    const chosen = await adapter(record())
+    const key: ProtectedBootKey = {
+      runner_id: runnerId,
+      attempt_id: 'fixture-attempt',
+      registration_id: 'fixture-registration',
+      registration_revision: '3',
+      policy: { revision: 'fixture-policy', policy: { mode: 'enabled', allow_net: [] } },
+    }
+    expect(await chosen.supportsProtectedBootstrap(true)).toBe(true)
+    await expect(
+      chosen.changeProtectedBootGate(boxId, key, 'fixture-epoch', 'fixture-generation', 'seal'),
+    ).resolves.toBe('prepared-box')
+    await expect(
+      chosen.changeProtectedBootGate(boxId, key, 'fixture-epoch', 'different-generation', 'release'),
+    ).rejects.toThrow('exact protected recovery gate change')
+    await expect(
+      chosen.changeProtectedBootGate(boxId, key, 'different-epoch', 'fixture-generation', 'seal'),
+    ).rejects.toThrow('exact protected bootstrap evidence')
+  })
+
+  it('arms the managed attempt and sends only its proxy reference over V0 HTTPS', async () => {
+    const bootstrap = bootstrapStub()
+    const chosen = await adapter(record(), bootstrap)
+    const box = { id: boxId, runnerId, mem: 1, outboundEnabled: true } as Box
+    const key: ProtectedBootKey = {
+      runner_id: runnerId,
+      attempt_id: 'fixture-attempt',
+      registration_id: 'fixture-registration',
+      registration_revision: '3',
+      policy: { revision: 'fixture-policy', policy: { mode: 'enabled', allow_net: [] } },
+    }
+    bootstrap.armManagedAttempt.mockImplementationOnce(async () => {
+      expect(received).toHaveLength(0)
+    })
+    const generation = 'fixture-generation'
+    await expect(
+      chosen.startProtectedBox(boxId, key, generation, undefined, undefined, {
+        box,
+        image: 'alpine',
+        metadata: {},
+        nested: false,
+      }),
+    ).resolves.toMatchObject({ nativeId: 'prepared-box', generation })
+    expect(received.map(({ path }) => path)).toEqual([`${bootPath}/prepare`, bootPath])
+    expect(received[1].body).toEqual({ key, recovery_generation: generation })
+  })
+
+  it('requests nonblocking Runner leases on every epoch control call', async () => {
+    const chosen = await adapter(record())
+    const key: ProtectedBootKey = {
+      runner_id: runnerId,
+      attempt_id: 'fixture-attempt',
+      registration_id: 'fixture-registration',
+      registration_revision: '3',
+      policy: { revision: 'fixture-policy', policy: { mode: 'enabled', allow_net: [] } },
+    }
+    await chosen.changeProtectedBootGate(boxId, key, 'fixture-epoch', 'fixture-generation', 'release')
+    await chosen.changeProtectedBootGate(boxId, key, 'fixture-epoch', 'fixture-generation', 'seal')
+    await chosen.managedOutbound(boxId, 'fixture-epoch', { operation: 'inspect' })
+    expect(received.map(({ body }) => body.lease_mode)).toEqual(['try', 'try', 'try'])
+  })
+
+  it('uses V0 HTTPS for managed route readback and verifies scope', async () => {
+    const chosen = await adapter(record())
+    const receipt = await chosen.managedOutbound(boxId, 'fixture-epoch', { operation: 'inspect' })
+    expect(receipt.durable.binding).toBeNull()
+    expect(receipt.unbind_settlement).toBe('unbind-attempt')
+    expect(JSON.stringify(receipt)).not.toContain('synthetic-private-field')
+    await expect(chosen.managedOutbound(boxId, 'stale-epoch', { operation: 'inspect' })).rejects.toThrow(
+      'exact managed outbound evidence',
+    )
   })
 })

@@ -23,12 +23,28 @@ import {
   RecoverBoxDTO,
 } from '@boxlite-ai/runner-api-client'
 import { Box } from '../entities/box.entity'
+import type { BoxVolume } from '../dto/box.dto'
 import { memoryGiBOf } from '../utils/memory-allocation'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerApiError } from '../errors/runner-api-error'
 import { ProtectedBootstrapService } from '../services/protected-bootstrap.service'
 import { OutboundCommitUnknown } from '../stores/outbound-policy.store'
-import { checkedBootReceipt, ProtectedBootKey, ProtectedBootRoute } from './protected-runner'
+import {
+  checkedBootReceipt,
+  ProtectedBootControl,
+  ProtectedBootKey,
+  ProtectedBootPlacement,
+  ProtectedBootRoute,
+} from './protected-runner'
+import {
+  checkedManagedReceipt,
+  checkedManagedSnapshot,
+  checkedSealedEvidence,
+  ManagedCommand,
+  ManagedReceipt,
+  ManagedSnapshot,
+  sameManagedSnapshot,
+} from './protected-outbound'
 
 const isDebugEnabled = process.env.DEBUG === 'true'
 
@@ -150,7 +166,7 @@ export class RunnerAdapterV0 implements RunnerAdapter {
   private runner: Runner
   private bootstrapApi?: AxiosInstance
 
-  constructor(@Optional() private readonly protectedBootstrap?: ProtectedBootstrapService) {}
+  constructor(@Optional() private readonly bootstrapAuthority?: ProtectedBootstrapService) {}
 
   private convertBoxState(state: EnumsBoxState): BoxState {
     switch (state) {
@@ -274,19 +290,86 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     }
   }
 
-  async supportsProtectedBootstrap(): Promise<boolean> {
+  async supportsProtectedBootstrap(recovery = false, volumeRestart = false): Promise<boolean> {
     if (!this.bootstrapApi) return false
     try {
       const { data } = await this.bootstrapApi.get('/v1/outbound-proxy/bootstrap', { timeout: 3000 })
+      const required = recovery
+        ? [
+            'prepare',
+            'start',
+            'receipt',
+            'retire',
+            'release-gate',
+            'seal-gate',
+            'managed-route',
+            'nonblocking-epoch-control',
+          ]
+        : ['prepare', 'start', 'receipt', 'retire']
+      if (volumeRestart) required.push('restart-volumes')
       return (
         data.runner_id === this.runner.id &&
         data.version === 1 &&
         Array.isArray(data.operations) &&
-        ['prepare', 'start', 'receipt', 'retire'].every((operation) => data.operations.includes(operation))
+        required.every((operation) => data.operations.includes(operation))
       )
     } catch {
       return false
     }
+  }
+
+  get protectedBootstrap(): ProtectedBootControl | undefined {
+    return this.bootstrapApi ? this : undefined
+  }
+
+  async startProtectedBox(
+    boxId: string,
+    key: ProtectedBootKey,
+    generation: string,
+    restart?: boolean,
+    restartVolumes?: BoxVolume[],
+    placement?: ProtectedBootPlacement,
+  ) {
+    if (
+      !this.bootstrapAuthority ||
+      !this.bootstrapApi ||
+      this.runner.id !== key.runner_id ||
+      (!restart && !placement)
+    ) {
+      throw new Error('Protected Runner launch is unavailable')
+    }
+    const start = protectedCommand({
+      key,
+      recovery_generation: generation,
+      restart,
+      restart_volumes: restartVolumes,
+    })
+    const prepare = placement
+      ? protectedCommand({
+          key,
+          configuration: {
+            ...this.createParameters(placement.box, placement.image, placement.metadata, placement.nested, true),
+            volumes: placement.box.volumes,
+          },
+        })
+      : undefined
+    await this.bootstrapAuthority.armManagedAttempt(boxId, key, start.fingerprint, prepare?.fingerprint)
+    if (prepare) {
+      const prepared = (await this.sendProtectedCommand(boxId, '/prepare', key, prepare.body, prepare.headers)) as {
+        box_id?: string
+        native_id?: string
+      }
+      if (prepared?.box_id !== boxId || typeof prepared.native_id !== 'string' || !prepared.native_id) {
+        throw new Error('Runner did not confirm the prepared native Box')
+      }
+      await this.bootstrapAuthority.prepared(boxId, key, prepared.native_id)
+    }
+    const evidence = await this.sendProtectedCommand(boxId, '', key, start.body, start.headers)
+    const receipt = checkedBootReceipt(evidence, boxId, key)
+    if (receipt.outcome !== 'confirmed' || receipt.generation !== generation || !receipt.nativeId) {
+      throw new Error('Runner did not attest the exact protected launch')
+    }
+    return receipt
   }
 
   async createProtectedBox(
@@ -294,13 +377,14 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     image: string,
     key: ProtectedBootKey,
     loadRoute: () => Promise<ProtectedBootRoute>,
+    recoveryGeneration?: string,
   ) {
-    const bootstrap = this.protectedBootstrap
+    const bootstrap = this.bootstrapAuthority
     if (
       !bootstrap ||
       box.runnerId !== this.runner.id ||
       key.runner_id !== this.runner.id ||
-      !(await this.supportsProtectedBootstrap())
+      !(await this.supportsProtectedBootstrap(recoveryGeneration !== undefined))
     ) {
       throw new Error('Runner does not qualify for protected bootstrap')
     }
@@ -309,7 +393,7 @@ export class RunnerAdapterV0 implements RunnerAdapter {
       key,
       configuration: { ...this.createParameters(box, image, undefined, false, true), volumes: box.volumes },
     })
-    const start = protectedCommand({ ...route, key })
+    const start = protectedCommand({ ...route, key, recovery_generation: recoveryGeneration })
     const reserve = () => bootstrap.reserve(box, key, prepare.fingerprint, start.fingerprint)
     try {
       await reserve()
@@ -357,13 +441,91 @@ export class RunnerAdapterV0 implements RunnerAdapter {
   }
 
   async retireProtectedBoot(boxId: string, key: ProtectedBootKey, expectedEpoch?: string, onlyUnsettled = false) {
-    if (!this.protectedBootstrap) throw new Error('Protected bootstrap settlement is unavailable')
-    const epoch = await this.protectedBootstrap.beginRetirement(boxId, key, expectedEpoch, onlyUnsettled)
+    if (!this.bootstrapAuthority) throw new Error('Protected bootstrap settlement is unavailable')
+    const epoch = await this.bootstrapAuthority.beginRetirement(boxId, key, expectedEpoch, onlyUnsettled)
     const evidence = await this.sendProtectedCommand(boxId, '/retire', key, key)
     const receipt = checkedBootReceipt(evidence, boxId, key, epoch)
     if (receipt.outcome !== 'retired') throw new Error('Runner did not confirm protected retirement')
-    await this.protectedBootstrap.settle(boxId, key, evidence)
+    await this.bootstrapAuthority.settle(boxId, key, evidence)
     return receipt
+  }
+
+  async removeRetiredEpoch(boxId: string, key: ProtectedBootKey, epoch: string | null) {
+    const receipt = await this.retireProtectedBoot(boxId, key, epoch ?? undefined)
+    if (!receipt.allocationClosed) throw new Error('Protected Runner removal is unconfirmed')
+    return receipt
+  }
+
+  async managedOutbound(boxId: string, epoch: string, command: ManagedCommand): Promise<ManagedReceipt> {
+    const evidence = await this.postProtectedOutbound(boxId, '/managed-route', this.runner.id, {
+      runner_id: this.runner.id,
+      epoch,
+      command,
+      lease_mode: 'try',
+    })
+    return checkedManagedReceipt(evidence, boxId, this.runner.id, epoch)
+  }
+
+  async changeProtectedBootGate(
+    boxId: string,
+    key: ProtectedBootKey,
+    epoch: string,
+    generation: string,
+    action: 'release' | 'seal',
+    outbound?: ManagedSnapshot,
+  ): Promise<string> {
+    const { nativeId } = await this.readGateChange(boxId, key, epoch, generation, action, outbound)
+    return nativeId
+  }
+
+  async sealProtectedEpoch(boxId: string, key: ProtectedBootKey, epoch: string, generation: string) {
+    const { receipt } = await this.readGateChange(boxId, key, epoch, generation, 'seal')
+    return checkedSealedEvidence(receipt.evidence, epoch)
+  }
+
+  private async readGateChange(
+    boxId: string,
+    key: ProtectedBootKey,
+    epoch: string,
+    generation: string,
+    action: 'release' | 'seal',
+    outbound?: ManagedSnapshot,
+  ) {
+    const evidence = await this.postProtectedOutbound(boxId, `/bootstrap/${action}-gate`, key.runner_id, {
+      key,
+      epoch,
+      generation,
+      outbound,
+      lease_mode: 'try',
+    })
+    const response = evidence as {
+      box_id?: unknown
+      native_id?: unknown
+      receipt?: {
+        boot?: unknown
+        generation?: unknown
+        closed?: unknown
+        sealed?: unknown
+        outbound?: unknown
+        evidence?: unknown
+      }
+    } | null
+    const receipt = response?.receipt
+    const boot = checkedBootReceipt({ box_id: response?.box_id, receipt: receipt?.boot }, boxId, key, epoch)
+    const sealing = action === 'seal'
+    const terminated = sealing && receipt?.sealed === false && checkedSealedEvidence(receipt.evidence, epoch).terminated
+    if (
+      boot.outcome !== 'confirmed' ||
+      typeof response?.native_id !== 'string' ||
+      !response.native_id ||
+      receipt?.generation !== generation ||
+      receipt.closed !== sealing ||
+      (receipt.sealed !== sealing && !terminated) ||
+      (outbound && !sameManagedSnapshot(checkedManagedSnapshot(receipt.outbound, epoch), outbound))
+    ) {
+      throw new Error('Runner did not confirm the exact protected recovery gate change')
+    }
+    return { receipt, nativeId: response.native_id }
   }
 
   private async sendProtectedCommand(
@@ -382,6 +544,30 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     } catch {
       // Axios errors retain the request body, including the proxy credential.
       throw new Error('Protected Runner bootstrap outcome is unconfirmed')
+    }
+  }
+
+  private async postProtectedOutbound(
+    boxId: string,
+    suffix:
+      | '/bootstrap'
+      | '/bootstrap/receipt'
+      | '/bootstrap/retire'
+      | '/bootstrap/release-gate'
+      | '/bootstrap/seal-gate'
+      | '/managed-route',
+    runnerId: string,
+    body: unknown,
+  ): Promise<unknown> {
+    if (!this.bootstrapApi || runnerId !== this.runner.id) {
+      throw new Error('Protected outbound control requires the assigned Runner HTTPS endpoint')
+    }
+    try {
+      const path = `/v1/boxes/${encodeURIComponent(boxId)}/network/outbound${suffix}`
+      return (await this.bootstrapApi.post(path, body, suffix === '/bootstrap' ? undefined : { timeout: 10_000 })).data
+    } catch {
+      // Axios errors retain the request body, including the proxy credential.
+      throw new Error('Protected Runner outbound outcome is unconfirmed')
     }
   }
 

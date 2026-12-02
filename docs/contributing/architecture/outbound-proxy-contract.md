@@ -317,9 +317,9 @@ route and effective policy to the shim through a versioned, single-use stdin rec
 
 On Linux, the Runner needs a cgroup v2 that can contain the shim and its namespace descendants. Runtime checks membership before sending credentials and keeps the attempt unresolved until it can establish that the exact child and its process tree have exited. A delayed request for a retired attempt is refused even after the Runner reopens the Box.
 
-Protected bootstrap requires automatic removal to be disabled. Only exact
-confirmed receipt settlement can publish `STARTED`. Ordinary Runner state
-observations cannot publish a protected launch, including after retirement.
+Protected bootstrap requires automatic removal to be disabled. A managed
+launch publishes `STARTED` only after exact release of its held generation.
+Cloud emits the normal state notification after the transaction commits.
 
 The API can queue a stop by setting `desiredState` to `STOPPED` and marking it
 pending. A bootstrap record blocks ordinary non-`STARTED` state updates and
@@ -334,6 +334,40 @@ Runtime gives the private pipe five seconds to transmit the launch record. A tim
 
 The protected receipt requires Guest readiness and exact installed policy, registration, and epoch evidence from gvproxy. Until an authorized bootstrap settles, policy-only changes and legacy recovery cannot replace the protected route. Cloud registry transactions and live rotation use their respective [registry and runtime-update slices](#acceptance-and-ownership).
 
+An authorized recovery launch supplies a gate generation. The bridge closes Guest egress before attaching the NIC and retains the gate across policy replacement. The assigned Runner can release the gate only with matching boot attempt, epoch, generation, policy revision, and route evidence.
+
+Release and seal return a retryable error when another Runner operation holds the target lease. The API then releases the Box row lock so the in-flight authorization callback can finish.
+
+Compatible V0 Runners advertise nonblocking epoch control. Release, seal, and managed-route requests require a try-only lease, which older Runners reject before acquiring a lease. The API keeps managed work due until a compatible Runner can handle it.
+
+Sealing records a durable release fence, closes ingress, and waits for admitted UDP writes. If the shim has already exited, Runtime verifies termination of the exact process tree before recording the same release fence. Cloud holds the reference until it can settle the exact retirement.
+
+For a running gated epoch, complete route updates reserve the predecessor and candidate under the Runtime Box lock. A successful unbind records a durable marker alongside its new revision. Both policy-only writes remain blocked until Cloud commits the exact unbound state and Runtime confirms release of the marker.
+
+If Runtime cannot persist a live candidate, it can restore the same predecessor route under a fresh revision. Cloud requires matching installed and durable readback, the exact failed attempt and predecessor, and cleared Runtime pending state before adopting that revision. The database transaction keeps the predecessor pin and removes only the abandoned candidate pin.
+
+If Cloud cannot finalize a confirmed update, it reacquires the Box lock and reads primary state. When the exact candidate remains installed and Cloud still owns the original pending attempt, it reserves one restoration to the pinned predecessor. Cloud retains the failed candidate's pin until restoration is confirmed or the epoch is sealed and terminated.
+
+Cloud reserves a named binding with the Box before first boot. The managed launch request carries the reference, and the assigned Runner receives the pinned route in its one-time authorization response. After a lost boot reply, Cloud keeps the pin until it confirms the launch or the Runner completes retirement.
+
+Runtime can report retirement before Runner finishes allocation cleanup. Cloud retries exact retirement, then settles the pending attempt after Runner confirms completion. A failed first launch requires allocation closure, while an in-place restart keeps its allocation.
+
+Once a launch enters retirement, a late installation receipt can only identify the epoch to seal and retire. A fresh attempt must produce its own release proof before Cloud can publish readiness.
+
+After reassignment, Cloud fences the previous launch before looking up its receipt. It seals an installed epoch and closes the old allocation before transferring an unconfirmed launch's pending pin to the replacement. The replacement alone can authorize that revision even if the registration rotated while cleanup was pending.
+
+A failed restart can prove that it never spawned while the preceding attempt still owns the allocation. Cloud retains that attempt's committed pin and completes its cleanup before allowing the replacement to start.
+
+Cloud admits up to sixteen Boxes per reconciliation tick. Pending settlements and registry rollouts each get up to eight slots when both have due work. Either can use unused slots from the other.
+
+An eligible unbound Box uses the same managed bridge with an explicit unbound route. For a running Box on an older bridge, stop it and request a start before binding. Once it has started, send a complete outbound replacement naming the registration.
+
+The rollout worker scans due work every 30 seconds. A tick claims up to 16 Boxes, checks up to 16 registry markers, and backs off unreachable Boxes by desired version. Registry PATCH returns the new registry revision while the committed and installed Box versions may still reflect the prior route.
+
+For stop, deletion, or reassignment, Cloud saves proof that egress is fenced before settling termination. Planned stop retains the native Box and its volumes, while deletion and reassignment wait for exact closure. The existing PR06 retirement journal persists evidence so a lost removal reply can be retried.
+
+Read `GET /boxes/{box_id}/network/outbound/status` for the desired, committed, pending, and installed proxy identities. An unknown readback leaves the installed identity empty, and the policy fields retain Cloud's last committed view. With the Rust REST SDK, use `create_with_outbound_proxy` or `update_outbound_proxy` for a name or explicit unbind.
+
 ```mermaid
 sequenceDiagram
     participant Cloud
@@ -341,7 +375,9 @@ sequenceDiagram
     participant Runtime
     participant Shim as Shim and gvproxy
     Cloud->>Runner: Prepare Box with startup and network disabled
-    Cloud->>Runner: Send exact attempt over registered HTTPS
+    Cloud->>Runner: Send attempt and proxy reference over registered HTTPS
+    Runner->>Cloud: Claim exact attempt under the Runner lease
+    Cloud-->>Runner: Grant the pinned route
     Runner->>Runtime: Admit attempt under Box lock
     Runtime->>Runtime: Store attempt and epoch
     opt Preparation succeeds
@@ -359,6 +395,9 @@ sequenceDiagram
         Shim-->>Runtime: Confirm policy, registration and epoch
         Runtime-->>Runner: Exact confirmed receipt
         Runner-->>Cloud: Authenticated confirmed receipt
+        Cloud->>Runner: Release exact epoch and gate generation
+        Runner-->>Cloud: Return exact release evidence
+        Cloud->>Cloud: Commit STARTED and publish the state notification
     else Uncertain or failed launch
         Cloud->>Runner: Request exact attempt retirement
         Runner->>Runtime: Serialize retirement with startup
@@ -372,15 +411,50 @@ sequenceDiagram
     end
 ```
 
+```mermaid
+sequenceDiagram
+    participant Cloud
+    participant Old as Previous Runner
+    participant New as Assigned Runner
+    participant Bridge as New Runtime and gvproxy
+    Cloud->>Old: Seal exact old epoch and drain admitted writes
+    Old-->>Cloud: Return sealed durable and pending evidence
+    Cloud->>Cloud: Persist evidence and keep previous ownership
+    Cloud->>Old: Terminate exact old attempt
+    alt Exact termination confirmed
+        Old-->>Cloud: Return terminal receipt
+        Cloud->>Cloud: Resolve references and retire previous assignment
+        Cloud->>New: Start with pinned route and fresh gate generation
+        New->>Bridge: Close egress before connecting Guest network
+        New-->>Cloud: Attest fresh epoch and installed route
+        Cloud->>Cloud: Confirm fresh epoch and pinned route
+        Cloud->>New: Release exact attested gate
+        New->>Bridge: Open egress under confirmed policy
+    else Termination still uncertain
+        Cloud->>Cloud: Retain old evidence and withhold new gate release
+    end
+```
+
 The Registry integration pins the exact registration revision to the Box, assigned Runner, and attempt before dispatch. The pending reference can omit the epoch until Runtime allocates it. An exact successful receipt promotes the reference and records that epoch atomically.
 
 Once known, the epoch also has to match readback or retirement evidence. An exact retirement receipt can omit the epoch when Runtime retired the attempt before allocation. Any uncertain result keeps the pending reference in place.
+
+The Runner keeps SQLite's core schema at v10. On database open it ensures the
+retirement receipt table and index exist in the same `boxlite.db`. Box deletion
+and its receipt commit together, so exact cleanup evidence can be replayed after
+reopening the database.
+
+A prior v10 Runner can reopen the same database during binary rollback. A
+database stamped v11 by an earlier build requires a separate verified recovery
+before the v10 Runner can reopen it.
 
 On a disposable Linux KVM host, add loopback aliases `11.23.0.1` through `11.23.0.5` as `/32` addresses. Set `BOXLITE_TEST_PROTECTED_BOOT_TLS` to the directory containing `host.pem` and `host.key`. Trust the certificate issuer on the host and include `cloudflare-dns.com`, `protected.test`, and the IP SAN `127.0.0.1` in the fixture certificate.
 
 Run `make test:integration:runner FILTER=TestIntegrationProtectedBootTCPPaths`. The fixture proxy forwards the pinned DoH CONNECT to the local fixture resolver.
 
 The test runs `curl --noproxy '*'` in the Guest and verifies CONNECT requests and application traffic.
+It checks that a held generation blocks outbound traffic until the exact HTTPS release.
+
 It terminates the fixture shim and reopens the Runner to retire the allocation.
 A fresh Runner process replays the same startup epoch after cleanup.
 

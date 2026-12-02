@@ -1,10 +1,11 @@
 import { ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
 import { DataSource, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
-import { OutboundControlRecord, ProtectedBootstrapIntent } from '../entities/outbound-control-record'
+import { BootstrapIntent, OutboundControlRecord } from '../entities/outbound-control-record'
 import { BoxState } from '../enums/box-state.enum'
 import { OutboundSnapshot, validOutboundRevision, validOutboundSnapshot } from '../runner-adapter/outbound-control'
-import type { ProtectedBootReceipt } from '../runner-adapter/protected-runner'
+import { validManagedControl } from '../runner-adapter/protected-outbound'
+import { ProtectedBootReceipt, validBootstrapIntent } from '../runner-adapter/protected-runner'
 
 /** COMMIT may have succeeded; callers must inspect a new primary transaction before recovery. */
 export class OutboundCommitUnknown extends Error {
@@ -20,6 +21,8 @@ export function outboundRecord(box: Box): OutboundControlRecord {
   if (
     control.version !== 1 ||
     !validOutboundRevision(control.revision) ||
+    (control.bootstrap !== undefined && !validBootstrapIntent(control.bootstrap)) ||
+    (control.managed !== undefined && !validManagedControl(control.managed)) ||
     (pending !== undefined &&
       (!pending ||
         !validOutboundRevision(pending.expected) ||
@@ -46,9 +49,14 @@ export function persistedOutbound(box: Box): OutboundSnapshot {
 export type LockedOutboundBox = {
   box: Box
   manager: EntityManager
-  write(control: OutboundControlRecord, confirmed?: OutboundSnapshot): Promise<void>
+  write(
+    control: OutboundControlRecord,
+    confirmed?: OutboundSnapshot,
+    dueAt?: Date | null,
+    state?: BoxState,
+  ): Promise<void>
   writeBootstrap(
-    intent: ProtectedBootstrapIntent | undefined,
+    intent: BootstrapIntent | undefined,
     state?: BoxState,
     retirement?: ProtectedBootReceipt,
   ): Promise<void>
@@ -58,11 +66,55 @@ export type LockedOutboundBox = {
 export class OutboundPolicyStore {
   constructor(private readonly dataSource: DataSource) {}
 
+  async claimManagedWork(limit = 16): Promise<{ id: string; organizationId: string }[]> {
+    if (limit <= 0) return []
+    const runner = this.dataSource.createQueryRunner('master')
+    try {
+      return await runner.query(
+        `
+        WITH due AS (
+          SELECT id FROM box WHERE "outboundControlDueAt" <= now()
+            AND (("outboundControl" -> 'bootstrap') ? 'generation'
+              OR "outboundControl" -> 'managed' ?| ARRAY['pending', 'unbindRelease']
+              OR COALESCE(("outboundControl" #>> '{managed,retirement,resolved}')::boolean, false) = false
+                AND "outboundControl" #> '{managed,retirement}' IS NOT NULL
+              OR ("prevRunnerId" IS NOT NULL AND "outboundControl" -> 'managed' IS NOT NULL))
+          ORDER BY "outboundControlDueAt", id LIMIT $1 FOR UPDATE SKIP LOCKED
+        ), leased AS (
+          UPDATE box b SET "outboundControlDueAt" = now() + interval '60 seconds'
+          FROM due WHERE b.id = due.id RETURNING b.id, b."organizationId"
+        ) SELECT * FROM leased
+      `,
+        [Math.min(limit, 16)],
+      )
+    } finally {
+      await runner.release()
+    }
+  }
+
   async read(id: string, organizationId: string): Promise<Box> {
     const runner = this.dataSource.createQueryRunner('master')
     try {
       return await this.find(runner.manager, id, organizationId, false)
     } finally {
+      await runner.release()
+    }
+  }
+
+  async view<T>(
+    id: string,
+    organizationId: string,
+    read: (box: Box, manager: EntityManager) => Promise<T>,
+  ): Promise<T> {
+    const runner = this.dataSource.createQueryRunner('master')
+    try {
+      await runner.startTransaction('REPEATABLE READ')
+      await runner.query('SET TRANSACTION READ ONLY')
+      const result = await read(await this.find(runner.manager, id, organizationId, false), runner.manager)
+      await runner.commitTransaction()
+      return result
+    } finally {
+      if (runner.isTransactionActive) await runner.rollbackTransaction()
       await runner.release()
     }
   }
@@ -83,12 +135,11 @@ export class OutboundPolicyStore {
       const result = await operation({
         box,
         manager: runner.manager,
-        write: async (control, confirmed) => {
-          const current = outboundRecord(box)
-          if (current.bootstrap) {
+        write: async (control, confirmed, dueAt, state) => {
+          const existing = outboundRecord(box).bootstrap
+          if (existing && !existing.generation) {
             throw new ConflictException('Ordinary outbound policy is fenced by protected bootstrap')
           }
-          control = { ...current, revision: control.revision, pending: control.pending }
           outboundRecord({ outboundControl: control } as Box)
           if (
             confirmed &&
@@ -104,10 +155,25 @@ export class OutboundPolicyStore {
                   outboundAllowNet: confirmed.policy.allow_net.length ? confirmed.policy.allow_net : null,
                 }
               : {}),
+            ...(state === undefined
+              ? {}
+              : {
+                  state,
+                  pending: String(state) !== String(box.desiredState),
+                  ...(state === BoxState.STARTED ? { errorReason: null } : {}),
+                }),
           }
           const result = await runner.manager.update(Box, criteria, update)
           if (result.affected !== 1) throw new NotFoundException('Box not found')
+          if (dueAt !== undefined) {
+            await runner.query('UPDATE box SET "outboundControlDueAt" = $3 WHERE id = $1 AND "organizationId" = $2', [
+              id,
+              box.organizationId,
+              dueAt,
+            ])
+          }
           Object.assign(box, update)
+          if (state !== undefined) box.updatedAt = new Date()
         },
         writeBootstrap: async (bootstrap, state, retirement) => {
           const current = outboundRecord(box)
