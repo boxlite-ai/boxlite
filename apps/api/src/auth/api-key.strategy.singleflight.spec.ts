@@ -20,7 +20,12 @@ describe('ApiKeyStrategy singleflight', () => {
       findOne: jest.fn().mockResolvedValue({ id: 'owner', email: 'owner@example.test', role: 'user' }),
     }
     const strategy = new ApiKeyStrategy(
-      { get: jest.fn().mockResolvedValue(null), setex: jest.fn().mockResolvedValue('OK') } as any,
+      {
+        get: jest.fn().mockResolvedValue(null),
+        set: jest.fn().mockResolvedValue('OK'),
+        setex: jest.fn().mockResolvedValue('OK'),
+        eval: jest.fn().mockResolvedValue(1),
+      } as any,
       apiKeyService as any,
       userService as any,
       { get: jest.fn().mockReturnValue(undefined) } as any,

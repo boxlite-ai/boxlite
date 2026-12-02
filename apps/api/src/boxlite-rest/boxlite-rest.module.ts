@@ -45,6 +45,7 @@ import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
 import { BoxReadinessInterceptor } from '../box/interceptors/box-readiness.interceptor'
 import { RunnerProxyAgents } from './runner-proxy-agents'
 import { HostForStatService } from './host-for-stat.service'
+import { SpeculativeCreateAdmissionService } from './speculative-create-admission.service'
 
 @Module({
   imports: [
@@ -84,6 +85,7 @@ import { HostForStatService } from './host-for-stat.service'
     BoxliteWsProxyService,
     HostForStatService,
     CommerceBoxLimitService,
+    SpeculativeCreateAdmissionService,
     CiConnectService,
     CiSettingsService,
     CiNativeState,

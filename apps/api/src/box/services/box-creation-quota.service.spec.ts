@@ -10,7 +10,6 @@ import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { BoxCreationQuotaService } from './box-creation-quota.service'
-
 const organizationId = '11111111-1111-4111-8111-111111111111'
 
 function makeService() {
@@ -36,6 +35,23 @@ function box() {
 }
 
 describe('BoxCreationQuotaService', () => {
+  it('reserves an already-persisted Box without opening another persistence transaction', async () => {
+    const { service, dataSource } = makeService()
+
+    await service.reserveExisting(organizationId, 'box-1', 10)
+
+    expect(dataSource.transaction).not.toHaveBeenCalled()
+  })
+
+  it('releases an already-persisted Box reservation through the same idempotent path', async () => {
+    const { service, redis } = makeService()
+    redis.eval.mockResolvedValue(0)
+
+    await service.releaseExisting(organizationId, 'box-1')
+
+    expect(String(redis.eval.mock.calls[0][0])).toContain("redis.call('HDEL'")
+  })
+
   it('does not run persistence when atomic admission rejects the request', async () => {
     const { service, redis, dataSource } = makeService()
     redis.eval.mockResolvedValue([0, 10])

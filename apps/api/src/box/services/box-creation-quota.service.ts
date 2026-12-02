@@ -14,6 +14,7 @@ import { BoxEvents } from '../constants/box-events.constants'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { BoxCreationAdmissionUnavailableError, BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { BoxConflictError } from '../errors/box-conflict.error'
@@ -121,12 +122,7 @@ export class BoxCreationQuotaService {
     return this.configService.get('boxCreationQuota.redisEnabled') === true
   }
 
-  async run(
-    organizationId: string,
-    boxId: string,
-    limit: number,
-    persist: (manager: EntityManager) => Promise<void>,
-  ): Promise<void> {
+  async reserveExisting(organizationId: string, boxId: string, limit: number): Promise<void> {
     let admission = await this.acquire(organizationId, boxId, limit)
     if (admission[0] === -1) {
       try {
@@ -147,6 +143,19 @@ export class BoxCreationQuotaService {
     if (admission[0] === 0) {
       throw new BoxCreationLimitExceededError(admission[1], limit)
     }
+  }
+
+  async releaseExisting(organizationId: string, boxId: string): Promise<void> {
+    await this.releaseAfterFailure(organizationId, boxId)
+  }
+
+  async run(
+    organizationId: string,
+    boxId: string,
+    limit: number,
+    persist: (manager: EntityManager) => Promise<void>,
+  ): Promise<void> {
+    await this.reserveExisting(organizationId, boxId, limit)
 
     let persistCompleted = false
     try {
@@ -226,6 +235,7 @@ export class BoxCreationQuotaService {
       where: {
         organizationId,
         state: Not(In(BOX_CREATION_LIMIT_EXCLUDED_STATES)),
+        creationAdmission: BoxCreationAdmission.ADMITTED,
       },
       select: { id: true },
       order: { id: 'ASC' },

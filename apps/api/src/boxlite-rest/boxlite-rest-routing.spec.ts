@@ -113,10 +113,7 @@ describe('BoxLite REST routing', () => {
         canActivate: (context: any) => {
           context.switchToHttp().getRequest().user = {
             organizationId: 'org-123',
-            organization: {
-              id: 'org-123',
-              appHostingPermissions: ['read:apps', 'write:apps', 'delete:apps'],
-            },
+            organization: { id: 'org-123' },
             organizationUser: {
               organizationId: 'org-123',
               userId: 'user-1',

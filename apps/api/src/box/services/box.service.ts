@@ -30,6 +30,7 @@ import { isFilestoreVolume } from '../entities/volume.entity'
 import { CreateBoxDto } from '../dto/create-box.dto'
 import { appForEnvironment } from './app-environment'
 import { BoxState } from '../enums/box-state.enum'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxClass } from '../enums/box-class.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { chargedNativeTombstone, pendingDeletionTarget } from '../constants/checkpoint-deletion'
@@ -37,10 +38,9 @@ import { GetRunnerParams, RunnerService } from './runner.service'
 import { BoxExitCodeService } from './box-exit-code.service'
 import { BoxError } from '../../exceptions/box-error.exception'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
-import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
-import { ImageAdmissionService, type ColdPullTicket } from '../../image/services/image-admission.service'
+import { ImageAdmissionService } from '../../image/services/image-admission.service'
 import { ImagePreparationService } from '../../image/services/image-preparation.service'
 import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
 import { ImageResolverService } from '../../image/services/image-resolver.service'
@@ -108,7 +108,7 @@ import {
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
 import { Region } from '../../region/entities/region.entity'
 import { BoxActivityService } from './box-activity.service'
-import { assertWithinPerBoxLimits } from './per-box-limits'
+import { assertWithinPerBoxLimits, PerBoxLimits } from './per-box-limits'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
 import { SecretServerClient } from './secret-server-client'
@@ -135,10 +135,16 @@ const DEFAULT_BOX_GPU = 0
 // Leave room inside the proxy's two-second delivery timeout.
 const PREVIEW_ACTIVITY_TIMEOUT_MS = 1500
 
+export type SpeculativeAdmissionWork = {
+  maxCreatedBoxes: Promise<number | undefined>
+  resourceLimits: Promise<PerBoxLimits>
+}
+
 export type BoxCreationOptions = {
   onStarted?: () => void
   maxCreatedBoxes?: number
   maxCreatedBoxesPromise?: Promise<number | undefined>
+  speculativeAdmission?: SpeculativeAdmissionWork
   /** Authenticated creator, supplied by the caller rather than the request DTO. */
   createdBy?: string
   /** Internal transactional admission/ownership; never accepted from a public DTO. */
@@ -344,7 +350,6 @@ export class BoxService {
     const limits = await this.organizationBoxLimits.resolve(organization)
     assertWithinPerBoxLimits(cpu, mem, disk, limits)
     this.organizationService.assertOrganizationIsNotSuspended(organization)
-    await this.imageAdmissionService.assert(organization, createBoxDto.image)
     const resolvedImage = await this.imageResolverService.resolve(organization, createBoxDto.image)
 
     if (createBoxDto.volumes?.length) {
@@ -382,10 +387,13 @@ export class BoxService {
     ctx: Context,
     options: BoxCreationOptions = {},
   ): Promise<BoxDto> {
-    const admissionPromise = Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
+    const speculative = options.speculativeAdmission !== undefined
+    const admissionPromise = speculative
+      ? Promise.resolve(undefined)
+      : Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
     const nestedPromise = this.organizationService.isNestedVirtualizationEnabled(organization.id)
     const regionPromise = this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
-    const limitsPromise = this.organizationBoxLimits.resolve(organization)
+    const limitsPromise = speculative ? Promise.resolve(null) : this.organizationBoxLimits.resolve(organization)
     const [admission, nested, regionResult, limitsResult] = await Promise.allSettled([
       admissionPromise,
       nestedPromise,
@@ -417,15 +425,12 @@ export class BoxService {
       const gpu = createBoxDto.gpu ?? DEFAULT_BOX_GPU
       // Reject over-limit requests at the boundary (the "security option"
       // per-box ceilings) rather than persisting out-of-range values.
-      if (limitsResult.status === 'rejected') throw limitsResult.reason
-      assertWithinPerBoxLimits(cpu, mem, disk, limitsResult.value)
+      if (!speculative) {
+        if (limitsResult.status === 'rejected') throw limitsResult.reason
+        assertWithinPerBoxLimits(cpu, mem, disk, limitsResult.value as PerBoxLimits)
+      }
       this.organizationService.assertOrganizationIsNotSuspended(organization)
 
-      // Admission decides whether this organization may boot from this image at
-      // all; it is the gate that replaced "curated images only". It runs after
-      // the suspension check, and before the resolver, so a refused image never
-      // reaches the catalog query.
-      await this.imageAdmissionService.assert(organization, createBoxDto.image)
       // Resolution turns what the caller asked for into the ref a runner is
       // given: the curated set answers its own selectors without a query, and
       // anything else is looked up in this organization's catalog — pinned to
@@ -564,6 +569,8 @@ export class BoxService {
       }
 
       box.pending = true
+      box.creationAdmission = speculative ? BoxCreationAdmission.PENDING : BoxCreationAdmission.ADMITTED
+      box.creationAdmissionUpdatedAt = new Date()
 
       // Complete local validation before transferring values. Only references
       // may reach insertion, transactional callbacks, or creation events.
@@ -578,19 +585,7 @@ export class BoxService {
       // falling back to "cozy-otter-{boxId}" if it collides with the per-org
       // @Unique(['organizationId', 'name']) constraint. Only the insert retries:
       // the chosen runner is still fine, it was the name that collided.
-      //
-      // The cold-pull budget is spent in here, once a runner is chosen and just
-      // before the insert: it has no way to give a slot back, so a create its
-      // own input or placement refuses must not spend one. Only the box limit
-      // and a name collision, which the insert itself settles, come after it.
-      // The limit is one of those, so a create it refuses hands its unit back
-      // — with the ticket the spend returned, so the refund can only touch
-      // the window that was actually charged. The replay layer marks the
-      // rejection retryable, and retries must not drain the organization's
-      // cold-pull window without a box to show for it.
-      let coldPullTicket: ColdPullTicket | undefined
       const insertedBox = await this.persistOnAvailableRunner(box, { regions: [region.id], boxClass }, async () => {
-        coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
         const insert = () =>
           options.onPersist
             ? this.boxRepository.insert(box, maxCreatedBoxes, options.onPersist)
@@ -601,11 +596,6 @@ export class BoxService {
               box.name = name
               return insert()
             })
-      }).catch(async (error: unknown) => {
-        if (error instanceof BoxCreationLimitExceededError && coldPullTicket) {
-          await this.imageAdmissionService.refundColdPullBudget(organization, resolvedImage, coldPullTicket)
-        }
-        throw error
       })
 
       recordBoxRequested('box.create', insertedBox, ctx)
@@ -635,8 +625,10 @@ export class BoxService {
     createBoxDto: CreateBoxDto,
     organization: Organization,
     ctx: Context,
-    { maxCreatedBoxes, onStarted }: BoxCreationOptions,
+    options: BoxCreationOptions,
   ): Promise<BoxDto> {
+    const { maxCreatedBoxes, onStarted } = options
+    const speculative = options.speculativeAdmission !== undefined
     const now = new Date()
     const updateData: Partial<Box> = {
       // POL-205: same default as the fresh-box path — see the comment there.
@@ -644,6 +636,7 @@ export class BoxService {
       labels: createBoxDto.labels || {},
       organizationId: organization.id,
       createdAt: now,
+      ...(speculative ? { creationAdmission: BoxCreationAdmission.PENDING, creationAdmissionUpdatedAt: now } : {}),
     }
 
     const lifecyclePolicy = this.resolveLifecyclePolicy({

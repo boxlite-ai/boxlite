@@ -40,7 +40,7 @@ function httpContext(request: Record<string, unknown>, handler = function handle
 function createGuard() {
   const reflector = new Reflector()
   const organizationService = { findOne: jest.fn() }
-  const organizationUserService = { findOneCached: jest.fn() }
+  const organizationUserService = { findOne: jest.fn(), findOneCached: jest.fn() }
   const guard = new OrganizationResourceActionGuard(
     organizationService as never,
     organizationUserService as never,
@@ -195,9 +195,21 @@ describe('OrganizationResourceActionGuard resource permissions', () => {
   function memberOf(role: 'owner' | 'member') {
     const { guard, organizationService, organizationUserService } = createGuard()
     organizationService.findOne.mockResolvedValue({ id: 'org-1' })
+    organizationUserService.findOne.mockResolvedValue({ role, assignedRoles: [] })
     organizationUserService.findOneCached.mockResolvedValue({ role, assignedRoles: [] })
     return guard
   }
+
+  it('uses organization-scoped API key grants without loading membership', async () => {
+    const { guard, organizationService, organizationUserService } = createGuard()
+    organizationService.findOne.mockResolvedValue({ id: 'org-1' })
+
+    await expect(
+      guard.canActivate(httpContext(ownerRequest({ permissions: [WRITE_BOXES] }), writeBoxesRoute())),
+    ).resolves.toBe(true)
+
+    expect(organizationUserService.findOne).not.toHaveBeenCalled()
+  })
 
   // An owner's key is bounded by the permissions it carries, not widened by its owner.
   it('bounds an owner API key by its own permissions on a tagged route', async () => {
@@ -228,6 +240,16 @@ describe('OrganizationResourceActionGuard resource permissions', () => {
 
 describe('hasOrganizationResourcePermissions', () => {
   const { WRITE_BOXES } = OrganizationResourcePermission
+
+  it('accepts an organization-matched API key without membership', () => {
+    const subject = {
+      role: 'user',
+      organizationId: 'org-1',
+      apiKey: { organizationId: 'org-1', permissions: [WRITE_BOXES] },
+    } as never
+
+    expect(hasOrganizationResourcePermissions(subject, [WRITE_BOXES])).toBe(true)
+  })
 
   it('refuses a non-admin caller with no organization membership', () => {
     expect(hasOrganizationResourcePermissions({ role: 'user' } as never, [WRITE_BOXES])).toBe(false)
