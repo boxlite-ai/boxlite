@@ -1774,7 +1774,7 @@ variable to false to wait for one best-effort upsert synchronously after each Bo
 commit, without retries.
 ## Direct CREATE_BOX dispatch POC
 
-`RUNNER_DIRECT_CREATE_ENABLED=true` enables the global direct-create POC for new jobs. It defaults to false and has no organization override. Only an ordinary fresh CREATE_BOX assigned to a READY v2 Runner whose latest scheduling record declares `direct-create-v1` and has an `apiUrl` uses direct dispatch. Other job types, checkpoint recovery, unsupported Runners, and disabled configurations retain PENDING insertion, Redis notification, and long-poll claiming.
+`RUNNER_DIRECT_CREATE_ENABLED` defaults to true and can be set to false for emergency rollback. Only an ordinary fresh CREATE_BOX assigned to a READY v2 Runner whose latest scheduling record declares `direct-create-v1` and has an `apiUrl` uses direct dispatch. Other job types, checkpoint recovery, unsupported Runners, and disabled configurations retain PENDING insertion, Redis notification, and long-poll claiming.
 
 The API inserts the Job once as IN_PROGRESS with its start/update timestamps, then sends the same local Job DTO to `POST <runner-api-url>/internal/jobs/<jobId>/direct-create` using the Runner's Bearer API key. The request carries payload and W3C `traceContext`; secret-bearing dispatch occurs only after the credential/Job transaction commits and releases the Box lock. No Job is re-read or claimed, and no Redis notification is emitted. The Runner returns 202 after registration only; it does not return native Create/Start output or an execution ACK. Executor completion still uses the existing job-status HTTP callback, BoxStateWaiter, and JobStateHandler.
 
@@ -1799,6 +1799,25 @@ metadata-cache switch. Existing explicit `findOne(id, true)` region lookups reta
 original 30-second TTL and use cache keys separate from the switch-enabled 60-second path.
 Runner IDs, region lookups and organization policy must not be used as a substitute for the
 required organization-suspension check on proxy execution.
+
+User API-key authentication caches the complete principal (`apiKey`, user ID, role, email, and
+organization ID) in a 10,000-entry local LRU for 60 seconds and in Redis for 72 hours. Both are
+capped by `expiresAt` with a five-second safety margin; invalid keys and failures are not cached.
+`API_KEY_VALIDATION_CACHE_TTL_SECONDS` can lower the shared TTL. A local hit performs no Redis or
+PostgreSQL lookup, and `lastUsedAt` updates asynchronously. The existing
+`api-key:validation:<hash>` namespace holds either the legacy API-key JSON or `{apiKey,user}`, so
+key revocation, membership removal, account deletion, and User updates invalidate the same entries.
+Other API instances can retain local entries for up to 60 seconds. As with other DEL-based caches,
+a final Redis invalidation failure can leave an entry until its TTL.
+
+Organization snapshots use a 1,000-entry local LRU for 60 seconds and Redis for 72 hours.
+Organization-scoped API keys with matching permissions skip membership loading; JWT requests keep
+the existing membership path. Name, default Region, network, suspension, and experimental-config
+writes invalidate the shared snapshot. Organization deletion removes all of its API keys in the
+same current PostgreSQL operation, then sets `api-key:org-blocked:<orgId>` for seven days and
+deletes their validation entries. A Lua write barrier prevents a pre-delete in-flight lookup from
+repopulating Redis. The transaction is a current-storage implementation detail, not a requirement
+for a future store that provides idempotent deletion and compensation.
 
 HTTP runner proxying and WebSocket attach use `RunnerService.findProxyTarget`, which caches only
 `id`, `apiUrl`, `proxyUrl`, and `apiKey` for 60 seconds. The positive-result LRU holds 10,000
@@ -1836,8 +1855,9 @@ WebSocket attach reads API keys and users through `ApiKeyStrategy`'s read-only l
 including key-bound ticket lookup by hash. Misses backfill the same Redis entries and TTLs as
 ordinary HTTP authentication, but attach does not update `lastUsedAt` or try Runner/Region
 credentials. Organization and membership reads use `OrganizationAccessCache`, including its
-10/60-second TTLs, singleflight, explicit invalidation and generation check that prevents an
-in-flight stale load from overwriting invalidation. Membership and organization reads are
+10-second membership TTL and local-60-second/shared-72-hour Organization TTLs, singleflight,
+explicit invalidation and generation check that prevents an in-flight stale load from overwriting
+invalidation. Membership and organization reads are
 independent and run concurrently. JWT verification, ticket GETDEL consumption and binding,
 expiry, administrator/owner exceptions, `write:boxes`, and organization isolation are unchanged.
 
@@ -1876,8 +1896,8 @@ write but is not a strict barrier: Redis failure or process exit can still lose 
 
 ### Redis Box creation quota POC
 
-`BOX_CREATION_QUOTA_REDIS_ENABLED=true` selects Redis admission for organization Box
-creation limits. The default is false and retains the PostgreSQL advisory-lock and COUNT
+`BOX_CREATION_QUOTA_REDIS_ENABLED` defaults to true and can be set to false for emergency rollback.
+The explicit false setting retains the PostgreSQL advisory-lock and COUNT
 path. Redis mode initializes an organization from its counted PostgreSQL Box IDs, then uses
 one atomic Lua operation to reserve a Box ID with INCR. Over-limit reservations are
 immediately decremented and never enter the Box persistence transaction. Successful creates
@@ -1911,6 +1931,39 @@ direction when bounded recovery time and continuous repair are required.
 
 Run `make test:apps:api TEST_FILES='box-creation-quota'` with `DB_*` and `REDIS_*` set for the
 real PostgreSQL/Redis admission, concurrency, rollback, recovery, and reconciliation tests.
+
+### Speculative commercial admission
+
+Speculative commercial admission applies when Redis Box creation quota is enabled. Ordinary fresh
+and warm-pool creates persist `creationAdmission=pending`,
+dispatch Runner creation, and resolve Commerce concurrency and per-box limits concurrently with
+startup. Checkpoint creates and deployments without Redis quota retain synchronous admission.
+A successful HTTP response still requires both `admitted` and
+`STARTED`; this mode does not return a Box before startup.
+
+Post-dispatch quota uses the same atomic Redis reservation as synchronous admission. A terminal
+Box state observed after tracking releases the reservation, closing the race where CREATE fails
+before commercial admission finishes. A rejected request is marked `rejected` and scheduled for
+compensation without waiting for destruction. CREATE-in-progress Boxes are destroyed only after
+the existing CREATE callback settles; the existing DESTROY job, secret cleanup, and events are
+then reused. CREATED and subsequent DESTROYED events both remain visible to downstream consumers,
+and already established exec/WebSocket connections are not forcibly cut by admission.
+
+The compensation module coalesces duplicate request/callback/cron work per Box and runs at most
+16 concurrent cleanups per API process, with at most 128 locally queued Box IDs. Overflow remains
+persisted as `rejected` and is retried by cron rather than retained as another local Promise. A
+ten-second cron retries rejected Boxes while excluding already-destroyed history, exposes rejected
+backlog and oldest-age gauges, and rejects pending admissions older than five minutes so process
+exit cannot leave them indefinitely. There is deliberately no pre-dispatch speculative quota cap:
+invalid commercial requests can consume Runner work, image pulls, and warm-pool inventory until
+compensation completes.
+
+The create path currently skips registry admission, catalog limits, and cold-pull budget spending
+as a temporary workaround, but always retains image resolution and the resolved ref/digest. This
+workaround is replaced by the formal image-admission change when that lands.
+
+Run the focused unit coverage with
+`make test:apps:api TEST_FILES='speculative-create-admission|box-creation-compensation|creation-admission|boxlite-box.controller.creation-limit|box-state-waiter|box.service'`.
 
 ## Mutation auditing
 

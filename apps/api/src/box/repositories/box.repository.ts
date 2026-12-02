@@ -6,7 +6,7 @@
 
 import { randomInt } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
-import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, Not } from 'typeorm'
+import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, LessThan, Not } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
@@ -38,6 +38,7 @@ import { TypedConfigService } from '../../config/typed-config.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import type { BoxCreationQuotaService } from '../services/box-creation-quota.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 
 // SQLSTATE lock_not_available — a statement waited longer than lock_timeout to
 // acquire a lock.
@@ -177,6 +178,45 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     super(dataSource, eventEmitter, Box)
   }
 
+  async findRejectedForCompensation(limit = 100): Promise<Box[]> {
+    return this.repository.find({
+      where: { creationAdmission: BoxCreationAdmission.REJECTED, state: Not(BoxState.DESTROYED) },
+      order: { creationAdmissionUpdatedAt: 'ASC' },
+      take: limit,
+    })
+  }
+
+  async findExpiredPendingAdmission(olderThan: Date, limit = 100): Promise<Box[]> {
+    return this.repository.find({
+      where: {
+        creationAdmission: BoxCreationAdmission.PENDING,
+        creationAdmissionUpdatedAt: LessThan(olderThan),
+        state: Not(BoxState.DESTROYED),
+      },
+      order: { creationAdmissionUpdatedAt: 'ASC' },
+      take: limit,
+    })
+  }
+
+  async transitionCreationAdmission(
+    id: string,
+    from: BoxCreationAdmission,
+    to: BoxCreationAdmission,
+    reason?: string,
+  ): Promise<Box> {
+    const [rows] = (await this.manager.query(
+      `UPDATE box
+       SET "creationAdmission" = $3,
+           "creationAdmissionReason" = $4,
+           "creationAdmissionUpdatedAt" = now()
+       WHERE id = $1 AND "creationAdmission" = $2
+       RETURNING *`,
+      [id, from, to, reason ?? null],
+    )) as [Record<string, unknown>[], number]
+    if (rows.length !== 1) throw new BoxConflictError()
+    return Object.assign(Object.create(Box.prototype) as Box, rows[0])
+  }
+
   @WithInstrumentation('box.repository_insert')
   async insert(
     box: Box,
@@ -219,7 +259,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       combinedInsert,
       combinedInsert && !this.requiresRegistryCredentialLock(box),
     )
-    if (maxCreatedBoxes === undefined && this.creationQuota?.enabled) {
+    if (
+      maxCreatedBoxes === undefined &&
+      box.creationAdmission === BoxCreationAdmission.ADMITTED &&
+      this.creationQuota?.enabled
+    ) {
       void this.creationQuota.trackCommitted(box.organizationId, box.id)
     }
 
@@ -348,6 +392,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       maxCreatedBoxes === undefined &&
       previousBox.organizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION &&
       previousBox.organizationId !== box.organizationId &&
+      box.creationAdmission === BoxCreationAdmission.ADMITTED &&
       this.creationQuota?.enabled
     ) {
       void this.creationQuota.trackCommitted(box.organizationId, box.id)

@@ -121,6 +121,7 @@ describe('API timing trace relationships', () => {
       imageResolverService: { resolve: ImageResolverService.prototype.resolve },
       redis: { exists: async () => 1 },
       secretServerClient: { storeBoxSecrets: async () => [] },
+      configService: { get: () => false },
       resolveLifecyclePolicy: () => ({ autoStop: 0, autoDelete: 0, autoResume: false }),
       runnerService,
       persistOnAvailableRunner: (BoxService.prototype as any).persistOnAvailableRunner,
@@ -149,7 +150,6 @@ describe('API timing trace relationships', () => {
 
     await expect(histogramNames()).resolves.toContain('box_create_http_duration')
     expectSpanParent('box.service_create', 'box.create_http')
-    expectSpanParent('image.admission', 'box.service_create')
     expectSpanParent('image.resolve', 'box.service_create')
     expectSpanParent('box.persist_available_runner', 'box.service_create')
     expectSpanParent('box.runner_select', 'box.persist_available_runner')
@@ -168,7 +168,7 @@ describe('API timing trace relationships', () => {
       {},
       { resolveMaxCreatedBoxes: async () => undefined },
       {},
-      { get: async () => '203.0.113.10' },
+      {}, { get: async () => '203.0.113.10' },
     )
 
     await expect(
@@ -191,7 +191,7 @@ describe('API timing trace relationships', () => {
 
   it('times empty create simulation without executing its service', async () => {
     const service = { simulateCreate: jest.fn() }
-    const controller = new (BoxliteBoxController as any)(service, {}, {}, {}, { get: async () => '203.0.113.10' })
+    const controller = new (BoxliteBoxController as any)(service, {}, {}, {}, {}, { get: async () => '203.0.113.10' })
 
     await expect(
       controller.createSimulate(
@@ -408,7 +408,6 @@ describe('API timing trace relationships', () => {
         'box_exec_http_duration',
         'box_lookup_duration',
         'box_auto_resume_duration',
-        'box_auto_resume_start_duration',
         'box_proxy_start_duration',
         'box_runner_lookup_duration',
       ]),
@@ -418,14 +417,27 @@ describe('API timing trace relationships', () => {
     expect(finishedSpans().some((span) => span.name === 'box.activity_update')).toBe(false)
     expect(await histogramPoints('box_activity_update_duration')).toHaveLength(0)
     expectSpanParent('box.auto_resume', 'box.runner_proxy_setup')
-    expectSpanParent('box.auto_resume_start', 'box.auto_resume')
-    expectSpanParent('box.proxy_start', 'box.auto_resume_start')
+    expectSpanParent('box.proxy_start', 'box.auto_resume')
     expectSpanParent('box.runner_lookup', 'box.runner_proxy_setup')
     expect(finishedSpans().find((span) => span.name === 'box.lookup')?.parentSpanContext?.spanId).toBe(
       finishedSpans()
         .find((span) => span.name === 'box.runner_proxy_setup')
         ?.spanContext().spanId,
     )
+  })
+
+  it('does not time start work for an auto-resume fast path with a started snapshot', async () => {
+    const autoResume = Object.assign(Object.create(BoxAutoResumeService.prototype), {
+      boxService: { assertOrganizationIsNotSuspended: jest.fn() },
+    })
+
+    await autoResume.ensureReady(
+      { id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED },
+      { id: 'org-1' } as any,
+    )
+
+    expect(await histogramPoints('box_proxy_start_duration')).toHaveLength(0)
+    expect(finishedSpans().some((span) => span.name === 'box.proxy_start')).toBe(false)
   })
 
   it('records response audit lease acquisition and completion writes', async () => {

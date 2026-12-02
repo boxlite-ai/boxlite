@@ -148,12 +148,14 @@ export function hasOrganizationResourcePermissions(
   if (
     appScopes.length &&
     subject.apiKey &&
-    (!subject.organizationUser ||
-      subject.apiKey.organizationId !== subject.organizationId ||
+    (subject.apiKey.organizationId !== subject.organizationId ||
       appScopes.some((scope) => !subject.apiKey.permissions?.includes(scope)))
   )
     return false
   if (subject.role === SystemRole.ADMIN) return true
+  if (subject.apiKey && subject.apiKey.organizationId === subject.organizationId) {
+    return required.every((permission) => subject.apiKey!.permissions.includes(permission))
+  }
   if (!subject.organizationUser) return false
   if (subject.organizationUser.role === OrganizationMemberRole.OWNER && !subject.apiKey) return true
 
