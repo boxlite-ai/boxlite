@@ -113,6 +113,7 @@ export function deploySecretServer({
         customAudiences: [audience],
         ingress: 'INGRESS_TRAFFIC_INTERNAL_ONLY',
         deletionProtection: false,
+        scaling: { minInstanceCount: 1 },
         template: {
           serviceAccount: runtime.email,
           scaling: { maxInstanceCount: 2 },

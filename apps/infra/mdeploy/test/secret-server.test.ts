@@ -135,6 +135,15 @@ test('both Secret Server Cloud Run roles attach to the private subnet by resourc
 })
 
 for (const stage of ['dev', 'stage', 'prod']) {
+  test(`${stage} keeps one warm instance per Secret Server role and caps each revision at two`, async () => {
+    const { inputs } = await provision(stage)
+    for (const name of ['SecretServerWrite', 'SecretServerFetch']) {
+      const service = inputs.get(name)!
+      assert.equal(service.scaling?.minInstanceCount, 1, name)
+      assert.equal(service.template.scaling.maxInstanceCount, 2, name)
+    }
+  })
+
   test(`${stage} without a channel deploys both Secret Server roles and skips alarm resources and channel lookup`, async () => {
     const { inputs, endpoints, channelLookups } = await provision(stage)
     assert.ok(endpoints?.writeUrl && endpoints.fetchUrl)

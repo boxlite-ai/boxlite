@@ -305,6 +305,9 @@ numbered `SECRET_MASTER_KEY_BASE64` version across revisions. Restore the databa
 | `write` | Internal, API service account | Google token audience and API email allowlist |
 | `fetch` | Internal, Runner service account | Full instance identity, project, service account and registered machine ID |
 
+In dev, stage and prod, Cloud Run keeps one instance of each service warm even when idle.
+Write and fetch scale independently with CPU usage and concurrent requests. Each revision can scale up to two instances.
+
 Both Secret Server roles attach to the stage's primary private subnet using its regional resource ID
 (`projects/<project>/regions/<region>/subnetworks/<name>`). Both callers use the private `run.app` DNS zone.
 Deployment selects the Cloud Run serving URL that matches
