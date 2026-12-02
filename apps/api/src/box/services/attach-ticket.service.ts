@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable } from '@nestjs/common'
+import { Injectable, Optional } from '@nestjs/common'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
-import { createHash, randomBytes } from 'crypto'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'crypto'
+import { TypedConfigService } from '../../config/typed-config.service'
 
 export const ATTACH_TICKET_TTL_SECONDS = 30
 
@@ -18,6 +19,8 @@ export type AttachTicketGrant = {
   execId: string
   /** The API key that bought the ticket, if any: it, not the user's role, authorizes the attach. */
   apiKeyHash?: string
+  userRole?: string
+  userEmail?: string
 }
 
 /**
@@ -30,18 +33,51 @@ export type AttachTicketGrant = {
  */
 @Injectable()
 export class AttachTicketService {
-  constructor(@InjectRedis() private readonly redis: Redis) {}
+  constructor(
+    @InjectRedis() private readonly redis: Redis,
+    @Optional() private readonly configService?: TypedConfigService,
+  ) {}
 
   async issue(grant: AttachTicketGrant): Promise<string> {
+    const secret = this.signingSecret()
+    if (secret) {
+      const payload = Buffer.from(
+        JSON.stringify({ ...grant, expiresAt: Date.now() + ATTACH_TICKET_TTL_SECONDS * 1000 }),
+      ).toString('base64url')
+      const signature = createHmac('sha256', secret).update(payload).digest('base64url')
+      return `v1.${payload}.${signature}`
+    }
     const ticket = randomBytes(32).toString('base64url')
     await this.redis.set(this.key(ticket), JSON.stringify(grant), 'EX', ATTACH_TICKET_TTL_SECONDS)
     return ticket
   }
 
-  /** The grant for `ticket`, at most once; null when unknown, expired or spent. */
+  /** The grant for `ticket`, at most once for opaque tickets; signed grants expire in 30 seconds. */
   async consume(ticket: string): Promise<AttachTicketGrant | null> {
+    const secret = this.signingSecret()
+    if (secret && ticket.startsWith('v1.')) {
+      const [version, payload, supplied] = ticket.split('.')
+      if (version !== 'v1' || !payload || !supplied) return null
+      const expected = createHmac('sha256', secret).update(payload).digest()
+      const suppliedBytes = Buffer.from(supplied, 'base64url')
+      if (expected.length !== suppliedBytes.length || !timingSafeEqual(expected, suppliedBytes)) return null
+      try {
+        const grant = JSON.parse(Buffer.from(payload, 'base64url').toString()) as AttachTicketGrant & {
+          expiresAt?: number
+        }
+        if (typeof grant.expiresAt !== 'number' || grant.expiresAt <= Date.now()) return null
+        const { expiresAt: _expiresAt, ...value } = grant
+        return value
+      } catch {
+        return null
+      }
+    }
     const stored = await this.redis.getdel(this.key(ticket))
     return stored ? (JSON.parse(stored) as AttachTicketGrant) : null
+  }
+
+  private signingSecret(): string | undefined {
+    return process.env.BOXLITE_ATTACH_GRANT_SECRET || this.configService?.get('proxy.apiKey') || undefined
   }
 
   private key(ticket: string): string {

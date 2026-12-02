@@ -160,6 +160,42 @@ describe('BoxliteWsProxyService', () => {
     }
   }
 
+  it('accepts a signed attach grant without repeating user and organization lookups', async () => {
+    const harness = buildAuthHarness()
+    const tickets = new AttachTicketService(harness.redis as never, { get: () => 'shared-secret' } as never)
+    Object.assign(harness.service, { attachTickets: tickets })
+    const ticket = await tickets.issue({
+      userId: 'user-1',
+      organizationId: 'org-1',
+      boxId: 'box-uuid',
+      execId: 'exec-1',
+      userRole: 'user',
+    })
+
+    await expect(tickets.consume(ticket)).resolves.toMatchObject({ userRole: 'user' })
+    expect((harness.service as any).attachTickets).toBe(tickets)
+    expect(
+      (harness.service as any).matchAttachPath(
+        `/api/v1/org-1/boxes/public-box/executions/exec-1/attach?ticket=${ticket}`,
+      ),
+    ).toMatchObject({
+      boxId: 'public-box',
+      execId: 'exec-1',
+      tenant: 'org-1',
+    })
+    const auth = await (harness.service as any).authenticateTicket(
+      { url: `/api/v1/org-1/boxes/public-box/executions/exec-1/attach?ticket=${ticket}`, headers: {} },
+      { boxId: 'public-box', execId: 'exec-1', tenant: 'org-1' },
+    )
+
+    expect(auth.user).toMatchObject({ id: 'user-1', role: 'user', email: '' })
+    expect(auth.organization.id).toBe('org-1')
+    expect(auth.ticketBoxId).toBe('box-uuid')
+    expect(harness.userService.findOne).not.toHaveBeenCalled()
+    expect(harness.organizationUserService.findOne).not.toHaveBeenCalled()
+    expect(harness.organizationService.findOne).not.toHaveBeenCalled()
+  })
+
   it('rewrites public box ids to internal box ids before proxying attach upgrades to the runner', () => {
     new BoxliteWsProxyService(
       {} as never,

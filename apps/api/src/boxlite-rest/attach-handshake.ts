@@ -60,6 +60,11 @@ export class AttachHandshake {
     proxyReq.once('close', this.release)
   }
 
+  /** Ends API-owned socket handling after the attach mux accepts the upgrade. */
+  complete(): void {
+    this.release()
+  }
+
   private readonly release = (): void => {
     clearTimeout(this.timer)
     this.socket.removeListener('error', onSocketError)

@@ -45,6 +45,7 @@ import { AuditModule } from '../audit/audit.module'
 import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
 import { BoxReadinessInterceptor } from '../box/interceptors/box-readiness.interceptor'
 import { RunnerProxyAgents } from './runner-proxy-agents'
+import { RunnerAttachMuxPool } from './runner-attach-mux-pool'
 import { HostForStatService } from './host-for-stat.service'
 import { SpeculativeCreateAdmissionService } from './speculative-create-admission.service'
 
@@ -85,6 +86,7 @@ import { SpeculativeCreateAdmissionService } from './speculative-create-admissio
     RunnerProxyAgents,
     BoxReadinessInterceptor,
     RunnerProxyAgents,
+    RunnerAttachMuxPool,
     BoxliteWsProxyService,
     HostForStatService,
     CommerceBoxLimitService,

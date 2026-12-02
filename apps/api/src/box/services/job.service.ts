@@ -28,10 +28,28 @@ import { isUUID } from 'class-validator'
 const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
 const DEFAULT_STALE_TIMEOUT_MINUTES = 10
+const JOB_STATUS_BATCH_MAX_WAIT_MS = 5
+const JOB_STATUS_BATCH_MAX_SIZE = 32
+
+type RunnerStatusUpdate = {
+  jobId: string
+  runnerId: string
+  status: JobStatus
+  errorMessage?: string
+  resultMetadata?: string
+}
+
+type PendingRunnerStatusUpdate = RunnerStatusUpdate & {
+  resolve: (job: Job) => void
+  reject: (error: unknown) => void
+}
 
 @Injectable()
 export class JobService {
   private readonly logger = new Logger(JobService.name)
+  private readonly pendingRunnerStatusUpdates = new Map<string, PendingRunnerStatusUpdate>()
+  private runnerStatusFlush?: Promise<void>
+  private runnerStatusTimer?: NodeJS.Timeout
 
   constructor(
     @InjectRepository(Job)
@@ -345,67 +363,127 @@ export class JobService {
     if (!isUUID(jobId)) {
       throw new NotFoundException(`Job with ID ${jobId} not found`)
     }
-
-    const now = new Date()
-    const [rows] = (await this.jobRepository.query(
-      `UPDATE job AS j
-       SET status=$3,
-           "errorMessage"=COALESCE($4, "errorMessage"),
-           "resultMetadata"=COALESCE($5, "resultMetadata"),
-           "startedAt"=CASE
-             WHEN $3='IN_PROGRESS' AND "startedAt" IS NULL THEN $6
-             ELSE "startedAt"
-           END,
-           "completedAt"=CASE
-             WHEN $3 IN ('COMPLETED', 'FAILED')
-               THEN COALESCE(j."completedAt", GREATEST($6, COALESCE(j."startedAt", $6)))
-             ELSE "completedAt"
-           END,
-           payload=CASE
-             WHEN $3 IN ('COMPLETED', 'FAILED') AND j.type='CREATE_BOX'
-               THEN CASE WHEN pg_input_is_valid(j.payload, 'jsonb')
-                 THEN CASE WHEN jsonb_typeof(j.payload::jsonb)='object'
-                   THEN CASE WHEN (j.payload::jsonb->'secretCredential') NOT IN (
-                     'null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb
-                   )
-                   THEN (j.payload::jsonb - 'secretCredential')::text
-                   ELSE j.payload END
-                 ELSE j.payload END
-               ELSE j.payload END
-             ELSE j.payload
-           END,
-           "updatedAt"=$6,
-           version=j.version+1
-       WHERE j.id=$1
-         AND "runnerId"=$2
-         AND (
-           j.status=$3
-           OR (j.status='PENDING' AND $3 IN ('IN_PROGRESS', 'FAILED'))
-           OR (j.status='IN_PROGRESS' AND $3 IN ('COMPLETED', 'FAILED'))
-         )
-       RETURNING j.*`,
-      [jobId, runnerId, status, errorMessage || null, resultMetadata || null, now],
-    )) as [Job[], number]
-
-    if (rows.length === 0) {
-      const job = await this.jobRepository.findOneBy({ id: jobId })
-      if (!job || job.runnerId !== runnerId) {
-        throw new NotFoundException(`Job with ID ${jobId} not found`)
-      }
-      throw new ConflictException(`Invalid job status transition from ${job.status} to ${status} for job ${jobId}`)
-    }
-
-    const updatedJob = Object.assign(Object.create(Job.prototype) as Job, rows[0])
-    this.logger.debug(`Updated job ${jobId} status to ${status}`)
-
-    if (status === JobStatus.COMPLETED || status === JobStatus.FAILED) {
-      // Fire and forget - don't block the response
-      this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
-        this.logger.error(`Error handling job completion for job ${jobId}:`, error)
+    return new Promise<Job>((resolve, reject) => {
+      this.pendingRunnerStatusUpdates.set(jobId, {
+        jobId,
+        runnerId,
+        status,
+        errorMessage,
+        resultMetadata,
+        resolve,
+        reject,
       })
+      this.scheduleRunnerStatusFlush(
+        this.pendingRunnerStatusUpdates.size >= JOB_STATUS_BATCH_MAX_SIZE ? 0 : JOB_STATUS_BATCH_MAX_WAIT_MS,
+      )
+    })
+  }
+
+  private scheduleRunnerStatusFlush(delayMs: number): void {
+    if (this.runnerStatusFlush || this.runnerStatusTimer) return
+    this.runnerStatusTimer = setTimeout(() => {
+      this.runnerStatusTimer = undefined
+      this.runnerStatusFlush = this.flushRunnerStatusUpdates()
+        .catch((error) => this.logger.error(`Failed to flush job status batch: ${error}`))
+        .finally(() => {
+          this.runnerStatusFlush = undefined
+          if (this.pendingRunnerStatusUpdates.size > 0) this.scheduleRunnerStatusFlush(0)
+        })
+    }, delayMs)
+    this.runnerStatusTimer.unref()
+  }
+
+  private async flushRunnerStatusUpdates(): Promise<void> {
+    const pending = [...this.pendingRunnerStatusUpdates.values()]
+    this.pendingRunnerStatusUpdates.clear()
+    const now = new Date()
+    const input = pending.map(({ jobId, runnerId, status, errorMessage, resultMetadata }) => ({
+      jobId,
+      runnerId,
+      status,
+      errorMessage: errorMessage || null,
+      resultMetadata: resultMetadata || null,
+      now,
+    }))
+    let rows: Job[]
+    try {
+      ;[rows] = (await this.jobRepository.query(
+        `WITH input AS (
+           SELECT * FROM jsonb_to_recordset($1::jsonb)
+             AS v("jobId" uuid, "runnerId" text, status job_status_enum, "errorMessage" text, "resultMetadata" text, now timestamptz)
+         )
+         UPDATE job AS j
+         SET status=v.status,
+             "errorMessage"=COALESCE(v."errorMessage", j."errorMessage"),
+             "resultMetadata"=COALESCE(v."resultMetadata", j."resultMetadata"),
+             "startedAt"=CASE
+               WHEN v.status='IN_PROGRESS' AND "startedAt" IS NULL THEN v.now
+               ELSE "startedAt"
+             END,
+             "completedAt"=CASE
+               WHEN v.status IN ('COMPLETED', 'FAILED')
+                 THEN COALESCE(j."completedAt", GREATEST(v.now, COALESCE(j."startedAt", v.now)))
+               ELSE "completedAt"
+             END,
+             payload=CASE
+               WHEN v.status IN ('COMPLETED', 'FAILED')
+                 AND j.type='CREATE_BOX'
+                 AND pg_input_is_valid(j.payload, 'jsonb')
+                 AND jsonb_typeof(j.payload::jsonb)='object'
+                 AND (j.payload::jsonb->'secretCredential') NOT IN (
+                   'null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb
+                 )
+               THEN (j.payload::jsonb - 'secretCredential')::text
+               ELSE j.payload
+             END,
+             "updatedAt"=v.now,
+             version=j.version+1
+         FROM input AS v
+         WHERE j.id=v."jobId"
+           AND j."runnerId"=v."runnerId"
+           AND (
+             j.status=v.status
+             OR (j.status='PENDING' AND v.status IN ('IN_PROGRESS', 'FAILED'))
+             OR (j.status='IN_PROGRESS' AND v.status IN ('COMPLETED', 'FAILED'))
+           )
+         RETURNING j.*`,
+        [JSON.stringify(input)],
+      )) as [Job[], number]
+    } catch (error) {
+      for (const update of pending) update.reject(error)
+      throw error
     }
 
-    return updatedJob
+    const updatedById = new Map(
+      rows.map((row) => {
+        const job = Object.assign(Object.create(Job.prototype) as Job, row)
+        return [job.id, job] as const
+      }),
+    )
+    for (const update of pending) {
+      const updatedJob = updatedById.get(update.jobId)
+      if (!updatedJob) {
+        try {
+          const job = await this.jobRepository.findOneBy({ id: update.jobId })
+          if (!job || job.runnerId !== update.runnerId) {
+            throw new NotFoundException(`Job with ID ${update.jobId} not found`)
+          }
+          throw new ConflictException(
+            `Invalid job status transition from ${job.status} to ${update.status} for job ${update.jobId}`,
+          )
+        } catch (error) {
+          update.reject(error)
+        }
+        continue
+      }
+      this.logger.debug(`Updated job ${update.jobId} status to ${update.status}`)
+      update.resolve(updatedJob)
+      if (update.status === JobStatus.COMPLETED || update.status === JobStatus.FAILED) {
+        this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
+          this.logger.error(`Error handling job completion for job ${update.jobId}:`, error)
+        })
+      }
+    }
   }
 
   async findPendingJobsForRunner(runnerId: string, limit = 10): Promise<Job[]> {
