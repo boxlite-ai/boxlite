@@ -1295,7 +1295,10 @@ Upgrade all Runners and matching native libraries before enabling fractional cre
 
 ## Cloud feature usage
 
-Runner drains accepted SSH authentication evidence only from running Cloud Boxes, using an independent native handle per read.
+SSH usage collection is disabled by default. Set `BOXLITE_SSH_USAGE_ENABLED=true` to enable
+collection and reporting at Runner startup. The setting applies only to usage telemetry.
+
+When enabled, Runner drains accepted SSH authentication evidence only from running Cloud Boxes, using an independent native handle per read.
 Its background collector polls every five seconds, reads at most 64 Boxes per round with four workers,
 and applies a one-second deadline to each read. Larger inventories rotate between rounds.
 No read starts a VM. Older Guests are skipped with a diagnostic; the local SDK never uploads analytics automatically.
