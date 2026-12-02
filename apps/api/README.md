@@ -575,6 +575,14 @@ sequenceDiagram
   R-->>C: 101 on the same socket
 ```
 
+Node removes the HTTP server's socket `error` listener when it emits `upgrade`,
+so the attach handler owns the client socket from that moment: a client reset
+during authentication, Box resume or lookup ends the handshake without an audit
+record or a runner request. The same handler bounds the handshake with 120
+seconds, the four 30-second waits `ensureReady` can make before the runner
+answers. On expiry the client receives `504 Gateway Timeout` and both
+connections close; the deadline ends as soon as the runner answers.
+
 ## Box startup timeouts
 
 REST creation persists the Box before waiting up to 30 seconds for `STARTED`.
