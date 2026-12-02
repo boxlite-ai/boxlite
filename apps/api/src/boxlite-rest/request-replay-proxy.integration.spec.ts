@@ -6,7 +6,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -272,7 +272,7 @@ describeWithRedis('Request replay through the production HTTP runner proxy', () 
       dependency as never,
       dependency as never,
     )
-    const socket = { write: jest.fn(), destroy: jest.fn() }
+    const socket = Object.assign(new EventEmitter(), { write: jest.fn(), destroy: jest.fn() })
     const request = {
       url: `/api/v1/organizations/boxes/${randomUUID()}/executions/e1/attach?ticket=unused`,
       headers: { 'idempotency-key': randomUUID() },
