@@ -26,6 +26,7 @@ import { OrganizationResourcePermission } from '../organization/enums/organizati
 import { AttachTicketService } from '../box/services/attach-ticket.service'
 import { AuditService } from '../audit/services/audit.service'
 import { AttachAuditSession } from './attach-audit-session'
+import { requestTiming } from '../common/utils/request-timing.util'
 
 type RunnerUpgradeRequest = IncomingMessage & {
   __boxliteRunner?: Runner
@@ -126,16 +127,22 @@ export class BoxliteWsProxyService {
    * proxy middleware. Closes the socket cleanly on any failure.
    */
   async upgrade(req: IncomingMessage, socket: Socket, head: Buffer): Promise<void> {
+    const timing = requestTiming(req)
     const match = this.matchAttachPath(req.url)
     if (!match) {
       socket.destroy()
       return
     }
 
+    if (req.headers['idempotency-key'] !== undefined) {
+      this.respondAndClose(socket, 400, 'Bad Request')
+      return
+    }
     // Browsers cannot set `Authorization` on a WebSocket; they send a ticket.
     const auth = req.headers['authorization']
       ? await this.authenticate(req, match.tenant)
       : await this.authenticateTicket(req, match)
+
     if (!auth) {
       this.respondAndClose(socket, 401, 'Unauthorized')
       return
@@ -156,7 +163,7 @@ export class BoxliteWsProxyService {
         return
       }
       if (box.autoResume) {
-        await this.autoResume.ensureReady(box.id, auth.organization)
+        await this.autoResume.ensureReady(box, auth.organization, undefined, timing)
       }
       // Opening a WS attach is user activity,
       // so the autostop cron does not reap a session that's still connected.

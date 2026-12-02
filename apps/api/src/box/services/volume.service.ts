@@ -6,15 +6,18 @@
 
 import {
   ConflictException,
+  ForbiddenException,
   Injectable,
   Logger,
   NotFoundException,
+  NotImplementedException,
   RequestTimeoutException,
   ServiceUnavailableException,
 } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, Not, In, FindOptionsWhere } from 'typeorm'
-import { Volume } from '../entities/volume.entity'
+import { Volume, type AppVolumeTarget } from '../entities/volume.entity'
+import { appForEnvironment } from './app-environment'
 import { VolumeState } from '../enums/volume-state.enum'
 import { CreateVolumeDto } from '../dto/create-volume.dto'
 import { v4 as uuidv4 } from 'uuid'
@@ -27,6 +30,7 @@ import { OrganizationService } from '../../organization/services/organization.se
 import { TypedConfigService } from '../../config/typed-config.service'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { BoxRepository } from '../repositories/box.repository'
+import { FilestoreInstanceResolver } from './filestore-instance.resolver'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { setTimeout as sleep } from 'timers/promises'
 import { isVolumeStorageConfigured } from '../stores/volume-bucket.store'
@@ -48,13 +52,19 @@ export class VolumeService {
     private readonly organizationService: OrganizationService,
     private readonly configService: TypedConfigService,
     private readonly redisLockProvider: RedisLockProvider,
+    private readonly filestoreInstanceResolver: FilestoreInstanceResolver,
   ) {}
 
-  async create(organization: Organization, createVolumeDto: CreateVolumeDto, ctx: Context): Promise<Volume> {
+  async create(
+    organization: Organization,
+    createVolumeDto: CreateVolumeDto,
+    ctx: Context,
+    target?: AppVolumeTarget,
+  ): Promise<Volume> {
     const volumeId = uuidv4()
     return recordOutcomes(
       { name: 'volume.create', organizationId: organization.id, correlationId: volumeId, ctx },
-      () => this.enqueueCreation(organization, createVolumeDto, volumeId),
+      () => this.enqueueCreation(organization, createVolumeDto, volumeId, target),
       mutationFailureType,
     )
   }
@@ -63,8 +73,24 @@ export class VolumeService {
     organization: Organization,
     createVolumeDto: CreateVolumeDto,
     volumeId: string,
+    target?: AppVolumeTarget,
   ): Promise<Volume> {
-    if (!isVolumeStorageConfigured(this.configService)) {
+    const isFilestore = createVolumeDto.storageBackend === 'performance'
+    if (isFilestore && this.configService.get('volume.filestoreSupported') === false) {
+      throw new NotImplementedException({
+        message: 'Filestore volumes are not supported in this deployment',
+        code: 'unsupported',
+      })
+    }
+    if (!isFilestore && createVolumeDto.instance !== undefined) {
+      throw new BadRequestError('instance is valid only when storageBackend is "performance"')
+    }
+
+    // Only the object-storage kind needs the API's own bucket backend. A
+    // filestore volume's storage is an NFS data directory the runner creates
+    // lazily at first mount, so an API without object storage configured can
+    // still serve filestore volumes — an org can run on filestore volumes alone.
+    if (!isFilestore && !isVolumeStorageConfigured(this.configService)) {
       throw new ServiceUnavailableException('Object storage is not configured')
     }
 
@@ -91,12 +117,39 @@ export class VolumeService {
       throw new BadRequestError(`Volume with name ${volume.name} already exists`)
     }
 
+    const filestoreInstance = await this.selectFilestoreInstance(createVolumeDto, volumeId)
     volume.organizationId = organization.id
-    volume.state = VolumeState.PENDING_CREATE
+    if (target) {
+      const appId = await appForEnvironment(this.volumeRepository.manager, organization.id, target.environmentId)
+      if (appId !== target.appId) throw new NotFoundException('App environment not found')
+      volume.targetType = 'app'
+      volume.appId = appId
+      volume.environmentId = target.environmentId
+    }
+    volume.instance = filestoreInstance || undefined
+
+    // Filestore volumes have no API-side provisioning step: the data
+    // directory on the NFS instance is created by the runner lazily at first
+    // mount, so the volume is READY the moment the row exists. Object-storage
+    // volumes keep the async PENDING_CREATE path the bucket store walks.
+    volume.state = isFilestore ? VolumeState.READY : VolumeState.PENDING_CREATE
 
     const savedVolume = await this.volumeRepository.save(volume)
     this.logger.debug(`Created volume ${savedVolume.id} for organization ${organization.id}`)
     return savedVolume
+  }
+
+  private async selectFilestoreInstance(createVolumeDto: CreateVolumeDto, volumeId: string): Promise<string> {
+    if (createVolumeDto.storageBackend !== 'performance') return ''
+
+    if (createVolumeDto.instance) {
+      await this.filestoreInstanceResolver.resolve(createVolumeDto.instance, 'request')
+      return createVolumeDto.instance
+    }
+
+    const selected = this.filestoreInstanceResolver.select(volumeId)
+    await this.filestoreInstanceResolver.resolve(selected.instance, 'configured')
+    return selected.instance
   }
 
   async waitForReady(volumeId: string, timeoutSeconds: number): Promise<Volume> {
@@ -211,17 +264,35 @@ export class VolumeService {
     })
   }
 
+  async findAllForApp(organizationId: string, target: AppVolumeTarget): Promise<Volume[]> {
+    return this.volumeRepository.find({
+      where: {
+        organizationId,
+        targetType: 'app',
+        appId: target.appId,
+        environmentId: target.environmentId,
+        state: Not(VolumeState.DELETED),
+      },
+    })
+  }
+
   /**
    * Resolve each selector to the volume it names, or throw.
    *
-   * Returns a selector -> canonical id map rather than void: a selector may be
+   * Returns a selector -> Volume entity map rather than void: a selector may be
    * a *name*, and a name is only unique within an organization. Everything
    * downstream - the persisted box, the runner dispatch, the derived bucket
    * `boxlite-volume-<id>` - treats the stored value as a globally canonical id.
    * Persisting the caller's selector instead would let one tenant name a volume
-   * after another tenant's id and have the runner resolve it there.
+   * after another tenant's id and have the runner resolve it there. Callers that
+   * need only the id derive it from the entity; the entity also carries the
+   * filestore instance a box's mount dispatch must hand the runner.
    */
-  async validateVolumes(organizationId: string, volumeIdOrNames: string[]): Promise<Map<string, string>> {
+  async validateVolumes(
+    organizationId: string,
+    volumeIdOrNames: string[],
+    appEnvironmentId?: string,
+  ): Promise<Map<string, Volume>> {
     if (!volumeIdOrNames.length) {
       return new Map()
     }
@@ -256,6 +327,18 @@ export class VolumeService {
       selected.set(selector, volume)
     }
 
+    const appVolumes = [...new Set(selected.values())].filter((volume) => volume.targetType === 'app')
+    if (appVolumes.length) {
+      const appId = appEnvironmentId
+        ? await appForEnvironment(this.volumeRepository.manager, organizationId, appEnvironmentId)
+        : null
+      for (const volume of appVolumes) {
+        if (!appId || volume.appId !== appId) {
+          throw new ForbiddenException(`Volume '${volume.name}' belongs to App '${volume.appId}'`)
+        }
+      }
+    }
+
     // Readiness is checked on the volumes actually selected, not on every row
     // the query returned: a non-ready volume whose *name* collides with a ready
     // volume's id is not part of this request and must not fail it.
@@ -265,7 +348,7 @@ export class VolumeService {
       }
     }
 
-    return new Map(Array.from(selected, ([selector, volume]) => [selector, volume.id]))
+    return selected
   }
 
   async getOrganizationId(params: { id: string } | { name: string; organizationId: string }): Promise<string> {

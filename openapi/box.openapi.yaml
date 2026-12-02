@@ -84,7 +84,12 @@ info:
 
     ## Execution Model
 
-    Command execution has three related operations:
+    Use `POST /exec` with `"sync": true` (`sync` defaults to `false`) for
+    non-interactive commands: one HTTP request waits for completion and returns
+    the exit code and bounded stdout/stderr. It does not support `tty: true` or
+    interactive stdin.
+
+    For streaming or interactive commands (default `sync: false`):
     1. `POST /exec` creates the execution and returns its guest-assigned `execution_id`.
     2. `GET /executions/{exec_id}/attach` upgrades to a bidirectional
        WebSocket carrying stdin, stdout, stderr, and in-band control
@@ -156,7 +161,7 @@ tags:
   - name: Images
     description: Container image management
   - name: Checkpoints
-    description: Independent managed disk archives
+    description: Independent managed checkpoint archives
   - name: Volumes
     description: Managed persistent volumes
   - name: Registries
@@ -225,6 +230,8 @@ paths:
       summary: Create a managed persistent volume
       description: Creates a volume and waits until its backing object storage is ready.
       tags: [Volumes]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       requestBody:
         required: false
         content:
@@ -242,6 +249,10 @@ paths:
           $ref: "#/components/responses/BadRequestError"
         "408":
           $ref: "#/components/responses/RequestTimeoutError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
 
@@ -281,6 +292,7 @@ paths:
       summary: Remove a managed persistent volume
       tags: [Volumes]
       parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
         - name: force
           in: query
           description: Treat an already deleting or missing volume as successfully removed
@@ -294,6 +306,12 @@ paths:
           $ref: "#/components/responses/BadRequestError"
         "404":
           $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   # -------------------------------------------------------------------------
   # Boxes
@@ -311,8 +329,10 @@ paths:
         initialize the VM, or it will start lazily on first `exec`.
 
         `checkpoint_id` creates the box from a ready managed checkpoint
-        instead of an image. The box inherits every saved execution setting,
-        so only `name` may accompany it; any other field is refused with 400.
+        instead of an image. The server uses the checkpoint's `kind` to select
+        disk-only restore or full restore of disk, guest memory, and VM state.
+        The box inherits every saved execution setting. Only `name` may
+        accompany `checkpoint_id`; any other field is refused with 400.
         It requires `checkpoints_enabled` and a REST service: local SDK
         operations return Unsupported. A cloud wait failure after admission,
         including 408, carries `boxId` in the error body; query that box
@@ -438,10 +458,61 @@ paths:
       responses:
         "204":
           description: Box removed
+        "400":
+          $ref: "#/components/responses/BadRequestError"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+
+  /{prefix}/boxes/{box_id}/usage:
+    parameters:
+      - $ref: "#/components/parameters/prefix"
+      - $ref: "#/components/parameters/boxId"
+
+    get:
+      operationId: getBoxUsage
+      summary: Get what resources one box used
+      description: |
+        Returns every archived usage period of the box, oldest first, with the
+        allocation metered for it, in every box state, including after the box
+        is deleted. A period that is still running, or ended in the
+        last minute or so, is not listed yet. Accepts a box ID only: a name can
+        be reused by another box. Served by the hosted service only.
+      tags: [Boxes]
+      responses:
+        "200":
+          description: The box's archived usage periods
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BoxUsage"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          description: The caller cannot access the organization
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "429":
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              description: Seconds to wait before the next request
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   # -------------------------------------------------------------------------
   # Box Lifecycle
@@ -467,10 +538,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Box"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   /{prefix}/boxes/{box_id}/stop:
     parameters:
@@ -497,10 +574,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Box"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   /{prefix}/boxes/{box_id}/ssh/enable:
     parameters:
@@ -515,6 +598,8 @@ paths:
         Never starts or resumes the box or its main command, and does not count
         as activity. Requires write:boxes permission on hosted servers.
       tags: [Boxes]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       responses:
         "200":
           description: SSH enabled or already enabled
@@ -528,6 +613,8 @@ paths:
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
 
@@ -540,7 +627,8 @@ paths:
       summary: Configure guest SSH
       description: |
         Replaces the guest's complete SSH configuration; every accepted call
-        fully restarts the listener, so it must not be retried automatically.
+        fully restarts the listener. Retry only with the same key and input on
+        a hosted deployment advertising configureSsh in idempotency_operations.
         May start a `configured` or resume a `stopped` box on the image's
         default command; in those two states an explicit `cmd`/`entrypoint`
         requires a prior start (a running box with an explicit command is
@@ -548,6 +636,8 @@ paths:
         invalid configuration is rejected without changing the listener
         already running.
       tags: [Boxes]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       requestBody:
         required: true
         content:
@@ -567,6 +657,8 @@ paths:
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
     get:
@@ -600,6 +692,8 @@ paths:
         saved SSH intent. Never starts or resumes the VM or its main command,
         and does not count as activity.
       tags: [Boxes]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       responses:
         "200":
           description: SSH disabled or already disabled on a running box
@@ -607,10 +701,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SshStatus"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
 
@@ -814,12 +912,13 @@ paths:
       - $ref: "#/components/parameters/boxId"
     post:
       operationId: startExecution
-      summary: Start an asynchronous command execution
+      summary: Start a command execution (async by default, or sync when sync is true)
       description: |
-        Starts a command in the box and returns an execution ID immediately.
-        The box is automatically started if not already running.
+        Starts a command in the box. The box is automatically started if not
+        already running.
 
-        Use the returned `execution_id` to:
+        When `sync` is `false` (or omitted), returns `201` with an
+        `execution_id` immediately. Use the returned `execution_id` to:
         - Attach stdio: `GET /executions/{exec_id}/attach` (WebSocket)
         - Check status: `GET /executions/{exec_id}`
         - Send signal: `POST /executions/{exec_id}/signal`
@@ -830,6 +929,12 @@ paths:
         /executions` enumerates the sessions that are still running, so a
         client that lost its handle — a crashed process, a dropped
         connection — can recover the id and attach or kill it.
+
+        When `sync` is `true`, waits for the command to complete without a
+        WebSocket and returns `200` with `SyncExecResponse`. Stdin receives EOF
+        and `tty: true` is rejected with `400`. Nonzero exit codes still return
+        `200`. On timeout the server attempts to kill the execution and returns
+        `408`.
       tags: [Execution]
       parameters:
         - $ref: "#/components/parameters/idempotencyKey"
@@ -840,8 +945,14 @@ paths:
             schema:
               $ref: "#/components/schemas/ExecRequest"
       responses:
+        "200":
+          description: Command completed (when `sync` is `true`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncExecResponse"
         "201":
-          description: Execution started
+          description: Execution started (when `sync` is `false` or omitted)
           headers:
             Location:
               description: URL of the execution resource
@@ -855,8 +966,14 @@ paths:
           $ref: "#/components/responses/BadRequestError"
         "404":
           $ref: "#/components/responses/NotFoundError"
+        "408":
+          $ref: "#/components/responses/RequestTimeoutError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   /{prefix}/boxes/{box_id}/executions:
     parameters:
@@ -923,11 +1040,21 @@ paths:
         client observes an `{"type":"exit","exit_code":...}` text frame
         followed by a normal close.
       tags: [Execution]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       responses:
         "204":
           description: Execution killed and evicted.
+        "400":
+          $ref: "#/components/responses/BadRequestError"
         "404":
           $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   /{prefix}/boxes/{box_id}/attach:
     parameters:
@@ -1091,10 +1218,16 @@ paths:
       responses:
         "204":
           description: Signal sent
+        "400":
+          $ref: "#/components/responses/BadRequestError"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   /{prefix}/boxes/{box_id}/executions/{exec_id}/resize:
     parameters:
@@ -1108,6 +1241,8 @@ paths:
         Resizes the pseudo-terminal for a TTY-enabled execution.
         Only applicable to executions started with `tty: true`.
       tags: [Execution]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       requestBody:
         required: true
         content:
@@ -1117,10 +1252,16 @@ paths:
       responses:
         "204":
           description: TTY resized
+        "400":
+          $ref: "#/components/responses/BadRequestError"
         "404":
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   # -------------------------------------------------------------------------
   # Files
@@ -1312,6 +1453,7 @@ paths:
         while the port is revoked and serves again once it is reopened.
       tags: [Network]
       parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
         - name: port
           in: query
           required: true
@@ -1328,6 +1470,12 @@ paths:
           $ref: "#/components/responses/BadRequestError"
         "404":
           $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   /{prefix}/boxes/{box_id}/network/inbound:
     parameters:
@@ -1347,6 +1495,8 @@ paths:
         Servers that support this advertise
         `capabilities.inbound_update_enabled` in `GET /config`.
       tags: [Network]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       requestBody:
         required: true
         content:
@@ -1366,6 +1516,10 @@ paths:
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   /{prefix}/boxes/{box_id}/network/outbound:
     parameters:
@@ -1388,6 +1542,8 @@ paths:
         rollback can leave live and stored policy different; retry the full
         replacement. GET box reports the last persisted policy.
       tags: [Network]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       requestBody:
         required: true
         content:
@@ -1407,12 +1563,16 @@ paths:
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
         "500":
           description: Application or persistence failed; retry the complete policy
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   /{prefix}/boxes/{box_id}/agents:
     parameters:
@@ -1717,6 +1877,8 @@ paths:
         Error codes: `platform_domain_not_configured`, `subdomain_too_short`,
         `domain_count_limit_reached` (400), `subdomain_taken` (409).
       tags: [Domains]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       requestBody:
         required: true
         content:
@@ -1743,6 +1905,10 @@ paths:
           $ref: "#/components/responses/BadRequestError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   /{prefix}/domains/{domain}/target:
     parameters:
@@ -1759,7 +1925,7 @@ paths:
         example: demo-app.apps.example
     put:
       operationId: bindDomain
-      summary: Route an owned domain to a box port
+      summary: Route an owned domain to a Box port or App environment
       description: |
         Updates a full hostname already owned by the organization; never claims
         or expands a short name. Unknown names and names owned by another
@@ -1772,11 +1938,18 @@ paths:
         The port is not declared public: the domain answers once the tunnel is
         public and the Box allows inbound access, in either order.
         A name bound to another port moves here; other names stay in place.
-        Error codes: `region_not_supported` and `app_target_not_supported` (400).
-        App binding is reserved and remains unsupported.
+        Box targets require `write:boxes`; App targets require `write:apps`.
+        Moving a bound name to another target kind also requires write permission
+        for its existing target. An App is selected by id or name within the
+        organization, and `environment` defaults to `main`.
+        `region_not_supported` (400) refuses a Box behind another regional proxy.
+        `app_domain_managed` (400) prevents moving or unbinding an environment’s
+        generated default hostname; binding it to the same environment is idempotent.
         Custom-domain errors: `subscription_required` (403),
         `subscription_not_ready` and `domain_not_ready` (409).
       tags: [Domains]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       requestBody:
         required: true
         content:
@@ -1802,6 +1975,10 @@ paths:
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
     delete:
       operationId: unbindDomain
       summary: Stop routing a domain
@@ -1815,6 +1992,8 @@ paths:
         The port's own URL stays public until revokeTunnel.
         Safe to repeat for an owned name; a name not owned by the caller is 404.
       tags: [Domains]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       responses:
         "204":
           description: The domain routes nowhere
@@ -1822,6 +2001,12 @@ paths:
           $ref: "#/components/responses/BadRequestError"
         "404":
           $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   # -------------------------------------------------------------------------
   # Metrics
@@ -1917,15 +2102,22 @@ paths:
       - $ref: "#/components/parameters/prefix"
     post:
       operationId: createCheckpoint
-      summary: Capture an independent disk checkpoint
+      summary: Capture a disk or full checkpoint
       description: |
-        Export the source box directly, without a snapshot or temporary clone.
-        The source must be stopped and idle; other states return 409.
-        Stop the box and wait for stopped before capture; capture never stops it automatically.
+        `disk` capture requires a stopped and idle source box and exports it
+        directly. `full` capture requires a running source box. On a backend
+        that supports the requested kind, a source state mismatch returns 409
+        with code `invalid_state`. If `full` is unsupported, the server returns
+        400 with code `unsupported`. Capture leaves the source lifecycle state
+        to the caller.
+
         Requires Box write permission. Sources with volumes or secrets are
-        refused. A local capture returns ready after export; cloud capture
-        returns creating and becomes ready only after upload succeeds.
+        refused. A local capture returns ready after export. A cloud capture
+        returns creating and becomes ready after upload succeeds. A 201
+        response accepting `full` includes `kind: "full"` even while creating.
       tags: [Checkpoints]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       requestBody:
         required: true
         content:
@@ -1945,6 +2137,8 @@ paths:
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
     get:
@@ -1996,6 +2190,7 @@ paths:
         retains deleting state and quota until a successful retry.
       tags: [Checkpoints]
       parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
         - name: force
           in: query
           description: Ignore absence only; never bypass active use
@@ -2011,6 +2206,8 @@ paths:
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
 
@@ -2042,6 +2239,8 @@ paths:
         A server refuses with `InvalidStateError` while a box can still boot
         from the image.
       tags: [Images]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       responses:
         "204":
           description: The image is no longer held
@@ -2051,6 +2250,10 @@ paths:
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   /{prefix}/images/{image_name}/aliases:
     parameters:
@@ -2066,6 +2269,8 @@ paths:
         existing boxes are unchanged, and nothing is pulled. A local runtime
         without a catalog answers UnsupportedError.
       tags: [Images]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       requestBody:
         required: true
         content:
@@ -2085,6 +2290,10 @@ paths:
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   /{prefix}/images/{image_name}/aliases/{alias}:
     parameters:
@@ -2099,6 +2308,8 @@ paths:
         upstream registry and existing boxes remain unchanged. An absent image
         or alias answers NotFoundError. Local runtimes answer UnsupportedError.
       tags: [Images]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       responses:
         "204":
           description: The alias was deleted
@@ -2106,6 +2317,12 @@ paths:
           $ref: "#/components/responses/BadRequestError"
         "404":
           $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   # -------------------------------------------------------------------------
   # Registries
@@ -2138,6 +2355,8 @@ paths:
         for the same pair is refused with `AlreadyExistsError`. A server that
         cannot pull private images answers `UnsupportedError`.
       tags: [Registries]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       requestBody:
         required: true
         content:
@@ -2154,7 +2373,7 @@ paths:
         "400":
           $ref: "#/components/responses/BadRequestError"
         "409":
-          description: A login is already held for this registry and prefix
+          description: A login is already held for this registry and prefix, or a hosted key has different input (idempotency_request_mismatch) or is still in progress (idempotency_in_progress).
           content:
             application/json:
               schema:
@@ -2164,12 +2383,16 @@ paths:
                   message: "A credential for ghcr.io/acme/ already exists; remove it before adding another"
                   type: AlreadyExistsError
                   code: already_exists
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
         "501":
           description: This server does not pull private images
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
   /{prefix}/images/registries/{registry_id}:
     parameters:
@@ -2184,6 +2407,8 @@ paths:
         `InvalidStateError`, naming the boxes, while a box still pulls through
         the login.
       tags: [Registries]
+      parameters:
+        - $ref: "#/components/parameters/idempotencyKey"
       responses:
         "204":
           description: The login is gone, and its password destroyed
@@ -2193,6 +2418,10 @@ paths:
           $ref: "#/components/responses/NotFoundError"
         "409":
           $ref: "#/components/responses/ConflictError"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntityError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
 
 # ===========================================================================
 # Components
@@ -2328,7 +2557,7 @@ components:
       name: volume_id
       in: path
       required: true
-      description: Server-assigned managed volume identifier
+      description: Server-assigned managed volume identifier. Local servers require the lower-case canonical UUID.
       schema:
         type: string
         minLength: 1
@@ -2383,11 +2612,17 @@ components:
       name: Idempotency-Key
       in: header
       description: |
-        Optional client-provided UUID for safe request retries.
-        If the server has already processed a request with this key,
-        it returns the original response without re-executing.
-        Same key with different payload returns 422.
-        Keys expire after the duration advertised in `GET /v1/config`.
+        Optional client-provided UUID. Hosted deployments advertising this
+        operation in capabilities.idempotency_operations replay the original
+        successful status, body, Content-Type and Location for the same caller,
+        key and business input. Retention is PT24H from first use, without extension.
+        Concurrent attempts return 409 idempotency_in_progress; changed input
+        returns 409 idempotency_request_mismatch; an uncertain outcome returns
+        422 idempotency_outcome_unknown and must not be automatically dispatched
+        again using a new key. Missing, expired or lost records end the guarantee.
+        Omission preserves the operation's ordinary behavior and sends no header.
+        This header does not declare support in boxlite serve or the reference
+        server; inspect GET /v1/config on the target deployment first.
       schema:
         type: string
         format: uuid
@@ -2455,7 +2690,7 @@ components:
               value: {error: {message: "agent unavailable", type: UpstreamUnavailableError, code: upstream_unavailable, request_id: req_1}}
 
     BadRequestError:
-      description: Invalid request parameters or body
+      description: Invalid request parameters or body, including malformed or duplicate Idempotency-Key headers and non-JSON keyed request bodies on hosted writes.
       content:
         application/json:
           schema:
@@ -2494,7 +2729,7 @@ components:
               request_id: req_01HZK4TNRPQSXYZ8WM6NCVT9R5
 
     ConflictError:
-      description: Resource state conflict
+      description: Resource state conflict. Hosted keyed writes return idempotency_request_mismatch for changed input or idempotency_in_progress while the original request is running.
       content:
         application/json:
           schema:
@@ -2507,7 +2742,7 @@ components:
               request_id: req_01HZK4TNRPQSXYZ8WM6NCVT9R5
 
     UnprocessableEntityError:
-      description: Request understood but cannot be processed
+      description: Request understood but cannot be processed. Hosted keyed writes return idempotency_outcome_unknown when the original outcome cannot be confirmed.
       content:
         application/json:
           schema:
@@ -2541,7 +2776,7 @@ components:
             code: resource_exhausted
 
     ServiceUnavailableError:
-      description: A required backend service is not configured or available
+      description: A required backend service is not configured or available. Hosted keyed writes return idempotency_storage_unavailable if reserving the key fails before dispatch.
       headers:
         Retry-After:
           description: Seconds to wait when Box creation admission is temporarily contended
@@ -2840,6 +3075,10 @@ components:
               type: boolean
               description: Whether managed checkpoint capture, use and deletion are supported
               example: true
+            memory_checkpoints_enabled:
+              type: boolean
+              description: Whether full checkpoint capture and restore support disk, guest memory, and VM state
+              example: false
             import_enabled:
               type: boolean
               description: Whether ordinary archive import is supported
@@ -2864,10 +3103,35 @@ components:
               type: boolean
               description: Server honors `ExecRequest.user`.
               example: true
+            sync_exec_enabled:
+              type: boolean
+              description: "Whether the server supports synchronous execution (`sync: true`)."
+              example: true
+            volume_read_only_enabled:
+              type: boolean
+              description: "Whether managed-volume mounts may set `read_only: true`."
+              example: true
+            typed_mounts_enabled:
+              type: boolean
+              description: Whether create-box accepts the typed `mounts` field.
+            object_storage_enabled:
+              type: boolean
+              description: Whether object-storage volume creation is configured
+              example: true
+            filestore_enabled:
+              type: boolean
+              description: Whether at least one Filestore instance is configured
+              example: true
             idempotency_key_lifetime:
               type: string
-              description: How long idempotency keys are retained (ISO 8601 duration)
+              description: Retention from first use (ISO 8601 duration); hosted request replay advertises PT24H
               example: PT24H
+            idempotency_operations:
+              type: array
+              description: Hosted operationIds generated from registered routes and the replay policy; absent means no advertised support
+              items:
+                type: string
+              example: [createBox, startExecution, configureSsh]
 
     # =======================================================================
     # Authentication
@@ -2948,7 +3212,13 @@ components:
       required: [error]
       properties:
         error:
-          $ref: "#/components/schemas/ErrorModel"
+          oneOf:
+            - $ref: "#/components/schemas/ErrorModel"
+            - type: string
+        message: {type: string}
+        code:
+          type: string
+          description: Machine-readable reason returned by hosted APIs.
 
     ErrorModel:
       type: object
@@ -3198,6 +3468,13 @@ components:
         - failed
         - unknown
 
+    CheckpointKind:
+      type: string
+      enum: [disk, full]
+      description: |
+        `disk` includes disk data only. `full` includes disk data, guest memory,
+        and VM state. Omission defaults to `disk`.
+
     Checkpoint:
       type: object
       required: [id, name, source_box_id, created_at, size_bytes, state]
@@ -3219,6 +3496,16 @@ components:
         state:
           type: string
           enum: [creating, ready, failed, deleting]
+        kind:
+          $ref: "#/components/schemas/CheckpointKind"
+        memory_size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            Archived guest memory payload size in bytes. Omitted for disk
+            checkpoints, during `creating`, or when unavailable. A known size
+            of zero is reported as `0`.
         error_reason:
           type: string
           description: Optional failure description without environment values or object locations
@@ -3249,6 +3536,8 @@ components:
           minLength: 1
           maxLength: 128
           pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        kind:
+          $ref: "#/components/schemas/CheckpointKind"
 
     CreateBoxRequest:
       type: object
@@ -3290,7 +3579,9 @@ components:
           description: |
             ID or name of a ready managed checkpoint to create the box from
             (alternative to `image`). Mutually exclusive with `image` and
-            `rootfs_path`. Only `name` may accompany it.
+            `rootfs_path`. The checkpoint's `kind` selects disk-only
+            restore or full restore of disk, guest memory, and VM state.
+            Only `name` may accompany `checkpoint_id`.
         cpus:
           type: number
           minimum: 0.125
@@ -3347,6 +3638,15 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/VolumeSpec"
+        mounts:
+          type: array
+          items:
+            $ref: "#/components/schemas/MountSpec"
+          description: |
+            Typed mounts for newer callers. `bind` identifies a path on the
+            server's filesystem and is rejected by `boxlite serve`; use a managed
+            volume for the REST security boundary. A request must not send
+            non-empty legacy `volumes` and typed `mounts` together.
         network:
           $ref: "#/components/schemas/NetworkSpec"
           description: |
@@ -3434,13 +3734,51 @@ components:
             Names are case-insensitive, may include the `CAP_` prefix, and may be `ALL`.
           example: [NET_RAW]
 
+    MountSpec:
+      type: object
+      description: |
+        Typed mount declaration. The mount type is explicit instead of inferred
+        from whether the source looks like a path.
+      additionalProperties: false
+      required: [type, source, target]
+      properties:
+        type:
+          type: string
+          enum: [volume, bind]
+          description: Whether `source` names a managed volume or a host path.
+        source:
+          type: string
+          minLength: 1
+          description: |
+            The volume id or name for `type=volume`; the host path for `type=bind`.
+            A REST server treats a bind source as its own filesystem and rejects it.
+        target:
+          type: string
+          pattern: "^/"
+          description: Absolute mount point inside the box.
+        read_only:
+          type: boolean
+          default: false
+          description: >
+            Mount without write access. Supported only when the server advertises
+            `volume_read_only_enabled`.
+        sub_path:
+          type: string
+          description: >
+            Relative subtree inside a `type=volume` source. It must already exist
+            and cannot traverse out through symlinks. Supported only when the
+            server advertises `typed_mounts_enabled`.
+
     VolumeSpec:
       type: object
       description: |
-        Managed volume mounted into a box. Host bind mounts have no
-        representation here: the path would name the server's filesystem, not
-        the caller's, so the only mount source this API accepts is a managed
-        volume.
+        Legacy managed-volume mount. New requests should use `mounts` with
+        `type=volume`; do not send non-empty `volumes` and `mounts` together.
+        Host bind mounts have no representation here because a REST path would
+        name the server's filesystem. This includes Filestore volumes — a volume
+        whose data directory lives on a Filestore NFS instance — which are
+        created through the volume endpoints and referenced identically by id
+        or name.
       additionalProperties: false
       required: [managed_volume, guest_path]
       properties:
@@ -3457,10 +3795,9 @@ components:
         read_only:
           type: boolean
           default: false
-          enum: [false]
-          description: |
-            Read-only managed mounts are not implemented yet; `true` is
-            rejected rather than silently downgraded to read-write.
+          description: >
+            Mount without write access. Supported only when the server advertises
+            `volume_read_only_enabled`.
 
     VolumeState:
       type: string
@@ -3481,10 +3818,35 @@ components:
           description: User-assigned volume name
         state:
           $ref: "#/components/schemas/VolumeState"
+        storage_backend:
+          type: string
+          enum: [standard, performance]
+          description: |
+            The cloud storage class of the volume, derived from whether
+            `instance` is present. Absent for local directory volumes.
+          example: performance
         created_at:
           type: string
           format: date-time
           description: Volume creation timestamp (UTC)
+        updated_at:
+          type: string
+          format: date-time
+          description: >
+            Last update timestamp. Local directory volumes use the creation time.
+        size_bytes:
+          type: [integer, "null"]
+          format: int64
+          minimum: 0
+          description: >
+            Best-effort size. Local directory volumes report null rather than scan
+            the payload synchronously.
+        instance:
+          type: string
+          description: |
+            Filestore-only: the NFS instance holding the volume's data
+            directory. Absent for object-storage volumes, whose data lives in
+            boxlite-volume-<id>.
 
     CreateVolumeRequest:
       type: object
@@ -3499,6 +3861,26 @@ components:
           pattern: "^[a-zA-Z0-9][a-zA-Z0-9_.-]+$"
           minLength: 2
           example: my-data
+        storageBackend:
+          type: string
+          enum: [standard, performance]
+          default: standard
+          description: |
+            The storage class of the volume. `standard` stores data in
+            `boxlite-volume-<id>`; `performance` stores it in an NFS data
+            directory on the selected or automatically assigned Filestore
+            instance. This field, not the presence of `instance`, selects the
+            storage class.
+        instance:
+          type: string
+          pattern: "^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+          description: |
+            The Filestore instance the volume's data directory lives on.
+            Valid only when storageBackend is performance. When omitted, the
+            API assigns an instance by hashing its configured names. The
+            instance must exist in GCP and in the API's FILESTORE_INSTANCES
+            configuration, checked at create and dispatch time.
+          example: boxlite-dev-shared
 
     Volume:
       type: object
@@ -3514,6 +3896,13 @@ components:
           description: User-assigned volume name
         state:
           $ref: "#/components/schemas/VolumeState"
+        storage_backend:
+          type: string
+          enum: [standard, performance]
+          description: |
+            The cloud storage class of the volume, derived from whether
+            `instance` is present. Absent for local directory volumes.
+          example: performance
         created_at:
           type: string
           format: date-time
@@ -3529,6 +3918,19 @@ components:
         error_reason:
           type: string
           description: Failure detail when state is "error"
+        size_bytes:
+          type: [integer, "null"]
+          format: int64
+          minimum: 0
+          description: >
+            Best-effort size. Local directory volumes report null rather than scan
+            the payload synchronously.
+        instance:
+          type: string
+          description: |
+            Filestore-only: the NFS instance holding the volume's data
+            directory. Absent for object-storage volumes, whose data lives in
+            boxlite-volume-<id>.
 
     ListVolumesResponse:
       type: object
@@ -3742,6 +4144,47 @@ components:
           description: Graceful shutdown timeout in seconds. After expiry, force-kill.
           default: 30
 
+    BoxUsage:
+      type: object
+      required: [periods]
+      properties:
+        periods:
+          type: array
+          description: |
+            One entry per archived period, ordered by `start_at`. Empty when the
+            box has no archived period yet.
+          items:
+            $ref: "#/components/schemas/BoxUsagePeriod"
+
+    BoxUsagePeriod:
+      type: object
+      description: |
+        One period with the allocation as the usage export meters it. Usage in
+        a resource is its allocation times the seconds from `start_at` to
+        `end_at`, counted to the millisecond.
+      required: [start_at, end_at, cpu, memory_gib, disk_gib]
+      properties:
+        start_at:
+          type: string
+          format: date-time
+        end_at:
+          type: string
+          format: date-time
+        cpu:
+          type: number
+          minimum: 0
+          description: vCPUs allocated; 0 while the box is stopped
+        memory_gib:
+          type: number
+          minimum: 0
+          description: |
+            GiB of memory allocated, rounded half-up to six decimal places as
+            metered; 0 while the box is stopped
+        disk_gib:
+          type: number
+          minimum: 0
+          description: GiB of disk allocated
+
     ListBoxesResponse:
       type: object
       required: [boxes]
@@ -3781,7 +4224,10 @@ components:
         timeout_seconds:
           type: number
           minimum: 0.1
-          description: Execution timeout in seconds
+          description: >-
+            Execution timeout in seconds. With `sync: true`, the timeout must be 0.1 to 300 seconds
+            inclusive (default 30 seconds). The deadline covers starting the command, waiting for
+            exit, and collecting output. Values outside that range return HTTP 400.
         working_dir:
           type: string
           description: Working directory override for this execution
@@ -3795,6 +4241,22 @@ components:
             User to run the command as, Docker format `<name|uid>[:<group|gid>]`.
             Absent or empty uses the box default user. Unknown users or groups return 400.
           example: "1000:1000"
+        sync:
+          type: boolean
+          default: false
+          description: >-
+            When `true`, wait synchronously for the command to complete and return `200` with
+            `SyncExecResponse` instead of `201` with `ExecResponse`. Requires the server to advertise
+            `sync_exec_enabled: true`. The command receives EOF on standard input. Rejects
+            `tty: true` with HTTP 400.
+        max_output_bytes:
+          type: integer
+          minimum: 1024
+          maximum: 10485760
+          default: 1048576
+          description: >-
+            Maximum captured bytes per stream (stdout and stderr independently).
+            Only applies when `sync` is `true`.
 
     ExecResponse:
       type: object
@@ -3805,6 +4267,27 @@ components:
           type: string
           description: Unique execution identifier
           example: exec-01HJK5ABCDEF
+
+    SyncExecResponse:
+      type: object
+      required: [exit_code, stdout, stderr, stdout_truncated, stderr_truncated]
+      properties:
+        exit_code:
+          type: integer
+        stdout:
+          type: string
+          description: Captured stdout decoded as UTF-8 with invalid bytes replaced.
+        stderr:
+          type: string
+          description: Captured stderr decoded as UTF-8 with invalid bytes replaced.
+        stdout_truncated:
+          type: boolean
+          description: Whether the capture limit or the guest output buffer discarded stdout bytes.
+        stderr_truncated:
+          type: boolean
+          description: Whether the capture limit or the guest output buffer discarded stderr bytes.
+        error_message:
+          type: string
 
     ExecutionInfo:
       type: object
@@ -4001,7 +4484,7 @@ components:
           description: Null for public tunnels; complete on private creation, masked on subsequent calls.
 
     DomainTarget:
-      description: A Box port or a reserved App reference. App binding currently returns 400 app_target_not_supported.
+      description: A Box port or an App environment in the organization.
       oneOf:
         - $ref: "#/components/schemas/BoxDomainTarget"
         - $ref: "#/components/schemas/AppDomainTarget"
@@ -4035,7 +4518,7 @@ components:
     AppDomainTarget:
       type: object
       additionalProperties: false
-      description: Reserved App identity; App binding is unavailable until the App resource exists.
+      description: An App environment, resolved by id or name within the organization.
       required: [type, app]
       properties:
         type:
@@ -4046,8 +4529,14 @@ components:
           minLength: 1
           maxLength: 255
           pattern: '\S'
-          description: An opaque App reference.
+          description: The App id or name on writes; the stable App id on reads.
           example: shop
+        environment:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: The environment id or name on writes, defaulting to main; its stable id on reads.
+          example: staging
 
     Domain:
       type: object

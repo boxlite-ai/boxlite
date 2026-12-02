@@ -27,11 +27,15 @@ create call. The checkpoint handle only manages checkpoints. Archive import is a
 separate operation for local `.boxlite` files and is unchanged. The CLI form is
 `boxlite create --checkpoint ID [--name NAME]`.
 
-The source must be stopped before checkpoint creation; stop it and wait for `stopped` first.
-Checkpoint creation rejects other states and never stops the source automatically.
+`boxlite_checkpoint_create` captures a disk checkpoint from a stopped box.
+`boxlite_checkpoint_create_with_options` accepts `NULL` or `"disk"` for the same
+capture. Pass `"full"` to capture disk, guest memory, and VM state from a running
+box. Full capture checks that the REST server advertises
+`capabilities.memory_checkpoints_enabled` through `GET /v1/config` before
+submitting the capture. Disk capture skips that request.
 
-`boxlite_checkpoint_create`, `list`, `get` and `remove` require a
-REST runtime and use its existing post-and-drain event queue. Local runtimes
+Checkpoint creation, listing, lookup, and removal require a REST runtime and
+use its post-and-drain event queue. Local runtimes
 deliver an unsupported-operation error through the same callback queue.
 To create a Box from a checkpoint, call `boxlite_options_set_checkpoint` on the
 options and pass them to `boxlite_create_box`. Only the name may accompany it.
@@ -39,6 +43,11 @@ Input strings are copied before return. Metadata callbacks own `CCheckpointInfo`
 or `CCheckpointList`; release them with `boxlite_free_checkpoint_info` or
 `boxlite_free_checkpoint_list`. List entries belong to the list. Error
 pointers are borrowed during callback dispatch.
+
+`CCheckpointInfo.kind` is `"disk"`, `"full"`, or `"unknown"` for an
+unrecognized server kind. Read `memory_size_bytes` when
+`has_memory_size_bytes` is 1, including when the reported size is zero.
+When the flag is 0, the size is absent and the numeric field is zero.
 
 Cloud capture may initially report `creating`; wait for `ready` before use.
 A Box created from a checkpoint inherits all saved execution settings; any other
@@ -89,6 +98,7 @@ The C SDK provides two API styles:
    - Advanced features (volumes, networking, etc.)
 
 Both APIs support:
+
 - ✅ Structured error handling (error codes + messages)
 - ✅ OCI container images
 - ✅ Hardware-accelerated VMs (KVM/Hypervisor.framework)
@@ -109,6 +119,7 @@ The existing `boxlite_options_add_secret()` remains ABI-compatible, but its
 headerless secret is rejected at creation. Use the plural function above.
 
 ### Core Features
+
 - **C-compatible FFI bindings** (`cdylib`, `staticlib`)
 - **Auto-generated header file** (`include/boxlite.h`)
 - **Structured error handling** - Error codes + detailed messages
@@ -117,6 +128,7 @@ headerless secret is rejected at creation. Use the plural function above.
 - **Typed configuration** - Builder-style options and typed result structs
 
 ### Advanced Features
+
 - **Box lifecycle management** - Create, start, stop, restart, remove
 - **Persistent boxes** - Cross-process reattachment
 - **Performance metrics** - Runtime and per-box statistics
@@ -130,11 +142,13 @@ headerless secret is rejected at creation. Use the plural function above.
 ### Prerequisites
 
 **macOS:**
+
 - Apple Silicon (ARM64) or Intel x86_64
 - macOS 11.0+ (Big Sur or later)
 - Xcode Command Line Tools
 
 **Linux:**
+
 - x86_64 or ARM64 architecture
 - KVM support (check: `kvm-ok` or `lsmod | grep kvm`)
 - GCC or Clang
@@ -455,12 +469,14 @@ void boxlite_simple_free(CBoxliteSimple* box);
 ```
 
 #### When to Use Simple API
+
 - ✅ Quick prototypes and scripts
 - ✅ Single-box applications
 - ✅ Buffered output is acceptable
 - ✅ Standard resource limits (2 CPUs, 512 MB)
 
 #### When to Use Native API Instead
+
 - ❌ Need streaming output callbacks
 - ❌ Custom volumes or networking
 - ❌ Multi-box orchestration
@@ -769,9 +785,9 @@ void boxlite_free_domain_list(CDomainList* list);
 A target is `{ .type = BoxliteDomainTargetBox, .box = "web-a", .port = 3000 }`;
 `box` takes an id or name. In a returned `CDomain`, `hostname` is the full hostname
 and there is no short `name`. Box targets have `target.box` and `target.port`;
-reserved `BoxliteDomainTargetApp` targets have `target.app`. Inactive reference
+`BoxliteDomainTargetApp` targets have `target.app`. Inactive reference
 pointers are NULL; both are NULL while unbound. Initialize unused input fields
-to zero. App binding currently returns `app_target_not_supported`.
+to zero. Hosted Cloud Apps bind the App's main environment.
 `boxlite_domain_bind()` and `boxlite_domain_unbind()` require an owned full hostname.
 Request new names in Dashboard > Domains before binding. A local runtime answers
 `Unsupported`. The changed domain structures require rebuilding C consumers.
@@ -952,16 +968,16 @@ For the full API reference with detailed parameter tables and code examples, see
 
 The `examples/c/` directory contains 8 examples:
 
-| Example | Description |
-|---------|-------------|
-| `simple_api_demo.c` | Quick start with Simple API |
-| `execute.c` | Command execution with streaming output |
-| `shutdown.c` | Runtime shutdown with multiple boxes |
-| `01_lifecycle.c` | Complete box lifecycle (create/stop/restart/remove) |
-| `02_list_boxes.c` | Discovery, introspection, ID prefix lookup |
-| `03_streaming_output.c` | Real-time output handling with callbacks |
-| `04_error_handling.c` | Error codes, retry logic, graceful degradation |
-| `05_metrics.c` | Runtime and per-box metrics |
+| Example                 | Description                                         |
+| ----------------------- | --------------------------------------------------- |
+| `simple_api_demo.c`     | Quick start with Simple API                         |
+| `execute.c`             | Command execution with streaming output             |
+| `shutdown.c`            | Runtime shutdown with multiple boxes                |
+| `01_lifecycle.c`        | Complete box lifecycle (create/stop/restart/remove) |
+| `02_list_boxes.c`       | Discovery, introspection, ID prefix lookup          |
+| `03_streaming_output.c` | Real-time output handling with callbacks            |
+| `04_error_handling.c`   | Error codes, retry logic, graceful degradation      |
+| `05_metrics.c`          | Runtime and per-box metrics                         |
 
 ### Building and Running Examples
 
@@ -1007,6 +1023,7 @@ make
 ### Common Patterns
 
 **String output:**
+
 ```c
 char* id = boxlite_box_id(box);
 printf("ID: %s\n", id);
@@ -1014,6 +1031,7 @@ boxlite_free_string(id);  // MUST free
 ```
 
 **Error handling:**
+
 ```c
 CBoxliteError error = {0};
 BoxliteErrorCode code = boxlite_simple_new(..., &error);
@@ -1024,6 +1042,7 @@ if (code != Ok) {
 ```
 
 **Execution results:**
+
 ```c
 CBoxliteExecResult* result;
 boxlite_simple_run(..., &result, &error);
@@ -1056,6 +1075,7 @@ leaks -atExit -- ./my_app
 ### Best Practices
 
 **Safe: One runtime, multiple threads**
+
 ```c
 CBoxliteRuntime* runtime = NULL;
 CBoxliteError error = {0};
@@ -1077,6 +1097,7 @@ boxlite_options_free(opts2);
 ```
 
 **Unsafe: Sharing box handle across threads**
+
 ```c
 CBoxHandle* box = NULL;
 boxlite_create_box(runtime, opts, &box, &error);
@@ -1089,6 +1110,7 @@ boxlite_execute(box, &cmd2, ...);  // UNSAFE
 ```
 
 **Safe: Per-thread boxes**
+
 ```c
 void* thread_func(void* arg) {
     CBoxliteRuntime* runtime = (CBoxliteRuntime*)arg;
@@ -1121,27 +1143,30 @@ Callbacks are invoked on the **calling thread**. Do not block in callbacks.
 
 ### Supported Platforms
 
-| Platform | Architecture | Status | Requirements |
-|----------|-------------|--------|--------------|
-| macOS    | ARM64 (Apple Silicon) | ✅ Full support | macOS 11.0+, Hypervisor.framework |
-| macOS    | x86_64 (Intel) | ❌ Not supported | N/A |
-| Linux    | x86_64 | ✅ Full support | KVM enabled |
-| Linux    | ARM64 (aarch64) | ✅ Full support | KVM enabled |
-| Windows  | Any | ❌ Not supported | Use WSL2 |
+| Platform | Architecture          | Status           | Requirements                      |
+| -------- | --------------------- | ---------------- | --------------------------------- |
+| macOS    | ARM64 (Apple Silicon) | ✅ Full support  | macOS 11.0+, Hypervisor.framework |
+| macOS    | x86_64 (Intel)        | ❌ Not supported | N/A                               |
+| Linux    | x86_64                | ✅ Full support  | KVM enabled                       |
+| Linux    | ARM64 (aarch64)       | ✅ Full support  | KVM enabled                       |
+| Windows  | Any                   | ❌ Not supported | Use WSL2                          |
 
 ### Platform-Specific Notes
 
 **macOS:**
+
 - Requires Hypervisor.framework (built-in on macOS 11.0+)
 - Intel Macs are not supported
 - Dylib search paths: use `install_name_tool` or `DYLD_LIBRARY_PATH`
 
 **Linux:**
+
 - Requires KVM kernel module: `sudo modprobe kvm kvm_intel` (or `kvm_amd`)
 - Check support: `kvm-ok` or `lsmod | grep kvm`
 - Library search paths: use `LD_LIBRARY_PATH` or `ldconfig`
 
 **Windows:**
+
 - Use WSL2 (Windows Subsystem for Linux 2)
 - Follow Linux instructions inside WSL2
 
@@ -1152,6 +1177,7 @@ Callbacks are invoked on the **calling thread**. Do not block in callbacks.
 ### Unreleased
 
 **Breaking Changes:**
+
 - `boxlite_options_add_volume` is renamed `boxlite_options_add_bind_mount`, and
   the new `boxlite_options_add_managed_volume` mounts a managed volume by its
   server-assigned id or its name. The two mount origins are distinct: a host
@@ -1191,12 +1217,14 @@ Callbacks are invoked on the **calling thread**. Do not block in callbacks.
   the upload and caps it at 512 MiB.
 
 Before:
+
 ```c
 boxlite_options_add_volume(opts, "/host/data", "/data", 0);
 boxlite_volume_create(handle, on_created, user_data, &err);
 ```
 
 After:
+
 ```c
 /* host bind (local runtime) */
 boxlite_options_add_bind_mount(opts, "/host/data", "/data", 0);
@@ -1208,22 +1236,26 @@ boxlite_volume_create(handle, NULL, on_created, user_data, &err);  /* unnamed */
 ```
 
 Before:
+
 ```c
 boxlite_options_add_port(opts, 80, 8080);  /* guest, host */
 ```
 
 After:
+
 ```c
 boxlite_options_add_port(opts, 8080, 80, BoxlitePortProtocolTcp, NULL);  /* host, guest */
 ```
 
 Before:
+
 ```c
 CBoxInfo *info = NULL;
 boxlite_box_info(box, &info, &error);
 ```
 
 After:
+
 ```c
 boxlite_box_info(box, on_info, user_data, &error);
 while (!request_done) {
@@ -1232,6 +1264,7 @@ while (!request_done) {
 ```
 
 Before:
+
 ```c
 boxlite_copy_in_start(handle, "/dst", BoxliteCopySourceKindDir, copy_cb, user_data, &error);
 int32_t kind;
@@ -1239,6 +1272,7 @@ CBoxCopyOutStream *out = boxlite_copy_out_start(handle, "/src", &kind, &error);
 ```
 
 After:
+
 ```c
 boxlite_copy_in_start(handle, "/dst", copy_cb, user_data, &error);
 CBoxCopyOutStream *out = boxlite_copy_out_start(handle, "/src", &error);
@@ -1247,6 +1281,7 @@ CBoxCopyOutStream *out = boxlite_copy_out_start(handle, "/src", &error);
 ### From 0.1.x to 0.2.0
 
 **Breaking Changes:**
+
 - Simple API added (new feature, backward compatible)
 - Error handling enhanced (new `CBoxliteError` struct, backward compatible with old API)
 
@@ -1257,6 +1292,7 @@ CBoxCopyOutStream *out = boxlite_copy_out_start(handle, "/src", &error);
 **1. Simple use cases → Simple API**
 
 Before (0.1.x):
+
 ```c
 char* error = NULL;
 CBoxliteRuntime* runtime = boxlite_runtime_new(NULL, &error);
@@ -1267,6 +1303,7 @@ boxlite_runtime_free(runtime);
 ```
 
 After (0.2.0):
+
 ```c
 CBoxliteSimple* box;
 CBoxliteError error = {0};
@@ -1282,6 +1319,7 @@ boxlite_simple_free(box);
 **2. Error handling → Structured errors**
 
 Before:
+
 ```c
 char* error = NULL;
 if (!runtime) {
@@ -1291,6 +1329,7 @@ if (!runtime) {
 ```
 
 After:
+
 ```c
 CBoxliteError error = {0};
 if (code != Ok) {
@@ -1315,6 +1354,7 @@ if (code != Ok) {
 **Error:** `dyld: Library not loaded: @rpath/libboxlite.dylib`
 
 **Solution:**
+
 ```bash
 # macOS: Add RPATH to executable
 install_name_tool -add_rpath /path/to/lib my_app
@@ -1328,6 +1368,7 @@ export LD_LIBRARY_PATH=/path/to/lib:$LD_LIBRARY_PATH
 **Error:** `Failed to create box: Image error: ...`
 
 **Solutions:**
+
 1. Check internet connection (for image pull)
 2. Verify image name: `"alpine:3.19"` (not `alpine:3.19` without quotes)
 3. Check disk space: `df -h ~/.boxlite`
@@ -1338,6 +1379,7 @@ export LD_LIBRARY_PATH=/path/to/lib:$LD_LIBRARY_PATH
 **Error:** `UnsupportedEngine` or `kvm: Permission denied`
 
 **Solutions:**
+
 ```bash
 # Check KVM support
 kvm-ok
@@ -1359,11 +1401,13 @@ newgrp kvm
 ### Memory Leaks
 
 **Run valgrind:**
+
 ```bash
 valgrind --leak-check=full --show-leak-kinds=all ./my_app
 ```
 
 **Common causes:**
+
 - Not freeing strings: `boxlite_box_id()`
 - Not freeing errors: `boxlite_error_free()`
 - Not freeing results: `boxlite_result_free()` and typed list/info structs
@@ -1371,6 +1415,7 @@ valgrind --leak-check=full --show-leak-kinds=all ./my_app
 ### High Memory Usage
 
 **Check box count:**
+
 ```c
 CRuntimeMetrics metrics = {0};
 CBoxliteError error = {0};
@@ -1379,6 +1424,7 @@ printf("Running boxes: %d\n", metrics.num_running_boxes);
 ```
 
 **Reduce memory per box:**
+
 ```c
 // Simple API: Can't configure (uses defaults)
 // Use native API instead:
@@ -1390,11 +1436,13 @@ boxlite_options_set_memory(opts, 256);
 ### Command Hangs
 
 **Possible causes:**
+
 1. Command waiting for input (use non-interactive commands)
 2. Large output without callback (output buffer full)
 3. Deadlock in callback function
 
 **Solutions:**
+
 - Use streaming callback for large output
 - Don't block in callbacks
 - Set command timeout (future feature)
@@ -1427,12 +1475,14 @@ boxlite/src/runtime/
 ### Development
 
 **Rebuilding Header:**
+
 ```bash
 cargo build -p boxlite-c
 # Outputs: sdks/c/include/boxlite.h
 ```
 
 **Adding New Functions:**
+
 1. Add implementation to the appropriate file in `sdks/c/src/`
 2. Add the exported C symbol in the same domain module
 3. Rebuild: `cargo build -p boxlite-c`
@@ -1444,7 +1494,7 @@ See `sdks/c/tests/` for the test suite.
 - `make test:unit:ffi` runs the Rust-side FFI tests; `make test:unit:c` and `make test:integration:c` build and run the C tests. `FILTER=<pattern>` narrows each.
 - Rust FFI tests borrowing runtime out-pointers should use `runtime.as_ref().expect(...)` at the borrow site, making the non-null precondition explicit to static analysis. Keep the allocation alive through the reference's last use, then free the runtime; a null check alone does not establish pointer validity.
 - `make test:unit:ffi FILTER=checkpoint` exercises checkpoint create/list/get/import/remove through loopback HTTP and the real post-and-drain queue, including callback-owned metadata, Box handles and errors. Native binding coverage runs these Rust FFI tests alongside the C executable tests; no VM is needed.
-- `make test:unit:c FILTER=agents` obtains a live Box handle from a loopback REST server, checks successful namespace allocation and release, and verifies agent-operation errors without starting a VM. Null-handle checks alone cannot cover namespace ownership.
+- `make test:unit:c FILTER=agents` obtains a live Box handle from a loopback REST server, validates the agent-create POST and JSON body, and checks the successful callback and returned agent ID. It also verifies namespace and agent release and synchronous input errors without starting a VM. Null-handle checks alone cannot cover namespace ownership.
 - `BOXLITE_TEST_OPENCODE_BINARY=/absolute/path/to/opencode make test:integration:c:agents` runs a compiled C caller and Rust agent against the same scripted model in separate local VMs. It compares result fields and the first event, and checks C getter and unsupported-steering behavior. The binary must be OpenCode 2.2.2 for the guest's Linux architecture and glibc.
 - C integration tests pin `alpine:3.19`, which avoids drifting to the latest Alpine release line; the tag still receives patch updates, so it does not guarantee an immutable userland. `test_ssh_integration.c` pulls it through the same registry mirrors the Python and Node suites use.
 - `FREE_STR_CALLS` counts string frees across the whole test process. A Rust test that frees a counted FFI payload, or reads the counter, must hold `FREE_STR_LOCK` for as long as it does so, even if it never reads the counter. Without the lock, plain `cargo test` threads count its frees in another test's delta. nextest's process-per-test runs hide this.

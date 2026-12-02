@@ -10,9 +10,9 @@ Future schema changes should use the expand-and-contract workflow below.
 
 ### Deprecated objects no entity maps
 
-These objects are still in the database, but no entity maps them any more. They are inert —
-nothing reads or writes them — and a post-deploy `DROP` migration should retire them once every
-deployed environment runs code that no longer maps them.
+These database objects have no mapping in the current API. Schedule their removal in a
+later release after all older instances that use them have stopped and the rollback window
+has closed.
 
 | Object                                               | Present in                                       | Left behind by                                                                 |
 | ---------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------ |
@@ -20,11 +20,14 @@ deployed environment runs code that no longer maps them.
 | `region.sshGatewayUrl`                               | same                                             | same                                                                           |
 | `region.sshGatewayApiKeyHash` (+ its unique index)   | same                                             | same                                                                           |
 | `organization.template_deactivation_timeout_minutes` | every database                                   | the image catalog, which unmapped it and deferred the drop                     |
+| `organization.referralCode` (and its unique constraint) | databases with migration `1789500000000`       | removal of the organization referral-code endpoint                             |
 
-The SSH objects are absent from fresh databases, so their drop needs `IF EXISTS`. The
-organization column is still created by the baseline, so a plain `DROP COLUMN` retires it
-everywhere; it is `NOT NULL DEFAULT 20160`, which is why inserts that omit it keep working until
-then.
+The SSH objects are absent from fresh databases, so their drop needs `IF EXISTS`.
+The baseline creates the template timeout column with `NOT NULL DEFAULT 20160`,
+so inserts can omit it until a later release drops it.
+
+Older API instances can still read and assign organization referral codes during rollout
+or after an image rollback. New API instances omit the nullable column on reads and writes.
 
 ## Overview
 
@@ -235,17 +238,21 @@ npm run migration:revert
 
 This reverts the **last executed migration** from either folder (based on the combined migration history in the database).
 
-When that last migration is `AddAdminUsageWindowIndexes1792470000000`, use:
+When the last applied migration declares `transaction = false` and reverts with
+concurrent DDL, use:
 
 ```bash
 npm run migration:revert -- --transaction none
 ```
 
+For example, `AddAdminUsageWindowIndexes1792470000000` and
+`AddBoxCreationQuotaIndex1795478400000` both drop their indexes concurrently.
 TypeORM 0.3.31 starts a transaction for `undoLastMigration` in `each` mode despite
-the migration's `transaction = false`; concurrent index drops require `none`.
-Use the default transactional command for other migrations. If a concurrent index
-build or drop is interrupted, rerun it: valid completed indexes are retained,
-invalid build leftovers are removed and rebuilt, and missing indexes are skipped on drop.
+the migration's `transaction = false`. Use the default command for transactional
+migrations.
+
+Rerun an interrupted concurrent index build or drop. A retry keeps valid indexes,
+rebuilds invalid builds, and skips missing indexes on drop.
 Serialize migration runners; concurrent DDL still waits for older transactions and
 is not a production capacity guarantee.
 

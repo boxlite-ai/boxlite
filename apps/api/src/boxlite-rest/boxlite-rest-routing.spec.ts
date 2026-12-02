@@ -9,11 +9,13 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Reflector } from '@nestjs/core'
 import { ConfigService } from '@nestjs/config'
+import { TypedConfigService } from '../config/typed-config.service'
 import { Test } from '@nestjs/testing'
 import { ValidationPipe, type INestApplication } from '@nestjs/common'
 import type { AddressInfo } from 'net'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
+import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { BoxService } from '../box/services/box.service'
 import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
@@ -30,7 +32,9 @@ import { ImageCatalogService } from '../image/services/image-catalog.service'
 import { BoxliteRegistryController } from './boxlite-registry.controller'
 import { RegistriesService } from '../registry/services/registries.service'
 import { CommerceBoxLimitService } from './commerce-box-limit.service'
+import { BoxUsageService } from '../usage/services/box-usage.service'
 import { AUDIT_CONTEXT_KEY, AuditContext } from '../audit/decorators/audit.decorator'
+import { RequestReplayPolicy } from './request-replay-policy'
 
 jest.mock('http-proxy-middleware', () => ({
   createProxyMiddleware: jest.fn(),
@@ -60,8 +64,13 @@ describe('BoxLite REST routing', () => {
       [BoxliteConfigController, BoxliteBoxController, BoxliteProxyController],
       [
         {
-          provide: ConfigService,
-          useValue: new ConfigService({ checkpoint: { archivePrefix: 'gs://checkpoint-test/', enabled: true } }),
+          provide: TypedConfigService,
+          useValue: new TypedConfigService(
+            new ConfigService({
+              checkpoint: { archivePrefix: 'gs://checkpoint-test/', enabled: true },
+              volume: { filestoreInstances: { instances: [] } },
+            }),
+          ),
         },
         {
           provide: BoxService,
@@ -84,12 +93,16 @@ describe('BoxLite REST routing', () => {
           provide: CheckpointRecoverService,
           useValue: {},
         },
+        {
+          provide: BoxUsageService,
+          useValue: { getUsage: jest.fn(async (...args) => args) },
+        },
       ],
     )
   }
 
   async function startApp(controllers: any[], providers: any[]) {
-    const moduleRef = await Test.createTestingModule({ controllers, providers })
+    const moduleRef = await Test.createTestingModule({ controllers, providers: [RequestReplayPolicy, ...providers] })
       // The proxy controller is here only for its routes. Mock whatever it
       // injects, so a constructor dependency added later (#1723 added
       // TunnelService) cannot stop these routing tests from building.
@@ -100,6 +113,10 @@ describe('BoxLite REST routing', () => {
           context.switchToHttp().getRequest().user = {
             organizationId: 'org-123',
             organization: { id: 'org-123' },
+            organizationUser: {
+              role: 'member',
+              assignedRoles: [{ permissions: [OrganizationResourcePermission.WRITE_BOXES] }],
+            },
           }
           return true
         },
@@ -219,6 +236,16 @@ describe('BoxLite REST routing', () => {
     expect(legacy.status).toBe(200)
     expect(await legacy.json()).toEqual({ boxes: [] })
   })
+
+  it.each(['/api/v1/boxes/aB3cD4eF5gH6/usage', '/api/v1/default/boxes/aB3cD4eF5gH6/usage'])(
+    'GET %s reads the usage for the authenticated organization',
+    async (path) => {
+      await startRoutingTestApp()
+      const response = await get(path)
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual(['aB3cD4eF5gH6', 'org-123'])
+    },
+  )
 
   it.each([
     ['/api/v1/boxes/box-1/network/inbound', 'enabled'],

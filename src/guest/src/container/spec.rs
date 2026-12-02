@@ -76,6 +76,8 @@ pub struct UserMount {
     pub owner_uid: u32,
     /// Owner GID of host directory (for auto-idmap)
     pub owner_gid: u32,
+    /// Saved while the box was stopped: its owner is never remapped.
+    pub added: bool,
 }
 
 /// Device nodes the host asked to republish inside the container, resolved
@@ -508,6 +510,21 @@ fn build_namespace(typ: LinuxNamespaceType) -> BoxliteResult<oci_spec::runtime::
         .map_err(|e| BoxliteError::Internal(format!("Failed to build {:?} namespace: {}", typ, e)))
 }
 
+/// Build default OCI resource limits (`RLIMIT_NOFILE` = 1048576 / 1048576).
+///
+/// Matches Docker's defaults so applications (databases, web servers, build
+/// tools) can open many files/connections in both container init and exec.
+fn default_container_rlimits() -> BoxliteResult<Vec<oci_spec::runtime::PosixRlimit>> {
+    Ok(vec![PosixRlimitBuilder::default()
+        .typ(PosixRlimitType::RlimitNofile)
+        .hard(1024u64 * 1024u64)
+        .soft(1024u64 * 1024u64)
+        .build()
+        .map_err(|e| {
+            BoxliteError::Internal(format!("Failed to build rlimit: {}", e))
+        })?])
+}
+
 /// Build process specification
 fn build_process_spec(
     entrypoint: &[String],
@@ -524,16 +541,7 @@ fn build_process_spec(
         .build()
         .map_err(|e| BoxliteError::Internal(format!("Failed to build user spec: {}", e)))?;
 
-    // Build rlimits
-    // Set NOFILE to 1048576 to match Docker's defaults
-    // This allows applications to open many files/connections (databases, web servers, etc.)
-    #[allow(unused)]
-    let rlimits = vec![PosixRlimitBuilder::default()
-        .typ(PosixRlimitType::RlimitNofile)
-        .hard(1024u64 * 1024u64)
-        .soft(1024u64 * 1024u64)
-        .build()
-        .map_err(|e| BoxliteError::Internal(format!("Failed to build rlimit: {}", e)))?];
+    let rlimits = default_container_rlimits()?;
 
     ProcessBuilder::default()
         // OCI `process.terminal`: with it set, the runtime allocates a PTY for
@@ -550,21 +558,29 @@ fn build_process_spec(
         .map_err(|e| BoxliteError::Internal(format!("Failed to build process spec: {}", e)))
 }
 
-/// Build an OCI `Process` for a TTY tenant exec, with `terminal=true`.
+/// Build an OCI `Process` for a tenant exec (`terminal = true` for PTY, `false` for pipe stdio).
 ///
-/// libcontainer 0.6's `check_terminal` rejects a console socket unless the
-/// process declares `terminal=true` (and the build is detached). The tenant
-/// builder has no per-exec terminal setter, so this Process is serialized to a
-/// process.json and passed via `ContainerBuilder::with_process`. Same shape as
-/// `build_process_spec` but with the terminal flag on.
-pub(crate) fn build_tty_exec_process(
+/// libcontainer 0.6's `check_terminal` requires `terminal=true` (and detached)
+/// when a console socket is provided, and `TenantContainerBuilder` has no
+/// per-exec terminal or rlimits setter. Both TTY and non-TTY exec serialize this
+/// `Process` to a `process.json` and pass it via `ContainerBuilder::with_process`
+/// so `rlimits`, capabilities, user, cwd, env, and `no_new_privileges` are
+/// applied uniformly.
+pub(crate) fn build_exec_process(
     args: &[String],
     env: &[String],
     cwd: &str,
     uid: u32,
     gid: u32,
     capabilities: CapabilitySet,
+    terminal: bool,
 ) -> BoxliteResult<oci_spec::runtime::Process> {
+    if !Path::new(cwd).is_absolute() {
+        return Err(BoxliteError::Config(format!(
+            "exec working directory must be an absolute path: {cwd}"
+        )));
+    }
+
     let user = UserBuilder::default()
         .uid(uid)
         .gid(gid)
@@ -572,15 +588,16 @@ pub(crate) fn build_tty_exec_process(
         .map_err(|e| BoxliteError::Internal(format!("Failed to build user spec: {}", e)))?;
 
     ProcessBuilder::default()
-        .terminal(true)
+        .terminal(terminal)
         .user(user)
         .args(args.to_vec())
         .env(env)
         .cwd(cwd)
         .capabilities(capabilities.to_oci()?)
+        .rlimits(default_container_rlimits()?)
         .no_new_privileges(false)
         .build()
-        .map_err(|e| BoxliteError::Internal(format!("Failed to build tty exec process: {}", e)))
+        .map_err(|e| BoxliteError::Internal(format!("Failed to build exec process: {}", e)))
 }
 
 /// Build root filesystem specification
@@ -979,13 +996,14 @@ mod tests {
             .to_oci()
             .expect("build expected OCI capability sets");
 
-        let process = build_tty_exec_process(
+        let process = build_exec_process(
             &["sh".to_string()],
             &["PATH=/bin".to_string()],
             "/",
             0,
             0,
             resolved.clone(),
+            true,
         )
         .expect("build tty exec process");
 
@@ -999,6 +1017,52 @@ mod tests {
         assert_eq!(capabilities.permitted(), expected.permitted());
         assert_eq!(capabilities.inheritable(), &None);
         assert_eq!(capabilities.ambient(), &None);
+    }
+
+    #[test]
+    fn exec_process_sets_default_nofile_rlimits() {
+        for terminal in [true, false] {
+            let process = build_exec_process(
+                &["sh".to_string()],
+                &["PATH=/bin".to_string()],
+                "/",
+                0,
+                0,
+                CapabilitySet::default(),
+                terminal,
+            )
+            .expect("build exec process");
+
+            assert_eq!(process.terminal(), Some(terminal));
+            let rlimits = process
+                .rlimits()
+                .as_ref()
+                .expect("exec process should set rlimits");
+            let nofile = rlimits
+                .iter()
+                .find(|r| r.typ() == PosixRlimitType::RlimitNofile)
+                .expect("RLIMIT_NOFILE should be present");
+            assert_eq!(nofile.soft(), 1048576);
+            assert_eq!(nofile.hard(), 1048576);
+        }
+    }
+
+    #[test]
+    fn exec_process_rejects_relative_cwd() {
+        let err = build_exec_process(
+            &["sh".to_string()],
+            &["PATH=/bin".to_string()],
+            "relative/dir",
+            0,
+            0,
+            CapabilitySet::default(),
+            false,
+        )
+        .expect_err("relative cwd should be rejected");
+        assert!(
+            matches!(err, BoxliteError::Config(_)),
+            "expected Config error, got: {err:?}"
+        );
     }
 
     // ==================
@@ -1736,6 +1800,7 @@ mod tests {
             read_only: false,
             owner_uid: 0,
             owner_gid: 0,
+            added: false,
         }];
 
         let spec = create_oci_spec(
@@ -1776,6 +1841,48 @@ mod tests {
                 mount_destinations(&spec).contains(&PathBuf::from(expected)),
                 "{expected} missing from {:?}",
                 mount_destinations(&spec)
+            );
+        }
+    }
+
+    #[test]
+    fn standard_mounts_stay_under_their_reserved_roots() {
+        use boxlite_shared::constants::STANDARD_MOUNT_TARGETS;
+
+        let mounts = build_standard_mounts(
+            Path::new("/bundle"),
+            MountOverride {
+                source: "none".into(),
+                options: vec!["ro".into()],
+            },
+            true,
+        )
+        .unwrap();
+        let destinations: Vec<_> = mounts
+            .iter()
+            .map(|mount| mount.destination().as_path())
+            .collect();
+
+        // A directory delivered at runtime is refused around each of these
+        // roots, so every standard mount has to be under one, except the
+        // `/etc` files: a directory cannot land on a file.
+        for destination in destinations
+            .iter()
+            .filter(|destination| !destination.starts_with("/etc"))
+        {
+            assert!(
+                STANDARD_MOUNT_TARGETS
+                    .iter()
+                    .any(|root| destination.starts_with(root)),
+                "{destination:?} is not under a reserved root"
+            );
+        }
+        for root in STANDARD_MOUNT_TARGETS {
+            assert!(
+                destinations
+                    .iter()
+                    .any(|destination| destination.starts_with(root)),
+                "no standard mount under {root}"
             );
         }
     }

@@ -91,6 +91,21 @@ impl GuestInterface {
         ))
     }
 
+    /// Fail before initialization if the guest cannot record the mounts the
+    /// container runtime makes for declared directories. A directory added at
+    /// runtime needs its record, or an online removal could not select it.
+    pub async fn require_boot_mount_records(&mut self) -> BoxliteResult<()> {
+        let response = self.client.ping(PingRequest {}).await?.into_inner();
+        if response.records_boot_mounts {
+            return Ok(());
+        }
+        Err(BoxliteError::Unsupported(
+            "the guest cannot record the mounts of declared directories, which a directory added at runtime \
+             needs; update the box's guest agent and kernel, or remove those directories"
+                .into(),
+        ))
+    }
+
     /// Shutdown the guest agent.
     pub async fn shutdown(&mut self) -> BoxliteResult<()> {
         let _response = self.client.shutdown(ShutdownRequest {}).await?;
@@ -130,6 +145,28 @@ impl GuestInterface {
             .client
             .sync_clock(SyncClockRequest { unix_sec, nanos })
             .await?;
+        Ok(())
+    }
+
+    /// Fill the container root disk after the kernel observes its new capacity.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) async fn resize_filesystem(&mut self, minimum_bytes: u64) -> BoxliteResult<()> {
+        self.client
+            .resize_filesystem(boxlite_shared::ResizeFilesystemRequest {
+                device: "/dev/vda".into(),
+                minimum_bytes,
+            })
+            .await
+            .map_err(|error| {
+                if error.code() == tonic::Code::Unimplemented {
+                    BoxliteError::Unsupported(
+                        "guest has no filesystem resize RPC; restart with the current runtime"
+                            .into(),
+                    )
+                } else {
+                    BoxliteError::Engine(format!("guest filesystem resize failed: {error}"))
+                }
+            })?;
         Ok(())
     }
 }

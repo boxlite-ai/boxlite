@@ -17,7 +17,6 @@ import {
   HttpCode,
   UseGuards,
   UsePipes,
-  ValidationPipe,
   Logger,
   Res,
   Req,
@@ -25,6 +24,7 @@ import {
   ForbiddenException,
   HttpException,
 } from '@nestjs/common'
+import { SkipThrottle } from '@nestjs/throttler'
 import { ApiTags, ApiBearerAuth, ApiResponse, ApiExcludeController } from '@nestjs/swagger'
 import { Request, Response } from 'express'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
@@ -35,7 +35,9 @@ import {
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { AuthContext } from '../common/decorators/auth-context.decorator'
+import { ThrottlerScope } from '../common/decorators/throttler-scope.decorator'
 import { UserContext } from '../common/decorators/user-context.decorator'
+import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
 import { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
 import { BoxService } from '../box/services/box.service'
 import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
@@ -51,8 +53,13 @@ import { Audit, AUDIT_TARGET_ID, MASKED_AUDIT_VALUE, TypedRequest } from '../aud
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
 import { CommerceBoxLimitService } from './commerce-box-limit.service'
+import { BoxUsageDto } from '../usage/dto/box-usage.dto'
+import { BoxUsageService } from '../usage/services/box-usage.service'
+import { ReplayValidationPipe } from '../common/replay-validation.pipe'
+import { noEffect } from '../common/replay-no-effect'
 import { Context } from '../common/context/context'
 import { BoxPageQuery } from './dto/box-page-query.dto'
+import { ObserveBoxReadiness, ON_BOX_STARTED } from '../box/interceptors/box-readiness.interceptor'
 
 const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
@@ -77,7 +84,7 @@ const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 //
 // `whitelist` alone only strips unknown fields; `forbidNonWhitelisted` is what
 // turns a stripped field into a 400. Both are required.
-@UsePipes(new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true }))
+@UsePipes(new ReplayValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true }))
 @ApiBearerAuth()
 export class BoxliteBoxController {
   private readonly logger = new Logger(BoxliteBoxController.name)
@@ -87,9 +94,11 @@ export class BoxliteBoxController {
     private readonly boxStateWaiter: BoxStateWaiterService,
     private readonly commerceBoxLimitService: CommerceBoxLimitService,
     private readonly checkpointRecoverService: CheckpointRecoverService,
+    private readonly boxUsageService: BoxUsageService,
   ) {}
 
   @Post()
+  @ObserveBoxReadiness('create')
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
   @HttpCode(201)
   @ApiResponse({
@@ -136,28 +145,53 @@ export class BoxliteBoxController {
     if (dto.checkpoint_id !== undefined) {
       return this.createBoxFromCheckpoint(authContext, dto, ctx, request)
     }
-
-    // Attaching a managed volume grants the box read/write access to its data,
-    // so it is authorized independently of WRITE_BOXES: the caller must hold the
-    // volume permissions too. WRITE_BOXES alone must not reach another key's
-    // volumes (GHSA-2qqv-7cwv-mj8h).
-    if (dto.volumes?.length) {
-      this.assertCanAttachVolumes(authContext)
-    }
-
+    if (dto.volumes?.length) this.assertCanAttachVolumes(authContext)
     const organization = authContext.organization
     const createBoxDto = createBoxToCreateBox(dto)
     const maxCreatedBoxes = await this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
 
-    let box = await this.boxService.create(createBoxDto, organization, ctx, {
-      maxCreatedBoxes,
-      createdBy: authContext.userId,
-    })
-    if (request) request[AUDIT_TARGET_ID] = box.id
-    if (box.state !== BoxState.STARTED) {
-      box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30)
+    let boxId: string | undefined
+    try {
+      let box = await this.boxService.create(createBoxDto, organization, ctx, {
+        maxCreatedBoxes,
+        createdBy: authContext.userId,
+        onStarted: request?.[ON_BOX_STARTED],
+      })
+      boxId = box.id
+      if (request) request[AUDIT_TARGET_ID] = box.id
+      if (box.state !== BoxState.STARTED) {
+        box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED])
+      }
+      return boxToBoxResponse(box)
+    } catch (error) {
+      this.logCreateFailure(error, dto, organization.id, boxId)
+      throw error
     }
-    return boxToBoxResponse(box)
+  }
+
+  private logCreateFailure(error: unknown, dto: CreateBoxDto, organizationId: string, boxId?: string): void {
+    const statusCode = error instanceof HttpException ? error.getStatus() : 500
+    const response = error instanceof HttpException ? error.getResponse() : undefined
+    const responseCode =
+      response && typeof response === 'object' && !Array.isArray(response)
+        ? (response as Record<string, unknown>).code
+        : undefined
+    const databaseErrorCode = (error as { driverError?: { code?: unknown } })?.driverError?.code
+    this.logger.error(
+      {
+        event: 'box.create.failed',
+        organizationId,
+        ...(boxId ? { boxId } : {}),
+        statusCode,
+        ...(typeof responseCode === 'string' ? { code: responseCode } : {}),
+        errorName: error instanceof Error ? error.name : 'Error',
+        ...(typeof databaseErrorCode === 'string' ? { databaseErrorCode } : {}),
+        volumeCount: dto.volumes?.length ?? 0,
+        volumeIds: dto.volumes?.map((volume) => volume.managed_volume) ?? [],
+        mountPaths: dto.volumes?.map((volume) => volume.guest_path) ?? [],
+      },
+      'Box creation failed',
+    )
   }
 
   /** Admit an inherited configuration, record its request, then wait without losing its identity. */
@@ -171,15 +205,17 @@ export class BoxliteBoxController {
       .filter(([field, value]) => value !== undefined && field !== 'checkpoint_id' && field !== 'name')
       .map(([field]) => field)
     if (overrides.includes('image')) {
-      throw new BadRequestException('checkpoint_id and image are mutually exclusive')
+      throw noEffect(new BadRequestException('checkpoint_id and image are mutually exclusive'))
     }
     if (overrides.length) {
-      throw new BadRequestException(
-        `A box created from a checkpoint inherits its settings; only name may be set, remove: ${overrides.join(', ')}`,
+      throw noEffect(
+        new BadRequestException(
+          `A box created from a checkpoint inherits its settings; only name may be set, remove: ${overrides.join(', ')}`,
+        ),
       )
     }
     if (dto.name !== undefined && (typeof dto.name !== 'string' || !CHECKPOINT_BOX_NAME.test(dto.name))) {
-      throw new BadRequestException('Invalid box name')
+      throw noEffect(new BadRequestException('Invalid box name'))
     }
 
     const maxCreatedBoxes = await this.commerceBoxLimitService.resolveMaxCreatedBoxes(authContext.organizationId)
@@ -192,7 +228,9 @@ export class BoxliteBoxController {
     recordBoxRequested('box.create', box, ctx)
     if (request) request[AUDIT_TARGET_ID] = box.id
     try {
-      return boxToBoxResponse(await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30))
+      return boxToBoxResponse(
+        await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30, request?.[ON_BOX_STARTED]),
+      )
     } catch (error) {
       // Admission already created this identity. Clients must query it after
       // any wait failure instead of submitting another anonymous Box.
@@ -215,7 +253,7 @@ export class BoxliteBoxController {
   private assertCanAttachVolumes(authContext: OrganizationAuthContext): void {
     const required = [OrganizationResourcePermission.READ_VOLUMES, OrganizationResourcePermission.WRITE_VOLUMES]
     if (!hasOrganizationResourcePermissions(authContext, required)) {
-      throw new ForbiddenException(`Attaching a managed volume requires: ${required.join(', ')}`)
+      throw noEffect(new ForbiddenException(`Attaching a volume requires: ${required.join(', ')}`))
     }
   }
 
@@ -269,6 +307,18 @@ export class BoxliteBoxController {
     return boxToBoxResponse(dto)
   }
 
+  // Polling usage must not use up the quota the organization's other requests share.
+  @Get(':boxId/usage')
+  @UseGuards(AuthenticatedRateLimitGuard)
+  @ThrottlerScope('box-usage')
+  @SkipThrottle({ authenticated: true })
+  async getBoxUsage(
+    @AuthContext() authContext: OrganizationAuthContext,
+    @Param('boxId') boxId: string,
+  ): Promise<BoxUsageDto> {
+    return this.boxUsageService.getUsage(boxId, authContext.organizationId)
+  }
+
   @Head(':boxId')
   async headBox(
     @AuthContext() authContext: OrganizationAuthContext,
@@ -312,6 +362,7 @@ export class BoxliteBoxController {
     targetIdFromRequest: (req) => req.params.boxId,
     targetIdFromResult: (result: BoxResponseDto) => result?.box_id,
   })
+  @ObserveBoxReadiness('start')
   async startBox(
     @AuthContext() authContext: OrganizationAuthContext,
     @Param('boxId') boxId: string,
@@ -322,14 +373,20 @@ export class BoxliteBoxController {
     if (request) request[AUDIT_TARGET_ID] = box.id
 
     if (this.isStartAlreadyInProgress(box)) {
-      const dto = await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30)
+      const dto = await this.boxStateWaiter.waitForStarted(
+        box.id,
+        authContext.organizationId,
+        30,
+        request?.[ON_BOX_STARTED],
+      )
       return boxToBoxResponse(dto)
     }
 
     box = await this.boxService.start(box.id, authContext.organization, ctx, { idOnly: true })
+    if (box.state === BoxState.STARTED) request?.[ON_BOX_STARTED]?.()
     let dto = await this.boxService.toBoxDto(box)
     if (dto.state !== BoxState.STARTED) {
-      dto = await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30)
+      dto = await this.boxStateWaiter.waitForStarted(box.id, authContext.organizationId, 30, request?.[ON_BOX_STARTED])
     }
     return boxToBoxResponse(dto)
   }

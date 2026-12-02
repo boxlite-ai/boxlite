@@ -16,6 +16,7 @@ import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Runner } from '../entities/runner.entity'
 import { Checkpoint } from '../entities/checkpoint.entity'
 import { CheckpointOperation } from '../entities/checkpoint-operation.entity'
+import { Job } from '../entities/job.entity'
 import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { RunnerState } from '../enums/runner-state.enum'
@@ -58,6 +59,7 @@ export class CheckpointRecoverService {
       regions: [selected.environment.region],
       boxClass: selected.environment.class,
       requiresPrivileged: selected.environment.privileged,
+      ...(selected.kind === 'full' ? { requiredCapability: 'memory_checkpoint' } : {}),
     })
     if (runner.apiVersion !== '2') throw new ConflictException('Checkpoint creation requires a v2 runner')
     const box = Object.assign(new Box(selected.environment.region, name), selected.environment, {
@@ -71,7 +73,8 @@ export class CheckpointRecoverService {
     const persist = async (candidate: string) => {
       box.name = candidate
       let checkpoint: Checkpoint
-      return this.boxes.insert(
+      let job: Job
+      const created = await this.boxes.insert(
         box,
         maxCreatedBoxes,
         undefined,
@@ -90,10 +93,12 @@ export class CheckpointRecoverService {
           this.assertRunner(currentRunner, checkpoint)
         },
         async (manager) => {
-          await this.schedule(manager, checkpoint, box, manager.create(BoxCheckpointState, { boxId: box.id }))
+          job = await this.schedule(manager, checkpoint, box, manager.create(BoxCheckpointState, { boxId: box.id }))
           await manager.save(Box, box)
         },
       )
+      await this.jobs.notifyRunner(job!.runnerId, job!.id)
+      return created
     }
     try {
       const created = name === undefined ? await persistWithGeneratedBoxName(box.id, persist) : await persist(name)
@@ -111,6 +116,7 @@ export class CheckpointRecoverService {
     this.checkpoints.assertEnabled()
     this.organizations.assertOrganizationIsNotSuspended(organization)
     const checkpoint = await this.checkpoints.get(organization.id, key)
+    if (checkpoint.kind === 'full') this.checkpoints.assertMemoryEnabled()
     if (checkpoint.state !== 'ready' || !checkpoint.archive) throw new ConflictException('Checkpoint is not ready')
     if (!checkpoint.environment.image) throw new BadRequestException('Checkpoint has no OCI image')
     const limits = await this.limits.resolve(organization)
@@ -132,6 +138,7 @@ export class CheckpointRecoverService {
       runner.apiVersion !== '2' ||
       runner.draining ||
       runner.unschedulable ||
+      (checkpoint.kind === 'full' && !runner.capabilities?.includes('memory_checkpoint')) ||
       runner.region !== env.region ||
       runner.class !== env.class ||
       (env.privileged && !runner.supportsPrivileged) ||
@@ -148,7 +155,7 @@ export class CheckpointRecoverService {
     checkpoint: Checkpoint,
     box: Box,
     checkpointState: BoxCheckpointState,
-  ): Promise<void> {
+  ): Promise<Job> {
     const operation = manager.create(CheckpointOperation, {
       id: randomUUID(),
       organizationId: box.organizationId,
@@ -171,6 +178,7 @@ export class CheckpointRecoverService {
       targetBoxId: box.id,
       mode: operation.mode,
       archive: checkpoint.archive,
+      kind: checkpoint.kind,
       platformEnv: operation.platformEnv,
     })
     Object.assign(operation, { jobId: job.id, state: 'pending', errorReason: null })
@@ -182,5 +190,6 @@ export class CheckpointRecoverService {
       pending: true,
       errorReason: null,
     })
+    return job
   }
 }

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { analyticsConsentCacheKey } from '../analytics/services/analytics-consent.service'
 import { Injectable, Logger } from '@nestjs/common'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
@@ -53,10 +54,10 @@ export class LinkedIdentityService {
       throw new Error(`cannot link ${primaryUserId} to itself`)
     }
 
-    const movedKeyHashes = await this.dataSource.transaction((em) =>
+    const cacheKeys = await this.dataSource.transaction((em) =>
       this.adoptInTransaction(em, primaryUserId, secondaryUserId, false),
     )
-    await this.forgetCachedOwners(movedKeyHashes)
+    await this.forgetCachedOwners(cacheKeys)
   }
 
   async adoptInTransaction(
@@ -79,33 +80,34 @@ export class LinkedIdentityService {
     await this.ensurePrimaryUser(em, primaryUserId, secondary, registrationConsentPending)
     const moved = await this.moveMemberships(em, primaryUserId, secondaryUserId)
     const keyHashes = await this.moveApiKeys(em, primaryUserId, secondaryUserId)
-    await em.query(`UPDATE "organization" SET "createdBy" = $1 WHERE "createdBy" = $2`, [
-      primaryUserId,
-      secondaryUserId,
-    ])
+    const [organizations]: [{ id: string }[], number] = await em.query(
+      'UPDATE organization SET "createdBy" = $1 WHERE "createdBy" = $2 RETURNING id',
+      [primaryUserId, secondaryUserId],
+    )
 
     this.logger.log(
       `Moved ${moved} membership(s) and ${keyHashes.length} API key(s) from ${secondaryUserId} to ${primaryUserId}`,
     )
-    return keyHashes
+    return [
+      ...keyHashes.map(apiKeyValidationCacheKey),
+      ...organizations.map(({ id }) => analyticsConsentCacheKey('creator', id)),
+    ]
   }
 
   /**
-   * ApiKeyStrategy caches a validated key with its owner for a few seconds.
-   * Until that entry goes, a moved key keeps authenticating as the secondary,
-   * which no longer belongs to any organization. Dropped after the move
-   * commits: any earlier, a request could read the old owner from the
-   * database and cache it again.
+   * Drop cached API-key owners and organization creator consent after the move
+   * commits. Before commit, a concurrent request can still read and cache the
+   * old ownership from the database.
    */
-  async forgetCachedOwners(keyHashes: string[]): Promise<void> {
-    if (keyHashes.length === 0) {
+  async forgetCachedOwners(keys: string[]): Promise<void> {
+    if (keys.length === 0) {
       return
     }
     try {
-      await this.redis.del(...keyHashes.map(apiKeyValidationCacheKey))
+      await this.redis.del(...keys)
     } catch (error) {
       // The entries expire on their own; the move has committed and stands.
-      this.logger.error('Could not drop moved API keys from the validation cache:', error)
+      this.logger.error('Could not drop cached owners after account link:', error)
     }
   }
 

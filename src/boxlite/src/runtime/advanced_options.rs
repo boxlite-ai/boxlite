@@ -231,7 +231,10 @@ impl Default for SecurityOptions {
             sanitize_env: true,
             env_allowlist: vec!["RUST_LOG".to_string()],
             resource_limits: ResourceLimits {
-                max_open_files: Some(1024),
+                // virtio-fs keeps an open host FD per cached inode in the shim;
+                // 1024 exhausts quickly on package installs and builds. Clamped to
+                // the host's current `rlim_max` in `jailer::common::rlimit`.
+                max_open_files: Some(65536),
                 max_file_size: None,
                 // Per-box cgroup `pids.max` — the fork-bomb cap for the box's
                 // host-side process tree (bwrap + shim + libkrun/gvproxy
@@ -968,6 +971,22 @@ impl AdvancedBoxOptions {
             }
         } else {
             self.capabilities.clone().unwrap_or_default()
+        }
+    }
+
+    /// Aggregate delivery needs a mount namespace the workload cannot modify.
+    /// Match the guest's capability resolution: with `add=ALL`, named drops win.
+    pub(crate) fn permits_aggregate_mounts(&self) -> bool {
+        let caps = self.effective_capabilities();
+        let has = |names: &[String], capability: &str| {
+            names
+                .iter()
+                .any(|name| canonical_capability_name(name) == capability)
+        };
+        if has(&caps.add, "ALL") {
+            has(&caps.drop, "SYS_ADMIN")
+        } else {
+            !has(&caps.add, "SYS_ADMIN")
         }
     }
 

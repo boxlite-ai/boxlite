@@ -194,6 +194,22 @@ export function RegistrationGate({ children }: { children: ReactNode }) {
               </Button>
             )}
           </div>
+          {!legal && (
+            <p className="mt-2 text-center text-meta text-muted-foreground">
+              <a className="underline" href="https://boxlite.ai/legal/terms" target="_blank" rel="noopener noreferrer">
+                Terms of Service
+              </a>
+              {' · '}
+              <a
+                className="underline"
+                href="https://boxlite.ai/legal/privacy"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Privacy Policy
+              </a>
+            </p>
+          )}
         </div>
       ) : signInAgain ? (
         <Button onClick={() => navigate(RoutePath.LOGOUT, { replace: true })}>Sign in again</Button>

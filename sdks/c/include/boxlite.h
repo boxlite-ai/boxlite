@@ -123,6 +123,9 @@ typedef struct CAgentEvents CAgentEvents;
 // Agent turn handle.
 typedef struct CAgentTurn CAgentTurn;
 
+// One observation of a turn, owned by the caller.
+typedef struct CAgentWait CAgentWait;
+
 // Box-owned namespace; release with boxlite_agents_free.
 typedef struct CAgents CAgents;
 
@@ -255,6 +258,11 @@ typedef void (*CAgentEventsOpenCb)(struct CAgentEvents*, const CBoxliteError*, v
 // Box export completion.
 typedef void (*CBoxExportCb)(char*, CBoxliteError*, void*);
 
+typedef struct CExportOptions {
+  // Non-zero includes guest memory and VM state; zero exports disk only.
+  int include_memory;
+} CExportOptions;
+
 typedef struct RuntimeHandle CBoxliteRuntime;
 
 // Runtime import completion.
@@ -292,6 +300,12 @@ typedef struct CCheckpointInfo {
   char *state;
   // Null unless the server reports a failure reason.
   char *error_reason;
+  // Archived guest memory size, or zero when absent.
+  uint64_t memory_size_bytes;
+  // One when memory_size_bytes is present, including a reported zero.
+  int has_memory_size_bytes;
+  // Lowercase disk, full, or unknown.
+  char *kind;
 } CCheckpointInfo;
 
 // Entries belong to this list; release once with boxlite_free_checkpoint_list.
@@ -997,6 +1011,21 @@ enum BoxliteErrorCode boxlite_agent_turn_wait(struct CAgentTurn *turn_arg,
                                               void *user_data_arg,
                                               CBoxliteError *out_error);
 
+// Start a wait and return its independently releasable handle. On synchronous
+// refusal, out_wait is cleared and the callback is never queued. On acceptance,
+// keep user_data valid through the single completion dispatched by runtime_drain.
+enum BoxliteErrorCode boxlite_agent_turn_wait_cancellable(struct CAgentTurn *turn_arg,
+                                                          const struct CAgentWaitOptions *options_arg,
+                                                          CAgentJsonCb callback_arg,
+                                                          void *user_data_arg,
+                                                          struct CAgentWait **out_wait,
+                                                          CBoxliteError *out_error);
+
+// Release once, including after normal completion. NULL is accepted.
+// Release never blocks. If cancellation wins, the callback reports Stopped.
+// The turn and other waiters continue.
+void boxlite_agent_wait_free(struct CAgentWait *wait);
+
 // Steer this turn without submitting another turn.
 // out_error may be null or writable.
 enum BoxliteErrorCode boxlite_agent_turn_steer(struct CAgentTurn *turn_arg,
@@ -1077,7 +1106,7 @@ void boxlite_agent_turn_free(struct CAgentTurn *handle);
 // handle must be null or a live, uniquely owned pointer returned by this SDK.
 void boxlite_agent_events_free(struct CAgentEvents *handle);
 
-// Submit a box export.
+// Submit a disk-only box export.
 //
 // On success, the callback owns the returned path and must release it with
 // `boxlite_free_string`. The archive itself is never deleted by this bridge.
@@ -1086,6 +1115,34 @@ enum BoxliteErrorCode boxlite_box_export(CBoxHandle *handle,
                                          CBoxExportCb cb,
                                          void *user_data,
                                          CBoxliteError *out_error);
+
+// Submit a box export with options; pass NULL for disk-only export.
+//
+// Options are copied before this function returns. On success, the callback
+// owns the returned path and must release it with `boxlite_free_string`.
+//
+// # Safety
+//
+// - `handle` must be a non-null, valid `CBoxHandle` pointer for the duration of
+//   the call.
+// - `dest` must be non-null and point to a readable, NUL-terminated UTF-8 C
+//   string for the duration of the call.
+// - If non-null, `options` must point to a valid `CExportOptions` struct that
+//   remains readable and is not modified during the call. If null, the default
+//   disk-only options are used.
+// - If non-null, `out_error` must point to aligned, writable storage for a
+//   `CBoxliteError`. If null, synchronous error details are not written.
+// - `cb` must be a valid callback for a successful submission. It may be called
+//   after this function returns, when the runtime drains the completion. The
+//   archive path is passed to `cb`, not written to an output pointer. Any data
+//   referenced by `user_data` must remain valid through the callback.
+// - Access to memory through these pointers must not race with other threads.
+enum BoxliteErrorCode boxlite_box_export_with_options(CBoxHandle *handle,
+                                                      const char *dest,
+                                                      const struct CExportOptions *options,
+                                                      CBoxExportCb cb,
+                                                      void *user_data,
+                                                      CBoxliteError *out_error);
 
 // Submit a trusted archive import.
 //
@@ -1160,6 +1217,17 @@ enum BoxliteErrorCode boxlite_checkpoint_create(CBoxliteRuntime *runtime,
                                                 CCheckpointInfoCb cb,
                                                 void *user_data,
                                                 CBoxliteError *out_error);
+
+// Queue capture with an optional kind. Null or "disk" selects a disk checkpoint.
+// "full" includes guest memory and VM state.
+// Invalid kinds return InvalidArgument synchronously without invoking the callback.
+enum BoxliteErrorCode boxlite_checkpoint_create_with_options(CBoxliteRuntime *runtime,
+                                                             const char *source,
+                                                             const char *name,
+                                                             const char *kind,
+                                                             CCheckpointInfoCb cb,
+                                                             void *user_data,
+                                                             CBoxliteError *out_error);
 
 // Queue metadata lookup by ID or name. All inputs except out_error are required.
 enum BoxliteErrorCode boxlite_checkpoint_get(CBoxliteRuntime *runtime,

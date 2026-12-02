@@ -4,10 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common'
+import { ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
 import { JobConflictError } from '../errors/job-conflict.error'
 import { InjectRepository } from '@nestjs/typeorm'
-import { Repository, LessThan, In, EntityManager } from 'typeorm'
+import { Repository, LessThan, MoreThan, In, EntityManager } from 'typeorm'
 import { Job } from '../entities/job.entity'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { ResourceTypeForJobType } from '../dto/job-type-map.dto'
@@ -36,7 +36,8 @@ export class JobService {
 
   /**
    * Create a job within the provided transaction manager
-   * If manager is null, uses the default repository (for non-transactional operations)
+   * With a manager, the transaction owner must call notifyRunner after commit.
+   * With null, insertion commits before this method notifies the runner.
    * @template T The JobType enum value - ensures compile-time type safety for resourceType and payload
    */
   async createJob<T extends JobType>(
@@ -73,9 +74,7 @@ export class JobService {
 
       this.logger.debug(`Created job ${job.id} of type ${type} for ${contextInfo} on runner ${runnerId}`)
 
-      // Notify runner via Redis - happens outside transaction
-      // If transaction rolls back, notification is harmless (runner will poll and find nothing)
-      await this.notifyRunner(runnerId, job.id)
+      if (!manager) await this.notifyRunner(runnerId, job.id)
 
       return job
     } catch (error) {
@@ -88,12 +87,27 @@ export class JobService {
         }
         throw new JobConflictError()
       }
-      this.logger.error(`Error creating job: ${error}`)
+      this.logger.error(
+        {
+          event: 'job.create.failed',
+          jobType: type,
+          runnerId,
+          resourceType,
+          resourceId,
+          code: (error as { code?: string | number } | null)?.code,
+          errorName: error instanceof Error ? error.name : typeof error,
+        },
+        'Job creation failed',
+      )
+      if (type === JobType.CREATE_BOX) {
+        throw new ServiceUnavailableException('Could not create box job')
+      }
       throw error
     }
   }
 
-  private async notifyRunner(runnerId: string, jobId: string): Promise<void> {
+  /** Best-effort wake-up for a committed job; polling recovers missed notifications. */
+  async notifyRunner(runnerId: string, jobId: string): Promise<void> {
     try {
       await this.redis.lpush(runnerJobQueueKey(runnerId), jobId)
       this.logger.debug(`Notified runner ${runnerId} about job ${jobId} via Redis`)
@@ -249,8 +263,15 @@ export class JobService {
         job.startedAt = new Date()
       }
 
-      if (status === JobStatus.COMPLETED || status === JobStatus.FAILED) {
+      if ((status === JobStatus.COMPLETED || status === JobStatus.FAILED) && !job.completedAt) {
         job.completedAt = new Date()
+        if (job.type === JobType.CREATE_BOX) {
+          const payload = job.getPayload()
+          if (payload?.secretCredential) {
+            delete payload.secretCredential
+            job.payload = JSON.stringify(payload)
+          }
+        }
       }
 
       if (resultMetadata) {
@@ -285,19 +306,17 @@ export class JobService {
     })
   }
 
-  async findJobsForRunner(runnerId: string, status?: JobStatus, page = 1, limit = 100): Promise<PaginatedList<JobDto>> {
-    const whereCondition: { runnerId: string; status?: JobStatus } = { runnerId }
-
-    if (status) {
-      whereCondition.status = status
-    }
-
+  async findJobsForRunner(
+    runnerId: string,
+    status?: JobStatus,
+    page = 1,
+    limit = 100,
+    afterId?: string,
+  ): Promise<PaginatedList<JobDto>> {
     const [jobs, total] = await this.jobRepository.findAndCount({
-      where: whereCondition,
-      order: {
-        createdAt: 'DESC',
-      },
-      skip: (page - 1) * limit,
+      where: { runnerId, ...(status && { status }), ...(afterId && { id: MoreThan(afterId) }) },
+      order: afterId ? { id: 'ASC' } : { createdAt: 'DESC' },
+      skip: afterId ? 0 : (page - 1) * limit,
       take: limit,
     })
 

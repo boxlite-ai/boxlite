@@ -1,11 +1,13 @@
 package boxlite
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"math"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -29,15 +31,54 @@ func agentFixture(t *testing.T, name string) json.RawMessage {
 
 func sameAgentJSON(t *testing.T, got, want []byte) {
 	t.Helper()
-	var left, right any
-	if err := json.Unmarshal(got, &left); err != nil {
+	equal, err := equalAgentJSON(got, want)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(want, &right); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(left, right) {
+	if !equal {
 		t.Fatalf("JSON mismatch: got %s, want %s", got, want)
+	}
+}
+
+func equalAgentJSON(got, want []byte) (bool, error) {
+	var values [2]any
+	for i, raw := range [][]byte{got, want} {
+		if !json.Valid(raw) {
+			return false, errors.New("invalid JSON")
+		}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		// Compare numeric tokens exactly; only whitespace and object order are irrelevant.
+		decoder.UseNumber()
+		if err := decoder.Decode(&values[i]); err != nil {
+			return false, err
+		}
+	}
+	return reflect.DeepEqual(values[0], values[1]), nil
+}
+
+func TestAgentJSONComparisonPreservesNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		left, right string
+		equal       bool
+	}{
+		{`{"a":1,"b":[2]}`, ` {"b":[2],"a":1} `, true},
+		{`9007199254740992`, `9007199254740993`, false},
+		{`0.123456789012345678901`, `0.123456789012345678902`, false},
+		{`{"nested":[9223372036854775806]}`, `{"nested":[9223372036854775807]}`, false},
+		{`1e1000`, `2e1000`, false},
+	} {
+		equal, err := equalAgentJSON([]byte(tc.left), []byte(tc.right))
+		if err != nil || equal != tc.equal {
+			t.Errorf("compare %s and %s: %v, %v; want %v", tc.left, tc.right, equal, err, tc.equal)
+		}
+	}
+	for _, invalid := range []string{``, `{`, `1 2`} {
+		if _, err := equalAgentJSON([]byte(invalid), []byte(`null`)); err == nil {
+			t.Errorf("invalid left JSON accepted: %q", invalid)
+		}
+		if _, err := equalAgentJSON([]byte(`null`), []byte(invalid)); err == nil {
+			t.Errorf("invalid right JSON accepted: %q", invalid)
+		}
 	}
 }
 
@@ -218,6 +259,75 @@ func TestAgentRetentionDecimalBoundaries(t *testing.T) {
 	}
 }
 
+func TestAgentRetentionBoundariesFromCore(t *testing.T) {
+	got, err := parseAgentCapabilities(agentFixture(t, "capabilities_max"))
+	if err != nil || got.IdempotencyRetention == nil || *got.IdempotencyRetention != time.Duration(math.MaxInt64) {
+		t.Fatalf("core maximum retention: %+v, %v", got, err)
+	}
+	if got, err := parseAgentCapabilities(agentFixture(t, "capabilities_overflow")); got != nil || err == nil {
+		t.Fatalf("core overflow retention: %+v, %v", got, err)
+	}
+}
+
+func TestAgentCapabilityIntegerBoundaries(t *testing.T) {
+	for _, field := range []string{"max_queued_turns", "max_pending_steering"} {
+		for _, want := range []uint{0, 1, ^uint(0)} {
+			raw, err := json.Marshal(want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := parseAgentCapabilities(agentField(t, agentFixture(t, "capabilities"), field, raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			value := got.MaxQueuedTurns
+			if field == "max_pending_steering" {
+				value = got.MaxPendingSteering
+			}
+			if value == nil || *value != want {
+				t.Fatalf("%s: got %v, want %d", field, value, want)
+			}
+		}
+		for _, raw := range []string{"1.5", "18446744073709551616"} {
+			got, err := parseAgentCapabilities(agentField(t, agentFixture(t, "capabilities"), field, json.RawMessage(raw)))
+			if got != nil || err == nil {
+				t.Fatalf("%s accepted %s: %+v, %v", field, raw, got, err)
+			}
+		}
+	}
+}
+
+func TestAgentNumericPayloadsFromCore(t *testing.T) {
+	numbers := agentFixture(t, "numeric_data")
+	sameAgentJSON(t, numbers, []byte(`[9007199254740992,9007199254740993,-9223372036854775808,9223372036854775807,18446744073709551615,0.123456789012345678901,0.123456789012345678902]`))
+	config, err := parseAgentConfig(agentFixture(t, "numeric_config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range []json.RawMessage{config.Limits, config.Permissions, config.OutputSchema} {
+		sameAgentJSON(t, data, numbers)
+	}
+	encoded, err := agentConfigJSON(*config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameAgentJSON(t, encoded, agentFixture(t, "numeric_config"))
+	result, err := parseAgentResult(agentFixture(t, "result"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(result.Data, &payload); err != nil {
+		t.Fatal(err)
+	}
+	sameAgentJSON(t, payload["numbers"], numbers)
+	encoded, err = agentResponseJSON(AgentAnswer{Text: "yes", Data: result.Data})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameAgentJSON(t, encoded, agentFixture(t, "answer"))
+}
+
 func TestAgentRecordsFromCore(t *testing.T) {
 	state, err := parseAgentState(agentFixture(t, "state"))
 	if err != nil {
@@ -364,5 +474,41 @@ func TestAgentFutureStatusesAndFields(t *testing.T) {
 	receipt, err := parseAgentReceipt(agentField(t, agentFixture(t, "receipt"), "status", json.RawMessage(`"future"`)))
 	if err != nil || receipt.Status != AgentSteeringUnknown {
 		t.Fatalf("future steering status: %+v, %v", receipt, err)
+	}
+}
+
+func TestAgentEventRequiredFields(t *testing.T) {
+	for _, field := range []string{"cursor", "turn_id", "agent_id", "kind", "data"} {
+		t.Run(field, func(t *testing.T) {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(agentFixture(t, "event"), &fields); err != nil {
+				t.Fatal(err)
+			}
+			delete(fields, field)
+			wire, err := json.Marshal(fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decode *AgentEventDecodeError
+			if event, err := parseAgentEvent(wire); !errors.As(err, &decode) || event != nil || !strings.Contains(err.Error(), "missing required field "+field) {
+				t.Fatalf("accepted event missing %s", field)
+			}
+		})
+	}
+}
+
+func TestAgentEventMistypedMetadata(t *testing.T) {
+	for _, field := range []string{"kind", "agent_id", "cursor", "turn_id"} {
+		for _, value := range []string{`{"sensitive-payload":true}`, "null"} {
+			if value == "null" && (field == "turn_id" || field == "cursor") {
+				continue
+			}
+			wire := agentField(t, agentFixture(t, "event_null"), field, json.RawMessage(value))
+			var decode *AgentEventDecodeError
+			event, err := parseAgentEvent(wire)
+			if event != nil || !errors.As(err, &decode) || !strings.Contains(err.Error(), field+" must be a string") || strings.Contains(err.Error(), "sensitive-payload") {
+				t.Fatalf("unexpected error for %s: %v", field, err)
+			}
+		}
 	}
 }

@@ -21,8 +21,17 @@ type RestoreRequest struct {
 	Sequence    int64             `json:"targetSequence"`
 	Target      string            `json:"targetBoxId"`
 	Mode        string            `json:"mode"`
+	Kind        string            `json:"kind,omitempty"`
 	Archive     Artifact          `json:"archive"`
 	PlatformEnv map[string]string `json:"platformEnv"`
+}
+
+func (r RestoreRequest) withNormalizedKinds() RestoreRequest {
+	r.Archive.Kind = r.Archive.NormalizedKind()
+	if r.Kind == "" {
+		r.Kind = r.Archive.Kind
+	}
+	return r
 }
 
 func (r RestoreRequest) validate() error {
@@ -34,6 +43,12 @@ func (r RestoreRequest) validate() error {
 		return fmt.Errorf("checkpoint operation must create or recover a target")
 	}
 	if err := validateReference(r.Archive.Reference); err != nil {
+		return err
+	}
+	if !validKind(r.Kind) || (r.Kind != "" && r.Kind != r.Archive.NormalizedKind()) {
+		return fmt.Errorf("invalid checkpoint restore kind %q for archive kind %q", r.Kind, r.Archive.Kind)
+	}
+	if err := validateMemorySize(r.Archive.NormalizedKind(), r.Archive.MemorySizeBytes); err != nil {
 		return err
 	}
 	if r.Archive.SizeBytes <= 0 || !sha256Digest(r.Archive.SHA256) || !pinnedImage(r.Archive.PinnedImage) {
@@ -135,7 +150,7 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 			return RestoreResult{}, fmt.Errorf("stale checkpoint operation")
 		}
 		if request.OperationID == previous.OperationID {
-			if !reflect.DeepEqual(request, previous) || record.Stage == "invalidated" {
+			if !reflect.DeepEqual(request.withNormalizedKinds(), previous.withNormalizedKinds()) || record.Stage == "invalidated" {
 				return RestoreResult{}, fmt.Errorf("checkpoint operation changed or was invalidated")
 			}
 		} else {

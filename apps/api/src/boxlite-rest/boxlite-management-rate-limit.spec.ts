@@ -98,7 +98,7 @@ describe('BoxLite management rate limits', () => {
         { provide: OrganizationService, useValue: organizations },
         {
           provide: OrganizationUserService,
-          useValue: { findOne: jest.fn().mockResolvedValue({ role: OrganizationMemberRole.OWNER }) },
+          useValue: { findOneCached: jest.fn().mockResolvedValue({ role: OrganizationMemberRole.OWNER }) },
         },
         { provide: getRedisConnectionToken(), useValue: redis },
       ],

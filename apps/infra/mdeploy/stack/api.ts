@@ -39,6 +39,7 @@ import type { WorkloadHost } from './cluster.ts'
  */
 export type ApiCapability =
   | { kind: 'list-own-bucket'; storage: Storage }
+  | { kind: 'manage-app-source'; storage: Storage }
   | { kind: 'manage-volume-buckets'; storage: Storage }
   | { kind: 'vend-volume-credentials'; storage: Storage }
   // Delete checkpoint archives; the runners write and read them.
@@ -66,6 +67,9 @@ export type ApiCapability =
 export { publicHostsFor, type PublicHosts } from './hosts.ts'
 
 export type ApiRequest = {
+  minInstances?: number
+  maxInstances?: number
+  instance?: { cpu: number; memoryMiB: number }
   image: $util.Input<string>
   port: number
   /** The stage's own domain. `publicHostsFor` turns it into the two names served. */

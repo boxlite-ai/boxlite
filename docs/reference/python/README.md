@@ -48,6 +48,7 @@ from boxlite import Boxlite, Options, BoxOptions, ImageRegistry
 | `metrics()` | `async () -> RuntimeMetrics` | Get runtime-wide metrics |
 | `images` | property `-> ImageHandle` | The images this runtime can boot from; see [`boxlite.ImageHandle`](#boxliteimagehandle) |
 | `registries` | property `-> RegistryHandle` | The server's registry logins; raises `UnsupportedError` on a local runtime. See [`boxlite.RegistryHandle`](#boxliteregistryhandle) |
+| `checkpoints` | property `-> CheckpointHandle` | Manage checkpoint archives on a REST runtime |
 
 #### Example
 
@@ -76,6 +77,22 @@ box = await runtime.create(BoxOptions(image="alpine:latest"))
 for info in await runtime.list_info():
     print(f"{info.id}: {info.state.status}")
 ```
+
+### `boxlite.CheckpointHandle`
+
+`Boxlite.checkpoints` provides async `create(source, name=None, options=None)`,
+`list()`, `get(key)`, and `remove(key, force=False)`. `SyncBoxlite.checkpoints`
+returns a `boxlite.SyncCheckpointHandle` with the same methods and arguments.
+Checkpoint operations on local runtimes raise `UnsupportedError`.
+
+`boxlite.CheckpointOptions(kind=None)` defaults to `"disk"` for a stopped box.
+Use `CheckpointOptions(kind="full")` to capture disk, guest memory, and VM state
+from a running box. Full capture requires server support. Invalid kinds raise
+`InvalidArgumentError`.
+
+`create` and `get` return a `boxlite.CheckpointInfo`. `list` returns a list of them.
+`kind` is `"disk"`, `"full"`, or `"unknown"` for unrecognized server values.
+`memory_size_bytes` is the archived guest memory size in bytes, or `None` if absent.
 
 ### `boxlite.ImageHandle`
 
@@ -352,6 +369,18 @@ Handle to a running or stopped box.
 | `stop()` | `() -> None` | Stop the box gracefully (async) |
 | `info()` | `async () -> BoxInfo` | Get box metadata |
 | `metrics()` | `() -> BoxMetrics` | Get resource usage metrics (async) |
+| `export()` | `async (*, dest: str, options: ExportOptions \| None = None) -> str` | Export a `.boxlite` archive and return its path |
+
+`await box.export(dest="backup.boxlite", options=ExportOptions(include_memory=False))`
+exports disks only, as does omitting `options`. On a local runtime,
+`include_memory=True` requires a running box, including when a new handle from
+`get()` reconnects to a running detached VM. In either case, `export()` raises
+`UnsupportedError` because the VMM's full checkpoint hook is still a placeholder.
+A valid handle to a box that is not running raises `InvalidStateError`; a handle
+invalidated by `stop()` raises `StoppedError` if the box was retained. If
+`stop()` automatically deleted the box, `export()` raises `NotFoundError`.
+The REST client raises `UnsupportedError` for `include_memory=True` without
+sending an HTTP request.
 
 `executions().list()` returns the box's live sessions, so an execution whose
 handle was lost — a crashed client, a dropped connection — can be named again
@@ -506,7 +535,7 @@ Both `boxlite.Box` and `boxlite.SimpleBox` expose `box.network`.
 | Tunnel | `await box.network.tunnel(target, options=None) -> BoxTunnel` | Prepare a tunnel; `target` is a socket address tuple `(ip, port)` (loopback or the guest IP), `options` is `TunnelOptions(is_public=False)` for a private cloud tunnel, public by default |
 | Token | `tunnel.token() -> str \| None` | Full on creation, masked on later preparations; `is_public()` reports the mode |
 | Revoke | `await box.network.revoke_tunnel(port) -> None` | Withdraw the port's tunnel; open connections stay open |
-| Domains | `runtime.domains -> DomainHandle` | `await handle.list() -> DomainList` returns full `hostname` values, no short `name`, and quota fields (`limit`, `used`, `remaining`, `min_length`). `target` is `None` while unbound. `await handle.bind(domain, DomainTarget(type="box", box=..., port=...))` requires an owned full hostname; request new names in Dashboard > Domains first; `await handle.unbind(hostname)` requires the full hostname and retains ownership. `DomainTarget(type="app", app=...)` is reserved; App binding is rejected. The sync API's `SyncBoxlite.domains` mirrors it. Hosted runtimes only; see [Domains](../../concepts/networking.md#domains). |
+| Domains | `runtime.domains -> DomainHandle` | `await handle.list() -> DomainList` returns full `hostname` values, no short `name`, and quota fields (`limit`, `used`, `remaining`, `min_length`). `target` is `None` while unbound. `await handle.bind(domain, DomainTarget(type="box", box=..., port=...))` requires an owned full hostname; request new names in Dashboard > Domains first; `await handle.unbind(hostname)` requires the full hostname and retains ownership. `DomainTarget(type="app", app=...)` binds the App’s `main` environment; the REST target also accepts an explicit `environment`. The sync API's `SyncBoxlite.domains` mirrors it. Hosted runtimes only; see [Domains](../../concepts/networking.md#domains). |
 | Forward | `await tunnel.forward(listen) -> TunnelForwarder` | Bind one local listener and forward every client |
 | Inspect | `tunnel.uri() -> str \| None` | Read the prepared public URL; `None` for a local box |
 | Connect | `await tunnel.connect() -> BoxConnection` | Consume the prepared tunnel into its byte stream |
@@ -676,6 +705,11 @@ Result of a completed execution.
 | `exit_code` | `int` | Process exit code (0 = success) |
 
 **Note:** For higher-level APIs (`SimpleBox.exec()`), the result also includes `stdout` and `stderr` strings.
+
+`SimpleBox.exec()` and `SyncSimpleBox.exec()` close stdin before collecting output.
+Commands that read stdin therefore receive EOF. To send input, use the
+lower-level `Box.exec()` or `SyncBox.exec()` and write through
+`Execution.stdin()` before closing it.
 
 ---
 

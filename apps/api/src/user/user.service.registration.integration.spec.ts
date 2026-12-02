@@ -4,6 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { Request } from 'express'
 import { JwtStrategy } from '../auth/jwt.strategy'
 import { LoginEventRecorder } from '../auth/login-event.recorder'
@@ -103,6 +104,7 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
           { provide: getRepositoryToken(Organization), useValue: db.getRepository(Organization) },
           { provide: BoxRepository, useValue: {} },
           { provide: TypedConfigService, useValue: { get: () => false, getOrThrow: () => false } },
+          { provide: getRedisConnectionToken(), useValue: {} },
           { provide: RedisLockProvider, useValue: { lock: async () => false } },
           { provide: RegionService, useValue: {} },
           { provide: EncryptionService, useValue: {} },

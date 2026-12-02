@@ -111,12 +111,15 @@ describe('Standalone App binding and HTTP ingress', () => {
           {
             token: 'private-fixture-installation-token',
             expires_at: new Date(Date.now() + 3600000).toISOString(),
-            permissions: body.permissions,
+            permissions: { ...body.permissions, metadata: 'read' },
+            ...(body.repository_ids ? { repositories: body.repository_ids.map((id: number) => ({ id })) } : {}),
           },
           201,
         )
       }
       if (path === '/installation/repositories') return json({ total_count: repositories.length, repositories })
+      const repository = repositories.find((item) => 'id' in item && path === '/repositories/' + item.id)
+      if (repository) return json(repository)
       if (path === '/installation/token') return new Response(null, { status: 204 })
       throw new Error('Unexpected self-host fixture request')
     }) as typeof fetch
@@ -149,7 +152,7 @@ describe('Standalone App binding and HTTP ingress', () => {
       key = scopeKey(scope),
       notice = { repository: 21, run: 33, job: 55 },
       capacity = testCapacity({ account: 1, tenant: 1 })
-    const reserved = (await journal.reserve(lease, key, notice, capacity))!
+    const reserved = (await journal.reserve(lease, key, null, capacity, { labels: ['boxlite'], scaleSet: 9 }))!
     const effect = randomUUID()
     await journal.advance(lease, reserved.record.key, reserved.record.version, {
       box: { phase: 'requested', id: null },
@@ -182,10 +185,10 @@ describe('Standalone App binding and HTTP ingress', () => {
         memoryMiB: 2048,
         labels: ['boxlite'],
       })
-      await pool.tick(lease, capacity)
+      await pool.balanceScaleSets(lease, [], capacity, new AbortController().signal)
       expect(await journal.allocation(lease, reserved.record.key)).toBeUndefined()
       expect(await journal.hasCapacity(lease, key, capacity)).toBe(true)
-      expect(await journal.reserve(lease, key, notice, capacity)).toBeDefined()
+      expect(await journal.reserve(lease, key, null, capacity, { labels: ['boxlite'], scaleSet: 9 })).toBeDefined()
     } finally {
       await backend.close()
     }
@@ -311,17 +314,59 @@ describe('Standalone App binding and HTTP ingress', () => {
     await expect(host.scan(claim, AbortSignal.timeout(3000))).rejects.toThrow('account type denied')
     expect(global.fetch).not.toHaveBeenCalled()
   })
-  it.each(['valid', 'owner', 'repository', 'public', 'changed'])(
-    'discovers and fences an independent PAT repository: %s',
+  const patScenarios = [
+    'valid',
+    'owner',
+    'repository',
+    'public',
+    'changed',
+    'cancelled notice',
+    'replacement notice',
+    'unconfirmed notice',
+  ]
+  it.each(patScenarios)(
+    'discovers and fences an independent PAT repository and its job notices: %s',
     async (scenario) => {
       const patDb = new SqliteStateDatabase(join(directory, 'pat-state'))
       const patState = new ListenerState(patDb, 'pat')
       let changed = false
+      let scannedEmpty = false
+      let emptyPasses = 0
+      let confirmJob: (() => Promise<void>) | undefined
+      let jobChecks = 0
       const previousFetch = global.fetch
       global.fetch = jest.fn(async (input, options) => {
         const url = new URL(String(input))
         if (url.origin === 'https://box.test') return previousFetch(input, options)
         expect(new Headers(options?.headers).get('authorization')).toBe('Bearer private-pat')
+        if (url.pathname.endsWith('/actions/jobs/55')) {
+          jobChecks++
+          await confirmJob?.()
+          if (scenario === 'replacement notice' && jobChecks > 1)
+            return Response.json({
+              id: 55,
+              run_id: 99,
+              status: 'queued',
+              conclusion: null,
+              completed_at: null,
+              labels: ['boxlite'],
+              runner_id: null,
+            })
+          if (scenario === 'unconfirmed notice') return new Response(null, { status: 404 })
+          return Response.json({
+            id: 55,
+            run_id: 99,
+            status: 'completed',
+            conclusion: 'cancelled',
+            completed_at: '2026-01-01T00:00:00Z',
+            labels: ['boxlite'],
+            runner_id: null,
+          })
+        }
+        if (scannedEmpty && url.pathname.endsWith('/actions/runs')) {
+          if (url.searchParams.get('status') === 'queued') emptyPasses++
+          return Response.json({ total_count: 0, workflow_runs: [] })
+        }
         if (url.pathname.endsWith('/actions/runs'))
           return new Response(
             JSON.stringify({
@@ -383,7 +428,7 @@ describe('Standalone App binding and HTTP ingress', () => {
           } finally {
             await backend.close()
           }
-          if (scenario === 'valid') {
+          if (scenario === 'valid' || scenario.endsWith('notice')) {
             const claim = (await patState.scans().claim('pat-follower'))!
             const scanner = await patHost.scan(claim, AbortSignal.timeout(3000))
             try {
@@ -391,6 +436,43 @@ describe('Standalone App binding and HTTP ingress', () => {
               expect(jobs).toHaveLength(1)
               await scanner.publish(jobs, AbortSignal.timeout(3000))
               expect((await patState.read(['notice/0/55']))[0].payload).toMatchObject({ repositoryId: 21 })
+              if (scenario.endsWith('notice')) {
+                await scanner.close()
+                await patState.scans().finish(claim, { success: true, intervalMs: 1 })
+                scannedEmpty = true
+                const [original] = await patState.read(['notice/0/55'])
+                if (scenario === 'replacement notice')
+                  confirmJob = async () => {
+                    await patState.commit(lease, [
+                      { key: original.key, expected: original.version, payload: original.payload },
+                    ])
+                    confirmJob = undefined
+                  }
+                const controller = new AbortController()
+                const follower = new Listener({
+                  state: patState,
+                  host: patHost,
+                  worker: config.worker,
+                  capacity: { resolve: async () => testCapacity({ account: 0, tenant: 0 }) },
+                  timing: { tickMs: 5, compensationMs: 50 },
+                })
+                const task = follower.run(controller.signal)
+                try {
+                  const deadline = Date.now() + 3000
+                  while (emptyPasses < 2 && Date.now() < deadline) await new Promise((done) => setTimeout(done, 5))
+                  const rows = await patState.read([original.key])
+                  if (scenario === 'cancelled notice') expect(rows).toHaveLength(0)
+                  else if (scenario === 'replacement notice') {
+                    expect(rows).toHaveLength(1)
+                    expect(rows[0].version).not.toBe(original.version)
+                  } else expect(rows[0]?.version).toBe(original.version)
+                  expect(jobChecks).toBeGreaterThan(0)
+                } finally {
+                  controller.abort()
+                  await task
+                }
+                return
+              }
               const [root] = await patState.read(['backend/github'])
               await patState.commit(lease, [
                 {
@@ -580,12 +662,10 @@ describe('Standalone App binding and HTTP ingress', () => {
     const scope = (await discover()).scopes[0],
       journal = new ExecutionJournal(state)
     const key = await journal.define(lease, scope)
-    let row = (await journal.reserve(
-      lease,
-      key,
-      { repository: 21, run: 33, job: 55 },
-      testCapacity({ account: 1, tenant: 1 }),
-    ))!
+    let row = (await journal.reserve(lease, key, null, testCapacity({ account: 1, tenant: 1 }), {
+      labels: ['boxlite'],
+      scaleSet: 9,
+    }))!
     row = await journal.advance(lease, row.record.key, row.record.version, {
       box: { phase: 'requested', id: null },
       effect: { id: randomUUID(), kind: 'box-create' },
@@ -617,7 +697,7 @@ describe('Standalone App binding and HTTP ingress', () => {
         { image: 'runner', cpus: 1, memoryMiB: 512, labels: ['boxlite'] },
         (event) => (host as any).observe(event),
       )
-      await pool.tick(lease, testCapacity({ account: 1, tenant: 1 }))
+      await pool.balanceScaleSets(lease, [], testCapacity({ account: 1, tenant: 1 }), new AbortController().signal)
       const events = logging.mock.calls.map(([line]) => JSON.parse(String(line)))
       expect(events).toContainEqual(
         expect.objectContaining({
@@ -625,7 +705,8 @@ describe('Standalone App binding and HTTP ingress', () => {
           level: exit_code === 0 ? 'info' : 'warn',
           exitCode: exit_code,
           boxId: 'original-log-box',
-          trigger: { repository: 21, run: 33, job: 55 },
+          trigger: null,
+          scaleSet: 9,
         }),
       )
       expect(JSON.stringify(events)).not.toMatch(/private-fixture|private-box|c2VjcmV0/)
@@ -895,11 +976,16 @@ describe('Standalone App binding and HTTP ingress', () => {
   })
   it('stores a repository hint without granting execution outside the verified scope', async () => {
     await expect(listener.receive(verifyWebhook(signed(99), secret)!)).resolves.toBe('stored')
-    const view = await discover(),
-      backend = await host.backend(view.scopes[0], lease)
+    const view = await discover()
+    expect(
+      view.scopes.flatMap((scope) =>
+        scope.runners.kind === 'repository' ? [scope.runners.repository.id] : scope.runners.repositories,
+      ),
+    ).not.toContain(99)
+    const backend = await host.backend(view.scopes[0], lease)
     try {
-      await expect(backend.job({ repository: 99, run: 33, job: 55 })).rejects.toThrow(
-        'outside the original execution scope',
+      expect(await backend.scaleSetAuthority(new AbortController().signal)).toEqual(
+        new Set([view.scopes[0].runners.kind === 'repository' ? view.scopes[0].runners.repository.name : 'unexpected']),
       )
     } finally {
       await backend.close()
@@ -1016,6 +1102,10 @@ describe('Standalone ENV configuration', () => {
     const config = loadConfig(base)
     expect(config.max).toBe(1)
     expect(config.worker).toMatchObject({ cpus: 2, memoryMiB: 2048 })
+    expect(config.worker.image).toBe('ghcr.io/boxlite-ai/boxlite-jitbox:latest')
+    expect(loadConfig({ ...base, CI_WORKER_IMAGE: 'registry.example/worker:v2' }).worker.image).toBe(
+      'registry.example/worker:v2',
+    )
     expect(config.listen).toEqual({ host: '0.0.0.0', port: 8080 })
     expect(config.allowPublic).toBe(false)
     expect(JSON.stringify(config)).not.toContain('private-api-key')

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { takeSignupSource } from '@/lib/signup-attribution'
 import { completeSignIn, safeReturnTo } from '@/lib/auth-session'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { BoxliteConfiguration } from '@boxlite-ai/api-client'
@@ -70,6 +71,7 @@ export function ConfigProvider(props: Props) {
       userStore: new WebStorageStateStore({ store: window.sessionStorage }),
       onSigninCallback: (user) => {
         if (!user) return
+        if (user.profile?.sub) takeSignupSource(user.profile.sub, undefined)
         const state = user.state as { returnTo?: string } | undefined
         const targetUrl = safeReturnTo(state?.returnTo)
         completeSignIn()

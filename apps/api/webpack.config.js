@@ -35,7 +35,7 @@ module.exports = composePlugins(
     for (const key in migrationEntries) {
       config.entry[`migrations/${key}`] = migrationEntries[key]
     }
-    config.mode = process.env.NODE_ENV
+    config.entry['bootstrap-check'] = path.join(__dirname, 'src/bootstrap-check.ts')
 
     config.watchOptions = {
       ignored: /node_modules/,

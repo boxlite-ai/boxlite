@@ -67,14 +67,15 @@ The migration backfills existing rows with `mem * 1024`; readers use that fallba
 for null rows and checkpoints written by previous versions.
 Memory range filters, quotas, admin byte counts, and usage periods use the exact allocation.
 
-Billing event and open-allocation responses round memory GiB half-up to two decimal places:
+Billing event and open-allocation responses round memory GiB half-up to six decimal places,
+the precision Commerce stores. Allocations in 0.125 GiB steps are sent unchanged:
 
 | Requested memory | Exact GiB in the ledger | Billing `mem` string |
 | --- | --- | --- |
-| 300 MiB | 0.29296875 | `"0.29"` |
-| 512 MiB | 0.5 | `"0.5"` |
-| 640 MiB | 0.625 | `"0.63"` |
+| 128 MiB | 0.125 | `"0.125"` |
+| 640 MiB | 0.625 | `"0.625"` |
 | 1536 MiB | 1.5 | `"1.5"` |
+| 300 MiB | 0.29296875 | `"0.292969"` |
 
 Trailing zeros are omitted. Event identity uses the exact source quantity, so
 allocations that round to the same billing value retain distinct event keys.
@@ -250,6 +251,15 @@ boxlite.BoxOptions(
 
 The disk lives as long as the box. By default the box is removed when it stops; set
 `auto_delete=0` to keep the box, and its disk, after stop.
+
+The Rust API can [grow a running native Linux box's root disk](../reference/rust/README.md#online-disk-growth) to at most 1024 GiB.
+The shim's configured or inherited `RLIMIT_FSIZE` soft limit can restrict growth.
+
+Restarts reuse the existing QCOW2 image, and clones and exports preserve its virtual capacity in their copies.
+Clone options and export manifests carry the last saved resize target, falling back to the creation option if none was saved.
+
+If ext4 growth fails after the disk grows, retry the same target with `resize` once the box is running, including after a restart.
+The retry saves the target after filesystem growth succeeds.
 
 **I/O Monitoring:**
 - Currently not exposed in metrics

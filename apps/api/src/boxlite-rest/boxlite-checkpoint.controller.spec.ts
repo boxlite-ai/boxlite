@@ -3,6 +3,7 @@
 
 import {
   BadRequestException,
+  ConflictException,
   RequestTimeoutException,
   ServiceUnavailableException,
   UnauthorizedException,
@@ -25,15 +26,20 @@ import { OrganizationService } from '../organization/services/organization.servi
 import { OrganizationUserService } from '../organization/services/organization-user.service'
 import { SystemRole } from '../user/enums/system-role.enum'
 import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
+import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
+import { BoxUsageService } from '../usage/services/box-usage.service'
 import { CommerceBoxLimitService } from './commerce-box-limit.service'
 import { BoxliteBoxController } from './boxlite-box.controller'
 import { BoxService } from '../box/services/box.service'
+import { MetricsInterceptor } from '../interceptors/metrics.interceptor'
+import { McpDelegation, MCP_DELEGATION_HEADER } from '../auth/mcp-delegation'
 
 // Real HTTP, Passport API-key validation and organization permission guards;
 // credential storage, membership, Redis and checkpoint persistence are fixtures.
 describe('Checkpoint REST authentication and request admission', () => {
   let app: INestApplication
   const organizationId = 'checkpoint-org'
+  const capture = jest.fn()
   const checkpoints = { create: jest.fn(), list: jest.fn(), get: jest.fn(), remove: jest.fn() }
   const recovery = { createBox: jest.fn() }
   const boxes = { create: jest.fn() }
@@ -114,12 +120,13 @@ describe('Checkpoint REST authentication and request admission', () => {
         { provide: BoxService, useValue: boxes },
         { provide: BoxStateWaiterService, useValue: waiter },
         { provide: CommerceBoxLimitService, useValue: limits },
+        { provide: BoxUsageService, useValue: {} },
         { provide: getRedisConnectionToken(), useValue: redis },
         { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
         {
           provide: OrganizationUserService,
           useValue: {
-            findOne: async (org: string, userId: string) =>
+            findOneCached: async (org: string, userId: string) =>
               org === organizationId ? { organizationId: org, userId, role: OrganizationMemberRole.OWNER } : null,
           },
         },
@@ -146,9 +153,18 @@ describe('Checkpoint REST authentication and request admission', () => {
             ),
         },
       ],
-    }).compile()
+    })
+      .overrideGuard(AuthenticatedRateLimitGuard)
+      .useValue({ canActivate: () => true })
+      .compile()
     app = module.createNestApplication()
     app.setGlobalPrefix('api')
+    app.useGlobalInterceptors(
+      new MetricsInterceptor(
+        { getOrThrow: () => 'test', get: () => undefined } as never,
+        { enabled: true, capture } as never,
+      ),
+    )
     app.useGlobalFilters(new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never))
     await app.listen(0, '127.0.0.1')
   })
@@ -166,13 +182,70 @@ describe('Checkpoint REST authentication and request admission', () => {
     limits.resolveMaxCreatedBoxes.mockReset().mockResolvedValue(2)
   })
 
-  function request(path: string, token?: string, body?: unknown, method?: string) {
+  function request(path: string, token?: string, body?: unknown, method?: string, headers?: Record<string, string>) {
     return fetch(`http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/api${path}`, {
       method: method ?? (body === undefined ? 'GET' : 'POST'),
-      headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      headers: {
+        'content-type': 'application/json',
+        ...headers,
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
       body: body === undefined ? undefined : JSON.stringify(body),
     })
   }
+
+  it.each([
+    ['/v1/checkpoints', 'sdk', 'sdk'],
+    ['/v1/default/checkpoints', 'dashboard', 'dashboard'],
+    ['/v1/checkpoint-org/checkpoints', 'mcp', 'unattributed'],
+    ['/v1/checkpoints', undefined, 'unattributed'],
+  ])('records a finished checkpoint request at %s from %s', async (path, label, source) => {
+    const headers = label ? { 'X-BoxLite-Source': label } : {}
+    capture.mockImplementationOnce(() => new Promise(() => {}))
+    const response = await request(path, 'checkpoint-write-key', { source_box_id: 'private-box' }, 'POST', headers)
+    expect(response.status).toBe(201)
+    expect(capture.mock.calls).toEqual([
+      [
+        {
+          event: 'cloud.api.operation',
+          distinctId: 'owner',
+          timestamp: expect.any(Date),
+          groups: { organization: organizationId },
+          properties: { 'api.operation': 'checkpoint.create', 'client.source': source, 'http.status_class': '2xx' },
+        },
+        { users: ['owner'], organizations: [organizationId] },
+      ],
+    ])
+  })
+
+  it('attributes a consumed MCP delegation and drops denied or polling requests', async () => {
+    const nonce = new McpDelegation().issue({
+      role: SystemRole.USER,
+      userId: 'owner',
+      email: 'fixture@example.test',
+      organizationId,
+    })
+    const response = await request('/v1/checkpoints', undefined, { source_box_id: 'private-box' }, 'POST', {
+      [MCP_DELEGATION_HEADER]: nonce,
+    })
+    expect(response.status).toBe(201)
+    expect(capture.mock.calls[0][0].properties['client.source']).toBe('mcp')
+    capture.mockClear()
+    expect((await request('/v1/checkpoints', 'checkpoint-read-key', { source_box_id: 'private-box' })).status).toBe(403)
+    expect((await request('/v1/checkpoints', 'checkpoint-read-key')).status).toBe(200)
+    expect(capture).not.toHaveBeenCalled()
+  })
+
+  it('records a rejected restore intent without exporting its selector or validation error', async () => {
+    await request('/v1/boxes', 'checkpoint-write-key', { checkpoint_id: 'private', image: 'private-image' })
+    const events = capture.mock.calls.filter(([row]) => row.event === 'cloud.api.operation')
+    expect(events).toHaveLength(1)
+    expect(events[0][0].properties).toEqual({
+      'api.operation': 'checkpoint.restore',
+      'client.source': 'unattributed',
+      'http.status_class': '4xx',
+    })
+  })
 
   it.each(['pageToken', 'page_token'])('passes the %s pagination cursor to checkpoint storage', async (parameter) => {
     const response = await request(`/v1/checkpoints?${parameter}=next-page`, 'checkpoint-write-key')
@@ -192,13 +265,109 @@ describe('Checkpoint REST authentication and request admission', () => {
         name: 'base',
         source_box_id: 'source-id',
         state: 'creating',
+        kind: 'disk',
         created_at: record.createdAt.toISOString(),
         size_bytes: 0,
       })
     }
     expect(checkpoints.create.mock.calls).toEqual(
-      Array.from({ length: 3 }, () => [organizationId, 'source-id', 'base']),
+      Array.from({ length: 3 }, () => [organizationId, 'source-id', 'base', 'disk']),
     )
+  })
+
+  it('admits explicit disk capture', async () => {
+    const result = await request('/v1/checkpoints', 'checkpoint-write-key', {
+      source_box_id: 'source-id',
+      kind: 'disk',
+    })
+    expect(result.status).toBe(201)
+    expect(await result.json()).toMatchObject({ id: record.id, kind: 'disk' })
+    expect(checkpoints.create).toHaveBeenCalledWith(organizationId, 'source-id', undefined, 'disk')
+  })
+
+  it('preserves the invalid_state code from a checkpoint source state conflict', async () => {
+    const message = 'Checkpoint source must be idle and stopped; stop the Box before creating a checkpoint'
+    checkpoints.create.mockRejectedValueOnce(new ConflictException({ message, code: 'invalid_state' }))
+    const result = await request('/v1/checkpoints', 'checkpoint-write-key', {
+      source_box_id: 'source-id',
+      kind: 'disk',
+    })
+    expect(result.status).toBe(409)
+    expect(await result.json()).toMatchObject({ code: 'invalid_state', message })
+  })
+
+  it('preserves a duplicate checkpoint name conflict without adding a code', async () => {
+    const message = 'Checkpoint name already exists'
+    checkpoints.create.mockRejectedValueOnce(new ConflictException(message))
+    const result = await request('/v1/checkpoints', 'checkpoint-write-key', {
+      source_box_id: 'source-id',
+      name: 'base',
+    })
+    expect(result.status).toBe(409)
+    const body = await result.json()
+    expect(body).toMatchObject({ message })
+    expect(body).not.toHaveProperty('code')
+  })
+
+  it('passes full capture to the service and preserves its unsupported error', async () => {
+    checkpoints.create.mockRejectedValueOnce(
+      new BadRequestException({ message: 'Full checkpoints are not supported', code: 'unsupported' }),
+    )
+    const result = await request('/v1/checkpoints', 'checkpoint-write-key', {
+      source_box_id: 'source-id',
+      kind: 'full',
+    })
+    expect(result.status).toBe(400)
+    expect(await result.json()).toMatchObject({ code: 'unsupported' })
+    expect(checkpoints.create).toHaveBeenCalledWith(organizationId, 'source-id', undefined, 'full')
+  })
+
+  it.each([0, 42])(
+    'omits a known memory size of %i bytes while creating a full checkpoint',
+    async (memorySizeBytes) => {
+      checkpoints.create.mockResolvedValueOnce({ ...record, kind: 'full', memorySizeBytes })
+      const result = await request('/v1/checkpoints', 'checkpoint-write-key', {
+        source_box_id: 'source-id',
+        kind: 'full',
+      })
+      expect(result.status).toBe(201)
+      const body = await result.json()
+      expect(body).toMatchObject({ kind: 'full', state: 'creating' })
+      expect(body).not.toHaveProperty('memory_size_bytes')
+    },
+  )
+
+  it.each([0, 42])('returns a known memory size of %i bytes for a ready full checkpoint', async (memorySizeBytes) => {
+    checkpoints.get.mockResolvedValueOnce({ ...record, kind: 'full', state: 'ready', memorySizeBytes })
+    const result = await request('/v1/checkpoints/base', 'checkpoint-read-key')
+    expect(result.status).toBe(200)
+    expect(await result.json()).toMatchObject({ kind: 'full', state: 'ready', memory_size_bytes: memorySizeBytes })
+  })
+
+  it.each([
+    ['disk', 42],
+    ['full', null],
+    ['full', undefined],
+  ])('omits memory_size_bytes for a ready %s checkpoint with memorySizeBytes=%p', async (kind, memorySizeBytes) => {
+    checkpoints.get.mockResolvedValueOnce({
+      ...record,
+      kind,
+      state: 'ready',
+      memorySizeBytes,
+      archive: { sizeBytes: 100, memorySizeBytes: 42 },
+    })
+    const result = await request('/v1/checkpoints/base', 'checkpoint-read-key')
+    expect(result.status).toBe(200)
+    const body = await result.json()
+    expect(body).toMatchObject({ kind, state: 'ready', size_bytes: 100 })
+    expect(body).not.toHaveProperty('memory_size_bytes')
+  })
+
+  it.each([null, 'bogus', 123])('rejects invalid checkpoint kind %j before calling the service', async (kind) => {
+    const result = await request('/v1/checkpoints', 'checkpoint-write-key', { source_box_id: 'source-id', kind })
+    expect(result.status).toBe(400)
+    expect(await result.json()).not.toHaveProperty('code', 'unsupported')
+    expect(checkpoints.create).not.toHaveBeenCalled()
   })
 
   it('allows reads without exposing the stored environment or object URI', async () => {
@@ -265,7 +434,7 @@ describe('Checkpoint REST authentication and request admission', () => {
     expect(recovery.createBox.mock.calls).toEqual(
       Array.from({ length: 3 }, () => [{ id: organizationId }, 'base', 'new-target', 2]),
     )
-    expect(waiter.waitForStarted).toHaveBeenCalledWith('target-id', organizationId, 30)
+    expect(waiter.waitForStarted).toHaveBeenCalledWith('target-id', organizationId, 30, expect.any(Function))
     expect(boxes.create).not.toHaveBeenCalled()
   })
 

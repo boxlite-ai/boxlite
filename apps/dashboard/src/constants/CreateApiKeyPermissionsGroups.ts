@@ -16,6 +16,14 @@ export const CREATE_API_KEY_PERMISSIONS_GROUPS: { name: string; permissions: Cre
     permissions: [CreateApiKeyPermissionsEnum.WRITE_BOXES, CreateApiKeyPermissionsEnum.DELETE_BOXES],
   },
   {
+    name: 'Apps',
+    permissions: [
+      CreateApiKeyPermissionsEnum.READ_APPS,
+      CreateApiKeyPermissionsEnum.WRITE_APPS,
+      CreateApiKeyPermissionsEnum.DELETE_APPS,
+    ],
+  },
+  {
     // Write creates and deletes catalog aliases without silent replacement.
     // Using an image records it without any of these.
     name: 'Images',
@@ -42,5 +50,26 @@ export const CREATE_API_KEY_PERMISSIONS_GROUPS: { name: string; permissions: Cre
       CreateApiKeyPermissionsEnum.WRITE_VOLUMES,
       CreateApiKeyPermissionsEnum.DELETE_VOLUMES,
     ],
+  },
+  {
+    // The API still stores these permissions for the retired template subsystem.
+    name: 'Templates (legacy)',
+    permissions: [CreateApiKeyPermissionsEnum.WRITE_TEMPLATES, CreateApiKeyPermissionsEnum.DELETE_TEMPLATES],
+  },
+  {
+    name: 'Regions',
+    permissions: [CreateApiKeyPermissionsEnum.WRITE_REGIONS, CreateApiKeyPermissionsEnum.DELETE_REGIONS],
+  },
+  {
+    name: 'Runners',
+    permissions: [
+      CreateApiKeyPermissionsEnum.READ_RUNNERS,
+      CreateApiKeyPermissionsEnum.WRITE_RUNNERS,
+      CreateApiKeyPermissionsEnum.DELETE_RUNNERS,
+    ],
+  },
+  {
+    name: 'Audit logs',
+    permissions: [CreateApiKeyPermissionsEnum.READ_AUDIT_LOGS],
   },
 ]

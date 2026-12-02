@@ -12,7 +12,6 @@ import { SystemRole } from '../../user/enums/system-role.enum'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
 import { Organization } from '../entities/organization.entity'
-import { OrganizationUser } from '../entities/organization-user.entity'
 
 @Injectable()
 export class OrganizationAccessGuard implements CanActivate {
@@ -24,7 +23,7 @@ export class OrganizationAccessGuard implements CanActivate {
     private readonly organizationUserService: OrganizationUserService,
   ) {}
 
-  async canActivate(context: ExecutionContext): Promise<boolean> {
+  async canActivate(context: ExecutionContext, currentPermissions = false): Promise<boolean> {
     const request = context.switchToHttp().getRequest()
     // TODO: initialize authContext safely
     const authContext: AuthContext = request.user
@@ -55,7 +54,7 @@ export class OrganizationAccessGuard implements CanActivate {
       organizationIdParam &&
       authContext.apiKey &&
       authContext.apiKey.organizationId !== organizationIdParam &&
-      authContext.role !== SystemRole.ADMIN
+      (authContext.role !== SystemRole.ADMIN || currentPermissions)
     ) {
       this.logger.warn(
         `Organization ID mismatch in the request context. Expected: ${organizationIdParam}, Actual: ${authContext.apiKey.organizationId}`,
@@ -69,7 +68,9 @@ export class OrganizationAccessGuard implements CanActivate {
       return false
     }
 
-    const organization = await this.getCachedOrganization(organizationId)
+    const organization = currentPermissions
+      ? await this.organizationService.findOne(organizationId)
+      : await this.getCachedOrganization(organizationId)
 
     if (!organization) {
       this.logger.warn(`Organization not found. Organization ID: ${organizationId}`)
@@ -83,7 +84,7 @@ export class OrganizationAccessGuard implements CanActivate {
     }
     request.user = organizationAuthContext
 
-    if (authContext.role === SystemRole.ADMIN) {
+    if (authContext.role === SystemRole.ADMIN && !(currentPermissions && authContext.apiKey)) {
       return true
     }
 
@@ -95,7 +96,7 @@ export class OrganizationAccessGuard implements CanActivate {
       return false
     }
 
-    const organizationUser = await this.getCachedOrganizationUser(organizationId, authContext.userId)
+    const organizationUser = await this.organizationUserService.findOneCached(organizationId, authContext.userId)
 
     if (!organizationUser) {
       this.logger.warn(
@@ -139,25 +140,6 @@ export class OrganizationAccessGuard implements CanActivate {
       return null
     } catch (error) {
       this.logger.error('Error getting cached organization:', error)
-      return null
-    }
-  }
-
-  private async getCachedOrganizationUser(organizationId: string, userId: string): Promise<OrganizationUser | null> {
-    const cacheKey = OrganizationUserService.membershipCacheKey(organizationId, userId)
-    try {
-      const cachedOrganizationUser = await this.redis.get(cacheKey)
-      if (cachedOrganizationUser) {
-        return JSON.parse(cachedOrganizationUser)
-      }
-      const organizationUser = await this.organizationUserService.findOne(organizationId, userId)
-      if (organizationUser) {
-        await this.redis.set(cacheKey, JSON.stringify(organizationUser), 'EX', 10)
-        return organizationUser
-      }
-      return null
-    } catch (ex) {
-      this.logger.error('Error getting cached organization user:', ex)
       return null
     }
   }

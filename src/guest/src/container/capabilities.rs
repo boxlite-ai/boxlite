@@ -159,6 +159,7 @@ impl CapabilitySet {
     }
 
     /// Canonical names accepted by libcontainer's tenant builder.
+    #[cfg(test)]
     pub(crate) fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .0
@@ -174,7 +175,6 @@ impl CapabilitySet {
         self.0.len()
     }
 
-    #[cfg(test)]
     pub(crate) fn contains(&self, capability: &Capability) -> bool {
         self.0.contains(capability)
     }

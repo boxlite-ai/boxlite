@@ -1,0 +1,143 @@
+/* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  Param,
+  HttpCode,
+  ParseUUIDPipe,
+  Post,
+  Put,
+  UseGuards,
+} from '@nestjs/common'
+import { ApiExcludeController } from '@nestjs/swagger'
+import { AuthGuard } from '@nestjs/passport'
+import { IsBoolean, IsIn, IsISO8601, IsOptional, IsString, Matches, MaxLength } from 'class-validator'
+import {
+  analyticsNoticeVersion,
+  billingTabs,
+  consoleActions,
+  consoleControls,
+  consolePages,
+} from '../../../shared/console-analytics'
+import { v5 } from 'uuid'
+import {
+  campaignLabel,
+  signupSourceLifetimeMs,
+  validSource,
+  type SignupSource,
+} from '../../../shared/signup-attribution'
+import { RoutePath } from '../../../shared/console-routes'
+import { AuthContext } from '../common/decorators/auth-context.decorator'
+import type { AuthContext as Principal } from '../common/interfaces/auth-context.interface'
+import { AnalyticsService } from './services/analytics.service'
+import { AnalyticsConsentService } from './services/analytics-consent.service'
+
+class ConsentChoice {
+  @IsBoolean() allowed: boolean
+  @IsIn([analyticsNoticeVersion]) version: number
+}
+
+class SignupSourceInput implements SignupSource {
+  @IsString() @MaxLength(253) source: string
+  @IsIn(['utm', 'ref', 'referrer']) kind: SignupSource['kind']
+  @IsISO8601({ strict: true }) enteredAt: string
+  @IsOptional() @Matches(campaignLabel) medium?: string
+  @IsOptional() @Matches(campaignLabel) campaign?: string
+  @IsOptional() @Matches(campaignLabel) content?: string
+}
+
+class ConsoleEvent {
+  @IsIn(['$pageview', 'console_control_click']) event: '$pageview' | 'console_control_click'
+  @IsIn(consolePages) page: RoutePath
+  @IsISO8601({ strict: true }) occurredAt: string
+  @IsOptional() @IsIn(consoleControls) control?: string
+  @IsOptional() @IsIn(consolePages) destination?: RoutePath
+  @IsOptional() @IsIn(consoleActions) action?: string
+  @IsOptional() @IsIn(billingTabs) billingTab?: string
+}
+
+@ApiExcludeController()
+@UseGuards(AuthGuard('jwt'))
+@Controller('analytics')
+export class ConsoleAnalyticsController {
+  constructor(
+    private readonly consent: AnalyticsConsentService,
+    private readonly analytics: AnalyticsService,
+  ) {}
+
+  @Get('consent')
+  preference(@AuthContext() actor: Principal) {
+    return this.consent.preference(actor.userId)
+  }
+
+  @Get('organizations/:organizationId/consent')
+  async consolePreference(
+    @AuthContext() actor: Principal,
+    @Param('organizationId', ParseUUIDPipe) organizationId: string,
+  ) {
+    return this.consent.consolePreference(actor.userId, organizationId)
+  }
+
+  @Put('consent')
+  decide(@AuthContext() actor: Principal, @Body() choice: ConsentChoice) {
+    return this.consent.decide(actor.userId, choice.allowed)
+  }
+
+  @Post('signup-source')
+  @HttpCode(204)
+  async attributeSignup(@AuthContext() actor: Principal, @Body() input: SignupSourceInput) {
+    if (!validSource(input.source, input.kind)) throw new BadRequestException('Invalid signup source')
+    const enteredAt = new Date(input.enteredAt)
+    const age = Date.now() - enteredAt.getTime()
+    if (!Number.isFinite(age) || age < 0 || age >= signupSourceLifetimeMs || !this.analytics.enabled) return
+    const organizationId = await this.consent.claimSignupOrganization(actor.userId, enteredAt)
+    if (!organizationId) return
+    this.analytics.capture(
+      {
+        event: 'signup_attributed',
+        distinctId: actor.userId,
+        uuid: v5('boxlite:signup-attributed:' + actor.userId, v5.URL),
+        groups: { organization: organizationId },
+        properties: {
+          'signup.source': input.source.toLowerCase(),
+          'signup.source_type': input.kind,
+          ...(input.medium && { 'signup.medium': input.medium }),
+          ...(input.campaign && { 'signup.campaign': input.campaign }),
+          ...(input.content && { 'signup.content': input.content }),
+        },
+      },
+      { users: [actor.userId], organizations: [organizationId] },
+    )
+  }
+
+  @Post('organizations/:organizationId/console-events')
+  @HttpCode(204)
+  async record(
+    @AuthContext() actor: Principal,
+    @Param('organizationId', ParseUUIDPipe) organizationId: string,
+    @Body() input: ConsoleEvent,
+  ) {
+    await this.consent.requireMember(actor.userId, organizationId)
+    if (input.event === 'console_control_click' && !input.control) throw new BadRequestException('Missing control')
+    this.analytics.capture(
+      {
+        event: input.event,
+        distinctId: actor.userId,
+        groups: { organization: organizationId },
+        timestamp: new Date(input.occurredAt),
+        properties: {
+          $pathname: input.page,
+          ...(input.page === RoutePath.BILLING && input.billingTab && { billing_tab: input.billingTab }),
+          ...(input.event === 'console_control_click' && {
+            control: input.control,
+            action: input.action,
+            destination: input.destination,
+          }),
+        },
+      },
+      { users: [actor.userId], organizations: [organizationId] },
+    )
+  }
+}

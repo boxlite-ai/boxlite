@@ -27,7 +27,9 @@ use tokio::sync::RwLock;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 
-use boxlite::runtime::options::{InboundNetworkConfig, NetworkMode, OutboundNetworkConfig};
+use boxlite::runtime::options::{
+    InboundNetworkConfig, MountSpec, NetworkMode, OutboundNetworkConfig, VolumeSpec,
+};
 use boxlite::{
     BoxCommand, BoxInfo, BoxOptions, BoxStatus, BoxliteRuntime, ExecStdin, Execution, LiteBox,
     NetworkSpec, RootfsSpec,
@@ -97,7 +99,7 @@ struct AppState {
     /// Optional expected API key (`--api-key` / `$BOXLITE_SERVE_API_KEY`).
     /// `None` ⇒ permissive (no auth enforced).
     api_key: Option<String>,
-    /// Lifecycle deadlines per box, in seconds.
+    /// Lifecycle deadlines (in seconds) and synchronous execution activity per box.
     ///
     /// Held here rather than in `BoxOptions` because the engine accepts neither
     /// on a local runtime, which is what `serve` drives:
@@ -114,7 +116,7 @@ struct AppState {
     ///
     /// In memory only: a restart forgets every deadline, and a box created
     /// before it is never swept.
-    lifecycle: RwLock<HashMap<String, LifecyclePolicy>>,
+    lifecycle: RwLock<HashMap<String, BoxLifecycle>>,
     /// Last observed user activity per box, for AutoStop.
     ///
     /// `serve` holds the `$BOXLITE_HOME` lock for its whole life, so nothing
@@ -159,7 +161,49 @@ impl LifecyclePolicy {
     }
 }
 
+#[derive(Default)]
+struct BoxLifecycle {
+    policy: LifecyclePolicy,
+    sync_exec: Arc<std::sync::Mutex<SyncExecActivity>>,
+}
+
+#[derive(Default)]
+struct SyncExecActivity {
+    in_flight: usize,
+    last_activity: Option<Instant>,
+}
+
+impl SyncExecActivity {
+    /// Fold completion into the idle clock, or exempt the box while busy.
+    fn idle_time(&self, idle: std::time::Duration, now: Instant) -> Option<std::time::Duration> {
+        if self.in_flight != 0 {
+            return None;
+        }
+        Some(match self.last_activity {
+            Some(last) => idle.min(now.saturating_duration_since(last)),
+            None => idle,
+        })
+    }
+}
+
+struct SyncExecGuard(Arc<std::sync::Mutex<SyncExecActivity>>);
+
+impl Drop for SyncExecGuard {
+    fn drop(&mut self) {
+        let mut activity = self.0.lock().unwrap();
+        activity.in_flight -= 1;
+        activity.last_activity = Some(Instant::now());
+    }
+}
+
 impl AppState {
+    async fn track_sync_exec(&self, box_id: &str) -> SyncExecGuard {
+        let mut lifecycle = self.lifecycle.write().await;
+        let activity = &lifecycle.entry(box_id.to_owned()).or_default().sync_exec;
+        activity.lock().unwrap().in_flight += 1;
+        SyncExecGuard(Arc::clone(activity))
+    }
+
     /// Start one wait observer without claiming an output reader.
     pub(in crate::commands::serve) async fn watch_recovered(
         &self,
@@ -219,7 +263,7 @@ impl AppState {
             .retain(|_, active| active.box_id() != box_id);
     }
 
-    /// Remember a box's deadlines. A policy with neither set is not stored.
+    /// Remember a box's deadlines without disturbing its in-flight executions.
     pub(in crate::commands::serve) async fn set_lifecycle(
         &self,
         box_id: &str,
@@ -231,7 +275,9 @@ impl AppState {
         self.lifecycle
             .write()
             .await
-            .insert(box_id.to_string(), policy);
+            .entry(box_id.to_owned())
+            .or_default()
+            .policy = policy;
     }
 
     /// The box's deadlines, or an all-zero policy when it has none.
@@ -240,7 +286,7 @@ impl AppState {
             .read()
             .await
             .get(box_id)
-            .copied()
+            .map(|entry| entry.policy)
             .unwrap_or_default()
     }
 
@@ -264,8 +310,8 @@ impl AppState {
 
     /// Mark a box as used right now, resetting its AutoStop window.
     ///
-    /// The single write site for the idle clock, so the request middleware and
-    /// the sweep agree on what "used" means.
+    /// Synchronous execution completion also updates the canonical clock in
+    /// `SyncExecActivity`, so cancellation can refresh it without awaiting.
     pub(in crate::commands::serve) async fn record_box_activity(&self, box_id: &str) {
         self.last_activity
             .write()
@@ -293,7 +339,7 @@ impl AppState {
     ///
     /// Only `last_activity` is pruned. It is the map unauthenticated input can
     /// grow, and re-seeding a live box costs nothing but a fresh window. The
-    /// `lifecycle` map is written only by `create_box`, always with a canonical
+    /// `lifecycle` map is written only with a resolved, canonical
     /// id, so pruning it would buy nothing and would race: a box created after
     /// the caller's `list_info` snapshot would have its deadline dropped and
     /// never re-added.
@@ -972,7 +1018,13 @@ async fn run_lifecycle_once(state: &AppState, now: Instant) {
         let box_id = info.id.to_string();
         // The policy lives here, not on `BoxInfo`: neither deadline is handed
         // to the runtime, so neither comes back from it.
-        let policy = state.lifecycle_of(&box_id).await;
+        let (policy, sync_exec) = {
+            let lifecycle = state.lifecycle.read().await;
+            let Some(entry) = lifecycle.get(&box_id) else {
+                continue;
+            };
+            (entry.policy, Arc::clone(&entry.sync_exec))
+        };
         if policy.is_empty() {
             continue;
         }
@@ -984,6 +1036,9 @@ async fn run_lifecycle_once(state: &AppState, now: Instant) {
         }
 
         let idle = idle_or_seed(&state.last_activity, &box_id, &live, now).await;
+        let Some(idle) = sync_exec.lock().unwrap().idle_time(idle, now) else {
+            continue;
+        };
         // The delete deadline uses `last_updated`: for a box at rest that
         // transition *is* the stop, which is the anchor AutoDelete wants.
         let since_stop = (now_utc - info.last_updated)
@@ -999,14 +1054,25 @@ async fn run_lifecycle_once(state: &AppState, now: Instant) {
         ) {
             LifecycleAction::Leave => {}
             LifecycleAction::Stop => {
-                tracing::info!(
-                    box_id = %box_id,
-                    idle_secs = idle.as_secs(),
-                    auto_stop = policy.auto_stop,
-                    "AutoStop deadline reached, stopping box"
-                );
                 match tokio::time::timeout(LIFECYCLE_OP_TIMEOUT, state.runtime.get(&box_id)).await {
                     Ok(Ok(Some(bx))) => {
+                        // The lookup awaited I/O; an exec may have started or
+                        // finished since the first idle check.
+                        let deadline = std::time::Duration::from_secs(u64::from(policy.auto_stop));
+                        if sync_exec
+                            .lock()
+                            .unwrap()
+                            .idle_time(idle, now)
+                            .is_none_or(|idle| idle < deadline)
+                        {
+                            continue;
+                        }
+                        tracing::info!(
+                            box_id = %box_id,
+                            idle_secs = idle.as_secs(),
+                            auto_stop = policy.auto_stop,
+                            "AutoStop deadline reached, stopping box"
+                        );
                         match tokio::time::timeout(LIFECYCLE_OP_TIMEOUT, bx.stop()).await {
                             Ok(Ok(())) => {}
                             Ok(Err(error)) => {
@@ -1220,15 +1286,95 @@ fn box_info_to_response(info: &BoxInfo) -> BoxResponse {
 }
 
 fn volume_info_to_response(info: &boxlite::runtime::types::VolumeInfo) -> types::VolumeResponse {
+    let created_at = info
+        .created_at
+        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
     types::VolumeResponse {
         id: info.id.clone(),
         name: info.name.clone(),
-        created_at: info.created_at.to_rfc3339(),
+        state: "ready".to_string(),
+        created_at: created_at.clone(),
+        updated_at: created_at,
         size_bytes: info.size_bytes,
     }
 }
 
+fn mount_requests_to_options(
+    legacy: Option<&[types::VolumeSpecRequest]>,
+    typed: Option<&[types::MountSpecRequest]>,
+) -> Result<(Vec<VolumeSpec>, Vec<MountSpec>), boxlite::BoxliteError> {
+    use boxlite::BoxliteError;
+
+    let legacy = legacy.unwrap_or_default();
+    let typed = typed.unwrap_or_default();
+    if !legacy.is_empty() && !typed.is_empty() {
+        return Err(BoxliteError::InvalidArgument(
+            "volumes and mounts must not both be non-empty; use typed mounts for new requests"
+                .to_string(),
+        ));
+    }
+
+    let mut volumes = Vec::with_capacity(legacy.len());
+    for volume in legacy {
+        match (&volume.managed_volume, &volume.host_path) {
+            (Some(managed_volume), None) => {
+                volumes.push(VolumeSpec::managed_volume(
+                    managed_volume,
+                    &volume.guest_path,
+                ));
+                volumes.last_mut().expect("just pushed").read_only = volume.read_only;
+            }
+            (None, Some(_)) => {
+                return Err(BoxliteError::Unsupported(
+                    "host bind mounts are unsupported at the REST boundary; create a volume \
+                     and mount it by id or name instead"
+                        .to_string(),
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(BoxliteError::InvalidArgument(format!(
+                    "volume mount {:?} sets both managed_volume and host_path; use exactly one",
+                    volume.guest_path
+                )));
+            }
+            (None, None) => {
+                return Err(BoxliteError::InvalidArgument(format!(
+                    "volume mount {:?} needs managed_volume or host_path",
+                    volume.guest_path
+                )));
+            }
+        }
+    }
+
+    let mut mounts = Vec::with_capacity(typed.len());
+    for mount in typed {
+        let mount = MountSpec {
+            mount_type: match mount.mount_type {
+                types::MountTypeRequest::Bind => boxlite::runtime::options::MountType::Bind,
+                types::MountTypeRequest::Volume => boxlite::runtime::options::MountType::Volume,
+            },
+            source: Some(mount.source.clone()),
+            target: mount.target.clone(),
+            read_only: mount.read_only,
+            sub_path: mount.sub_path.clone(),
+        };
+        mount.validate()?;
+        if mount.mount_type == boxlite::runtime::options::MountType::Bind {
+            return Err(BoxliteError::Unsupported(
+                "host bind mounts are unsupported at the REST boundary; create a volume \
+                 and mount it by id or name instead"
+                    .to_string(),
+            ));
+        }
+        mounts.push(mount);
+    }
+
+    Ok((volumes, mounts))
+}
+
 fn build_box_options(req: &CreateBoxRequest) -> Result<BoxOptions, boxlite::BoxliteError> {
+    let (volumes, mounts) =
+        mount_requests_to_options(req.volumes.as_deref(), req.mounts.as_deref())?;
     let rootfs = if let Some(ref path) = req.rootfs_path {
         RootfsSpec::RootfsPath(path.clone())
     } else {
@@ -1292,14 +1438,6 @@ fn build_box_options(req: &CreateBoxRequest) -> Result<BoxOptions, boxlite::Boxl
     // uniformly. Operators who want a different policy run the
     // server with a different default; clients cannot relax it.
 
-    if let Some(volumes) = &req.volumes
-        && !volumes.is_empty()
-    {
-        return Err(boxlite::BoxliteError::InvalidArgument(
-            "managed volumes are not supported by boxlite serve".into(),
-        ));
-    }
-
     // An empty name or value can never substitute anything. Reject at the
     // boundary so this server agrees with the Cloud API's IsNotEmpty and the
     // runner's per-element `dive` required validation on what a secret is.
@@ -1345,6 +1483,8 @@ fn build_box_options(req: &CreateBoxRequest) -> Result<BoxOptions, boxlite::Boxl
         disk_size_gb: req.disk_size_gb,
         working_dir: req.working_dir.clone(),
         env,
+        volumes,
+        mounts,
         secrets,
         network,
         inbound_network,
@@ -2142,6 +2282,7 @@ pub async fn execute(args: ServeArgs, global: &GlobalFlags) -> anyhow::Result<()
 
 #[cfg(test)]
 mod tests {
+    mod agents;
     use super::*;
     use boxlite::runtime::options::NetworkSpec;
     use std::time::Duration;
@@ -2259,6 +2400,8 @@ mod tests {
                 working_dir: None,
                 tty: false,
                 user: None,
+                sync: false,
+                max_output_bytes: None,
             };
 
             let err = build_box_command(&req).expect_err("invalid timeout should fail");
@@ -2281,6 +2424,8 @@ mod tests {
                 working_dir: None,
                 tty: false,
                 user: user.map(str::to_string),
+                sync: false,
+                max_output_bytes: None,
             })
             .expect("valid request")
         };
@@ -2405,17 +2550,245 @@ mod tests {
     }
 
     #[test]
-    fn build_box_options_rejects_nonempty_volumes() {
-        let req: super::types::CreateBoxRequest = serde_json::from_str(
-            r#"{"image":"alpine:latest","volumes":[{"managed_volume":"v1","guest_path":"/data"}]}"#,
-        )
-        .expect("body with volumes must deserialize (accepted, then rejected)");
+    fn build_box_options_carries_typed_volume_mount() {
+        let req: super::types::CreateBoxRequest = serde_json::from_value(serde_json::json!({
+            "image": "alpine:latest",
+            "mounts": [{
+                "type": "volume",
+                "source": "workspace",
+                "target": "/workspace",
+                "read_only": true,
+                "sub_path": "team/backend"
+            }]
+        }))
+        .expect("typed volume mount must deserialize");
 
-        let err = build_box_options(&req).expect_err("non-empty volumes must be rejected");
-        assert!(
-            matches!(err, boxlite::BoxliteError::InvalidArgument(ref msg) if msg.contains("managed volumes")),
-            "unexpected error: {err}"
+        let opts = build_box_options(&req).expect("typed volume mount must build");
+        assert_eq!(opts.mounts.len(), 1);
+        let mount = &opts.mounts[0];
+        assert_eq!(
+            mount.mount_type,
+            boxlite::runtime::options::MountType::Volume
         );
+        assert_eq!(mount.source.as_deref(), Some("workspace"));
+        assert_eq!(mount.target, "/workspace");
+        assert!(mount.read_only);
+        assert_eq!(mount.sub_path.as_deref(), Some("team/backend"));
+    }
+
+    #[test]
+    fn build_box_options_carries_legacy_managed_volume() {
+        for read_only in [false, true] {
+            let req: super::types::CreateBoxRequest = serde_json::from_value(serde_json::json!({
+                "image": "alpine:latest",
+                "volumes": [{
+                    "managed_volume": "workspace",
+                    "guest_path": "/workspace",
+                    "read_only": read_only
+                }]
+            }))
+            .expect("legacy managed volume must deserialize");
+
+            let opts = build_box_options(&req).expect("legacy managed volume must build");
+            assert!(opts.mounts.is_empty());
+            assert_eq!(opts.volumes.len(), 1);
+            assert_eq!(opts.volumes[0].managed_volume.as_deref(), Some("workspace"));
+            assert_eq!(opts.volumes[0].guest_path, "/workspace");
+            assert_eq!(opts.volumes[0].read_only, read_only);
+        }
+    }
+
+    #[test]
+    fn volume_info_to_response_hides_host_metadata() {
+        use chrono::TimeZone;
+
+        let created_at = chrono::Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+        let info = boxlite::runtime::types::VolumeInfo {
+            id: "018f6f36-7d28-7b28-a2fa-4b5c6d7e8f90".into(),
+            name: "workspace".into(),
+            created_at,
+            size_bytes: Some(2048),
+        };
+
+        let response = volume_info_to_response(&info);
+        let json = serde_json::to_value(&response).unwrap();
+        let timestamp = "2026-01-02T03:04:05Z";
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "id": info.id,
+                "name": "workspace",
+                "state": "ready",
+                "created_at": timestamp,
+                "updated_at": timestamp,
+                "size_bytes": 2048,
+            })
+        );
+    }
+
+    #[test]
+    fn local_volume_response_satisfies_openapi_contract() {
+        let info = boxlite::runtime::types::VolumeInfo {
+            id: "018f6f36-7d28-7b28-a2fa-4b5c6d7e8f90".into(),
+            name: "workspace".into(),
+            created_at: chrono::Utc::now(),
+            size_bytes: None,
+        };
+        let response = serde_json::to_value(volume_info_to_response(&info)).unwrap();
+        let spec: serde_yaml::Value = serde_yaml::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../openapi/box.openapi.yaml"
+            ))
+            .expect("read openapi spec"),
+        )
+        .expect("parse openapi spec");
+
+        for schema_name in ["Volume", "VolumeSummary"] {
+            let required = spec["components"]["schemas"][schema_name]["required"]
+                .as_sequence()
+                .unwrap();
+            for field in required {
+                let field = field.as_str().unwrap();
+                assert!(
+                    response.get(field).is_some(),
+                    "{schema_name} requires `{field}`, but the local response is {response}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mount_requests_accept_empty_and_reject_invalid_wire_fields() {
+        for volumes in [None, Some(serde_json::json!([]))] {
+            let body = serde_json::json!({"volumes": volumes});
+            let body = match volumes {
+                None => serde_json::json!({}),
+                _ => body,
+            };
+            let request: CreateBoxRequest = serde_json::from_value(body).unwrap();
+            let (legacy, typed) =
+                mount_requests_to_options(request.volumes.as_deref(), request.mounts.as_deref())
+                    .unwrap();
+            assert!(legacy.is_empty() && typed.is_empty());
+        }
+
+        let cases = [
+            ("unknown field", serde_json::json!({"unknown": true})),
+            (
+                "missing type",
+                serde_json::json!({"source": "data", "target": "/data"}),
+            ),
+            (
+                "missing source",
+                serde_json::json!({"type": "volume", "target": "/data"}),
+            ),
+            (
+                "missing target",
+                serde_json::json!({"type": "volume", "source": "data"}),
+            ),
+            (
+                "bind sub_path",
+                serde_json::json!({"type": "bind", "source": "/tmp", "target": "/data", "sub_path": "project"}),
+            ),
+            (
+                "non-boolean read_only",
+                serde_json::json!({"type": "volume", "source": "data", "target": "/data", "read_only": "true"}),
+            ),
+        ];
+        for (description, raw_mount) in cases {
+            let raw = format!(r#"{{"mounts":[{raw_mount}]}}"#);
+            let request: Result<CreateBoxRequest, _> = serde_json::from_str(&raw);
+            let error = match request {
+                Ok(request) => {
+                    mount_requests_to_options(request.volumes.as_deref(), request.mounts.as_deref())
+                        .expect_err(description)
+                }
+                Err(error) => boxlite::BoxliteError::InvalidArgument(error.to_string()),
+            };
+            assert!(
+                matches!(
+                    error,
+                    boxlite::BoxliteError::InvalidArgument(_)
+                        | boxlite::BoxliteError::Unsupported(_)
+                ),
+                "{description}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_box_options_rejects_serve_host_binds() {
+        let legacy: super::types::CreateBoxRequest = serde_json::from_value(serde_json::json!({
+            "image": "alpine:latest",
+            "volumes": [{"host_path": "/tmp/secrets", "guest_path": "/mnt"}]
+        }))
+        .expect("legacy bind shape must deserialize so the policy can reject it");
+        let typed: super::types::CreateBoxRequest = serde_json::from_value(serde_json::json!({
+            "image": "alpine:latest",
+            "mounts": [{"type": "bind", "source": "/tmp/secrets", "target": "/mnt"}]
+        }))
+        .expect("typed bind must deserialize so the policy can reject it");
+
+        for req in [legacy, typed] {
+            let error = build_box_options(&req)
+                .expect_err("a server-side host path must not be mounted over REST");
+            assert!(
+                matches!(error, boxlite::BoxliteError::Unsupported(ref message)
+                if message.contains("host bind mounts")),
+                "{error:?}"
+            );
+            assert!(
+                !error.to_string().contains("/tmp/secrets"),
+                "a rejected server-side host path must not be echoed: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_box_options_rejects_mixed_mount_lists() {
+        let req: super::types::CreateBoxRequest = serde_json::from_value(serde_json::json!({
+            "image": "alpine:latest",
+            "volumes": [{"managed_volume": "old", "guest_path": "/old"}],
+            "mounts": [{"type": "volume", "source": "new", "target": "/new"}]
+        }))
+        .expect("mixed lists must deserialize so their combination can be rejected");
+
+        let error = build_box_options(&req)
+            .expect_err("legacy and typed mount lists are mutually exclusive");
+        assert!(
+            matches!(error, boxlite::BoxliteError::InvalidArgument(ref message)
+            if message.contains("volumes and mounts")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn build_box_options_treats_empty_mount_lists_as_absent() {
+        for volumes in [None, Some(serde_json::json!([]))] {
+            for mounts in [None, Some(serde_json::json!([]))] {
+                let mut body = serde_json::Map::new();
+                if let Some(value) = volumes.as_ref() {
+                    body.insert("volumes".into(), value.clone());
+                }
+                if let Some(value) = mounts.as_ref() {
+                    body.insert("mounts".into(), value.clone());
+                }
+                let request: CreateBoxRequest =
+                    serde_json::from_value(serde_json::Value::Object(body)).unwrap();
+                let options = build_box_options(&request).unwrap();
+                assert!(options.volumes.is_empty() && options.mounts.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn create_volume_request_rejects_unknown_fields() {
+        let error = serde_json::from_str::<super::types::CreateVolumeRequest>(
+            r#"{"name":"workspace","host_path":"/tmp/data"}"#,
+        )
+        .expect_err("volume create has no host_path field");
+        assert!(error.to_string().contains("host_path"), "{error}");
     }
 
     #[test]
@@ -3583,6 +3956,14 @@ mod tests {
     /// about it — one consults it, one consults the held AutoStop deadline —
     /// and that disagreement is what lets a test tell them apart.
     async fn stub_upstream(status: &'static str, auto_resume: bool) -> StubUpstream {
+        stub_upstream_with_pending_exec(status, auto_resume, None).await
+    }
+
+    async fn stub_upstream_with_pending_exec(
+        status: &'static str,
+        auto_resume: bool,
+        exec_started: Option<Arc<tokio::sync::Notify>>,
+    ) -> StubUpstream {
         fn canned_box(status: &str, auto_resume: bool) -> serde_json::Value {
             serde_json::json!({
                 "box_id": STUB_BOX_ID,
@@ -3610,9 +3991,14 @@ mod tests {
                     let execs = Arc::clone(&execs);
                     move |axum::extract::Path(id): axum::extract::Path<String>| {
                         let execs = Arc::clone(&execs);
+                        let exec_started = exec_started.clone();
                         async move {
                             if id == STUB_BOX_ID || id == STUB_BOX_NAME {
                                 execs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if let Some(started) = exec_started {
+                                    started.notify_one();
+                                    std::future::pending::<()>().await;
+                                }
                             }
                             // The reply shape does not matter: the counter is the
                             // whole point, and every caller here is proving only
@@ -4053,6 +4439,242 @@ mod tests {
         local.shutdown(Some(1)).await.expect("shutdown runtime");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn volume_crud_http_contract_uses_canonical_ids() {
+        let home = tempfile::tempdir().expect("runtime home");
+        let local = BoxliteRuntime::new_for_test(boxlite::BoxliteOptions {
+            home_dir: home.path().join("boxlite"),
+            ..Default::default()
+        })
+        .expect("local runtime");
+        let state = Arc::new(AppState {
+            runtime: local.clone(),
+            boxes: RwLock::new(HashMap::new()),
+            executions: RwLock::new(HashMap::new()),
+            api_key: None,
+            lifecycle: RwLock::new(HashMap::new()),
+            last_activity: RwLock::new(HashMap::new()),
+            recovered_terminals: RwLock::new(HashMap::new()),
+            browser_sessions: Default::default(),
+        });
+        let (base, server) = serve_router(state).await;
+        let client = reqwest::Client::new();
+
+        let created: serde_json::Value = client
+            .post(format!("{base}/v1/volumes"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = created["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["name"].as_str().unwrap(), id);
+        assert_eq!(created["state"].as_str().unwrap(), "ready");
+        assert_eq!(created["size_bytes"], serde_json::Value::Null);
+        assert!(created.get("host_path").is_none());
+
+        let named: serde_json::Value = client
+            .post(format!("{base}/v1/volumes"))
+            .json(&serde_json::json!({"name": "workspace"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let named_id = named["id"].as_str().unwrap().to_owned();
+        assert_eq!(named["name"], "workspace");
+        assert_ne!(named_id, "workspace");
+        assert_eq!(named["updated_at"], named["created_at"]);
+
+        let duplicate = client
+            .post(format!("{base}/v1/volumes"))
+            .json(&serde_json::json!({"name": "workspace"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(duplicate.status(), reqwest::StatusCode::CONFLICT);
+
+        let uuid_name = client
+            .post(format!("{base}/v1/volumes"))
+            .json(&serde_json::json!({"name": id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(uuid_name.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let fetched: serde_json::Value = client
+            .get(format!("{base}/v1/volumes/{named_id}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(fetched["id"], named["id"]);
+        assert_eq!(fetched["name"], "workspace");
+        let by_name = client
+            .get(format!("{base}/v1/volumes/workspace"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(by_name.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let listed: serde_json::Value = client
+            .get(format!("{base}/v1/volumes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let listed_ids = listed["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|volume| volume["id"].as_str().unwrap())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            listed_ids,
+            std::collections::HashSet::from([id.as_str(), named_id.as_str()])
+        );
+
+        for volume_id in [&id, &named_id] {
+            let removed = client
+                .delete(format!("{base}/v1/volumes/{volume_id}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(removed.status(), reqwest::StatusCode::NO_CONTENT);
+        }
+        let missing = client
+            .delete(format!("{base}/v1/volumes/{id}?force=false"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        let missing_forced = client
+            .delete(format!("{base}/v1/volumes/{id}?force=true"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_forced.status(), reqwest::StatusCode::NO_CONTENT);
+
+        server.abort();
+        local.shutdown(Some(1)).await.expect("shutdown runtime");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rest_mounts_reach_local_runtime_and_register_volume_holders() {
+        let home = tempfile::tempdir().expect("runtime home");
+        let local = BoxliteRuntime::new_for_test(boxlite::BoxliteOptions {
+            home_dir: home.path().join("boxlite"),
+            ..Default::default()
+        })
+        .expect("local runtime");
+        let state = Arc::new(AppState {
+            runtime: local.clone(),
+            boxes: RwLock::new(HashMap::new()),
+            executions: RwLock::new(HashMap::new()),
+            api_key: None,
+            lifecycle: RwLock::new(HashMap::new()),
+            last_activity: RwLock::new(HashMap::new()),
+            recovered_terminals: RwLock::new(HashMap::new()),
+            browser_sessions: Default::default(),
+        });
+        let (base, server) = serve_router(state).await;
+        let remote = BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(base.clone()))
+            .expect("rest runtime");
+        let client = reqwest::Client::new();
+        let volumes = remote.volumes().expect("volume handle");
+        let typed_volume = volumes.create(Some("typed")).await.expect("typed volume");
+        let legacy_volume = volumes.create(Some("legacy")).await.expect("legacy volume");
+        std::fs::create_dir_all(
+            home.path()
+                .join("boxlite/volumes")
+                .join(&typed_volume.id)
+                .join("_data/team/backend"),
+        )
+        .expect("typed mount subdirectory");
+
+        let typed = BoxOptions {
+            mounts: vec![MountSpec {
+                read_only: true,
+                sub_path: Some("team/backend".into()),
+                ..MountSpec::volume_mount("typed", "/workspace")
+            }],
+            ..Default::default()
+        };
+        let legacy = BoxOptions {
+            volumes: vec![VolumeSpec {
+                read_only: true,
+                ..VolumeSpec::managed_volume("legacy", "/workspace")
+            }],
+            ..Default::default()
+        };
+        let missing_subdirectory = BoxOptions {
+            mounts: vec![MountSpec {
+                sub_path: Some("missing".into()),
+                ..MountSpec::volume_mount("typed", "/workspace")
+            }],
+            ..Default::default()
+        };
+        let error = remote
+            .create(missing_subdirectory, Some("missing-sub-path".into()))
+            .await
+            .err()
+            .expect("a missing typed-mount subdirectory must cross the REST boundary");
+        assert!(
+            matches!(error, boxlite::BoxliteError::NotFound(_)),
+            "{error:?}"
+        );
+        let not_created = client
+            .get(format!("{base}/v1/boxes/missing-sub-path"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_created.status(), reqwest::StatusCode::NOT_FOUND);
+
+        for (name, volume, options) in [
+            ("typed-box", &typed_volume, typed),
+            ("legacy-box", &legacy_volume, legacy),
+        ] {
+            let litebox = remote
+                .create(options, Some(name.to_string()))
+                .await
+                .expect("REST create must preserve the volume mount");
+            let held = client
+                .delete(format!("{base}/v1/volumes/{}?force=true", volume.id))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(held.status(), reqwest::StatusCode::CONFLICT);
+
+            let removed = client
+                .delete(format!("{base}/v1/boxes/{}", litebox.id()))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(removed.status(), reqwest::StatusCode::NO_CONTENT);
+            let remaining = client
+                .get(format!("{base}/v1/volumes/{}", volume.id))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(remaining.status(), reqwest::StatusCode::OK);
+        }
+
+        server.abort();
+        local.shutdown(Some(1)).await.expect("shutdown runtime");
+    }
+
     /// Reading a box back over HTTP must report the deadlines `serve` holds.
     ///
     /// `box_response` being correct is not enough — the defect this guards is a
@@ -4272,7 +4894,12 @@ mod tests {
         );
         assert_eq!(created["auto_delete"], 604_800);
         assert_eq!(
-            state.lifecycle.read().await.get(STUB_BOX_ID).copied(),
+            state
+                .lifecycle
+                .read()
+                .await
+                .get(STUB_BOX_ID)
+                .map(|entry| entry.policy),
             Some(LifecyclePolicy {
                 auto_stop: 900,
                 auto_delete: 604_800,

@@ -1,0 +1,78 @@
+name: Verified release build cache
+description: Keep verified producer outputs across attempts of the same release run.
+inputs:
+  mode: { description: Restore or save this producer, required: true }
+  plan: { description: Release retry plan, required: true }
+  unit: { description: Producer and platform, required: true }
+  registry-ref: { description: GHCR version tag checked while the caller holds its publication lock, default: '' }
+  dependency: { description: Local input file whose digest must match, default: '' }
+  manifest: { description: Published OCI manifest hex digest, default: '' }
+outputs:
+  key:
+    description: Digest-bound key recorded by the successful build job
+    value: ${{ steps.pack.outputs.key }}
+  hit:
+    description: All files and the optional input digest matched
+    value: ${{ steps.verify.outputs.hit == 'true' && (inputs.registry-ref == '' || steps.registry.outputs.hit == 'true') }}
+runs:
+  using: composite
+  steps:
+    - id: restore
+      if: inputs.mode == 'restore' && fromJSON(inputs.plan).attempt == github.run_attempt && fromJSON(inputs.plan).sources[inputs.unit] != ''
+      continue-on-error: true
+      uses: actions/cache/restore@v4
+      with:
+        key: ${{ fromJSON(inputs.plan).sources[inputs.unit] }}
+        path: .release-build-cache
+    - id: verify
+      if: inputs.mode == 'restore' && steps.restore.outputs.cache-hit == 'true'
+      uses: actions/github-script@v8
+      env:
+        SOURCE: ${{ fromJSON(inputs.plan).sources[inputs.unit] }}
+        UNIT: ${{ inputs.unit }}
+        DEPENDENCY: ${{ inputs.dependency }}
+        ACTION_DIR: ${{ github.action_path }}
+      with:
+        script: |
+          const { restoreFiles } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/files.mjs').href)
+          const { UNIT, SOURCE, DEPENDENCY, GITHUB_WORKSPACE } = process.env
+          const hit = await restoreFiles({ root: GITHUB_WORKSPACE, unit: UNIT, dependency: DEPENDENCY, digest: SOURCE.split('.')[4] })
+          core.setOutput('hit', hit)
+    - id: registry
+      if: steps.verify.outputs.hit == 'true' && inputs.registry-ref != ''
+      shell: bash
+      env:
+        REGISTRY_REF: ${{ inputs.registry-ref }}
+        SOURCE: ${{ fromJSON(inputs.plan).sources[inputs.unit] }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        config="$RUNNER_TEMP/verify-ghcr-cache.json"
+        printf '%s' "$GH_TOKEN" | oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin --registry-config "$config"
+        expected="sha256:${SOURCE##*.}"
+        if current=$(oras resolve --registry-config "$config" "$REGISTRY_REF") && [[ "$current" == "$expected" ]]; then
+          echo "hit=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+        fi
+    - id: pack
+      if: inputs.mode == 'save'
+      uses: actions/github-script@v8
+      env:
+        PREFIX: ${{ fromJSON(inputs.plan).key }}
+        CHECK_ID: ${{ job.check_run_id }}
+        MANIFEST: ${{ inputs.manifest }}
+        UNIT: ${{ inputs.unit }}
+        DEPENDENCY: ${{ inputs.dependency }}
+        ACTION_DIR: ${{ github.action_path }}
+      with:
+        script: |
+          const { saveFiles } = await import(require('node:url').pathToFileURL(process.env.ACTION_DIR + '/files.mjs').href)
+          const { UNIT, DEPENDENCY, GITHUB_WORKSPACE } = process.env
+          const receipt = await saveFiles({ root: GITHUB_WORKSPACE, unit: UNIT, dependency: DEPENDENCY })
+          core.setOutput('key', [process.env.PREFIX, UNIT, process.env.GITHUB_RUN_ATTEMPT, process.env.CHECK_ID, receipt, process.env.MANIFEST].join('.'))
+    - if: inputs.mode == 'save'
+      uses: actions/cache/save@v4
+      with:
+        key: ${{ steps.pack.outputs.key }}
+        path: .release-build-cache

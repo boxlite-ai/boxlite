@@ -147,11 +147,8 @@ describe('attach audit over real WebSocket connections', () => {
       downstream.push(socket as Socket)
       void service.upgrade(req, socket as Socket, head)
     })
-    for (const server of [frontend, runner])
-      server.on('connection', (socket) => {
-        sockets.add(socket)
-        socket.once('close', () => sockets.delete(socket))
-      })
+    // A test emits a synthetic close while the socket can still be open.
+    for (const server of [frontend, runner]) server.on('connection', (socket) => sockets.add(socket))
     await new Promise<void>((resolve) => frontend.listen(0, '127.0.0.1', resolve))
     base = `ws://127.0.0.1:${(frontend.address() as AddressInfo).port}`
   })

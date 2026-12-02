@@ -10,7 +10,6 @@ import { UserEvents } from './constants/user-events.constant'
 import { UserCreatedEvent } from './events/user-created.event'
 import { randomUUID } from 'node:crypto'
 import axios from 'axios'
-import type Redis from 'ioredis'
 import { DataSource } from 'typeorm'
 import { AuditLog } from '../audit/entities/audit-log.entity'
 import { REGISTRATION_GENERATION_CLAIM } from './account-link-registration'
@@ -22,6 +21,11 @@ import { AccountLinkConsentJobs } from '../auth/account-link-consent-jobs.servic
 import { AccountLinkReconciliation } from '../auth/account-link-reconciliation.service'
 import { TypedConfigService } from '../config/typed-config.service'
 import { AddAccountLinkConsentJobs1795560000000 } from '../migrations/pre-deploy/1795560000000-add-account-link-consent-jobs-migration'
+import { AnalyticsConsentService } from '../analytics/services/analytics-consent.service'
+import { ProductAnalyticsConsent1795420800000 } from '../migrations/pre-deploy/1795420800000-product-analytics-consent-migration'
+import Redis from 'ioredis'
+import { ConfigService } from '@nestjs/config'
+import { configuration } from '../config/configuration'
 import { ApiKey } from '../api-key/api-key.entity'
 import { ApiKeyService } from '../api-key/api-key.service'
 import { apiKeyValidationCacheKey, generateApiKeyHash } from '../common/utils/api-key'
@@ -76,7 +80,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
       synchronize: false,
-      extra: { options: `-c search_path=${schemaName},public` },
+      extra: { options: `-c search_path=${schemaName},public`, application_name: schemaName },
     }).initialize()
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
     await dataSource.synchronize()
@@ -611,6 +615,47 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
         expect.objectContaining({ scope: 'link_preparation', operationId: operation.id, ready: false }),
       ]),
     )
+  })
+
+  it('rechecks the new creator after moving an organization with cached analytics consent', async () => {
+    await user(PRIMARY)
+    await user(SOCIAL)
+    const org = await organization(SOCIAL, 'Example')
+    const client = new Redis({
+      host: process.env.REDIS_HOST ?? '127.0.0.1',
+      port: Number(process.env.REDIS_PORT ?? 6379),
+      keyPrefix: schemaName + ':',
+      lazyConnect: true,
+      maxRetriesPerRequest: 0,
+      commandTimeout: 1000,
+    })
+    const runner = dataSource.createQueryRunner()
+    const migration = new ProductAnalyticsConsent1795420800000()
+    try {
+      await client.connect()
+      await migration.up(runner)
+      const consent = new AnalyticsConsentService(
+        dataSource,
+        client,
+        new TypedConfigService(new ConfigService(configuration)),
+      )
+      await consent.decide(SOCIAL, true)
+      const occurredAt = new Date()
+      await dataSource.query('UPDATE product_analytics_consent SET decided_at = $1 WHERE user_id = $2', [
+        new Date(occurredAt.getTime() - 1000),
+        SOCIAL,
+      ])
+      const subjects = { users: [], organizations: [org] }
+      const send = jest.fn(async () => {})
+      expect(await consent.dispatch(subjects, occurredAt, send)).toBe(true)
+      await new LinkedIdentityService(dataSource, client).adopt(PRIMARY, SOCIAL)
+      expect(await consent.dispatch(subjects, occurredAt, send)).toBe(false)
+      expect(send).toHaveBeenCalledTimes(1)
+    } finally {
+      client.disconnect()
+      await migration.down(runner)
+      await runner.release()
+    }
   })
 
   it('does nothing for a social identity BoxLite never saw', async () => {

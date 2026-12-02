@@ -1,3 +1,5 @@
+import { SecretCredentialService } from './secret-credential.service'
+import { AddSecretCredential1794873600000 } from '../../migrations/pre-deploy/1794873600000-add-secret-credential-migration'
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
@@ -66,8 +68,9 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
   const imageAdmission = { assert: jest.fn() }
   const runnerSelection = { getRandomAvailableRunner: jest.fn() }
   const archiveStore = { remove: jest.fn() }
-  let settings: { archivePrefix?: string; maxPerOrganization: number; enabled?: boolean }
+  let settings: { archivePrefix?: string; maxPerOrganization: number; enabled?: boolean; memoryEnabled?: boolean }
   const cache = { invalidate: jest.fn() }
+  const jobNotifications: { visible: boolean; boxUnlocked: boolean }[] = []
   const uploadNotifications = { lpush: jest.fn() }
 
   beforeAll(async () => {
@@ -101,11 +104,38 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     }).initialize()
     await dataSource.query(`CREATE SCHEMA "${schema}"`)
     await dataSource.synchronize()
+    const migrationRunner = dataSource.createQueryRunner()
+    try {
+      await new AddSecretCredential1794873600000().up(migrationRunner)
+    } finally {
+      await migrationRunner.release()
+    }
     checkpoints = dataSource.getRepository(Checkpoint)
     boxes = dataSource.getRepository(Box)
     states = dataSource.getRepository(BoxCheckpointState)
     jobs = dataSource.getRepository(Job)
-    const jobService = new JobService(jobs, { lpush: jest.fn().mockResolvedValue(1) } as any, {} as any)
+    const jobService = new JobService(
+      jobs,
+      {
+        lpush: async (_queue: string, id: string) => {
+          const observed = await jobs.findOneBy({ id })
+          let boxUnlocked = false
+          if (observed) {
+            const observer = dataSource.createQueryRunner()
+            await observer.startTransaction()
+            try {
+              await observer.query('SELECT id FROM box WHERE id = $1 FOR UPDATE NOWAIT', [observed.resourceId])
+              boxUnlocked = true
+            } finally {
+              await observer.rollbackTransaction()
+              await observer.release()
+            }
+          }
+          jobNotifications.push({ visible: !!observed, boxUnlocked })
+        },
+      } as any,
+      {} as any,
+    )
     const config = { get: (key: string) => (key === 'checkpoint' ? settings : undefined) } as ConfigService
     service = new CheckpointService(dataSource, config, jobService, cache as any, archiveStore as never)
     receiver = new CheckpointJobReceiver(
@@ -137,6 +167,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
   })
 
   beforeEach(async () => {
+    jobNotifications.length = 0
     uploadNotifications.lpush.mockReset().mockResolvedValue(1)
     await dataSource.query(
       `TRUNCATE TABLE "${schema}"."checkpoint_operation", "${schema}"."checkpoint", "${schema}"."job", "${schema}"."box", "${schema}"."runner", "${schema}"."image", "${schema}"."registry_credential" CASCADE`,
@@ -172,6 +203,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     return Object.assign(Object.create(BoxService.prototype), {
       findOneByIdOrName: (id: string, organizationId: string) => boxes.findOneByOrFail({ id, organizationId }),
       boxRepository: repository,
+      configService: { get: () => undefined },
       eventEmitter: events,
       logger: { debug: jest.fn() },
     })
@@ -207,6 +239,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       sizeBytes: 1024,
       sha256: 'a'.repeat(64),
       pinnedImage: 'registry.example/app@sha256:' + 'b'.repeat(64),
+      kind: checkpoint.kind,
     }
   }
 
@@ -230,6 +263,130 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     await finish(uploading.activeJobId!, archive(checkpoint))
     return service.get(organizationId, checkpoint.id)
   }
+
+  async function fullSource(name?: string): Promise<Box> {
+    const box = await source(name)
+    await boxes.update(box.id, { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED })
+    return box
+  }
+
+  async function enableRunnerMemory(): Promise<void> {
+    runner.capabilities = ['memory_checkpoint']
+    await dataSource.getRepository(Runner).save(runner)
+  }
+
+  it('requires full rollout, a started source and runner capability for full capture', async () => {
+    const box = await source()
+    const capture = () => service.create(organizationId, box.id, undefined, 'full')
+    await expect(capture()).rejects.toMatchObject({ status: 400, response: { code: 'unsupported' } })
+    settings.memoryEnabled = true
+    await expect(capture()).rejects.toMatchObject({ status: 409, response: { code: 'invalid_state' } })
+    await boxes.update(box.id, { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED })
+    await expect(capture()).rejects.toMatchObject({
+      status: 400,
+      response: { message: 'Source runner does not support full checkpoints', code: 'unsupported' },
+    })
+    expect(await checkpoints.count()).toBe(0)
+  })
+
+  it('persists full metadata and routes restore only to a memory-capable runner', async () => {
+    settings.memoryEnabled = true
+    await enableRunnerMemory()
+    const box = await fullSource()
+    const checkpoint = await service.create(organizationId, box.id, 'full-base', 'full')
+    const exportJob = await jobs.findOneByOrFail({ id: checkpoint.exportJobId! })
+    expect(exportJob.getPayload()).toEqual({ checkpointId: checkpoint.id, arcPath: checkpoint.arcPath, kind: 'full' })
+    expect(checkpoint).toMatchObject({ kind: 'full', memorySizeBytes: null })
+
+    const metadata = { ...archive(checkpoint), memorySizeBytes: 0 }
+    await finish(exportJob.id, metadata)
+    const uploading = await service.get(organizationId, checkpoint.id)
+    expect(uploading).toMatchObject({ kind: 'full', memorySizeBytes: 0, archive: metadata })
+    const controller = new BoxliteCheckpointController(service)
+    const auth = { organizationId } as never
+    const response = await controller.get(auth, checkpoint.id)
+    expect(response).toMatchObject({ kind: 'full', state: 'creating' })
+    expect(response).not.toHaveProperty('memory_size_bytes')
+    expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({ state: BoxState.STARTED, pending: false })
+    await finish(uploading.activeJobId!, metadata)
+    expect(await controller.get(auth, checkpoint.id)).toMatchObject({ state: 'ready', memory_size_bytes: 0 })
+
+    const restore = () => recovery.createBox(organization, checkpoint.id, 'full-target', undefined)
+    settings.memoryEnabled = false
+    await expect(restore()).rejects.toMatchObject({ status: 400, response: { code: 'unsupported' } })
+    expect(runnerSelection.getRandomAvailableRunner).not.toHaveBeenCalled()
+    settings.memoryEnabled = true
+    await dataSource.getRepository(Runner).update(runner.id, { capabilities: [] })
+    await expect(restore()).rejects.toMatchObject({ status: 409 })
+    expect(runnerSelection.getRandomAvailableRunner).toHaveBeenCalledWith(
+      expect.objectContaining({ requiredCapability: 'memory_checkpoint' }),
+    )
+    await enableRunnerMemory()
+    const target = await restore().then(withCheckpointState)
+    const importJob = await jobs.findOneByOrFail({ id: target.activeJobId! })
+    expect(importJob.getPayload()).toMatchObject({ kind: 'full', archive: metadata })
+  })
+
+  it.each([
+    ['full', 'export', undefined],
+    ['full', 'export', -1],
+    ['full', 'export', Number.MAX_SAFE_INTEGER + 1],
+    ['full', 'upload', 2],
+    ['disk', 'export', 0],
+  ] as const)('rejects invalid %s %s memory metadata (%s)', async (kind, phase, memorySizeBytes) => {
+    settings.memoryEnabled = true
+    await enableRunnerMemory()
+    const box = await (kind === 'full' ? fullSource() : source())
+    const checkpoint = await service.create(organizationId, box.id, undefined, kind)
+    let jobId = checkpoint.exportJobId!
+    if (phase === 'upload') {
+      await finish(jobId, { ...archive(checkpoint), memorySizeBytes: 1 })
+      jobId = (await service.get(organizationId, checkpoint.id)).activeJobId!
+    }
+    await finish(jobId, { ...archive(checkpoint), memorySizeBytes })
+    expect(await service.get(organizationId, checkpoint.id)).toMatchObject({ state: 'failed', activeJobId: null })
+  })
+
+  it('rejects omitted kind on full receipts and null kind on all receipts while keeping legacy disk omission', async () => {
+    settings.memoryEnabled = true
+    await enableRunnerMemory()
+
+    const fullExportBox = await fullSource('full-export-omitted-kind')
+    const fullExportCp = await service.create(organizationId, fullExportBox.id, undefined, 'full')
+    const { kind: _omit1, ...fullExportNoKind } = archive(fullExportCp)
+    await finish(fullExportCp.exportJobId!, { ...fullExportNoKind, memorySizeBytes: 0 })
+    expect(await service.get(organizationId, fullExportCp.id)).toMatchObject({ state: 'failed', activeJobId: null })
+
+    const fullUploadBox = await fullSource('full-upload-omitted-kind')
+    const fullUploadCp = await service.create(organizationId, fullUploadBox.id, undefined, 'full')
+    await finish(fullUploadCp.exportJobId!, { ...archive(fullUploadCp), memorySizeBytes: 0 })
+    const uploading = await service.get(organizationId, fullUploadCp.id)
+    const { kind: _omit2, ...fullUploadNoKind } = archive(fullUploadCp)
+    await finish(uploading.activeJobId!, { ...fullUploadNoKind, memorySizeBytes: 0 })
+    expect(await service.get(organizationId, fullUploadCp.id)).toMatchObject({ state: 'failed', activeJobId: null })
+
+    const diskBox = await source('legacy-disk-omitted-kind')
+    const diskCp = await service.create(organizationId, diskBox.id)
+    const { kind: _omit3, ...diskNoKind } = archive(diskCp)
+    await finish(diskCp.exportJobId!, diskNoKind)
+    const diskUploading = await service.get(organizationId, diskCp.id)
+    await finish(diskUploading.activeJobId!, diskNoKind)
+    expect(await service.get(organizationId, diskCp.id)).toMatchObject({ state: 'ready', kind: 'disk' })
+
+    const nullKindBox = await source('null-kind')
+    const nullKindCp = await service.create(organizationId, nullKindBox.id)
+    await finish(nullKindCp.exportJobId!, { ...archive(nullKindCp), kind: null })
+    expect(await service.get(organizationId, nullKindCp.id)).toMatchObject({ state: 'failed', activeJobId: null })
+  })
+
+  it('notifies checkpoint export and import only after their transactions commit', async () => {
+    const checkpoint = await readyCheckpoint()
+    await recovery.createBox(organization, checkpoint.id, 'notification-target', undefined)
+    expect(jobNotifications).toEqual([
+      { visible: true, boxUnlocked: true },
+      { visible: true, boxUnlocked: true },
+    ])
+  })
 
   it('preserves exact MiB through checkpoint capture and new-Box recovery', async () => {
     const original = await source('memory-source')
@@ -273,13 +430,32 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
         )
         await receiver.handleJobCompletion(job)
         await receiver.reconcile()
-        expect(observed).toEqual([
+        expect(observed.filter((event) => event['event.name'] === 'box.create')).toEqual([
           expect.objectContaining({
             'event.name': 'box.create',
             'event.outcome': outcome === 'success' ? 'success' : 'exception',
             'correlation.id': admitted.id,
+            'job.id': job.id,
+            'job.completed_at': job.completedAt!.toISOString(),
+            'event.timestamp': job.completedAt!.toISOString(),
+            'event.id': expect.any(String),
           }),
         ])
+        const uses = observed.filter((event) => event['event.name'] === 'cloud.feature.use')
+        expect(uses).toEqual(
+          outcome === 'success'
+            ? [
+                expect.objectContaining({
+                  'feature.name': 'checkpoint',
+                  'feature.evidence': 'box_restored',
+                  'organization.id': organizationId,
+                  'correlation.id': admitted.id,
+                  'event.timestamp': job.completedAt!.toISOString(),
+                }),
+              ]
+            : [],
+        )
+        if (uses.length) expect(uses[0]['event.id']).not.toBe(observed[0]['event.id'])
         expect(await boxes.findOneByOrFail({ id: admitted.id })).toMatchObject({
           state: outcome === 'success' ? BoxState.STOPPED : BoxState.ERROR,
         })
@@ -288,6 +464,34 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       }
     },
   )
+
+  it('records archive readiness only after an owned upload succeeds, once across replay', async () => {
+    const box = await source()
+    const checkpoint = await service.create(organizationId, box.id, 'ready-evidence')
+    const observed: Readonly<Record<string, string>>[] = []
+    const dispose = subscribeBusinessEvents((event) => {
+      if (event['event.name'] === 'cloud.feature.use') observed.push(event)
+    })
+    try {
+      await finish(checkpoint.exportJobId!, archive(checkpoint))
+      expect(observed).toEqual([])
+      const uploading = await service.get(organizationId, checkpoint.id)
+      const job = await finish(uploading.activeJobId!, archive(checkpoint))
+      await receiver.handleJobCompletion(job)
+      expect(observed).toEqual([
+        expect.objectContaining({
+          'feature.name': 'checkpoint',
+          'feature.evidence': 'archive_ready',
+          'correlation.id': box.id,
+          'organization.id': organizationId,
+          'event.timestamp': job.completedAt!.toISOString(),
+        }),
+      ])
+      expect(observed[0]['user.id']).toBeUndefined()
+    } finally {
+      dispose()
+    }
+  })
 
   it('prefers the exact Box ID over a colliding name during capture', async () => {
     const target = await source('exact-source')
@@ -385,7 +589,10 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
   it('requires a stopped source before accepting checkpoint capture', async () => {
     const box = await source()
     await boxes.update(box.id, { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED })
-    await expect(service.create(organizationId, box.id, 'running-source')).rejects.toMatchObject({ status: 409 })
+    await expect(service.create(organizationId, box.id, 'running-source')).rejects.toMatchObject({
+      status: 409,
+      response: expect.objectContaining({ code: 'invalid_state' }),
+    })
     expect(await checkpoints.count()).toBe(0)
     expect(await jobs.count()).toBe(0)
     expect(await states.count()).toBe(0)
@@ -779,9 +986,17 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     const operation = await dataSource
       .getRepository(CheckpointOperation)
       .findOneByOrFail({ jobId: created.activeJobId! })
+    const credentials = new SecretCredentialService(dataSource)
+    const issued = await credentials.issue({
+      boxId: created.id,
+      runnerId: created.runnerId,
+      organizationId,
+      secretIds: [randomUUID()],
+    })
     const deleted = await lifecycleService()
       .destroy(created.id, organizationId, Context.user())
       .then(withCheckpointState)
+    expect(await credentials.consume(issued.token, created.runnerId)).toEqual({ active: false })
     expect(deleted).toMatchObject({
       desiredState: BoxDesiredState.DESTROYED,
       pending: true,
@@ -840,6 +1055,7 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
       {} as never,
       destroy as never,
       {} as never,
+      { get: () => undefined } as never,
     )
     await manager.syncStates()
     expect(
@@ -1248,7 +1464,10 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     await dataSource
       .getRepository(BoxMigration)
       .insert({ boxId: box.id, state: BoxMigrationState.PENDING_EXPORT, arcPath: '', updatedAt: box.updatedAt })
-    await expect(service.create(organizationId, box.id)).rejects.toMatchObject({ status: 409 })
+    await expect(service.create(organizationId, box.id)).rejects.toMatchObject({
+      status: 409,
+      response: expect.objectContaining({ code: 'invalid_state' }),
+    })
     expect(await jobs.count()).toBe(0)
     expect(await checkpoints.count()).toBe(0)
     expect(await boxes.findOneByOrFail({ id: box.id }).then(withCheckpointState)).toMatchObject({
@@ -1265,7 +1484,10 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     await jobs.insert(
       new Job({ type: JobType.START_BOX, runnerId: runner.id, resourceType: ResourceType.BOX, resourceId: box.id }),
     )
-    await expect(service.create(organizationId, box.id)).rejects.toMatchObject({ status: 409 })
+    await expect(service.create(organizationId, box.id)).rejects.toMatchObject({
+      status: 409,
+      response: expect.objectContaining({ code: 'invalid_state' }),
+    })
     expect(await checkpoints.count()).toBe(0)
     expect(await jobs.count()).toBe(1)
   })

@@ -16,9 +16,9 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import {
   renderHostConvergence,
@@ -82,6 +82,20 @@ const verify = (manifest: (digest: string) => string, tarballName = TARBALL) => 
 
 test('bytes that match the manifest are accepted', digestsLocally, () => {
   const result = verify((digest) => `${digest}  ${TARBALL}\n`)
+  assert.equal(result.code, 0, result.out)
+  assert.match(result.out, /checksum verified/)
+})
+
+test('the checksum verifier treats the archive name and both local paths literally', digestsLocally, (t) => {
+  const tarballName = "Runner's release candidate.tar.gz"
+  const files = fixture((digest) => `${digest}  ${tarballName}\n`)
+  const directory = dirname(files.tarball)
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const tarball = join(directory, 'download "A".tar.gz')
+  const manifest = join(directory, 'checksums "A".txt')
+  renameSync(files.tarball, tarball)
+  renameSync(files.manifest, manifest)
+  const result = bash(verifyAgainstManifest({ tarballName, tarball, manifest }))
   assert.equal(result.code, 0, result.out)
   assert.match(result.out, /checksum verified/)
 })

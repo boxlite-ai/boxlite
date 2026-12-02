@@ -6,7 +6,6 @@
 
 import {
   ForbiddenException,
-  HttpStatus,
   Injectable,
   NotFoundException,
   Logger,
@@ -15,13 +14,15 @@ import {
   ConflictException,
   BadRequestException,
 } from '@nestjs/common'
-import { randomInt } from 'node:crypto'
 import { InjectRepository } from '@nestjs/typeorm'
+import { InjectRedis } from '@nestjs-modules/ioredis'
+import type Redis from 'ioredis'
 import { EntityManager, In, Not, Repository } from 'typeorm'
 import { CreateOrganizationInternalDto } from '../dto/create-organization.internal.dto'
 import { Organization } from '../entities/organization.entity'
 import { OrganizationUser } from '../entities/organization-user.entity'
 import { OrganizationMemberRole } from '../enums/organization-member-role.enum'
+import { APP_HOSTING_PERMISSIONS, OrganizationResourcePermission } from '../enums/organization-resource-permission.enum'
 import { OnAsyncEvent } from '../../common/decorators/on-async-event.decorator'
 import { UserEvents } from '../../user/constants/user-events.constant'
 import { UserCreatedEvent } from '../../user/events/user-created.event'
@@ -49,15 +50,7 @@ import { EncryptionService } from '../../encryption/encryption.service'
 import { OtelConfigDto } from '../dto/otel-config.dto'
 import { boxLookupCacheKeyByAuthToken } from '../../box/utils/box-lookup-cache.util'
 import { BoxRepository } from '../../box/repositories/box.repository'
-import { OrganizationReferralCodeDto } from '../dto/organization-referral-code.dto'
-import { OrganizationReferralCodeException } from '../../exceptions/organization-referral-code.exception'
 import { Domain } from '../../box/entities/domain.entity'
-
-const REFERRAL_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-const REFERRAL_UNIQUE_CONSTRAINT = 'organization_referral_code_uq'
-const MAX_REFERRAL_CODE_ATTEMPTS = 5
-
-type DatabaseFailure = { code?: string; constraint?: string; driverError?: DatabaseFailure }
 
 @Injectable()
 export class OrganizationService implements OnModuleInit, TrackableJobExecutions, OnApplicationShutdown {
@@ -66,6 +59,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
 
   activeJobs = new Set<string>()
   private readonly logger = new Logger(OrganizationService.name)
+  @InjectRedis() private readonly redis: Redis
   private defaultBoxLimitedNetworkEgress: boolean
 
   constructor(
@@ -124,6 +118,35 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     })
   }
 
+  async getAppHostingPermissions(id: string): Promise<OrganizationResourcePermission[]> {
+    const org = await this.organizationRepository.findOne({
+      where: { id },
+      select: { appHostingPermissions: true },
+      cache: false,
+    })
+    if (!org) throw new NotFoundException('Organization not found')
+    return org.appHostingPermissions
+  }
+
+  async setAppHostingPermissions(id: string, requested: OrganizationResourcePermission[]) {
+    const after = APP_HOSTING_PERMISSIONS.filter((scope) => requested.includes(scope))
+    const before = await this.organizationRepository.manager.transaction(async (manager) => {
+      const org = await manager.findOne(Organization, {
+        where: { id },
+        select: { appHostingPermissions: true },
+        lock: { mode: 'pessimistic_write' },
+      })
+      if (!org) throw new NotFoundException('Organization not found')
+      await manager.update(Organization, id, { appHostingPermissions: after })
+      return org.appHostingPermissions
+    })
+    // Access decisions read Postgres. A cache eviction failure cannot undo the committed change.
+    await this.redis
+      .del(`organization:${id}`)
+      .catch((error) => this.logger.warn('Could not evict organization cache', error))
+    return { before, after }
+  }
+
   async setNestedVirtualizationEnabled(organizationId: string, enabled: boolean): Promise<void> {
     const result = await this.organizationRepository.update(organizationId, { nestedVirtualizationEnabled: enabled })
     if (!result.affected) {
@@ -141,37 +164,6 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       throw new NotFoundException(`Organization with ID ${organizationId} not found`)
     }
     return organization.nestedVirtualizationEnabled === true
-  }
-
-  async getReferralCode(organizationId: string): Promise<OrganizationReferralCodeDto> {
-    for (let attempt = 0; attempt < MAX_REFERRAL_CODE_ATTEMPTS; attempt++) {
-      try {
-        return await this.organizationRepository.manager.transaction(async (entityManager) => {
-          await entityManager.query("SET LOCAL lock_timeout = '5s'")
-          const organization = await entityManager.findOne(Organization, {
-            where: { id: organizationId },
-            lock: { mode: 'pessimistic_write' },
-          })
-
-          if (!organization || this.isOrganizationSuspended(organization)) {
-            throw new OrganizationReferralCodeException(HttpStatus.FORBIDDEN, 'invitation_unavailable')
-          }
-          if (organization.referralCode) return { organizationId, referralCode: organization.referralCode }
-
-          const referralCode = this.generateReferralCode()
-          await entityManager.update(Organization, organizationId, { referralCode })
-          return { organizationId, referralCode }
-        })
-      } catch (error) {
-        const failure = this.databaseFailure(error)
-        if (failure.code === '55P03') {
-          throw new OrganizationReferralCodeException(HttpStatus.SERVICE_UNAVAILABLE, 'referral_code_unavailable')
-        }
-        if (failure.code !== '23505' || failure.constraint !== REFERRAL_UNIQUE_CONSTRAINT) throw error
-      }
-    }
-
-    throw new OrganizationReferralCodeException(HttpStatus.SERVICE_UNAVAILABLE, 'referral_code_unavailable')
   }
 
   async findByIds(organizationIds: string[]): Promise<Organization[]> {
@@ -744,25 +736,14 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
   }
 
   assertOrganizationIsNotSuspended(organization: Organization): void {
+    if (!organization.suspended) {
+      return
+    }
+
     // suspensionReason is free text an admin or support agent wrote and is never echoed back —
     // it can carry details about a case (e.g. a fraud investigation) beyond "you are suspended".
-    if (this.isOrganizationSuspended(organization)) {
+    if (organization.suspendedUntil ? organization.suspendedUntil > new Date() : true) {
       throw new ForbiddenException('Organization is suspended')
     }
-  }
-
-  private isOrganizationSuspended(organization: Organization): boolean {
-    return (
-      organization.suspended && (!organization.suspendedUntil || organization.suspendedUntil.getTime() > Date.now())
-    )
-  }
-
-  private generateReferralCode(): string {
-    return Array.from({ length: 10 }, () => REFERRAL_ALPHABET[randomInt(REFERRAL_ALPHABET.length)]).join('')
-  }
-
-  private databaseFailure(error: unknown): DatabaseFailure {
-    const failure = error as DatabaseFailure
-    return failure.driverError ?? failure
   }
 }

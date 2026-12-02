@@ -1,0 +1,69 @@
+name: Standalone component build
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Resolved source commit
+        type: string
+        required: true
+      builds:
+        description: JSON array of selected components and their prerequisites
+        type: string
+        required: true
+      linux_x64_only:
+        description: Only build the C SDK required by the Linux Runner
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-runtime:
+    if: contains(fromJSON(inputs.builds), 'runtime')
+    uses: ./.github/workflows/build-runtime.yml
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    with:
+      ref: ${{ inputs.ref }}
+      tag: ''
+
+  build-wheels:
+    if: contains(fromJSON(inputs.builds), 'wheels')
+    uses: ./.github/workflows/build-wheels.yml
+    with:
+      ref: ${{ inputs.ref }}
+
+  build-node:
+    if: contains(fromJSON(inputs.builds), 'node')
+    uses: ./.github/workflows/build-node.yml
+    with:
+      ref: ${{ inputs.ref }}
+
+  build-c:
+    if: contains(fromJSON(inputs.builds), 'c')
+    uses: ./.github/workflows/build-c.yml
+    with:
+      ref: ${{ inputs.ref }}
+      linux_x64_only: ${{ inputs.linux_x64_only }}
+
+  build-go:
+    needs: build-c
+    if: contains(fromJSON(inputs.builds), 'go')
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/build-go.yml
+    with:
+      ref: ${{ inputs.ref }}
+
+  build-runner-binary:
+    needs: build-c
+    if: contains(fromJSON(inputs.builds), 'runner')
+    uses: ./.github/workflows/build-runner-binary.yml
+    with:
+      ref: ${{ inputs.ref }}
+      libboxlite_source: artifact

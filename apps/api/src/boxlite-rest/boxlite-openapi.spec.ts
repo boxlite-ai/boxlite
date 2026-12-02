@@ -3,13 +3,18 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { ArgumentsHost, HttpException } from '@nestjs/common'
 import Ajv2020 from 'ajv/dist/2020'
 import addFormats from 'ajv-formats'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parse } from 'yaml'
+import { AllExceptionsFilter } from '../filters/all-exceptions.filter'
 import { ImageCatalogService } from '../image/services/image-catalog.service'
 import { RegistriesService } from '../registry/services/registries.service'
+import { BoxUsageService } from '../usage/services/box-usage.service'
+import { BoxliteCheckpointController } from './boxlite-checkpoint.controller'
+import { BoxliteConfigController } from './boxlite-config.controller'
 import { BoxliteDomainController } from './boxlite-domain.controller'
 import { BoxliteImageController } from './boxlite-image.controller'
 import { BoxliteRegistryController } from './boxlite-registry.controller'
@@ -19,13 +24,88 @@ const spec = parse(readFileSync(resolve(__dirname, '../../../../openapi/box.open
 // standard JSON Schema semantics required by this OAS 3.1 document.
 const jsonSchema = JSON.parse(JSON.stringify(spec, (key, value) => (key === 'nullable' ? undefined : value)))
 const ajv = addFormats(new Ajv2020({ strict: false, allErrors: true }))
-ajv.addSchema({ components: jsonSchema.components }, 'box-api')
+ajv.addSchema({ components: jsonSchema.components, paths: jsonSchema.paths }, 'box-api')
 
 function validator(name: string) {
   const validate = ajv.getSchema(`box-api#/components/schemas/${name}`)
   if (!validate) throw new Error(`Missing Box API schema: ${name}`)
   return validate
 }
+
+describe('Box API checkpoint schemas', () => {
+  it('accepts omission or known kinds in a closed capture request', () => {
+    const validate = validator('CreateCheckpointRequest')
+    const request = { source_box_id: 'source' }
+    expect(validate(request)).toBe(true)
+    for (const kind of ['disk', 'full']) expect(validate({ ...request, kind })).toBe(true)
+    for (const kind of [null, 'bogus', 123]) expect(validate({ ...request, kind })).toBe(false)
+    expect(validate({ ...request, kind: 'full', extra: true })).toBe(false)
+  })
+
+  it('accepts omitted metadata and a known zero memory size, and rejects nulls and negative sizes', () => {
+    const validate = validator('Checkpoint')
+    const checkpoint = {
+      id: 'checkpoint',
+      name: 'backup',
+      source_box_id: 'source',
+      created_at: '2026-10-01T00:00:00Z',
+      size_bytes: 512,
+      state: 'ready',
+    }
+    expect(validate(checkpoint)).toBe(true)
+    expect(validate({ ...checkpoint, kind: 'full', memory_size_bytes: 0 })).toBe(true)
+    expect(validate({ ...checkpoint, kind: null })).toBe(false)
+    expect(validate({ ...checkpoint, kind: 'full', memory_size_bytes: null })).toBe(false)
+    expect(validate({ ...checkpoint, kind: 'full', memory_size_bytes: -1 })).toBe(false)
+  })
+
+  it('validates actual checkpoint and config controller responses', async () => {
+    const record = {
+      id: 'checkpoint',
+      name: 'backup',
+      sourceBoxId: 'source',
+      createdAt: new Date('2026-10-01T00:00:00Z'),
+      state: 'creating',
+    }
+    const service = {
+      create: jest.fn().mockResolvedValue(record),
+      get: jest.fn().mockResolvedValue(record),
+      list: jest.fn().mockResolvedValue({ checkpoints: [record] }),
+    }
+    const controller = new BoxliteCheckpointController(service as never)
+    const auth = { organizationId: 'org-1' } as never
+    expect(validator('Checkpoint')(await controller.create(auth, { source_box_id: 'source' }))).toBe(true)
+    expect(validator('Checkpoint')(await controller.get(auth, 'checkpoint'))).toBe(true)
+    const page = JSON.parse(JSON.stringify(await controller.list(auth)))
+    expect(validator('CheckpointList')(page)).toBe(true)
+    expect(validator('ServerConfig')(new BoxliteConfigController().getConfig())).toBe(true)
+  })
+})
+
+describe('Box API usage schema', () => {
+  it('validates actual usage responses, with and without periods', async () => {
+    const period = {
+      organizationId: 'org-1',
+      boxId: 'aB3cD4eF5gH6',
+      region: 'us',
+      startAt: new Date('2026-11-25T10:00:00.000Z'),
+      endAt: new Date('2026-11-25T10:00:15.000Z'),
+      cpu: 1,
+      gpu: 0,
+      mem: 0.5,
+      disk: 10,
+    }
+    const read = (periods: unknown[]) => {
+      const query = jest.fn().mockResolvedValueOnce(periods).mockResolvedValueOnce([{}])
+      return new BoxUsageService({ query } as never).getUsage('aB3cD4eF5gH6', 'org-1')
+    }
+    const usage = await read([period])
+    expect(usage.periods).toHaveLength(1)
+    expect(validator('BoxUsage')(usage)).toBe(true)
+    expect(validator('BoxUsage')(await read([]))).toBe(true)
+    expect(validator('BoxUsage')({ ...usage, periods: [{ ...usage.periods[0], cpu: '1' }] })).toBe(false)
+  })
+})
 
 describe('Box API JSON Schema nullability', () => {
   const nullableFields = {
@@ -155,7 +235,12 @@ describe('Box API JSON Schema nullability', () => {
       }),
     }
     const controller = new BoxliteDomainController(domains as never, {} as never)
-    const list = JSON.parse(JSON.stringify(await controller.list({ organizationId: 'org-1' } as never)))
+    const reader = {
+      organizationId: 'org-1',
+      organization: { appHostingPermissions: ['read:apps'] },
+      organizationUser: { role: 'member', assignedRoles: [{ permissions: ['read:apps'] }] },
+    }
+    const list = JSON.parse(JSON.stringify(await controller.list(reader as never)))
 
     const validate = validator('DomainList')
     expect(validate(list)).toBe(true)
@@ -209,4 +294,47 @@ describe('Box API JSON Schema nullability', () => {
       expect(validate(missing)).toBe(false)
     },
   )
+})
+
+describe('Hosted replay error contract', () => {
+  type Operation = {
+    operationId: string
+    parameters?: { $ref?: string }[]
+    responses: Record<string, { $ref?: string }>
+  }
+  const writes = Object.entries(spec.paths).flatMap(([path, item]) =>
+    Object.entries(item as Record<string, Operation>)
+      .filter(([, op]) => op.parameters?.some((p) => p.$ref === '#/components/parameters/idempotencyKey'))
+      .map(([method, op]) => ({ path, method, op })),
+  )
+
+  it.each([
+    [400, undefined],
+    [409, 'idempotency_in_progress'],
+    [409, 'idempotency_request_mismatch'],
+    [422, 'idempotency_outcome_unknown'],
+    [503, 'idempotency_storage_unavailable'],
+  ] as const)('documents the hosted %i response (%s) for every keyed write', async (status, code) => {
+    const json = jest.fn()
+    const url = '/api/v1/volumes'
+    const host = {
+      switchToHttp: () => ({
+        getRequest: () => ({ path: url, url }),
+        getResponse: () => ({ status: () => ({ json }) }),
+      }),
+    } as ArgumentsHost
+    const filter = new AllExceptionsFilter({} as never)
+    await filter.catch(new HttpException({ message: 'Request refused', code }, status), host)
+    const [body] = json.mock.calls[0]
+
+    expect(writes.map(({ op }) => op.operationId)).toContain('createVolume')
+    for (const { path, method, op } of writes) {
+      const escapedPath = path.replace(/~/g, '~0').replace(/\//g, '~1')
+      const ref = op.responses[status]?.$ref ?? `#/paths/${escapedPath}/${method}/responses/${status}`
+      const validate = ajv.getSchema(`box-api${ref}/content/application~1json/schema`)
+      if (!validate) throw new Error(`${op.operationId} has no response schema for ${status}`)
+      if (!validate(body)) throw new Error(`${op.operationId} ${status}: ${ajv.errorsText(validate.errors)}`)
+      expect(validate({ ...body, code: 123 })).toBe(false)
+    }
+  })
 })

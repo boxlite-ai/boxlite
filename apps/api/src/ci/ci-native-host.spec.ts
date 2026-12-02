@@ -1,7 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { inspectJournal } from '@boxlite-ai/ci-listener/testing'
 import { testCapacity } from '@boxlite-ai/ci-listener/testing'
-import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
+import { createHash, createHmac, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { DataSource, QueryFailedError } from 'typeorm'
 import { Logger } from '@nestjs/common'
 import {
@@ -9,9 +9,11 @@ import {
   ExecutionJournal,
   GitHubAppSource,
   VerifiedWebhook,
+  verifyWebhook,
   ExecutionLease,
   ExecutionScope,
 } from '@boxlite-ai/ci-listener'
+import { subscribeBusinessEvents } from '../common/utils/business-event.util'
 import { CiNativeState } from './ci-native-state'
 import { CiNativeHost } from './ci-native-host'
 import { CiListenerService } from './ci-listener.service'
@@ -34,6 +36,7 @@ integration('CI native host (Postgres binding and shared inbox)', () => {
     delivery: randomUUID(),
     event: 'workflow_job',
     digest: createHash('sha256').update('test-event').digest('hex'),
+    observation: { status: 'queued', labels: ['boxlite'], runner: null },
     hint: { installationId: 10, accountId: 20, repositoryId: 30, job: { id: 50, runId: 40 } },
   })
   beforeAll(async () => {
@@ -536,6 +539,65 @@ integration('CI native host (Postgres binding and shared inbox)', () => {
       job: { id: 50, runId: 40 },
     })
   })
+  it('records signed Job phases after admission without a worker allocation', async () => {
+    const secret = Buffer.alloc(32, 1)
+    const created_at = '2026-11-01T10:00:00Z'
+    const started_at = '2026-11-01T10:00:05Z'
+    const completed_at = '2026-11-01T10:01:00Z'
+    const signed = (status: string, fields: Record<string, unknown> = {}) => {
+      const raw = Buffer.from(
+        JSON.stringify({
+          action: status,
+          installation: { id: 10 },
+          repository: { id: 30, owner: { id: 20 } },
+          workflow_job: {
+            id: 50,
+            run_id: 40,
+            status,
+            labels: ['boxlite'],
+            created_at,
+            started_at,
+            completed_at,
+            runner_id: status === 'queued' ? null : 768,
+            runner_name: status === 'queued' ? null : 'ci-jit-' + 'a'.repeat(32),
+            ...fields,
+          },
+        }),
+      )
+      const signature = 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex')
+      return {
+        ...verifyWebhook({ raw, signature, event: 'workflow_job', delivery: randomUUID() }, secret)!,
+        application: 'test-app',
+      }
+    }
+    const recorded: Readonly<Record<string, string>>[] = []
+    const stop = subscribeBusinessEvents((event) => recorded.push(event))
+    try {
+      await host.accept(signed('queued'))
+      await host.accept(signed('in_progress'))
+      const completion = signed('completed')
+      expect(await host.accept(completion)).toBe('stored')
+      expect(await host.accept(completion)).toBe('duplicate')
+      expect(recorded.map((e) => [e['event.name'], e['feature.evidence'], e['event.timestamp']])).toEqual([
+        ['cloud.ci.request', undefined, new Date(created_at).toISOString()],
+        ['cloud.feature.use', 'runner_started', new Date(started_at).toISOString()],
+        ['cloud.feature.use', 'runner_completed', new Date(completed_at).toISOString()],
+        ['cloud.feature.use', 'runner_completed', new Date(completed_at).toISOString()],
+      ])
+      expect(new Set(recorded.map((e) => e['event.id'])).size).toBe(4)
+      expect(new Set(recorded.map((e) => e['correlation.id'])).size).toBe(1)
+      expect(recorded[1]).toMatchObject({
+        'organization.id': org,
+        'feature.name': 'ci',
+        'feature.source': 'api',
+        'ci.job_created_at': new Date(created_at).toISOString(),
+      })
+      expect(JSON.stringify(recorded)).not.toContain('ci-jit-')
+      expect(requests).toEqual([])
+    } finally {
+      stop()
+    }
+  })
   it('rejects a conflicting event body without replacing the original receipt', async () => {
     const event = notification()
     await host.accept(event)
@@ -715,12 +777,10 @@ integration('CI native host (Postgres binding and shared inbox)', () => {
     )!
     const journal = new ExecutionJournal(store.state),
       key = await journal.define(lease, scope)
-    let row = (await journal.reserve(
-      lease,
-      key,
-      { repository: 30, run: 40, job: 50 },
-      testCapacity({ account: 1, tenant: 1 }),
-    ))!
+    let row = (await journal.reserve(lease, key, null, testCapacity({ account: 1, tenant: 1 }), {
+      labels: ['boxlite'],
+      scaleSet: 9,
+    }))!
     row = await journal.advance(lease, row.record.key, row.record.version, {
       box: { phase: 'requested', id: null },
       effect: { id: randomUUID(), kind: 'box-create' },
@@ -753,7 +813,7 @@ integration('CI native host (Postgres binding and shared inbox)', () => {
         { image: 'runner', cpus: 1, memoryMiB: 512, labels: ['boxlite'] },
         (event) => (host as any).observe(event),
       )
-      await pool.tick(lease, testCapacity({ account: 1, tenant: 1 }))
+      await pool.balanceScaleSets(lease, [], testCapacity({ account: 1, tenant: 1 }), new AbortController().signal)
       expect((exit_code === 0 ? info : warn).mock.calls).toContainEqual([
         expect.objectContaining({
           event: 'ci-worker-exited',
@@ -762,7 +822,8 @@ integration('CI native host (Postgres binding and shared inbox)', () => {
           organization: org,
           binding,
           boxId: 'original-log-box',
-          trigger: { repository: 30, run: 40, job: 50 },
+          trigger: null,
+          scaleSet: 9,
         }),
       ])
       expect(JSON.stringify([...info.mock.calls, ...warn.mock.calls])).not.toMatch(/catalog-|private-test|c2VjcmV0/)
