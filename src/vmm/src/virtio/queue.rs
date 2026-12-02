@@ -24,7 +24,10 @@
 //! [`VirtQueues::save`] and [`VirtQueues::restore`] snapshot and restore the
 //! dense queue set via [`QueueState`] (with [`QueueSnapshot`] as the serde
 //! mirror), rejecting outstanding deferred chains on save and validating queue
-//! geometry, feature alignment, and guest-memory bounds on restore.
+//! geometry, feature alignment, and guest-memory bounds on restore. A device
+//! that prefetched buffers may record them as never taken with
+//! [`VirtQueues::save_rewound`], which proves the chains are the last consumed
+//! ring entries and moves only the saved cursor back.
 
 use std::{fmt, mem::size_of};
 
@@ -167,6 +170,11 @@ pub(crate) enum Completion {
 pub(crate) struct VirtQueues {
     queues: Vec<Queue>,
     deferred: Vec<Vec<u16>>,
+    /// Per queue, how many trailing `deferred` heads are also the last
+    /// consumed available-ring entries. A synchronous completion, a rejected
+    /// chain or an out-of-order completion resets or shrinks it, because then
+    /// the deferred heads no longer form the consumed tail.
+    rewindable: Vec<u16>,
     memory: GuestMemoryView,
     indirect: bool,
 }
@@ -219,9 +227,11 @@ impl VirtQueues {
             queue.set_event_idx(event_idx);
         }
         let deferred = vec![Vec::new(); queues.len()];
+        let rewindable = vec![0; queues.len()];
         Ok(Self {
             queues,
             deferred,
+            rewindable,
             memory,
             indirect,
         })
@@ -273,9 +283,11 @@ impl VirtQueues {
             queues.push(queue);
         }
         let deferred = vec![Vec::new(); queues.len()];
+        let rewindable = vec![0; queues.len()];
         Ok(Self {
             queues,
             deferred,
+            rewindable,
             memory,
             indirect,
         })
@@ -344,6 +356,7 @@ impl VirtQueues {
         let Self {
             queues,
             deferred,
+            rewindable,
             memory,
             indirect,
         } = self;
@@ -358,6 +371,9 @@ impl VirtQueues {
         let deferred = deferred
             .get_mut(index)
             .ok_or(DeviceError::NeedsReset("virtio queue"))?;
+        let rewindable = rewindable
+            .get_mut(index)
+            .ok_or(DeviceError::NeedsReset("virtio queue"))?;
 
         let mut completed = false;
         loop {
@@ -367,14 +383,32 @@ impl VirtQueues {
             while let Some(chain) = queue.iter(memory).map_err(queue_error)?.next() {
                 let head = chain.head_index();
                 if !*indirect && has_indirect(memory, desc_table, size, head)? {
+                    // The iterator consumed this chain without a record of it.
+                    *rewindable = 0;
                     return Err(DeviceError::NeedsReset("indirect descriptor"));
                 }
-                match process(chain)? {
-                    Completion::Used(len) => {
+                match process(chain) {
+                    Ok(Completion::Used(len)) => {
+                        // A synchronously completed chain is now the last
+                        // consumed entry, so no deferred head trails it.
+                        *rewindable = 0;
                         add_used(queue, memory, head, len)?;
                         completed = true;
                     }
-                    Completion::Deferred => defer(deferred, size, head)?,
+                    Ok(Completion::Deferred) => {
+                        // A chain the ledger refused left the ring unrecorded.
+                        if let Err(error) = defer(deferred, size, head) {
+                            *rewindable = 0;
+                            return Err(error);
+                        }
+                        *rewindable = (*rewindable + 1).min(deferred.len() as u16);
+                    }
+                    // The chain left the available ring without a used entry
+                    // or a deferred record; the device resets afterwards.
+                    Err(error) => {
+                        *rewindable = 0;
+                        return Err(error);
+                    }
                 }
             }
             if !queue.enable_notification(memory).map_err(queue_error)? {
@@ -405,6 +439,7 @@ impl VirtQueues {
         let Self {
             queues,
             deferred,
+            rewindable,
             memory,
             ..
         } = self;
@@ -419,12 +454,21 @@ impl VirtQueues {
         let deferred = deferred
             .get_mut(index)
             .ok_or(DeviceError::NeedsReset("virtio queue"))?;
+        let rewindable = rewindable
+            .get_mut(index)
+            .ok_or(DeviceError::NeedsReset("virtio queue"))?;
         let position = deferred
             .iter()
             .position(|&candidate| candidate == head)
             .ok_or(DeviceError::NeedsReset(DEFERRED_CHAIN))?;
         add_used(queue, memory, head, len)?;
+        // Inside the trailing region, only the chains consumed after this one
+        // remain a rewindable tail; outside it, the tail is unchanged.
+        let len = deferred.len();
         deferred.remove(position);
+        if position + usize::from(*rewindable) >= len {
+            *rewindable = (len - 1 - position) as u16;
+        }
         queue.needs_notification(memory).map_err(queue_error)
     }
 
@@ -445,6 +489,51 @@ impl VirtQueues {
             });
         }
         Ok(self.queues.iter().map(Queue::state).collect())
+    }
+
+    /// Returns the saved state of every queue, recording queue `index` as if
+    /// the chains `heads` had never been taken.
+    ///
+    /// `heads` must be exactly the deferred chains of `index`, in take order,
+    /// and they must be the last consumed entries of that ring: nothing the
+    /// device completed, rejected or skipped may have been consumed after
+    /// them. The saved `next_avail` moves back by `heads.len()`, so a restored
+    /// device re-collects them; the live queue is untouched, and the source
+    /// keeps its chains. Any other shape, and any deferred chain on another
+    /// queue, fails with [`SnapshotError::DeferredChains`] and changes nothing.
+    pub(crate) fn save_rewound(
+        &self,
+        index: usize,
+        heads: &[u16],
+    ) -> Result<Vec<QueueState>, SnapshotError> {
+        let deferred = self
+            .deferred
+            .get(index)
+            .ok_or(SnapshotError::InvalidState("virtio queue index"))?;
+        let rewindable = self
+            .rewindable
+            .get(index)
+            .ok_or(SnapshotError::InvalidState("virtio queue index"))?;
+        if deferred.as_slice() != heads || usize::from(*rewindable) != heads.len() {
+            return Err(SnapshotError::DeferredChains {
+                queue: index,
+                count: deferred.len(),
+            });
+        }
+        if let Some((queue, deferred)) = self
+            .deferred
+            .iter()
+            .enumerate()
+            .find(|(queue, deferred)| *queue != index && !deferred.is_empty())
+        {
+            return Err(SnapshotError::DeferredChains {
+                queue,
+                count: deferred.len(),
+            });
+        }
+        let mut states: Vec<QueueState> = self.queues.iter().map(Queue::state).collect();
+        states[index].next_avail = states[index].next_avail.wrapping_sub(heads.len() as u16);
+        Ok(states)
     }
 
     /// Returns the current state of queue `index`, if it exists.

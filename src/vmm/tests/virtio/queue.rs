@@ -980,6 +980,194 @@ fn save_rejects_outstanding_deferred_chains() {
 }
 
 #[test]
+fn save_rewound_records_the_deferred_tail_as_never_taken() {
+    let memory = memory();
+    let mut queues = prepared(ready_queue(), false, false, &memory);
+    for head in 0..3 {
+        write_desc(&memory, head, DATA, 4, 0, 0);
+        add_chain(&memory, head);
+    }
+    assert!(!queues.drain(0, |_| Ok(Completion::Deferred)).unwrap());
+    let outstanding = Some(SnapshotError::DeferredChains { queue: 0, count: 3 });
+    assert_eq!(queues.save().err(), outstanding);
+
+    let saved = queues.save_rewound(0, &[0, 1, 2]).unwrap();
+    assert_eq!(saved[0].next_avail, 0);
+    assert_eq!(saved[0].next_used, 0);
+    // The live queue keeps its chains and cursor.
+    assert_eq!(queues.state(0).unwrap().next_avail, 3);
+    assert_eq!(queues.save().err(), outstanding);
+
+    // A delivered frame leaves the remaining chains a valid tail.
+    assert!(queues.complete(0, 0, 60).unwrap());
+    let saved = queues.save_rewound(0, &[1, 2]).unwrap();
+    assert_eq!(saved[0].next_avail, 1);
+    assert_eq!(saved[0].next_used, 1);
+
+    // A restored queue re-collects exactly the remaining heads, in order.
+    let mut restored =
+        VirtQueues::restore(&saved, &[SIZE], false, false, Arc::clone(&memory).into()).unwrap();
+    let mut heads = Vec::new();
+    restored
+        .drain(0, |chain| {
+            heads.push(chain.head_index());
+            Ok(Completion::Deferred)
+        })
+        .unwrap();
+    assert_eq!(heads, [1, 2]);
+    assert_eq!(restored.state(0).unwrap().next_avail, 3);
+}
+
+#[test]
+fn save_rewound_rejects_a_mixed_batch_and_leaves_the_state_alone() {
+    let memory = memory();
+    let mut queues = prepared(ready_queue(), false, false, &memory);
+    for head in 0..3 {
+        write_desc(&memory, head, DATA, 4, 0, 0);
+        add_chain(&memory, head);
+    }
+    // Head 1 is deferred and head 2 completes after it, so head 1 is not the
+    // last consumed entry.
+    queues
+        .drain(0, |chain| {
+            Ok(if chain.head_index() == 1 {
+                Completion::Deferred
+            } else {
+                Completion::Used(4)
+            })
+        })
+        .unwrap();
+    let outstanding = Some(SnapshotError::DeferredChains { queue: 0, count: 1 });
+    assert_eq!(queues.save_rewound(0, &[1]).err(), outstanding);
+    assert_eq!(queues.save().err(), outstanding);
+    let state = queues.state(0).unwrap();
+    assert_eq!((state.next_avail, state.next_used), (3, 2));
+
+    // New deferred chains are a valid tail again once they are the last
+    // consumed entries.
+    write_desc(&memory, 3, DATA, 4, 0, 0);
+    add_chain(&memory, 3);
+    queues.drain(0, |_| Ok(Completion::Deferred)).unwrap();
+    assert_eq!(
+        queues.save_rewound(0, &[1, 3]).err(),
+        Some(SnapshotError::DeferredChains { queue: 0, count: 2 })
+    );
+    assert!(queues.complete(0, 1, 4).unwrap());
+    let saved = queues.save_rewound(0, &[3]).unwrap();
+    assert_eq!(saved[0].next_avail, 3);
+    assert_eq!(saved[0].next_used, 3);
+}
+
+#[test]
+fn save_rewound_rejects_a_tail_broken_by_an_out_of_order_completion() {
+    let memory = memory();
+    let mut queues = prepared(ready_queue(), false, false, &memory);
+    for head in 0..3 {
+        write_desc(&memory, head, DATA, 4, 0, 0);
+        add_chain(&memory, head);
+    }
+    queues.drain(0, |_| Ok(Completion::Deferred)).unwrap();
+    // Completing head 1 first leaves [0, 2] deferred, but only head 2 trails
+    // the consumed entries.
+    assert!(queues.complete(0, 1, 4).unwrap());
+    let outstanding = Some(SnapshotError::DeferredChains { queue: 0, count: 2 });
+    assert_eq!(queues.save_rewound(0, &[0, 2]).err(), outstanding);
+    assert_eq!(queues.save_rewound(0, &[2]).err(), outstanding);
+    assert_eq!(queues.save_rewound(0, &[2, 0]).err(), outstanding);
+    assert_eq!(queues.state(0).unwrap().next_avail, 3);
+
+    // Completing head 0 leaves head 2 alone as a valid tail.
+    assert!(queues.complete(0, 0, 4).unwrap());
+    let saved = queues.save_rewound(0, &[2]).unwrap();
+    assert_eq!(saved[0].next_avail, 2);
+    assert_eq!(saved[0].next_used, 2);
+}
+
+#[test]
+fn save_rewound_rejects_a_rejected_or_repeated_chain() {
+    let memory = memory();
+    let mut queues = prepared(ready_queue(), false, false, &memory);
+    for head in 0..2 {
+        write_desc(&memory, head, DATA, 4, 0, 0);
+        add_chain(&memory, head);
+    }
+    queues.drain(0, |_| Ok(Completion::Deferred)).unwrap();
+    // A guest that publishes a deferred head again makes the ledger refuse
+    // the chain; the consumed tail is then unknown.
+    add_chain(&memory, 1);
+    assert_eq!(
+        queues.drain(0, |_| Ok(Completion::Deferred)),
+        Err(DeviceError::NeedsReset("virtio deferred chain"))
+    );
+    assert_eq!(
+        queues.save_rewound(0, &[0, 1]).err(),
+        Some(SnapshotError::DeferredChains { queue: 0, count: 2 })
+    );
+}
+
+#[test]
+fn save_rewound_rejects_deferred_chains_on_another_queue() {
+    let memory = memory();
+    let mut queues = VirtQueues::prepare(
+        vec![ready_queue(), ready_queue_at(DESC2, AVAIL2, USED2)],
+        &[SIZE, SIZE],
+        false,
+        false,
+        Arc::clone(&memory).into(),
+    )
+    .unwrap();
+    write_desc(&memory, 0, DATA, 4, 0, 0);
+    add_chain(&memory, 0);
+    write_desc_at(&memory, DESC2, 0, DATA, 4, 0, 0);
+    add_chain_at(&memory, AVAIL2, 0);
+    queues.drain(0, |_| Ok(Completion::Deferred)).unwrap();
+    queues.drain(1, |_| Ok(Completion::Deferred)).unwrap();
+
+    assert_eq!(
+        queues.save_rewound(0, &[0]).err(),
+        Some(SnapshotError::DeferredChains { queue: 1, count: 1 })
+    );
+    assert!(queues.complete(1, 0, 4).unwrap());
+    let saved = queues.save_rewound(0, &[0]).unwrap();
+    assert_eq!(saved[0].next_avail, 0);
+    assert_eq!(saved[1].next_avail, 1);
+}
+
+#[test]
+fn save_rewound_replays_a_tail_across_a_ring_wrap() {
+    let memory = memory();
+    let mut queues = prepared(ready_queue(), false, false, &memory);
+    // Six completed chains move the cursor to ring index 6; four deferred
+    // chains then cross the wrap (ring indices 6, 7, 0, 1).
+    for head in 0..6 {
+        write_desc(&memory, head, DATA, 4, 0, 0);
+        add_chain(&memory, head);
+    }
+    assert!(queues.drain(0, |_| Ok(Completion::Used(4))).unwrap());
+    for head in [6, 7, 0, 1] {
+        add_chain(&memory, head);
+    }
+    queues.drain(0, |_| Ok(Completion::Deferred)).unwrap();
+    assert_eq!(queues.state(0).unwrap().next_avail, 10);
+
+    // The cursor is a raw counter; the ring index is its remainder.
+    let saved = queues.save_rewound(0, &[6, 7, 0, 1]).unwrap();
+    assert_eq!(saved[0].next_avail, 6);
+    assert_eq!(saved[0].next_used, 6);
+    let mut restored =
+        VirtQueues::restore(&saved, &[SIZE], false, false, Arc::clone(&memory).into()).unwrap();
+    let mut heads = Vec::new();
+    restored
+        .drain(0, |chain| {
+            heads.push(chain.head_index());
+            Ok(Completion::Deferred)
+        })
+        .unwrap();
+    assert_eq!(heads, [6, 7, 0, 1]);
+    assert_eq!(restored.state(0).unwrap().next_avail, 10);
+}
+
+#[test]
 fn restore_rejects_count_max_size_and_event_idx_mismatches() {
     let memory = memory();
     let state = prepared(ready_queue(), false, false, &memory)
