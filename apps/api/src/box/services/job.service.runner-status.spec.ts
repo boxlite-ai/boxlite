@@ -86,7 +86,7 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(jobRepository.query).toHaveBeenCalledTimes(1)
     const [sql, params] = jobRepository.query.mock.calls[0]
     expect(sql).toContain('UPDATE job AS j')
-    expect(sql).toContain('"runnerId"=v."runnerId"')
+    expect(sql).toContain('j."runnerId"=v."runnerId"')
     expect(sql).toContain('version=j.version+1')
     expect(sql).toContain('RETURNING j.*')
     expect(sql).toContain('pg_input_is_valid')

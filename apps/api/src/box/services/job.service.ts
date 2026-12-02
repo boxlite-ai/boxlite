@@ -394,12 +394,12 @@ export class JobService {
       ;[rows] = (await this.jobRepository.query(
         `WITH input AS (
            SELECT * FROM jsonb_to_recordset($1::jsonb)
-             AS v("jobId" uuid, "runnerId" text, status text, "errorMessage" text, "resultMetadata" text, now timestamptz)
+             AS v("jobId" uuid, "runnerId" text, status job_status_enum, "errorMessage" text, "resultMetadata" text, now timestamptz)
          )
          UPDATE job AS j
          SET status=v.status,
-             "errorMessage"=COALESCE(v."errorMessage", "errorMessage"),
-             "resultMetadata"=COALESCE(v."resultMetadata", "resultMetadata"),
+             "errorMessage"=COALESCE(v."errorMessage", j."errorMessage"),
+             "resultMetadata"=COALESCE(v."resultMetadata", j."resultMetadata"),
              "startedAt"=CASE
                WHEN v.status='IN_PROGRESS' AND "startedAt" IS NULL THEN v.now
                ELSE "startedAt"
@@ -423,7 +423,7 @@ export class JobService {
              version=j.version+1
          FROM input AS v
          WHERE j.id=v."jobId"
-           AND "runnerId"=v."runnerId"
+           AND j."runnerId"=v."runnerId"
            AND (
              j.status=v.status
              OR (j.status='PENDING' AND v.status IN ('IN_PROGRESS', 'FAILED'))
