@@ -4615,12 +4615,23 @@ components:
       type: object
     CreateApiKey:
       example:
+        proxyPermissions:
+        - write:proxies
+        - write:proxies
         name: My API Key
         permissions:
         - write:registries
         - write:registries
         expiresAt: 2025-06-09T12:00:00Z
       properties:
+        proxyPermissions:
+          description: Outbound proxy permissions
+          items:
+            enum:
+            - write:proxies
+            - delete:proxies
+            type: string
+          type: array
         name:
           description: The name of the API key
           example: My API Key
@@ -4665,6 +4676,9 @@ components:
       type: object
     ApiKeyResponse:
       example:
+        proxyPermissions:
+        - write:proxies
+        - write:proxies
         name: My API Key
         value: bb_sk_1234567890abcdef
         createdAt: 2024-03-14T12:00:00Z
@@ -4673,6 +4687,14 @@ components:
         - write:registries
         expiresAt: 2025-06-09T12:00:00Z
       properties:
+        proxyPermissions:
+          description: Outbound proxy permissions
+          items:
+            enum:
+            - write:proxies
+            - delete:proxies
+            type: string
+          type: array
         name:
           description: The name of the API key
           example: My API Key
@@ -4729,6 +4751,9 @@ components:
       type: object
     ApiKeyList:
       example:
+        proxyPermissions:
+        - write:proxies
+        - write:proxies
         name: My API Key
         value: bb_********************def
         createdAt: 2024-03-14T12:00:00Z
@@ -4739,6 +4764,14 @@ components:
         expiresAt: 2024-03-14T12:00:00Z
         userId: "123"
       properties:
+        proxyPermissions:
+          description: Outbound proxy permissions
+          items:
+            enum:
+            - write:proxies
+            - delete:proxies
+            type: string
+          type: array
         name:
           description: The name of the API key
           example: My API Key
@@ -4942,6 +4975,9 @@ components:
       type: object
     OrganizationRole:
       example:
+        proxyPermissions:
+        - write:proxies
+        - write:proxies
         id: id
         name: name
         description: description
@@ -4952,6 +4988,14 @@ components:
         createdAt: 2000-01-23T04:56:07.000+00:00
         updatedAt: 2000-01-23T04:56:07.000+00:00
       properties:
+        proxyPermissions:
+          description: Outbound proxy permissions
+          items:
+            enum:
+            - write:proxies
+            - delete:proxies
+            type: string
+          type: array
         id:
           description: Role ID
           type: string
@@ -5019,7 +5063,10 @@ components:
         status: pending
         role: owner
         assignedRoles:
-        - id: id
+        - proxyPermissions:
+          - write:proxies
+          - write:proxies
+          id: id
           name: name
           description: description
           permissions:
@@ -5028,7 +5075,10 @@ components:
           isGlobal: true
           createdAt: 2000-01-23T04:56:07.000+00:00
           updatedAt: 2000-01-23T04:56:07.000+00:00
-        - id: id
+        - proxyPermissions:
+          - write:proxies
+          - write:proxies
+          id: id
           name: name
           description: description
           permissions:
@@ -5343,12 +5393,23 @@ components:
       type: object
     CreateOrganizationRole:
       example:
+        proxyPermissions:
+        - write:proxies
+        - write:proxies
         name: Maintainer
         description: Can manage all resources
         permissions:
         - write:registries
         - write:registries
       properties:
+        proxyPermissions:
+          description: Outbound proxy permissions
+          items:
+            enum:
+            - write:proxies
+            - delete:proxies
+            type: string
+          type: array
         name:
           description: The name of the role
           example: Maintainer
@@ -5391,12 +5452,23 @@ components:
       type: object
     UpdateOrganizationRole:
       example:
+        proxyPermissions:
+        - write:proxies
+        - write:proxies
         name: Maintainer
         description: Can manage all resources
         permissions:
         - write:registries
         - write:registries
       properties:
+        proxyPermissions:
+          description: Outbound proxy permissions
+          items:
+            enum:
+            - write:proxies
+            - delete:proxies
+            type: string
+          type: array
         name:
           description: The name of the role
           example: Maintainer
@@ -5446,7 +5518,10 @@ components:
         role: owner
         isDefaultForUser: true
         assignedRoles:
-        - id: id
+        - proxyPermissions:
+          - write:proxies
+          - write:proxies
+          id: id
           name: name
           description: description
           permissions:
@@ -5455,7 +5530,10 @@ components:
           isGlobal: true
           createdAt: 2000-01-23T04:56:07.000+00:00
           updatedAt: 2000-01-23T04:56:07.000+00:00
-        - id: id
+        - proxyPermissions:
+          - write:proxies
+          - write:proxies
+          id: id
           name: name
           description: description
           permissions:

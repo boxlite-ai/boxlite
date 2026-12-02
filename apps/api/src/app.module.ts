@@ -37,7 +37,7 @@ import { StatusSyncModule } from './status-sync/status-sync.module'
 import { OpenFeatureModule } from '@openfeature/nestjs-sdk'
 import { OpenFeaturePostHogProvider } from './common/providers/openfeature-posthog.provider'
 import { LoggerModule } from 'nestjs-pino'
-import { getPinoTransport, swapMessageAndObject } from './common/utils/pino.util'
+import { getPinoRequestOptions, getPinoTransport } from './common/utils/pino.util'
 import { Redis } from 'ioredis'
 import { ThrottlerStorageRedisService } from '@nest-lab/throttler-storage-redis'
 import { RegionModule } from './region/region.module'
@@ -56,13 +56,7 @@ import { MigrationDataSource } from './migrations/migration-data-source'
         const isProduction = configService.get('production')
         return {
           pinoHttp: {
-            autoLogging: logConfig.requests.enabled,
-            level: logConfig.level,
-            redact: ['req.headers.authorization', 'req.body.turnstileToken', 'req.body.token'],
-            hooks: {
-              logMethod: swapMessageAndObject,
-            },
-            quietReqLogger: true,
+            ...getPinoRequestOptions(logConfig.requests.enabled, logConfig.level),
             transport: getPinoTransport(isProduction, logConfig),
           },
         }
@@ -74,7 +68,10 @@ import { MigrationDataSource } from './migrations/migration-data-source'
     }),
     TypeOrmModule.forRootAsync({
       inject: [TypedConfigService],
-      dataSourceFactory: async (options) => new MigrationDataSource(options!),
+      dataSourceFactory: async (options) => {
+        if (!options) throw new Error('Missing API database options')
+        return new MigrationDataSource(options)
+      },
       useFactory: (configService: TypedConfigService) => {
         return {
           type: 'postgres',

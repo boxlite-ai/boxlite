@@ -270,8 +270,37 @@ See the [outbound durability contract](../../../../docs/contributing/architectur
 CLI and application startup run pending migrations in `each` mode: each ordinary
 migration has its own transaction, while an explicit `transaction = false` allows
 operations such as concurrent index builds. A later failure leaves earlier completed
-migrations recorded; fix the failure and rerun to resume. The activation facts migration
-still creates its table and backfill atomically.
+migrations recorded. The activation facts migration still creates its table and backfill atomically.
+
+API startup and the migration CLI serialize runs and reverts per PostgreSQL database.
+The session that owns the migration lock reads history, applies DDL, and records each
+migration.
+
+A competing process completes each unsuccessful lock attempt before sleeping and fails
+after 90 seconds of waiting. During the first rollout, fence older migration runners or
+use an isolated database with access restricted to the updated runner.
+
+```mermaid
+sequenceDiagram
+    participant A as First API or CLI
+    participant DB as PostgreSQL
+    participant B as Competing API or CLI
+    A->>DB: Acquire the session lock
+    A->>DB: Read migration history
+    B->>DB: Try to acquire the lock
+    DB-->>B: Busy, statement completes
+    Note over B: Wait outside the database statement
+    A->>DB: Apply DDL and record history
+    A->>DB: Release the lock
+    B->>DB: Acquire the lock and read current history
+```
+
+The outbound proxy Registry checks the unique index on `box ("organizationId", id)`
+before creating its foreign key. An intermediate repair migration also checks databases
+that have already recorded the original index migration.
+
+The repair keeps a usable index and rebuilds a matching invalid index concurrently.
+An unexpected object under the index name stops the migration for inspection.
 
 ```bash
 npm run migration:revert
@@ -286,7 +315,8 @@ concurrent DDL, use:
 npm run migration:revert -- --transaction none
 ```
 
-For example, `AddAdminUsageWindowIndexes1792470000000` and
+For example, `AddAdminUsageWindowIndexes1792470000000`,
+`IndexBoxOrganizationForProxy1795000000000` and
 `AddBoxCreationQuotaIndex1795478400000` both drop their indexes concurrently.
 TypeORM `0.3.31` starts a transaction for `undoLastMigration` in `each` mode even
 when the migration declares `transaction = false`. Concurrent index drops require
@@ -298,11 +328,25 @@ rebuilds invalid indexes, and skips dropping indexes that are already absent.
 The migration lock serializes migration runners. Concurrent DDL can still wait for
 older application transactions. Account for those waits when planning production capacity.
 
+Application rollback must retain the Registry schema and binding protection. A schema
+revert requires a fenced stage and a Runner inventory that confirms no live or uncertain
+bindings.
+
+The Registry revert refuses stored registrations, references, revisions or keys.
+The intermediate repair leaves the index in place when reverted.
+
+On a fresh migration history, the Registry was applied after the intermediate repair
+and reverts first. An existing Registry database records the repair after the Registry
+and therefore reverts the repair first.
+
+Use the nontransactional command above when the original index migration is next in
+the applied history and its dependent foreign key has been removed.
+
 **Important behaviors:**
 
 - Reverts one migration at a time - run multiple times to revert multiple migrations
 - Uses the combined data-source that sees all migrations
-- The revert order follows the execution timestamp, not the folder structure
+- TypeORM reverts the most recent row by migration history ID, regardless of the migration's timestamp
 - Always test revert scripts in development before relying on them in production
 
 **Recommendation:** After reverting, you may need to also revert the corresponding entity changes and regenerate migrations to keep everything in sync.
