@@ -6,6 +6,7 @@ use std::{collections::HashSet, io};
 use boxlite_hypervisor::{X86VcpuState, X86VmState};
 use serde::{Deserialize, Serialize};
 
+use super::image::{VERSION_V1, VERSION_V2};
 use crate::{Error, Result, bus::NamedDeviceSnapshot, config::MAX_VCPUS, hotplug::HotplugSnapshot};
 
 const CR0_PG: u64 = 1 << 31;
@@ -13,7 +14,6 @@ const CR4_PAE: u64 = 1 << 5;
 const EFER_LMA: u64 = 1 << 10;
 const MAX_DEVICES: usize = 32;
 const MAX_DEVICE_PAYLOAD_BYTES: usize = 64 * 1024;
-const VERSION_V1: u32 = 1;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct MachineState {
@@ -48,24 +48,26 @@ impl MachineState {
         if !(1..=usize::from(MAX_VCPUS)).contains(&count) || count != expected as usize {
             return Err(invalid("invalid machine vCPU count"));
         }
-        let (state, trailing) = if version == VERSION_V1 {
-            let ((vcpus, platform, devices), trailing) = postcard::take_from_bytes::<(
-                Vec<VcpuRecord>,
-                X86VmState,
-                Vec<NamedDeviceSnapshot>,
-            )>(bytes)
-            .map_err(decode_error)?;
-            (
-                Self {
-                    vcpus,
-                    platform,
-                    devices,
-                    hotplug: None,
-                },
-                trailing,
-            )
-        } else {
-            postcard::take_from_bytes::<Self>(bytes).map_err(decode_error)?
+        let (state, trailing) = match version {
+            VERSION_V1 => {
+                let ((vcpus, platform, devices), trailing) = postcard::take_from_bytes::<(
+                    Vec<VcpuRecord>,
+                    X86VmState,
+                    Vec<NamedDeviceSnapshot>,
+                )>(bytes)
+                .map_err(decode_error)?;
+                (
+                    Self {
+                        vcpus,
+                        platform,
+                        devices,
+                        hotplug: None,
+                    },
+                    trailing,
+                )
+            }
+            VERSION_V2 => postcard::take_from_bytes::<Self>(bytes).map_err(decode_error)?,
+            _ => return Err(invalid("unsupported snapshot version")),
         };
         if !trailing.is_empty() {
             return Err(invalid("trailing bytes in machine state"));

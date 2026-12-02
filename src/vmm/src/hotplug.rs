@@ -49,12 +49,55 @@ const GUEST_PLUGGABLE_END: u64 = 1 << 46;
 /// Maximum number of 128 MiB hotplug slots accepted in a snapshot (4 TiB).
 pub(crate) const MAX_HOTPLUG_SLOTS: usize = 32_768;
 
-/// Snapshot metadata for the hotplug window and its plugged 2 MiB blocks.
+/// Snapshot metadata for the hotplug window, target size, and plugged 2 MiB blocks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HotplugSnapshot {
     pub(crate) base: u64,
+    pub(crate) requested: u64,
     /// One bitmask per 128 MiB slot (`BLOCKS_PER_SLOT == 64`; bit `b` is block `b`).
+    #[serde(deserialize_with = "deserialize_slot_bitmaps")]
     pub(crate) slot_bitmaps: Vec<u64>,
+}
+
+fn deserialize_slot_bitmaps<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedBitmaps;
+
+    impl<'de> serde::de::Visitor<'de> for BoundedBitmaps {
+        type Value = Vec<u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "at most {MAX_HOTPLUG_SLOTS} hotplug slot bitmaps with an exact declared length"
+            )
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let len = seq
+                .size_hint()
+                .filter(|&len| len <= MAX_HOTPLUG_SLOTS)
+                .ok_or_else(|| serde::de::Error::custom("hotplug slot bitmap sequence too long"))?;
+            let mut values = Vec::with_capacity(len);
+            for i in 0..len {
+                values.push(
+                    seq.next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?,
+                );
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::invalid_length(len + 1, &self));
+            }
+            Ok(values)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedBitmaps)
 }
 
 impl HotplugSnapshot {
@@ -76,6 +119,9 @@ impl HotplugSnapshot {
         if end > GUEST_PLUGGABLE_END {
             return Err(invalid("hotplug snapshot exceeds guest physical limit"));
         }
+        if !self.requested.is_multiple_of(SLOT_SIZE) || self.requested > size {
+            return Err(invalid("invalid hotplug requested size in snapshot"));
+        }
         Ok(())
     }
 
@@ -91,6 +137,7 @@ impl HotplugSnapshot {
 /// Restored hotplug slot mappings loaded from a snapshot before KVM registration.
 pub(crate) struct RestoredHotplug {
     window: HotplugWindow,
+    requested: u64,
     slots: Vec<Option<Arc<GuestRegionMmap>>>,
     plugged: Vec<bool>,
 }
@@ -104,11 +151,16 @@ impl RestoredHotplug {
         self.window
     }
 
+    pub(crate) fn requested(&self) -> u64 {
+        self.requested
+    }
+
     pub(crate) fn read_image(
         snapshot: HotplugSnapshot,
         reader: &mut impl io::Read,
     ) -> io::Result<Self> {
         snapshot.validate_static()?;
+        let requested = snapshot.requested;
         let window = HotplugWindow {
             base: snapshot.base,
             slots: snapshot.slot_bitmaps.len(),
@@ -142,6 +194,7 @@ impl RestoredHotplug {
         }
         Ok(Self {
             window,
+            requested,
             slots,
             plugged,
         })
@@ -352,8 +405,8 @@ impl<V: Vm + ?Sized> HotplugMemory<V> {
         Ok(())
     }
 
-    /// Captures the window base and per-slot plugged block bitmaps.
-    pub(crate) fn snapshot(&self) -> HotplugSnapshot {
+    /// Captures the window base, target size, and per-slot plugged block bitmaps.
+    pub(crate) fn snapshot(&self, requested: u64) -> HotplugSnapshot {
         let slot_bitmaps = self
             .plugged
             .as_chunks::<BLOCKS_PER_SLOT>()
@@ -370,6 +423,7 @@ impl<V: Vm + ?Sized> HotplugMemory<V> {
             .collect();
         HotplugSnapshot {
             base: self.base,
+            requested,
             slot_bitmaps,
         }
     }

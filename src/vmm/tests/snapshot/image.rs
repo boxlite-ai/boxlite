@@ -270,7 +270,7 @@ mod linux {
                 GuestAddress(base + 2 * BLOCK_SIZE),
             )
             .unwrap();
-        let snap: HotplugSnapshot = hotplug.snapshot();
+        let snap: HotplugSnapshot = hotplug.snapshot(0);
         assert_eq!(snap.slot_bitmaps, [0b101, 0]);
 
         let mut state = Vec::new();
@@ -290,6 +290,7 @@ mod linux {
         // 0 plugged blocks writes 0 extra bytes even in v2.
         let empty_snap = HotplugSnapshot {
             base,
+            requested: 0,
             slot_bitmaps: vec![0, 0],
         };
         let mut state0 = Vec::new();

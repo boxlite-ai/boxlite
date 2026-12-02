@@ -48,7 +48,6 @@ const MIB: u64 = 1 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct MemSnapshot {
     negotiated_features: u64,
-    requested: u64,
     queue: QueueSnapshot,
 }
 
@@ -122,14 +121,23 @@ impl<H: Vm + ?Sized> VirtioMem<H> {
     }
 
     #[cfg_attr(
-        not(all(target_os = "linux", target_arch = "x86_64")),
+        all(not(test), not(all(target_os = "linux", target_arch = "x86_64"))),
         expect(
             dead_code,
             reason = "Only Linux x86_64 cold restore installs hotplug slots."
         )
     )]
     pub(crate) fn install_restored_memory(&mut self, restored: RestoredHotplug) -> io::Result<()> {
-        self.memory.restore_slots(restored)
+        let requested = restored.requested();
+        if !requested.is_multiple_of(SLOT_SIZE) || requested > self.memory.size() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "restored hotplug requested size is invalid",
+            ));
+        }
+        self.memory.restore_slots(restored)?;
+        self.requested = requested;
+        Ok(())
     }
 
     fn attach_active(&mut self, ctx: ActivationContext) -> std::result::Result<(), DeviceError> {
@@ -348,7 +356,7 @@ impl<H: Vm + Send + Sync + ?Sized> VirtioDevice for VirtioMem<H> {
     }
 
     fn hotplug_state(&self) -> Option<HotplugSnapshot> {
-        Some(self.memory.snapshot())
+        Some(self.memory.snapshot(self.requested))
     }
 
     fn save_state(&self) -> std::result::Result<DeviceSnapshot, SnapshotError> {
@@ -370,7 +378,6 @@ impl<H: Vm + Send + Sync + ?Sized> VirtioDevice for VirtioMem<H> {
         }
         let snap = MemSnapshot {
             negotiated_features: self.features,
-            requested: self.requested,
             queue: QueueSnapshot::from(queue),
         };
         let payload = postcard::to_allocvec(&snap)
@@ -425,11 +432,6 @@ impl<H: Vm + Send + Sync + ?Sized> VirtioDevice for VirtioMem<H> {
                 "virtio-mem snapshot ring features unsupported",
             ));
         }
-        if !snap.requested.is_multiple_of(SLOT_SIZE) || snap.requested > self.memory.size() {
-            return Err(DeviceError::NeedsReset(
-                "virtio-mem snapshot requested size invalid",
-            ));
-        }
         if snap.queue.next_avail != snap.queue.next_used {
             return Err(DeviceError::NeedsReset(
                 "virtio-mem snapshot queue indices diverge",
@@ -451,7 +453,6 @@ impl<H: Vm + Send + Sync + ?Sized> VirtioDevice for VirtioMem<H> {
             }
         })?;
         self.attach_active(ctx.into_activation(queues))?;
-        self.requested = snap.requested;
         Ok(())
     }
 

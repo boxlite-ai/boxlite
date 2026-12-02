@@ -1881,7 +1881,7 @@ fn build_virtio_mem_v2_snapshot(
 
     let mut hp = HotplugMemory::new(Arc::new(MockVm::new()), ram.memory().clone(), window);
     hp.plug(hp.blocks(hotplug_base, 1).unwrap()).unwrap();
-    let hp_snap = hp.snapshot();
+    let hp_snap = hp.snapshot(128 << 20);
 
     // Place a split virtqueue either in hotplug RAM (hotplug_base) or boot RAM (0x10000).
     let q_base = if queue_in_hotplug {
@@ -1902,7 +1902,6 @@ fn build_virtio_mem_v2_snapshot(
         #[derive(serde::Serialize)]
         struct MemSnap {
             negotiated_features: u64,
-            requested: u64,
             queue: QueueSnapshot,
         }
         Some(DeviceSnapshot {
@@ -1910,7 +1909,6 @@ fn build_virtio_mem_v2_snapshot(
             version: 1,
             payload: postcard::to_allocvec(&MemSnap {
                 negotiated_features: 1 << 1,
-                requested: 128 << 20,
                 queue: QueueSnapshot {
                     max_size: 128,
                     size: 16,
@@ -2035,6 +2033,33 @@ fn virtio_mem_restore_validates_memory_len_and_unmaps_on_chipset_failure() {
         .count();
     assert_eq!(maps, 2); // 1 boot RAM + 1 hotplug slot
     assert_eq!(unmaps, 2);
+
+    // Non-file stream (memory_len: None) rejects v2 truncation and trailing bytes.
+    let (trunc_backend, _) = backend(Failure::None);
+    let err = from_readers_with_devices(
+        &mut state.as_slice(),
+        &mut &memory[..memory.len() - 1],
+        None,
+        &cfg,
+        Box::new(io::sink()),
+        |_, _| Ok(move || Ok(trunc_backend)),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+
+    let mut trailing_mem = memory.clone();
+    trailing_mem.push(0);
+    let (trail_backend, _) = backend(Failure::None);
+    let err = from_readers_with_devices(
+        &mut state.as_slice(),
+        &mut trailing_mem.as_slice(),
+        None,
+        &cfg,
+        Box::new(io::sink()),
+        |_, _| Ok(move || Ok(trail_backend)),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
 }
 
 #[test]
@@ -2261,6 +2286,7 @@ fn kvm_linux_virtio_mem_snapshot_restore_and_grow_shrink() {
     });
     assert_eq!(vm.run().unwrap(), VmExit::StopRequested, "{}", log.text());
     src_driver.join().unwrap();
+    drop(vm);
 
     // Cold restore into a fresh VM.
     let restored_log = SerialSink::default();
