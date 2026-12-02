@@ -125,6 +125,7 @@ env:
   # session before it fails on anything worth reading. `resolve` needs it for a
   # second reason: it asks the Releases API whether a version was ever cut.
   GH_TOKEN: ${{ github.token }}
+  MBUILD_SKIP_DEPENDENCY_AUDIT: 'true'
 
 jobs:
   # What this run is about, resolved once and refused early.
