@@ -26,6 +26,7 @@ import {
   Query,
   Body,
   Header,
+  Optional,
 } from '@nestjs/common'
 import { ApiTags, ApiBearerAuth, ApiExcludeController } from '@nestjs/swagger'
 import { createProxyMiddleware, errorResponsePlugin, fixRequestBody, Options } from 'http-proxy-middleware'
@@ -49,6 +50,7 @@ import { TunnelService } from '../box/services/tunnel.service'
 import { PrepareTunnelDto } from '../box/dto/tunnel.dto'
 import { requestTiming } from '../common/utils/request-timing.util'
 import { RunnerProxyAgents } from './runner-proxy-agents'
+import { AttachTicketService } from '../box/services/attach-ticket.service'
 import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
 import { requestContext, UserContext } from '../common/decorators/user-context.decorator'
 import { Context } from '../common/context/context'
@@ -131,6 +133,7 @@ export class BoxliteProxyController {
     private readonly autoResume: BoxAutoResumeService,
     private readonly tunnelService: TunnelService,
     private readonly proxyAgents: RunnerProxyAgents,
+    @Optional() private readonly attachTickets?: AttachTicketService,
   ) {}
 
   @All(':boxId/exec')
@@ -214,6 +217,20 @@ export class BoxliteProxyController {
               proxyRes: (upstream) => {
                 try {
                   execId = upstream.headers.location?.match(/\/executions\/([^/?#]+)(?:[?#]|$)/)?.[1]
+                  if ((upstream.statusCode ?? 500) === 201 && execId && this.attachTickets) {
+                    void this.attachTickets
+                      .issue({
+                        userId: authContext.userId,
+                        organizationId: authContext.organizationId,
+                        boxId: resolvedBoxId,
+                        execId,
+                        userRole: authContext.role,
+                      })
+                      .then((ticket) => {
+                        if (!res.headersSent) res.setHeader('x-boxlite-attach-ticket', ticket)
+                      })
+                      .catch(() => undefined)
+                  }
                   recordForwarded((upstream.statusCode ?? 500) >= 400 ? 'error' : 'ok')
                 } catch {}
               },
