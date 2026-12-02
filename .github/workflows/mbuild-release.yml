@@ -47,8 +47,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     outputs:
-      sha: ${{ steps.ref.outputs.sha || steps.source.outputs.sha }}
+      build_plan: ${{ steps.retry.outputs.plan }}
+      sha: ${{ steps.ref.outputs.sha }}
+      source_sha: ${{ steps.source.outputs.sha }}
       mode: ${{ steps.selection.outputs.mode }}
       builds: ${{ steps.selection.outputs.builds }}
       group: ${{ steps.selection.outputs.group }}
@@ -175,44 +178,71 @@ jobs:
           echo "names=$names" >> "$GITHUB_OUTPUT"
           echo "$SHA declares $names"
 
+      - name: Select reusable builds from this release run
+        if: inputs.command == 'publish'
+        id: retry
+        env:
+          SHA: ${{ steps.ref.outputs.sha }}
+          TAG: ${{ inputs.tag }}
+        run: node apps/infra/scripts/release-build-plan.mjs
+
+  standalone-build:
+    needs: resolve
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'build' }}
+    cache-mode: read
+    uses: ./.github/workflows/release-source-build.yml
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    with:
+      ref: ${{ needs.resolve.outputs.source_sha }}
+      builds: ${{ needs.resolve.outputs.builds }}
+      linux_x64_only: ${{ inputs.command == 'publish-runner' }}
+
   build-runtime:
     needs: resolve
-    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON(needs.resolve.outputs.builds), 'runtime') }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'runtime') }}
     uses: ./.github/workflows/build-runtime.yml
     permissions:
       contents: read
       id-token: write
       attestations: write
     with:
+      build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
-      tag: ${{ needs.resolve.outputs.mode != 'build' && inputs.tag || '' }}
+      tag: ${{ inputs.tag }}
 
   build-wheels:
     needs: resolve
-    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON(needs.resolve.outputs.builds), 'wheels') }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'wheels') }}
     uses: ./.github/workflows/build-wheels.yml
     with:
+      build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-node:
     needs: resolve
-    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON(needs.resolve.outputs.builds), 'node') }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'node') }}
     uses: ./.github/workflows/build-node.yml
     with:
+      build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
 
   build-c:
     needs: resolve
-    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON(needs.resolve.outputs.builds), 'c') }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'c') }}
     uses: ./.github/workflows/build-c.yml
     with:
+      build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
       full_release: ${{ needs.resolve.outputs.mode == 'release' }}
       linux_x64_only: ${{ inputs.command == 'publish-runner' }}
 
   build-go:
     needs: [resolve, build-c]
-    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON(needs.resolve.outputs.builds), 'go') }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'go') }}
     permissions:
       contents: read
       actions: read
@@ -222,12 +252,13 @@ jobs:
 
   build-runner-binary:
     needs: [resolve, build-c]
-    if: ${{ github.ref == 'refs/heads/main' && contains(fromJSON(needs.resolve.outputs.builds), 'runner') }}
+    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode != 'build' && contains(fromJSON(needs.resolve.outputs.builds), 'runner') }}
     uses: ./.github/workflows/build-runner-binary.yml
     with:
+      build_plan: ${{ needs.resolve.outputs.build_plan }}
       ref: ${{ needs.resolve.outputs.sha }}
       libboxlite_source: artifact
-      release_tag: ${{ needs.resolve.outputs.mode != 'build' && inputs.tag || '' }}
+      release_tag: ${{ inputs.tag }}
 
   publish:
     concurrency:
@@ -252,20 +283,41 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
+        if: >-
+          fromJSON(needs.resolve.outputs.build_plan || '{}').attempt == github.run_attempt &&
+          fromJSON(needs.resolve.outputs.build_plan || '{}').sources[format('ghcr-{0}', matrix.artifact)] != ''
+        with:
+          version: 1.3.6
+      - name: Restore release build cache
+        id: cache
+        if: needs.resolve.outputs.build_plan != ''
+        uses: ./.github/actions/release-build-cache
+        with:
+          mode: restore
+          unit: ghcr-${{ matrix.artifact }}
+          plan: ${{ needs.resolve.outputs.build_plan }}
+          registry-ref: ghcr.io/${{ github.repository }}/${{ matrix.artifact }}:${{ inputs.tag }}-${{ needs.resolve.outputs.sha }}
+
       - uses: actions/checkout@v5
+        if: steps.cache.outputs.hit != 'true'
         with:
           persist-credentials: false
           ref: ${{ needs.resolve.outputs.sha }}
           path: release-source
       - uses: ./.github/actions/setup-infra
+        if: steps.cache.outputs.hit != 'true'
 
       - name: Keep registry credentials out of HOME
+        if: steps.cache.outputs.hit != 'true'
         run: |
           set -Eeuo pipefail
           install -d -m 700 "$RUNNER_TEMP/docker"
           echo "DOCKER_CONFIG=$RUNNER_TEMP/docker" >> "$GITHUB_ENV"
 
       - name: Build and upload
+        if: steps.cache.outputs.hit != 'true'
+        id: built
         working-directory: apps/infra
         env:
           SHA: ${{ needs.resolve.outputs.sha }}
@@ -277,6 +329,8 @@ jobs:
           set -Eeuo pipefail
           npm run --silent mbuild publish -- --tag "$SHA" --ghcr "$GHCR_REPOSITORY" --artifact "$ARTIFACT" --version "$TAG" \
             --replace --output "$GITHUB_WORKSPACE/image.json"
+          manifest=$(jq -er '.[0].digest' "$GITHUB_WORKSPACE/image.json")
+          echo "manifest=${manifest#sha256:}" >> "$GITHUB_OUTPUT"
           jq -n --arg sha "$SHA" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{sha: $sha, run: $run, attempt: $attempt}' > "$GITHUB_WORKSPACE/producer.json"
 
@@ -288,6 +342,20 @@ jobs:
           path: |
             image.json
             producer.json
+
+      - name: Save release build cache
+        id: saved
+        if: needs.resolve.outputs.build_plan != '' && steps.cache.outputs.hit != 'true'
+        uses: ./.github/actions/release-build-cache
+        with:
+          mode: save
+          unit: ghcr-${{ matrix.artifact }}
+          plan: ${{ needs.resolve.outputs.build_plan }}
+          manifest: ${{ steps.built.outputs.manifest }}
+
+      - name: Build cache receipt ${{ steps.saved.outputs.key }}
+        if: steps.saved.outputs.key != ''
+        run: echo 'Recorded build output digests for whole-run retries.'
 
       - name: Report
         if: always()
@@ -321,15 +389,47 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
       packages: write
     steps:
+      - name: Select the immutable Runner archive
+        id: source
+        run: |
+          set -euo pipefail
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=runner-linux-amd64" \
+            --jq '[.artifacts[] | select(.expired == false)] | select(length == 1) | .[0].id')
+          [[ "$id" =~ ^[1-9][0-9]*$ ]]
+          echo "id=$id" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
-          name: runner-linux-amd64
+          artifact-ids: ${{ steps.source.outputs.id }}
+          merge-multiple: true
+      - name: Check out release cache tooling
+        if: needs.resolve.outputs.build_plan != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout: .github/actions/release-build-cache
+          persist-credentials: false
+
       - uses: oras-project/setup-oras@5e2f2482b30b0cb3e14e67f89a80c88c659a7c63 # v2.0.3
         with:
           version: 1.3.6
+      - name: Restore release build cache
+        id: cache
+        if: needs.resolve.outputs.build_plan != ''
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: restore
+          unit: ghcr-runner
+          plan: ${{ needs.resolve.outputs.build_plan }}
+          registry-ref: ghcr.io/${{ github.repository }}/runner:${{ inputs.tag }}-${{ needs.resolve.outputs.sha }}
+          dependency: boxlite-runner-${{ inputs.tag }}-linux-amd64.tar.gz
+
       - name: Push the exact Runner archive
+        if: steps.cache.outputs.hit != 'true'
+        id: built
         env:
           TAG: ${{ inputs.tag }}
           SHA: ${{ needs.resolve.outputs.sha }}
@@ -343,20 +443,34 @@ jobs:
             --annotation "org.opencontainers.image.revision=$SHA" --annotation "org.opencontainers.image.version=$TAG" \
             --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$tarball:application/gzip"
           manifest=$(oras resolve --oci-layout "$layout")
+          echo "manifest=${manifest#sha256:}" >> "$GITHUB_OUTPUT"
           archive="sha256:$(sha256sum "$tarball" | cut -d' ' -f1)"
           registry_config="$RUNNER_TEMP/oras-registry.json"
           printf '%s' "$GH_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin --registry-config "$registry_config"
           oras cp --from-oci-layout --to-registry-config "$registry_config" "$layout" "$repo:$TAG-$SHA"
-          [[ "$(oras resolve --registry-config "$registry_config" "$repo:$TAG-$SHA")" == "$manifest" ]]
-          oras manifest fetch --registry-config "$registry_config" "$repo@$manifest" | jq -e --arg archive "$archive" \
-            '.layers | length == 1 and .[0].digest == $archive' >/dev/null
-          # A fresh host has no Actions token. Exercise its read boundary before dev approval.
-          printf '{"auths":{}}\n' > "$RUNNER_TEMP/anonymous-registry.json"
-          oras manifest fetch --registry-config "$RUNNER_TEMP/anonymous-registry.json" "$repo@$manifest" >/dev/null
-          oras blob fetch --descriptor --registry-config "$RUNNER_TEMP/anonymous-registry.json" "$repo@$archive" >/dev/null
           jq -n --arg manifest "$manifest" --arg archive "$archive" '{manifest: $manifest, archive: $archive}' > runner.json
           jq -n --arg sha "$SHA" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{sha: $sha, run: $run, attempt: $attempt}' > producer.json
+      - name: Verify Runner pins and anonymous host download
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/$GITHUB_REPOSITORY/runner"
+          manifest=$(jq -er '.manifest | select(test("^sha256:[0-9a-f]{64}$"))' runner.json)
+          archive=$(jq -er '.archive | select(test("^sha256:[0-9a-f]{64}$"))' runner.json)
+          tarball="boxlite-runner-$TAG-linux-amd64.tar.gz"
+          local_archive=$(sha256sum "$tarball")
+          [[ "sha256:${local_archive%% *}" == "$archive" ]] || { echo 'Local Runner archive differs from the candidate' >&2; exit 1; }
+          anonymous="$RUNNER_TEMP/anonymous-registry.json"
+          printf '{"auths":{}}\n' > "$anonymous"
+          resolved=$(oras resolve --registry-config "$anonymous" "$repo:$TAG-$SHA")
+          [[ "$resolved" == "$manifest" ]] || { echo 'Runner tag differs from the candidate manifest' >&2; exit 1; }
+          oras manifest fetch --registry-config "$anonymous" "$repo@$manifest" | jq -e --arg archive "$archive" \
+            '.layers | length == 1 and .[0].digest == $archive' >/dev/null
+          downloaded=$(oras blob fetch --output - --registry-config "$anonymous" "$repo@$archive" | sha256sum)
+          [[ "sha256:${downloaded%% *}" == "$archive" ]] || { echo 'Anonymous Runner download differs from the candidate' >&2; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: ghcr-runner
@@ -366,17 +480,91 @@ jobs:
             runner.json
             producer.json
 
+      - name: Save release build cache
+        id: saved
+        if: needs.resolve.outputs.build_plan != '' && steps.cache.outputs.hit != 'true'
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: save
+          unit: ghcr-runner
+          plan: ${{ needs.resolve.outputs.build_plan }}
+          dependency: boxlite-runner-${{ inputs.tag }}-linux-amd64.tar.gz
+          manifest: ${{ steps.built.outputs.manifest }}
+
+      - name: Build cache receipt ${{ steps.saved.outputs.key }}
+        if: steps.saved.outputs.key != ''
+        run: echo 'Recorded build output digests for whole-run retries.'
+
+  draft-runtime:
+    needs: [resolve, build-runtime]
+    if: needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/release-draft-component.yml
+    permissions: { contents: write, actions: read }
+    with:
+      tag: ${{ inputs.tag }}
+      sha: ${{ needs.resolve.outputs.sha }}
+      release_id: ${{ needs.resolve.outputs.release_id }}
+      group: runtime-distribution
+
+  draft-wheels:
+    needs: [resolve, build-wheels]
+    if: needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/release-draft-component.yml
+    permissions: { contents: write, actions: read }
+    with:
+      tag: ${{ inputs.tag }}
+      sha: ${{ needs.resolve.outputs.sha }}
+      release_id: ${{ needs.resolve.outputs.release_id }}
+      group: wheels-
+
+  draft-node:
+    needs: [resolve, build-node]
+    if: needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/release-draft-component.yml
+    permissions: { contents: write, actions: read }
+    with:
+      tag: ${{ inputs.tag }}
+      sha: ${{ needs.resolve.outputs.sha }}
+      release_id: ${{ needs.resolve.outputs.release_id }}
+      group: node-packages
+
+  draft-c:
+    needs: [resolve, build-c]
+    if: needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/release-draft-component.yml
+    permissions: { contents: write, actions: read }
+    with:
+      tag: ${{ inputs.tag }}
+      sha: ${{ needs.resolve.outputs.sha }}
+      release_id: ${{ needs.resolve.outputs.release_id }}
+      group: c-sdk-
+
+  draft-runner:
+    needs: [resolve, build-runner-binary]
+    if: needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/release-draft-component.yml
+    permissions: { contents: write, actions: read }
+    with:
+      tag: ${{ inputs.tag }}
+      sha: ${{ needs.resolve.outputs.sha }}
+      release_id: ${{ needs.resolve.outputs.release_id }}
+      group: runner-linux-amd64
+
   distribution:
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' &&
       ((needs.resolve.outputs.mode == 'release' && needs.publish.result == 'success' && needs.publish-runner.result == 'success' &&
-      needs.build-runtime.result == 'success' && needs.build-wheels.result == 'success' && needs.build-node.result == 'success' && needs.build-c.result == 'success') ||
+      needs.build-runtime.result == 'success' && needs.build-wheels.result == 'success' && needs.build-node.result == 'success' && needs.build-c.result == 'success' &&
+      needs.draft-runtime.result == 'success' && needs.draft-wheels.result == 'success' && needs.draft-node.result == 'success' && needs.draft-c.result == 'success' && needs.draft-runner.result == 'success') ||
       (needs.resolve.outputs.mode == 'component' && needs.resolve.outputs.group != '' && needs[needs.resolve.outputs.producer].result == 'success')) }}
+    concurrency:
+      group: mbuild-release-assets-${{ inputs.tag }}
+      queue: max
     name: Verify release files
-    needs: [resolve, publish, publish-runner, build-runtime, build-wheels, build-node, build-c]
+    needs: [resolve, publish, publish-runner, build-runtime, build-wheels, build-node, build-c, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner]
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       actions: read
     outputs:
       candidate_id: ${{ steps.upload.outputs.artifact-id }}
@@ -409,9 +597,18 @@ jobs:
           if-no-files-found: error
           path: candidate/
 
+      - name: Complete the draft with its verified manifest
+        if: needs.resolve.outputs.mode == 'release'
+        env:
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          CANDIDATE_DIGEST: ${{ steps.stage.outputs.digest }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: node apps/infra/scripts/release-candidate.mjs draft-manifest
+
   dev:
     name: Dev deployment and acceptance
-    needs: [resolve, publish, publish-runner]
+    needs: [resolve, publish, publish-runner, build-runtime, build-c, build-wheels, build-node]
     if: ${{ needs.resolve.outputs.mode == 'release' && github.ref == 'refs/heads/main' }}
     permissions: &rollout-permissions
       contents: read
@@ -422,6 +619,7 @@ jobs:
     uses: ./.github/workflows/mdeploy-all.yml
     with:
       stage: dev
+      allow_e2e_override: true
       ref: ${{ inputs.tag }}
       release_sha: ${{ needs.resolve.outputs.sha }}
       release_images: ${{ needs.resolve.outputs.artifacts }}
@@ -433,6 +631,71 @@ jobs:
       BOXLITE_DEV_API_KEY: ${{ secrets.BOXLITE_DEV_API_KEY }}
       BOXLITE_DEV_P2_API_KEY: ${{ secrets.BOXLITE_DEV_P2_API_KEY }}
       BOXLITE_DEV_P2_READONLY_API_KEY: ${{ secrets.BOXLITE_DEV_P2_READONLY_API_KEY }}
+
+  request-e2e-override:
+    name: Request review of failed dev E2E
+    needs: [resolve, dev]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' &&
+      needs.dev.result == 'success' && needs.dev.outputs.e2e_result == 'failure' &&
+      needs.dev.outputs.failure_evidence_id != '' && needs.dev.outputs.deployment_attempt != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Notify release reviewers of failed tests
+        continue-on-error: true
+        env:
+          TAG: ${{ inputs.tag }}
+          EVIDENCE_ID: ${{ needs.dev.outputs.failure_evidence_id }}
+          DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: node apps/infra/scripts/release-pipeline.mjs override-request
+
+  e2e-override:
+    name: Review failed dev E2E
+    needs: [resolve, dev, request-e2e-override]
+    if: github.ref == 'refs/heads/main' && needs.request-e2e-override.result == 'success'
+    environment: release-e2e-override
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      attempt: ${{ steps.grant.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.dev.outputs.failure_evidence_id }}
+          merge-multiple: true
+          path: e2e-evidence
+      - name: Verify the failed candidate and record its review
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          CANDIDATE: ${{ needs.dev.outputs.candidate_id }}
+          DIGEST: ${{ needs.dev.outputs.candidate_digest }}
+          PINS: ${{ needs.dev.outputs.registry_digests }}
+          EVIDENCE_ID: ${{ needs.dev.outputs.failure_evidence_id }}
+          DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
+        run: node apps/infra/scripts/release-e2e-override.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dev-accepted-${{ needs.dev.outputs.candidate_id }}
+          path: acceptance.json
+          overwrite: true
+          if-no-files-found: error
+      - id: grant
+        env:
+          DEPLOYMENT_ATTEMPT: ${{ needs.dev.outputs.deployment_attempt }}
+        run: echo "attempt=$DEPLOYMENT_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   accepted-candidate:
     name: Locate the previously accepted candidate
@@ -470,8 +733,8 @@ jobs:
       group: mbuild-release-assets-${{ inputs.tag }}
       queue: max
     name: Attach verified release files
-    needs: [resolve, distribution, build-go, dev, accepted-candidate]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((needs.dev.outputs.accepted_attempt != '' && needs.distribution.result == 'success' && needs.build-go.result == 'success') || needs.accepted-candidate.result == 'success' || (needs.resolve.outputs.mode == 'component' && needs.distribution.result == 'success')) }}
+    needs: [resolve, distribution, build-go, dev, e2e-override, accepted-candidate]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && ((needs.dev.result == 'success' && (needs.dev.outputs.accepted_attempt != '' || (needs.e2e-override.result == 'success' && needs.e2e-override.outputs.attempt != '')) && needs.distribution.result == 'success' && needs.build-go.result == 'success') || needs.accepted-candidate.result == 'success' || (needs.resolve.outputs.mode == 'component' && needs.distribution.result == 'success')) }}
     outputs:
       candidate: ${{ needs.distribution.outputs.candidate_id || needs.accepted-candidate.outputs.id }}
       digest: ${{ needs.distribution.outputs.digest || needs.accepted-candidate.outputs.digest }}
@@ -500,7 +763,8 @@ jobs:
           DEPLOYMENT_ID: ${{ needs.dev.outputs.candidate_id }}
           DEPLOYMENT_DIGEST: ${{ needs.dev.outputs.candidate_digest }}
           DEPLOYMENT_PINS: ${{ needs.dev.outputs.registry_digests }}
-          ACCEPTED_ATTEMPT: ${{ needs.dev.outputs.accepted_attempt }}
+          E2E_WAIVED: ${{ needs.e2e-override.result == 'success' }}
+          ACCEPTED_ATTEMPT: ${{ needs.dev.outputs.accepted_attempt || needs.e2e-override.outputs.attempt }}
         run: |
           set -euo pipefail
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "dev-accepted-$DEPLOYMENT_ID" --dir "$RUNNER_TEMP/dev-receipt"
@@ -512,11 +776,12 @@ jobs:
           DIGEST: ${{ needs.distribution.outputs.digest }}
           TAG: ${{ inputs.tag }}
           SHA: ${{ needs.resolve.outputs.sha }}
-          ACCEPTED: ${{ needs.dev.outputs.accepted_attempt }}
+          ACCEPTED: ${{ needs.dev.outputs.accepted_attempt || needs.e2e-override.outputs.attempt }}
         run: |
-          jq -n --argjson run "$GITHUB_RUN_ID" --argjson attempt "$ACCEPTED" --argjson id "$CANDIDATE" \
+          jq --argjson run "$GITHUB_RUN_ID" --argjson attempt "$ACCEPTED" --argjson id "$CANDIDATE" \
             --arg digest "$DIGEST" --arg tag "$TAG" --arg sha "$SHA" \
-            '{run: $run, attempt: $attempt, candidate: $id, digest: $digest, tag: $tag, sha: $sha}' > acceptance.json
+            '(. | {status, approval}) + {run: $run, attempt: $attempt, candidate: $id, digest: $digest, tag: $tag, sha: $sha}' \
+            "$RUNNER_TEMP/dev-receipt/acceptance.json" > acceptance.json
       - uses: actions/upload-artifact@v4
         if: inputs.command == 'publish'
         with:
@@ -847,8 +1112,11 @@ jobs:
 
   prod:
     name: Production deployment
-    needs: [resolve, dev]
-    if: ${{ github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' && needs.dev.outputs.accepted_attempt != '' }}
+    needs: [resolve, dev, e2e-override]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release' &&
+      needs.dev.result == 'success' && (needs.dev.outputs.accepted_attempt != '' ||
+      (needs.e2e-override.result == 'success' && needs.e2e-override.outputs.attempt != '')) }}
     permissions: *rollout-permissions
     uses: ./.github/workflows/mdeploy-all.yml
     with:
@@ -858,7 +1126,8 @@ jobs:
       candidate_id: ${{ needs.dev.outputs.candidate_id }}
       candidate_digest: ${{ needs.dev.outputs.candidate_digest }}
       registry_digests: ${{ needs.dev.outputs.registry_digests }}
-      accepted_attempt: ${{ needs.dev.outputs.accepted_attempt }}
+      accepted_attempt: ${{ needs.dev.outputs.accepted_attempt || needs.e2e-override.outputs.attempt }}
+      e2e_waived: ${{ needs.e2e-override.result == 'success' }}
       components: api+runner
       apply: true
       confirm: true
@@ -867,7 +1136,7 @@ jobs:
 
   report:
     name: Report release failure
-    needs: [resolve, build-runtime, build-wheels, build-node, build-c, build-go, build-runner-binary, publish, publish-runner, distribution, dev, accepted-candidate, attach, pypi, npm, tag-go-module, finalize, publish_crates]
+    needs: [resolve, build-runtime, build-wheels, build-node, build-c, build-go, build-runner-binary, publish, publish-runner, draft-runtime, draft-wheels, draft-node, draft-c, draft-runner, distribution, dev, request-e2e-override, e2e-override, accepted-candidate, attach, pypi, npm, tag-go-module, finalize, publish_crates]
     if: ${{ always() && !inputs['build-only'] && github.ref == 'refs/heads/main' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     permissions:
       contents: read

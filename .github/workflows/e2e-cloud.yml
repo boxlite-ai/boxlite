@@ -122,10 +122,14 @@ run-name: E2E cloud against ${{ inputs.stage || 'dev' }}${{ inputs.tag && format
 on:
   workflow_call:
     outputs:
+      failure_evidence_id:
+        description: Immutable artifact recording verified clients and a failed release test
+        value: ${{ jobs.e2e.outputs.failure_evidence_id }}
       release_result:
         description: Outcome of the release acceptance suite
         value: ${{ jobs.e2e.outputs.release_result }}
     inputs:
+      allow_e2e_override: { required: false, type: boolean, default: false }
       candidate_id: { required: false, type: string }
       candidate_digest: { required: false, type: string }
       release_sha:
@@ -270,10 +274,11 @@ jobs:
     name: E2E suite (${{ inputs.stage || 'dev' }})
     if: ${{ contains(fromJSON('["dev", "stage", "prod"]'), inputs.stage || 'dev') }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.candidate_id && 165 || 45 }}
+    timeout-minutes: 45
     cache-mode: read
     outputs:
       release_result: ${{ steps.acceptance.outputs.result }}
+      failure_evidence_id: ${{ steps.verdict.outputs.result == 'failure' && steps.receipt.outputs.artifact-id || '' }}
     env:
       # Precedence: a dispatch input overrides for one run; otherwise the
       # repo variable is the configured stack; otherwise the built-in
@@ -549,9 +554,12 @@ jobs:
       # The identity lane reuses these builds but owns its boxes in p2's org.
       # A separate pytest process keeps the session runtime and auth cache scoped.
       - name: Run identity E2E (dev and stage)
+        id: identity
+        continue-on-error: &capture-release-e2e ${{ inputs.allow_e2e_override && inputs.stage == 'dev' && inputs.candidate_id != '' && inputs.deployment_attempt != '' }}
         if: ${{ (inputs.stage || 'dev') == 'dev' || inputs.stage == 'stage' }}
         timeout-minutes: 5
         env:
+          BOXLITE_E2E_EXIT_FILE: ${{ inputs.allow_e2e_override && format('{0}/pytest-identities.exitcode', github.workspace) || '' }}
           BOXLITE_E2E_SKIP_PATH_VERIFY: '1'
           BOXLITE_E2E_PROFILE: p2
           BOXLITE_E2E_READONLY_PROFILE: p2_readonly
@@ -569,9 +577,12 @@ jobs:
       # suite's organization has exhausted its image slots. Reuse the SDK
       # builds and p2 profile in a separate process before the p1 suite.
       - name: Run image catalog E2E (dev and stage)
+        id: catalog
+        continue-on-error: *capture-release-e2e
         if: ${{ (inputs.stage || 'dev') == 'dev' || inputs.stage == 'stage' }}
         timeout-minutes: 10
         env:
+          BOXLITE_E2E_EXIT_FILE: ${{ inputs.allow_e2e_override && format('{0}/pytest-catalog.exitcode', github.workspace) || '' }}
           BOXLITE_E2E_SKIP_PATH_VERIFY: '1'
           BOXLITE_E2E_PROFILE: p2
           PYTEST_ADDOPTS: >-
@@ -583,8 +594,11 @@ jobs:
           make test:rest:e2e AUTH=api-key FILTER=images_catalog
 
       - name: Run E2E suite
+        id: suite
+        continue-on-error: *capture-release-e2e
         timeout-minutes: 35
         env:
+          BOXLITE_E2E_EXIT_FILE: ${{ inputs.allow_e2e_override && format('{0}/pytest-junit.exitcode', github.workspace) || '' }}
           BOXLITE_E2E_SKIP_PATH_VERIFY: '1'
           BOXLITE_E2E_PROFILE: p1
           BOXLITE_E2E_DOMAIN: ${{ (inputs.stage || 'dev') == 'dev' && vars.BOXLITE_E2E_DOMAIN || '' }}
@@ -609,12 +623,21 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pytest-junit-${{ inputs.stage || 'dev' }}
+          name: pytest-junit-${{ inputs.stage || 'dev' }}${{ inputs.allow_e2e_override && format('-{0}', github.run_attempt) || '' }}
           path: |
             pytest-junit.xml
             pytest-identities.xml
             pytest-catalog.xml
           if-no-files-found: ignore
+
+      - name: Classify completed release tests
+        id: verdict
+        if: *capture-release-e2e
+        env:
+          IDENTITY_RESULT: ${{ steps.identity.outcome }}
+          CATALOG_RESULT: ${{ steps.catalog.outcome }}
+          SUITE_RESULT: ${{ steps.suite.outcome }}
+        run: python3 scripts/ci/release-e2e-result.py
 
       - name: Record the deployed pins and tested client hashes
         if: success() && inputs.candidate_id && inputs.deployment_attempt
@@ -622,16 +645,19 @@ jobs:
           CANDIDATE: ${{ inputs.candidate_id }}
           DIGEST: ${{ inputs.candidate_digest }}
           SHA: ${{ inputs.release_sha }}
+          DECISION: ${{ steps.verdict.outputs.result == 'failure' && 'failed' || 'passed' }}
         run: |
-          jq -n --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" --argjson id "$CANDIDATE" \
+          jq -n --arg status "$DECISION" --slurpfile pins "$RELEASE_ASSET_DIR/release-candidate.json" \
+            --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" --argjson id "$CANDIDATE" \
             --arg digest "$DIGEST" --arg tag "$RELEASE_TAG" --arg sha "$SHA" --slurpfile clients "$RELEASE_ASSET_DIR/tested-clients.json" \
-            '{run:$run,attempt:$attempt,candidate:$id,digest:$digest,tag:$tag,sha:$sha,clients:$clients[0]}' > acceptance.json
+            '{run:$run,attempt:$attempt,candidate:$id,digest:$digest,tag:$tag,sha:$sha,clients:$clients[0],status:$status,images:$pins[0].images,runner:$pins[0].runner}' > acceptance.json
 
-      - name: Save dev acceptance for production retries
+      - name: Save the release E2E result
+        id: receipt
         if: success() && inputs.candidate_id && inputs.deployment_attempt
         uses: actions/upload-artifact@v4
         with:
-          name: dev-accepted-${{ inputs.candidate_id }}
+          name: ${{ steps.verdict.outputs.result == 'failure' && 'dev-e2e-failed' || 'dev-accepted' }}-${{ inputs.candidate_id }}
           path: acceptance.json
           if-no-files-found: error
           overwrite: true
@@ -640,7 +666,7 @@ jobs:
         id: acceptance
         if: always() && inputs.deployment_attempt
         env:
-          E2E_RESULT: ${{ job.status }}
+          E2E_RESULT: ${{ job.status == 'success' && steps.verdict.outputs.result || job.status }}
         run: |
           echo "result=$E2E_RESULT" >> "$GITHUB_OUTPUT"
           echo "Dev cloud E2E for $RELEASE_TAG — $E2E_RESULT" >> "$GITHUB_STEP_SUMMARY"

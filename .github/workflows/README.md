@@ -67,12 +67,14 @@ PRODUCT RELEASE (dispatch from main)    mbuild-release creates or selects the dr
                                         │                                              ├─ build-go
                                         │                                              └─ build-runner-binary
                                         └─ publish images to GHCR
-                                        Runner archive to GHCR ──▶ verify pins ──▶ approved dev deployment
-                                                                                  └─▶ dev E2E with Linux clients
-                                                                                          ├─▶ prod approval + deployment
-                                   complete distribution + Go tests + successful dev E2E ─┴─▶ attach files
-                                         ──▶ PyPI and npm ──▶ publish GitHub Release ──┬─▶ crates.io
-                                                                                       └─▶ verify public C SDK downloads → Go tag
+                                        Each finished release component ──▶ its draft attachments
+                                        All draft attachments + GHCR pins ──▶ release-candidate.json
+                                        GHCR pins + runtime, wheels, Node, C ──▶ approved dev apply → dev E2E pass or approved waiver
+                                                                                    ├─▶ prod approval + deployment
+                                                  complete distribution + Go tests ─┴─▶ certify accepted files
+                                                       ──▶ PyPI and npm ──▶ publish GitHub Release
+                                                                              ├─▶ crates.io
+                                                                              └─▶ verify public C SDK downloads → Go tag
 
 SINGLE COMPONENT (dispatch from main)   mbuild-release ──▶ component build + tests ──▶ component publication
                                         build-only ──▶ artifacts from the selected source
@@ -129,7 +131,7 @@ Set `TAG` to the existing stable version tag and start the product release from 
 gh workflow run mbuild-release.yml --ref main -f tag="$TAG"
 ```
 
-The parent creates or selects the draft, gathers the build outputs in Actions Artifacts and requests dev approval. Successful dev E2E allows the attachment job to upload the verified files. Once the attachments, PyPI and npm jobs succeed, the parent makes the Release public.
+The parent uploads each completed component to the draft and writes the verified manifest once every component is present. A passing dev E2E or an [explicit waiver for that failed candidate](../../apps/infra/docs/release.md#review-a-failed-dev-e2e) gates automatic publication. After attachment verification and successful PyPI and npm publication, the parent makes the Release public. For emergency publication from the GitHub UI, follow the [manual draft publication procedure](../../apps/infra/docs/release.md#resume-from-a-complete-draft).
 
 Both full releases and standalone Go publication verify anonymous downloads of the versioned C SDK archives before pushing the Go module tag.
 
@@ -381,6 +383,8 @@ A `uses: ./...` action is resolved from the **checked-out tree**, not from the r
 workflow. Jobs that check out a caller-selected commit — `build-c` and `build-runner-binary`, when
 `deploy-infra` drives them — therefore need `.github/actions/` to exist in *that* commit. A commit
 predating these directories fails with `Can't find 'action.yml'`; select a newer one.
+Manual `deploy-infra` runs can restore caches for these builds. They receive read-only
+cache access because they run from `main` and can select an open PR for deployment.
 
 ## sccache
 

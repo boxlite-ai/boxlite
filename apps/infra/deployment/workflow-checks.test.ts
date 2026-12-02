@@ -129,7 +129,14 @@ test('Linux x64 wheel packaging initializes the host Python used by cibuildwheel
   const python = steps.findIndex((step: any) => step.uses?.startsWith('actions/setup-python@'))
   const build = steps.findIndex((step: any) => step.uses?.startsWith('pypa/cibuildwheel@'))
   assert.ok(python >= 0 && python < build, 'prepare the host interpreter before invoking cibuildwheel')
-  assert.equal(steps[python].if, "matrix.os == 'ubuntu-latest'")
+  const guard = new Parser(new Lexer(steps[python].if).lex().tokens, ['matrix', 'steps'], []).parse()
+  for (const os of ['ubuntu-latest', 'ubuntu-24.04-arm', 'macos-15']) {
+    for (const hit of ['true', '']) {
+      const context = { matrix: { os }, steps: { cache: { outputs: { hit } } } }
+      const actual = new Evaluator(guard, JSON.parse(JSON.stringify(context), data.reviver)).evaluate()
+      assert.equal(actual.coerceString(), String(os === 'ubuntu-latest' && hit !== 'true'))
+    }
+  }
   assert.equal(steps[python].with['python-version'], '3.11 - 3.13')
 })
 
