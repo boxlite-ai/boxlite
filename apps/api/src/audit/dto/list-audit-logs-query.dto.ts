@@ -7,8 +7,8 @@
 import { ApiPropertyOptional, ApiSchema } from '@nestjs/swagger'
 import { PageNumber } from '../../common/decorators/page-number.decorator'
 import { PageLimit } from '../../common/decorators/page-limit.decorator'
-import { IsDate, IsOptional, IsString } from 'class-validator'
-import { Type } from 'class-transformer'
+import { IsBoolean, IsDate, IsOptional, IsString } from 'class-validator'
+import { Transform, Type } from 'class-transformer'
 
 @ApiSchema({ name: 'ListAuditLogsQuery' })
 export class ListAuditLogsQueryDto {
@@ -37,4 +37,27 @@ export class ListAuditLogsQueryDto {
   @IsOptional()
   @IsString()
   nextToken?: string
+}
+
+@ApiSchema({ name: 'ListOrganizationAuditLogsQuery' })
+export class ListOrganizationAuditLogsQueryDto extends ListAuditLogsQueryDto {
+  @ApiPropertyOptional({
+    type: Boolean,
+    description: 'Return only the events shown in the console Audit Logs',
+  })
+  @IsOptional()
+  // Only the literals map to booleans; anything else stays a string and fails @IsBoolean.
+  @Transform(({ value }) => (value === 'true' ? true : value === 'false' ? false : value))
+  @IsBoolean()
+  userVisible?: boolean
+
+  @ApiPropertyOptional({ type: String, description: 'Return only events on this target type, such as box' })
+  @IsOptional()
+  @IsString()
+  targetType?: string
+
+  @ApiPropertyOptional({ type: String, description: 'Return only events on this target ID' })
+  @IsOptional()
+  @IsString()
+  targetId?: string
 }

@@ -403,7 +403,7 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 | `GET`  | `/webhooks/organizations/{organizationId}/initialization-status`         | Reports whether organization webhooks are initialized.     |
 | `POST` | `/webhooks/organizations/{organizationId}/initialize`                    | Initializes webhooks for an organization.                  |
 | `GET`  | `/audit`                                                                 | Lists audit records available to the caller.               |
-| `GET`  | `/audit/organizations/{organizationId}`                                  | Lists one organization's audit records.                    |
+| `GET`  | `/audit/organizations/{organizationId}`                                  | Lists one organization's audit records; `userVisible=true` keeps the console's events, `targetType` and `targetId` keep one resource's. |
 
 </details>
 

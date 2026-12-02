@@ -217,6 +217,9 @@ type AuditAPIGetOrganizationAuditLogsRequest struct {
 	from *time.Time
 	to *time.Time
 	nextToken *string
+	userVisible *bool
+	targetType *string
+	targetId *string
 }
 
 // Page number of the results
@@ -246,6 +249,24 @@ func (r AuditAPIGetOrganizationAuditLogsRequest) To(to time.Time) AuditAPIGetOrg
 // Token for cursor-based pagination. When provided, takes precedence over page parameter.
 func (r AuditAPIGetOrganizationAuditLogsRequest) NextToken(nextToken string) AuditAPIGetOrganizationAuditLogsRequest {
 	r.nextToken = &nextToken
+	return r
+}
+
+// Return only the events shown in the console Audit Logs
+func (r AuditAPIGetOrganizationAuditLogsRequest) UserVisible(userVisible bool) AuditAPIGetOrganizationAuditLogsRequest {
+	r.userVisible = &userVisible
+	return r
+}
+
+// Return only events on this target type, such as box
+func (r AuditAPIGetOrganizationAuditLogsRequest) TargetType(targetType string) AuditAPIGetOrganizationAuditLogsRequest {
+	r.targetType = &targetType
+	return r
+}
+
+// Return only events on this target ID
+func (r AuditAPIGetOrganizationAuditLogsRequest) TargetId(targetId string) AuditAPIGetOrganizationAuditLogsRequest {
+	r.targetId = &targetId
 	return r
 }
 
@@ -312,6 +333,15 @@ func (a *AuditAPIService) GetOrganizationAuditLogsExecute(r AuditAPIGetOrganizat
 	}
 	if r.nextToken != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "nextToken", r.nextToken, "form", "")
+	}
+	if r.userVisible != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "userVisible", r.userVisible, "form", "")
+	}
+	if r.targetType != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "targetType", r.targetType, "form", "")
+	}
+	if r.targetId != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "targetId", r.targetId, "form", "")
 	}
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{}

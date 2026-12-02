@@ -102,10 +102,13 @@ export const AuditApiAxiosParamCreator = function (configuration?: Configuration
          * @param {Date} [from] From date (ISO 8601 format)
          * @param {Date} [to] To date (ISO 8601 format)
          * @param {string} [nextToken] Token for cursor-based pagination. When provided, takes precedence over page parameter.
+         * @param {boolean} [userVisible] Return only the events shown in the console Audit Logs
+         * @param {string} [targetType] Return only events on this target type, such as box
+         * @param {string} [targetId] Return only events on this target ID
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        getOrganizationAuditLogs: async (organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
+        getOrganizationAuditLogs: async (organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, userVisible?: boolean, targetType?: string, targetId?: string, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
             // verify required parameter 'organizationId' is not null or undefined
             assertParamExists('getOrganizationAuditLogs', 'organizationId', organizationId)
             const localVarPath = `/audit/organizations/{organizationId}`
@@ -149,6 +152,18 @@ export const AuditApiAxiosParamCreator = function (configuration?: Configuration
 
             if (nextToken !== undefined) {
                 localVarQueryParameter['nextToken'] = nextToken;
+            }
+
+            if (userVisible !== undefined) {
+                localVarQueryParameter['userVisible'] = userVisible;
+            }
+
+            if (targetType !== undefined) {
+                localVarQueryParameter['targetType'] = targetType;
+            }
+
+            if (targetId !== undefined) {
+                localVarQueryParameter['targetId'] = targetId;
             }
 
             localVarHeaderParameter['Accept'] = 'application/json';
@@ -197,11 +212,14 @@ export const AuditApiFp = function(configuration?: Configuration) {
          * @param {Date} [from] From date (ISO 8601 format)
          * @param {Date} [to] To date (ISO 8601 format)
          * @param {string} [nextToken] Token for cursor-based pagination. When provided, takes precedence over page parameter.
+         * @param {boolean} [userVisible] Return only the events shown in the console Audit Logs
+         * @param {string} [targetType] Return only events on this target type, such as box
+         * @param {string} [targetId] Return only events on this target ID
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        async getOrganizationAuditLogs(organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<PaginatedAuditLogs>> {
-            const localVarAxiosArgs = await localVarAxiosParamCreator.getOrganizationAuditLogs(organizationId, page, limit, from, to, nextToken, options);
+        async getOrganizationAuditLogs(organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, userVisible?: boolean, targetType?: string, targetId?: string, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<PaginatedAuditLogs>> {
+            const localVarAxiosArgs = await localVarAxiosParamCreator.getOrganizationAuditLogs(organizationId, page, limit, from, to, nextToken, userVisible, targetType, targetId, options);
             const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
             const localVarOperationServerBasePath = operationServerMap['AuditApi.getOrganizationAuditLogs']?.[localVarOperationServerIndex]?.url;
             return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
@@ -238,11 +256,14 @@ export const AuditApiFactory = function (configuration?: Configuration, basePath
          * @param {Date} [from] From date (ISO 8601 format)
          * @param {Date} [to] To date (ISO 8601 format)
          * @param {string} [nextToken] Token for cursor-based pagination. When provided, takes precedence over page parameter.
+         * @param {boolean} [userVisible] Return only the events shown in the console Audit Logs
+         * @param {string} [targetType] Return only events on this target type, such as box
+         * @param {string} [targetId] Return only events on this target ID
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        getOrganizationAuditLogs(organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, options?: RawAxiosRequestConfig): AxiosPromise<PaginatedAuditLogs> {
-            return localVarFp.getOrganizationAuditLogs(organizationId, page, limit, from, to, nextToken, options).then((request) => request(axios, basePath));
+        getOrganizationAuditLogs(organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, userVisible?: boolean, targetType?: string, targetId?: string, options?: RawAxiosRequestConfig): AxiosPromise<PaginatedAuditLogs> {
+            return localVarFp.getOrganizationAuditLogs(organizationId, page, limit, from, to, nextToken, userVisible, targetType, targetId, options).then((request) => request(axios, basePath));
         },
     };
 };
@@ -275,11 +296,14 @@ export class AuditApi extends BaseAPI {
      * @param {Date} [from] From date (ISO 8601 format)
      * @param {Date} [to] To date (ISO 8601 format)
      * @param {string} [nextToken] Token for cursor-based pagination. When provided, takes precedence over page parameter.
+     * @param {boolean} [userVisible] Return only the events shown in the console Audit Logs
+     * @param {string} [targetType] Return only events on this target type, such as box
+     * @param {string} [targetId] Return only events on this target ID
      * @param {*} [options] Override http request option.
      * @throws {RequiredError}
      */
-    public getOrganizationAuditLogs(organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, options?: RawAxiosRequestConfig) {
-        return AuditApiFp(this.configuration).getOrganizationAuditLogs(organizationId, page, limit, from, to, nextToken, options).then((request) => request(this.axios, this.basePath));
+    public getOrganizationAuditLogs(organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, userVisible?: boolean, targetType?: string, targetId?: string, options?: RawAxiosRequestConfig) {
+        return AuditApiFp(this.configuration).getOrganizationAuditLogs(organizationId, page, limit, from, to, nextToken, userVisible, targetType, targetId, options).then((request) => request(this.axios, this.basePath));
     }
 }
 

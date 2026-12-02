@@ -165,6 +165,7 @@ describe('BoxTerminal page', () => {
     expect(links.map((link) => [link.textContent, link.getAttribute('aria-current')])).toEqual([
       ['Overview', null],
       ['Terminal', 'page'],
+      ['Audit Logs', null],
     ])
     await act(async () =>
       links[0].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })),
@@ -377,4 +378,11 @@ describe('BoxTerminal page', () => {
       }
     },
   )
+
+  it('omits the Audit Logs tab without permission to read audit logs', async () => {
+    mocks.writable = false
+    await renderPage()
+    const tabs = [...document.querySelectorAll('nav[aria-label="Box pages"] a')].map((link) => link.textContent)
+    expect(tabs).toEqual(['Overview', 'Terminal'])
+  })
 })

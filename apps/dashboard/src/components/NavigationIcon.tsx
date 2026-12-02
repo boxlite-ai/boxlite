@@ -5,6 +5,7 @@ import {
   Building2,
   Container,
   CreditCardIcon,
+  FileText,
   Github,
   Globe,
   HardDrive,
@@ -27,6 +28,7 @@ const GLYPHS = {
   management: Settings,
   billing: CreditCardIcon,
   organization: Building2,
+  audit: FileText,
   quickstart: BookOpen,
 }
 

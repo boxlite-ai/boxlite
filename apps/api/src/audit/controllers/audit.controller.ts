@@ -16,7 +16,7 @@ import { OrganizationResourceActionGuard } from '../../organization/guards/organ
 import { RequiredOrganizationResourcePermissions } from '../../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../../organization/enums/organization-resource-permission.enum'
 import { SystemRole } from '../../user/enums/system-role.enum'
-import { ListAuditLogsQueryDto } from '../dto/list-audit-logs-query.dto'
+import { ListAuditLogsQueryDto, ListOrganizationAuditLogsQueryDto } from '../dto/list-audit-logs-query.dto'
 import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
 
 @ApiTags('audit')
@@ -75,7 +75,7 @@ export class AuditController {
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.READ_AUDIT_LOGS])
   async getOrganizationLogs(
     @Param('organizationId') organizationId: string,
-    @Query() query: ListAuditLogsQueryDto,
+    @Query() query: ListOrganizationAuditLogsQueryDto,
   ): Promise<PaginatedAuditLogsDto> {
     const result = await this.auditService.getOrganizationLogs(
       organizationId,
@@ -84,6 +84,9 @@ export class AuditController {
       {
         from: query.from,
         to: query.to,
+        userVisible: query.userVisible,
+        targetType: query.targetType,
+        targetId: query.targetId,
       },
       query.nextToken,
     )

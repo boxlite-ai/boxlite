@@ -10,6 +10,7 @@ import { AuditLog } from '../entities/audit-log.entity'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { AuditLogStorageAdapter } from '../interfaces/audit-storage.interface'
 import { AuditLogFilter } from '../interfaces/audit-filter.interface'
+import { USER_VISIBLE_AUDIT_EVENTS } from '../constants/user-visible-audit-events'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { OpensearchClient } from 'nestjs-opensearch'
 import { PolicyEnvelope } from '@opensearch-project/opensearch/api/_types/ism._common.js'
@@ -357,21 +358,39 @@ export class AuditOpenSearchStorageAdapter implements AuditLogStorageAdapter, On
   }
 
   private buildOrganizationQuery(organizationId: string, filters?: AuditLogFilter): QueryContainer {
+    const filter: QueryContainer[] = [
+      {
+        term: { organizationId },
+      },
+      {
+        range: {
+          createdAt: {
+            gte: filters?.from?.toISOString(),
+            lte: filters?.to?.toISOString(),
+          },
+        },
+      },
+    ]
+    if (filters?.targetType !== undefined) {
+      filter.push({ term: { targetType: filters.targetType } })
+    }
+    if (filters?.targetId !== undefined) {
+      filter.push({ term: { targetId: filters.targetId } })
+    }
+    if (filters?.userVisible) {
+      filter.push({
+        bool: {
+          should: Object.entries(USER_VISIBLE_AUDIT_EVENTS).map(([targetType, actions]) => ({
+            bool: { filter: [{ term: { targetType } }, { terms: { action: [...actions] } }] },
+          })),
+          minimum_should_match: 1,
+        },
+      })
+    }
+
     return {
       bool: {
-        filter: [
-          {
-            term: { organizationId },
-          },
-          {
-            range: {
-              createdAt: {
-                gte: filters?.from?.toISOString(),
-                lte: filters?.to?.toISOString(),
-              },
-            },
-          },
-        ],
+        filter,
       },
     }
   }

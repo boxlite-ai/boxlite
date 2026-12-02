@@ -8,10 +8,11 @@ import { Logger } from '@nestjs/common'
 import { AuditLogStorageAdapter } from '../interfaces/audit-storage.interface'
 import { InjectRepository } from '@nestjs/typeorm'
 import { AuditLog } from '../entities/audit-log.entity'
-import { FindManyOptions, Repository } from 'typeorm'
+import { FindManyOptions, FindOptionsWhere, In, Repository } from 'typeorm'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { AuditLogFilter } from '../interfaces/audit-filter.interface'
 import { createRangeFilter } from '../../common/utils/range-filter'
+import { USER_VISIBLE_AUDIT_EVENTS } from '../constants/user-visible-audit-events'
 
 export class AuditTypeormStorageAdapter implements AuditLogStorageAdapter {
   private readonly logger = new Logger(AuditTypeormStorageAdapter.name)
@@ -53,18 +54,18 @@ export class AuditTypeormStorageAdapter implements AuditLogStorageAdapter {
     limit = 1000,
     filters?: AuditLogFilter,
   ): Promise<PaginatedList<AuditLog>> {
+    const where = organizationLogsWhere(organizationId, filters)
+    if (where.length === 0) {
+      return { items: [], total: 0, page, totalPages: 0 }
+    }
+
     const options: FindManyOptions<AuditLog> = {
       order: {
         createdAt: 'DESC',
       },
       skip: (page - 1) * limit,
       take: limit,
-      where: [
-        {
-          organizationId,
-          createdAt: createRangeFilter(filters?.from, filters?.to),
-        },
-      ],
+      where,
     }
 
     const [items, total] = await this.auditLogRepository.findAndCount(options)
@@ -76,4 +77,21 @@ export class AuditTypeormStorageAdapter implements AuditLogStorageAdapter {
       totalPages: Math.ceil(total / limit),
     }
   }
+}
+
+/** OR-ed conditions for one organization's logs; empty when no event can match. */
+function organizationLogsWhere(organizationId: string, filters?: AuditLogFilter): FindOptionsWhere<AuditLog>[] {
+  const base: FindOptionsWhere<AuditLog> = {
+    organizationId,
+    createdAt: createRangeFilter(filters?.from, filters?.to),
+    ...(filters?.targetType !== undefined && { targetType: filters.targetType }),
+    ...(filters?.targetId !== undefined && { targetId: filters.targetId }),
+  }
+  if (!filters?.userVisible) {
+    return [base]
+  }
+
+  return Object.entries(USER_VISIBLE_AUDIT_EVENTS)
+    .filter(([targetType]) => filters.targetType === undefined || filters.targetType === targetType)
+    .map(([targetType, actions]) => ({ ...base, targetType, action: In([...actions]) }))
 }

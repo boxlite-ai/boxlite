@@ -22,6 +22,7 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { BOXLITE_DOCS_URL, BOXLITE_SLACK_URL } from '@/constants/ExternalLinks'
 import { Theme, useTheme } from '@/contexts/ThemeContext'
 import { RoutePath } from '@/enums/RoutePath'
+import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import { OrganizationSwitcher } from './OrganizationExperience'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { accountSwitchPath } from '@/lib/auth-session'
@@ -53,7 +54,7 @@ import {
   AlertDialogCancel,
   AlertDialogAction,
 } from '@/components/ui/alert-dialog'
-import { Fragment, useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 
@@ -118,6 +119,7 @@ const PRIMARY_NAV_ITEMS: NavItem[] = [
     path: RoutePath.VOLUMES,
   },
   { label: 'Domains', icon: 'domain', path: RoutePath.DOMAINS },
+  { label: 'Audit Logs', icon: 'audit', path: RoutePath.AUDIT_LOGS },
 ]
 
 const APPLICATION_NAV_ITEMS: NavItem[] = [
@@ -307,7 +309,16 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
     if ([RoutePath.BILLING, RoutePath.SETTINGS].some((path) => pathname === path || pathname.startsWith(`${path}/`)))
       setManagementOpen(true)
   }, [pathname])
-  const { selectedOrganization } = useSelectedOrganization()
+  const { selectedOrganization, authenticatedUserHasPermission } = useSelectedOrganization()
+  const canReadAuditLogs = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.READ_AUDIT_LOGS)
+  const navSections = useMemo(
+    () =>
+      NAV_SECTIONS.map((section) => ({
+        ...section,
+        items: section.items.filter((item) => canReadAuditLogs || item.path !== RoutePath.AUDIT_LOGS),
+      })),
+    [canReadAuditLogs],
+  )
 
   const openOnboardingGuide = useCallback(() => {
     const event = new Event(ONBOARDING_OPEN_EVENT, { cancelable: true })
@@ -534,7 +545,7 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
             aria-label="Primary"
             className="hidden min-h-0 w-full flex-1 flex-col items-center gap-3 overflow-y-auto overflow-x-hidden px-2 py-4 md:flex"
           >
-            {NAV_SECTIONS.map((section, index) => (
+            {navSections.map((section, index) => (
               <div
                 key={section.label}
                 role="group"
@@ -872,7 +883,7 @@ export function Sidebar({ isBannerVisible, children }: SidebarProps) {
               collisionPadding={8}
               className="max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-[14rem] overflow-y-auto"
             >
-              {NAV_SECTIONS.map((section) => (
+              {navSections.map((section) => (
                 <div key={section.label}>
                   <DropdownMenuLabel>{section.label}</DropdownMenuLabel>
                   {section.items.map((item) => (

@@ -40,12 +40,18 @@ vi.mock('@/contexts/ThemeContext', () => ({
 }))
 const organizationState = vi.hoisted(() => {
   const personal = { id: 'org-1', name: 'Default Organization', isDefaultForAuthenticatedUser: true }
-  return { personal, organizations: [personal], onSelectOrganization: vi.fn(async () => true) }
+  return {
+    personal,
+    organizations: [personal],
+    onSelectOrganization: vi.fn(async () => true),
+    permissions: new Set<string>(['read:audit_logs']),
+  }
 })
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: organizationState.personal,
     onSelectOrganization: organizationState.onSelectOrganization,
+    authenticatedUserHasPermission: (permission: string) => organizationState.permissions.has(permission),
   }),
 }))
 vi.mock('@/hooks/useOrganizations', () => ({
@@ -82,6 +88,7 @@ describe('Sidebar primary navigation', () => {
     vi.useRealTimers()
     // A test that adds organizations must not leak them into the next one.
     organizationState.organizations = [organizationState.personal]
+    organizationState.permissions = new Set(['read:audit_logs'])
   })
 
   function renderRoute(path: string) {
@@ -577,8 +584,15 @@ describe('Sidebar primary navigation', () => {
     expect([...infrastructure.querySelectorAll('a')].map((link) => link.getAttribute('href'))).toEqual([
       '/dashboard/volumes',
       '/dashboard/domains',
+      '/dashboard/audit-logs',
     ])
     expect(infrastructure.querySelector('[aria-label="Toggle Management navigation"]')).toBeNull()
+  })
+
+  it('hides Audit Logs from members who cannot read them', () => {
+    organizationState.permissions = new Set()
+    renderRoute('/dashboard/boxes')
+    expect(document.querySelector('aside a[href="/dashboard/audit-logs"]')).toBeNull()
   })
   it('keeps a single active CI destination on the connections route', () => {
     localStorage.setItem('boxlite-navigation-expanded', 'true')

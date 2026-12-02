@@ -6,7 +6,6 @@
 
 import { AuditLogTable } from '@/components/AuditLogTable'
 import { PageContent, PageHeader, PageLayout, PageTitle } from '@/components/PageLayout'
-import { RefreshSegmentedButton } from '@/components/RefreshSegmentedButton'
 import { DateRangePicker, QuickRangesConfig } from '@/components/ui/date-range-picker'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { useAuditLogsQuery, type AuditLogsQueryParams } from '@/hooks/queries/useAuditLogsQuery'
@@ -54,14 +53,6 @@ function useAuditLogsPagination(initialPageSize: number) {
     })
   }, [initialPageSize])
 
-  const setPageSize = useCallback((pageSize: number) => {
-    setPagination({
-      pageIndex: 0,
-      pageSize,
-      cursors: {},
-    })
-  }, [])
-
   const setOffsetPage = useCallback((pageIndex: number, pageSize: number) => {
     setPagination({
       pageIndex,
@@ -106,17 +97,16 @@ function useAuditLogsPagination(initialPageSize: number) {
     pagination,
     currentCursor,
     resetPagination,
-    setPageSize,
     setOffsetPage,
     goNextWithCursor,
     goPreviousPage,
   }
 }
 
-const AuditLogs: React.FC = () => {
-  const [refreshInterval, setRefreshInterval] = useState<number | false>(false)
+/** Audit log toolbar and table; `target` narrows them to one resource. */
+export function AuditLogsView({ target }: { target?: AuditLogsQueryParams['target'] }) {
   const [dateRange, setDateRange] = useState<DateRange>({ from: undefined, to: undefined })
-  const { pagination, currentCursor, resetPagination, setPageSize, setOffsetPage, goNextWithCursor, goPreviousPage } =
+  const { pagination, currentCursor, resetPagination, setOffsetPage, goNextWithCursor, goPreviousPage } =
     useAuditLogsPagination(DEFAULT_PAGE_SIZE)
   const scrollToTableTop = useCallback(() => {
     window.scrollTo({ top: 0, behavior: 'smooth' })
@@ -129,31 +119,16 @@ const AuditLogs: React.FC = () => {
       from: dateRange.from,
       to: dateRange.to,
       cursor: currentCursor,
+      target,
     }),
-    [pagination.pageIndex, pagination.pageSize, dateRange.from, dateRange.to, currentCursor],
+    [pagination.pageIndex, pagination.pageSize, dateRange.from, dateRange.to, currentCursor, target],
   )
 
-  const {
-    data = EMPTY_AUDIT_LOGS,
-    isLoading,
-    isRefetching,
-    isPlaceholderData,
-    error,
-    refetch,
-    dataUpdatedAt,
-  } = useAuditLogsQuery(queryParams, {
-    refetchInterval: refreshInterval,
-  })
+  const { data = EMPTY_AUDIT_LOGS, isLoading, isRefetching, isPlaceholderData, error } = useAuditLogsQuery(queryParams)
 
   const handlePaginationChange = useCallback(
     ({ pageIndex, pageSize }: { pageIndex: number; pageSize: number }) => {
       if (isPlaceholderData) {
-        return
-      }
-
-      if (pageSize !== pagination.pageSize) {
-        scrollToTableTop()
-        setPageSize(pageSize)
         return
       }
 
@@ -189,12 +164,10 @@ const AuditLogs: React.FC = () => {
     [
       isPlaceholderData,
       pagination.pageIndex,
-      pagination.pageSize,
       currentCursor,
       goNextWithCursor,
       goPreviousPage,
       setOffsetPage,
-      setPageSize,
       scrollToTableTop,
       data.nextToken,
     ],
@@ -221,48 +194,46 @@ const AuditLogs: React.FC = () => {
   )
 
   return (
-    <PageLayout>
-      <PageHeader>
-        <PageTitle>Audit Logs</PageTitle>
-      </PageHeader>
-
-      <PageContent>
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-          <div className="flex gap-2 items-center">
-            <DateRangePicker
-              value={dateRange}
-              onChange={handleDateRangeChange}
-              quickRangesEnabled
-              quickRanges={AUDIT_LOG_QUICK_RANGES}
-              timeSelection
-              disabled={isLoading}
-            />
-          </div>
-          <RefreshSegmentedButton
-            className="ml-auto"
-            value={refreshInterval}
-            onChange={setRefreshInterval}
-            onRefresh={refetch}
-            isRefreshing={isRefetching}
-            lastUpdatedAt={dataUpdatedAt}
+    <div className="flex min-h-0 flex-1 flex-col gap-4">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+        <div className="flex gap-2 items-center">
+          <DateRangePicker
+            value={dateRange}
+            onChange={handleDateRangeChange}
+            quickRangesEnabled
+            quickRanges={AUDIT_LOG_QUICK_RANGES}
+            timeSelection
+            disabled={isLoading}
           />
         </div>
+      </div>
 
-        <AuditLogTable
-          data={data.items}
-          loading={isLoading}
-          isRefetching={isRefetching}
-          pageCount={data.totalPages}
-          totalItems={data.total}
-          onPaginationChange={handlePaginationChange}
-          pagination={{
-            pageIndex: pagination.pageIndex,
-            pageSize: pagination.pageSize,
-          }}
-        />
-      </PageContent>
-    </PageLayout>
+      <AuditLogTable
+        data={data.items}
+        loading={isLoading}
+        isRefetching={isRefetching}
+        pageCount={data.totalPages}
+        totalItems={data.total}
+        onPaginationChange={handlePaginationChange}
+        pagination={{
+          pageIndex: pagination.pageIndex,
+          pageSize: pagination.pageSize,
+        }}
+        showTarget={!target}
+      />
+    </div>
   )
 }
+
+const AuditLogs: React.FC = () => (
+  <PageLayout className="h-[var(--app-content-height,calc(100svh_-_60px))]">
+    <PageHeader>
+      <PageTitle>Audit Logs</PageTitle>
+    </PageHeader>
+    <PageContent className="min-h-0 flex-1 pb-0">
+      <AuditLogsView />
+    </PageContent>
+  </PageLayout>
+)
 
 export default AuditLogs
