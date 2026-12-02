@@ -1,7 +1,7 @@
 import { setTimeout } from 'node:timers/promises'
 import { instanceFor } from 'naming'
 import { runnerPolicyBatches } from '../stack/runners.ts'
-import { fleetFrom } from './stack-env.ts'
+import { runnerFleetFrom } from './stack-env.ts'
 import type { RunCommand } from './upgrade-runners.ts'
 
 type TrafficTarget = { revisionName?: string; percent?: number; tag?: string }
@@ -125,7 +125,7 @@ export async function verifyGcpProxyRollout({
   }
   const current = activeRevision()
   const since = clock()
-  const batches = runnerPolicyBatches({ app, stage }, fleetFrom({ app, stage, environment }))
+  const batches = runnerPolicyBatches({ app, stage }, runnerFleetFrom({ app, stage, environment }))
   const osCoordinates = [`--project=${project}`, `--location=${zone}`]
   const expected = batches.map((batch) => {
     const assignment = readCommand<{ revisionId?: string }>(

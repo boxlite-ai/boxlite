@@ -33,19 +33,22 @@ import { reportedBoxState } from '../utils/box-state.util'
 import { Box } from '../entities/box.entity'
 import { persistWithGeneratedBoxName } from '../utils/box-name-generator'
 import { boxImageIsOrgOwned } from '../utils/image-ownership.util'
+import { boxVolumeForDispatch } from '../utils/box-volume.util'
+import { isFilestoreVolume } from '../entities/volume.entity'
 import { CreateBoxDto } from '../dto/create-box.dto'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { BoxClass } from '../enums/box-class.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
-import { CANCELLED_CHECKPOINT_TARGET_SQL } from '../constants/checkpoint-deletion'
+import { chargedNativeTombstone, pendingDeletionTarget } from '../constants/checkpoint-deletion'
 import { GetRunnerParams, RunnerService } from './runner.service'
 import { BoxExitCodeService } from './box-exit-code.service'
 import { BoxError } from '../../exceptions/box-error.exception'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
+import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
-import { ImageAdmissionService } from '../../image/services/image-admission.service'
+import { ImageAdmissionService, type ColdPullTicket } from '../../image/services/image-admission.service'
 import { ImagePreparationService } from '../../image/services/image-preparation.service'
 import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
 import { ImageResolverService } from '../../image/services/image-resolver.service'
@@ -77,6 +80,7 @@ import {
 import { NetworkMode } from '../enums/network-mode.enum'
 import { networkMode } from '../utils/network-policy.util'
 import { VolumeService } from './volume.service'
+import { FilestoreInstanceResolver } from './filestore-instance.resolver'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import {
   BoxSortField,
@@ -115,6 +119,7 @@ import { BoxActivityService } from './box-activity.service'
 import { assertWithinPerBoxLimits } from './per-box-limits'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
+import { SecretServerClient } from './secret-server-client'
 import { ManagedOutboundBootstrap } from './managed-outbound-bootstrap'
 import { outboundRecord } from '../stores/outbound-policy.store'
 import { ManagedOutboundCoordinator } from './managed-outbound.coordinator'
@@ -145,6 +150,8 @@ const PREVIEW_ACTIVITY_TIMEOUT_MS = 1500
 
 export type BoxCreationOptions = {
   maxCreatedBoxes?: number
+  /** Authenticated creator, supplied by the caller rather than the request DTO. */
+  createdBy?: string
   outboundProxy?: string | null
   /** Internal transactional admission/ownership; never accepted from a public DTO. */
   onPersist?: (manager: EntityManager, box: Box) => Promise<void>
@@ -238,6 +245,8 @@ export class BoxService {
     private readonly imagePreparationService: ImagePreparationService,
     private readonly imagePullFailureService: ImagePullFailureService,
     private readonly organizationBoxLimits: OrganizationBoxLimitsService,
+    private readonly secretServerClient: SecretServerClient,
+    private readonly filestoreInstanceResolver: FilestoreInstanceResolver,
     private readonly outboundBootstrap?: ManagedOutboundBootstrap,
     private readonly outboundCoordinator?: ManagedOutboundCoordinator,
   ) {}
@@ -411,23 +420,44 @@ export class BoxService {
         requiresFreshBox(createBoxDto, organization, resolvedImage)
 
       if (createBoxDto.volumes && createBoxDto.volumes.length > 0) {
-        const volumeIdOrNames = createBoxDto.volumes.map((v) => v.volumeId)
-        const canonical = await this.volumeService.validateVolumes(organization.id, volumeIdOrNames)
-        // Replace the caller's selector with the id it resolved to inside this
-        // organization. A name is only unique per organization, but everything
-        // downstream (the runner, the `boxlite-volume-<id>` bucket) reads this
-        // field as a global id - see VolumeService.validateVolumes.
-        createBoxDto.volumes = createBoxDto.volumes.map((volume) => {
-          const canonicalId = canonical.get(volume.volumeId)
-          if (!canonicalId) {
+        const volumes = await this.volumeService.validateVolumes(
+          organization.id,
+          createBoxDto.volumes.map((v) => v.volumeId),
+        )
+        // Replace the caller's selector with the volume it resolved to inside
+        // this organization. A name is only unique per organization, but
+        // everything downstream (the runner, the `boxlite-volume-<id>` bucket,
+        // a filestore data directory `boxlite-filestore-<instance>/<id>`) reads
+        // the stored value as a globally canonical id - see
+        // VolumeService.validateVolumes. The filestore reference rides along
+        // for the runner's mount dispatch with the address the API resolves
+        // from its FILESTORE_INSTANCES configuration; the runner configures
+        // no instances of its own. A name that left the configuration between
+        // the volume's create and this dispatch fails loudly here.
+        const resolvedVolumes = []
+        for (const volume of createBoxDto.volumes) {
+          const resolved = volumes.get(volume.volumeId)
+          if (!resolved) {
             // validateVolumes keys every selector or throws, so this is
             // unreachable today. Fail closed anyway: the alternative fallback
             // is silently persisting the caller's own string, which is exactly
             // the tenant-controlled passthrough the resolution exists to stop.
             throw new BadRequestError(`Volume '${volume.volumeId}' could not be resolved`)
           }
-          return { ...volume, volumeId: canonicalId }
-        })
+          const instance = isFilestoreVolume(resolved)
+            ? await this.filestoreInstanceResolver.resolve(resolved.instance, 'configured')
+            : undefined
+          resolvedVolumes.push(
+            boxVolumeForDispatch({
+              ...volume,
+              volumeId: resolved.id,
+              ...(instance
+                ? { filestore: { instance: resolved.instance, server: instance.server, export: instance.export } }
+                : {}),
+            }),
+          )
+        }
+        createBoxDto.volumes = resolvedVolumes
       } else if (image && !needsFreshBox) {
         //  No volumes requested — try to claim a pre-warmed box matching this image/spec
         //  before creating a fresh one.
@@ -470,7 +500,6 @@ export class BoxService {
       box.entrypoint = createBoxDto.entrypoint
       box.cmd = createBoxDto.cmd
       box.env = createBoxDto.env || {}
-      box.secrets = createBoxDto.secrets || []
       box.labels = createBoxDto.labels || {}
 
       box.image = image
@@ -509,6 +538,15 @@ export class BoxService {
 
       box.pending = true
 
+      // Complete local validation before transferring values. Only references
+      // may reach insertion, transactional callbacks, or creation events.
+      box.secrets = await this.secretServerClient.storeBoxSecrets(
+        box.id,
+        organization.id,
+        options.createdBy,
+        createBoxDto.secrets || [],
+      )
+
       // No caller-provided name -> assign a fun default (e.g. "cozy-otter"),
       // falling back to "cozy-otter-{boxId}" if it collides with the per-org
       // @Unique(['organizationId', 'name']) constraint. Only the insert retries:
@@ -518,6 +556,12 @@ export class BoxService {
       // before the insert: it has no way to give a slot back, so a create its
       // own input or placement refuses must not spend one. Only the box limit
       // and a name collision, which the insert itself settles, come after it.
+      // The limit is one of those, so a create it refuses hands its unit back
+      // — with the ticket the spend returned, so the refund can only touch
+      // the window that was actually charged. The replay layer marks the
+      // rejection retryable, and retries must not drain the organization's
+      // cold-pull window without a box to show for it.
+      let coldPullTicket: ColdPullTicket | undefined
       const runnerOptions =
         proxyName === null
           ? { regions: [region.id], boxClass }
@@ -533,7 +577,7 @@ export class BoxService {
               () => false,
             )
         }
-        await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
+        coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
         const onPersist = managed
           ? async (manager: EntityManager, inserted: Box) => {
               await options.onPersist?.(manager, inserted)
@@ -550,6 +594,11 @@ export class BoxService {
               box.name = name
               return insert()
             })
+      }).catch(async (error: unknown) => {
+        if (error instanceof BoxCreationLimitExceededError && coldPullTicket) {
+          await this.imageAdmissionService.refundColdPullBudget(organization, resolvedImage, coldPullTicket)
+        }
+        throw error
       })
 
       recordBoxRequested('box.create', insertedBox, ctx)
@@ -1099,7 +1148,11 @@ export class BoxService {
       selected.organizationId,
     )
 
-    if (box.pending && !checkpointState?.activeJobId) {
+    const waitingFilestoreRestart =
+      box.state === BoxState.STOPPED &&
+      box.desiredState === BoxDesiredState.STARTED &&
+      box.volumes?.some((volume) => volume.filestore)
+    if (box.pending && !checkpointState?.activeJobId && !waitingFilestoreRestart) {
       throw new BoxError('Box state change in progress')
     }
 
@@ -1500,10 +1553,13 @@ export class BoxService {
     const twentyFourHoursAgo = new Date()
     twentyFourHoursAgo.setHours(twentyFourHoursAgo.getHours() - 24)
 
-    const destroyedBoxs = await this.boxRepository.delete({
-      state: BoxState.DESTROYED,
-      updatedAt: LessThan(twentyFourHoursAgo),
-    })
+    const retained = chargedNativeTombstone(this.configService.get('ci.githubClientId'))
+    const destroyedBoxs = await this.boxRepository
+      .createQueryBuilder()
+      .delete()
+      .where({ state: BoxState.DESTROYED, updatedAt: LessThan(twentyFourHoursAgo) })
+      .andWhere(`NOT ${retained.sql}`, retained.parameters)
+      .execute()
 
     if (destroyedBoxs.affected > 0) {
       this.logger.debug(`Cleaned up ${destroyedBoxs.affected} destroyed boxes`)
@@ -1517,11 +1573,12 @@ export class BoxService {
     const sevenDaysAgo = new Date()
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7)
 
+    const target = pendingDeletionTarget(this.configService.get('ci.githubClientId'))
     const result = await this.boxRepository
       .createQueryBuilder()
       .delete()
       .where({ state: BoxState.ERROR, desiredState: BoxDesiredState.DESTROYED, updatedAt: LessThan(sevenDaysAgo) })
-      .andWhere(`NOT ${CANCELLED_CHECKPOINT_TARGET_SQL}`)
+      .andWhere(`NOT ${target.sql}`, target.parameters)
       .execute()
 
     if (result.affected > 0) {

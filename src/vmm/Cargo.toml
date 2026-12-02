@@ -16,7 +16,7 @@ imago = { version = "0.2.6", default-features = false, features = ["sync"] }
 mio = { version = "1.2.0", default-features = false, features = ["os-poll", "net"] }
 tracing = "0.1"
 virtio-queue = "0.18.0"
-vm-memory = { version = "0.18.0", features = ["backend-mmap"] }
+vm-memory = { version = "0.18.0", features = ["backend-atomic", "backend-mmap"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -33,6 +33,8 @@ virtio-queue = { version = "0.18.0", features = ["test-utils"] }
 vm-superio = "0.8.2"
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 linux-loader = { version = "0.14.0", default-features = false, features = ["elf"] }
 bitflags = "2"
 libc = "0.2"

@@ -93,7 +93,7 @@ export function getPinoRequestOptions(autoLogging: boolean, level: string) {
   return {
     autoLogging,
     level,
-    redact: ['req.headers.authorization', 'req.body.turnstileToken'],
+    redact: ['req.headers.authorization', 'req.body.turnstileToken', 'req.body.token'],
     hooks: { logMethod: swapMessageAndObject },
     quietReqLogger: true,
   }
