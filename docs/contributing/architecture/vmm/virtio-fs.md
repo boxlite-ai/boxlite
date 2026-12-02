@@ -603,31 +603,26 @@ These are open acceptance items, not passing results.
 
 ### Snapshot checks
 
-These runs come from the branch that added freeze, save and restore, based on
-`origin/main` at `c8b14155`, on Linux x86_64 with an ext4 `/tmp`. The boxlite
-runs used `BOXLITE_DEPS_STUB=1`, so the vendored libkrun, e2fsprogs and
-bubblewrap were not built.
+Snapshot validation centers on
+`kvm_linux_virtio_fs_pause_export_resume_and_import`, using a real Linux x86_64
+guest. It keeps file and directory descriptors open, registers a runtime export,
+then pauses, exports, resumes and cold-restores the VM.
 
-| Check | Observed result |
+The source and restored guests must finish their journal at tick 30 without
+replaying initialization. Every restored tick reads the runtime export, and the
+saved filesystem payload must exceed the transport's 4096-byte base allowance.
+
+| Check | Coverage |
 | --- | --- |
-| `make test:unit:vmm FILTER=virtio::fs::snapshot_tests` | 43 passed. They cover the freeze, the `EBUSY` refusals, the export phases, the save refusals, the mount table, the codec and 26 inconsistent states, the saved contents, a session saved before `FUSE_INIT` and one saved after a driver reset, the restore inputs, the identity checks, handle and lookup numbers, the allocators, two devices from one state, the reopen flags, directory handles and modeled bind mounts. Under the optimistic policy they also cover an unlinked file saved as invalid, a replaced or unopenable node restored as stale, `ESTALE` from stale nodes, directories and handles while `FORGET` and `RELEASE` still work, a name looked up again below a live parent, a mount point that cannot be reopened, a handle whose `name_to_handle_at` failed at save time, and two save and restore rounds in a row |
-| `make test:unit:vmm` | 675 VMM and 86 hypervisor tests passed, 36 and 46 ignored; the existing `virtio::fs` tests are among them |
-| `make clippy:vmm`, `make clippy`, `make fmt:check:rust` | Passed |
-| `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=vmm_socket` | 24 passed in the native build and 14 in the REST build. Before the registry called `set_export_phase`, the new phase test failed with `Preparing` where it expected `Mounted` |
-| `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=seccomp` | 9 passed in each build. Before the two x86_64 profiles listed `name_to_handle_at`, the filter test's child was killed by `SIGSYS` |
-| One-off probe under the production Landlock ruleset and the VMM filter, since removed | `readlinkat` reported `/tmp/<export>/sub/file` below the export root `/tmp/<export>`; `/proc/self/mountinfo` was readable; `name_to_handle_at` returned an 8-byte ext4 handle |
+| `make test:unit:vmm FILTER=virtio::fs::` | Existing filesystem protocol, backend and worker tests |
+| `make test:unit:vmm FILTER=virtio::mmio::` | Inactive-device snapshot refusal and transport lifecycle checks |
+| `make test:unit:vmm CARGOTEST_FILTER='snapshot::tests::machine_import_rejects_invalid_device_snapshots snapshot::tests::machine_state_above_the_file_bound_fails_to_encode'` | Device-record and machine-state size bounds |
+| `make test:integration:vmm:linux` | Real guest snapshot and restore, including runtime exports |
 
-With the freeze in `Fs::quiesce` replaced by the session reset it used to
-perform, `snapshot_freeze_keeps_the_negotiated_session` failed with `EPROTO`
-on `getattr`. That is a targeted check of one hook, not a full revert: the
-other tests need APIs that the base does not have.
-
-The stale-node tests have no earlier build to revert to: the strict policy they
-replaced was never committed, and `main` has no save or restore. Each one
-asserts the `ESTALE` answer next to a request on a live object that succeeds.
-
-Not exercised: the bubblewrap mount namespace of the shim, a save of a real
-Box, and a KVM guest after a restore.
+The KVM test exercises session, queue and handle continuity together. It does
+not independently enumerate malformed FUSE states, stale-node recovery or every
+export-phase refusal. A real Box snapshot inside the shim's bubblewrap mount
+namespace remains untested.
 
 ## Acceptance IDs and evidence layers
 
