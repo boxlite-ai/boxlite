@@ -119,7 +119,7 @@ test('registry command pairs each signed-in Runner with its GCE instance and pub
       slot: { ...host.slot, controlPlaneRunnerName: [first, second][i]!.name },
       token: [first, second][i]!.token,
     }))
-    stack.provider({ ...request, deploySecretFetch: () => stack.output('https://fetch.run.app') })
+    stack.provider({ ...request, deploySecretFetch: () => ({ url: stack.output('https://fetch.run.app'), enrolledInstanceIds: stack.output(['12345']) }) })
     const lookup = stack.resources.get('SecretServerRunnerRegistry')!
     assert.equal(stack.resources.get('Runner')!.resource.instanceId.value, '12345') // stale checkpoint
     return run(JSON.parse(lookup.args.stdin.value), lookup.args.environment)

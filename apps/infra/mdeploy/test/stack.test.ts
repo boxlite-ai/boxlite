@@ -94,7 +94,7 @@ test('the API and Runner receive the endpoints published by their own Secret Ser
   const { providers, seen } = bundle()
   const writeUrl = out('https://write.run.app')
   const fetchUrl = out('https://fetch.run.app')
-  const deployFetch = () => fetchUrl
+  const deployFetch = () => ({ url: fetchUrl, enrolledInstanceIds: out(['12345']) })
   deployStack({
     providers: { ...providers, secretServer: () => ({ writeUrl, deployFetch }) },
     config,

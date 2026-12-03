@@ -146,7 +146,7 @@ export function deploySecretServer({
     const url = $resolve([audience, revision.uri, revision.urls, invoker.id]).apply(([expected, uri, urls]) =>
       secretServerEndpoint(expected, uri, urls),
     )
-    return { name: revision.name as $util.Output<string>, url }
+    return { revision, url }
   }
   const write = service('write', 'SecretServerWrite', apiAccount, { SECRET_SERVER_ALLOWED_CALLERS: apiAccount })
   return {
@@ -163,12 +163,53 @@ export function deploySecretServer({
         secretServerAlarms({
           project,
           api: name('api'),
-          fetch: fetch.name,
+          fetch: fetch.revision.name,
           channel: settings.channel,
           limit: settings.fetchLimit,
         })
       }
-      return fetch.url
+      // Scoped updates may see a discovery checkpoint newer than the successful Fetch rollout.
+      const {
+        template,
+        latestReadyRevision,
+        latestCreatedRevision,
+        trafficStatuses,
+        generation,
+        observedGeneration,
+        reconciling,
+      } = fetch.revision
+      const enrolledInstanceIds = $util
+        .output({
+          template,
+          latestReadyRevision,
+          latestCreatedRevision,
+          trafficStatuses,
+          generation,
+          observedGeneration,
+          reconciling,
+        })
+        .apply((service) => {
+          const active = service.trafficStatuses.filter((target: { percent: number }) => target.percent > 0)
+          const ready = service.latestReadyRevision
+          if (
+            service.reconciling ||
+            !service.generation ||
+            service.generation !== service.observedGeneration ||
+            !ready ||
+            ready !== service.latestCreatedRevision ||
+            active.length !== 1 ||
+            active[0].percent !== 100 ||
+            active[0].revision?.split('/').pop() !== ready.split('/').pop()
+          ) {
+            throw new Error('Runner enrollment requires a ready Fetch revision serving all traffic')
+          }
+          const registry = service.template.containers[0]?.envs?.find(
+            (env: { name: string }) => env.name === 'SECRET_SERVER_RUNNER_REGISTRY',
+          )
+          if (!registry?.value) throw new Error('The serving Fetch revision has no Runner registry')
+          return Object.keys(JSON.parse(registry.value).gcp_iit)
+        })
+      return { url: fetch.url, enrolledInstanceIds }
     },
   }
 }

@@ -229,8 +229,9 @@ Shared infrastructure changes require a full deployment; scoped updates skip the
 On GCP, a Runner-only release plan validates the Runner manifest and archive digests and targets the Runner OS policies and artifact access grant.
 It can use a release that predates the Secret Server image. API and full GCP release plans require a digest for each image deployed in the selected stage.
 For example, `dev2` uses four images. GCP `dev`, `stage` and `prod` also require the Secret Server digest.
-API-only release runs require a published release and can proceed without Runner attachments.
-Downgrading the binary on a host still requires `runner:update --allow-downgrade`.
+On the dev/prod release path, API-only runs require a published release and can proceed without Runner attachments.
+For a commit or stage tag, API-only runs verify and, when necessary, build the single API image shared by the API and CloudAppWorker.
+For an intentional host downgrade, use `runner:update --allow-downgrade` from a checkout that understands the deployed policy.
 Local provider/target tests do not prove live Cloud Run health or OS Config host compliance.
 
 A commit or open PR merge commit is accepted for `dev` and `stage`; both may use candidate workflow branches.
@@ -334,9 +335,13 @@ if the default Runner is still registering.
 It verifies the registered name and v2 API version and passes the complete `gcp_iit` map to the fetch revision.
 A missing identity, repeated UUID or failed lookup stops publication. A later full apply reads the current fleet
 again, including replacement VMs and re-registered Runners. The GCE OS Config policy distributes the verified
-fetch URL and each enrolled VM's own GCE instance ID. On a newly provisioned VM, the startup wrapper waits
-for both settings and checks the ID against GCE metadata before launching the Runner. API registration
-can complete while the host waits. OS Config applies the unit environment before checking the binary on each host.
+fetch URL and the VM IDs from the ready Fetch revision serving all traffic. If an apply stops after discovery,
+a Runner-only retry uses the registry from the last completed Fetch rollout. A replacement VM needs a full apply to enroll.
+OS Config installs the URL and the host's own ID in `/etc/boxlite/secret-fetch.env` through a systemd drop-in.
+This can run before first boot finishes and survives the boot script rewriting `runner.env` on restart.
+The startup wrapper checks the ID against GCE metadata before launching the Runner. API registration
+can complete while the host waits. OS Config applies the environment before checking the binary. Release updates
+wait for the restarted Runner to report its current version before deciding whether to replace it.
 Existing VMs keep their original boot scripts and receive the settings during the full rollout.
 Use a full deploy to provision or change this registry; component previews and Runner-only updates do not run identity discovery.
 Set `SECRET_SERVER_ENABLED=true` in the API group to exercise forwarding and wait for Runner OS Config convergence before the E2E test.
@@ -353,9 +358,9 @@ The default volume threshold is 100 successful requests for one Runner in five m
 ### Verify a rollout
 
 1. For dev infrastructure changes, dispatch from an upstream task branch at the exact deployment PR head, targeting a PR based on `main`.
-   For stage, dispatch from `main` and supply a stable tag containing this deployment. An API-only stage rollback uses
-   the tag's application image and the dispatch commit's deployment tool to target both the API and CloudAppWorker.
-   Tags missing a required image digest fail before apply.
+   For stage, dispatch from `main` and select a stable tag. A full deployment uses that tag's infrastructure.
+   A scoped rollback uses the dispatch commit's deployment tool and the tag's application or Runner code.
+   An API-only rollback requires an API image compatible with both the API and CloudAppWorker roles.
    For prod in Backoffice, select
    `prod` and a published stable GitHub Release containing the production-capable Secret Server image. Use the same
    release for preview and apply, with protected-stage confirmation on apply. Full rollbacks also need a compatible image.

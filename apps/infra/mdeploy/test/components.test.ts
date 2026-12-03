@@ -95,7 +95,7 @@ const runnerState = (count: number, build = false) => {
     binary,
     fleet: runnerFleetFrom({ environment: values, app, stage }).map((slot) => ({ slot, token: 'synthetic-token' })),
     apiUrl: 'https://api.example.test',
-    deploySecretFetch: () => $util.output('https://fetch.example.test'),
+    deploySecretFetch: () => ({ url: $util.output('https://fetch.example.test'), enrolledInstanceIds: $util.output(['12345']) }),
     otlpUrl: 'https://otel.example.test',
     registryProxyHost: null,
     checkpointBucket: null,

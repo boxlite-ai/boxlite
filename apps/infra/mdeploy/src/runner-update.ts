@@ -47,6 +47,7 @@ import {
   type UpgradeOneRequest,
 } from './upgrade-runners.ts'
 import { encodeUpgradePayload, renderPolicyScripts } from '../stack/runner-upgrade.ts'
+import { ENROLLED_RUNNER_POLICY } from '../stack/runner-enrollment.ts'
 import { RUNNER_PORT, runnerNamePrefix, runnerPolicyBatches } from '../stack/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
 import { zoneIn } from '../stack/providers/gcp/index.ts'
@@ -337,7 +338,6 @@ export const updateRunners = async ({
       throw new RunnerUpdateError('GCP runner labels must be present and unique; reconcile the fleet through mdeploy')
     }
     const batches = runnerPolicyBatches({ app: config.app, stage: scope.stage as string }, hosts)
-    const scripts = renderPolicyScripts({ identity: binary.identity, binary, port: RUNNER_PORT, allowDowngrade })
     // Preflight every batch before the first write, including migration from
     // the original assignment that selected the entire fleet.
     const deployed = batches.map((batch) => {
@@ -372,14 +372,27 @@ export const updateRunners = async ({
       ) {
         throw new RunnerUpdateError(`${batch.name} does not match the canary rollout; run mdeploy before runner:update`)
       }
-      const binaryPolicy = policy.osPolicies?.find((item: { id: string }) => item.id === 'runner-binary')
-      const swaps = binaryPolicy?.resourceGroups
-        ?.flatMap((group: { resources: { id: string }[] }) => group.resources)
-        .filter((resource: { id: string }) => resource.id === 'swap-binary')
+      const binaryPolicies = policy.osPolicies?.filter(
+        (item: { id: string }) => item.id === ENROLLED_RUNNER_POLICY || item.id === 'runner-binary',
+      )
+      const binaryPolicy = binaryPolicies?.length === 1 ? binaryPolicies[0] : undefined
+      const resources = binaryPolicy?.resourceGroups?.flatMap(
+        (group: { resources: { id: string }[] }) => group.resources,
+      )
+      const swaps = resources?.filter((resource: { id: string }) => resource.id === 'swap-binary')
       if (swaps?.length !== 1) {
         throw new RunnerUpdateError(`${batch.name} needs exactly one swap-binary resource; run mdeploy before runner:update`)
       }
       // The deployed group may also enroll the host before starting the binary.
+      const scripts = renderPolicyScripts({
+        identity: binary.identity,
+        binary,
+        port: RUNNER_PORT,
+        allowDowngrade,
+        requireServingVersion: resources.some(
+          (resource: { id: string }) => resource.id === 'converge-unit-environment',
+        ),
+      })
       swaps[0].exec = {
         validate: { interpreter: 'NONE', script: scripts.validate },
         enforce: { interpreter: 'NONE', script: scripts.enforce },

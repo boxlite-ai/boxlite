@@ -73,6 +73,8 @@ runs:
         VERSION: ${{ inputs.version }}
         SHA: ${{ inputs.sha }}
         COMPONENTS: ${{ inputs.components }}
+        STAGE: ${{ inputs.stage }}
+        REQUESTED_REF: ${{ inputs.ref }}
       run: |
         set -Eeuo pipefail
         if [[ -n "$RELEASE_PINS" ]]; then
@@ -96,6 +98,12 @@ runs:
           printf 'RUNNER_ARTIFACT_SOURCE=%s\n' "$source"
           if [ "$source" = 'build' ]; then
             printf 'RUNNER_ARTIFACT_REF=%s\n' "$SHA"
+            if [[ "${STAGE:-}" == stage && "$COMPONENTS" == runner && "${REQUESTED_REF:-}" == v* ]]; then
+              # The archive was named by the candidate checkout, while this action runs from the dispatch checkout.
+              build_version=$(git show "$SHA:Cargo.toml" | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["workspace"]["package"]["version"])')
+              [[ "$build_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Runner build version" >&2; exit 1; }
+              printf 'VERSION=%s\n' "$build_version"
+            fi
           elif [ -n "$VERSION" ]; then
             # `VERSION` is the selector `stack/runner-binary.ts` honours; it
             # strips the leading v itself. Left unset on a commit rollout that
@@ -213,8 +221,13 @@ runs:
       working-directory: apps/infra
       env:
         STAGE: ${{ inputs.stage }}
+        API_ONLY: ${{ inputs.components == 'api' }}
       shell: bash
-      run: npm run --silent mbuild verify -- --tag "$BOXLITE_IMAGE_TAG" --stage "$STAGE"
+      run: |
+        set -Eeuo pipefail
+        artifact_args=()
+        if [[ "${API_ONLY:-false}" == true ]]; then artifact_args=(--artifact api); fi
+        npm run --silent mbuild verify -- --tag "$BOXLITE_IMAGE_TAG" --stage "$STAGE" "${artifact_args[@]}"
 
     # ----------------------------------------------------------- 5/5
     # Read through mstage's own loader, out of the declaration setup-infra

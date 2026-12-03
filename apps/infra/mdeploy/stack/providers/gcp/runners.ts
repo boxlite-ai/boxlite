@@ -32,7 +32,11 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { checkSecretFetchEnrollment, SECRET_FETCH_INSTANCE_ID } from '../../runner-enrollment.ts'
+import {
+  checkSecretFetchEnrollment,
+  ENROLLED_RUNNER_POLICY,
+  SECRET_FETCH_INSTANCE_ID,
+} from '../../runner-enrollment.ts'
 import type { Placement } from '../../network.ts'
 import type { RunnerProvider, RunnerRequest, Runners } from '../../runners.ts'
 import { RUNNER_PORT, RUNNER_TOKEN_VARIABLE, runnerDataDiskNameFor, runnerPolicyBatches } from '../../runners.ts'
@@ -669,8 +673,9 @@ udevadm trigger --name-match=kvm || true`,
         },
         { dependsOn: registered },
       )
-      fetchUrl = request.deploySecretFetch(registry.stdout)
-      enrolledIds = registry.stdout.apply((value: string) => Object.keys(JSON.parse(value).gcp_iit))
+      const fetch = request.deploySecretFetch(registry.stdout)
+      fetchUrl = fetch.url
+      enrolledIds = fetch.enrolledInstanceIds
     }
 
     /*
@@ -727,10 +732,18 @@ udevadm trigger --name-match=kvm || true`,
       validate: unitEnvPolicy.apply((rendered: { validate: string }) => rendered.validate),
       enforce: unitEnvPolicy.apply((rendered: { enforce: string }) => rendered.enforce),
     }
+    const environmentStep = {
+      id: 'converge-unit-environment',
+      exec: {
+        validate: { interpreter: 'NONE', script: unitEnvScripts.validate },
+        enforce: { interpreter: 'NONE', script: unitEnvScripts.enforce },
+      },
+    }
     const scripts = renderPolicyScripts({
       identity: request.binary.identity,
       binary: request.binary,
       port: RUNNER_PORT,
+      requireServingVersion: Boolean(request.deploySecretFetch),
     })
     let previousBatch: any
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments)) {
@@ -751,19 +764,13 @@ udevadm trigger --name-match=kvm || true`,
           },
           osPolicies: [
             {
-              id: 'runner-binary',
+              id: request.deploySecretFetch ? ENROLLED_RUNNER_POLICY : 'runner-binary',
               mode: 'ENFORCEMENT',
               resourceGroups: [
                 {
                   resources: [
                     // OS Config applies resources within a group in order.
-                    {
-                      id: 'converge-unit-environment',
-                      exec: {
-                        validate: { interpreter: 'NONE', script: unitEnvScripts.validate },
-                        enforce: { interpreter: 'NONE', script: unitEnvScripts.enforce },
-                      },
-                    },
+                    ...(request.deploySecretFetch ? [environmentStep] : []),
                     {
                       id: 'swap-binary',
                       exec: {
@@ -789,6 +796,15 @@ udevadm trigger --name-match=kvm || true`,
                 },
               ],
             },
+            ...(request.deploySecretFetch
+              ? []
+              : [
+                  {
+                    id: 'runner-unit-env',
+                    mode: 'ENFORCEMENT',
+                    resourceGroups: [{ resources: [environmentStep] }],
+                  },
+                ]),
           ],
           rollout: batch.rollout,
           skipAwaitRollout: false,

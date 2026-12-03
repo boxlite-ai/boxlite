@@ -38,7 +38,7 @@ const connectionName = `${project}:${region}:existing-instance`
 const runnerRegistry = '{"gcp_iit":{"12345":"11111111-1111-4111-8111-111111111111"}}'
 const alarms = ['SecretServerDecryptFailure', 'SecretServerReplay', 'SecretServerRunnerVolume']
 
-async function provision(stage: string, configuredChannel?: string) {
+async function provision(stage: string, configuredChannel?: string, servingRegistry = runnerRegistry) {
   process.env.MSTAGE_CONFIG ??= fileURLToPath(new URL('../../.mstage.config.example.json', import.meta.url))
   const inputs = new Map<string, Record<string, any>>()
   const channelLookups: unknown[] = []
@@ -59,6 +59,15 @@ async function provision(stage: string, configuredChannel?: string) {
           const alias = `https://${state.name}-example.a.run.app`
           state.uri = args.name === 'SecretServerFetch' ? alias : deterministic
           state.urls = [alias, deterministic]
+          state.latestReadyRevision = state.latestCreatedRevision = state.name + '-0001'
+          state.generation = state.observedGeneration = '1'
+          state.reconciling = false
+          state.trafficStatuses = [{ revision: state.latestReadyRevision, percent: 100 }]
+          if (args.name === 'SecretServerFetch') {
+            state.template = structuredClone(state.template)
+            state.template.containers[0].envs.find((env: any) => env.name === 'SECRET_SERVER_RUNNER_REGISTRY').value =
+              servingRegistry
+          }
         }
         return { id, state }
       },
@@ -120,7 +129,8 @@ async function provision(stage: string, configuredChannel?: string) {
       protected: true,
     })
     const services = providers.secretServer({ network, database, image: 'candidate' })
-    return { writeUrl: services.writeUrl, fetchUrl: services.deployFetch($util.output(runnerRegistry)) }
+    const fetch = services.deployFetch($util.output(runnerRegistry))
+    return { writeUrl: services.writeUrl, fetchUrl: fetch.url, enrolledIds: fetch.enrolledInstanceIds }
   })
   await pulumi.runtime.disconnect()
   return { inputs, endpoints, channelLookups }
@@ -206,4 +216,9 @@ test('both production Cloud Run roles start on the separate SQL database with pi
   assert.equal(policy.thresholdValue, 99)
   assert.match(inputs.get('SecretServerReplayMetric')!.filter, /Secret credential replay/)
   assert.match(inputs.get('SecretServerDecryptFailureMetric')!.filter, /result=decrypt_failed/)
+})
+
+test('a scoped retry admits only the registry already installed on the serving Fetch revision', async () => {
+  const { endpoints } = await provision('dev', undefined, '{"gcp_iit":{"67890":"existing-runner"}}')
+  assert.deepEqual(endpoints?.enrolledIds, ['67890'])
 })

@@ -104,7 +104,7 @@ test('a registry that could not be read is not a stage holding nothing', () => {
   const plan = jobAt('plan')
   assert.match(
     plan,
-    /mbuild verify -- --tag "\$IMAGE_TAG" --stage "\$STAGE" \|\| held=\$\?/,
+    /mbuild verify -- --tag "\$IMAGE_TAG" --stage "\$STAGE" "\$\{artifact_args\[@\]\}" \|\| held=\$\?/,
     'the status is thrown away',
   )
   assert.match(plan, new RegExp(`elif \\[ "\\$held" -ne ${absent} \\]; then`), 'absence is not told apart')

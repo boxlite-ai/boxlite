@@ -212,6 +212,21 @@ test('a host that is not serving is never newer, so an unhealthy one is repaired
   assert.match(guard('', '0.10.0').out, /ok/)
 })
 
+test('an enrolled release waits for the running version before deciding to downgrade', () => {
+  const payload = renderUpgradePayload(target({ requireServingVersion: true }))
+  const checks = payload.slice(payload.indexOf('CURRENT=$(probe_identity'), payload.indexOf('WORK=$(mktemp -d)'))
+  for (const ready of [true, false]) {
+    const result = bash(`TARGET=0.10.0; ALLOW_DOWNGRADE=0; CURRENT=''; tries=0
+sleep() { tries=$((tries+1)); }
+probe_identity() { [[ ${ready} == true && $tries -gt 0 ]] && echo 0.11.0; }
+${checks}
+echo SWAPPING`)
+    assert.doesNotMatch(result.out, /SWAPPING/, 'missing identity permitted a release swap')
+    if (ready) assert.match(result.out, /refusing to downgrade/)
+    else assert.notEqual(result.code, 0)
+  }
+})
+
 test('the refusal is what --allow-downgrade lifts', () => {
   const forced = guard('0.10.0', '0.9.5', { allowDowngrade: true })
   assert.match(forced.out, /ok/)

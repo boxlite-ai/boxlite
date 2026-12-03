@@ -9,6 +9,8 @@ import { Lexer, Parser, Evaluator, data } from '@actions/expressions'
 
 const readWorkflow = (name: string): any =>
   load(readFileSync(new URL(`../../../../.github/workflows/${name}`, import.meta.url), 'utf8'))
+const readAction = (name: string): any =>
+  load(readFileSync(new URL(`../../../../.github/actions/${name}/action.yml`, import.meta.url), 'utf8'))
 const deployment = readWorkflow('mdeploy-all.yml')
 const step = (job: any, name: string): any => {
   const found = job.steps.find((candidate: any) => candidate.name === name || candidate.id === name)
@@ -34,7 +36,7 @@ test('stage release tags and explicitly selected dev PR heads deploy their resol
     ['dev', '#123', head, 'other', head],
     ['stage', 'v1.2.3', '', '', candidate],
     ['stage', 'v0.16.0', '', '', head, 'api'],
-    ['stage', 'v0.16.0', '', '', candidate, 'runner'],
+    ['stage', 'v0.16.0', '', '', head, 'runner'],
     ['prod', 'v1.2.3', '', '', head],
   ]) {
     writeFileSync(output, '')
@@ -232,4 +234,94 @@ test('stage PR resolution requires an open, mergeable request and uses its merge
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
+})
+
+// The v0.16.1 API and CloudAppWorker use the same image; its build declaration has no Secret Server.
+test('commit API-only rollout plans, publishes and verifies only the API image', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'api-only-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const output = join(directory, 'output')
+  const npm = join(directory, 'npm')
+  writeFileSync(
+    npm,
+    `#!/bin/bash
+printf '%s\\n' "$*" >> "$CALLS"
+if [[ "$API_ONLY" == true ]]; then [[ "$*" == *"--artifact api"* ]] || exit 66
+else [[ "$*" != *"--artifact"* ]] || exit 66; fi
+`,
+    { mode: 0o700 },
+  )
+  const env = {
+    PATH: directory + ':' + process.env.PATH,
+    CALLS: join(directory, 'calls'),
+    STAGE: 'stage',
+    TARGET_STAGE: 'stage',
+    SHA: 'a'.repeat(40),
+    IMAGE_TAG: 'a'.repeat(40),
+    BOXLITE_IMAGE_TAG: 'a'.repeat(40),
+    VERSION: '',
+    COMPONENTS: 'api',
+    API_ONLY: 'true',
+    ARTIFACT: 'api',
+    LINE: 'stage tag',
+    GITHUB_OUTPUT: output,
+    GITHUB_STEP_SUMMARY: join(directory, 'summary'),
+  }
+  assert.equal(run(step(deployment.jobs.plan, 'plan').run, env).status, 0)
+  assert.match(readFileSync(output, 'utf8'), /^api=skip$/m)
+  const publish = step(readAction('mbuild').runs, 'Build and upload')
+  const verify = step(readAction('mdeploy').runs, 'Verify the images')
+  assert.match(step(deployment.jobs.plan, 'plan').env.API_ONLY, /inputs.components == 'api'/)
+  assert.match(
+    step(deployment.jobs.plan, 'Build and upload missing images').with.artifact,
+    /inputs.components == 'api'/,
+  )
+  assert.match(publish.env.ARTIFACT, /inputs.artifact/)
+  assert.match(verify.env.API_ONLY, /inputs.components == 'api'/)
+  assert.equal(run(publish.run, env).status, 0)
+  assert.equal(run(verify.run, env).status, 0)
+  assert.equal(readFileSync(env.CALLS, 'utf8').trim().split('\n').length, 3)
+  // The API matrix leg of a full deployment prepares every container.
+  const full = { ...env, API_ONLY: 'false', ARTIFACT: '' }
+  writeFileSync(output, '')
+  assert.equal(run(step(deployment.jobs.plan, 'plan').run, full).status, 0)
+  assert.match(readFileSync(output, 'utf8'), /^api=skip$/m)
+  assert.equal(run(publish.run, full).status, 0)
+  assert.equal(run(verify.run, full).status, 0)
+})
+
+test('a scoped stage Runner uses the build version from the selected commit', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'stage-runner-version-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const git = (...args: string[]) => {
+    const result = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: dir, encoding: 'utf8' })
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout.trim()
+  }
+  git('init', '-q')
+  writeFileSync(join(dir, 'Cargo.toml'), '[workspace.package]\nversion = "0.16.1"\n')
+  git('add', 'Cargo.toml')
+  git('-c', 'user.email=test@example.com', '-c', 'user.name=Test', 'commit', '-qm', 'candidate')
+  const sha = git('rev-parse', 'HEAD')
+  writeFileSync(join(dir, 'Cargo.toml'), '[workspace.package]\nversion = "0.17.0"\n')
+  const address = step(readAction('mdeploy').runs, 'Address what this deploy installs')
+  const env = join(dir, 'env')
+  const result = run(
+    address.run,
+    {
+      SHA: sha,
+      COMPONENTS: 'runner',
+      VERSION: '',
+      STAGE: 'stage',
+      REQUESTED_REF: 'v0.16.1',
+      IMAGE_TAG: sha,
+      RELEASE_PINS: '',
+      GITHUB_ENV: env,
+    },
+    dir,
+  )
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(readFileSync(env, 'utf8'), /^VERSION=0\.16\.1$/m)
+  assert.match(address.env.STAGE, /inputs.stage/)
+  assert.match(address.env.REQUESTED_REF, /inputs.ref/)
 })

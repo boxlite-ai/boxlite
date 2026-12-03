@@ -76,7 +76,10 @@ export type RunnerBinary = RunnerArtifact & {
   identity: string
 }
 
-export type DeploySecretFetch = (registry: $util.Output<string>) => $util.Output<string>
+export type DeploySecretFetch = (registry: $util.Output<string>) => {
+  url: $util.Output<string>
+  enrolledInstanceIds: $util.Output<string[]>
+}
 
 export type RunnerRequest = {
   size: RunnerSize

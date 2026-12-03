@@ -178,6 +178,8 @@ export type UpgradeTarget = {
   runnerEnv?: string
   /** Force an older binary over a newer one. A real rollback, asked for. */
   allowDowngrade?: boolean
+  /** The preceding policy step can restart the unit before its health endpoint is ready. */
+  requireServingVersion?: boolean
 }
 
 /**
@@ -417,7 +419,16 @@ fi
 
 ${target.binary.release ? registrySetup(target.binary.release) : ''}
 CURRENT=$(probe_identity || true)
-echo "current identity: \${CURRENT:-<not serving>}"
+${target.requireServingVersion && target.binary.source === 'release' && !target.allowDowngrade ? `for attempt in {1..12}; do
+  [ -z "$CURRENT" ] || break
+  sleep 5
+  CURRENT=$(probe_identity || true)
+done
+if [ -z "$CURRENT" ]; then
+  echo "Cannot confirm the running Runner version; refusing to replace its binary" >&2
+  exit 1
+fi
+` : ''}echo "current identity: \${CURRENT:-<not serving>}"
 if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${kernelCheck}; then
   echo "already serving $TARGET; leaving the unit untouched"
   ${satisfied}
@@ -574,6 +585,10 @@ export const unitEnvironmentBlock = ({
 }): string => {
   assertUnitEnvironment({ apiUrl, otlpUrl, secretServerUrl, volumeBackend, registryProxyHost })
   if (dataDiskIdentity) assertDataDiskIdentity(dataDiskIdentity)
+  if (secretFetchInstanceIds && !secretServerUrl) throw new RunnerUpgradeError('Runner enrollment requires a fetch URL')
+  const enrollment = secretFetchInstanceIds && secretServerUrl
+    ? enrolledInstanceEnvironment(secretFetchInstanceIds, secretServerUrl)
+    : ''
   const reserved = secretServerUrl ? ['SECRET_SERVER_URL'] : []
   if (secretFetchInstanceIds) reserved.push(SECRET_FETCH_INSTANCE_ID)
   const custom = renderRunnerEnvironment(runnerEnv, reserved)
@@ -586,7 +601,7 @@ export const unitEnvironmentBlock = ({
   const expected = [
     `'BOXLITE_API_URL=${runnerApiUrl(apiUrl)}'`,
     ...(otlpUrl ? [`'OTEL_EXPORTER_OTLP_ENDPOINT=${otlpUrl}'`] : []),
-    ...(secretServerUrl ? [`'SECRET_SERVER_URL=${secretServerUrl}'`] : []),
+    ...(secretServerUrl && !enrollment ? [`'SECRET_SERVER_URL=${secretServerUrl}'`] : []),
     ...(volumeBackend ? [`'VOLUME_STORAGE_BACKEND=${volumeBackend}'`] : []),
     ...(registryProxyHost ? [`'REGISTRY_PROXY_HOST=${registryProxyHost}'`] : []),
     ...(dataDiskIdentity ? [`'GCP_PROJECT_ID=${dataDiskIdentity.project}'`, `'GCP_ZONE=${dataDiskIdentity.zone}'`] : []),
@@ -633,7 +648,7 @@ UNIT_ENV_EXPECTED+=("RUNNER_DATA_DISK_NAME=$runner_data_disk")
     : ''
   return `UNIT_ENV_FILE="\${BOXLITE_RUNNER_ENV_FILE:-${RUNNER_ENV_FILE}}"
 UNIT_ENV_EXPECTED=(${expected})
-${secretFetchInstanceIds ? enrolledInstanceEnvironment(secretFetchInstanceIds) : ''}
+${enrollment}
 ${dataDisk}
 UNIT_ENV_CUSTOM="$(printf '%s' '${Buffer.from(custom.block).toString('base64')}' | base64 -d)"
 UNIT_ENV_KEYS='${custom.keys.join(' ')}'
@@ -655,7 +670,6 @@ custom_unit_environment() {
   ' "$UNIT_ENV_FILE"
 }
 
-${dataDisk}
 unit_environment_matches() {
   local line current
   for line in "\${UNIT_ENV_EXPECTED[@]}"; do
@@ -669,10 +683,15 @@ unit_environment_matches() {
 # writes this file itself, and enforcing against a file that does not exist yet
 # would restart a unit that has not started once. A disabled but active runner
 # still needs its environment converged.
-unit_environment_settled() {
-  if [ ! -f "$UNIT_ENV_FILE" ] ||
+unit_bootstrapping() {
+  [ ! -f "$UNIT_ENV_FILE" ] ||
     { ! systemctl is-enabled --quiet boxlite-runner 2>/dev/null &&
-      ! systemctl is-active --quiet boxlite-runner; }; then
+      ! systemctl is-active --quiet boxlite-runner; }
+}
+
+unit_environment_settled() {
+  ${enrollment ? 'enrollment_matches && [ ! -e "$FETCH_FILE.pending" ] || return 1' : ''}
+  if unit_bootstrapping; then
     echo "still bootstrapping; the boot script writes $UNIT_ENV_FILE itself — nothing to do"
     return 0
   fi
@@ -729,6 +748,11 @@ rewrite_unit_environment() {
 
 converge_unit_environment() {
   if unit_environment_settled; then return 0; fi
+  ${enrollment ? `install_enrollment
+  if unit_bootstrapping; then
+    rm -f "$FETCH_FILE.pending"
+    return 0
+  fi` : ''}
   # The copy carries BOXLITE_RUNNER_TOKEN, so it is removed on every path out.
   cp -a "$UNIT_ENV_FILE" "$UNIT_ENV_FILE.bak"
   if ! rewrite_unit_environment || ! unit_environment_matches; then
@@ -739,6 +763,7 @@ converge_unit_environment() {
   rm -f "$UNIT_ENV_FILE.bak"
   echo "the unit environment named something this stage no longer serves; rewritten"
   systemctl restart boxlite-runner
+  ${enrollment ? 'rm -f "$FETCH_FILE.pending"' : ''}
 }
 `
 }

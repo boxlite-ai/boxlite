@@ -8,6 +8,10 @@ import { mockRunnerStack } from './support/gcp-runner-stack.ts'
 
 test('GCP rollout batches observe one host before updating the fleet', async (t) => {
   const { output, globals, resources, provider, requestFor, secretInputs } = mockRunnerStack(t)
+  const servingFetch = (url: string, ids: string[] = ['12345']) => ({
+    url: output(url),
+    enrolledInstanceIds: output(ids),
+  })
   await t.test('GCE identity lookup follows registration and feeds only OS Config with the verified fetch URL', () => {
     for (const count of [1, 2]) {
       resources.clear()
@@ -18,7 +22,7 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
         ...request,
         deploySecretFetch(registry) {
           assert.equal(registry, resources.get('SecretServerRunnerRegistry')!.resource.stdout)
-          return output(url)
+          return servingFetch(url)
         },
       })
       const lookup = resources.get('SecretServerRunnerRegistry')!
@@ -37,21 +41,26 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
         assert.doesNotMatch(instance.args.metadataStartupScript.value, /^SECRET_SERVER_URL=/m)
       }
       if (count === 2) assert.ok(lookup.options.dependsOn.includes(resources.get('RegisterExtraRunners')!.resource))
-      const policy = resources.get('RunnerBinary')!.args.osPolicies.find((p: any) => p.id === 'runner-binary')
+      const policy = resources.get('RunnerBinary')!.args.osPolicies.find((p: any) => p.id === 'runner-enrolled-binary')
       const steps = policy.resourceGroups[0].resources
-      assert.deepEqual(steps.map((step: any) => step.id), ['converge-unit-environment', 'swap-binary'])
+      assert.deepEqual(
+        steps.map((step: any) => step.id),
+        ['converge-unit-environment', 'swap-binary'],
+      )
+      assert.match(steps[1].exec.enforce.script, /Cannot confirm the running Runner version/)
       assert.equal(steps[0].exec.enforce.script.value.match(/'SECRET_SERVER_URL=([^']+)'/)?.[1], url)
     }
   })
   await t.test('a new VM can start serving jobs only after its live identity and fetch URL converge', (t) => {
     resources.clear()
     const url = 'https://fetch.example.test'
-    provider({ ...requestFor(1), deploySecretFetch: () => output(url) })
+    provider({ ...requestFor(1), deploySecretFetch: () => servingFetch(url, ['44556']) })
     const boot: string = resources.get('Runner')!.args.metadataStartupScript.value
     const start = /^ExecStart=(.+)$/m.exec(boot)![1]!
-    const wrapper = start === '/usr/local/bin/boxlite-runner'
-      ? 'exec /usr/local/bin/boxlite-runner'
-      : boot.split("<< 'STARTWRAP'\n")[1]!.split('\nSTARTWRAP\n')[0]!
+    const wrapper =
+      start === '/usr/local/bin/boxlite-runner'
+        ? 'exec /usr/local/bin/boxlite-runner'
+        : boot.split("<< 'STARTWRAP'\n")[1]!.split('\nSTARTWRAP\n')[0]!
     const dir = mkdtempSync(join(tmpdir(), 'runner-admission-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const envFile = join(dir, 'runner.env')
@@ -59,30 +68,83 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
     writeFileSync(join(dir, 'runner'), '#!/bin/sh\nprintf "%s" "$SECRET_SERVER_URL" > "$SERVED"\n', { mode: 0o700 })
     writeFileSync(join(dir, 'start'), wrapper.replace('exec /usr/local/bin/boxlite-runner', 'exec runner'))
     writeFileSync(join(dir, 'curl'), '#!/bin/sh\nprintf "%s" "$VM_ID"\n', { mode: 0o700 })
-    const launch = 'set -a; . ./runner.env; exec bash ./start'
-    writeFileSync(join(dir, 'systemctl'), `#!/bin/sh\nif [ "$1" = restart ]; then ${launch}; fi\n`, { mode: 0o700 })
-    const served = join(dir, 'served')
-    const execute = (script: string, id: string) => spawnSync('bash', ['-c', script], {
-      cwd: dir,
-      encoding: 'utf8',
-      env: {
-        PATH: dir + ':' + process.env.PATH,
-        VM_ID: id,
-        BOXLITE_RUNNER_HOST_NAME: 'boxlite-app-dev-runner',
-        BOXLITE_RUNNER_ENV_FILE: envFile,
-        SERVED: served,
-      },
+    const unitDir = join(dir, 'boxlite-runner.service.d')
+    const launch = `set -a; . ./runner.env
+for dropin in "$BOXLITE_RUNNER_UNIT_DIR"/*.conf; do
+  if [[ -f "$dropin" ]]; then . "$(sed -n 's/^EnvironmentFile=//p' "$dropin")"; fi
+done
+exec bash ./start`
+    writeFileSync(join(dir, 'systemctl'), `#!/usr/bin/env bash\nif [ "$1" = restart ]; then ${launch}; fi\n`, {
+      mode: 0o700,
     })
-    assert.notEqual(execute(launch, '12345').status, 0, 'unenrolled Runner started at boot')
-    const policy = resources.get('RunnerBinary')!.args.osPolicies.find((p: any) => p.id === 'runner-binary')
+    const served = join(dir, 'served')
+    const execute = (script: string, id: string) =>
+      spawnSync('bash', ['-c', script], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: {
+          PATH: dir + ':' + process.env.PATH,
+          VM_ID: id,
+          BOXLITE_RUNNER_HOST_NAME: 'boxlite-app-dev-runner',
+          BOXLITE_RUNNER_ENV_FILE: envFile,
+          BOXLITE_RUNNER_UNIT_DIR: unitDir,
+          SERVED: served,
+        },
+      })
+    assert.notEqual(execute(launch, '44556').status, 0, 'unenrolled Runner started at boot')
+    const policy = resources.get('RunnerBinary')!.args.osPolicies.find((p: any) => p.id === 'runner-enrolled-binary')
     const { validate, enforce } = policy.resourceGroups[0].resources[0].exec
-    assert.notEqual(execute(enforce.script.value, '67890').status, 100, 'old registry admitted a replacement VM')
+    assert.notEqual(execute(enforce.script.value, '12345').status, 100, 'old registry admitted a replacement VM')
     assert.equal(existsSync(served), false)
-    const activated = execute(enforce.script.value, '12345')
+    const activated = execute(enforce.script.value, '44556')
     assert.equal(activated.status, 100, activated.stderr)
     assert.equal(readFileSync(served, 'utf8'), url)
-    assert.equal(execute(validate.script.value, '12345').status, 100)
-    assert.notEqual(execute(launch, '67890').status, 0, 'stale enrollment accepted another VM')
+    assert.equal(execute(validate.script.value, '44556').status, 100)
+    const bootEnv = boot.split("<< 'RUNNERENV'\n")[1]!.split('\nRUNNERENV\n')[0]! + '\n'
+    writeFileSync(envFile, bootEnv)
+    assert.equal(execute(launch, '44556').status, 0, 'reboot erased enrollment')
+    assert.notEqual(execute(launch, '12345').status, 0, 'stale enrollment accepted another VM')
+  })
+  await t.test('enrollment is delivered even when OS Config runs before bootstrap', (t) => {
+    resources.clear()
+    provider({ ...requestFor(1), deploySecretFetch: () => servingFetch('https://fetch.example.test') })
+    const policy = resources
+      .get('RunnerBinary')!
+      .args.osPolicies.find((p: any) =>
+        p.resourceGroups[0].resources.some((r: any) => r.id === 'converge-unit-environment'),
+      )
+    const scripts = policy.resourceGroups[0].resources.find((r: any) => r.id === 'converge-unit-environment').exec
+    const dir = mkdtempSync(join(tmpdir(), 'early-runner-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    writeFileSync(join(dir, 'curl'), '#!/bin/sh\necho 12345\n', { mode: 0o700 })
+    writeFileSync(join(dir, 'systemctl'), '#!/bin/sh\n[ "$1" = daemon-reload ]\n', { mode: 0o700 })
+    const exec = (script: string) =>
+      spawnSync('bash', ['-c', script], {
+        encoding: 'utf8',
+        env: {
+          PATH: dir + ':' + process.env.PATH,
+          BOXLITE_RUNNER_ENV_FILE: join(dir, 'etc', 'runner.env'),
+          BOXLITE_RUNNER_HOST_NAME: 'boxlite-app-dev-runner',
+          BOXLITE_RUNNER_UNIT_DIR: join(dir, 'unit.d'),
+        },
+      })
+    assert.equal(exec(scripts.validate.script.value).status, 101, 'fresh VM reported compliant before enrollment')
+    const result = exec(scripts.enforce.script.value)
+    assert.equal(result.status, 100, result.stderr)
+    assert.equal(exec(scripts.validate.script.value).status, 100)
+    assert.equal(existsSync(join(dir, 'etc', 'runner.env')), false)
+    const file = readFileSync(join(dir, 'unit.d', '50-secret-fetch.conf'), 'utf8').match(/^EnvironmentFile=(.+)$/m)![1]!
+    assert.match(readFileSync(file, 'utf8'), /^BOXLITE_SECRET_FETCH_INSTANCE_ID=12345$/m)
+  })
+  await t.test('an old updater cannot overwrite the enrolled Runner policy', () => {
+    resources.clear()
+    provider({ ...requestFor(1), deploySecretFetch: () => servingFetch('https://fetch.example.test') })
+    const policies = resources.get('RunnerBinary')!.args.osPolicies
+    assert.equal(
+      policies.some((p: any) => p.id === 'runner-binary'),
+      false,
+      'legacy runner:update accepts the assignment and overwrites enrollment',
+    )
   })
   await t.test('GCP observes the first runner then updates every other runner in parallel', () => {
     for (const count of [4, 1, 12]) {
@@ -94,6 +156,9 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
         { labels: { 'boxlite-runner': 'default', 'boxlite-stage': 'dev' } },
       ])
       assert.equal(canary.args.name, 'boxlite-app-dev-runner-binary')
+      const binaryPolicy = canary.args.osPolicies.find((policy: any) => policy.id === 'runner-binary')
+      assert.deepEqual(binaryPolicy.resourceGroups[0].resources.map((resource: any) => resource.id), ['swap-binary'])
+      assert.ok(canary.args.osPolicies.some((policy: any) => policy.id === 'runner-unit-env'))
       assert.ok(
         canary.args.osPolicies.some((policy: any) =>
           policy.resourceGroups.some((group: any) =>

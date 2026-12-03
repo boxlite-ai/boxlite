@@ -1,6 +1,9 @@
 name: Build or promote stage images
 description: Run mbuild in the caller target Environment
 inputs:
+  artifact:
+    description: Publish one declared artifact, or all when empty
+    default: ''
   command:
     description: Image operation publish or promote
     required: true
@@ -178,13 +181,17 @@ runs:
     - name: Build and upload
       if: inputs.command == 'publish'
       working-directory: apps/infra
+      env:
+        ARTIFACT: ${{ inputs.artifact }}
       shell: bash
       run: |
         set -Eeuo pipefail
+        artifact_args=()
+        if [[ -n "${ARTIFACT:-}" ]]; then artifact_args=(--artifact "$ARTIFACT"); fi
         # Audit failures (65) and image scan refusals (78) stop immediately.
         # Other publication failures retain retries for transient errors.
         for attempt in 1 2 3; do
-          npm run --silent mbuild publish -- --tag "$IMAGE_TAG" --stage "$TARGET_STAGE" && exit 0
+          npm run --silent mbuild publish -- --tag "$IMAGE_TAG" --stage "$TARGET_STAGE" "${artifact_args[@]}" && exit 0
           status=$?
           if [ "$status" -eq 65 ]; then
             echo "::error title=publish::$IMAGE_TAG failed the dependency audit; details are above"
@@ -226,6 +233,8 @@ runs:
     # What was published, so a deploy can be dispatched against exactly these
     # bytes without reading the log above.
     - name: Report what was published
+      env:
+        ARTIFACTS: ${{ inputs.command == 'publish' && inputs.artifact || steps.config.outputs.artifacts }}
       shell: bash
       run: |
         set -Eeuo pipefail
@@ -238,5 +247,5 @@ runs:
           echo "| stage | \`$TARGET_STAGE\` |"
           echo "| registry | \`${{ steps.config.outputs.kind }}\` in \`${{ steps.config.outputs.region }}\` |"
           echo "| repository | \`${{ steps.config.outputs.repository }}\` |"
-          echo "| artifacts | \`${{ steps.config.outputs.artifacts }}\` |"
+          echo "| artifacts | \`$ARTIFACTS\` |"
         } >> "$GITHUB_STEP_SUMMARY"
