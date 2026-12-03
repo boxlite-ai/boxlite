@@ -69,14 +69,15 @@ PRODUCT RELEASE (dispatch from main)    mbuild-release creates or selects the dr
                                         └─ publish images to GHCR
                                         Each finished release component ──▶ its draft attachments
                                         All draft attachments + GHCR pins ──▶ release-candidate.json
-                                        GHCR pins + runtime, wheels, Node, C ──▶ approved dev apply → dev E2E pass or approved waiver
+                                        GHCR pins + Linux x64 runtime, wheels, Node, C ──▶ approved dev apply → dev E2E pass or approved waiver
                                                                                     ├─▶ prod approval + deployment
-                                                  complete distribution + Go tests ─┴─▶ certify accepted files
+                                                  all platforms + complete distribution + Go tests ─┴─▶ certify accepted files
                                                        ──▶ PyPI and npm ──▶ publish GitHub Release
                                                                               ├─▶ crates.io
                                                                               └─▶ verify public C SDK downloads → Go tag
 
 SINGLE COMPONENT (dispatch from main)   mbuild-release ──▶ component build + tests ──▶ component publication
+                                        repair ──▶ Release files (recover missing files from manifest) ──▶ package registry or Go module tag
                                         build-only ──▶ artifacts from the selected source
 
 BOX IMAGES                              apps/box-images/v* tag ──▶ release-box-images
@@ -105,7 +106,8 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `codeql.yml` | push, PR, dispatch, weekly | — | CodeQL advanced setup, so fork PRs are scanned |
 | `api-client-drift.yml` | PR | — | Regenerates the product API clients and checks their committed output. For hosted Apps it installs `rustfmt` to compare the generated Rust CLI bindings, then tests the public methods, paths, permissions and response schemas against the mounted API. |
 | `author-review.yml` | PR (target), issue_comment, merge_group | — | Converts unacknowledged PRs to draft, posts author instructions, and publishes `Author reviewed the PR` on the current head. Merge queues carry forward the required PR admission check |
-| `build-runtime.yml` | weekly, `workflow_call` | yes | Builds runtime and CLI archives. The release build also stages the installer and checksums. |
+| `build-runtime.yml` | weekly, `workflow_call` | yes | Builds per-platform runtime and CLI archives. |
+| `package-runtime.yml` | `workflow_call` | yes | Renders the tagged installer, runs its tagged smoke test, verifies the generated checksums, and stages the runtime distribution. |
 | `build-c.yml` | `workflow_call` | yes | Stages the platform C SDK archives, including the static library used by Go and Runner. |
 | `build-go.yml` | `workflow_call` | yes | Tests the Go SDK against the matching C archive from this run. |
 | `build-node.yml` | `workflow_call` | yes | Builds and tests the Node.js addon and stages packed npm distributions. |

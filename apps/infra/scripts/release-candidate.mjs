@@ -5,7 +5,8 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { copyFile, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -291,6 +292,147 @@ async function syncDraft(candidate, releaseId, manifestOnly) {
   verify(inventory(), expected)
 }
 
+async function repairComponent(tag, sha, releaseId, scope) {
+  await tagIdentity(tag, sha)
+  const release = api('releases/' + numberId(releaseId))
+  assert.ok(release.tag_name === tag && !release.draft, 'Repair requires the public Release for ' + tag)
+  const platforms = (await readJson('release-source/.github/ci-config.json')).platforms
+  const groups = await archiveSources(tag, platforms)
+  const selected = [...groups].filter(([group]) => group.startsWith(scope))
+  assert.ok(scope && selected.length, 'Unknown repair component: ' + scope)
+  const inventory = new Map(releaseAssets(releaseId).map(asset => [asset.name, asset]))
+  const scratch = await mkdtemp(join(tmpdir(), 'release-repair-'))
+  const repo = process.env.GITHUB_REPOSITORY
+  function download(name, directory) {
+    gh('release', 'download', tag, '--repo', repo, '--pattern', name, '--dir', directory)
+  }
+  let manifest
+  async function sourceManifest(missing) {
+    if (manifest) return manifest
+    assert.ok(inventory.has(metadata), 'Missing ' + missing + ' and no fallback manifest')
+    download(metadata, scratch)
+    manifest = await readJson(join(scratch, metadata))
+    assert.ok(manifest.tag === tag && manifest.sha === sha, 'Fallback manifest belongs to a different release')
+    return manifest
+  }
+  try {
+    const expected = new Map()
+    for (const [group, contract] of selected)
+      for (const name of contract.required) expected.set(name, group)
+    if (scope === 'wheels-') {
+      const accepts = selected[0][1].accepts
+      const liveWheels = [...inventory.values()].filter(asset =>
+        assetName.test(asset.name) && accepts(asset.name) && asset.state === 'uploaded' && asset.size > 0)
+      const rows = (await readFile(process.env.WHEEL_IDENTIFIERS, 'utf8')).trim().split(/\r?\n/)
+      for (const row of rows) {
+        const [group, id] = row.split('\t')
+        assert.ok(group.startsWith(scope) && groups.has(group), 'Unknown wheel producer: ' + group)
+        const match = /^(cp\d+)(t?)-(manylinux|macosx)_(x86_64|aarch64|arm64)$/.exec(id)
+        assert.ok(match, 'Unsupported wheel identifier: ' + id)
+        const [, python, threading, platform, arch] = match
+        const prefix = 'boxlite-' + tag.slice(1) + '-' + python + '-' + python + threading + '-'
+        const onPlatform = name => name.slice(0, -4).split('-').at(-1).split('.').some(part =>
+          part.startsWith(platform + '_') && part.endsWith('_' + arch))
+        for (const { name } of liveWheels)
+          if (onPlatform(name)) expected.set(name, group)
+        const matches = name => name.startsWith(prefix) && onPlatform(name)
+        if ([...expected.keys()].some(matches)) continue
+        const fallback = await sourceManifest(id)
+        const found = Object.entries(fallback.assets ?? {}).filter(([name, entry]) =>
+          entry.group === group && assetName.test(name) && accepts(name) && matches(name))
+        assert.ok(found.length, 'Missing Release wheel for ' + id)
+        for (const [name] of found) expected.set(name, group)
+      }
+      for (const { name } of liveWheels) assert.ok(expected.has(name), 'Unknown wheel platform: ' + name)
+    }
+    await mkdir(bundle)
+    const restored = []
+    const archives = new Map()
+    const assets = {}
+    for (const [name, group] of expected) {
+      assert.ok(assetName.test(name), 'Invalid release filename')
+      const path = join(bundle, name)
+      const live = inventory.get(name)
+      if (live?.state === 'uploaded' && live.size > 0) {
+        download(name, bundle)
+      } else {
+        const fallback = await sourceManifest(name)
+        const entry = fallback.assets?.[name]
+        const source = fallback.producers?.[entry?.group]
+        assert.ok(source && digestPattern.test(entry.digest),
+          'Missing Release attachment and matching fallback: ' + name)
+        assert.equal(entry.group, group)
+        const id = numberId(source.id)
+        if (!archives.has(id)) {
+          const artifact = api('actions/artifacts/' + id)
+          assert.ok(!artifact.expired && artifact.name === group && artifact.workflow_run.id === numberId(source.run ?? manifest.run),
+            'Unavailable source artifact for ' + name)
+          const archive = join(scratch, id + '.zip')
+          await toFile(archive, 'gh', ['api', 'repos/' + repo + '/actions/artifacts/' + id + '/zip'])
+          archives.set(id, archive)
+        }
+        await toFile(path, 'unzip', ['-p', archives.get(id), name])
+        assert.equal(await fileDigest(path), entry.digest, 'Recovered file differs from manifest: ' + name)
+        restored.push(name)
+      }
+      assert.ok((await stat(path)).size > 0, 'Empty release attachment: ' + name)
+      assets[name] = { group, digest: await fileDigest(path) }
+    }
+    // Validate the complete selection before writing anything. Never clobber a primary asset during repair.
+    for (const name of restored) {
+      const existing = inventory.get(name)
+      if (existing) {
+        const current = releaseAssets(releaseId).find(asset => asset.name === name)
+        if (current) {
+          assert.ok(current.id === existing.id && current.size === 0 && ['starter', 'uploaded'].includes(current.state),
+            'Release attachment changed or is not an empty upload placeholder: ' + name)
+          gh('api', '--method', 'DELETE', 'repos/' + repo + '/releases/assets/' + numberId(current.id))
+        }
+      }
+      gh('release', 'upload', tag, join(bundle, name), '--repo', repo)
+    }
+    await writeFile(join(bundle, metadata), JSON.stringify({ tag, sha, assets }) + '\n')
+    return fileDigest(join(bundle, metadata))
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
+  }
+}
+
+async function toFile(path, command, args) {
+  const file = await open(path, 'wx')
+  try {
+    execFileSync(command, args, { stdio: ['ignore', file.fd, 'inherit'] })
+  } finally {
+    await file.close()
+  }
+}
+
+// Keep fallback sources and the host's Runner pin aligned with standalone replacements.
+async function updatePublishedSources(candidate, files, releaseId) {
+  if (!releaseAssets(releaseId).some(asset => asset.name === metadata)) return
+  const directory = await mkdtemp(join(tmpdir(), 'release-sources-'))
+  try {
+    gh('release', 'download', candidate.tag, '--repo', process.env.GITHUB_REPOSITORY, '--pattern', metadata, '--dir', directory)
+    const path = join(directory, metadata)
+    const published = await readJson(path)
+    assert.ok(published.tag === candidate.tag && published.sha === candidate.sha, 'Unexpected release manifest identity')
+    published.assets ??= {}
+    published.producers ??= {}
+    for (const [name, entry] of Object.entries(files)) {
+      published.assets[name] = entry
+      published.producers[entry.group] = { ...candidate.producers[entry.group], run: candidate.run }
+    }
+    if (Object.values(files).some(entry => entry.group === 'runner-linux-amd64')) {
+      published.runner = candidate.runner
+      published.producers['ghcr-runner'] = { ...candidate.producers['ghcr-runner'], run: candidate.run }
+    }
+    await writeFile(path, JSON.stringify(published, null, 2) + '\n')
+    gh('release', 'upload', candidate.tag, path, '--repo', process.env.GITHUB_REPOSITORY, '--clobber')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
 async function publishFiles(candidate, id, scope, finalize = false) {
   const release = api('releases/' + numberId(id))
   assert.equal(release.tag_name, candidate.tag)
@@ -301,6 +443,12 @@ async function publishFiles(candidate, id, scope, finalize = false) {
   assert.ok(Object.keys(files).length, 'No files for requested component')
   if (!scope) files[metadata] = { digest: await fileDigest(join(bundle, metadata)) }
   const uploadedAssets = () => new Map(releaseAssets(id).map((entry) => [entry.name, entry]))
+  if (scope && !finalize) {
+    for (const name of Object.keys(files))
+      gh('release', 'upload', candidate.tag, join(bundle, name), '--repo', process.env.GITHUB_REPOSITORY, '--clobber')
+    await updatePublishedSources(candidate, files, id)
+    return
+  }
   if (!finalize) {
     const existing = uploadedAssets()
     if (!scope) assertNoExtraManagedAssets(existing, files)
@@ -333,6 +481,10 @@ async function publishFiles(candidate, id, scope, finalize = false) {
 }
 async function main(command) {
   const { TAG: tag, SHA: sha, CANDIDATE_DIGEST: fingerprint, RELEASE_ID } = process.env
+  if (command === 'repair') {
+    console.log(await repairComponent(tag, sha, RELEASE_ID, process.env.COMPONENT_GROUP))
+    return
+  }
   if (command === 'verify-public-c') return verifyPublicCArchives(tag, RELEASE_ID)
   if (command === 'client-ids') {
     await tagIdentity(tag, sha)
