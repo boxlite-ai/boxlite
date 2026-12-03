@@ -34,8 +34,12 @@ session pipe ─► ring buffer (1 MiB per session)
   are not split into lines; a line can span chunks and a chunk can hold many
   lines. Splitting is the consumer's job.
 - **Offsets** count bytes per session and per stream (stdout and stderr each
-  start at 0). Record the last offset you stored; after a disconnect, pass it in
-  `stream_logs(vec![LogOffset { .. }])` to resume without duplicates.
+  start at 0). A chunk's `offset` is where its first byte sits, so the position
+  to resume from is `offset + data.len()` of the last chunk you stored. After
+  `{offset: 0, data: "hello\n"}` and `{offset: 6, data: "world\n"}`, resume
+  stdout at 12; resuming at 6 would resend `world\n`. Pass these positions in
+  `stream_logs(vec![LogOffset { .. }])` after a reconnect, such as a consumer
+  restart, to continue without duplicates.
 - **Loss**: the guest never blocks a process to wait for the consumer. A
   consumer more than 1 MiB behind a session loses the oldest bytes; the next
   chunk's offset then jumps past the bytes you hold.
