@@ -31,7 +31,7 @@ import { ApiTags, ApiBearerAuth, ApiExcludeController } from '@nestjs/swagger'
 import { createProxyMiddleware, errorResponsePlugin, fixRequestBody } from 'http-proxy-middleware'
 import { Request, Response, NextFunction } from 'express'
 import type { IncomingMessage } from 'node:http'
-import { context, propagation } from '@opentelemetry/api'
+import { context, propagation, type Context as TelemetryContext } from '@opentelemetry/api'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
@@ -656,12 +656,14 @@ export class BoxliteProxyController {
     opts?: { ws?: boolean; proxyTimeoutMs?: number; admit?: ProxyAdmission; operation?: ProxiedOperation },
   ) {
     if (res.destroyed || res.writableEnded) return
+    const parentContext = context.active()
     const attributes = { component: BoxliteProxyController.name, method: 'proxyToRunner' }
-    const setup = startTimedOperation('box.runner_proxy_setup', attributes, attributes)
+    const setup = startTimedOperation('box.runner_proxy_setup', attributes, attributes, parentContext)
+    let proxyOptions: Options | undefined
     let setupError: unknown
     try {
-      return context.with(setup.ctx, () =>
-        this.proxyToRunnerWithTelemetry(authContext, boxId, targetPathForRunnerBox, req, res, next, policy, opts),
+      proxyOptions = await context.with(setup.ctx, () =>
+        this.prepareRunnerProxy(authContext, boxId, targetPathForRunnerBox, req, res, parentContext, policy, opts),
       )
     } catch (error) {
       setupError = error
@@ -670,15 +672,17 @@ export class BoxliteProxyController {
       const closedEarly = res.destroyed && !res.writableFinished
       setup.finish(setupError === undefined && !closedEarly ? 'success' : 'error', setupError)
     }
+    if (!proxyOptions || res.destroyed || res.writableEnded) return
+    return context.with(parentContext, () => createProxyMiddleware(proxyOptions)(req, res, next))
   }
 
-  private async proxyToRunnerWithTelemetry(
+  private async prepareRunnerProxy(
     authContext: OrganizationAuthContext,
     boxId: string,
     targetPathForRunnerBox: (runnerBoxId: string) => string,
     req: Request,
     res: Response,
-    next: NextFunction,
+    parentContext: TelemetryContext,
     policy: ProxyActivityPolicy,
     // admit throws to refuse the request after activity is recorded and before
     // any resume.

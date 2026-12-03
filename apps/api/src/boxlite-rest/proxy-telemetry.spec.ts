@@ -80,7 +80,7 @@ describe('runner proxy telemetry', () => {
     context.disable()
   })
 
-  async function httpHarness({ deferMiddleware = false, disconnectBeforeLookup = false } = {}) {
+  async function httpHarness({ deferMiddleware = false, disconnectBeforeLookup = false, deferLookup = false } = {}) {
     let releaseMiddleware!: () => void
     if (deferMiddleware) {
       jest
@@ -100,9 +100,10 @@ describe('runner proxy telemetry', () => {
     }
     let releaseBox!: (value: typeof box) => void
     const boxService = {
-      findOneByIdOrName: disconnectBeforeLookup
-        ? jest.fn(() => new Promise((resolve) => (releaseBox = resolve)))
-        : jest.fn().mockResolvedValue(box),
+      findOneByIdOrName:
+        disconnectBeforeLookup || deferLookup
+          ? jest.fn(() => new Promise((resolve) => (releaseBox = resolve)))
+          : jest.fn().mockResolvedValue(box),
       updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
     }
     const controller = new BoxliteProxyController(
@@ -135,9 +136,16 @@ describe('runner proxy telemetry', () => {
       res.emit('close')
       releaseBox(box)
     }
-    if (deferMiddleware) await new Promise(setImmediate)
+    if (deferMiddleware || deferLookup) await new Promise(setImmediate)
     else await completion
-    return { options: jest.mocked(createProxyMiddleware).mock.calls[0]?.[0], req, res, completion, releaseMiddleware }
+    return {
+      options: jest.mocked(createProxyMiddleware).mock.calls[0]?.[0],
+      req,
+      res,
+      completion,
+      releaseMiddleware,
+      releaseLookup: () => releaseBox(box),
+    }
   }
 
   it('preserves default proxy error responses while recording failures', async () => {
@@ -318,6 +326,16 @@ describe('runner proxy telemetry', () => {
     expect(res.listenerCount('close')).toBe(0)
   })
 
+  it('keeps proxy setup open while box lookup is pending', async () => {
+    const { completion, releaseLookup } = await httpHarness({ deferLookup: true })
+
+    expect(spans('box.runner_proxy_setup')).toHaveLength(0)
+    releaseLookup()
+    await completion
+    expect(spans('box.runner_proxy_setup')).toHaveLength(1)
+    expect(spans('box.runner_proxy_setup')[0].status.code).toBe(SpanStatusCode.OK)
+  })
+
   it('finishes proxy setup before the middleware response completes', async () => {
     const { options, req, res, completion, releaseMiddleware } = await httpHarness({ deferMiddleware: true })
 
@@ -331,6 +349,9 @@ describe('runner proxy telemetry', () => {
     expect(spans('box.runner_proxy_setup')[0].endTime[0]).toBeLessThanOrEqual(
       spans('box.runner_proxy_ttfb')[0].endTime[0],
     )
+    res.emit('close')
+    const parent = spans('box.exec.http')[0]
+    expect(spans('box.runner_proxy_upstream')[0].parentSpanContext?.spanId).toBe(parent.spanContext().spanId)
     releaseMiddleware()
     await completion
   })
@@ -339,6 +360,7 @@ describe('runner proxy telemetry', () => {
     await httpHarness({ disconnectBeforeLookup: true })
 
     expect(createProxyMiddleware).not.toHaveBeenCalled()
+    expect(spans('box.runner_proxy_setup')[0].status.code).toBe(SpanStatusCode.ERROR)
   })
 
   it('does not record success when the client closed before proxyReq', async () => {
