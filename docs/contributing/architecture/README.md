@@ -144,6 +144,8 @@ For example, repeated Runner SSH usage reads can release every SDK handle betwee
 samples while the same watcher continues observing the shim. Fresh boot registers
 its health probe when it publishes Running. Explicit stop can abort the watcher
 through a newly acquired handle, and the task releases its registration when it exits.
+The runtime hands that registration to the task after unlocking the watcher table.
+If Tokio has already shut down, the handoff releases the entry on the caller's thread.
 
 The watcher observes processes and probes health without holding admission. It reports
 events through `RuntimeImpl::apply_box_observation` using a weak runtime reference;

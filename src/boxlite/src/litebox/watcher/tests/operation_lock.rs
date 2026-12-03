@@ -49,6 +49,30 @@ async fn watched_box_with_policy(removes: bool) -> (tempfile::TempDir, Arc<BoxIm
 }
 
 #[tokio::test]
+async fn watcher_registration_on_a_closed_scheduler_returns_and_clears_the_entry() {
+    let (_home, bx, _) = watched_box().await;
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let worker = std::thread::spawn(move || {
+        let scheduler = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let closed = scheduler.handle().clone();
+        drop(scheduler);
+        let _entered = closed.enter();
+        bx.watch_running_box();
+        done.send(bx.runtime.watchers.tasks.lock().is_empty())
+            .unwrap();
+    });
+
+    let empty = timeout(Duration::from_secs(5), finished)
+        .await
+        .expect("watcher registration deadlocked on the closed scheduler")
+        .expect("registration thread exited before reporting");
+    worker.join().unwrap();
+    assert!(empty, "the closed scheduler must release the watcher entry");
+}
+
+#[tokio::test]
 async fn cached_health_observation_reads_only_admission_state() {
     let (_home, bx, watcher) = watched_box().await;
     let store = bx.runtime.box_manager.store();

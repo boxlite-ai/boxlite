@@ -4,6 +4,7 @@
 //! admission, run identity checks, state persistence, and exit cleanup.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -88,17 +89,26 @@ impl BoxWatchers {
         let Some(key) = Self::key(bx.id(), state) else {
             return;
         };
-        self.tasks.lock().entry(key.clone()).or_insert_with(|| {
+        let handoff = {
+            let mut tasks = self.tasks.lock();
+            let Entry::Vacant(entry) = tasks.entry(key.clone()) else {
+                return;
+            };
             let run = key.1;
             let watcher = BoxWatcher::new(bx, run.pid, run.started_at, health);
-            let registration = WatchRegistration {
-                runtime: watcher.runtime.clone(),
-                key,
-            };
-            tokio::spawn(async move {
-                let _registration = registration;
-                watcher.run().await;
-            })
+            let (send, receive) = tokio::sync::oneshot::channel();
+            entry.insert(tokio::spawn(async move {
+                if let Ok(_registration) = receive.await {
+                    watcher.run().await;
+                }
+            }));
+            send
+        };
+        // A closed scheduler drops the spawned future inline. Transfer the guard
+        // after unlocking so either side can drop it and remove the entry.
+        let _ = handoff.send(WatchRegistration {
+            runtime: Arc::downgrade(&bx.runtime),
+            key,
         });
     }
 
