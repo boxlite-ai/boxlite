@@ -157,8 +157,10 @@ impl VirtioDevice for Net {
     }
 
     /// Saves the queue cursors with the prefetched RX chains recorded as never
-    /// taken, and the MAC. A TX frame still in flight is host I/O, so it
-    /// refuses the save; a partially read frame stays with the source.
+    /// taken, and the MAC. RX chains are only taken as deferred and completed
+    /// in take order, so the pending heads are the consumed tail. A TX frame
+    /// still in flight is host I/O, so it refuses the save; a partially read
+    /// frame stays with the source.
     fn save_state(&self) -> Result<DeviceSnapshot, SnapshotError> {
         if self.failed {
             return Err(SnapshotError::InvalidState("net device failed"));
