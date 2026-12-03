@@ -175,7 +175,7 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
   })
 
   it.each([JobStatus.COMPLETED, JobStatus.FAILED])(
-    'rewrites completedAt and invokes completion handling on every %s retry',
+    'keeps the first completedAt and invokes completion handling on every %s retry',
     async (status) => {
       const job = await insertJob(JobStatus.IN_PROGRESS, null, {
         errorMessage: 'original error',
@@ -191,7 +191,7 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
       expect(retry.errorMessage).toBe('new error')
       expect(retry.getResultMetadata()).toEqual({ new: true })
       expect(retry.completedAt).toBeInstanceOf(Date)
-      expect(retry.completedAt!.getTime()).toBeGreaterThan(first.completedAt!.getTime())
+      expect(retry.completedAt).toEqual(first.completedAt)
       expect(retry.version).toBe(3)
       expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(2)
       expect(jobStateHandlerService.handleJobCompletion).toHaveBeenNthCalledWith(2, retry)
