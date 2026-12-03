@@ -1838,6 +1838,31 @@ to make. Zero updated rows distinguish a foreign or missing job (404) from a ref
 transition. On completion the statement also strips `secretCredential` from a CREATE_BOX
 payload in SQL, then the normal completion handling runs.
 
+## Direct CREATE_BOX dispatch
+
+`RUNNER_DIRECT_CREATE_ENABLED=true` lets a fresh CREATE_BOX skip the runner's long-poll.
+It defaults to false and has no organization override. Only an ordinary fresh CREATE_BOX
+assigned to a READY v2 runner whose latest heartbeat declares `direct-create-v1` and that
+has an `apiUrl` is dispatched directly: the API inserts the job as `IN_PROGRESS` and POSTs
+it to the runner's authenticated `POST /internal/jobs/:jobId/direct-create`, which
+registers the job ID and starts it in the background before answering 202. Every other
+job type, checkpoint recovery, unsupported runners, and the disabled configuration keep
+`PENDING` insertion, Redis notification and long-poll claiming.
+
+The direct POST is not retried by the API. A rejection the runner provably did not act
+on — a status other than 202, or a connection it never accepted — fails the job through
+the normal completion path, which frees the box's incomplete-job slot at once so the
+create can be retried. A timeout or reset after the request left the API is ambiguous:
+the runner may already be executing, so the job is left `IN_PROGRESS` for the stale-job
+sweep or runner recovery rather than risk a second native Create. A running runner
+deduplicates repeats by job ID and re-sends only an
+unconfirmed terminal callback without repeating native Create; that cache is
+process-local and bounded, and a runner restart falls back to the existing `IN_PROGRESS`
+replay. A runner that has already begun shutting down answers 503 and never starts the
+work, so the dispatch fails like any other rejection instead of racing the runtime
+shutdown. Turning the switch off affects only new jobs. The job completes through the same
+callback as polled work, so completion handling and recovery are unchanged.
+
 ## Box creation and readiness
 
 `POST /v1/{prefix}/boxes` returns the persisted Box identity with HTTP 201 without

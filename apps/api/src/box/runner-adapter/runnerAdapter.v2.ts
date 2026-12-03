@@ -5,15 +5,17 @@
  */
 
 import { Inject, Injectable, Logger } from '@nestjs/common'
+import axios from 'axios'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { SecretCredentialService } from '../services/secret-credential.service'
 import { InjectRepository } from '@nestjs/typeorm'
-import { Repository, IsNull } from 'typeorm'
+import { Repository, IsNull, EntityManager } from 'typeorm'
 import { RunnerAdapter, RunnerInfo, RunnerBoxInfo, StartBoxResponse } from './runnerAdapter'
 import { Runner } from '../entities/runner.entity'
 import { Box } from '../entities/box.entity'
 import { memoryGiBOf } from '../utils/memory-allocation'
 import { Job } from '../entities/job.entity'
+import { JobDto } from '../dto/job.dto'
 import { BoxState } from '../enums/box-state.enum'
 import { JobType } from '../enums/job-type.enum'
 import { JobStatus } from '../enums/job-status.enum'
@@ -169,6 +171,76 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     throw error
   }
 
+  private supportsDirectCreate(): boolean {
+    return Boolean(
+      this.config.get('runnerDirectCreate.enabled') &&
+      this.runner.state === RunnerState.READY &&
+      this.runner.apiUrl &&
+      this.runner.capabilities?.includes('direct-create-v1'),
+    )
+  }
+
+  private createCreateBoxJob(
+    manager: EntityManager | null,
+    box: Box,
+    payload: Record<string, any>,
+    direct: boolean,
+  ): Promise<Job> {
+    if (direct) {
+      return this.jobService.createJob(manager, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, payload, {
+        direct: true,
+      })
+    }
+    return this.jobService.createJob(manager, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, payload)
+  }
+
+  /**
+   * Posts a fresh CREATE_BOX to the runner. When the runner provably did not act on
+   * it — it answered with a status other than 202, or the connection was never
+   * accepted — the job is failed through normal completion handling, which frees the
+   * box's incomplete-job slot at once. A timeout or reset after the request left this
+   * process is ambiguous: the runner may already be executing, so the job stays
+   * IN_PROGRESS for the stale-job sweep or runner recovery.
+   */
+  private async dispatchDirectCreate(job: Job): Promise<void> {
+    const outcome = await this.postDirectCreate(job)
+    if (!outcome) return
+    if (outcome.rejected) {
+      await this.jobService
+        .updateJobStatus(job.id, JobStatus.FAILED, outcome.message)
+        .catch((error) => this.logger.warn(`Could not fail the unaccepted job ${job.id}: ${error}`))
+    }
+    throw new Error(`Direct CREATE_BOX dispatch failed for job ${job.id} on runner ${this.runner.id}`, {
+      cause: outcome.cause,
+    })
+  }
+
+  private async postDirectCreate(
+    job: Job,
+  ): Promise<{ rejected: boolean; message: string; cause: unknown } | undefined> {
+    try {
+      const response = await axios.post(
+        `${this.runner.apiUrl!.replace(/\/+$/, '')}/internal/jobs/${encodeURIComponent(job.id)}/direct-create`,
+        new JobDto(job),
+        {
+          headers: { Authorization: `Bearer ${this.runner.apiKey}` },
+          timeout: 10_000,
+        },
+      )
+      if (response.status === 202) return undefined
+      const message = `Runner returned HTTP ${response.status}`
+      return { rejected: true, message, cause: new Error(message) }
+    } catch (error) {
+      if (axios.isAxiosError(error) && (error.response !== undefined || error.code === 'ECONNREFUSED')) {
+        const message = error.response
+          ? `Runner returned HTTP ${error.response.status}`
+          : `Runner refused the connection (${error.code})`
+        return { rejected: true, message, cause: error }
+      }
+      return { rejected: false, message: 'dispatch outcome unknown', cause: error }
+    }
+  }
+
   async createBox(
     box: Box,
     image: string,
@@ -223,6 +295,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       regionId: box.region,
     }
 
+    const direct = this.supportsDirectCreate()
     if (enabled && secrets.length) {
       const job = await this.jobRepository.manager.transaction(async (manager) => {
         const secretCredential = await this.credentials.issue(
@@ -234,14 +307,16 @@ export class RunnerAdapterV2 implements RunnerAdapter {
           },
           manager,
         )
-        return this.jobService.createJob(manager, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, {
-          ...payload,
-          secretCredential,
-        })
+        return this.createCreateBoxJob(manager, box, { ...payload, secretCredential }, direct)
       })
-      await this.jobService.notifyRunner(job.runnerId, job.id)
+      if (direct) {
+        await this.dispatchDirectCreate(job)
+      } else {
+        await this.jobService.notifyRunner(job.runnerId, job.id)
+      }
     } else {
-      await this.jobService.createJob(null, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, payload)
+      const job = await this.createCreateBoxJob(null, box, payload, direct)
+      if (direct) await this.dispatchDirectCreate(job)
     }
 
     this.logger.debug(`Created CREATE_BOX job for box ${box.id} on runner ${this.runner.id}`)
