@@ -12,7 +12,6 @@ let mut logs = litebox.stream_logs(Vec::new()).await?;
 while let Some(event) = logs.next().await {
     match event? {
         LogEvent::Chunk { execution_id, source, output, offset, data } => { /* store */ }
-        LogEvent::Gap { execution_id, output, lost_bytes } => { /* count the loss */ }
         LogEvent::End { execution_id, .. } => { /* session drained */ }
     }
 }
@@ -37,9 +36,9 @@ session pipe ─► ring buffer (1 MiB per session)
 - **Offsets** count bytes per session and per stream (stdout and stderr each
   start at 0). Record the last offset you stored; after a disconnect, pass it in
   `stream_logs(vec![LogOffset { .. }])` to resume without duplicates.
-- **Gaps**: the guest never blocks a process to wait for the consumer. A
-  consumer more than 1 MiB behind a session loses the oldest bytes, reported as
-  `LogEvent::Gap` with the exact byte count.
+- **Loss**: the guest never blocks a process to wait for the consumer. A
+  consumer more than 1 MiB behind a session loses the oldest bytes; the next
+  chunk's offset then jumps past the bytes you hold.
 - **Finished execs** keep their output in the guest for 5 minutes, so a short
   disconnect still recovers it.
 - **TTY sessions are skipped.** A terminal session's output is screen drawing,

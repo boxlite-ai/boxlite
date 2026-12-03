@@ -5,7 +5,6 @@
 //! any session's attach slot. Events carry byte offsets; pass the offsets you
 //! already hold to resume after a disconnect.
 
-use std::collections::HashMap;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -53,12 +52,6 @@ pub enum LogEvent {
         offset: u64,
         data: Vec<u8>,
     },
-    /// Bytes the guest evicted before they were read.
-    Gap {
-        execution_id: String,
-        output: LogOutput,
-        lost_bytes: u64,
-    },
     /// Both streams of the session are drained.
     End {
         execution_id: String,
@@ -83,16 +76,14 @@ impl Stream for LogStream {
 }
 
 impl LogStream {
-    /// Translate guest events, report gaps, and acknowledge the main session's
-    /// end so the guest can power off knowing its last output arrived.
+    /// Translate guest events and acknowledge the main session's end so the
+    /// guest can power off knowing its last output arrived.
     pub(crate) fn spawn(
         mut events: tonic::Streaming<LogsEvent>,
         requests: mpsc::UnboundedSender<LogsRequest>,
-        resume: &[LogOffset],
         shutdown: CancellationToken,
     ) -> Self {
         let (tx, rx) = mpsc::channel(64);
-        let mut gaps = GapTracker::new(resume);
         tokio::spawn(async move {
             loop {
                 let message = tokio::select! {
@@ -110,19 +101,18 @@ impl LogStream {
                         return;
                     }
                 };
-                for event in gaps.translate(event) {
-                    if let LogEvent::End {
-                        source: LogSource::Main,
-                        ..
-                    } = event
-                    {
-                        let _ = requests.send(LogsRequest {
-                            msg: Some(logs_request::Msg::EndAck(LogsEndAck {})),
-                        });
-                    }
-                    if tx.send(Ok(event)).await.is_err() {
-                        return;
-                    }
+                let event = translate(event);
+                if let LogEvent::End {
+                    source: LogSource::Main,
+                    ..
+                } = event
+                {
+                    let _ = requests.send(LogsRequest {
+                        msg: Some(logs_request::Msg::EndAck(LogsEndAck {})),
+                    });
+                }
+                if tx.send(Ok(event)).await.is_err() {
+                    return;
                 }
             }
         });
@@ -145,77 +135,21 @@ pub(crate) fn start_request(resume: &[LogOffset]) -> LogsRequest {
     }
 }
 
-/// Tracks the next expected offset of every session stream and turns jumps
-/// into [`LogEvent::Gap`].
-struct GapTracker {
-    next: HashMap<(String, LogOutput), u64>,
-}
-
-impl GapTracker {
-    fn new(resume: &[LogOffset]) -> Self {
-        let mut next = HashMap::new();
-        for offset in resume {
-            next.insert(
-                (offset.execution_id.clone(), LogOutput::Stdout),
-                offset.stdout,
-            );
-            next.insert(
-                (offset.execution_id.clone(), LogOutput::Stderr),
-                offset.stderr,
-            );
-        }
-        Self { next }
-    }
-
-    fn translate(&mut self, event: logs_event::Event) -> Vec<LogEvent> {
-        match event {
-            logs_event::Event::Chunk(chunk) => {
-                let output = log_output(chunk.stream());
-                let source = log_source(chunk.source());
-                let mut events = Vec::with_capacity(2);
-                events.extend(self.advance(&chunk.execution_id, output, chunk.offset));
-                *self
-                    .next
-                    .entry((chunk.execution_id.clone(), output))
-                    .or_default() = chunk.offset + chunk.data.len() as u64;
-                events.push(LogEvent::Chunk {
-                    execution_id: chunk.execution_id,
-                    source,
-                    output,
-                    offset: chunk.offset,
-                    data: chunk.data,
-                });
-                events
-            }
-            logs_event::Event::End(end) => {
-                let mut events = Vec::with_capacity(3);
-                events.extend(self.advance(&end.execution_id, LogOutput::Stdout, end.stdout_total));
-                events.extend(self.advance(&end.execution_id, LogOutput::Stderr, end.stderr_total));
-                self.next
-                    .retain(|(execution_id, _), _| *execution_id != end.execution_id);
-                events.push(LogEvent::End {
-                    source: log_source(end.source()),
-                    execution_id: end.execution_id,
-                    stdout_total: end.stdout_total,
-                    stderr_total: end.stderr_total,
-                });
-                events
-            }
-        }
-    }
-
-    /// A gap when `offset` is past what this stream has delivered.
-    fn advance(&self, execution_id: &str, output: LogOutput, offset: u64) -> Option<LogEvent> {
-        let expected = self
-            .next
-            .get(&(execution_id.to_owned(), output))
-            .copied()
-            .unwrap_or(0);
-        (offset > expected).then(|| LogEvent::Gap {
-            execution_id: execution_id.to_owned(),
-            output,
-            lost_bytes: offset - expected,
-        })
+fn translate(event: logs_event::Event) -> LogEvent {
+    match event {
+        logs_event::Event::Chunk(chunk) => LogEvent::Chunk {
+            output: log_output(chunk.stream()),
+            source: log_source(chunk.source()),
+            execution_id: chunk.execution_id,
+            offset: chunk.offset,
+            data: chunk.data,
+        },
+        logs_event::Event::End(end) => LogEvent::End {
+            source: log_source(end.source()),
+            execution_id: end.execution_id,
+            stdout_total: end.stdout_total,
+            stderr_total: end.stderr_total,
+        },
     }
 }
 
@@ -230,90 +164,5 @@ fn log_source(source: boxlite_shared::LogSource) -> LogSource {
     match source {
         boxlite_shared::LogSource::Main => LogSource::Main,
         boxlite_shared::LogSource::Exec | boxlite_shared::LogSource::Unspecified => LogSource::Exec,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use boxlite_shared::{ExecutionEnd, LogChunk};
-
-    fn chunk(id: &str, stream: IoStream, offset: u64, data: &[u8]) -> logs_event::Event {
-        logs_event::Event::Chunk(LogChunk {
-            execution_id: id.into(),
-            source: boxlite_shared::LogSource::Exec.into(),
-            stream: stream.into(),
-            offset,
-            data: data.to_vec(),
-        })
-    }
-
-    #[test]
-    fn contiguous_chunks_report_no_gap() {
-        let mut tracker = GapTracker::new(&[]);
-        assert_eq!(
-            tracker
-                .translate(chunk("e", IoStream::Stdout, 0, b"ab"))
-                .len(),
-            1
-        );
-        assert_eq!(
-            tracker
-                .translate(chunk("e", IoStream::Stdout, 2, b"c"))
-                .len(),
-            1
-        );
-        assert_eq!(
-            tracker
-                .translate(chunk("e", IoStream::Stderr, 0, b"x"))
-                .len(),
-            1
-        );
-    }
-
-    #[test]
-    fn an_offset_jump_reports_the_evicted_bytes() {
-        let mut tracker = GapTracker::new(&[LogOffset {
-            execution_id: "e".into(),
-            stdout: 4,
-            stderr: 0,
-        }]);
-        let events = tracker.translate(chunk("e", IoStream::Stdout, 10, b"z"));
-        assert_eq!(
-            events[0],
-            LogEvent::Gap {
-                execution_id: "e".into(),
-                output: LogOutput::Stdout,
-                lost_bytes: 6,
-            }
-        );
-    }
-
-    #[test]
-    fn an_end_past_the_delivered_bytes_reports_the_tail_gap() {
-        let mut tracker = GapTracker::new(&[]);
-        tracker.translate(chunk("e", IoStream::Stdout, 0, b"ab"));
-        let events = tracker.translate(logs_event::Event::End(ExecutionEnd {
-            execution_id: "e".into(),
-            source: boxlite_shared::LogSource::Main.into(),
-            stdout_total: 5,
-            stderr_total: 0,
-        }));
-        assert_eq!(
-            events,
-            vec![
-                LogEvent::Gap {
-                    execution_id: "e".into(),
-                    output: LogOutput::Stdout,
-                    lost_bytes: 3,
-                },
-                LogEvent::End {
-                    execution_id: "e".into(),
-                    source: LogSource::Main,
-                    stdout_total: 5,
-                    stderr_total: 0,
-                },
-            ]
-        );
     }
 }

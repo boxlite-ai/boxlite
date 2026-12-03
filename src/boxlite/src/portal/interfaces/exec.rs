@@ -264,7 +264,6 @@ impl ExecutionInterface {
         Ok(crate::LogStream::spawn(
             response.into_inner(),
             requests,
-            resume,
             shutdown,
         ))
     }
