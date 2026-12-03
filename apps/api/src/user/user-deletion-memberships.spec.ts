@@ -186,6 +186,8 @@ describe('review regressions: account deletion', () => {
           [
             'del api-key:validation:default-deleted',
             'del api-key:validation:invited-deleted',
+            // The deleted user's cached profile must not outlive the account.
+            'del api-key:user:deleted',
             'eval organization-user:default:deleted',
             'eval organization-user:invited:deleted',
             // A shared default keeps its organization and promotes a remaining
