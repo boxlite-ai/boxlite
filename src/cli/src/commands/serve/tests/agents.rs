@@ -1449,6 +1449,30 @@ async fn explicit_stop_preserves_an_in_progress_sweep() {
 }
 
 #[tokio::test]
+async fn sweep_skips_box_with_start_in_progress_and_retries_next_pass() {
+    let fixture = AutoStopFixture::new().await;
+    let transition = fixture.state.lifecycle.read().await[STUB_BOX_ID]
+        .start_autostop
+        .clone();
+    let start = transition.lock().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), fixture.sweep())
+        .await
+        .expect("the lifecycle sweep waited for a Box start");
+    assert_eq!(fixture.stops(), 0);
+    assert!(
+        !fixture
+            .state
+            .agent_turns
+            .lock()
+            .await
+            .contains_key(STUB_BOX_ID)
+    );
+    drop(start);
+    fixture.sweep().await;
+    assert_eq!(fixture.stops(), 1);
+}
+
+#[tokio::test]
 async fn explicit_start_waits_for_dispatched_autostop() {
     use std::sync::atomic::Ordering;
     let fixture = Arc::new(AutoStopFixture::with_upstream(false, |app| app).await);

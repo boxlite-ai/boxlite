@@ -1106,10 +1106,13 @@ async fn run_lifecycle_once(state: &AppState, now: Instant) {
                     );
                 }
                 match tokio::time::timeout(LIFECYCLE_OP_TIMEOUT, state.runtime.get(&box_id)).await {
-                    Ok(Ok(Some(bx))) => {
+                    Ok(Ok(Some(bx))) => 'stop: {
                         // A start can complete while the lookup is in flight. Recheck
                         // activity under the same per-Box lock held through start.
-                        let _transition = start_autostop.lock().await;
+                        let Ok(_transition) = start_autostop.try_lock() else {
+                            // Yield to start and release our reservation below.
+                            break 'stop;
+                        };
                         let idle = idle_or_seed(&state.last_activity, &box_id, &live, now).await;
                         let deadline = std::time::Duration::from_secs(u64::from(policy.auto_stop));
                         if sync_exec
