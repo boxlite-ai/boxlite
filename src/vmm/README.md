@@ -620,11 +620,53 @@ Stopping the worker generation precedes reset, so callbacks cannot write old
 guest buffers after reset. Replenished RX resumes output and deferred TX;
 WouldBlock, missing credit and full output do not continually self-schedule.
 
-Like virtio-net, snapshots advertise `Unsupported`: active and inactive
-`save_state` and `restore_state` reject snapshots. The default `quiesce` succeeds
-without draining buffered traffic or releasing activation; reset/drop retain
-their existing cleanup. There is no serialization, RestoreContext extension
-or active-VM restore.
+Snapshots advertise `Stopped`. `quiesce` succeeds without draining traffic or
+releasing activation; `save_state` refuses while guest TX packets wait for host
+capacity.
+
+`save_state` records the queue cursors with the prefetched RX chains as never
+taken (`VSKT` v1). It also saves the CID, the start of the host port range and
+one identity per live flow, queued RST or undelivered reset. Each identity is
+exactly 10 bytes: little-endian `u32` guest and host ports and the guest's
+`u16` socket type.
+
+A queued RST therefore keeps the socket type the guest used. The 384-identity
+bound leaves room for queue and transport metadata in the 4096-byte MMIO
+snapshot envelope.
+
+`restore_state` rebuilds an empty backend with the saved identities as a reset
+backlog. While the backlog lasts, the device delivers one RST per posted RX
+buffer and does not collect guest TX. A new REQUEST for an inherited flow
+therefore reaches the backend only after that flow's RST:
+
+```mermaid
+sequenceDiagram
+    participant Guest as Guest sockets
+    participant Device as vsock device
+    participant Host as Host backend
+    Note over Guest,Host: Source: pause and export
+    Guest->>Device: posts RX buffers and kicks
+    Device->>Device: collects RX, defers the heads
+    Device->>Host: live flows keep their sockets
+    Device->>Device: quiesce, then save_rewound(RX) and identities
+    Note over Guest,Host: Restored VM
+    Device->>Device: restore_state: empty backend, reset backlog
+    Device->>Guest: one RST per posted RX buffer
+    Guest->>Device: next RX kick
+    Device->>Device: backlog empty, collects guest TX
+    Device->>Host: a new REQUEST opens a fresh flow
+```
+
+A starved backlog waits for the guest's next RX kick, and a re-export during
+delivery carries the remaining identities. `RestoreConfig::vsock` must repeat
+the source's CID and connect mappings; its listen paths must be free.
+
+On Linux 6.12.110, a reset reaches a connecting socket as `ECONNRESET`; an
+established socket reads EOF after its buffered data drains.
+
+The KVM test holds three established sockets at export and checks their closure,
+reconnection of the main flow and source progress. It also refuses a restore
+beside the paused source. No KVM test yet cuts a connect at the device's RESPONSE.
 
 `make test:unit:vmm FILTER=vsock` checks encoding, packet bounds, guest-memory
 scatter delivery, real Unix stream/listener readiness, and registration cleanup
@@ -639,7 +681,8 @@ and REQUEST/SHUTDOWN TX completion withheld at full output capacity, then
 resumed in order exactly once after RX replenishment. RST tests cover immediate
 TX-head completion at capacity, socket and registration cleanup, isolated output
 discard, and resumption of following TX without RX replenishment. They also cover
-malformed chains, activation rollback and Unsupported snapshots. MMIO tests use
+malformed chains, activation rollback, stopped snapshot round trips, reset
+backlog bounds and re-export, and TX-in-flight refusal. MMIO tests use
 the production shared worker, including a host burst and EOF without new kicks
 or writes. Vsock tests also check private notification coalescing, preparation
 and reset cleanup. These are local
@@ -665,7 +708,7 @@ device-less test helper returns
 
 `request_pause()` requires a snapshot-capable chipset (see
 [Exporting a paused VM](#exporting-a-paused-vm)). If the VM includes any
-unsupported device (`virtio-net`, `virtio-fs`, `vsock`, `virtio-console`, or
+unsupported device (`virtio-net`, `virtio-fs`, `virtio-console`, or
 `virtio-mem`), it returns `Error::Control` with
 `ControlReason::UnsupportedDevice`. In `Created`, the first `request_pause()`
 reserves the initial pause and returns immediately. The driver enters `Pausing`
@@ -751,10 +794,10 @@ controls, including when the VM never ran.
 
 On Linux x86_64, call `control.export(state_path, memory_path)` from a control
 thread while a snapshot-capable VM is paused. Snapshot support is determined by
-the composed chipset: `Serial8250`, `CmosRtc`, `I8042`, `VirtioBalloon`, and
+the composed chipset: `Serial8250`, `CmosRtc`, `I8042`, `VirtioBalloon`,
 `VirtioBlk` (over raw or qcow2 images, including inactive `FEATURES_OK` without
-`DRIVER_OK` states) support stop-and-copy snapshots. VMs configured with
-`virtio-net`, `virtio-fs`, `vsock`, `virtio-console`, or `virtio-mem` reject
+`DRIVER_OK` states), and `Vsock` support stop-and-copy snapshots. VMs configured
+with `virtio-net`, `virtio-fs`, `virtio-console`, or `virtio-mem` reject
 `request_pause` and `export` with `ControlReason::UnsupportedDevice`. Other
 hosts return `ControlReason::Unsupported`. Other handles can observe the pause
 during capture and I/O. A competing `request_pause`, `resume`, or `export`
@@ -816,10 +859,10 @@ imports the files written by `control.export(state_path, memory_path)`. The
 constructor checks the exact file boundaries, machine state, `RestoreConfig`
 disk layout, and KVM GPA limit, loads and registers RAM, attaches the
 restorable devices in the same slot order as `Vm::new` (legacy devices,
-`config.disks`, and reporting balloon, without rewriting kernel cmdline),
-pauses the virtio workers, and restores all saved device states while paused.
-Image I/O, host VM creation, RAM registration, and device restoration errors are
-returned by the constructor.
+`config.disks`, the reporting balloon and, when set, `config.vsock`, without
+rewriting kernel cmdline), pauses the virtio workers, and restores all saved
+device states while paused. Image I/O, host VM creation, RAM registration, and
+device restoration errors are returned by the constructor.
 
 During `vm.run()`, the driver calls `restore_before_vcpus` before starting
 the vCPU threads. Each vCPU calls `restore_state` and `notify_guest_stopped`
@@ -841,8 +884,8 @@ On Linux x86_64 with read/write `/dev/kvm`, run
 3073 MiB split-RAM case, which writes the full 3073 MiB RAM file and state
 file under the temporary directory and requires matching free temporary disk
 space. Run `make test:integration:vmm:linux` with `VMM_KERNEL` set to a readable
-`vmlinux` for the Linux round trips, including raw and qcow2 virtio-blk
-pause/export/resume/restore E2E tests.
+`vmlinux` for the Linux round trips, including raw and qcow2 virtio-blk and
+virtio-vsock pause/export/resume/restore E2E tests.
 
 ## Long-mode entry
 

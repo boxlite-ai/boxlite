@@ -114,6 +114,10 @@ pub struct RestoreConfig {
     /// The disks to attach on cold restore, in slot order (`vda`, `vdb`, ...).
     /// Must match the snapshot's disk layout.
     pub disks: Vec<DiskConfig>,
+    /// The vsock mappings to bind on cold restore, when the snapshot held a
+    /// vsock device. Its CID and connect mappings must repeat the source's;
+    /// listen paths must be free while the source still holds its own.
+    pub vsock: Option<VsockConfig>,
 }
 
 fn validate_disks(disks: &[DiskConfig]) -> Result<()> {
