@@ -987,6 +987,7 @@ test('a host that cannot be told the new control-plane name is converged to it',
    */
   const source = sourceOf('runners')
   assert.match(source, /id: 'runner-unit-env'/, 'nothing converges the unit environment')
+  assert.match(source, /id: 'runner-thp'/, 'nothing converges host THP policy')
   assert.match(source, /renderUnitEnvironmentPolicyScripts/)
 
   /*

@@ -31,6 +31,7 @@
 
 import { RUNNER_ENV_FILE, runnerApiUrl } from './runner-boot.ts'
 import { CLOUD_RUNNER_KERNEL, kernelDeployment } from './runner-kernel.ts'
+import { CLOUD_RUNNER_THP_ENV, thpDeployment } from './runner-thp.ts'
 import { renderRunnerEnvironment, RUNNER_ENV_BEGIN, RUNNER_ENV_END } from './runner-environment.ts'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -573,6 +574,7 @@ export const unitEnvironmentBlock = ({
   // Verbatim, unlike the address: the boot script writes these as they stand.
   const expected = [
     `'BOXLITE_API_URL=${runnerApiUrl(apiUrl)}'`,
+    ...(custom.keys.includes('KRUN_USE_THP') ? [] : [`'KRUN_USE_THP=${CLOUD_RUNNER_THP_ENV.KRUN_USE_THP}'`]),
     ...(otlpUrl ? [`'OTEL_EXPORTER_OTLP_ENDPOINT=${otlpUrl}'`] : []),
     ...(volumeBackend ? [`'VOLUME_STORAGE_BACKEND=${volumeBackend}'`] : []),
     ...(registryProxyHost ? [`'REGISTRY_PROXY_HOST=${registryProxyHost}'`] : []),
@@ -678,6 +680,15 @@ unit_environment_settled() {
 rewrite_unit_environment() {
   local line key next
   next="$UNIT_ENV_FILE.next"
+  if ! (umask 077; custom_unit_environment rest > "$next"); then
+    rm -f "$next"
+    return 1
+  fi
+  if [ -n "$UNIT_ENV_CUSTOM" ]; then
+    if ! printf '%s\\n' "$UNIT_ENV_CUSTOM" >> "$next"; then rm -f "$next"; return 1; fi
+  fi
+  if ! cat "$next" > "$UNIT_ENV_FILE"; then rm -f "$next"; return 1; fi
+  rm -f "$next"
   for line in "\${UNIT_ENV_EXPECTED[@]}"; do
     key="\${line%%=*}"
     # In a subshell with a tight umask: this file holds the whole environment,
@@ -702,15 +713,6 @@ rewrite_unit_environment() {
     fi
     rm -f "$next"
   done
-  if ! (umask 077; custom_unit_environment rest > "$next"); then
-    rm -f "$next"
-    return 1
-  fi
-  if [ -n "$UNIT_ENV_CUSTOM" ]; then
-    if ! printf '%s\\n' "$UNIT_ENV_CUSTOM" >> "$next"; then rm -f "$next"; return 1; fi
-  fi
-  if ! cat "$next" > "$UNIT_ENV_FILE"; then rm -f "$next"; return 1; fi
-  rm -f "$next"
 }
 
 converge_unit_environment() {
@@ -802,7 +804,8 @@ converge_unit_environment
     : ''
   return `${preamble(target)}${binary}upgrade_binary
 ${environment}
-${kernelDeployment(target.kernel, target.port).enforce}`
+${kernelDeployment(target.kernel, target.port).enforce}
+${thpDeployment().enforce}`
 }
 
 /**

@@ -110,7 +110,22 @@ echo "LISTEN 0 4096 *:3003 *:* users:((boxlite-runner,pid=$pid,fd=7))"
       .replaceAll('/usr/local/bin', join(root, 'local-bin'))
       .replaceAll('/run/lock', join(root, 'locks'))
       .replaceAll('/proc/', join(root, 'proc') + '/')
-  const environment = { ...process.env, PATH: `${bin}:${process.env.PATH}`, TEST_ROOT: root, TMPDIR: join(root, 'tmp') }
+  mkdirSync(join(root, 'sysfs'), { recursive: true })
+  mkdirSync(join(root, 'etc/tmpfiles.d'), { recursive: true })
+  writeFileSync(join(root, 'sysfs/enabled'), 'always [madvise] never\n')
+  writeFileSync(join(root, 'sysfs/defrag'), 'always [defer] defer+madvise madvise never\n')
+  writeFileSync(
+    join(root, 'etc/tmpfiles.d/boxlite-thp.conf'),
+    'w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise\nw /sys/kernel/mm/transparent_hugepage/defrag - - - - defer\n',
+  )
+  const environment = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    TEST_ROOT: root,
+    TMPDIR: join(root, 'tmp'),
+    BOXLITE_THP_SYSFS_DIR: join(root, 'sysfs'),
+    BOXLITE_THP_TMPFILES_PATH: join(root, 'etc/tmpfiles.d/boxlite-thp.conf'),
+  }
   const run = (script: string) =>
     spawnSync('bash', ['-c', localize(script)], {
       env: environment,
@@ -424,7 +439,7 @@ test('host convergence preserves a newer binary while updating its environment a
 
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /refusing to downgrade/)
-  assert.equal(readFileSync(runnerEnv, 'utf8'), 'BOXLITE_API_URL=https://api.example.test/api\n')
+  assert.equal(readFileSync(runnerEnv, 'utf8'), 'BOXLITE_API_URL=https://api.example.test/api\nKRUN_USE_THP=1\n')
   assert.deepEqual(readFileSync(f.path), f.payload)
   assert.equal(readFileSync(join(f.root, 'local-bin/boxlite-runner'), 'utf8'), 'existing runner')
   assert.doesNotMatch(f.events(), /^stop /m)
@@ -534,7 +549,7 @@ test('unit environment converges for an active runner disabled at boot', (t) => 
   assert.equal(f.run(scripts.validate).status, 101)
   const result = f.run(scripts.enforce)
   assert.equal(result.status, 100, result.stderr)
-  assert.equal(readFileSync(path, 'utf8'), 'BOXLITE_API_URL=https://api.example.test/api\n')
+  assert.equal(readFileSync(path, 'utf8'), 'BOXLITE_API_URL=https://api.example.test/api\nKRUN_USE_THP=1\n')
   assert.equal((f.events().match(/^restart /gm) ?? []).length, 1)
 })
 

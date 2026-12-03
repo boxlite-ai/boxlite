@@ -552,7 +552,7 @@ test('a payload converges the unit environment as well as the binary', () => {
   assert.notEqual(environment, -1, 'and the unit environment after it')
   assert.ok(binary < environment, 'the binary leads, as the two policy resources do on GCP')
   assert.ok(
-    payload.includes(`UNIT_ENV_EXPECTED=('BOXLITE_API_URL=${runnerApiUrl('https://api.dev.boxlite.ai')}' 'VOLUME_STORAGE_BACKEND=gcs')`),
+    payload.includes(`UNIT_ENV_EXPECTED=('BOXLITE_API_URL=${runnerApiUrl('https://api.dev.boxlite.ai')}' 'KRUN_USE_THP=1' 'VOLUME_STORAGE_BACKEND=gcs')`),
     'the payload must pin the line the boot script writes, through the same function',
   )
 })
@@ -583,7 +583,7 @@ test('a payload converges the collector endpoint as well as the address', () => 
   assert.ok(
     payload.includes(
       `UNIT_ENV_EXPECTED=('BOXLITE_API_URL=${runnerApiUrl('https://api.dev.boxlite.ai')}' ` +
-        `'OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318' 'VOLUME_STORAGE_BACKEND=gcs')`,
+        `'KRUN_USE_THP=1' 'OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318' 'VOLUME_STORAGE_BACKEND=gcs')`,
     ),
     'the payload must pin the endpoint verbatim, as the boot script writes it',
   )
@@ -644,6 +644,7 @@ test('a caller with no control-plane address converges binary and kernel without
   assert.doesNotMatch(payload, /BOXLITE_API_URL/)
   assert.match(payload, /upgrade_binary\n/)
   assert.ok(payload.lastIndexOf('fetch_runner_kernel\n') > payload.indexOf('upgrade_binary\n'))
+  assert.ok(payload.lastIndexOf('install_runner_thp\n') > payload.lastIndexOf('fetch_runner_kernel\n'))
 })
 
 test('an AWS host is sent both halves, and the address is what re-sends them', () => {
@@ -656,6 +657,8 @@ test('an AWS host is sent both halves, and the address is what re-sends them', (
   assert.match(upgrades, /encodeUpgradePayload\(\{[^}]*otlpUrl: otlpUrl as string,/, 'and the collector endpoint beside it')
   assert.match(upgrades, /triggers: \[[^\]]*request\.apiUrl,?[^\]]*\]/, 'and the address must re-send it')
   assert.match(upgrades, /triggers: \[[^\]]*request\.otlpUrl,?[^\]]*\]/, 'as must the endpoint')
+  assert.match(upgrades, /triggers: \[[^\]]*CLOUD_RUNNER_THP\.defrag[^\]]*\]/, 'and THP policy changes must re-send it')
+  assert.match(upgrades, /triggers: \[[^\]]*request\.environment\.BOXLITE_RUNNER_ENV[^\]]*\]/, 'and BOXLITE_RUNNER_ENV changes must re-send it')
 
   // No backend here: these hosts mount with mount-s3 and their boot script
   // writes no such key, so enforcing one would leave every host disagreeing.

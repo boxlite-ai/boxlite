@@ -42,6 +42,7 @@ import {
   registrationPayload,
 } from '../../runner-registration.ts'
 import { renderPolicyScripts, renderUnitEnvironmentPolicyScripts } from '../../runner-upgrade.ts'
+import { thpDeployment } from '../../runner-thp.ts'
 import { REGISTRY_PROXY_HOST_VARIABLE } from '../../registry-proxy.ts'
 import { splitSecretRef } from './secret-env.ts'
 import { volumeConditionFor } from './storage.ts'
@@ -643,6 +644,7 @@ udevadm trigger --name-match=kvm || true`,
       binary: request.binary,
       port: RUNNER_PORT,
     })
+    const thpScripts = thpDeployment().policyScripts
     let previousBatch: any
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments)) {
       previousBatch = new gcp.osconfig.OsPolicyAssignment(
@@ -705,6 +707,23 @@ udevadm trigger --name-match=kvm || true`,
                       exec: {
                         validate: { interpreter: 'NONE', script: unitEnvScripts.validate },
                         enforce: { interpreter: 'NONE', script: unitEnvScripts.enforce },
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              id: 'runner-thp',
+              mode: 'ENFORCEMENT',
+              resourceGroups: [
+                {
+                  resources: [
+                    {
+                      id: 'configure-thp',
+                      exec: {
+                        validate: { interpreter: 'NONE', script: thpScripts.validate },
+                        enforce: { interpreter: 'NONE', script: thpScripts.enforce },
                       },
                     },
                   ],

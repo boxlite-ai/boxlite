@@ -44,6 +44,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { kernelDeployment } from 'mdeploy/runner-kernel'
+import { thpDeployment } from 'mdeploy/runner-thp'
 import { realpathSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
@@ -361,7 +362,7 @@ else
   exit 1
 fi
 `
-  return `set -euo pipefail\n(\n${binary}\n)\n${kernelDeployment(undefined, Number(runnerPort)).enforce}`
+  return `set -euo pipefail\n(\n${binary}\n)\n${kernelDeployment(undefined, Number(runnerPort)).enforce}\n${thpDeployment().enforce}\n${thpDeployment().enforceDropin}`
 }
 
 // ── one host ─────────────────────────────────────────────────────────────────

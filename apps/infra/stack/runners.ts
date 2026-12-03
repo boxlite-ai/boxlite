@@ -15,6 +15,7 @@ import type { ApiResources } from './api.js'
 import type { FoundationResources } from './foundation.js'
 import { PORTS, RUNNER, envOr } from './settings.js'
 import { CLOUD_RUNNER_KERNEL, kernelDeployment } from 'mdeploy/runner-kernel'
+import { CLOUD_RUNNER_THP, CLOUD_RUNNER_THP_ENV, thpDeployment } from 'mdeploy/runner-thp'
 
 export interface RunnerInputs {
   foundation: FoundationResources
@@ -390,7 +391,12 @@ for (const { label, instance } of !deploysRunner
         RUNNER_ARTIFACT_BUCKET: artifactsBucketName,
         BOXLITE_ARTIFACT_REF: runnerArtifactSource.kind === 'build' ? (runnerArtifactSource.ref ?? '') : '',
       },
-      triggers: [runnerArtifactTrigger, CLOUD_RUNNER_KERNEL.sha256, instance.id],
+      triggers: [
+        runnerArtifactTrigger,
+        CLOUD_RUNNER_KERNEL.sha256,
+        `thp:${CLOUD_RUNNER_THP.enabled}:${CLOUD_RUNNER_THP.defrag}:KRUN_USE_THP=${CLOUD_RUNNER_THP_ENV.KRUN_USE_THP}`,
+        instance.id,
+      ],
     },
     {
       // The artifact policy is a hard prerequisite, not a sibling: in build mode the payload
@@ -512,6 +518,9 @@ chmod +x /usr/local/bin/boxlite-runner
 
 ${kernelDeployment().install}
 
+${thpDeployment().install}
+${thpDeployment().installDropin}
+
 # Get host IP via IMDSv2
 IMDS_TOKEN=\$(curl -sX PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
 HOST_IP=\$(curl -s -H "X-aws-ec2-metadata-token: \$IMDS_TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4)
@@ -537,6 +546,7 @@ Environment=API_VERSION=2
 Environment=API_PORT=${PORTS.RUNNER}
 Environment=RUNNER_DOMAIN=\$HOST_IP
 Environment=BOXLITE_HOME_DIR=/var/lib/boxlite
+Environment=KRUN_USE_THP=${CLOUD_RUNNER_THP_ENV.KRUN_USE_THP}
 Environment=AWS_REGION=${input.awsRegion}
 Environment=OTEL_LOGGING_ENABLED=true
 Environment=OTEL_TRACING_ENABLED=true

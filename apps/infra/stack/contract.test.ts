@@ -653,7 +653,7 @@ test('upgrades every Runner through a dependsOn chain, one host per command', ()
   assert.match(upgrades, /`build:\$\{runnerArtifactSource\.version\}:\$\{runnerArtifactSource\.ref\}`/)
   assert.match(upgrades, /`release:\$\{runnerArtifactSource\.version\}`/)
   assert.match(upgrades, /RUNNER_VERSION: runnerTargetVersion/)
-  assert.match(upgrades, /triggers: \[runnerArtifactTrigger, CLOUD_RUNNER_KERNEL\.sha256, instance\.id\]/)
+  assert.match(upgrades, /triggers: \[\s*runnerArtifactTrigger,\s*CLOUD_RUNNER_KERNEL\.sha256,\s*`thp:\$\{CLOUD_RUNNER_THP\.enabled\}:\$\{CLOUD_RUNNER_THP\.defrag\}:KRUN_USE_THP=\$\{CLOUD_RUNNER_THP_ENV\.KRUN_USE_THP\}`,\s*instance\.id,?\s*\]/)
   // `triggers` replaces the resource, so `create` must carry the same body as `update`.
   assert.match(
     upgrades,

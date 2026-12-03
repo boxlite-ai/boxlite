@@ -106,6 +106,22 @@ Custom-kernel selection is a local runtime capability; REST clients cannot suppl
 host kernel paths. See the [custom-kernel guide](../../../docs/guides/custom-kernel.md)
 for SDK opt-in and kernel persistence.
 
+## Host THP
+
+Cloud deployment configures Linux Transparent Huge Pages on runner hosts with
+`enabled=madvise` and `defrag=defer` in
+[`mdeploy/stack/runner-thp.ts`](../mdeploy/stack/runner-thp.ts). First boot and
+in-place convergence (AWS SSM and GCP OS Config `runner-thp`) write
+`/etc/tmpfiles.d/boxlite-thp.conf` (`0644`) for reboot persistence and apply
+`/sys/kernel/mm/transparent_hugepage/{enabled,defrag}` immediately without
+restarting `boxlite-runner`.
+
+The runner unit defaults `KRUN_USE_THP=1` in `/etc/boxlite/runner.env` so
+libkrun exercises `madvise` THP for guest memory. Operators can override or
+disable this per stage through
+[`BOXLITE_RUNNER_ENV`](../mdeploy/README.md#runner-process-environment) (for
+example `BOXLITE_RUNNER_ENV='{"KRUN_USE_THP":"0"}'`).
+
 ## Upgrade or roll back a release
 
 ```bash

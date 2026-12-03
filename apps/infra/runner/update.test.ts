@@ -453,6 +453,8 @@ const bash = (script: any, args: string[] = []) =>
 test('the generated payload is valid bash', () => {
   const check = spawnSync('bash', ['-n'], { input: buildRemoteScript(releaseUpgrade()), encoding: 'utf8' })
   assert.equal(check.status, 0, check.stderr)
+  assert.match(buildRemoteScript(releaseUpgrade()), /install_runner_thp/)
+  assert.match(buildRemoteScript(releaseUpgrade()), /write_runner_thp_dropin/)
 })
 
 test('live_is_newer orders releases and prereleases the way semver does', () => {

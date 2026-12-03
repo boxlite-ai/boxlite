@@ -41,11 +41,11 @@ Each assignment has a 40-minute create/update timeout, covering convergence and 
 the initial migration from a whole-fleet assignment. This is an upper bound, not an added wait:
 completed operations proceed immediately. Deletion keeps the provider's default timeout.
 
-Each assignment carries binary, unit-environment and NFS client package policies. An update converges
-the API address, volume backend, registry proxy host and `nfs-common`; the package policy also covers
+Each assignment carries binary, unit-environment, host THP (`runner-thp`) and NFS client package policies. An update converges
+the API address, volume backend, registry proxy host, host THP (`enabled=madvise`, `defrag=defer`) and `nfs-common`; the package policy also covers
 existing hosts whose startup script predates Filestore, without requiring SSH or a boot-script rerun.
-`runner:update` preserves existing package policies but cannot add one to an older assignment; run
-mdeploy first to add `runner-nfs-client`. New hosts install the same package from their boot script. Existing hosts retain their disks, image
+`runner:update` preserves existing package and host policies but cannot add one to an older assignment; run
+mdeploy first to add `runner-nfs-client` or `runner-thp`. New hosts install the same package and THP configuration from their boot script. Existing hosts retain their disks, image
 caches and local box state; machine-type and boot-image/startup changes do not resize or replace them.
 New hosts use the current [runner sizing settings](../configuration.md#runner-sizing).
 

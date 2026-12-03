@@ -397,6 +397,7 @@ test('a host pointed at a name this stage no longer serves is rewritten once', (
   const first = converge({ contents: stale, work })
   assert.equal(first.code, 100, `enforce did not converge: ${first.out}`)
   assert.match(first.file, /^BOXLITE_API_URL=https:\/\/api\.dev\.boxlite\.ai\/api$/m, 'the address was not rewritten')
+  assert.match(first.file, /^KRUN_USE_THP=1$/m, 'the default KRUN_USE_THP=1 was not added')
   assert.match(first.file, /^VOLUME_STORAGE_BACKEND=gcs$/m, 'the key the file lacked was not appended')
   // The key that was present but empty: `^key=` has to match it too, or the
   // host keeps the value that silences its exporter.
@@ -630,4 +631,57 @@ test('runner environment changes converge once and removal agrees with fresh boo
   assert.equal(rejected.file, malformed)
   assert.equal(rejected.restarts, 4)
   assert.deepEqual(rejected.leftovers, [])
+})
+
+test('KRUN_USE_THP defaults to 1 and converges cleanly when overridden via BOXLITE_RUNNER_ENV', () => {
+  const work = mkdtempSync(join(tmpdir(), 'runner-unit-env-thp-'))
+  const base =
+    'BOXLITE_API_URL=https://api.dev.boxlite.ai/api\nOTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318\nVOLUME_STORAGE_BACKEND=gcs\nKRUN_USE_THP=1\nBOXLITE_RUNNER_TOKEN=secret-token\n'
+
+  const overridden = converge({ contents: base, work, runnerEnv: '{"KRUN_USE_THP":"0"}' })
+  assert.equal(overridden.code, 100, overridden.out)
+  assert.equal(overridden.restarts, 1)
+  assert.match(overridden.file, /^KRUN_USE_THP="0"$/m)
+  assert.doesNotMatch(overridden.file, /^KRUN_USE_THP=1$/m)
+
+  const settled = converge({ contents: overridden.file, work, runnerEnv: '{"KRUN_USE_THP":"0"}' })
+  assert.equal(settled.code, 100, settled.out)
+  assert.equal(settled.restarts, 1, 'override must settle without repeated restarts')
+  assert.match(settled.out, /already pointed at the current control plane/)
+
+  const reverted = converge({ contents: settled.file, work, runnerEnv: '{}' })
+  assert.equal(reverted.code, 100, reverted.out)
+  assert.equal(reverted.restarts, 2)
+  assert.match(reverted.file, /^KRUN_USE_THP=1$/m)
+  assert.doesNotMatch(reverted.file, /^KRUN_USE_THP="0"$/m)
+
+  const coexisting = converge({
+    contents: reverted.file,
+    work,
+    runnerEnv: '{"KRUN_USE_THP":"0","FOO":"bar"}',
+  })
+  assert.equal(coexisting.code, 100, coexisting.out)
+  assert.equal(coexisting.restarts, 3)
+  assert.match(coexisting.file, /^FOO="bar"$/m)
+  assert.match(coexisting.file, /^KRUN_USE_THP="0"$/m)
+  assert.doesNotMatch(coexisting.file, /^KRUN_USE_THP=1$/m)
+
+  const dropOverrideKeepFoo = converge({
+    contents: coexisting.file,
+    work,
+    runnerEnv: '{"FOO":"bar"}',
+  })
+  assert.equal(dropOverrideKeepFoo.code, 100, dropOverrideKeepFoo.out)
+  assert.equal(dropOverrideKeepFoo.restarts, 4)
+  assert.match(dropOverrideKeepFoo.file, /^FOO="bar"$/m)
+  assert.match(dropOverrideKeepFoo.file, /^KRUN_USE_THP=1$/m)
+  assert.doesNotMatch(dropOverrideKeepFoo.file, /^KRUN_USE_THP="0"$/m)
+
+  const settledKeepFoo = converge({
+    contents: dropOverrideKeepFoo.file,
+    work,
+    runnerEnv: '{"FOO":"bar"}',
+  })
+  assert.equal(settledKeepFoo.code, 100, settledKeepFoo.out)
+  assert.equal(settledKeepFoo.restarts, 4, 'settled coexisting env must not restart again')
 })
