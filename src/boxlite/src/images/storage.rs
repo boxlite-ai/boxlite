@@ -585,6 +585,7 @@ pub struct StagedDownload {
     /// Expected blob size from manifest descriptor. Values <= 0 skip size validation.
     expected_size: i64,
     writer: Option<HashingWriter<tokio::fs::File>>,
+    cleaned_up: bool,
 }
 
 impl StagedDownload {
@@ -602,6 +603,7 @@ impl StagedDownload {
             expected_hash,
             expected_size,
             writer: Some(HashingWriter::new(file)),
+            cleaned_up: false,
         }
     }
 
@@ -644,6 +646,7 @@ impl StagedDownload {
         let (mut file, computed_hash, bytes_written) = writer.finalize();
 
         if !self.staged_path.exists() {
+            self.cleaned_up = true;
             return Err(BoxliteError::Storage(format!(
                 "Temp file not found: {}",
                 self.staged_path.display()
@@ -658,17 +661,20 @@ impl StagedDownload {
                 bytes_written
             );
             let _ = tokio::fs::remove_file(&self.staged_path).await;
+            self.cleaned_up = true;
             return Ok(false);
         }
 
         if computed_hash != self.expected_hash {
             // Verification failed - clean up temp file
             let _ = tokio::fs::remove_file(&self.staged_path).await;
+            self.cleaned_up = true;
             return Ok(false);
         }
 
         if let Err(e) = file.flush().await {
             let _ = tokio::fs::remove_file(&self.staged_path).await;
+            self.cleaned_up = true;
             return Err(BoxliteError::Storage(format!(
                 "Failed to flush staged download {}: {}",
                 self.staged_path.display(),
@@ -680,6 +686,7 @@ impl StagedDownload {
         // Atomically move temp file to final location
         if let Err(e) = tokio::fs::rename(&self.staged_path, &self.final_path).await {
             let _ = tokio::fs::remove_file(&self.staged_path).await;
+            self.cleaned_up = true;
             return Err(BoxliteError::Storage(format!(
                 "Failed to move {} to {}: {}",
                 self.staged_path.display(),
@@ -688,6 +695,7 @@ impl StagedDownload {
             )));
         }
 
+        self.cleaned_up = true;
         Ok(true)
     }
 
@@ -697,6 +705,16 @@ impl StagedDownload {
     pub async fn abort(mut self) {
         self.writer.take();
         let _ = tokio::fs::remove_file(&self.staged_path).await;
+        self.cleaned_up = true;
+    }
+}
+
+impl Drop for StagedDownload {
+    fn drop(&mut self) {
+        self.writer.take();
+        if !self.cleaned_up {
+            let _ = std::fs::remove_file(&self.staged_path);
+        }
     }
 }
 
@@ -1118,6 +1136,42 @@ mod tests {
         assert!(
             !staged_path.exists(),
             "staged temp file must be cleaned up when rename fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_download_drop_cleans_up_temp_file_without_commit_or_abort() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::AsyncWriteExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = ImageStorage::new(temp_dir.path().to_path_buf()).unwrap();
+        let data = b"partial-layer-content";
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(data)));
+
+        let mut staged = store
+            .stage_layer_download(&digest, data.len() as i64)
+            .await
+            .unwrap();
+        let staged_path = staged.staged_path().to_path_buf();
+        let final_path = staged.final_path().to_path_buf();
+        let sentinel = b"existing-final-sentinel";
+        std::fs::write(&final_path, sentinel).unwrap();
+
+        staged.file().write_all(&data[..7]).await.unwrap();
+        staged.file().flush().await.unwrap();
+        assert!(staged_path.exists());
+
+        drop(staged);
+
+        assert!(
+            !staged_path.exists(),
+            "staged temp file must be removed when StagedDownload is dropped"
+        );
+        assert_eq!(
+            std::fs::read(&final_path).unwrap(),
+            sentinel,
+            "final path sentinel must remain untouched after uncommitted drop"
         );
     }
 }

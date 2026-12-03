@@ -61,8 +61,8 @@ Layer downloads are checked against their SHA-256 digest before entering the
 cache. After fetching a manifest, when `download_layers` reuses a cached layer,
 `verify_layer` checks that it is a regular file of the expected size, avoiding a
 full rehash (or streams the file to recompute the digest if the expected size is
-unknown). Whole-image cache-first hits only check that the layer files exist,
-while offline fallbacks during a refresh re-verify cached layers with `verify_layer`.
+unknown). Whole-image cache hits — both cache-first `pull` and offline fallbacks
+during a `refresh` — also verify cached layers with `verify_layer`.
 
 ## When the registry is asked
 
