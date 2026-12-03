@@ -325,7 +325,7 @@ fn litebox_from_rest(rest_box: Arc<RestBox>) -> LiteBox {
     LiteBox::new(box_backend, network_backend, snapshot_backend)
 }
 
-impl BoxOptions {
+impl<S> crate::CreateBoxOptions<S> {
     /// The remote sibling of [`BoxOptions::sanitize`]: check these options
     /// against what a REST server accepts from a client, before any network I/O.
     ///
@@ -448,7 +448,11 @@ impl BoxOptions {
 
 #[async_trait::async_trait]
 impl RuntimeBackend for RestRuntime {
-    async fn create(&self, options: BoxOptions, name: Option<String>) -> BoxliteResult<LiteBox> {
+    async fn create(
+        &self,
+        options: crate::CreateBoxOptions,
+        name: Option<String>,
+    ) -> BoxliteResult<LiteBox> {
         // A checkpoint source carries no other option: the server restores
         // the saved box, so this never builds a `CreateBoxRequest`.
         if let Some(checkpoint) = options.checkpoint_source()? {
@@ -457,7 +461,12 @@ impl RuntimeBackend for RestRuntime {
                 .await;
         }
         options.sanitize_remote()?;
-        options.validate_secrets()?;
+        BoxOptions::validate_secret_entries(options.secrets.iter().filter_map(
+            |entry| match entry {
+                crate::CreateSecret::Inline(secret) => Some(secret),
+                crate::CreateSecret::Named(_) => None,
+            },
+        ))?;
 
         // Validate only the caller's requested policy. An unset auto_stop means
         // "no auto-stop", so it must not borrow the server's default here —
@@ -508,7 +517,7 @@ impl RuntimeBackend for RestRuntime {
 
     async fn get_or_create(
         &self,
-        options: BoxOptions,
+        options: crate::CreateBoxOptions,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
         if matches!(options.rootfs, crate::RootfsSpec::Checkpoint(_)) {
@@ -942,7 +951,7 @@ mod tests {
             auto_delete: Some(1),
             ..Default::default()
         };
-        let err = RuntimeBackend::create(&runtime, opts, None)
+        let err = RuntimeBackend::create(&runtime, opts.into_entries(), None)
             .await
             .err()
             .expect("unreachable server must yield an error");
@@ -962,10 +971,12 @@ mod tests {
         let runtime =
             RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
 
-        let error = match RuntimeBackend::create(&runtime, capability_options(), None).await {
-            Err(error) => error,
-            Ok(_) => panic!("an old server must not silently ignore a capability policy"),
-        };
+        let error =
+            match RuntimeBackend::create(&runtime, capability_options().into_entries(), None).await
+            {
+                Err(error) => error,
+                Ok(_) => panic!("an old server must not silently ignore a capability policy"),
+            };
 
         assert!(matches!(error, BoxliteError::Unsupported(_)));
         assert_eq!(server.await.unwrap(), ["GET /v1/config HTTP/1.1"]);
@@ -990,7 +1001,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = match RuntimeBackend::create(&runtime, opts, None).await {
+        let error = match RuntimeBackend::create(&runtime, opts.into_entries(), None).await {
             Err(error) => error,
             Ok(_) => panic!("an explicit, even empty, capability policy must still be probed for"),
         };
@@ -1009,7 +1020,7 @@ mod tests {
         let runtime =
             RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
 
-        RuntimeBackend::create(&runtime, capability_options(), None)
+        RuntimeBackend::create(&runtime, capability_options().into_entries(), None)
             .await
             .expect("create with a capability policy");
 
@@ -1025,7 +1036,7 @@ mod tests {
         let runtime =
             RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
 
-        RuntimeBackend::create(&runtime, BoxOptions::default(), None)
+        RuntimeBackend::create(&runtime, BoxOptions::default().into_entries(), None)
             .await
             .expect("create without a capability policy");
 
@@ -1055,10 +1066,11 @@ mod tests {
             let runtime =
                 RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}")))
                     .unwrap();
-            let error = RuntimeBackend::create(&runtime, checkpoint_options("base"), None)
-                .await
-                .err()
-                .unwrap();
+            let error =
+                RuntimeBackend::create(&runtime, checkpoint_options("base").into_entries(), None)
+                    .await
+                    .err()
+                    .unwrap();
             assert!(error.to_string().contains("admitted-box"), "{error}");
             if code == "invalid_argument" {
                 assert!(matches!(error, BoxliteError::InvalidArgument(_)));
@@ -1351,10 +1363,13 @@ mod tests {
         let runtime =
             RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
 
-        let created =
-            RuntimeBackend::create(&runtime, checkpoint_options("base"), Some("worker".into()))
-                .await
-                .expect("create from a checkpoint");
+        let created = RuntimeBackend::create(
+            &runtime,
+            checkpoint_options("base").into_entries(),
+            Some("worker".into()),
+        )
+        .await
+        .expect("create from a checkpoint");
 
         assert_eq!(created.id().as_str(), "01HJK4TNRPQSXYZ8WM6NCVT9R5");
         let requests = server.await.unwrap();
@@ -1372,7 +1387,7 @@ mod tests {
         let runtime =
             RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
 
-        RuntimeBackend::create(&runtime, checkpoint_options("base"), None)
+        RuntimeBackend::create(&runtime, checkpoint_options("base").into_entries(), None)
             .await
             .expect("unnamed create from a checkpoint");
 
@@ -1392,10 +1407,6 @@ mod tests {
         let runtime = RestRuntime::new(&BoxliteRestOptions::new("http://127.0.0.1:1")).unwrap();
         let overridden = [
             BoxOptions {
-                secrets: vec![crate::CreateSecret::Named("shared".into())],
-                ..checkpoint_options("base")
-            },
-            BoxOptions {
                 cpus: Some(2.0),
                 ..checkpoint_options("base")
             },
@@ -1408,8 +1419,14 @@ mod tests {
                 ..checkpoint_options("base")
             },
         ];
+        let named = checkpoint_options("base")
+            .with_secret_entries(vec![crate::CreateSecret::Named("shared".into())]);
+        assert!(matches!(
+            RuntimeBackend::create(&runtime, named, None).await,
+            Err(BoxliteError::InvalidArgument(_))
+        ));
         for options in overridden {
-            let error = RuntimeBackend::create(&runtime, options, None)
+            let error = RuntimeBackend::create(&runtime, options.into_entries(), None)
                 .await
                 .err()
                 .expect("overrides must be refused");
@@ -1418,12 +1435,22 @@ mod tests {
         }
         for (checkpoint, name) in [("bad/key", None), ("base", Some("bad/name".to_owned()))] {
             assert!(matches!(
-                RuntimeBackend::create(&runtime, checkpoint_options(checkpoint), name).await,
+                RuntimeBackend::create(
+                    &runtime,
+                    checkpoint_options(checkpoint).into_entries(),
+                    name
+                )
+                .await,
                 Err(BoxliteError::InvalidArgument(_))
             ));
         }
         assert!(matches!(
-            RuntimeBackend::get_or_create(&runtime, checkpoint_options("base"), None).await,
+            RuntimeBackend::get_or_create(
+                &runtime,
+                checkpoint_options("base").into_entries(),
+                None
+            )
+            .await,
             Err(BoxliteError::Unsupported(_))
         ));
     }
@@ -1618,7 +1645,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = RuntimeBackend::create(&runtime, opts, None)
+        let error = RuntimeBackend::create(&runtime, opts.into_entries(), None)
             .await
             .err()
             .expect("REST runtime must reject a host-local custom kernel path");
@@ -1638,7 +1665,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = RuntimeBackend::create(&runtime, box_options, None)
+        let error = RuntimeBackend::create(&runtime, box_options.into_entries(), None)
             .await
             .err()
             .expect("REST nested virtualization must be rejected before network I/O");
@@ -1658,7 +1685,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = RuntimeBackend::create(&runtime, box_options, None)
+        let error = RuntimeBackend::create(&runtime, box_options.into_entries(), None)
             .await
             .err()
             .expect("REST engine selection must be rejected before network I/O");
@@ -1682,7 +1709,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = RuntimeBackend::create(&runtime, box_options, None)
+        let error = RuntimeBackend::create(&runtime, box_options.into_entries(), None)
             .await
             .err()
             .expect("REST host bind mounts must be rejected before network I/O");
@@ -1711,7 +1738,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = match RuntimeBackend::create(&runtime, box_options, None).await {
+        let error = match RuntimeBackend::create(&runtime, box_options.into_entries(), None).await {
             Err(error) => error,
             Ok(_) => panic!("unadvertised typed mounts must be rejected before creation"),
         };
@@ -1740,7 +1767,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = match RuntimeBackend::create(&runtime, box_options, None).await {
+        let error = match RuntimeBackend::create(&runtime, box_options.into_entries(), None).await {
             Err(error) => error,
             Ok(_) => panic!("unadvertised read-only mounts must be rejected before creation"),
         };
@@ -1773,7 +1800,7 @@ mod tests {
             ..Default::default()
         };
 
-        RuntimeBackend::create(&runtime, options, None)
+        RuntimeBackend::create(&runtime, options.into_entries(), None)
             .await
             .expect("both advertised capabilities permit the create");
 
@@ -1814,7 +1841,7 @@ mod tests {
             ..Default::default()
         };
 
-        RuntimeBackend::create(&runtime, options, None)
+        RuntimeBackend::create(&runtime, options.into_entries(), None)
             .await
             .expect("writable typed mounts do not need the read-only capability");
         assert_eq!(
@@ -1847,7 +1874,7 @@ mod tests {
             ..Default::default()
         };
 
-        RuntimeBackend::create(&runtime, options, None)
+        RuntimeBackend::create(&runtime, options.into_entries(), None)
             .await
             .expect("advertised read-only support permits the legacy create");
 
@@ -1893,10 +1920,14 @@ mod tests {
                 RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}")))
                     .unwrap();
 
-            let error = RuntimeBackend::get_or_create(&runtime, options, Some("named".into()))
-                .await
-                .err()
-                .expect("an old server must not reuse or create a mounted box");
+            let error = RuntimeBackend::get_or_create(
+                &runtime,
+                options.into_entries(),
+                Some("named".into()),
+            )
+            .await
+            .err()
+            .expect("an old server must not reuse or create a mounted box");
             assert!(matches!(error, BoxliteError::Unsupported(_)), "{error:?}");
             assert_eq!(server.await.unwrap(), ["GET /v1/config HTTP/1.1"]);
         }
@@ -1918,7 +1949,7 @@ mod tests {
         };
 
         let (litebox, created) =
-            RuntimeBackend::get_or_create(&runtime, options, Some("named".into()))
+            RuntimeBackend::get_or_create(&runtime, options.into_entries(), Some("named".into()))
                 .await
                 .expect("legacy read-write volumes preserve name-based reuse");
 
@@ -1967,10 +1998,14 @@ mod tests {
                 RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}")))
                     .unwrap();
 
-            let error = RuntimeBackend::get_or_create(&runtime, options, Some("named".into()))
-                .await
-                .err()
-                .expect("reuse must not assume the existing mount configuration matches");
+            let error = RuntimeBackend::get_or_create(
+                &runtime,
+                options.into_entries(),
+                Some("named".into()),
+            )
+            .await
+            .err()
+            .expect("reuse must not assume the existing mount configuration matches");
             assert!(matches!(error, BoxliteError::Unsupported(_)), "{error:?}");
             assert!(error.to_string().contains("mount configuration"), "{error}");
 
@@ -2028,7 +2063,7 @@ mod tests {
 
             // localhost:1 refuses the connection, so reaching *any* transport
             // error is the proof that the mount cleared client-side validation.
-            let error = RuntimeBackend::create(&runtime, box_options, None)
+            let error = RuntimeBackend::create(&runtime, box_options.into_entries(), None)
                 .await
                 .err()
                 .expect("no server is listening on localhost:1");
@@ -2075,7 +2110,7 @@ mod tests {
         let options = BoxliteRestOptions::new("http://localhost:1");
         let runtime = RestRuntime::new(&options).expect("failed to create REST runtime");
 
-        let error = RuntimeBackend::create(&runtime, BoxOptions::default(), None)
+        let error = RuntimeBackend::create(&runtime, BoxOptions::default().into_entries(), None)
             .await
             .err()
             .expect("no server is listening on port 1, so this must still fail");
@@ -2098,7 +2133,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = RuntimeBackend::create(&runtime, box_options, None)
+        let error = RuntimeBackend::create(&runtime, box_options.into_entries(), None)
             .await
             .err()
             .expect("unadvertised guest privilege must be rejected");
@@ -2122,9 +2157,13 @@ mod tests {
             if explicit_default {
                 options.advanced.set_privileged(false);
             }
-            RuntimeBackend::create(&runtime, options.clone(), Some("privilege-contract".into()))
-                .await
-                .unwrap();
+            RuntimeBackend::create(
+                &runtime,
+                options.clone().into_entries(),
+                Some("privilege-contract".into()),
+            )
+            .await
+            .unwrap();
         }
         for (headers, body) in server.await.unwrap() {
             assert_eq!(headers.lines().next(), Some("POST /v1/boxes HTTP/1.1"));
@@ -2152,32 +2191,27 @@ mod tests {
             RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
         let mut options = BoxOptions {
             rootfs: crate::RootfsSpec::Image("alpine:3.21".into()),
-            secrets: vec![
-                crate::Secret {
-                    name: "gemini".into(),
-                    value: "test-value".into(),
-                    hosts: vec!["api.example.com".into()],
-                    placeholder: "<BOXLITE_SECRET:gemini>".into(),
-                    headers: Some(std::collections::BTreeMap::from([(
-                        "Authorization".into(),
-                        "Bearer {value}".into(),
-                    )])),
-                }
-                .into(),
-            ],
+            secrets: vec![crate::Secret {
+                name: "gemini".into(),
+                value: "test-value".into(),
+                hosts: vec!["api.example.com".into()],
+                placeholder: "<BOXLITE_SECRET:gemini>".into(),
+                headers: Some(std::collections::BTreeMap::from([(
+                    "Authorization".into(),
+                    "Bearer {value}".into(),
+                )])),
+            }],
             ..Default::default()
         };
-        RuntimeBackend::create(&runtime, options.clone(), None)
+        RuntimeBackend::create(&runtime, options.clone().into_entries(), None)
             .await
             .unwrap();
-        let [crate::CreateSecret::Inline(inline)] = options.secrets.as_mut_slice() else {
-            panic!("expected an inline secret");
-        };
+        let inline = &mut options.secrets[0];
         inline.headers = Some(std::collections::BTreeMap::from([(
             "x-goog-api-key".into(),
             "{value}".into(),
         )]));
-        RuntimeBackend::create(&runtime, options, None)
+        RuntimeBackend::create(&runtime, options.into_entries(), None)
             .await
             .unwrap();
 
@@ -2216,6 +2250,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_accepts_inline_secret_and_inferred_default_options() {
+        let (port, server) = capture_server(vec![(201, BOX_RESPONSE), (201, BOX_RESPONSE)]).await;
+        let runtime = crate::BoxliteRuntime::rest(BoxliteRestOptions::new(format!(
+            "http://127.0.0.1:{port}"
+        )))
+        .unwrap();
+        let secret = crate::Secret {
+            name: "inline".into(),
+            value: "fixture".into(),
+            hosts: vec!["api.example".into()],
+            placeholder: "<BOXLITE_SECRET:inline>".into(),
+            headers: Some(std::collections::BTreeMap::from([(
+                "X-Key".into(),
+                "{value}".into(),
+            )])),
+        };
+        let options = crate::BoxOptions {
+            secrets: vec![secret],
+            ..Default::default()
+        };
+        runtime.create(options, None).await.unwrap();
+        runtime.create(Default::default(), None).await.unwrap();
+        let requests = server.await.unwrap();
+        let body = |i: usize| serde_json::from_str::<serde_json::Value>(&requests[i].1).unwrap();
+        assert_eq!(body(0)["secrets"][0]["name"], "inline");
+        assert!(body(1).get("secrets").is_none());
+    }
+
+    #[tokio::test]
     async fn create_preserves_mixed_secret_order() {
         let (port, server) = capture_server(vec![(201, BOX_RESPONSE)]).await;
         let runtime = crate::BoxliteRuntime::rest(BoxliteRestOptions::new(format!(
@@ -2233,14 +2296,14 @@ mod tests {
             )])),
         };
         let options = BoxOptions {
-            secrets: vec![
-                inline("first").into(),
-                crate::CreateSecret::Named("shared".into()),
-                inline("second").into(),
-                crate::CreateSecret::Named("last".into()),
-            ],
+            secrets: vec![inline("first")],
             ..Default::default()
-        };
+        }
+        .with_secret_entries(vec![
+            crate::CreateSecret::Named("shared".into()),
+            crate::CreateSecret::Inline(inline("second")),
+            crate::CreateSecret::Named("last".into()),
+        ]);
         runtime.create(options, None).await.unwrap();
         let requests = server.await.unwrap();
         let body: serde_json::Value = serde_json::from_str(&requests[0].1).unwrap();
@@ -2252,13 +2315,7 @@ mod tests {
         assert_eq!(entries[3], serde_json::json!({"secret":"last"}));
         let oversized = vec![crate::CreateSecret::Named("shared".into()); 65];
         let error = runtime
-            .create(
-                BoxOptions {
-                    secrets: oversized,
-                    ..Default::default()
-                },
-                None,
-            )
+            .create(BoxOptions::default().with_secret_entries(oversized), None)
             .await
             .err()
             .unwrap();
@@ -2277,10 +2334,10 @@ mod tests {
             RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
         let mut opts = BoxOptions::default();
         opts.advanced.set_privileged(true);
-        RuntimeBackend::create(&runtime, opts.clone(), None)
+        RuntimeBackend::create(&runtime, opts.clone().into_entries(), None)
             .await
             .unwrap();
-        let error = RuntimeBackend::create(&runtime, opts, None)
+        let error = RuntimeBackend::create(&runtime, opts.into_entries(), None)
             .await
             .err()
             .unwrap();
@@ -2321,8 +2378,12 @@ mod tests {
                         .unwrap();
                 let mut options = BoxOptions::default();
                 options.advanced.set_privileged(requested);
-                let result =
-                    RuntimeBackend::get_or_create(&runtime, options, Some("named".into())).await;
+                let result = RuntimeBackend::get_or_create(
+                    &runtime,
+                    options.into_entries(),
+                    Some("named".into()),
+                )
+                .await;
                 let correct = match result {
                     Ok((litebox, created)) => {
                         reported == requested
@@ -2361,10 +2422,14 @@ mod tests {
             );
             let mut options = BoxOptions::default();
             options.advanced.set_privileged(requested);
-            let error = RuntimeBackend::get_or_create(&runtime, options, Some("named".into()))
-                .await
-                .err()
-                .expect("unknown privilege must not be reused");
+            let error = RuntimeBackend::get_or_create(
+                &runtime,
+                options.into_entries(),
+                Some("named".into()),
+            )
+            .await
+            .err()
+            .expect("unknown privilege must not be reused");
             assert!(matches!(error, BoxliteError::Unsupported(_)));
             assert!(error.to_string().contains("privileged"));
             assert_eq!(server.await.unwrap(), ["GET /v1/boxes/named HTTP/1.1"; 2]);
@@ -2408,9 +2473,10 @@ mod tests {
             RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
         let mut options = BoxOptions::default();
         options.advanced.set_privileged(true);
-        let (_, created) = RuntimeBackend::get_or_create(&runtime, options, Some("named".into()))
-            .await
-            .unwrap();
+        let (_, created) =
+            RuntimeBackend::get_or_create(&runtime, options.into_entries(), Some("named".into()))
+                .await
+                .unwrap();
         assert!(created);
         assert_eq!(
             server.await.unwrap(),
@@ -2446,7 +2512,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = RuntimeBackend::create(&runtime, box_options, None)
+        let error = RuntimeBackend::create(&runtime, box_options.into_entries(), None)
             .await
             .err()
             .expect("REST network rate limits must be rejected before network I/O");
@@ -2475,7 +2541,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = RuntimeBackend::create(&runtime, box_options, None)
+        let error = RuntimeBackend::create(&runtime, box_options.into_entries(), None)
             .await
             .err()
             .expect("nothing is listening, so the create cannot succeed");
@@ -2497,7 +2563,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = RuntimeBackend::create(&runtime, box_options, None)
+        let error = RuntimeBackend::create(&runtime, box_options.into_entries(), None)
             .await
             .err()
             .expect("REST mount isolation must be rejected before network I/O");
@@ -2518,7 +2584,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = RuntimeBackend::create(&runtime, box_options, None)
+        let error = RuntimeBackend::create(&runtime, box_options.into_entries(), None)
             .await
             .err()
             .expect("REST health checks must be rejected before network I/O");
@@ -2543,10 +2609,14 @@ mod tests {
             ..Default::default()
         };
 
-        let error = RuntimeBackend::get_or_create(&runtime, opts, Some("custom".to_string()))
-            .await
-            .err()
-            .expect("REST runtime must reject a custom kernel before lookup");
+        let error = RuntimeBackend::get_or_create(
+            &runtime,
+            opts.into_entries(),
+            Some("custom".to_string()),
+        )
+        .await
+        .err()
+        .expect("REST runtime must reject a custom kernel before lookup");
 
         assert!(matches!(error, BoxliteError::Unsupported(_)));
         assert!(error.to_string().contains("local runtime"));
@@ -2563,11 +2633,14 @@ mod tests {
             ..Default::default()
         };
 
-        let error =
-            RuntimeBackend::get_or_create(&runtime, box_options, Some("nested".to_string()))
-                .await
-                .err()
-                .expect("REST nested virtualization must be rejected before network I/O");
+        let error = RuntimeBackend::get_or_create(
+            &runtime,
+            box_options.into_entries(),
+            Some("nested".to_string()),
+        )
+        .await
+        .err()
+        .expect("REST nested virtualization must be rejected before network I/O");
 
         assert!(matches!(error, BoxliteError::Unsupported(_)));
         assert!(error.to_string().contains("local runtime"));

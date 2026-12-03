@@ -167,11 +167,28 @@ pub(crate) struct CreateBoxRequest {
     pub auto_resume: Option<bool>,
 }
 
+impl From<&crate::Secret> for SecretEntry {
+    fn from(secret: &crate::Secret) -> Self {
+        Self::Inline(secret.into())
+    }
+}
+
+impl From<&crate::CreateSecret> for SecretEntry {
+    fn from(entry: &crate::CreateSecret) -> Self {
+        match entry {
+            crate::CreateSecret::Inline(secret) => secret.into(),
+            crate::CreateSecret::Named(name) => Self::Named {
+                secret: name.clone(),
+            },
+        }
+    }
+}
+
 impl CreateBoxRequest {
-    pub fn from_options(
-        options: &crate::runtime::options::BoxOptions,
-        name: Option<String>,
-    ) -> Self {
+    pub fn from_options<S>(options: &crate::CreateBoxOptions<S>, name: Option<String>) -> Self
+    where
+        for<'a> &'a S: Into<SecretEntry>,
+    {
         use crate::runtime::options::RootfsSpec;
 
         let (image, rootfs_path) = match &options.rootfs {
@@ -191,18 +208,7 @@ impl CreateBoxRequest {
         let secrets = if options.secrets.is_empty() {
             None
         } else {
-            Some(
-                options
-                    .secrets
-                    .iter()
-                    .map(|entry| match entry {
-                        crate::CreateSecret::Inline(secret) => SecretEntry::Inline(secret.into()),
-                        crate::CreateSecret::Named(name) => SecretEntry::Named {
-                            secret: name.clone(),
-                        },
-                    })
-                    .collect(),
-            )
+            Some(options.secrets.iter().map(Into::into).collect())
         };
         let volumes = if options.volumes.is_empty() {
             None

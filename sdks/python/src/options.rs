@@ -5,9 +5,9 @@ use boxlite::litebox::copy::CopyOptions;
 use boxlite::runtime::advanced_options::{HealthCheckOptions, SecurityOptions};
 use boxlite::runtime::constants::images;
 use boxlite::runtime::options::{
-    BoxOptions, BoxliteOptions, ImageRegistry, ImageRegistryAuth, InboundNetworkConfig,
-    NetworkMode, NetworkSpec, OutboundNetworkConfig, PortProtocol, PortSpec, RegistryTransport,
-    RootfsSpec, VolumeSpec,
+    BoxOptions, BoxliteOptions, CreateBoxOptions, ImageRegistry, ImageRegistryAuth,
+    InboundNetworkConfig, NetworkMode, NetworkSpec, OutboundNetworkConfig, PortProtocol, PortSpec,
+    RegistryTransport, RootfsSpec, VolumeSpec,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -753,7 +753,7 @@ impl PyBoxOptions {
     }
 }
 
-impl TryFrom<PyBoxOptions> for BoxOptions {
+impl TryFrom<PyBoxOptions> for CreateBoxOptions {
     type Error = boxlite::BoxliteError;
 
     /// Validate optional input presence before applying the core defaults.
@@ -864,7 +864,7 @@ impl TryFrom<PyBoxOptions> for BoxOptions {
         }
 
         // Convert Python secrets to Rust secrets
-        opts.secrets = py_opts
+        let entries = py_opts
             .secrets
             .into_iter()
             .map(|entry| match entry {
@@ -881,7 +881,7 @@ impl TryFrom<PyBoxOptions> for BoxOptions {
             })
             .collect();
 
-        Ok(opts)
+        Ok(opts.with_secret_entries(entries))
     }
 }
 
@@ -1391,7 +1391,7 @@ mod tests {
             )
             .unwrap(),
         )];
-        let entries = BoxOptions::try_from(options).unwrap().secrets;
+        let entries = CreateBoxOptions::try_from(options).unwrap().secrets;
         let boxlite::CreateSecret::Inline(secret) = &entries[0] else {
             panic!("inline expected")
         };
@@ -1416,7 +1416,7 @@ mod tests {
             capabilities: None,
         };
 
-        let opts = BoxOptions::try_from(py_box_options_with_advanced(advanced))
+        let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced))
             .expect("security-only options should convert");
 
         assert!(
@@ -1440,7 +1440,7 @@ mod tests {
             }),
         };
 
-        let opts = BoxOptions::try_from(py_box_options_with_advanced(advanced))
+        let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced))
             .expect("explicit capabilities should convert");
 
         let capabilities = opts
@@ -1458,7 +1458,7 @@ mod tests {
             health_check: None,
             capabilities: None,
         };
-        let opts = BoxOptions::try_from(py_box_options_with_advanced(advanced)).unwrap();
+        let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced)).unwrap();
         assert!(opts.advanced.privileged);
         assert!(opts.advanced.capabilities().is_none());
         assert_eq!(opts.advanced.security, SecurityOptions::default());
@@ -1581,7 +1581,7 @@ mod tests {
     /// terminal — the same class of silent drop this whole change closes.
     #[test]
     fn explicit_tty_reaches_core_box_options() {
-        let opts = BoxOptions::try_from(py_box_options_with_tty(Some(true)))
+        let opts = CreateBoxOptions::try_from(py_box_options_with_tty(Some(true)))
             .expect("tty=True should convert");
 
         assert!(opts.tty, "expected tty to reach core BoxOptions");
@@ -1591,8 +1591,8 @@ mod tests {
     /// than writing `false` over whatever the core decides.
     #[test]
     fn unset_tty_preserves_the_core_default() {
-        let opts =
-            BoxOptions::try_from(py_box_options_with_tty(None)).expect("tty=None should convert");
+        let opts = CreateBoxOptions::try_from(py_box_options_with_tty(None))
+            .expect("tty=None should convert");
 
         assert_eq!(
             opts.tty,
@@ -1605,13 +1605,13 @@ mod tests {
         for cores in [0.125, 0.126, 1.5, 2.0] {
             let mut options = py_box_options_with_tty(None);
             options.cpus = Some(cores);
-            let core = BoxOptions::try_from(options).unwrap();
+            let core = CreateBoxOptions::try_from(options).unwrap();
             assert_eq!(core.cpus, Some(cores));
         }
         for cores in [0.0, -0.5, 0.124, 0.1255, f64::NAN, f64::INFINITY] {
             let mut options = py_box_options_with_tty(None);
             options.cpus = Some(cores);
-            assert!(BoxOptions::try_from(options).is_err(), "{cores}");
+            assert!(CreateBoxOptions::try_from(options).is_err(), "{cores}");
         }
     }
 }

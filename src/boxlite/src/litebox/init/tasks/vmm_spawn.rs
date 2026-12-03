@@ -430,7 +430,7 @@ fn build_network_backend(
             .is_some_and(|policy| policy.mode == crate::runtime::options::NetworkMode::Disabled),
         socket_path: layout.net_backend_socket_path(),
         allow_net: outbound_policy.map_or(allow_net, |policy| policy.allow_net.clone()),
-        secrets: options.inline_secrets().cloned().collect(),
+        secrets: options.secrets.clone(),
         ca_dir: layout.ca_dir(),
         rate_limit: options.advanced.network_rate_limit,
     };

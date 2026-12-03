@@ -133,7 +133,7 @@ impl JsBoxlite {
     #[napi]
     pub async fn create(&self, options: JsBoxOptions, name: Option<String>) -> Result<JsBox> {
         let runtime = Arc::clone(&self.runtime);
-        let options = boxlite::BoxOptions::try_from(options).map_err(map_err)?;
+        let options = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
         let handle = runtime.create(options, name).await.map_err(map_err)?;
 
         Ok(JsBox {
@@ -167,7 +167,7 @@ impl JsBoxlite {
         name: Option<String>,
     ) -> Result<JsGetOrCreateResult> {
         let runtime = Arc::clone(&self.runtime);
-        let options = boxlite::BoxOptions::try_from(options).map_err(map_err)?;
+        let options = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
         let (handle, created) = runtime
             .get_or_create(options, name)
             .await

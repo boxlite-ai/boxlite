@@ -78,7 +78,7 @@ impl PyBoxlite {
         name: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let runtime = Arc::clone(&self.runtime);
-        let opts = boxlite::BoxOptions::try_from(options).map_err(map_err)?;
+        let opts = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let handle = runtime.create(opts, name).await.map_err(map_err)?;
             Ok(PyBox {
@@ -143,7 +143,7 @@ impl PyBoxlite {
         name: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let runtime = Arc::clone(&self.runtime);
-        let opts = boxlite::BoxOptions::try_from(options).map_err(map_err)?;
+        let opts = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let (handle, created) = runtime.get_or_create(opts, name).await.map_err(map_err)?;
             Ok((

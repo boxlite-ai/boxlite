@@ -376,10 +376,18 @@ mod registry_options_tests {
     }
 }
 
-/// Options used when constructing a box.
+/// Box options with inline secret values. Use [`BoxOptions::with_secret_entries`] to
+/// include hosted organization secrets when creating a box.
+pub type BoxOptions = CreateBoxOptions<Secret>;
+
+/// Box creation options with an ordered list of secret entries.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct BoxOptions {
+#[serde(
+    rename = "BoxOptions",
+    default = "CreateBoxOptions::defaults",
+    bound(deserialize = "S: serde::Deserialize<'de>")
+)]
+pub struct CreateBoxOptions<S = CreateSecret> {
     /// CPU allocation; fractional values require a Linux execution host.
     /// For REST runtimes, this requirement applies to the server.
     #[serde(serialize_with = "super::cpu_count::serialize_optional")]
@@ -508,7 +516,7 @@ pub struct BoxOptions {
     /// The placeholder (e.g., `<BOXLITE_SECRET:openai>`) is only a dummy value
     /// for the guest's environment; the real value never enters the VM.
     #[serde(default)]
-    pub secrets: Vec<CreateSecret>,
+    pub secrets: Vec<S>,
 }
 
 /// An inline value or a hosted organization secret used during Box creation.
@@ -695,9 +703,24 @@ fn default_detach() -> bool {
     false
 }
 
-#[allow(deprecated)]
 impl Default for BoxOptions {
     fn default() -> Self {
+        Self::defaults()
+    }
+}
+
+impl BoxOptions {
+    /// Append inline values and hosted organization references in the supplied order.
+    pub fn with_secret_entries(self, entries: Vec<CreateSecret>) -> CreateBoxOptions {
+        let mut options = self.into_entries();
+        options.secrets.extend(entries);
+        options
+    }
+}
+
+impl<S> CreateBoxOptions<S> {
+    #[allow(deprecated)]
+    fn defaults() -> Self {
         Self {
             cpus: None,
             memory_mib: None,
@@ -723,9 +746,47 @@ impl Default for BoxOptions {
             secrets: Vec::new(),
         }
     }
-}
 
-impl BoxOptions {
+    #[allow(deprecated)]
+    fn split_secrets<T>(self) -> (CreateBoxOptions<T>, Vec<S>) {
+        (
+            CreateBoxOptions {
+                cpus: self.cpus,
+                memory_mib: self.memory_mib,
+                disk_size_gb: self.disk_size_gb,
+                working_dir: self.working_dir,
+                env: self.env,
+                rootfs: self.rootfs,
+                volumes: self.volumes,
+                mounts: self.mounts,
+                network: self.network,
+                inbound_network: self.inbound_network,
+                ports: self.ports,
+                auto_remove: self.auto_remove,
+                auto_stop: self.auto_stop,
+                auto_delete: self.auto_delete,
+                auto_resume: self.auto_resume,
+                detach: self.detach,
+                advanced: self.advanced,
+                entrypoint: self.entrypoint,
+                cmd: self.cmd,
+                user: self.user,
+                tty: self.tty,
+                secrets: Vec::new(),
+            },
+            self.secrets,
+        )
+    }
+
+    pub(crate) fn into_entries(self) -> CreateBoxOptions
+    where
+        S: Into<CreateSecret>,
+    {
+        let (mut options, entries) = self.split_secrets();
+        options.secrets = entries.into_iter().map(Into::into).collect();
+        options
+    }
+
     /// Resolve the modern and deprecated deletion inputs to one policy.
     #[allow(deprecated)]
     pub(crate) fn effective_auto_delete(&self) -> u32 {
@@ -746,13 +807,16 @@ impl BoxOptions {
     /// accepts no overrides. Any other option that differs from its default is
     /// therefore rejected here instead of being dropped on the wire.
     #[cfg(feature = "rest")]
-    pub(crate) fn checkpoint_source(&self) -> BoxliteResult<Option<&str>> {
+    pub(crate) fn checkpoint_source(&self) -> BoxliteResult<Option<&str>>
+    where
+        S: serde::Serialize,
+    {
         let RootfsSpec::Checkpoint(checkpoint) = &self.rootfs else {
             return Ok(None);
         };
         let inherited = Self {
             rootfs: self.rootfs.clone(),
-            ..Self::default()
+            ..Self::defaults()
         };
         let serialized = |options: &Self| {
             serde_json::to_value(options).map_err(|error| {
@@ -880,35 +944,44 @@ impl BoxOptions {
 
         Ok(())
     }
+}
 
+impl CreateBoxOptions {
+    #[cfg(feature = "rest")]
     pub(crate) fn has_named_secrets(&self) -> bool {
         self.secrets
             .iter()
             .any(|entry| matches!(entry, CreateSecret::Named(_)))
     }
+}
 
-    pub(crate) fn inline_secrets(&self) -> impl Iterator<Item = &Secret> {
-        self.secrets.iter().filter_map(|entry| match entry {
-            CreateSecret::Inline(secret) => Some(secret),
-            CreateSecret::Named(_) => None,
-        })
+impl TryFrom<CreateBoxOptions> for BoxOptions {
+    type Error = BoxliteError;
+
+    fn try_from(request: CreateBoxOptions) -> BoxliteResult<Self> {
+        let (mut options, entries) = request.split_secrets();
+        options.secrets = entries
+            .into_iter()
+            .map(|entry| match entry {
+                CreateSecret::Inline(secret) => Ok(secret),
+                CreateSecret::Named(_) => Err(BoxliteError::Unsupported(
+                    "Named secrets require a hosted runtime".into(),
+                )),
+            })
+            .collect::<BoxliteResult<Vec<_>>>()?;
+        Ok(options)
     }
+}
 
-    fn require_local_secrets(&self) -> BoxliteResult<()> {
-        if self.has_named_secrets() {
-            return Err(BoxliteError::Unsupported(
-                "Named secrets require a hosted runtime".into(),
-            ));
-        }
-        Ok(())
-    }
-
+impl BoxOptions {
     /// `(host, header)` pairs that more than one secret writes. The proxy lets
     /// the last secret win for such a pair.
-    fn secret_header_conflicts(&self) -> Vec<(String, String)> {
+    fn secret_header_conflicts<'a>(
+        secrets: impl Iterator<Item = &'a Secret>,
+    ) -> Vec<(String, String)> {
         let mut seen = std::collections::HashSet::new();
         let mut conflicts = Vec::new();
-        for secret in self.inline_secrets() {
+        for secret in secrets {
             let Some(headers) = &secret.headers else {
                 continue;
             };
@@ -931,8 +1004,7 @@ impl BoxOptions {
 
     /// Validate stored injection rules without applying new host-conflict policy.
     pub(crate) fn validate_secret_headers(&self) -> BoxliteResult<()> {
-        self.require_local_secrets()?;
-        for secret in self.inline_secrets() {
+        for secret in &self.secrets {
             secret.validate_headers()?;
         }
         Ok(())
@@ -940,9 +1012,13 @@ impl BoxOptions {
 
     /// Validate new secrets, including ingestion-only host and conflict rules.
     pub(crate) fn validate_secrets(&self) -> BoxliteResult<()> {
-        use boxlite_shared::errors::BoxliteError;
+        Self::validate_secret_entries(self.secrets.iter())
+    }
 
-        for secret in self.inline_secrets() {
+    pub(crate) fn validate_secret_entries<'a>(
+        secrets: impl Iterator<Item = &'a Secret> + Clone,
+    ) -> BoxliteResult<()> {
+        for secret in secrets.clone() {
             let name = &secret.name;
             if secret.hosts.is_empty() || secret.hosts.iter().any(String::is_empty) {
                 return Err(BoxliteError::InvalidArgument(format!(
@@ -960,7 +1036,7 @@ impl BoxOptions {
             secret.validate_headers()?;
         }
 
-        if let Some((host, header)) = self.secret_header_conflicts().into_iter().next() {
+        if let Some((host, header)) = Self::secret_header_conflicts(secrets).into_iter().next() {
             return Err(BoxliteError::InvalidArgument(format!(
                 "conflicting secrets on host {host:?} for header {header:?}: \
                  multiple secrets configure the same header"
@@ -988,11 +1064,10 @@ impl BoxOptions {
 
     /// Validate a persisted box on this host without requiring ingestion sources to remain.
     pub(crate) fn sanitize_persisted(&self) -> BoxliteResult<()> {
-        self.require_local_secrets()?;
         self.validate_local_cpu_support()?;
         self.sanitize_common()?;
 
-        for (host, header) in self.secret_header_conflicts() {
+        for (host, header) in Self::secret_header_conflicts(self.secrets.iter()) {
             tracing::warn!(
                 host,
                 header,
@@ -1008,7 +1083,6 @@ impl BoxOptions {
 
     /// Validate and normalize options for local execution.
     pub fn sanitize(&mut self) -> BoxliteResult<()> {
-        self.require_local_secrets()?;
         self.validate_local_cpu_support()?;
         self.sanitize_common()?;
 
@@ -1018,7 +1092,9 @@ impl BoxOptions {
 
         Ok(())
     }
+}
 
+impl<S> CreateBoxOptions<S> {
     /// Normalize the public resource quantity before deriving quotas or topology.
     pub(crate) fn cpu_count(&self) -> BoxliteResult<Option<super::cpu_count::CpuCount>> {
         self.cpus.map(super::cpu_count::CpuCount::new).transpose()
@@ -3337,38 +3413,36 @@ mod tests {
     #[test]
     fn test_box_options_with_secrets_serde() {
         let opts = BoxOptions {
-            secrets: vec![test_secret().into(), CreateSecret::Named("shared".into())],
+            secrets: vec![test_secret()],
             ..Default::default()
-        };
+        }
+        .with_secret_entries(vec![CreateSecret::Named("shared".into())]);
         let json = serde_json::to_value(&opts).unwrap();
         assert_eq!(
             json["secrets"],
             serde_json::json!([test_secret(), {"secret": "shared"}])
         );
-        let deserialized: BoxOptions = serde_json::from_value(json).unwrap();
+        let deserialized: CreateBoxOptions = serde_json::from_value(json).unwrap();
         assert_eq!(deserialized.secrets, opts.secrets);
     }
 
     #[test]
     fn local_secret_validation_rejects_a_stored_organization_reference() {
-        let mut opts = BoxOptions {
-            secrets: vec![CreateSecret::Named("shared".into())],
-            ..Default::default()
-        };
-        for result in [
-            opts.sanitize(),
-            opts.sanitize_persisted(),
-            opts.validate_secret_headers(),
-        ] {
-            assert!(matches!(result, Err(BoxliteError::Unsupported(_))));
-        }
+        let opts =
+            BoxOptions::default().with_secret_entries(vec![CreateSecret::Named("shared".into())]);
+        let stored = serde_json::to_value(&opts).unwrap();
+        assert!(serde_json::from_value::<BoxOptions>(stored).is_err());
+        assert!(matches!(
+            BoxOptions::try_from(opts),
+            Err(BoxliteError::Unsupported(_))
+        ));
     }
 
     #[test]
     fn test_box_options_secrets_in_json() {
         let opts = BoxOptions {
             secrets: vec![
-                test_secret().into(),
+                test_secret(),
                 Secret {
                     name: "anthropic".to_string(),
                     hosts: vec!["api.anthropic.com".to_string()],
@@ -3378,8 +3452,7 @@ mod tests {
                         "Authorization".into(),
                         "Bearer {value}".into(),
                     )])),
-                }
-                .into(),
+                },
             ],
             ..Default::default()
         };
@@ -3462,8 +3535,7 @@ mod tests {
                         "Authorization".into(),
                         "Bearer {value}".into(),
                     )])),
-                }
-                .into(),
+                },
                 Secret {
                     name: "gemini".to_string(),
                     hosts: vec!["generativelanguage.googleapis.com".to_string()],
@@ -3473,8 +3545,7 @@ mod tests {
                         "x-goog-api-key".to_string(),
                         "{value}".into(),
                     )])),
-                }
-                .into(),
+                },
             ],
             ..Default::default()
         };
@@ -3484,25 +3555,19 @@ mod tests {
     #[test]
     fn validate_secrets_rejects_empty_hosts_or_empty_host_entry() {
         let no_hosts = BoxOptions {
-            secrets: vec![
-                Secret {
-                    hosts: vec![],
-                    ..test_secret()
-                }
-                .into(),
-            ],
+            secrets: vec![Secret {
+                hosts: vec![],
+                ..test_secret()
+            }],
             ..Default::default()
         };
         assert!(no_hosts.validate_secrets().is_err());
 
         let empty_host = BoxOptions {
-            secrets: vec![
-                Secret {
-                    hosts: vec!["".to_string()],
-                    ..test_secret()
-                }
-                .into(),
-            ],
+            secrets: vec![Secret {
+                hosts: vec!["".to_string()],
+                ..test_secret()
+            }],
             ..Default::default()
         };
         assert!(empty_host.validate_secrets().is_err());
@@ -3511,13 +3576,10 @@ mod tests {
     #[test]
     fn validate_secrets_rejects_empty_placeholder() {
         let empty_ph = BoxOptions {
-            secrets: vec![
-                Secret {
-                    placeholder: "".to_string(),
-                    ..test_secret()
-                }
-                .into(),
-            ],
+            secrets: vec![Secret {
+                placeholder: "".to_string(),
+                ..test_secret()
+            }],
             ..Default::default()
         };
         assert!(empty_ph.validate_secrets().is_err());
@@ -3538,16 +3600,13 @@ mod tests {
             "",
         ] {
             let opts = BoxOptions {
-                secrets: vec![
-                    Secret {
-                        headers: Some(std::collections::BTreeMap::from([(
-                            forbidden.to_string(),
-                            "{value}".into(),
-                        )])),
-                        ..test_secret()
-                    }
-                    .into(),
-                ],
+                secrets: vec![Secret {
+                    headers: Some(std::collections::BTreeMap::from([(
+                        forbidden.to_string(),
+                        "{value}".into(),
+                    )])),
+                    ..test_secret()
+                }],
                 ..Default::default()
             };
             let err = opts.validate_secrets().unwrap_err();
@@ -3559,16 +3618,13 @@ mod tests {
 
         // Invalid characters for HTTP header name
         let invalid_char = BoxOptions {
-            secrets: vec![
-                Secret {
-                    headers: Some(std::collections::BTreeMap::from([(
-                        "Bad Header: Name".to_string(),
-                        "{value}".into(),
-                    )])),
-                    ..test_secret()
-                }
-                .into(),
-            ],
+            secrets: vec![Secret {
+                headers: Some(std::collections::BTreeMap::from([(
+                    "Bad Header: Name".to_string(),
+                    "{value}".into(),
+                )])),
+                ..test_secret()
+            }],
             ..Default::default()
         };
         assert!(invalid_char.validate_secrets().is_err());
@@ -3579,16 +3635,13 @@ mod tests {
         let mut accepted_headers = Vec::new();
         for header in ["Proxy-Connection", "proxy-authenticate"] {
             let opts = BoxOptions {
-                secrets: vec![
-                    Secret {
-                        headers: Some(std::collections::BTreeMap::from([(
-                            header.to_string(),
-                            "{value}".into(),
-                        )])),
-                        ..test_secret()
-                    }
-                    .into(),
-                ],
+                secrets: vec![Secret {
+                    headers: Some(std::collections::BTreeMap::from([(
+                        header.to_string(),
+                        "{value}".into(),
+                    )])),
+                    ..test_secret()
+                }],
                 ..Default::default()
             };
             if opts.validate_secrets().is_ok() {
@@ -3619,7 +3672,7 @@ mod tests {
         for (index, headers) in cases.into_iter().enumerate() {
             let mut input = serde_json::to_value(test_secret()).unwrap();
             input["headers"] = headers;
-            let secret: CreateSecret = serde_json::from_value(input).unwrap();
+            let secret: Secret = serde_json::from_value(input).unwrap();
             let opts = BoxOptions {
                 secrets: vec![secret],
                 ..Default::default()
@@ -3639,13 +3692,12 @@ mod tests {
         for control in (0u8..=31).filter(|c| *c != b'\t').chain([127]) {
             let mut secret = test_secret();
             secret.value.push(char::from(control));
-            let value = secret.value.clone();
             let opts = BoxOptions {
-                secrets: vec![secret.into()],
+                secrets: vec![secret],
                 ..Default::default()
             };
             let error = opts.validate_secrets().expect_err("control byte accepted");
-            assert!(!error.to_string().contains(&value));
+            assert!(!error.to_string().contains(&opts.secrets[0].value));
         }
     }
 
@@ -3655,7 +3707,7 @@ mod tests {
         input["headers"] = serde_json::json!({"Authorization": "Bot {value}", "X-Key": "{value}"});
         let secret: Secret = serde_json::from_value(input.clone()).unwrap();
         let opts = BoxOptions {
-            secrets: vec![secret.clone().into()],
+            secrets: vec![secret.clone()],
             ..Default::default()
         };
         opts.validate_secrets().unwrap();
@@ -3678,8 +3730,7 @@ mod tests {
                         "Authorization".into(),
                         "Bearer {value}".into(),
                     )])),
-                }
-                .into(),
+                },
                 Secret {
                     name: "key2".to_string(),
                     hosts: vec!["api.openai.com".to_string()],
@@ -3689,8 +3740,7 @@ mod tests {
                         "authorization".to_string(),
                         "{value}".into(),
                     )])), // same header (case-insensitive)
-                }
-                .into(),
+                },
             ],
             ..Default::default()
         };
@@ -3703,19 +3753,19 @@ mod tests {
 
         // A stored box from before the rule stays bootable.
         opts.sanitize_persisted().unwrap();
-        assert_eq!(opts.secret_header_conflicts().len(), 1);
+        assert_eq!(
+            BoxOptions::secret_header_conflicts(opts.secrets.iter()).len(),
+            1
+        );
     }
 
     #[test]
     fn validate_secrets_rejects_empty_hosts_but_persisted_boxes_still_load() {
         let opts = BoxOptions {
-            secrets: vec![
-                Secret {
-                    hosts: vec![],
-                    ..test_secret()
-                }
-                .into(),
-            ],
+            secrets: vec![Secret {
+                hosts: vec![],
+                ..test_secret()
+            }],
             ..Default::default()
         };
         let err = opts.validate_secrets().unwrap_err();
@@ -3740,13 +3790,10 @@ mod tests {
     #[test]
     fn validate_secrets_allows_a_host_repeated_within_one_secret() {
         let opts = BoxOptions {
-            secrets: vec![
-                Secret {
-                    hosts: vec!["api.example.com".to_string(), "API.example.com".to_string()],
-                    ..test_secret()
-                }
-                .into(),
-            ],
+            secrets: vec![Secret {
+                hosts: vec!["api.example.com".to_string(), "API.example.com".to_string()],
+                ..test_secret()
+            }],
             ..Default::default()
         };
         assert!(opts.validate_secrets().is_ok());

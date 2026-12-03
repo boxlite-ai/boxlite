@@ -1456,7 +1456,7 @@ fn build_box_options(req: &CreateBoxRequest) -> Result<BoxOptions, boxlite::Boxl
     // for an empty placeholder (unlike the Go SDK), so defaulting here is what
     // keeps a placeholder-less secret from silently injecting an empty env var
     // — the same failure class POL-303 fixes on Cloud.
-    let secrets: Vec<boxlite::CreateSecret> = req
+    let secrets: Vec<boxlite::runtime::options::Secret> = req
         .secrets
         .as_ref()
         .map(|ss| {
@@ -1472,7 +1472,6 @@ fn build_box_options(req: &CreateBoxRequest) -> Result<BoxOptions, boxlite::Boxl
                         .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", s.name)),
                     headers: Some(s.headers.clone()),
                 })
-                .map(boxlite::CreateSecret::from)
                 .collect()
         })
         .unwrap_or_default();
@@ -2481,9 +2480,7 @@ mod tests {
 
         let opts = build_box_options(&req).expect("build with secrets");
         assert_eq!(opts.secrets.len(), 1, "one secret in, one secret out");
-        let [boxlite::CreateSecret::Inline(secret)] = opts.secrets.as_slice() else {
-            panic!("expected an inline secret");
-        };
+        let secret = &opts.secrets[0];
         assert_eq!(secret.name, "openai");
         assert_eq!(secret.value, "sk-test");
         assert_eq!(secret.hosts, vec!["api.openai.com"]);
@@ -2514,8 +2511,7 @@ mod tests {
 
         let opts = build_box_options(&req).expect("build");
         assert_eq!(
-            serde_json::to_value(&opts.secrets[0]).unwrap()["placeholder"],
-            "<MY_TOKEN>",
+            opts.secrets[0].placeholder, "<MY_TOKEN>",
             "caller placeholder wins"
         );
     }
@@ -2529,8 +2525,7 @@ mod tests {
 
         let opts = build_box_options(&req).expect("build");
         assert_eq!(
-            serde_json::to_value(&opts.secrets[0]).unwrap()["placeholder"],
-            "<BOXLITE_SECRET:openai>",
+            opts.secrets[0].placeholder, "<BOXLITE_SECRET:openai>",
             "an empty placeholder is as absent as an omitted one"
         );
     }

@@ -550,8 +550,8 @@ fn null_capability_element_cannot_weaken_policy() {
             BoxliteErrorCode::InvalidArgument
         );
         boxlite_options_set_advanced(opts, advanced);
-        (*opts)
-            .options
+        boxlite::BoxOptions::try_from((*opts).options.clone())
+            .expect("inline options must convert for local execution")
             .sanitize()
             .expect_err("a null cap_drop element must fail closed");
         boxlite_advanced_options_free(advanced);
@@ -572,8 +572,8 @@ fn invalid_utf8_capability_cannot_weaken_policy() {
             BoxliteErrorCode::InvalidArgument
         );
         boxlite_options_set_advanced(opts, advanced);
-        (*opts)
-            .options
+        boxlite::BoxOptions::try_from((*opts).options.clone())
+            .expect("inline options must convert for local execution")
             .sanitize()
             .expect_err("invalid UTF-8 in cap_add must fail closed");
         boxlite_advanced_options_free(advanced);

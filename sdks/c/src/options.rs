@@ -9,7 +9,7 @@ use crate::util::c_str_to_string;
 use crate::{CBoxliteError, CBoxliteOptions};
 
 pub struct OptionsHandle {
-    pub options: BoxOptions,
+    pub options: boxlite::CreateBoxOptions,
     pub name: Option<String>,
     pub(crate) checkpoint_override: bool,
     pub(crate) checkpoint_selected: bool,
@@ -74,7 +74,8 @@ mod required_headers_tests {
             options: BoxOptions {
                 rootfs: boxlite::RootfsSpec::RootfsPath(rootfs.to_string_lossy().into_owned()),
                 ..Default::default()
-            },
+            }
+            .with_secret_entries(Vec::new()),
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
@@ -533,7 +534,8 @@ pub unsafe fn options_new(
             options: BoxOptions {
                 rootfs: RootfsSpec::Image(image_str),
                 ..Default::default()
-            },
+            }
+            .with_secret_entries(Vec::new()),
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
@@ -917,7 +919,7 @@ mod headers_map_tests {
         let empty = CString::new("").unwrap();
         for (template_ptr, expected) in [(template.as_ptr(), "Bot {value}"), (empty.as_ptr(), "")] {
             let mut handle = OptionsHandle {
-                options: BoxOptions::default(),
+                options: BoxOptions::default().with_secret_entries(Vec::new()),
                 name: None,
                 checkpoint_override: false,
                 checkpoint_selected: false,

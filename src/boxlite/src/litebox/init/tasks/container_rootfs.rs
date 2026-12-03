@@ -46,7 +46,7 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
             let mut env = ctx.config.options.env.clone();
             // Inject secret placeholder env vars (e.g., BOXLITE_SECRET_OPENAI=<BOXLITE_SECRET:openai>).
             // The MITM proxy injects real values into request headers on the host.
-            env.extend(ctx.config.options.inline_secrets().map(|s| s.env_pair()));
+            env.extend(ctx.config.options.secrets.iter().map(|s| s.env_pair()));
 
             (
                 ctx.config.options.rootfs.clone(),

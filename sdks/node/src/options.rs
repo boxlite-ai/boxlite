@@ -6,9 +6,9 @@ use boxlite::runtime::advanced_options::{
 };
 use boxlite::runtime::constants::images;
 use boxlite::runtime::options::{
-    BoxOptions, BoxliteOptions, ImageRegistry, ImageRegistryAuth, InboundNetworkConfig,
-    NetworkMode, NetworkSpec, OutboundNetworkConfig, PortProtocol, PortSpec, RegistryTransport,
-    RootfsSpec, Secret, VolumeSpec,
+    BoxOptions, BoxliteOptions, CreateBoxOptions, ImageRegistry, ImageRegistryAuth,
+    InboundNetworkConfig, NetworkMode, NetworkSpec, OutboundNetworkConfig, PortProtocol, PortSpec,
+    RegistryTransport, RootfsSpec, Secret, VolumeSpec,
 };
 use napi::bindgen_prelude::Error;
 use napi_derive::napi;
@@ -494,7 +494,7 @@ impl TryFrom<JsNetworkSpec> for (NetworkSpec, NetworkSpec) {
     }
 }
 
-impl TryFrom<JsBoxOptions> for BoxOptions {
+impl TryFrom<JsBoxOptions> for CreateBoxOptions {
     type Error = boxlite_shared::errors::BoxliteError;
 
     /// Reject supplied checkpoint settings before conversion erases defaults.
@@ -644,7 +644,7 @@ impl TryFrom<JsBoxOptions> for BoxOptions {
         advanced.security = security;
         advanced.health_check = health_check;
 
-        Ok(BoxOptions {
+        Ok(CreateBoxOptions {
             cpus: js_opts.cpus,
             memory_mib: js_opts.memory_mib,
             disk_size_gb: js_opts.disk_size_gb.map(|v| v as u64),
@@ -1022,18 +1022,21 @@ mod tests {
         for cores in [0.125, 0.126, 1.5, 2.0] {
             let mut options = js.clone();
             options.cpus = Some(cores);
-            assert_eq!(BoxOptions::try_from(options).unwrap().cpus, Some(cores));
+            assert_eq!(
+                CreateBoxOptions::try_from(options).unwrap().cpus,
+                Some(cores)
+            );
         }
         for cores in [0.0, -0.5, 0.124, 0.1255, f64::NAN, f64::INFINITY] {
             let mut options = js.clone();
             options.cpus = Some(cores);
-            assert!(BoxOptions::try_from(options).is_err(), "{cores}");
+            assert!(CreateBoxOptions::try_from(options).is_err(), "{cores}");
         }
 
         let mut both = js.clone();
         both.auto_remove = Some(false);
         both.auto_delete = Some(60);
-        let both = BoxOptions::try_from(both).unwrap();
+        let both = CreateBoxOptions::try_from(both).unwrap();
         assert!(!both.auto_remove);
         assert_eq!(both.auto_delete, Some(60));
 
@@ -1045,7 +1048,7 @@ mod tests {
                 drop: Some(vec!["MKNOD".into(), "NET_RAW".into()]),
             }),
         });
-        let with_capabilities = BoxOptions::try_from(with_capabilities).unwrap();
+        let with_capabilities = CreateBoxOptions::try_from(with_capabilities).unwrap();
         let capabilities = with_capabilities
             .advanced
             .capabilities()
@@ -1058,12 +1061,12 @@ mod tests {
             privileged: Some(true),
             capabilities: None,
         });
-        let privileged = BoxOptions::try_from(privileged).unwrap();
+        let privileged = CreateBoxOptions::try_from(privileged).unwrap();
         assert!(privileged.advanced.privileged);
         assert_eq!(privileged.advanced.security, SecurityOptions::default());
         assert!(privileged.advanced.capabilities().is_none());
 
-        let opts = BoxOptions::try_from(js).unwrap();
+        let opts = CreateBoxOptions::try_from(js).unwrap();
         assert!(!opts.auto_remove);
         assert_eq!(opts.auto_delete, None);
         assert!(opts.advanced.capabilities().is_none());
@@ -1113,7 +1116,7 @@ mod tests {
             "name": "openai", "value":"sk-test","hosts":["api.openai.com"],
             "headers":{"Authorization":"Bot {value}","X-Key":"{value}"}
         })]);
-        let entries = BoxOptions::try_from(js).unwrap().secrets;
+        let entries = CreateBoxOptions::try_from(js).unwrap().secrets;
         let [boxlite::CreateSecret::Inline(secret)] = entries.as_slice() else {
             panic!("expected one inline secret")
         };
@@ -1128,7 +1131,7 @@ mod tests {
     #[test]
     fn secret_binding_accepts_a_name_without_inline_fields() {
         let js = js_options_with_secrets(vec![serde_json::json!({"secret": "shared"})]);
-        let entries = BoxOptions::try_from(js).unwrap().secrets;
+        let entries = CreateBoxOptions::try_from(js).unwrap().secrets;
         assert!(
             matches!(entries.as_slice(), [boxlite::CreateSecret::Named(name)] if name == "shared")
         );
@@ -1150,7 +1153,7 @@ mod tests {
                 "invalid inline secret",
             ),
         ] {
-            let result = BoxOptions::try_from(js_options_with_secrets(vec![entry]));
+            let result = CreateBoxOptions::try_from(js_options_with_secrets(vec![entry]));
             assert!(
                 matches!(result, Err(boxlite::BoxliteError::InvalidArgument(message)) if message == expected)
             );

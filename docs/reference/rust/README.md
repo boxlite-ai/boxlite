@@ -99,7 +99,7 @@ let runtime = BoxliteRuntime::default_runtime();
 | `default_runtime` | `fn default_runtime() -> &'static Self` | Get/create global singleton |
 | `try_default_runtime` | `fn try_default_runtime() -> Option<&'static Self>` | Get global if initialized |
 | `init_default_runtime` | `fn init_default_runtime(options: BoxliteOptions) -> BoxliteResult<()>` | Initialize global with options |
-| `create` | `async fn create(&self, options: BoxOptions, name: Option<String>) -> BoxliteResult<LiteBox>` | Create a new box |
+| `create` | `async fn create(&self, options: CreateBoxOptions<impl Into<CreateSecret>>, name: Option<String>) -> BoxliteResult<LiteBox>` | Create a new box |
 | `get` | `async fn get(&self, id_or_name: &str) -> BoxliteResult<Option<LiteBox>>` | Get box by ID or name |
 | `get_info` | `async fn get_info(&self, id_or_name: &str) -> BoxliteResult<Option<BoxInfo>>` | Get box info without handle |
 | `list_info` | `async fn list_info(&self) -> BoxliteResult<Vec<BoxInfo>>` | List all boxes |
@@ -1067,8 +1067,8 @@ pub struct BoxOptions {
     /// Inbound reachability of exposed services
     pub inbound_network: NetworkSpec,
 
-    /// Inline secrets or hosted organization secrets, in request order
-    pub secrets: Vec<CreateSecret>,
+    /// Inline secret values
+    pub secrets: Vec<Secret>,
 
     /// Port mappings
     pub ports: Vec<PortSpec>,
@@ -1089,15 +1089,17 @@ pub struct BoxOptions {
 }
 ```
 
-`create` and `get_or_create` both read `BoxOptions.secrets`. Convert each
-inline `Secret` with `.into()`. On a hosted runtime, the same list can include
-an organization secret by name:
+`BoxOptions.secrets` accepts inline `Secret` values directly. On a hosted
+runtime, call `with_secret_entries` to append named organization references
+or additional inline values. Both `create` and `get_or_create` accept the
+result. Entries reach the server in the order supplied.
 
 ```rust
 let options = boxlite::BoxOptions {
-    secrets: vec![inline_secret.into(), boxlite::CreateSecret::Named("openai".into())],
+    secrets: vec![inline_secret],
     ..Default::default()
 };
+let options = options.with_secret_entries(vec![boxlite::CreateSecret::Named("openai".into())]);
 let worker = runtime.create(options, Some("worker".into())).await?;
 ```
 

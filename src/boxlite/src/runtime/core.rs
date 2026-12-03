@@ -3,13 +3,15 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+#[cfg(test)]
+use crate::BoxOptions;
 use crate::experimental::ExperimentalFeatures;
 use crate::litebox::LiteBox;
 use crate::metrics::RuntimeMetrics;
 use crate::runtime::backend::RuntimeBackend;
 use crate::runtime::checkpoints::{CheckpointBackend, CheckpointHandle};
 use crate::runtime::images::ImageBackend;
-use crate::runtime::options::{BoxArchive, BoxOptions, BoxliteOptions};
+use crate::runtime::options::{BoxArchive, BoxliteOptions, CreateBoxOptions, CreateSecret};
 use crate::runtime::registries::RegistryBackend;
 use crate::runtime::rt_impl::{LocalRuntime, RuntimeImpl};
 use crate::runtime::signal_handler::install_signal_handler;
@@ -330,13 +332,13 @@ impl BoxliteRuntime {
     /// The box is immediately visible in `list_info()` after creation.
     pub async fn create(
         &self,
-        options: BoxOptions,
+        options: CreateBoxOptions<impl Into<CreateSecret>>,
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
         // Reject incompatible option combinations at the create boundary (fail
         // here, not at start), uniformly for the local and REST backends.
         options.sanitize_create()?;
-        self.backend.create(options, name).await
+        self.backend.create(options.into_entries(), name).await
     }
 
     /// Get an existing box by name, or create a new one if it doesn't exist.
@@ -347,11 +349,13 @@ impl BoxliteRuntime {
     /// compatible with the existing box.
     pub async fn get_or_create(
         &self,
-        options: BoxOptions,
+        options: CreateBoxOptions<impl Into<CreateSecret>>,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
         options.sanitize_create()?;
-        self.backend.get_or_create(options, name).await
+        self.backend
+            .get_or_create(options.into_entries(), name)
+            .await
     }
 
     /// Get a handle to an existing box by ID or name.
