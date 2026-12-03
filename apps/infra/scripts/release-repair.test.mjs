@@ -25,7 +25,7 @@ function fixture(t) {
   cpSync(new URL('.github/ci-config.json', root), join(dir, 'release-source/.github/ci-config.json'))
   const releaseFile = name => join(dir, 'release', name)
   writeFileSync(releaseFile(primary), 'updated release wheel')
-  writeFileSync(join(dir, 'ids'), 'cp314-manylinux_x86_64\ncp314t-manylinux_x86_64\n')
+  writeFileSync(join(dir, 'ids'), group + '\tcp314-manylinux_x86_64\n' + group + '\tcp314t-manylinux_x86_64\n')
   writeFileSync(join(dir, 'source', missing), 'original producer wheel')
   execFileSync('zip', ['-q', join(dir, 'artifact.zip'), missing], { cwd: join(dir, 'source') })
   writeFileSync(join(dir, 'gh'), `#!/bin/sh
@@ -64,6 +64,8 @@ test('repair publishes the live wheel and restores a missing free-threaded wheel
   assert.equal(readFileSync(releaseFile(primary), 'utf8'), 'updated release wheel')
   assert.equal(readFileSync(releaseFile(missing), 'utf8'), 'original producer wheel')
   const snapshot = JSON.parse(readFileSync(join(dir, 'snapshot/release-candidate.json')))
+  assert.equal(snapshot.assets[primary].group, group)
+  assert.equal(snapshot.assets[missing].group, group)
   assert.equal(snapshot.assets[primary].digest, hash('updated release wheel'))
   assert.equal(snapshot.assets[missing].digest, hash('original producer wheel'))
 })
@@ -71,9 +73,16 @@ test('repair publishes the live wheel and restores a missing free-threaded wheel
 test('a complete Release works without a manifest or Actions artifacts', t => {
   const { dir, run, releaseFile } = fixture(t)
   writeFileSync(releaseFile(missing), 'released wheel')
+  const mac = 'boxlite-1.2.3-cp314-cp314-macosx_14_0_arm64.whl'
+  writeFileSync(releaseFile(mac), 'released Mac wheel')
+  const ids = join(dir, 'ids')
+  writeFileSync(ids, readFileSync(ids, 'utf8') + 'wheels-macos-15\tcp314-macosx_arm64\n')
   rmSync(join(dir, 'artifact.zip'))
   const result = run()
   assert.equal(result.status, 0, result.stderr)
+  const snapshot = JSON.parse(readFileSync(join(dir, 'snapshot/release-candidate.json')))
+  assert.equal(snapshot.assets[mac].group, 'wheels-macos-15')
+  assert.equal(snapshot.assets[primary].group, group)
 })
 
 test('a partial release reports the missing wheel when no fallback exists', t => {

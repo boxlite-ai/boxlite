@@ -321,24 +321,29 @@ async function repairComponent(tag, sha, releaseId, scope) {
       for (const name of contract.required) expected.set(name, group)
     if (scope === 'wheels-') {
       const accepts = selected[0][1].accepts
-      for (const [name, asset] of inventory) {
-        if (assetName.test(name) && accepts(name) && asset.state === 'uploaded' && asset.size > 0) expected.set(name, scope)
-      }
-      const identifiers = (await readFile(process.env.WHEEL_IDENTIFIERS, 'utf8')).trim().split(/\s+/)
-      for (const id of identifiers) {
+      const liveWheels = [...inventory.values()].filter(asset =>
+        assetName.test(asset.name) && accepts(asset.name) && asset.state === 'uploaded' && asset.size > 0)
+      const rows = (await readFile(process.env.WHEEL_IDENTIFIERS, 'utf8')).trim().split(/\r?\n/)
+      for (const row of rows) {
+        const [group, id] = row.split('\t')
+        assert.ok(group.startsWith(scope) && groups.has(group), 'Unknown wheel producer: ' + group)
         const match = /^(cp\d+)(t?)-(manylinux|macosx)_(x86_64|aarch64|arm64)$/.exec(id)
         assert.ok(match, 'Unsupported wheel identifier: ' + id)
         const [, python, threading, platform, arch] = match
         const prefix = 'boxlite-' + tag.slice(1) + '-' + python + '-' + python + threading + '-'
-        const matches = name => name.startsWith(prefix) && name.slice(prefix.length, -4).split('.').some(part =>
+        const onPlatform = name => name.slice(0, -4).split('-').at(-1).split('.').some(part =>
           part.startsWith(platform + '_') && part.endsWith('_' + arch))
+        for (const { name } of liveWheels)
+          if (onPlatform(name)) expected.set(name, group)
+        const matches = name => name.startsWith(prefix) && onPlatform(name)
         if ([...expected.keys()].some(matches)) continue
         const fallback = await sourceManifest(id)
-        const found = Object.entries(fallback.assets).filter(([name, entry]) =>
-          selected.some(([group]) => group === entry.group) && assetName.test(name) && accepts(name) && matches(name))
+        const found = Object.entries(fallback.assets ?? {}).filter(([name, entry]) =>
+          entry.group === group && assetName.test(name) && accepts(name) && matches(name))
         assert.ok(found.length, 'Missing Release wheel for ' + id)
-        for (const [name, entry] of found) expected.set(name, entry.group)
+        for (const [name] of found) expected.set(name, group)
       }
+      for (const { name } of liveWheels) assert.ok(expected.has(name), 'Unknown wheel platform: ' + name)
     }
     await mkdir(bundle)
     const restored = []
@@ -352,7 +357,7 @@ async function repairComponent(tag, sha, releaseId, scope) {
         download(name, bundle)
       } else {
         const fallback = await sourceManifest(name)
-        const entry = fallback.assets[name]
+        const entry = fallback.assets?.[name]
         const source = fallback.producers?.[entry?.group]
         assert.ok(source && digestPattern.test(entry.digest),
           'Missing Release attachment and matching fallback: ' + name)
@@ -400,6 +405,8 @@ async function updatePublishedSources(candidate, files, releaseId) {
     const path = join(directory, metadata)
     const published = await readJson(path)
     assert.ok(published.tag === candidate.tag && published.sha === candidate.sha, 'Unexpected release manifest identity')
+    published.assets ??= {}
+    published.producers ??= {}
     for (const [name, entry] of Object.entries(files)) {
       published.assets[name] = entry
       published.producers[entry.group] = { ...candidate.producers[entry.group], run: candidate.run }

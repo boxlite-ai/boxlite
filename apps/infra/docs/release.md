@@ -75,7 +75,9 @@ A version-only installation requires a published `release-candidate.json`. For a
 3. Record the original `tag`, resolved commit in `sha`, OCI digest in `runner.manifest` and archive digest in `runner.archive`. For an `mdeploy-all` rollout, also populate `images` with the original verified manifest digest of each application image. Abort if a digest cannot be tied to the historical release.
 4. Attach the verified metadata as `release-candidate.json` to that version and check its downloaded SHA-256. Preserve any existing manifest and investigate conflicting bytes. A rollback can then select the version and use the usual downgrade approval.
 
-The host fetches its Runner bytes from GHCR by digest. Backfilling metadata does not confer a dev E2E acceptance receipt or make the historical build eligible for component repairs.
+The host fetches its Runner bytes from GHCR by digest. This backfill records installation pins only.
+
+Component repair can use files already on the Release. Restoring a missing file requires its digest and producer Artifact ID. A later component publication records these for the files it replaces.
 
 ### Build and publish one component
 

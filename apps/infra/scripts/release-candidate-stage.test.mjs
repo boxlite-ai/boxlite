@@ -274,5 +274,15 @@ esac
     assert.equal(published.run, receipt.run)
     assert.deepEqual(published.images, receipt.images)
     assert.deepEqual(published.assets['install.sh'], receipt.assets['install.sh'])
+
+    const minimal = { tag, sha, runner: receipt.runner, images: receipt.images }
+    writeFileSync(join(dir, 'published-manifest.json'), JSON.stringify(minimal))
+    const backfilled = stage('replacement', 'attach', { REPAIR_GROUP: runnerGroup, RELEASE_ID: '7', CANDIDATE_DIGEST: built.stdout.trim() })
+    assert.equal(backfilled.status, 0, backfilled.stderr)
+    const updated = JSON.parse(readFileSync(join(dir, 'published-manifest.json')))
+    assert.deepEqual(updated.images, minimal.images)
+    assert.deepEqual(updated.runner, runnerPins)
+    assert.equal(updated.assets[archive].digest, runnerPins.archive)
+    assert.deepEqual(updated.producers[runnerGroup], published.producers[runnerGroup])
   })
 })
