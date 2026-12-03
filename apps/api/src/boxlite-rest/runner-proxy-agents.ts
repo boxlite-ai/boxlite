@@ -41,7 +41,9 @@ export class RunnerProxyAgents implements OnModuleDestroy {
       const timer = setTimeout(() => {
         if (this.idleSockets.get(socket) !== timer) return
         this.idleSockets.delete(socket)
-        socket.destroy()
+        // Node hands a free socket to the next request or an upgrade without
+        // emitting any event, so only a socket still parked in the pool is idle.
+        if (this.isPooled(agent, socket)) socket.destroy()
       }, RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS)
       timer.unref()
       this.idleSockets.set(socket, timer)
@@ -50,8 +52,11 @@ export class RunnerProxyAgents implements OnModuleDestroy {
         socket.once('close', () => this.clearIdleTimer(socket))
       }
     })
-    agent.on('reuse', (socket: Socket) => this.clearIdleTimer(socket))
     return agent
+  }
+
+  private isPooled(agent: http.Agent, socket: Socket): boolean {
+    return Object.values(agent.freeSockets).some((sockets) => sockets.includes(socket))
   }
 
   private clearIdleTimer(socket: Socket): void {
