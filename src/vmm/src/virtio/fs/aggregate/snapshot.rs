@@ -27,7 +27,8 @@ struct Listed {
     /// The registered exports, each with the nodes the guest still holds below its root.
     groups: BTreeMap<u64, Group>,
     handles: Vec<HandleState>,
-    /// Every inode number the guest has seen, including those of forgotten nodes.
+    /// Every inode number the guest has seen below a registered export,
+    /// including those of forgotten nodes.
     identities: Vec<IdentityState>,
     next_node: u64,
     next_identity: u64,
@@ -180,6 +181,8 @@ impl AggregateFs {
                 identities: state
                     .identities
                     .iter()
+                    // The reader refuses an identity that belongs to no export.
+                    .filter(|((root, _), _)| registry.exports.contains_key(root))
                     .map(|((root, key), identity)| {
                         let (dev, ino, mount_id) = key.parts();
                         IdentityState {
@@ -358,8 +361,10 @@ impl AggregateFs {
             registry.exports.insert(entry.root, export);
         }
         // A visible inode number outlives its node, so the identities travel on their own.
+        let mut saved_keys = BTreeMap::new();
         for identity in &saved.identities {
             let key = InodeAltKey::from_parts((identity.dev, identity.ino, identity.mount_id));
+            saved_keys.insert(identity.identity, key.clone());
             state
                 .identities
                 .insert((identity.export_root, key), identity.identity);
@@ -373,6 +378,13 @@ impl AggregateFs {
             let stale = match reopen_node(node, &export.backend) {
                 Ok(key) => {
                     state.local_ids.insert((export.root, node.local), node.node);
+                    let saved_key = saved_keys.remove(&node.identity);
+                    // The reader refuses two host inodes with one visible inode number.
+                    if let Some(saved_key) = saved_key
+                        && saved_key != key
+                    {
+                        state.identities.remove(&(export.root, saved_key));
+                    }
                     // Record the reopened object's actual `(dev, ino, mnt_id)` so
                     // aggregate and backend identity lookups always agree.
                     state.identities.insert((export.root, key), node.identity);
