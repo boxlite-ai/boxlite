@@ -89,15 +89,23 @@ export class OrganizationBoxLimitsService {
   private async getCachedLimits(cacheKey: string): Promise<PerBoxLimits | undefined> {
     try {
       const cached = await this.withCacheTimeout(this.redis.get(cacheKey))
-      recordApiModuleCacheAccess('commerce_box_resource_limits', cached === null ? 'miss' : 'hit')
-      if (cached === null) return undefined
+      if (cached === null) {
+        recordApiModuleCacheAccess('commerce_box_resource_limits', 'miss')
+        return undefined
+      }
       const record: unknown = JSON.parse(cached)
       if (!isRecord(record) || typeof record.expiresAt !== 'number' || !Number.isSafeInteger(record.expiresAt)) {
         throw new Error('Invalid cached Box limits')
       }
-      if (record.expiresAt <= Date.now()) return undefined
-      return this.parseLimitValues(record.limits)
+      const limits = this.parseLimitValues(record.limits)
+      if (record.expiresAt <= Date.now() || !limits) {
+        recordApiModuleCacheAccess('commerce_box_resource_limits', 'miss')
+        return undefined
+      }
+      recordApiModuleCacheAccess('commerce_box_resource_limits', 'hit')
+      return limits
     } catch {
+      recordApiModuleCacheAccess('commerce_box_resource_limits', 'miss')
       this.logger.warn(`Unable to read Box resource limit cache for ${cacheKey}; checking Commerce`)
       return undefined
     }
