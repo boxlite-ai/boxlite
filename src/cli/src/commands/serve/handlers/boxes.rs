@@ -117,34 +117,34 @@ pub(in crate::commands::serve) async fn head_box(
     }
 }
 
+async fn canonical_box_id(state: &AppState, box_id: &str) -> Result<String, boxlite::BoxliteError> {
+    state
+        .runtime
+        .get_info(box_id)
+        .await?
+        .map(|info| info.id.to_string())
+        .ok_or_else(|| boxlite::BoxliteError::NotFound(format!("box {box_id} not found")))
+}
+
 pub(in crate::commands::serve) async fn start_box(
     State(state): State<Arc<AppState>>,
     Path(box_id): Path<String>,
 ) -> Response {
-    // A box now stops *itself* when its main command exits, leaving a spent
-    // handle — it holds the dead VM's LiveState and `BoxImpl::start` refuses it.
-    // Drop a spent handle so a fresh one reboots from persisted state. A handle
-    // that is still Running is kept, though: `run --url` attaches (which boots
-    // the box) and only then calls `/start` to run its init, and dropping the
-    // live VM between the two would strand the client's attach on a dead guest.
-    let cached = state.boxes.read().await.get(&box_id).cloned();
-    if let Some(cached) = cached {
-        let info = match cached.info().await {
-            Ok(info) => info,
-            Err(e) => return error_from_boxlite(&e),
-        };
-        if !info.status.is_active() {
-            let mut boxes = state.boxes.write().await;
-            if boxes
-                .get(&box_id)
-                .is_some_and(|current| Arc::ptr_eq(current, &cached))
-            {
-                boxes.remove(&box_id);
-            }
-        }
-    }
-
-    let litebox = match get_or_fetch_box(&state, &box_id).await {
+    let canonical = match canonical_box_id(&state, &box_id).await {
+        Ok(id) => id,
+        Err(error) => return error_from_boxlite(&error),
+    };
+    let start_autostop = {
+        let mut lifecycle = state.lifecycle.write().await;
+        Arc::clone(
+            &lifecycle
+                .entry(canonical.clone())
+                .or_default()
+                .start_autostop,
+        )
+    };
+    let _transition = start_autostop.lock().await;
+    let litebox = match get_or_fetch_box(&state, &canonical).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
@@ -160,6 +160,8 @@ pub(in crate::commands::serve) async fn start_box(
         return error_from_boxlite(&e);
     }
 
+    state.record_box_activity(&canonical).await;
+
     let info = match litebox.info().await {
         Ok(info) => info,
         Err(e) => return error_from_boxlite(&e),
@@ -171,7 +173,13 @@ pub(in crate::commands::serve) async fn stop_box(
     State(state): State<Arc<AppState>>,
     Path(box_id): Path<String>,
 ) -> Response {
-    let litebox = match get_or_fetch_box(&state, &box_id).await {
+    let canonical = match canonical_box_id(&state, &box_id).await {
+        Ok(id) => id,
+        Err(error) => return error_from_boxlite(&error),
+    };
+    let admission_lock = state.admission_locks.for_box(&canonical);
+    let _stop = admission_lock.write().await;
+    let litebox = match get_or_fetch_box(&state, &canonical).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
@@ -183,7 +191,23 @@ pub(in crate::commands::serve) async fn stop_box(
     // stop() cancels the box's token, which invalidates this handle for good.
     // Keeping it cached would hand the next request a handle that answers every
     // call with "invalidated after stop()".
-    state.boxes.write().await.remove(&box_id);
+    {
+        let mut boxes = state.boxes.write().await;
+        if boxes
+            .get(&canonical)
+            .is_some_and(|current| Arc::ptr_eq(current, &litebox))
+        {
+            boxes.remove(&canonical);
+        }
+    }
+    // Only the sweep can release its marker: it may still be fetching the
+    // handle it will stop, even after this explicit stop has completed.
+    if let std::collections::hash_map::Entry::Occupied(entry) =
+        state.agent_turns.lock().await.entry(canonical)
+        && entry.get().count != super::super::AGENT_STOPPING
+    {
+        entry.remove();
+    }
 
     let info = match litebox.info().await {
         Ok(info) => info,
