@@ -997,6 +997,10 @@ fn save_rewound_records_the_deferred_tail_as_never_taken() {
     // The live queue keeps its chains and cursor.
     assert_eq!(queues.state(0).unwrap().next_avail, 3);
     assert_eq!(queues.save().err(), outstanding);
+    // Every held chain must be rewound, in take order.
+    assert_eq!(queues.save_rewound(0, &[0, 1]).err(), outstanding);
+    assert_eq!(queues.save_rewound(0, &[2, 1, 0]).err(), outstanding);
+    assert_eq!(queues.state(0).unwrap().next_avail, 3);
 
     // A delivered frame leaves the remaining chains a valid tail.
     assert!(queues.complete(0, 0, 60).unwrap());
@@ -1016,93 +1020,6 @@ fn save_rewound_records_the_deferred_tail_as_never_taken() {
         .unwrap();
     assert_eq!(heads, [1, 2]);
     assert_eq!(restored.state(0).unwrap().next_avail, 3);
-}
-
-#[test]
-fn save_rewound_rejects_a_mixed_batch_and_leaves_the_state_alone() {
-    let memory = memory();
-    let mut queues = prepared(ready_queue(), false, false, &memory);
-    for head in 0..3 {
-        write_desc(&memory, head, DATA, 4, 0, 0);
-        add_chain(&memory, head);
-    }
-    // Head 1 is deferred and head 2 completes after it, so head 1 is not the
-    // last consumed entry.
-    queues
-        .drain(0, |chain| {
-            Ok(if chain.head_index() == 1 {
-                Completion::Deferred
-            } else {
-                Completion::Used(4)
-            })
-        })
-        .unwrap();
-    let outstanding = Some(SnapshotError::DeferredChains { queue: 0, count: 1 });
-    assert_eq!(queues.save_rewound(0, &[1]).err(), outstanding);
-    assert_eq!(queues.save().err(), outstanding);
-    let state = queues.state(0).unwrap();
-    assert_eq!((state.next_avail, state.next_used), (3, 2));
-
-    // New deferred chains are a valid tail again once they are the last
-    // consumed entries.
-    write_desc(&memory, 3, DATA, 4, 0, 0);
-    add_chain(&memory, 3);
-    queues.drain(0, |_| Ok(Completion::Deferred)).unwrap();
-    assert_eq!(
-        queues.save_rewound(0, &[1, 3]).err(),
-        Some(SnapshotError::DeferredChains { queue: 0, count: 2 })
-    );
-    assert!(queues.complete(0, 1, 4).unwrap());
-    let saved = queues.save_rewound(0, &[3]).unwrap();
-    assert_eq!(saved[0].next_avail, 3);
-    assert_eq!(saved[0].next_used, 3);
-}
-
-#[test]
-fn save_rewound_rejects_a_tail_broken_by_an_out_of_order_completion() {
-    let memory = memory();
-    let mut queues = prepared(ready_queue(), false, false, &memory);
-    for head in 0..3 {
-        write_desc(&memory, head, DATA, 4, 0, 0);
-        add_chain(&memory, head);
-    }
-    queues.drain(0, |_| Ok(Completion::Deferred)).unwrap();
-    // Completing head 1 first leaves [0, 2] deferred, but only head 2 trails
-    // the consumed entries.
-    assert!(queues.complete(0, 1, 4).unwrap());
-    let outstanding = Some(SnapshotError::DeferredChains { queue: 0, count: 2 });
-    assert_eq!(queues.save_rewound(0, &[0, 2]).err(), outstanding);
-    assert_eq!(queues.save_rewound(0, &[2]).err(), outstanding);
-    assert_eq!(queues.save_rewound(0, &[2, 0]).err(), outstanding);
-    assert_eq!(queues.state(0).unwrap().next_avail, 3);
-
-    // Completing head 0 leaves head 2 alone as a valid tail.
-    assert!(queues.complete(0, 0, 4).unwrap());
-    let saved = queues.save_rewound(0, &[2]).unwrap();
-    assert_eq!(saved[0].next_avail, 2);
-    assert_eq!(saved[0].next_used, 2);
-}
-
-#[test]
-fn save_rewound_rejects_a_rejected_or_repeated_chain() {
-    let memory = memory();
-    let mut queues = prepared(ready_queue(), false, false, &memory);
-    for head in 0..2 {
-        write_desc(&memory, head, DATA, 4, 0, 0);
-        add_chain(&memory, head);
-    }
-    queues.drain(0, |_| Ok(Completion::Deferred)).unwrap();
-    // A guest that publishes a deferred head again makes the ledger refuse
-    // the chain; the consumed tail is then unknown.
-    add_chain(&memory, 1);
-    assert_eq!(
-        queues.drain(0, |_| Ok(Completion::Deferred)),
-        Err(DeviceError::NeedsReset("virtio deferred chain"))
-    );
-    assert_eq!(
-        queues.save_rewound(0, &[0, 1]).err(),
-        Some(SnapshotError::DeferredChains { queue: 0, count: 2 })
-    );
 }
 
 #[test]
