@@ -119,10 +119,12 @@ Organization access caches organization records as JSON for 10 seconds. On cache
 `suspendedUntil` is restored to a `Date` so temporary suspensions are enforced until their
 deadline on both cached and database reads. A null deadline keeps a suspension indefinite.
 
-`OrganizationAccessCache` backs the WebSocket attach path and shares the
-`organization:<id>` and `organization-user:<id>:<userId>` keys, JSON shapes and TTLs that
-OrganizationAccessGuard reads, so whichever writer landed last sets the expiry and the
-guards observe the freshness they did before. Backfills run through `SET ... IF`
+`OrganizationAccessCache` backs the HTTP guards and the WebSocket attach path with the
+same `organization:<id>` and `organization-user:<id>:<userId>` keys, JSON shapes and TTLs,
+so whichever writer landed last sets the expiry and every reader observes the same
+freshness. Identifiers are keyed in canonical lowercase, so a mixed-case UUID from a URL
+shares the entry its canonical form fills and invalidates. A Redis read, parse or write
+failure falls back to the database value instead of denying the request. Backfills run through `SET ... IF`
 against a per-key Redis generation counter, so a load that began before an invalidation
 cannot write its stale result back afterwards; concurrent misses for one key share a
 single in-flight load within the process. Suspension, unsuspension, email-verification
@@ -146,11 +148,16 @@ instance holds its own copy. `ENABLE_RUNNER_AUTH_CACHE=false` bypasses that LRU
 without a redeploy.
 
 `isNestedVirtualizationEnabled` keeps the policy in a 1,000-entry in-process LRU for
-60 seconds and coalesces concurrent misses through the same singleflight.
-`ENABLE_API_MODULE_CACHE` defaults to true; set it to false to read the policy from
-PostgreSQL on every call. `setNestedVirtualizationEnabled` drops the local entry, so
-an administrator change reaches the instance that made it immediately and every other
-instance within the TTL.
+60 seconds and coalesces concurrent misses through the same singleflight. That cache
+serves create admission only. Create dispatch reads the current row through
+`readNestedVirtualizationPolicy`, never the cache, so an administrator's disable takes
+effect on the next dispatch on every instance; a nested Box is never downgraded after
+the fact, so this is the one read that must not be stale. `ENABLE_API_MODULE_CACHE`
+defaults to true; set it to false to read the policy from PostgreSQL on every call.
+`setNestedVirtualizationEnabled` drops the local entry, so an administrator change
+reaches the instance that made it immediately. Both `ENABLE_API_MODULE_CACHE` and
+`ENABLE_RUNNER_AUTH_CACHE` are read when configuration loads; changing either requires
+a restart.
 
 ## Registration configuration
 
@@ -1773,9 +1780,11 @@ isolation are unchanged.
 `BoxliteProxyController` and WebSocket attach share one `RunnerProxyAgents` provider per
 API process, holding one HTTP and one HTTPS agent for runner forwarding only. Each
 protocol is capped at 512 total sockets, with at most 64 sockets and 16 free sockets per
-runner origin; upgraded WebSocket sockets leave the free pool for their lifetime. Only
-free sockets are destroyed after 45 seconds idle, reassignment clears that socket's idle
-timer, and module shutdown clears every pending timer and destroys both pools.
+runner origin; upgraded WebSocket sockets leave the free pool for their lifetime. Only a
+socket still parked in the pool is destroyed after 45 seconds idle: Node hands a free
+socket to a new request or an upgrade without emitting any event, so the expiry check
+looks at the pool rather than relying on a reuse notification. Module shutdown clears
+every pending timer and destroys only the pooled sockets, so in-flight requests finish.
 
 A pooled agent can hand out a keep-alive socket whose peer already went away; that
 upgrade would otherwise hang until the client-facing deadline described under
@@ -1916,7 +1925,9 @@ transition are part of the WHERE clause, so a runner can only touch its own jobs
 invalid transition still answers 409 without the separate ownership read the guard used
 to make. Zero updated rows distinguish a foreign or missing job (404) from a refused
 transition. On completion the statement also strips `secretCredential` from a CREATE_BOX
-payload in SQL, then the normal completion handling runs.
+payload in SQL, then the normal completion handling runs. `completedAt` keeps the first
+terminal timestamp across idempotent retries, as `startedAt` does, so runner retries do
+not move the recorded completion time.
 
 ## Box creation and readiness
 

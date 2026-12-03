@@ -357,8 +357,8 @@ describe('RunnerProxyAgents idle socket lifecycle', () => {
     expect(agents.https.maxTotalSockets).toBe(512)
 
     const socket = idleSocket()
-    emitFree(agents.http, socket)
     setFreeSockets(agents.http, [socket])
+    emitFree(agents.http, socket)
     jest.advanceTimersByTime(RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS - 1)
     expect(socket.destroy).not.toHaveBeenCalled()
     // Node reuses a free socket without emitting anything: it simply leaves the pool.
@@ -366,19 +366,31 @@ describe('RunnerProxyAgents idle socket lifecycle', () => {
     jest.advanceTimersByTime(RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS * 2)
     expect(socket.destroy).not.toHaveBeenCalled()
 
-    emitFree(agents.http, socket)
     setFreeSockets(agents.http, [socket])
+    emitFree(agents.http, socket)
     jest.advanceTimersByTime(RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS)
     expect(socket.destroy).toHaveBeenCalledTimes(1)
     setFreeSockets(agents.http, [])
     agents.onModuleDestroy()
   })
 
+  it('schedules no idle timer for a socket Node evicted at the free cap', () => {
+    const agents = new RunnerProxyAgents()
+    const socket = idleSocket()
+    // Over maxFreeSockets the agent destroys the socket instead of parking it.
+    Object.assign(socket, { destroyed: true })
+    emitFree(agents.http, socket)
+    setFreeSockets(agents.http, [])
+    jest.advanceTimersByTime(RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS * 2)
+    expect(socket.destroy).not.toHaveBeenCalled()
+    agents.onModuleDestroy()
+  })
+
   it('keeps a reused socket alive across the idle deadline and reaps it once freed again', () => {
     const agents = new RunnerProxyAgents()
     const socket = idleSocket()
-    emitFree(agents.http, socket)
     setFreeSockets(agents.http, [socket])
+    emitFree(agents.http, socket)
     jest.advanceTimersByTime(RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS - 1_000)
     // Handed to a long request: out of the pool, no event, timer still pending.
     setFreeSockets(agents.http, [])
@@ -386,8 +398,8 @@ describe('RunnerProxyAgents idle socket lifecycle', () => {
     expect(socket.destroy).not.toHaveBeenCalled()
 
     // The request ends and the socket is parked again: a fresh deadline starts.
-    emitFree(agents.http, socket)
     setFreeSockets(agents.http, [socket])
+    emitFree(agents.http, socket)
     jest.advanceTimersByTime(RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS - 1)
     expect(socket.destroy).not.toHaveBeenCalled()
     jest.advanceTimersByTime(1)
@@ -395,13 +407,21 @@ describe('RunnerProxyAgents idle socket lifecycle', () => {
     agents.onModuleDestroy()
   })
 
-  it('clears pending idle collection on module shutdown', () => {
+  it('tears down pooled sockets on module shutdown and leaves in-flight ones alone', () => {
     const agents = new RunnerProxyAgents()
-    const socket = idleSocket()
-    emitFree(agents.https, socket)
+    const pooled = idleSocket()
+    setFreeSockets(agents.https, [pooled])
+    emitFree(agents.https, pooled)
+    // A socket handed to a request is no longer in the pool and must finish its response.
+    const inFlight = idleSocket()
+    setFreeSockets(agents.https, [pooled, inFlight])
+    emitFree(agents.https, inFlight)
+    setFreeSockets(agents.https, [pooled])
     agents.onModuleDestroy()
-    expect(socket.destroy).toHaveBeenCalledTimes(1)
+    expect(pooled.destroy).toHaveBeenCalledTimes(1)
+    expect(inFlight.destroy).not.toHaveBeenCalled()
     jest.advanceTimersByTime(RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS * 2)
-    expect(socket.destroy).toHaveBeenCalledTimes(1)
+    expect(pooled.destroy).toHaveBeenCalledTimes(1)
+    expect(inFlight.destroy).not.toHaveBeenCalled()
   })
 })

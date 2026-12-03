@@ -140,6 +140,9 @@ export class AttachAuditSession {
     const disconnectedAt = new Date().toISOString()
     const durationMs = Math.max(0, Math.round(performance.now() - connected.started))
     this.enqueueWrite(reportDisconnectFailure, async () => {
+      // Evaluated when the write runs, behind the queued insert: a detach without
+      // its attach row is only noise.
+      if (!this.logId) return
       await this.audit.createLog(
         {
           ...this.identity,
