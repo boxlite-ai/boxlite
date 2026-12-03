@@ -427,6 +427,14 @@ describeIfDatabase('Registry credential mutations (integration, real Postgres)',
             if (target === Box) await gate.pause()
             return result
           }
+          // A callback-free insert writes the Box and its activity marker as one
+          // CTE through query(), so the barrier must sit on that statement too.
+          const query = manager.query.bind(manager)
+          manager.query = async (sql: unknown, ...parameters: unknown[]) => {
+            const result = await query(sql, ...parameters)
+            if (typeof sql === 'string' && sql.includes('INSERT INTO box_last_activity')) await gate.pause()
+            return result
+          }
           return persist(manager)
         }
         return typeof args[0] === 'string' ? transaction(args[0] as IsolationLevel, gated) : transaction(gated)

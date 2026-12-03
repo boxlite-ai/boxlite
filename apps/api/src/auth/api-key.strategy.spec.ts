@@ -147,6 +147,40 @@ describe('ApiKeyStrategy', () => {
     expect(mocks.runnerService.findByApiKey).toHaveBeenCalledTimes(2)
   })
 
+  it('falls through to the other strategies when the key user no longer exists', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      userId: 'ghost',
+      organizationId: 'org-1',
+      name: 'key',
+      permissions: [],
+    })
+    mocks.userService.findOne.mockResolvedValue(null)
+
+    await expect(strategy.validate('orphaned-key')).resolves.toBeNull()
+    expect(mocks.runnerService.findByApiKey).toHaveBeenCalledTimes(1)
+    expect(mocks.regionService.findOneByProxyApiKey).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects a cached key that expired since it was cached', async () => {
+    const { strategy, mocks } = createStrategy()
+    const key = `api-key:validation:${generateApiKeyHash('stale-key')}`
+    mocks.redis.get.mockImplementation(async (name: string) =>
+      name === key
+        ? JSON.stringify({
+            userId: 'owner',
+            organizationId: 'org-1',
+            name: 'key',
+            permissions: [],
+            expiresAt: new Date(Date.now() - 1_000).toISOString(),
+          })
+        : null,
+    )
+
+    await expect(strategy.findApiKey('stale-key')).rejects.toThrow('expired')
+    expect(mocks.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
+  })
+
   it('delegates JWT-shaped bearer tokens to the JWT strategy before reading API-key config', async () => {
     const { strategy, mocks } = createStrategy()
 

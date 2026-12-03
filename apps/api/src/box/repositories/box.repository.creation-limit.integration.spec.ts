@@ -600,7 +600,7 @@ describeIfDatabase('BoxRepository creation admission (integration, real Postgres
   })
 
   it('writes a simple Box and its initial activity in one statement without an explicit transaction', async () => {
-    const afterWrite = jest.spyOn(repository as any, 'afterBoxWrite').mockResolvedValue(undefined)
+    const afterWrite = jest.spyOn(repository as any, 'recordOrganizationActivity').mockResolvedValue(undefined)
     const transaction = jest.spyOn(dataSource, 'transaction')
     const query = jest.spyOn(dataSource.manager, 'query')
     const entity = newBox('combined-insert')
@@ -634,7 +634,7 @@ describeIfDatabase('BoxRepository creation admission (integration, real Postgres
   })
 
   it('keeps an additional persistence callback inside a transaction', async () => {
-    const afterWrite = jest.spyOn(repository as any, 'afterBoxWrite').mockResolvedValue(undefined)
+    const afterWrite = jest.spyOn(repository as any, 'recordOrganizationActivity').mockResolvedValue(undefined)
     const callback = jest.fn(async (manager: EntityManager) => {
       expect(manager.queryRunner?.isTransactionActive).toBe(true)
     })
@@ -647,7 +647,7 @@ describeIfDatabase('BoxRepository creation admission (integration, real Postgres
   })
 
   it('does not leave a Box when the combined activity write fails', async () => {
-    const afterWrite = jest.spyOn(repository as any, 'afterBoxWrite').mockResolvedValue(undefined)
+    const afterWrite = jest.spyOn(repository as any, 'recordOrganizationActivity').mockResolvedValue(undefined)
     await dataSource.query(`CREATE FUNCTION fail_box_activity() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN RAISE EXCEPTION 'activity write refused'; END
     $$`)
