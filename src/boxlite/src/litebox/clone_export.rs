@@ -383,7 +383,7 @@ fn do_export_finalize(
 
 #[cfg(all(test, feature = "native", target_os = "linux", target_arch = "x86_64"))]
 mod tests {
-    use crate::litebox::mounts::MountRequest;
+    use crate::litebox::mounts::MountOptions;
     use crate::litebox::mounts::tests::Fixture;
     use crate::litebox::state::BoxStatus;
     use crate::runtime::options::MountSpec;
@@ -407,7 +407,7 @@ mod tests {
             .store()
             .update_mounts(fx.id.as_str(), |mounts| {
                 mounts.forget("/orig");
-                mounts.declare(MountRequest {
+                mounts.declare(MountOptions {
                     source: added.path().into(),
                     target: "/added".into(),
                     read_only: true,

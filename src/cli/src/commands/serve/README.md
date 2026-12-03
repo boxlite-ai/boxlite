@@ -184,6 +184,33 @@ Without a key the console opens directly, like the API itself.
 | POST   | `/v1/boxes/{box_id}/start`    | `boxes::start_box`   | Start a stopped box           |
 | POST   | `/v1/boxes/{box_id}/stop`     | `boxes::stop_box`    | Stop a running box            |
 
+### Runtime directory mounts
+
+On Linux x86_64, enable `BOXLITE_EXPERIMENTAL=native-vmm`:
+
+```sh
+BOXLITE_EXPERIMENTAL=native-vmm boxlite serve
+```
+
+| Method | Path under `/v1/boxes/{box_id}` | Result |
+| --- | --- | --- |
+| POST | `/mounts` | `201` with mount details |
+| GET | `/mounts` | `200 {"mounts": [...]}` |
+| GET | `/mounts/by-target?target=...` | `200` with details or `null` |
+| DELETE | `/mounts/by-target?target=...` | `204`; an absent target is `404` |
+
+POST accepts `source`, `target`, and optional `read_only` (default `false`); for example,
+`{"source":"/srv/projects/demo","target":"/workspace","read_only":true}`.
+All routes use the server's authentication and browser guard, never start a box, and
+answer `unsupported` until the feature is enabled. `GET /v1/config` then advertises
+`runtime_mounts_enabled`. A missing box returns `404`; a malformed body or target
+returns `400`. Mount states and lazy removal follow the [CLI contract](../../../../../docs/reference/cli/README.md#boxlite-mount).
+
+The server passes the supplied host path to `MountHandle`, so callers must be trusted to
+choose host directories readable by the server process. Saved declarations reopen their
+source on each start; a missing source reports its container target. A cancelled wait does
+not undo an accepted change.
+
 ### Guest SSH
 
 | Method | Path                       | Handler              | Description                                  |
