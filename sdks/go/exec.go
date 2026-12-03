@@ -716,7 +716,8 @@ func (c *Cmd) Exec(ctx context.Context) (*ExecResult, error) {
 
 // Run executes the command. If Stdout/Stderr are set, output is written to them.
 // When Sync is true, Run returns an error wrapping ErrOutputTruncated if any
-// requested output stream (non-nil Stdout or Stderr) was truncated by MaxOutputBytes.
+// requested output stream (non-nil Stdout or Stderr) was truncated (exceeded
+// MaxOutputBytes or guest output buffering dropped data).
 func (c *Cmd) Run(ctx context.Context) error {
 	if c == nil || c.box == nil {
 		return errBoxClosed
@@ -761,7 +762,7 @@ func (c *Cmd) Run(ctx context.Context) error {
 // Output runs the command and returns its standard output.
 // When Sync is true, it returns the captured bytes along with an error
 // wrapping ErrOutputTruncated if stdout (or a pre-configured Stderr writer)
-// was truncated by MaxOutputBytes.
+// was truncated (exceeded MaxOutputBytes or guest output buffering dropped data).
 func (c *Cmd) Output(ctx context.Context) ([]byte, error) {
 	var buf bytes.Buffer
 	c.Stdout = &buf
@@ -771,7 +772,8 @@ func (c *Cmd) Output(ctx context.Context) ([]byte, error) {
 
 // CombinedOutput runs the command and returns combined stdout and stderr.
 // When Sync is true, it returns the captured bytes along with an error
-// wrapping ErrOutputTruncated if either stdout or stderr was truncated by MaxOutputBytes.
+// wrapping ErrOutputTruncated if either stdout or stderr was truncated (exceeded
+// MaxOutputBytes or guest output buffering dropped data).
 func (c *Cmd) CombinedOutput(ctx context.Context) ([]byte, error) {
 	var buf bytes.Buffer
 	c.Stdout = &buf

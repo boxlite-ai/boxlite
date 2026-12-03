@@ -92,5 +92,6 @@ var ErrRuntimeClosed = &Error{
 }
 
 // ErrOutputTruncated is returned by Cmd.Run, Cmd.Output, and Cmd.CombinedOutput
-// when Sync is true and a requested output stream was truncated by MaxOutputBytes.
+// when Sync is true and a requested output stream was truncated (either because
+// it exceeded MaxOutputBytes or guest output buffering dropped data).
 var ErrOutputTruncated = errors.New("boxlite: command output truncated")
