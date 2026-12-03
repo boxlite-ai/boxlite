@@ -146,9 +146,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       return org.appHostingPermissions
     })
     // Access decisions read Postgres. A cache eviction failure cannot undo the committed change.
-    await this.redis
-      .del(`organization:${id}`)
-      .catch((error) => this.logger.warn('Could not evict organization cache', error))
+    await invalidateOrganizationAccessCache(this.redis, id)
     return { before, after }
   }
 
@@ -161,6 +159,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     await invalidateOrganizationAccessCache(this.redis, organizationId)
   }
 
+  /** Admission-time read: bounded by the 60-second cache, shared across concurrent creates. */
   @WithInstrumentation('organization.nested_virtualization')
   async isNestedVirtualizationEnabled(organizationId: string): Promise<boolean> {
     const cacheEnabled = this.configService.get('apiModuleCache.enabled') === true
@@ -169,6 +168,18 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
 
     return this.nestedVirtualizationSingleflight.run(organizationId, () =>
       this.readNestedVirtualization(organizationId, cacheEnabled),
+    )
+  }
+
+  /**
+   * Dispatch-time read: always the current row, never the process cache. Disabling
+   * an organization must take effect on the next create dispatch on every replica,
+   * because a nested Box is never downgraded afterwards. Concurrent dispatches for
+   * one organization still share a single query.
+   */
+  readNestedVirtualizationPolicy(organizationId: string): Promise<boolean> {
+    return this.nestedVirtualizationSingleflight.run(`${organizationId}:policy`, () =>
+      this.readNestedVirtualization(organizationId, false),
     )
   }
 

@@ -164,7 +164,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     }
     const organizationService = {
       findOne: jest.fn(async () => ({ boxMetadata: {} })),
-      isNestedVirtualizationEnabled: jest.fn().mockResolvedValue(false),
+      readNestedVirtualizationPolicy: jest.fn().mockResolvedValue(false),
     }
 
     const action = new BoxStartAction(
@@ -506,7 +506,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     const redisLockProvider = { getCode: jest.fn(async () => lockCode) }
     const organizationService = {
       findOne: jest.fn(async () => ({ boxMetadata: {} })),
-      isNestedVirtualizationEnabled: jest.fn().mockResolvedValue(false),
+      readNestedVirtualizationPolicy: jest.fn().mockResolvedValue(false),
     }
 
     const action = new BoxStartAction(
@@ -553,7 +553,7 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
       { update: jest.fn(async () => box) } as any,
       {
         findOne: jest.fn(async () => ({ boxMetadata: {} })),
-        isNestedVirtualizationEnabled: jest.fn().mockResolvedValue(false),
+        readNestedVirtualizationPolicy: jest.fn().mockResolvedValue(false),
       } as any,
       { getOrThrow: () => 1 } as any,
       { getCode: jest.fn(async () => lockCode) } as any,
@@ -598,7 +598,7 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
     const redisLockProvider = { getCode: jest.fn(async () => lockCode) }
     const organizationService = {
       findOne: jest.fn(async () => ({ boxMetadata: {} })),
-      isNestedVirtualizationEnabled: jest.fn().mockResolvedValue(false),
+      readNestedVirtualizationPolicy: jest.fn().mockResolvedValue(false),
     }
 
     const action = new BoxStartAction(
@@ -646,7 +646,7 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
     const redisLockProvider = { getCode: jest.fn(async () => lockCode) }
     const organizationService = {
       findOne: jest.fn(async () => ({ boxMetadata: {} })),
-      isNestedVirtualizationEnabled: jest.fn().mockResolvedValue(false),
+      readNestedVirtualizationPolicy: jest.fn().mockResolvedValue(false),
     }
 
     const action = new BoxStartAction(
@@ -689,7 +689,7 @@ describe('BoxStartAction image dispatch', () => {
       { update: jest.fn(async () => box) } as any,
       {
         findOne: jest.fn(async () => ({ boxMetadata: {} })),
-        isNestedVirtualizationEnabled: jest.fn().mockResolvedValue(false),
+        readNestedVirtualizationPolicy: jest.fn().mockResolvedValue(false),
       } as any,
       { getOrThrow: () => 1 } as any,
       { getCode: jest.fn(async () => lockCode) } as any,
