@@ -55,13 +55,7 @@ import { recordBusinessEvent, recordOutcomes } from '../common/utils/business-ev
 import { noEffect } from '../common/replay-no-effect'
 import { ReplayParseIntPipe, ReplayValidationPipe } from '../common/replay-validation.pipe'
 import { trackReplayUpstream } from './request-replay-response'
-import {
-  startTimedOperation,
-  TimedOperation,
-  WithInstrumentation,
-  withResponseInstrumentation,
-} from '../common/decorators/otel.decorator'
-import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
+import { startTimedOperation, TimedOperation, withResponseInstrumentation } from '../common/decorators/otel.decorator'
 
 const RUNNER_ROUTE = Symbol('runnerRoute')
 type RunnerProxyRequest = Request & {
@@ -651,8 +645,34 @@ export class BoxliteProxyController {
     await this.tunnelService.revoke(box.id, port)
   }
 
-  @WithInstrumentation('box.runner_proxy_setup')
   private async proxyToRunner(
+    authContext: OrganizationAuthContext,
+    boxId: string,
+    targetPathForRunnerBox: (runnerBoxId: string) => string,
+    req: Request,
+    res: Response,
+    next: NextFunction,
+    policy: ProxyActivityPolicy,
+    opts?: { ws?: boolean; proxyTimeoutMs?: number; admit?: ProxyAdmission; operation?: ProxiedOperation },
+  ) {
+    if (res.destroyed || res.writableEnded) return
+    const attributes = { component: BoxliteProxyController.name, method: 'proxyToRunner' }
+    const setup = startTimedOperation('box.runner_proxy_setup', attributes, attributes)
+    let setupError: unknown
+    try {
+      return context.with(setup.ctx, () =>
+        this.proxyToRunnerWithTelemetry(authContext, boxId, targetPathForRunnerBox, req, res, next, policy, opts),
+      )
+    } catch (error) {
+      setupError = error
+      throw error
+    } finally {
+      const closedEarly = res.destroyed && !res.writableFinished
+      setup.finish(setupError === undefined && !closedEarly ? 'success' : 'error', setupError)
+    }
+  }
+
+  private async proxyToRunnerWithTelemetry(
     authContext: OrganizationAuthContext,
     boxId: string,
     targetPathForRunnerBox: (runnerBoxId: string) => string,
