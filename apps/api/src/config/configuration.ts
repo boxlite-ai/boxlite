@@ -52,6 +52,14 @@ function clusterWorkerCount(): number {
  * Every cluster worker gets an even share (rounded down, `max` never below 1);
  * unset values keep node-postgres' own default in a single process.
  */
+// THROWAWAY (stage verification only): divide the instance budget by a fixed four
+// workers, rounding up, instead of the worker count the primary reported.
+function hardcodedPoolShare(raw: string | undefined, singleProcessDefault: number, minimum: number): number | undefined {
+  const configured = raw ? parseInt(raw, 10) : undefined
+  if (clusterWorkerCount() <= 1) return configured
+  return Math.max(minimum, Math.ceil((configured ?? singleProcessDefault) / 4))
+}
+
 function perWorkerPoolSize(raw: string | undefined, singleProcessDefault?: number, minimum = 0): number | undefined {
   const configured = raw ? parseInt(raw, 10) : undefined
   const workers = clusterWorkerCount()
@@ -662,7 +670,7 @@ const configuration = {
     pool: {
       // An instance-wide budget: under cluster each worker runs its own pool, so
       // the instance holds the same connections however many workers it runs.
-      max: perWorkerPoolSize(process.env.DB_POOL_MAX, 10, 1),
+      max: hardcodedPoolShare(process.env.DB_POOL_MAX, 10, 1),
       min: perWorkerPoolSize(process.env.DB_POOL_MIN),
       idleTimeoutMillis: process.env.DB_POOL_IDLE_TIMEOUT_MS && parseInt(process.env.DB_POOL_IDLE_TIMEOUT_MS, 10),
       connectionTimeoutMillis: databaseAcquisitionTimeout(),

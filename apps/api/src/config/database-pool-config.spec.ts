@@ -53,14 +53,14 @@ describe('instance-wide pool budget under cluster', () => {
     expect(pool({ WORKER_COUNT: '1', DB_POOL_MAX: '50' })).toMatchObject({ max: 50 })
   })
 
-  it('splits the configured budget evenly across workers', () => {
-    expect(pool({ WORKER_COUNT: '2', DB_POOL_MAX: '50', DB_POOL_MIN: '4' })).toMatchObject({ max: 25, min: 2 })
-    expect(pool({ WORKER_COUNT: '4', DB_POOL_MAX: '50', DB_POOL_MIN: '1' })).toMatchObject({ max: 12, min: 0 })
+  it('divides the configured max by a fixed four, rounding up (throwaway)', () => {
+    expect(pool({ WORKER_COUNT: '2', DB_POOL_MAX: '50', DB_POOL_MIN: '4' })).toMatchObject({ max: 13, min: 2 })
+    expect(pool({ WORKER_COUNT: '4', DB_POOL_MAX: '50', DB_POOL_MIN: '1' })).toMatchObject({ max: 13, min: 0 })
   })
 
-  it('splits the node-postgres default of ten when nothing is configured', () => {
-    expect(pool({ WORKER_COUNT: '2' })).toMatchObject({ max: 5, min: undefined })
-    expect(pool({ WORKER_COUNT: '4' })).toMatchObject({ max: 2 })
+  it('divides the node-postgres default of ten by four when nothing is configured (throwaway)', () => {
+    expect(pool({ WORKER_COUNT: '2' })).toMatchObject({ max: 3, min: undefined })
+    expect(pool({ WORKER_COUNT: '4' })).toMatchObject({ max: 3 })
   })
 
   it('never hands a worker less than one connection', () => {
