@@ -11,6 +11,7 @@ import { BoxliteProxyController } from '../boxlite-rest/boxlite-proxy.controller
 import { BoxliteVolumeController } from '../boxlite-rest/boxlite-volume.controller'
 import { BoxliteDomainController } from '../boxlite-rest/boxlite-domain.controller'
 import { BoxliteImageController } from '../boxlite-rest/boxlite-image.controller'
+import { RunnerProxyAgents } from '../boxlite-rest/runner-proxy-agents'
 import { DomainService } from '../box/services/domain.service'
 import { ImageCatalogService } from '../image/services/image-catalog.service'
 import { BoxService } from '../box/services/box.service'
@@ -34,6 +35,7 @@ describe('audit refinement contracts', () => {
   let app: INestApplication
   let upstream: Server
   let base: string
+  let proxyAgents: RunnerProxyAgents
   let audit: { createLog: jest.Mock; updateLog: jest.Mock; keepPendingLogAlive: jest.Mock }
   let volume: { delete: jest.Mock; create: jest.Mock; waitForReady: jest.Mock }
   let releaseResponse: (() => void) | undefined
@@ -42,6 +44,7 @@ describe('audit refinement contracts', () => {
   let serverResponse: ServerResponse
 
   beforeEach(async () => {
+    proxyAgents = new RunnerProxyAgents()
     upstreamStarted = new Promise((resolve) => (started = resolve))
     upstream = createServer((req, res) => {
       req.resume()
@@ -103,6 +106,7 @@ describe('audit refinement contracts', () => {
           },
         },
         { provide: BoxAutoResumeService, useValue: {} },
+        { provide: RunnerProxyAgents, useValue: proxyAgents },
         {
           provide: TunnelService,
           useValue: { prepare: jest.fn().mockResolvedValue({ token: 'private-tunnel-secret' }), revoke: jest.fn() },
@@ -155,6 +159,7 @@ describe('audit refinement contracts', () => {
     releaseResponse?.()
     releaseResponse = undefined
     await app?.close()
+    proxyAgents.onModuleDestroy()
     upstream?.closeAllConnections()
     await new Promise<void>((resolve) => upstream.close(() => resolve()))
   })
@@ -202,9 +207,9 @@ describe('audit refinement contracts', () => {
   it.each(['/v1/domains', '/v1/tenant/domains'])(
     'audits canonical domain unbinding as an update through %s',
     async (path) => {
-      const query = jest.fn().mockImplementation((sql: string) =>
-        Promise.resolve(sql.startsWith('UPDATE "domain"') ? [[], 1] : []),
-      )
+      const query = jest
+        .fn()
+        .mockImplementation((sql: string) => Promise.resolve(sql.startsWith('UPDATE "domain"') ? [[], 1] : []))
       const domains = app.get(DomainService)
       Object.assign(domains, {
         dataSource: { transaction: (work: (manager: unknown) => Promise<unknown>) => work({ query }) },

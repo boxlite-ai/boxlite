@@ -1663,6 +1663,29 @@ describe('BoxService inbound defaults', () => {
     expect(boxRepository.insert).toHaveBeenCalledWith(expect.objectContaining({ privileged: true }), undefined)
   })
 
+  it('enforces the resolved admission limit when claiming a warm box', async () => {
+    const warmBox = { id: 'warm-box', runnerId: 'runner-1', name: 'warm-box', organizationId: 'org-1' }
+    const { service, boxRepository, warmPoolService } = makeCreateService({
+      redis: { exists: jest.fn().mockResolvedValue(0) },
+      imageResolverService: { resolve: jest.fn().mockResolvedValue({ ref: 'base', isOrgOwned: false }) },
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
+      eventEmitter: { emit: jest.fn(), emitAsync: jest.fn().mockResolvedValue(undefined) },
+    })
+    warmPoolService.fetchWarmPoolBox.mockResolvedValue(warmBox as any)
+    const update = jest.fn().mockResolvedValue(warmBox)
+    Object.assign(boxRepository, { update })
+
+    // The controller hands over the Commerce limit as a promise only.
+    await service.create({ name: 'docker-box', image: 'base' } as any, { id: 'org-1' } as any, Context.user(), {
+      maxCreatedBoxesPromise: Promise.resolve(3),
+    })
+
+    expect(boxRepository.insert).not.toHaveBeenCalled()
+    expect(update).toHaveBeenCalledTimes(1)
+    expect(update.mock.calls[0][0]).toBe('warm-box')
+    expect(update.mock.calls[0][1]).toMatchObject({ maxCreatedBoxes: 3 })
+  })
+
   it('creates a fresh box instead of claiming a warm box when secrets are present', async () => {
     const { service, boxRepository, warmPoolService } = makeCreateService()
     // Default exists=1 would skip the warm-pool branch outright; clear it so
