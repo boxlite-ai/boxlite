@@ -95,8 +95,10 @@ func TestExecManagerTracesStartAndWaitAtSDKBoundary(t *testing.T) {
 	manager := newQuietManager(t)
 	handle := &telemetryExecHandle{done: make(chan struct{})}
 	source := &telemetryExecutionSource{handle: handle}
+	callerCtx, callerSpan := otel.Tracer("test").Start(context.Background(), "caller")
+	defer callerSpan.End()
 
-	id, err := manager.start(context.Background(), source, "box-1", StartOptions{Command: "sleep"})
+	id, err := manager.start(callerCtx, source, "box-1", StartOptions{Command: "sleep"})
 	if err != nil || id != "exec-1" {
 		t.Fatalf("start = %q, %v", id, err)
 	}
@@ -120,11 +122,14 @@ func TestExecManagerTracesStartAndWaitAtSDKBoundary(t *testing.T) {
 	}
 	requireSpanAttribute(t, waitSpan, "box_id", "box-1")
 	requireSpanAttribute(t, waitSpan, "execution_id", "exec-1")
-	if waitSpan.Parent().SpanID() == startSpan.SpanContext().SpanID() {
-		t.Error("Wait is nested under the short StartExecution span instead of its parent")
+	caller := callerSpan.SpanContext()
+	for _, span := range []sdktrace.ReadOnlySpan{startSpan, waitSpan} {
+		if span.Parent().SpanID() != caller.SpanID() || span.SpanContext().TraceID() != caller.TraceID() {
+			t.Errorf("%s does not retain the caller context: parent=%v trace=%v", span.Name(), span.Parent(), span.SpanContext())
+		}
 	}
-	if waitSpan.Parent().SpanID() != startSpan.Parent().SpanID() {
-		t.Error("StartExecution and Wait do not share the same parent")
+	if waitSpan.Parent().SpanID() == startSpan.SpanContext().SpanID() {
+		t.Error("Wait is nested under the short StartExecution span instead of its caller")
 	}
 	for _, attr := range waitSpan.Attributes() {
 		if attr.Key == "exit_code" && attr.Value.AsInt64() == 17 {
