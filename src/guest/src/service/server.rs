@@ -63,6 +63,9 @@ pub(crate) struct GuestServer {
     /// ExitCode 137 after a `docker stop`), and that must be ordered, not
     /// lucky.
     pub init_exits: Arc<Mutex<HashMap<String, crate::reaper::ExitSlot>>>,
+
+    /// The `StreamLogs` collector; the main session's power-off waits on it.
+    pub log_collector: crate::service::exec::logs::LogCollector,
 }
 
 impl GuestServer {
@@ -81,6 +84,7 @@ impl GuestServer {
             allow_clock_sync: false,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_exits: Arc::new(Mutex::new(HashMap::new())),
+            log_collector: Default::default(),
         }
     }
 

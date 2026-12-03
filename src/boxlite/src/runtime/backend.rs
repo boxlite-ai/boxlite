@@ -146,6 +146,13 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
         ))
     }
 
+    /// Follow every non-TTY session's output. See [`crate::LiteBox::stream_logs`].
+    async fn stream_logs(&self, _resume: Vec<crate::LogOffset>) -> BoxliteResult<crate::LogStream> {
+        Err(BoxliteError::Unsupported(
+            "this backend does not support log streaming".into(),
+        ))
+    }
+
     /// Save a directory declaration and deliver it if the box is running.
     async fn mount_add(&self, _request: MountRequest) -> BoxliteResult<MountInfo> {
         Err(unsupported_mounts())

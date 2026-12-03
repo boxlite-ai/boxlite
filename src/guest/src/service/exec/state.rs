@@ -1,6 +1,8 @@
 use crate::service::exec::error::ExecutionError;
 use crate::service::exec::exec_handle::ExecHandle;
-use crate::service::exec::output::{OutputManager, OutputTerminalSummary};
+use crate::service::exec::output::{
+    AttachStream, OutputManager, OutputTerminalSummary, ResumeOffsets,
+};
 use crate::service::exec::process_instance::ProcessInstance;
 use boxlite_shared::ExecOutput;
 use futures::{Stream, StreamExt as _};
@@ -139,6 +141,16 @@ impl ExecutionState {
     pub(crate) fn with_metadata(mut self, metadata: boxlite_shared::ExecutionInfo) -> Self {
         self.metadata = Some(Arc::new(metadata));
         self
+    }
+
+    pub(crate) fn metadata(&self) -> Option<&boxlite_shared::ExecutionInfo> {
+        self.metadata.as_deref()
+    }
+
+    /// An output reader that does not take the attach slot; see
+    /// [`OutputManager::log_stream`].
+    pub(crate) async fn log_stream(&self, from: ResumeOffsets) -> AttachStream {
+        self.inner.lock().await.output.log_stream(from)
     }
 
     pub(crate) fn live_metadata(&self) -> Option<boxlite_shared::ExecutionInfo> {

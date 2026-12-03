@@ -239,6 +239,36 @@ impl ExecutionInterface {
         })
     }
 
+    /// Follow every non-TTY session's output; see [`crate::LogStream`].
+    /// A guest without the RPC answers `Unimplemented`, reported as `Unsupported`.
+    pub async fn stream_logs(
+        &mut self,
+        resume: &[crate::LogOffset],
+        shutdown: CancellationToken,
+    ) -> BoxliteResult<crate::LogStream> {
+        let (requests, request_rx) = mpsc::unbounded_channel();
+        let _ = requests.send(crate::litebox::logs::start_request(resume));
+        let response = self
+            .client
+            .stream_logs(tokio_stream::wrappers::UnboundedReceiverStream::new(
+                request_rx,
+            ))
+            .await
+            .map_err(|status| match status.code() {
+                tonic::Code::Unimplemented => {
+                    BoxliteError::Unsupported("this guest does not support log streaming".into())
+                }
+                tonic::Code::AlreadyExists => BoxliteError::AlreadyExists(status.message().into()),
+                _ => status.into(),
+            })?;
+        Ok(crate::LogStream::spawn(
+            response.into_inner(),
+            requests,
+            resume,
+            shutdown,
+        ))
+    }
+
     /// Wait for execution to complete.
     #[allow(dead_code)] // API method for future use
     pub async fn wait(&mut self, execution_id: &str) -> BoxliteResult<ExecResult> {

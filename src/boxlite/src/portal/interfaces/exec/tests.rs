@@ -91,6 +91,18 @@ impl ExecutionService for RecordingExecutionService {
     ) -> Result<Response<ResizeTtyResponse>, Status> {
         Err(Status::unimplemented("resize is not used by these tests"))
     }
+
+    type StreamLogsStream = Pin<
+        Box<dyn futures::Stream<Item = Result<boxlite_shared::LogsEvent, Status>> + Send + 'static>,
+    >;
+
+    // Answers like a guest built before StreamLogs existed.
+    async fn stream_logs(
+        &self,
+        _: Request<Streaming<boxlite_shared::LogsRequest>>,
+    ) -> Result<Response<Self::StreamLogsStream>, Status> {
+        Err(Status::unimplemented("unknown method"))
+    }
 }
 
 struct RpcFixture {
@@ -289,4 +301,12 @@ async fn attach_existing_cancels_pending_claim_on_shutdown() {
         fixture.waits.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
+}
+
+#[tokio::test]
+async fn log_streaming_on_a_guest_without_it_is_unsupported() {
+    let mut fixture = RpcFixture::new().await;
+    let result =
+        within_deadline(fixture.interface.stream_logs(&[], CancellationToken::new())).await;
+    assert!(matches!(result, Err(BoxliteError::Unsupported(_))));
 }

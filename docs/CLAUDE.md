@@ -11,7 +11,7 @@ Place a new or moved doc by the first matching rule in
 | ------------------ | ------------------------------------------------------------------------------------------------- |
 | `getting-started/` | A first box: quickstarts for Python, Node.js, Rust, and C; the landing page links Go's SDK README |
 | `guides/`          | Task steps, such as `volumes.md` and `troubleshooting.md`                                         |
-| `concepts/`        | How boxes, images, storage, networking, security, and metrics work                                |
+| `concepts/`        | How boxes, images, storage, networking, security, metrics, and process logs work                  |
 | `reference/`       | SDK APIs (`python/`, `nodejs/`, `rust/`, `c/`), `cli/`, configuration, errors, file formats       |
 | `faq.md`           | Short answers that link to the detailed page                                                      |
 | `contributing/`    | `architecture/` (hosted platform in `platform/`), `development/`, and dated `investigations/`     |

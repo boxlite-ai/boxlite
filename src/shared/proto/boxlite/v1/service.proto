@@ -112,6 +112,11 @@ service Execution {
 
   // Resize TTY window (PTY executions only)
   rpc ResizeTty(ResizeTtyRequest) returns (ResizeTtyResponse);
+
+  // Stream stdout/stderr of every non-TTY session for log collection. It reads
+  // independently of Attach, so it never takes a session's attach slot. One
+  // stream at a time.
+  rpc StreamLogs(stream LogsRequest) returns (stream LogsEvent);
 }
 
 // Metadata captured at spawn, not reconstructed from a process listing.
@@ -676,6 +681,65 @@ message Stderr {
   bytes data = 1;
   optional uint64 offset = 2;
   optional uint64 total_bytes = 3;
+}
+
+// StreamLogs: the first request is `start`; `end_ack` follows the main
+// session's `end` so the guest knows its last output arrived before power-off.
+message LogsRequest {
+  oneof msg {
+    LogsStart start = 1;
+    LogsEndAck end_ack = 2;
+  }
+}
+
+message LogsStart {
+  // Byte offsets already received; sessions not listed start at 0.
+  repeated ExecutionOffset resume = 1;
+}
+
+message ExecutionOffset {
+  string execution_id = 1;
+  uint64 stdout_offset = 2;
+  uint64 stderr_offset = 3;
+}
+
+message LogsEndAck {}
+
+enum LogSource {
+  LOG_SOURCE_UNSPECIFIED = 0;
+  LOG_SOURCE_MAIN = 1;
+  LOG_SOURCE_EXEC = 2;
+}
+
+enum IoStream {
+  IO_STREAM_UNSPECIFIED = 0;
+  IO_STREAM_STDOUT = 1;
+  IO_STREAM_STDERR = 2;
+}
+
+message LogsEvent {
+  oneof event {
+    LogChunk chunk = 1;
+    ExecutionEnd end = 2;
+  }
+}
+
+// Raw bytes as read from the pipe; not split into lines.
+message LogChunk {
+  string execution_id = 1;
+  LogSource source = 2;
+  IoStream stream = 3;
+  // Byte position of `data` within this session's stream.
+  uint64 offset = 4;
+  bytes data = 5;
+}
+
+// Both streams of a session are drained.
+message ExecutionEnd {
+  string execution_id = 1;
+  LogSource source = 2;
+  uint64 stdout_total = 3;
+  uint64 stderr_total = 4;
 }
 
 // SendInput: client streaming stdin

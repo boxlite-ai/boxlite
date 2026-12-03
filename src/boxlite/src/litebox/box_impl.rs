@@ -1865,6 +1865,14 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         self.attach(options).await
     }
 
+    async fn stream_logs(&self, resume: Vec<crate::LogOffset>) -> BoxliteResult<crate::LogStream> {
+        let live = self.existing_live_state().await?;
+        let mut exec_interface = live.guest_session.execution().await?;
+        exec_interface
+            .stream_logs(&resume, self.shutdown_token.clone())
+            .await
+    }
+
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     async fn mount_add(
         &self,

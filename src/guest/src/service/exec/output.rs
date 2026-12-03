@@ -76,6 +76,32 @@ enum OutputSource {
     Stderr,
 }
 
+/// Per-stream byte offsets a reader has already received.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResumeOffsets {
+    pub(crate) stdout: u64,
+    pub(crate) stderr: u64,
+}
+
+impl ResumeOffsets {
+    /// Drop the bytes of a data frame that lie before this reader's offset.
+    fn trim(self, mut output: ExecOutput) -> Option<ExecOutput> {
+        let (data, offset, from) = match output.event.as_mut()? {
+            exec_output::Event::Stdout(chunk) => (&mut chunk.data, &mut chunk.offset, self.stdout),
+            exec_output::Event::Stderr(chunk) => (&mut chunk.data, &mut chunk.offset, self.stderr),
+        };
+        let start = offset.unwrap_or(0);
+        if start < from {
+            if start + data.len() as u64 <= from {
+                return None;
+            }
+            data.drain(..(from - start) as usize);
+            *offset = Some(from);
+        }
+        Some(output)
+    }
+}
+
 struct StreamState {
     enabled: bool,
     finished: bool,
@@ -195,6 +221,17 @@ impl OutputManager {
     }
 
     fn attach_stream(&self, lease: ConsumerLease) -> AttachStream {
+        self.replay_stream(Some(lease), ResumeOffsets::default())
+    }
+
+    /// Read the same ring as Attach without claiming its consumer lease, so log
+    /// collection and an attached client never block each other. Bytes before
+    /// `from` are skipped; offsets already evicted resume at the oldest entry.
+    pub(crate) fn log_stream(&self, from: ResumeOffsets) -> AttachStream {
+        self.replay_stream(None, from)
+    }
+
+    fn replay_stream(&self, lease: Option<ConsumerLease>, from: ResumeOffsets) -> AttachStream {
         let manager = self.clone();
         let output = stream! {
             let _lease = lease;
@@ -206,6 +243,7 @@ impl OutputManager {
             loop {
                 enum Next {
                     Item(ExecOutput),
+                    Skip,
                     Error(Status),
                     Wait,
                     Done,
@@ -238,7 +276,7 @@ impl OutputManager {
                             .output
                             .clone();
                         next_sequence += 1;
-                        Next::Item(output)
+                        from.trim(output).map_or(Next::Skip, Next::Item)
                     } else if (!state.stdout.enabled || stdout_end_sent)
                         && (!state.stderr.enabled || stderr_end_sent)
                     {
@@ -250,6 +288,7 @@ impl OutputManager {
 
                 match next {
                     Next::Item(item) => yield Ok(item),
+                    Next::Skip => {}
                     Next::Error(status) => {
                         yield Err(status);
                         break;
@@ -509,6 +548,83 @@ mod tests {
         assert!(end.data.is_empty());
         assert_eq!(end.offset, Some(b"already sent".len() as u64));
         assert_eq!(end.total_bytes, Some(b"already sent".len() as u64));
+    }
+
+    fn stdout_frame(output: ExecOutput) -> (u64, Vec<u8>) {
+        let Some(exec_output::Event::Stdout(chunk)) = output.event else {
+            panic!("expected a stdout frame");
+        };
+        (chunk.offset.unwrap(), chunk.data)
+    }
+
+    #[tokio::test]
+    async fn a_log_reader_runs_beside_attach_without_taking_its_slot() {
+        let manager = OutputManager::new(None, None);
+        manager.push(OutputSource::Stdout, b"hello".to_vec()).await;
+
+        let mut attached = manager.attach().await.unwrap();
+        let mut logs = manager.log_stream(ResumeOffsets::default());
+
+        let attached_frame = stdout_frame(attached.next().await.unwrap().unwrap());
+        let log_frame = stdout_frame(logs.next().await.unwrap().unwrap());
+        assert_eq!(attached_frame, (0, b"hello".to_vec()));
+        assert_eq!(log_frame, attached_frame);
+        assert!(
+            manager.attach().await.is_err(),
+            "the attach slot stays with the attached client"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_log_reader_resumes_inside_a_chunk() {
+        let manager = OutputManager::new(None, None);
+        manager.push(OutputSource::Stdout, b"hello".to_vec()).await;
+        manager.push(OutputSource::Stdout, b" world".to_vec()).await;
+
+        let mut logs = manager.log_stream(ResumeOffsets {
+            stdout: 3,
+            stderr: 0,
+        });
+
+        assert_eq!(
+            stdout_frame(logs.next().await.unwrap().unwrap()),
+            (3, b"lo".to_vec())
+        );
+        assert_eq!(
+            stdout_frame(logs.next().await.unwrap().unwrap()),
+            (5, b" world".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_log_reader_skips_chunks_it_already_has() {
+        let manager = OutputManager::new(None, None);
+        manager.push(OutputSource::Stdout, b"old".to_vec()).await;
+        manager.push(OutputSource::Stdout, b"new".to_vec()).await;
+
+        let mut logs = manager.log_stream(ResumeOffsets {
+            stdout: 3,
+            stderr: 0,
+        });
+
+        assert_eq!(
+            stdout_frame(logs.next().await.unwrap().unwrap()),
+            (3, b"new".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_log_reader_behind_eviction_starts_at_the_oldest_byte() {
+        let manager = OutputManager::new(None, None);
+        let chunk = vec![b'x'; BUFFER_CAPACITY_BYTES / 2];
+        for _ in 0..3 {
+            manager.push(OutputSource::Stdout, chunk.clone()).await;
+        }
+
+        let mut logs = manager.log_stream(ResumeOffsets::default());
+
+        let (offset, _) = stdout_frame(logs.next().await.unwrap().unwrap());
+        assert_eq!(offset, chunk.len() as u64, "the first chunk was evicted");
     }
 
     #[tokio::test]

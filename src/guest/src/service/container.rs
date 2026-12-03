@@ -752,6 +752,7 @@ impl ContainerService for GuestServer {
                         // any slot already under this pid is a recycled-pid
                         // leftover.
                         let registry = self.registry.clone();
+                        let log_collector = self.log_collector.clone();
                         let shutting_down = self.shutting_down.clone();
                         let exit_file = self.layout.shared().container(&container_id).exit_file();
                         let cid = container_id.clone();
@@ -807,17 +808,19 @@ impl ContainerService for GuestServer {
                                 //   back from the exit file written above
                                 //   (`BoxImpl::exit_code_from_file_when_portal_has_none`).
                                 //
-                                // What is left is trailing stdout, whose
-                                // delivery has no event to await: the protocol
-                                // carries no ack, so the guest can never know
-                                // the host received the last bytes. A bounded
-                                // window is the only thing available, and it is
-                                // spent on output, not on truth.
+                                // What is left is trailing stdout. A connected
+                                // log collector acknowledges the main session's
+                                // last bytes, so power-off waits for that ack
+                                // (bounded). Attach carries no ack, so without a
+                                // collector a bounded window is the only thing
+                                // available, and it is spent on output, not on
+                                // truth.
                                 const RESPONSE_FLUSH_MS: u64 = 500;
-                                tokio::time::sleep(std::time::Duration::from_millis(
-                                    RESPONSE_FLUSH_MS,
-                                ))
-                                .await;
+                                log_collector
+                                    .wait_main_delivered(std::time::Duration::from_millis(
+                                        RESPONSE_FLUSH_MS,
+                                    ))
+                                    .await;
                                 info!(container_id = %cid, "powering off VM (init exited)");
                                 // RESTART, not POWER_OFF. The x86_64 microVM
                                 // kernel has no pm_power_off backend (no

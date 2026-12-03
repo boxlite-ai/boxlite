@@ -76,6 +76,17 @@ impl ExecutionService for ExitRecoveryGuest {
     ) -> Result<Response<ResizeTtyResponse>, Status> {
         panic!("recovering an execution must not resize it");
     }
+
+    type StreamLogsStream = Pin<
+        Box<dyn futures::Stream<Item = Result<boxlite_shared::LogsEvent, Status>> + Send + 'static>,
+    >;
+
+    async fn stream_logs(
+        &self,
+        _: Request<tonic::Streaming<boxlite_shared::LogsRequest>>,
+    ) -> Result<Response<Self::StreamLogsStream>, Status> {
+        panic!("recovering an execution must not stream logs");
+    }
 }
 
 #[tokio::test]

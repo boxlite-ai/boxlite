@@ -17,6 +17,7 @@ can be embedded directly into applications without requiring a daemon or externa
 - [Networking](networking.md): network backends, service access, and addressing.
 - [Security](security.md): the isolation layers around every box.
 - [Metrics](metrics.md): runtime-wide and per-box counters.
+- [Process logs](logs.md): streaming every session's stdout/stderr to the host.
 
 ## How the parts fit
 

@@ -190,6 +190,8 @@ fn enforce_tombstone_limits(inner: &mut RegistryInner) {
 #[derive(Clone)]
 pub(crate) struct ExecutionRegistry {
     inner: Arc<Mutex<RegistryInner>>,
+    /// Bumped whenever a session becomes live, so log collection picks it up.
+    registered: watch::Sender<u64>,
 }
 
 impl ExecutionRegistry {
@@ -197,7 +199,33 @@ impl ExecutionRegistry {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(RegistryInner::default())),
+            registered: watch::channel(0).0,
         }
+    }
+
+    /// Wakes when a session is registered or published.
+    pub(crate) fn subscribe_registrations(&self) -> watch::Receiver<u64> {
+        self.registered.subscribe()
+    }
+
+    fn notify_registered(&self) {
+        self.registered.send_modify(|generation| *generation += 1);
+    }
+
+    /// Sessions whose output can still be read: live ones and finished ones in
+    /// retention. Tombstones keep no output.
+    pub(crate) async fn output_sessions(&self) -> Vec<(String, ExecutionState)> {
+        let inner = self.inner.lock().await;
+        inner
+            .entries
+            .iter()
+            .filter_map(|(id, entry)| match entry {
+                ExecutionEntry::Live(state) | ExecutionEntry::Retained { state, .. } => {
+                    Some((id.clone(), state.clone()))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// A readonly live snapshot. No per-session lock or await is taken while
@@ -268,6 +296,8 @@ impl ExecutionRegistry {
             return false;
         }
         inner.entries.insert(exec_id, ExecutionEntry::Live(state));
+        drop(inner);
+        self.notify_registered();
         true
     }
 
@@ -322,6 +352,8 @@ impl ExecutionRegistry {
         }
         *entry = ExecutionEntry::Live(state);
         reservation.released.store(true, Ordering::Release);
+        drop(inner);
+        self.notify_registered();
         true
     }
 

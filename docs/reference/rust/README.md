@@ -451,6 +451,7 @@ HTTP contract, reconfiguration, disable, and generation semantics.
 | `executions` | `fn executions(&self) -> ExecutionsHandle` | Live session inventory and control recovery; never boots a box |
 | `mount` | `fn mount(&self) -> MountHandle` | Manage persistent host directory mounts on a local native box |
 | `attach` | `async fn attach(&self, options: AttachOptions) -> BoxliteResult<Execution>` | Attach to init or a named live session; only one output reader is allowed |
+| `stream_logs` | `async fn stream_logs(&self, resume: Vec<LogOffset>) -> BoxliteResult<LogStream>` | Follow stdout/stderr of every non-TTY session without taking an attach slot; see [Process logs](../../concepts/logs.md) |
 
 #### Synchronous exec
 

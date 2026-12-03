@@ -13,6 +13,7 @@ mod exec;
 mod executions;
 mod init;
 pub(crate) mod local_snapshot;
+pub(crate) mod logs;
 mod manager;
 pub(crate) mod mounts;
 mod network;
@@ -34,6 +35,7 @@ pub use exec::{
     MIN_SYNC_EXEC_TIMEOUT_SECS, SyncExecResult, collect_sync_execution, validate_sync_exec,
 };
 pub use executions::ExecutionsHandle;
+pub use logs::{LogEvent, LogOffset, LogOutput, LogSource, LogStream};
 pub(crate) use manager::BoxManager;
 pub use mounts::{MountHandle, MountInfo, MountRequest, MountState};
 pub use network::{
@@ -157,6 +159,14 @@ impl LiteBox {
         self.box_backend
             .exec_sync(command, Some(max_output_bytes))
             .await
+    }
+
+    /// Follow stdout/stderr of every non-TTY session in a running box without
+    /// taking any session's attach slot. Pass the offsets already received to
+    /// resume after a disconnect. One stream per box at a time; never starts
+    /// the box.
+    pub async fn stream_logs(&self, resume: Vec<LogOffset>) -> BoxliteResult<LogStream> {
+        self.box_backend.stream_logs(resume).await
     }
 
     /// Get the live execution namespace without starting the box.

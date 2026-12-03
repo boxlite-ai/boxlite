@@ -20,6 +20,7 @@ pub(in crate::service) mod error;
 #[cfg(target_os = "linux")]
 pub mod exec_handle;
 pub(in crate::service) mod executor;
+pub(in crate::service) mod logs;
 mod output;
 pub(crate) mod process_instance;
 pub(in crate::service) mod registry;
@@ -36,9 +37,9 @@ use crate::service::exec::registry::ExecutionLookup;
 use crate::service::exec::state::ExecutionExit;
 use crate::service::server::GuestServer;
 use boxlite_shared::{
-    constants::executor as executor_const, AttachRequest, ExecError, ExecOutput, ExecRequest,
-    ExecResponse, ExecStdin, Execution, KillRequest, KillResponse, ResizeTtyRequest,
-    ResizeTtyResponse, SendInputAck, WaitRequest, WaitResponse,
+    constants::executor as executor_const, logs_request, AttachRequest, ExecError, ExecOutput,
+    ExecRequest, ExecResponse, ExecStdin, Execution, KillRequest, KillResponse, LogsEvent,
+    LogsRequest, ResizeTtyRequest, ResizeTtyResponse, SendInputAck, WaitRequest, WaitResponse,
 };
 use futures::stream::{Stream, StreamExt as _};
 use std::future::Future;
@@ -311,6 +312,29 @@ impl Execution for GuestServer {
                 error: Some(reason.to_string()),
             },
         }))
+    }
+
+    type StreamLogsStream = Pin<Box<dyn Stream<Item = Result<LogsEvent, Status>> + Send + 'static>>;
+
+    async fn stream_logs(
+        &self,
+        request: Request<Streaming<LogsRequest>>,
+    ) -> Result<Response<Self::StreamLogsStream>, Status> {
+        let mut requests = request.into_inner();
+        let Some(LogsRequest {
+            msg: Some(logs_request::Msg::Start(start)),
+        }) = requests.message().await?
+        else {
+            return Err(Status::invalid_argument(
+                "the first log stream request must be start",
+            ));
+        };
+        let rx = self
+            .log_collector
+            .stream(self.registry.clone(), start, requests)?;
+        Ok(Response::new(
+            Box::pin(ReceiverStream::new(rx)) as Self::StreamLogsStream
+        ))
     }
 }
 
