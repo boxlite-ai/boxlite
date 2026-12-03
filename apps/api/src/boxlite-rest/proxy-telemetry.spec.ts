@@ -80,21 +80,33 @@ describe('runner proxy telemetry', () => {
     context.disable()
   })
 
-  async function httpHarness() {
-    jest.mocked(createProxyMiddleware).mockReturnValue(jest.fn() as never)
+  async function httpHarness({ deferMiddleware = false, disconnectBeforeLookup = false } = {}) {
+    let releaseMiddleware!: () => void
+    if (deferMiddleware) {
+      jest
+        .mocked(createProxyMiddleware)
+        .mockReturnValue(jest.fn(() => new Promise<void>((resolve) => (releaseMiddleware = resolve))) as never)
+    } else {
+      jest.mocked(createProxyMiddleware).mockReturnValue(jest.fn() as never)
+    }
+    const box = {
+      id: 'box-uuid',
+      organizationId: 'org-1',
+      runnerId: 'runner-1',
+      autoResume: false,
+      autoStop: 0,
+      state: 'started',
+      desiredState: 'started',
+    }
+    let releaseBox!: (value: typeof box) => void
+    const boxService = {
+      findOneByIdOrName: disconnectBeforeLookup
+        ? jest.fn(() => new Promise((resolve) => (releaseBox = resolve)))
+        : jest.fn().mockResolvedValue(box),
+      updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
+    }
     const controller = new BoxliteProxyController(
-      {
-        findOneByIdOrName: jest.fn().mockResolvedValue({
-          id: 'box-uuid',
-          organizationId: 'org-1',
-          runnerId: 'runner-1',
-          autoResume: false,
-          autoStop: 0,
-          state: 'started',
-          desiredState: 'started',
-        }),
-        updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
-      } as any,
+      boxService as any,
       { findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }) } as any,
       { ensureReady: jest.fn() } as any,
       {} as any,
@@ -111,14 +123,21 @@ describe('runner proxy telemetry', () => {
       destroyed: false,
       closed: false,
     })
-    await controller.proxyExec(
+    const completion = controller.proxyExec(
       { organizationId: 'org-1', organization: { id: 'org-1', suspended: false } } as any,
       'public-box',
       req as any,
       res as any,
       jest.fn(),
     )
-    return { options: jest.mocked(createProxyMiddleware).mock.calls[0][0], req, res }
+    if (disconnectBeforeLookup) {
+      res.destroyed = true
+      res.emit('close')
+      releaseBox(box)
+    }
+    if (deferMiddleware) await new Promise(setImmediate)
+    else await completion
+    return { options: jest.mocked(createProxyMiddleware).mock.calls[0]?.[0], req, res, completion, releaseMiddleware }
   }
 
   it('preserves default proxy error responses while recording failures', async () => {
@@ -297,6 +316,44 @@ describe('runner proxy telemetry', () => {
     expect(spans('box.runner_proxy_upstream')).toHaveLength(1)
     expect(spans('box.runner_proxy_ttfb')).toHaveLength(1)
     expect(res.listenerCount('close')).toBe(0)
+  })
+
+  it('finishes proxy setup before the middleware response completes', async () => {
+    const { options, req, res, completion, releaseMiddleware } = await httpHarness({ deferMiddleware: true })
+
+    expect(spans('box.runner_proxy_setup')).toHaveLength(1)
+    const upstreamReq = proxyRequest()
+    options.on!.proxyReq!(upstreamReq as any, req as any, res as any, {} as any)
+    const upstreamRes = Object.assign(new EventEmitter(), { statusCode: 201, readableEnded: false })
+    options.on!.proxyRes!(upstreamRes as any, req as any, res as any)
+    upstreamRes.readableEnded = true
+    upstreamRes.emit('end')
+    expect(spans('box.runner_proxy_setup')[0].endTime[0]).toBeLessThanOrEqual(
+      spans('box.runner_proxy_ttfb')[0].endTime[0],
+    )
+    releaseMiddleware()
+    await completion
+  })
+
+  it('does not forward when the client disconnected during box lookup', async () => {
+    await httpHarness({ disconnectBeforeLookup: true })
+
+    expect(createProxyMiddleware).not.toHaveBeenCalled()
+  })
+
+  it('does not record success when the client closed before proxyReq', async () => {
+    const { options, req, res } = await httpHarness()
+    res.destroyed = true
+    res.emit('close')
+    const upstreamReq = proxyRequest()
+    options.on!.proxyReq!(upstreamReq as any, req as any, res as any, {} as any)
+    const upstreamRes = Object.assign(new EventEmitter(), { statusCode: 201, readableEnded: false })
+    options.on!.proxyRes!(upstreamRes as any, req as any, res as any)
+    upstreamRes.readableEnded = true
+    upstreamRes.emit('end')
+
+    expect(spans('box.runner_proxy_ttfb')[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(spans('box.runner_proxy_upstream')[0].status.code).toBe(SpanStatusCode.ERROR)
   })
 
   function wsHarness(authorized = true) {
@@ -486,6 +543,67 @@ describe('runner proxy telemetry', () => {
 
     expect(spans('box.exec.ws')).toHaveLength(1)
     expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
+  })
+
+  it('finishes authentication when the client closes before it completes', async () => {
+    const { service } = wsHarness()
+    const clientSocket = socket()
+    let release!: (value: null) => void
+    jest
+      .mocked((service as any).apiKeyService.getApiKeyByValue)
+      .mockReturnValue(new Promise((resolve) => (release = resolve)))
+    const pending = service.upgrade(
+      {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer blk_live_test' },
+      } as any,
+      clientSocket as any,
+      Buffer.alloc(0),
+    )
+
+    clientSocket.emit('close')
+    release(null)
+    await pending
+    clientSocket.emit('close')
+
+    expect(spans('box.exec.ws_auth')).toHaveLength(1)
+    expect(spans('box.exec.ws_auth')[0].status.code).toBe(SpanStatusCode.ERROR)
+  })
+
+  it('finishes lookup when the client closes before it completes', async () => {
+    const { service } = wsHarness()
+    const clientSocket = socket()
+    let release!: (value: unknown) => void
+    let markStarted!: () => void
+    const started = new Promise<void>((resolve) => (markStarted = resolve))
+    jest.mocked((service as any).apiKeyService.getApiKeyByValue).mockResolvedValue({
+      organizationId: 'org-1',
+      userId: 'user-1',
+      expiresAt: null,
+      permissions: [OrganizationResourcePermission.WRITE_BOXES],
+    })
+    jest.mocked((service as any).boxService.findOneByIdOrName).mockImplementation(() => {
+      Object.assign(clientSocket, { destroyed: true })
+      clientSocket.emit('close')
+      markStarted()
+      return new Promise((resolve) => (release = resolve))
+    })
+    const pending = service.upgrade(
+      {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer blk_live_test' },
+      } as any,
+      clientSocket as any,
+      Buffer.alloc(0),
+    )
+
+    await started
+    release({ id: 'box-uuid', runnerId: 'runner-1', autoResume: false })
+    await pending
+    clientSocket.emit('close')
+
+    expect(spans('box.exec.ws_lookup')).toHaveLength(1)
+    expect(spans('box.exec.ws_lookup')[0].status.code).toBe(SpanStatusCode.ERROR)
   })
 
   it('closes handshake and root spans on a socket error without open or close events', async () => {

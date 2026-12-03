@@ -251,16 +251,23 @@ export class BoxliteWsProxyService {
     upgradeReq.__boxliteExecutionId = match.execId
     upgradeReq.__boxliteWsRoot = root
     upgradeReq.__boxliteWsHandshakeSucceeded = false
+    let authentication: TimedOperation | undefined
+    let lookup: TimedOperation | undefined
     let socketError: unknown
     socket.once('error', (error) => {
       socketError = error
+      authentication?.finish('error', error)
+      lookup?.finish('error', error)
       upgradeReq.__boxliteWsConnect?.finish('error', error)
       upgradeReq.__boxliteWsHandshake?.finish('error', error)
       root.finish('error', error)
     })
     socket.once('close', () => {
-      upgradeReq.__boxliteWsConnect?.finish('error', new Error('client socket closed during handshake'))
-      upgradeReq.__boxliteWsHandshake?.finish('error', new Error('client socket closed during handshake'))
+      const error = new Error('client socket closed during handshake')
+      authentication?.finish('error', error)
+      lookup?.finish('error', error)
+      upgradeReq.__boxliteWsConnect?.finish('error', error)
+      upgradeReq.__boxliteWsHandshake?.finish('error', error)
       const upgradeFailed = upgradeReq.__boxliteWsHandshakeSucceeded === false
       root.finish(
         socketError !== undefined || upgradeFailed ? 'error' : 'success',
@@ -279,12 +286,18 @@ export class BoxliteWsProxyService {
     // Node removes the HTTP server's socket `error` listener before emitting `upgrade`,
     // and the proxy installs its own only once the runner request starts.
     const handshake = new AttachHandshake(socket)
-    const authentication = startTimedOperation(
+    authentication = startTimedOperation(
       'box.exec.ws_auth',
       { component: BoxliteWsProxyService.name, method: 'upgrade' },
       { component: BoxliteWsProxyService.name, method: 'upgrade' },
       root.ctx,
     )
+    if (socket.destroyed) {
+      const error = new Error('client socket closed during authentication')
+      authentication.finish('error', error)
+      root.finish('error', error)
+      return
+    }
     // Browsers cannot set `Authorization` on a WebSocket; they send a ticket.
     const auth = await context.with(authentication.ctx, () =>
       req.headers['authorization'] ? this.authenticate(req, match.tenant) : this.authenticateTicket(req, match),
@@ -302,12 +315,18 @@ export class BoxliteWsProxyService {
     // anything below can log the URL or forward it to the runner.
     req.url = withoutTicket(req.url ?? '')
 
-    const lookup = startTimedOperation(
+    lookup = startTimedOperation(
       'box.exec.ws_lookup',
       { component: BoxliteWsProxyService.name, method: 'upgrade', execution_id: match.execId },
       { component: BoxliteWsProxyService.name, method: 'upgrade' },
       root.ctx,
     )
+    if (socket.destroyed) {
+      const error = new Error('client socket closed during lookup')
+      lookup.finish('error', error)
+      root.finish('error', error)
+      return
+    }
     try {
       const box = await context.with(lookup.ctx, () =>
         this.boxService.findOneByIdOrName(match.boxId, auth.organization.id),

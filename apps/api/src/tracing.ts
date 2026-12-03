@@ -63,7 +63,12 @@ const otelSdk = new NodeSDK({
   }),
   instrumentations: [
     new PinoInstrumentation(),
-    new HttpInstrumentation({ requireParentforOutgoingSpans: true, disableIncomingRequestInstrumentation: true }),
+    new HttpInstrumentation({
+      requireParentforOutgoingSpans: true,
+      disableIncomingRequestInstrumentation: true,
+      ignoreOutgoingRequestHook: (options) =>
+        /\/api\/v1\/(?:[^/]+\/)?boxes\/[^/]+\/executions\/[^/]+\/attach\?[^#]*\bticket=/.test(options.path ?? ''),
+    }),
     new ExpressInstrumentation({
       ignoreLayersType: [ExpressLayerType.REQUEST_HANDLER, ExpressLayerType.MIDDLEWARE],
     }),
