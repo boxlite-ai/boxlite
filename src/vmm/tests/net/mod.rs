@@ -1058,31 +1058,20 @@ fn backend_events_use_registrar_ids_and_idle_polling_does_not_spin() {
 
 mod snapshot;
 
+/// Shutdown quiesces every device, so a device that already lost its stream
+/// must not fail the hook; `save_state` refuses it instead.
 #[test]
-fn quiesce_succeeds_and_an_active_device_cannot_restore() {
-    let (mut h, _peer) = Harness::connected();
-    assert_eq!(h.net.spec().snapshot, SnapshotSupport::Stopped);
+fn quiesce_succeeds_after_the_device_failed() {
+    let (mut h, peer) = Harness::connected();
+    drop(peer);
+    h.assert_reset(DeviceEvent::BackendReady(
+        h.net.active.as_ref().unwrap().source_id,
+    ));
     assert_eq!(h.net.quiesce(), Ok(()));
     assert_eq!(
-        h.net.restore_state(
-            DeviceSnapshot {
-                format: 0,
-                version: 0,
-                payload: vec![]
-            },
-            RestoreContext {
-                memory: h.memory.clone().into(),
-                interrupt: h.interrupt.clone(),
-                events: h.registrar.clone(),
-                waker: Arc::new(|| {}),
-                sender: h._event_loop.sender(),
-                event_idx: false,
-                indirect: false,
-            }
-        ),
-        Err(DeviceError::NeedsReset("net device is already active"))
+        h.net.save_state(),
+        Err(SnapshotError::InvalidState("net device failed"))
     );
-    assert!(h.net.active.is_some());
 }
 
 #[test]

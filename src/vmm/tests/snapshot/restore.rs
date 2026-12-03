@@ -1435,27 +1435,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
         source_control.wait_paused(E2E_WAIT).unwrap();
         assert_eq!(source_control.status(), VmStatus::Paused);
 
-        // Drain bytes already queued in the asynchronous ConsoleWorker before
-        // checking that no further serial output is produced while paused.
-        let drain_deadline = Instant::now() + Duration::from_secs(2);
-        let mut stable_rounds = 0u32;
-        let mut paused_len = source_log.len();
-        while stable_rounds < 2 && Instant::now() < drain_deadline {
-            thread::sleep(Duration::from_millis(20));
-            let current = source_log.len();
-            if current == paused_len {
-                stable_rounds += 1;
-            } else {
-                paused_len = current;
-                stable_rounds = 0;
-            }
-        }
-        thread::sleep(Duration::from_millis(250));
-        assert_eq!(
-            source_log.len(),
-            paused_len,
-            "serial output continued while paused"
-        );
+        wait_for_console_drain(&source_log, Duration::from_secs(2));
 
         source_control
             .export(&snap_files.state, &snap_files.memory)

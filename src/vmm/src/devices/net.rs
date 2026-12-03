@@ -141,11 +141,9 @@ impl VirtioDevice for Net {
 
     /// Pushes a TX frame the peer refused while the device ran: it may have
     /// drained since. A frame that still cannot finish stays in flight, and
-    /// `save_state` refuses it.
+    /// `save_state` refuses it. A device without a stream, failed or never
+    /// activated, has nothing to push; `save_state` refuses a failed device.
     fn quiesce(&mut self) -> Result<(), DeviceError> {
-        if self.failed {
-            return Err(DeviceError::NeedsReset("net"));
-        }
         let result = match self.active.as_mut() {
             Some(active) if !active.connecting => active.transmit(),
             _ => Ok(()),
