@@ -621,6 +621,9 @@ test('Go tag stays unpublished until every C SDK can be downloaded anonymously f
   const sha = git('rev-parse', 'HEAD')
   git('remote', 'add', 'origin', join(dir, 'origin.git'))
   git('push', 'origin', sha + ':refs/tags/' + tag)
+  git('-c', 'user.name=Fixture', '-c', 'user.email=ci@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-m', 'different')
+  const other = git('rev-parse', 'HEAD')
+  git('push', 'origin', other + ':refs/heads/other')
   for (const path of ['apps/infra/scripts/release-candidate.mjs', '.github/ci-config.json']) {
     mkdirSync(dirname(join(dir, path)), { recursive: true })
     copyFileSync(new URL(path, root), join(dir, path))
@@ -640,11 +643,17 @@ test('Go tag stays unpublished until every C SDK can be downloaded anonymously f
     'esac',
   ].join('\n'), { mode: 0o755 })
   writeFileSync(join(dir, 'public-fetch.mjs'), `
+    import { execFileSync } from 'node:child_process'
     globalThis.fetch = async (url, options) => {
       const request = new Request(url, options)
       const base = 'https://github.com/boxlite-ai/boxlite/releases/download/v1.2.3/'
       if (!request.url.startsWith(base) || request.method !== 'GET' || request.headers.has('authorization')) throw Error('unexpected request')
       const name = request.url.slice(base.length)
+      if (process.env.MOVE_PRODUCT_TAG && name === process.env.LAST_ARCHIVE) {
+        const ref = 'refs/tags/' + process.env.RELEASE_TAG
+        const update = process.env.MOVE_PRODUCT_TAG === 'delete' ? ['-d', ref] : [ref, process.env.MOVE_PRODUCT_TAG]
+        execFileSync('git', ['--git-dir=origin.git', 'update-ref', ...update])
+      }
       if (name === process.env.UNAVAILABLE) return new Response(null, { status: 404 })
       return new Response(name === process.env.CORRUPT ? 'wrong bytes' : name)
     }
@@ -666,13 +675,18 @@ test('Go tag stays unpublished until every C SDK can be downloaded anonymously f
     assert.equal(git('ls-remote', '--refs', 'origin', goRef), '', 'Go tag was pushed for ' + reason)
     assert.notEqual(result.status, 0, reason)
   }
+  for (const target of [other, 'delete']) {
+    const result = publish({ MOVE_PRODUCT_TAG: target, LAST_ARCHIVE: assets.at(-1).name })
+    assert.equal(git('ls-remote', '--refs', 'origin', 'refs/tags/' + tag).split('\t')[0], target === 'delete' ? '' : other)
+    assert.equal(git('ls-remote', '--refs', 'origin', goRef), '', 'a product tag changed during download must block the Go tag')
+    assert.notEqual(result.status, 0)
+    git('push', '--force', 'origin', sha + ':refs/tags/' + tag)
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = publish(attempt === 0 ? {} : { UNAVAILABLE: assets[0].name })
     assert.equal(result.status, 0, result.stderr)
     assert.equal(git('ls-remote', '--refs', 'origin', goRef), sha + '\t' + goRef)
   }
-  git('-c', 'user.name=Fixture', '-c', 'user.email=ci@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-m', 'different')
-  const other = git('rev-parse', 'HEAD')
   git('push', '--force', 'origin', other + ':' + goRef)
   const skipped = publish()
   assert.equal(skipped.status, 0, skipped.stderr)

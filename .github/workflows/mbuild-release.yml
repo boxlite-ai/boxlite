@@ -941,8 +941,8 @@ jobs:
             missing_files+=("$file")
           done
 
-          for file in "${missing_files[@]}"; do
-            npm publish "./$file" --access public --provenance
+          for index in "${!missing_files[@]}"; do
+            npm publish "./${missing_files[$index]}" --access public --provenance
           done
 
   pypi:
@@ -1030,14 +1030,14 @@ jobs:
             if [[ "$status" != 2 ]]; then exit "$status"; fi
           fi
 
-          # Fetch the current remote ref because the tag could have moved during the matrix.
+          TAG="$RELEASE_TAG" node apps/infra/scripts/release-candidate.mjs verify-public-c
+          # Downloads can take several minutes. Check the current product commit just before tagging.
           git fetch --no-tags origin "$product_ref"
           if [[ "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" != "$C_SHA" ]]; then
-            echo "Product tag $RELEASE_TAG moved during Go release tests" >&2
+            echo "Product tag $RELEASE_TAG moved before Go module publication" >&2
             exit 1
           fi
 
-          TAG="$RELEASE_TAG" node apps/infra/scripts/release-candidate.mjs verify-public-c
           git push origin "$C_SHA:$go_ref"
 
   publish_crates:
