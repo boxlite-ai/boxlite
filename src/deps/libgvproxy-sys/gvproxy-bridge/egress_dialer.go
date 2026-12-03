@@ -60,9 +60,9 @@ func newEgressDialer(filter *AllowNetFilter, subnet string) (*egressDialer, erro
 	}, nil
 }
 
-// hostResolver is the host's own resolver (cgo / getaddrinfo, not Go's), the
-// same one gvisor-tap-vsock forwards guest queries through, so what the guest
-// was told and what the gateway dials come from one source.
+// hostResolver matches the resolver gvisor-tap-vsock forwards guest queries
+// through, so what the guest was told and what the gateway dials come from one
+// source (cgo / getaddrinfo on macOS; pure-Go via -tags netgo on Linux).
 var hostResolver = &net.Resolver{PreferGo: false}
 
 // systemResolve is the production resolver every by-name path goes through. A
