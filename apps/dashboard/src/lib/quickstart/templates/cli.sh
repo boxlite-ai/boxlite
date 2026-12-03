@@ -4,7 +4,7 @@ set -euo pipefail
 export BOXLITE_REST_URL="${BOXLITE_REST_URL:-{{REST_API_URL}}}"
 export BOXLITE_REST_PATH_PREFIX="$(curl -fsS "${BOXLITE_REST_URL}/v1/me" \
   -H "Authorization: Bearer ${BOXLITE_API_KEY}" | jq -r '.path_prefix // empty')"
-box_name="sdk-quickstart-cli-$(date +%s)-$$"
+box_name="${BOXLITE_BOX_NAME:-sdk-quickstart-cli-$(date +%s)-$$}"
 
 box_id="$(boxlite create --name "$box_name" --inbound enabled ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0)"
 printf 'Created Box: %s\n' "$box_id"

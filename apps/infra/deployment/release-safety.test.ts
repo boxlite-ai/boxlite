@@ -1491,6 +1491,21 @@ test('cloud E2E requires the dev identity lane and forwards its scoped credentia
   assert.equal(upload.if, 'always()')
 })
 
+test('dev Cloud E2E runs Quickstart with source or release clients', () => {
+  const workflow = load(readFileSync(E2E_CLOUD_WORKFLOW, 'utf8'))
+  const steps = workflow.jobs.e2e.steps
+  const build = steps.find((step: any) => step.name === 'Build Quickstart examples')
+  const releaseClients = steps.find((step: any) => step.name === 'Build release C, Go and Rust subdomain clients')
+  const suite = steps.find((step: any) => step.id === 'suite')
+
+  assert.equal(suite.env.BOXLITE_E2E_QUICKSTART, "${{ (inputs.stage || 'dev') == 'dev' && '1' || '0' }}")
+  assert.equal(build?.if, "${{ (inputs.stage || 'dev') == 'dev' }}")
+  assert.equal(build.env.QUICKSTART_CLIENTS, "${{ inputs.tag && 'release' || 'source' }}")
+  assertShellLine(build.run, /^make build:e2e:quickstart$/)
+  assert.ok(steps.indexOf(releaseClients) < steps.indexOf(build))
+  assert.ok(steps.indexOf(build) < steps.indexOf(suite))
+})
+
 test('the deploy role cannot reach another stage in the SST backing store', () => {
   // One bucket and one parameter tree hold every stage's state and secrets — the live bucket carries
   // secret/boxlite/dev.json beside secret/boxlite/prod.json. With s3:* and ssm:* on '*', a job bound to

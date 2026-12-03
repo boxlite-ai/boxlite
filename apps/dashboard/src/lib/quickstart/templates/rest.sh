@@ -4,7 +4,7 @@ set -euo pipefail
 BOXLITE_REST_URL="${BOXLITE_REST_URL:-{{REST_API_URL}}}"
 auth=(-H "Authorization: Bearer ${BOXLITE_API_KEY}")
 json=(-H "Content-Type: application/json")
-name="sdk-quickstart-rest-$(date +%s)-$$"
+name="${BOXLITE_BOX_NAME:-sdk-quickstart-rest-$(date +%s)-$$}"
 prefix="$(curl -fsS "${BOXLITE_REST_URL}/v1/me" "${auth[@]}" | jq -r '.path_prefix // empty')"
 base="${BOXLITE_REST_URL}/v1${prefix:+/$prefix}"
 body="$(jq -n --arg name "$name" '{name:$name,image:"ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0",network:{inbound:{mode:"enabled"}}}')"

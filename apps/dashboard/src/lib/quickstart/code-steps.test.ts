@@ -26,6 +26,17 @@ describe('quickstart creation and execution sections', () => {
   }
 })
 
+it.each([
+  ['python', 'box.network.tunnel(("127.0.0.1", 3000))'],
+  ['typescript', 'box.network.tunnel(new SocketAddress({ port: 3000 }))'],
+  ['go', 'network.Tunnel(ctx, &net.TCPAddr{Port: 3000}, boxlite.DefaultTunnelOptions())'],
+  ['c', 'boxlite_network_tunnel(network, &target, NULL, &preview, &error)'],
+])('uses the SDK tunnel target for %s', (id, call) => {
+  const { preview } = renderOnboardingCodeSteps(id, { restApiUrl: 'https://api.example.test' })
+  expect(preview).toContain(call)
+})
+
+
 for (const item of getOnboardingInterfaces()) {
   it(`keeps ${item.id} running after creating its preview`, () => {
     const parts = renderOnboardingCodeSteps(item.id, { restApiUrl: 'https://dev.boxlite.ai/api' })

@@ -164,7 +164,8 @@ int main(void) {
     );
     char box_name[64];
     snprintf(box_name, sizeof(box_name), "sdk-quickstart-c-%ld", (long)time(NULL));
-    boxlite_options_set_name(box_options, box_name);
+    const char *requested_name = getenv("BOXLITE_BOX_NAME");
+    boxlite_options_set_name(box_options, requested_name && *requested_name ? requested_name : box_name);
     boxlite_options_set_network_inbound_enabled(box_options);
     prepare_wait(&qs);
     require_ok(
@@ -214,7 +215,9 @@ int main(void) {
     CBoxTunnelHandle *preview = NULL;
     char *url = NULL;
     require_ok(boxlite_box_network(qs.box, &network, &error), "network", &error);
-    require_ok(boxlite_network_tunnel(network, 3000, &preview, &error), "preview", &error);
+    struct sockaddr_storage target;
+    require_ok(boxlite_socket_address_parse("127.0.0.1:3000", &target, &error), "preview address", &error);
+    require_ok(boxlite_network_tunnel(network, &target, NULL, &preview, &error), "preview", &error);
     require_ok(boxlite_tunnel_uri(preview, &url, &error), "preview URL", &error);
     if (!url) { fprintf(stderr, "Cloud did not return a preview URL\n"); exit(1); }
     printf("Preview URL: %s\n", url);
