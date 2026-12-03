@@ -33,6 +33,7 @@ import { AuthContext } from '../common/decorators/auth-context.decorator'
 import type { AuthContext as Principal } from '../common/interfaces/auth-context.interface'
 import { AnalyticsService } from './services/analytics.service'
 import { AnalyticsConsentService } from './services/analytics-consent.service'
+import { logSignupAttribution, logSignupAttributionSkip, signupAttributionEvent } from './signup-attribution-log'
 
 class ConsentChoice {
   @IsBoolean() allowed: boolean
@@ -88,23 +89,32 @@ export class ConsoleAnalyticsController {
   @Post('signup-source')
   @HttpCode(204)
   async attributeSignup(@AuthContext() actor: Principal, @Body() input: SignupSourceInput) {
-    if (!validSource(input.source, input.kind)) throw new BadRequestException('Invalid signup source')
+    if (!validSource(input.source, input.kind)) {
+      logSignupAttributionSkip('invalid_source')
+      throw new BadRequestException('Invalid signup source')
+    }
+    const sourceFields = {
+      'signup.source': input.source.toLowerCase(),
+      'signup.source_type': input.kind,
+      ...(input.medium && { 'signup.medium': input.medium }),
+      ...(input.campaign && { 'signup.campaign': input.campaign }),
+    }
+    logSignupAttribution({ outcome: 'received', ...sourceFields })
     const enteredAt = new Date(input.enteredAt)
     const age = Date.now() - enteredAt.getTime()
-    if (!Number.isFinite(age) || age < 0 || age >= signupSourceLifetimeMs || !this.analytics.enabled) return
+    if (!Number.isFinite(age) || age < 0) return logSignupAttributionSkip('invalid_entry_time')
+    if (age >= signupSourceLifetimeMs) return logSignupAttributionSkip('expired_entry_time')
+    if (!this.analytics.enabled) return logSignupAttributionSkip('analytics_disabled')
     const organizationId = await this.consent.claimSignupOrganization(actor.userId, enteredAt)
-    if (!organizationId) return
+    if (!organizationId) return logSignupAttributionSkip('claim_not_accepted')
     this.analytics.capture(
       {
-        event: 'signup_attributed',
+        event: signupAttributionEvent,
         distinctId: actor.userId,
         uuid: v5('boxlite:signup-attributed:' + actor.userId, v5.URL),
         groups: { organization: organizationId },
         properties: {
-          'signup.source': input.source.toLowerCase(),
-          'signup.source_type': input.kind,
-          ...(input.medium && { 'signup.medium': input.medium }),
-          ...(input.campaign && { 'signup.campaign': input.campaign }),
+          ...sourceFields,
           ...(input.content && { 'signup.content': input.content }),
         },
       },

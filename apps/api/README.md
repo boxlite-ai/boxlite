@@ -1253,6 +1253,13 @@ Signup attribution uses the same **Product analytics** choice as Console page vi
 
 The API accepts one eligible claim per account, including across UTC midnight and concurrent tabs. It marks the claim in the existing consent row and submits `signup_attributed` with `signup.source` and `signup.source_type` for best-effort delivery. A delivery failure after the claim can therefore leave the signup unattributed.
 
+Filter the API's info logs by `event.name = signup.attribution`. The `received` outcome lists the
+validated source and source type, plus medium and campaign when present. It is emitted before eligibility
+checks, so a receipt can be followed by a skip or no PostHog delivery.
+
+The `skipped` outcome includes a `reason`, `sending` marks the HTTP request start, and `delivered`
+includes the observed PostHog 2xx `http_status`. Visibility in PostHog queries depends on subsequent ingestion.
+
 A refusal, account switch or expiry discards the pending source. Earlier page visits and clicks are never replayed.
 
 ### Who asked: the operation context
