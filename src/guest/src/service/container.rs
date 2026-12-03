@@ -968,8 +968,7 @@ impl ContainerService for GuestServer {
 }
 
 impl GuestServer {
-    /// Run a created container's init process. Reached only via the
-    /// `Container.Start` RPC — `Container.Init` creates the container and stops.
+    /// Run a created container's init process for Container.Start or Bootstrap.
     ///
     /// It deliberately does **not** check that init survived the start. Under
     /// docker semantics init *is* the user's command, and a command that finishes
@@ -980,7 +979,7 @@ impl GuestServer {
     /// still surfaces, and more precisely than before: the exit action records
     /// its code (127 for not-found, 126 for not-executable), the box stops with
     /// it, and the client that is already attached sees whatever it printed.
-    async fn run_container_init(&self, container_id: &str) -> Result<(), String> {
+    pub(super) async fn run_container_init(&self, container_id: &str) -> Result<(), String> {
         let containers = self.containers.lock().await;
         let Some(container_arc) = containers.get(container_id).cloned() else {
             return Err(format!("No such container: {}", container_id));
