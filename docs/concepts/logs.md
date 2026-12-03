@@ -2,7 +2,8 @@
 
 A box can stream the stdout and stderr of everything running in it — the main
 command and every `exec` — to one consumer on the host, without anyone being
-attached. Use it to ship a box's output to a log store.
+attached. Use it to ship a box's output to a log store. It is available in
+the Rust library; the C, Go, Python, and Node SDKs do not expose it yet.
 
 ```rust
 use boxlite::{LogEvent, LogOffset};
