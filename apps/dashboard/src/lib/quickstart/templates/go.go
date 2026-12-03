@@ -19,10 +19,8 @@ func run() error {
     })
     if err != nil { return err }
     defer rt.Close()
-    name := os.Getenv("BOXLITE_BOX_NAME")
-    if name == "" { name = fmt.Sprintf("sdk-quickstart-go-%d", time.Now().UnixNano()) }
     box, err := rt.Create(ctx, "ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0",
-        boxlite.WithName(name),
+        boxlite.WithName(fmt.Sprintf("sdk-quickstart-go-%d", time.Now().UnixNano())),
         boxlite.WithNetwork(boxlite.NetworkSpec{
             Inbound: boxlite.InboundNetworkSpec{Mode: boxlite.NetworkModeEnabled},
         }),
@@ -44,7 +42,7 @@ func run() error {
     if started.ExitCode != 0 { return fmt.Errorf("server launch exited with %d", started.ExitCode) }
     network, err := box.Network()
     if err != nil { return err }
-    preview, err := network.Tunnel(ctx, &net.TCPAddr{Port: 3000}, boxlite.DefaultTunnelOptions())
+    preview, err := network.Tunnel(ctx, &net.TCPAddr{Port: 3000}, boxlite.TunnelOptions{IsPublic: true})
     if err != nil { return err }
     defer preview.Close()
     url, err := preview.URI()

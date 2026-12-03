@@ -15,7 +15,7 @@ async def main():
     box = await rt.create(BoxOptions(
     image="ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0",
     network=NetworkSpec(inbound=InboundNetworkSpec(mode="enabled")),
-    ), name=os.environ.get("BOXLITE_BOX_NAME") or f"sdk-quickstart-python-{time.time_ns()}")
+    ), name=f"sdk-quickstart-python-{time.time_ns()}")
     print(f"Created Box: {box.id}", flush=True)
     await box.start()
 {{STEP_EXECUTION}}
@@ -27,11 +27,8 @@ async def main():
         raise RuntimeError(f"Command exited with {result.exit_code}")
 {{STEP_PREVIEW}}
     server_code = {{SERVER_PY}}
-    server = await box.exec("sh", args=[
-        "-c", 'nohup python3 -u -c "$1" >/tmp/preview.log 2>&1 </dev/null &', "sh", server_code,
-    ])
-    if (await server.wait()).exit_code != 0:
-        raise RuntimeError("Could not start the preview server")
+    # Start the server without waiting for it to exit.
+    server = await box.exec("python3", args=["-u", "-c", server_code])
     preview = await box.network.tunnel(("127.0.0.1", 3000))
     url = preview.uri()
     if not url:

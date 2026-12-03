@@ -91,8 +91,7 @@ test failure is reported against the selected version.
 After each program exits, the test checks the command result and reads the page
 from the printed preview URL.
 
-The test sets `BOXLITE_BOX_NAME` to a unique name so it can remove its Box even
-if the program fails before printing its ID.
+The test removes the Box using the ID printed by the example.
 
 ### Existing coverage
 

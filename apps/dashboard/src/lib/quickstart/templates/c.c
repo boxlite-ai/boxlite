@@ -164,8 +164,7 @@ int main(void) {
     );
     char box_name[64];
     snprintf(box_name, sizeof(box_name), "sdk-quickstart-c-%ld", (long)time(NULL));
-    const char *requested_name = getenv("BOXLITE_BOX_NAME");
-    boxlite_options_set_name(box_options, requested_name && *requested_name ? requested_name : box_name);
+    boxlite_options_set_name(box_options, box_name);
     boxlite_options_set_network_inbound_enabled(box_options);
     prepare_wait(&qs);
     require_ok(

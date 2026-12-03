@@ -9,7 +9,6 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import e2e_box_name
 from e2e_auth import auth_context
 from network_fixtures import ready
 
@@ -23,6 +22,7 @@ COMMANDS = {
     "cli": ["bash", "quickstart.sh"],
     "rest": ["bash", "quickstart-rest.sh"],
 }
+CREATED_BOX = re.compile(r"^Created Box: (\S+)$", re.MULTILINE)
 PAGE = (
     b"<!doctype html><title>BoxLite preview</title><h1>Hello from BoxLite</h1>"
     b"<p>This page is running inside your Box.</p>"
@@ -42,12 +42,10 @@ def quickstart_interfaces():
 async def test_quickstart_example(rt, interface, tmp_path):
     ctx = auth_context()
     assert ctx.auth == "api-key"
-    name = e2e_box_name()
     env = {
         **os.environ,
         "BOXLITE_API_KEY": ctx.token,
         "BOXLITE_REST_URL": ctx.url,
-        "BOXLITE_BOX_NAME": name,
         "BOXLITE_HOME": str(tmp_path),
     }
     for key in ("BOXLITE_PROFILE", "BOXLITE_CONTEXT", "BOXLITE_REST_PATH_PREFIX"):
@@ -56,6 +54,7 @@ async def test_quickstart_example(rt, interface, tmp_path):
         (tmp_path / "boxlite").symlink_to(Path(cli).resolve())
         env["PATH"] = f"{tmp_path}{os.pathsep}{env['PATH']}"
 
+    output = ""
     try:
         result = await asyncio.to_thread(
             subprocess.run,
@@ -76,13 +75,18 @@ async def test_quickstart_example(rt, interface, tmp_path):
             assert re.search(r'"exit_code":\s*0\b', output)
         else:
             assert "Hello from BoxLite" in output.splitlines()
-        info = await rt.get_info(name)
-        assert info is not None and f"Created Box: {info.id}" in output
+        created = CREATED_BOX.search(output)
+        assert created is not None
+        assert await rt.get_info(created[1]) is not None
 
         preview = re.search(r"^Preview URL: (https://\S+)$", output, re.MULTILINE)
         assert preview is not None
         await ready(preview[1], PAGE)
+    except subprocess.TimeoutExpired as timeout:
+        output = (timeout.stdout or b"").decode(errors="replace")
+        pytest.fail(f"{interface} exceeded the {timeout.timeout}-second runtime limit")
     finally:
-        info = await rt.get_info(name)
-        if info is not None:
-            await rt.remove(info.id, force=True)
+        if (created := CREATED_BOX.search(output)) and await rt.get_info(
+            created[1]
+        ) is not None:
+            await rt.remove(created[1], force=True)
