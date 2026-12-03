@@ -537,7 +537,7 @@ as completed executions with status `126` or `127`.
 | `--mount type=volume,source=NAME,target=PATH[,readonly][,sub_path=DIR]` | | Typed managed-volume mount; mutually exclusive with `-v` |
 | `--cpus N` | | CPU allocation, e.g. `2` or `0.5`; fractional values require a Linux execution host |
 | `--memory MiB` | | Memory limit (MiB) |
-| `--disk-size GB` | | Sparse rootfs disk size; smaller values than the base image are ignored |
+| `--disk-size GiB` | | Sparse rootfs disk size; smaller values than the base image are ignored |
 | `--cap-add CAPABILITY` | | Add a Linux capability (repeatable; accepts `CAP_` prefix or `ALL`) |
 | `--cap-drop CAPABILITY` | | Drop a Linux capability (repeatable; accepts `CAP_` prefix or `ALL`) |
 | `--network <enabled\|disabled>` | | Outbound network mode (default `enabled`) |
@@ -600,7 +600,7 @@ default, and `exec` still starts it on demand.
 | `--mount type=volume,source=NAME,target=PATH[,readonly][,sub_path=DIR]` | | Typed managed-volume mount; mutually exclusive with `-v` |
 | `--cpus N` | | CPU allocation, e.g. `2` or `0.5`; fractional values require a Linux execution host |
 | `--memory MiB` | | Memory limit (MiB) |
-| `--disk-size GB` | | Sparse rootfs disk size; smaller values than the base image are ignored |
+| `--disk-size GiB` | | Sparse rootfs disk size; smaller values than the base image are ignored |
 | `--cap-add CAPABILITY` | | Add a Linux capability (repeatable; accepts `CAP_` prefix or `ALL`) |
 | `--cap-drop CAPABILITY` | | Drop a Linux capability (repeatable; accepts `CAP_` prefix or `ALL`) |
 | `--network <enabled\|disabled>` | | Outbound network mode (default `enabled`) |

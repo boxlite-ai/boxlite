@@ -227,7 +227,7 @@ async fn run_container_rootfs(
 /// # Arguments
 /// * `rootfs_result` - Result of rootfs preparation (disk image or layers)
 /// * `layout` - Box filesystem layout for disk paths
-/// * `disk_size_gb` - Optional user-specified disk size in GB. If set, the COW disk
+/// * `disk_size_gb` - Optional user-specified disk size in GiB. If set, the COW disk
 ///   will have this virtual size (or the base disk size, whichever is larger).
 fn create_cow_disk(
     rootfs_result: &ContainerRootfsPrepResult,

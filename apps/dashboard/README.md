@@ -322,7 +322,7 @@ commands both come from `src/lib/quickstart/interfaces.json`.
 ## Quickstart catalog
 
 Coder Universal is no longer offered as a quickstart template. Its preset
-requested 30 GB of disk, which exceeds a 10 GB per-box disk ceiling. Removing
+requested 30 GiB of disk, which exceeds a 10 GiB per-box disk ceiling. Removing
 the preset avoids offering a configuration those organizations cannot create;
 its disk request has not been reduced without runtime validation. Existing
 boxes and custom-image support are unaffected. Old `?template=coder` links use
@@ -334,6 +334,12 @@ The console resolves shared-region names through `GET /api/shared-regions`.
 An unknown region keeps its stored ID as the display fallback. Region names do
 not depend on the selected organization, so switching organizations does not
 refetch this list.
+
+## Disk usage units
+
+Spending displays disk usage in GiB-seconds or GiB-hours, matching allocated capacity and billing.
+The analytics field `totalDiskGBSeconds` carries GiB-seconds; its name stays unchanged for compatibility.
+For example, 10 GiB allocated for 360 seconds contributes 3,600 GiB-seconds, displayed as 1 GiB-hour.
 
 ## Billing plans
 
