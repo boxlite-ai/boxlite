@@ -975,18 +975,6 @@ BoxliteErrorCode boxlite_execute(
 );
 ```
 
-Both `boxlite_box_exec` (streaming) and `boxlite_box_exec_sync` (synchronous)
-share strict `BoxliteCommand` validation and return `InvalidArgument` before
-starting the command when: `cmd->command` is `NULL` or invalid UTF-8; `argc` or
-`env_count` is negative, or positive with a `NULL` array pointer (including
-`env_count == 1`, where `env_pairs` must still be non-`NULL`); any entry in
-`args[0..argc)` or paired `env_pairs[0..env_count-(env_count%2))` is `NULL` or
-invalid UTF-8 (`env_count` counts string entries, not key/value pairs, and an
-odd trailing element is not read); or non-`NULL` `workdir` or `user` is invalid
-UTF-8. In particular, `boxlite_box_exec` rejects `NULL` or invalid UTF-8 entries
-in `args[0..argc)` or `env_pairs[0..env_count-(env_count%2))` with
-`InvalidArgument` without starting the command.
-
 #### Parameters
 
 | Parameter | Type | Description |

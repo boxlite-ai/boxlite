@@ -176,6 +176,7 @@ func (b *Box) execSync(
 		return nil, ErrRuntimeClosed
 	default:
 	}
+	b.runtime.ensureDrainRunning()
 	if err := ctx.Err(); err != nil {
 		b.runtime.agentMu.RUnlock()
 		unlock()

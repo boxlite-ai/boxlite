@@ -108,7 +108,7 @@ export interface SyncExecResult {
   /** Standard output (stdout) as a string (may be truncated if maxOutputBytes exceeded) */
   stdout: string;
 
-  /** Standard error (stderr) as a string (may be truncated if maxOutputBytes exceeded) */
+  /** Standard error (stderr) as a string (may be truncated if maxOutputBytes exceeded or guest output buffering dropped data) */
   stderr: string;
 
   /**

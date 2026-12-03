@@ -1107,6 +1107,82 @@ func TestRestCmdSyncExecCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T) {
 	}
 }
 
+func TestRestCmdSyncExecCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T) {
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	server.queueExecReply(http.StatusOK,
+		`{"exit_code":0,"stdout":"ok","stderr":"","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
+	box := server.box(t)
+
+	box.runtime.drainMu.Lock()
+	drainLocked := true
+	defer func() {
+		if drainLocked {
+			box.runtime.drainMu.Unlock()
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		cmd := box.Command("echo", "canceled")
+		cmd.Sync = true
+		_, err := cmd.Exec(ctx)
+		errCh <- err
+	}()
+
+	stackBuf := make([]byte, 128*1024)
+	deadline := time.After(5 * time.Second)
+	for {
+		agentBlocked := true
+		if box.runtime.agentMu.TryLock() {
+			box.runtime.agentMu.Unlock()
+			agentBlocked = false
+		}
+		if agentBlocked {
+			n := runtime.Stack(stackBuf, true)
+			if bytes.Contains(stackBuf[:n], []byte("ensureDrainRunning")) {
+				break
+			}
+		}
+		select {
+		case err := <-errCh:
+			t.Fatalf("Cmd.Exec returned unexpectedly before cancel: %v", err)
+		case <-deadline:
+			t.Fatal("timed out waiting for Cmd.Exec to hold agentMu and block in ensureDrainRunning")
+		default:
+			runtime.Gosched()
+		}
+	}
+
+	cancel()
+	box.runtime.drainMu.Unlock()
+	drainLocked = false
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Cmd.Exec: got %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled Cmd.Exec")
+	}
+
+	cmd2 := box.Command("echo", "ok")
+	cmd2.Sync = true
+	res, err := cmd2.Exec(context.Background())
+	if err != nil {
+		t.Fatalf("subsequent Cmd.Exec failed: %v", err)
+	}
+	if res == nil || res.Stdout != "ok" {
+		t.Fatalf("subsequent Cmd.Exec = %+v, want stdout \"ok\"", res)
+	}
+	if got := len(server.received()); got != 1 {
+		t.Fatalf("expected exactly 1 /exec HTTP request (canceled call must not submit), got %d", got)
+	}
+}
+
 func TestRestCmdSyncTruncationContract(t *testing.T) {
 	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
 	// 1. Output with stdout truncated
