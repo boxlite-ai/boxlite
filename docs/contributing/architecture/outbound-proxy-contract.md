@@ -111,6 +111,42 @@ binding and references.
 
 ## Protocols and DNS
 
+Set `network.outbound.udp` to `proxy` together with an enabled policy and a
+registered proxy name to forward guest datagrams. SOCKS5 uses UDP ASSOCIATE.
+HTTP and HTTPS use HTTP/1.1 CONNECT-UDP capsules.
+
+A new binding blocks external UDP when `udp` is omitted or explicitly set to
+`blocked`. A policy replacement that omits `udp` retains the preference while
+the Box stays bound. Unbind clears the preference and restores the ordinary UDP
+policy.
+
+The Runner installs each opted-in UDP revision closed. Cloud commits the
+release generation after the Runtime confirms that the installed and durable
+revisions match and that the attempt has cleared. A carrier negotiation failure
+drops the attempted UDP flow.
+
+Cloud holds superseded credential references until the matching generation is
+confirmed open or the owning Runtime epoch is sealed and terminated. A replacement
+request received during release leaves the existing generation pending.
+
+```mermaid
+sequenceDiagram
+    participant C as Cloud API
+    participant R as Runner Runtime
+    participant B as gvproxy
+    C->>R: Apply the bound revision
+    R->>B: Install the revision with UDP closed
+    B-->>R: Report the installed revision and generation
+    R->>R: Persist the matching revision and clear the attempt
+    R-->>C: Report the installed and durable evidence
+    C->>C: Commit the exact UDP release generation
+    C->>R: Release or retry the same revision and generation
+    R->>B: Open the matching generation once
+    B-->>R: Confirm the open generation
+    R-->>C: Report the exact open evidence
+    C->>C: Retire superseded credential references
+```
+
 | Scheme | Default port | Tunnel and authentication |
 | --- | --- | --- |
 | `http` | 80 | HTTP/1.1 CONNECT, unauthenticated or Basic over plaintext TCP. |
@@ -121,8 +157,9 @@ Canonicalize the URL host and reject userinfo, query, fragment, non-root paths, 
 and unsupported schemes. Each credential field has 1–255 printable ASCII bytes, and a Basic
 username cannot contain a colon.
 
-Reject redirects, authentication downgrade, and SOCKS
-commands other than CONNECT. Use TLS CONNECT for first-hop credential confidentiality.
+Reject redirects and authentication downgrade. SOCKS uses CONNECT for TCP and
+UDP ASSOCIATE for opted-in datagrams. Use HTTPS for first-hop credential
+confidentiality.
 
 Normalize mapped IPs before candidate checks. Refuse private, deployment-protected, and
 non-public special addresses, including the host alias.
@@ -142,9 +179,10 @@ concurrent lookups and accepts up to 32 gateway TCP DNS sessions in either mode.
 
 The lookup budget is five seconds. The bridge closes a session after a ten-second message read or write deadline.
 
-Bind blocks external UDP, including UDP DNS and QUIC, and closes existing external UDP endpoints
-before acknowledgement. The UDP delivery boundary is a complete frame written to the guest-link
-Unix socket. The bridge discards old replies still queued for that writer and waits for admitted writes.
+A managed outbound policy replacement closes the previous UDP relay before acknowledgement,
+including when the proxy name stays the same. External UDP, including UDP DNS and QUIC, follows
+the Box's UDP mode. The bridge discards old replies queued for the guest-link writer and waits
+for admitted writes to complete a full frame.
 
 Guest reads can occur after acknowledgement for frames completely written before it. A partial
 stream frame leaves the link unusable for confirmation until framing is re-established. Shutdown closes
@@ -160,25 +198,27 @@ The services socket exposes the same zone store as the two managed DNS listeners
 
 ```text
 Bound DNS lookup → captured proxy → pinned DoH
-Old UDP reply → IPv4 fragments retain the generation → tap → guest-link writer drops sealed fragments
+Old UDP reply → IP fragments retain the generation → tap → guest-link writer drops sealed fragments
 ```
 
 The UDP relay marks replies with their generation. The bridge applies two version-pinned dependency
-patches to preserve that marker through IPv4 fragmentation and the tap frame writer.
+patches to preserve that marker through IPv4 and IPv6 fragmentation and the tap frame writer.
 
 The native archive build, bridge unit tests, coverage, and vet use the same patch script. It runs
 `git apply` on temporary copies, so the module cache and any local vendor tree keep their upstream sources.
 
-Dependency upgrades must rebase both patches and pass the real-tap IPv4 fragment test.
+Dependency upgrades must rebase both patches and pass the real-tap IPv4 and IPv6 fragment tests.
 
 ### Bridge proxy connector
 
-The bridge connector accepts one approved proxy socket address and a checked IPv4 TCP target.
-It verifies both business addresses and the proxy address before opening a socket.
-HTTPS verifies the endpoint certificate chain and registered name before sending CONNECT.
+The registered connector verifies the proxy address and both business addresses before opening a
+socket. The standalone bridge forwards IPv4 guest targets. HTTPS verifies the endpoint certificate
+chain and registered name before negotiating either carrier.
 
-The connector caps all HTTP response headers for a tunnel at 32 KiB, including interim replies.
-A final 2xx starts raw tunnel data at the end of the headers, regardless of HTTP body framing.
+The connector caps the HTTP response headers at 32 KiB, including interim replies to a TCP CONNECT.
+For TCP, a final 2xx starts raw tunnel data at the end of the headers. For UDP, an HTTP/1.1 101
+with CONNECT-UDP and Capsule Protocol confirmation starts the capsule stream.
+
 SOCKS5 offers exactly one authentication method and validates the complete reply before returning.
 
 One deadline covers dial, TLS and proxy negotiation, and the connector releases the socket on failure.

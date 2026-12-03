@@ -5,14 +5,14 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::net::{
-    OutboundRevision, OutboundSnapshot,
-    gvproxy::{ManagedProxyCredential, ManagedProxyIdentity, ManagedProxyRoute},
+    ManagedOutboundSnapshot, OutboundRevision,
+    gvproxy::{ManagedProxyCredential, ManagedProxyIdentity, ManagedProxyRoute, ManagedProxyUdp},
 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProtectedRouteSnapshot {
-    pub snapshot: OutboundSnapshot,
+    pub snapshot: ManagedOutboundSnapshot,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub binding: Option<ManagedProxyIdentity>,
 }
@@ -50,6 +50,10 @@ pub enum ProtectedRouteOperation {
     SettleUnbind {
         attempt_id: OutboundRevision,
         revision: OutboundRevision,
+    },
+    ReleaseUdp {
+        expected: ProtectedRouteSnapshot,
+        generation: OutboundRevision,
     },
 }
 
@@ -145,6 +149,9 @@ pub struct ProtectedRouteReceipt {
     pub installed: Option<ProtectedRouteSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_diagnostic: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_udp: Option<ManagedProxyUdp>,
+    pub proxy_udp_supported: bool,
     pub pending_attempt: Option<OutboundRevision>,
     pub unbind_settlement: Option<OutboundRevision>,
     pub rollback: Option<ProtectedRouteRollback>,

@@ -32,7 +32,7 @@ func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 	blocked := newBlockedDestinationLog()
 	return func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
 		current := snapshot()
-		if current.ingressClosed() {
+		if current.ingressClosed() || id.LocalAddress.Len() != net.IPv4len {
 			return true
 		}
 		filter := current.filter

@@ -3,13 +3,23 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
+	"io"
 	"net"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/containers/gvisor-tap-vsock/pkg/tap"
+	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 type observedGuestLink struct {
@@ -21,6 +31,127 @@ func (l observedGuestLink) WriteGuestFrame(frame []byte, owner tcpip.PacketOwner
 	n, err := l.shapedConn.WriteGuestFrame(frame, owner)
 	l.owners <- owner
 	return n, err
+}
+
+type firstFragmentWrite struct {
+	net.Conn
+	once    sync.Once
+	entered chan struct{}
+}
+
+func (c *firstFragmentWrite) Write(frame []byte) (int, error) {
+	c.once.Do(func() { close(c.entered) })
+	return c.Conn.Write(frame)
+}
+
+func TestManagedLinkIPv6FragmentsKeepOwnerThroughRealTap(t *testing.T) {
+	const mtu = 1280
+	cfg := testGvproxyConfig()
+	gateway := tcpip.AddrFromSlice(net.ParseIP("fd00::1").To16())
+	guest := tcpip.AddrFromSlice(net.ParseIP("fd00::2").To16())
+	link, err := tap.NewLinkEndpoint(false, mtu, cfg.GatewayMac, gateway.String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switcher := tap.NewSwitch(false, mtu)
+	link.Connect(switcher)
+	switcher.Connect(link)
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	defer func() { s.Close(); s.Wait() }()
+	if err := s.CreateNIC(1, link); err != nil {
+		t.Fatal(err)
+	}
+	address := tcpip.AddressWithPrefix{Address: gateway, PrefixLen: 64}
+	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: address}, stack.AddressProperties{}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: address.Subnet(), NIC: 1}})
+	guestMAC := mac(t, cfg.GuestMac)
+	if err := s.AddStaticNeighbor(1, ipv6.ProtocolNumber, guest, guestMAC); err != nil {
+		t.Fatal(err)
+	}
+	peer, linkSocket := net.Pipe()
+	defer peer.Close()
+	defer linkSocket.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), forwardWindow)
+	defer cancel()
+	entered := make(chan struct{})
+	owners := make(chan tcpip.PacketOwner, 8)
+	shaped := newShapedConn(&firstFragmentWrite{Conn: linkSocket, entered: entered}, 4, &RateLimitConfig{RX: bucketCfg(65536, 100)}, nil)
+	defer shaped.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = switcher.Accept(ctx, observedGuestLink{shapedConn: shaped, owners: owners}, types.QemuProtocol)
+	}()
+	t.Cleanup(func() {
+		_ = peer.Close()
+		<-done
+	})
+	_ = peer.SetDeadline(time.Now().Add(forwardWindow))
+	learn := make([]byte, header.EthernetMinimumSize)
+	header.Ethernet(learn).Encode(&header.EthernetFields{SrcAddr: guestMAC, DstAddr: link.LinkAddress(), Type: header.IPv4ProtocolNumber})
+	if _, err := peer.Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(learn))), learn...)); err != nil {
+		t.Fatal(err)
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for len(switcher.CAM()) == 0 {
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatal("tap did not learn the guest address")
+		}
+	}
+	var events waiter.Queue
+	endpoint, stackErr := s.NewEndpoint(udp.ProtocolNumber, ipv6.ProtocolNumber, &events)
+	if stackErr != nil {
+		t.Fatal(stackErr)
+	}
+	defer endpoint.Close()
+	if err := endpoint.Bind(tcpip.FullAddress{NIC: 1, Addr: gateway, Port: 443}); err != nil {
+		t.Fatal(err)
+	}
+	generation := newUDPLinkGeneration()
+	endpoint.SetOwner(generation)
+	if _, err := endpoint.Write(bytes.NewReader(make([]byte, 3000)), tcpip.WriteOptions{To: &tcpip.FullAddress{NIC: 1, Addr: guest, Port: 12345}}); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		select {
+		case owner := <-owners:
+			if owner != generation {
+				t.Fatal("IPv6 fragment reached the tap without its UDP generation")
+			}
+		case <-ctx.Done():
+			t.Fatal("IPv6 fragment did not reach the tap writer")
+		}
+	}
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("first fragment was never admitted to the guest link")
+	}
+	generation.seal()
+	var length [4]byte
+	if _, err := io.ReadFull(peer, length[:]); err != nil {
+		t.Fatal(err)
+	}
+	frame := make([]byte, binary.BigEndian.Uint32(length[:]))
+	if _, err := io.ReadFull(peer, frame); err != nil || header.Ethernet(frame).Type() != header.IPv6ProtocolNumber {
+		t.Fatalf("first admitted frame is not complete IPv6: %v", err)
+	}
+	if err := generation.wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	var timeout net.Error
+	if _, err := io.ReadFull(peer, length[:]); !errors.As(err, &timeout) || !timeout.Timeout() {
+		t.Fatalf("sealed generation sent another fragment: %v", err)
+	}
 }
 
 func TestManagedLinkFragmentOwnerThroughRealTap(t *testing.T) {

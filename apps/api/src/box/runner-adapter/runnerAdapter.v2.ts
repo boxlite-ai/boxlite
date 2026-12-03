@@ -73,12 +73,14 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     }
   }
 
-  async supportsProtectedBootstrap(): Promise<boolean> {
-    return (await this.protectedBootstrap?.supportsProtectedBootstrap()) ?? false
+  async supportsProtectedBootstrap(recovery = false, volumeRestart = false, udp = false): Promise<boolean> {
+    return (await this.protectedBootstrap?.supportsProtectedBootstrap(recovery, volumeRestart, udp)) ?? false
   }
 
-  async protectedBootstrapCapability() {
-    return (await this.supportsProtectedBootstrap()) ? ('supported' as const) : ('unverified' as const)
+  async protectedBootstrapCapability(recovery = false, volumeRestart = false, udp = false) {
+    return (await this.supportsProtectedBootstrap(recovery, volumeRestart, udp))
+      ? ('supported' as const)
+      : ('unverified' as const)
   }
 
   async managedOutbound(boxId: string, epoch: string, command: ManagedCommand, claim?: string) {
@@ -225,14 +227,30 @@ export class RunnerAdapterV2 implements RunnerAdapter {
           },
           manager,
         )
-        return this.jobService.createJob(manager, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, {
-          ...payload,
-          secretCredential,
-        }, lockOwner)
+        return this.jobService.createJob(
+          manager,
+          JobType.CREATE_BOX,
+          this.runner.id,
+          ResourceType.BOX,
+          box.id,
+          {
+            ...payload,
+            secretCredential,
+          },
+          lockOwner,
+        )
       })
       await this.jobService.notifyRunner(job.runnerId, job.id)
     } else {
-      await this.jobService.createJob(null, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, payload, lockOwner)
+      await this.jobService.createJob(
+        null,
+        JobType.CREATE_BOX,
+        this.runner.id,
+        ResourceType.BOX,
+        box.id,
+        payload,
+        lockOwner,
+      )
     }
 
     this.logger.debug(`Created CREATE_BOX job for box ${box.id} on runner ${this.runner.id}`)

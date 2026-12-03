@@ -66,6 +66,9 @@ func newRegisteredProxyConnector(cfg proxyConnectorConfig, endpoint string, port
 				return nil, proxySetupError(ctx, proxyUnreachable)
 			}
 		}
+		if target.Protocol == "udp" {
+			return selected.connectDatagram(ctx, dial, target)
+		}
 		return selected.connect(ctx, dial, target)
 	}, nil
 }

@@ -373,6 +373,29 @@ impl BoxliteRuntime {
         name: Option<String>,
         proxy: Option<&str>,
     ) -> Result<LiteBox, crate::ManagedCreateError> {
+        self.create_with_managed_proxy_policy(options, name, proxy, None)
+            .await
+    }
+
+    /// Create a Cloud Box with an explicit UDP mode for its registered outbound proxy.
+    pub async fn create_with_outbound_proxy_udp(
+        &self,
+        options: BoxOptions,
+        name: Option<String>,
+        proxy: &str,
+        udp: crate::OutboundUdpMode,
+    ) -> Result<LiteBox, crate::ManagedCreateError> {
+        self.create_with_managed_proxy_policy(options, name, Some(proxy), Some(udp))
+            .await
+    }
+
+    async fn create_with_managed_proxy_policy(
+        &self,
+        options: BoxOptions,
+        name: Option<String>,
+        proxy: Option<&str>,
+        udp: Option<crate::OutboundUdpMode>,
+    ) -> Result<LiteBox, crate::ManagedCreateError> {
         options.sanitize_create()?;
         if matches!(options.rootfs, crate::RootfsSpec::Checkpoint(_)) {
             return Err(BoxliteError::InvalidArgument(
@@ -384,7 +407,7 @@ impl BoxliteRuntime {
             .map(crate::runtime::outbound_proxy::proxy_name)
             .transpose()?;
         self.backend
-            .create_with_managed_outbound_proxy(options, name, proxy)
+            .create_with_managed_outbound_proxy(options, name, proxy, udp)
             .await
     }
 

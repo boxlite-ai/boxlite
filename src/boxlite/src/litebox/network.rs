@@ -421,8 +421,9 @@ impl NetworkHandle {
 
     /// Replace outbound policy, including the entire allowlist.
     ///
-    /// Enabled with an empty list removes allowlist restrictions. Existing
-    /// connections retain their policy; disabled suspends network traffic.
+    /// Enabled with an empty list removes allowlist restrictions. Established
+    /// TCP connections keep their policy while networking stays enabled.
+    /// Disabled suspends network traffic.
     pub async fn update_outbound(&self, config: OutboundNetworkConfig) -> BoxliteResult<()> {
         config.validate()?;
         self.network_backend.update_outbound(config).await
@@ -431,6 +432,7 @@ impl NetworkHandle {
     /// Replace the complete Cloud outbound policy and proxy selection.
     ///
     /// Use None to explicitly unbind the current proxy.
+    /// Replacement closes the previous managed UDP relay.
     pub async fn update_outbound_proxy(
         &self,
         config: OutboundNetworkConfig,
@@ -438,7 +440,20 @@ impl NetworkHandle {
     ) -> BoxliteResult<()> {
         config.validate()?;
         self.network_backend
-            .update_outbound_proxy(config, proxy)
+            .update_outbound_proxy(config, proxy, None)
+            .await
+    }
+
+    /// Replace the Cloud outbound policy and explicitly set the proxy's UDP mode.
+    pub async fn update_outbound_proxy_udp(
+        &self,
+        config: OutboundNetworkConfig,
+        proxy: &str,
+        udp: crate::OutboundUdpMode,
+    ) -> BoxliteResult<()> {
+        config.validate()?;
+        self.network_backend
+            .update_outbound_proxy(config, Some(proxy), Some(udp))
             .await
     }
 

@@ -152,6 +152,7 @@ func (c ProtectedBootConfig) protectedJobRequest(
 	}
 	if ready {
 		request.Header.Set("X-BoxLite-Protected-Ready", "true")
+		request.Header.Set("X-BoxLite-Protected-UDP", "true")
 	}
 	response, err := c.client.Do(request)
 	if err != nil {

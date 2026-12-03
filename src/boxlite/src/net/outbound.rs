@@ -3,7 +3,7 @@
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::runtime::options::OutboundNetworkConfig;
+use crate::runtime::options::{NetworkMode, OutboundNetworkConfig, OutboundUdpMode};
 
 /// Opaque identity shared by a persisted policy and its applied snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -58,6 +58,81 @@ impl<'de> Deserialize<'de> for OutboundRevision {
 pub struct OutboundSnapshot {
     pub policy: OutboundNetworkConfig,
     pub revision: OutboundRevision,
+}
+
+/// Protected Runner wire and persistence record, including the UDP preference.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedOutboundSnapshot {
+    pub policy: ManagedOutboundPolicy,
+    pub revision: OutboundRevision,
+}
+
+impl ManagedOutboundSnapshot {
+    pub(crate) fn ordinary(&self) -> OutboundSnapshot {
+        OutboundSnapshot {
+            policy: self.policy.ordinary(),
+            revision: self.revision.clone(),
+        }
+    }
+}
+
+impl From<OutboundSnapshot> for ManagedOutboundSnapshot {
+    fn from(snapshot: OutboundSnapshot) -> Self {
+        Self {
+            policy: ManagedOutboundPolicy::new(snapshot.policy, None),
+            revision: snapshot.revision,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct ManagedOutboundSnapshotStatus {
+    #[serde(flatten)]
+    pub(crate) snapshot: ManagedOutboundSnapshot,
+    pub(crate) application_state: OutboundApplicationState,
+}
+
+impl ManagedOutboundSnapshotStatus {
+    pub(crate) fn ordinary(&self) -> OutboundSnapshotStatus {
+        OutboundSnapshotStatus {
+            snapshot: self.snapshot.ordinary(),
+            application_state: self.application_state,
+        }
+    }
+}
+
+/// Complete policy exchanged across the managed Runner boundary.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedOutboundPolicy {
+    pub mode: NetworkMode,
+    #[serde(default)]
+    pub allow_net: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp: Option<OutboundUdpMode>,
+}
+
+impl ManagedOutboundPolicy {
+    pub(crate) fn new(config: OutboundNetworkConfig, udp: Option<OutboundUdpMode>) -> Self {
+        Self {
+            mode: config.mode,
+            allow_net: config.allow_net,
+            udp,
+        }
+    }
+
+    pub(crate) fn ordinary(&self) -> OutboundNetworkConfig {
+        OutboundNetworkConfig {
+            mode: self.mode.clone(),
+            allow_net: self.allow_net.clone(),
+        }
+    }
+
+    pub(crate) fn proxies_udp(&self) -> bool {
+        self.mode == NetworkMode::Enabled && self.udp == Some(OutboundUdpMode::Proxy)
+    }
 }
 
 /// Installation phase observed at the network backend.

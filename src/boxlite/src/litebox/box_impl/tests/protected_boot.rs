@@ -58,7 +58,7 @@ async fn protected_boot_removal_keeps_exact_retry_proof_across_runtime_reopen() 
         attempt_id: OutboundRevision::fresh(),
         registration_id: None,
         registration_revision: None,
-        policy: bx.network().outbound_snapshot().await.unwrap(),
+        policy: bx.network().outbound_snapshot().await.unwrap().into(),
     };
     let epoch = OutboundRevision::fresh();
     let retired = ProtectedBootReceipt {
@@ -158,9 +158,9 @@ async fn protected_boot_retirement_refuses_ineligible_boxes_without_changing_egr
             attempt_id: OutboundRevision::fresh(),
             registration_id: Some(OutboundRevision::fresh()),
             registration_revision: Some(OutboundRevision::fresh()),
-            policy: bx.network().outbound_snapshot().await.unwrap(),
+            policy: bx.network().outbound_snapshot().await.unwrap().into(),
         };
-        let before = key.policy.clone();
+        let before = key.policy.ordinary();
         let retirement = bx.retire_protected_boot(key).await;
 
         assert!(!bx.has_protected_boot().await.unwrap());
@@ -196,7 +196,7 @@ async fn protected_boot_gate_retirement_requires_durable_seal() {
         attempt_id: OutboundRevision::fresh(),
         registration_id: Some(OutboundRevision::fresh()),
         registration_revision: Some(OutboundRevision::parse("3").unwrap()),
-        policy: bx.network().outbound_snapshot().await.unwrap(),
+        policy: bx.network().outbound_snapshot().await.unwrap().into(),
     };
     let epoch = OutboundRevision::fresh();
     let generation = OutboundRevision::fresh();
@@ -320,7 +320,7 @@ async fn check_protected_owner_exit_before_seal(retire_directly: bool) {
         attempt_id: OutboundRevision::fresh(),
         registration_id: None,
         registration_revision: None,
-        policy: bx.network().outbound_snapshot().await.unwrap(),
+        policy: bx.network().outbound_snapshot().await.unwrap().into(),
     };
     let epoch = OutboundRevision::fresh();
     let generation = OutboundRevision::fresh();
@@ -417,7 +417,8 @@ async fn protected_boot_retirement_survives_orphan_recovery_and_blocks_replay() 
         policy: OutboundSnapshot {
             policy: OutboundNetworkConfig::default(),
             revision: OutboundRevision::fresh(),
-        },
+        }
+        .into(),
     };
     let receipt = bx.retire_protected_boot(key.clone()).await.unwrap();
     assert_eq!(receipt.outcome, ProtectedBootOutcome::Retired);

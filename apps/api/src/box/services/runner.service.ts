@@ -323,13 +323,15 @@ export class RunnerService {
       where: runnerFilter,
     })
 
-    const eligible = params.requiresProtectedProxyBootstrap ? await this.proxyCapableRunners(runners) : runners
+    const eligible = params.requiresProtectedProxyBootstrap
+      ? await this.proxyCapableRunners(runners, params.requiresProtectedProxyUdp)
+      : runners
     return eligible.sort((a, b) => b.availabilityScore - a.availabilityScore).slice(0, 10)
   }
 
-  private async proxyCapableRunners(runners: Runner[]): Promise<Runner[]> {
+  private async proxyCapableRunners(runners: Runner[], udp = false): Promise<Runner[]> {
     const assessed = await Promise.all(
-      runners.map(async (runner) => ({ runner, capability: await this.proxyBootstrapCapability(runner) })),
+      runners.map(async (runner) => ({ runner, capability: await this.proxyBootstrapCapability(runner, udp) })),
     )
     const eligible = assessed.filter(({ capability }) => capability === 'supported').map(({ runner }) => runner)
     if (!eligible.length && assessed.length && assessed.every(({ capability }) => capability !== 'unverified')) {
@@ -341,11 +343,13 @@ export class RunnerService {
 
   private async proxyBootstrapCapability(
     runner: Runner,
+    udp = false,
   ): Promise<'supported' | 'unverified' | ProxyPlacementDiagnostic> {
     try {
       if (runner.apiVersion === '2') {
         const adapter = await this.runnerAdapterFactory.create(runner)
-        return (await adapter.protectedBootstrapCapability?.(true)) === 'supported'
+        return (await adapter.protectedBootstrapCapability?.(true, ...(udp ? ([false, true] as const) : []))) ===
+          'supported'
           ? 'supported'
           : 'runner_proxy_unsupported'
       }
@@ -354,7 +358,7 @@ export class RunnerService {
       if (protocol === 'http:') return 'runner_proxy_tls_unsupported'
       if (protocol !== 'https:') return 'unverified'
       const adapter = await this.runnerAdapterFactory.create(runner)
-      const capability = await adapter.protectedBootstrapCapability?.(true)
+      const capability = await adapter.protectedBootstrapCapability?.(true, ...(udp ? ([false, true] as const) : []))
       return capability === 'unsupported' ? 'runner_proxy_unsupported' : (capability ?? 'unverified')
     } catch {
       return 'unverified'
@@ -1146,6 +1150,7 @@ export class GetRunnerParams {
   availabilityScoreThreshold?: number
   requiresPrivileged?: boolean
   requiresProtectedProxyBootstrap?: boolean
+  requiresProtectedProxyUdp?: boolean
 }
 
 interface AvailabilityScoreParams {

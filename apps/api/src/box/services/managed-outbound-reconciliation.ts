@@ -1,6 +1,8 @@
 import { ConflictException } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
 import type { ProxyRegistryStore } from '../outbound-proxy/proxy-registry.store'
+import type { OutboundControlRecord } from '../entities/outbound-control-record'
+import { proxiesUdp } from '../runner-adapter/network-policy'
 import {
   authenticatedRollback,
   ManagedBinding,
@@ -96,6 +98,24 @@ function matchesPin(pin: Pin | undefined, binding: ManagedBinding | null, runner
   )
 }
 
+async function retireUdpReleasePins(
+  { box, manager }: LockedOutboundBox,
+  managed: NonNullable<OutboundControlRecord['managed']>,
+) {
+  for (const [kind, attempt] of Object.entries(managed.udpRelease?.pins ?? {})) {
+    const [removed] = await manager.query(
+      `WITH removed AS (
+         DELETE FROM outbound_proxy_reference
+         WHERE organization_id = $1 AND box_id = $2 AND kind = $3
+           AND attempt_id = $4 AND runner_id = $5 AND runtime_epoch = $6
+         RETURNING kind
+       ) SELECT kind FROM removed`,
+      [box.organizationId, box.id, kind, attempt, managed.runnerId, managed.epoch],
+    )
+    if (!removed) throw new ConflictException('UDP release reference ownership differs')
+  }
+}
+
 /** Reconcile exact observations from the assigned Runner under the primary Box lock. */
 export async function reconcileManagedOutbound(
   locked: LockedOutboundBox,
@@ -145,15 +165,57 @@ export async function reconcileManagedOutbound(
     return true
   }
 
+  if (managed.udpRelease) {
+    const { generation, revision } = managed.udpRelease
+    if (
+      revision !== current.snapshot.revision ||
+      !proxiesUdp(current.snapshot.policy) ||
+      receipt.unbind_settlement !== null ||
+      !sameManagedSnapshot(receipt.durable, current) ||
+      receipt.proxy_udp?.epoch !== managed.epoch ||
+      receipt.proxy_udp?.generation !== generation
+    )
+      return false
+    const released =
+      receipt.proxy_udp.phase === 'open'
+        ? receipt
+        : await control({
+            operation: 'release_udp',
+            expected: current,
+            generation,
+          }).catch(() => undefined)
+    if (
+      !released ||
+      released.runner_id !== managed.runnerId ||
+      released.epoch !== managed.epoch ||
+      released.pending_attempt !== null ||
+      released.unbind_settlement !== null ||
+      !released.installed ||
+      !sameManagedSnapshot(released.durable, current) ||
+      !sameManagedSnapshot(released.installed, current) ||
+      released.proxy_udp?.epoch !== managed.epoch ||
+      released.proxy_udp?.generation !== generation ||
+      released.proxy_udp.phase !== 'open'
+    )
+      return false
+    await retireUdpReleasePins(locked, managed)
+    await locked.write({ ...record, managed: { ...managed, udpRelease: undefined } }, undefined, null)
+    return true
+  }
+
   const pending = managed.pending
   if (!pending || !sameManagedSnapshot(pending.predecessor, current)) return false
   if (managed.restoration) {
     const restore = managed.restoration
     if (!confirmsManagedApply(receipt, restore)) return false
     const marker = managedUnbindMarker(restore)
-    const release = marker ? { attemptId: marker, revision: restore.candidate.snapshot.revision } : undefined
-    await settlePinChange(locked, restore.candidate, false, release)
-    return !release
+    const revision = restore.candidate.snapshot.revision
+    const unbindRelease = marker ? { attemptId: marker, revision } : undefined
+    const udp = proxiesUdp(restore.candidate.snapshot.policy)
+    if (udp && receipt.proxy_udp?.phase !== 'installed_closed') return false
+    const udpRelease = udp ? { revision, generation: receipt.proxy_udp.generation } : undefined
+    await settlePinChange(locked, restore.candidate, false, { unbindRelease, udpRelease })
+    return !unbindRelease
   }
   const restored = authenticatedRollback(receipt, managed.runnerId, managed.epoch, pending)
   const marker = managedUnbindMarker(pending)
@@ -164,9 +226,13 @@ export async function reconcileManagedOutbound(
     sameManagedSnapshot(receipt.durable, current)
   if (!applied && !restored && !retired) return false
   const next = applied ? pending.candidate : (restored ?? current)
-  const unbindRelease = applied && marker ? { attemptId: marker, revision: next.snapshot.revision } : undefined
+  const revision = next.snapshot.revision
+  const unbindRelease = applied && marker ? { attemptId: marker, revision } : undefined
+  const udp = !retired && proxiesUdp(next.snapshot.policy)
+  if (udp && receipt.proxy_udp?.phase !== 'installed_closed') return false
+  const udpRelease = udp ? { revision, generation: receipt.proxy_udp.generation } : undefined
   if (applied) confirmed?.({ update: pending, runnerId: managed.runnerId, epoch: managed.epoch })
-  await settlePinChange(locked, next, applied, unbindRelease)
+  await settlePinChange(locked, next, applied, { unbindRelease, udpRelease })
   return !unbindRelease
 }
 
@@ -181,8 +247,13 @@ export async function settleTerminatedOutbound(locked: LockedOutboundBox): Promi
   const pending = managed.pending
   if (!pending) {
     if (evidence.pending || !sameManagedSnapshot(evidence.durable, current)) return false
-    if (managed.unbindRelease) {
-      await locked.write({ ...record, managed: { ...managed, unbindRelease: undefined } }, undefined, null)
+    if (managed.unbindRelease || managed.udpRelease) {
+      await retireUdpReleasePins(locked, managed)
+      await locked.write(
+        { ...record, managed: { ...managed, unbindRelease: undefined, udpRelease: undefined } },
+        undefined,
+        null,
+      )
     }
     return true
   }
@@ -252,7 +323,10 @@ async function settlePinChange(
   locked: LockedOutboundBox,
   next: ManagedSnapshot,
   applied: boolean,
-  unbindRelease?: { attemptId: string; revision: string },
+  {
+    unbindRelease,
+    udpRelease,
+  }: Pick<NonNullable<OutboundControlRecord['managed']>, 'unbindRelease' | 'udpRelease'> = {},
 ) {
   const { box, manager } = locked
   const record = outboundRecord(box)
@@ -291,13 +365,21 @@ async function settlePinChange(
     }
   }
 
+  const releasePins: Partial<Record<'pending' | 'retained', string>> = {}
+  if (udpRelease) {
+    if (applied && committed) releasePins.retained = committed.attempt_id
+    if (!applied && candidate) releasePins[shadowKind] = candidate.attempt_id
+    if (restorationPin) releasePins.pending = restorationPin.attempt_id
+  }
   if (applied && committed) {
     await manager.query(
-      "DELETE FROM outbound_proxy_reference WHERE organization_id = $1 AND box_id = $2 AND kind = 'committed'",
+      udpRelease
+        ? "UPDATE outbound_proxy_reference SET kind = 'retained' WHERE organization_id = $1 AND box_id = $2 AND kind = 'committed'"
+        : "DELETE FROM outbound_proxy_reference WHERE organization_id = $1 AND box_id = $2 AND kind = 'committed'",
       [box.organizationId, box.id],
     )
   }
-  if (candidate) {
+  if (candidate && (applied || !udpRelease)) {
     await manager.query(
       applied
         ? "UPDATE outbound_proxy_reference SET kind = 'committed' WHERE organization_id = $1 AND box_id = $2 AND kind = 'pending'"
@@ -305,7 +387,7 @@ async function settlePinChange(
       applied ? [box.organizationId, box.id] : [box.organizationId, box.id, shadowKind],
     )
   }
-  if (restorationPin) {
+  if (restorationPin && !udpRelease) {
     await manager.query(
       "DELETE FROM outbound_proxy_reference WHERE organization_id = $1 AND box_id = $2 AND kind = 'pending'",
       [box.organizationId, box.id],
@@ -322,9 +404,12 @@ async function settlePinChange(
         restoration: undefined,
         claim: undefined,
         unbindRelease,
+        ...(udpRelease
+          ? { udpRelease: Object.keys(releasePins).length ? { ...udpRelease, pins: releasePins } : udpRelease }
+          : {}),
       },
     },
     next.snapshot,
-    unbindRelease ? new Date() : null,
+    unbindRelease || udpRelease ? new Date() : null,
   )
 }

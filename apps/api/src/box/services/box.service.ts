@@ -123,7 +123,7 @@ import { SecretServerClient } from './secret-server-client'
 import { ManagedOutboundBootstrap } from './managed-outbound-bootstrap'
 import { outboundRecord } from '../stores/outbound-policy.store'
 import { ManagedOutboundCoordinator } from './managed-outbound.coordinator'
-import { OutboundPolicy } from '../runner-adapter/network-policy'
+import { OutboundPolicy, OutboundUdpMode } from '../runner-adapter/network-policy'
 import { RunnerOutboundControl } from '../runner-adapter/outbound-control'
 import { OutboundPrecondition } from './outbound-policy.coordinator'
 import { isCuratedSelector, withoutRegistryProxy } from '../../image/utils/image-ref.util'
@@ -153,6 +153,7 @@ export type BoxCreationOptions = {
   /** Authenticated creator, supplied by the caller rather than the request DTO. */
   createdBy?: string
   outboundProxy?: string | null
+  outboundUdp?: OutboundUdpMode
   /** Internal transactional admission/ownership; never accepted from a public DTO. */
   onPersist?: (manager: EntityManager, box: Box) => Promise<void>
 }
@@ -378,6 +379,16 @@ export class BoxService {
       }
     }
     const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
+    if (
+      options.outboundUdp !== undefined &&
+      (proxyName === null || (options.outboundUdp === 'proxy' && !outboundEnabled))
+    ) {
+      throw new BadRequestException({
+        message: 'Proxied UDP requires an enabled proxy binding',
+        code: 'outbound_create_rejected',
+      })
+    }
+    const outboundUdp = options.outboundUdp === 'blocked' ? undefined : options.outboundUdp
     if (hasDisabledOutboundRules(outboundEnabled ? 'enabled' : 'disabled', createBoxDto.outboundAllowNet)) {
       if (explicitProxy)
         throw new BadRequestException({ message: DISABLED_OUTBOUND_RULES_ERROR, code: 'outbound_create_rejected' })
@@ -565,7 +576,12 @@ export class BoxService {
       const runnerOptions =
         proxyName === null
           ? { regions: [region.id], boxClass }
-          : { regions: [region.id], boxClass, requiresProtectedProxyBootstrap: true }
+          : {
+              regions: [region.id],
+              boxClass,
+              requiresProtectedProxyBootstrap: true,
+              ...(outboundUdp === undefined ? {} : { requiresProtectedProxyUdp: true }),
+            }
       const insertedBox = await this.persistOnAvailableRunner(box, runnerOptions, async (runner) => {
         let managed = proxyName !== null
         if (!managed && proxyEnabled && this.outboundBootstrap) {
@@ -581,7 +597,7 @@ export class BoxService {
         const onPersist = managed
           ? async (manager: EntityManager, inserted: Box) => {
               await options.onPersist?.(manager, inserted)
-              await this.outboundBootstrap.seed(manager, inserted, proxyName)
+              await this.outboundBootstrap.seed(manager, inserted, proxyName, outboundUdp)
             }
           : options.onPersist
         const insert = () =>
@@ -1649,7 +1665,11 @@ export class BoxService {
     const allowNet = this.resolveOutboundAllowNet(policy.allow_net) ?? []
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
     const resolved = { ...policy, allow_net: allowNet }
-    if (proxy !== undefined || (await this.outboundCoordinator?.recognizes(box.id, organizationId))) {
+    if (
+      policy.udp !== undefined ||
+      proxy !== undefined ||
+      (await this.outboundCoordinator?.recognizes(box.id, organizationId))
+    ) {
       if (!this.outboundCoordinator || process.env.OUTBOUND_PROXY_REGISTRY_ENABLED !== 'true')
         throw new ConflictException({
           message: 'Managed outbound proxy is unavailable',

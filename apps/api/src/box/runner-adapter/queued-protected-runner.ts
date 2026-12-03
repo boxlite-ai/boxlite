@@ -32,8 +32,8 @@ export class QueuedProtectedRunner implements ProtectedBootControl {
     private readonly configuration: (placement: ProtectedBootPlacement) => Record<string, unknown>,
   ) {}
 
-  supportsProtectedBootstrap(): Promise<boolean> {
-    return this.queue.ready(this.runnerId)
+  supportsProtectedBootstrap(_recovery = false, _volumeRestart = false, udp = false): Promise<boolean> {
+    return this.queue.ready(this.runnerId, udp)
   }
 
   async startProtectedBox(

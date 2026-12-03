@@ -31,6 +31,7 @@ export function sameOutboundSnapshot(left: OutboundSnapshot, right: OutboundSnap
 function samePolicy(left: OutboundPolicy, right: OutboundPolicy): boolean {
   return (
     left.mode === right.mode &&
+    left.udp === right.udp &&
     left.allow_net.length === right.allow_net.length &&
     left.allow_net.every((rule, index) => rule === right.allow_net[index])
   )
@@ -41,7 +42,8 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 function policy(value: unknown): value is OutboundPolicy {
-  if (!record(value) || Object.keys(value).some((key) => !['mode', 'allow_net'].includes(key))) return false
+  if (!record(value) || Object.keys(value).some((key) => !['mode', 'allow_net', 'udp'].includes(key))) return false
+  if (value.udp !== undefined && value.udp !== 'blocked' && value.udp !== 'proxy') return false
   if (!['enabled', 'disabled'].includes(value.mode as string) || !Array.isArray(value.allow_net)) return false
   if (value.allow_net.some((rule) => typeof rule !== 'string' || !rule || rule !== rule.trim())) return false
   if (value.mode === 'disabled' && value.allow_net.length) return false

@@ -52,9 +52,14 @@ export function outboundRecord(box: Box): OutboundControlRecord {
 }
 
 export function persistedOutbound(box: Box): OutboundSnapshot {
+  const { revision, udp } = outboundRecord(box)
   const result: OutboundSnapshot = {
-    revision: outboundRecord(box).revision,
-    policy: { mode: box.outboundEnabled ? 'enabled' : 'disabled', allow_net: box.outboundAllowNet ?? [] },
+    revision,
+    policy: {
+      mode: box.outboundEnabled ? 'enabled' : 'disabled',
+      allow_net: box.outboundAllowNet ?? [],
+      ...(udp === undefined ? {} : { udp }),
+    },
   }
   if (!validOutboundSnapshot(result)) throw new ServiceUnavailableException('Stored outbound policy is invalid')
   return result
@@ -114,7 +119,7 @@ export class OutboundPolicyStore {
         WITH due AS (
           SELECT id FROM box WHERE "outboundControlDueAt" <= now()
             AND (("outboundControl" -> 'bootstrap') ? 'generation'
-              OR "outboundControl" -> 'managed' ?| ARRAY['pending', 'unbindRelease']
+              OR "outboundControl" -> 'managed' ?| ARRAY['pending', 'unbindRelease', 'udpRelease']
               OR COALESCE(("outboundControl" #>> '{managed,retirement,resolved}')::boolean, false) = false
                 AND "outboundControl" #> '{managed,retirement}' IS NOT NULL
               OR ("prevRunnerId" IS NOT NULL AND "outboundControl" -> 'managed' IS NOT NULL))
@@ -203,8 +208,13 @@ export class OutboundPolicyStore {
           ) {
             throw new ServiceUnavailableException('Invalid confirmed outbound transaction')
           }
+          const outboundControl = { ...control }
+          if (confirmed) {
+            if (confirmed.policy.udp === undefined) delete outboundControl.udp
+            else outboundControl.udp = confirmed.policy.udp
+          }
           const update = {
-            outboundControl: control,
+            outboundControl,
             ...(confirmed
               ? {
                   outboundEnabled: confirmed.policy.mode === 'enabled',

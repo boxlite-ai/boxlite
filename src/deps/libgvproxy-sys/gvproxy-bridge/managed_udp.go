@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"net"
-	"strconv"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -27,7 +27,7 @@ type managedUDP struct {
 	slots      chan struct{}
 }
 
-func newManagedUDP(ctx context.Context, s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, dial dialFunc) *managedUDP {
+func newManagedUDP(ctx context.Context, s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, connect connectFunc, payloadLimit int) *managedUDP {
 	ctx, cancel := context.WithCancel(ctx)
 	relay := &managedUDP{
 		ctx: ctx, cancel: cancel, generation: newUDPLinkGeneration(),
@@ -57,8 +57,16 @@ func newManagedUDP(ctx context.Context, s *stack.Stack, nat map[tcpip.Address]tc
 			destination = translated
 		}
 		natLock.Unlock()
-		address := net.JoinHostPort(destination.String(), strconv.Itoa(int(id.LocalPort)))
-		go relay.runFlow(gonet.NewUDPConn(&queue, endpoint), address, dial)
+		original, originalOK := netip.AddrFromSlice(id.LocalAddress.AsSlice())
+		translated, translatedOK := netip.AddrFromSlice(destination.AsSlice())
+		guest := gonet.NewUDPConn(&queue, endpoint)
+		if !originalOK || !translatedOK || id.LocalPort == 0 {
+			_ = guest.Close()
+			relay.finishFlow()
+			return
+		}
+		target := egressTarget{PolicyIP: original.Unmap(), ConnectionIP: translated.Unmap(), Port: id.LocalPort, Protocol: "udp"}
+		go relay.runFlow(guest, target, connect, payloadLimit)
 	})
 	return relay
 }
@@ -85,7 +93,7 @@ func (r *managedUDP) finishFlow() {
 	r.generation.finish(false)
 }
 
-func (r *managedUDP) runFlow(guest net.Conn, address string, dial dialFunc) {
+func (r *managedUDP) runFlow(guest net.Conn, target egressTarget, connect connectFunc, payloadLimit int) {
 	defer r.finishFlow()
 	closeGuest := sync.OnceFunc(func() { _ = guest.Close() })
 	defer closeGuest()
@@ -97,12 +105,16 @@ func (r *managedUDP) runFlow(guest net.Conn, address string, dial dialFunc) {
 	if err := guest.SetReadDeadline(time.Now().Add(upstreamDialTimeout)); err != nil {
 		return
 	}
-	first := make([]byte, forwarder.UDPBufSize)
-	size, err := guest.Read(first)
+	bufferSize := forwarder.UDPBufSize
+	if payloadLimit > 0 {
+		bufferSize = payloadLimit + 1
+	}
+	first := make([]byte, bufferSize)
+	size, err := readManagedDatagram(guest, first, payloadLimit)
 	if err != nil || setup.Err() != nil {
 		return
 	}
-	host, err := dial(setup, "udp4", address)
+	host, err := connect(setup, target)
 	expired := setup.Err() != nil
 	cancel()
 	if host == nil {
@@ -139,19 +151,28 @@ func (r *managedUDP) runFlow(guest net.Conn, address string, dial dialFunc) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		copyManagedDatagrams(host, guest, make([]byte, forwarder.UDPBufSize), send)
+		copyManagedDatagrams(host, guest, make([]byte, bufferSize), payloadLimit, send)
 		closeFlow()
 	}()
-	copyManagedDatagrams(guest, host, first, send)
+	copyManagedDatagrams(guest, host, first, payloadLimit, send)
 	closeFlow()
 	<-done
 }
 
-func copyManagedDatagrams(source, destination net.Conn, scratch []byte, send func(net.Conn, []byte) bool) {
+func copyManagedDatagrams(source, destination net.Conn, scratch []byte, limit int, send func(net.Conn, []byte) bool) {
 	for {
-		n, err := source.Read(scratch)
+		n, err := readManagedDatagram(source, scratch, limit)
 		if err != nil || !send(destination, scratch[:n]) {
 			return
+		}
+	}
+}
+
+func readManagedDatagram(source net.Conn, scratch []byte, limit int) (int, error) {
+	for {
+		n, err := source.Read(scratch)
+		if err != nil || limit == 0 || n <= limit {
+			return n, err
 		}
 	}
 }

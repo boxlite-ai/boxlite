@@ -128,6 +128,40 @@ impl GvproxyBackend {
         binding: Option<&super::ManagedProxyIdentity>,
         action: super::RecoveryGateAction,
     ) -> BoxliteResult<()> {
+        self.change_managed_gate(
+            "/network/outbound/recovery-gate",
+            gate,
+            revision,
+            binding,
+            action,
+        )
+        .await
+    }
+
+    pub(crate) async fn release_proxy_udp(
+        &self,
+        gate: &super::ManagedRecoveryGateId,
+        revision: &OutboundRevision,
+        binding: &super::ManagedProxyIdentity,
+    ) -> BoxliteResult<()> {
+        self.change_managed_gate(
+            "/network/outbound/proxy-udp",
+            gate,
+            revision,
+            Some(binding),
+            super::RecoveryGateAction::Release,
+        )
+        .await
+    }
+
+    async fn change_managed_gate(
+        &self,
+        path: &str,
+        gate: &super::ManagedRecoveryGateId,
+        revision: &OutboundRevision,
+        binding: Option<&super::ManagedProxyIdentity>,
+        action: super::RecoveryGateAction,
+    ) -> BoxliteResult<()> {
         #[derive(serde::Serialize)]
         struct Request<'a> {
             #[serde(flatten)]
@@ -143,9 +177,7 @@ impl GvproxyBackend {
             action,
         })
         .map_err(|_| BoxliteError::Network("Invalid managed recovery gate request".into()))?;
-        let (status, _) = self
-            .request(Method::PUT, "/network/outbound/recovery-gate", Some(body))
-            .await?;
+        let (status, _) = self.request(Method::PUT, path, Some(body)).await?;
         match status {
             204 => Ok(()),
             409 | 412 => Err(BoxliteError::InvalidState(
@@ -162,19 +194,21 @@ impl GvproxyBackend {
         replacement: &OutboundReplacement,
         epoch: &OutboundRevision,
         route: Option<&super::ManagedProxyRoute>,
+        policy: &crate::net::ManagedOutboundPolicy,
     ) -> BoxliteResult<OutboundReplaceOutcome> {
         #[derive(serde::Serialize)]
         struct Request<'a> {
             #[serde(flatten)]
-            policy: &'a crate::runtime::options::OutboundNetworkConfig,
+            policy: &'a crate::net::ManagedOutboundPolicy,
             proxy_route: Option<&'a super::ManagedProxyRoute>,
         }
         let body = serde_json::to_string(&Request {
-            policy: &replacement.candidate().policy,
+            policy,
             proxy_route: route,
         })
         .map_err(|_| BoxliteError::Internal("Invalid managed proxy replacement".into()))?;
-        self.replace_snapshot(replacement, body, Some(epoch)).await
+        self.replace_snapshot(replacement, body, Some(epoch), policy.udp)
+            .await
     }
 
     /// One-shot HTTP/1.1 request to the services socket. Returns `(status, body)`.
@@ -427,6 +461,7 @@ impl GvproxyBackend {
         replacement: &OutboundReplacement,
         body: String,
         epoch: Option<&OutboundRevision>,
+        udp: Option<crate::OutboundUdpMode>,
     ) -> BoxliteResult<OutboundReplaceOutcome> {
         let candidate = replacement.candidate();
         let mut headers = HeaderMap::new();
@@ -488,13 +523,13 @@ impl GvproxyBackend {
         {
             return Err(BoxliteError::Network("outbound acknowledgement revision is missing, malformed, or mismatched; application is uncertain".into()));
         }
-        let applied: crate::runtime::options::OutboundNetworkConfig = serde_json::from_str(&body)
-            .map_err(|e| {
-            BoxliteError::Network(format!(
-                "invalid outbound acknowledgement; application is uncertain: {e}"
-            ))
-        })?;
-        if applied != candidate.policy {
+        let applied: crate::net::ManagedOutboundPolicy =
+            serde_json::from_str(&body).map_err(|e| {
+                BoxliteError::Network(format!(
+                    "invalid outbound acknowledgement; application is uncertain: {e}"
+                ))
+            })?;
+        if applied.ordinary() != candidate.policy || applied.udp != udp {
             return Err(BoxliteError::Network("outbound acknowledgement policy differs from the candidate; application is uncertain".into()));
         }
         Ok(OutboundReplaceOutcome::Applied)
@@ -507,7 +542,7 @@ impl NetworkBackend for GvproxyBackend {
         #[derive(serde::Deserialize)]
         struct StatusResponse {
             #[serde(flatten)]
-            status: crate::net::OutboundSnapshotStatus,
+            status: crate::net::ManagedOutboundSnapshotStatus,
             capabilities: Vec<String>,
         }
         let (status, body) = self
@@ -537,13 +572,13 @@ impl NetworkBackend for GvproxyBackend {
                 "backend lacks revision-v1 capability".into(),
             ));
         }
-        observed
-            .status
+        let snapshot = observed.status.ordinary();
+        snapshot
             .snapshot
             .policy
             .validate()
             .map_err(|e| BoxliteError::Network(format!("invalid outbound status policy: {e}")))?;
-        Ok(observed.status)
+        Ok(snapshot)
     }
 
     async fn replace_outbound_snapshot(
@@ -552,7 +587,7 @@ impl NetworkBackend for GvproxyBackend {
     ) -> BoxliteResult<crate::net::OutboundReplaceOutcome> {
         let body = serde_json::to_string(&replacement.candidate().policy)
             .map_err(|e| BoxliteError::Internal(e.to_string()))?;
-        self.replace_snapshot(replacement, body, None).await
+        self.replace_snapshot(replacement, body, None, None).await
     }
 
     async fn set_outbound(
@@ -578,9 +613,11 @@ impl NetworkBackend for GvproxyBackend {
     async fn outbound(&self) -> BoxliteResult<crate::runtime::options::OutboundNetworkConfig> {
         let (status, body) = self.request(Method::GET, "/network/outbound", None).await?;
         match status {
-            200..=299 => serde_json::from_str(&body).map_err(|e| {
-                BoxliteError::Network(format!("invalid outbound policy response: {e}"))
-            }),
+            200..=299 => serde_json::from_str::<crate::net::ManagedOutboundPolicy>(&body)
+                .map(|policy| policy.ordinary())
+                .map_err(|e| {
+                    BoxliteError::Network(format!("invalid outbound policy response: {e}"))
+                }),
             404 | 405 => Err(BoxliteError::Unsupported(
                 "gvproxy does not support policy updates; restart with an updated runtime".into(),
             )),

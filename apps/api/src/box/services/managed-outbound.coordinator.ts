@@ -1,4 +1,4 @@
-import { ConflictException, HttpException, Injectable, Optional } from '@nestjs/common'
+import { BadRequestException, ConflictException, HttpException, Injectable, Optional } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { DataSource, EntityManager } from 'typeorm'
@@ -7,6 +7,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { ProxyRegistryStore } from '../outbound-proxy/proxy-registry.store'
 import { OutboundControl, OutboundSnapshot, validOutboundSnapshot } from '../runner-adapter/outbound-control'
+import { proxiesUdp } from '../runner-adapter/network-policy'
 import {
   ManagedBinding,
   checkedManagedReceipt,
@@ -126,9 +127,11 @@ export class ManagedOutboundCoordinator {
       !!managed &&
       !managed.pending &&
       !managed.unbindRelease &&
+      !managed.udpRelease &&
       !record.pending &&
       receipt?.pending_attempt === null &&
       receipt.unbind_settlement === null &&
+      (!proxiesUdp(snapshot.policy) || receipt.proxy_udp?.phase === 'open') &&
       installedProxy !== undefined &&
       this.confirms(receipt, { snapshot, binding: managed.binding })
     const diagnostic = confirmed && receipt ? await this.readDiagnostic(id, org, receipt) : undefined
@@ -136,9 +139,17 @@ export class ManagedOutboundCoordinator {
       persisted: snapshot,
       runtime_persisted: receipt?.durable.snapshot ?? snapshot,
       observed: installed ? { ...installed.snapshot, application_state: 'confirmed' } : null,
-      application_state: confirmed ? 'confirmed' : staged || record.pending ? 'pending' : 'uncertain',
+      application_state: confirmed
+        ? 'confirmed'
+        : staged || record.pending || managed?.udpRelease
+          ? 'pending'
+          : 'uncertain',
       ...(staged ? { pending_revision: staged.policy_revision } : {}),
-      capabilities: ['revision-v1', 'managed-proxy-v1'],
+      capabilities: [
+        'revision-v1',
+        'managed-proxy-v1',
+        ...(receipt?.proxy_udp_supported ? ['managed-proxy-udp-v1'] : []),
+      ],
       proxy: {
         desired: desired ?? null,
         committed: committed ?? null,
@@ -177,6 +188,7 @@ export class ManagedOutboundCoordinator {
       managed.restoration ||
       managed.retirement ||
       managed.unbindRelease ||
+      managed.udpRelease ||
       !this.confirms(receipt, { snapshot: persistedOutbound(box), binding: managed.binding })
     )
       return undefined
@@ -236,16 +248,23 @@ export class ManagedOutboundCoordinator {
       let record = outboundRecord(locked.box)
       if (
         queued &&
-        (!isDeepStrictEqual(queued.record, record) || record.managed.pending || record.managed.unbindRelease)
+        (!isDeepStrictEqual(queued.record, record) ||
+          record.managed.pending ||
+          record.managed.unbindRelease ||
+          record.managed.udpRelease)
       )
         return 'busy'
       const runner = await this.runner(locked, control).catch((error: unknown) => {
         if (error instanceof ConflictException) throw blocked(error.message)
         throw error
       })
-      if ((record.managed.pending || record.managed.unbindRelease) && !(await reconcileManagedOutbound(locked, runner)))
+      if (
+        (record.managed.pending || record.managed.unbindRelease || record.managed.udpRelease) &&
+        !(await reconcileManagedOutbound(locked, runner))
+      )
         return 'busy'
       record = outboundRecord(locked.box)
+      if (record.managed.udpRelease) return 'busy'
       const current = { snapshot: persistedOutbound(locked.box), binding: record.managed.binding }
       if (matches && !matches(current.snapshot.revision)) return 'stale'
       if (proxy === undefined && current.binding) return 'busy'
@@ -258,6 +277,16 @@ export class ManagedOutboundCoordinator {
       const status = queued ? queuedStatus : await runner({ operation: 'inspect' }).catch(() => undefined)
       if (status?.pending_attempt !== null || !this.confirms(status, current) || status.unbind_settlement !== null)
         return 'busy'
+      if (
+        policy.udp !== undefined &&
+        ((proxy ?? null) === null || (policy.udp === 'proxy' && policy.mode === 'disabled'))
+      )
+        throw new BadRequestException('Proxied UDP requires an enabled proxy binding')
+      const udp = proxy === null ? undefined : (policy.udp ?? current.snapshot.policy.udp)
+      if ((current.snapshot.policy.udp !== undefined || udp !== undefined) && !status.proxy_udp_supported) return 'busy'
+      const candidatePolicy = rollout
+        ? current.snapshot.policy
+        : { mode: policy.mode, allow_net: policy.allow_net, ...(udp ? { udp } : {}) }
       const binding = await this.registry.reserveUpdateInTransaction(
         locked.manager,
         this.owner(locked.box, record.managed.epoch, attemptId),
@@ -278,7 +307,7 @@ export class ManagedOutboundCoordinator {
             pending: {
               attempt_id: attemptId,
               predecessor: current,
-              candidate: { snapshot: rollout ? { ...snapshot, policy: current.snapshot.policy } : snapshot, binding },
+              candidate: { snapshot: { ...snapshot, policy: candidatePolicy }, binding },
             },
           },
         },
@@ -297,6 +326,11 @@ export class ManagedOutboundCoordinator {
     // The commit above must be visible before the Runtime unbind fence is released.
     if (outboundRecord(box).managed?.unbindRelease) {
       await this.advance(id, org, control).catch(() => undefined)
+    }
+    if (outboundRecord(box).managed?.udpRelease) {
+      const released = await this.advance(id, org, control).catch(() => undefined)
+      if (!released || outboundRecord(released).managed?.udpRelease) throw unconfirmed()
+      return released
     }
     return box
   }
@@ -371,9 +405,9 @@ export class ManagedOutboundCoordinator {
   ): Promise<Box> {
     const { box, record, run } = queued
     const { managed } = record
-    const { epoch, runnerId, pending, restoration, unbindRelease } = managed
+    const { epoch, runnerId, pending, restoration, unbindRelease, udpRelease } = managed
     if (expectedAttempt && pending?.attempt_id !== expectedAttempt) return box
-    if (!pending && !unbindRelease) return box
+    if (!pending && !unbindRelease && !udpRelease) return box
     const readOnly = async () => {
       throw conflict()
     }
@@ -393,6 +427,15 @@ export class ManagedOutboundCoordinator {
       })
       return (await settle(receipt)).box
     }
+    if (udpRelease) {
+      const receipt = await run(epoch, {
+        operation: 'release_udp',
+        expected: { snapshot: persistedOutbound(box), binding: managed.binding },
+        generation: udpRelease.generation,
+      })
+      return (await settle(receipt)).box
+    }
+    if (!pending) return box
     const update = restoration ?? pending
     if (!managed.claim) {
       const inspected = await run(epoch, { operation: 'inspect' })
@@ -462,7 +505,7 @@ export class ManagedOutboundCoordinator {
       const runner = await this.runner(locked, control)
       const record = outboundRecord(locked.box)
       const managed = record.managed
-      if (!managed.pending && !managed.unbindRelease) return { box: locked.box }
+      if (!managed.pending && !managed.unbindRelease && !managed.udpRelease) return { box: locked.box }
       if (expectedAttempt && managed.pending?.attempt_id !== expectedAttempt) return { box: locked.box }
       if (await reconcileManagedOutbound(locked, runner, undefined, confirmed)) return { box: locked.box }
       const pending = outboundRecord(locked.box).managed?.pending

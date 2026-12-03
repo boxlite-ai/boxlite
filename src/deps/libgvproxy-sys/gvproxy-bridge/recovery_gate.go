@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
 )
 
 const outboundRecoveryGatePath = "/network/outbound/recovery-gate"
+const outboundProxyUDPPath = "/network/outbound/proxy-udp"
 
 type recoveryGateID struct {
 	Epoch      string `json:"epoch"`
@@ -32,6 +34,32 @@ type recoveryGateRequest struct {
 	Binding  *managedProxyBinding `json:"binding"`
 }
 
+type managedProxyUDP struct {
+	recoveryGateID
+	Phase string `json:"phase"`
+}
+
+func (s *outboundSnapshot) prepareProxyUDP() error {
+	if s.policy.UDP != "proxy" {
+		return nil
+	}
+	if s.proxyDNS == nil || s.proxyDNS.binding == nil {
+		return fmt.Errorf("proxied UDP requires a managed binding")
+	}
+	if s.policy.Mode == "disabled" {
+		return nil
+	}
+	generation, err := newOutboundRevision()
+	if err != nil {
+		return err
+	}
+	s.proxyUDP = &managedProxyUDP{
+		recoveryGateID: recoveryGateID{Epoch: s.proxyDNS.binding.Epoch, Generation: generation},
+		Phase:          "installed_closed",
+	}
+	return nil
+}
+
 func (p *outboundPolicyController) serveRecoveryGate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPut {
 		w.Header().Set("Allow", "PUT")
@@ -49,22 +77,56 @@ func (p *outboundPolicyController) serveRecoveryGate(w http.ResponseWriter, r *h
 		defer controller.SetReadDeadline(time.Time{})
 	}
 	var request recoveryGateRequest
+	udpOnly := r.URL.Path == outboundProxyUDPPath
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF ||
 		!request.valid() || !validOutboundRevision(request.Revision) ||
-		(request.Action != "release" && request.Action != "seal") {
+		(request.Action != "release" && (udpOnly || request.Action != "seal")) {
 		http.Error(w, "invalid recovery gate request", http.StatusBadRequest)
 		return
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if status := p.changeRecoveryGate(r.Context(), request); status != http.StatusNoContent {
+	var status int
+	if udpOnly {
+		status = p.releaseProxyUDP(r.Context(), request)
+	} else {
+		status = p.changeRecoveryGate(r.Context(), request)
+	}
+	if status != http.StatusNoContent {
 		http.Error(w, "recovery gate change was not confirmed", status)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (p *outboundPolicyController) releaseProxyUDP(ctx context.Context, request recoveryGateRequest) int {
+	if ctx.Err() != nil {
+		return http.StatusServiceUnavailable
+	}
+	active := p.active.Load()
+	if active.proxyUDP == nil || active.proxyUDP.recoveryGateID != request.recoveryGateID ||
+		active.revision != request.Revision || !recoveryBindingMatches(active, request.Binding) {
+		return http.StatusPreconditionFailed
+	}
+	if active.state != "confirmed" || active.ingressClosed() {
+		return http.StatusConflict
+	}
+	if active.proxyUDP.Phase == "open" {
+		return http.StatusNoContent
+	}
+	next := *active
+	udp := *active.proxyUDP
+	udp.Phase = "open"
+	next.proxyUDP = &udp
+	next.udpRelay = p.newUDPRelay(&next)
+	if !p.publish(&next, next.state) {
+		next.udpRelay.seal()
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusNoContent
 }
 
 func (p *outboundPolicyController) changeRecoveryGate(ctx context.Context, request recoveryGateRequest) int {
@@ -88,9 +150,7 @@ func (p *outboundPolicyController) changeRecoveryGate(ctx context.Context, reque
 			return http.StatusNoContent
 		}
 		gate.Closed = false
-		if !next.ingressClosed() && next.proxyDNS == nil {
-			next.udpRelay = p.newUDPRelay()
-		}
+		next.udpRelay = p.newUDPRelay(&next)
 		if !p.publish(&next, next.state) {
 			if next.udpRelay != nil {
 				next.udpRelay.seal()

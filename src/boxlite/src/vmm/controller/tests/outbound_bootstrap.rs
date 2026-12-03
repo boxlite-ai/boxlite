@@ -46,7 +46,8 @@ fn outbound_bootstrap_protected_wire_requires_route_and_policy() {
         policy: OutboundSnapshot {
             policy: Default::default(),
             revision: OutboundRevision::fresh(),
-        },
+        }
+        .into(),
         route: Some(ManagedProxyRoute {
             binding: ManagedProxyIdentity {
                 registration_id: OutboundRevision::parse("reg-one").unwrap(),

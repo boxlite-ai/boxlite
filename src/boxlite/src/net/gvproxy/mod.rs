@@ -48,6 +48,7 @@ pub use managed::{
     ManagedProxyCredential, ManagedProxyIdentity, ManagedProxyRoute, ManagedRecoveryGateId,
 };
 pub(crate) use managed::{ManagedProxyStatus, RecoveryGateAction};
+pub use managed::{ManagedProxyUdp, ManagedProxyUdpPhase};
 pub use services::GvproxyBackend;
 pub use stats::{NetworkStats, TcpStats};
 

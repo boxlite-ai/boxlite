@@ -54,6 +54,7 @@ pub(crate) trait RuntimeBackend: Send + Sync {
         _options: BoxOptions,
         _name: Option<String>,
         _proxy: Option<&str>,
+        _udp: Option<crate::OutboundUdpMode>,
     ) -> Result<LiteBox, crate::ManagedCreateError> {
         Err(super::outbound_proxy::requires_cloud().into())
     }
@@ -276,6 +277,7 @@ pub(crate) trait BoxNetworkBackend: Send + Sync {
         &self,
         _config: OutboundNetworkConfig,
         _proxy: Option<&str>,
+        _udp: Option<crate::OutboundUdpMode>,
     ) -> BoxliteResult<()> {
         Err(BoxliteError::Unsupported(
             "Registered proxy binding requires BoxLite Cloud".into(),

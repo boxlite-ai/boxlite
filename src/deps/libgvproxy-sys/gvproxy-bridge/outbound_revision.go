@@ -127,7 +127,11 @@ func (p *outboundPolicyController) serveStatus(w http.ResponseWriter, r *http.Re
 	}
 	capabilities := []string{"revision-v1"}
 	if snapshot.managed {
-		capabilities = append(capabilities, "managed-proxy-v1")
+		capabilities = append(capabilities, "managed-proxy-v1", "managed-proxy-udp-v1")
+	}
+	var proxyUDP *managedProxyUDP
+	if snapshot.state == "confirmed" && (snapshot.recoveryGate == nil || !snapshot.recoveryGate.Sealed) {
+		proxyUDP = snapshot.proxyUDP
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
@@ -137,8 +141,9 @@ func (p *outboundPolicyController) serveStatus(w http.ResponseWriter, r *http.Re
 		Capabilities []string             `json:"capabilities"`
 		Binding      *managedProxyBinding `json:"binding,omitempty"`
 		RecoveryGate *recoveryGate        `json:"recovery_gate,omitempty"`
+		ProxyUDP     *managedProxyUDP     `json:"proxy_udp,omitempty"`
 		Diagnostic   *proxyFailure        `json:"proxy_diagnostic,omitempty"`
-	}{snapshot.policy, snapshot.revision, snapshot.state, capabilities, binding, snapshot.recoveryGate, diagnostic})
+	}{snapshot.policy, snapshot.revision, snapshot.state, capabilities, binding, snapshot.recoveryGate, proxyUDP, diagnostic})
 }
 
 func outboundETag(revision string) string { return strconv.Quote(revision) }

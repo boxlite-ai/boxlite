@@ -1,4 +1,5 @@
 import type { OutboundSnapshot } from '../runner-adapter/outbound-control'
+import type { OutboundUdpMode } from '../runner-adapter/network-policy'
 import type { ManagedBinding, ManagedUpdate, SealedEvidence } from '../runner-adapter/protected-outbound'
 import type { ProtectedBootKey, ProtectedBootReceipt } from '../runner-adapter/protected-runner'
 
@@ -36,6 +37,7 @@ export type OutboundPending = {
 export type OutboundControlRecord = {
   version: 1
   revision: string
+  udp?: OutboundUdpMode
   pending?: OutboundPending
   bootstrap?: BootstrapIntent
   bootstrapGeneration?: string
@@ -51,5 +53,10 @@ export type OutboundControlRecord = {
     rolloutRetry?: string
     retirement?: { evidence: SealedEvidence; terminated: boolean; resolved?: boolean }
     unbindRelease?: { attemptId: string; revision: string }
+    udpRelease?: {
+      revision: string
+      generation: string
+      pins?: Partial<Record<'pending' | 'retained', string>>
+    }
   }
 }

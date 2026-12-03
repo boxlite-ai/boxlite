@@ -44,6 +44,38 @@ func TestProtectedReadinessRequiresNativeRuntime(t *testing.T) {
 	}
 }
 
+func TestProtectedUDPPolicySurvivesRunnerAuthorization(t *testing.T) {
+	var job protectedJob
+	const command = `{"command":{"operation":"prepare","key":{"policy":{"revision":"rev","policy":{"mode":"enabled","allow_net":[],"udp":"proxy"}}}}}`
+	if err := json.Unmarshal([]byte(command), &job); err != nil {
+		t.Fatal(err)
+	}
+	key := job.Command.Key
+	normalizeProtectedKey(&key)
+	control := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Key struct {
+				Policy struct {
+					Policy map[string]json.RawMessage `json:"policy"`
+				} `json:"policy"`
+			} `json:"key"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+		}
+		if actual := request.Key.Policy.Policy["udp"]; string(actual) != `"proxy"` {
+			t.Errorf("Runner authorized policy UDP mode %q, want proxy", actual)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer control.Close()
+	cfg := NewProtectedBootConfig(control.URL+"/api", "test-token")
+	cfg.client.Transport = control.Client().Transport
+	if _, err := cfg.protectedJobRequest(t.Context(), http.MethodPost, "job/authorize", map[string]any{"key": key}, nil, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type unreadBody struct{ t *testing.T }
 
 func (b unreadBody) Read([]byte) (int, error) {

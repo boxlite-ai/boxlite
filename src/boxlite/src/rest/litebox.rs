@@ -773,17 +773,20 @@ impl BoxNetworkBackend for RestBox {
         &self,
         config: OutboundNetworkConfig,
         proxy: Option<&str>,
+        udp: Option<crate::OutboundUdpMode>,
     ) -> BoxliteResult<()> {
         #[derive(serde::Serialize)]
         struct Replace<'a> {
             #[serde(flatten)]
             config: OutboundNetworkConfig,
             proxy: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            udp: Option<crate::OutboundUdpMode>,
         }
         self.client
             .put_no_content(
                 &format!("/boxes/{}/network/outbound", self.box_id_str()),
-                &Replace { config, proxy },
+                &Replace { config, proxy, udp },
             )
             .await
     }

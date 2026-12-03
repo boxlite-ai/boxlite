@@ -10,8 +10,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-// Published snapshots are immutable. A flow keeps its filter and dialer even
-// when a replacement publishes another snapshot or changes application state.
+// Published snapshots are immutable. A live flow keeps its captured filter and dialer.
 type outboundSnapshot struct {
 	policy       outboundPolicy
 	revision     string
@@ -19,6 +18,7 @@ type outboundSnapshot struct {
 	dialer       *egressDialer
 	proxyDNS     *proxyDNSResolver
 	udpRelay     *managedUDP
+	proxyUDP     *managedProxyUDP
 	managed      bool
 	blockAll     bool
 	recoveryGate *recoveryGate
@@ -48,6 +48,9 @@ func (p *outboundPolicyController) compileRoute(policy outboundPolicy, revision 
 	}
 	if previous := p.active.Load(); previous != nil {
 		next.recoveryGate = previous.recoveryGate
+		if err := next.prepareProxyUDP(); err != nil {
+			return nil, err
+		}
 	}
 	next.configureResolution(p.dnsWork)
 	return next, nil

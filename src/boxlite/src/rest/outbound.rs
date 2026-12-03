@@ -3,6 +3,7 @@ use super::client::{ApiClient, transport_error};
 use super::error::map_http_body;
 use super::managed_proxy::{ManagedErrorBody, public_json, read_error};
 use crate::net::{
+    ManagedOutboundPolicy, ManagedOutboundSnapshot, ManagedOutboundSnapshotStatus,
     OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
     OutboundSnapshot, OutboundStatus,
 };
@@ -70,9 +71,10 @@ async fn decode_outbound_policy(response: Response) -> BoxliteResult<OutboundNet
     {
         return Err(uncertain("proxy must be a registration name or null"));
     }
-    let policy: OutboundNetworkConfig =
+    let policy: ManagedOutboundPolicy =
         serde_json::from_value(serde_json::Value::Object(fields))
             .map_err(|_| uncertain("unsupported outbound policy fields or values"))?;
+    let policy = policy.ordinary();
     policy
         .validate()
         .map_err(|_| uncertain("invalid outbound policy"))?;
@@ -110,7 +112,7 @@ impl ApiClient {
         }
         #[derive(Deserialize)]
         struct WireStatus {
-            persisted: OutboundSnapshot,
+            persisted: ManagedOutboundSnapshot,
             application_state: OutboundApplicationState,
             #[serde(default)]
             proxy: Readback,
@@ -211,6 +213,14 @@ impl ApiClient {
     }
 
     pub(super) async fn read_outbound_status(&self, box_id: &str) -> BoxliteResult<OutboundStatus> {
+        #[derive(Deserialize)]
+        struct WireStatus {
+            persisted: ManagedOutboundSnapshot,
+            observed: Option<ManagedOutboundSnapshotStatus>,
+            application_state: OutboundApplicationState,
+            pending_revision: Option<OutboundRevision>,
+            observation_error: Option<String>,
+        }
         let response = self
             .outbound_request(
                 Method::GET,
@@ -220,9 +230,14 @@ impl ApiClient {
             .send()
             .await
             .map_err(transport_error)?;
-        let status: OutboundStatus = checked(response).await?.json().await.map_err(body_error)?;
-        status.persisted.policy.validate().map_err(uncertain)?;
-        if let Some(observed) = &status.observed {
+        let status: WireStatus = checked(response).await?.json().await.map_err(body_error)?;
+        let persisted = status.persisted.ordinary();
+        persisted.policy.validate().map_err(uncertain)?;
+        let observed = status
+            .observed
+            .as_ref()
+            .map(ManagedOutboundSnapshotStatus::ordinary);
+        if let Some(observed) = &observed {
             observed.snapshot.policy.validate().map_err(uncertain)?;
         }
         if status.application_state == OutboundApplicationState::Confirmed
@@ -236,7 +251,13 @@ impl ApiClient {
                 "confirmed status lacks matching durable and completed live state",
             ));
         }
-        Ok(status)
+        Ok(OutboundStatus {
+            persisted,
+            observed,
+            application_state: status.application_state,
+            pending_revision: status.pending_revision,
+            observation_error: status.observation_error,
+        })
     }
 
     pub(super) async fn replace_outbound_snapshot(

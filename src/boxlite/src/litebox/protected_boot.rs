@@ -9,7 +9,7 @@ use super::protected_outbound::{
     ProtectedRouteControl, ProtectedRouteRollback, ProtectedRouteSnapshot, ProtectedRouteUpdate,
 };
 use crate::net::{
-    OutboundRevision, OutboundSnapshot,
+    ManagedOutboundSnapshot, OutboundRevision,
     gvproxy::{
         ManagedProxyCredential, ManagedProxyIdentity, ManagedProxyRoute, ManagedRecoveryGateId,
     },
@@ -27,7 +27,7 @@ pub struct ProtectedBootKey {
     pub registration_id: Option<OutboundRevision>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub registration_revision: Option<OutboundRevision>,
-    pub policy: OutboundSnapshot,
+    pub policy: ManagedOutboundSnapshot,
 }
 
 /// Start material from the host coordinator. Only the key is persisted.
@@ -89,7 +89,7 @@ impl ProtectedBootKey {
                 "Incomplete protected bootstrap binding".into(),
             ));
         }
-        self.policy.policy.validate()
+        self.policy.policy.ordinary().validate()
     }
 }
 

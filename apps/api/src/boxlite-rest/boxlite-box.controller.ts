@@ -168,6 +168,7 @@ export class BoxliteBoxController {
     const createBoxDto = createBoxToCreateBox(dto)
     const maxCreatedBoxes = await this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
     const outboundProxy = dto.network?.outbound?.proxy
+    const outboundUdp = dto.network?.outbound?.udp
 
     let boxId: string | undefined
     try {
@@ -175,6 +176,7 @@ export class BoxliteBoxController {
         maxCreatedBoxes,
         createdBy: authContext.userId,
         ...(outboundProxy !== undefined ? { outboundProxy } : {}),
+        ...(outboundUdp === undefined ? {} : { outboundUdp }),
       })
       boxId = box.id
       if (request) request[AUDIT_TARGET_ID] = box.id
@@ -482,16 +484,18 @@ export class BoxliteBoxController {
     const matches = outboundPrecondition(request.headers['if-match'])
     const box = await this.boxService.setOutboundNetwork(
       boxId,
-      { mode: dto.mode, allow_net: dto.allow_net ?? [] },
+      { mode: dto.mode, allow_net: dto.allow_net ?? [], ...(dto.udp ? { udp: dto.udp } : {}) },
       authContext.organizationId,
       matches,
       ...(dto.proxy === undefined ? [] : ([dto.proxy] as const)),
     )
-    response.setHeader('ETag', `"${outboundRecord(box).revision}"`)
+    const record = outboundRecord(box)
+    response.setHeader('ETag', `"${record.revision}"`)
     return {
       mode: box.outboundEnabled ? 'enabled' : 'disabled',
       allow_net: box.outboundAllowNet ?? [],
       ...(dto.proxy === undefined ? {} : { proxy: dto.proxy }),
+      ...(record.udp === undefined ? {} : { udp: record.udp }),
     }
   }
 

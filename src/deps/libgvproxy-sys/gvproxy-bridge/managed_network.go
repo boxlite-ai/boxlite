@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 )
@@ -19,8 +20,20 @@ func (p *outboundPolicyController) installManagedNetwork(ctx context.Context, wo
 	nat := natTable(p.config)
 	var natLock sync.Mutex
 	dial := p.active.Load().dialer.dial
-	p.newUDPRelay = func() *managedUDP {
-		return newManagedUDP(ctx, p.stack, nat, &natLock, dial)
+	p.newUDPRelay = func(snapshot *outboundSnapshot) *managedUDP {
+		if snapshot.ingressClosed() {
+			return nil
+		}
+		if snapshot.proxyDNS != nil {
+			if snapshot.proxyUDP == nil || snapshot.proxyUDP.Phase != "open" {
+				return nil
+			}
+			return newManagedUDP(ctx, p.stack, nat, &natLock, snapshot.proxyDNS.connect, maxProxyDatagram)
+		}
+		direct := func(ctx context.Context, target egressTarget) (net.Conn, error) {
+			return dial(ctx, "udp4", target.address())
+		}
+		return newManagedUDP(ctx, p.stack, nat, &natLock, direct, 0)
 	}
 	p.managedContext = ctx
 	snapshot := *p.active.Load()
@@ -32,9 +45,11 @@ func (p *outboundPolicyController) installManagedNetwork(ctx context.Context, wo
 		snapshot.proxyDNS = route
 		snapshot.configureResolution(work)
 	}
-	if !snapshot.ingressClosed() && snapshot.proxyDNS == nil {
-		snapshot.udpRelay = p.newUDPRelay()
+	if err := snapshot.prepareProxyUDP(); err != nil {
+		gateway.server.close()
+		return nil, err
 	}
+	snapshot.udpRelay = p.newUDPRelay(&snapshot)
 	if !p.publish(&snapshot, snapshot.state) {
 		if snapshot.udpRelay != nil {
 			snapshot.udpRelay.seal()
@@ -130,9 +145,7 @@ func (p *outboundPolicyController) applyManaged(ctx context.Context, previous, c
 	if err := ctx.Err(); err != nil {
 		return fail(err)
 	}
-	if !candidate.ingressClosed() && candidate.proxyDNS == nil {
-		candidate.udpRelay = p.newUDPRelay()
-	}
+	candidate.udpRelay = p.newUDPRelay(candidate)
 	if !p.publish(candidate, "confirmed") {
 		if candidate.udpRelay != nil {
 			candidate.udpRelay.seal()
