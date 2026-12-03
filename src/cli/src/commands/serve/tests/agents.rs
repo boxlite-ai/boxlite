@@ -466,10 +466,10 @@ struct AutoStopFixture {
 
 impl AutoStopFixture {
     async fn new() -> Self {
-        Self::with_upstream(|app| app).await
+        Self::with_upstream(true, |app| app).await
     }
 
-    async fn with_upstream(configure: impl FnOnce(Router) -> Router) -> Self {
+    async fn with_upstream(auto_resume: bool, configure: impl FnOnce(Router) -> Router) -> Self {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let stops = Arc::new(AtomicUsize::new(0));
         let finished = Arc::new(AtomicBool::new(false));
@@ -484,11 +484,11 @@ impl AutoStopFixture {
         let finish_observation = Arc::new(tokio::sync::Notify::new());
         let admission_started = Arc::new(tokio::sync::Notify::new());
         let finish_admission = Arc::new(tokio::sync::Notify::new());
-        fn box_info(running: bool, run: usize) -> Value {
+        let box_info = move |running: bool, run: usize| {
             json!({"box_id":STUB_BOX_ID,"name":"friendly-box","status":if running { "running" } else { "stopped" },
             "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z",
-            "pid":run,"image":"alpine:latest","cpus":1,"memory_mib":512,"auto_resume":true})
-        }
+            "pid":run,"image":"alpine:latest","cpus":1,"memory_mib":512,"auto_resume":auto_resume})
+        };
         let stop_barrier = Arc::new(tokio::sync::Semaphore::new(1));
         let stop_seen = Arc::new(tokio::sync::Notify::new());
         let app = Router::new()
@@ -509,11 +509,13 @@ impl AutoStopFixture {
             .route("/v1/boxes/{id}/start", post({
                 let running = Arc::clone(&running);
                 let starts = Arc::clone(&starts);
+                let invalidated = invalidated.clone();
                 let run = Arc::clone(&run);
-                move || { let running = Arc::clone(&running); let starts = Arc::clone(&starts);
+                move || { let invalidated = invalidated.clone(); let running = Arc::clone(&running); let starts = Arc::clone(&starts);
                     let run = Arc::clone(&run); async move {
                     starts.fetch_add(1, Ordering::SeqCst);
                     running.store(true, Ordering::SeqCst);
+                    invalidated.store(false, Ordering::SeqCst);
                     let next_run = run.fetch_add(1, Ordering::SeqCst) + 1;
                     Json(box_info(true, next_run))
                 }}
@@ -1372,7 +1374,7 @@ async fn explicit_stop_preserves_an_in_progress_sweep() {
     let lookup = Arc::new(tokio::sync::Notify::new());
     let resume = Arc::new(tokio::sync::Notify::new());
     let f = Arc::new(
-        AutoStopFixture::with_upstream(|app| {
+        AutoStopFixture::with_upstream(false, |app| {
             let lookup = lookup.clone();
             let resume = resume.clone();
             let pause = Arc::new(pause);
@@ -1429,9 +1431,11 @@ async fn explicit_stop_preserves_an_in_progress_sweep() {
     resume.notify_one();
     tokio::time::timeout(timeout, sweep).await.unwrap().unwrap();
     assert_eq!(send.await.unwrap().unwrap().status(), StatusCode::CREATED);
+    assert!(f.running.load(Ordering::SeqCst));
+    assert_eq!(f.starts.load(Ordering::SeqCst), 1);
     f.wait_for_observations(2).await;
     f.sweep().await;
-    assert_eq!(f.stops(), 2);
+    assert_eq!(f.stops(), 1);
     f.finished.store(true, Ordering::SeqCst);
     tokio::time::timeout(timeout, async {
         while f.state.agent_turns.lock().await.contains_key(STUB_BOX_ID) {
@@ -1441,13 +1445,54 @@ async fn explicit_stop_preserves_an_in_progress_sweep() {
     .await
     .unwrap();
     f.sweep().await;
-    assert_eq!(f.stops(), 3);
+    assert_eq!(f.stops(), 2);
+}
+
+#[tokio::test]
+async fn explicit_start_waits_for_dispatched_autostop() {
+    use std::sync::atomic::Ordering;
+    let fixture = Arc::new(AutoStopFixture::with_upstream(false, |app| app).await);
+    let permit = fixture.stop_barrier.acquire().await.unwrap();
+    let sweep = tokio::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.sweep().await }
+    });
+    let timeout = std::time::Duration::from_secs(5);
+    tokio::time::timeout(timeout, fixture.stop_seen.notified())
+        .await
+        .unwrap();
+    let mut start = tokio::spawn(
+        reqwest::Client::new()
+            .post(format!("{}/v1/boxes/friendly-box/start", fixture.url))
+            .send(),
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut start)
+            .await
+            .is_err(),
+        "start returned before the in-flight AutoStop completed"
+    );
+    drop(permit);
+    tokio::time::timeout(timeout, sweep).await.unwrap().unwrap();
+    assert_eq!(
+        tokio::time::timeout(timeout, start)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(fixture.running.load(Ordering::SeqCst));
+    fixture.accept().await;
+    fixture.sweep().await;
+    assert_eq!(fixture.stops(), 1);
 }
 
 #[tokio::test]
 async fn disconnecting_events_releases_subscription_and_preserves_active_turn() {
     let (release, released) = tokio::sync::oneshot::channel::<()>();
-    let f = AutoStopFixture::with_upstream(|app| {
+    let f = AutoStopFixture::with_upstream(true, |app| {
         let release = Arc::new(std::sync::Mutex::new(Some(release)));
         app.route(
             "/v1/boxes/{id}/agents/{agent}/events",
@@ -1589,7 +1634,7 @@ async fn event_subscription_rejects_invalid_last_event_id_before_lookup() {
 
 #[tokio::test]
 async fn events_emit_cursor_then_close_with_error_for_unsafe_cursor() {
-    let fixture = AutoStopFixture::with_upstream(|app| {
+    let fixture = AutoStopFixture::with_upstream(true, |app| {
         app.route("/v1/boxes/{id}/agents/{agent}/events", get(|| async {
             let mut frames = String::new();
             for cursor in ["first", "bad\ncursor", "unreachable"] {

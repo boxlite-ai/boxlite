@@ -195,6 +195,7 @@ impl LifecyclePolicy {
 #[derive(Default)]
 struct BoxLifecycle {
     policy: LifecyclePolicy,
+    start_autostop: Arc<tokio::sync::Mutex<()>>,
     sync_exec: Arc<std::sync::Mutex<SyncExecActivity>>,
 }
 
@@ -1050,12 +1051,16 @@ async fn run_lifecycle_once(state: &AppState, now: Instant) {
         let box_id = info.id.to_string();
         // The policy lives here, not on `BoxInfo`: neither deadline is handed
         // to the runtime, so neither comes back from it.
-        let (policy, sync_exec) = {
+        let (policy, sync_exec, start_autostop) = {
             let lifecycle = state.lifecycle.read().await;
             let Some(entry) = lifecycle.get(&box_id) else {
                 continue;
             };
-            (entry.policy, Arc::clone(&entry.sync_exec))
+            (
+                entry.policy,
+                Arc::clone(&entry.sync_exec),
+                Arc::clone(&entry.start_autostop),
+            )
         };
         if policy.is_empty() {
             continue;
@@ -1102,8 +1107,10 @@ async fn run_lifecycle_once(state: &AppState, now: Instant) {
                 }
                 match tokio::time::timeout(LIFECYCLE_OP_TIMEOUT, state.runtime.get(&box_id)).await {
                     Ok(Ok(Some(bx))) => {
-                        // The lookup awaited I/O; an exec may have started or
-                        // finished since the first idle check.
+                        // A start can complete while the lookup is in flight. Recheck
+                        // activity under the same per-Box lock held through start.
+                        let _transition = start_autostop.lock().await;
+                        let idle = idle_or_seed(&state.last_activity, &box_id, &live, now).await;
                         let deadline = std::time::Duration::from_secs(u64::from(policy.auto_stop));
                         if sync_exec
                             .lock()
