@@ -20,7 +20,8 @@ import (
 )
 
 type telemetryExecHandle struct {
-	done chan struct{}
+	done    chan struct{}
+	waitErr error
 }
 
 func (h *telemetryExecHandle) Signal(context.Context, int) error         { return nil }
@@ -29,7 +30,7 @@ func (h *telemetryExecHandle) ResizeTTY(context.Context, int, int) error { retur
 func (h *telemetryExecHandle) Close() error                              { return nil }
 func (h *telemetryExecHandle) Wait(context.Context) (int, error) {
 	<-h.done
-	return 17, nil
+	return 17, h.waitErr
 }
 
 type telemetryExecutionSource struct {
@@ -131,6 +132,32 @@ func TestExecManagerTracesStartAndWaitAtSDKBoundary(t *testing.T) {
 		}
 	}
 	t.Fatalf("Wait span attributes = %v, want exit_code=17", waitSpan.Attributes())
+}
+
+func TestExecManagerTracesWaitFailure(t *testing.T) {
+	recorder := spanRecorder(t)
+	manager := newQuietManager(t)
+	handle := &telemetryExecHandle{done: make(chan struct{}), waitErr: errors.New("wait failed")}
+	source := &telemetryExecutionSource{handle: handle}
+
+	id, err := manager.start(context.Background(), source, "box-1", StartOptions{})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	close(handle.done)
+	<-manager.execs[id].Done
+
+	execution := manager.execs[id]
+	if !errors.Is(execution.Err, handle.waitErr) {
+		t.Fatalf("execution error = %v, want %v", execution.Err, handle.waitErr)
+	}
+	waitSpan := findRecordedSpan(recorder, "box.exec.wait")
+	if waitSpan == nil || waitSpan.Status().Code != codes.Error {
+		t.Fatalf("Wait span = %#v, want error status", waitSpan)
+	}
+	if len(waitSpan.Events()) == 0 || waitSpan.Events()[0].Name != "exception" {
+		t.Fatalf("Wait span events = %v, want recorded exception", waitSpan.Events())
+	}
 }
 
 func TestExecManagerTracesStartFailure(t *testing.T) {
