@@ -136,10 +136,11 @@ with bounded `Stdout`/`Stderr` (preserving interior NUL bytes), `ExitCode`,
 `StdoutTruncated`, `StderrTruncated`, and `ErrorMessage`. Zero values for
 `Timeout` and `MaxOutputBytes` select the runtime defaults (30s timeout, 1 MiB
 per-stream capture limit); setting `MaxOutputBytes` when `Sync` is `false`
-returns `ErrInvalidArgument`. `cmd.Run(ctx)` writes any captured prefix to configured writers and returns
+returns `ErrInvalidArgument`. `cmd.Run(ctx)` writes any captured output to configured writers and returns
 an error wrapping `ErrOutputTruncated` (check with
 `errors.Is(err, boxlite.ErrOutputTruncated)`) when a requested output stream
-(`Stdout`/`Stderr` non-nil) is truncated; `cmd.Output(ctx)` and
+(`Stdout`/`Stderr` non-nil) is truncated (either because it exceeded
+`MaxOutputBytes` or guest output buffering dropped data); `cmd.Output(ctx)` and
 `cmd.CombinedOutput(ctx)` return the captured bytes alongside that error.
 `Box.Exec` and default `Box.Command` remain streaming.
 
