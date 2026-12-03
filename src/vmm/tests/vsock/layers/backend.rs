@@ -269,26 +269,17 @@ fn reset_keys_cover_live_flows_and_queued_rsts_and_the_port_cursor_moves() {
     assert_eq!(backend.outgoing.len(), 1);
     assert_eq!(backend.outgoing[0].header.op, RST);
 
-    let mut keys: Vec<_> = backend.reset_keys().collect();
+    let mut keys: Vec<_> = backend
+        .reset_keys()
+        .map(|key| (key.guest, key.host, key.socket_type))
+        .collect();
     keys.sort_unstable();
     assert_eq!(
         keys,
         [
-            ResetKey {
-                guest: 2695,
-                host: FIRST_HOST_PORT + 1000,
-                socket_type: STREAM
-            },
-            ResetKey {
-                guest: 7000,
-                host: 2696,
-                socket_type: STREAM
-            },
-            ResetKey {
-                guest: 7100,
-                host: 2696,
-                socket_type: 2
-            },
+            (2695, FIRST_HOST_PORT + 1000, STREAM),
+            (7000, 2696, STREAM),
+            (7100, 2696, 2),
         ]
     );
 }

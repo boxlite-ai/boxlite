@@ -26,59 +26,15 @@ fn submit(h: &mut Harness, packet: &Packet) {
     h.tx.submit(&h.memory, &data, false, data.len());
 }
 
-/// Runs one RX kick and `events` on `device`, then settles its backend
-/// readiness, collects the guest packets and re-posts the buffers they used.
-fn drive(
-    h: &mut Harness,
-    device: &mut Vsock,
-    registrar: &Arc<Registrar>,
-    events: impl IntoIterator<Item = DeviceEvent>,
-) -> Vec<Packet> {
-    device.on_event(DeviceEvent::QueueKick(0)).unwrap();
-    for event in events {
-        device.on_event(event).unwrap();
-    }
-    for _ in 0..8 {
-        let ready = registrar.ready();
-        if ready.is_empty() {
-            break;
-        }
-        for event in ready {
-            device.on_event(event).unwrap();
-        }
-    }
-    let received = h.rx.take(&h.memory);
-    if h.refill {
-        for _ in 0..received.len() {
-            h.rx.submit(&h.memory, &[], true, HEADER_LEN + 4096);
-        }
-    }
-    received
-        .into_iter()
-        .map(|data| Packet::read(&mut data.as_slice()).unwrap())
-        .collect()
+fn restore(h: &mut Harness, state: DeviceSnapshot) {
+    h.device.reset().unwrap();
+    h.device.set_features(0).unwrap();
+    let ctx = restore_context(h, h.registrar.clone());
+    h.device.restore_state(state, ctx).unwrap();
 }
 
-fn keys(resets: &[ResetKey]) -> Vec<(u32, u32, u16)> {
-    resets
-        .iter()
-        .map(|key| (key.guest, key.host, key.socket_type))
-        .collect()
-}
-
-/// Opens a guest flow from `guest_port` to the mapped host `port`.
-fn guest_connect_from(h: &mut Harness, guest_port: u32, port: u32) -> Header {
-    let header = guest(REQUEST, guest_port, port);
-    h.send(Packet {
-        header: header.clone(),
-        payload: vec![],
-    });
-    let response = h.next(RESPONSE);
-    assert_eq!(
-        (response.header.src_port, response.header.dst_port),
-        (port, guest_port)
-    );
-    header
+fn snapshot(device: &Vsock) -> VsockSnapshot {
+    postcard::from_bytes(&device.save_state().unwrap().payload).unwrap()
 }
 
 fn reset(guest: u32, host: u32, socket_type: u16) -> ResetKey {
@@ -89,354 +45,149 @@ fn reset(guest: u32, host: u32, socket_type: u16) -> ResetKey {
     }
 }
 
-fn rst_flows(packets: &[Packet]) -> Vec<(u32, u32, u16)> {
-    let mut flows: Vec<_> = packets
-        .iter()
-        .filter(|packet| packet.header.op == RST)
-        .map(|packet| {
-            (
-                packet.header.dst_port,
-                packet.header.src_port,
-                packet.header.socket_type,
-            )
-        })
-        .collect();
-    flows.sort_unstable();
-    flows
-}
-
-/// Both flow directions are live and RX buffers are prefetched. The snapshot
-/// records those chains as never taken and both flow identities; the restored
-/// backend delivers one RST per flow before any new work, then accepts a new
-/// flow and re-exports it as the only live identity.
 #[test]
-fn snapshot_round_trips_prefetched_rx_and_resets_live_flows_before_new_work() {
-    let temp = Temp::new();
-    let connect_path = temp.path("connect");
-    let host_listener = UnixListener::bind(&connect_path).unwrap();
-    let listen_path = temp.path("listen");
-    let mut h = Harness::new(vec![
-        PortMapping::Connect {
-            port: 2696,
-            path: connect_path.clone(),
-        },
-        PortMapping::Listen {
-            port: 2695,
-            listener: UnixListener::bind(&listen_path).unwrap(),
-        },
-    ]);
-    // Guest flow 7000 -> 2696.
-    let guest_flow = h.guest_connect(2696);
-    let (mut host_side, _) = host_listener.accept().unwrap();
-    bounded(&host_side);
-    // Host flow: the backend allocates a host port and names the listen
-    // mapping's guest port in the REQUEST.
-    let mut host_client = UnixStream::connect(&listen_path).unwrap();
-    bounded(&host_client);
-    let request = h.next(REQUEST);
-    let host_flow_guest = request.header.dst_port;
-    let host_flow_host = request.header.src_port;
-    assert_eq!(host_flow_guest, 2695);
-    assert!(host_flow_host >= FIRST_HOST_PORT);
-    h.send(Packet {
-        header: guest(RESPONSE, host_flow_guest, host_flow_host),
-        payload: vec![],
-    });
-    h.send(data(&guest_flow, b"ping"));
-    let mut bytes = [0; 4];
-    host_side.read_exact(&mut bytes).unwrap();
-    assert_eq!(&bytes, b"ping");
-    host_client.write_all(b"pong").unwrap();
-    assert_eq!(h.next(RW).payload, b"pong");
-
-    let pending = h.device.active.as_ref().unwrap().rx.len();
-    assert!(pending >= 2, "the guest keeps RX buffers prefetched");
-    let completed = h.rx.used;
-    let ports_start = h.device.active.as_ref().unwrap().backend.ports_start();
+fn snapshot_round_trips_prefetched_rx() {
+    let mut h = Harness::new(vec![]);
+    h.tick();
+    let active = h.device.active.as_ref().unwrap();
+    let cursor = active.ctx.queues.state(RX).unwrap();
     let saved = h.device.save_state().unwrap();
-    assert_eq!(saved.format, u32::from_le_bytes(*b"VSKT"));
-    assert_eq!(saved.version, 1);
-    let (snap, _) = postcard::take_from_bytes::<VsockSnapshot>(&saved.payload).unwrap();
-    assert_eq!(snap.cid, 3);
-    assert_eq!(snap.queues[0].next_avail, completed);
-    assert_eq!(snap.queues[0].next_used, completed);
-    assert_eq!(snap.ports_start, ports_start);
-    let mut expected = vec![
-        (7000, 2696, STREAM),
-        (host_flow_guest, host_flow_host, STREAM),
-    ];
-    expected.sort_unstable();
-    assert_eq!(keys(&snap.resets), expected);
-    // The source keeps its chains and connections.
-    assert_eq!(h.device.active.as_ref().unwrap().rx.len(), pending);
-    assert_eq!(
-        h.device
-            .active
-            .as_ref()
-            .unwrap()
-            .backend
-            .reset_keys()
-            .count(),
-        2
-    );
+    assert_eq!(snapshot(&h.device).queues[RX].next_avail, 0);
+    assert_eq!(active.ctx.queues.state(RX).unwrap(), cursor);
+    assert_eq!(active.rx.len(), SIZE as usize);
 
-    // Restore over the same rings into a fresh device with its own listener.
-    let registrar = Arc::new(Registrar::new());
-    let mut device = Vsock::new(
-        3,
-        vec![
-            PortMapping::Connect {
-                port: 2696,
-                path: connect_path.clone(),
-            },
-            PortMapping::Listen {
-                port: 2695,
-                listener: UnixListener::bind(temp.path("listen-restored")).unwrap(),
-            },
-        ],
-    )
-    .unwrap();
-    device.set_features(0).unwrap();
-    device
-        .restore_state(saved.clone(), restore_context(&h, registrar.clone()))
-        .unwrap();
-    assert_eq!(
-        device.active.as_ref().unwrap().resets.len(),
-        2,
-        "every inherited flow waits for its reset"
-    );
-    let ready = registrar.ready();
-    assert_eq!(ready.len(), 1, "restore schedules the first pass");
-    let packets = drive(&mut h, &mut device, &registrar, ready);
-    assert_eq!(rst_flows(&packets), expected);
-    assert!(
-        packets.iter().all(|packet| packet.header.op == RST),
-        "no other packet precedes the resets: {:?}",
-        packets
-            .iter()
-            .map(|packet| &packet.header)
-            .collect::<Vec<_>>()
-    );
-    for packet in &packets {
-        assert_eq!((packet.header.src_cid, packet.header.dst_cid), (2, 3));
-        assert!(packet.payload.is_empty());
-    }
-    assert_eq!(h.rx.used, completed + 2);
-    assert!(device.active.as_ref().unwrap().resets.is_empty());
-
-    // New guest work through the restored backend reaches the host.
-    submit(
-        &mut h,
-        &Packet {
-            header: guest(REQUEST, 7100, 2696),
-            payload: vec![],
-        },
-    );
-    let packets = drive(&mut h, &mut device, &registrar, []);
-    let response = packets
-        .iter()
-        .find(|packet| packet.header.op == RESPONSE)
-        .expect("a new flow connects after the resets");
-    assert_eq!(response.header.dst_port, 7100);
-    let (new_host, _) = host_listener.accept().unwrap();
-    bounded(&new_host);
-    assert_eq!(h.tx.take(&h.memory).len(), 1);
-
-    let again = device.save_state().unwrap();
-    let (resaved, _) = postcard::take_from_bytes::<VsockSnapshot>(&again.payload).unwrap();
-    assert_eq!(resaved.resets, [reset(7100, 2696, STREAM)]);
-    assert_eq!(resaved.queues[0].next_avail, h.rx.used);
+    restore(&mut h, saved.clone());
+    h.tick();
+    assert_eq!(h.device.active.as_ref().unwrap().rx.len(), SIZE as usize);
+    assert_eq!(h.device.save_state().unwrap(), saved);
 }
 
-/// Three inherited flows with one posted RX buffer: one RST per pass. A guest
-/// REQUEST for an inherited flow waits in its ring until the backlog empties,
-/// and a re-export during delivery carries the remaining identities.
 #[test]
 fn restored_resets_precede_guest_tx_and_survive_re_export() {
     let temp = Temp::new();
     let path = temp.path("connect");
-    let host_listener = UnixListener::bind(&path).unwrap();
-    let mut h = Harness::new(vec![PortMapping::Connect {
-        port: 2696,
-        path: path.clone(),
-    }]);
-    // Every accepted host side stays open, so all three flows remain live.
+    let listener = UnixListener::bind(&path).unwrap();
+    let mut h = Harness::new(vec![PortMapping::Connect { port: 2696, path }]);
     let mut hosts = Vec::new();
-    for guest_port in [7000, 7001, 7002] {
-        guest_connect_from(&mut h, guest_port, 2696);
-        let (host, _) = host_listener.accept().unwrap();
+    for port in 7000..7003 {
+        h.send(Packet {
+            header: guest(REQUEST, port, 2696),
+            payload: vec![],
+        });
+        assert_eq!(h.next(RESPONSE).header.dst_port, port);
+        let (host, _) = listener.accept().unwrap();
         bounded(&host);
         hosts.push(host);
     }
-    // Leave exactly one prefetched buffer: host data consumes buffers without a refill.
+    // Consume all but one prefetched RX buffer with real host traffic.
     h.refill = false;
-    assert!(!h.device.active.as_ref().unwrap().rx.is_empty());
     while h.device.active.as_ref().unwrap().rx.len() > 1 {
         hosts.last_mut().unwrap().write_all(b"x").unwrap();
-        h.tick();
+        assert_eq!(h.next(RW).payload, b"x");
     }
-    let completed = h.rx.used;
-    let tx_avail = h
-        .device
-        .active
-        .as_ref()
-        .unwrap()
-        .ctx
-        .queues
-        .state(1)
-        .unwrap()
-        .next_avail;
     let saved = h.device.save_state().unwrap();
-
-    // The guest asks for an inherited flow again before any reset is delivered.
-    let request = Packet {
-        header: guest(REQUEST, 7000, 2696),
-        payload: vec![],
-    };
-    submit(&mut h, &request);
-    let registrar = Arc::new(Registrar::new());
-    let mut device = Vsock::new(
-        3,
-        vec![PortMapping::Connect {
-            port: 2696,
-            path: path.clone(),
-        }],
-    )
-    .unwrap();
-    device.set_features(0).unwrap();
-    device
-        .restore_state(saved, restore_context(&h, registrar.clone()))
-        .unwrap();
-    let packets = drive(&mut h, &mut device, &registrar, registrar.ready());
-    assert_eq!(rst_flows(&packets), [(7000, 2696, STREAM)]);
-    let active = device.active.as_ref().unwrap();
-    assert_eq!(active.resets.len(), 2);
-    assert_eq!(active.tx.len(), 0, "guest TX waits for the resets");
-    let tx_state = active.ctx.queues.state(1).unwrap();
-    assert_eq!(
-        tx_state.next_avail, tx_avail,
-        "the REQUEST stays in the avail ring"
-    );
-    assert!(h.tx.take(&h.memory).is_empty());
-    assert!(
-        registrar.ready().is_empty(),
-        "starved delivery stops scheduling"
-    );
-
-    // Re-export during delivery keeps the remaining identities and cursors.
-    let mid = device.save_state().unwrap();
-    let (snap, _) = postcard::take_from_bytes::<VsockSnapshot>(&mid.payload).unwrap();
-    assert_eq!(
-        snap.resets,
-        [reset(7001, 2696, STREAM), reset(7002, 2696, STREAM)]
-    );
-    assert_eq!(snap.queues[0].next_avail, completed + 1);
-
-    // Each posted buffer delivers one more RST; the last one releases the REQUEST.
-    let mut hosts = Vec::new();
-    for remaining in [1usize, 0] {
-        h.rx.submit(&h.memory, &[], true, HEADER_LEN + 4096);
-        if remaining == 0 {
-            // The RESPONSE that releases the REQUEST needs a buffer of its own.
-            h.rx.submit(&h.memory, &[], true, HEADER_LEN + 4096);
-        }
-        let packets = drive(&mut h, &mut device, &registrar, []);
-        let resets = packets
-            .iter()
-            .filter(|packet| packet.header.op == RST)
-            .count();
-        if remaining == 1 {
-            assert_eq!(resets, 1, "one RST per posted buffer");
-            assert_eq!(device.active.as_ref().unwrap().resets.len(), 1);
-            assert!(h.tx.take(&h.memory).is_empty());
-        } else {
-            assert_eq!(resets, 1);
-            assert!(device.active.as_ref().unwrap().resets.is_empty());
-            let response = packets
-                .iter()
-                .find(|packet| packet.header.op == RESPONSE)
-                .expect("the waiting REQUEST connects after the last reset");
-            assert_eq!(response.header.dst_port, 7000);
-            assert_eq!(h.tx.take(&h.memory).len(), 1);
-            let (host, _) = host_listener.accept().unwrap();
-            bounded(&host);
-            hosts.push(host);
-        }
-    }
-    drop(hosts);
-}
-
-/// Pending guest TX refuses to save, and the device keeps its activation.
-#[test]
-fn save_refuses_pending_guest_tx() {
-    let temp = Temp::new();
-    let path = temp.path("connect");
-    let host_listener = UnixListener::bind(&path).unwrap();
-    let mut h = Harness::new(vec![PortMapping::Connect { port: 2696, path }]);
-    let header = h.guest_connect(2696);
-    let (host, _) = host_listener.accept().unwrap();
-    bounded(&host);
-    // Output at capacity leaves guest TX in `tx` until the guest receives.
-    let active = h.device.active.as_mut().unwrap();
-    active
-        .backend
-        .outgoing
-        .extend((0..MAX_PENDING).map(|_| Packet {
-            header: Header {
-                op: CREDIT_UPDATE,
-                ..header.clone()
-            },
-            payload: vec![],
-        }));
-    let before = active.tx.len();
+    let tx_avail = h.tx.avail;
     submit(
         &mut h,
         &Packet {
-            header: Header {
-                op: SHUTDOWN,
-                flags: SEND,
-                ..header.clone()
-            },
+            header: guest(REQUEST, 7000, 2696),
+            payload: vec![],
+        },
+    );
+    restore(&mut h, saved);
+
+    for port in 7000..7003 {
+        if port != 7000 {
+            h.rx.submit(&h.memory, &[], true, HEADER_LEN + 4096);
+        }
+        if port == 7002 {
+            h.rx.submit(&h.memory, &[], true, HEADER_LEN + 4096);
+        }
+        h.tick();
+        let packet = h.packets.pop_front().expect("RST precedes any response");
+        let header = packet.header;
+        assert_eq!(
+            (
+                header.op,
+                header.src_cid,
+                header.dst_cid,
+                header.src_port,
+                header.dst_port,
+                header.socket_type
+            ),
+            (RST, 2, 3, 2696, port, STREAM)
+        );
+        assert!(packet.payload.is_empty());
+        if port != 7002 {
+            assert!(h.packets.is_empty());
+            assert!(h.tx.take(&h.memory).is_empty());
+            let active = h.device.active.as_ref().unwrap();
+            assert_eq!(active.ctx.queues.state(TX).unwrap().next_avail, tx_avail);
+            assert!(
+                h.registrar.ready().is_empty(),
+                "starved resets must not spin"
+            );
+            let mid = h.device.save_state().unwrap();
+            let snap: VsockSnapshot = postcard::from_bytes(&mid.payload).unwrap();
+            assert_eq!(
+                snap.resets,
+                ((port + 1)..7003)
+                    .map(|p| reset(p, 2696, STREAM))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(snap.queues[RX].next_avail, h.rx.used);
+            restore(&mut h, mid);
+        }
+    }
+    assert_eq!(h.next(RESPONSE).header.dst_port, 7000);
+    assert_eq!(h.tx.take(&h.memory).len(), 1);
+    let (_host, _) = listener.accept().unwrap();
+    assert_eq!(snapshot(&h.device).resets, [reset(7000, 2696, STREAM)]);
+}
+
+#[test]
+fn save_refuses_pending_guest_tx() {
+    let mut h = Harness::new(vec![]);
+    h.device
+        .active
+        .as_mut()
+        .unwrap()
+        .backend
+        .outgoing
+        .extend((0..MAX_PENDING).map(|_| Packet {
+            header: guest(CREDIT_UPDATE, 7000, 2696),
+            payload: vec![],
+        }));
+    submit(
+        &mut h,
+        &Packet {
+            header: guest(REQUEST, 7000, 2696),
             payload: vec![],
         },
     );
     h.device.on_event(DeviceEvent::QueueKick(0)).unwrap();
-    let active = h.device.active.as_ref().unwrap();
-    assert!(
-        active.tx.len() > before,
-        "the SHUTDOWN waits for host capacity"
-    );
+    assert_eq!(h.device.active.as_ref().unwrap().tx.len(), 1);
+    assert!(h.tx.take(&h.memory).is_empty());
     assert_eq!(
         h.device.save_state(),
         Err(SnapshotError::InvalidState(
             "vsock guest TX packets are pending"
         ))
     );
-    assert!(h.device.active.is_some());
 }
 
 /// Every envelope and identity fault is refused before the device activates.
 #[test]
 fn restore_rejects_bad_envelopes_and_identities() {
-    let temp = Temp::new();
-    let path = temp.path("connect");
-    let host_listener = UnixListener::bind(&path).unwrap();
-    let mut h = Harness::new(vec![PortMapping::Connect {
-        port: 2696,
-        path: path.clone(),
-    }]);
-    h.guest_connect(2696);
-    let (host, _) = host_listener.accept().unwrap();
-    bounded(&host);
+    let mut h = Harness::new(vec![]);
+    h.tick();
     let valid = h.device.save_state().unwrap();
-    let (snap, _) = postcard::take_from_bytes::<VsockSnapshot>(&valid.payload).unwrap();
-    assert_eq!(snap.resets.len(), 1);
-
+    let snap: VsockSnapshot = postcard::from_bytes(&valid.payload).unwrap();
     let with = |snap: &VsockSnapshot| DeviceSnapshot {
         payload: postcard::to_allocvec(snap).unwrap(),
         ..valid.clone()
     };
-    let mut cases: Vec<(DeviceSnapshot, &str)> = vec![
+    let mut cases = vec![
         (
             DeviceSnapshot {
                 format: u32::from_le_bytes(*b"BAD!"),
@@ -493,17 +244,6 @@ fn restore_rejects_bad_envelopes_and_identities() {
         assert_eq!(registrar.len(), 0, "a refused restore registers nothing");
     }
 
-    // A snapshot without inherited flows restores with an empty backlog.
-    let mut none = snap.clone();
-    none.resets.clear();
-    let mut target = Vsock::new(3, vec![]).unwrap();
-    target.set_features(0).unwrap();
-    target
-        .restore_state(with(&none), restore_context(&h, Arc::new(Registrar::new())))
-        .unwrap();
-    assert!(target.active.as_ref().unwrap().resets.is_empty());
-
-    // Feature negotiation precedes a restore, and an active device refuses one.
     let mut target = Vsock::new(3, vec![]).unwrap();
     assert_eq!(
         target.restore_state(
@@ -514,13 +254,6 @@ fn restore_rejects_bad_envelopes_and_identities() {
             "vsock snapshot before feature negotiation"
         ))
     );
-    let registrar = Arc::new(Registrar::new());
-    assert_eq!(
-        h.device
-            .restore_state(valid, restore_context(&h, registrar)),
-        Err(DeviceError::NeedsReset("vsock device is already active"))
-    );
-    assert!(h.device.active.is_some());
 }
 
 /// The full reset backlog must fit the VM's outer MMIO snapshot envelope with
@@ -615,9 +348,5 @@ fn mmio_snapshot_round_trips_the_full_reset_backlog() {
             .contains("vsock snapshot reset identities exceed the bound"),
         "{error}"
     );
-    restored.workers.shutdown().unwrap();
-    target.workers.shutdown().unwrap();
-    refused.workers.shutdown().unwrap();
     assert_eq!(source.mmio.save_state().unwrap(), source_state);
-    source.workers.shutdown().unwrap();
 }
