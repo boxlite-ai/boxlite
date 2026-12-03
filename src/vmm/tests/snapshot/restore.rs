@@ -1210,11 +1210,50 @@ fn read_disk_sector(path: &Path, format: crate::DiskFormat, offset: u64) -> Vec<
     buf
 }
 
-fn highest_snap_tick(log: &str) -> Option<u64> {
+fn snap_ticks(log: &str) -> Vec<u64> {
     log.lines()
         .filter_map(|line| line.strip_prefix("SNAP_TICK "))
         .filter_map(|num| num.trim().parse::<u64>().ok())
-        .max()
+        .collect()
+}
+
+fn highest_snap_tick(log: &str) -> Option<u64> {
+    snap_ticks(log).into_iter().max()
+}
+
+/// Waits until the asynchronous console sink stops growing. A paused VM has
+/// already queued its last console bytes in `ConsoleWorker`; once they drain,
+/// later growth would mean the guest ran while paused.
+fn wait_for_console_drain(sink: &SerialSink, timeout: Duration) {
+    let drain_deadline = Instant::now() + timeout;
+    let mut stable_rounds = 0u32;
+    let mut paused_len = sink.len();
+    while stable_rounds < 2 && Instant::now() < drain_deadline {
+        thread::sleep(Duration::from_millis(20));
+        let current = sink.len();
+        if current == paused_len {
+            stable_rounds += 1;
+        } else {
+            paused_len = current;
+            stable_rounds = 0;
+        }
+    }
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        sink.len(),
+        paused_len,
+        "console output continued while paused"
+    );
+}
+
+const VSOCK_E2E_WAIT: Duration = Duration::from_secs(60);
+
+fn wait_for(log: &SerialSink, what: impl Fn(&str) -> bool, context: &str) {
+    let deadline = Instant::now() + VSOCK_E2E_WAIT;
+    while !what(&log.text()) {
+        assert!(Instant::now() < deadline, "{context}; log:\n{}", log.text());
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
@@ -1364,6 +1403,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
         &snap_files.state,
         &snap_files.memory,
         crate::RestoreConfig {
+            vsock: None,
             disks: vec![crate::DiskConfig {
                 block_id: "root".into(),
                 path: disk_snap.clone(),
@@ -1433,6 +1473,213 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
 #[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_BLK_SNAPSHOT_INIT"]
 fn kvm_linux_virtio_blk_raw_pause_export_resume_and_import() {
     run_blk_snapshot_e2e(crate::DiskFormat::Raw, true);
+}
+
+/// A host echo server behind the guest's vsock connect mappings: every accepted
+/// stream echoes what it reads until EOF.
+fn spawn_echo(path: &Path) -> thread::JoinHandle<()> {
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    thread::spawn(move || {
+        use std::io::{Read, Write};
+
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            thread::spawn(move || {
+                let mut buffer = [0u8; 64];
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(count) => {
+                            if stream.write_all(&buffer[..count]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    })
+}
+
+fn vsock_e2e_vm(dir: &Path, vsock: crate::VsockConfig, sink: SerialSink) -> Vm<KvmVm> {
+    let init_bin = fs::read(
+        std::env::var_os("VMM_VSOCK_SNAPSHOT_INIT")
+            .expect("use make test:integration:vmm:linux for VMM_VSOCK_SNAPSHOT_INIT"),
+    )
+    .unwrap();
+    let initramfs = dir.join("vsock-snap-init.cpio");
+    fs::write(&initramfs, linux_initramfs::newc_archive("init", &init_bin)).unwrap();
+    Vm::new(
+        VmConfig {
+            vcpu_count: 1,
+            memory_mib: 256,
+            kernel: std::env::var_os("VMM_KERNEL")
+                .expect("set VMM_KERNEL to vmlinux")
+                .into(),
+            cmdline: "console=ttyS0,115200n8 quiet panic=0".into(),
+            initramfs: Some(initramfs),
+            disks: vec![],
+            filesystem: None,
+            vsock: Some(vsock),
+            network: None,
+            virtio_console: false,
+            hotplug_mib: 0,
+        },
+        Box::new(sink),
+    )
+    .unwrap()
+}
+
+/// The guest echoes "PING <tick>" over one vsock flow, holds a non-blocking
+/// connect and a host connection from tick 5, and prints a tick per round trip.
+/// The source keeps all three across export and resume. The paused source's
+/// listen path refuses a restore beside it; once the source is gone, the same
+/// mappings restore, the guest finds every inherited flow closed, reconnects
+/// and finishes its ticks without replaying.
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_VSOCK_SNAPSHOT_INIT"]
+fn kvm_linux_vsock_pause_export_resume_and_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let echo_path = dir.path().join("vsock-echo");
+    let _echo = spawn_echo(&echo_path);
+    let listen_path = dir.path().join("vsock-listen");
+    let vsock = crate::VsockConfig {
+        cid: 3,
+        listen: vec![(2695, listen_path.clone())],
+        connect: vec![(2696, echo_path.clone()), (2697, echo_path.clone())],
+    };
+
+    let source_log = SerialSink::default();
+    let mut source_vm = vsock_e2e_vm(dir.path(), vsock.clone(), source_log.clone());
+    let snap_files = SnapshotFiles::new(dir.path(), "vsock-snap");
+    let source_control = source_vm.control();
+    let mut host_client = None;
+    let snap_tick = thread::scope(|scope| {
+        let driver = scope.spawn(|| source_vm.run());
+        let stop = StopOnDrop(&source_control);
+
+        // The non-blocking connect starts at tick 5; the host then connects to
+        // the guest's listen port and the guest accepts that flow.
+        wait_for(
+            &source_log,
+            |text| highest_snap_tick(text) >= Some(5),
+            "guest did not reach tick 5",
+        );
+        host_client = Some(std::os::unix::net::UnixStream::connect(&listen_path).unwrap());
+        wait_for(
+            &source_log,
+            |text| text.contains("SNAP_HOST_ACCEPTED"),
+            "guest did not accept the host connection",
+        );
+
+        source_control.request_pause().unwrap();
+        source_control.wait_paused(VSOCK_E2E_WAIT).unwrap();
+        assert_eq!(source_control.status(), VmStatus::Paused);
+        wait_for_console_drain(&source_log, VSOCK_E2E_WAIT);
+        source_control
+            .export(&snap_files.state, &snap_files.memory)
+            .unwrap();
+        let tick_at_snap = highest_snap_tick(&source_log.text()).unwrap();
+
+        // The paused source still holds its listener, so its own mappings
+        // refuse a restore beside it before guest entry.
+        let beside = Vm::from_state(
+            &snap_files.state,
+            &snap_files.memory,
+            crate::RestoreConfig {
+                disks: vec![],
+                vsock: Some(vsock.clone()),
+            },
+            Box::new(SerialSink::default()),
+        )
+        .err();
+        assert!(
+            matches!(beside, Some(crate::Error::Vsock(_))),
+            "a bound listen path must refuse the restore: {beside:?}"
+        );
+
+        // The source flows survive: the host half-closes and the guest reports
+        // EOF on that flow, while its ticks keep advancing.
+        source_control.resume().unwrap();
+        host_client
+            .as_ref()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        wait_for(
+            &source_log,
+            |text| {
+                highest_snap_tick(text) > Some(tick_at_snap) && text.contains("SNAP_HOST_CLOSED")
+            },
+            "source VM did not advance or report the host half-close",
+        );
+
+        drop(stop);
+        assert_eq!(driver.join().unwrap().unwrap(), VmExit::StopRequested);
+        tick_at_snap
+    });
+    drop(host_client);
+    drop(source_vm);
+    let source_text = source_log.text();
+    assert!(!source_text.contains("SNAP_FAIL"), "{source_text}");
+    for marker in ["SNAP_RESET", "SNAP_CONNECT_RESET", "SNAP_HOST_RESET"] {
+        assert!(
+            !source_text.contains(marker),
+            "the source flow was reset ({marker}): {source_text}"
+        );
+    }
+
+    let restored_log = SerialSink::default();
+    let mut restored_vm = Vm::from_state(
+        &snap_files.state,
+        &snap_files.memory,
+        crate::RestoreConfig {
+            disks: vec![],
+            vsock: Some(vsock),
+        },
+        Box::new(restored_log.clone()),
+    )
+    .unwrap();
+    let restored_control = restored_vm.control();
+    restored_control.request_pause().unwrap();
+    let exit = thread::scope(|scope| {
+        let driver = scope.spawn(|| restored_vm.run());
+        let _stop = StopOnDrop(&restored_control);
+        restored_control.wait_paused(VSOCK_E2E_WAIT).unwrap();
+        assert_eq!(restored_log.len(), 0, "guest ran before resume");
+        restored_control.resume().unwrap();
+        wait_for(
+            &restored_log,
+            |text| text.contains("SNAP_DONE") && restored_control.status() == VmStatus::Exited,
+            "restored guest did not exit cleanly",
+        );
+        driver.join().unwrap().unwrap()
+    });
+    assert_eq!(exit, VmExit::GuestReset);
+    let restored_text = restored_log.text();
+    assert!(!restored_text.contains("SNAP_FAIL"), "{restored_text}");
+    // Every inherited flow ends exactly once. Linux 6.12.110 reports
+    // ECONNRESET only to a socket still connecting; an established socket
+    // sees a clean close, so the idle flows report EOF and the active one
+    // fails its next round trip.
+    for marker in ["SNAP_RESET", "SNAP_CONNECT_EOF", "SNAP_HOST_CLOSED"] {
+        assert_eq!(
+            restored_text.matches(marker).count(),
+            1,
+            "the restored guest's flow ends exactly once ({marker}): {restored_text}"
+        );
+    }
+    for marker in ["SNAP_CONNECT_RESET", "SNAP_HOST_RESET"] {
+        assert!(!restored_text.contains(marker), "{marker}: {restored_text}");
+    }
+    let restored_ticks = snap_ticks(&restored_text);
+    assert!(
+        !restored_ticks.is_empty()
+            && restored_ticks.iter().all(|tick| *tick > snap_tick)
+            && restored_ticks.last() == Some(&30),
+        "restored guest did not continue past snap_tick={snap_tick}: {restored_ticks:?}"
+    );
 }
 
 #[test]
@@ -1644,6 +1891,7 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
         &snap_files.state,
         &snap_files.memory,
         crate::RestoreConfig {
+            vsock: None,
             disks: vec![crate::DiskConfig {
                 block_id: "root".into(),
                 path: disk_snap.clone(),
@@ -1715,6 +1963,7 @@ fn restore_config_validation_rejects_empty_duplicate_and_excess_disks() {
 
     assert!(matches!(
         RestoreConfig {
+            vsock: None,
             disks: vec![disk("")],
         }
         .validate(),
@@ -1722,6 +1971,7 @@ fn restore_config_validation_rejects_empty_duplicate_and_excess_disks() {
     ));
     assert!(matches!(
         RestoreConfig {
+            vsock: None,
             disks: vec![disk("root"), disk("root")],
         }
         .validate(),
@@ -1729,12 +1979,14 @@ fn restore_config_validation_rejects_empty_duplicate_and_excess_disks() {
     ));
     assert!(matches!(
         RestoreConfig {
+            vsock: None,
             disks: (0..=MAX_DISKS).map(|i| disk(&format!("d{i}"))).collect(),
         }
         .validate(),
         Err(Error::InvalidDiskCount(n)) if n == MAX_DISKS + 1
     ));
     RestoreConfig {
+        vsock: None,
         disks: (0..MAX_DISKS).map(|i| disk(&format!("d{i}"))).collect(),
     }
     .validate()

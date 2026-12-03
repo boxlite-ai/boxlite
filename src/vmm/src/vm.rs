@@ -107,7 +107,9 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// block slot's `block_id` and disk geometry, while verifying that the
     /// underlying image bytes belong to the same checkpoint is the caller's
     /// responsibility (to avoid hashing multi-GiB images and to allow CoW
-    /// overlays).
+    /// overlays). `config.vsock` must repeat the source's CID and connect
+    /// mappings; its listen paths must be free, so a restore beside the running
+    /// source needs different ones.
     /// Import allocates and fills anonymous host RAM sized by the snapshot header's
     /// logical `ram_len`, so callers should check their memory budget before importing.
     ///

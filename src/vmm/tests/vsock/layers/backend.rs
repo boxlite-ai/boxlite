@@ -239,6 +239,60 @@ fn host_accepts_get_distinct_ports_and_wait_for_guest_response() {
     assert!(registrar.sources.lock().unwrap().is_empty());
 }
 
+/// Reset identities cover every live flow and every queued RST, each with the
+/// socket type the guest used; the host port cursor survives a save.
+#[test]
+fn reset_keys_cover_live_flows_and_queued_rsts_and_the_port_cursor_moves() {
+    let temp = Temp::new();
+    let path = temp.0.join("guest");
+    let listener = UnixListener::bind(temp.0.join("agent")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mappings = Arc::new(Mappings {
+        connects: HashMap::from([(2696, path.clone())]),
+        listeners: vec![(2695, listener.try_clone().unwrap())],
+    });
+    let registrar = Arc::new(Registrar::new());
+    let mut backend = Backend::new(3, mappings, registrar).unwrap();
+    assert_eq!(backend.ports_start(), FIRST_HOST_PORT);
+    backend.set_ports_start(FIRST_HOST_PORT + 1000);
+
+    let _stream = open_guest(&mut backend, &UnixListener::bind(path).unwrap(), 7000);
+    // A host client: the REQUEST names the restored cursor and the mapping.
+    let _agent = UnixStream::connect(temp.0.join("agent")).unwrap();
+    let request = next(&mut backend, REQUEST);
+    assert_eq!(request.header.src_port, FIRST_HOST_PORT + 1000);
+    assert_eq!(request.header.dst_port, 2695);
+    // An unsupported socket type queues an RST that keeps the guest's type.
+    let mut unsupported = guest_packet(REQUEST, 7100, 0, b"");
+    unsupported.header.socket_type = 2;
+    backend.receive(unsupported).unwrap();
+    assert_eq!(backend.outgoing.len(), 1);
+    assert_eq!(backend.outgoing[0].header.op, RST);
+
+    let mut keys: Vec<_> = backend.reset_keys().collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            ResetKey {
+                guest: 2695,
+                host: FIRST_HOST_PORT + 1000,
+                socket_type: STREAM
+            },
+            ResetKey {
+                guest: 7000,
+                host: 2696,
+                socket_type: STREAM
+            },
+            ResetKey {
+                guest: 7100,
+                host: 2696,
+                socket_type: 2
+            },
+        ]
+    );
+}
+
 fn guest_packet(op: u16, guest: u32, flags: u32, payload: &[u8]) -> Packet {
     Packet {
         header: Header {
