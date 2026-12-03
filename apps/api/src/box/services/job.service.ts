@@ -321,18 +321,20 @@ export class JobService {
              ELSE "startedAt"
            END,
            "completedAt"=CASE
-             WHEN $3 IN ('COMPLETED', 'FAILED') THEN $6
+             WHEN $3 IN ('COMPLETED', 'FAILED') THEN COALESCE(j."completedAt", $6)
              ELSE "completedAt"
            END,
            payload=CASE
-             WHEN $3 IN ('COMPLETED', 'FAILED')
-               AND j.type='CREATE_BOX'
-               AND pg_input_is_valid(j.payload, 'jsonb')
-               AND jsonb_typeof(j.payload::jsonb)='object'
-               AND (j.payload::jsonb->'secretCredential') NOT IN (
-                 'null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb
-               )
-             THEN (j.payload::jsonb - 'secretCredential')::text
+             WHEN $3 IN ('COMPLETED', 'FAILED') AND j.type='CREATE_BOX'
+               THEN CASE WHEN pg_input_is_valid(j.payload, 'jsonb')
+                 THEN CASE WHEN jsonb_typeof(j.payload::jsonb)='object'
+                   THEN CASE WHEN (j.payload::jsonb->'secretCredential') NOT IN (
+                     'null'::jsonb, 'false'::jsonb, '0'::jsonb, '""'::jsonb
+                   )
+                   THEN (j.payload::jsonb - 'secretCredential')::text
+                   ELSE j.payload END
+                 ELSE j.payload END
+               ELSE j.payload END
              ELSE j.payload
            END,
            "updatedAt"=$6,

@@ -1,0 +1,49 @@
+/*
+ * Copyright 2026 BoxLite AI
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { UserService } from './user.service'
+import { User } from './user.entity'
+
+describe('UserService authentication cache invalidation', () => {
+  function makeService(redis?: { del: jest.Mock }) {
+    const user = Object.assign(new User(), { id: 'user-1', emailVerified: false })
+    const userRepository = { findOne: jest.fn().mockResolvedValue(user), save: jest.fn().mockResolvedValue(user) }
+    const service = new UserService(
+      userRepository as never,
+      { emitAsync: jest.fn().mockResolvedValue([]) } as never,
+      { transaction: jest.fn() } as never,
+      redis as never,
+    )
+    return { service, userRepository }
+  }
+
+  it('drops the cached user after a profile update so a role change applies at once', async () => {
+    const redis = { del: jest.fn().mockResolvedValue(1) }
+    const { service } = makeService(redis)
+
+    await service.update('user-1', { role: 'user' } as never)
+
+    expect(redis.del).toHaveBeenCalledWith('api-key:user:user-1')
+  })
+
+  it('drops the cached user after deletion', async () => {
+    const redis = { del: jest.fn().mockResolvedValue(1) }
+    const { service } = makeService(redis)
+    ;(service as any).dataSource.transaction = jest.fn(async () => ({ runAfterCommitTasks: jest.fn() }))
+
+    await service.remove('user-1')
+
+    expect(redis.del).toHaveBeenCalledWith('api-key:user:user-1')
+  })
+
+  it('keeps working without Redis and when the eviction fails', async () => {
+    const { service: withoutRedis } = makeService()
+    await expect(withoutRedis.update('user-1', { name: 'Renamed' } as never)).resolves.toBeDefined()
+
+    const redis = { del: jest.fn().mockRejectedValue(new Error('redis unavailable')) }
+    const { service: failing } = makeService(redis)
+    await expect(failing.update('user-1', { name: 'Renamed' } as never)).resolves.toBeDefined()
+  })
+})

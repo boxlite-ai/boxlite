@@ -174,7 +174,7 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
         throw new UnauthorizedException('This API key has expired')
       }
       const validationCacheTtl = this.configService.get('apiKey.validationCacheTtlSeconds')
-      await this.redis.setex(apiKeyValidationCacheKey(keyHash), validationCacheTtl, JSON.stringify(apiKey))
+      await this.cacheBestEffort(apiKeyValidationCacheKey(keyHash), validationCacheTtl, JSON.stringify(apiKey))
     }
     if (apiKey.expiresAt && apiKey.expiresAt < new Date()) {
       throw new UnauthorizedException('This API key has expired')
@@ -190,8 +190,17 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     if (!user) return null
     userCache = { userId: user.id, role: user.role, email: user.email }
     const userCacheTtl = this.configService.get('apiKey.userCacheTtlSeconds')
-    await this.redis.setex(`api-key:user:${userId}`, userCacheTtl, JSON.stringify(userCache))
+    await this.cacheBestEffort(`api-key:user:${userId}`, userCacheTtl, JSON.stringify(userCache))
     return userCache
+  }
+
+  /** A cache fill is an optimization; its failure must not fail an authenticated request. */
+  private async cacheBestEffort(key: string, ttlSeconds: number, value: string): Promise<void> {
+    try {
+      await this.redis.setex(key, ttlSeconds, value)
+    } catch (error) {
+      this.logger.warn(`Could not fill ${key} in Redis: ${error}`)
+    }
   }
 
   private async getUserCache(userId: string): Promise<ApiKeyUserCache | null> {
