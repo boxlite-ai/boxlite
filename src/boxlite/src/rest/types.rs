@@ -1185,19 +1185,16 @@ mod tests {
             inbound_network: NetworkSpec::Enabled {
                 allow_net: Vec::new(),
             },
-            secrets: vec![
-                Secret {
-                    name: "openai".into(),
-                    value: "sk-test".into(),
-                    hosts: vec!["api.openai.com".into()],
-                    placeholder: "<BOXLITE_SECRET:openai>".into(),
-                    headers: Some(std::collections::BTreeMap::from([(
-                        "Authorization".into(),
-                        "Bearer {value}".into(),
-                    )])),
-                }
-                .into(),
-            ],
+            secrets: vec![Secret {
+                name: "openai".into(),
+                value: "sk-test".into(),
+                hosts: vec!["api.openai.com".into()],
+                placeholder: "<BOXLITE_SECRET:openai>".into(),
+                headers: Some(std::collections::BTreeMap::from([(
+                    "Authorization".into(),
+                    "Bearer {value}".into(),
+                )])),
+            }],
             volumes: vec![VolumeSpec::managed_volume("volume-123", "/data")],
             auto_stop: Some(1800),
             auto_delete: Some(604800),
