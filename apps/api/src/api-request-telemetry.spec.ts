@@ -128,6 +128,9 @@ describe('API request telemetry', () => {
     app.get('/api/v1/error', () => {
       throw new Error('request failed')
     })
+    app.get('/api/v1/client-error', (_req: any, res: any) => {
+      res.status(404).json({ error: 'not found' })
+    })
     app.get('/api/v1/slow', async (_req: any, res: any) => {
       slowClosed = new Promise<void>((resolve) => res.once('close', resolve))
       markSlowStarted?.()
@@ -299,6 +302,21 @@ describe('API request telemetry', () => {
     expect(serverSpans()).toHaveLength(1)
     expect(serverSpans()[0].status.code).toBe(SpanStatusCode.ERROR)
     expect(serverSpans()[0].attributes['http.response.status_code']).toBe(500)
+    expect(serverSpans()[0].attributes['error.type']).toBe('500')
+    const points = (await histogramMetrics('http.server.request.duration'))
+      .flatMap((metric) => metric.dataPoints)
+      .filter((point) => point.attributes['http.route'] === '/api/v1/error')
+    expect(points).toHaveLength(1)
+    expect(points[0].attributes['error.type']).toBe('500')
+  })
+
+  it('leaves HTTP client errors below 500 without a server error status', async () => {
+    await request('/api/v1/client-error', {}, 'GET')
+
+    expect(serverSpans()).toHaveLength(1)
+    expect(serverSpans()[0].status.code).toBe(SpanStatusCode.UNSET)
+    expect(serverSpans()[0].attributes['http.response.status_code']).toBe(404)
+    expect(serverSpans()[0].attributes).not.toHaveProperty('error.type')
   })
 
   it.each([
@@ -372,6 +390,7 @@ describe('API request telemetry', () => {
     expect(serverSpans()).toHaveLength(1)
     expect(serverSpans()[0].status.code).toBe(SpanStatusCode.ERROR)
     expect(serverSpans()[0].attributes['error.type']).toBe('client_disconnect')
+    expect(serverSpans()[0].attributes).not.toHaveProperty('http.response.status_code')
     expect(serverSpans()[0].endTime[0] * 1e3 + serverSpans()[0].endTime[1] / 1e6).toBeGreaterThanOrEqual(
       serverSpans()[0].startTime[0] * 1e3 + serverSpans()[0].startTime[1] / 1e6,
     )

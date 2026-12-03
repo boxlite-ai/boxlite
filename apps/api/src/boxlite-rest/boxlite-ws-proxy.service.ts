@@ -159,8 +159,19 @@ export class BoxliteWsProxyService {
             }
             proxyReq.once('socket', recordSocket)
             if (proxyReq.socket) recordSocket()
-            proxyReq.once('upgrade', (_proxyRes, proxySocket) => this.upgrades.set(proxySocket, upgradeReq))
-            this.bindHandshakeDeadline(proxyReq, upgradeReq)
+            const onUpgrade = (_proxyRes: IncomingMessage, proxySocket: Socket) => {
+              proxyReq.off('response', onResponse)
+              this.upgrades.set(proxySocket, upgradeReq)
+            }
+            const onResponse = (proxyRes: IncomingMessage) => {
+              proxyReq.off('upgrade', onUpgrade)
+              const error = new Error(`runner websocket handshake returned ${proxyRes.statusCode ?? 0}`)
+              upgradeReq.__boxliteWsConnect?.finish('error', error)
+              upgradeReq.__boxliteWsHandshake?.finish('error', error)
+              upgradeReq.__boxliteWsRoot?.finish('error', error)
+            }
+            proxyReq.once('response', onResponse)
+            proxyReq.once('upgrade', onUpgrade)
             propagation.inject(handshake.ctx, {}, { set: (_carrier, key, value) => proxyReq.setHeader(key, value) })
           }
           upgradeReq.__boxliteAttachAudit?.bind(proxyReq)
@@ -192,29 +203,6 @@ export class BoxliteWsProxyService {
         },
       },
     })
-  }
-
-  private bindHandshakeDeadline(proxyReq: ClientRequest, upgradeReq: RunnerUpgradeRequest): void {
-    const clear = () => {
-      clearTimeout(timer)
-      proxyReq.off('upgrade', clear)
-      proxyReq.off('response', clear)
-      proxyReq.off('error', clear)
-      proxyReq.off('close', clear)
-    }
-    const timer = setTimeout(() => {
-      clear()
-      const error = new Error('runner websocket handshake timed out')
-      upgradeReq.__boxliteWsConnect?.finish('timeout', error)
-      upgradeReq.__boxliteWsHandshake?.finish('timeout', error)
-      upgradeReq.__boxliteWsRoot?.finish('timeout', error)
-      proxyReq.destroy(error)
-    }, 10_000)
-    timer.unref()
-    proxyReq.once('upgrade', clear)
-    proxyReq.once('response', clear)
-    proxyReq.once('error', clear)
-    proxyReq.once('close', clear)
   }
 
   /**

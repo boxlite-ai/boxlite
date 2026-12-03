@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
@@ -33,9 +34,11 @@ func (b *startErrorBackend) Start(_ context.Context, _ string, _ *string, metada
 
 type createSuccessBackend struct {
 	*fakeBackend
+	createParent trace.SpanContext
 }
 
-func (b *createSuccessBackend) Create(context.Context, dto.CreateBoxDTO) (string, string, error) {
+func (b *createSuccessBackend) Create(ctx context.Context, _ dto.CreateBoxDTO) (string, string, error) {
+	b.createParent = trace.SpanFromContext(ctx).SpanContext()
 	return "box-1", "boxlite", nil
 }
 
@@ -50,7 +53,8 @@ func TestCreateBoxJobTracesWaitPreparationAndCompletionReport(t *testing.T) {
 	}()
 
 	h := newHarness(t, nil)
-	h.executor.backend = &createSuccessBackend{fakeBackend: h.backend}
+	backend := &createSuccessBackend{fakeBackend: h.backend}
+	h.executor.backend = backend
 	job := apiclient.NewJob(testJobId, apiclient.JOBTYPE_CREATE_BOX, apiclient.JOBSTATUS_IN_PROGRESS, "BOX", testBoxId, time.Now().Add(-time.Second).Format(time.RFC3339Nano))
 	job.SetPayload(`{"id":"box-1","image":"base"}`)
 
@@ -65,6 +69,9 @@ func TestCreateBoxJobTracesWaitPreparationAndCompletionReport(t *testing.T) {
 		if ended[name] == nil {
 			t.Errorf("missing %s span; ended spans = %v", name, recorder.Ended())
 		}
+	}
+	if ended["execute_CREATE_BOX"] != nil && backend.createParent.SpanID() != ended["execute_CREATE_BOX"].SpanContext().SpanID() {
+		t.Errorf("backend.Create parent = %v, want execute_CREATE_BOX %v", backend.createParent, ended["execute_CREATE_BOX"].SpanContext())
 	}
 	if ended["job.wait"] != nil && time.Since(ended["job.wait"].StartTime()) < 500*time.Millisecond {
 		t.Errorf("job.wait did not start at the job creation timestamp: %v", ended["job.wait"].StartTime())

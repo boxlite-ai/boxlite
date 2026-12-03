@@ -370,7 +370,7 @@ success-path logs or per-output-frame telemetry:
 | `box.exec.wait` | Execution `Wait` start → process exit/error | `box_id`, `execution_id`, `exit_code` |
 | `box.exec.exit_frame` | Exit JSON write start → WebSocket write outcome | `box_id`, `execution_id`, `exit_code` |
 
-`job` is the parent of job execution and `update_job_status`. The `Wait` goroutine uses a
+`job` is the parent of job execution and `update_job_status`. `backend.Create` remains under `execute_CREATE_BOX`; only secret resolution uses the shorter `job.prepare` context. The `Wait` goroutine uses a
 context explicitly captured from `StartExecution`, so returning the execution ID does not
 detach its lifetime from the trace. `box.exec.wait` measures process completion; the API's
 `box.exec.http` histogram measures execution acceptance through the API response finishing,

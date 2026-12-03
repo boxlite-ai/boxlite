@@ -20,7 +20,7 @@ import (
 )
 
 func (e *Executor) createBox(ctx context.Context, job *apiclient.Job) (any, error) {
-	ctx, prepareSpan := otel.Tracer("runner").Start(ctx, "job.prepare",
+	prepareCtx, prepareSpan := otel.Tracer("runner").Start(ctx, "job.prepare",
 		trace.WithAttributes(attribute.String("box_id", job.GetResourceId())))
 	// Terminal status callbacks need only the job ID. Drop the wire payload on
 	// every exit, including malformed credentials, without retaining its token.
@@ -41,7 +41,7 @@ func (e *Executor) createBox(ctx context.Context, job *apiclient.Job) (any, erro
 	}
 	createBoxDto := payload.CreateBoxDTO
 	if payload.SecretCredential != nil {
-		if err := e.resolveCreateSecrets(ctx, &createBoxDto, payload.SecretCredential.Token); err != nil {
+		if err := e.resolveCreateSecrets(prepareCtx, &createBoxDto, payload.SecretCredential.Token); err != nil {
 			prepareSpan.RecordError(err)
 			prepareSpan.SetStatus(codes.Error, "failed to resolve create secrets")
 			prepareSpan.End()
