@@ -664,6 +664,44 @@ describe('BoxliteWsProxyService', () => {
         }
       })
 
+      it('destroys a reused runner socket that has not upgraded after 10 seconds', async () => {
+        jest.useFakeTimers()
+        try {
+          const { socket, req, proxyReqWs } = await handOff(buildAuthHarness())
+          const proxyReq = fakeProxyReq()
+          proxyReqWs(proxyReq as never, req, socket as never, {} as never, Buffer.alloc(0))
+          Object.assign(proxyReq, { reusedSocket: true })
+          proxyReq.emit('socket', {})
+          await jest.advanceTimersByTimeAsync(10_000)
+
+          expect(proxyReq.destroy).toHaveBeenCalledTimes(1)
+          expect(proxyReq.destroy.mock.calls[0][0].message).toBe('runner websocket handshake timed out')
+          // The runner leg is cut; the client socket is left to AttachHandshake.
+          expect(socket.destroy).not.toHaveBeenCalled()
+        } finally {
+          jest.useRealTimers()
+        }
+      })
+
+      it('leaves a fresh runner socket to the client-facing handshake deadline', async () => {
+        jest.useFakeTimers()
+        try {
+          const { socket, req, proxyReqWs } = await handOff(buildAuthHarness())
+          const proxyReq = fakeProxyReq()
+          proxyReqWs(proxyReq as never, req, socket as never, {} as never, Buffer.alloc(0))
+          Object.assign(proxyReq, { reusedSocket: false })
+          proxyReq.emit('socket', {})
+          await jest.advanceTimersByTimeAsync(10_000)
+
+          expect(proxyReq.destroy).not.toHaveBeenCalled()
+          proxyReq.emit('upgrade', undefined, fakeSocket(), Buffer.alloc(0))
+          await jest.advanceTimersByTimeAsync(120_000)
+          expect(proxyReq.destroy).not.toHaveBeenCalled()
+        } finally {
+          jest.useRealTimers()
+        }
+      })
+
       it('closes a real runner connection and completes the audit when the runner stalls', async () => {
         fakeSetTimeoutOnly()
         const runner = createTcpServer()

@@ -135,6 +135,12 @@ async function createServices(sharedDefault: boolean) {
             timeline.push(`del ${key}`)
             return 1
           },
+          // Membership invalidation bumps the generation and drops the key in one eval;
+          // the cache key is its last argument.
+          eval: async (_script: string, _numKeys: number, ...keys: string[]) => {
+            timeline.push(`eval ${keys[keys.length - 1]}`)
+            return 1
+          },
         },
       },
       {
@@ -180,8 +186,11 @@ describe('review regressions: account deletion', () => {
           [
             'del api-key:validation:default-deleted',
             'del api-key:validation:invited-deleted',
-            'del organization-user:default:deleted',
-            'del organization-user:invited:deleted',
+            'eval organization-user:default:deleted',
+            'eval organization-user:invited:deleted',
+            // A shared default keeps its organization and promotes a remaining
+            // member; an unshared one is removed with the account.
+            ...(sharedDefault ? ['eval organization-user:default:remaining'] : ['eval organization:default']),
             'leave default:deleted',
             'leave invited:deleted',
           ].sort(),
