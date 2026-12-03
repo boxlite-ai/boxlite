@@ -102,7 +102,9 @@ visible in role listings and reject update or delete with 403.
 For example, an OWNER of A can edit A's custom role, but using B's role ID through
 A's route returns 404. A MEMBER of A receives 403 on all four role routes.
 Updated permissions apply to assigned members when their membership is reloaded;
-OrganizationAccessGuard caches memberships for up to ten seconds.
+OrganizationAccessGuard caches memberships for up to ten seconds. Role update and
+delete invalidate every member holding the role after the write commits, so a
+permission change does not wait out the TTL.
 
 Run `make test:apps:api TEST_FILES='organization-action.guard.spec|organization-role.authorization'`
 with `DB_HOST=127.0.0.1`, `DB_PORT`, `DB_USERNAME`, `DB_DATABASE`, and any required
@@ -116,6 +118,39 @@ JWT identity setup, rate limiting, and Redis transport use test doubles.
 Organization access caches organization records as JSON for 10 seconds. On cache reads,
 `suspendedUntil` is restored to a `Date` so temporary suspensions are enforced until their
 deadline on both cached and database reads. A null deadline keeps a suspension indefinite.
+
+`OrganizationAccessCache` backs the WebSocket attach path and shares the
+`organization:<id>` and `organization-user:<id>:<userId>` keys, JSON shapes and TTLs that
+OrganizationAccessGuard reads, so whichever writer landed last sets the expiry and the
+guards observe the freshness they did before. Backfills run through `SET ... IF`
+against a per-key Redis generation counter, so a load that began before an invalidation
+cannot write its stale result back afterwards; concurrent misses for one key share a
+single in-flight load within the process. Suspension, unsuspension, email-verification
+unsuspension, deletion, rename, default-region, network-egress, experimental-config and
+nested-virtualization writes invalidate the organization entry after commit; membership
+add, update, removal, account-link moves and custom-role changes invalidate the affected
+membership entries. A failed invalidation falls back to the TTL.
+
+## Request metadata caches
+
+API-key validation runs through one in-flight Promise per key hash within each API
+process, so concurrent requests presenting the same bearer token share a single
+Redis or PostgreSQL lookup instead of stampeding it on a cold key. The resolved user
+is cached under `api-key:user:<userId>` for `API_KEY_USER_CACHE_TTL_SECONDS`. The
+runner auth context is additionally kept in a 10,000-entry in-process LRU for 60 seconds,
+keyed by key hash, so a runner polling or reporting repeatedly does not re-read its
+key on every request; a cached context is returned before the user-key lookup and is
+never shared across strategy instances. Revoking or rotating a runner key therefore
+takes up to 60 seconds to reach a process that already cached it, and each API
+instance holds its own copy. `ENABLE_RUNNER_AUTH_CACHE=false` bypasses that LRU
+without a redeploy.
+
+`isNestedVirtualizationEnabled` keeps the policy in a 1,000-entry in-process LRU for
+60 seconds and coalesces concurrent misses through the same singleflight.
+`ENABLE_API_MODULE_CACHE` defaults to true; set it to false to read the policy from
+PostgreSQL on every call. `setNestedVirtualizationEnabled` drops the local entry, so
+an administrator change reaches the instance that made it immediately and every other
+instance within the TTL.
 
 ## Registration configuration
 
@@ -1724,6 +1759,33 @@ failure or process exit before flushing can lose activity updates; set the
 variable to false to wait for one best-effort upsert synchronously after each Box
 commit, without retries.
 
+## Runner forwarding connections
+
+WebSocket attach authenticates through `ApiKeyStrategy`'s read-only lookups: the
+bearer's key and its user come from the same Redis entries and TTLs that HTTP
+authentication uses, and key-bound tickets are looked up by hash the same way. Misses
+backfill those entries, but attach does not update `lastUsedAt` or try runner and region
+credentials. The organization and membership come from `OrganizationAccessCache`, read
+concurrently since neither depends on the other. JWT verification, ticket consumption
+and binding, expiry, administrator and owner exceptions, `write:boxes`, and organization
+isolation are unchanged.
+
+`BoxliteProxyController` and WebSocket attach share one `RunnerProxyAgents` provider per
+API process, holding one HTTP and one HTTPS agent for runner forwarding only. Each
+protocol is capped at 512 total sockets, with at most 64 sockets and 16 free sockets per
+runner origin; upgraded WebSocket sockets leave the free pool for their lifetime. Only
+free sockets are destroyed after 45 seconds idle, reassignment clears that socket's idle
+timer, and module shutdown clears every pending timer and destroys both pools.
+
+A pooled agent can hand out a keep-alive socket whose peer already went away; that
+upgrade would otherwise hang until the client-facing deadline described under
+[WebSocket upgrades on the shared HTTP server](#websocket-upgrades-on-the-shared-http-server).
+A WebSocket upgrade sent on a reused runner socket therefore carries its own 10-second
+deadline that destroys the runner request, after which the handshake's normal error
+path closes the client socket. A fresh runner connection keeps the 120-second
+client-facing deadline and its `504 Gateway Timeout`. Established WebSockets have no
+deadline, and proxying does not retry non-idempotent POSTs.
+
 ## Mutation auditing
 
 Business writes use `@Audit` to insert a pending `audit_log` row before the handler runs.
@@ -1774,9 +1836,12 @@ MCP calls inherit the target REST operation's audit without a second MCP record.
 Attach-ticket metadata accepts only string execution IDs; invalid objects and arrays
 are excluded before request validation runs.
 
-WebSocket attach upgrades create a pending `attach` row after authorization and
-Box/Runner resolution, before forwarding. An insert failure refuses the connection.
-Runner acceptance completes it with `101`, without waiting for disconnect; this
+WebSocket attach upgrades start a pending `attach` insert after authorization and
+Box/Runner resolution without waiting for it before forwarding. An insert failure or
+timeout is logged and does not refuse or interrupt the connection, so it can leave no
+attach row. Each session serializes its initial insert, completion and detach writes;
+a fast Runner response or client close is queued until the insert has returned its log
+ID. Runner acceptance completes it with `101`, without waiting for disconnect; this
 observes the upstream handshake, not proof of client receipt. A refused handshake
 records the upstream HTTP status; failure or an observed disconnect before acceptance
 records unknown (`0`) and produces no `detach`.
@@ -1799,8 +1864,9 @@ API Key, JWT and one-time ticket authentication share this lifecycle and retain 
 existing authorization policy. Completed detach inserts also honor `audit.consoleLogEnabled`.
 
 Each attach audit write has a five-second deadline, including pool acquisition and
-transaction cleanup. A timeout refuses an initial upgrade or emits a diagnostic for
-completion/detach. Active database connections are closed on expiry; transaction-local
+transaction cleanup. A timeout emits a diagnostic for the initial insert, completion or
+detach without changing the established connection; an initial timeout does not block
+the upgrade. Active database connections are closed on expiry; transaction-local
 SQL timeouts use the budget remaining after acquisition and transaction start, with a
 lock wait capped at one second. A timed-out commit can have an uncertain result and
 is not retried. Completion logs are emitted only after a successful commit.
