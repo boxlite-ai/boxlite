@@ -10,17 +10,24 @@ class FakeRedis {
   readonly values = new Map<string, string>()
   readonly generations = new Map<string, number>()
   readonly expirations: Array<{ key: string; seconds: number }> = []
+  readonly generationExpirations: Array<{ key: string; seconds: number }> = []
+  failReads = false
+  failWrites = false
 
   async get(key: string): Promise<string | null> {
+    if (this.failReads) throw new Error('redis unavailable')
     const generation = this.generations.get(key)
     if (generation !== undefined) return generation.toString()
     return this.values.get(key) ?? null
   }
 
-  async eval(_script: string, _keyCount: number, generationKey: string, valueKey: string, ...args: string[]) {
+  async eval(script: string, _keyCount: number, generationKey: string, valueKey: string, ...args: string[]) {
+    if (this.failWrites) throw new Error('redis unavailable')
     if (args.length === 0) {
       this.generations.set(generationKey, (this.generations.get(generationKey) ?? 0) + 1)
       this.values.delete(valueKey)
+      const expire = /EXPIRE', KEYS\[1\], (\d+)/.exec(script)
+      if (expire) this.generationExpirations.push({ key: generationKey, seconds: Number(expire[1]) })
       return 1
     }
 
@@ -105,5 +112,62 @@ describe('OrganizationAccessCache', () => {
     await Promise.all([first, second, other])
     expect(loader).toHaveBeenCalledTimes(1)
     expect(redis.expirations).toContainEqual({ key: 'organization-user:org-1:user-1', seconds: 10 })
+  })
+})
+
+describe('OrganizationAccessCache degraded Redis', () => {
+  const org = (id: string, suspended = false) => Object.assign(new Organization(), { id, suspended })
+
+  it('falls back to the loader when a cache read fails and still returns the loaded value', async () => {
+    const redis = new FakeRedis()
+    redis.failReads = true
+    const cache = new OrganizationAccessCache(redis as any)
+    const loader = jest.fn().mockResolvedValue(org('org-1'))
+
+    await expect(cache.getOrganization('org-1', loader)).resolves.toMatchObject({ id: 'org-1' })
+    expect(loader).toHaveBeenCalledTimes(1)
+  })
+
+  it('serves the loaded value when the cache write fails', async () => {
+    const redis = new FakeRedis()
+    const cache = new OrganizationAccessCache(redis as any)
+    redis.failWrites = true
+    const loader = jest.fn().mockResolvedValue(org('org-1'))
+
+    await expect(cache.getOrganization('org-1', loader)).resolves.toMatchObject({ id: 'org-1' })
+    expect(redis.values.size).toBe(0)
+  })
+
+  it('discards an unreadable entry and reloads instead of failing the request', async () => {
+    const redis = new FakeRedis()
+    const cache = new OrganizationAccessCache(redis as any)
+    redis.values.set('organization:org-1', '{not json')
+    const loader = jest.fn().mockResolvedValue(org('org-1'))
+
+    await expect(cache.getOrganization('org-1', loader)).resolves.toMatchObject({ id: 'org-1' })
+    expect(loader).toHaveBeenCalledTimes(1)
+  })
+
+  it('keys mixed-case identifiers with their canonical form so invalidation reaches them', async () => {
+    const redis = new FakeRedis()
+    const cache = new OrganizationAccessCache(redis as any)
+    const loader = jest.fn().mockResolvedValue(org('org-1'))
+    await cache.getOrganization('ORG-1', loader)
+
+    expect([...redis.values.keys()]).toEqual(['organization:org-1'])
+    await cache.invalidateOrganization('org-1')
+    expect(redis.values.has('organization:org-1')).toBe(false)
+    expect([...redis.generations.keys()]).toEqual(['organization-access:generation:organization:org-1'])
+  })
+
+  it('bounds the lifetime of a generation counter', async () => {
+    const redis = new FakeRedis()
+    const cache = new OrganizationAccessCache(redis as any)
+
+    await cache.invalidateOrganization('org-1')
+
+    expect(redis.generationExpirations).toEqual([
+      { key: 'organization-access:generation:organization:org-1', seconds: 3600 },
+    ])
   })
 })

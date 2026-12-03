@@ -24,7 +24,11 @@ import { OnAsyncEvent } from '../../common/decorators/on-async-event.decorator'
 import { UserService } from '../../user/user.service'
 import { UserEvents } from '../../user/constants/user-events.constant'
 import { UserDeletedEvent } from '../../user/events/user-deleted.event'
-import { invalidateMembershipAccessCache, organizationMembershipCacheKey } from './organization-access-cache.service'
+import {
+  invalidateMembershipAccessCache,
+  OrganizationAccessCache,
+  organizationMembershipCacheKey,
+} from './organization-access-cache.service'
 
 @Injectable()
 export class OrganizationUserService {
@@ -94,23 +98,19 @@ export class OrganizationUserService {
     })
   }
 
+  private accessCache?: OrganizationAccessCache
+
+  /** Membership through the shared access cache: the same entry the WS attach path reads. */
   async findOneCached(organizationId: string, userId: string): Promise<OrganizationUser | null> {
     if (!organizationId || !userId) {
       return null
     }
 
-    const cacheKey = OrganizationUserService.membershipCacheKey(organizationId, userId)
     try {
-      const cached = await this.redis.get(cacheKey)
-      if (cached) {
-        return JSON.parse(cached)
-      }
-
-      const membership = await this.findOne(organizationId, userId)
-      if (membership) {
-        await this.redis.set(cacheKey, JSON.stringify(membership), 'EX', 10)
-      }
-      return membership
+      this.accessCache ??= new OrganizationAccessCache(this.redis)
+      return await this.accessCache.getOrganizationUser(organizationId, userId, () =>
+        this.findOne(organizationId, userId),
+      )
     } catch (error) {
       this.logger.error('Error getting cached organization user:', error)
       return null
