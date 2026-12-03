@@ -58,13 +58,13 @@ The Runner build also checks the input C library digest. Each GHCR publisher che
 
 For a failed production job, use **Re-run failed jobs** in the original release run. Before requesting approval and after approval, production checks the saved dev acceptance against the run ID, accepted attempt, candidate artifact ID, manifest digest, tag and source commit. A different candidate needs its own dev E2E.
 
-If finalization loses the GitHub response after publishing, retry the failed job. It verifies the published files and their digests without modifying them. PyPI compares existing wheel hashes before it uploads any missing files and verifies the full set afterward.
+If finalization loses the GitHub response after publishing, retry the failed job. It verifies the published files and their digests without modifying them. PyPI uses the publishing action’s `skip-existing` option to upload missing wheel files.
 
 A same-version Runner rebuild changes the pinned manifest. Hosts record the installed manifest and archive digests and reapply when either changes.
 
 Each Runtime or CLI tarball sidecar and the installer sidecar `install.sh.sha256` occupies one entry in the release inventory. During a full release, the attachment job checks all existing selected files before uploading missing files. If a digest conflicts, the job stops before its first upload so the operator can inspect the originating run.
 
-The npm publisher checks all existing platform packages and the main package before its first upload. It publishes missing platform packages before the main package and verifies each new registry digest. A retry reuses matching packages.
+The npm publisher looks up each exact package version before its first upload. It publishes missing platform packages before the main package. Each upload completes when npm accepts the tarball, even while the registry is indexing that version. A retry skips versions already visible in npm.
 
 ### Roll back to a release that predates the manifest
 
@@ -92,7 +92,7 @@ Run `mbuild-release.yml` from `main` and select an existing product Release tag.
 | `publish-go` | Builds the C SDK matrix, tests Go, then tags `sdks/go/vX.Y.Z` only after downloading every versioned C SDK archive anonymously from the public Release and verifying its GitHub asset digest. |
 | `publish-runner` | Builds the Linux x64 C SDK and Runner, pushes the Runner to GHCR and attaches its archive and checksum to GitHub Release. |
 
-Single-component publication replaces the selected component's same-name Release attachments, including on a public Release. PyPI and npm still require an existing registry file at that version to match the package being published.
+Single-component publication replaces the selected component's same-name Release attachments, including on a public Release. PyPI skips existing wheel files and npm skips existing package versions.
 
 The reusable Runtime, wheel, Node, C and Go workflows accept `spec_platform` values `linux-x64`, `except-linux-x64` and `all` (default). In a full release, both groups run concurrently. Dev needs the Linux x64 clients and GHCR pins. The Runtime installer and the npm distribution wait for both groups. Package publication and the Go module tag wait for all required platform tests.
 
@@ -127,7 +127,7 @@ On **Actions → mbuild-release → Run workflow**, select `main`, enter the pub
 | `repair-node` | Publish the Release's native npm packages, followed by its main npm package. |
 | `repair-runtime` | Restore missing Runtime attachments and publish crates.io packages from the tagged source. |
 | `repair-c` | Restore missing public C SDK archives. |
-| `repair-go` | Verify public C SDK downloads and create the Go module tag at the product commit. An existing tag at that commit is accepted. |
+| `repair-go` | Skip an existing module tag at the product commit. For a missing tag, verify the public C SDK downloads before creating it. |
 
 For example, `gh workflow run mbuild-release.yml --ref main -f command=repair-node -f tag=v0.16.1` takes the npm packages already present on the Release. A complete set works without a candidate manifest or a dev receipt.
 

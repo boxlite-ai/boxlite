@@ -291,7 +291,7 @@ test('prod may retry a previous attempt only with the exact dev acceptance recei
   }
 })
 
-test('npm preflights all packages before publishing and verifies missing packages in order', (t) => {
+test('npm preflights all packages and publishes in order while new versions await indexing', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'boxlite-npm-publication-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const tag = 'v1.2.3'
@@ -311,14 +311,13 @@ test('npm preflights all packages before publishing and verifies missing package
     'set -euo pipefail',
     'case "$1" in',
     '  view)',
-    '    entry="$RUNNER_TEMP/${2##*/}.integrity"',
-    '    if [[ ! -f "$entry" ]]; then echo "npm error code E404" >&2; exit 1; fi',
-    '    if [[ "${4:-}" == --json ]]; then jq -Rs . < "$entry"; else cat "$entry"; fi ;;',
+    '    if [[ -f "$RUNNER_TEMP/lookup-failure" ]]; then echo "npm error code E401" >&2; exit 1; fi',
+    '    if [[ ! -f "$RUNNER_TEMP/${2##*/}.visible" ]]; then echo "npm error code E404" >&2; exit 1; fi',
+    '    echo "${2##*@}" ;;',
     '  publish)',
     "    id=$(tar -xOzf \"$2\" package/package.json | jq -r '.name + \"@\" + .version')",
-    '    echo "$id" >> "$RUNNER_TEMP/published"',
-    '    digest=$(openssl dgst -sha512 -binary "$2" | openssl base64 -A)',
-    '    printf %s "${CORRUPT:-sha512-$digest}" > "$RUNNER_TEMP/${id##*/}.integrity" ;;',
+    '    if [[ "${FAIL_PUBLISH:-}" == "$id" ]]; then exit 3; fi',
+    '    echo "$id" >> "$RUNNER_TEMP/published" ;;',
     '  *) exit 2 ;;',
     'esac',
   ].join('\n'), { mode: 0o755 })
@@ -327,68 +326,36 @@ test('npm preflights all packages before publishing and verifies missing package
     cwd: dir, encoding: 'utf8',
     env: { ...process.env, PATH: dir + ':' + process.env.PATH, RELEASE_ASSET_DIR: dir, RUNNER_TEMP: dir, TAG: tag, ...extra },
   })
-  const mainEntry = join(dir, 'boxlite@1.2.3.integrity')
-  writeFileSync(mainEntry, 'sha512-conflict')
-  assert.notEqual(publish().status, 0, 'existing main package conflicts')
-  assert.equal(readFileSync(record, 'utf8'), '', 'a later conflict must block even the first platform upload')
-  rmSync(mainEntry)
+  const lookupFailure = join(dir, 'lookup-failure')
+  writeFileSync(lookupFailure, '')
+  assert.notEqual(publish().status, 0)
+  assert.equal(readFileSync(record, 'utf8'), '', 'an unauthorized lookup must stop publication')
+  rmSync(lookupFailure)
+  assert.equal(publish({ FAIL_PUBLISH: platform }).status, 3)
+  assert.equal(readFileSync(record, 'utf8'), '', 'a platform publish failure must stop the main publish')
   const first = publish()
   assert.equal(first.status, 0, first.stderr)
   assert.deepEqual(readFileSync(record, 'utf8').trim().split('\n'), [platform, main])
+
   writeFileSync(record, '')
-  const retry = publish()
-  assert.equal(retry.status, 0, retry.stderr)
-  assert.equal(readFileSync(record, 'utf8'), '', 'matching packages must be reused')
-  rmSync(mainEntry)
-  assert.notEqual(publish({ CORRUPT: 'sha512-wrong' }).status, 0, 'the registry must report the uploaded digest')
+  writeFileSync(join(dir, 'boxlite-linux-x64-gnu@1.2.3.visible'), '')
+  assert.equal(publish().status, 0)
   assert.equal(readFileSync(record, 'utf8').trim(), main)
+  writeFileSync(record, '')
+  writeFileSync(join(dir, 'boxlite@1.2.3.visible'), '')
+  assert.equal(publish().status, 0)
+  assert.equal(readFileSync(record, 'utf8'), '', 'published versions must be skipped')
 })
 
-test('PyPI publication rejects conflicting wheels before the upload action can run', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'pypi-preflight-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+test('PyPI publishes selected wheels with native skip-existing handling', () => {
   const steps = release.jobs.pypi.steps
-  const source = join(dir, 'source'),
-    filename = 'boxlite-1.2.3-py3-none-any.whl'
-  mkdirSync(source)
-  writeFileSync(join(source, filename), 'accepted')
-  writeFileSync(
-    join(dir, 'curl'),
-    '#!/bin/bash\nset -eu\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "-o" ]]; then cp "$DATA" "$2"; shift; fi; shift; done\nprintf %s "$STATUS"\n',
-    { mode: 0o755 },
-  )
-  const env = {
-    ...process.env,
-    PATH: dir + ':' + process.env.PATH,
-    TAG: 'v1.2.3',
-    RELEASE_ASSET_DIR: source,
-    DATA: join(dir, 'pypi-response'),
-  }
-  const select = steps.findIndex((step) => step.name === 'Select accepted wheels')
-  const upload = steps.findIndex((step) => step.uses?.startsWith('pypa/'))
-  const repo = new URL('../../../', import.meta.url).pathname.replace(/\/$/, '')
-  const before = steps
-    .slice(select, upload)
-    .map((step) => step.run)
-    .join('\n')
-    .replaceAll('scripts/release/', repo + '/scripts/release/')
-  const after = steps[upload + 1].run.replaceAll('scripts/release/', repo + '/scripts/release/')
-  function check(script, status, sha) {
-    writeFileSync(env.DATA, JSON.stringify({ urls: sha ? [{ filename, digests: { sha256: sha } }] : [] }))
-    return spawnSync('bash', ['-ec', script], { cwd: dir, env: { ...env, STATUS: status }, encoding: 'utf8' }).status
-  }
-  const hash = execFileSync('shasum', ['-a', '256', join(source, filename)], { encoding: 'utf8' }).split(' ')[0]
-  for (const [status, sha, allowed, complete] of [
-    ['200', '0'.repeat(64), false, false],
-    ['200', hash, true, true],
-    ['404', '', true, false],
-    ['500', '', false, false],
-    ['200', '', true, false],
-  ]) {
-    rmSync(join(dir, 'dist'), { recursive: true, force: true })
-    assert.equal(check(before, status, sha) === 0, allowed, 'before publisher ' + status + ' ' + sha)
-    assert.equal(check(after, status, sha) === 0, complete, 'after publisher ' + status + ' ' + sha)
-  }
+  const select = steps.findIndex(step => step.name === 'Select accepted wheels')
+  assert.ok(select >= 0)
+  const [upload] = steps.slice(select + 1)
+  assert.equal(upload.uses, 'pypa/gh-action-pypi-publish@release/v1')
+  assert.equal(upload.with['packages-dir'], 'dist/')
+  assert.equal(upload.with['skip-existing'], true)
+  assert.equal(steps.at(-1), upload)
 })
 
 test('build-only never enters deployment, checks, or reporting; failed E2E cannot stamp acceptance', () => {
@@ -610,7 +577,7 @@ test('Go tag stays unpublished until every C SDK can be downloaded anonymously f
     assert.notEqual(result.status, 0, reason)
   }
   for (let attempt = 0; attempt < 2; attempt++) {
-    const result = publish()
+    const result = publish(attempt === 0 ? {} : { UNAVAILABLE: assets[0].name })
     assert.equal(result.status, 0, result.stderr)
     assert.equal(git('ls-remote', '--refs', 'origin', goRef), sha + '\t' + goRef)
   }
