@@ -42,7 +42,7 @@ func run() error {
     if started.ExitCode != 0 { return fmt.Errorf("server launch exited with %d", started.ExitCode) }
     network, err := box.Network()
     if err != nil { return err }
-    preview, err := network.Tunnel(ctx, &net.TCPAddr{Port: 3000}, boxlite.TunnelOptions{IsPublic: true})
+    preview, err := network.Tunnel(ctx, &net.TCPAddr{Port: 3000}, boxlite.DefaultTunnelOptions())
     if err != nil { return err }
     defer preview.Close()
     url, err := preview.URI()
