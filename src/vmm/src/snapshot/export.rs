@@ -15,8 +15,8 @@ pub(crate) struct Request {
     pub(crate) reply: mpsc::Sender<Result<()>>,
 }
 
-pub(crate) fn drive(lifecycle: &Lifecycle, host: &impl X86Vm, ram: &GuestRam, count: u8) {
-    let Some((request, machine)) = lifecycle.advance_export(host, count) else {
+pub(crate) fn drive(lifecycle: &Lifecycle, host: &impl X86Vm, ram: &GuestRam, max_vcpus: u8) {
+    let Some((request, machine)) = lifecycle.advance_export(host, max_vcpus) else {
         return;
     };
     let result = machine.and_then(|mut state| {
