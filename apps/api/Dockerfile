@@ -9,9 +9,9 @@ ENV CI=true
 # toolchain the fallback cannot succeed, so one lost download fails the whole `yarn install`
 # rather than degrading into a slower build. The shipped image starts from its own node:24-slim
 # below and copies only node_modules, so none of this reaches it.
-RUN apt-get update && apt-get install -y --no-install-recommends bash curl python3 make g++ && \
+RUN apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && apt-get install -y -o Acquire::Retries=3 --no-install-recommends bash curl python3 make g++ && \
   rm -rf /var/lib/apt/lists/*
-RUN npm install -g corepack && corepack enable
+RUN npm --fetch-retries=3 install -g corepack && corepack enable
 
 WORKDIR /boxlite/apps
 
@@ -23,7 +23,7 @@ RUN --mount=type=secret,id=cloud_app_release_key make build RELEASE_KEY=/run/sec
 
 FROM base AS deps
 COPY apps/package.json apps/yarn.lock apps/.yarnrc.yml ./
-RUN yarn install --immutable
+RUN YARN_HTTP_RETRY=3 yarn install --immutable
 
 FROM base AS runtime-deps
 ENV NODE_ENV=production
@@ -61,7 +61,7 @@ FROM node:24-slim AS boxlite
 ENV CI=true
 ENV NODE_ENV=production
 
-RUN apt-get update && apt-get install -y --no-install-recommends bash curl && \
+RUN apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && apt-get install -y -o Acquire::Retries=3 --no-install-recommends bash curl && \
   rm -rf /var/lib/apt/lists/*
 
 WORKDIR /boxlite/apps

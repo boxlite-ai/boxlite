@@ -12,6 +12,8 @@ on:
         type: string
 
 env:
+  PIP_RETRIES: '3'
+  UV_HTTP_RETRIES: '3'
   SKIP_INSTALL_NODEJS: '1'
   CARGO_INCREMENTAL: '0'
 
@@ -65,7 +67,7 @@ jobs:
         uses: ./.release-ci/.github/actions/release-build-cache
         with:
           mode: restore
-          unit: wheels-${{ matrix.os }}
+          unit: wheels-${{ matrix.target }}
           plan: ${{ inputs.build_plan }}
 
       - name: Set up the Python interpreter used by cibuildwheel
@@ -127,9 +129,9 @@ jobs:
         uses: ./.release-ci/.github/actions/release-build-cache
         with:
           mode: save
-          unit: wheels-${{ matrix.os }}
+          unit: wheels-${{ matrix.target }}
           plan: ${{ inputs.build_plan }}
 
-      - name: Build cache receipt ${{ steps.saved.outputs.key }}
-        if: steps.saved.outputs.key != ''
+      - name: Build cache receipt ${{ steps.saved.outputs.record }}
+        if: steps.saved.outputs.record != ''
         run: echo 'Recorded build output digests for whole-run retries.'

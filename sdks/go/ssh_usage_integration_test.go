@@ -1,4 +1,4 @@
-//go:build boxlite_runner && boxlite_dev && boxlite_integration
+//go:build boxlite_runner && boxlite_dev && (boxlite_integration || boxlite_ssh_usage_test)
 
 package boxlite
 

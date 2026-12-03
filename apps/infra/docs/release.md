@@ -44,6 +44,12 @@ A new failure artifact needs its own approval. Standalone E2E runs keep their no
 
 **Re-run all jobs** checks the original producer's successful job record for this run, tag and source commit. Each platform restores its files from Actions Cache, verifies the recorded file set and SHA-256 digests, and uploads fresh Actions Artifacts for this attempt. A missing cache, changed file or failed producer rebuilds that platform.
 
+Each successful producer records its release scope, platform, attempt, check ID and digests as JSON. Retry selection matches the unit name case-sensitively and uses the SHA-256 of that record as its cache key. The ARM64 wheel uses the cache unit `wheels-linux-arm64-gnu` and uploads the Actions Artifact `wheels-ubuntu-24.04-arm`.
+
+Each Runtime matrix job uploads the original tarball from the build directory after verifying that exactly one Runtime archive exists and matches its platform. The host runner needs only read access to the container-built archive.
+
+The C SDK upload stages the exact archive and its `producer.json` together. A missing file fails the job before upload, including on a cache hit.
+
 A partial rerun can copy an earlier job’s execution timeline under a new check ID. The planner keeps the original receipt, while a later build or failure supersedes it.
 
 The Runner build also checks the input C library digest. Each GHCR publisher checks the live tag against the cached manifest while holding its publication lock. Before uploading Runner pins, it resolves the tag anonymously, reads the manifest, and downloads and hashes the blob against this run’s archive. Packaging, draft attachment and dev acceptance use the current attempt's uploads even when every platform reused its build.

@@ -58,7 +58,7 @@ jobs:
           # open pull request — same-repo or fork — isn't on any of them, so it isn't here yet;
           # fetch it directly by SHA. (Unlike a ref name, a bare SHA is only a "want" GitHub can
           # refuse, so this is a fallback, not the first attempt.)
-          git cat-file -e "$candidate^{commit}" 2>/dev/null || git fetch origin "$candidate"
+          git cat-file -e "$candidate^{commit}" 2>/dev/null || sh scripts/build/retry-fetch.sh git fetch origin "$candidate"
           git cat-file -e "$candidate^{commit}"
           echo "sha=$candidate" >> "$GITHUB_OUTPUT"
 
@@ -93,8 +93,8 @@ jobs:
       - name: Install BoxLite worker build tools
         if: matrix.os == 'ubuntu-latest' && runner.environment == 'self-hosted'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends make ripgrep xz-utils zstd \
+          sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends make ripgrep xz-utils zstd \
             build-essential pkg-config libssl-dev patchelf python3 jq
 
       # This job builds a caller-selected commit, and a `uses: ./...` action is resolved from the
@@ -165,9 +165,11 @@ jobs:
 
       - name: Package C SDK archive
         if: steps.cache.outputs.hit != 'true'
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
-          ARCHIVE_DIR="boxlite-c-v${VERSION}-${{ matrix.target }}"
+          ARCHIVE_DIR="boxlite-c-v${VERSION}-$TARGET"
 
           mkdir -p "${ARCHIVE_DIR}/lib" "${ARCHIVE_DIR}/include"
           cp target/release/libboxlite.a "${ARCHIVE_DIR}/lib/"
@@ -190,15 +192,23 @@ jobs:
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{sha: $sha, run: $run, attempt: $attempt}' > producer.json
 
+      - name: Stage archive for C SDK upload
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          archives=(boxlite-c-v*-"$TARGET".tar.gz)
+          [[ ${#archives[@]} == 1 ]]
+          mkdir c-sdk-upload
+          ln "${archives[0]}" producer.json c-sdk-upload/
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
           if-no-files-found: error
           name: c-sdk-${{ matrix.target }}
-          path: |
-            boxlite-c-v*-${{ matrix.target }}.tar.gz
-            ./producer.json
+          path: c-sdk-upload/
           retention-days: ${{ needs.resolve-ref.outputs.artifact-retention-days }}
 
       - name: Save release build cache
@@ -210,6 +220,6 @@ jobs:
           unit: c-${{ matrix.target }}
           plan: ${{ inputs.build_plan }}
 
-      - name: Build cache receipt ${{ steps.saved.outputs.key }}
-        if: steps.saved.outputs.key != ''
+      - name: Build cache receipt ${{ steps.saved.outputs.record }}
+        if: steps.saved.outputs.record != ''
         run: echo 'Recorded build output digests for whole-run retries.'

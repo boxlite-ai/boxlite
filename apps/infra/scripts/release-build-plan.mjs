@@ -5,12 +5,13 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
+import { cacheKey, validUnit } from '../../../.github/actions/release-build-cache/record.mjs'
 
 export function buildKey(tag, sha, run) {
   assert.match(tag, /^v\d+\.\d+\.\d+$/)
   assert.match(sha, /^[0-9a-f]{40}$/)
   assert.match(String(run), /^[1-9]\d*$/)
-  return 'release-output-v1-' + createHash('sha256').update([tag, sha, run].join('@')).digest('base64url')
+  return createHash('sha256').update([tag, sha, run].join('@')).digest('base64url')
 }
 
 const hash = /^[0-9a-f]{64}$/
@@ -37,11 +38,18 @@ export function planBuilds({ key, attempt, jobs }) {
     if (job.conclusion !== 'success' || !saved) continue
     // The receipt digest comes from the original job's GitHub timeline, outside the mutable cache service.
     const source = saved.name.slice('Build cache receipt '.length)
-    const [prefix, unit, origin, check, receipt, manifest, ...extra] = source.split('.')
-    if (prefix !== key || !hash.test(receipt) || extra.length || !/^[a-z][a-z0-9-]*$/.test(unit)) continue
-    if (job.run_attempt !== Number(origin) || check !== job.check_run_url?.split('/').pop()) continue
-    if (unit.startsWith('ghcr-') && !hash.test(manifest)) continue
-    sources[unit] = source
+    let record
+    try {
+      record = JSON.parse(source)
+    } catch {
+      continue
+    }
+    if (!record || record.scope !== key || !validUnit(record.unit)) continue
+    const { unit, attempt: origin, check, receipt, manifest } = record
+    if (job.run_attempt !== origin || typeof check !== 'string' || !/^[1-9]\d*$/.test(check) || check !== job.check_run_url?.split('/').pop()) continue
+    if (typeof receipt !== 'string' || !hash.test(receipt)) continue
+    if (unit.startsWith('ghcr-') ? typeof manifest !== 'string' || !hash.test(manifest) : manifest !== '') continue
+    sources[unit] = { key: cacheKey(source), receipt, manifest }
   }
   return { key, attempt, sources }
 }
