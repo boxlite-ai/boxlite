@@ -62,7 +62,7 @@ If finalization loses the GitHub response after publishing, retry the failed job
 
 A same-version Runner rebuild changes the pinned manifest. Hosts record the installed manifest and archive digests and reapply when either changes.
 
-Each Runtime or CLI tarball sidecar and the installer sidecar `install.sh.sha256` occupies one entry in the release inventory. The Release attachment job checks all existing selected files before uploading missing files. If a digest conflicts, the job stops before its first upload so the operator can inspect the originating run.
+Each Runtime or CLI tarball sidecar and the installer sidecar `install.sh.sha256` occupies one entry in the release inventory. During a full release, the attachment job checks all existing selected files before uploading missing files. If a digest conflicts, the job stops before its first upload so the operator can inspect the originating run.
 
 The npm publisher checks all existing platform packages and the main package before its first upload. It publishes missing platform packages before the main package and verifies each new registry digest. A retry reuses matching packages.
 
@@ -131,7 +131,7 @@ On **Actions → mbuild-release → Run workflow**, select `main`, enter the pub
 
 For example, `gh workflow run mbuild-release.yml --ref main -f command=repair-node -f tag=v0.16.1` takes the npm packages already present on the Release. A complete set works without a candidate manifest or a dev receipt.
 
-For a missing file, repair reads the producer Artifact ID from the tag's `release-candidate.json`, verifies the recovered file against its recorded digest and uploads it back to the Release before registry publication. When the manifest or source artifact is unavailable, the job identifies the missing file. Existing Release attachments take precedence over the historical manifest.
+For a missing file, repair reads the producer Artifact ID from the tag's `release-candidate.json`, verifies the recovered file against its recorded digest and uploads it back to the Release before registry publication. When the manifest or source artifact is unavailable, the job identifies the missing file. Existing Release attachments take precedence over the historical manifest. If an interrupted upload leaves an empty attachment, repair verifies all replacement files, rechecks the empty attachment by ID and then replaces it.
 
 ### Approvals and notifications
 

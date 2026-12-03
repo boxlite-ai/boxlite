@@ -379,7 +379,18 @@ async function repairComponent(tag, sha, releaseId, scope) {
       assets[name] = { group, digest: await fileDigest(path) }
     }
     // Validate the complete selection before writing anything. Never clobber a primary asset during repair.
-    for (const name of restored) gh('release', 'upload', tag, join(bundle, name), '--repo', repo)
+    for (const name of restored) {
+      const existing = inventory.get(name)
+      if (existing) {
+        const current = releaseAssets(releaseId).find(asset => asset.name === name)
+        if (current) {
+          assert.ok(current.id === existing.id && current.size === 0 && ['starter', 'uploaded'].includes(current.state),
+            'Release attachment changed or is not an empty upload placeholder: ' + name)
+          gh('api', '--method', 'DELETE', 'repos/' + repo + '/releases/assets/' + numberId(current.id))
+        }
+      }
+      gh('release', 'upload', tag, join(bundle, name), '--repo', repo)
+    }
     await writeFile(join(bundle, metadata), JSON.stringify({ tag, sha, assets }) + '\n')
     return fileDigest(join(bundle, metadata))
   } finally {

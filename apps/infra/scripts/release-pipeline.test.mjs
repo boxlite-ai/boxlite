@@ -214,6 +214,15 @@ test('null release responses are classified as malformed API data', async () => 
   await assert.rejects(h.client.waitForAssets(), /Malformed GitHub JSON/)
 })
 
+test('the failure notification identifies the failed packaging job', () => {
+  for (const name of ['package-runtime', 'package-node']) {
+    const results = { resolve: { result: 'success' }, [name]: { result: 'failure' }, distribution: { result: 'skipped' } }
+    const { phase, payload } = releaseReport({ repo, tag, runId: '10', results })
+    assert.equal(phase, name)
+    assert.match(payload.text, /failure/)
+  }
+})
+
 test('Slack payloads are JSON, while HTTP and transport failures do not expose webhook secrets', async () => {
   const payload = releaseReport({ repo, tag, runId: '10', results: {} }).payload
   await sendSlack(webhook, payload, async (url, init) => {

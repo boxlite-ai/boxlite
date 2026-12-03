@@ -33,11 +33,25 @@ set -eu
 case "$*" in
   *commits/refs%2Ftags%2F*) jq -n --arg sha "$SHA" '{sha:$sha}' ;;
   *releases/7) echo '{"tag_name":"v1.2.3","draft":false}' ;;
-  *releases/7/assets*) ls release | jq -Rn '[[inputs | {name:.,size:8,state:"uploaded"}]]' ;;
+  *releases/7/assets*)
+    starter=$(cat starter 2>/dev/null || true)
+    ls release | jq -Rn --arg starter "$starter" '[[inputs | if .==$starter then {name:.,id:71,size:0,state:"starter"} else {name:.,size:8,state:"uploaded"} end]]' ;;
+  'api --method DELETE repos/boxlite-ai/boxlite/releases/assets/71')
+    rm "release/$(cat starter)" starter ;;
   'release download '*) cp "release/$7" "$9/$7" ;;
-  *actions/artifacts/55/zip) cat artifact.zip ;;
+  *actions/artifacts/55/zip)
+    if test -f finish-upload; then
+      cp finish-upload "release/$(cat starter)"; rm starter
+    fi
+    cat artifact.zip ;;
   *actions/artifacts/55) jq -n --argjson expired "$(test -e expired && echo true || echo false)" '{id:55,name:"wheels-ubuntu-latest",expired:$expired,workflow_run:{id:10}}' ;;
-  'release upload '*) test ! -f "release/$(basename "$4")"; cp "$4" release/ ;;
+  'release upload '*)
+    name=$(basename "$4")
+    test ! -f "release/$name" || { echo "Asset already exists: $name" >&2; exit 1; }
+    if test -f interrupt-once; then
+      rm interrupt-once; echo "$name" > starter; touch "release/$name"; echo 'Interrupted upload' >&2; exit 1
+    fi
+    cp "$4" release/ ;;
   *) echo "Unexpected gh command: $*" >&2; exit 2 ;;
 esac
 `, { mode: 0o755 })
@@ -104,4 +118,32 @@ test('expired source artifacts cannot backfill a missing attachment', t => {
   writeFileSync(join(dir, 'expired'), '')
   assert.match(run().stderr, /Unavailable source artifact/)
   assert.equal(existsSync(releaseFile(missing)), false)
+})
+
+test('a retried repair replaces the empty placeholder left by an interrupted upload', t => {
+  const { dir, run, releaseFile, manifest } = fixture(t)
+  manifest(hash('original producer wheel'))
+  writeFileSync(join(dir, 'interrupt-once'), '')
+  assert.match(run().stderr, /Interrupted upload/)
+  assert.equal(readFileSync(releaseFile(missing), 'utf8'), '')
+  rmSync(join(dir, 'snapshot'), { recursive: true })
+  const retry = run()
+  assert.equal(retry.status, 0, retry.stderr)
+  assert.equal(readFileSync(releaseFile(missing), 'utf8'), 'original producer wheel')
+  assert.equal(readFileSync(releaseFile(primary), 'utf8'), 'updated release wheel')
+})
+
+test('a completed attachment appearing during recovery is preserved for the next attempt', t => {
+  const { dir, run, releaseFile, manifest } = fixture(t)
+  manifest(hash('original producer wheel'))
+  writeFileSync(releaseFile(missing), '')
+  writeFileSync(join(dir, 'starter'), missing)
+  writeFileSync(join(dir, 'finish-upload'), 'new public wheel')
+  assert.match(run().stderr, /Release attachment changed/)
+  assert.equal(readFileSync(releaseFile(missing), 'utf8'), 'new public wheel')
+  rmSync(join(dir, 'snapshot'), { recursive: true })
+  const retry = run()
+  assert.equal(retry.status, 0, retry.stderr)
+  const snapshot = JSON.parse(readFileSync(join(dir, 'snapshot/release-candidate.json')))
+  assert.equal(snapshot.assets[missing].digest, hash('new public wheel'))
 })

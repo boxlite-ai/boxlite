@@ -107,7 +107,11 @@ fi
 }
 
 # Match the command that writes the installer sidecar.
-if ! grep -Eq '^[[:space:]]+sha256sum install\.sh > install\.sh\.sha256[[:space:]]*$' "$workflow"; then
+if ! awk '
+  /^      - name: Generate install\.sh\.sha256 sidecar$/ { in_block = 1; next }
+  in_block && /^      - / { exit }
+  in_block { print }
+' "$workflow" | grep -Eq '^[[:space:]]+sha256sum install\.sh > install\.sh\.sha256[[:space:]]*$'; then
   echo "FAIL: package-runtime.yml does not generate install.sh.sha256" >&2
   exit 1
 fi

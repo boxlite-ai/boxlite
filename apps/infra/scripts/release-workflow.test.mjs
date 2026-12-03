@@ -417,7 +417,7 @@ test('build-only never enters deployment, checks, or reporting; failed E2E canno
   assert.equal(summary.env.E2E_RESULT, "${{ job.status == 'success' && steps.verdict.outputs.result || job.status }}")
   assert.match(release.jobs.report.if, /contains\(needs\.\*\.result, 'failure'\)/)
   assert.match(release.jobs.report.if, /contains\(needs\.\*\.result, 'cancelled'\)/)
-  for (const job of ['dev','attach','finalize','pypi','npm','publish_crates']) assert.ok(release.jobs.report.needs.includes(job))
+  for (const job of ['dev','package-runtime','package-node','attach','finalize','pypi','npm','publish_crates']) assert.ok(release.jobs.report.needs.includes(job), 'Missing failure reporting for ' + job)
   assert.match(release.jobs.prod.if, /needs\.dev\.outputs\.accepted_attempt != ''/)
 })
 
@@ -708,4 +708,13 @@ test('single components select their producers and bypass rollout, including wit
   assert.throws(() => selectRelease('publish-c', false, 'feature'))
   assert.equal(selectRelease('repair-node', false, '').mode, 'repair')
   assert.throws(() => selectRelease('repair-node', true, ''))
+})
+
+test('the installer and its smoke test use the release source checkout', () => {
+  const steps = readWorkflow('package-runtime').jobs.package.steps
+  const smoke = steps.find(step => step.env?.BOXLITE_INSTALL_TEMPLATE)
+  const script = smoke.run.match(/bash ([^ ]*scripts\/release\/test_install\.sh)/)[1]
+  const checkout = steps.filter(step => step.uses?.startsWith('actions/checkout@'))
+    .find(step => script.startsWith((step.with.path ? step.with.path + '/' : '') + 'scripts/'))
+  assert.equal(checkout.with.ref, steps.find(step => step.uses?.startsWith('actions/checkout@')).with.ref)
 })
