@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -53,6 +54,7 @@ type Executor struct {
 	operationMu       sync.Mutex
 	boxOperations     map[string]*boxOperation
 	secretFetcher     *secretFetcher
+	jobcache          *jobCache
 }
 
 type boxOperation struct {
@@ -101,7 +103,51 @@ func NewExecutor(reportCtx context.Context, cfg *ExecutorConfig) (*Executor, err
 		migrateWorkDir:    cfg.MigrateWorkDir,
 		checkpointWorkDir: cfg.CheckpointWorkDir,
 		secretFetcher:     newSecretFetcher(os.Getenv("SECRET_SERVER_URL"), os.Getenv("BOXLITE_RUNNER_ATTESTOR")),
+		jobcache:          newJobCache(defaultJobCacheTTL, defaultJobCacheCapacity, time.Now),
 	}, nil
+}
+
+func (e *Executor) directJobCache() *jobCache {
+	e.operationMu.Lock()
+	defer e.operationMu.Unlock()
+	if e.jobcache == nil {
+		e.jobcache = newJobCache(defaultJobCacheTTL, defaultJobCacheCapacity, time.Now)
+	}
+	return e.jobcache
+}
+
+// AcceptDirectCreate atomically registers a direct CREATE_BOX and returns without waiting for native work.
+// Like the poller, it refuses new work once shutdown has begun; the HTTP listener
+// outlives intake, so the request context alone does not carry that signal.
+func (e *Executor) AcceptDirectCreate(ctx context.Context, job *apiclient.Job) error {
+	if e.reportCtx.Err() != nil {
+		return ErrDirectCreateShuttingDown
+	}
+	ctx = context.WithoutCancel(ctx)
+	cache := e.directJobCache()
+	entry, isNew, err := cache.register(job.GetId())
+	if err != nil {
+		return err
+	}
+	if isNew {
+		go e.execute(ctx, job, entry)
+		return nil
+	}
+
+	done, result, reported := cache.snapshot(entry)
+	if done && !reported {
+		go e.retryDirectReport(ctx, job, entry, result)
+	}
+	return nil
+}
+
+func (e *Executor) retryDirectReport(ctx context.Context, job *apiclient.Job, entry *jobCacheEntry, result *jobResult) {
+	ctx = e.extractTraceContext(ctx, job)
+	if err := e.updateJobStatus(ctx, job.GetId(), result.status, result.resultMetadata, result.errorMessage); err != nil {
+		e.log.ErrorContext(ctx, "Failed to retry direct job status", "job_id", job.GetId(), "error", err)
+		return
+	}
+	e.directJobCache().markReported(entry)
 }
 
 type startupRecoveryKey struct{}
@@ -114,6 +160,10 @@ func (e *Executor) Recover(ctx context.Context, job *apiclient.Job) {
 
 // Execute processes a job and updates its status.
 func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
+	e.execute(ctx, job, nil)
+}
+
+func (e *Executor) execute(ctx context.Context, job *apiclient.Job, directEntry *jobCacheEntry) {
 	if job.Type == apiclient.JOBTYPE_EXPORT_CHECKPOINT || job.Type == apiclient.JOBTYPE_UPLOAD_CHECKPOINT || job.Type == apiclient.JOBTYPE_IMPORT_CHECKPOINT {
 		// Native export cancellation stops waiting, not capture. The accepted
 		// job owns its files and BOX slot until native work actually returns.
@@ -161,6 +211,14 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 		jobLog.InfoContext(ctx, "Job completed successfully")
 	}
 
+	if directEntry != nil {
+		e.directJobCache().complete(directEntry, &jobResult{
+			status:         status,
+			resultMetadata: resultMetadata,
+			errorMessage:   errorMessage,
+		})
+	}
+
 	if e.reportCtx.Err() != nil {
 		return
 	}
@@ -168,6 +226,9 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 	if err := e.updateJobStatus(reportCtx, job.GetId(), status, resultMetadata, errorMessage); err != nil {
 		jobLog.ErrorContext(ctx, "Failed to update job status", "error", err)
 	} else {
+		if directEntry != nil {
+			e.directJobCache().markReported(directEntry)
+		}
 		e.acknowledgeCheckpointUpload(ctx, job)
 	}
 }

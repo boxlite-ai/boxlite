@@ -946,6 +946,9 @@ const configuration = {
   apiModuleCache: {
     enabled: process.env.ENABLE_API_MODULE_CACHE !== 'false',
   },
+  runnerDirectCreate: {
+    enabled: process.env.RUNNER_DIRECT_CREATE_ENABLED === 'true',
+  },
   runnerHealthTimeout: parseInt(process.env.RUNNER_HEALTH_TIMEOUT_SECONDS || '3', 10),
   warmPool: {
     candidateLimit: parseInt(process.env.WARM_POOL_CANDIDATE_LIMIT || '300', 10),
