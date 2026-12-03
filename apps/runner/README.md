@@ -374,7 +374,8 @@ success-path logs or per-output-frame telemetry:
 context explicitly captured from `StartExecution`, so returning the execution ID does not
 detach its lifetime from the trace. `box.exec.wait` measures process completion; the API's
 `box.exec.http` histogram measures execution acceptance through the API response finishing,
-not command completion. No Rust/VMM change
+not command completion. Job execution failures set span error status without copying runner error text into attributes
+or events; the existing log and status report retain the detail, with the trace ID available for correlation. No Rust/VMM change
 or new metric reader is required: durations come from the existing tracing pipeline and
 are stored in `otel_traces` when the collector exports to ClickHouse.
 

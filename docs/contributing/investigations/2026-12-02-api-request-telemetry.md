@@ -79,8 +79,8 @@ explicit rather than being collapsed into an ambiguous timer.
 
 The ioredis request hook adds `db.operation.category` without copying keys into a new attribute. Known state-change
 channels/keys are `state_notification`; API-key, organization, runner, region, and TypeORM cache keys are `cache`;
-box quota/admission keys are `quota`; and unrecognized commands are `other`. Existing command names and
-`db.statement` remain intact.
+box quota/admission keys are `quota`; and unrecognized commands are `other`. `db.statement` contains only the command
+name; keys, arguments, and values are omitted.
 
 ## Acceptance mapping
 

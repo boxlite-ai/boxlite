@@ -69,6 +69,7 @@ const otelSdk = new NodeSDK({
     }),
     new IORedisInstrumentation({
       requireParentSpan: true,
+      dbStatementSerializer: (cmdName) => cmdName,
       requestHook: (span, { cmdName, cmdArgs }) => {
         span.setAttributes({ 'db.operation.category': redisOperationCategory(cmdName, cmdArgs) })
       },

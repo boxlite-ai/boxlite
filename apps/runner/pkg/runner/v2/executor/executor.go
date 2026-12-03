@@ -177,7 +177,6 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 		status = apiclient.JOBSTATUS_FAILED
 		errMsg := err.Error()
 		errorMessage = &errMsg
-		jobSpan.RecordError(err)
 		jobSpan.SetStatus(codes.Error, "job execution failed")
 		jobLog.ErrorContext(ctx, "Job failed", "error", err)
 	} else {
@@ -258,7 +257,6 @@ func (e *Executor) executeJob(ctx context.Context, job *apiclient.Job) (any, err
 
 	// Record error in span if present
 	if err != nil {
-		span.RecordError(err)
 		span.SetAttributes(attribute.Bool("error", true))
 		span.SetStatus(codes.Error, "job execution failed")
 	}
@@ -278,10 +276,6 @@ func (e *Executor) updateJobStatus(ctx context.Context, jobID string, status api
 		),
 	)
 	defer span.End()
-
-	if errorMessage != nil {
-		span.SetAttributes(attribute.String("job.error", *errorMessage))
-	}
 
 	updateStatus := apiclient.NewUpdateJobStatus(status)
 	if errorMessage != nil {

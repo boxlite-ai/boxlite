@@ -15,6 +15,7 @@ import (
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -103,8 +104,17 @@ func TestJobWaitStartedAtRejectsInvalidAndFutureValues(t *testing.T) {
 }
 
 func TestStartBoxJobReportsFilestorePreparationFailure(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	defer func() {
+		otel.SetTracerProvider(previous)
+		_ = provider.Shutdown(context.Background())
+	}()
+
 	h := newHarness(t, nil)
-	backend := &startErrorBackend{fakeBackend: h.backend, err: errors.New("filestore ml-scratch mount target mismatch")}
+	backend := &startErrorBackend{fakeBackend: h.backend, err: errors.New("filestore ml-scratch mount target mismatch; credential=super-secret")}
 	h.executor.backend = backend
 	metadata := map[string]string{
 		"volumes": `[{"volumeId":"vol-a","mountPath":"/data","filestore":{"instance":"ml-scratch","server":"10.0.0.8","export":"/vol2"}}]`,
@@ -124,5 +134,22 @@ func TestStartBoxJobReportsFilestorePreparationFailure(t *testing.T) {
 	}
 	if backend.metadata["volumes"] != metadata["volumes"] {
 		t.Fatalf("Start metadata = %v, want %v", backend.metadata, metadata)
+	}
+	for _, span := range recorder.Ended() {
+		if span.Name() == "job" && span.Status().Code != codes.Error {
+			t.Errorf("job span status = %v, want error", span.Status())
+		}
+		for _, attr := range span.Attributes() {
+			if strings.Contains(attr.Value.AsString(), "super-secret") {
+				t.Errorf("%s exports a sensitive job error attribute: %v", span.Name(), span.Attributes())
+			}
+		}
+		for _, event := range span.Events() {
+			for _, attr := range event.Attributes {
+				if strings.Contains(attr.Value.AsString(), "super-secret") {
+					t.Errorf("%s exports a sensitive job error event: %v", span.Name(), event.Attributes)
+				}
+			}
+		}
 	}
 }

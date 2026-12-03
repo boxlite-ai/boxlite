@@ -3,12 +3,23 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+jest.mock('@opentelemetry/sdk-node', () => {
+  const actual = jest.requireActual('@opentelemetry/sdk-node')
+  return {
+    ...actual,
+    NodeSDK: class extends actual.NodeSDK {
+      start(): void {}
+    },
+  }
+})
+
 import {
   context,
   metrics,
   propagation,
   SpanKind,
   SpanStatusCode,
+  TraceFlags,
   trace,
   type TextMapPropagator,
 } from '@opentelemetry/api'
@@ -89,6 +100,8 @@ describe('API request telemetry', () => {
   let port: number
   let http: typeof import('node:http')
   let markSlowStarted: (() => void) | undefined
+  let releaseSlow: (() => void) | undefined
+  let slowClosed: Promise<void> | undefined
 
   beforeAll(async () => {
     context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
@@ -116,8 +129,9 @@ describe('API request telemetry', () => {
       throw new Error('request failed')
     })
     app.get('/api/v1/slow', async (_req: any, res: any) => {
+      slowClosed = new Promise<void>((resolve) => res.once('close', resolve))
       markSlowStarted?.()
-      await delay(50)
+      await new Promise<void>((resolve) => (releaseSlow = resolve))
       if (!res.destroyed) res.json({ ok: true })
     })
     server = http.createServer(app)
@@ -128,6 +142,9 @@ describe('API request telemetry', () => {
   beforeEach(() => {
     spanExporter.reset()
     metricExporter.reset()
+    markSlowStarted = undefined
+    releaseSlow = undefined
+    slowClosed = undefined
   })
 
   afterAll(async () => {
@@ -183,6 +200,7 @@ describe('API request telemetry', () => {
     const roots = serverSpans()
     expect(roots).toHaveLength(1)
     expect(roots[0].spanContext().traceId).toBe(traceId)
+    expect(roots[0].parentSpanContext?.traceFlags).toBe(TraceFlags.NONE)
     expect(finishedSpans().filter((span) => span.name === 'box.create_http')).toHaveLength(1)
     expectRequestDescendant(
       finishedSpans().find((span) => span.name === 'auth.api_key_validate'),
@@ -284,13 +302,13 @@ describe('API request telemetry', () => {
   })
 
   it.each([
-    ['publish', ['box.event.channel', '{}'], 'state_notification'],
-    ['del', ['box:box-1:state-change'], 'state_notification'],
-    ['get', ['api-key:validation:secret-hash'], 'cache'],
-    ['get', ['typeorm:region:60s:cache-entry'], 'cache'],
-    ['eval', ['return 1', '1', 'box:quota:{org-1}:ready'], 'quota'],
-    ['get', ['unclassified:key'], 'other'],
-  ])('classifies Redis %s without copying its key', (cmdName, cmdArgs, category) => {
+    ['publish', ['box.event.channel', '{}'], 'state_notification', 'box.event.channel'],
+    ['del', ['box:box-1:state-change'], 'state_notification', 'box:box-1:state-change'],
+    ['get', ['api-key:validation:secret-hash'], 'cache', 'api-key:validation:secret-hash'],
+    ['get', ['typeorm:region:60s:cache-entry'], 'cache', 'typeorm:region:60s:cache-entry'],
+    ['eval', ['return 1', '1', 'box:quota:{org-1}:ready'], 'quota', 'box:quota:{org-1}:ready'],
+    ['get', ['unclassified:key'], 'other', 'unclassified:key'],
+  ])('classifies Redis %s without copying its key', (cmdName, cmdArgs, category, key) => {
     const redis = instrumentations.find(
       (instrumentation) => instrumentation.instrumentationName === '@opentelemetry/instrumentation-ioredis',
     )
@@ -301,7 +319,33 @@ describe('API request telemetry', () => {
     hook?.({ setAttributes } as any, { cmdName, cmdArgs })
 
     expect(setAttributes).toHaveBeenCalledWith({ 'db.operation.category': category })
-    expect(JSON.stringify(setAttributes.mock.calls)).not.toContain(cmdArgs[0])
+    expect(JSON.stringify(setAttributes.mock.calls)).not.toContain(key)
+  })
+
+  it('exports Redis command names without keys or arguments', async () => {
+    const redis = instrumentations.find(
+      (instrumentation) => instrumentation.instrumentationName === '@opentelemetry/instrumentation-ioredis',
+    )
+    redis?.setTracerProvider(tracerProvider)
+    const root = trace.getTracer('test').startSpan('redis.parent')
+    const command = {
+      name: 'get',
+      args: ['api-key:user:user-1'],
+      resolve: jest.fn(),
+      reject: jest.fn(),
+    }
+    const sendCommand = (redis as any)._traceSendCommand(() => undefined, 'test')
+
+    context.with(trace.setSpan(context.active(), root), () => {
+      sendCommand.call({ options: { host: 'localhost', port: 6379 } }, command)
+      command.resolve('cached')
+    })
+    root.end()
+
+    const exported = finishedSpans().find((span) => span.name === 'get')
+    expect(exported).toBeDefined()
+    expect(exported?.attributes['db.statement']).toBe('get')
+    expect(JSON.stringify(exported?.attributes)).not.toContain('api-key:user:user-1')
   })
 
   it('ends the root exactly once when the client disconnects', async () => {
@@ -321,8 +365,9 @@ describe('API request telemetry', () => {
     await started
     req.destroy()
     await closed
-    await delay(70)
-    markSlowStarted = undefined
+    if (!slowClosed || !releaseSlow) throw new Error('slow response did not register its close synchronization')
+    await slowClosed
+    releaseSlow()
 
     expect(serverSpans()).toHaveLength(1)
     expect(serverSpans()[0].status.code).toBe(SpanStatusCode.ERROR)
