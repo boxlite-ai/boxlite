@@ -358,6 +358,17 @@ async fn start_execution(
         };
 
     let reservation = if ssh_workload.is_some() {
+        if server
+            .shutting_down
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || server.registry.is_shutting_down().await
+        {
+            return error_response(
+                execution_id,
+                "execution_cancelled",
+                "Execution registry is shutting down",
+            );
+        }
         if server.registry.exists(&execution_id).await {
             return error_response(execution_id, "execution_exists", "Execution already exists");
         }
@@ -879,6 +890,45 @@ mod container_id_path_tests {
             execution_id_for_request(Some("ssh-id"), true).unwrap(),
             "ssh-id"
         );
+    }
+
+    #[tokio::test]
+    async fn ssh_execution_is_rejected_before_spawn_when_shutting_down() {
+        use crate::service::ssh::SshWorkload;
+        use boxlite_shared::ExecRequest;
+        use std::collections::HashMap;
+        use std::sync::atomic::Ordering;
+
+        let make_req = |id: &str| ExecRequest {
+            execution_id: Some(id.to_string()),
+            program: "boxlite-internal:ssh".to_string(),
+            args: Vec::new(),
+            env: HashMap::from([("BOXLITE_EXECUTOR".to_string(), "container=c1".to_string())]),
+            workdir: "/".to_string(),
+            timeout_ms: 0,
+            tty: None,
+            user: None,
+        };
+
+        let server = GuestServer::new(GuestLayout::new());
+        server.shutting_down.store(true, Ordering::SeqCst);
+        let response =
+            super::start_ssh_execution(&server, make_req("ssh-1"), SshWorkload::Shell).await;
+        let error = response
+            .error
+            .expect("shutting_down flag must reject ssh exec");
+        assert_eq!(error.reason, "execution_cancelled");
+        assert_eq!(error.detail, "Execution registry is shutting down");
+
+        let server = GuestServer::new(GuestLayout::new());
+        server.registry.shutdown_all(0).await;
+        let response =
+            super::start_ssh_execution(&server, make_req("ssh-2"), SshWorkload::Shell).await;
+        let error = response
+            .error
+            .expect("registry shutdown must reject ssh exec");
+        assert_eq!(error.reason, "execution_cancelled");
+        assert_eq!(error.detail, "Execution registry is shutting down");
     }
 
     /// A failure that is not a command refusal still reaches the host as an error.
