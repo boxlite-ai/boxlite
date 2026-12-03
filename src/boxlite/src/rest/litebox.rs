@@ -2706,7 +2706,7 @@ mod tests {
             .await
             .expect("result channel timed out")
             .expect("result channel closed without value");
-        assert_eq!(res.exit_code, 7);
+        assert_eq!(res.exit_code, 7, "unexpected attach result: {res:?}");
         assert!(res.error_message.is_none());
 
         let out = tokio::time::timeout(Duration::from_secs(1), stdout_rx.recv())
