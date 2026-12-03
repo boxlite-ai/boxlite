@@ -58,13 +58,19 @@ The Runner build also checks the input C library digest. Each GHCR publisher che
 
 For a failed production job, use **Re-run failed jobs** in the original release run. Before requesting approval and after approval, production checks the saved dev acceptance against the run ID, accepted attempt, candidate artifact ID, manifest digest, tag and source commit. A different candidate needs its own dev E2E.
 
-If finalization loses the GitHub response after publishing, retry the failed job. It verifies the published files and their digests without modifying them. PyPI uses the publishing action’s `skip-existing` option to upload missing wheel files.
+If finalization loses the GitHub response after publishing, retry the failed job. It verifies the published files and their digests without modifying them.
 
 A same-version Runner rebuild changes the pinned manifest. Hosts record the installed manifest and archive digests and reapply when either changes.
 
 Each Runtime or CLI tarball sidecar and the installer sidecar `install.sh.sha256` occupies one entry in the release inventory. During a full release, the attachment job checks all existing selected files before uploading missing files. If a digest conflicts, the job stops before its first upload so the operator can inspect the originating run.
 
-The npm publisher looks up each exact package version before its first upload. It publishes missing platform packages before the main package. Each upload completes when npm accepts the tarball, even while the registry is indexing that version. A retry skips versions already visible in npm. The crates.io publisher also accepts Cargo’s response when the selected crate version already exists.
+External publishers first look up the exact npm or crate version, PyPI wheel filename, or Go module tag. Only missing items are published. npm publishes missing platform packages before the main package and finishes each upload when npm accepts the tarball.
+
+For an existing item the run compares npm tarball SHA-512 integrity, wheel or crate SHA-256, or the Go tag's target commit. An exact match is silent.
+
+A difference adds the item and both digests or commits to the job summary. If a comparison cannot finish, the summary marks the item as skipped and unverified. Both outcomes allow publication of missing items to continue.
+
+A failed existence lookup or an unsuccessful upload still fails its job.
 
 ### Roll back to a release that predates the manifest
 
@@ -127,7 +133,7 @@ On **Actions → mbuild-release → Run workflow**, select `main`, enter the pub
 | `repair-node` | Publish the Release's native npm packages, followed by its main npm package. |
 | `repair-runtime` | Restore missing Runtime attachments and publish crates.io packages from the tagged source. |
 | `repair-c` | Restore missing public C SDK archives. |
-| `repair-go` | Skip an existing module tag at the product commit. For a missing tag, verify the public C SDK downloads before creating it. |
+| `repair-go` | Skip an existing module tag and report a differing target commit. For a missing tag, verify the public C SDK downloads before creating it. |
 
 For example, `gh workflow run mbuild-release.yml --ref main -f command=repair-node -f tag=v0.16.1` takes the npm packages already present on the Release. A complete set works without a candidate manifest or a dev receipt.
 
