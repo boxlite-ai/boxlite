@@ -57,9 +57,9 @@ pub struct JsSyncExecResult {
     pub stdout: String,
     /// Collected standard error
     pub stderr: String,
-    /// Whether stdout was truncated due to maxOutputBytes limit
+    /// Whether stdout was truncated (exceeded maxOutputBytes or guest output buffering dropped data)
     pub stdout_truncated: bool,
-    /// Whether stderr was truncated due to maxOutputBytes limit
+    /// Whether stderr was truncated (exceeded maxOutputBytes or guest output buffering dropped data)
     pub stderr_truncated: bool,
     /// Diagnostic error message when process died unexpectedly.
     /// Undefined if the process exited normally.
