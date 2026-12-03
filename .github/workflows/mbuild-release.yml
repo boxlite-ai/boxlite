@@ -1047,6 +1047,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       BOXLITE_DEPS_STUB: "1"
+      RELEASE_TAG: ${{ inputs.tag }}
 
     steps:
       - uses: actions/checkout@v4
@@ -1072,7 +1073,8 @@ jobs:
             if cargo publish -p "$crate" $extra_args 2>&1 | tee /tmp/publish-"$crate".log; then
               echo "$crate published successfully"
             else
-              if grep -q "already uploaded" /tmp/publish-"$crate".log; then
+              if grep -q "already uploaded" /tmp/publish-"$crate".log ||
+                 grep -Fq "crate $crate@${RELEASE_TAG#v} already exists on " /tmp/publish-"$crate".log; then
                 echo "$crate already on crates.io, skipping"
               else
                 echo "::error::Failed to publish $crate"
@@ -1113,7 +1115,8 @@ jobs:
           if cargo publish -p boxlite --no-verify 2>&1 | tee /tmp/publish-boxlite.log; then
             echo "boxlite published successfully"
           else
-            if grep -q "already uploaded" /tmp/publish-boxlite.log; then
+            if grep -q "already uploaded" /tmp/publish-boxlite.log ||
+               grep -Fq "crate boxlite@${RELEASE_TAG#v} already exists on " /tmp/publish-boxlite.log; then
               echo "boxlite already on crates.io, skipping"
             else
               echo "::error::Failed to publish boxlite"
@@ -1137,7 +1140,8 @@ jobs:
           if cargo publish -p boxlite-cli --no-verify 2>&1 | tee /tmp/publish-boxlite-cli.log; then
             echo "boxlite-cli published successfully"
           else
-            if grep -q "already uploaded" /tmp/publish-boxlite-cli.log; then
+            if grep -q "already uploaded" /tmp/publish-boxlite-cli.log ||
+               grep -Fq "crate boxlite-cli@${RELEASE_TAG#v} already exists on " /tmp/publish-boxlite-cli.log; then
               echo "boxlite-cli already on crates.io, skipping"
             else
               echo "::error::Failed to publish boxlite-cli"

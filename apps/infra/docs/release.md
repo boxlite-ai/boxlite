@@ -64,7 +64,7 @@ A same-version Runner rebuild changes the pinned manifest. Hosts record the inst
 
 Each Runtime or CLI tarball sidecar and the installer sidecar `install.sh.sha256` occupies one entry in the release inventory. During a full release, the attachment job checks all existing selected files before uploading missing files. If a digest conflicts, the job stops before its first upload so the operator can inspect the originating run.
 
-The npm publisher looks up each exact package version before its first upload. It publishes missing platform packages before the main package. Each upload completes when npm accepts the tarball, even while the registry is indexing that version. A retry skips versions already visible in npm.
+The npm publisher looks up each exact package version before its first upload. It publishes missing platform packages before the main package. Each upload completes when npm accepts the tarball, even while the registry is indexing that version. A retry skips versions already visible in npm. The crates.io publisher also accepts Cargo’s response when the selected crate version already exists.
 
 ### Roll back to a release that predates the manifest
 

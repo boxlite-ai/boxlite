@@ -518,6 +518,25 @@ test('completed builds unlock dev and dev acceptance independently unlocks prod 
   assert.ok(jobs.publish_crates.needs.includes('finalize'))
 })
 
+test('crates.io publication skips versions Cargo finds on the index and propagates other failures', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'boxlite-crates-publish-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(join(dir, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  writeFileSync(join(dir, 'cargo'), [
+    '#!/bin/sh',
+    'echo "error: crate $3@${REPORTED_VERSION} already exists on crates.io index" >&2',
+    'exit 101',
+  ].join('\n'), { mode: 0o755 })
+  const steps = release.jobs.publish_crates.steps.filter(step => step.run?.includes('cargo publish -p'))
+  assert.equal(steps.length, 3)
+  for (const step of steps) {
+    const run = version => spawnSync('bash', ['-ec', step.run], { cwd: dir, encoding: 'utf8',
+      env: { ...process.env, PATH: dir + ':' + process.env.PATH, RELEASE_TAG: 'v1.2.3', REPORTED_VERSION: version } })
+    assert.equal(run('1.2.3').status, 0, step.name)
+    assert.notEqual(run('9.9.9').status, 0, step.name)
+  }
+})
+
 test('Go tag stays unpublished until every C SDK can be downloaded anonymously for this public release', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'go-public-c-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
