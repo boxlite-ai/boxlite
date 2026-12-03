@@ -749,10 +749,13 @@ rewrite_unit_environment() {
 converge_unit_environment() {
   if unit_environment_settled; then return 0; fi
   ${enrollment ? `install_enrollment
-  if unit_bootstrapping; then
+  if unit_bootstrapping || { [[ "$(cat "$FETCH_FILE.pending")" = reload ]] &&
+    unit_environment_matches && running_with_fetch_url; }; then
     rm -f "$FETCH_FILE.pending"
     return 0
-  fi` : ''}
+  fi
+  # A retry must finish activating any changes made to runner.env below.
+  printf 'restart\\n' > "$FETCH_FILE.pending"` : ''}
   # The copy carries BOXLITE_RUNNER_TOKEN, so it is removed on every path out.
   cp -a "$UNIT_ENV_FILE" "$UNIT_ENV_FILE.bak"
   if ! rewrite_unit_environment || ! unit_environment_matches; then

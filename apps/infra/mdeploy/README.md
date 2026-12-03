@@ -343,6 +343,9 @@ The startup wrapper checks the ID against GCE metadata before launching the Runn
 can complete while the host waits. OS Config applies the environment before checking the binary. Release updates
 wait for the restarted Runner to report its current version before deciding whether to replace it.
 Existing VMs keep their original boot scripts and receive the settings during the full rollout.
+When only the enrollment ID needs installing, OS Config leaves a running Runner and its Boxes in place after
+verifying the process already uses the correct fetch URL. A waiting startup wrapper or changed runtime settings
+still require service activation.
 Use a full deploy to provision or change this registry; component previews and Runner-only updates do not run identity discovery.
 Set `SECRET_SERVER_ENABLED=true` in the API group to exercise forwarding and wait for Runner OS Config convergence before the E2E test.
 
@@ -360,7 +363,8 @@ The default volume threshold is 100 successful requests for one Runner in five m
 1. For dev infrastructure changes, dispatch from an upstream task branch at the exact deployment PR head, targeting a PR based on `main`.
    For stage, dispatch from `main` and select a stable tag. A full deployment uses that tag's infrastructure.
    A scoped rollback uses the dispatch commit's deployment tool and the tag's application or Runner code.
-   An API-only rollback requires an API image compatible with both the API and CloudAppWorker roles.
+   An API-only stage tag must contain the worker role configuration and register the CloudAppWorker module provider.
+   The workflow checks the selected commit before building images. For example, `v0.16.1` passes and `v0.16.0` is refused.
    For prod in Backoffice, select
    `prod` and a published stable GitHub Release containing the production-capable Secret Server image. Use the same
    release for preview and apply, with protected-stage confirmation on apply. Full rollbacks also need a compatible image.

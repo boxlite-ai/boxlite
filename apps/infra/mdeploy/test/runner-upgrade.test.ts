@@ -13,7 +13,9 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
@@ -631,6 +633,62 @@ test('the managed fetch address requires HTTPS and cannot be overridden in the R
   }
   const conflicting = { ...settings, runnerEnv: '{"SECRET_SERVER_URL":"https://other.run.app"}' }
   assert.throws(() => renderUnitEnvironmentPolicyScripts(conflicting), /deployment-owned key SECRET_SERVER_URL/)
+})
+
+test('GCP enrollment restarts only a Runner that needs runtime settings or activation', async (t) => {
+  const url = 'https://fetch.run.app'
+  const settings = { apiUrl: 'https://api.boxlite.ai', secretServerUrl: url, secretFetchInstanceIds: ['42'] }
+  const scripts = renderUnitEnvironmentPolicyScripts(settings)
+  for (const [name, liveUrl, program, apiUrl, restarts] of [
+    ['only the enrollment ID is missing', url, 'boxlite-runner', settings.apiUrl, 0],
+    ['the running process uses a stale fetch URL', 'https://old.run.app', 'boxlite-runner', settings.apiUrl, 1],
+    ['the startup wrapper is waiting for enrollment', url, 'boxlite-runner-start.sh', settings.apiUrl, 1],
+    ['the API address also changed', url, 'boxlite-runner', 'https://old-api.boxlite.ai', 1],
+  ] as const) {
+    await t.test(name, (t) => {
+      const dir = mkdtempSync(join(tmpdir(), 'runner-enrollment-'))
+      t.after(() => rmSync(dir, { recursive: true, force: true }))
+      const proc = join(dir, 'proc', '17')
+      mkdirSync(proc, { recursive: true })
+      symlinkSync('/usr/local/bin/' + program, join(proc, 'exe'))
+      writeFileSync(join(proc, 'environ'), 'SECRET_SERVER_URL=' + liveUrl + '\0')
+      const envFile = join(dir, 'runner.env')
+      writeFileSync(envFile, `BOXLITE_API_URL=${apiUrl}/api\nSECRET_SERVER_URL=${url}\n`)
+      writeFileSync(join(dir, 'curl'), '#!/bin/sh\necho 42\n', { mode: 0o755 })
+      writeFileSync(
+        join(dir, 'systemctl'),
+        `#!/bin/sh
+echo "$1" >> "$CALLS"
+if [ "$1" = show ]; then echo 17; fi
+`,
+        { mode: 0o755 },
+      )
+      const calls = join(dir, 'calls')
+      const run = (script: string) =>
+        spawnSync('bash', ['-c', script.replaceAll('/proc/', dir + '/proc/')], {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            PATH: dir + ':' + process.env.PATH,
+            BOXLITE_RUNNER_ENV_FILE: envFile,
+            BOXLITE_RUNNER_UNIT_DIR: join(dir, 'unit.d'),
+            CALLS: calls,
+          },
+        })
+      assert.equal(run(scripts.validate).status, 101)
+      const result = run(scripts.enforce)
+      assert.equal(result.status, 100, result.stderr)
+      assert.equal(run(scripts.validate).status, 100)
+      assert.equal(run(scripts.enforce).status, 100)
+      assert.equal(
+        readFileSync(calls, 'utf8')
+          .split('\n')
+          .filter((verb) => verb === 'restart').length,
+        restarts,
+      )
+      assert.match(readFileSync(join(dir, 'secret-fetch.env'), 'utf8'), /^BOXLITE_SECRET_FETCH_INSTANCE_ID=42$/m)
+    })
+  }
 })
 
 test('an empty collector endpoint is refused rather than converged onto', () => {

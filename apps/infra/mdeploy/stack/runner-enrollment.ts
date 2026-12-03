@@ -27,7 +27,8 @@ esac
 FETCH_FILE="$(dirname "$UNIT_ENV_FILE")/secret-fetch.env"
 DROPIN_DIR="\${BOXLITE_RUNNER_UNIT_DIR:-/etc/systemd/system/boxlite-runner.service.d}"
 FETCH_DROPIN="$DROPIN_DIR/50-secret-fetch.conf"
-printf -v FETCH_SETTINGS '%s\\n%s' 'SECRET_SERVER_URL=${url}' "${SECRET_FETCH_INSTANCE_ID}=$live_id"
+FETCH_URL_LINE='SECRET_SERVER_URL=${url}'
+printf -v FETCH_SETTINGS '%s\\n%s' "$FETCH_URL_LINE" "${SECRET_FETCH_INSTANCE_ID}=$live_id"
 printf -v FETCH_UNIT '[Service]\\nEnvironmentFile=%s' "$FETCH_FILE"
 
 enrollment_matches() {
@@ -35,10 +36,23 @@ enrollment_matches() {
     [ -f "$FETCH_DROPIN" ] && [ "$(cat "$FETCH_DROPIN")" = "$FETCH_UNIT" ]
 }
 
+running_with_fetch_url() {
+  local pid setting
+  systemctl is-active --quiet boxlite-runner || return 1
+  pid="$(systemctl show --property=MainPID --value boxlite-runner)" || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  # A startup wrapper may have a PID while still waiting for enrollment.
+  [[ "$(readlink "/proc/$pid/exe")" = /usr/local/bin/boxlite-runner ]] || return 1
+  while IFS= read -r -d '' setting; do
+    [[ "$setting" != "$FETCH_URL_LINE" ]] || return 0
+  done < "/proc/$pid/environ"
+  return 1
+}
+
 install_enrollment() {
   mkdir -p -m 0750 "$(dirname "$FETCH_FILE")"
   mkdir -p -m 0755 "$DROPIN_DIR"
-  touch "$FETCH_FILE.pending"
+  if [[ ! -e "$FETCH_FILE.pending" ]]; then printf 'reload\\n' > "$FETCH_FILE.pending"; fi
   local tmp
   tmp="$(mktemp "$FETCH_FILE.XXXXXX")"
   printf '%s\\n' "$FETCH_SETTINGS" > "$tmp"

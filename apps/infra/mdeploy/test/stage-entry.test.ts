@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import test from 'node:test'
 import { load } from 'js-yaml'
@@ -24,6 +24,14 @@ const run = (script: string, env: Record<string, string>, cwd?: string) =>
     env: { ...process.env, ...env },
   })
 
+const gitIn = (cwd: string) => (...args: string[]) =>
+  execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', ...args], {
+    cwd,
+    encoding: 'utf8',
+    env: { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' },
+  }).trim()
+
 test('stage release tags and explicitly selected dev PR heads deploy their resolved infrastructure', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'infra-source-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
@@ -35,7 +43,6 @@ test('stage release tags and explicitly selected dev PR heads deploy their resol
     ['dev', '#123', 'b'.repeat(40), 'main', head],
     ['dev', '#123', head, 'other', head],
     ['stage', 'v1.2.3', '', '', candidate],
-    ['stage', 'v0.16.0', '', '', head, 'api'],
     ['stage', 'v0.16.0', '', '', head, 'runner'],
     ['prod', 'v1.2.3', '', '', head],
   ]) {
@@ -59,6 +66,47 @@ test('stage release tags and explicitly selected dev PR heads deploy their resol
     assert.equal(checkouts.length, 1)
     assert.equal(checkouts[0].with.ref, '${{ needs.resolve.outputs.infra_sha }}')
   }
+})
+
+test('stage refuses an API-only tag without the worker role before preparing artifacts', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'stage-worker-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const git = gitIn(dir)
+  git('init', '-q')
+  git('commit', '-qm', 'API without Cloud Apps', '--allow-empty')
+  const old = git('rev-parse', 'HEAD')
+  for (const file of ['config/cloud-app-config.ts', 'cloud-app/cloud-app.module.ts', 'cloud-app/cloud-app-worker.ts']) {
+    const dest = join(dir, 'apps/api/src', file)
+    mkdirSync(dirname(dest), { recursive: true })
+    writeFileSync(dest, readFileSync(new URL('../../../api/src/' + file, import.meta.url)))
+  }
+  git('add', '.')
+  git('commit', '-qm', 'API with the Cloud Apps worker')
+  const compatible = git('rev-parse', 'HEAD')
+  git('commit', '-qm', 'Dispatch checkout', '--allow-empty')
+  const current = git('rev-parse', 'HEAD')
+  const output = join(dir, 'out')
+  const select = (sha: string, ref: string) =>
+    run(
+      step(deployment.jobs.resolve, 'infra').run,
+      {
+        STAGE: 'stage',
+        COMPONENTS: 'api',
+        REF: ref,
+        CANDIDATE: sha,
+        GITHUB_SHA: current,
+        PR_HEAD: '',
+        PR_BASE: '',
+        GITHUB_OUTPUT: output,
+      },
+      dir,
+    )
+  const denied = select(old, 'v0.16.0')
+  assert.notEqual(denied.status, 0, 'an API-only tag without the worker continued to artifact preparation')
+  assert.match(denied.stderr + denied.stdout, /v0\.16\.0.*CloudAppWorker/)
+  const admitted = select(compatible, 'v0.16.1')
+  assert.equal(admitted.status, 0, admitted.stderr)
+  assert.equal(readFileSync(output, 'utf8'), `sha=${current}\n`)
 })
 
 test('stage admits SHA, PR and stable tags while prod admission remains', () => {
@@ -293,15 +341,11 @@ else [[ "$*" != *"--artifact"* ]] || exit 66; fi
 test('a scoped stage Runner uses the build version from the selected commit', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'stage-runner-version-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const git = (...args: string[]) => {
-    const result = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: dir, encoding: 'utf8' })
-    assert.equal(result.status, 0, result.stderr)
-    return result.stdout.trim()
-  }
+  const git = gitIn(dir)
   git('init', '-q')
   writeFileSync(join(dir, 'Cargo.toml'), '[workspace.package]\nversion = "0.16.1"\n')
   git('add', 'Cargo.toml')
-  git('-c', 'user.email=test@example.com', '-c', 'user.name=Test', 'commit', '-qm', 'candidate')
+  git('commit', '-qm', 'candidate')
   const sha = git('rev-parse', 'HEAD')
   writeFileSync(join(dir, 'Cargo.toml'), '[workspace.package]\nversion = "0.17.0"\n')
   const address = step(readAction('mdeploy').runs, 'Address what this deploy installs')

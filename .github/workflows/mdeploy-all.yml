@@ -372,8 +372,18 @@ jobs:
           # Scoped rollbacks use the current worker selector and Runner enrollment policy.
           if [[ "$STAGE" == dev && "$PR_HEAD" == "$GITHUB_SHA" && "$PR_BASE" == main ]]; then
             sha="$CANDIDATE"
-          elif [[ "$STAGE" == stage && "$REF" == v* && "$COMPONENTS" == api+runner ]]; then
-            sha="$CANDIDATE"
+          elif [[ "$STAGE" == stage && "$REF" == v* ]]; then
+            case "$COMPONENTS" in
+              api+runner) sha="$CANDIDATE" ;;
+              api)
+                # Both services run this image. Inspect the resolved source before building or importing it.
+                if ! git grep -qw CLOUD_APP_PROCESS_ROLE "$CANDIDATE" -- ':(glob)apps/api/src/**/*.ts' ':(exclude,glob)**/*.spec.ts' ||
+                   ! git grep -qw CloudAppWorker "$CANDIDATE" -- ':(glob)apps/api/src/**/*.module.ts'; then
+                  echo "::error title=API rollback::$REF lacks CloudAppWorker support required for a stage API-only deployment"
+                  exit 1
+                fi
+                ;;
+            esac
           fi
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
