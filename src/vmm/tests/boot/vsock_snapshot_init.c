@@ -100,12 +100,7 @@ static long vsock_socket(int flags) {
 }
 
 static long vsock_connect(long fd, unsigned int port) {
-    struct sockaddr_vm addr;
-    addr.family = AF_VSOCK;
-    addr.reserved = 0;
-    addr.port = port;
-    addr.cid = 2; /* VMADDR_CID_HOST */
-    for (int i = 0; i < 4; i++) addr.zero[i] = 0;
+    struct sockaddr_vm addr = {.family = AF_VSOCK, .port = port, .cid = 2}; /* HOST */
     return call(42, fd, (long)&addr, (long)sizeof(addr), 0, 0, 0);
 }
 
@@ -123,12 +118,7 @@ static long vsock_stream(unsigned int port) {
 static long vsock_listen(unsigned int port) {
     long fd = vsock_socket(SOCK_NONBLOCK);
     if (fd < 0) return -1;
-    struct sockaddr_vm addr;
-    addr.family = AF_VSOCK;
-    addr.reserved = 0;
-    addr.port = port;
-    addr.cid = 0xffffffffUL; /* VMADDR_CID_ANY */
-    for (int i = 0; i < 4; i++) addr.zero[i] = 0;
+    struct sockaddr_vm addr = {.family = AF_VSOCK, .port = port, .cid = 0xffffffffU}; /* ANY */
     if (call(49, fd, (long)&addr, (long)sizeof(addr), 0, 0, 0) < 0 ||
         call(50, fd, 8, 0, 0, 0, 0) < 0) {
         call(3, fd, 0, 0, 0, 0, 0);

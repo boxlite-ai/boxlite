@@ -688,6 +688,11 @@ or writes. Vsock tests also check private notification coalescing, preparation
 and reset cleanup. These are local
 socket and guest-memory tests; real-guest qualification remains separate.
 
+Snapshot tests share the device harness for ring ownership and event delivery.
+They re-export and restore a partially delivered reset backlog, checking that
+guest TX stays untouched until every inherited flow has received its RST.
+The KVM test covers source continuity and real guest socket closure and reconnect.
+
 ## Lifecycle
 
 `Vm::run(&mut self)` blocks on the thread that owns the VM. Call
