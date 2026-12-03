@@ -81,6 +81,18 @@ lifetimes, and reports cleanup failures. It is outside the production smoke
 selection because it uses checkpoint storage and multiple guest lifecycles. Loopback, mock-storage and
 native stub checks do not satisfy this real VM/storage acceptance case.
 
+### Dashboard Quickstart
+
+Every dev run renders and executes the Dashboard's **Copy full example**
+program for Python, Node, Go, Rust, C, CLI and REST using the Cloud API-key
+fixture. A tagged run uses that release's clients and SDK sources. A build or
+test failure is reported against the selected version.
+
+After each program exits, the test checks the command result and reads the page
+from the printed preview URL.
+
+The test removes the Box using the ID printed by the example.
+
 ### Existing coverage
 
 CLI cases invoke detached workloads as `boxlite run -d IMAGE sleep 300`.
