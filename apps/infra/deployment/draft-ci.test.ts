@@ -167,3 +167,57 @@ test('the required conclusion propagates infrastructure regression failures', ()
     assert.equal(run.status === 0, result === 'success' || result === 'skipped', run.stderr)
   }
 })
+
+test('release Rust runs on macOS even without a Rust path change', () => {
+  const jobs = workflow().jobs
+  const ctx = context('merge_group', false, false)
+  const outputs = ctx.needs.changes.outputs
+  outputs['is-release'] = 'true'
+  assert.equal(evaluate(jobs['rust-macos'].if, ctx), true)
+  assert.equal(evaluate(jobs.rust.if, ctx), false)
+  assert.equal(evaluate(jobs['rust-copy-vm'].if, ctx), false)
+  outputs.rust = 'true'
+  assert.equal(evaluate(jobs.rust.if, ctx), true)
+  outputs.go = 'true'
+  assert.equal(evaluate(jobs['go-darwin-arm64'].if, ctx), true)
+  outputs['is-release'] = 'false'
+  assert.equal(evaluate(jobs['rust-macos'].if, ctx), false)
+  assert.equal(evaluate(jobs['go-darwin-arm64'].if, ctx), false)
+  assert.equal(evaluate(jobs['go-linux-arm64'].if, ctx), true)
+})
+
+test('queue conclusion requires successful macOS jobs for the selected release suites', () => {
+  const job = workflow().jobs['test-conclusion']
+  const ctx = context('merge_group')
+  assert.equal(evaluate(job.if, { ...ctx, cancelled: () => true }), true)
+  const gate = job.steps.find((s: any) => s.env?.TEST_JOBS)
+  assert.equal(evaluate(gate.if, ctx), true)
+  assert.equal(gate.env.TEST_JOBS, '${{ toJSON(needs) }}')
+  const results = Object.fromEntries(job.needs.map((id: string) => [id, { result: 'success' }]))
+  const mac = JSON.stringify([{ target: 'darwin-arm64' }])
+  const sdk = JSON.stringify([{ platform: { target: 'darwin-arm64' } }])
+  const plan: Record<string, string> = { ...ctx.needs.changes.outputs, 'is-release': 'true', 'darwin-arm64': mac,
+    'python-test-matrix': sdk, 'node-test-matrix': sdk }
+  results.changes.outputs = plan
+  const passes = () => spawnSync('bash', ['-ec', gate.run], {
+    env: { ...process.env, TEST_JOBS: JSON.stringify(results) },
+  }).status === 0
+  assert.equal(passes(), true)
+  for (const id of ['rust-macos', 'python', 'node', 'go-darwin-arm64']) {
+    for (const result of ['skipped', 'cancelled', 'failure']) {
+      results[id].result = result
+      assert.equal(passes(), false, id + ' ' + result)
+    }
+    results[id].result = 'success'
+  }
+  plan['node-test-matrix'] = '[]'
+  assert.equal(passes(), false, 'Linux-only SDK success cannot qualify a release')
+  plan.node = 'false'
+  results.node.result = 'skipped'
+  assert.equal(passes(), true, 'unselected SDK may skip')
+  plan['is-release'] = ''
+  assert.equal(passes(), false, 'unknown queue classification cannot pass')
+  plan['is-release'] = 'false'
+  results['rust-macos'].result = 'skipped'
+  assert.equal(passes(), true)
+})

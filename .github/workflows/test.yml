@@ -108,14 +108,15 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      platforms: ${{ steps.config.outputs.platforms }}
+      is-release: ${{ steps.release.outputs.is-release }}
+      linux-platforms: ${{ steps.native.outputs.linux-platforms }}
       linux-x64: ${{ steps.native.outputs.linux-x64-gnu }}
       linux-arm64: ${{ steps.native.outputs.linux-arm64-gnu }}
       darwin-arm64: ${{ steps.native.outputs.darwin-arm64 }}
       rust-toolchain: ${{ steps.config.outputs.rust-toolchain }}
       artifact-retention-days: ${{ steps.config.outputs.artifact-retention-days }}
-      python-test-matrix: ${{ steps.config.outputs.python-test-matrix }}
-      node-test-matrix: ${{ steps.config.outputs.node-test-matrix }}
+      python-test-matrix: ${{ steps.native.outputs.python-test-matrix }}
+      node-test-matrix: ${{ steps.native.outputs.node-test-matrix }}
       # Keep file selection separate: deferred SDK coverage is not an empty diff.
       sdk-tests-enabled: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
       rust: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true' }}
@@ -137,6 +138,9 @@ jobs:
       - uses: ./.github/actions/setup-boxlite-runner
       - name: Validate Makefile syntax
         run: make -n help
+      - id: release
+        if: github.event_name == 'merge_group'
+        uses: ./.github/actions/is-release-pr
       - uses: ./.github/actions/ci-config
         id: config
         with:
@@ -363,12 +367,23 @@ jobs:
               # source, so a change to it has to run that suite.
               - 'codecov.yml'
 
-      - name: Read per-platform test matrices
+      - name: Select test platforms for this run
         id: native
         env:
           PLATFORMS: ${{ steps.config.outputs.platforms }}
+          PYTHON_MATRIX: ${{ steps.config.outputs.python-test-matrix }}
+          NODE_MATRIX: ${{ steps.config.outputs.node-test-matrix }}
+          IS_RELEASE: ${{ steps.release.outputs.is-release }}
         run: |
-          jq -r '.[] | "\(.target)=\([.] | tojson)"' <<< "$PLATFORMS" >> "$GITHUB_OUTPUT"
+          jq -nr '
+            def linux: .target | startswith("linux-");
+            def sdk: fromjson | if env.IS_RELEASE == "false" then map(select(.platform | linux)) else . end;
+            (env.PLATFORMS | fromjson) as $platforms |
+            ($platforms[] | "\(.target)=\([.] | tojson)"),
+            "linux-platforms=\($platforms | map(select(linux)) | tojson)",
+            "python-test-matrix=\(env.PYTHON_MATRIX | sdk | tojson)",
+            "node-test-matrix=\(env.NODE_MATRIX | sdk | tojson)"
+          ' >> "$GITHUB_OUTPUT"
 
   infra:
     name: Workflow and infrastructure checks
@@ -559,12 +574,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(needs.changes.outputs.platforms) }}
+        platform: ${{ fromJSON(needs.changes.outputs.linux-platforms) }}
 
     permissions: &coverage-permissions
       contents: read
       id-token: write
-    steps:
+    steps: &rust-test-steps
       - name: Checkout code
         uses: actions/checkout@v5
 
@@ -693,6 +708,19 @@ jobs:
           use_oidc: true
           disable_search: true
           fail_ci_if_error: true
+
+  rust-macos:
+    name: Rust Tests (darwin-arm64)
+    needs: changes
+    if: >-
+      ${{ needs.changes.outputs.is-release == 'true' ||
+          (github.event_name != 'merge_group' && needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.rust == 'true') }}
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      matrix:
+        platform: ${{ fromJSON(needs.changes.outputs.darwin-arm64) }}
+    permissions: *coverage-permissions
+    steps: *rust-test-steps
 
   rust-copy-vm:
     name: Rust VM file-copy coverage (Linux x64)
@@ -1022,7 +1050,9 @@ jobs:
   go-darwin-arm64:
     name: Go Tests (darwin-arm64)
     needs: [changes, build-test-guest-arm64]
-    if: *go-selected
+    if: >-
+      ${{ needs.changes.outputs.sdk-tests-enabled == 'true' && needs.changes.outputs.go == 'true' &&
+          (github.event_name != 'merge_group' || needs.changes.outputs.is-release == 'true') }}
     runs-on: ${{ matrix.platform.os }}
     strategy:
       matrix:
@@ -1315,7 +1345,7 @@ jobs:
     needs: changes
     if: >-
       ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
-          needs.changes.result == 'success' &&
+          needs.changes.result == 'success' && needs.changes.outputs['is-release'] != 'true' &&
           needs.changes.outputs.rust == 'false' &&
           needs.changes.outputs.python == 'false' &&
           needs.changes.outputs.node == 'false' &&
@@ -1339,9 +1369,7 @@ jobs:
           fail_ci_if_error: true
 
   # Single required status check for branch protection / merge queue.
-  # Passes only if every job above succeeded or was skipped (path- or event-filtered).
-  # `if: !cancelled()` is required: without it a failed dependency would skip
-  # this job, and GitHub treats a skipped required check as success.
+  # Report queue cancellations and require successful macOS tests for release entries.
   # NOTE: keep `needs` in sync with the jobs above when adding/removing jobs.
   test-conclusion:
     name: Test (conclusion)
@@ -1352,6 +1380,7 @@ jobs:
       - build-test-guest-arm64
       - build-test-runtime
       - rust
+      - rust-macos
       - rust-copy-vm
       - serve-rest-e2e
       - python
@@ -1366,7 +1395,7 @@ jobs:
       - plugins
       - guest_artifacts
       - coverage-empty
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() || github.event_name == 'merge_group' }}
     runs-on: boxlite
     permissions: {}
     steps:
@@ -1374,3 +1403,20 @@ jobs:
         run: |
           jq -C <<< '${{ toJSON(needs) }}'
           jq --exit-status 'all(.result == "success" or .result == "skipped")' <<< '${{ toJSON(needs) }}'
+
+      - name: Require macOS results for the queued release PR
+        if: github.event_name == 'merge_group'
+        env:
+          TEST_JOBS: ${{ toJSON(needs) }}
+        run: |
+          jq --exit-status '
+            def has_macos: fromjson | any(.[]; (.platform // .).target == "darwin-arm64");
+            .changes.outputs as $plan |
+            if $plan["is-release"] == "false" then true
+            elif $plan["is-release"] == "true" then
+              .["rust-macos"].result == "success" and
+              ($plan.python == "false" or (.python.result == "success" and ($plan["python-test-matrix"] | has_macos))) and
+              ($plan.node == "false" or (.node.result == "success" and ($plan["node-test-matrix"] | has_macos))) and
+              ($plan.go == "false" or .["go-darwin-arm64"].result == "success")
+            else error("Missing release classification for queue entry") end
+          ' <<< "$TEST_JOBS"
