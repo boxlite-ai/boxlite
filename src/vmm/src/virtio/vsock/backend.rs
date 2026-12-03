@@ -9,6 +9,7 @@ use super::{
 };
 use crate::virtio::{DeviceError, EventRegistrar};
 use mio::Interest;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -23,7 +24,21 @@ pub(super) const MAX_CONNECTIONS: usize = 128;
 /// Bounds queued output; callers reserve room before consuming non-RST guest TX.
 pub(super) const MAX_PENDING: usize = 256;
 /// Start host allocations above common service ports; explicit mappings are skipped too.
-const FIRST_HOST_PORT: u32 = 1 << 30;
+pub(super) const FIRST_HOST_PORT: u32 = 1 << 30;
+
+/// One guest socket a restored backend must reset: the flow's ports and the
+/// socket type the guest used, so the RST matches the flow's packets.
+/// VSKT v1 uses fixed little-endian fields: 384 × 10 bytes leave room for
+/// queue and transport metadata in the 4096-byte MMIO snapshot envelope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(super) struct ResetKey {
+    #[serde(with = "postcard::fixint::le")]
+    pub guest: u32,
+    #[serde(with = "postcard::fixint::le")]
+    pub host: u32,
+    #[serde(with = "postcard::fixint::le")]
+    pub socket_type: u16,
+}
 
 #[derive(Default)]
 pub(super) struct Mappings {
@@ -70,6 +85,42 @@ impl Backend {
 
     pub fn can_receive(&self) -> bool {
         self.outgoing.len() < MAX_PENDING
+    }
+
+    pub fn cid(&self) -> u64 {
+        self.cid
+    }
+
+    /// The host port the next accepted host connection allocates.
+    pub fn ports_start(&self) -> u32 {
+        self.ports.start
+    }
+
+    /// Continues host port allocation at `start`, as a snapshot recorded it.
+    pub fn set_ports_start(&mut self, start: u32) {
+        self.ports.start = start;
+    }
+
+    /// Every guest socket a restore must reset: each live flow, and each flow
+    /// whose RST is still queued for the guest.
+    pub fn reset_keys(&self) -> impl Iterator<Item = ResetKey> + '_ {
+        self.connections
+            .iter()
+            .map(|(key, _)| ResetKey {
+                guest: key.guest,
+                host: key.host,
+                socket_type: STREAM,
+            })
+            .chain(
+                self.outgoing
+                    .iter()
+                    .filter(|packet| packet.header.op == RST)
+                    .map(|packet| ResetKey {
+                        guest: packet.header.dst_port,
+                        host: packet.header.src_port,
+                        socket_type: packet.header.socket_type,
+                    }),
+            )
     }
 
     /// Non-RST packets require `can_receive`; RST only removes a flow and its output.

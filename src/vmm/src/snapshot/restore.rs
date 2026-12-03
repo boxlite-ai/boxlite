@@ -140,12 +140,10 @@ where
                     &config.disks,
                     config.filesystem.as_ref().map(Filesystem::Restored),
                     writer.clone(),
+                    config.vsock.as_ref(),
                     config.network.as_ref(),
                 )?;
                 if snapshot_has_console {
-                    // The slot `add_all` gives the port when the source held no
-                    // vsock device: it rejects pause, so no
-                    // snapshot carries one beside a console port.
                     add_slot_device(&mut slots, &mut used, |slot| {
                         virtio_console::add(chipset, &ctx, slot, writer)
                     })?;
