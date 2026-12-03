@@ -477,7 +477,10 @@ export class BoxService {
           })
 
           if (warmPoolBox) {
-            return await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, options)
+            return await this.assignWarmPoolBox(warmPoolBox, createBoxDto, organization, ctx, {
+              ...options,
+              maxCreatedBoxes,
+            })
           }
         }
       }
