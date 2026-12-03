@@ -1827,6 +1827,17 @@ for real local WebSocket lifecycle and authentication tests.
 See the [audit schema](../../docs/contributing/architecture/platform/schema.md#audit_log)
 for backfill limits and index details.
 
+## Runner job status callback
+
+`POST /jobs/:id/status` is the terminal callback every runner job ends on, whether
+the runner claimed the job by long-poll or any other path. `JobService.updateRunnerJobStatus`
+runs it as one conditional UPDATE: the runner's identity and the legal status
+transition are part of the WHERE clause, so a runner can only touch its own jobs and an
+invalid transition still answers 409 without the separate ownership read the guard used
+to make. Zero updated rows distinguish a foreign or missing job (404) from a refused
+transition. On completion the statement also strips `secretCredential` from a CREATE_BOX
+payload in SQL, then the normal completion handling runs.
+
 ## Box creation and readiness
 
 `POST /v1/{prefix}/boxes` returns the persisted Box identity with HTTP 201 without
