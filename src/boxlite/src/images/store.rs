@@ -269,12 +269,25 @@ impl ImageStore {
                     if !answered && cache == CacheUse::Fallback {
                         let cached = self.try_load_cached(&*self.inner.read().await, &ref_str)?;
                         if let Some(manifest) = cached {
-                            tracing::warn!(
-                                reference = %ref_str,
-                                error = %e,
-                                "Registry gave no answer; using the cached image"
-                            );
-                            return self.serve_cached(&reference, manifest).await;
+                            let storage = self.storage().await;
+                            let mut layers_valid = true;
+                            for layer in &manifest.layers {
+                                if !matches!(
+                                    storage.verify_layer(&layer.digest, layer.size).await,
+                                    Ok(true)
+                                ) {
+                                    layers_valid = false;
+                                    break;
+                                }
+                            }
+                            if layers_valid {
+                                tracing::warn!(
+                                    reference = %ref_str,
+                                    error = %e,
+                                    "Registry gave no answer; using the cached image"
+                                );
+                                return self.serve_cached(&reference, manifest).await;
+                            }
                         }
                     }
                     tracing::debug!(
@@ -990,8 +1003,10 @@ impl ImageStore {
                     tracing::debug!("Layer tarball cached and verified: {}", layer.digest);
                     continue;
                 }
-                tracing::warn!("Cached layer corrupted, will re-download: {}", layer.digest);
-                let _ = tokio::fs::remove_file(storage.layer_tarball_path(&layer.digest)).await;
+                tracing::warn!(
+                    "Cached layer failed verification, will re-download: {}",
+                    layer.digest
+                );
             }
             layers_to_download.push(layer);
         }
@@ -2126,8 +2141,8 @@ pub(super) mod tests {
         let config_bytes =
             br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#;
         let config_digest = format!("sha256:{}", hex::encode(Sha256::digest(config_bytes)));
-        let layer_digest =
-            "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd0".to_string();
+        let layer_bytes = b"";
+        let layer_digest = format!("sha256:{}", hex::encode(Sha256::digest(layer_bytes)));
         let manifest_digest = manifest_digest.to_string();
 
         let storage = store.storage().await;
@@ -3349,6 +3364,325 @@ pub(super) mod tests {
         assert!(
             got.is_empty(),
             "genuinely-empty diff_ids must be Ok, got {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_layers_reuses_valid_cache_preserves_shared_cache_on_size_mismatch_and_recovers_truncated()
+     {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let layer_bytes = b"valid-shared-layer-tarball-content".to_vec();
+        let layer_digest = format!("sha256:{}", hex::encode(Sha256::digest(&layer_bytes)));
+        let layer_size = layer_bytes.len() as i64;
+
+        let config_bytes = image_config_with_diff_ids(&[&layer_digest]).into_bytes();
+        let config_digest = format!("sha256:{}", hex::encode(Sha256::digest(&config_bytes)));
+        let config_size = config_bytes.len() as i64;
+
+        let make_manifest = |declared_layer_size: i64| {
+            serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {
+                    "mediaType": "application/vnd.oci.image.config.v1+json",
+                    "digest": config_digest,
+                    "size": config_size,
+                },
+                "layers": [{
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": layer_digest,
+                    "size": declared_layer_size,
+                }],
+            })
+            .to_string()
+            .into_bytes()
+        };
+
+        let routes: Vec<(String, &'static str, Vec<u8>)> = vec![
+            ("/v2/".into(), "application/json", b"{}".to_vec()),
+            (
+                "/v2/acme/cached/manifests/v1".into(),
+                "application/vnd.oci.image.manifest.v1+json",
+                make_manifest(layer_size),
+            ),
+            (
+                "/v2/acme/badsize/manifests/v1".into(),
+                "application/vnd.oci.image.manifest.v1+json",
+                make_manifest(layer_size + 10),
+            ),
+            (
+                "/v2/acme/truncated/manifests/v1".into(),
+                "application/vnd.oci.image.manifest.v1+json",
+                make_manifest(layer_size),
+            ),
+        ];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let layer_blob_gets = Arc::new(AtomicUsize::new(0));
+        let gets_counter = Arc::clone(&layer_blob_gets);
+        let routes = Arc::new(routes);
+        let layer_digest_clone = layer_digest.clone();
+        let config_digest_clone = config_digest.clone();
+        let layer_bytes_clone = layer_bytes.clone();
+        let config_bytes_clone = config_bytes.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let routes = Arc::clone(&routes);
+                let gets_counter = Arc::clone(&gets_counter);
+                let layer_digest = layer_digest_clone.clone();
+                let config_digest = config_digest_clone.clone();
+                let layer_bytes = layer_bytes_clone.clone();
+                let config_bytes = config_bytes_clone.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 8192];
+                    let read = socket.read(&mut request).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&request[..read]).to_string();
+                    let mut parts = head.split_whitespace();
+                    let method = parts.next().unwrap_or_default();
+                    let target = parts.next().unwrap_or_default();
+                    let path = target.split('?').next().unwrap_or_default();
+
+                    let (status, content_type, body) =
+                        if let Some((_, kind, body)) = routes.iter().find(|(r, ..)| r == path) {
+                            (200, *kind, body.clone())
+                        } else if path.ends_with(&format!("/blobs/{config_digest}")) {
+                            (200, "application/octet-stream", config_bytes)
+                        } else if path.ends_with(&format!("/blobs/{layer_digest}")) {
+                            if method == "GET" {
+                                gets_counter.fetch_add(1, Ordering::Relaxed);
+                            }
+                            (200, "application/octet-stream", layer_bytes)
+                        } else {
+                            (404, "text/plain", Vec::new())
+                        };
+
+                    let digest = hex::encode(Sha256::digest(&body));
+                    let response = format!(
+                        "HTTP/1.1 {status} Status\r\nContent-Type: {content_type}\r\n\
+                         Docker-Content-Digest: sha256:{digest}\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http(&host)],
+            None,
+        )
+        .unwrap();
+
+        let layer_path = {
+            let inner = store.inner.read().await;
+            let path = inner.storage.layer_tarball_path(&layer_digest);
+            std::fs::write(&path, &layer_bytes).unwrap();
+            path
+        };
+
+        // 1. Cached layer size matches -> reused with zero blob GETs.
+        store.pull(&format!("{host}/acme/cached:v1")).await.unwrap();
+        assert_eq!(layer_blob_gets.load(Ordering::Relaxed), 0);
+
+        // 2. Wrong positive descriptor size fails pull, but must NOT delete valid shared cache.
+        let err = store
+            .pull(&format!("{host}/acme/badsize:v1"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BoxliteError::Storage(_)));
+        assert_eq!(
+            std::fs::read(&layer_path).unwrap(),
+            layer_bytes,
+            "shared valid layer file must not be deleted on size mismatch"
+        );
+
+        // 3. Truncated cached layer is re-downloaded and atomically overwritten.
+        let gets_before = layer_blob_gets.load(Ordering::Relaxed);
+        std::fs::write(&layer_path, &layer_bytes[..3]).unwrap();
+        store
+            .pull(&format!("{host}/acme/truncated:v1"))
+            .await
+            .unwrap();
+        assert!(layer_blob_gets.load(Ordering::Relaxed) > gets_before);
+        assert_eq!(std::fs::read(&layer_path).unwrap(), layer_bytes);
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_fall_back_to_truncated_cached_layer_on_503() {
+        let manifest_digest = format!("sha256:{}", "e".repeat(64));
+        let layer_bytes = b"valid-layer-payload";
+        let layer_digest = {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{}", hex::encode(Sha256::digest(layer_bytes)))
+        };
+        let config_bytes = image_config_with_diff_ids(&[&layer_digest]).into_bytes();
+        let config_digest = {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{}", hex::encode(Sha256::digest(&config_bytes)))
+        };
+        let oci_manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config_bytes.len(),
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": layer_digest,
+                "size": layer_bytes.len(),
+            }],
+        });
+
+        let host = registry_serving(vec![
+            ("/v2/".into(), 200, "application/json", b"{}".to_vec()),
+            (
+                "/v2/acme/app/manifests/v1".into(),
+                200,
+                "application/vnd.oci.image.manifest.v1+json",
+                oci_manifest.to_string().into_bytes(),
+            ),
+            (
+                format!("/v2/acme/app/blobs/{layer_digest}"),
+                503,
+                "text/plain",
+                Vec::new(),
+            ),
+        ])
+        .await;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http(&host)],
+            None,
+        )
+        .unwrap();
+        let image_ref = format!("{host}/acme/app:v1");
+
+        // Seed valid image in index and storage, then truncate the cached layer.
+        let manifest = {
+            let inner = store.inner.write().await;
+            let storage = &inner.storage;
+            for path in [
+                storage.config_path(&config_digest),
+                storage.layer_tarball_path(&layer_digest),
+            ] {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            }
+            std::fs::write(storage.config_path(&config_digest), &config_bytes).unwrap();
+            std::fs::write(storage.layer_tarball_path(&layer_digest), &layer_bytes[..4]).unwrap();
+            let oci: oci_client::manifest::OciImageManifest =
+                serde_json::from_value(oci_manifest).unwrap();
+            storage
+                .save_manifest(
+                    &oci_client::manifest::OciManifest::Image(oci),
+                    &manifest_digest,
+                )
+                .unwrap();
+            ImageManifest {
+                manifest_digest: manifest_digest.clone(),
+                layers: vec![LayerInfo {
+                    digest: layer_digest.clone(),
+                    media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_string(),
+                    size: layer_bytes.len() as i64,
+                }],
+                config_digest: config_digest.clone(),
+                diff_ids: vec![layer_digest.clone()],
+            }
+        };
+        store.update_index(&image_ref, &manifest).await.unwrap();
+
+        let err = store
+            .refresh(&image_ref)
+            .await
+            .expect_err("refresh must not fall back to a truncated cached layer");
+        assert!(matches!(err, BoxliteError::Storage(_)));
+    }
+
+    #[tokio::test]
+    async fn two_waiters_coalesce_into_single_flight_after_leader_cancellation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let manifest_requests = Arc::new(AtomicUsize::new(0));
+        let manifest_counter = Arc::clone(&manifest_requests);
+        let leader_at_registry = Arc::new(tokio::sync::Notify::new());
+        let leader_notify = Arc::clone(&leader_at_registry);
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let manifest_counter = Arc::clone(&manifest_counter);
+                let leader_notify = Arc::clone(&leader_notify);
+                tokio::spawn(async move {
+                    let mut request = String::new();
+                    BufReader::new(&mut socket)
+                        .read_line(&mut request)
+                        .await
+                        .unwrap();
+                    if request.starts_with("GET /v2/acme/app/manifests/v1 ") {
+                        let n = manifest_counter.fetch_add(1, Ordering::Relaxed);
+                        if n == 0 {
+                            leader_notify.notify_one();
+                            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                            return;
+                        }
+                        let response =
+                            "HTTP/1.1 503 Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    } else {
+                        let response = "HTTP/1.1 200 Status\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (store, image_ref, seeded) = store_with_cached_image(&temp_dir, &host).await;
+
+        let mut leader = Box::pin(store.refresh(&image_ref));
+        tokio::select! {
+            res = &mut leader => panic!("leader finished unexpectedly: {res:?}"),
+            _ = leader_at_registry.notified() => {}
+        }
+
+        let mut waiter1 = Box::pin(store.refresh(&image_ref));
+        let mut waiter2 = Box::pin(store.refresh(&image_ref));
+        assert!(futures::poll!(&mut waiter1).is_pending());
+        assert!(futures::poll!(&mut waiter2).is_pending());
+
+        drop(leader);
+        assert!(store.in_flight.lock().is_empty());
+
+        let (res1, res2) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(waiter1, waiter2)
+        })
+        .await
+        .expect("waiters must finish after leader cancellation");
+
+        assert_eq!(res1.unwrap().manifest_digest, seeded.manifest_digest);
+        assert_eq!(res2.unwrap().manifest_digest, seeded.manifest_digest);
+        assert_eq!(
+            manifest_requests.load(Ordering::Relaxed),
+            2,
+            "two waiters must coalesce into a single new flight (1 cancelled + 1 coalesced)"
         );
     }
 }

@@ -58,9 +58,11 @@ Registry (Docker Hub, GHCR, ECR, etc.)
 - **Copy-on-write**: Boxes share base layers, only modifications are per-Box
 
 Layer downloads are checked against their SHA-256 digest before entering the
-cache. When reusing a cached layer, `verify_layer` checks that it is a regular
-file of the expected size, avoiding a full rehash. If the expected size is
-unknown, it streams the file to recompute the digest.
+cache. After fetching a manifest, when `download_layers` reuses a cached layer,
+`verify_layer` checks that it is a regular file of the expected size, avoiding a
+full rehash (or streams the file to recompute the digest if the expected size is
+unknown). Whole-image cache-first hits only check that the layer files exist,
+while offline fallbacks during a refresh re-verify cached layers with `verify_layer`.
 
 ## When the registry is asked
 
@@ -84,10 +86,10 @@ retry later. A registry that answers, for example that the image does not exist,
 reported as an error. `images().pull()` answers from the cache first and does not re-check
 a cached tag.
 
-Concurrent calls to `ImageStore::resolve` for the same image reference and
-cache policy share one in-flight result, avoiding duplicate manifest lookups
-and pulls. Cache-first pulls and refreshes do not share a flight, and a
-completed flight does not change how later requests use the cache.
+Concurrent calls to `ImageStore::resolve` for the exact same raw image
+reference string and cache policy share one in-flight result, avoiding duplicate
+manifest lookups and pulls. Cache-first pulls and refreshes do not share a
+flight, and a completed flight does not change how later requests use the cache.
 
 ## Registry tags and catalog aliases
 

@@ -132,12 +132,27 @@ impl ImageStorage {
         self.layer_tarball_path(digest).exists()
     }
 
+    /// Check if digest is a canonical `sha256:<64 lowercase hex>` string.
+    fn is_canonical_sha256_digest(digest: &str) -> bool {
+        let Some(hex_part) = digest.strip_prefix("sha256:") else {
+            return false;
+        };
+        hex_part.len() == 64
+            && hex_part
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
     /// Check the size of a committed layer, or hash it if the size is unknown.
     /// Staged downloads verify the SHA256 before publishing the file.
     pub async fn verify_layer(&self, digest: &str, size: i64) -> BoxliteResult<bool> {
         use sha2::{Digest, Sha256};
         use std::io::ErrorKind;
         use tokio::io::AsyncReadExt;
+
+        if !Self::is_canonical_sha256_digest(digest) {
+            return Ok(false);
+        }
 
         let layer_path = self.layer_tarball_path(digest);
         let verify_error = |e| {
@@ -147,12 +162,17 @@ impl ImageStorage {
             ))
         };
 
+        let metadata = match tokio::fs::symlink_metadata(&layer_path).await {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(verify_error(e)),
+        };
+        if !metadata.is_file() {
+            return Ok(false);
+        }
+
         if size > 0 {
-            return match tokio::fs::metadata(&layer_path).await {
-                Ok(metadata) => Ok(metadata.is_file() && metadata.len() == size as u64),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(verify_error(e)),
-            };
+            return Ok(metadata.len() == size as u64);
         }
 
         let mut file = match tokio::fs::File::open(&layer_path).await {
@@ -293,11 +313,13 @@ impl ImageStorage {
         digest: &str,
         expected_size: i64,
     ) -> BoxliteResult<StagedDownload> {
-        // Extract expected hash from digest
-        let expected_hash = digest
-            .strip_prefix("sha256:")
-            .ok_or_else(|| BoxliteError::Storage("Invalid digest format, expected sha256:".into()))?
-            .to_string();
+        // Extract expected hash from canonical digest before creating temp file
+        if !Self::is_canonical_sha256_digest(digest) {
+            return Err(BoxliteError::Storage(
+                "Invalid digest format, expected canonical sha256:<64 lowercase hex>".into(),
+            ));
+        }
+        let expected_hash = digest["sha256:".len()..].to_string();
 
         // Generate random suffix to prevent collision in parallel downloads
         let random_suffix = uuid::Uuid::new_v4().simple();
@@ -382,11 +404,13 @@ impl ImageStorage {
     /// Use `staged.file()` to get the file for writing, then `staged.commit()`
     /// to verify and atomically move to final location.
     pub async fn stage_config_download(&self, digest: &str) -> BoxliteResult<StagedDownload> {
-        // Extract expected hash from digest
-        let expected_hash = digest
-            .strip_prefix("sha256:")
-            .ok_or_else(|| BoxliteError::Storage("Invalid digest format, expected sha256:".into()))?
-            .to_string();
+        // Extract expected hash from canonical digest before creating temp file
+        if !Self::is_canonical_sha256_digest(digest) {
+            return Err(BoxliteError::Storage(
+                "Invalid digest format, expected canonical sha256:<64 lowercase hex>".into(),
+            ));
+        }
+        let expected_hash = digest["sha256:".len()..].to_string();
 
         // Ensure parent directory exists
         let config_path = self.config_path(digest);
@@ -610,12 +634,14 @@ impl StagedDownload {
     /// Ok(false) if verification failed (temp file is cleaned up).
     /// Consumes self to prevent further use after commit.
     pub async fn commit(mut self) -> BoxliteResult<bool> {
+        use tokio::io::AsyncWriteExt;
+
         // Finalize the hashing writer to get computed hash and byte count
         let writer = self
             .writer
             .take()
             .ok_or_else(|| BoxliteError::Storage("writer already consumed".into()))?;
-        let (_file, computed_hash, bytes_written) = writer.finalize();
+        let (mut file, computed_hash, bytes_written) = writer.finalize();
 
         if !self.staged_path.exists() {
             return Err(BoxliteError::Storage(format!(
@@ -641,17 +667,26 @@ impl StagedDownload {
             return Ok(false);
         }
 
+        if let Err(e) = file.flush().await {
+            let _ = tokio::fs::remove_file(&self.staged_path).await;
+            return Err(BoxliteError::Storage(format!(
+                "Failed to flush staged download {}: {}",
+                self.staged_path.display(),
+                e
+            )));
+        }
+        drop(file);
+
         // Atomically move temp file to final location
-        tokio::fs::rename(&self.staged_path, &self.final_path)
-            .await
-            .map_err(|e| {
-                BoxliteError::Storage(format!(
-                    "Failed to move {} to {}: {}",
-                    self.staged_path.display(),
-                    self.final_path.display(),
-                    e
-                ))
-            })?;
+        if let Err(e) = tokio::fs::rename(&self.staged_path, &self.final_path).await {
+            let _ = tokio::fs::remove_file(&self.staged_path).await;
+            return Err(BoxliteError::Storage(format!(
+                "Failed to move {} to {}: {}",
+                self.staged_path.display(),
+                self.final_path.display(),
+                e
+            )));
+        }
 
         Ok(true)
     }
@@ -949,5 +984,140 @@ mod tests {
         // Create second layer
         std::fs::write(store.layer_tarball_path(&layer2), b"data2").unwrap();
         assert!(store.verify_blobs_exist(&[layer1, layer2]));
+    }
+
+    #[tokio::test]
+    async fn test_staged_download_commit_flushes_unflushed_writes() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::AsyncWriteExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = ImageStorage::new(temp_dir.path().to_path_buf()).unwrap();
+
+        let chunk1 = vec![0x5a_u8; 32 * 1024];
+        let chunk2 = vec![0xa5_u8; 32 * 1024];
+        let chunk3 = vec![0x3c_u8; 17];
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&chunk1);
+        expected.extend_from_slice(&chunk2);
+        expected.extend_from_slice(&chunk3);
+
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&expected)));
+        let mut staged = store
+            .stage_layer_download(&digest, expected.len() as i64)
+            .await
+            .unwrap();
+        staged.file().write_all(&chunk1).await.unwrap();
+        staged.file().write_all(&chunk2).await.unwrap();
+        staged.file().write_all(&chunk3).await.unwrap();
+
+        // Intentionally skip staged.file().flush().await; commit() must flush before rename.
+        assert!(staged.commit().await.unwrap());
+        assert!(
+            store
+                .verify_layer(&digest, expected.len() as i64)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read(store.layer_tarball_path(&digest)).unwrap(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_layer_rejects_non_canonical_digests_and_non_regular_files() {
+        use sha2::{Digest, Sha256};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = ImageStorage::new(temp_dir.path().to_path_buf()).unwrap();
+        let data = b"0123456789abcdef";
+        let size = data.len() as i64;
+        let hex_digest = hex::encode(Sha256::digest(data));
+        let canonical = format!("sha256:{hex_digest}");
+
+        for bad_digest in [
+            format!("sha256-{hex_digest}"),
+            format!("sha256:{}", hex_digest.to_uppercase()),
+            "sha256:../evil".to_string(),
+        ] {
+            let path = store.layer_tarball_path(&bad_digest);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, data).unwrap();
+            assert!(
+                !store.verify_layer(&bad_digest, size).await.unwrap(),
+                "non-canonical digest {bad_digest} must be rejected"
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+
+        let dir_path = store.layer_tarball_path(&canonical);
+        std::fs::create_dir_all(&dir_path).unwrap();
+        assert!(!store.verify_layer(&canonical, size).await.unwrap());
+        assert!(!store.verify_layer(&canonical, 0).await.unwrap());
+        std::fs::remove_dir_all(&dir_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            let target = temp_dir.path().join("target.tar.gz");
+            std::fs::write(&target, data).unwrap();
+            let symlink_path = store.layer_tarball_path(&canonical);
+            std::os::unix::fs::symlink(&target, &symlink_path).unwrap();
+            assert!(!store.verify_layer(&canonical, size).await.unwrap());
+            assert!(!store.verify_layer(&canonical, 0).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_layer_download_rejects_non_canonical_digest_without_creating_temp_file() {
+        use sha2::{Digest, Sha256};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = ImageStorage::new(temp_dir.path().to_path_buf()).unwrap();
+        let upper = format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(b"data")).to_uppercase()
+        );
+
+        let err = store.stage_layer_download(&upper, 4).await.err().unwrap();
+        assert!(matches!(err, BoxliteError::Storage(_)));
+
+        let entries: Vec<_> = std::fs::read_dir(store.layout.layers_dir())
+            .unwrap()
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "no temp file may be created for non-canonical digest"
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_download_commit_cleans_up_temp_file_when_rename_fails_on_directory() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::AsyncWriteExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = ImageStorage::new(temp_dir.path().to_path_buf()).unwrap();
+        let data = b"layer-content";
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(data)));
+
+        // Occupy final_path with a directory so rename fails with EISDIR.
+        std::fs::create_dir_all(store.layer_tarball_path(&digest)).unwrap();
+
+        let mut staged = store
+            .stage_layer_download(&digest, data.len() as i64)
+            .await
+            .unwrap();
+        let staged_path = staged.staged_path().to_path_buf();
+        staged.file().write_all(data).await.unwrap();
+
+        let err = staged.commit().await.unwrap_err();
+        assert!(matches!(err, BoxliteError::Storage(_)));
+        assert!(
+            !staged_path.exists(),
+            "staged temp file must be cleaned up when rename fails"
+        );
     }
 }
