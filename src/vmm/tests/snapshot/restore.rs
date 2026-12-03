@@ -1512,19 +1512,13 @@ fn vsock_e2e_vm(dir: &Path, vsock: crate::VsockConfig, sink: SerialSink) -> Vm<K
     fs::write(&initramfs, linux_initramfs::newc_archive("init", &init_bin)).unwrap();
     Vm::new(
         VmConfig {
-            vcpu_count: 1,
-            memory_mib: 256,
             kernel: std::env::var_os("VMM_KERNEL")
                 .expect("set VMM_KERNEL to vmlinux")
                 .into(),
             cmdline: "console=ttyS0,115200n8 quiet panic=0".into(),
             initramfs: Some(initramfs),
-            disks: vec![],
-            filesystem: None,
             vsock: Some(vsock),
-            network: None,
-            virtio_console: false,
-            hotplug_mib: 0,
+            ..flat_config(1, 256)
         },
         Box::new(sink),
     )
@@ -1553,12 +1547,8 @@ fn kvm_linux_vsock_pause_export_resume_and_import() {
     let source_log = SerialSink::default();
     let mut source_vm = vsock_e2e_vm(dir.path(), vsock.clone(), source_log.clone());
     let snap_files = SnapshotFiles::new(dir.path(), "vsock-snap");
-    let source_control = source_vm.control();
     let mut host_client = None;
-    let snap_tick = thread::scope(|scope| {
-        let driver = scope.spawn(|| source_vm.run());
-        let stop = StopOnDrop(&source_control);
-
+    let snap_tick = drive(&mut source_vm, false, |source_control, _| {
         // The non-blocking connect starts at tick 5; the host then connects to
         // the guest's listen port and the guest accepts that flow.
         wait_for(
@@ -1615,8 +1605,6 @@ fn kvm_linux_vsock_pause_export_resume_and_import() {
             "source VM did not advance or report the host half-close",
         );
 
-        drop(stop);
-        assert_eq!(driver.join().unwrap().unwrap(), VmExit::StopRequested);
         tick_at_snap
     });
     drop(host_client);
@@ -1659,10 +1647,7 @@ fn kvm_linux_vsock_pause_export_resume_and_import() {
     assert_eq!(exit, VmExit::GuestReset);
     let restored_text = restored_log.text();
     assert!(!restored_text.contains("SNAP_FAIL"), "{restored_text}");
-    // Every inherited flow ends exactly once. Linux 6.12.110 reports
-    // ECONNRESET only to a socket still connecting; an established socket
-    // sees a clean close, so the idle flows report EOF and the active one
-    // fails its next round trip.
+    // Idle established sockets read EOF; the active echo round trip fails once.
     for marker in ["SNAP_RESET", "SNAP_CONNECT_EOF", "SNAP_HOST_CLOSED"] {
         assert_eq!(
             restored_text.matches(marker).count(),
