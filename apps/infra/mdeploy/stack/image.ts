@@ -15,7 +15,7 @@
  */
 
 import { addressesFor, releaseImageDigests, resolveRegistry } from 'mbuild/address'
-import { loadBuildConfig, type BuildConfig } from 'mbuild/config'
+import { deploymentArtifacts, loadBuildConfig, type BuildConfig } from 'mbuild/config'
 
 export type ImagesRequest = {
   /** The commit being deployed. mbuild refuses anything but a full SHA. */
@@ -72,7 +72,7 @@ export const gcpImages =
     Object.fromEntries(
       Object.entries(
         addressesFor({
-          config,
+          config: deploymentArtifacts(config, stage),
           registry: resolveRegistry({ config, stage, region, project }),
           tag: request.tag,
           digests: imageDigests(request.tag, releaseImageManifest),

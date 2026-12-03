@@ -28,16 +28,19 @@ test('stage release tags and explicitly selected dev PR heads deploy their resol
   const output = join(directory, 'output')
   const head = 'a'.repeat(40)
   const candidate = 'e'.repeat(40)
-  for (const [stage, ref, prHead, base, expected] of [
+  for (const [stage, ref, prHead, base, expected, components = 'api+runner'] of [
     ['dev', '#123', head, 'main', candidate],
     ['dev', '#123', 'b'.repeat(40), 'main', head],
     ['dev', '#123', head, 'other', head],
     ['stage', 'v1.2.3', '', '', candidate],
+    ['stage', 'v0.16.0', '', '', head, 'api'],
+    ['stage', 'v0.16.0', '', '', candidate, 'runner'],
     ['prod', 'v1.2.3', '', '', head],
   ]) {
     writeFileSync(output, '')
     const result = run(step(deployment.jobs.resolve, 'infra').run, {
       STAGE: stage!,
+      COMPONENTS: components!,
       REF: ref!,
       PR_HEAD: prHead!,
       PR_BASE: base!,
@@ -48,6 +51,7 @@ test('stage release tags and explicitly selected dev PR heads deploy their resol
     assert.equal(result.status, 0, result.stderr)
     assert.equal(readFileSync(output, 'utf8'), `sha=${expected}\n`)
   }
+  assert.equal(step(deployment.jobs.resolve, 'infra').env.COMPONENTS, '${{ inputs.components }}')
   for (const job of [deployment.jobs.plan, deployment.jobs.deploy]) {
     const checkouts = job.steps.filter((item: { uses?: string }) => item.uses?.startsWith('actions/checkout@'))
     assert.equal(checkouts.length, 1)

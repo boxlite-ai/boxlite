@@ -30,6 +30,7 @@
  */
 
 import { RUNNER_ENV_FILE, runnerApiUrl } from './runner-boot.ts'
+import { enrolledInstanceEnvironment, SECRET_FETCH_INSTANCE_ID } from './runner-enrollment.ts'
 import { CLOUD_RUNNER_KERNEL, kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment, RUNNER_ENV_BEGIN, RUNNER_ENV_END } from './runner-environment.ts'
 import { dirname } from 'node:path'
@@ -559,6 +560,7 @@ export const unitEnvironmentBlock = ({
   registryProxyHost,
   runnerEnv,
   dataDiskIdentity = null,
+  secretFetchInstanceIds,
 }: Pick<UpgradeTarget, 'otlpUrl' | 'secretServerUrl' | 'volumeBackend' | 'registryProxyHost' | 'runnerEnv'> & {
   apiUrl: string
   /**
@@ -568,10 +570,13 @@ export const unitEnvironmentBlock = ({
    * environment, so a host payload has nothing to select the row with.
    */
   dataDiskIdentity?: RunnerDataDiskIdentity | null
+  secretFetchInstanceIds?: readonly string[] | null
 }): string => {
   assertUnitEnvironment({ apiUrl, otlpUrl, secretServerUrl, volumeBackend, registryProxyHost })
   if (dataDiskIdentity) assertDataDiskIdentity(dataDiskIdentity)
-  const custom = renderRunnerEnvironment(runnerEnv, secretServerUrl ? ['SECRET_SERVER_URL'] : [])
+  const reserved = secretServerUrl ? ['SECRET_SERVER_URL'] : []
+  if (secretFetchInstanceIds) reserved.push(SECRET_FETCH_INSTANCE_ID)
+  const custom = renderRunnerEnvironment(runnerEnv, reserved)
   // An array, so an optional key is absent rather than empty: an AWS host's
   // boot script writes no backend, a caller that supplied no collector has no
   // endpoint to enforce, and a stage without a registry proxy has no host to
@@ -628,6 +633,7 @@ UNIT_ENV_EXPECTED+=("RUNNER_DATA_DISK_NAME=$runner_data_disk")
     : ''
   return `UNIT_ENV_FILE="\${BOXLITE_RUNNER_ENV_FILE:-${RUNNER_ENV_FILE}}"
 UNIT_ENV_EXPECTED=(${expected})
+${secretFetchInstanceIds ? enrolledInstanceEnvironment(secretFetchInstanceIds) : ''}
 ${dataDisk}
 UNIT_ENV_CUSTOM="$(printf '%s' '${Buffer.from(custom.block).toString('base64')}' | base64 -d)"
 UNIT_ENV_KEYS='${custom.keys.join(' ')}'
@@ -746,21 +752,11 @@ converge_unit_environment() {
  * instance's organization cannot be granted. What it converges, and why a host
  * cannot be told any other way, is above `unitEnvironmentBlock`.
  */
-export const renderUnitEnvironmentPolicyScripts = ({
-  apiUrl,
-  otlpUrl,
-  secretServerUrl,
-  volumeBackend,
-  registryProxyHost,
-  runnerEnv,
-  dataDiskIdentity = null,
-}: Pick<UpgradeTarget, 'otlpUrl' | 'secretServerUrl' | 'volumeBackend' | 'registryProxyHost' | 'runnerEnv'> & {
-  apiUrl: string
-  /** See `unitEnvironmentBlock`. The GCP policy names one; nothing else does. */
-  dataDiskIdentity?: RunnerDataDiskIdentity | null
-}): UpgradePolicyScripts => {
+export const renderUnitEnvironmentPolicyScripts = (
+  target: Parameters<typeof unitEnvironmentBlock>[0],
+): UpgradePolicyScripts => {
   const block = `set -euo pipefail
-${unitEnvironmentBlock({ apiUrl, otlpUrl, secretServerUrl, volumeBackend, registryProxyHost, runnerEnv, dataDiskIdentity })}`
+${unitEnvironmentBlock(target)}`
   return {
     validate: `${SHEBANG}${block}
 if unit_environment_settled; then exit 100; fi

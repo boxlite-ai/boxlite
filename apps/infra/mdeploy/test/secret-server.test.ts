@@ -135,10 +135,11 @@ test('both Secret Server Cloud Run roles attach to the private subnet by resourc
 })
 
 for (const stage of ['dev', 'stage', 'prod']) {
-  test(`${stage} keeps one warm instance per Secret Server role and caps each revision at two`, async () => {
+  test(`${stage} labels both Secret Server roles, keeps each service warm and bounds revision scaling`, async () => {
     const { inputs } = await provision(stage)
     for (const name of ['SecretServerWrite', 'SecretServerFetch']) {
       const service = inputs.get(name)!
+      assert.equal(service.labels?.stage, stage, name)
       assert.equal(service.scaling?.minInstanceCount, 1, name)
       assert.equal(service.template.scaling.maxInstanceCount, 2, name)
     }

@@ -70,7 +70,16 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
             minWaitDuration: fleet ? '0s' : '300s',
           },
           osPolicies: [
-            { id: 'runner-binary', mode: 'ENFORCEMENT' },
+            {
+              id: 'runner-binary',
+              mode: 'ENFORCEMENT',
+              resourceGroups: [{
+                resources: [
+                  ...(fleet ? [] : [{ id: 'converge-unit-environment', exec: { enforce: { script: 'preserve me' } } }]),
+                  { id: 'swap-binary', exec: { enforce: { script: 'old binary' } } },
+                ],
+              }],
+            },
             { id: 'runner-unit-env', mode: 'ENFORCEMENT' },
           ],
         }),
@@ -236,6 +245,13 @@ test('on GCP the canary is verified before the remaining fleet is updated', asyn
   for (const update of updates) {
     assert.ok(!update.includes('--async'))
     const policy = JSON.parse(readFileSync(update.find((arg) => arg.startsWith('--file='))!.slice(7), 'utf8'))
+    const resources = policy.osPolicies[0].resourceGroups[0].resources
+    assert.deepEqual(
+      resources.slice(0, -1),
+      update[5]!.endsWith('-fleet') ? [] : [{ id: 'converge-unit-environment', exec: { enforce: { script: 'preserve me' } } }],
+    )
+    assert.equal(resources.at(-1).id, 'swap-binary')
+    assert.match(resources.at(-1).exec.enforce.script, /boxlite-runner/)
     assert.deepEqual(
       policy.osPolicies.map((item: any) => item.id),
       ['runner-binary', 'runner-unit-env'],

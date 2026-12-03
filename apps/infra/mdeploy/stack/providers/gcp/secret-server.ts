@@ -110,6 +110,7 @@ export function deploySecretServer({
         project,
         location: region,
         name: serviceName,
+        labels: { stage },
         customAudiences: [audience],
         ingress: 'INGRESS_TRAFFIC_INTERNAL_ONLY',
         deletionProtection: false,

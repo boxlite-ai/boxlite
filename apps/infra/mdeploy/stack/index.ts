@@ -28,6 +28,7 @@ import type { Cache, CacheProvider } from './cache.ts'
 import { CACHE_PASSWORD_VARIABLE, cacheEnvironment } from './cache.ts'
 import type { ClickHouse, ClickHouseMode, ClickHouseProvider } from './clickhouse.ts'
 import { CLICKHOUSE_PASSWORD_VARIABLE, clickHouseEnvironment } from './clickhouse.ts'
+import { SECRET_FETCH_INSTANCE_ID } from './runner-enrollment.ts'
 import { DEFAULT_CLICKHOUSE_RETENTION_HOURS } from './clickhouse-retention.ts'
 import type { Cluster, ClusterProvider, WorkloadHost } from './cluster.ts'
 import type { Collector, CollectorProvider } from './collector.ts'
@@ -575,13 +576,16 @@ export const deployStack = ({
     ...inputs.runnerEnvironment,
     OTEL_EXPORTER_OTLP_ENDPOINT: collector.otlpUrl,
   }
-  // OS Config delivers this deployment-owned value after GCE identities are registered.
-  if (secrets) delete runnerEnvironment.SECRET_SERVER_URL
+  // OS Config publishes the fetch URL and enrolled host identity together.
+  if (secrets) {
+    delete runnerEnvironment.SECRET_SERVER_URL
+    delete runnerEnvironment[SECRET_FETCH_INSTANCE_ID]
+  }
   assertOneChannelPerName({
     workload: 'runner',
     environment: runnerEnvironment,
     secrets: inputs.runnerSecrets,
-    injected: secrets ? ['SECRET_SERVER_URL'] : [],
+    injected: secrets ? ['SECRET_SERVER_URL', SECRET_FETCH_INSTANCE_ID] : [],
   })
   /*
    * What registers the hosts the API will not seed.

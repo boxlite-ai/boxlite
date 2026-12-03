@@ -359,6 +359,7 @@ jobs:
         id: infra
         env:
           STAGE: ${{ inputs.stage }}
+          COMPONENTS: ${{ inputs.components }}
           REF: ${{ inputs.ref }}
           CANDIDATE: ${{ steps.tag.outputs.sha }}
           PR_HEAD: ${{ steps.pr.outputs.head }}
@@ -368,9 +369,10 @@ jobs:
           set -Eeuo pipefail
           sha="$GITHUB_SHA"
           # A writer must select the exact PR head as the upstream workflow ref.
+          # API-only rollbacks need the current selector to include the App worker.
           if [[ "$STAGE" == dev && "$PR_HEAD" == "$GITHUB_SHA" && "$PR_BASE" == main ]]; then
             sha="$CANDIDATE"
-          elif [[ "$STAGE" == stage && "$REF" == v* ]]; then
+          elif [[ "$STAGE" == stage && "$REF" == v* && "$COMPONENTS" != api ]]; then
             sha="$CANDIDATE"
           fi
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"

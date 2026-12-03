@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { mockRunnerStack } from './support/gcp-runner-stack.ts'
 
@@ -30,12 +34,55 @@ test('GCP rollout batches observe one host before updating the fleet', async (t)
       for (const host of request.fleet) {
         const instance = resources.get(host.slot.resourceName)!
         assert.ok(lookup.options.dependsOn.includes(instance.resource))
-        assert.ok(!instance.args.metadataStartupScript.value.includes(url))
+        assert.doesNotMatch(instance.args.metadataStartupScript.value, /^SECRET_SERVER_URL=/m)
       }
       if (count === 2) assert.ok(lookup.options.dependsOn.includes(resources.get('RegisterExtraRunners')!.resource))
-      const policy = resources.get('RunnerBinary')!.args.osPolicies.find((p: any) => p.id === 'runner-unit-env')
-      assert.ok(policy.resourceGroups[0].resources[0].exec.enforce.script.value.includes('SECRET_SERVER_URL=' + url))
+      const policy = resources.get('RunnerBinary')!.args.osPolicies.find((p: any) => p.id === 'runner-binary')
+      const steps = policy.resourceGroups[0].resources
+      assert.deepEqual(steps.map((step: any) => step.id), ['converge-unit-environment', 'swap-binary'])
+      assert.equal(steps[0].exec.enforce.script.value.match(/'SECRET_SERVER_URL=([^']+)'/)?.[1], url)
     }
+  })
+  await t.test('a new VM can start serving jobs only after its live identity and fetch URL converge', (t) => {
+    resources.clear()
+    const url = 'https://fetch.example.test'
+    provider({ ...requestFor(1), deploySecretFetch: () => output(url) })
+    const boot: string = resources.get('Runner')!.args.metadataStartupScript.value
+    const start = /^ExecStart=(.+)$/m.exec(boot)![1]!
+    const wrapper = start === '/usr/local/bin/boxlite-runner'
+      ? 'exec /usr/local/bin/boxlite-runner'
+      : boot.split("<< 'STARTWRAP'\n")[1]!.split('\nSTARTWRAP\n')[0]!
+    const dir = mkdtempSync(join(tmpdir(), 'runner-admission-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const envFile = join(dir, 'runner.env')
+    writeFileSync(envFile, boot.split("<< 'RUNNERENV'\n")[1]!.split('\nRUNNERENV\n')[0]! + '\n')
+    writeFileSync(join(dir, 'runner'), '#!/bin/sh\nprintf "%s" "$SECRET_SERVER_URL" > "$SERVED"\n', { mode: 0o700 })
+    writeFileSync(join(dir, 'start'), wrapper.replace('exec /usr/local/bin/boxlite-runner', 'exec runner'))
+    writeFileSync(join(dir, 'curl'), '#!/bin/sh\nprintf "%s" "$VM_ID"\n', { mode: 0o700 })
+    const launch = 'set -a; . ./runner.env; exec bash ./start'
+    writeFileSync(join(dir, 'systemctl'), `#!/bin/sh\nif [ "$1" = restart ]; then ${launch}; fi\n`, { mode: 0o700 })
+    const served = join(dir, 'served')
+    const execute = (script: string, id: string) => spawnSync('bash', ['-c', script], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: {
+        PATH: dir + ':' + process.env.PATH,
+        VM_ID: id,
+        BOXLITE_RUNNER_HOST_NAME: 'boxlite-app-dev-runner',
+        BOXLITE_RUNNER_ENV_FILE: envFile,
+        SERVED: served,
+      },
+    })
+    assert.notEqual(execute(launch, '12345').status, 0, 'unenrolled Runner started at boot')
+    const policy = resources.get('RunnerBinary')!.args.osPolicies.find((p: any) => p.id === 'runner-binary')
+    const { validate, enforce } = policy.resourceGroups[0].resources[0].exec
+    assert.notEqual(execute(enforce.script.value, '67890').status, 100, 'old registry admitted a replacement VM')
+    assert.equal(existsSync(served), false)
+    const activated = execute(enforce.script.value, '12345')
+    assert.equal(activated.status, 100, activated.stderr)
+    assert.equal(readFileSync(served, 'utf8'), url)
+    assert.equal(execute(validate.script.value, '12345').status, 100)
+    assert.notEqual(execute(launch, '67890').status, 0, 'stale enrollment accepted another VM')
   })
   await t.test('GCP observes the first runner then updates every other runner in parallel', () => {
     for (const count of [4, 1, 12]) {

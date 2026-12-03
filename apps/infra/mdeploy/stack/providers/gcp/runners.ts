@@ -32,6 +32,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { checkSecretFetchEnrollment, SECRET_FETCH_INSTANCE_ID } from '../../runner-enrollment.ts'
 import type { Placement } from '../../network.ts'
 import type { RunnerProvider, RunnerRequest, Runners } from '../../runners.ts'
 import { RUNNER_PORT, RUNNER_TOKEN_VARIABLE, runnerDataDiskNameFor, runnerPolicyBatches } from '../../runners.ts'
@@ -163,8 +164,11 @@ export const runnerLabelValue = (controlPlaneRunnerName: string): string =>
  * boot the service account's grants may not have propagated, and a host that
  * gave up would run without the credentials it needs rather than not run.
  */
-const startWrapper = (secrets: { name: string; secret: string; version: string }[]): BootPlatform['startWrapper'] =>
-  secrets.length === 0
+const startWrapper = (
+  secrets: { name: string; secret: string; version: string }[],
+  requireEnrollment: boolean,
+): BootPlatform['startWrapper'] =>
+  secrets.length === 0 && !requireEnrollment
     ? null
     : {
         path: '/usr/local/bin/boxlite-runner-start.sh',
@@ -174,6 +178,7 @@ cat > /usr/local/bin/boxlite-runner-start.sh << 'STARTWRAP'
 # Re-fetch every secret on each start, so a rotation needs a restart rather
 # than a redeploy. Fail-closed: a host that cannot read one does not start.
 set -o pipefail
+${requireEnrollment ? checkSecretFetchEnrollment : ''}
 fetch() {
   local name="$1" secret="$2" version="$3" value=""
   for attempt in 1 2 3 4 5; do
@@ -446,7 +451,7 @@ udevadm trigger --name-match=kvm || true`,
         return renderRunnerBoot({
           apiUrl: apiUrl as string,
           otlpUrl: otlpUrl as string,
-          reservedEnvironment: request.deploySecretFetch ? ['SECRET_SERVER_URL'] : [],
+          reservedEnvironment: request.deploySecretFetch ? ['SECRET_SERVER_URL', SECRET_FETCH_INSTANCE_ID] : [],
           // Plain strings: the binary comes from the checkout, not from another
           // resource, so there is nothing here to resolve.
           binary: request.binary,
@@ -475,7 +480,7 @@ udevadm trigger --name-match=kvm || true`,
             // store delivered. Every host but the first has its own.
             [RUNNER_TOKEN_VARIABLE]: hostToken as string,
           },
-          platform: { ...platform, startWrapper: startWrapper(secrets) },
+          platform: { ...platform, startWrapper: startWrapper(secrets, Boolean(request.deploySecretFetch)) },
         })
       })
 
@@ -640,6 +645,7 @@ udevadm trigger --name-match=kvm || true`,
     }
 
     let fetchUrl = request.environment.SECRET_SERVER_URL
+    let enrolledIds: $util.Output<string[]> | undefined
     if (request.deploySecretFetch) {
       // Full apply reads both live identities: a same-name VM or its API row may have been replaced.
       // A managed command keeps API calls out of previews and untargeted component updates.
@@ -664,6 +670,7 @@ udevadm trigger --name-match=kvm || true`,
         { dependsOn: registered },
       )
       fetchUrl = request.deploySecretFetch(registry.stdout)
+      enrolledIds = registry.stdout.apply((value: string) => Object.keys(JSON.parse(value).gcp_iit))
     }
 
     /*
@@ -693,7 +700,8 @@ udevadm trigger --name-match=kvm || true`,
       request.registryProxyHost ?? '',
       request.environment.BOXLITE_RUNNER_ENV ?? '',
       fetchUrl ?? null,
-    ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv, secretServerUrl]) =>
+      enrolledIds ?? null,
+    ]).apply(([apiUrl, otlpUrl, proxyHost, runnerEnv, secretServerUrl, secretFetchInstanceIds]) =>
       renderUnitEnvironmentPolicyScripts({
         apiUrl: apiUrl as string,
         otlpUrl: otlpUrl as string,
@@ -701,6 +709,7 @@ udevadm trigger --name-match=kvm || true`,
         registryProxyHost: (proxyHost as string) || null,
         runnerEnv: runnerEnv as string,
         secretServerUrl,
+        secretFetchInstanceIds,
         // The disks the control plane grows online are named here and
         // nowhere else: the policy derives each host's from the same
         // function the disk resource below creates under, so a grant or a
@@ -747,6 +756,14 @@ udevadm trigger --name-match=kvm || true`,
               resourceGroups: [
                 {
                   resources: [
+                    // OS Config applies resources within a group in order.
+                    {
+                      id: 'converge-unit-environment',
+                      exec: {
+                        validate: { interpreter: 'NONE', script: unitEnvScripts.validate },
+                        enforce: { interpreter: 'NONE', script: unitEnvScripts.enforce },
+                      },
+                    },
                     {
                       id: 'swap-binary',
                       exec: {
@@ -767,25 +784,6 @@ udevadm trigger --name-match=kvm || true`,
                     {
                       id: 'install-nfs-common',
                       pkg: { desiredState: 'INSTALLED', apt: { name: 'nfs-common' } },
-                    },
-                  ],
-                },
-              ],
-            },
-            // The binary and environment policies can restart the runner; the NFS package
-            // is independent so a current binary cannot skip installation on an older host.
-            {
-              id: 'runner-unit-env',
-              mode: 'ENFORCEMENT',
-              resourceGroups: [
-                {
-                  resources: [
-                    {
-                      id: 'converge-unit-environment',
-                      exec: {
-                        validate: { interpreter: 'NONE', script: unitEnvScripts.validate },
-                        enforce: { interpreter: 'NONE', script: unitEnvScripts.enforce },
-                      },
                     },
                   ],
                 },

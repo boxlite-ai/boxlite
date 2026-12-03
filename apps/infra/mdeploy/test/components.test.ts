@@ -3,17 +3,20 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import * as commandSdk from '@pulumi/command'
 import * as gcpSdk from '@pulumi/gcp'
+import { loadBuildConfig } from 'mbuild/config'
 import { loadConfig } from 'mstage/config'
 import { resolveScope } from 'mstage/scope'
 import { componentTargets, deploymentComponents, type DeployedResource } from '../src/components.ts'
 import { runnerFleetFrom } from '../src/stack-env.ts'
 import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
+import { gcpImages } from '../stack/image.ts'
 import { gcpTarget, pulumiDeploy } from '../src/pulumi.ts'
 import { gcpProgram, type ProgramInput } from '../pulumi/program.ts'
 import type { StackOutputs } from '../stack/index.ts'
 import { awsTarget } from '../src/sst.ts'
 import { run } from '../src/run.ts'
+import { mockRunnerStack } from './support/gcp-runner-stack.ts'
 
 const environment = { MSTAGE_CONFIG: fileURLToPath(new URL('../../.mstage.config.example.json', import.meta.url)) }
 const cwd = fileURLToPath(new URL('../..', import.meta.url))
@@ -55,7 +58,11 @@ const runnerState = (count: number, build = false) => {
         const type = path.reduce((value: any, key) => value[key], sdk).__pulumiType as string
         const resource = { name, type, urn: `${prefix}${type}::${name}`, inputs: unwrap(args), options }
         resources.push(resource)
-        return { id: output(name), name: output(args.name ?? name) }
+        return {
+          id: output(name),
+          name: output(args.name ?? name),
+          ...(name === 'SecretServerRunnerRegistry' && { stdout: output('{"gcp_iit":{"12345":"runner-uuid"}}') }),
+        }
       },
     })
   Object.assign(globalThis, {
@@ -312,8 +319,8 @@ test('AWS adapter refuses a scoped request before identity resolution or SST spa
 
 for (const [label, components, images, runner, error] of [
   ['old manifest, Runner only', 'runner', oldImages, runnerPins, undefined],
-  ['old manifest, full deployment', 'api+runner', oldImages, runnerPins, /missing.*secret-server/i],
-  ['old manifest, API only', 'api', oldImages, runnerPins, /missing.*secret-server/i],
+  ['old manifest, full deployment', 'api+runner', oldImages, runnerPins, undefined],
+  ['old manifest, API only', 'api', oldImages, runnerPins, undefined],
   ['complete manifest, full deployment', 'api+runner', allImages, runnerPins, undefined],
   [
     'invalid Runner manifest digest',
@@ -381,9 +388,9 @@ for (const [label, components, images, runner, error] of [
         deployStackWith: ({ providers, inputs }) => {
           const addresses = unwrap(providers.images({ tag: inputs.tag }))
           assert.deepEqual(inputs.runnerBinary.release?.pins, { ...runnerPins, sha })
-          if (components === 'api+runner') {
-            assert.deepEqual(Object.keys(addresses).sort(), Object.keys(allImages).sort())
-            for (const [artifact, digest] of Object.entries(allImages))
+          if (components !== 'runner') {
+            assert.deepEqual(Object.keys(addresses).sort(), Object.keys(oldImages).sort())
+            for (const [artifact, digest] of Object.entries(oldImages))
               assert.ok(addresses[artifact].endsWith('@' + digest))
           }
           return {} as StackOutputs
@@ -422,6 +429,29 @@ for (const [label, components, images, runner, error] of [
     if (error) assert.match(logs.join('\n'), error)
   })
 }
+
+test('GCP environments that deploy Secret Server require its pinned release image', (t) => {
+  mockRunnerStack(t)
+  const build = loadBuildConfig({ cwd, environment })
+  const sha = 'a'.repeat(40)
+  const tag = 'v1.2.3'
+  for (const stage of ['dev', 'stage', 'prod']) {
+    const resolve = (images: Record<string, string>) => gcpImages({
+      stage,
+      region: scope.region!,
+      project: scope.project!,
+      config: { ...build, stages: { [stage]: build.stages.dev2! } },
+      releaseImageManifest: JSON.stringify({ tag, sha, images, runner: runnerPins }),
+    })({ tag: tag + '-' + sha })
+    assert.throws(() => resolve(oldImages), /missing.*secret-server/i)
+    const addresses = resolve(allImages)
+    assert.deepEqual(Object.keys(addresses).sort(), Object.keys(allImages).sort())
+    for (const [image, digest] of Object.entries(allImages)) {
+      const { value } = addresses[image] as unknown as Value
+      assert.ok(value.endsWith('@' + digest))
+    }
+  }
+})
 
 test('the first App deployment requires the full graph before config writes or engine updates', async () => {
   const calls: string[] = []

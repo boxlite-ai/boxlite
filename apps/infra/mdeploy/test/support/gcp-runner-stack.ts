@@ -13,7 +13,11 @@ export function mockRunnerStack(t: TestContext) {
       resources.set(name, { args, options, resource: this })
       Object.assign(this, args, { id: output(name), name: output(name) })
       if (args.metadataStartupScript) this.instanceId = output(name === 'Runner' ? '12345' : '67890')
-      if (name === 'SecretServerRunnerRegistry') this.stdout = output('registry-command-output')
+      if (name === 'SecretServerRunnerRegistry') {
+        const slots: { name: string }[] = JSON.parse(args.stdin.value)
+        const entries = slots.map(({ name }, index) => [index === 0 ? '12345' : String(67890 + index - 1), name])
+        this.stdout = output(JSON.stringify({ gcp_iit: Object.fromEntries(entries) }))
+      }
     }
   }
   const constructors = new Proxy({}, { get: () => Resource })

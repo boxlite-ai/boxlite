@@ -85,8 +85,7 @@ export type BootPlatform = {
    */
   prepareHome: string
   /**
-   * A start wrapper that re-fetches every secret the unit needs, or null where
-   * the host has none to fetch.
+   * A start wrapper for cloud credentials and host enrollment when required.
    *
    * A wrapper rather than a one-time fetch so a `systemctl restart` picks up a
    * rotated credential, and fail-closed so a host that cannot read one refuses
