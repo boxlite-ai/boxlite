@@ -288,7 +288,7 @@ export class SecretServerClient {
     })
   }
 
-  @WithInstrumentation('secret.store_transfer')
+  @WithInstrumentation({ name: 'secret.store_transfer', recordErrorDetails: false })
   private async transfer(
     boxId: string,
     orgId: string,

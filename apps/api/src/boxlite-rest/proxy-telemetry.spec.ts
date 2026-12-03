@@ -276,6 +276,29 @@ describe('runner proxy telemetry', () => {
     expect(points[0].attributes.status).toBe(status)
   })
 
+  it('finishes upstream and TTFB when the client disconnects before response headers', async () => {
+    const { options, req, res } = await httpHarness()
+    const upstreamReq = proxyRequest()
+    options.on!.proxyReq!(upstreamReq as any, req as any, res as any, {} as any)
+    upstreamReq.reusedSocket = true
+    upstreamReq.emit('socket', socket())
+
+    res.emit('close')
+
+    for (const name of ['box.runner_proxy_upstream', 'box.runner_proxy_ttfb']) {
+      expect(spans(name)).toHaveLength(1)
+      expect(spans(name)[0].status.code).toBe(SpanStatusCode.ERROR)
+      const metricName = name.endsWith('upstream')
+        ? 'box_runner_proxy_upstream_duration'
+        : 'box_runner_proxy_ttfb_duration'
+      expect(await histogramPoints(metricName)).toHaveLength(1)
+    }
+    options.on!.error!(new Error('late proxy error'), req as any, res as any)
+    expect(spans('box.runner_proxy_upstream')).toHaveLength(1)
+    expect(spans('box.runner_proxy_ttfb')).toHaveLength(1)
+    expect(res.listenerCount('close')).toBe(0)
+  })
+
   function wsHarness(authorized = true) {
     jest.mocked(createProxyMiddleware).mockReturnValue({ upgrade: jest.fn() } as never)
     const service = new BoxliteWsProxyService(
@@ -446,7 +469,7 @@ describe('runner proxy telemetry', () => {
     expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
   })
 
-  it('times out a stalled runner handshake once and destroys the upstream request', async () => {
+  it('observes non-101 responses without imposing a telemetry deadline', async () => {
     jest.useFakeTimers()
     try {
       const { service, options } = wsHarness()
@@ -460,25 +483,26 @@ describe('runner proxy telemetry', () => {
       options.on!.proxyReqWs!(upstreamReq as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
 
       await jest.advanceTimersByTimeAsync(10_000)
+      expect(upstreamReq.destroy).not.toHaveBeenCalled()
+      expect(spans('box.exec.ws_handshake')).toHaveLength(0)
       jest.useRealTimers()
+      const errorMetricCount = async () =>
+        (await histogramPoints('box_exec_ws_handshake_duration'))
+          .filter((point) => point.attributes.status === 'error')
+          .reduce((count, point) => count + point.value.count, 0)
+      const beforeCount = await errorMetricCount()
 
-      expect(upstreamReq.destroy).toHaveBeenCalledWith(
-        expect.objectContaining({ message: 'runner websocket handshake timed out' }),
-      )
-      const points = (await histogramPoints('box_exec_ws_handshake_duration')).filter(
-        (point) => point.attributes.status === 'timeout',
-      )
-      expect(points).toHaveLength(1)
-      expect(points[0].value.count).toBe(1)
+      upstreamReq.emit('response', { statusCode: 403 })
+
+      expect(upstreamReq.destroy).not.toHaveBeenCalled()
+      expect(upstreamReq.listenerCount('upgrade')).toBe(0)
+      expect(upstreamReq.listenerCount('response')).toBe(0)
       expect(spans('box.exec.ws_handshake')[0].status.code).toBe(SpanStatusCode.ERROR)
       expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
+      expect(await errorMetricCount()).toBe(beforeCount + 1)
 
       options.on!.error!(new Error('late failure'), req as any, {} as any)
-      const afterLateError = (await histogramPoints('box_exec_ws_handshake_duration')).filter(
-        (point) => point.attributes.status === 'timeout',
-      )
-      expect(afterLateError).toHaveLength(1)
-      expect(afterLateError[0].value.count).toBe(1)
+      expect(await errorMetricCount()).toBe(beforeCount + 1)
     } finally {
       jest.useRealTimers()
     }

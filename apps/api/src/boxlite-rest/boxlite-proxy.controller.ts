@@ -146,7 +146,7 @@ export class BoxliteProxyController {
     },
     pathRewrite: (_path, req) => req[RUNNER_ROUTE].path,
     on: {
-      proxyReq: (outgoing, req) => {
+      proxyReq: (outgoing, req, res) => {
         const target = req[RUNNER_ROUTE].target
         const protocol = target.toLowerCase().startsWith('https:') ? 'https' : 'http'
         const attributes = {
@@ -176,6 +176,17 @@ export class BoxliteProxyController {
           upstream,
           ttfb: startTimedOperation('box.runner_proxy_ttfb', attributes, metricAttributes, parent),
         })
+        const onClientClose = () => {
+          if (res.writableFinished) return
+          res.off('close', onClientClose)
+          const error = new Error('client closed before upstream response')
+          const timing = this.proxyTimings.get(req)
+          timing?.connection.finish('error', error)
+          timing?.ttfb.finish('error', error)
+          timing?.upstream.finish('error', error)
+        }
+        res.once('close', onClientClose)
+        if (res.destroyed && !res.writableFinished) onClientClose()
         const recordSocket = () => {
           const reused = outgoing.reusedSocket === true
           metricAttributes.reused_socket = String(reused)
@@ -195,6 +206,7 @@ export class BoxliteProxyController {
           timing?.upstream.finish('timeout', error)
         })
         outgoing.once('error', (error) => {
+          res.off('close', onClientClose)
           const timing = this.proxyTimings.get(req)
           timing?.connection.finish('error', error)
           timing?.ttfb.finish('error', error)
@@ -206,6 +218,7 @@ export class BoxliteProxyController {
         const timing = this.proxyTimings.get(request)
         this.proxyTimings.delete(request)
         const responseAttributes = { 'http.status_code': proxyRes.statusCode ?? 0 }
+        response.off('close', onClientClose)
         trackReplayUpstream(proxyRes, request, response)
         timing?.ttfb.finish((proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success', undefined, responseAttributes)
         proxyRes.once('end', () => {

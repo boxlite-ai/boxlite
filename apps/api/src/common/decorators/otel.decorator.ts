@@ -23,6 +23,7 @@ type ResponseInstrumentationResponse = {
   once(event: string, listener: (...args: any[]) => void): unknown
   off(event: string, listener: (...args: any[]) => void): unknown
   writableFinished: boolean
+  headersSent: boolean
   destroyed: boolean
   closed: boolean
   statusCode: number
@@ -46,6 +47,10 @@ export interface SpanConfig {
    * Additional attributes to attach to the span
    */
   attributes?: Record<string, string>
+  /**
+   * Include exception messages and stack traces on failed spans (default: true)
+   */
+  recordErrorDetails?: boolean
 }
 
 /**
@@ -90,6 +95,10 @@ export interface InstrumentationConfig {
    * Enable metrics collection (default: true)
    */
   enableMetrics?: boolean
+  /**
+   * Include exception messages and stack traces on failed spans (default: true)
+   */
+  recordErrorDetails?: boolean
 }
 
 /**
@@ -116,7 +125,7 @@ export function WithSpan(config?: string | SpanConfig) {
 
     descriptor.value = async function (...args: any[]) {
       const cfg: SpanConfig = typeof config === 'string' ? { name: config } : config || {}
-      const { name, attributes = {} } = cfg
+      const { name, attributes = {}, recordErrorDetails = true } = cfg
 
       const spanName = name || `${target.constructor.name}.${methodName}`
 
@@ -140,11 +149,15 @@ export function WithSpan(config?: string | SpanConfig) {
           span.setStatus({ code: SpanStatusCode.OK })
           return result
         } catch (error) {
-          span.setStatus({
-            code: SpanStatusCode.ERROR,
-            message: error instanceof Error ? error.message : String(error),
-          })
-          span.recordException(error instanceof Error ? error : new Error(String(error)))
+          if (recordErrorDetails) {
+            span.setStatus({
+              code: SpanStatusCode.ERROR,
+              message: error instanceof Error ? error.message : String(error),
+            })
+            span.recordException(error instanceof Error ? error : new Error(String(error)))
+          } else {
+            span.setStatus({ code: SpanStatusCode.ERROR })
+          }
           throw error
         } finally {
           span.end()
@@ -222,12 +235,12 @@ export function WithMetric(config?: string | MetricConfig) {
  */
 export function WithInstrumentation(config?: string | InstrumentationConfig): MethodDecorator {
   const cfg: InstrumentationConfig = typeof config === 'string' ? { name: config } : config || {}
-  const { enableTraces = true, enableMetrics = true, name, description, labels } = cfg
+  const { enableTraces = true, enableMetrics = true, name, description, labels, recordErrorDetails } = cfg
 
   const decorators: MethodDecorator[] = []
 
   if (enableTraces) {
-    decorators.push(WithSpan({ name, attributes: labels }))
+    decorators.push(WithSpan({ name, attributes: labels, recordErrorDetails }))
   }
 
   if (enableMetrics) {
@@ -371,16 +384,22 @@ export function withRequestInstrumentation(
     response.off('error', onError)
 
     const route = typeof request.route?.path === 'string' ? `${request.baseUrl ?? ''}${request.route.path}` : undefined
-    const failed = error !== undefined || disconnected || response.statusCode >= 400
-    span.setAttributes({
-      'http.response.status_code': response.statusCode,
-      ...(route ? { 'http.route': route } : {}),
-      ...(error instanceof Error
-        ? { 'error.type': error.name }
+    const headersSent = response.headersSent || response.writableFinished
+    const errorType =
+      error instanceof Error
+        ? error.name
         : disconnected
-          ? { 'error.type': 'client_disconnect' }
-          : {}),
-    })
+          ? 'client_disconnect'
+          : response.statusCode >= 500
+            ? String(response.statusCode)
+            : undefined
+    const failed = error !== undefined || disconnected || (headersSent && response.statusCode >= 500)
+    const completionAttributes = {
+      ...(headersSent ? { 'http.response.status_code': response.statusCode } : {}),
+      ...(route ? { 'http.route': route } : {}),
+      ...(errorType ? { 'error.type': errorType } : {}),
+    }
+    span.setAttributes(completionAttributes)
     if (route) span.updateName(`${method} ${route}`)
     if (failed) {
       const failure = error instanceof Error ? error : disconnected ? new Error('client disconnected') : undefined
@@ -389,20 +408,14 @@ export function withRequestInstrumentation(
         message: failure?.message ?? `HTTP ${response.statusCode}`,
       })
       if (failure) span.recordException(failure)
-    } else {
+    } else if (response.statusCode < 400) {
       span.setStatus({ code: SpanStatusCode.OK })
     }
     span.end()
     histogram.record((performance.now() - startedAt) / 1000, {
       'http.request.method': method,
-      'http.response.status_code': response.statusCode,
       'url.scheme': request.socket?.encrypted ? 'https' : 'http',
-      ...(route ? { 'http.route': route } : {}),
-      ...(error instanceof Error
-        ? { 'error.type': error.name }
-        : disconnected
-          ? { 'error.type': 'client_disconnect' }
-          : {}),
+      ...completionAttributes,
     })
   }
   const onFinish = () => finish()
