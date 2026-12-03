@@ -1107,7 +1107,61 @@ func TestRestCmdSyncExecCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T) {
 	}
 }
 
+func captureAllGoroutineStacks() []byte {
+	buf := make([]byte, 64*1024)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return buf[:n]
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
+func hasGoroutineWithActiveFrames(stacks []byte, frames ...string) bool {
+	for _, block := range bytes.Split(stacks, []byte("\n\n")) {
+		if idx := bytes.Index(block, []byte("\ncreated by ")); idx >= 0 {
+			block = block[:idx]
+		}
+		matched := true
+		for _, frame := range frames {
+			if !bytes.Contains(block, []byte(frame)) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func activeHandlesCount() int {
+	count := 0
+	activeHandles.Range(func(_, _ any) bool {
+		count++
+		return true
+	})
+	return count
+}
+
+func waitForEmptyActiveHandles(t *testing.T, phase string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if activeHandlesCount() == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: timed out waiting for activeHandles to drain (remaining=%d)", phase, activeHandlesCount())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestRestCmdSyncExecCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T) {
+	waitForEmptyActiveHandles(t, "before test")
 	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
 	server.queueExecReply(http.StatusOK,
 		`{"exit_code":0,"stdout":"ok","stderr":"","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
@@ -1132,7 +1186,6 @@ func TestRestCmdSyncExecCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T) {
 		errCh <- err
 	}()
 
-	stackBuf := make([]byte, 128*1024)
 	deadline := time.After(5 * time.Second)
 	for {
 		agentBlocked := true
@@ -1141,8 +1194,8 @@ func TestRestCmdSyncExecCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T) {
 			agentBlocked = false
 		}
 		if agentBlocked {
-			n := runtime.Stack(stackBuf, true)
-			if bytes.Contains(stackBuf[:n], []byte("ensureDrainRunning")) {
+			stacks := captureAllGoroutineStacks()
+			if hasGoroutineWithActiveFrames(stacks, "(*Box).execSync(", "(*Runtime).ensureDrainRunning(") {
 				break
 			}
 		}
@@ -1178,6 +1231,7 @@ func TestRestCmdSyncExecCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T) {
 	if res == nil || res.Stdout != "ok" {
 		t.Fatalf("subsequent Cmd.Exec = %+v, want stdout \"ok\"", res)
 	}
+	waitForEmptyActiveHandles(t, "after test")
 	if got := len(server.received()); got != 1 {
 		t.Fatalf("expected exactly 1 /exec HTTP request (canceled call must not submit), got %d", got)
 	}
