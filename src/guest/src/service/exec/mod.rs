@@ -1319,4 +1319,71 @@ mod container_id_path_tests {
         assert!(stdout.data.is_empty());
         assert_eq!(stdout.total_bytes, Some(0));
     }
+
+    #[tokio::test]
+    async fn spawn_with_executor_rejects_exec_when_container_init_exited() {
+        use super::spawn_with_executor;
+        use crate::container::Container;
+        use boxlite_shared::constants::executor as executor_const;
+        use boxlite_shared::ExecRequest;
+        use nix::sys::signal::Signal;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        for (container_id, status, expected_code) in [
+            ("init-exited-code", ExitStatus::Code(42), 42),
+            (
+                "init-exited-sigterm",
+                ExitStatus::Signal(Signal::SIGTERM),
+                143,
+            ),
+            (
+                "init-exited-sigkill",
+                ExitStatus::Signal(Signal::SIGKILL),
+                137,
+            ),
+        ] {
+            let server = GuestServer::new(GuestLayout::new());
+            let dir = tempfile::tempdir().unwrap();
+            let container = Container::for_unit_test(
+                container_id,
+                dir.path().to_path_buf(),
+                dir.path().join("bundle"),
+            );
+            server
+                .containers
+                .lock()
+                .await
+                .insert(container_id.to_string(), Arc::new(Mutex::new(container)));
+            server
+                .init_exits
+                .lock()
+                .await
+                .insert(container_id.to_string(), ExitSlot::settled(status));
+
+            let mut env = HashMap::new();
+            env.insert(
+                executor_const::ENV_VAR.to_string(),
+                format!("{}={container_id}", executor_const::CONTAINER_KEY),
+            );
+            let req = ExecRequest {
+                program: "/bin/sh".to_string(),
+                args: vec![],
+                env,
+                ..Default::default()
+            };
+
+            let err = match spawn_with_executor(&server, &req, "exec-1", None).await {
+                Ok(_) => panic!("exec must be rejected once container init has exited"),
+                Err(err) => err,
+            };
+            let exec_err = err.error.expect("rejection must include ExecError");
+            assert_eq!(exec_err.reason, "spawn_failed");
+            assert_eq!(
+                exec_err.detail,
+                format!("container is not running: init exited with code {expected_code}")
+            );
+        }
+    }
 }

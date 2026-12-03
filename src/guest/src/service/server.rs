@@ -355,6 +355,10 @@ fn is_host_vsock_peer(peer: tokio_vsock::VsockAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reaper::ExitSlot;
+    use crate::service::exec::exec_handle::ExitStatus;
+    use nix::sys::signal::Signal;
+    use std::time::Duration;
     use tokio_vsock::{VsockAddr, VMADDR_CID_HOST, VMADDR_CID_LOCAL};
 
     #[test]
@@ -362,5 +366,52 @@ mod tests {
         assert!(is_host_vsock_peer(VsockAddr::new(VMADDR_CID_HOST, 1234)));
         assert!(!is_host_vsock_peer(VsockAddr::new(VMADDR_CID_LOCAL, 1234)));
         assert!(!is_host_vsock_peer(VsockAddr::new(42, 1234)));
+    }
+
+    #[tokio::test]
+    async fn init_exit_code_returns_none_for_unknown_and_pending_slots() {
+        let server = GuestServer::new(GuestLayout::new());
+        assert_eq!(server.init_exit_code("unknown-container").await, None);
+
+        let (pending_slot, _tx) = ExitSlot::pending_for_test();
+        server
+            .init_exits
+            .lock()
+            .await
+            .insert("pending-container".to_string(), pending_slot);
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(50),
+            server.init_exit_code("pending-container"),
+        )
+        .await
+        .expect("init_exit_code must not block on a pending ExitSlot");
+        assert_eq!(result, None);
+    }
+
+    #[tokio::test]
+    async fn init_exit_code_maps_normal_and_signal_exit_statuses() {
+        let server = GuestServer::new(GuestLayout::new());
+        {
+            let mut exits = server.init_exits.lock().await;
+            exits.insert("c-zero".to_string(), ExitSlot::settled(ExitStatus::Code(0)));
+            exits.insert(
+                "c-code".to_string(),
+                ExitSlot::settled(ExitStatus::Code(42)),
+            );
+            exits.insert(
+                "c-sigterm".to_string(),
+                ExitSlot::settled(ExitStatus::Signal(Signal::SIGTERM)),
+            );
+            exits.insert(
+                "c-sigkill".to_string(),
+                ExitSlot::settled(ExitStatus::Signal(Signal::SIGKILL)),
+            );
+        }
+
+        assert_eq!(server.init_exit_code("c-zero").await, Some(0));
+        assert_eq!(server.init_exit_code("c-code").await, Some(42));
+        assert_eq!(server.init_exit_code("c-sigterm").await, Some(143));
+        assert_eq!(server.init_exit_code("c-sigkill").await, Some(137));
     }
 }
