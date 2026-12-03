@@ -29,12 +29,12 @@ test('release deployment is a native dependency in the publisher run', () => {
 })
 
 test('each component can reach the draft before dev acceptance; the manifest waits for all uploads', () => {
-  const components = { runtime: 'build-runtime', wheels: 'build-wheels', node: 'build-node', c: 'build-c', runner: 'build-runner-binary' }
+  const components = { runtime: ['package-runtime'], wheels: ['build-wheels', 'build-wheels-other'], node: ['package-node'], c: ['build-c', 'build-c-other'], runner: ['build-runner-binary'] }
   for (const [component, producer] of Object.entries(components)) {
     const id = 'draft-' + component
     const job = release.jobs[id]
     assert.ok(job, 'Missing early draft upload for ' + component)
-    assert.deepEqual(job.needs, ['resolve', producer])
+    assert.deepEqual(job.needs, ['resolve', ...producer])
     assert.ok(release.jobs.distribution.needs.includes(id))
     assert.ok(!release.jobs.dev.needs.includes(id))
   }
@@ -92,7 +92,7 @@ test('release caller routes the pinned C SDK build to its qualified runner', () 
     ['publish-c', false, '', 'ubuntu-latest'],
     ['publish-runner', false, '', 'ubuntu-latest'],
   ]) {
-    const { mode } = selectRelease(command, buildOnly, '', source)
+    const { mode } = selectRelease(command, buildOnly, source)
     const standalone = mode === 'build'
     const caller = standalone ? readWorkflow('release-source-build').jobs['build-c'] : release.jobs['build-c']
     const context = standalone
@@ -495,14 +495,13 @@ test('release SDK worktree uses the verified commit even when the remote has adv
   assert.equal(common('suite/target/e2e-release'), common('suite'))
 })
 
-test('component repairs use the accepted candidate and package publishers stay in the entry workflow', () => {
+test('component repairs snapshot the public Release and package publishers stay in the entry workflow', () => {
   const commands = release.on.workflow_dispatch.inputs.command.options
-  assert.deepEqual(commands.filter((name) => name.startsWith('repair-')), ['repair-runtime', 'repair-wheels', 'repair-node', 'repair-c'])
-  const locate = release.jobs['accepted-candidate']
-  const receipt = locate.steps.find((step) => step.id === 'receipt').run
-  assert.match(receipt, /head_branch == "main"/)
-  assert.match(receipt, /dev-accepted-\$ID/)
-  assert.match(receipt, /\.candidate == \$id and \.run == \$run/)
+  assert.deepEqual(commands.filter(name => name.startsWith('repair-')), ['repair-runtime', 'repair-wheels', 'repair-node', 'repair-c', 'repair-go'])
+  assert.equal(release.on.workflow_dispatch.inputs['candidate-id'], undefined)
+  const recovery = release.jobs['accepted-candidate']
+  assert.equal(recovery.concurrency.group, release.jobs.attach.concurrency.group)
+  assert.match(recovery.steps.find(step => step.id === 'repair').run, /release-candidate.mjs repair/)
   const attach = release.jobs.attach
   assert.ok(attach.needs.includes('accepted-candidate'))
   for (const [job, command] of [['npm','repair-node'],['pypi','repair-wheels']]) {
@@ -621,9 +620,9 @@ test('publication gates accept a skipped optional ancestor and require successfu
   for (const [id, prerequisites, commands] of [
     ['npm', ['attach'], ['publish', 'publish-node', 'repair-node']],
     ['pypi', ['attach'], ['publish', 'publish-wheels', 'repair-wheels']],
-    ['tag-go-module', ['finalize'], ['publish', 'publish-go']],
+    ['tag-go-module', ['finalize'], ['publish', 'publish-go', 'repair-go']],
     ['finalize', ['npm', 'pypi', 'attach'], ['publish']],
-    ['publish_crates', ['finalize'], ['publish', 'publish-runtime']],
+    ['publish_crates', ['finalize'], ['publish', 'publish-runtime', 'repair-runtime']],
   ]) {
     const condition = expression(release.jobs[id].if)
     const evaluate = new Function('github', 'inputs', 'needs', 'cancelled', 'contains', 'fromJSON',
@@ -655,7 +654,7 @@ test('single components select their producers and bypass rollout, including wit
   for (const [component, group] of Object.entries({ runtime: 'runtime-distribution', wheels: 'wheels-', node: 'node-packages', c: 'c-sdk-', go: '', runner: 'runner-linux-amd64' })) {
     const command = 'publish-' + component
     for (const buildOnly of [true, false]) {
-      const selection = selectRelease(command, buildOnly, '', '')
+      const selection = selectRelease(command, buildOnly, '')
       assert.equal(selection.group, group)
       const needs = Object.fromEntries(Object.keys(release.jobs).map(id => [id, { result: 'skipped', outputs: {} }]))
       needs.resolve = { result: 'success', outputs: { ...selection, builds: JSON.stringify(selection.builds) } }
@@ -706,7 +705,7 @@ test('single components select their producers and bypass rollout, including wit
       }
     }
   }
-  assert.throws(() => selectRelease('publish-c', false, '', 'feature'))
-  assert.throws(() => selectRelease('repair-node', false, '', ''))
-  assert.throws(() => selectRelease('publish-runner', false, '3', ''))
+  assert.throws(() => selectRelease('publish-c', false, 'feature'))
+  assert.equal(selectRelease('repair-node', false, '').mode, 'repair')
+  assert.throws(() => selectRelease('repair-node', true, ''))
 })

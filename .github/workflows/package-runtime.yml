@@ -1,0 +1,130 @@
+name: Package runtime distribution
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      tag:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  config:
+    uses: ./.github/workflows/config.yml
+
+  package:
+    name: Stage runtime distribution
+    needs: config
+    runs-on: boxlite
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Install packaging tools
+        run: sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends jq
+
+      - name: Checkout (for scripts/release/install.sh.template)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ format('@(runtime|cli)-@({0})', join(fromJSON(needs.config.outputs.platforms).*.target, '|')) }}
+          path: dist
+          merge-multiple: true
+
+      # Per-tarball sidecars come first so the install.sh render step can read
+      # them to embed checksums for the fast path.
+      - name: Generate per-tarball .sha256 sidecars
+        working-directory: dist
+        run: |
+          for f in boxlite-runtime-*.tar.gz boxlite-cli-*.tar.gz; do
+            sha256sum "$f" > "$f.sha256"
+          done
+          ls -1 *.sha256
+
+      - name: Render install.sh for this release
+        working-directory: dist
+        env:
+          VERSION: ${{ inputs.tag }}
+        run: |
+          sha_for() {
+            awk '{print $1}' < "boxlite-cli-${VERSION}-$1.tar.gz.sha256"
+          }
+          DARWIN_ARM64=$(sha_for aarch64-apple-darwin)
+          LINUX_X64=$(sha_for x86_64-unknown-linux-gnu)
+          LINUX_ARM64=$(sha_for aarch64-unknown-linux-gnu)
+
+          sed \
+            -e "s|__VERSION__|${VERSION}|g" \
+            -e "s|__SHA_AARCH64_APPLE_DARWIN__|${DARWIN_ARM64}|g" \
+            -e "s|__SHA_X86_64_UNKNOWN_LINUX_GNU__|${LINUX_X64}|g" \
+            -e "s|__SHA_AARCH64_UNKNOWN_LINUX_GNU__|${LINUX_ARM64}|g" \
+            ../scripts/release/install.sh.template > install.sh
+          chmod +x install.sh
+
+          # Sanity-check substitution succeeded.
+          if grep -q '__VERSION__\|__SHA_' install.sh; then
+            echo "ERROR: install.sh still contains placeholders" >&2
+            exit 1
+          fi
+          # Gate the release on a rendered-script syntax check; a broken
+          # installer would otherwise only surface on user machines.
+          sh -n install.sh
+          head -25 install.sh
+
+      # install.sh sidecar lives in the same integrity envelope as the
+      # tarballs: users who pipe `curl ... install.sh | sh` are running this
+      # script as their own user, so the wrapper itself must be verifiable
+      # (sha256 + sigstore attestation), not just its tarball payload.
+      - name: Generate install.sh.sha256 sidecar
+        working-directory: dist
+        run: |
+          sha256sum install.sh > install.sh.sha256
+          cat install.sh.sha256
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum boxlite-runtime-*.tar.gz boxlite-cli-*.tar.gz install.sh > SHA256SUMS
+          cat SHA256SUMS
+
+      # Final gate against installer regressions before the release goes
+      # public. The lint workflow also runs this on PRs touching the
+      # template; this re-run validates the actually-rendered dist/install.sh
+      # (placeholders substituted, real digests embedded).
+      - name: Validate rendered installer
+        env:
+          BOXLITE_INSTALL_TEMPLATE: dist/install.sh
+        run: bash scripts/release/test_install.sh
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/boxlite-runtime-*.tar.gz
+            dist/boxlite-cli-*.tar.gz
+            dist/install.sh
+
+      - name: Record build origin
+        working-directory: dist
+        run: |
+          jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+            '{sha: $sha, run: $run, attempt: $attempt}' > producer.json
+
+      - name: Stage release files
+        uses: actions/upload-artifact@v4
+        with:
+          overwrite: true
+          if-no-files-found: error
+          name: runtime-distribution
+          path: dist/

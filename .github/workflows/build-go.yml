@@ -3,6 +3,10 @@ name: Build Go SDK
 on:
   workflow_call:
     inputs:
+      spec_platform:
+        description: Select all, linux-x64, or except-linux-x64.
+        type: string
+        default: all
       ref:
         required: true
         type: string
@@ -24,6 +28,8 @@ jobs:
         run: sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends jq
       - uses: ./.github/actions/ci-config
         id: config
+        with:
+          spec_platform: ${{ inputs.spec_platform }}
 
   test:
     name: Test (${{ matrix.target }})

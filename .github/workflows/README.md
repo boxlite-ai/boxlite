@@ -69,14 +69,15 @@ PRODUCT RELEASE (dispatch from main)    mbuild-release creates or selects the dr
                                         └─ publish images to GHCR
                                         Each finished release component ──▶ its draft attachments
                                         All draft attachments + GHCR pins ──▶ release-candidate.json
-                                        GHCR pins + runtime, wheels, Node, C ──▶ approved dev apply → dev E2E pass or approved waiver
+                                        GHCR pins + Linux x64 runtime, wheels, Node, C ──▶ approved dev apply → dev E2E pass or approved waiver
                                                                                     ├─▶ prod approval + deployment
-                                                  complete distribution + Go tests ─┴─▶ certify accepted files
+                                                  all platforms + complete distribution + Go tests ─┴─▶ certify accepted files
                                                        ──▶ PyPI and npm ──▶ publish GitHub Release
                                                                               ├─▶ crates.io
                                                                               └─▶ verify public C SDK downloads → Go tag
 
 SINGLE COMPONENT (dispatch from main)   mbuild-release ──▶ component build + tests ──▶ component publication
+                                        repair ──▶ Release files (recover missing files from manifest) ──▶ package registry or Go module tag
                                         build-only ──▶ artifacts from the selected source
 
 BOX IMAGES                              apps/box-images/v* tag ──▶ release-box-images
