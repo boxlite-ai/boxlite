@@ -272,7 +272,6 @@ test('the policy compares against the exact line the boot script wrote', () => {
     pinned,
     [
       `BOXLITE_API_URL=${runnerApiUrl(apiUrl)}`,
-      'KRUN_USE_THP=1',
       `OTEL_EXPORTER_OTLP_ENDPOINT=${otlpUrl}`,
       `VOLUME_STORAGE_BACKEND=${volumeBackend}`,
     ],
@@ -294,15 +293,16 @@ test('the policy compares against the exact line the boot script wrote', () => {
 test('boot expands the runner map as quoted environment, never the wrapper itself', () => {
   const script = render({ environment: { BOXLITE_RUNNER_ENV: '{"BOXLITE_EXPERIMENTAL":"nested-virtualization"}' } })
   assert.match(script, /^BOXLITE_EXPERIMENTAL="nested-virtualization"$/m)
-  assert.match(script, /^KRUN_USE_THP=1$/m)
-  assert.match(script, /install_runner_thp/)
+  assert.doesNotMatch(script, /^KRUN_USE_THP=/m)
+  const installThp = script.indexOf('\ninstall_runner_thp\n')
+  assert.ok(installThp >= 0, 'cloud boot did not install host THP policy')
+  assert.ok(installThp < script.indexOf('systemctl start boxlite-runner'))
   assert.doesNotMatch(script, /^BOXLITE_RUNNER_ENV=/m)
 })
 
-test('boot allows BOXLITE_RUNNER_ENV to override KRUN_USE_THP without conflict', () => {
-  const script = render({ environment: { BOXLITE_RUNNER_ENV: '{"KRUN_USE_THP":"0"}' } })
-  assert.match(script, /^KRUN_USE_THP="0"$/m)
-  assert.doesNotMatch(script, /^KRUN_USE_THP=1$/m)
+test('boot writes KRUN_USE_THP="1" only when BOXLITE_RUNNER_ENV sets it', () => {
+  const script = render({ environment: { BOXLITE_RUNNER_ENV: '{"KRUN_USE_THP":"1"}' } })
+  assert.match(script, /^KRUN_USE_THP="1"$/m)
 })
 
 test('invalid maps and deployment-owned keys fail before rendering boot or policy', () => {

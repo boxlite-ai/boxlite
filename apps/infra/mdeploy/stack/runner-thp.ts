@@ -1,12 +1,7 @@
-/** Host Transparent Huge Page policy shared by boot, AWS SSM, GCP OS Config and legacy SST. */
+/** Host Transparent Huge Page policy shared by first boot and GCP OS Config. */
 export const CLOUD_RUNNER_THP = {
   enabled: 'madvise',
   defrag: 'defer',
-} as const
-
-/** Default runner process environment enabling libkrun THP (`madvise`). */
-export const CLOUD_RUNNER_THP_ENV = {
-  KRUN_USE_THP: '1',
 } as const
 
 export type RunnerThpPolicy = {
@@ -17,7 +12,7 @@ export type RunnerThpPolicy = {
 const VALID_ENABLED = new Set(['always', 'madvise', 'never'])
 const VALID_DEFRAG = new Set(['always', 'defer', 'defer+madvise', 'madvise', 'never'])
 
-/** Shared by first boot, AWS commands and GCP policy enforcement. */
+/** Shared by first boot and GCP OS Config policy enforcement. */
 export const thpDeployment = (policy: RunnerThpPolicy = CLOUD_RUNNER_THP) => {
   if (!VALID_ENABLED.has(policy.enabled)) {
     throw new Error(`runner THP enabled policy must be always, madvise, or never (got ${policy.enabled})`)
@@ -91,30 +86,6 @@ install_runner_thp() {
 }
 `
 
-  const dropinSetup = `THP_UNIT_DROPIN="\${BOXLITE_THP_UNIT_DROPIN_PATH:-/etc/systemd/system/boxlite-runner.service.d/thp.conf}"
-THP_UNIT_DROPIN_CONTENT='[Service]
-Environment=KRUN_USE_THP=${CLOUD_RUNNER_THP_ENV.KRUN_USE_THP}'
-
-runner_thp_dropin_matches() {
-  [ -f "$THP_UNIT_DROPIN" ] && [ "$(cat "$THP_UNIT_DROPIN" 2>/dev/null)" = "$THP_UNIT_DROPIN_CONTENT" ]
-}
-
-write_runner_thp_dropin() {
-  if runner_thp_dropin_matches; then return 0; fi
-  local dir next
-  dir="$(dirname "$THP_UNIT_DROPIN")"
-  mkdir -p "$dir" || return 1
-  next="$(mktemp "$dir/.thp.conf.XXXXXX")" || return 1
-  if printf '%s\\n' "$THP_UNIT_DROPIN_CONTENT" > "$next" &&
-      chmod 0644 "$next" &&
-      mv -f "$next" "$THP_UNIT_DROPIN"; then
-    return 0
-  fi
-  rm -f "$next"
-  return 1
-}
-`
-
   const enforceBody = `set -euo pipefail
 ${setup}
 # First boot installs its own THP policy before enabling or starting the service.
@@ -125,17 +96,7 @@ install_runner_thp
 `
 
   return {
-    setup,
     install: `${setup}\ninstall_runner_thp\n`,
-    enforce: `(\n${enforceBody})\n`,
-    installDropin: `${dropinSetup}\nwrite_runner_thp_dropin\n`,
-    enforceDropin: `(\nset -euo pipefail
-${dropinSetup}
-if ! systemctl is-enabled --quiet boxlite-runner 2>/dev/null &&
-    ! systemctl is-active --quiet boxlite-runner; then exit 0; fi
-if runner_thp_dropin_matches; then echo 'runner THP drop-in already current'; exit 0; fi
-write_runner_thp_dropin && systemctl daemon-reload && systemctl restart boxlite-runner
-)\n`,
     policyScripts: {
       validate: `#!/bin/bash
 set -euo pipefail

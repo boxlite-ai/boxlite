@@ -71,6 +71,7 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
           },
           osPolicies: [
             { id: 'runner-binary', mode: 'ENFORCEMENT' },
+            { id: 'runner-thp', mode: 'ENFORCEMENT' },
             { id: 'runner-unit-env', mode: 'ENFORCEMENT' },
           ],
         }),
@@ -82,6 +83,7 @@ const gcpFleet = (calls: string[][] = []): RunCommand => {
           osPolicyAssignment: `projects/p/locations/z/osPolicyAssignments/${args[4]}@new-revision`,
           osPolicyCompliances: [
             { osPolicyId: 'runner-binary', complianceState: 'COMPLIANT' },
+            { osPolicyId: 'runner-thp', complianceState: 'COMPLIANT' },
             { osPolicyId: 'runner-unit-env', complianceState: 'COMPLIANT' },
           ],
         }),
@@ -238,7 +240,7 @@ test('on GCP the canary is verified before the remaining fleet is updated', asyn
     const policy = JSON.parse(readFileSync(update.find((arg) => arg.startsWith('--file='))!.slice(7), 'utf8'))
     assert.deepEqual(
       policy.osPolicies.map((item: any) => item.id),
-      ['runner-binary', 'runner-unit-env'],
+      ['runner-binary', 'runner-thp', 'runner-unit-env'],
     )
   }
 

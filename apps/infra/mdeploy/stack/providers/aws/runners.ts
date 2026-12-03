@@ -47,7 +47,6 @@ import {
   upgradeResourceName,
   upgradeTrigger,
 } from '../../runner-upgrade.ts'
-import { CLOUD_RUNNER_THP, CLOUD_RUNNER_THP_ENV } from '../../runner-thp.ts'
 
 /** What each requested size answers to. Every one of these can nest. */
 const INSTANCE = {
@@ -389,8 +388,6 @@ rm -rf /tmp/awscliv2.zip /tmp/aws`,
             instance.id,
             request.apiUrl,
             request.otlpUrl,
-            `thp:${CLOUD_RUNNER_THP.enabled}:${CLOUD_RUNNER_THP.defrag}:KRUN_USE_THP=${CLOUD_RUNNER_THP_ENV.KRUN_USE_THP}`,
-            request.environment.BOXLITE_RUNNER_ENV ?? '',
           ],
         },
         { dependsOn: [instance, ...(previousUpgrade ? [previousUpgrade] : [])] },

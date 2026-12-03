@@ -12,7 +12,6 @@
     "./hosts": "./stack/hosts.ts",
     "./runner-binary": "./stack/runner-binary.ts",
     "./runner-kernel": "./stack/runner-kernel.ts",
-    "./runner-thp": "./stack/runner-thp.ts",
     "./clickhouse-host": "./stack/clickhouse-host.ts",
     "./clickhouse-retention": "./stack/clickhouse-retention.ts",
     "./workflow-source": "./test/workflow-source.ts"

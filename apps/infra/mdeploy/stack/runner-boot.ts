@@ -40,7 +40,7 @@
 import { registrySetup, runnerInstallLock, recordRunnerDigest } from './runner-registry.ts'
 import { fetchVerifiedRunner, type RunnerArtifact } from './runner-binary.ts'
 import { kernelDeployment } from './runner-kernel.ts'
-import { CLOUD_RUNNER_THP_ENV, thpDeployment } from './runner-thp.ts'
+import { thpDeployment } from './runner-thp.ts'
 import { renderRunnerEnvironment } from './runner-environment.ts'
 
 /**
@@ -130,7 +130,6 @@ export const renderRunnerBoot = (input: BootInput): string => {
   ])
   const region = input.region ?? null
   const execStart = platform.startWrapper ? platform.startWrapper.path : '/usr/local/bin/boxlite-runner'
-  const thpEnvironment = customEnvironment.keys.includes('KRUN_USE_THP') ? {} : CLOUD_RUNNER_THP_ENV
   const unitEnvironment = {
     BOXLITE_API_URL: runnerApiUrl(input.apiUrl),
     API_VERSION: '2',
@@ -139,7 +138,6 @@ export const renderRunnerBoot = (input: BootInput): string => {
     OTEL_LOGGING_ENABLED: 'true',
     OTEL_TRACING_ENABLED: 'true',
     OTEL_EXPORTER_OTLP_ENDPOINT: input.otlpUrl,
-    ...thpEnvironment,
     ...environment,
     ...platform.unitEnvironment,
   }

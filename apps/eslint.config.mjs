@@ -46,7 +46,6 @@ export default [
             'mdeploy/hosts',
             'mdeploy/runner-binary',
             'mdeploy/runner-kernel',
-            'mdeploy/runner-thp',
             'mdeploy/clickhouse-retention',
           ],
           depConstraints: [

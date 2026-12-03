@@ -988,6 +988,10 @@ test('a host that cannot be told the new control-plane name is converged to it',
   const source = sourceOf('runners')
   assert.match(source, /id: 'runner-unit-env'/, 'nothing converges the unit environment')
   assert.match(source, /id: 'runner-thp'/, 'nothing converges host THP policy')
+  assert.ok(
+    source.indexOf("id: 'runner-thp'") < source.indexOf("id: 'runner-unit-env'"),
+    'runner-thp must precede runner-unit-env so host defrag=defer is applied before runner restart',
+  )
   assert.match(source, /renderUnitEnvironmentPolicyScripts/)
 
   /*

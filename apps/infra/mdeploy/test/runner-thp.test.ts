@@ -27,7 +27,6 @@ exit 0
   const enabledPath = join(sysfs, 'enabled')
   const defragPath = join(sysfs, 'defrag')
   const tmpfilesPath = join(root, 'etc', 'tmpfiles.d', 'boxlite-thp.conf')
-  const dropinPath = join(root, 'etc', 'systemd', 'system', 'boxlite-runner.service.d', 'thp.conf')
 
   if (options?.enabled !== undefined) {
     writeFileSync(enabledPath, options.enabled)
@@ -40,7 +39,7 @@ exit 0
     writeFileSync(tmpfilesPath, options.tmpfiles)
   }
 
-  return { root, bin, sysfs, enabledPath, defragPath, tmpfilesPath, dropinPath, eventsPath }
+  return { root, bin, sysfs, enabledPath, defragPath, tmpfilesPath, eventsPath }
 }
 
 const runScript = (script: string, fixture: ReturnType<typeof setupFixture>) =>
@@ -53,7 +52,6 @@ const runScript = (script: string, fixture: ReturnType<typeof setupFixture>) =>
       BOXLITE_THP_EVENTS: fixture.eventsPath,
       BOXLITE_THP_SYSFS_DIR: fixture.sysfs,
       BOXLITE_THP_TMPFILES_PATH: fixture.tmpfilesPath,
-      BOXLITE_THP_UNIT_DROPIN_PATH: fixture.dropinPath,
     },
   })
 
@@ -72,11 +70,37 @@ test('thpDeployment validates enabled and defrag policies', () => {
 
 test('rendered THP scripts pass bash syntax check and do not restart systemd runner', () => {
   const thp = thpDeployment()
-  for (const script of [thp.install, thp.enforce, thp.policyScripts.validate, thp.policyScripts.enforce]) {
+  for (const script of [thp.install, thp.policyScripts.validate, thp.policyScripts.enforce]) {
     const check = spawnSync('bash', ['-n'], { input: script, encoding: 'utf8' })
     assert.equal(check.status, 0, check.stderr)
     assert.doesNotMatch(script, /systemctl\s+(restart|reload|daemon-reload|start|stop)/)
   }
+})
+
+test('install converges tmpfiles.d (0644) and sysfs values and is idempotent', (t) => {
+  const fixture = setupFixture(t, {
+    enabled: '[always] madvise never\n',
+    defrag: 'always defer defer+madvise [madvise] never\n',
+  })
+  const thp = thpDeployment()
+
+  const first = runScript(`set -euo pipefail\n${thp.install}`, fixture)
+  assert.equal(first.status, 0, first.stderr)
+  assert.equal(
+    readFileSync(fixture.tmpfilesPath, 'utf8'),
+    'w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise\nw /sys/kernel/mm/transparent_hugepage/defrag - - - - defer\n',
+  )
+  assert.equal(statSync(fixture.tmpfilesPath).mode & 0o777, 0o644)
+  assert.equal(readFileSync(fixture.enabledPath, 'utf8'), 'madvise\n')
+  assert.equal(readFileSync(fixture.defragPath, 'utf8'), 'defer\n')
+
+  writeFileSync(fixture.enabledPath, 'always [madvise] never\n')
+  writeFileSync(fixture.defragPath, 'always [defer] defer+madvise madvise never\n')
+  chmodSync(fixture.enabledPath, 0o444)
+  chmodSync(fixture.defragPath, 0o444)
+
+  const second = runScript(`set -euo pipefail\n${thp.install}`, fixture)
+  assert.equal(second.status, 0, second.stderr)
 })
 
 test('install and enforce write tmpfiles.d (0644) and apply sysfs values on drift', (t) => {
@@ -114,10 +138,6 @@ test('validate and enforce are idempotent no-ops when tmpfiles.d and sysfs match
   const validate = runScript(thp.policyScripts.validate, fixture)
   assert.equal(validate.status, 100, validate.stderr)
 
-  const enforce = runScript(thp.enforce, fixture)
-  assert.equal(enforce.status, 0, enforce.stderr)
-  assert.match(enforce.stdout, /runner THP already current/)
-
   const policyEnforce = runScript(thp.policyScripts.enforce, fixture)
   assert.equal(policyEnforce.status, 100, policyEnforce.stderr)
   assert.match(policyEnforce.stdout, /runner THP already current/)
@@ -146,7 +166,7 @@ test('defer+madvise literal match succeeds without regex quantifier confusion', 
   })
   const thp = thpDeployment({ enabled: 'madvise', defrag: 'defer+madvise' })
   assert.equal(runScript(thp.policyScripts.validate, fixture).status, 100)
-  assert.equal(runScript(thp.enforce, fixture).status, 0)
+  assert.equal(runScript(thp.policyScripts.enforce, fixture).status, 100)
 })
 
 test('bootstrapping guard skips disabled+inactive host but converges disabled+active host', (t) => {
@@ -159,7 +179,7 @@ test('bootstrapping guard skips disabled+inactive host but converges disabled+ac
   const thp = thpDeployment()
 
   assert.equal(runScript(thp.policyScripts.validate, bootstrap).status, 100)
-  assert.equal(runScript(thp.enforce, bootstrap).status, 0)
+  assert.equal(runScript(thp.policyScripts.enforce, bootstrap).status, 100)
   assert.equal(readFileSync(bootstrap.enabledPath, 'utf8'), '[always] madvise never\n')
 
   const activeDisabled = setupFixture(t, {
@@ -174,32 +194,39 @@ test('bootstrapping guard skips disabled+inactive host but converges disabled+ac
 })
 
 test('enforce fails explicitly when sysfs path is not writable', (t) => {
+  if (process.getuid?.() === 0) {
+    t.skip('root bypasses 0444 write permission checks')
+    return
+  }
   const fixture = setupFixture(t, {
     enabled: '[always] madvise never\n',
     defrag: 'always [defer] madvise never\n',
   })
   chmodSync(fixture.enabledPath, 0o444)
   const thp = thpDeployment()
-  const res = runScript(thp.enforce, fixture)
-  assert.notEqual(res.status, 0)
+  const res = runScript(thp.policyScripts.enforce, fixture)
+  assert.equal(res.status, 101)
   assert.match(res.stderr, /not writable/)
 })
 
-test('legacy drop-in installs and converges idempotently', (t) => {
-  const fixture = setupFixture(t)
+test('apply_runner_thp_value fails when bracketed sysfs readback does not select target value', (t) => {
+  const fixture = setupFixture(t, {
+    enabled: '[always] madvise never\n',
+    defrag: 'always [defer] madvise never\n',
+  })
+  writeFileSync(
+    join(fixture.bin, 'cat'),
+    `#!/bin/bash
+if [ "$1" = "${fixture.enabledPath}" ]; then
+  echo "always madvise [never]"
+  exit 0
+fi
+exec /bin/cat "$@"
+`,
+    { mode: 0o755 },
+  )
   const thp = thpDeployment()
-
-  const first = runScript(`set -euo pipefail\n${thp.enforceDropin}`, fixture)
-  assert.equal(first.status, 0, first.stderr)
-  assert.equal(readFileSync(fixture.dropinPath, 'utf8'), '[Service]\nEnvironment=KRUN_USE_THP=1\n')
-  assert.equal(statSync(fixture.dropinPath).mode & 0o777, 0o644)
-  const firstEvents = readFileSync(fixture.eventsPath, 'utf8')
-  assert.match(firstEvents, /^daemon-reload$/m)
-  assert.match(firstEvents, /^restart boxlite-runner$/m)
-
-  const second = runScript(`set -euo pipefail\n${thp.enforceDropin}`, fixture)
-  assert.equal(second.status, 0, second.stderr)
-  assert.match(second.stdout, /runner THP drop-in already current/)
-  const secondEvents = readFileSync(fixture.eventsPath, 'utf8')
-  assert.equal((secondEvents.match(/^restart boxlite-runner$/gm) ?? []).length, 1)
+  const res = runScript(thp.policyScripts.enforce, fixture)
+  assert.equal(res.status, 101)
+  assert.match(res.stderr, /did not select \[madvise\]/)
 })
