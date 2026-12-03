@@ -104,7 +104,7 @@ test('a registry that could not be read is not a stage holding nothing', () => {
   const plan = jobAt('plan')
   assert.match(
     plan,
-    /mbuild verify -- --tag "\$IMAGE_TAG" --stage "\$STAGE" "\$\{artifact_args\[@\]\}" \|\| held=\$\?/,
+    /mbuild verify -- "\$\{artifact_args\[@\]\}" \|\| held=\$\?/,
     'the status is thrown away',
   )
   assert.match(plan, new RegExp(`elif \\[ "\\$held" -ne ${absent} \\]; then`), 'absence is not told apart')
@@ -250,7 +250,7 @@ test('an image address carries the version when there is one', () => {
   // they are different addresses; prod can be narrowed to the release line only
   // because of that. Composed once, in the job that resolved the ref.
   assert.match(jobAt('resolve'), /printf 'image=%s\\n' "\$\{VERSION:\+\$\{VERSION\}-\}\$\{sha\}"/)
-  assert.match(jobAt('plan'), /mbuild verify -- --tag "\$IMAGE_TAG"/, 'the plan asks about a different address')
+  assert.match(jobAt('plan'), /artifact_args=\(--tag "\$IMAGE_TAG" --stage "\$STAGE"\)/, 'the plan asks about a different address')
   assert.match(jobAt('deploy'), /BOXLITE_IMAGE_TAG=%s\\n' "\$IMAGE_TAG"/, 'the apply installs a different address')
 })
 

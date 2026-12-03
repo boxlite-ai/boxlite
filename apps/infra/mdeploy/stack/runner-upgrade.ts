@@ -35,7 +35,7 @@ import { CLOUD_RUNNER_KERNEL, kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment, RUNNER_ENV_BEGIN, RUNNER_ENV_END } from './runner-environment.ts'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { registrySetup, runnerInstallLock, recordRunnerDigest, runnerDigestFile } from './runner-registry.ts'
+import { registrySetup, runnerInstallLock, recordRunnerDigest, runnerDigestFile, installedRunnerVersionFile, recordInstalledRunnerVersion } from './runner-registry.ts'
 import { fetchVerifiedRunner } from './runner-binary.ts'
 import { runnerDataDiskNameFor, type RunnerBinary, type RunnerSlot } from './runners.ts'
 
@@ -425,8 +425,17 @@ ${target.requireServingVersion && target.binary.source === 'release' && !target.
   CURRENT=$(probe_identity || true)
 done
 if [ -z "$CURRENT" ]; then
-  echo "Cannot confirm the running Runner version; refusing to replace its binary" >&2
-  exit 1
+  # A saved version authorizes only a forward repair of the exact installed bytes.
+  if [[ -f ${installedRunnerVersionFile} ]] &&
+     read -r installed checksum < ${installedRunnerVersionFile} &&
+     [[ "$installed" =~ ^[0-9]+\\.[0-9]+\\.[0-9]+(\\+[a-f0-9]{40})?$ && "$checksum" =~ ^[a-f0-9]{64}$ ]] &&
+     actual=$(sha256sum /usr/local/bin/boxlite-runner) && [[ "\${actual%% *}" == "$checksum" ]] &&
+     [[ "\${installed%%+*}" != "$TARGET" && "$(printf '%s\\n' "\${installed%%+*}" "$TARGET" | sort -V | tail -1)" == "$TARGET" ]]; then
+    CURRENT="$installed"
+  else
+    echo "Cannot confirm the running Runner version or verify a forward repair; refusing to replace its binary" >&2
+    exit 1
+  fi
 fi
 ` : ''}echo "current identity: \${CURRENT:-<not serving>}"
 if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${kernelCheck}; then
@@ -468,7 +477,7 @@ if install -m 0755 "$WORK/boxlite-runner" /usr/local/bin/boxlite-runner \\
   && systemctl start boxlite-runner \\
   && systemctl is-active --quiet boxlite-runner \\
   && wait_for_target; then
-  ${target.binary.release ? recordRunnerDigest : ''}
+  ${target.binary.release ? recordRunnerDigest : `installed_identity="$TARGET"\n${recordInstalledRunnerVersion}`}
   if [ "$HAD_PREVIOUS" = true ]; then rm -f /usr/local/bin/boxlite-runner.bak; fi
   echo "systemd unit: active"
   echo "new identity: $(probe_identity)"

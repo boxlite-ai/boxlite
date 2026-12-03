@@ -186,12 +186,12 @@ runs:
       shell: bash
       run: |
         set -Eeuo pipefail
-        artifact_args=()
-        if [[ -n "${ARTIFACT:-}" ]]; then artifact_args=(--artifact "$ARTIFACT"); fi
+        artifact_args=(--tag "$IMAGE_TAG" --stage "$TARGET_STAGE")
+        if [[ -n "${ARTIFACT:-}" ]]; then artifact_args+=(--artifact "$ARTIFACT"); fi
         # Audit failures (65) and image scan refusals (78) stop immediately.
         # Other publication failures retain retries for transient errors.
         for attempt in 1 2 3; do
-          npm run --silent mbuild publish -- --tag "$IMAGE_TAG" --stage "$TARGET_STAGE" "${artifact_args[@]}" && exit 0
+          npm run --silent mbuild publish -- "${artifact_args[@]}" && exit 0
           status=$?
           if [ "$status" -eq 65 ]; then
             echo "::error title=publish::$IMAGE_TAG failed the dependency audit; details are above"

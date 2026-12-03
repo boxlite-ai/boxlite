@@ -151,6 +151,7 @@ jobs:
     outputs:
       sha: ${{ steps.tag.outputs.sha }}
       infra_sha: ${{ steps.infra.outputs.sha }}
+      runner_build_version: ${{ steps.runner-version.outputs.version }}
       version: ${{ steps.classify.outputs.version }}
       image_tag: ${{ steps.tag.outputs.image }}
       candidate_id: ${{ steps.upload.outputs.artifact-id }}
@@ -355,8 +356,32 @@ jobs:
             esac
           fi
 
+      # A PR merge commit can be absent from the dispatch branch's history.
+      - name: Read the resolved PR source
+        if: steps.pr.outputs.sha && (inputs.stage == 'stage' || inputs.components != 'api')
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.pr.outputs.sha }}
+          path: .deploy-candidate
+          sparse-checkout: apps/api/src
+          persist-credentials: false
+
+      - name: Read the staged Runner archive version
+        id: runner-version
+        if: steps.classify.outputs.version == '' && inputs.components != 'api'
+        working-directory: ${{ steps.pr.outputs.sha && '.deploy-candidate' || '.' }}
+        env:
+          SHA: ${{ steps.tag.outputs.sha }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          version=$(git show "$SHA:Cargo.toml" | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["workspace"]["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Runner build version" >&2; exit 1; }
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
       - name: Select the infrastructure checkout
         id: infra
+        working-directory: ${{ steps.pr.outputs.sha && inputs.stage == 'stage' && '.deploy-candidate' || '.' }}
         env:
           STAGE: ${{ inputs.stage }}
           COMPONENTS: ${{ inputs.components }}
@@ -372,18 +397,15 @@ jobs:
           # Scoped rollbacks use the current worker selector and Runner enrollment policy.
           if [[ "$STAGE" == dev && "$PR_HEAD" == "$GITHUB_SHA" && "$PR_BASE" == main ]]; then
             sha="$CANDIDATE"
-          elif [[ "$STAGE" == stage && "$REF" == v* ]]; then
-            case "$COMPONENTS" in
-              api+runner) sha="$CANDIDATE" ;;
-              api)
-                # Both services run this image. Inspect the resolved source before building or importing it.
-                if ! git grep -qw CLOUD_APP_PROCESS_ROLE "$CANDIDATE" -- ':(glob)apps/api/src/**/*.ts' ':(exclude,glob)**/*.spec.ts' ||
-                   ! git grep -qw CloudAppWorker "$CANDIDATE" -- ':(glob)apps/api/src/**/*.module.ts'; then
-                  echo "::error title=API rollback::$REF lacks CloudAppWorker support required for a stage API-only deployment"
-                  exit 1
-                fi
-                ;;
-            esac
+          elif [[ "$STAGE" == stage && "$COMPONENTS" == api ]]; then
+            # Both services run this image. Inspect the resolved source for every ref spelling.
+            if ! git grep -qw CLOUD_APP_PROCESS_ROLE "$CANDIDATE" -- ':(glob)apps/api/src/**/*.ts' ':(exclude,glob)**/*.spec.ts' ||
+               ! git grep -qw CloudAppWorker "$CANDIDATE" -- ':(glob)apps/api/src/**/*.module.ts'; then
+              echo "::error title=API rollback::${REF:-$CANDIDATE} lacks CloudAppWorker support required for a stage API-only deployment"
+              exit 1
+            fi
+          elif [[ "$STAGE" == stage && "$COMPONENTS" == api+runner && "$REF" == v* ]]; then
+            sha="$CANDIDATE"
           fi
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
@@ -602,9 +624,9 @@ jobs:
               if [ -n "$VERSION" ]; then
                 api=release-import
               else
-                artifact_args=()
-                if [[ "${API_ONLY:-false}" == true ]]; then artifact_args=(--artifact api); fi
-                npm run --silent mbuild verify -- --tag "$IMAGE_TAG" --stage "$STAGE" "${artifact_args[@]}" || held=$?
+                artifact_args=(--tag "$IMAGE_TAG" --stage "$STAGE")
+                if [[ "${API_ONLY:-false}" == true ]]; then artifact_args+=(--artifact api); fi
+                npm run --silent mbuild verify -- "${artifact_args[@]}" || held=$?
                 if [ "$held" -eq 0 ]; then
                   echo "$STAGE already holds the images for $IMAGE_TAG"
                 elif [ "$held" -ne 66 ]; then
@@ -754,6 +776,7 @@ jobs:
           stage: ${{ inputs.stage }}
           sha: ${{ needs.resolve.outputs.sha }}
           version: ${{ needs.resolve.outputs.version }}
+          runner-build-version: ${{ needs.resolve.outputs.runner_build_version }}
           image-tag: ${{ needs.resolve.outputs.image_tag }}
           registry-digests: ${{ needs.resolve.outputs.registry_digests }}
           line: ${{ needs.resolve.outputs.line }}

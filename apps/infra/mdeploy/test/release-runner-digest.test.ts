@@ -2,14 +2,14 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
 import { renderRunnerBoot } from '../stack/runner-boot.ts'
-import { renderUpgradePayload, renderHostConvergence, upgradeTrigger } from '../stack/runner-upgrade.ts'
+import { renderUpgradePayload, renderPolicyScripts, renderHostConvergence, upgradeTrigger } from '../stack/runner-upgrade.ts'
 
 import { createHash } from 'node:crypto'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
-import { registrySetup, runnerDigestFile } from '../stack/runner-registry.ts'
+import { registrySetup, recordRunnerDigest, runnerDigestFile } from '../stack/runner-registry.ts'
 
 const sha = 'a'.repeat(40)
 function target(manifest: string, archive: string) {
@@ -202,4 +202,36 @@ test('concurrent host installers stop before reading or swapping the installed R
     assert.notEqual(run(true).status, 0, 'a second installer entered the binary swap')
     assert.equal(run(false).status, 0, 'lock must release when the installer exits')
   }
+})
+
+test('an offline enrolled Runner accepts a forward repair only for its verified installed binary', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'runner-offline-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const binary = join(dir, 'boxlite-runner')
+  const unit = join(dir, 'unit')
+  writeFileSync(binary, 'installed bytes', { mode: 0o755 })
+  writeFileSync(unit, '')
+  const onHost = (script: string) => spawnSync('bash', ['-c', [
+    'systemctl() { return 0; }; curl() { return 22; }; sleep() { :; }',
+    script.replaceAll('/usr/local/bin/boxlite-runner', binary)
+      .replaceAll('/etc/systemd/system/boxlite-runner.service', unit),
+  ].join('\n')], { encoding: 'utf8' })
+  const candidate = { ...target(digest('a'), digest('b')), requireServingVersion: true }
+  const validate = renderPolicyScripts(candidate).validate
+  const installed = (version: string) => {
+    const receipt = registrySetup({ tag: 'v' + version, pins: { manifest: digest('1'), archive: digest('2'), sha } })
+    const result = onHost('set -euo pipefail\n' + receipt + '\n' + recordRunnerDigest)
+    assert.equal(result.status, 0, result.stderr)
+  }
+  assert.equal(onHost(validate).status, 1, 'missing evidence must fail closed')
+  installed('1.2.2')
+  const forward = onHost(validate)
+  assert.equal(forward.status, 101, 'expected OS Config to repair the offline host: ' + forward.stderr)
+  for (const version of ['1.2.3', '1.2.4']) {
+    installed(version)
+    assert.notEqual(onHost(validate).status, 101, version)
+  }
+  installed('1.2.2')
+  writeFileSync(binary, 'manual replacement')
+  assert.equal(onHost(validate).status, 1, 'a stale record cannot authorize a repair')
 })

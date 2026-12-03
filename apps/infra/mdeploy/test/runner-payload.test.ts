@@ -261,7 +261,7 @@ test('the same rendered lines guard both install paths', () => {
     renderRunnerBoot({
       apiUrl: 'https://api.invalid/',
       otlpUrl: 'http://collector:4318',
-      binary: { tarballUrl: 'https://x/t.tar.gz', checksumUrl: 'https://x/t.tar.gz.sha256', tarballName: TARBALL, transport: 'https' },
+      binary: { identity: '0.10.0', tarballUrl: 'https://x/t.tar.gz', checksumUrl: 'https://x/t.tar.gz.sha256', tarballName: TARBALL, transport: 'https' },
       port: 3003,
       environment: {},
       platform: {
@@ -583,6 +583,7 @@ test('runner environment changes converge once and removal agrees with fresh boo
         otlpUrl: 'http://collector:4318',
         port: 3003,
         binary: {
+          identity: '0.10.0',
           tarballUrl: 'https://example.invalid/runner.tar.gz',
           checksumUrl: 'https://example.invalid/runner.tar.gz.sha256',
           tarballName: 'runner.tar.gz',

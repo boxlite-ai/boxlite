@@ -37,7 +37,7 @@
  * the wrapper fetches it like any other secret.
  */
 
-import { registrySetup, runnerInstallLock, recordRunnerDigest } from './runner-registry.ts'
+import { registrySetup, runnerInstallLock, recordRunnerDigest, recordInstalledRunnerVersion } from './runner-registry.ts'
 import { fetchVerifiedRunner, type RunnerArtifact } from './runner-binary.ts'
 import { kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment } from './runner-environment.ts'
@@ -102,7 +102,7 @@ export type BootInput = {
   /** Where it ships telemetry. */
   otlpUrl: string
   /** Release candidate or per-commit artifact verified before extracting. */
-  binary: RunnerArtifact
+  binary: RunnerArtifact & { identity: string }
   /** The region an `s3://` address is read from. Null for a public one. */
   region?: string | null
   /** The port the runner multiplexes everything onto. */
@@ -142,6 +142,9 @@ export const renderRunnerBoot = (input: BootInput): string => {
     ...platform.unitEnvironment,
   }
 
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:\+[a-f0-9]{40})?$/.test(input.binary.identity)) {
+    throw new Error('Invalid Runner boot identity')
+  }
   const script = `#!/bin/bash
 exec > /var/log/runner-setup.log 2>&1
 # Fail fast and loud: a half-finished bootstrap must not leave a runner that
@@ -171,6 +174,7 @@ ${fetchVerifiedRunner(input.binary, 'boot', region)}
 tar -xzf /tmp/boxlite-runner.tar.gz -C /usr/local/bin/
 rm -f /tmp/boxlite-runner.tar.gz /tmp/boxlite-runner.sha256
 chmod +x /usr/local/bin/boxlite-runner
+${input.binary.release ? recordRunnerDigest : `installed_identity='${input.binary.identity}'\n${recordInstalledRunnerVersion}`}
 
 ${kernelDeployment().install}
 
@@ -218,7 +222,6 @@ mkdir -p ${RUNNER_HOME}
 systemctl daemon-reload
 systemctl enable boxlite-runner
 systemctl start boxlite-runner
-${input.binary.release ? recordRunnerDigest : ''}
 
 echo "Runner setup complete"
 `

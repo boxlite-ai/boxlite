@@ -17,8 +17,8 @@ const step = (job: any, name: string): any => {
   assert.ok(found, `missing workflow boundary: ${name}`)
   return found
 }
-const run = (script: string, env: Record<string, string>, cwd?: string) =>
-  spawnSync('bash', ['-c', script], {
+const run = (script: string, env: Record<string, string>, cwd?: string, shell = 'bash') =>
+  spawnSync(shell, ['-c', script], {
     cwd,
     encoding: 'utf8',
     env: { ...process.env, ...env },
@@ -68,7 +68,7 @@ test('stage release tags and explicitly selected dev PR heads deploy their resol
   }
 })
 
-test('stage refuses an API-only tag without the worker role before preparing artifacts', (t) => {
+test('stage refuses any API-only revision without the worker role before preparing artifacts', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'stage-worker-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const git = gitIn(dir)
@@ -101,12 +101,17 @@ test('stage refuses an API-only tag without the worker role before preparing art
       },
       dir,
     )
-  const denied = select(old, 'v0.16.0')
-  assert.notEqual(denied.status, 0, 'an API-only tag without the worker continued to artifact preparation')
-  assert.match(denied.stderr + denied.stdout, /v0\.16\.0.*CloudAppWorker/)
-  const admitted = select(compatible, 'v0.16.1')
-  assert.equal(admitted.status, 0, admitted.stderr)
-  assert.equal(readFileSync(output, 'utf8'), `sha=${current}\n`)
+  for (const ref of ['v0.16.0', old, '#123']) {
+    const denied = select(old, ref)
+    assert.notEqual(denied.status, 0, `incompatible API admitted through ${ref}`)
+    assert.match(denied.stderr + denied.stdout, /CloudAppWorker/)
+  }
+  for (const ref of ['v0.16.1', compatible, '#124']) {
+    writeFileSync(output, '')
+    const admitted = select(compatible, ref)
+    assert.equal(admitted.status, 0, admitted.stderr)
+    assert.equal(readFileSync(output, 'utf8'), `sha=${current}\n`)
+  }
 })
 
 test('stage admits SHA, PR and stable tags while prod admission remains', () => {
@@ -332,10 +337,11 @@ else [[ "$*" != *"--artifact"* ]] || exit 66; fi
   // The API matrix leg of a full deployment prepares every container.
   const full = { ...env, API_ONLY: 'false', ARTIFACT: '' }
   writeFileSync(output, '')
-  assert.equal(run(step(deployment.jobs.plan, 'plan').run, full).status, 0)
+  for (const script of [step(deployment.jobs.plan, 'plan').run, publish.run, verify.run]) {
+    const result = run(script, full, directory, '/bin/bash')
+    assert.equal(result.status, 0, result.stderr)
+  }
   assert.match(readFileSync(output, 'utf8'), /^api=skip$/m)
-  assert.equal(run(publish.run, full).status, 0)
-  assert.equal(run(verify.run, full).status, 0)
 })
 
 test('a scoped stage Runner uses the build version from the selected commit', (t) => {
@@ -348,24 +354,25 @@ test('a scoped stage Runner uses the build version from the selected commit', (t
   git('commit', '-qm', 'candidate')
   const sha = git('rev-parse', 'HEAD')
   writeFileSync(join(dir, 'Cargo.toml'), '[workspace.package]\nversion = "0.17.0"\n')
+  const resolve = step(deployment.jobs.resolve, 'runner-version')
   const address = step(readAction('mdeploy').runs, 'Address what this deploy installs')
+  const output = join(dir, 'output')
   const env = join(dir, 'env')
-  const result = run(
-    address.run,
-    {
-      SHA: sha,
-      COMPONENTS: 'runner',
-      VERSION: '',
-      STAGE: 'stage',
-      REQUESTED_REF: 'v0.16.1',
-      IMAGE_TAG: sha,
-      RELEASE_PINS: '',
-      GITHUB_ENV: env,
-    },
-    dir,
-  )
-  assert.equal(result.status, 0, result.stderr)
-  assert.match(readFileSync(env, 'utf8'), /^VERSION=0\.16\.1$/m)
-  assert.match(address.env.STAGE, /inputs.stage/)
-  assert.match(address.env.REQUESTED_REF, /inputs.ref/)
+  assert.equal(resolve.env.SHA, '${{ steps.tag.outputs.sha }}')
+  assert.equal(deployment.jobs.resolve.outputs.runner_build_version, '${{ steps.runner-version.outputs.version }}')
+  const deploy = deployment.jobs.deploy.steps.find((s: any) => s.uses === './.github/actions/mdeploy')
+  assert.equal(deploy.with['runner-build-version'], '${{ needs.resolve.outputs.runner_build_version }}')
+  assert.equal(address.env.RUNNER_BUILD_VERSION, '${{ inputs.runner-build-version }}')
+  const resolved = run(resolve.run, { SHA: sha, GITHUB_OUTPUT: output }, dir)
+  assert.equal(resolved.status, 0, resolved.stderr)
+  const version = readFileSync(output, 'utf8').trim().split('=')[1]!
+  for (const components of ['runner', 'api+runner']) {
+    writeFileSync(env, '')
+    const result = run(address.run, {
+      SHA: sha, COMPONENTS: components, VERSION: '', RUNNER_BUILD_VERSION: version,
+      IMAGE_TAG: sha, RELEASE_PINS: '', GITHUB_ENV: env,
+    }, dir)
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(readFileSync(env, 'utf8'), /^VERSION=0\.16\.1$/m)
+  }
 })

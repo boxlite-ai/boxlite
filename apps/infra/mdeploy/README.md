@@ -237,6 +237,7 @@ Local provider/target tests do not prove live Cloud Run health or OS Config host
 A commit or open PR merge commit is accepted for `dev` and `stage`; both may use candidate workflow branches.
 `prod` requires a published release; release dispatches run from `main`.
 Stage resolves stable tags to their commits and uses SHA-tagged images and a commit Runner build.
+The Runner archive version comes from the same commit as the build, including when the deployment workflow runs from another branch.
 Dev/prod release deployments import the existing version-qualified images from GHCR.
 Commit images and Runner artifacts each have a parallel plan/build matrix leg with isolated checkout and cloud credentials.
 Review both pending preparation jobs as one target Environment batch; commit deployment requires a separate approval.
@@ -363,7 +364,7 @@ The default volume threshold is 100 successful requests for one Runner in five m
 1. For dev infrastructure changes, dispatch from an upstream task branch at the exact deployment PR head, targeting a PR based on `main`.
    For stage, dispatch from `main` and select a stable tag. A full deployment uses that tag's infrastructure.
    A scoped rollback uses the dispatch commit's deployment tool and the tag's application or Runner code.
-   An API-only stage tag must contain the worker role configuration and register the CloudAppWorker module provider.
+   Every stage API-only candidate (tag, SHA or PR merge commit) must support the worker role and register CloudAppWorker.
    The workflow checks the selected commit before building images. For example, `v0.16.1` passes and `v0.16.0` is refused.
    For prod in Backoffice, select
    `prod` and a published stable GitHub Release containing the production-capable Secret Server image. Use the same
