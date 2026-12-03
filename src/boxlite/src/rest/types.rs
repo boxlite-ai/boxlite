@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::litebox::BoxStatus;
 use crate::litebox::snapshot_mgr::SnapshotInfo;
 use crate::runtime::advanced_options::ContainerCapabilities;
-use crate::runtime::options::{CloneOptions, ExportOptions, SnapshotOptions};
+use crate::runtime::options::{CloneOptions, ExportOptions, SecretBinding, SnapshotOptions};
 
 // ============================================================================
 // Error Model
@@ -179,11 +179,11 @@ impl From<&crate::Secret> for SecretEntry {
     }
 }
 
-impl From<&crate::CreateSecret> for SecretEntry {
-    fn from(entry: &crate::CreateSecret) -> Self {
+impl From<&SecretBinding> for SecretEntry {
+    fn from(entry: &SecretBinding) -> Self {
         match entry {
-            crate::CreateSecret::Inline(secret) => secret.into(),
-            crate::CreateSecret::Named(name) => Self::Named {
+            SecretBinding::Inline(secret) => secret.into(),
+            SecretBinding::Named(name) => Self::Named {
                 secret: name.clone(),
             },
         }
@@ -191,10 +191,7 @@ impl From<&crate::CreateSecret> for SecretEntry {
 }
 
 impl CreateBoxRequest {
-    pub fn from_options<S>(options: &crate::CreateBoxOptions<S>, name: Option<String>) -> Self
-    where
-        for<'a> &'a S: Into<SecretEntry>,
-    {
+    pub fn from_options(options: &crate::CreateBoxOptions, name: Option<String>) -> Self {
         use crate::runtime::options::RootfsSpec;
 
         let (image, rootfs_path) = match &options.rootfs {
@@ -211,10 +208,10 @@ impl CreateBoxRequest {
             Some(options.env.iter().cloned().collect())
         };
 
-        let secrets = if options.secrets.is_empty() {
+        let secrets = if options.secrets.entries.is_empty() {
             None
         } else {
-            Some(options.secrets.iter().map(Into::into).collect())
+            Some(options.secrets.entries.iter().map(Into::into).collect())
         };
         let volumes = if options.volumes.is_empty() {
             None
@@ -1148,7 +1145,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let mut req = CreateBoxRequest::from_options(&opts, Some("mybox".into()));
+        let mut req = CreateBoxRequest::from_options(&opts.into_entries(), Some("mybox".into()));
         req.secrets = Some(vec![SecretEntry::Inline(CreateBoxSecret {
             name: "openai".into(),
             value: "sk-test".into(),
@@ -1206,7 +1203,7 @@ mod tests {
             auto_delete: Some(604800),
             ..Default::default()
         };
-        let req = CreateBoxRequest::from_options(&opts, Some("test-box".into()));
+        let req = CreateBoxRequest::from_options(&opts.into_entries(), Some("test-box".into()));
         assert_eq!(req.name.as_deref(), Some("test-box"));
         assert_eq!(req.image.as_deref(), Some("alpine:latest"));
         assert!(req.rootfs_path.is_none());
@@ -1257,7 +1254,7 @@ mod tests {
             ..Default::default()
         };
 
-        let req = CreateBoxRequest::from_options(&opts, None);
+        let req = CreateBoxRequest::from_options(&opts.into_entries(), None);
         let advanced = req.advanced.as_ref().expect("custom policy is serialized");
         let capabilities = advanced.capabilities.as_ref().unwrap();
         assert_eq!(capabilities.add, ["SYS_ADMIN"]);
@@ -1269,7 +1266,7 @@ mod tests {
             serde_json::json!({"add": ["SYS_ADMIN"], "drop": ["CAP_NET_RAW"]})
         );
 
-        let defaults = CreateBoxRequest::from_options(&BoxOptions::default(), None);
+        let defaults = CreateBoxRequest::from_options(&BoxOptions::default().into_entries(), None);
         let defaults_json = serde_json::to_value(defaults).expect("serialize defaults");
         assert!(defaults_json.get("advanced").is_none());
     }
@@ -1288,7 +1285,7 @@ mod tests {
             ..Default::default()
         };
 
-        let req = CreateBoxRequest::from_options(&opts, None);
+        let req = CreateBoxRequest::from_options(&opts.into_entries(), None);
         assert!(
             req.advanced.is_some(),
             "an explicit empty policy must still be serialized"
@@ -1343,7 +1340,7 @@ mod tests {
                 ..Default::default()
             };
 
-            let req = CreateBoxRequest::from_options(&opts, None);
+            let req = CreateBoxRequest::from_options(&opts.into_entries(), None);
             let volume = &req.volumes.as_ref().unwrap()[0];
             assert_eq!(volume.managed_volume, reference);
             assert_eq!(volume.guest_path, "/data");
@@ -1367,7 +1364,7 @@ mod tests {
                 auto_delete: None,
                 ..Default::default()
             };
-            let req = CreateBoxRequest::from_options(&opts, None);
+            let req = CreateBoxRequest::from_options(&opts.into_entries(), None);
             assert_eq!(req.auto_stop, None);
             assert_eq!(req.auto_delete, None);
         }
@@ -1378,7 +1375,7 @@ mod tests {
             auto_delete: Some(3600),
             ..Default::default()
         };
-        let req = CreateBoxRequest::from_options(&modern, None);
+        let req = CreateBoxRequest::from_options(&modern.into_entries(), None);
         assert_eq!(req.auto_stop, Some(900));
         assert_eq!(req.auto_delete, Some(3600));
     }
@@ -1393,7 +1390,7 @@ mod tests {
             ..Default::default()
         };
 
-        let req = CreateBoxRequest::from_options(&opts, None);
+        let req = CreateBoxRequest::from_options(&opts.into_entries(), None);
         // inbound at default → legacy flat shape.
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["network"]["mode"], "disabled");
@@ -1414,7 +1411,10 @@ mod tests {
             ..Default::default()
         };
 
-        let disabled = CreateBoxRequest::from_options(&with_inbound(NetworkSpec::Disabled), None);
+        let disabled = CreateBoxRequest::from_options(
+            &with_inbound(NetworkSpec::Disabled).into_entries(),
+            None,
+        );
         let json = serde_json::to_value(&disabled).unwrap();
         assert_eq!(json["network"]["mode"], "enabled");
         assert!(json["network"]["inbound"].is_null());
@@ -1422,7 +1422,8 @@ mod tests {
         let enabled = CreateBoxRequest::from_options(
             &with_inbound(NetworkSpec::Enabled {
                 allow_net: Vec::new(),
-            }),
+            })
+            .into_entries(),
             None,
         );
         let json = serde_json::to_value(&enabled).unwrap();
@@ -1453,7 +1454,7 @@ mod tests {
             advanced,
             ..Default::default()
         };
-        let req = CreateBoxRequest::from_options(&opts, None);
+        let req = CreateBoxRequest::from_options(&opts.into_entries(), None);
         let json = serde_json::to_string(&req).unwrap();
         assert!(
             !json.contains("security"),
@@ -1478,7 +1479,7 @@ mod tests {
             advanced,
             ..Default::default()
         };
-        let req = CreateBoxRequest::from_options(&opts, None);
+        let req = CreateBoxRequest::from_options(&opts.into_entries(), None);
         let json = serde_json::to_string(&req).unwrap();
         assert!(
             !json.contains("rate_limit") && !json.contains("kbps"),

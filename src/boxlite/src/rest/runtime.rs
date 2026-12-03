@@ -7,7 +7,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use crate::metrics::RuntimeMetrics;
 use crate::runtime::advanced_options::SecurityOptions;
 use crate::runtime::backend::RuntimeBackend;
-use crate::runtime::options::{BoxArchive, BoxOptions};
+use crate::runtime::options::{BoxArchive, BoxOptions, SecretBinding};
 use crate::{BoxInfo, CheckpointKind, CheckpointOptions, LiteBox};
 
 use super::client::ApiClient;
@@ -461,12 +461,12 @@ impl RuntimeBackend for RestRuntime {
                 .await;
         }
         options.sanitize_remote()?;
-        BoxOptions::validate_secret_entries(options.secrets.iter().filter_map(
-            |entry| match entry {
-                crate::CreateSecret::Inline(secret) => Some(secret),
-                crate::CreateSecret::Named(_) => None,
-            },
-        ))?;
+        BoxOptions::validate_secret_entries(options.secrets.entries.iter().filter_map(|entry| {
+            match entry {
+                SecretBinding::Inline(secret) => Some(secret),
+                SecretBinding::Named(_) => None,
+            }
+        }))?;
 
         // Validate only the caller's requested policy. An unset auto_stop means
         // "no auto-stop", so it must not borrow the server's default here —
@@ -503,7 +503,7 @@ impl RuntimeBackend for RestRuntime {
         }
 
         // The hosted store accepts at most 64 total entries in a mixed request.
-        if options.secrets.len() > 64 && options.has_named_secrets() {
+        if options.secrets.entries.len() > 64 && options.has_named_secrets() {
             return Err(BoxliteError::InvalidArgument(
                 "secrets must contain at most 64 entries".into(),
             ));
@@ -1421,8 +1421,7 @@ mod tests {
                 ..checkpoint_options("base")
             },
         ];
-        let named = checkpoint_options("base")
-            .with_secret_entries(vec![crate::CreateSecret::Named("shared".into())]);
+        let named = checkpoint_options("base").with_secret_reference("shared");
         assert!(matches!(
             RuntimeBackend::create(&runtime, named, None).await,
             Err(BoxliteError::InvalidArgument(_))
@@ -2034,7 +2033,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let request = CreateBoxRequest::from_options(&options, None);
+        let request = CreateBoxRequest::from_options(&options.into_entries(), None);
         let json = serde_json::to_value(&request).unwrap();
 
         assert_eq!(
@@ -2268,15 +2267,20 @@ mod tests {
                 "{value}".into(),
             )])),
         };
-        let options = crate::BoxOptions {
-            secrets: vec![secret],
-            ..Default::default()
-        };
+        let expected = serde_json::to_value(&secret).unwrap();
+        let mut options = crate::BoxOptions::default();
+        let inline: &mut Vec<crate::Secret> = &mut options.secrets;
+        inline.push(secret);
         runtime.create(options, None).await.unwrap();
         runtime.create(Default::default(), None).await.unwrap();
         let requests = server.await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|(headers, _)| headers.lines().next() == Some("POST /v1/boxes HTTP/1.1"))
+        );
         let body = |i: usize| serde_json::from_str::<serde_json::Value>(&requests[i].1).unwrap();
-        assert_eq!(body(0)["secrets"][0]["name"], "inline");
+        assert_eq!(body(0)["secrets"], serde_json::json!([expected]));
         assert!(body(1).get("secrets").is_none());
     }
 
@@ -2297,17 +2301,20 @@ mod tests {
                 "{value}".into(),
             )])),
         };
-        let options = BoxOptions {
+        let mut options = BoxOptions {
             secrets: vec![inline("first")],
             ..Default::default()
         }
-        .with_secret_entries(vec![
-            crate::CreateSecret::Named("shared".into()),
-            crate::CreateSecret::Inline(inline("second")),
-            crate::CreateSecret::Named("last".into()),
-        ]);
+        .with_secret_reference("shared");
+        options.secrets.push(inline("second"));
+        let options = options.with_secret_reference(String::from("last"));
         runtime.create(options, None).await.unwrap();
         let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].0.lines().next(),
+            Some("POST /v1/boxes HTTP/1.1")
+        );
         let body: serde_json::Value = serde_json::from_str(&requests[0].1).unwrap();
         let entries = body["secrets"].as_array().unwrap();
         assert_eq!(entries.len(), 4);
@@ -2315,12 +2322,11 @@ mod tests {
         assert_eq!(entries[1], serde_json::json!({"secret":"shared"}));
         assert_eq!(entries[2]["name"], "second");
         assert_eq!(entries[3], serde_json::json!({"secret":"last"}));
-        let oversized = vec![crate::CreateSecret::Named("shared".into()); 65];
-        let error = runtime
-            .create(BoxOptions::default().with_secret_entries(oversized), None)
-            .await
-            .err()
-            .unwrap();
+        let mut oversized = BoxOptions::default().with_secret_reference("shared");
+        for _ in 1..65 {
+            oversized = oversized.with_secret_reference("shared");
+        }
+        let error = runtime.create(oversized, None).await.err().unwrap();
         assert!(matches!(error, BoxliteError::InvalidArgument(_)));
     }
 

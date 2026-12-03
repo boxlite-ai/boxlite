@@ -75,7 +75,7 @@ mod required_headers_tests {
                 rootfs: boxlite::RootfsSpec::RootfsPath(rootfs.to_string_lossy().into_owned()),
                 ..Default::default()
             }
-            .with_secret_entries(Vec::new()),
+            .into(),
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
@@ -385,9 +385,7 @@ pub unsafe extern "C" fn boxlite_options_add_secret_reference(
         return BoxliteErrorCode::InvalidArgument;
     }
     opts.checkpoint_override = true;
-    opts.options
-        .secrets
-        .push(boxlite::CreateSecret::Named(name));
+    opts.options.secrets.push_reference(name);
     BoxliteErrorCode::Ok
 }
 
@@ -535,7 +533,7 @@ pub unsafe fn options_new(
                 rootfs: RootfsSpec::Image(image_str),
                 ..Default::default()
             }
-            .with_secret_entries(Vec::new()),
+            .into(),
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
@@ -812,16 +810,13 @@ pub unsafe fn options_add_secret_with_headers(
             }
             Some(headers)
         };
-        (*handle)
-            .options
-            .secrets
-            .push(boxlite::CreateSecret::Inline(Secret {
-                name,
-                hosts,
-                placeholder,
-                value,
-                headers,
-            }));
+        (*handle).options.secrets.push(Secret {
+            name,
+            hosts,
+            placeholder,
+            value,
+            headers,
+        });
     }
 }
 
@@ -919,7 +914,7 @@ mod headers_map_tests {
         let empty = CString::new("").unwrap();
         for (template_ptr, expected) in [(template.as_ptr(), "Bot {value}"), (empty.as_ptr(), "")] {
             let mut handle = OptionsHandle {
-                options: BoxOptions::default().with_secret_entries(Vec::new()),
+                options: BoxOptions::default().into(),
                 name: None,
                 checkpoint_override: false,
                 checkpoint_selected: false,
@@ -937,7 +932,8 @@ mod headers_map_tests {
                     1,
                 );
             }
-            let [boxlite::CreateSecret::Inline(secret)] = handle.options.secrets.as_slice() else {
+            let options = BoxOptions::try_from(handle.options.clone()).unwrap();
+            let [secret] = options.secrets.as_slice() else {
                 panic!("expected one inline secret")
             };
             let wire = serde_json::to_value(secret).unwrap();

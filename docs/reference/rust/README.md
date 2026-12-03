@@ -1097,16 +1097,16 @@ pub struct BoxOptions {
 ```
 
 `BoxOptions.secrets` accepts inline `Secret` values directly. On a hosted
-runtime, call `with_secret_entries` to append named organization references
-or additional inline values. Both `create` and `get_or_create` accept the
-result. Entries reach the server in the order supplied.
+runtime, call `with_secret_reference(name)` once for each saved organization
+secret. Both `create` and `get_or_create` accept the result. Each call appends
+a reference in order and the SDK sends the entries together when creating the Box.
 
 ```rust
 let options = boxlite::BoxOptions {
     secrets: vec![inline_secret],
     ..Default::default()
 };
-let options = options.with_secret_entries(vec![boxlite::CreateSecret::Named("openai".into())]);
+let options = options.with_secret_reference("openai");
 let worker = runtime.create(options, Some("worker".into())).await?;
 ```
 

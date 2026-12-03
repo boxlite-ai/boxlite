@@ -779,7 +779,6 @@ fn secret_reference_setter_rejects_missing_names_and_preserves_order() {
     use crate::options::{
         boxlite_options_add_secret_reference, boxlite_options_add_secret_with_headers,
     };
-    use boxlite::CreateSecret::{Inline, Named};
 
     unsafe {
         let mut opts = Box::from_raw(new_test_options());
@@ -793,7 +792,10 @@ fn secret_reference_setter_rejects_missing_names_and_preserves_order() {
                 BoxliteErrorCode::InvalidArgument
             );
         }
-        assert!(opts.options.secrets.is_empty());
+        assert_eq!(
+            serde_json::to_value(&opts.options.secrets).unwrap(),
+            serde_json::json!([])
+        );
         assert!(!opts.checkpoint_override);
 
         assert_eq!(
@@ -816,10 +818,11 @@ fn secret_reference_setter_rejects_missing_names_and_preserves_order() {
             boxlite_options_add_secret_reference(&mut *opts, c"last".as_ptr()),
             BoxliteErrorCode::Ok
         );
-        assert!(
-            matches!(opts.options.secrets.as_slice(), [Named(first), Inline(private), Named(last)]
-            if first == "first" && private.name == "private" && last == "last")
-        );
+        let entries = serde_json::to_value(&opts.options.secrets).unwrap();
+        assert_eq!(entries.as_array().unwrap().len(), 3);
+        assert_eq!(entries[0], serde_json::json!({"secret": "first"}));
+        assert_eq!(entries[1]["name"], "private");
+        assert_eq!(entries[2], serde_json::json!({"secret": "last"}));
     }
 }
 

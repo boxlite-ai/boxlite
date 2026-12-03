@@ -11,7 +11,7 @@ use crate::metrics::RuntimeMetrics;
 use crate::runtime::backend::RuntimeBackend;
 use crate::runtime::checkpoints::{CheckpointBackend, CheckpointHandle};
 use crate::runtime::images::ImageBackend;
-use crate::runtime::options::{BoxArchive, BoxliteOptions, CreateBoxOptions, CreateSecret};
+use crate::runtime::options::{BoxArchive, BoxliteOptions, CreateBoxOptions, SecretBindings};
 use crate::runtime::registries::RegistryBackend;
 use crate::runtime::rt_impl::{LocalRuntime, RuntimeImpl};
 use crate::runtime::signal_handler::install_signal_handler;
@@ -332,7 +332,7 @@ impl BoxliteRuntime {
     /// The box is immediately visible in `list_info()` after creation.
     pub async fn create(
         &self,
-        options: CreateBoxOptions<impl Into<CreateSecret>>,
+        options: CreateBoxOptions<impl Into<SecretBindings>>,
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
         // Reject incompatible option combinations at the create boundary (fail
@@ -349,7 +349,7 @@ impl BoxliteRuntime {
     /// compatible with the existing box.
     pub async fn get_or_create(
         &self,
-        options: CreateBoxOptions<impl Into<CreateSecret>>,
+        options: CreateBoxOptions<impl Into<SecretBindings>>,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
         options.sanitize_create()?;

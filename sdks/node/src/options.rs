@@ -599,44 +599,41 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
             .advanced
             .and_then(|advanced| advanced.capabilities)
             .map(Into::into);
-        let secrets = js_opts
-            .secrets
-            .unwrap_or_default()
-            .into_iter()
-            .map(|entry| {
-                if let Some(name) = entry.get("secret") {
-                    if let Some(name) = name.as_str()
-                        && entry.as_object().is_some_and(|o| o.len() == 1)
-                    {
-                        return Ok(boxlite::CreateSecret::Named(name.to_owned()));
-                    }
-                    return Err(Self::Error::InvalidArgument(
-                        "a named secret takes only a string secret key".into(),
-                    ));
+        let mut secrets = boxlite::runtime::options::SecretBindings::default();
+        for entry in js_opts.secrets.unwrap_or_default() {
+            if let Some(name) = entry.get("secret") {
+                if let Some(name) = name.as_str()
+                    && entry.as_object().is_some_and(|o| o.len() == 1)
+                {
+                    secrets.push_reference(name);
+                    continue;
                 }
-                let secret: JsSecret = serde_json::from_value(entry)
-                    .map_err(|_| Self::Error::InvalidArgument("invalid inline secret".into()))?;
-                // Deserialize the map shape explicitly: N-API's HashMap conversion
-                // also accepts arrays as numeric header names.
-                let headers = serde_json::from_value::<std::collections::BTreeMap<String, String>>(
-                    secret.headers,
+                return Err(Self::Error::InvalidArgument(
+                    "a named secret takes only a string secret key".into(),
+                ));
+            }
+            let secret: JsSecret = serde_json::from_value(entry)
+                .map_err(|_| Self::Error::InvalidArgument("invalid inline secret".into()))?;
+            // Deserialize the map shape explicitly: N-API's HashMap conversion
+            // also accepts arrays as numeric header names.
+            let headers = serde_json::from_value::<std::collections::BTreeMap<String, String>>(
+                secret.headers,
+            )
+            .map_err(|_| {
+                Self::Error::InvalidArgument(
+                    "Secret.headers must map header names to string templates".into(),
                 )
-                .map_err(|_| {
-                    Self::Error::InvalidArgument(
-                        "Secret.headers must map header names to string templates".into(),
-                    )
-                })?;
-                Ok(boxlite::CreateSecret::Inline(Secret {
-                    placeholder: secret
-                        .placeholder
-                        .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", secret.name)),
-                    name: secret.name,
-                    value: secret.value,
-                    hosts: secret.hosts.unwrap_or_default(),
-                    headers: Some(headers),
-                }))
-            })
-            .collect::<Result<Vec<_>, Self::Error>>()?;
+            })?;
+            secrets.push(Secret {
+                placeholder: secret
+                    .placeholder
+                    .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", secret.name)),
+                name: secret.name,
+                value: secret.value,
+                hosts: secret.hosts.unwrap_or_default(),
+                headers: Some(headers),
+            });
+        }
 
         let mut advanced = AdvancedBoxOptions::default();
         advanced.set_privileged(privileged);
@@ -1116,8 +1113,8 @@ mod tests {
             "name": "openai", "value":"sk-test","hosts":["api.openai.com"],
             "headers":{"Authorization":"Bot {value}","X-Key":"{value}"}
         })]);
-        let entries = CreateBoxOptions::try_from(js).unwrap().secrets;
-        let [boxlite::CreateSecret::Inline(secret)] = entries.as_slice() else {
+        let options = BoxOptions::try_from(CreateBoxOptions::try_from(js).unwrap()).unwrap();
+        let [secret] = options.secrets.as_slice() else {
             panic!("expected one inline secret")
         };
         assert_eq!(secret.name, "openai");
@@ -1132,8 +1129,9 @@ mod tests {
     fn secret_binding_accepts_a_name_without_inline_fields() {
         let js = js_options_with_secrets(vec![serde_json::json!({"secret": "shared"})]);
         let entries = CreateBoxOptions::try_from(js).unwrap().secrets;
-        assert!(
-            matches!(entries.as_slice(), [boxlite::CreateSecret::Named(name)] if name == "shared")
+        assert_eq!(
+            serde_json::to_value(entries).unwrap(),
+            serde_json::json!([{"secret": "shared"}])
         );
     }
 

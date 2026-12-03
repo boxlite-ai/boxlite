@@ -376,18 +376,18 @@ mod registry_options_tests {
     }
 }
 
-/// Box options with inline secret values. Use [`BoxOptions::with_secret_entries`] to
+/// Box options with inline secret values. Use [`BoxOptions::with_secret_reference`] to
 /// include hosted organization secrets when creating a box.
-pub type BoxOptions = CreateBoxOptions<Secret>;
+pub type BoxOptions = CreateBoxOptions<Vec<Secret>>;
 
 /// Box creation options with an ordered list of secret entries.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(
     rename = "BoxOptions",
     default = "CreateBoxOptions::defaults",
-    bound(deserialize = "S: serde::Deserialize<'de>")
+    bound(deserialize = "S: Default + serde::Deserialize<'de>")
 )]
-pub struct CreateBoxOptions<S = CreateSecret> {
+pub struct CreateBoxOptions<S = SecretBindings> {
     /// CPU allocation; fractional values require a Linux execution host.
     /// For REST runtimes, this requirement applies to the server.
     #[serde(serialize_with = "super::cpu_count::serialize_optional")]
@@ -516,23 +516,41 @@ pub struct CreateBoxOptions<S = CreateSecret> {
     /// The placeholder (e.g., `<BOXLITE_SECRET:openai>`) is only a dummy value
     /// for the guest's environment; the real value never enters the VM.
     #[serde(default)]
-    pub secrets: Vec<S>,
+    pub secrets: S,
 }
 
-/// An inline value or a hosted organization secret used during Box creation.
+/// Ordered secrets for a Box creation request that can include organization references.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct SecretBindings {
+    pub(crate) entries: Vec<SecretBinding>,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum CreateSecret {
-    /// Resolve an organization secret by name through a hosted runtime.
+pub(crate) enum SecretBinding {
     #[serde(rename = "secret")]
     Named(String),
-    /// Store the value and routing rules with this Box.
     #[serde(untagged)]
     Inline(Secret),
 }
 
-impl From<Secret> for CreateSecret {
-    fn from(secret: Secret) -> Self {
-        Self::Inline(secret)
+impl SecretBindings {
+    /// Append a Box-specific value after the existing bindings.
+    pub fn push(&mut self, secret: Secret) {
+        self.entries.push(SecretBinding::Inline(secret));
+    }
+
+    /// Append an organization secret by name after the existing bindings.
+    pub fn push_reference(&mut self, name: impl Into<String>) {
+        self.entries.push(SecretBinding::Named(name.into()));
+    }
+}
+
+impl From<Vec<Secret>> for SecretBindings {
+    fn from(secrets: Vec<Secret>) -> Self {
+        Self {
+            entries: secrets.into_iter().map(SecretBinding::Inline).collect(),
+        }
     }
 }
 
@@ -709,18 +727,23 @@ impl Default for BoxOptions {
     }
 }
 
-impl BoxOptions {
-    /// Append inline values and hosted organization references in the supplied order.
-    pub fn with_secret_entries(self, entries: Vec<CreateSecret>) -> CreateBoxOptions {
+impl<S> CreateBoxOptions<S> {
+    /// Append a hosted organization secret by name. Multiple calls preserve their order.
+    #[must_use]
+    pub fn with_secret_reference(self, name: impl Into<String>) -> CreateBoxOptions
+    where
+        S: Into<SecretBindings>,
+    {
         let mut options = self.into_entries();
-        options.secrets.extend(entries);
+        options.secrets.push_reference(name);
         options
     }
-}
 
-impl<S> CreateBoxOptions<S> {
     #[allow(deprecated)]
-    fn defaults() -> Self {
+    fn defaults() -> Self
+    where
+        S: Default,
+    {
         Self {
             cpus: None,
             memory_mib: None,
@@ -743,12 +766,12 @@ impl<S> CreateBoxOptions<S> {
             cmd: None,
             user: None,
             tty: false,
-            secrets: Vec::new(),
+            secrets: S::default(),
         }
     }
 
     #[allow(deprecated)]
-    fn split_secrets<T>(self) -> (CreateBoxOptions<T>, Vec<S>) {
+    fn split_secrets<T: Default>(self) -> (CreateBoxOptions<T>, S) {
         (
             CreateBoxOptions {
                 cpus: self.cpus,
@@ -772,7 +795,7 @@ impl<S> CreateBoxOptions<S> {
                 cmd: self.cmd,
                 user: self.user,
                 tty: self.tty,
-                secrets: Vec::new(),
+                secrets: T::default(),
             },
             self.secrets,
         )
@@ -780,10 +803,10 @@ impl<S> CreateBoxOptions<S> {
 
     pub(crate) fn into_entries(self) -> CreateBoxOptions
     where
-        S: Into<CreateSecret>,
+        S: Into<SecretBindings>,
     {
         let (mut options, entries) = self.split_secrets();
-        options.secrets = entries.into_iter().map(Into::into).collect();
+        options.secrets = entries.into();
         options
     }
 
@@ -809,7 +832,7 @@ impl<S> CreateBoxOptions<S> {
     #[cfg(feature = "rest")]
     pub(crate) fn checkpoint_source(&self) -> BoxliteResult<Option<&str>>
     where
-        S: serde::Serialize,
+        S: Default + serde::Serialize,
     {
         let RootfsSpec::Checkpoint(checkpoint) = &self.rootfs else {
             return Ok(None);
@@ -950,8 +973,15 @@ impl CreateBoxOptions {
     #[cfg(feature = "rest")]
     pub(crate) fn has_named_secrets(&self) -> bool {
         self.secrets
+            .entries
             .iter()
-            .any(|entry| matches!(entry, CreateSecret::Named(_)))
+            .any(|entry| matches!(entry, SecretBinding::Named(_)))
+    }
+}
+
+impl From<BoxOptions> for CreateBoxOptions {
+    fn from(options: BoxOptions) -> Self {
+        options.into_entries()
     }
 }
 
@@ -961,10 +991,11 @@ impl TryFrom<CreateBoxOptions> for BoxOptions {
     fn try_from(request: CreateBoxOptions) -> BoxliteResult<Self> {
         let (mut options, entries) = request.split_secrets();
         options.secrets = entries
+            .entries
             .into_iter()
             .map(|entry| match entry {
-                CreateSecret::Inline(secret) => Ok(secret),
-                CreateSecret::Named(_) => Err(BoxliteError::Unsupported(
+                SecretBinding::Inline(secret) => Ok(secret),
+                SecretBinding::Named(_) => Err(BoxliteError::Unsupported(
                     "Named secrets require a hosted runtime".into(),
                 )),
             })
@@ -3416,7 +3447,7 @@ mod tests {
             secrets: vec![test_secret()],
             ..Default::default()
         }
-        .with_secret_entries(vec![CreateSecret::Named("shared".into())]);
+        .with_secret_reference("shared");
         let json = serde_json::to_value(&opts).unwrap();
         assert_eq!(
             json["secrets"],
@@ -3428,8 +3459,7 @@ mod tests {
 
     #[test]
     fn local_secret_validation_rejects_a_stored_organization_reference() {
-        let opts =
-            BoxOptions::default().with_secret_entries(vec![CreateSecret::Named("shared".into())]);
+        let opts = BoxOptions::default().with_secret_reference("shared");
         let stored = serde_json::to_value(&opts).unwrap();
         assert!(serde_json::from_value::<BoxOptions>(stored).is_err());
         assert!(matches!(

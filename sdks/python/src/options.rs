@@ -863,25 +863,22 @@ impl TryFrom<PyBoxOptions> for CreateBoxOptions {
             }
         }
 
-        // Convert Python secrets to Rust secrets
-        let entries = py_opts
-            .secrets
-            .into_iter()
-            .map(|entry| match entry {
-                PyCreateSecret::Named(name) => boxlite::CreateSecret::Named(name),
-                PyCreateSecret::Inline(s) => boxlite::CreateSecret::Inline(boxlite::Secret {
-                    name: s.name.clone(),
-                    hosts: s.hosts,
+        let mut options = Self::from(opts);
+        for entry in py_opts.secrets {
+            match entry {
+                PyCreateSecret::Named(name) => options.secrets.push_reference(name),
+                PyCreateSecret::Inline(s) => options.secrets.push(boxlite::Secret {
                     placeholder: s
                         .placeholder
                         .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", s.name)),
+                    name: s.name,
+                    hosts: s.hosts,
                     value: s.value,
                     headers: s.headers,
                 }),
-            })
-            .collect();
-
-        Ok(opts.with_secret_entries(entries))
+            }
+        }
+        Ok(options)
     }
 }
 
@@ -1391,8 +1388,8 @@ mod tests {
             )
             .unwrap(),
         )];
-        let entries = CreateBoxOptions::try_from(options).unwrap().secrets;
-        let boxlite::CreateSecret::Inline(secret) = &entries[0] else {
+        let options = BoxOptions::try_from(CreateBoxOptions::try_from(options).unwrap()).unwrap();
+        let [secret] = options.secrets.as_slice() else {
             panic!("inline expected")
         };
         let wire = serde_json::to_value(secret).unwrap();
