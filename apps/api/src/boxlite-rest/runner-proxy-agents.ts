@@ -37,6 +37,9 @@ export class RunnerProxyAgents implements OnModuleDestroy {
 
   private manageIdleSockets<T extends http.Agent>(agent: T): T {
     agent.on('free', (socket: Socket) => {
+      // Node's own free handler has already run: a socket it evicted at the free
+      // cap is destroyed and never parked, so it needs no idle timer.
+      if (socket.destroyed || !this.isPooled(agent, socket)) return
       this.clearIdleTimer(socket)
       const timer = setTimeout(() => {
         if (this.idleSockets.get(socket) !== timer) return
@@ -68,7 +71,12 @@ export class RunnerProxyAgents implements OnModuleDestroy {
   onModuleDestroy(): void {
     for (const timer of this.idleSockets.values()) clearTimeout(timer)
     this.idleSockets.clear()
-    this.http.destroy()
-    this.https.destroy()
+    // Requests in flight keep their sockets until they finish; only pooled ones
+    // are torn down here, so shutdown does not cut a live proxy response.
+    for (const agent of [this.http, this.https]) {
+      for (const sockets of Object.values(agent.freeSockets)) {
+        for (const socket of sockets ?? []) socket.destroy()
+      }
+    }
   }
 }

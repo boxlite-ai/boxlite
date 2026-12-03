@@ -128,8 +128,8 @@ export class BoxliteWsProxyService {
           const bindReusedSocketDeadline = () => {
             if (proxyReq.reusedSocket === true) this.bindRunnerHandshakeDeadline(proxyReq)
           }
-          proxyReq.once('socket', bindReusedSocketDeadline)
           if (proxyReq.socket) bindReusedSocketDeadline()
+          else proxyReq.once('socket', bindReusedSocketDeadline)
           upgradeReq.__boxliteAttachAudit?.bind(proxyReq)
           upgradeReq.__boxliteAttachHandshake?.bind(proxyReq)
         },
