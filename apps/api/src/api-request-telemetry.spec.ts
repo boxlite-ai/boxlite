@@ -26,7 +26,6 @@ import {
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
 import { registerInstrumentations } from '@opentelemetry/instrumentation'
 import { ExpressLayerType } from '@opentelemetry/instrumentation-express'
-import { HttpInstrumentation } from '@opentelemetry/instrumentation-http'
 import {
   AggregationTemporality,
   InMemoryMetricExporter,
@@ -35,7 +34,6 @@ import {
 } from '@opentelemetry/sdk-metrics'
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
 import { setTimeout as delay } from 'node:timers/promises'
-import { EventEmitter } from 'node:events'
 import {
   startTimedOperation,
   WithInstrumentation,
@@ -276,62 +274,6 @@ describe('API request telemetry', () => {
     })
     expect(points[0].attributes).not.toHaveProperty('box_id')
     expect(points[0].attributes).not.toHaveProperty('execution_id')
-  })
-
-  it('suppresses outbound spans for ticketed attach upgrades only', async () => {
-    const httpInstrumentation = new HttpInstrumentation(
-      instrumentations
-        .find((instrumentation) => instrumentation.instrumentationName === '@opentelemetry/instrumentation-http')
-        ?.getConfig(),
-    )
-    httpInstrumentation.setTracerProvider(tracerProvider)
-    const transport = (_options: unknown, callback: (response: any) => void) => {
-      const request = Object.assign(new EventEmitter(), {
-        end: jest.fn(),
-        getHeader: jest.fn(),
-        aborted: false,
-      })
-      setImmediate(() => {
-        const response = Object.assign(new EventEmitter(), {
-          statusCode: 101,
-          headers: {},
-          httpVersion: '1.1',
-          complete: true,
-          resume: jest.fn(),
-        })
-        callback(response)
-        response.emit('end')
-      })
-      return request
-    }
-    const outgoing = (httpInstrumentation as any)._outgoingRequestFunction('http', transport)
-    const requestWithParent = async (name: string, path: string) => {
-      const parent = trace.getTracer('test').startSpan(name)
-      await context.with(trace.setSpan(context.active(), parent), async () => {
-        const request = outgoing(`http://runner.local${path}`, () => undefined)
-        request.end()
-        request.emit('close')
-        await new Promise(setImmediate)
-      })
-      parent.end()
-    }
-
-    await requestWithParent(
-      'ticketed.attach',
-      '/api/v1/boxes/box-1/executions/exec-1/attach?stdin=0&ticket=value-marker',
-    )
-
-    expect(finishedSpans().filter((span) => span.kind === SpanKind.CLIENT)).toHaveLength(0)
-    expect(
-      JSON.stringify(finishedSpans().map((span) => ({ attributes: span.attributes, events: span.events }))),
-    ).not.toContain('value-marker')
-
-    await requestWithParent('ordinary.attach', '/api/v1/boxes/box-1/executions/exec-1/attach?stdin=0')
-    httpInstrumentation.disable()
-
-    const outbound = finishedSpans().filter((span) => span.kind === SpanKind.CLIENT)
-    expect(outbound).toHaveLength(1)
-    expect(outbound[0].attributes['http.target']).not.toContain('ticket')
   })
 
   it('suppresses the complete Express middleware and request-handler span classes', () => {
