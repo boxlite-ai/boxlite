@@ -102,10 +102,21 @@ jobs:
       # public. The lint workflow also runs this on PRs touching the
       # template; this re-run validates the actually-rendered dist/install.sh
       # (placeholders substituted, real digests embedded).
+      - name: Check out the installer test and packaging workflow
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/workflows/package-runtime.yml
+            /scripts/release/test_install.sh
+          persist-credentials: false
+
       - name: Validate rendered installer
         env:
           BOXLITE_INSTALL_TEMPLATE: dist/install.sh
-        run: bash scripts/release/test_install.sh
+        run: bash .release-ci/scripts/release/test_install.sh
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2

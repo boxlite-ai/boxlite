@@ -54,7 +54,7 @@ test('stage binds candidate files and GHCR pins to the tagged commit and produce
     `#!/bin/sh
 case "$*" in
   *commits/refs%2Ftags%2F*) printf '{"sha":"%s"}\\n' "$SHA" ;;
-  *actions/runs/10/artifacts*) cat index.json ;;
+  *actions/runs/*/artifacts*) cat index.json ;;
   *releases/7/assets*) jq -s '[.]' uploads.jsonl ;;
   'api --method PATCH '*) touch public ;;
   *releases/7) if test -f public; then printf '{"tag_name":"v1.2.3","draft":false}'; else printf '{"tag_name":"v1.2.3","draft":true}'; fi ;;
@@ -63,8 +63,10 @@ case "$*" in
     jq -sc --argjson id "$id" '.[]|select(.id != $id)' uploads.jsonl > next
     mv next uploads.jsonl
     echo "delete $id" >>changes ;;
+  'release download '*) cp published-manifest.json "$9/$7" ;;
   'release upload '*)
     name=$(basename "$4")
+    if test "$name" = release-candidate.json; then cp "$4" published-manifest.json || exit 1; fi
     digest=$(shasum -a 256 "$4" | cut -d' ' -f1)
     if test "$7" = '--clobber'; then
       jq -sc --arg name "$name" '.[]|select(.name != $name)' uploads.jsonl > next
@@ -243,4 +245,34 @@ esac
   writeFileSync(join(runtimeDir, 'producer.json'), JSON.stringify({ run: 10, attempt: 1, sha }))
   rmSync(join(runtimeDir, 'install.sh.sha256'))
   assert.match(stage('missing-sidecar').stderr, /Missing install.sh.sha256/)
+
+  await t.test('republishing the Runner records its current archive, GHCR pin and fallback producers', () => {
+    // Publish over the original sealed manifest from run 10, then inspect what a repair would read.
+    setAssets([old])
+    cpSync(join(dir, 'candidate/release-candidate.json'), join(dir, 'published-manifest.json'))
+    writeFileSync(join(dir, 'public'), '')
+    const runnerGroup = 'runner-linux-amd64'
+    const runnerPins = { manifest: hash('replacement manifest'), archive: hash('replacement runner') }
+    writeFileSync(join(dir, 'staged', runnerGroup, archive), 'replacement runner')
+    writeFileSync(join(dir, 'staged', runnerGroup, archive + '.sha256'), runnerPins.archive)
+    writeFileSync(join(dir, 'staged/ghcr-runner/runner.json'), JSON.stringify(runnerPins))
+    const producers = { [runnerGroup]: 701, 'ghcr-runner': 702 }
+    for (const [name, id] of Object.entries(producers)) {
+      writeFileSync(join(dir, 'staged', name, 'producer.json'), JSON.stringify({ sha, run: 11, attempt: 1 }))
+      index.find(item => item.name === name).id = id
+    }
+    writeFileSync(join(dir, 'index.json'), JSON.stringify([{ artifacts: index }]))
+    const built = stage('replacement', 'component', { COMPONENT_GROUP: runnerGroup, IMAGES: '[]', GITHUB_RUN_ID: '11' })
+    assert.equal(built.status, 0, built.stderr)
+    const attached = stage('replacement', 'attach', { REPAIR_GROUP: runnerGroup, RELEASE_ID: '7', CANDIDATE_DIGEST: built.stdout.trim() })
+    assert.equal(attached.status, 0, attached.stderr)
+    const published = JSON.parse(readFileSync(join(dir, 'published-manifest.json')))
+    assert.deepEqual(published.runner, runnerPins)
+    assert.equal(published.assets[archive].digest, runnerPins.archive)
+    for (const [name, id] of Object.entries(producers))
+      assert.deepEqual(published.producers[name], { id, attempt: 1, run: 11 })
+    assert.equal(published.run, receipt.run)
+    assert.deepEqual(published.images, receipt.images)
+    assert.deepEqual(published.assets['install.sh'], receipt.assets['install.sh'])
+  })
 })
