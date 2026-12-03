@@ -203,6 +203,33 @@ impl BaseDiskStore {
         Ok(records)
     }
 
+    /// List bases of a kind with no direct box references.
+    /// Disk backing dependencies must still be checked before collection.
+    pub(crate) fn list_unreferenced_by_kind(
+        &self,
+        kind: BaseDiskKind,
+    ) -> BoxliteResult<Vec<BaseDiskID>> {
+        let conn = self.db.conn();
+        let mut stmt = db_err!(conn.prepare(
+            "SELECT id FROM base_disk \
+             WHERE kind = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM base_disk_ref WHERE base_disk_id = base_disk.id)"
+        ))?;
+        let rows = db_err!(stmt.query_map(rusqlite::params![kind.as_str()], |row| row.get(0)))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let id_str: String = db_err!(row)?;
+            let id = BaseDiskID::parse(&id_str).ok_or_else(|| {
+                BoxliteError::Database(format!(
+                    "Invalid base_disk_id in base_disk table: {}",
+                    id_str
+                ))
+            })?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
     /// Delete a base disk record by ID.
     pub(crate) fn delete(&self, id: &BaseDiskID) -> BoxliteResult<()> {
         let conn = self.db.conn();
@@ -241,8 +268,13 @@ impl BaseDiskStore {
     ///
     /// Used during box deletion to know which bases may become orphaned.
     pub(crate) fn remove_all_refs_for_box(&self, box_id: &str) -> BoxliteResult<Vec<BaseDiskID>> {
-        let conn = self.db.conn();
+        Self::remove_refs(&self.db.conn(), box_id)
+    }
 
+    pub(super) fn remove_refs(
+        conn: &rusqlite::Connection,
+        box_id: &str,
+    ) -> BoxliteResult<Vec<BaseDiskID>> {
         // Collect affected base_disk_ids BEFORE deleting.
         let mut stmt =
             db_err!(conn.prepare("SELECT base_disk_id FROM base_disk_ref WHERE box_id = ?1"))?;
@@ -411,6 +443,63 @@ mod tests {
         assert!(store.find_by_id(&id("base0001")).unwrap().is_some());
         store.delete(&id("base0001")).unwrap();
         assert!(store.find_by_id(&id("base0001")).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_list_unreferenced_by_kind_filters_refs_and_kind() {
+        let db = test_db();
+        let store = BaseDiskStore::new(db);
+        assert!(
+            store
+                .list_unreferenced_by_kind(BaseDiskKind::CloneBase)
+                .unwrap()
+                .is_empty()
+        );
+        for (disk_id, kind) in [
+            ("base0001", BaseDiskKind::CloneBase),
+            ("base0002", BaseDiskKind::CloneBase),
+            ("snap0001", BaseDiskKind::Snapshot),
+            ("root0001", BaseDiskKind::Rootfs),
+        ] {
+            store
+                .insert(&make_disk(disk_id, "box-1", None, kind, "/bases/test"))
+                .unwrap();
+        }
+        store.add_ref(&id("base0002"), "box-1").unwrap();
+        for (kind, expected) in [
+            (BaseDiskKind::CloneBase, "base0001"),
+            (BaseDiskKind::Snapshot, "snap0001"),
+            (BaseDiskKind::Rootfs, "root0001"),
+        ] {
+            assert_eq!(
+                store.list_unreferenced_by_kind(kind).unwrap(),
+                vec![id(expected)]
+            );
+        }
+    }
+
+    #[test]
+    fn test_list_unreferenced_by_kind_rejects_invalid_id() {
+        let db = test_db();
+        let store = BaseDiskStore::new(db.clone());
+        store
+            .insert(&make_disk(
+                "base0001",
+                "box-1",
+                None,
+                BaseDiskKind::CloneBase,
+                "/bases/test",
+            ))
+            .unwrap();
+        db.conn()
+            .execute("UPDATE base_disk SET id = 'invalid'", [])
+            .unwrap();
+        let error = store
+            .list_unreferenced_by_kind(BaseDiskKind::CloneBase)
+            .unwrap_err();
+        assert!(
+            matches!(error, BoxliteError::Database(message) if message.contains("Invalid base_disk_id"))
+        );
     }
 
     #[test]
