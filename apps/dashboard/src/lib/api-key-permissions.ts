@@ -17,7 +17,7 @@ export const API_KEY_PERMISSION_LABELS: Record<string, string> = {
   'read:registries': 'View registries',
   'write:registries': 'Manage registry credentials',
   'delete:registries': 'Delete registry credentials',
-  'read:secrets': 'List secret names',
+  'read:secrets': 'View secret metadata',
   'write:secrets': 'Create and delete secrets',
   'read:members': 'View members',
   'write:members': 'Manage members and invitations',

@@ -579,6 +579,7 @@ describe('Sidebar primary navigation', () => {
     expect([...infrastructure.querySelectorAll('a')].map((link) => link.getAttribute('href'))).toEqual([
       '/dashboard/volumes',
       '/dashboard/domains',
+      '/dashboard/secrets',
     ])
     expect(infrastructure.querySelector('[aria-label="Toggle Management navigation"]')).toBeNull()
   })

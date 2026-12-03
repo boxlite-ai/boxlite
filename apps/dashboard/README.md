@@ -1782,3 +1782,24 @@ and action wiring, not guest connectivity.
 ## Subscription cancellation
 
 Owners can cancel from Billing Overview or the Plans current-plan card using one shared dialog with optional feedback. See [subscription cancellation](docs/subscription-cancellation.md) for the request contract, retry behavior, release dependency and local mock review instructions.
+
+## Organization secrets
+
+Open **Infrastructure → Secrets** to manage credentials for the selected organization.
+Members with `read:secrets` can page through names and allowed hosts. Expand a row for
+its immutable ID, request header templates and guest placeholder.
+
+With `write:secrets`, choose **Create secret**, enter the value in the masked field
+and supply at least one host and one header. For example, a template of
+`Bearer {value}` on the `Authorization` header applies the credential on matching hosts.
+Each template takes one literal `{value}`.
+
+Closing the form, creating the secret or
+switching organizations clears the draft. Saved records show routing metadata.
+
+To remove a secret, choose **Delete** on its row and confirm the name.
+A Box that references the secret prevents removal, even while stopped. Destroy the
+referencing Box before retrying.
+
+After an interrupted deletion the page reloads the
+list, and retrying the open confirmation targets the originally selected ID.
