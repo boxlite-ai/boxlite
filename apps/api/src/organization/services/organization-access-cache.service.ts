@@ -24,9 +24,15 @@ redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
 return 1
 `
 
+// The generation counter must outlive any read that captured it, but not live
+// forever for organizations and memberships that are gone; a fresh counter after
+// expiry only costs one lost cache fill, never a stale write.
+const GENERATION_TTL_SECONDS = 3600
+
 const INVALIDATE = `
 local generation = redis.call('INCR', KEYS[1])
 redis.call('DEL', KEYS[2])
+if generation == 1 then redis.call('EXPIRE', KEYS[1], ${GENERATION_TTL_SECONDS}) end
 return generation
 `
 
@@ -35,8 +41,15 @@ export type OrganizationMembershipReference = {
   userId: string
 }
 
+// PostgreSQL matches UUIDs case-insensitively while Redis keys are exact, so a
+// mixed-case identifier from a URL must share the entry its canonical form fills
+// and invalidates.
+function canonicalId(id: string): string {
+  return id.toLowerCase()
+}
+
 export function organizationMembershipCacheKey(organizationId: string, userId: string): string {
-  return `organization-user:${organizationId}:${userId}`
+  return `organization-user:${canonicalId(organizationId)}:${canonicalId(userId)}`
 }
 
 function generationKey(cacheKey: string): string {
@@ -86,7 +99,7 @@ export class OrganizationAccessCache {
     organizationId: string,
     loader: () => Promise<Organization | null>,
   ): Promise<Organization | null> {
-    return this.read(`organization:${organizationId}`, ORGANIZATION_CACHE_TTL_SECONDS, loader, (raw) => {
+    return this.read(`organization:${canonicalId(organizationId)}`, ORGANIZATION_CACHE_TTL_SECONDS, loader, (raw) => {
       const organization = Object.assign(Object.create(Organization.prototype), JSON.parse(raw)) as Organization
       for (const field of ['createdAt', 'updatedAt', 'suspendedAt', 'suspendedUntil'] as const) {
         const value = organization[field]
@@ -119,17 +132,52 @@ export class OrganizationAccessCache {
     loader: () => Promise<T | null>,
     parse: (raw: string) => T,
   ): Promise<T | null> {
-    const cached = await this.redis.get(cacheKey)
-    if (cached !== null) return parse(cached)
+    // Redis is an accelerator here: a read or write that fails falls back to the
+    // loader or the loaded value instead of turning a transient cache error into
+    // a denied request.
+    const cached = await this.readEntry(cacheKey)
+    if (cached !== null) {
+      try {
+        return parse(cached)
+      } catch (error) {
+        logger.warn(`Discarding unreadable cache entry ${cacheKey}: ${error}`)
+      }
+    }
 
-    const generation = (await this.redis.get(generationKey(cacheKey))) ?? '0'
+    const generation = (await this.readGeneration(generationKey(cacheKey))) ?? '0'
     const serialized = await this.singleflight.run<string | null>(`${cacheKey}:generation:${generation}`, async () => {
       const value = await loader()
       if (!value) return null
       const raw = JSON.stringify(value)
-      await this.redis.eval(SET_IF_GENERATION, 2, generationKey(cacheKey), cacheKey, generation, raw, ttlSeconds)
+      await this.writeEntry(cacheKey, generation, raw, ttlSeconds)
       return raw
     })
     return serialized === null ? null : parse(serialized)
+  }
+
+  private async readEntry(cacheKey: string): Promise<string | null> {
+    try {
+      return await this.redis.get(cacheKey)
+    } catch (error) {
+      logger.warn(`Could not read ${cacheKey} from Redis; loading from the database: ${error}`)
+      return null
+    }
+  }
+
+  private async readGeneration(key: string): Promise<string | null | undefined> {
+    try {
+      return await this.redis.get(key)
+    } catch (error) {
+      logger.warn(`Could not read generation ${key}; loading uncached: ${error}`)
+      return undefined
+    }
+  }
+
+  private async writeEntry(cacheKey: string, generation: string, raw: string, ttlSeconds: number): Promise<void> {
+    try {
+      await this.redis.eval(SET_IF_GENERATION, 2, generationKey(cacheKey), cacheKey, generation, raw, ttlSeconds)
+    } catch (error) {
+      logger.warn(`Could not fill ${cacheKey} in Redis; serving the loaded value: ${error}`)
+    }
   }
 }

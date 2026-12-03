@@ -58,6 +58,24 @@ describe('OrganizationService nested virtualization cache', () => {
     expect(organizationRepository.findOne).toHaveBeenCalledTimes(cacheEnabled ? 1 : 2)
   })
 
+  it('reads the dispatch-time policy from the database even when the cache is enabled', async () => {
+    const { service, organizationRepository, configService } = makeService(
+      organization({ nestedVirtualizationEnabled: false }),
+    )
+    configService.get.mockImplementation((key: string) => key === 'apiModuleCache.enabled')
+    await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(false)
+
+    organizationRepository.findOne.mockResolvedValue(organization({ nestedVirtualizationEnabled: true }))
+    // An administrator's disable must reach the next dispatch on this replica at once.
+    await expect(service.readNestedVirtualizationPolicy('org-1')).resolves.toBe(true)
+    await expect(service.readNestedVirtualizationPolicy('org-1')).resolves.toBe(true)
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(3)
+
+    // The dispatch read never feeds the admission cache.
+    await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(false)
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(3)
+  })
+
   it('coalesces concurrent cache misses', async () => {
     const { service, organizationRepository, configService } = makeService(
       organization({ nestedVirtualizationEnabled: true }),
