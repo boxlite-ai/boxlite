@@ -152,7 +152,7 @@ if metrics.memory_usage_bytes > 0.8 * (1024**3):  # 80% of 1GB
 | Data analysis | `python:slim` | 2 | 2048 MiB | None | More memory for pandas/numpy |
 | Web browsing | Use `BrowserBox` | 2 | 2048 MiB | None | Chromium needs resources |
 | Multi-tool agent | `python:slim` | 2 | 1024 MiB | None | Balance cost vs. capability |
-| Persistent env | `python:slim` | 1 | 512 MiB | 10 GB | `auto_delete=0` keeps state across stop |
+| Persistent env | `python:slim` | 1 | 512 MiB | 10 GiB | `auto_delete=0` keeps state across stop |
 
 ### Starter configuration
 

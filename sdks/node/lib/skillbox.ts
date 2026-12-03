@@ -62,7 +62,7 @@ export interface SkillBoxOptions {
   rootfsPath?: string;
   /** Memory allocation in MiB (default: 4096) */
   memoryMib?: number;
-  /** Disk size in GB (default: 10) */
+  /** Disk size in GiB (default: 10) */
   diskSizeGb?: number;
   /** Local port for noVNC HTTP access (default: 0 for random) */
   guiHttpPort?: number;
