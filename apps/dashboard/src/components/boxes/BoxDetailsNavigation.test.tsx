@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   loading: false,
   error: false,
   writable: true,
+  canReadAuditLogs: true,
   pending: false,
   start: vi.fn(),
   terminalMounts: vi.fn(),
@@ -39,7 +40,8 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: { id: mocks.organizationId },
     authenticatedUserOrganizationMember: { role: 'OWNER' },
-    authenticatedUserHasPermission: () => mocks.writable,
+    authenticatedUserHasPermission: (permission: string) =>
+      permission === 'read:audit_logs' ? mocks.canReadAuditLogs : mocks.writable,
   }),
 }))
 vi.mock('@/hooks/mutations/useStartBoxMutation', () => ({
@@ -134,6 +136,7 @@ describe('BoxTerminal page', () => {
     mocks.loading = false
     mocks.error = false
     mocks.writable = true
+    mocks.canReadAuditLogs = true
     mocks.pending = false
     mocks.start.mockResolvedValue(undefined)
     mocks.refetch.mockResolvedValue(undefined)
@@ -379,10 +382,17 @@ describe('BoxTerminal page', () => {
     },
   )
 
-  it('omits the Audit Logs tab without permission to read audit logs', async () => {
-    mocks.writable = false
-    await renderPage()
-    const tabs = [...document.querySelectorAll('nav[aria-label="Box pages"] a')].map((link) => link.textContent)
-    expect(tabs).toEqual(['Overview', 'Terminal'])
-  })
+  it.each([
+    ['omits', false, true, ['Overview', 'Terminal']],
+    ['shows', true, false, ['Overview', 'Terminal', 'Audit Logs']],
+  ] as const)(
+    '%s the Audit Logs tab when audit read is %s and Box write is %s',
+    async (_, canReadAuditLogs, writable, expected) => {
+      mocks.canReadAuditLogs = canReadAuditLogs
+      mocks.writable = writable
+      await renderPage()
+      const tabs = [...document.querySelectorAll('nav[aria-label="Box pages"] a')].map((link) => link.textContent)
+      expect(tabs).toEqual(expected)
+    },
+  )
 })

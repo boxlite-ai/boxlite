@@ -341,7 +341,8 @@ invitation create and delete; member removal and role change. Exec, file transfe
 tunnels and platform administration stay in the store but are not shown.
 
 Rows show time, actor, a verb such as **Created** or **Invited**, the target type and ID,
-and **Succeeded** or **Failed**. Targets are plain text, not links: a deleted Box has no page,
+and **Succeeded**, **Failed**, or **Unknown** for a request still running or one that ended
+without a recorded status. Targets are plain text, not links: a deleted Box has no page,
 and its history stays readable here by ID. Clicking a row opens a side panel with the
 event's details: source, IP address, user agent, copyable target and event IDs, the error for a
 failure, and the request fields the API recorded, with secret values already masked.

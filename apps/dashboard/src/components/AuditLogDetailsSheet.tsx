@@ -9,6 +9,7 @@ import { X } from '@/components/ui/icon'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet'
+import { cn } from '@/lib/utils'
 import { AuditLog } from '@boxlite-ai/api-client'
 import type { ReactNode } from 'react'
 
@@ -89,8 +90,23 @@ export function getTargetLabel(log: AuditLog): string | undefined {
   return TARGET_LABELS[log.targetType ?? ''] ?? log.targetType
 }
 
-export function isSucceeded(log: AuditLog): boolean {
-  return !!log.statusCode && log.statusCode < 400
+type AuditResult = 'Succeeded' | 'Failed' | 'Unknown'
+
+const RESULT_CLASS_NAMES: Record<AuditResult, string> = {
+  Succeeded: 'text-green-600 dark:text-green-400',
+  Failed: 'text-red-600 dark:text-red-400',
+  Unknown: 'text-muted-foreground',
+}
+
+// A missing status means the request is still running; 0 means it ended without a recorded status.
+export function getResult(log: AuditLog): AuditResult {
+  if (!log.statusCode) return 'Unknown'
+  return log.statusCode < 400 ? 'Succeeded' : 'Failed'
+}
+
+export function ResultLabel({ log, className }: { log: AuditLog; className?: string }) {
+  const result = getResult(log)
+  return <span className={cn(RESULT_CLASS_NAMES[result], className)}>{result}</span>
 }
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
@@ -121,7 +137,6 @@ export function AuditLogDetailsSheet({
   if (!log) return null
 
   const details = getDetails(log)
-  const succeeded = isSucceeded(log)
 
   return (
     <Sheet open onOpenChange={onOpenChange}>
@@ -151,9 +166,7 @@ export function AuditLogDetailsSheet({
               </Field>
             )}
             <Field label="Result">
-              <span className={succeeded ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}>
-                {succeeded ? 'Succeeded' : 'Failed'}
-              </span>
+              <ResultLabel log={log} />
             </Field>
             {log.errorMessage && <Field label="Error">{log.errorMessage}</Field>}
             <Field label="Event ID">

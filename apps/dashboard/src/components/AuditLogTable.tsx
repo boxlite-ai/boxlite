@@ -14,7 +14,7 @@ import { AuditLog } from '@boxlite-ai/api-client'
 import { ColumnDef, flexRender, getCoreRowModel, useReactTable } from '@tanstack/react-table'
 import { TextSearch } from '@/components/ui/icon'
 import { useState } from 'react'
-import { AuditLogDetailsSheet, getActionLabel, getTargetLabel, isSucceeded } from './AuditLogDetailsSheet'
+import { AuditLogDetailsSheet, getActionLabel, getTargetLabel, ResultLabel } from './AuditLogDetailsSheet'
 
 interface Props {
   data: AuditLog[]
@@ -232,17 +232,7 @@ const getColumns = (showTarget: boolean): ColumnDef<AuditLog>[] => {
     {
       header: 'Result',
       size: 320,
-      cell: ({ row }) => {
-        const succeeded = isSucceeded(row.original)
-
-        return (
-          <div
-            className={`font-medium ${succeeded ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}
-          >
-            {succeeded ? 'Succeeded' : 'Failed'}
-          </div>
-        )
-      },
+      cell: ({ row }) => <ResultLabel log={row.original} className="font-medium" />,
     },
   ]
 
