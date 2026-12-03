@@ -2,6 +2,7 @@
 
 use super::Jailer;
 use super::PathAccess;
+use super::StagedShim;
 use super::sandbox::{PlatformSandbox, Sandbox};
 use crate::runtime::advanced_options::{ResourceLimits, SecurityOptions};
 use crate::runtime::layout::BoxFilesystemLayout;
@@ -31,6 +32,7 @@ pub struct JailerBuilder {
     box_id: Option<String>,
     layout: Option<BoxFilesystemLayout>,
     shim_cache_dir: Option<PathBuf>,
+    staged_shim: StagedShim,
     preserved_fds: Vec<(RawFd, i32)>,
     detach: bool,
     additional_path_access: Vec<PathAccess>,
@@ -53,6 +55,7 @@ impl JailerBuilder {
             box_id: None,
             layout: None,
             shim_cache_dir: None,
+            staged_shim: StagedShim::Unstaged,
             preserved_fds: Vec::new(),
             detach: false,
             additional_path_access: Vec::new(),
@@ -74,6 +77,11 @@ impl JailerBuilder {
 
     pub(crate) fn with_shim_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.shim_cache_dir = Some(dir.into());
+        self
+    }
+
+    pub(crate) fn with_staged_shim(mut self, staged_shim: StagedShim) -> Self {
+        self.staged_shim = staged_shim;
         self
     }
 
@@ -363,6 +371,7 @@ impl JailerBuilder {
             box_id,
             layout,
             shim_cache_dir: self.shim_cache_dir,
+            staged_shim: self.staged_shim,
             preserved_fds: self.preserved_fds,
             detach: self.detach,
             additional_path_access: self.additional_path_access,

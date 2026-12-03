@@ -75,8 +75,15 @@ directory, writes the `.complete` marker, and atomically renames the directory
 into place so readers never see a partially staged generation.
 
 In-process `RwLock`s let cache hits read the digest memo and validate staged
-entries concurrently. Memo updates, publication, marker refreshes, and cleanup
-use exclusive access to their respective state.
+entries concurrently. Memo updates, publication, and marker refreshes use
+exclusive access to their respective state. During `cleanup_stale`, the
+in-process `LIFECYCLE_LOCK` write lock is acquired only in `retire_if_stale` to
+re-check expiration and atomically rename a stale directory out of the cache
+namespace; directory scanning, initial metadata checks, and deleting moved-out
+directories or expired `.staging.*` orphan directories run outside the lock, and
+the lock applies only within a single process. Staging also bounds how long it
+waits on the in-process singleflight and per-source file locks, falling back to
+the original shim if the timeout expires.
 
 On a cache hit, the `.complete` marker (`STAMP`) is refreshed only when its
 modification time is at least 60 seconds old. The cache uses metadata already

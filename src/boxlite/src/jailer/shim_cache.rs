@@ -13,8 +13,10 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
+/// Bound how long staging waits on singleflight or source locks before falling back.
+const SOURCE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Hidden completion marker written after all generation files are copied.
 const STAMP: &str = ".complete";
 const STAMP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -321,7 +323,16 @@ fn digest_name(bytes: &[u8]) -> bool {
             .all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn lock_source(cache_dir: &Path, source_key: &Path) -> io::Result<fs::File> {
+#[cfg(test)]
+pub(crate) fn lock_source(cache_dir: &Path, source_key: &Path) -> io::Result<fs::File> {
+    lock_source_until(cache_dir, source_key, Instant::now() + SOURCE_LOCK_TIMEOUT)
+}
+
+fn lock_source_until(
+    cache_dir: &Path,
+    source_key: &Path,
+    deadline: Instant,
+) -> io::Result<fs::File> {
     let name = cache_dir.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let mut dir = name.to_os_string();
     dir.push(".sources");
@@ -338,14 +349,28 @@ fn lock_source(cache_dir: &Path, source_key: &Path) -> io::Result<fs::File> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(locks.join(name))?;
+    let mut backoff = Duration::from_millis(1);
+    const MAX_BACKOFF: Duration = Duration::from_millis(25);
     loop {
         // SAFETY: `file` owns the open descriptor and closing it releases the lock.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(file);
         }
         let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
+        match err.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for shim source lock",
+                    ));
+                }
+                std::thread::sleep(backoff.min(deadline - now));
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+            _ => return Err(err),
         }
     }
 }
@@ -461,15 +486,33 @@ pub(crate) fn stage_shim(shim_path: &Path, cache_dir: &Path) -> BoxliteResult<Pa
 }
 
 fn stage(shim_path: &Path, cache_dir: &Path) -> io::Result<PathBuf> {
-    stage_with(shim_path, cache_dir, SystemTime::now(), digest_at)
+    stage_with_timeout(
+        shim_path,
+        cache_dir,
+        SystemTime::now(),
+        SOURCE_LOCK_TIMEOUT,
+        digest_at,
+    )
 }
 
+#[cfg(test)]
 fn stage_with(
     shim_path: &Path,
     cache_dir: &Path,
     now: SystemTime,
     digest: impl FnOnce(&Path, &Path, &[FileFingerprint], SystemTime) -> io::Result<Arc<MemoEntry>>,
 ) -> io::Result<PathBuf> {
+    stage_with_timeout(shim_path, cache_dir, now, SOURCE_LOCK_TIMEOUT, digest)
+}
+
+fn stage_with_timeout(
+    shim_path: &Path,
+    cache_dir: &Path,
+    now: SystemTime,
+    timeout: Duration,
+    digest: impl FnOnce(&Path, &Path, &[FileFingerprint], SystemTime) -> io::Result<Arc<MemoEntry>>,
+) -> io::Result<PathBuf> {
+    let deadline = Instant::now() + timeout;
     let name = shim_path
         .file_name()
         .filter(|name| !name.is_empty() && *name != STAMP)
@@ -498,7 +541,12 @@ fn stage_with(
             flight
         })
     };
-    let mut recent = flight.lock();
+    let mut recent = flight.try_lock_until(deadline).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out waiting for in-process shim staging flight",
+        )
+    })?;
     if let Some(entry) = recent.as_ref()
         && entry.fingerprints == collect_sources(shim_path, dir, name)?
         && let Some(path) = cached_path(&cache_dir, name, entry)
@@ -506,7 +554,7 @@ fn stage_with(
         return Ok(path);
     }
 
-    let lock = lock_source(&cache_dir, &source_key)?;
+    let lock = lock_source_until(&cache_dir, &source_key, deadline)?;
     // The source may have changed while another process held the lock.
     let files = collect_sources(shim_path, dir, name)?;
     let key = stable_sources(&files, now).then(|| fingerprint_key(&files));
@@ -936,6 +984,13 @@ mod tests {
             return;
         };
         let now = SystemTime::now() + 2 * RACY_STAT_WINDOW;
+        fs::File::options()
+            .create(true)
+            .append(true)
+            .open(root.join("ready"))
+            .unwrap()
+            .write_all(b"1")
+            .unwrap();
         let staged = stage_with(
             &root.join("source/boxlite-shim"),
             &root.join("shims"),
@@ -955,25 +1010,54 @@ mod tests {
 
     #[test]
     fn stage_shim_concurrent_processes_hash_stable_source_once() {
+        struct ChildGuard(Vec<std::process::Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                for child in &mut self.0 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
         let (root, shim, cache) = fixture();
         let key = shim.canonicalize().unwrap();
         let lock = lock_source(&cache, &key).unwrap();
-        let children: Vec<_> = (0..4)
-            .map(|_| {
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "jailer::shim_cache::tests::stage_shim_subprocess_worker",
-                        "--quiet",
-                    ])
-                    .env("BOXLITE_TEST_SHIM_FLIGHT_ROOT", root.path())
-                    .stdout(std::process::Stdio::null())
-                    .spawn()
-                    .unwrap()
-            })
-            .collect();
+        let mut children = ChildGuard(
+            (0..4)
+                .map(|_| {
+                    std::process::Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "jailer::shim_cache::tests::stage_shim_subprocess_worker",
+                            "--quiet",
+                        ])
+                        .env("BOXLITE_TEST_SHIM_FLIGHT_ROOT", root.path())
+                        .stdout(std::process::Stdio::null())
+                        .spawn()
+                        .unwrap()
+                })
+                .collect(),
+        );
+        let ready_path = root.path().join("ready");
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        let all_ready = loop {
+            if fs::read(&ready_path).is_ok_and(|bytes| bytes.len() == 4) {
+                break true;
+            }
+            if Instant::now() >= ready_deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(all_ready, "children did not reach staging before unlock");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !root.path().join("hashes").exists(),
+            "children bypassed source lock and hashed while lock was held"
+        );
         drop(lock);
-        for mut child in children {
+        while let Some(mut child) = children.0.pop() {
             assert!(child.wait().unwrap().success());
         }
         assert_eq!(fs::read(root.path().join("hashes")).unwrap(), b"1");
@@ -1215,5 +1299,73 @@ mod tests {
             plan.ld_library_path,
             staged.parent().unwrap().to_string_lossy()
         );
+    }
+
+    #[test]
+    fn stage_shim_times_out_when_source_lock_is_held() {
+        let (_root, shim, cache) = fixture();
+        fs::create_dir(&cache).unwrap();
+        let cache = cache.canonicalize().unwrap();
+        let key = shim.canonicalize().unwrap();
+        let _lock = lock_source(&cache, &key).unwrap();
+
+        let err = stage_with_timeout(
+            &shim,
+            &cache,
+            SystemTime::now(),
+            Duration::from_millis(50),
+            digest_at,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            err.to_string().contains("shim source lock"),
+            "unexpected timeout error: {err}"
+        );
+    }
+
+    #[test]
+    fn stage_shim_times_out_when_in_process_flight_is_held() {
+        let (_root, shim, cache) = fixture();
+        fs::create_dir(&cache).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let shim_ref = &shim;
+        let cache_ref = &cache;
+
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(move || {
+                stage_with_timeout(
+                    shim_ref,
+                    cache_ref,
+                    SystemTime::now(),
+                    Duration::from_secs(5),
+                    |key, dir, files, now| {
+                        entered_tx.send(()).unwrap();
+                        let _ = release_rx.recv();
+                        digest_at(key, dir, files, now)
+                    },
+                )
+            });
+
+            entered_rx.recv().unwrap();
+            let result = stage_with_timeout(
+                &shim,
+                &cache,
+                SystemTime::now(),
+                Duration::from_millis(50),
+                digest_at,
+            );
+            drop(release_tx);
+
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                err.to_string().contains("in-process shim staging"),
+                "unexpected timeout error: {err}"
+            );
+            assert!(holder.join().unwrap().is_ok());
+        });
     }
 }
