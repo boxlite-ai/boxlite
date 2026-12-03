@@ -285,6 +285,11 @@ const systemImagesFrom = (environment: Environment): Record<string, string> => {
     // API on its built-in list, so an operator only sets this to widen or
     // narrow it, with no code change.
     ...passthrough('BOXLITE_IMAGE_REGISTRY_ALLOWLIST'),
+    REGISTRY_PROXY_UPSTREAM_HOSTS: (optional(environment, 'REGISTRY_PROXY_UPSTREAM_HOSTS') ?? '')
+      .split(',')
+      .map((host) => host.trim().toLowerCase())
+      .filter(Boolean)
+      .join(','),
     // The per-organization cold-pull budget. Unset keeps the API's 6 per 60s.
     ...passthrough('BOXLITE_IMAGE_COLD_PULL_LIMIT'),
     ...passthrough('BOXLITE_IMAGE_COLD_PULL_WINDOW_SECONDS'),
@@ -390,6 +395,11 @@ export const apiEnvironmentFrom = ({
       // name, which is what the status sync's dedup prefix uses.
       ENVIRONMENT: 'production',
       POSTHOG_ENVIRONMENT: stage,
+      CLOUD_APP_PROCESS_ROLE: 'api',
+      CLOUD_APP_PUBLIC_URL: `https://${hosts.api}/api/internal/apps`,
+      ...(optional(environment, 'STACK_USER_DOMAIN')
+        ? { CLOUD_APP_DOMAIN: optional(environment, 'STACK_USER_DOMAIN') as string }
+        : {}),
       /*
        * The API applies its own schema at boot, on both clouds.
        *

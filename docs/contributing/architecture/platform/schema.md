@@ -261,6 +261,11 @@ interleaved pair of handlers could otherwise violate all four.
 
 ### `organization`
 
+`app_hosting_permissions text[] NOT NULL DEFAULT '{}'` contains the App Hosting scopes enabled
+by Backoffice. PostgreSQL restricts entries to `read:apps`, `write:apps` and `delete:apps`.
+Existing and new organizations start with an empty array. Changing the array affects access to
+existing Apps and leaves their deployment state intact.
+
 The tenant. Carries per-box resource ceilings, rate limits, and suspension
 state inline.
 
@@ -395,6 +400,12 @@ Same cascade asymmetry as `organization_role_assignment`.
 Machine credential. The name is part of the identity, so a key is addressed by
 `(organization, user, name)`; only the hash is stored.
 
+Cloud Apps use these organization credentials without adding an App scope column or index.
+The permissions enum includes `read:apps`, `write:apps` and `delete:apps`. Omitting the
+permission list requests every non-App scope plus the App scopes enabled for the organization.
+The caller must be able to delegate every requested scope. A stored key regains access after an
+organization grant is restored only if the key already holds that scope and remains valid.
+
 No foreign key ties a key to its `organization_user` row, so the application
 revokes it: removing a member, or a member leaving, deletes that member's keys
 in the organization within the same transaction as the membership
@@ -502,6 +513,8 @@ or `archived`.
 | ------ | ---- | ----- |
 | `id` | `character varying(12)` | primary key |
 | `organizationId` | `uuid` | |
+| `app_id` | `text` | nullable owning Cloud App; null for standalone Boxes |
+| `environment_id` | `text` | nullable provisioning environment; paired with `app_id` |
 | `name` | `character varying` | unique per organization |
 | `region` | `character varying` | holds `region.id` |
 | `image` | `character varying` | nullable |
@@ -542,6 +555,22 @@ and `network.inbound {mode, allow_net}`, the same `NetworkInfo` schema the `/v1`
 box read returns, and nothing else.
 
 **Unique:** `(organizationId, name)`.
+
+**App ownership:** `box_app_owner` requires `app_id` and `environment_id` to be
+both null or both populated. `BoxService.create` validates the App environment in
+the Box's organization and records both fields before persistence. Ordinary Box
+creation leaves both null; labels and process variables do not assign an owner.
+The nonunique `box_app_environment_idx` covers `(organizationId, app_id,
+environment_id)`, allowing several Boxes per App and per environment.
+
+`cloud_app.envs.active_box_id` selects the current deployment and ingress runtime.
+It is not the ownership relation. App/environment lifecycle operations enumerate
+`box.app_id` and `box.environment_id`, including owned Boxes absent from the active
+selection. `cloud_app.deployments.box_id` and `spec.assigned.box_id` retain their
+execution-history and Supervisor protocol meanings. The post-deploy migration
+removes the former `cloud_app.envs.box_id` column. App references are validated by
+the application, without cascading foreign keys, so destroyed Box history remains
+after the owning App or environment is purged.
 
 **Partial indexes:** `(runnerId, state, desiredState)` where `pending = false`
 · `(id)` where `pending = true` · `(id)` where
@@ -740,18 +769,34 @@ null.
 Persistent storage, backed one-to-one by an object-store bucket whose name is
 derived from the row id (`boxlite-volume-<id>`).
 
-| Column                    | Type                | Notes                              |
-| ------------------------- | ------------------- | ---------------------------------- |
-| `id`                      | `uuid`              | primary key                        |
-| `organizationId`          | `uuid`              | nullable                           |
-| `name`                    | `character varying` | unique per organization            |
-| `state`                   | `enum`              | 7 values, default `pending_create` |
-| `errorReason`             | `character varying` | nullable                           |
-| `lastUsedAt`              | `timestamp`         | nullable                           |
-| `createdAt` / `updatedAt` | `timestamptz`       |                                    |
+| Column | Type | Notes |
+| ------ | ---- | ----- |
+| `id` | `uuid` | primary key |
+| `organizationId` | `uuid` | nullable |
+| `name` | `character varying` | unique per organization |
+| `state` | `enum` | 7 values, default `pending_create` |
+| `target_type` | `character varying` | `box` for ordinary organization volumes, `app` for App-owned volumes |
+| `app_id` | `text` | stable App ID, required for an App target |
+| `environment_id` | `text` | stable provisioning environment ID, required for an App target |
+| `errorReason` | `character varying` | nullable |
+| `lastUsedAt` | `timestamp` | nullable |
+| `createdAt` / `updatedAt` | `timestamptz` | |
 
 Attachment lives in `box.volumes`, so attaching or detaching a volume never
 writes to this table.
+
+`volume_target` requires both ownership references for `target_type = 'app'` and
+null references for `target_type = 'box'`. `volume_app_environment_idx` indexes
+the App/environment owner. `BoxService.create` resolves the trusted App
+environment before permitting an App-owned mount. The App is the sharing
+boundary, including Boxes from another environment of the same App. Ordinary
+Boxes and Boxes of another App receive 403.
+
+App provisioning, listing and cleanup use these columns directly. The
+pre-deploy migration backfills ownership and synchronizes old mapping writes
+during rollout. The post-deploy migration drops `cloud_app.env_volumes` and its
+temporary synchronization trigger. Purging an App destroys all its Boxes before
+deleting its volumes, so same-App sharing cannot block cleanup on another Box.
 
 ### `image`
 
@@ -907,6 +952,34 @@ Job types: `CREATE_BOX`, `START_BOX`, `STOP_BOX`, `DESTROY_BOX`, `EXPORT_BOX`,
 **Indexes:** `(runnerId, status)` · `(status, createdAt)` ·
 `(resourceType, resourceId)`.
 
+### `checkpoint`
+
+Durable metadata for captured Box checkpoints, independent of the source Box's
+lifetime. Created by `1793923200000-add-checkpoints-migration.ts` and extended
+by `1795564800000-add-checkpoint-kind-migration.ts`.
+
+| Column | Type | Notes |
+| ------ | ---- | ----- |
+| `id` | `uuid` | primary key |
+| `organizationId` | `uuid` | |
+| `name` | `character varying` | unique per organization |
+| `sourceBoxId` | `character varying` | historical source identity; no FK |
+| `sourceRunnerId` | `uuid` | |
+| `sourceState` | `character varying` | source Box state at capture |
+| `state` | `character varying` | `creating` \| `ready` \| `failed` \| `deleting`, default `creating` |
+| `kind` | `character varying` | `disk` \| `full`, default `disk`; check-constrained |
+| `memorySizeBytes` | `bigint` | nullable; check-constrained `>= 0`; populated for `full` checkpoints |
+| `arcPath` | `character varying` | object store URI |
+| `exportJobId` / `activeJobId` | `uuid` | nullable; `activeJobId` has a partial unique index when non-null |
+| `environment` / `archive` | `jsonb` | captured Box environment and immutable export artifact metadata |
+| `errorReason` | `text` | nullable |
+| `createdAt` / `updatedAt` | `timestamptz` | |
+
+The migration defaults existing checkpoints to `disk`. An accepted full export
+records its memory size both in `memorySizeBytes` and in the archive JSON; disk
+archives omit it. Reverting the migration locks the table and refuses rollback if
+any row has `kind = 'full'`.
+
 ### `box_migration`
 
 A box in flight between runners, one row per box being moved. The row _is_ the
@@ -972,22 +1045,23 @@ name the port independently of its tunnel, and several hostnames can share a por
 | `kind` | `character varying` | persisted `platform` or `custom`; only platform rows consume the domain allowance |
 | `organization_id` | `uuid` | holder; no FK, like `box.organization_id` |
 | `target_type` | `character varying` | `box` (default) or `app`; selects which reference is meaningful |
-| `app_id` | `character varying(255)` | reserved App reference; nullable, nonblank when set; no App table/FK exists yet |
+| `app_id` | `character varying(255)` | stable Cloud App reference; nullable, nonblank when set; no FK |
+| `environment_id` | `text` | stable Cloud App environment reference; nullable while unbound |
 | `box_id` | `character varying(12)` | Box reference without FK; retained after Box deletion; null for App targets or unbound Box targets |
 | `port` | `integer` | the target port, 1–65535; required when `box_id` is set, ignored when it is null |
 | `created_at` / `updated_at` | `timestamptz` | |
 
 **Unique:** `hostname`, so one organization holds a name. **Index:**
-`(organization_id)`, `(box_id, port)` and `(app_id)`, not unique. **Check:** Box
+`(organization_id)`, `(box_id, port)`, `(app_id)` and non-null `(environment_id)`, not unique. **Check:** Box
 targets have no `app_id`, and a non-null `box_id` requires a valid port. App targets
 have no `box_id` or `port`. Unsupported target types and blank App references fail.
 
 Claim and binding run under `SELECT … FOR UPDATE` on the organization row; claim
 counts only platform names against `organization.domain_count_limit`. Neither
 operation touches `tunnel`. Binding a name held for another of the organization's
-ports sets the Box type/reference/port, clears `app_id`, and leaves other names on
+ports sets the Box type/reference/port, clears `app_id` and `environment_id`, and leaves other names on
 that port alone. Unbinding (by full hostname, `DELETE /api/v1/domains/{hostname}/target`)
-clears both target references and port, retaining the target type and the row.
+clears the target references, environment and port, retaining the target type and the row.
 Destroying a Box and later deleting its database row preserve `box_id` and `port`.
 Lists and target resolution continue to return that stored target until explicit
 unbind or rebind. The REST binding endpoint validates the live Box and its
@@ -1002,8 +1076,9 @@ Legacy custom rows without a configuration fail closed. New custom ownership is
 inserted only after configuration-specific DNS proof; historical kinds are not reclassified.
 
 `DomainService.resolve` reads the stored target independently of port publication.
-`PreviewController.resolveDomain` accepts only Box targets and then applies
-`TunnelService.isPublicAccessAllowed` before returning a routable target to the proxy. This keeps domain ownership and
+`PreviewController.resolveDomain` applies `TunnelService.isPublicAccessAllowed` to
+Box targets. App targets resolve their stored environment against a live App and
+return its stable environment ID for the App gateway. This keeps domain ownership and
 binding separate from tunnel policy while preserving the same public-access,
 inbound and box-state checks. A stored target may therefore resolve internally
 while its preview endpoint returns 404. Destroy requests first update the desired
@@ -1011,11 +1086,11 @@ Box state; preview refusal follows the actual-state check and its existing
 three-second access cache. Destroyed or missing Boxes fail that check even when
 the domain retains their ID and port.
 
-App storage and the tagged REST/SDK representation are reserved for future App
-resources. App binding returns `400 app_target_not_supported` before any Box lookup
-or write. Persisted App references can be listed and unbound, but cannot forward
-traffic. App integration must add existence/organization checks, routing and the
-App deletion policy before enabling writes.
+App binding locks the App and environment rows, checks organization ownership and
+records both stable IDs. Default App environment URLs and additional aliases use
+this table and the same domain allowance. A deleted App or missing environment
+returns 404 from preview resolution while ownership remains stored. App gateway
+access and end-user identity checks run after domain resolution.
 
 ### `custom_domain_config`
 
@@ -1129,8 +1204,9 @@ periods, so the live table stays small. `endAt` is `NOT NULL` here.
 | `cpu` / `gpu` / `mem` / `disk` | `double precision`  |               |
 | `region`                       | `character varying` |               |
 
-**Index:** `(organizationId, endAt) INCLUDE (boxId, startAt)` for
-compute-bearing periods.
+**Indexes:** `(organizationId, endAt) INCLUDE (boxId, startAt)` for
+compute-bearing periods; `(boxId, organizationId, endAt)`, which the
+[box usage](api.md#box-usage) read uses.
 
 ### `box_usage_export_outbox`
 
@@ -1140,7 +1216,7 @@ adding one would not help, because Postgres sequences can commit out of order
 and a `seq > cursor` reader would silently skip rows.
 
 The event key retains exact source quantities. Only the outbound payload's
-memory quantity rounds half-up to two decimal GiB places; allocation snapshots
+memory quantity rounds half-up to six decimal GiB places; allocation snapshots
 use the same rule. Existing outbox payloads are immutable across deployment.
 
 | Column        | Type                    | Notes                                                 |

@@ -132,7 +132,7 @@ func newServer(ctx context.Context, c Config, deps startupDependencies) (*Server
 		return nil, errors.New("token validator initialization failed")
 	}
 	s := &Server{config: c, db: db}
-	s.http = &http.Server{Addr: net.JoinHostPort("", c.Port), Handler: routes(c, db.Ping, validator.Validate, fetchHandler), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	s.http = &http.Server{Addr: net.JoinHostPort("", c.Port), Handler: routes(c, db.Ping, validator.Validate, fetchHandler, writeRoutes(db, cipher)), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	return s, nil
 }
 
@@ -161,7 +161,7 @@ func databaseError(err error) error {
 	}
 }
 
-func routes(c Config, ping func(context.Context) error, validate validateToken, fetchHandler http.Handler) http.Handler {
+func routes(c Config, ping func(context.Context) error, validate validateToken, fetchHandler, writeHandler http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	// Reserve fetch paths so they never fall through to the write middleware.
 	notFound := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { problem(w, http.StatusNotFound, "not_found") })
@@ -171,7 +171,10 @@ func routes(c Config, ping func(context.Context) error, validate validateToken, 
 	mux.Handle("/internal/v1/secrets/fetch", fetchHandler)
 	mux.Handle("/internal/v1/secrets/fetch/", notFound)
 	if c.Role == "write" || c.Role == "all" {
-		mux.Handle("/internal/v1/", writeAuth(c, validate, notFound))
+		if writeHandler == nil {
+			writeHandler = notFound
+		}
+		mux.Handle("/internal/v1/", writeAuth(c, validate, writeHandler))
 	}
 	mux.Handle("/", notFound)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {

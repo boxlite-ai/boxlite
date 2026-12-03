@@ -51,7 +51,7 @@ npm run mbuild import-release -- --tag <full-commit-sha> --version vX.Y.Z --ghcr
 
 This publication-only example skips deployment, E2E, and Slack reporting.
 Omit `build-only` for the default [release pipeline](../docs/release.md):
-wait for release assets, validate dev, and create the same tag's prod deployment for human approval.
+check release assets, deploy and validate dev, report E2E to Slack, then deploy the approved tag to prod within the release run.
 
 The address is `ghcr.io/<owner>/<repository>/<artifact>:vX.Y.Z-<full-sha>`.
 Artifact names and tags match Artifact Registry's layout; GHCR has no stage suffix.
@@ -122,10 +122,10 @@ and rerun deliberately; the workflow will not retry the failed audit automatical
 
 The API, proxy, collector and registry-proxy publications share this `apps/` audit;
 a vulnerable workspace dependency can block all four before any image is built.
-The workspace requires `ws ^8.21.3` and uses a Yarn resolution to upgrade copies
+The workspace requires `ws ^8.23.0` and uses a Yarn resolution to upgrade copies
 pinned by transitive dependencies, including Engine.IO and module federation.
-This covers [GHSA-96hv-2xvq-fx4p](https://github.com/advisories/GHSA-96hv-2xvq-fx4p),
-which affects `ws >=8.0.0 <8.21.0`. Remove the resolution only when the direct and
+This covers [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr),
+which affects `ws >=8.0.0 <8.23.0`. Remove the resolution only when the direct and
 transitive requirements all select patched versions; check `corepack yarn why ws`
 and regenerate the lockfile before rerunning the audit.
 

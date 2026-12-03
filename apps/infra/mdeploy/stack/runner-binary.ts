@@ -7,7 +7,7 @@
  *
  * Two sources, one shape:
  *
- *   release → the assets published for a stable X.Y.Z, over public HTTPS
+ *   release → the GHCR manifest and archive pinned by the release candidate
  *   build   → an object staged for one commit, read with the host's own identity
  *             rather than published; S3 on AWS, Cloud Storage on GCP, one key
  *
@@ -18,18 +18,15 @@
  * whatever was current the day someone seeded it, and would drift from the
  * commit the rest of the deploy is shipping.
  *
- * Synchronous, and no network. Both engines evaluate the stack synchronously, so
- * a resolver that reached for a digest could not be called from it at all. What
- * this produces is therefore a *pair of addresses* — the tarball and its
- * `.sha256` sidecar — and the host is what compares the bytes it downloaded
- * against the manifest it fetched beside them. `runner-boot.ts` does that at
- * first boot and `runner-upgrade.ts` does it on every later deploy, from one
- * rendering of the same three lines.
+ * Resolution is synchronous. Hosts verify release manifest and archive digests,
+ * or the staged checksum sidecar for a commit build, before installation.
  *
  * Every string here is interpolated into bash that runs as root on a host, so
  * each is validated where it enters rather than where it is spent.
  */
 
+import { releaseRunner, runnerRegistry, registryDownload, type ReleaseRunner } from './runner-registry.ts'
+import { quote } from 'shell-quote'
 import { readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
@@ -39,15 +36,6 @@ export class RunnerBinaryError extends Error {
     this.name = 'RunnerBinaryError'
   }
 }
-
-/**
- * Where a published runner asset lives.
- *
- * A constant rather than a setting, and the same one `artifacts/runner-release
- * .ts` uses: the release is this repository's own, so a stage that could point
- * it elsewhere is a stage that could install a binary nobody here published.
- */
-const RELEASE_DOWNLOAD_ROOT = 'https://github.com/boxlite-ai/boxlite/releases/download'
 
 /** Stable X.Y.Z only. A prerelease has no ordering the upgrade guard can use. */
 const STABLE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
@@ -65,6 +53,7 @@ export type RunnerBinarySelector =
 
 /** The two addresses a source resolves to, and how each is read. */
 export type RunnerArtifact = {
+  release?: ReleaseRunner
   tarballName: string
   tarballUrl: string
   checksumUrl: string
@@ -260,19 +249,22 @@ export const gcpRunnerArtifactsBucket = ({
  */
 export const runnerArtifactFor = ({
   selector,
+  metadata,
   staging = null,
 }: {
   selector: RunnerBinarySelector
+  metadata?: string
   /** Where a build-mode object is staged. The root knows it; a release needs none. */
   staging?: ArtifactStaging | null
 }): RunnerArtifact => {
   if (selector.kind === 'release') {
     const tarballName = `boxlite-runner-v${selector.version}-linux-amd64.tar.gz`
-    const release = `${RELEASE_DOWNLOAD_ROOT}/v${selector.version}`
+    const release = releaseRunner(selector.version, metadata)
     return {
+      release,
       tarballName,
-      tarballUrl: `${release}/${tarballName}`,
-      checksumUrl: `${release}/${tarballName}.sha256`,
+      tarballUrl: `${runnerRegistry}/blobs/${release.pins?.archive ?? '$RUNNER_ARCHIVE'}`,
+      checksumUrl: `${runnerRegistry}/manifests/${release.pins?.manifest ?? '$RUNNER_MANIFEST'}`,
       transport: 'https',
     }
   }
@@ -342,20 +334,11 @@ export const artifactFetchCommand = ({
   return `aws --cli-connect-timeout 10 --cli-read-timeout 300 s3 cp --region ${region} "${url}" "${destination}"`
 }
 
-/**
- * The bytes are what the manifest beside them says, or nothing is installed.
- *
- * Fail-closed on all three counts, and each is a real failure mode:
- *
- *   - a manifest that does not name this tarball is a valid checksum for
- *     another file, which a digest comparison alone would not catch. The name is
- *     matched as an awk ERE, so its dots are escaped — unescaped they are
- *     wildcards, and a differently-named asset could satisfy the check.
- *   - a first field that is not a lowercase digest means the manifest was not
- *     the format assumed, and the comparison below would be garbage against
- *     garbage.
- *   - a mismatch is fatal rather than a warning: this binary runs as root.
- */
+// Upgrades unpack under a private directory created by the host. Expand only that prefix.
+const checksumPath = (path: string): string =>
+  path.startsWith('$WORK/') ? '"$WORK"/' + quote([path.slice('$WORK/'.length)]) : quote([String(path)])
+
+/** Match the literal archive name, then verify its lowercase SHA-256 before installation. */
 export const verifyAgainstManifest = ({
   tarballName,
   tarball,
@@ -367,19 +350,36 @@ export const verifyAgainstManifest = ({
   /** Shell path of the downloaded `.sha256` sidecar. */
   manifest: string
 }): string => {
-  const pattern = tarballName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return `EXPECTED=$(awk '$2 ~ /^\\*?${pattern}$/ {print $1}' "${manifest}")
-[ -n "$EXPECTED" ] || { echo "FATAL: the checksum manifest does not name ${tarballName}" >&2; exit 1; }
+  return `export RUNNER_TARBALL_NAME=${quote([String(tarballName)])}
+EXPECTED=$(awk '{
+  digest = $1
+  sub(/^[^[:space:]]+[[:space:]]+/, "")
+  if ($0 == ENVIRON["RUNNER_TARBALL_NAME"] || $0 == "*" ENVIRON["RUNNER_TARBALL_NAME"]) print digest
+}' < ${checksumPath(manifest)})
+[ -n "$EXPECTED" ] || { echo "FATAL: the checksum manifest does not name $RUNNER_TARBALL_NAME" >&2; exit 1; }
 case "$EXPECTED" in
-  *[!0-9a-f]* | "") echo "FATAL: the checksum manifest names no lowercase sha256 for ${tarballName}" >&2; exit 1 ;;
+  *[!0-9a-f]* | "") echo "FATAL: the checksum manifest names no lowercase sha256 for $RUNNER_TARBALL_NAME" >&2; exit 1 ;;
 esac
 [ \${#EXPECTED} -eq 64 ] || { echo "FATAL: the checksum manifest digest is not 64 hex characters" >&2; exit 1; }
-ACTUAL=$(sha256sum "${tarball}" | awk '{print $1}')
+ACTUAL=$(sha256sum < ${checksumPath(tarball)} | awk '{print $1}')
 [ "$EXPECTED" = "$ACTUAL" ] || {
   echo "FATAL: runner checksum mismatch (want $EXPECTED got $ACTUAL)" >&2
   exit 1
 }
 echo "runner tarball checksum verified ($ACTUAL)"`
+}
+
+/** Render both downloads and verification together so a host cannot install unverified bytes. */
+export function fetchVerifiedRunner(binary: RunnerArtifact, phase: 'boot' | 'upgrade', region?: string | null): string {
+  const [tarball, manifest] = phase === 'boot'
+    ? ['/tmp/boxlite-runner.tar.gz', '/tmp/boxlite-runner.sha256'] as const
+    : ['$WORK/runner.tar.gz', '$WORK/runner.sha256'] as const
+  if (binary.release) return `RUNNER_ARCHIVE_FILE="${tarball}"\nRUNNER_MANIFEST_FILE="${manifest}"\n${registryDownload}`
+  return [
+    artifactFetchCommand({ artifact: binary, url: binary.tarballUrl, destination: tarball, region }),
+    artifactFetchCommand({ artifact: binary, url: binary.checksumUrl, destination: manifest, region }),
+    verifyAgainstManifest({ tarballName: binary.tarballName, tarball, manifest }),
+  ].join('\n')
 }
 
 /**
@@ -406,7 +406,7 @@ export const resolveRunnerBinary = ({
 }): ResolvedRunnerBinary => {
   const selector = selectRunnerBinary({ environment, workspaceVersion: readVersion({ from: configRoot }) })
   return {
-    ...runnerArtifactFor({ selector, staging }),
+    ...runnerArtifactFor({ selector, staging, metadata: environment.BOXLITE_RELEASE_DIGESTS }),
     source: selector.kind,
     version: selector.version,
     identity: selector.kind === 'build' ? `${selector.version}+${selector.ref}` : selector.version,

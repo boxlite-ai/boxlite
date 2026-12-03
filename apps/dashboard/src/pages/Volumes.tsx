@@ -34,6 +34,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Dialog, DialogTitle } from '@/components/ui/dialog'
 import { HardDrive, Plus, Trash } from '@/components/ui/icon'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { useCreateVolumeMutation } from '@/hooks/mutations/useCreateVolumeMutation'
 import { useDeleteVolumeMutation } from '@/hooks/mutations/useDeleteVolumeMutation'
 import { queryKeys } from '@/hooks/queries/queryKeys'
@@ -243,6 +244,7 @@ const Volumes: React.FC = () => {
             variant="primary"
             className="h-11 sm:h-9"
             type="button"
+            data-console-action="new_volume"
             onClick={() => {
               setNewName('')
               setNewStorageBackend(CreateVolumeStorageBackendEnum.STANDARD)
@@ -335,6 +337,7 @@ const Volumes: React.FC = () => {
                       type="button"
                       // The id, not the name — see the mount-row comment in
                       // CreateBoxDialog.
+                      data-console-action="new_box"
                       onClick={() => setBoxVolumeId(volume.id)}
                       title={`Create a box with ${volume.name} mounted`}
                     >
@@ -383,75 +386,91 @@ const Volumes: React.FC = () => {
           <DialogHeader>
             <DialogTitle>New Volume</DialogTitle>
           </DialogHeader>
-          <FormDialogBody>
-            {/* This dialog is where someone meets the concept. The backend is
-                explicit; the instance is server scheduling, not user input. */}
-            <p className="mb-[5px] font-sans text-meta leading-relaxed text-muted-foreground">
-              Storage that outlives a box. Mount it into a box to read and write; the data stays once that box is gone,
-              and another box can mount it later.
-            </p>
-            <div className="form-field-label">Name</div>
-            <input
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && handleCreate()}
-              placeholder="subtitle-models"
-              aria-label="Volume name"
-              aria-invalid={!nameValid}
-              className="form-field-input font-mono"
-            />
-            <div className="mt-4">
-              <div className="form-field-label">Volume storage</div>
-              <select
-                value={selectedStorageBackend}
-                onChange={(event) => setNewStorageBackend(event.target.value as CreateVolumeStorageBackendEnum)}
-                aria-label="Volume storage"
-                className="form-field-input"
-              >
-                <option value={CreateVolumeStorageBackendEnum.STANDARD} disabled={!objectStorageAvailable}>
-                  Standard
-                </option>
-                <option value={CreateVolumeStorageBackendEnum.PERFORMANCE} disabled={!filestoreAvailable}>
-                  Performance
-                </option>
-              </select>
-            </div>
-            {storageCapabilitiesError ? (
-              <ResourceErrorNotice
-                title="Could not load volume storage options."
-                retrying={storageCapabilitiesFetching}
-                onRetry={() => void refetchStorageCapabilities()}
+          <form
+            className="flex min-h-0 flex-col"
+            onSubmit={(event) => {
+              event.preventDefault()
+              void handleCreate()
+            }}
+          >
+            <FormDialogBody>
+              {/* This dialog is where someone meets the concept. The backend is
+                  explicit; the instance is server scheduling, not user input. */}
+              <p className="mb-[5px] font-sans text-meta leading-relaxed text-muted-foreground">
+                Storage that outlives a box. Mount it into a box to read and write; the data stays once that box is gone,
+                and another box can mount it later.
+              </p>
+              <div className="form-field-label">Name</div>
+              <input
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && (!newName.trim() || !nameValid)) {
+                    event.preventDefault()
+                    void handleCreate()
+                  }
+                }}
+                placeholder="subtitle-models"
+                aria-label="Volume name"
+                aria-invalid={!nameValid}
+                className="form-field-input font-mono"
               />
-            ) : !objectStorageAvailable && !filestoreAvailable ? (
-              <PanelNote>This deployment has no volume storage configured.</PanelNote>
-            ) : !filestoreAvailable ? (
-              <PanelNote>Performance storage is not configured on this deployment.</PanelNote>
-            ) : selectedStorageBackend === CreateVolumeStorageBackendEnum.PERFORMANCE ? (
-              <PanelNote>Used to mount this volume into a box. It is ready immediately after creation.</PanelNote>
-            ) : (
-              <PanelNote>Used to mount this volume into a box. It takes a few seconds to become ready.</PanelNote>
-            )}
-          </FormDialogBody>
-          <DialogFooter>
-            <AsciiButton type="button" onClick={() => setCreateOpen(false)}>
-              Cancel
-            </AsciiButton>
-            <AsciiButton
-              variant="primary"
-              type="button"
-              onClick={handleCreate}
-              disabled={
-                createVolume.isPending ||
-                storageCapabilitiesLoading ||
-                storageCapabilitiesError ||
-                storageUnavailable ||
-                !newName.trim() ||
-                !nameValid
-              }
-            >
-              {createVolume.isPending ? 'Creating…' : 'Create'}
-            </AsciiButton>
-          </DialogFooter>
+              <div className="mt-4">
+                <div className="form-field-label">Volume storage</div>
+                <Select
+                  value={selectedStorageBackend}
+                  onValueChange={(value) => setNewStorageBackend(value as CreateVolumeStorageBackendEnum)}
+                >
+                  <SelectTrigger aria-label="Volume storage" className="form-field-input font-mono">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={CreateVolumeStorageBackendEnum.STANDARD} disabled={!objectStorageAvailable}>
+                      Standard
+                    </SelectItem>
+                    <SelectItem value={CreateVolumeStorageBackendEnum.PERFORMANCE} disabled={!filestoreAvailable}>
+                      Performance (Low-Latency IO) · Contact to apply
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              {storageCapabilitiesError ? (
+                <ResourceErrorNotice
+                  title="Could not load volume storage options."
+                  retrying={storageCapabilitiesFetching}
+                  onRetry={() => void refetchStorageCapabilities()}
+                />
+              ) : !objectStorageAvailable && !filestoreAvailable ? (
+                <PanelNote>This deployment has no volume storage configured.</PanelNote>
+              ) : !filestoreAvailable ? (
+                <PanelNote>Performance storage is not configured on this deployment.</PanelNote>
+              ) : selectedStorageBackend === CreateVolumeStorageBackendEnum.PERFORMANCE ? (
+                <PanelNote>Used to mount this volume into a box. It is ready immediately after creation.</PanelNote>
+              ) : (
+                <PanelNote>Used to mount this volume into a box. It takes a few seconds to become ready.</PanelNote>
+              )}
+            </FormDialogBody>
+            <DialogFooter>
+              <AsciiButton type="button" onClick={() => setCreateOpen(false)}>
+                Cancel
+              </AsciiButton>
+              <AsciiButton
+                variant="primary"
+                type="submit"
+                data-console-action="create_volume"
+                disabled={
+                  createVolume.isPending ||
+                  storageCapabilitiesLoading ||
+                  storageCapabilitiesError ||
+                  storageUnavailable ||
+                  !newName.trim() ||
+                  !nameValid
+                }
+              >
+                {createVolume.isPending ? 'Creating…' : 'Create'}
+              </AsciiButton>
+            </DialogFooter>
+          </form>
         </DialogContent>
       </Dialog>
 

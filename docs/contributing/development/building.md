@@ -129,3 +129,13 @@ scripts/
 The Build Runtime workflow packages Cargo's runtime in the build environment,
 including inside manylinux on Linux. It resolves links there and leaves a
 `boxlite-runtime-v<version>-<target>.tar.gz` archive for the runner to upload.
+
+Firmware, prebuilt runtime, libseccomp and kernel-header downloads retry a failed
+transfer up to three times, waiting 1, 2 and 4 seconds between attempts. Each
+attempt starts at the original URL so it can follow a fresh release redirect.
+Firmware, libseccomp and kernel headers must match their pinned SHA-256 before
+extraction. A checksum mismatch stops the build immediately.
+
+An unset or empty `BOXLITE_CACHE` keeps downloaded firmware in the caller's build output directory.
+The build hashes archive contents directly. Cache paths can contain backslashes
+and, on Linux, non-UTF-8 bytes.

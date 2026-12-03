@@ -2,6 +2,8 @@
 //! This module contains all CLI-related code including the main CLI structure,
 //! subcommands, and flag definitions.
 
+mod app_completion;
+
 use anyhow::Context;
 use boxlite::experimental::custom_kernel::{KernelFormat, KernelOptions, configure};
 use boxlite::experimental::{
@@ -298,6 +300,16 @@ const VOLUME_SCOPES: &[CommandScope] = &[
 ];
 const COMMAND_SCOPES: &[CommandScope] = &[
     CommandScope {
+        name: "api",
+        globals: VOLUME_GLOBALS,
+        children: &[],
+    },
+    CommandScope {
+        name: "app",
+        globals: VOLUME_GLOBALS,
+        children: &[],
+    },
+    CommandScope {
         name: "ci",
         globals: VOLUME_GLOBALS,
         children: &[CommandScope {
@@ -532,14 +544,35 @@ fn apply_command_scopes(
                     .expect("scoped argument must be a declared global option");
                 argument.global(option.propagates_value())
             });
-        apply_command_scopes(subcommand.args(scoped_args), scope.children, global_args)
+        let subcommand = subcommand.args(scoped_args);
+        if scope.name == "app" {
+            // All hosted App commands share one platform context.
+            subcommand
+        } else {
+            apply_command_scopes(subcommand, scope.children, global_args)
+        }
     })
 }
 
 /// Parse through [`command`] so the runtime parser and rendered help use the
 /// same command-capability policy.
 pub fn parse() -> Cli {
-    try_parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+    let args: Vec<_> = std::env::args_os().collect();
+    try_parse_from(&args).unwrap_or_else(|error| {
+        if error.use_stderr()
+            && command()
+                .ignore_errors(true)
+                .try_get_matches_from(&args)
+                .is_ok_and(|m| m.subcommand_name() == Some("app"))
+        {
+            crate::commands::app::report_usage(
+                &error.to_string(),
+                args.iter().any(|arg| arg == "--json"),
+            );
+            std::process::exit(1);
+        }
+        error.exit()
+    })
 }
 
 pub(crate) fn try_parse_from<I, T>(args: I) -> Result<Cli, clap::Error>
@@ -707,6 +740,9 @@ fn command_scope(path: &[&str]) -> Option<&'static CommandScope> {
     let mut selected = None;
     for name in path {
         let scope = scopes.iter().find(|scope| scope.name == *name)?;
+        if scope.name == "app" {
+            return Some(scope);
+        }
         selected = Some(scope);
         scopes = scope.children;
     }
@@ -764,6 +800,11 @@ fn normalize_empty_urls(cli: &mut Cli) {
 #[derive(Subcommand, Debug)]
 #[non_exhaustive]
 pub enum Commands {
+    /// Send an authenticated HTTP request to the selected organization.
+    Api(crate::commands::api::ApiArgs),
+    /// Deploy and operate hosted Apps. Use `boxlite app --help` for commands.
+    #[command(version, display_name = "boxlite app")]
+    App(crate::commands::app::AppArgs),
     /// Connect GitHub Actions to BoxLite.
     Ci(crate::commands::ci::CiArgs),
     /// Manage the current local or remote target.
@@ -936,8 +977,15 @@ end"
         let scoped = format!("-n \"{path_helper} {leaf}\"");
         generated = generated.replace(&condition, &scoped);
     }
-    out.write_all(generated.as_bytes())
-        .expect("write Fish completion");
+    let app_condition = format!("-n \"__fish_{escaped_name}_using_subcommand app");
+    for line in generated
+        .lines()
+        .filter(|line| !line.contains(&app_condition))
+    {
+        writeln!(out, "{line}").expect("write Fish completion");
+    }
+    app_completion::write_fish(command.find_subcommand("app").unwrap(), name, out)
+        .expect("write Fish App completions");
 }
 
 fn completion_command() -> Command {

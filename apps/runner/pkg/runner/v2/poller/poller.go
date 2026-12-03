@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
@@ -48,50 +49,123 @@ func NewService(cfg *PollerServiceConfig) (*Service, error) {
 	}, nil
 }
 
-// Start begins the job polling loop
-func (s *Service) Start(ctx context.Context) {
-	inProgressJobs, _, err := s.client.JobsAPI.ListJobs(ctx).Status(apiclient.JOBSTATUS_IN_PROGRESS).Execute()
+// Start runs until intake closes. The process context keeps admitted work and
+// the last mutating poll alive while the runner drains.
+func (s *Service) Start(ctx, intake context.Context) {
+	defer s.log.InfoContext(ctx, "Job poller stopped")
+	if intake.Err() != nil {
+		return
+	}
+	ids, err := s.listStartupJobs(intake)
 	if err != nil {
-		// Only log error
-		s.log.WarnContext(ctx, "Failed to fetch IN_PROGRESS jobs", "error", err)
-	} else {
-		if inProgressJobs != nil && len(inProgressJobs.Items) > 0 {
-			s.log.InfoContext(ctx, "Found IN_PROGRESS jobs", "count", len(inProgressJobs.Items))
-			for _, job := range inProgressJobs.Items {
-				go s.executor.Execute(ctx, &job)
+		return
+	}
+	for _, id := range ids {
+		job, err := readStartup(intake, s.log, func(attempt context.Context) (*apiclient.Job, *http.Response, error) {
+			job, response, err := s.client.JobsAPI.GetJob(attempt, id).Execute()
+			if response != nil && response.StatusCode == http.StatusNotFound {
+				return nil, response, nil
 			}
-		} else {
-			s.log.InfoContext(ctx, "No IN_PROGRESS jobs found")
+			if err == nil && (job == nil || job.Id != id) {
+				return nil, response, fmt.Errorf("invalid startup job response")
+			}
+			return job, response, err
+		})
+		if err != nil || intake.Err() != nil {
+			return
+		}
+		if job != nil && job.Status == apiclient.JOBSTATUS_IN_PROGRESS {
+			go s.executor.Recover(ctx, job)
 		}
 	}
 
 	s.log.InfoContext(ctx, "Starting job poller")
-
-	for {
-		select {
-		case <-ctx.Done():
-			s.log.InfoContext(ctx, "Job poller stopped")
-			return
-		default:
-			// Poll for jobs
-			jobs, err := s.pollJobs(ctx)
+	for intake.Err() == nil {
+		jobs, err := s.pollJobs(ctx)
+		// Receiving the response orders the API's claim before our exit. A batch
+		// returned after intake closed belongs to the next runner's startup scan.
+		if intake.Err() != nil {
 			if err != nil {
-				s.log.ErrorContext(ctx, "Failed to poll jobs", "error", err)
-				// Wait a bit before retrying on error
-				time.Sleep(5 * time.Second)
-				continue
+				s.log.WarnContext(ctx, "Final job poll failed during shutdown", "error", err)
 			}
-
-			// Process jobs
-			if len(jobs) > 0 {
-				s.log.DebugContext(ctx, "Received jobs", "count", len(jobs))
-				for _, job := range jobs {
-					// Execute job in goroutine for parallel processing
-					go s.executor.Execute(ctx, &job)
-				}
+			return
+		}
+		if err != nil {
+			s.log.ErrorContext(ctx, "Failed to poll jobs", "error", err)
+			select {
+			case <-intake.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
+			continue
+		}
+		if len(jobs) > 0 {
+			s.log.DebugContext(ctx, "Received jobs", "count", len(jobs))
+			for _, job := range jobs {
+				go s.executor.Execute(ctx, &job)
 			}
 		}
 	}
+}
+
+func (s *Service) listStartupJobs(ctx context.Context) ([]string, error) {
+	const pageSize = 100
+	cursor := "00000000-0000-0000-0000-000000000000"
+	var ids []string
+	for {
+		page, err := readStartup(ctx, s.log, func(attempt context.Context) (*apiclient.PaginatedJobs, *http.Response, error) {
+			page, response, err := s.client.JobsAPI.ListJobs(attempt).
+				Status(apiclient.JOBSTATUS_IN_PROGRESS).AfterId(cursor).Limit(pageSize).Execute()
+			if err == nil && page == nil {
+				return nil, response, fmt.Errorf("empty startup job page")
+			}
+			if err == nil {
+				// An older API may ignore the cursor. Never dispatch a partial scan.
+				previous := cursor
+				for _, job := range page.Items {
+					if job.Id <= previous {
+						return nil, response, fmt.Errorf("startup job cursor did not advance")
+					}
+					previous = job.Id
+				}
+			}
+			return page, response, err
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, job := range page.Items {
+			ids = append(ids, job.Id)
+		}
+		if len(page.Items) < pageSize {
+			return ids, nil
+		}
+		cursor = ids[len(ids)-1]
+	}
+}
+
+// Both startup reads are idempotent. Retry without logging response bodies,
+// which may include a credential-bearing job payload.
+func readStartup[T any](ctx context.Context, log *slog.Logger, read func(context.Context) (*T, *http.Response, error)) (*T, error) {
+	for ctx.Err() == nil {
+		attempt, cancel := context.WithTimeout(ctx, 30*time.Second)
+		result, response, err := read(attempt)
+		cancel()
+		if err == nil {
+			return result, nil
+		}
+		status := 0
+		if response != nil {
+			status = response.StatusCode
+		}
+		log.WarnContext(ctx, "Failed to read startup jobs, retrying", "http_status", status)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return nil, ctx.Err()
 }
 
 // pollJobs polls the API for pending jobs

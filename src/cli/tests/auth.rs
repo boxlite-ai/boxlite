@@ -18,6 +18,7 @@ struct RecordedRequest {
     method: String,
     path: String,
     body: String,
+    authorization: String,
 }
 
 /// HTTP/1.1 stub that records each request before invoking the handler.
@@ -60,12 +61,18 @@ impl Stub {
                 }
                 // Consume the form body as well as headers for OAuth requests.
                 let mut content_length = 0;
+                let mut authorization = String::new();
                 loop {
                     let mut line = String::new();
                     match reader.read_line(&mut line) {
                         Ok(0) => break,
                         Ok(_) if line == "\r\n" || line == "\n" => break,
                         Ok(_) => {
+                            if let Some((name, value)) = line.split_once(':')
+                                && name.eq_ignore_ascii_case("authorization")
+                            {
+                                authorization = value.trim().to_owned();
+                            }
                             if let Some(value) =
                                 line.to_ascii_lowercase().strip_prefix("content-length:")
                             {
@@ -88,6 +95,7 @@ impl Stub {
                     method: method.to_string(),
                     path: path.to_string(),
                     body: request_body.clone(),
+                    authorization,
                 });
                 let (status, body) = handler(method, path, &request_body);
                 let reason = match status {
@@ -446,6 +454,7 @@ fn device_stub_with_refresh(
                     }
                 }
                 ("GET", "/v1/me") => (200, PRINCIPAL_JSON.into()),
+                ("GET", "/v1/acme/apps") => (200, "[]".into()),
                 _ => (404, "wrong device endpoint".into()),
             }
         }
@@ -607,4 +616,104 @@ fn device_session_refreshes_and_persists_rotated_tokens() {
     assert!(credentials.contains("ROTATED_ACCESS_TOKEN"));
     assert!(credentials.contains("ROTATED_REFRESH_TOKEN"));
     assert!(!credentials.contains("PRIVATE_REFRESH_TOKEN"));
+}
+
+#[test]
+fn app_list_refreshes_the_login_of_the_active_platform_context() {
+    let stub = device_stub_with_refresh(true, None, None, true);
+    let home = TempDir::new().unwrap();
+    auth_cmd(&home)
+        .args([
+            "--context",
+            "team",
+            "auth",
+            "login",
+            "--url",
+            &stub.url(),
+            "--method",
+            "device",
+        ])
+        .assert()
+        .success();
+    auth_cmd(&home)
+        .args(["context", "use", "team"])
+        .assert()
+        .success();
+    let output = auth_cmd(&home)
+        .current_dir(home.path())
+        .env_remove("BOXLITE_API_URL")
+        .args(["app", "list", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(output, b"[]\n");
+    let requests = stub.requests.lock().unwrap();
+    let apps = requests.iter().find(|r| r.path == "/v1/acme/apps").unwrap();
+    assert_eq!(apps.authorization, "Bearer ROTATED_ACCESS_TOKEN");
+    let store = std::fs::read_to_string(creds_path(&home)).unwrap();
+    assert!(store.contains("ROTATED_REFRESH_TOKEN"));
+}
+
+#[test]
+fn app_list_keeps_the_context_organization_when_an_environment_key_overrides_oidc() {
+    let stub = Stub::start(|method, path| match (method, path) {
+        ("GET", "/v1/secondary/apps") => (200, "[]".to_owned()),
+        _ => (404, NOT_FOUND_JSON.to_owned()),
+    });
+    let home = TempDir::new().unwrap();
+    std::fs::write(
+        creds_path(&home),
+        format!(
+            "[profiles.team]\nurl = {:?}\npath_prefix = 'primary'\nauth_method = 'oidc'\n",
+            stub.url()
+        ),
+    )
+    .unwrap();
+    auth_cmd(&home)
+        .current_dir(home.path())
+        .env_remove("BOXLITE_API_URL")
+        .env("BOXLITE_API_KEY", "override-key")
+        .args([
+            "--context",
+            "team",
+            "--path-prefix",
+            "secondary",
+            "app",
+            "list",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .stdout("[]\n");
+    let requests = stub.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].authorization, "Bearer override-key");
+}
+
+#[test]
+fn app_project_link_cannot_choose_the_server_for_a_platform_key() {
+    let server = Stub::start(|_, _| (200, "[]".into()));
+    let home = TempDir::new().unwrap();
+    let link_dir = home.path().join(".boxlite");
+    std::fs::create_dir(&link_dir).unwrap();
+    std::fs::write(
+        link_dir.join("link.json"),
+        serde_json::json!({
+            "app":"shop", "env":"main", "api_url":format!("{}/v1/team", server.url())
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = auth_cmd(&home)
+        .current_dir(home.path())
+        .env_remove("BOXLITE_API_URL")
+        .env("BOXLITE_API_KEY", "ambient-key")
+        .args(["app", "list", "--json"])
+        .assert()
+        .code(2);
+    let failure: serde_json::Value = serde_json::from_slice(&output.get_output().stderr).unwrap();
+    assert_eq!(failure["error"]["code"], "unauthenticated");
+    assert!(server.requests.lock().unwrap().is_empty());
 }

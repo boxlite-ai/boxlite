@@ -10,7 +10,7 @@
       "options": {
         "main": "{projectRoot}/cmd/runner/main.go",
         "outputPath": "dist/apps/runner",
-        "flags": ["-ldflags \"-X 'github.com/boxlite-ai/runner/internal.Version=$VERSION'\""]
+        "flags": ["-tags=boxlite_runner", "-ldflags \"-X 'github.com/boxlite-ai/runner/internal.Version=$VERSION'\""]
       },
       "dependsOn": ["check-version-env"],
       "inputs": [
@@ -21,7 +21,7 @@
       ],
       "configurations": {
         "development": {
-          "flags": ["-tags=boxlite_dev", "-ldflags \"-X 'github.com/boxlite-ai/runner/internal.Version=$VERSION'\""]
+          "flags": ["-tags=boxlite_dev,boxlite_runner", "-ldflags \"-X 'github.com/boxlite-ai/runner/internal.Version=$VERSION'\""]
         }
       }
     },
@@ -34,7 +34,7 @@
           "GOARCH": "amd64",
           "GOOS": "linux"
         },
-        "flags": ["-ldflags \"-X 'github.com/boxlite-ai/runner/internal.Version=$VERSION'\""]
+        "flags": ["-tags=boxlite_runner", "-ldflags \"-X 'github.com/boxlite-ai/runner/internal.Version=$VERSION'\""]
       },
       "dependsOn": ["check-version-env"],
       "inputs": [
@@ -48,7 +48,7 @@
       "executor": "nx:run-commands",
       "options": {
         "cwd": ".",
-        "command": "go run -tags boxlite_dev {projectRoot}/cmd/runner/main.go"
+        "command": "go run -tags boxlite_dev,boxlite_runner {projectRoot}/cmd/runner/main.go"
       },
       "configurations": {
         "production": {}
@@ -64,7 +64,7 @@
       "executor": "nx:run-commands",
       "options": {
         "cwd": "{projectRoot}",
-        "command": "go test -tags boxlite_dev ./..."
+        "command": "go test -tags boxlite_dev,boxlite_runner ./..."
       }
     },
     "lint": {

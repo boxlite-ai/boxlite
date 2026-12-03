@@ -2,10 +2,17 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 const assert = require('node:assert/strict')
+const { readFileSync } = require('node:fs')
+const { join } = require('node:path')
 const { test } = require('node:test')
 const { Socket } = require('node:net')
 const { NestFactory } = require('@nestjs/core')
 const { DataSource, getMetadataArgsStorage } = require('typeorm')
+
+test('the API package contains the downloadable hosted Apps contract', () => {
+  const shipped = readFileSync(join(__dirname, '../../dist/apps/api/assets/openapi/apps.openapi.yaml'))
+  assert.deepEqual(shipped, readFileSync(join(__dirname, '../../../openapi/apps.openapi.yaml')))
+})
 
 test('production API bundle has valid PostgreSQL entity metadata', { timeout: 15000 }, async (t) => {
   process.env.OTEL_ENABLED = 'false'

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"sync"
 
 	"go.opentelemetry.io/otel"
@@ -43,6 +44,7 @@ type ExecutorConfig struct {
 type Executor struct {
 	log               *slog.Logger
 	client            *apiclient.APIClient
+	reportCtx         context.Context
 	backend           backend.BoxBackend
 	collector         *metrics.Collector
 	archiveStore      storage.ArchiveStore
@@ -50,6 +52,7 @@ type Executor struct {
 	checkpointWorkDir string
 	operationMu       sync.Mutex
 	boxOperations     map[string]*boxOperation
+	secretFetcher     *secretFetcher
 }
 
 type boxOperation struct {
@@ -81,8 +84,8 @@ func (e *Executor) lockBox(id string) func() {
 	}
 }
 
-// NewExecutor creates a new job executor
-func NewExecutor(cfg *ExecutorConfig) (*Executor, error) {
+// NewExecutor uses reportCtx for terminal callbacks until runner shutdown begins.
+func NewExecutor(reportCtx context.Context, cfg *ExecutorConfig) (*Executor, error) {
 	apiClient, err := runnerapiclient.GetApiClient()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create API client: %w", err)
@@ -91,15 +94,25 @@ func NewExecutor(cfg *ExecutorConfig) (*Executor, error) {
 	return &Executor{
 		log:               cfg.Logger.With(slog.String("component", "executor")),
 		client:            apiClient,
+		reportCtx:         reportCtx,
 		backend:           cfg.Backend,
 		collector:         cfg.Collector,
 		archiveStore:      cfg.ArchiveStore,
 		migrateWorkDir:    cfg.MigrateWorkDir,
 		checkpointWorkDir: cfg.CheckpointWorkDir,
+		secretFetcher:     newSecretFetcher(os.Getenv("SECRET_SERVER_URL"), os.Getenv("BOXLITE_RUNNER_ATTESTOR")),
 	}, nil
 }
 
-// Execute processes a job and updates its status
+type startupRecoveryKey struct{}
+
+// Recover executes a job listed as in progress on runner startup.
+// The job may have run before the previous process exited.
+func (e *Executor) Recover(ctx context.Context, job *apiclient.Job) {
+	e.Execute(context.WithValue(ctx, startupRecoveryKey{}, true), job)
+}
+
+// Execute processes a job and updates its status.
 func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 	if job.Type == apiclient.JOBTYPE_EXPORT_CHECKPOINT || job.Type == apiclient.JOBTYPE_UPLOAD_CHECKPOINT || job.Type == apiclient.JOBTYPE_IMPORT_CHECKPOINT {
 		// Native export cancellation stops waiting, not capture. The accepted
@@ -148,8 +161,11 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 		jobLog.InfoContext(ctx, "Job completed successfully")
 	}
 
-	// Report status to API
-	if err := e.updateJobStatus(ctx, job.GetId(), status, resultMetadata, errorMessage); err != nil {
+	if e.reportCtx.Err() != nil {
+		return
+	}
+	reportCtx := trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(ctx))
+	if err := e.updateJobStatus(reportCtx, job.GetId(), status, resultMetadata, errorMessage); err != nil {
 		jobLog.ErrorContext(ctx, "Failed to update job status", "error", err)
 	} else {
 		e.acknowledgeCheckpointUpload(ctx, job)

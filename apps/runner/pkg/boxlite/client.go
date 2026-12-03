@@ -649,8 +649,18 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 		return "", "", err
 	}
 	var bx *boxlite.Box
-	if id != boxDto.Id {
+	if boxDto.RequireExisting || id != boxDto.Id {
 		bx, err = c.runtime.Get(ctx, id)
+	}
+	// The target lease excludes HTTP destruction until adoption/start finishes.
+	// Never recreate a replay target whose single-use credential was skipped.
+	if boxDto.RequireExisting && bx == nil {
+		if len(volumeMounts) > 0 && boxlite.IsNotFound(err) {
+			// Absence is confirmed. Drop this box's record and rescan
+			// shared Filestore references under the instance lock.
+			c.rollbackVolumeMountRecord(ctx, boxDto.Id, boxDto.Volumes, nil)
+		}
+		return "", "", fmt.Errorf("existing box unavailable: %w", err)
 	}
 	if bx == nil && (err == nil || boxlite.IsNotFound(err)) {
 		clearPublished := operation.ClearPublished
@@ -876,6 +886,16 @@ func ToBoxState(state boxlite.State) enums.BoxState {
 	}
 }
 
+// BoxExists distinguishes absence from runtime lookup failures without fetching
+// a bootable handle. GetBoxInfo intentionally maps absence to an unknown state.
+func (c *Client) BoxExists(ctx context.Context, boxId string) (bool, error) {
+	_, err := c.nativeBoxInfo(ctx, boxId)
+	if boxlite.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // GetBoxInfo returns a box's current state together with the main command's
 // exit code, when the runtime recorded one.
 //
@@ -1004,6 +1024,17 @@ func (c *Client) BoxMetrics(ctx context.Context, boxId string) (*boxlite.BoxMetr
 // ListInfo returns info for all boxes managed by this runtime.
 func (c *Client) ListInfo(ctx context.Context) ([]boxlite.BoxInfo, error) {
 	return c.listPublicBoxes(ctx)
+}
+
+// TakeSSHUsage borrows its own native handle, so telemetry cannot evict or
+// close a business operation's cached handle. This read never boots the box.
+func (c *Client) TakeSSHUsage(ctx context.Context, nativeID string) (*boxlite.SSHUsageBatch, error) {
+	box, err := c.runtime.Get(ctx, nativeID)
+	if err != nil {
+		return nil, err
+	}
+	defer box.Close()
+	return box.SSH().RunnerTakeUsage(ctx)
 }
 
 // GetBox retrieves a box handle from cache or fetches it from the runtime.

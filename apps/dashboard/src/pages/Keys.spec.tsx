@@ -4,13 +4,15 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { CreateApiKeyPermissionsEnum as P } from '@boxlite-ai/api-client'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import Keys from './Keys'
 
 const mocks = vi.hoisted(() => ({
   refresh: vi.fn(async () => []),
+  enabledApps: [] as string[],
   status: undefined as 'error' | undefined,
   create: vi.fn(async () => ({ value: 'test-key', permissions: ['write:boxes'] })),
   member: { userId: 'user', role: 'owner', assignedRoles: [] } as {
@@ -24,8 +26,8 @@ vi.mock('react-oidc-context', () => ({ useAuth: () => ({ user: { profile: { sub:
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ apiUrl: 'https://api.example.com' }) }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
-    selectedOrganization: { id: 'org-1' },
-    refreshOrganizationMembers: mocks.refresh,
+    selectedOrganization: { id: 'org-1', appHostingPermissions: mocks.enabledApps },
+    refreshOrganizationPermissions: mocks.refresh,
     organizationMembersStatus: mocks.status,
     authenticatedUserOrganizationMember: mocks.member,
   }),
@@ -44,10 +46,21 @@ describe('console member key defaults', () => {
 
   beforeAll(() => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    )
   })
+
+  afterAll(() => vi.unstubAllGlobals())
 
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.enabledApps = ['read:apps', 'write:apps', 'delete:apps']
     mocks.status = undefined
     mocks.member = { role: 'owner', assignedRoles: [] }
   })
@@ -57,7 +70,7 @@ describe('console member key defaults', () => {
     document.body.innerHTML = ''
   })
 
-  async function createKey() {
+  async function createKey(adjustPermissions?: () => Promise<void>) {
     const host = document.createElement('div')
     document.body.appendChild(host)
     await act(async () => {
@@ -71,6 +84,7 @@ describe('console member key defaults', () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(name, 'automation')
       name?.dispatchEvent(new Event('input', { bubbles: true }))
     })
+    await adjustPermissions?.()
     await act(async () => {
       document
         .querySelector('#create-api-key-form')
@@ -116,21 +130,76 @@ describe('console member key defaults', () => {
     expect(mocks.create).not.toHaveBeenCalled()
   })
 
-  it('defaults to Box operations for an owner', async () => {
+  it('defaults to all API key permissions for an owner', async () => {
     const permissions = await createKey()
 
-    expect(permissions).toEqual(['write:boxes'])
+    expect(permissions).toEqual(Object.values(P).filter((permission) => permission !== P.UNKNOWN_DEFAULT_OPEN_API))
   })
 
-  it('defaults to Box operations even when member read is available', async () => {
+  it.each([{ scopes: [] as string[] }, { scopes: ['read:apps'] }])(
+    'only offers enabled App permissions for an all-access key: $scopes',
+    async ({ scopes }) => {
+      mocks.enabledApps = scopes
+      const permissions = await createKey(async () => {
+        const adjust = [...document.querySelectorAll('button')].find(
+          (button) => button.textContent === 'Adjust permissions',
+        )!
+        await act(async () => adjust.click())
+        const options = [...document.querySelectorAll('[role="checkbox"]')].map((option) => option.id)
+        for (const permission of ['read:apps', 'write:apps', 'delete:apps']) {
+          expect(options.some((id) => id.endsWith(`-${permission}`))).toBe(scopes.includes(permission))
+        }
+      })
+      expect(permissions.filter((scope: string) => scope.endsWith(':apps'))).toEqual(scopes)
+    },
+  )
+
+  it.each(['owner', 'member'])('lets a %s limit an API key to Apps through Adjust permissions', async (role) => {
+    const appPermissions = ['read:apps', 'write:apps']
+    if (role === 'member') {
+      mocks.member = { role, assignedRoles: [{ permissions: ['write:boxes', ...appPermissions] }] }
+    }
+
+    const permissions = await createKey(async () => {
+      const adjust = [...document.querySelectorAll('button')].find(
+        (button) => button.textContent === 'Adjust permissions',
+      )!
+      await act(async () => adjust.click())
+      const group = document.querySelector('fieldset[aria-label="Apps"]')!
+      expect(group).not.toBeNull()
+      const checkboxes = document.querySelectorAll<HTMLButtonElement>('[role="checkbox"][aria-checked="true"]')
+      for (const checkbox of checkboxes) {
+        if (appPermissions.some((permission) => checkbox.id.endsWith(`-${permission}`))) continue
+        const details = checkbox.closest('details')!
+        if (!details.open) await act(async () => details.querySelector('summary')!.click())
+        await act(async () => checkbox.click())
+      }
+      expect(document.querySelector('[role="combobox"][aria-label="Access preset"]')?.textContent).toBe('Custom access')
+      expect(group.querySelector('[id$="-delete:apps"]') !== null).toBe(role === 'owner')
+    })
+
+    expect([...permissions].sort()).toEqual([...appPermissions].sort())
+    const request = mocks.create.mock.calls[0] as unknown as [{ expiresAt: Date }]
+    const days = (request[0].expiresAt.getTime() - Date.now()) / 86400000
+    expect(days).toBeGreaterThan(29.99)
+    expect(days).toBeLessThanOrEqual(30)
+  })
+
+  it('defaults to the member’s assigned Console permissions', async () => {
     mocks.member = {
       role: 'member',
       assignedRoles: [{ permissions: ['write:boxes', 'read:members', 'write:members'] }],
     }
     const permissions = await createKey()
 
-    expect(permissions).toEqual(['write:boxes'])
+    expect(permissions).toEqual(['write:boxes', 'read:members'])
     expect(permissions).not.toContain('write:members')
+  })
+
+  it('creates an Apps key for a member without Box operations', async () => {
+    mocks.member = { role: 'member', assignedRoles: [{ permissions: ['read:apps', 'write:apps'] }] }
+
+    expect(await createKey()).toEqual(['read:apps', 'write:apps'])
   })
 
   it('does not grant member scopes to a member without them', async () => {

@@ -74,6 +74,62 @@ automatic registration. Ordinary access by existing accounts does not run a new 
 
 ## Commands
 
+### Deploy the example App
+
+The local API serves App management requests and polls the deployment queue. Starting the API
+builds the Linux Supervisor artifacts. The host CLI uses `http://localhost:3001`, and the
+Supervisor inside the Box uses `http://host.boxlite.internal:3001` to download its binary and
+source snapshot and report deployment status. The API saves its generated App signing credentials
+in `.apps-local/cloud-app-credentials.json` across restarts.
+
+To reuse existing development PostgreSQL and Redis services, export `BOXLITE_LOCAL_EXTERNAL_STORES=1`
+and their `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST`,
+`REDIS_PORT` and Redis credentials before running the local stack commands. Choose a dedicated
+PostgreSQL database for migrations and an instance of Redis intended for development. The stack
+then omits the PostgreSQL, Redis and pgAdmin VMs. It still provisions the RustFS `boxlite` bucket
+for uploaded source files.
+
+The `local-hello` App uses two Boxes. Its `main` environment serves HTML. On each page
+request that Box calls `GET /api/version` on the `backend` environment through the
+`local-hello-api.app.localhost` domain. The backend owns the version displayed on the page.
+
+1. Run `make -C apps/infra-local up`. Select your organization at `http://localhost:3000`.
+   Use a local system administrator to `PUT`
+   `/api/admin/organizations/{organizationId}/app-hosting-permissions` with
+   `{"appHostingPermissions":["read:apps","write:apps"]}`. The example uses one
+   platform domain slot for the API alias.
+2. In the Dashboard, create the `local-hello` App and an organization key with
+   `read:apps` and `write:apps`. Set the shell variable `LOCAL_APP_KEY` to that key.
+3. From the repository root, build the CLI, sign in to the local API and create
+   the backend environment once:
+
+   ```sh
+   make cli
+   cli="$PWD/target/debug/boxlite"
+   printf '%s\n' "$LOCAL_APP_KEY" | "$cli" --context local auth login --url http://localhost:3001/api --api-key-stdin
+   "$cli" --context local app --app local-hello env create backend
+   ```
+
+4. In Dashboard → Domains, claim `local-hello-api`. Bind it to the backend environment
+   and deploy each component from its own source directory:
+
+   ```sh
+   "$cli" --context local app --app local-hello --env backend domains add local-hello-api.app.localhost
+   (cd apps/infra-local/examples/hello/backend && "$cli" --context local app --app local-hello --env backend deploy)
+   (cd apps/infra-local/examples/hello/frontend && "$cli" --context local app --app local-hello --env main deploy)
+   ```
+
+5. Open `http://local-hello-api.app.localhost:4000/api/version` to see `{"version":"v3"}`.
+   Open the `main` URL on the Apps page to see **Version: v3**. In the frontend manifest,
+   `BACKEND_URL` selects the API domain and `LOCAL_PROXY_HOST=host.boxlite.internal`
+   directs the Box's connection to the local proxy while preserving the API hostname for routing.
+
+Creating an App or environment does not reserve a platform domain. Its first healthy deployment
+publishes a stable BoxLite preview URL in the Dashboard and CLI, outside the organization's domain
+allowance. To use a named domain, claim it in Domains and bind it explicitly to the environment.
+
+### Stack commands
+
 `make <verb>` is a thin alias for `python -m compose <verb>` (the CLI is the
 source of truth — `python -m compose --help`):
 

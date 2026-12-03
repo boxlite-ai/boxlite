@@ -4,6 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { EventEmitter2, EventEmitterModule } from '@nestjs/event-emitter'
 import { Test, TestingModule } from '@nestjs/testing'
 import { getRepositoryToken } from '@nestjs/typeorm'
@@ -82,6 +83,7 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
           { provide: getRepositoryToken(Organization), useValue: db.getRepository(Organization) },
           { provide: BoxRepository, useValue: {} },
           { provide: TypedConfigService, useValue: { get: () => false, getOrThrow: () => false } },
+          { provide: getRedisConnectionToken(), useValue: {} },
           { provide: RedisLockProvider, useValue: { lock: async () => false } },
           { provide: RegionService, useValue: {} },
           { provide: EncryptionService, useValue: {} },

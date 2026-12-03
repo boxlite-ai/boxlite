@@ -269,15 +269,15 @@ if err != nil {
 fmt.Println(pull.Reference, pull.ConfigDigest, pull.LayerCount)
 ```
 
-| Method | Local runtime | REST runtime |
-|--------|---------------|--------------|
-| `Pull` | Pulls into the cache | `ErrUnsupported`: creating a box pulls |
-| `List` | One row per cached reference | Catalog alias and digest references |
-| `Get` | The cache entries under the name | The catalog entry with its versions |
-| `Remove` | Forgets the name; layers stay | Removes the catalog entry; `ErrInvalidState` while a box can boot from it |
-| `Usage` | `ErrUnsupported` | `ImageUsage{Count, Limit, KnownBytes}` |
-| `CreateAlias` | `ErrUnsupported` | Creates a new alias; existing names conflict |
-| `DeleteAlias` | `ErrUnsupported` | Removes only the named alias |
+| Method        | Local runtime                    | REST runtime                                                              |
+| ------------- | -------------------------------- | ------------------------------------------------------------------------- |
+| `Pull`        | Pulls into the cache             | `ErrUnsupported`: creating a box pulls                                    |
+| `List`        | One row per cached reference     | Catalog alias and digest references                                       |
+| `Get`         | The cache entries under the name | The catalog entry with its versions                                       |
+| `Remove`      | Forgets the name; layers stay    | Removes the catalog entry; `ErrInvalidState` while a box can boot from it |
+| `Usage`       | `ErrUnsupported`                 | `ImageUsage{Count, Limit, KnownBytes}`                                    |
+| `CreateAlias` | `ErrUnsupported`                 | Creates a new alias; existing names conflict                              |
+| `DeleteAlias` | `ErrUnsupported`                 | Removes only the named alias                                              |
 
 `Get` and `Remove` take an image name such as `"docker.io/library/alpine"`. A
 reference with a tag or digest fails with `ErrInvalidArgument`, since a remove
@@ -330,10 +330,10 @@ if err := registries.Remove(ctx, login.ID); err != nil {
 }
 ```
 
-| Method | Returns or fails with |
-|--------|-----------------------|
-| `List` | Every login, oldest first |
-| `Create` | The login; `ErrAlreadyExists` while one is held for the same registry and prefix |
+| Method   | Returns or fails with                                                                                                                             |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `List`   | Every login, oldest first                                                                                                                         |
+| `Create` | The login; `ErrAlreadyExists` while one is held for the same registry and prefix                                                                  |
 | `Remove` | `ErrInvalidState` naming the boxes while one pulls through it; `ErrNotFound` for an unknown id; `ErrInvalidArgument` for an id that is not a UUID |
 
 The password is sent once and never returned: `RegistryCredential` has no
@@ -414,8 +414,7 @@ On a hosted runtime the organization can route a name of its own
   keeps the name.
 
 `Domain` has `Hostname`, `URL` and `Target`; there is no short `Name`.
-`DomainTargetApp` with `App` reserves an App reference; servers currently reject
-App binding with `app_target_not_supported`.
+`DomainTargetApp` with `App` selects a hosted App's main environment.
 
 Each call is one blocking request, like `Network.Tunnel`: `ctx` is checked
 before and after waiting for another call on the same handle. Cancellation

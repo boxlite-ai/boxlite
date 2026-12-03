@@ -8,6 +8,7 @@ PHONY_TARGETS += test\:apps\:mbuild
 PHONY_TARGETS += test\:apps\:proxy test\:apps\:dashboard
 PHONY_TARGETS += test\:apps\:mdeploy test\:e2e\:drivers
 PHONY_TARGETS += test\:apps\:ci-listener
+PHONY_TARGETS += test\:apps\:feature-usage
 PHONY_TARGETS += _local-registry
 PHONY_TARGETS += _guest-boot-probe
 PHONY_TARGETS += test\:apps\:infra\:mdeploy test\:apps\:infra\:mstage
@@ -732,11 +733,11 @@ test\:unit\:go:
 	@$(MAKE) dev:go GO_CARGO_FEATURES="--features test-support"
 	@cd sdks/go && $(GO_DEV_ENV) go test -a -count=1 -tags $(GO_DEV_TAGS),boxlite_agent_test $(GOTEST_RACE) -v $(GOTEST_FILTER) ./...
 
-# Native Go archive import/export tests require a supported host.
-# Keep them in the VM-capable integration workflow, outside hosted unit coverage.
+# The native runtime constructor requires host virtualization for archive and SSH usage tests.
 test\:integration\:go: dev\:go
-	@echo "🧪 Running Go SDK archive integration test (requires VM)..."
-	@cd sdks/go && go test -count=1 -tags=boxlite_dev,boxlite_integration -v $(GOTEST_FILTER) ./integration/archive
+	@echo "🧪 Running Go SDK archive and SSH usage integration tests..."
+	@cd sdks/go && $(GO_DEV_ENV) go test -count=1 -tags=$(GO_DEV_TAGS),boxlite_integration -v $(GOTEST_FILTER) ./integration/archive
+	@cd sdks/go && $(GO_DEV_ENV) go test -count=1 -tags=$(GO_DEV_TAGS),boxlite_runner,boxlite_integration -v $(if $(FILTER),$(GOTEST_FILTER),-run TestSSHUsage) .
 
 # Go SDK full suite.
 test\:all\:go:
@@ -812,11 +813,11 @@ test\:apps\:github-ci-runner: _ensure-apps-deps
 
 test\:apps\:runner: dev\:go
 	@echo "🧪 Running runner Go tests..."
-	@cd apps/runner && go test -tags boxlite_dev $(GOTEST_RACE) ./... $(GOTEST_FILTER)
+	@cd apps/runner && $(GO_DEV_ENV) go test -tags $(GO_DEV_TAGS),boxlite_runner $(GOTEST_RACE) ./... $(GOTEST_FILTER)
 
 PHONY_TARGETS += test\:integration\:runner
 test\:integration\:runner: dev\:go
-	@cd apps/runner && go test -count=1 -tags boxlite_dev,boxlite_integration ./pkg/boxlite $(GOTEST_FILTER)
+	@cd apps/runner && $(GO_DEV_ENV) go test -count=1 -tags $(GO_DEV_TAGS),boxlite_runner,boxlite_integration ./pkg/boxlite $(GOTEST_FILTER)
 
 test\:apps\:proxy:
 	@cd apps/proxy && go test ./... $(GOTEST_FILTER)
@@ -824,12 +825,14 @@ test\:apps\:proxy:
 PHONY_TARGETS += test\:apps\:secret-server
 test\:apps\:secret-server:
 	@cd apps/secret-server && GOWORK=off go test -race ./... $(GOTEST_FILTER)
+test\:apps\:feature-usage:
+	@cd apps/libs/common-go && go test ./pkg/featureusage $(GOTEST_FILTER)
 
 PHONY_TARGETS += run\:apps\:secret-server
 run\:apps\:secret-server:
 	@cd apps/secret-server && ENVIRONMENT=local SECRET_SERVER_ROLE=$${SECRET_SERVER_ROLE:-write} SECRET_SERVER_AUTH_MODE=dev SECRET_SERVER_ATTESTORS=$${SECRET_SERVER_ATTESTORS:-dev} GOWORK=off go run ./cmd/secret-server
 
-SECRET_SERVER_INTEGRATION_PACKAGES := ./internal/database ./internal/fetch ./internal/server ./internal/testdb ./cmd/secret-server
+SECRET_SERVER_INTEGRATION_PACKAGES := ./internal/database ./internal/fetch ./internal/secretstore ./internal/server ./internal/testdb ./cmd/secret-server
 SECRET_SERVER_INTEGRATION_TESTS := ^Test(Integration|MigrateSIGTERM|StartupRejectsWrongPersistentKey|PostgresStartupAndReadiness|WrongKeyDoesNotStartServer|RunRejectsOccupiedPort|StartupClosesPoolWhenValidatorConstructionFails|RunBoundsDatabaseCleanup|FetchRuntimeRequiresAttestation|FetchRuntimeRequiresGCPRunnerRegistry|FetchStartupRejectsInvalidEndpoint|StartupWaitsForMigrationLock|CreateOverridesDatabaseQuery)$$
 PHONY_TARGETS += _require-secret-test-database test\:apps\:secret-server\:integration
 _require-secret-test-database:
@@ -855,7 +858,10 @@ test\:rest\:cli:
 	@bash scripts/test/rest/run_cli_matrix.sh "$${AUTH:-oidc}" "$${SCOPE:-smoke}"
 
 test\:rest\:e2e:
-	@cd apps/e2e && BOXLITE_E2E_AUTH=$${AUTH:-api-key} python3 -m pytest cases/ -v $(PYTEST_FILTER)
+	@cd apps/e2e || exit 1; status=0; \
+	 BOXLITE_E2E_AUTH=$${AUTH:-api-key} python3 -m pytest cases/ -v $(PYTEST_FILTER) || status=$$?; \
+	 if [ -n "$${BOXLITE_E2E_EXIT_FILE:-}" ]; then printf '%s\n' "$$status" > "$$BOXLITE_E2E_EXIT_FILE" || exit 1; fi; \
+	 exit "$$status"
 
 test\:rest\:report:
 	@python3 scripts/test/rest/report.py
@@ -866,6 +872,13 @@ PHONY_TARGETS += test\:e2e\:serve\:volume
 test\:e2e\:serve\:volume:
 	@echo "🧪 Starting boxlite serve and exercising volume REST CRUD..."
 	@$(MAKE) test:integration:cli FILTER=volume_crud_over_rest
+
+PHONY_TARGETS += build\:test\:rest test\:rest\:archive
+build\:test\:rest:
+	@cargo nextest archive -p boxlite-cli --test volumes_rest --archive-file target/volumes-rest.tar.zst
+
+test\:rest\:archive:
+	@cargo-nextest nextest run --archive-file target/volumes-rest.tar.zst --workspace-remap "$(PROJECT_ROOT)" --profile vm --no-tests=fail -E 'test(=volume_crud_over_rest)'
 
 # Validate acceptance-client invocation without a running cloud or VM.
 test\:e2e\:drivers:
@@ -1023,3 +1036,8 @@ test\:integration\:vmm\:m2\:list test\:integration\:vmm\:m3\:list:
 
 test\:integration\:vmm\:m2\:run test\:integration\:vmm\:m3\:run:
 	@cargo nextest run $(MATRIX_TEST_ARGS) --no-fail-fast --retries 0 --success-output final
+
+PHONY_TARGETS += test\:apps\:cloud-app-supervisor
+
+test\:apps\:cloud-app-supervisor:
+	@$(MAKE) -C apps/cloud-app-supervisor test

@@ -1,3 +1,11 @@
+PHONY_TARGETS += generate\:app-operations check\:app-operations
+
+generate\:app-operations: _ensure-apps-deps
+	@node apps/hack/app-operations.mjs
+
+check\:app-operations: _ensure-apps-deps
+	@node apps/hack/app-operations.mjs --check
+
 PHONY_TARGETS += generate\:runner-client
 
 # Regenerate the client from the committed runner schema without starting the API.
@@ -84,9 +92,34 @@ PHONY_TARGETS += github-ci-runner-image
 github-ci-runner-image:
 	@docker build --platform linux/amd64 -f apps/github-ci-runner/Dockerfile -t boxlite-ci-listener:dev .
 
+.PHONY: build\:apps\:api-production
+build\:apps\:api-production:
+	@$(MAKE) build:apps:api
+
+.PHONY: typecheck\:apps\:api
+typecheck\:apps\:api: _ensure-apps-deps
+	@cd apps && yarn tsc --noEmit -p api/tsconfig.app.json
+
+.PHONY: check\:apps\:api-bootstrap
+check\:apps\:api-bootstrap:
+	@$(MAKE) build:apps:api-production
+	@cd apps && node dist/apps/api/bootstrap-check.js api/.env.example
+	@cd apps && node dist/apps/api/bootstrap-check.js api/.env.example --openapi
+
 # Build SkillBox container image (all-in-one AI CLI with noVNC)
 # Usage: make skillbox-image [APT_SOURCE=mirrors.aliyun.com]
 skillbox-image:
 	@echo "🐳 Building SkillBox container image..."
 	@docker build $(if $(APT_SOURCE),--build-arg APT_SOURCE=$(APT_SOURCE)) -t boxlite-skillbox:latest src/boxlite/resources/images/skillbox/
 	@echo "✅ SkillBox image built: boxlite-skillbox:latest"
+
+PHONY_TARGETS += build\:apps\:cloud-app-supervisor build\:apps\:cloud-app-artifacts
+
+build\:apps\:cloud-app-supervisor:
+	@$(MAKE) -C apps/cloud-app-supervisor build
+	@mkdir -p apps/dist/apps/cloud-app-artifacts
+	@cp apps/cloud-app-supervisor/bin/supervisor-linux-* apps/dist/apps/cloud-app-artifacts/
+
+build\:apps\:cloud-app-artifacts:
+	@$(MAKE) build:apps:cloud-app-supervisor
+	@cp apps/api/src/cloud-app/agent/*.md apps/dist/apps/cloud-app-artifacts/
