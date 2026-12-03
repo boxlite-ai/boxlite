@@ -4,6 +4,10 @@ name: Build C SDK
 on:
   workflow_call:
     inputs:
+      spec_platform:
+        description: Select all, linux-x64, or except-linux-x64.
+        type: string
+        default: all
       build_plan:
         description: Verified build plan for a full release run.
         type: string
@@ -45,6 +49,8 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/ci-config
         id: config
+        with:
+          spec_platform: ${{ inputs.linux_x64_only && 'linux-x64' || inputs.spec_platform }}
       - name: Validate build commit
         id: ref
         shell: bash
@@ -87,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.linux_x64_only && '[{"os":"ubuntu-latest","target":"linux-x64-gnu","rust_target":"x86_64-unknown-linux-gnu"}]' || needs.resolve-ref.outputs.platforms) }}
+        include: ${{ fromJSON(needs.resolve-ref.outputs.platforms) }}
 
     steps:
       - name: Install BoxLite worker build tools

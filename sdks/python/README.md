@@ -258,6 +258,39 @@ await runtime.images.registries.remove(login.id)  # refused while a box pulls th
 
 See [the Python reference](../../docs/reference/python/README.md#boxliteregistryhandle).
 
+### Runtime directory mounts (release candidate)
+
+Directory mounts require a Linux x86_64 native Box and the `native-vmm` experimental feature.
+Reopen an existing Box after its creator releases the runtime home, or connect through REST when `boxlite serve` owns that home; see [creating a native Box](../../docs/guides/native-vmm.md).
+
+```python
+from boxlite import Boxlite, MountOptions, Options
+
+runtime = Boxlite(Options(), experimental_features="native-vmm,custom-kernel")
+box = await runtime.get("dev")
+if box is None:
+    raise LookupError("native Box 'dev' was not found")
+
+mounted = await box.mount.add(
+    MountOptions(source="/srv/projects/demo", target="/workspace", read_only=True)
+)
+current = await box.mount.get("/workspace")  # None when absent
+mounts = await box.mount.list()
+await box.mount.remove("/workspace")
+```
+
+No mount operation starts the Box: `add` saves a stopped Box's mount for its next start as
+`configured`, and returns `mounted` on a running Box after guest confirmation. `get` and
+`list` include saved mounts. `remove` drops a saved declaration or lazily detaches a live
+mount, preserving open descriptors, and raises `NotFoundError` for an absent target.
+The four states are described in the [CLI reference](../../docs/reference/cli/README.md#boxlite-mount).
+
+`SyncBox.mount` provides the same calls without `await`; construct its runtime with
+`SyncBoxlite(Options(), experimental_features=...)`. `SimpleBox.mount` and `SyncSimpleBox.mount`
+forward to their existing Box and raise `RuntimeError` before that Box exists.
+For REST, enable the feature on the server; source paths refer to that server's filesystem.
+Cancelling an await only stops waiting, so inspect with `get` or `list` before retrying.
+
 ### Remote BoxLite server (REST)
 
 Connect to a remote BoxLite server instead of the local runtime. Auth

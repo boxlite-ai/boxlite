@@ -69,14 +69,15 @@ PRODUCT RELEASE (dispatch from main)    mbuild-release creates or selects the dr
                                         └─ publish images to GHCR
                                         Each finished release component ──▶ its draft attachments
                                         All draft attachments + GHCR pins ──▶ release-candidate.json
-                                        GHCR pins + runtime, wheels, Node, C ──▶ approved dev apply → dev E2E pass or approved waiver
+                                        GHCR pins + Linux x64 runtime, wheels, Node, C ──▶ approved dev apply → dev E2E pass or approved waiver
                                                                                     ├─▶ prod approval + deployment
-                                                  complete distribution + Go tests ─┴─▶ certify accepted files
+                                                  all platforms + complete distribution + Go tests ─┴─▶ certify accepted files
                                                        ──▶ PyPI and npm ──▶ publish GitHub Release
                                                                               ├─▶ crates.io
                                                                               └─▶ verify public C SDK downloads → Go tag
 
 SINGLE COMPONENT (dispatch from main)   mbuild-release ──▶ component build + tests ──▶ component publication
+                                        repair ──▶ Release files (recover missing files from manifest) ──▶ package registry or Go module tag
                                         build-only ──▶ artifacts from the selected source
 
 BOX IMAGES                              apps/box-images/v* tag ──▶ release-box-images
@@ -101,11 +102,12 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `config.yml` | `workflow_call` | call-only | Loads `.github/ci-config.json` before build matrices expand |
 | `lint.yml` | push, PR, merge_group | — | Format and lint per language, plus the installer smoke test. `Lint (conclusion)` is the required check |
 | `test.yml` | push, PR, merge_group, weekly, dispatch | — | Lightweight draft checks; SDK tests and combined Rust/CLI coverage on ready PRs. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
-| `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title; other PRs and merge groups skip the job |
+| `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title. Merge groups skip the job |
 | `codeql.yml` | push, PR, dispatch, weekly | — | CodeQL advanced setup, so fork PRs are scanned |
 | `api-client-drift.yml` | PR | — | Regenerates the product API clients and checks their committed output. For hosted Apps it installs `rustfmt` to compare the generated Rust CLI bindings, then tests the public methods, paths, permissions and response schemas against the mounted API. |
 | `author-review.yml` | PR (target), issue_comment, merge_group | — | Converts unacknowledged PRs to draft, posts author instructions, and publishes `Author reviewed the PR` on the current head. Merge queues carry forward the required PR admission check |
-| `build-runtime.yml` | weekly, `workflow_call` | yes | Builds runtime and CLI archives. The release build also stages the installer and checksums. |
+| `build-runtime.yml` | weekly, `workflow_call` | yes | Builds per-platform runtime and CLI archives. |
+| `package-runtime.yml` | `workflow_call` | yes | Renders the tagged installer, runs its tagged smoke test, verifies the generated checksums, and stages the runtime distribution. |
 | `build-c.yml` | `workflow_call` | yes | Stages the platform C SDK archives, including the static library used by Go and Runner. |
 | `build-go.yml` | `workflow_call` | yes | Tests the Go SDK against the matching C archive from this run. |
 | `build-node.yml` | `workflow_call` | yes | Builds and tests the Node.js addon and stages packed npm distributions. |
@@ -197,13 +199,23 @@ merge groups, weekly runs and manual dispatches retain SDK testing.
 Deferred coverage may remain pending on a draft; it is never replaced by
 an empty upload when coverage-bearing files changed.
 
-Python runs all four supported versions on Linux x64 and the latest on macOS and Linux ARM
+On ready PRs and main pushes, Python runs all four supported versions on Linux x64 and the latest on macOS and Linux ARM
 (six jobs); Node runs all three versions on Linux x64 and the latest on the other platforms
 (five jobs). Weekly and manually dispatched tests exercise every platform/version combination
-and bypass change filters. Combined Rust and CLI coverage runs on all three platforms, including
-non-VM integration tests and Linux guest tests. Linux CI also runs the volume REST lifecycle
+and bypass change filters. Combined Rust and CLI coverage includes non-VM integration tests and Linux guest tests. Linux CI also runs the volume REST lifecycle
 against a real `boxlite serve` process. Codecov requires 90% coverage of changed lines
 and reports total coverage.
+
+### macOS tests in the merge queue
+
+Test resolves the PR number from the queue entry's `gh-readonly-queue/<base>/pr-<number>-<sha>` ref
+and passes its current title to the [shared release classifier](../actions/is-release-pr/action.yml).
+An ordinary entry uses the `linux` platform selection for Rust, Python and Node and skips the Go macOS job.
+Linux x64 and ARM64 follow the usual path filters.
+
+Rust has separate Linux and macOS jobs that share the same test steps. A release entry always runs the macOS job, even when the Rust path filter skips Linux. Python, Node and Go also run on macOS when their paths select them.
+`Test (conclusion)` requires success from the selected release suites. An unreadable PR title or unexpected skip blocks the entry.
+If release PR A enters the queue before ordinary PR B, only A requests macOS, even when B's test commit includes both changes.
 
 The Linux Rust jobs enable unprivileged user namespaces on their disposable runners
 so SSH guest tests can create private user/mount namespaces. This temporarily disables
@@ -359,8 +371,8 @@ The job runs `make audit:apps` with Node 22, using the pinned Yarn version witho
 installing dependencies. It applies the same production, high/critical audit as
 [mbuild publication](../../apps/infra/mbuild/README.md#dependency-audit-failures).
 Findings and registry/service failures fail the check and retain their diagnostics.
-Other PRs skip the job before runner allocation; merge groups also skip because
-release PRs complete their preflight before queue admission. Publication retains its
+Every PR runs the shared classifier on a Linux runner. Only a matching PR sets up the audit tools
+and runs the audit. Merge groups skip this job before runner allocation. Publication retains its
 own audit because advisory data can change after the PR check.
 
 After the workflow lands and produces a check run, require `Release dependency audit`

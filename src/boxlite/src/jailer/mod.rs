@@ -387,6 +387,18 @@ fn system_ca_paths() -> [PathBuf; 5] {
     ]
 }
 
+/// Pre-staged shim outcome passed into [`Jailer`] when staging ran off-thread.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum StagedShim {
+    /// Staging has not been attempted yet; [`Jailer::command`] stages lazily.
+    #[default]
+    Unstaged,
+    /// Shim was already staged at this path.
+    Staged(PathBuf),
+    /// Staging failed and was already logged; fall back to the original shim.
+    Fallback,
+}
+
 /// Jailer provides process isolation for boxlite-shim.
 ///
 /// Encapsulates security configuration and delegates to a [`Sandbox`]
@@ -423,6 +435,7 @@ pub struct Jailer<S: Sandbox> {
     /// Box filesystem layout (provides typed path accessors).
     pub(crate) layout: BoxFilesystemLayout,
     pub(crate) shim_cache_dir: Option<PathBuf>,
+    pub(crate) staged_shim: StagedShim,
     /// FDs to preserve through pre_exec: each (source_fd, target_fd) is dup2'd
     /// before FD cleanup. Used for watchdog pipe inheritance across fork.
     pub(crate) preserved_fds: Vec<(std::os::fd::RawFd, i32)>,
@@ -481,14 +494,21 @@ impl<S: Sandbox> Jail for Jailer<S> {
             }
             let mut staged_ok = false;
             if let Some(cache_dir) = self.resolve_shim_cache_dir() {
-                match shim_cache::stage_shim(binary, &cache_dir) {
-                    Ok(staged) => {
-                        effective_binary = staged;
+                match &self.staged_shim {
+                    StagedShim::Staged(staged) => {
+                        effective_binary = staged.clone();
                         staged_ok = true;
                     }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Failed to stage shim, using original")
-                    }
+                    StagedShim::Fallback => {}
+                    StagedShim::Unstaged => match shim_cache::stage_shim(binary, &cache_dir) {
+                        Ok(staged) => {
+                            effective_binary = staged;
+                            staged_ok = true;
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Failed to stage shim, using original")
+                        }
+                    },
                 }
                 ctx.shim_cache_dir = Some(cache_dir);
             } else {

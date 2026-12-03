@@ -7,7 +7,7 @@ mod common;
 
 use boxlite::runtime::options::{BoxOptions, BoxliteOptions, MountSpec, NetworkSpec, VolumeSpec};
 use boxlite::{
-    BoxCommand, BoxStatus, BoxliteError, Execution, LiteBox, MountInfo, MountRequest, MountState,
+    BoxCommand, BoxStatus, BoxliteError, Execution, LiteBox, MountInfo, MountOptions, MountState,
 };
 use common::home::PerTestBoxHome;
 use futures::{FutureExt, StreamExt};
@@ -22,8 +22,8 @@ fn source(probe: &str) -> tempfile::TempDir {
     dir
 }
 
-fn request(source: &Path, target: &str, read_only: bool) -> MountRequest {
-    MountRequest {
+fn request(source: &Path, target: &str, read_only: bool) -> MountOptions {
+    MountOptions {
         source: source.into(),
         target: target.into(),
         read_only,

@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use crate::litebox::copy::CopyOptions;
 use crate::litebox::snapshot_mgr::SnapshotInfo;
 use crate::litebox::{
-    AttachOptions, BoxCommand, BoxTunnel, Execution, LiteBox, MountInfo, MountRequest, SshConfig,
+    AttachOptions, BoxCommand, BoxTunnel, Execution, LiteBox, MountInfo, MountOptions, SshConfig,
     SshStatus, SyncExecResult,
 };
 use crate::metrics::{BoxMetrics, RuntimeMetrics};
@@ -151,7 +151,7 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
     }
 
     /// Save a directory declaration and deliver it if the box is running.
-    async fn mount_add(&self, _request: MountRequest) -> BoxliteResult<MountInfo> {
+    async fn mount_add(&self, _options: MountOptions) -> BoxliteResult<MountInfo> {
         Err(unsupported_mounts())
     }
 
