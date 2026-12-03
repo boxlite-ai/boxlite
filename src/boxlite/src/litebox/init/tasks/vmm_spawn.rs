@@ -156,25 +156,8 @@ async fn build_config(
     let transport = BoxTransport::unix(layout.socket_path());
     let ready_transport = BoxTransport::unix(layout.ready_socket_path());
 
-    let local_volume_store = runtime.local_volume_store.clone();
-    let volume_options = options.clone();
-    // Declared sources are checked before the resolver runs: it would mount a
-    // file where a declared directory used to be, or fail without naming the
-    // target. Both read the host filesystem, and the resolution takes
-    // filesystem locks, so keep them off Tokio's async worker threads.
-    let (declared, user_volumes) = tokio::task::spawn_blocking(move || {
-        if let Some(declared) = &declared {
-            declared.check_sources()?;
-        }
-        resolve_user_volumes(
-            &volume_options.volumes,
-            &volume_options.mounts,
-            &local_volume_store,
-        )
-        .map(|volumes| (declared, volumes))
-    })
-    .await
-    .map_err(|error| BoxliteError::Internal(format!("volume resolution task failed: {error}")))??;
+    let (declared, user_volumes) =
+        prepare_volumes(declared, options, &runtime.local_volume_store).await?;
 
     // Prepare container directories (image/, rw/, rootfs/)
     let container_layout = layout.shared_layout().container(container_id.as_str());
@@ -337,6 +320,49 @@ async fn build_config(
         network_backend,
         confirmed,
     ))
+}
+
+fn needs_volume_preparation(declared: Option<&crate::db::Mounts>, options: &BoxOptions) -> bool {
+    let has_declared_checks = declared.is_some_and(|mounts| !mounts.declarations.is_empty());
+    let has_user_volumes = !options.volumes.is_empty() || !options.mounts.is_empty();
+    has_declared_checks || has_user_volumes
+}
+
+async fn prepare_volumes(
+    declared: Option<crate::db::Mounts>,
+    options: &BoxOptions,
+    local_volume_store: &crate::volumes::LocalVolumeStore,
+) -> BoxliteResult<(
+    Option<crate::db::Mounts>,
+    Vec<crate::litebox::init::types::ResolvedVolume>,
+)> {
+    if !needs_volume_preparation(declared.as_ref(), options) {
+        return Ok((declared, Vec::new()));
+    }
+
+    let local_volume_store = local_volume_store.clone();
+    let volume_options = options.clone();
+    // Declared sources are checked before the resolver runs: it would mount a
+    // file where a declared directory used to be, or fail without naming the
+    // target. Both read the host filesystem, and the resolution takes
+    // filesystem locks, so keep them off Tokio's async worker threads.
+    tokio::task::spawn_blocking(move || {
+        if let Some(declared) = &declared {
+            declared.check_sources()?;
+        }
+        let volumes = if volume_options.volumes.is_empty() && volume_options.mounts.is_empty() {
+            Vec::new()
+        } else {
+            resolve_user_volumes(
+                &volume_options.volumes,
+                &volume_options.mounts,
+                &local_volume_store,
+            )?
+        };
+        Ok::<_, BoxliteError>((declared, volumes))
+    })
+    .await
+    .map_err(|error| BoxliteError::Internal(format!("volume resolution task failed: {error}")))?
 }
 
 /// Configure guest rootfs with device path from volume manager.
@@ -582,6 +608,134 @@ mod tests {
         assert!(
             devices[0].read_only,
             "guest rootfs must attach read-only (is_disk_read_only)"
+        );
+    }
+
+    #[tokio::test]
+    async fn volume_preparation_fast_path_respects_declared_and_options() {
+        use crate::db::{BoxStore, Database};
+        use crate::litebox::BoxManager;
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::litebox::state::BoxState;
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::options::{MountSpec, RootfsSpec};
+        use crate::runtime::types::ContainerID;
+        use crate::volumes::LocalVolumeStore;
+        use chrono::Utc;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let db_path = dir.path().join("boxlite.db");
+        let store = BoxStore::new(Database::open(&db_path).unwrap());
+        let volume_store = LocalVolumeStore::new(
+            dir.path().join("volumes"),
+            BoxManager::new(BoxStore::new(Database::open(&db_path).unwrap())),
+        )
+        .unwrap();
+
+        let empty_options = BoxOptions::default();
+
+        // 1. None + empty options -> fast path returns (None, vec![]).
+        let (declared_out, volumes_out) = prepare_volumes(None, &empty_options, &volume_store)
+            .await
+            .unwrap();
+        assert!(declared_out.is_none());
+        assert!(volumes_out.is_empty());
+
+        // 2. Some(empty_declared) + empty options -> fast path preserves declared.
+        let empty_id = BoxIDMint::mint();
+        let empty_config = BoxConfig {
+            id: empty_id.clone(),
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:latest".into()),
+                ..Default::default()
+            },
+            engine_kind: VmmKind::Native,
+            box_home: dir.path().join(empty_id.as_str()),
+        };
+        store.save(&empty_config, &BoxState::new()).unwrap();
+        let empty_declared = store.mounts(empty_id.as_str()).unwrap();
+        let (declared_out, volumes_out) =
+            prepare_volumes(Some(empty_declared), &empty_options, &volume_store)
+                .await
+                .unwrap();
+        assert!(
+            declared_out
+                .as_ref()
+                .is_some_and(|mounts| mounts.declarations.is_empty()),
+            "fast path must return empty Mounts unchanged"
+        );
+        assert!(volumes_out.is_empty());
+
+        // 3. Some(empty_declared) + non-empty options -> resolves user volumes.
+        let mount_src = dir.path().join("mount-src");
+        std::fs::create_dir(&mount_src).unwrap();
+        let with_mount = BoxOptions {
+            mounts: vec![MountSpec::bind_mount(
+                mount_src.to_string_lossy().as_ref(),
+                "/work",
+            )],
+            ..Default::default()
+        };
+        let empty_declared = store.mounts(empty_id.as_str()).unwrap();
+        let (declared_out, volumes_out) =
+            prepare_volumes(Some(empty_declared), &with_mount, &volume_store)
+                .await
+                .unwrap();
+        assert!(declared_out.is_some());
+        assert_eq!(volumes_out.len(), 1);
+        assert_eq!(volumes_out[0].guest_path, "/work");
+
+        // 4. Some(non_empty_declared) + empty options -> still runs check_sources().
+        let source_dir = dir.path().join("declared-src");
+        std::fs::create_dir(&source_dir).unwrap();
+        let declared_id = BoxIDMint::mint();
+        let declared_config = BoxConfig {
+            id: declared_id.clone(),
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:latest".into()),
+                mounts: vec![MountSpec::bind_mount(
+                    source_dir.to_string_lossy().as_ref(),
+                    "/work",
+                )],
+                ..Default::default()
+            },
+            engine_kind: VmmKind::Native,
+            box_home: dir.path().join(declared_id.as_str()),
+        };
+        store.save(&declared_config, &BoxState::new()).unwrap();
+
+        // Removing the declared source directory after loading `Mounts` must fail via check_sources().
+        let non_empty_declared = store.mounts(declared_id.as_str()).unwrap();
+        std::fs::remove_dir(&source_dir).unwrap();
+        let err = prepare_volumes(Some(non_empty_declared), &empty_options, &volume_store)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BoxliteError::InvalidState(_)),
+            "expected InvalidState when declared source is missing, got {err:?}"
+        );
+
+        // Replacing the declared source directory with a file after loading `Mounts` must also fail.
+        std::fs::create_dir(&source_dir).unwrap();
+        let non_empty_declared = store.mounts(declared_id.as_str()).unwrap();
+        std::fs::remove_dir(&source_dir).unwrap();
+        std::fs::write(&source_dir, b"not-a-dir").unwrap();
+        let err = prepare_volumes(Some(non_empty_declared), &empty_options, &volume_store)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BoxliteError::InvalidState(_)),
+            "expected InvalidState when declared source is a file, got {err:?}"
         );
     }
 }
