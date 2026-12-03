@@ -9,10 +9,6 @@ export class AddAccountLinkSignupGeneration1795560003000 implements MigrationInt
   async up(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query(`
       CREATE TABLE "account_link_signup_generation" ("source_id" text PRIMARY KEY, "operation_id" uuid NOT NULL);
-      INSERT INTO "account_link_signup_generation" ("source_id", "operation_id")
-      SELECT DISTINCT ON ("source_id") "source_id", "id"
-      FROM "account_link_consent_job" WHERE "state" = 'done'
-      ORDER BY "source_id", "completed_at" DESC, "id" DESC;
     `)
     // Existing API instances can still complete jobs during a rolling deployment.
     await queryRunner.query(`
@@ -26,6 +22,12 @@ export class AddAccountLinkSignupGeneration1795560003000 implements MigrationInt
       CREATE TRIGGER record_account_link_signup_generation AFTER UPDATE OF "state" ON "account_link_consent_job"
       FOR EACH ROW WHEN (OLD."state" <> 'done' AND NEW."state" = 'done')
       EXECUTE FUNCTION record_account_link_signup_generation();
+    `)
+    await queryRunner.query(`
+      INSERT INTO "account_link_signup_generation" ("source_id", "operation_id")
+      SELECT DISTINCT ON ("source_id") "source_id", "id"
+      FROM "account_link_consent_job" WHERE "state" = 'done'
+      ORDER BY "source_id", "completed_at" DESC, "id" DESC;
     `)
   }
 

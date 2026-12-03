@@ -345,9 +345,11 @@ The flow:
    Gmail address, and a password sign-up's first login, whose address Universal
    Login verified moments ago, have proven it already. Otherwise the link page
    asks to continue to a code, and the email Form mails one there.
-5. Once proven, the Action asks the API to move the data of every user it
-   folds, then links them through the Management API, and makes the account
-   that stays the token's subject.
+5. Once proven, the Action reserves the pair in BoxLite and sends the link to
+   Auth0 within the remaining login budget. On success, it selects the
+   surviving identity as the token subject and reports the outcome. The API
+   transfers local ownership on confirmation. A timed-out write stays pending
+   for the reconciliation worker.
 
 A password proves its own account, and social accounts apart from it join at
 their own next login; a Gmail sign-in proves the mailbox, so it folds them all
@@ -471,6 +473,19 @@ such as `ci (google-oauth2)`, numbered when that name is taken too. Boxes,
 volumes, and usage belong to organizations and stay where they are. The staying
 user keeps its own default organization; the moved one becomes its default only
 when it had none. Organizations are never merged.
+
+After Auth0 unlinks a previously registered identity, its next independent
+sign-in can set up a fresh default organization. With legal terms enabled,
+registration requires the current standalone proof and acceptance of the
+configured terms. The original organization and any transferred consent
+record stay with the primary account. Automatic linking skips a candidate
+whose standalone status is confirmed or whose eligibility cannot be verified.
+
+BoxLite returns HTTP 409 if someone tries to unlink a pair whose ownership
+transfer is pending. Retry after reconciliation completes. During reconciliation
+the API checks Auth0 while holding both local identity locks. For coordinated
+changes use the BoxLite unlink endpoint. Direct tenant-admin edits in Auth0
+can race the database commit.
 
 The API caches a validated key with its owner for
 `API_KEY_VALIDATION_CACHE_TTL_SECONDS` (10 by default). Once the move commits,

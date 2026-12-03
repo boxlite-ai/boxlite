@@ -10,7 +10,7 @@ import { AuditLog } from '../audit/entities/audit-log.entity'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
 import { TypedConfigService } from '../config/typed-config.service'
-import { LinkedIdentityService } from '../user/linked-identity.service'
+import { LinkedIdentityService, type OwnershipMove } from '../user/linked-identity.service'
 import { RegistrationConsent } from '../user/registration-consent.entity'
 import { User } from '../user/user.entity'
 import { findRegistrationGeneration, lockAccountLinkIdentities } from '../user/account-link-registration'
@@ -49,6 +49,7 @@ type CompletionEvidence = { attemptId: string } | { leaseToken: string }
 interface LinkJob extends AccountLinkOperation {
   state: 'pending' | AccountLinkResult
   attempts: number
+  lease_token: string | null
 }
 
 export interface AccountLinkLease extends LinkJob {
@@ -196,12 +197,13 @@ export class AccountLinkConsentJobs {
     return { operationId, ready: true, dispatchUntil: attempt.dispatch_until.getTime() }
   }
 
+  /** A missing Auth0 link leaves the worker responsible for scheduling its next check. */
   async complete(
     operation: AccountLinkOperation,
     outcome: AccountLinkResult,
     evidence: CompletionEvidence = { attemptId: operation.id },
-  ): Promise<void> {
-    const keys = await this.dataSource.transaction(async (em) => {
+  ): Promise<boolean> {
+    const move = await this.dataSource.transaction(async (em) => {
       await lockAccountLinkIdentities(em, operation.source_id, operation.target_id)
       const [job]: LinkJob[] = await em.query(
         `SELECT * FROM "account_link_consent_job" WHERE "id" = $1
@@ -209,14 +211,16 @@ export class AccountLinkConsentJobs {
         [operation.id, operation.source_id, operation.target_id],
       )
       if (!job) throw new NotFoundException('Account-link operation not found.')
-      if (job.state !== 'pending') return []
+      if (job.state !== 'pending') return
       if ('leaseToken' in evidence) {
+        if (job.lease_token !== evidence.leaseToken) return
+        if (!(await this.auth0.linkExists(job))) return false
         const [current] = await em.query(
           `SELECT 1 FROM "account_link_consent_job" WHERE "id" = $1
            AND "lease_token" = $2 AND "lease_expires_at" > clock_timestamp()`,
           [job.id, evidence.leaseToken],
         )
-        if (!current) return []
+        if (!current) return
       } else {
         const { attemptId } = evidence
         const [attempt] = await em.query(
@@ -230,13 +234,13 @@ export class AccountLinkConsentJobs {
             'SELECT 1 FROM "account_link_attempt" WHERE "operation_id" = $1 AND NOT "rejected" LIMIT 1',
             [job.id],
           )
-          if (unresolved) return []
+          if (unresolved) return
         }
       }
 
-      let movedKeys: string[] = []
+      let ownership: OwnershipMove | undefined
       if (outcome === 'done') {
-        movedKeys = await this.linkedIdentity.adoptInTransaction(
+        ownership = await this.linkedIdentity.adoptInTransaction(
           em,
           job.target_id,
           job.source_id,
@@ -248,10 +252,14 @@ export class AccountLinkConsentJobs {
         if (target) {
           const targetConsent = await em.existsBy(RegistrationConsent, { userId: target.id })
           if (source && !targetConsent) {
-            await em.update(RegistrationConsent, { id: source.id }, {
-              userId: target.id,
-              acceptedByUserId: source.acceptedByUserId ?? source.userId,
-            })
+            await em.update(
+              RegistrationConsent,
+              { id: source.id },
+              {
+                userId: target.id,
+                acceptedByUserId: source.acceptedByUserId ?? source.userId,
+              },
+            )
           }
           if (target.registrationConsentPending && (targetConsent || source)) {
             await em.update(User, { id: target.id }, { registrationConsentPending: false })
@@ -283,9 +291,11 @@ export class AccountLinkConsentJobs {
           },
         }),
       )
-      return movedKeys
+      return ownership
     })
-    await this.linkedIdentity.forgetCachedOwners(keys)
+    if (move === false) return false
+    await this.linkedIdentity.afterCommit(move)
+    return true
   }
 
   async claim(): Promise<AccountLinkLease[]> {

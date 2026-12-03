@@ -30,6 +30,7 @@ function makeController() {
   const userService = {
     findOne: jest.fn(),
     create: jest.fn(),
+    unlinkIdentity: (_source: string, _target: string, unlink: () => Promise<void>) => unlink(),
   }
   const values: Record<string, unknown> = {
     'oidc.issuer': OIDC_ISSUER,

@@ -74,8 +74,20 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (typeof userId !== 'string' || !userId.trim()) throw new UnauthorizedException('Invalid credentials')
     let user = await this.userService.findOne(userId)
 
-    if (user?.registrationConsentPending && this.configService.get('legal')) {
-      throw new ForbiddenException({ message: 'Complete registration to continue', code: 'registration_required' })
+    if (user?.registrationConsentPending) {
+      const legal = this.configService.get('legal')
+      if (legal || (await this.userService.wasAccountLinkSource(userId))) {
+        if (legal || this.configService.get('turnstile')) {
+          throw new ForbiddenException({ message: 'Complete registration to continue', code: 'registration_required' })
+        }
+        const restored = await this.userService.completePendingRegistration(
+          userId,
+          undefined,
+          this.configService.getOrThrow('defaultRegion.id'),
+          jwtRegistrationGeneration(payload, userId),
+        )
+        user = restored.user
+      }
     }
 
     if (user && !user.emailVerified && payload.email_verified) {

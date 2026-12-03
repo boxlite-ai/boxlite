@@ -51,7 +51,7 @@ describe('POST /api/auth/register', () => {
   let validate: jest.SpyInstance
   let jwks: Server
   let signingKey: jose.KeyLike
-  const users = { findOne: jest.fn(), create: jest.fn(), acceptPendingRegistration: jest.fn() }
+  const users = { findOne: jest.fn(), create: jest.fn(), completePendingRegistration: jest.fn() }
   const loginEvents = { recordFirstUse: jest.fn() }
   const settings = { secretKey: SECRET, expectedHostnames: ['console.example.com'], action: 'signup', timeoutMs: 5000 }
   const legal = {
@@ -118,7 +118,7 @@ describe('POST /api/auth/register', () => {
     identity = { sub: storedUser.id, name: 'Token User', email: '  Token@GMAIL.COM  ', email_verified: true }
     users.findOne.mockReset().mockResolvedValue(null)
     users.create.mockReset().mockImplementation(async (dto) => ({ ...storedUser, ...dto }))
-    users.acceptPendingRegistration.mockReset()
+    users.completePendingRegistration.mockReset()
     loginEvents.recordFirstUse.mockReset().mockResolvedValue(undefined)
     config.getOrThrow.mockClear()
     verifyJwt = jest.spyOn(jose, 'jwtVerify')
@@ -180,14 +180,14 @@ describe('POST /api/auth/register', () => {
     currentLegal = legal
     turnstileEnabled = false
     users.findOne.mockResolvedValue({ ...storedUser, registrationConsentPending: true })
-    users.acceptPendingRegistration.mockResolvedValue({ user: storedUser, accepted: true })
+    users.completePendingRegistration.mockResolvedValue({ user: storedUser, completed: true })
 
     expect(await post({})).toMatchObject({ status: 400, data: { code: 'consent_required' } })
-    expect(users.acceptPendingRegistration).not.toHaveBeenCalled()
+    expect(users.completePendingRegistration).not.toHaveBeenCalled()
 
     const versions = { tosVersion: legal.tosVersion, privacyVersion: legal.privacyVersion }
     expect(await post({ accepted: true, ...versions })).toMatchObject({ status: 200 })
-    expect(users.acceptPendingRegistration).toHaveBeenCalledWith(
+    expect(users.completePendingRegistration).toHaveBeenCalledWith(
       storedUser.id,
       versions,
       'platform-default-region',

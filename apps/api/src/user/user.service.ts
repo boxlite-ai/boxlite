@@ -20,7 +20,12 @@ import { Organization } from '../organization/entities/organization.entity'
 import { OrganizationUser } from '../organization/entities/organization-user.entity'
 import { Context } from '../common/context/context'
 import { ActorKind } from '../common/context/actor-kind.enum'
-import { assertAccountLinkAllowsSignup } from './account-link-registration'
+import {
+  AccountLinkSignupPendingException,
+  assertAccountLinkAllowsSignup,
+  findRegistrationGeneration,
+  lockAccountLinkIdentities,
+} from './account-link-registration'
 import { normalizeRegistrationEmail } from './registration-email'
 import { AcceptedLegalVersions, RegistrationConsent } from './registration-consent.entity'
 import { UserAlreadyExistsException } from './user-already-exists.exception'
@@ -93,29 +98,47 @@ export class UserService {
     return user
   }
 
+  async unlinkIdentity(source: string, target: string, unlink: () => Promise<void>): Promise<void> {
+    await this.dataSource.transaction(async (em) => {
+      await lockAccountLinkIdentities(em, source, target)
+      const [pending] = await em.query(
+        `SELECT 1 FROM "account_link_consent_job" WHERE "source_id" = $1 AND "target_id" = $2 AND "state" = 'pending'`,
+        [source, target],
+      )
+      if (pending) throw new AccountLinkSignupPendingException()
+      await unlink()
+    })
+  }
+
   async findAll(): Promise<User[]> {
     return this.userRepository.find()
   }
 
-  async acceptPendingRegistration(
+  async wasAccountLinkSource(id: string): Promise<boolean> {
+    return Boolean(await findRegistrationGeneration(this.dataSource, id))
+  }
+
+  async completePendingRegistration(
     id: string,
-    consent: AcceptedLegalVersions,
+    consent: AcceptedLegalVersions | undefined,
     defaultRegionId: string,
     registrationGeneration?: string,
-  ): Promise<{ user: User; accepted: boolean }> {
+  ): Promise<{ user: User; completed: boolean }> {
     return this.dataSource.transaction(async (em) => {
       await assertAccountLinkAllowsSignup(em, id, registrationGeneration)
       const user = await em.findOneOrFail(User, { where: { id }, lock: { mode: 'pessimistic_write' } })
-      if (!user.registrationConsentPending) return { user, accepted: false }
+      if (!user.registrationConsentPending) return { user, completed: false }
 
       const hasDefault = await em.existsBy(OrganizationUser, { userId: id, isDefaultForUser: true })
       if (!hasDefault) {
         await this.eventEmitter.emitAsync(UserEvents.CREATED, new UserCreatedEvent(em, user, defaultRegionId))
       }
-      await em.insert(RegistrationConsent, { userId: id, acceptedByUserId: id, ...consent })
+      if (consent && !(await em.existsBy(RegistrationConsent, { userId: id }))) {
+        await em.insert(RegistrationConsent, { userId: id, acceptedByUserId: id, ...consent })
+      }
       await em.update(User, { id }, { registrationConsentPending: false })
       user.registrationConsentPending = false
-      return { user, accepted: true }
+      return { user, completed: true }
     })
   }
 

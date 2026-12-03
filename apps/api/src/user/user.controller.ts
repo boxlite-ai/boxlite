@@ -270,16 +270,17 @@ export class UserController {
 
     const token = await this.getManagementApiToken()
 
-    try {
-      await axios.delete(this.managementApiUrl('users', authContext.userId, 'identities', provider, providerUserId), {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      })
-    } catch (error) {
-      this.logger.error('Failed to unlink account', error?.message || String(error))
-      throw new UnauthorizedException()
-    }
+    await this.userService.unlinkIdentity(`${provider}|${providerUserId}`, authContext.userId, async () => {
+      try {
+        await axios.delete(this.managementApiUrl('users', authContext.userId, 'identities', provider, providerUserId), {
+          headers: { Authorization: `Bearer ${token}` },
+          timeout: 5000,
+        })
+      } catch (error) {
+        this.logger.error('Failed to unlink account', error?.message || String(error))
+        throw new UnauthorizedException()
+      }
+    })
   }
 
   @Get('/:id')

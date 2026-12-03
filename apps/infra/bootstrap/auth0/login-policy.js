@@ -76,9 +76,7 @@ function isBoxLiteDatabaseLogin(event) {
 
 function isManagedDatabaseLogin(event) {
   return (
-    isBoxLiteLogin(event) &&
-    event.connection?.strategy === 'auth0' &&
-    event.connection?.name === BOXLITE_DB_CONNECTION
+    isBoxLiteLogin(event) && event.connection?.strategy === 'auth0' && event.connection?.name === BOXLITE_DB_CONNECTION
   )
 }
 
@@ -134,7 +132,7 @@ async function managementToken(event, api) {
   return token
 }
 
-async function management(event, api, method, path, body, token) {
+async function management(event, api, method, path, body, token, signal) {
   const response = await fetch(`https://${AUTH0_DOMAIN}/api/v2${path}`, {
     method,
     headers: {
@@ -142,6 +140,7 @@ async function management(event, api, method, path, body, token) {
       'content-type': 'application/json',
     },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   })
   const text = await response.text()
   return { status: response.status, body: text ? JSON.parse(text) : null }
@@ -161,7 +160,9 @@ async function otherAccounts(event, api) {
     for (const user of body) found.set(user.user_id, user)
   }
   found.delete(event.user.user_id)
-  return [...found.values()].filter((user) => user.email_verified === true)
+  const verified = [...found.values()].filter((user) => user.email_verified === true)
+  const eligibility = await Promise.all(verified.map((user) => registrationProof(event, user.user_id)))
+  return verified.filter((_, index) => eligibility[index].state === 'ordinary')
 }
 
 function holdsPassword(user) {
@@ -316,10 +317,9 @@ async function boxliteKnows(event, userId) {
   return (await response.json()).known === true
 }
 
-async function registrationProof(event) {
+async function registrationProof(event, subject = event.user?.user_id) {
   const protocol = event.transaction?.protocol
   const forBoxLite = isBoxLiteLogin(event) || (API_AUDIENCE && event.resource_server?.identifier === API_AUDIENCE)
-  const subject = event.user?.user_id
   if (
     !forBoxLite ||
     !(BROWSER_PROTOCOLS.has(protocol) || protocol === 'oauth2-device-code') ||
@@ -383,12 +383,12 @@ async function link(event, api, primaryUserId, userId, deadline) {
   if (preparationStatus === 409) throw new AccountLinkPendingError()
   if (preparationStatus !== 201) throw new Error(`preparing account link answered ${preparationStatus}`)
   const { operationId, dispatchUntil } = preparation
+  const remaining = Math.min(dispatchUntil, deadline) - Date.now()
   if (
     preparation.ready !== true ||
     typeof operationId !== 'string' ||
     !Number.isFinite(dispatchUntil) ||
-    dispatchUntil <= Date.now() ||
-    deadline <= Date.now()
+    remaining <= 0
   ) {
     throw new AccountLinkPendingError()
   }
@@ -401,6 +401,7 @@ async function link(event, api, primaryUserId, userId, deadline) {
     `/users/${encodeURIComponent(primaryUserId)}/identities`,
     { provider: userId.slice(0, separator), user_id: userId.slice(separator + 1) },
     token,
+    AbortSignal.timeout(remaining),
   ).catch(() => {
     throw new AccountLinkPendingError()
   })

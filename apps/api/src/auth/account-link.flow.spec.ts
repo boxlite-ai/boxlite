@@ -84,6 +84,8 @@ function tenant(
     preparationPending?: boolean
     resumedOperationId?: string
     proof?: AccountLinkRegistrationProof
+    independent?: string[]
+    slowWrite?: boolean
     slowResult?: boolean
     preparationSignals?: Array<AbortSignal | undefined>
   } = {},
@@ -102,7 +104,11 @@ function tenant(
       }
     },
     complete,
-    registrationProof: async () => options.proof ?? { state: 'ordinary' },
+    registrationProof: async (subject) =>
+      options.proof ??
+      (options.independent?.includes(subject)
+        ? { state: 'standalone', generation: 'independent' }
+        : { state: 'ordinary' }),
   }
   const known = new Set(options.known ?? [])
   const config = {
@@ -187,6 +193,7 @@ function tenant(
       options.preparationSignals.push(init.signal)
       throw new Error('simulated transport stall')
     }
+    if (options.slowWrite && url.endsWith('/identities')) init.signal?.throwIfAborted()
     if (options.slowResult && url.endsWith('/result')) init.signal?.throwIfAborted()
     const { status, body } = await answer(call)
     return {
@@ -216,7 +223,7 @@ function tenant(
       Buffer,
       URL,
       fetch,
-      AbortSignal: options.slowResult ? { timeout } : AbortSignal,
+      AbortSignal: options.slowResult || options.slowWrite ? { timeout } : AbortSignal,
       console: { log: () => undefined },
     },
     { filename },
@@ -303,6 +310,19 @@ async function enterCode(action: Record<string, Handler>, event: Record<string, 
 }
 
 describe('login-time account link, Action and API together', () => {
+  it('keeps a former source independent when either side signs in', async () => {
+    const { action, calls, adopt } = tenant({
+      accounts: [account(GOOGLE_USER), account(PASSWORD_USER)],
+      independent: [GOOGLE_USER],
+    })
+    await action.onExecutePostLogin(gmail(), transaction().api)
+    const password = transaction()
+    await action.onExecutePostLogin(login(PASSWORD_USER, { stats: { logins_count: 1 } }), password.api)
+    expect(password.seen.renders).toEqual([])
+    expect(links(calls)).toEqual([])
+    expect(adopt).not.toHaveBeenCalled()
+  })
+
   it.each(['oidc-basic-profile', 'oauth2-device-code'])(
     'keeps a proven standalone identity on %s',
     async (protocol) => {
@@ -748,6 +768,15 @@ describe('login-time account link, Action and API together', () => {
 
       expect(links(calls)).toEqual([])
       expect(preparationSignals).toEqual([expect.any(AbortSignal), expect.any(AbortSignal)])
+    })
+
+    it('keeps the operation pending when the Auth0 write exceeds the login budget', async () => {
+      const { action, calls, complete } = tenant({ slowWrite: true })
+      const step = transaction()
+      await action.onContinuePostLogin(google({ prompt: { id: 'ap_link', fields: { password: PASSWORD } } }), step.api)
+      expect(links(calls)).toHaveLength(1)
+      expect(complete).not.toHaveBeenCalled()
+      expect(step.seen.denied).toEqual([expect.stringMatching(/still checking/i)])
     })
 
     it('continues the login when a confirmed link exceeds the result callback deadline', async () => {
