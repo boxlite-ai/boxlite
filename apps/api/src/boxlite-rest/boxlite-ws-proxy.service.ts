@@ -250,6 +250,7 @@ export class BoxliteWsProxyService {
     )
     upgradeReq.__boxliteExecutionId = match.execId
     upgradeReq.__boxliteWsRoot = root
+    upgradeReq.__boxliteWsHandshakeSucceeded = false
     let socketError: unknown
     socket.once('error', (error) => {
       socketError = error
@@ -267,6 +268,10 @@ export class BoxliteWsProxyService {
       )
     })
 
+    if (socket.destroyed) {
+      root.finish('error', new Error('client socket closed before the upgrade completed'))
+      return
+    }
     if (req.headers['idempotency-key'] !== undefined) {
       respondAndClose(socket, 400, 'Bad Request')
       return
@@ -364,7 +369,7 @@ export class BoxliteWsProxyService {
         return
       }
       if (!session) {
-        root.finish()
+        root.finish('error', new Error('client socket closed before the upgrade completed'))
         return
       }
       upgradeReq.__boxliteAttachAudit = session

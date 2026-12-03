@@ -434,6 +434,60 @@ describe('runner proxy telemetry', () => {
     expect(spans('box.exec.ws')[0].attributes).toMatchObject({ box_id: 'public-box', execution_id: 'exec-1' })
   })
 
+  it('records an idempotency rejection as an unsuccessful upgrade', async () => {
+    const { service } = wsHarness()
+    const clientSocket = socket()
+    await service.upgrade(
+      {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer blk_live_test', 'idempotency-key': 'request-1' },
+      } as any,
+      clientSocket as any,
+      Buffer.alloc(0),
+    )
+    clientSocket.emit('close')
+
+    expect(spans('box.exec.ws')).toHaveLength(1)
+    expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
+  })
+
+  it('records an already closed client socket as an unsuccessful upgrade', async () => {
+    const { service } = wsHarness()
+    const clientSocket = Object.assign(socket(), { destroyed: true })
+    await service.upgrade(
+      {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer blk_live_test' },
+      } as any,
+      clientSocket as any,
+      Buffer.alloc(0),
+    )
+
+    expect(spans('box.exec.ws')).toHaveLength(1)
+    expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
+  })
+
+  it('records a client disconnect during audit creation as an unsuccessful upgrade', async () => {
+    const { service } = wsHarness()
+    const clientSocket = socket()
+    jest.mocked((service as any).auditService.createLog).mockImplementation(async () => {
+      Object.assign(clientSocket, { destroyed: true })
+      clientSocket.emit('close')
+      return { id: 'audit-1' }
+    })
+    await service.upgrade(
+      {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer blk_live_test' },
+      } as any,
+      clientSocket as any,
+      Buffer.alloc(0),
+    )
+
+    expect(spans('box.exec.ws')).toHaveLength(1)
+    expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
+  })
+
   it('closes handshake and root spans on a socket error without open or close events', async () => {
     const { service, options } = wsHarness()
     const clientSocket = socket()
