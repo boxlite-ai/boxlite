@@ -21,6 +21,7 @@ import (
 	"github.com/boxlite-ai/common-go/pkg/log"
 	"github.com/boxlite-ai/runner/cmd/runner/config"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/validutil"
 )
 
 const volumeMountPrefix = "boxlite-volume-"
@@ -169,7 +170,13 @@ func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dt
 			continue
 		}
 
-		volumeIdPrefixed := fmt.Sprintf("%s%s", volumeMountPrefix, vol.VolumeId)
+		// FUSE mounts derive on-disk paths from the control-plane id; the
+		// validated copy is what reaches every path below.
+		volumeID, err := validutil.SafePathElement(vol.VolumeId)
+		if err != nil {
+			return nil, fmt.Errorf("invalid volume id %q: %w", vol.VolumeId, err)
+		}
+		volumeIdPrefixed := volumeMountPrefix + volumeID
 		baseMountPath := filepath.Join(getVolumeMountBasePath(), volumeIdPrefixed)
 
 		subpathStr := ""
@@ -178,8 +185,7 @@ func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dt
 		}
 
 		if !fuseMountedVolumes[volumeIdPrefixed] {
-			err := c.ensureVolumeFuseMounted(ctx, volumeIdPrefixed, baseMountPath)
-			if err != nil {
+			if err := c.ensureVolumeFuseMounted(ctx, volumeIdPrefixed, baseMountPath); err != nil {
 				return nil, err
 			}
 			fuseMountedVolumes[volumeIdPrefixed] = true
@@ -187,12 +193,15 @@ func (c *Client) getVolumeMounts(ctx context.Context, boxID string, volumes []dt
 
 		bindSource := baseMountPath
 		if vol.Subpath != nil && *vol.Subpath != "" {
-			bindSource = filepath.Join(baseMountPath, *vol.Subpath)
+			subpath, err := validutil.SafeRelativePath(*vol.Subpath)
+			if err != nil {
+				return nil, fmt.Errorf("invalid subpath %q: %w", *vol.Subpath, err)
+			}
+			bindSource = filepath.Join(baseMountPath, subpath)
 			if !strings.HasPrefix(filepath.Clean(bindSource), filepath.Clean(baseMountPath)) {
 				return nil, fmt.Errorf("invalid subpath %q: resolves outside volume mount", *vol.Subpath)
 			}
-			err := os.MkdirAll(bindSource, 0755)
-			if err != nil {
+			if err := os.MkdirAll(bindSource, 0755); err != nil {
 				return nil, fmt.Errorf("failed to create subpath directory %s: %s", bindSource, err)
 			}
 		}
@@ -229,11 +238,9 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 	// before any path is derived. An empty id is refused outright because
 	// filestoreDataDir(root, "") would name the mount root itself, putting
 	// every volume of the instance behind one box's bind mount.
-	if vol.VolumeId == "" || vol.VolumeId == "." || strings.ContainsAny(vol.VolumeId, "/\\") || strings.Contains(vol.VolumeId, "..") {
-		return volumeMount{}, fmt.Errorf(
-			"invalid filestore volume id %q: must be a bare identifier without path separators or '..'",
-			vol.VolumeId,
-		)
+	volumeID, err := validutil.SafePathElement(vol.VolumeId)
+	if err != nil {
+		return volumeMount{}, fmt.Errorf("invalid filestore volume id %q: must be a bare identifier without path separators or '..'", vol.VolumeId)
 	}
 	ref := vol.Filestore
 	if !filestoreInstanceNamePattern.MatchString(ref.Instance) {
@@ -268,7 +275,7 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 		ensured[ref.Instance] = target
 	}
 
-	dataDir := filestoreDataDir(rootPath, vol.VolumeId)
+	dataDir := filestoreDataDir(rootPath, volumeID)
 
 	// NFS permissions are real (unlike the FUSE backends' --dir-mode
 	// fakes), so the directory needs an explicit chmod after mkdir — plain
