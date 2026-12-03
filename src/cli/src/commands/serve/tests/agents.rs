@@ -1497,3 +1497,132 @@ async fn disconnecting_events_releases_subscription_and_preserves_active_turn() 
     f.sweep().await;
     assert_eq!(f.stops(), 1);
 }
+
+#[tokio::test]
+async fn agent_operations_preserve_missing_resource_errors() {
+    let upstream = Router::new()
+        .route("/v1/boxes/{id}", get(|| async {
+            Json(json!({"box_id":STUB_BOX_ID,"name":null,"status":"running",
+                "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z",
+                "pid":null,"image":"alpine:latest","cpus":1,"memory_mib":512}))
+        }))
+        .route("/v1/boxes/{id}/agents/ses_test", get(|| async { Json(resource()) }))
+        .route("/v1/boxes/{id}/agents/ses_test/turns/msg_test", get(|| async { Json(turn()) }))
+        .fallback(|| async {
+            (StatusCode::NOT_FOUND, Json(json!({"error":{"type":"NotFoundError","code":"not_found","message":"resource is gone"}})))
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let backend = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let mut state = lifecycle_state();
+    state.runtime =
+        BoxliteRuntime::rest(BoxliteRestOptions::new(format!("http://{addr}"))).unwrap();
+    let state = Arc::new(state);
+    let (url, server) = serve_router(state.clone()).await;
+    let client = reqwest::Client::new();
+    let answer = json!({"response":{"type":"answer","text":"yes"}});
+    for (suffix, body) in [
+        ("", Some(json!({"agent":"opencode"}))),
+        ("/missing", None),
+        ("/missing/close", Some(json!({}))),
+        ("/missing/turns", Some(json!({"text":"work"}))),
+        ("/missing/requests/q/respond", Some(answer)),
+        ("/missing/turns/t", None),
+        ("/missing/turns/t/steer", Some(json!({"text":"adjust"}))),
+        ("/missing/turns/t/interrupt", Some(json!({}))),
+        ("/missing/events", None),
+        ("/ses_test/close", Some(json!({}))),
+        ("/ses_test/turns/missing", None),
+        (
+            "/ses_test/turns/missing/steer",
+            Some(json!({"text":"adjust"})),
+        ),
+        ("/ses_test/turns/missing/interrupt", Some(json!({}))),
+        ("/ses_test/events?turn_id=missing", None),
+        ("/ses_test/events", None),
+        (
+            "/ses_test/turns/msg_test/steer",
+            Some(json!({"text":"adjust"})),
+        ),
+        ("/ses_test/turns/msg_test/interrupt", Some(json!({}))),
+    ] {
+        let path = format!("{url}/v1/boxes/{STUB_BOX_ID}/agents{suffix}");
+        let request = match body {
+            Some(body) => client.post(path).json(&body),
+            None => client.get(path),
+        };
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{suffix}");
+        let error = response.json::<Value>().await.unwrap();
+        assert_eq!(error["error"]["code"], "not_found", "{suffix}");
+    }
+    assert!(!state.agent_turns.lock().await.contains_key(STUB_BOX_ID));
+    server.abort();
+    backend.abort();
+}
+
+#[tokio::test]
+async fn event_subscription_rejects_invalid_last_event_id_before_lookup() {
+    let (url, server) = serve_router(Arc::new(lifecycle_state())).await;
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{url}/v1/boxes/{STUB_BOX_ID}/agents/a/events?after=valid"
+        ))
+        .header(
+            "Last-Event-ID",
+            axum::http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error = response.json::<Value>().await.unwrap();
+    assert_eq!(error["error"]["code"], "invalid_argument");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Last-Event-ID")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn events_emit_cursor_then_close_with_error_for_unsafe_cursor() {
+    let fixture = AutoStopFixture::with_upstream(|app| {
+        app.route("/v1/boxes/{id}/agents/{agent}/events", get(|| async {
+            let mut frames = String::new();
+            for cursor in ["first", "bad\ncursor", "unreachable"] {
+                let event = json!({"cursor":cursor,"agent_id":"ses_test","turn_id":"msg_test","kind":"message","data":{}});
+                frames.push_str(&format!("event: agent\ndata: {event}\n\n"));
+            }
+            ([(header::CONTENT_TYPE, "text/event-stream")], frames)
+        }))
+    }).await;
+    let response = reqwest::get(format!(
+        "{}/v1/boxes/{STUB_BOX_ID}/agents/ses_test/events",
+        fixture.url
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = tokio::time::timeout(std::time::Duration::from_secs(5), response.text())
+        .await
+        .unwrap()
+        .unwrap();
+    let frames: Vec<_> = body.trim_end().split("\n\n").collect();
+    assert_eq!(frames.len(), 2, "{body}");
+    assert!(frames[0].lines().any(|line| line == "id: first"));
+    assert!(frames[1].lines().any(|line| line == "event: error"));
+    let data = frames[1]
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    let error: Value = serde_json::from_str(data).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid cursor")
+    );
+}
