@@ -508,15 +508,16 @@ export class BoxRepository extends BaseRepository<Box> {
          WHERE id = $1
            AND state = $5
            AND pending = $6
-         RETURNING id
+         RETURNING id, "runnerId"
        ), credentials AS (
          DELETE FROM secret_credential
          WHERE box_id IN (SELECT id FROM destroyed)
        )
-       SELECT id FROM destroyed`,
+       SELECT id, "runnerId" FROM destroyed`,
       [box.id, box.name, box.updatedAt, BoxDesiredState.DESTROYED, previousBox.state, previousBox.pending],
     )
     if (destroyed.length !== 1) throw new BoxConflictError()
+    box.runnerId = destroyed[0].runnerId
 
     this.emitUpdateEvents(box, previousBox)
     this.invalidateLookupCacheOnUpdate(box, previousBox)

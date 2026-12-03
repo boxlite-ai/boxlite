@@ -76,6 +76,10 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
   const at = (written: Box) => written.updatedAt.toISOString()
   const factRows = async (id: string) =>
     dataSource.query('SELECT * FROM organization_activation_facts WHERE "organizationId" = $1', [id])
+  const cancelAutomaticFlush = (repository: BoxRepository) => {
+    clearTimeout((repository as any).organizationActivityFlushTimer)
+    ;(repository as any).organizationActivityFlushTimer = undefined
+  }
   const waitFor = async (check: () => Promise<boolean>, failure: string) => {
     const deadline = Date.now() + 2000
     while (Date.now() < deadline) {
@@ -408,6 +412,7 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
         createdAt: new Date(createdAt),
       })
       await asyncBoxes.insert(entity)
+      cancelAutomaticFlush(asyncBoxes)
     }
     const first = await organization()
     const second = await organization()
@@ -440,16 +445,23 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
         createdAt: new Date(later),
       })
       await asyncBoxes.insert(entity)
+      cancelAutomaticFlush(asyncBoxes)
     }
     const healthy = await organization()
     const removed = await organization()
     await insert(healthy)
     await insert(removed)
     await dataSource.getRepository(Organization).delete(removed)
-    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
 
     await (asyncBoxes as any).flushOrganizationActivity()
 
+    expect(error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'organization.activity.dropped',
+        error: expect.stringContaining('organization_activation_facts'),
+      }),
+    )
     expect(await service.get(healthy)).toMatchObject({ lastBoxCreatedAt: later })
     expect(await factRows(removed)).toEqual([])
   })

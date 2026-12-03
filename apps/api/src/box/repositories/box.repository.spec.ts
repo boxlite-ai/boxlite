@@ -293,7 +293,7 @@ describe('BoxRepository.requestDestroy', () => {
       state: BoxState.ARCHIVED,
       runnerId: 'runner-1',
     })
-    query.mockResolvedValue([{ id: box.id }])
+    query.mockResolvedValue([{ id: box.id, runnerId: null }])
     jest.spyOn(repo as any, 'afterBoxWrite').mockResolvedValue(undefined)
 
     await (repo as any).requestDestroy(box)

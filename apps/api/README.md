@@ -1611,8 +1611,10 @@ directory. Decoder tests consume unmodified responses from the current Box produ
 Ordinary destroy persistence uses one conditional `UPDATE` CTE that also deletes
 `secret_credential`; it does not open a separate transaction. A state/pending
 mismatch returns a Box conflict, and because credential deletion selects only
-updated rows, a conflict cannot revoke credentials. Checkpoint targets retain
-their separate multi-row locking and cancellation transaction. The explicit
+updated rows, a conflict cannot revoke credentials. The CTE returns the committed
+`runnerId` and places it on the event's Box. A migration import that commits before
+the update therefore cannot send reconciliation to the previous Runner. Checkpoint
+targets retain their separate multi-row locking and cancellation transaction. The explicit
 `DESTROYED` event carries the committed Box and post-cancellation checkpoint
 snapshot, which the manager uses after acquiring the lifecycle Redis lock.
 Events without that marker and periodic reconciliation still read fresh Box and
