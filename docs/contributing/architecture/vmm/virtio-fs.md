@@ -375,17 +375,21 @@ Postcard-encoded `FsSnapshot` with the `FsState` session and both queue states:
 | Exports | Root number, visible inode number, name, read-only flag and the backend's two allocators |
 | Nodes | Number, visible inode number, lookups, backend number, path below the export or `Invalid`, host device and inode, and an optional file-system handle for a valid path |
 | Handles | Number, node, backend number, POSIX open flags and whether it is a directory handle |
-| Identities | Every inode number the guest has seen for a host `(dev, ino, mount ID)` below an export, including those of forgotten nodes |
+| Identities | Every inode number the guest has seen for a host `(dev, ino, mount ID)` below a registered export, including those of forgotten nodes |
 | Allocators | The three aggregate allocators (`next_node`, `next_identity`, `next_handle`) |
 
 Host descriptors, directory contents, read offsets, mount tables and host paths
-are not part of the state; each file is reopened from the directory the caller
-supplies, and the reopened descriptor's current `statx` identity `(dev, ino,
-mnt_id)` repopulates both the backend and aggregate identity tables directly.
+are not part of the state. Identities of an export removed from the registry are
+not saved. The tables are listed under the two aggregate locks, and paths and
+file handles are read only after the locks are released.
+
+Each file is reopened from the directory the caller supplies. The reopened
+descriptor's current `statx` identity `(dev, ino, mnt_id)` repopulates both the
+backend and aggregate identity tables directly. A successful reopen replaces the
+saved identity key with the reopened object's key.
+
 An identity saved on its own keeps the mount ID it was saved with, so it
-matches again only when the export is restored from the same mount. The tables
-are listed under the two aggregate locks, and paths and file handles are read
-only after the locks are released.
+matches again only when the export is restored from the same mount.
 
 An unactivated device returns `SnapshotError::InvalidState`. An active save
 returns `SnapshotError::Refused` with the affected object and reason under
