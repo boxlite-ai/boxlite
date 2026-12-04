@@ -37,10 +37,12 @@ async function startRunner(id: string) {
     }
     const body = await buffer(req)
     received.push({ method: req.method!, path: req.url!, authorization: req.headers.authorization, body })
+    const isDownload = req.method === 'GET' && req.url?.includes('/files?')
     res.setHeader('x-test-runner', id)
-    if (req.url?.endsWith('/executions/unavailable')) res.writeHead(503)
-    if (req.method === 'GET' && req.url?.includes('/files?')) res.end(download)
-    else res.end(id + ' ' + req.method + ' ' + req.url)
+    res.setHeader('x-content-type-options', 'nosniff')
+    res.setHeader('content-type', isDownload ? 'application/octet-stream' : 'text/plain; charset=utf-8')
+    if (req.url?.endsWith('/executions/unavailable')) res.statusCode = 503
+    res.end(isDownload ? download : id + ' ' + req.method + ' ' + req.url)
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -180,6 +182,10 @@ describe('HTTP runner proxy isolation', () => {
             })
             expect(response.status).toBe(200)
             expect(response.headers.get('x-test-runner')).toBe(id)
+            expect(response.headers.get('x-content-type-options')).toBe('nosniff')
+            expect(response.headers.get('content-type')).toBe(
+              path.startsWith('/files?') ? 'application/octet-stream' : 'text/plain; charset=utf-8',
+            )
             const bytes = Buffer.from(await response.arrayBuffer())
             expect(bytes).toEqual(
               path.startsWith('/files?') ? runner.download : Buffer.from(id + ' ' + method + ' ' + upstream),
@@ -219,6 +225,7 @@ describe('HTTP runner proxy isolation', () => {
       await runners.b.waiting.promise
       const failure = await fetch(root + 'b/executions/unavailable')
       expect(failure.status).toBe(503)
+      expect(failure.headers.get('content-type')).toBe('text/plain; charset=utf-8')
       expect(await failure.text()).toBe('b GET /v1/boxes/internal-b/executions/unavailable')
       controller.abort()
       await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
