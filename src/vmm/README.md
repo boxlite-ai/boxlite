@@ -76,6 +76,9 @@ host read/write permissions are checked by the kernel for each operation.
 A writable export may modify an existing writable file in a non-writable
 directory, while creating files there still fails with EACCES. The export's
 read-only policy separately rejects mutations with EROFS.
+The mounted aggregate root only lists the exports and stays read-only: MKDIR,
+CREATE, MKNOD and SYMLINK on it return EROFS, so writable access goes through a
+mounted export.
 Guest LOOKUP and accepted READDIRPLUS entries retain root inodes independently
 of open handles. FORGET releases those references; rejected READDIRPLUS entries
 and plain READDIR create no persistent lookup ownership.
@@ -1307,38 +1310,55 @@ queue error cannot suppress notification of earlier published completions.
 
 Regular OPEN/CREATE return `DIRECT_IO`, not host `O_DIRECT`; entry/attribute
 timeouts are zero and writeback is not negotiated. Directory handles do not
-enable data caching. Linux boot tests check coordinated host rewrites through an
-open guest descriptor, reject shared mappings with ENODEV and read private mappings.
-
+enable data caching. INIT advertises `FUSE_DIRECT_IO_ALLOW_MMAP` and
+`FUSE_ALLOW_IDMAP` when the guest offers extended INIT flags. Shared and private
+mappings work: a mapped write reaches the host on `msync`, `munmap` or kernel
+writeback, and a mapping sees later host rewrites only after direct I/O in the
+same range invalidates its pages. Linux boot tests check coordinated host
+rewrites through an open guest descriptor and read both mappings.
 Operations retain host credentials and process umask. CREATE/MKDIR/MKNOD/SYMLINK
 accept each uid/gid only when it is zero or matches the host; other identities
-get EPERM. CREATE/MKDIR and regular-file MKNOD preserve the host's inherited
-default ACL instead of restoring mode bits over it. Guest umask masking remains
-in effect; full POSIX ACL negotiation is not enabled.
-For flagged writes, the calling thread temporarily drops effective CAP_FSETID,
-as libkrun does, so the host kernel clears privileges during the write. The
-original capability is restored on success, failure and unwind; restoration
-failure terminates the process rather than reusing a thread with changed authority.
+get EPERM. `FUSE_ALLOW_IDMAP` lets the guest agent's idmapped mounts present
+the export's host owner as the container user. CREATE/MKDIR and regular-file
+MKNOD preserve the host's inherited default ACL instead of restoring mode bits
+over it. Guest umask masking remains in effect; full POSIX ACL negotiation is
+not enabled.
+For writes flagged `FUSE_WRITE_KILL_SUIDGID`, as libkrun does, and for every
+writeback, the calling thread temporarily drops effective CAP_FSETID so the
+host kernel clears privileges during the write. The original capability is
+restored on success, failure and unwind; restoration failure terminates the
+process rather than reusing a thread with changed authority.
 SETATTR retains the source's host-authority semantics.
 Read-only enforcement also covers truncating opens and metadata changes.
 Raw parent lookup is refused for every export directory. Nested directory
 streams include `..` after verifying that its host parent belongs to the same
 export. Failed verification omits that entry, preserving isolation when a host
 directory is moved outside the export. Symlink contents are resolved in the guest.
-FIFO/device/socket creation and data opens, credential switching, OPEN/CREATE
-killpriv flags and creation security contexts are unsupported.
+MKNOD creates regular files, FIFOs and socket nodes with rdev 0, and those
+nodes accept metadata changes. Device nodes cannot be created; among device
+nodes the host already holds in an export, only rename whiteouts (character
+devices with device number 0:0) accept metadata changes. Data opens of special
+files, credential switching, OPEN/CREATE killpriv flags and creation security
+contexts are unsupported.
 
 FSYNC/FSYNCDIR finish the host sync before replying and propagate errors;
 FLUSH and RELEASE (including RELEASE_FLUSH) do not promise durability.
+SYNCFS runs syncfs(2) on every export root: one guest syncfs costs one
+whole-filesystem sync per export and stalls the shared worker until they
+finish. An export root the VMM cannot reopen for reading fails with its host
+error after the other exports were synced.
 FORGET/BATCH_FORGET/DESTROY use zero reply
 bytes but still complete the descriptor. Reset clears session state and objects
 after the caller has stopped callbacks; it keeps export roots and ID counters.
 
 Unhandled opcodes return ENOSYS for Linux's standard feature fallback, including
-STATX falling back to GETATTR without birth time. SYNCFS explicitly returns
-EOPNOTSUPP because no filesystem-wide sync is performed. Host syscall ENOSYS
-errors from implemented operations remain translated to EOPNOTSUPP so one
-export cannot disable a feature for the entire connection.
+STATX falling back to GETATTR without birth time. IOCTL returns EOPNOTSUPP, which
+the guest sees as ENOTSUP. RENAME2 passes NOREPLACE, EXCHANGE and WHITEOUT to the
+host, and EXCHANGE combines with no other flag; a WHITEOUT rename leaves a
+character device with rdev 0:0 under the old name. LSEEK hands negative SEEK_DATA
+and SEEK_HOLE offsets to the host. Host syscall ENOSYS errors from implemented
+operations remain translated to EOPNOTSUPP so one export cannot disable a
+feature for the entire connection.
 Implemented FSYNC/FSYNCDIR always perform host synchronization and propagate errors.
 
 `VmConfig::filesystem` optionally configures one aggregate device with a mount

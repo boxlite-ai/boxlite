@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::filesystem::{
-    Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply, ListxattrReply,
-    OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
+    BACKEND_OPTIONS, Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply,
+    ListxattrReply, OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
 };
 use super::linux::passthrough::{InodeAltKey, PassthroughFs};
 
@@ -703,7 +703,7 @@ impl FileSystem for AggregateFs {
         }
         self.registry.lock().unwrap().alive = true;
         self.install_roots();
-        Ok(options & (FsOptions::DO_READDIRPLUS | FsOptions::READDIRPLUS_AUTO))
+        Ok(options & BACKEND_OPTIONS)
     }
 
     fn destroy(&self) {
@@ -1076,6 +1076,26 @@ impl FileSystem for AggregateFs {
         node.export
             .backend
             .fsyncdir(ctx, node.local, datasync, held.local)
+    }
+
+    fn syncfs(&self) -> io::Result<()> {
+        // Exports may live on different host filesystems; reach every one
+        // before reporting the first failure.
+        let exports: Vec<Arc<Export>> = self
+            .registry
+            .lock()
+            .unwrap()
+            .exports
+            .values()
+            .cloned()
+            .collect();
+        let mut first = None;
+        for export in &exports {
+            if let Err(error) = export.backend.syncfs() {
+                first.get_or_insert(error);
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 
     fn readdir<F>(

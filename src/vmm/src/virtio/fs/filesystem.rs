@@ -15,7 +15,7 @@ use std::time::Duration;
 use super::bindings;
 use super::fuse;
 
-pub use super::fuse::FsOptions;
+pub use super::fuse::{BACKEND_OPTIONS, FsOptions};
 pub use fuse::OpenOptions;
 pub use fuse::SetattrValid;
 
@@ -608,6 +608,9 @@ pub trait FileSystem {
         datasync: bool,
         handle: Self::Handle,
     ) -> io::Result<()>;
+
+    /// Flush all pending changes of the whole filesystem to stable storage.
+    fn syncfs(&self) -> io::Result<()>;
 
     /// Release an open directory.
     ///

@@ -62,8 +62,22 @@ bitflags! {
         const AUTO_INVAL_DATA = 1 << 12;
         const DO_READDIRPLUS = 1 << 13;
         const READDIRPLUS_AUTO = 1 << 14;
+        /// Carries flags 32..63 in `InitOut::flags2`; the kernel reads `flags2`
+        /// only when the reply also sets this bit.
+        const INIT_EXT = 1 << 30;
+        /// Shared mappings of `FOPEN_DIRECT_IO` files.
+        const DIRECT_IO_ALLOW_MMAP = 1 << 36;
+        /// Idmapped guest mounts.
+        const ALLOW_IDMAP = 1 << 40;
     }
 }
+
+/// Options the Linux backend requests whenever the guest offers them.
+pub const BACKEND_OPTIONS: FsOptions = FsOptions::DO_READDIRPLUS
+    .union(FsOptions::READDIRPLUS_AUTO)
+    .union(FsOptions::INIT_EXT)
+    .union(FsOptions::DIRECT_IO_ALLOW_MMAP)
+    .union(FsOptions::ALLOW_IDMAP);
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -190,12 +204,15 @@ pub enum Opcode {
     Access = 34,
     Create = 35,
     Destroy = 38,
+    Ioctl = 39,
+    Poll = 40,
     BatchForget = 42,
     Fallocate = 43,
     Readdirplus = 44,
     Rename2 = 45,
     Lseek = 46,
     CopyFileRange = 47,
+    Syncfs = 50,
 }
 
 #[repr(C)]
@@ -548,6 +565,13 @@ pub struct LseekIn {
     pub padding: u32,
 }
 unsafe impl ByteValued for LseekIn {}
+
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct SyncfsIn {
+    pub padding: u64,
+}
+unsafe impl ByteValued for SyncfsIn {}
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]

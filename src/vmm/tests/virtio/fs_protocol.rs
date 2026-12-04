@@ -750,6 +750,45 @@ fn init_version_floor_and_adaptive_readdirplus_dependency_are_explicit() {
     }
 }
 
+#[test]
+fn init_negotiates_extended_flags_only_when_the_guest_offers_them() {
+    for offered in [
+        FsOptions::DIRECT_IO_ALLOW_MMAP | FsOptions::ALLOW_IDMAP,
+        FsOptions::ALLOW_IDMAP,
+        FsOptions::empty(),
+    ] {
+        let dir = TempDir::new();
+        let server = dir.server();
+        let init_ext = FsOptions::INIT_EXT.bits() as u32;
+        let mut body = InitInCompat {
+            major: KERNEL_VERSION,
+            minor: KERNEL_MINOR_VERSION,
+            flags: init_ext,
+            ..Default::default()
+        }
+        .as_slice()
+        .to_vec();
+        body.extend_from_slice(
+            InitInExt {
+                flags2: (offered.bits() >> 32) as u32,
+                ..Default::default()
+            }
+            .as_slice(),
+        );
+        let (result, reply) = execute(&server, &request(Opcode::Init as u32, 0, &body), &[256]);
+        assert_eq!(
+            result.unwrap(),
+            size_of::<OutHeader>() + size_of::<InitOut>()
+        );
+        assert_eq!(header(&reply).error, 0);
+        let out: InitOut = object(&reply, size_of::<OutHeader>());
+        // The kernel reads flags2 only when the reply carries INIT_EXT.
+        assert_ne!(out.flags & init_ext, 0);
+        assert_eq!(u64::from(out.flags2) << 32, offered.bits());
+        lookup(&server, ROOT_ID, b"shared\0");
+    }
+}
+
 // Every operation goes through fragmented guest reply descriptors and checks
 // the used length against the actual FUSE frame, including untouched capacity.
 fn wire(
@@ -1035,6 +1074,42 @@ fn wire_created_objects_keep_data_attributes_names_and_handles_consistent() {
         fs::metadata(dir.0.join("nested/hardlink")).unwrap().ino(),
         fs::metadata(&path).unwrap().ino()
     );
+    // RENAME_WHITEOUT leaves a character device with rdev 0:0 at the old name.
+    let whiteout = named(
+        Rename2In {
+            newdir: nested,
+            flags: libc::RENAME_WHITEOUT,
+            ..Default::default()
+        },
+        b"hardlink\0placeholder\0",
+    );
+    assert_eq!(
+        wire(&server, Opcode::Rename2, nested, &whiteout, 0).len(),
+        16
+    );
+    let placeholder = lookup(&server, nested, b"hardlink\0");
+    assert_eq!(placeholder.attr.mode & libc::S_IFMT, libc::S_IFCHR);
+    assert_eq!(placeholder.attr.rdev, 0);
+    assert_eq!(
+        fs::metadata(dir.0.join("nested/placeholder"))
+            .unwrap()
+            .ino(),
+        fs::metadata(&path).unwrap().ino()
+    );
+    wire(
+        &server,
+        Opcode::Rename2,
+        nested,
+        &named(
+            Rename2In {
+                newdir: nested,
+                flags: libc::RENAME_WHITEOUT | libc::RENAME_EXCHANGE,
+                ..Default::default()
+            },
+            b"placeholder\0other\0",
+        ),
+        libc::EINVAL,
+    );
     assert!(path.exists());
     wire(
         &server,
@@ -1053,6 +1128,7 @@ fn wire_created_objects_keep_data_attributes_names_and_handles_consistent() {
         b"renamed\0".as_slice(),
         b"hardlink\0".as_slice(),
         b"symbol\0".as_slice(),
+        b"placeholder\0".as_slice(),
     ] {
         wire(&server, Opcode::Unlink, nested, name, 0);
     }
@@ -1093,6 +1169,24 @@ fn wire_created_objects_keep_data_attributes_names_and_handles_consistent() {
     );
     wire(&server, Opcode::Rmdir, root, b"nested\0", 0);
     assert!(!dir.0.join("nested").exists());
+}
+
+#[test]
+fn ioctl_reports_eopnotsupp_instead_of_enosys() {
+    let directory = TempDir::new();
+    let server = directory.server();
+    init(&server);
+    // ENOSYS would reach the guest as ENOTTY; EOPNOTSUPP reports ENOTSUP as
+    // libkrun does.
+    for _ in 0..2 {
+        let (result, reply) = execute(
+            &server,
+            &request(Opcode::Ioctl as u32, ROOT_ID, &[0; 40]),
+            &[16],
+        );
+        assert_eq!(result.unwrap(), 16);
+        assert_eq!(header(&reply).error, -libc::EOPNOTSUPP);
+    }
 }
 
 #[test]
@@ -1292,6 +1386,25 @@ fn wire_xattrs_and_positioned_range_operations_match_host_results() {
         .as_slice(),
         libc::EINVAL,
     );
+    let host = File::open(dir.0.join("target")).unwrap();
+    for whence in [libc::SEEK_DATA, libc::SEEK_HOLE] {
+        // SAFETY: the descriptor is owned by this test.
+        assert!(unsafe { libc::lseek64(host.as_raw_fd(), -1, whence) } < 0);
+        let expected = std::io::Error::last_os_error().raw_os_error().unwrap();
+        wire(
+            &server,
+            Opcode::Lseek,
+            target,
+            LseekIn {
+                fh: output,
+                offset: (-1_i64) as u64,
+                whence: whence as u32,
+                ..Default::default()
+            }
+            .as_slice(),
+            expected,
+        );
+    }
     let copy = CopyfilerangeIn {
         fh_in: input,
         off_in: 2,
@@ -1346,23 +1459,67 @@ fn wire_xattrs_and_positioned_range_operations_match_host_results() {
 }
 
 #[test]
+fn wire_mknod_creates_fifo_and_socket_nodes_but_never_devices() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let dir = TempDir::new();
+    let server = dir.server();
+    init(&server);
+    let root = lookup(&server, ROOT_ID, b"shared\0").nodeid;
+    for (name, kind, mode) in [
+        ("fifo", libc::S_IFIFO, 0o640),
+        ("socket", libc::S_IFSOCK, 0o600),
+    ] {
+        let mknod = named(
+            MknodIn {
+                mode: kind | mode,
+                rdev: 0,
+                umask: 0o022,
+                padding: 0,
+            },
+            &[name.as_bytes(), b"\0"].concat(),
+        );
+        let reply = wire(&server, Opcode::Mknod, root, &mknod, 0);
+        assert_eq!(reply.len(), 16 + size_of::<EntryOut>());
+        let entry: EntryOut = object(&reply, 16);
+        assert_eq!(entry.attr.mode, kind | (mode & !0o022));
+        let metadata = fs::metadata(dir.0.join(name)).unwrap();
+        assert_eq!(metadata.permissions().mode(), kind | (mode & !0o022));
+        assert_eq!(metadata.file_type().is_fifo(), kind == libc::S_IFIFO);
+        assert_eq!(metadata.file_type().is_socket(), kind == libc::S_IFSOCK);
+        wire(&server, Opcode::Mknod, root, &mknod, libc::EEXIST);
+    }
+    for kind in [libc::S_IFCHR, libc::S_IFBLK] {
+        let mknod = named(
+            MknodIn {
+                mode: kind | 0o600,
+                rdev: 0,
+                umask: 0,
+                padding: 0,
+            },
+            b"device\0",
+        );
+        wire(&server, Opcode::Mknod, root, &mknod, libc::EOPNOTSUPP);
+        assert!(!dir.0.join("device").exists());
+    }
+}
+
+#[test]
 fn optional_kernel_requests_preserve_standard_enosys_fallback() {
     let directory = TempDir::new();
     let server = directory.server();
     init(&server);
     // Optional requests retain the kernel's standard ENOSYS fallback.
-    for (opcode, size) in [(39, 32), (40, 24)] {
-        let (result, reply) = execute(&server, &request(opcode, ROOT_ID, &vec![0; size]), &[16]);
-        assert_eq!(result.unwrap(), 16);
-        assert_eq!(header(&reply).error, -libc::ENOSYS);
-    }
+    let (result, reply) = execute(
+        &server,
+        &request(Opcode::Poll as u32, ROOT_ID, &[0; 24]),
+        &[16],
+    );
+    assert_eq!(result.unwrap(), 16);
+    assert_eq!(header(&reply).error, -libc::ENOSYS);
     for opcode in [37, 48, 31, 52, u32::MAX] {
         let (_, reply) = execute(&server, &request(opcode, ROOT_ID, &[0; 32]), &[16]);
         assert_eq!(header(&reply).error, -libc::ENOSYS);
     }
-    // SYNCFS must not report success without synchronizing the filesystem.
-    let (_, reply) = execute(&server, &request(50, ROOT_ID, &[0; 32]), &[16]);
-    assert_eq!(header(&reply).error, -libc::EOPNOTSUPP);
     let root = lookup(&server, ROOT_ID, b"shared\0").nodeid;
     let (_, reply) = execute(
         &server,
@@ -1370,6 +1527,33 @@ fn optional_kernel_requests_preserve_standard_enosys_fallback() {
         &[256],
     );
     assert_eq!(header(&reply).error, -libc::ENOENT);
+}
+
+#[test]
+fn syncfs_replies_after_syncing_and_validates_its_padding_word() {
+    let directory = TempDir::new();
+    let server = directory.server();
+    init(&server);
+    let (result, reply) = execute(
+        &server,
+        &request(
+            Opcode::Syncfs as u32,
+            ROOT_ID,
+            SyncfsIn::default().as_slice(),
+        ),
+        &[16],
+    );
+    assert_eq!(result.unwrap(), 16);
+    assert_eq!(header(&reply).error, 0);
+    // FUSE_SYNCFS carries exactly one padding word.
+    for body in [Vec::new(), vec![0; 4], vec![0; 12]] {
+        let (_, reply) = execute(
+            &server,
+            &request(Opcode::Syncfs as u32, ROOT_ID, &body),
+            &[16],
+        );
+        assert_eq!(header(&reply).error, -libc::EINVAL);
+    }
 }
 
 #[test]

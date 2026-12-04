@@ -195,17 +195,18 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Readdir as u32 => self.readdir(in_header, r, w),
             x if x == Opcode::Releasedir as u32 => self.releasedir(in_header, r, w),
             x if x == Opcode::Fsyncdir as u32 => self.fsyncdir(in_header, r, w),
+            x if x == Opcode::Syncfs as u32 => self.syncfs(in_header, w),
             x if x == Opcode::Access as u32 => self.access(in_header, r, w),
             x if x == Opcode::Create as u32 => self.create(in_header, r, w),
             x if x == Opcode::Destroy as u32 => self.destroy(),
+            // ENOSYS would reach the guest as ENOTTY; EOPNOTSUPP reports ENOTSUP instead.
+            x if x == Opcode::Ioctl as u32 => reply_errno(libc::EOPNOTSUPP, in_header.unique, w),
             x if x == Opcode::BatchForget as u32 => self.batch_forget(in_header, r),
             x if x == Opcode::Fallocate as u32 => self.fallocate(in_header, r, w),
             x if x == Opcode::Readdirplus as u32 => self.readdirplus(in_header, r, w),
             x if x == Opcode::Rename2 as u32 => self.rename2(in_header, r, w),
             x if x == Opcode::Lseek as u32 => self.lseek(in_header, r, w),
             x if x == Opcode::CopyFileRange as u32 => self.copyfilerange(in_header, r, w),
-            // FUSE_SYNCFS must not acknowledge synchronization without doing it.
-            50 => reply_errno(libc::EOPNOTSUPP, in_header.unique, w),
             _ => reply_errno(libc::ENOSYS, in_header.unique, w),
         }
     }
@@ -506,10 +507,6 @@ impl<F: FileSystem + Sync> Server<F> {
     fn rename2(&self, in_header: InHeader, mut r: Reader, w: &mut Writer) -> Result<usize> {
         let Rename2In { newdir, flags, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        if flags & !(libc::RENAME_EXCHANGE | libc::RENAME_NOREPLACE) != 0 {
-            return reply_error(einval(), in_header.unique, w);
-        }
-
         self.do_rename(in_header, size_of::<Rename2In>(), newdir, flags, r, w)
     }
 
@@ -748,6 +745,13 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
+    fn syncfs(&self, in_header: InHeader, w: &mut Writer) -> Result<usize> {
+        match self.fs.syncfs() {
+            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
+            Err(e) => reply_error(e, in_header.unique, w),
+        }
+    }
+
     fn setxattr(&self, in_header: InHeader, mut r: Reader, w: &mut Writer) -> Result<usize> {
         let SetxattrIn { size, flags } = r.read_obj().map_err(Error::DecodeMessage)?;
 
@@ -941,10 +945,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let supported =
             FsOptions::BIG_WRITES | FsOptions::AUTO_INVAL_DATA | FsOptions::ATOMIC_O_TRUNC;
-        let allowed = supported
-            | FsOptions::DO_READDIRPLUS
-            | FsOptions::READDIRPLUS_AUTO
-            | FsOptions::DONT_MASK;
+        let allowed = supported | FsOptions::DONT_MASK | BACKEND_OPTIONS;
         let flags_64 = ((flags2 as u64) << 32) | flags as u64;
         let capable = FsOptions::from_bits_truncate(flags_64) & allowed;
         match self.fs.init(capable) {
@@ -1454,6 +1455,7 @@ fn validate_body(opcode: u32, length: usize) -> io::Result<()> {
         {
             Some(0)
         }
+        x if x == Opcode::Syncfs as u32 => Some(size_of::<SyncfsIn>()),
         x if x == Opcode::Open as u32 || x == Opcode::Opendir as u32 => Some(size_of::<OpenIn>()),
         x if x == Opcode::Read as u32
             || x == Opcode::Readdir as u32

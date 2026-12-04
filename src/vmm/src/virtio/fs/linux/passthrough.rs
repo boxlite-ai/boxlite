@@ -24,8 +24,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::super::filesystem::{
-    Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply, ListxattrReply,
-    OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
+    BACKEND_OPTIONS, Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply,
+    ListxattrReply, OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
 };
 use super::super::multikey::MultikeyBTreeMap;
 
@@ -851,7 +851,7 @@ impl FileSystem for PassthroughFs {
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
         self.install_root();
         // No writeback, security contexts, negotiated killpriv, locks, or DAX.
-        Ok(capable & (FsOptions::DO_READDIRPLUS | FsOptions::READDIRPLUS_AUTO))
+        Ok(capable & BACKEND_OPTIONS)
     }
 
     fn destroy(&self) {
@@ -1051,28 +1051,25 @@ impl FileSystem for PassthroughFs {
         component(name, true)?;
         extension(&extensions)?;
         self.creation_credentials(ctx)?;
-        if !matches!(mode & libc::S_IFMT, 0 | libc::S_IFREG) || rdev != 0 {
+        let kind = mode & libc::S_IFMT;
+        // The guest kernel sends rdev 0 for a regular file, FIFO or socket;
+        // any other value would name a host device.
+        if rdev != 0 || !matches!(kind, libc::S_IFREG | libc::S_IFIFO | libc::S_IFSOCK) {
             return Err(errno(libc::EOPNOTSUPP));
         }
         let parent = self.inode(parent)?;
         let mode = mode & !umask & 0o7777;
         let inherit_acl = self.has_default_acl(parent.data.inode)?;
-        // SAFETY: this creates only an ordinary regular file, never a special node.
-        cvt(unsafe {
-            libc::mknodat(
-                parent.data.file.as_raw_fd(),
-                name.as_ptr(),
-                libc::S_IFREG | mode,
-                0,
-            )
-        })?;
+        // SAFETY: this creates only a regular file, FIFO or socket, never a
+        // device node, so the device number stays zero.
+        cvt(unsafe { libc::mknodat(parent.data.file.as_raw_fd(), name.as_ptr(), kind | mode, 0) })?;
         let file = openat_beneath(
             parent.data.file.as_raw_fd(),
             name,
             libc::O_PATH | libc::O_NOFOLLOW,
             0,
         )?;
-        if stat(&file)?.st_mode & libc::S_IFMT != libc::S_IFREG {
+        if stat(&file)?.st_mode & libc::S_IFMT != kind {
             return Err(errno(libc::EOPNOTSUPP));
         }
         if !inherit_acl {
@@ -1166,8 +1163,10 @@ impl FileSystem for PassthroughFs {
     ) -> io::Result<()> {
         component(oldname, true)?;
         component(newname, true)?;
-        if flags & !(libc::RENAME_EXCHANGE | libc::RENAME_NOREPLACE) != 0
-            || flags == (libc::RENAME_EXCHANGE | libc::RENAME_NOREPLACE)
+        // Mirror the guest VFS: RENAME_EXCHANGE combines with no other flag.
+        let allowed = libc::RENAME_EXCHANGE | libc::RENAME_NOREPLACE | libc::RENAME_WHITEOUT;
+        if flags & !allowed != 0
+            || (flags & libc::RENAME_EXCHANGE != 0 && flags != libc::RENAME_EXCHANGE)
         {
             return Err(errno(libc::EINVAL));
         }
@@ -1210,12 +1209,14 @@ impl FileSystem for PassthroughFs {
         size: u32,
         offset: u64,
         _lock_owner: Option<u64>,
-        _delayed_write: bool,
+        delayed_write: bool,
         kill_priv: bool,
         _flags: u32,
     ) -> io::Result<usize> {
         checked_range(offset, size)?;
-        let _killpriv_guard = if kill_priv {
+        // Writeback arrives without the faulting process's credentials, so it
+        // clears privileges exactly like a kernel-flagged write.
+        let _killpriv_guard = if kill_priv || delayed_write {
             ScopedFsetid::new()?
         } else {
             None
@@ -1297,6 +1298,13 @@ impl FileSystem for PassthroughFs {
         }
     }
 
+    fn syncfs(&self) -> io::Result<()> {
+        // syncfs(2) rejects O_PATH descriptors, so the root is reopened for reading.
+        let root = self.reopen(&self.root.file, libc::O_RDONLY)?;
+        // SAFETY: the descriptor is owned by this call.
+        cvt(unsafe { libc::syncfs(root.as_raw_fd()) })
+    }
+
     fn setattr(
         &self,
         _ctx: Context,
@@ -1309,16 +1317,25 @@ impl FileSystem for PassthroughFs {
             .map(|handle| self.handle(inode, handle, None))
             .transpose()?;
         let node = self.inode(inode)?;
-        if valid.intersects(SetattrValid::CTIME | SetattrValid::KILL_SUIDGID)
+        // FIFO, socket and whiteout nodes take metadata changes only; symlinks
+        // and other device nodes stay unsupported. A whiteout is the character
+        // device with device number 0:0 that RENAME_WHITEOUT leaves behind.
+        let metadata = stat(&node.data.file)?;
+        let kind = metadata.st_mode & libc::S_IFMT;
+        let whiteout = kind == libc::S_IFCHR && metadata.st_rdev == 0;
+        let supported = whiteout
+            || matches!(
+                kind,
+                libc::S_IFREG | libc::S_IFDIR | libc::S_IFIFO | libc::S_IFSOCK
+            );
+        if !supported
+            || valid.intersects(SetattrValid::CTIME | SetattrValid::KILL_SUIDGID)
             || valid.bits() & !SetattrValid::all().bits() != 0
-            || !matches!(
-                stat(&node.data.file)?.st_mode & libc::S_IFMT,
-                libc::S_IFREG | libc::S_IFDIR
-            )
         {
             return Err(errno(libc::EOPNOTSUPP));
         }
-        if valid.contains(SetattrValid::SIZE) && attr.st_size < 0 {
+        // Only a regular file resizes; a FIFO would block on the reopen.
+        if valid.contains(SetattrValid::SIZE) && (attr.st_size < 0 || kind != libc::S_IFREG) {
             return Err(errno(libc::EINVAL));
         }
         for (set, now, nanos) in [
@@ -1506,7 +1523,9 @@ impl FileSystem for PassthroughFs {
         offset: u64,
         whence: u32,
     ) -> io::Result<u64> {
-        let offset = i64::try_from(offset).map_err(|_| errno(libc::EINVAL))?;
+        // The wire offset is a signed off_t: SEEK_DATA and SEEK_HOLE hand
+        // negative values to the host and report its errno.
+        let offset = offset as i64;
         let whence = i32::try_from(whence).map_err(|_| errno(libc::EINVAL))?;
         if !matches!(
             whence,
