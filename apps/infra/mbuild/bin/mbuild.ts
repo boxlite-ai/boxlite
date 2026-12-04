@@ -18,7 +18,7 @@ import { writeFile } from 'node:fs/promises'
  */
 
 import { loadConfig as loadStageConfig, type StageConfig } from 'mstage/config'
-import { deploymentArtifacts, loadArtifactConfig, loadBuildConfig, onlyArtifact, registryFor, type BuildConfig } from '../src/config.ts'
+import { deploymentArtifacts, loadArtifactConfig, loadBuildConfig, onlyArtifact, registryFor, stageIn, type BuildConfig } from '../src/config.ts'
 import { assertTag, ghcrRegistryFor, releaseImageDigests, releaseTagFor, resolveRegistry } from '../src/address.ts'
 import { assertPromotable, coordinatesOf, type Coordinates } from '../src/coordinates.ts'
 import {
@@ -179,7 +179,8 @@ const coordinates = (config: BuildConfig, stage: string): Promise<Coordinates> =
 const main = async (): Promise<number> => {
   const [command, ...argv] = process.argv.slice(2)
   const ghcr = option(argv, 'ghcr')
-  const config = ghcr !== undefined && command !== 'import-release' && !(command === 'verify' && option(argv, 'stage'))
+  const verifyForStage = command === 'verify' && argv.some((arg) => arg === '--stage' || arg.startsWith('--stage='))
+  const config = ghcr !== undefined && command !== 'import-release' && !verifyForStage
     ? loadArtifactConfig() : loadBuildConfig()
 
   if (ghcr !== undefined) {
@@ -187,9 +188,9 @@ const main = async (): Promise<number> => {
     if (!option(argv, 'version') || !/^[0-9a-f]{40}$/.test(required(argv, 'tag'))) throw new Error('--ghcr requires --version and a full commit SHA')
     const registry = ghcrRegistryFor(ghcr)
     const tag = tagOf(argv)
-    const selected = narrowed(config, argv, command === 'publish' ? undefined : option(argv, 'stage'))
     if (command === 'import-release') {
       const stage = required(argv, 'stage')
+      const selected = narrowed(config, argv, stage)
       const target = resolveRegistry({ config, stage, region: regionOf(stage), ...(await coordinates(config, stage)) })
       const pins = process.env.BOXLITE_RELEASE_DIGESTS
       const digests = pins ? releaseImageDigests(pins, tag) : undefined
@@ -197,7 +198,9 @@ const main = async (): Promise<number> => {
         console.log(`${outcome.artifact}=${outcome.address}`)
       }
     } else {
-      const options = { config: selected, stage: 'ghcr', registry, tag, run, log }
+      const stage = verifyForStage ? required(argv, 'stage') : undefined
+      if (stage !== undefined) stageIn(config, stage)
+      const options = { config: narrowed(config, argv, stage), stage: 'ghcr', registry, tag, run, log }
       const outcomes = command === 'publish'
         ? await publish({ ...options, replace: argv.includes('--replace') })
         : await verifyPublished(options)

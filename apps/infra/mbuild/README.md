@@ -60,7 +60,9 @@ The address is `ghcr.io/<owner>/<repository>/<artifact>:vX.Y.Z-<full-sha>`.
 Artifact names and tags match Artifact Registry's layout; GHCR has no stage suffix.
 Set `GHCR_USERNAME` and `GHCR_TOKEN`, or use `GITHUB_ACTOR` and `GH_TOKEN` in Actions.
 Publishing needs package write access; verification/import needs package read access.
-`publish` and `verify` with `--ghcr` read the artifact declaration without a cloud stage file.
+GHCR publication and GHCR verification without a target stage read the artifact declaration without a cloud stage file.
+For `verify --ghcr --stage <name>`, declare that stage in the mstage config. Its cloud and name
+select the deployment images to verify in GHCR.
 For publication, use `MSTAGE_ENV_CONFIG` to select the release source's declaration and build context.
 `import-release` imports and verifies the artifacts required by its current declaration;
 an older release lacking a required artifact fails this import.

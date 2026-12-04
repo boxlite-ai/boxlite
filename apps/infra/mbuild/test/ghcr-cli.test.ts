@@ -15,16 +15,29 @@ const digest = `sha256:${createHash('sha256').update(manifest).digest('hex')}`
 const cli = fileURLToPath(new URL('../bin/mbuild.ts', import.meta.url))
 const loader = fileURLToPath(new URL('../../node_modules/tsx/dist/loader.mjs', import.meta.url))
 
-const fixture = (t: TestContext, cloud = false) => {
+const fixture = (t: TestContext, cloud = false, prod?: 'aws' | 'gcp' | 'undeclared') => {
   const directory = mkdtempSync(join(tmpdir(), 'mbuild-ghcr-cli-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const script = (name: string, body: string) => writeFileSync(join(directory, name), `#!/bin/bash\nset -eu\n${body}\n`, { mode: 0o755 })
-  writeFileSync(join(directory, 'mstage.env.json'), JSON.stringify({ app: 'cli-test', root: '.', artifacts: { api: { dockerfile: 'Dockerfile', context: '.' } } }))
+  const image = { dockerfile: 'Dockerfile', context: '.' }
+  const artifacts = prod === undefined ? { api: image } : {
+    api: image, proxy: image, 'registry-proxy': image, 'otel-collector': image,
+    'secret-server': { ...image, deployStages: ['prod'], deployCloud: 'gcp' },
+  }
+  writeFileSync(join(directory, 'mstage.env.json'), JSON.stringify({ app: 'cli-test', root: '.', artifacts }))
+  const gcp = { home: 'gcp', region: 'us-east1', project: 'project', registry: { kind: 'artifact-registry', repository: 'images', immutableTags: true, scanOnPush: true }, scan: { blockOn: 'DISABLED' } }
+  const aws = { home: 'aws', region: 'us-east-1', registry: { ...gcp.registry, kind: 'ecr' }, scan: gcp.scan }
   writeFileSync(join(directory, '.mstage.config.json'), JSON.stringify({ stages: {
-    dev: { home: 'gcp', region: 'us-east1', project: 'project', registry: { kind: 'artifact-registry', repository: 'images', immutableTags: true, scanOnPush: true }, scan: { blockOn: 'DISABLED' } },
+    dev: gcp,
+    ...(prod === 'aws' ? { prod: aws } : prod === 'gcp' ? { prod: gcp } : {}),
   } }))
-  script('curl', `if [[ "$*" == *'/token?'* ]]; then body='{"token":"bearer-token"}'; type='application/json'; else body='${manifest}'; type='${mediaType}'; fi
-printf '%s\\n200' "$body"
+  script('curl', `status=200
+case "$*" in
+  *'/token?'*) body='{"token":"bearer-token"}'; type='application/json' ;;
+  *'/secret-server/manifests/'*) status=404; body='{"errors":[{"code":"MANIFEST_UNKNOWN"}]}'; type='application/json' ;;
+  *) body='${manifest}'; type='${mediaType}' ;;
+esac
+printf '%s\\n%s' "$body" "$status"
 if [[ "$*" == *'%{content_type}'* ]]; then printf '\\n%s' "$type"; fi`)
   script('gcloud', `if [[ "$*" == *'repositories describe'* ]]; then printf True;
 elif [[ "$*" == *'--format=json'* ]]; then printf '%s' '${JSON.stringify([{ version: digest, tags: [tag] }])}';
@@ -55,5 +68,24 @@ test('GHCR CLI rejects unsupported operations, incomplete releases and unknown a
     const result = run([...args])
     assert.equal(result.status, 1, result.stderr)
     assert.match(result.stderr, expected)
+  }
+})
+
+for (const prod of ['aws', 'gcp', 'undeclared'] as const) test(`GHCR verify uses the declared prod stage (${prod})`, (t) => {
+  const run = fixture(t, true, prod)
+  const args = ['verify', '--ghcr', 'boxlite-ai/boxlite', '--tag', sha, '--version', 'v1.2.3', '--stage', 'prod']
+  const result = run(args)
+  if (prod === 'aws') {
+    assert.equal(result.status, 0, result.stderr)
+    assert.deepEqual(result.stdout.trim().split('\n').map((line) => line.split('=')[0]).sort(),
+      ['api', 'otel-collector', 'proxy', 'registry-proxy'])
+  } else if (prod === 'gcp') {
+    assert.equal(result.status, 66, result.stderr)
+    assert.match(result.stderr, /secret-server/)
+  } else {
+    for (const check of [result, run([...args, '--artifact', 'api'])]) {
+      assert.equal(check.status, 1, check.stdout + check.stderr)
+      assert.match(check.stderr, /declares no stage "prod"\. Declared: dev/)
+    }
   }
 })
