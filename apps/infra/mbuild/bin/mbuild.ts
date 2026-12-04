@@ -18,7 +18,7 @@ import { writeFile } from 'node:fs/promises'
  */
 
 import { loadConfig as loadStageConfig, type StageConfig } from 'mstage/config'
-import { loadArtifactConfig, loadBuildConfig, onlyArtifact, registryFor, type BuildConfig } from '../src/config.ts'
+import { deploymentArtifacts, loadArtifactConfig, loadBuildConfig, onlyArtifact, registryFor, stageIn, type BuildConfig } from '../src/config.ts'
 import { assertTag, ghcrRegistryFor, releaseImageDigests, releaseTagFor, resolveRegistry } from '../src/address.ts'
 import { assertPromotable, coordinatesOf, type Coordinates } from '../src/coordinates.ts'
 import {
@@ -101,9 +101,10 @@ const required = (argv: string[], name: string): string => {
  * stage hold this commit" is a question about all of them. Named, it narrows
  * to that one, which is what lets a workflow give each artifact its own job.
  */
-const narrowed = (config: BuildConfig, argv: string[]): BuildConfig => {
+const narrowed = (config: BuildConfig, argv: string[], deployStage?: string): BuildConfig => {
   const artifact = option(argv, 'artifact')
-  return artifact === undefined ? config : onlyArtifact(config, artifact)
+  if (artifact !== undefined) return onlyArtifact(config, artifact)
+  return deployStage ? deploymentArtifacts(config, deployStage) : config
 }
 
 /**
@@ -178,16 +179,18 @@ const coordinates = (config: BuildConfig, stage: string): Promise<Coordinates> =
 const main = async (): Promise<number> => {
   const [command, ...argv] = process.argv.slice(2)
   const ghcr = option(argv, 'ghcr')
-  const config = ghcr !== undefined && command !== 'import-release' ? loadArtifactConfig() : loadBuildConfig()
+  const verifyForStage = command === 'verify' && argv.some((arg) => arg === '--stage' || arg.startsWith('--stage='))
+  const config = ghcr !== undefined && command !== 'import-release' && !verifyForStage
+    ? loadArtifactConfig() : loadBuildConfig()
 
   if (ghcr !== undefined) {
     if (!['publish', 'verify', 'import-release'].includes(command ?? '')) throw new Error('--ghcr requires publish, verify or import-release')
     if (!option(argv, 'version') || !/^[0-9a-f]{40}$/.test(required(argv, 'tag'))) throw new Error('--ghcr requires --version and a full commit SHA')
     const registry = ghcrRegistryFor(ghcr)
     const tag = tagOf(argv)
-    const selected = narrowed(config, argv)
     if (command === 'import-release') {
       const stage = required(argv, 'stage')
+      const selected = narrowed(config, argv, stage)
       const target = resolveRegistry({ config, stage, region: regionOf(stage), ...(await coordinates(config, stage)) })
       const pins = process.env.BOXLITE_RELEASE_DIGESTS
       const digests = pins ? releaseImageDigests(pins, tag) : undefined
@@ -195,7 +198,9 @@ const main = async (): Promise<number> => {
         console.log(`${outcome.artifact}=${outcome.address}`)
       }
     } else {
-      const options = { config: selected, stage: 'ghcr', registry, tag, run, log }
+      const stage = verifyForStage ? required(argv, 'stage') : undefined
+      if (stage !== undefined) stageIn(config, stage)
+      const options = { config: narrowed(config, argv, stage), stage: 'ghcr', registry, tag, run, log }
       const outcomes = command === 'publish'
         ? await publish({ ...options, replace: argv.includes('--replace') })
         : await verifyPublished(options)
@@ -247,7 +252,7 @@ const main = async (): Promise<number> => {
       region: regionOf(stage),
       ...(await coordinates(config, stage)),
     })
-    for (const { artifact, address } of await verifyPublished({ config: narrowed(config, argv), stage, registry, tag, run })) {
+    for (const { artifact, address } of await verifyPublished({ config: narrowed(config, argv, stage), stage, registry, tag, run })) {
       console.log(`${artifact}=${address}`)
     }
     return 0
@@ -266,7 +271,7 @@ const main = async (): Promise<number> => {
     // reusing the source's would push the promoted image at the wrong one while
     // reporting the right name.
     const outcomes = await promote({
-      config: narrowed(config, argv),
+      config: narrowed(config, argv, toStage),
       tag,
       from: {
         stage: fromStage,

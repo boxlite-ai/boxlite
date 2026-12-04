@@ -193,9 +193,10 @@ for (const [path, expected] of [
   ['sdks/go/options.go', ['rust', 'go']],
   ['sdks/go/integration/archive/checkpoint_test.go', ['rust', 'go']],
   ['apps/runner/cmd/runner/main.go', ['go']],
-  ['apps/secret-server/internal/encryption/cipher.go', ['go']],
+  ['apps/secret-server/internal/encryption/cipher.go', ['go', 'api']],
   ['apps/secret-server/internal/encryption/cipher_test.go', ['go']],
-  ['apps/secret-server/go.mod', ['go']],
+  ['apps/secret-server/go.mod', ['go', 'api']],
+  ['apps/secret-server/tests/secret-list-api.sh', ['go', 'api']],
   ['sdks/python/boxlite/options.py', ['rust', 'python']],
   ['sdks/python/boxlite/sync_api/_ssh.py', ['rust', 'python']],
   ['sdks/python/tests/test_ssh_native_rest.py', ['rust', 'python']],
@@ -659,6 +660,35 @@ function workflowConfig(fullMatrix: string) {
     rmSync(directory, { recursive: true, force: true })
   }
 }
+
+test('only ordinary queue entries remove macOS rows from the SDK matrices', t => {
+  const changes = coverageWorkflow.jobs.changes
+  const selection = changes.steps.find((step: any) => step.id === 'native')
+  assert.equal(selection.env.IS_RELEASE, '${{ steps.release.outputs.is-release }}')
+  const dir = mkdtempSync(join(tmpdir(), 'test-platforms-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  for (const [name, release, full] of [
+    ['routine queue', 'false', 'false'], ['release queue', 'true', 'false'],
+    ['PR or push', '', 'false'], ['weekly or manual', '', 'true'],
+  ]) {
+    const { values, result } = workflowConfig(full)
+    assert.equal(result.status, 0, result.stderr)
+    const output = join(dir, name)
+    const run = spawnSync('bash', ['-ec', selection.run], { encoding: 'utf8', env: { ...process.env,
+      GITHUB_OUTPUT: output, IS_RELEASE: release, PLATFORMS: values.get('platforms'),
+      PYTHON_MATRIX: values.get('python-test-matrix'), NODE_MATRIX: values.get('node-test-matrix'),
+    } })
+    assert.equal(run.status, 0, run.stderr)
+    const matrices = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(row => row.split('=')))
+    for (const sdk of ['python', 'node']) {
+      const key = sdk + '-test-matrix'
+      assert.equal(changes.outputs[key], `\${{ steps.native.outputs.${key} }}`)
+      const configured = JSON.parse(values.get(key)!)
+      const expected = release === 'false' ? configured.filter((r: any) => r.platform.target !== 'darwin-arm64') : configured
+      assert.deepEqual(JSON.parse(matrices[key]), expected, name + ' ' + sdk)
+    }
+  }
+})
 
 for (const [sdk, compactCount, fullCount] of [['python', 6, 12], ['node', 5, 9]] as const) {
   test(`${sdk} PR matrix covers every version and platform without the full cross product`, () => {

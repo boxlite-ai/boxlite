@@ -150,6 +150,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.tag.outputs.sha }}
+      infra_sha: ${{ steps.infra.outputs.sha }}
+      runner_build_version: ${{ steps.runner-version.outputs.version }}
       version: ${{ steps.classify.outputs.version }}
       image_tag: ${{ steps.tag.outputs.image }}
       candidate_id: ${{ steps.upload.outputs.artifact-id }}
@@ -260,7 +262,7 @@ jobs:
           PR: ${{ steps.classify.outputs.pr }}
         run: |
           set -Eeuo pipefail
-          fields=state,headRefOid,isCrossRepository,mergeable,potentialMergeCommit
+          fields=state,headRefOid,baseRefName,isCrossRepository,mergeable,potentialMergeCommit
           if ! pr_json="$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json "$fields" 2>&1)"; then
             echo "::error title=pull request::no pull request #$PR in this repository ($pr_json)"
             exit 1
@@ -310,6 +312,8 @@ jobs:
           # says what that is and is not worth.
           fork="$(jq -r '.isCrossRepository' <<<"$pr_json")"
           head="$(jq -r '.headRefOid' <<<"$pr_json")"
+          printf 'head=%s\n' "$head" >> "$GITHUB_OUTPUT"
+          printf 'base=%s\n' "$(jq -r '.baseRefName' <<<"$pr_json")" >> "$GITHUB_OUTPUT"
           echo "#$PR ($([ "$fork" = 'true' ] && echo fork || echo same-repo)) head is $head; deploying merge $sha"
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
@@ -351,6 +355,59 @@ jobs:
               *) echo '::error title=components::Unsupported artifact selection'; exit 1 ;;
             esac
           fi
+
+      # A PR merge commit can be absent from the dispatch branch's history.
+      - name: Read the resolved PR source
+        if: steps.pr.outputs.sha && (inputs.stage == 'stage' || inputs.components != 'api')
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.pr.outputs.sha }}
+          path: .deploy-candidate
+          sparse-checkout: apps/api/src
+          persist-credentials: false
+
+      - name: Read the staged Runner archive version
+        id: runner-version
+        if: steps.classify.outputs.version == '' && inputs.components != 'api'
+        working-directory: ${{ steps.pr.outputs.sha && '.deploy-candidate' || '.' }}
+        env:
+          SHA: ${{ steps.tag.outputs.sha }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          version=$(git show "$SHA:Cargo.toml" | python3 -I -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["workspace"]["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Runner build version" >&2; exit 1; }
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Select the infrastructure checkout
+        id: infra
+        working-directory: ${{ steps.pr.outputs.sha && inputs.stage == 'stage' && '.deploy-candidate' || '.' }}
+        env:
+          STAGE: ${{ inputs.stage }}
+          COMPONENTS: ${{ inputs.components }}
+          REF: ${{ inputs.ref }}
+          CANDIDATE: ${{ steps.tag.outputs.sha }}
+          PR_HEAD: ${{ steps.pr.outputs.head }}
+          PR_BASE: ${{ steps.pr.outputs.base }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sha="$GITHUB_SHA"
+          # A writer must select the exact PR head as the upstream workflow ref.
+          # Scoped rollbacks use the current worker selector and Runner enrollment policy.
+          if [[ "$STAGE" == dev && "$PR_HEAD" == "$GITHUB_SHA" && "$PR_BASE" == main ]]; then
+            sha="$CANDIDATE"
+          elif [[ "$STAGE" == stage && "$COMPONENTS" == api ]]; then
+            # Both services run this image. Inspect the resolved source for every ref spelling.
+            if ! git grep -qw CLOUD_APP_PROCESS_ROLE "$CANDIDATE" -- ':(glob)apps/api/src/**/*.ts' ':(exclude,glob)**/*.spec.ts' ||
+               ! git grep -qw CloudAppWorker "$CANDIDATE" -- ':(glob)apps/api/src/**/*.module.ts'; then
+              echo "::error title=API rollback::${REF:-$CANDIDATE} lacks CloudAppWorker support required for a stage API-only deployment"
+              exit 1
+            fi
+          elif [[ "$STAGE" == stage && "$COMPONENTS" == api+runner && "$REF" == v* ]]; then
+            sha="$CANDIDATE"
+          fi
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
       - name: Validate release caller and published commit
         if: github.workflow_ref != format('{0}/.github/workflows/mdeploy-all.yml@{1}', github.repository, github.ref)
@@ -501,6 +558,7 @@ jobs:
       - *verify-dev-acceptance
       - uses: actions/checkout@v5
         with:
+          ref: ${{ needs.resolve.outputs.infra_sha }}
           persist-credentials: false
       - uses: ./.github/actions/setup-infra
         with:
@@ -553,6 +611,7 @@ jobs:
           LINE: ${{ needs.resolve.outputs.line }}
           STAGE: ${{ inputs.stage }}
           COMPONENTS: ${{ matrix.component == 'release' && inputs.components || matrix.component }}
+          API_ONLY: ${{ inputs.components == 'api' }}
           GHCR_REPOSITORY: ${{ github.repository }}
         run: |
           set -Eeuo pipefail
@@ -565,7 +624,9 @@ jobs:
               if [ -n "$VERSION" ]; then
                 api=release-import
               else
-                npm run --silent mbuild verify -- --tag "$IMAGE_TAG" --stage "$STAGE" || held=$?
+                artifact_args=(--tag "$IMAGE_TAG" --stage "$STAGE")
+                if [[ "${API_ONLY:-false}" == true ]]; then artifact_args+=(--artifact api); fi
+                npm run --silent mbuild verify -- "${artifact_args[@]}" || held=$?
                 if [ "$held" -eq 0 ]; then
                   echo "$STAGE already holds the images for $IMAGE_TAG"
                 elif [ "$held" -ne 66 ]; then
@@ -625,6 +686,7 @@ jobs:
           gcp-workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           gcp-image-publisher: ${{ vars.GCP_IMAGE_PUBLISHER }}
           command: publish
+          artifact: ${{ inputs.components == 'api' && 'api' || '' }}
           tag: ${{ needs.resolve.outputs.sha }}
           stage: ${{ inputs.stage }}
 
@@ -700,6 +762,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ needs.resolve.outputs.infra_sha }}
           persist-credentials: false
           fetch-depth: 0
       - uses: ./.github/actions/mdeploy
@@ -713,6 +776,7 @@ jobs:
           stage: ${{ inputs.stage }}
           sha: ${{ needs.resolve.outputs.sha }}
           version: ${{ needs.resolve.outputs.version }}
+          runner-build-version: ${{ needs.resolve.outputs.runner_build_version }}
           image-tag: ${{ needs.resolve.outputs.image_tag }}
           registry-digests: ${{ needs.resolve.outputs.registry_digests }}
           line: ${{ needs.resolve.outputs.line }}

@@ -96,6 +96,8 @@ func TestBoxMethodsAfterCloseReturnInvalidState(t *testing.T) {
 	}
 
 	ctx := context.Background()
+	mount := box.Mount()
+	options := MountOptions{Source: "/host/source", Target: "/workspace"}
 	checks := map[string]func() error{
 		"Metrics":        func() error { _, err := box.Metrics(ctx); return err },
 		"Info":           func() error { _, err := box.Info(ctx); return err },
@@ -110,6 +112,10 @@ func TestBoxMethodsAfterCloseReturnInvalidState(t *testing.T) {
 		"CopyOut":        func() error { return box.CopyOut(ctx, "/src", "/tmp/dst") },
 		"CopyOutStream":  func() error { return box.CopyOutStream(ctx, "/src", io.Discard) },
 		"CopyInStream":   func() error { return box.CopyInStream(ctx, "/dst", strings.NewReader("x")) },
+		"MountAdd":       func() error { _, err := mount.Add(ctx, options); return err },
+		"MountRemove":    func() error { return mount.Remove(ctx, options.Target) },
+		"MountList":      func() error { _, err := mount.List(ctx); return err },
+		"MountGet":       func() error { _, err := mount.Get(ctx, options.Target); return err },
 	}
 	for name, call := range checks {
 		if err := call(); !IsInvalidState(err) {

@@ -1,8 +1,19 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { CLOUD_RUNNER_THP, thpDeployment } from '../stack/runner-thp.ts'
 
@@ -273,4 +284,57 @@ test('validate rejects symlinked tmpfiles.d and enforce replaces it with a regul
   assert.equal(runScript(thp.policyScripts.enforce, fixture).status, 100)
   assert.equal(statSync(fixture.tmpfilesPath).mode & 0o777, 0o644)
   assert.equal(runScript(thp.policyScripts.validate, fixture).status, 100)
+})
+
+test('validate rejects symlink-to-directory tmpfiles.d and enforce/install replace the symlink without writing inside the directory', (t) => {
+  const fixture = setupFixture(t, {
+    enabled: 'always [madvise] never\n',
+    defrag: 'always [defer] defer+madvise madvise never\n',
+  })
+  const targetDir = join(fixture.root, 'target-dir')
+  mkdirSync(targetDir, { recursive: true })
+  mkdirSync(dirname(fixture.tmpfilesPath), { recursive: true })
+  symlinkSync(targetDir, fixture.tmpfilesPath)
+
+  const thp = thpDeployment()
+  assert.equal(runScript(thp.policyScripts.validate, fixture).status, 101)
+  const enforce = runScript(thp.policyScripts.enforce, fixture)
+  assert.equal(enforce.status, 100, enforce.stderr)
+  assert.equal(lstatSync(fixture.tmpfilesPath).isSymbolicLink(), false)
+  assert.equal(lstatSync(fixture.tmpfilesPath).isFile(), true)
+  assert.equal(statSync(fixture.tmpfilesPath).mode & 0o777, 0o644)
+  assert.deepEqual(readdirSync(targetDir), [])
+  assert.equal(runScript(thp.policyScripts.validate, fixture).status, 100)
+
+  rmSync(fixture.tmpfilesPath)
+  symlinkSync(targetDir, fixture.tmpfilesPath)
+  const install = runScript(`set -euo pipefail\n${thp.install}`, fixture)
+  assert.equal(install.status, 0, install.stderr)
+  assert.equal(lstatSync(fixture.tmpfilesPath).isSymbolicLink(), false)
+  assert.equal(lstatSync(fixture.tmpfilesPath).isFile(), true)
+  assert.equal(statSync(fixture.tmpfilesPath).mode & 0o777, 0o644)
+  assert.deepEqual(readdirSync(targetDir), [])
+})
+
+test('validate, enforce, and install fail explicitly when tmpfiles.d path is a real directory without leaving temp files', (t) => {
+  const fixture = setupFixture(t, {
+    enabled: 'always [madvise] never\n',
+    defrag: 'always [defer] defer+madvise madvise never\n',
+  })
+  mkdirSync(fixture.tmpfilesPath, { recursive: true })
+
+  const thp = thpDeployment()
+  assert.equal(runScript(thp.policyScripts.validate, fixture).status, 101)
+
+  const enforce = runScript(thp.policyScripts.enforce, fixture)
+  assert.equal(enforce.status, 101)
+  assert.match(enforce.stderr, /is a directory/)
+
+  const install = runScript(`set -euo pipefail\n${thp.install}`, fixture)
+  assert.notEqual(install.status, 0)
+  assert.match(install.stderr, /is a directory/)
+
+  assert.equal(lstatSync(fixture.tmpfilesPath).isDirectory(), true)
+  assert.deepEqual(readdirSync(fixture.tmpfilesPath), [])
+  assert.deepEqual(readdirSync(dirname(fixture.tmpfilesPath)), ['boxlite-thp.conf'])
 })

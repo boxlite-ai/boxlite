@@ -99,7 +99,7 @@ let runtime = BoxliteRuntime::default_runtime();
 | `default_runtime` | `fn default_runtime() -> &'static Self` | Get/create global singleton |
 | `try_default_runtime` | `fn try_default_runtime() -> Option<&'static Self>` | Get global if initialized |
 | `init_default_runtime` | `fn init_default_runtime(options: BoxliteOptions) -> BoxliteResult<()>` | Initialize global with options |
-| `create` | `async fn create(&self, options: BoxOptions, name: Option<String>) -> BoxliteResult<LiteBox>` | Create a new box |
+| `create` | `async fn create(&self, options: CreateBoxOptions<impl Into<CreateSecret>>, name: Option<String>) -> BoxliteResult<LiteBox>` | Create a new box |
 | `get` | `async fn get(&self, id_or_name: &str) -> BoxliteResult<Option<LiteBox>>` | Get box by ID or name |
 | `get_info` | `async fn get_info(&self, id_or_name: &str) -> BoxliteResult<Option<BoxInfo>>` | Get box info without handle |
 | `list_info` | `async fn list_info(&self) -> BoxliteResult<Vec<BoxInfo>>` | List all boxes |
@@ -570,15 +570,22 @@ conflict rather than silently returning no output.
 require the `native-vmm` experimental feature and the local Linux x86_64 native
 engine. Changes require a container configured without `CAP_SYS_ADMIN`.
 
+REST runtimes expose the same four methods against a local `boxlite serve`
+with `runtime_mounts_enabled`. `source` names a directory on the server host.
+See the [local REST contract](../../../src/cli/src/commands/serve/README.md#runtime-directory-mounts).
+JSON mount details use lowercase state names, while SQLite keeps its existing
+state representation.
+
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `add` | `async fn add(&self, request: MountRequest) -> BoxliteResult<MountInfo>` | Save a directory and deliver it immediately if the container is running |
+| `add` | `async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo>` | Save a directory and deliver it immediately if the container is running |
 | `remove` | `async fn remove(&self, target: impl AsRef<Path>) -> BoxliteResult<()>` | Remove a declaration and lazily detach its live mount |
 | `list` | `async fn list(&self) -> BoxliteResult<Vec<MountInfo>>` | Read saved directories and current delivery progress |
 | `get` | `async fn get(&self, target: impl AsRef<Path>) -> BoxliteResult<Option<MountInfo>>` | Read one entry by normalized container path, or `None` if absent |
 
-A `MountRequest` takes an absolute host directory, a UTF-8 target below `/`,
-and `read_only`. The target may omit intermediate directories and must exclude
+`MountOptions` configures an absolute host directory, a UTF-8 target below `/`,
+and `read_only`, using the same `Options` naming as snapshot, clone, and export.
+The target may omit intermediate directories and must exclude
 `..`. A directory added at runtime, and a saved one at its next start, lands
 on a target the guest creates when missing; a target with entries, or one
 reached through a symbolic link, is refused. Adding at an occupied target
@@ -640,7 +647,7 @@ configured with `auto_delete: Some(0)`, save a read-only workspace and start it.
 ```rust
 let mounts = litebox.mount();
 let info = mounts
-    .add(MountRequest {
+    .add(MountOptions {
         source: "/srv/project".into(),
         target: "/workspace".into(),
         read_only: true,
@@ -1067,7 +1074,7 @@ pub struct BoxOptions {
     /// Inbound reachability of exposed services
     pub inbound_network: NetworkSpec,
 
-    /// Secrets injected into a request header on outbound HTTPS requests
+    /// Inline secret values
     pub secrets: Vec<Secret>,
 
     /// Port mappings
@@ -1087,6 +1094,20 @@ pub struct BoxOptions {
     /// Advanced options for expert users (capabilities, security, mount isolation).
     pub advanced: AdvancedBoxOptions,
 }
+```
+
+`BoxOptions.secrets` accepts inline `Secret` values directly. On a hosted
+runtime, call `with_secret_reference(name)` once for each saved organization
+secret. Both `create` and `get_or_create` accept the result. Each call appends
+a reference in order and the SDK sends the entries together when creating the Box.
+
+```rust
+let options = boxlite::BoxOptions {
+    secrets: vec![inline_secret],
+    ..Default::default()
+};
+let options = options.with_secret_reference("openai");
+let worker = runtime.create(options, Some("worker".into())).await?;
 ```
 
 #### Example

@@ -26,6 +26,7 @@ const captureResources = (t: TestContext) => {
     gcp: new Proxy({}, { get: () => constructors }),
     aws: new Proxy({}, { get: () => constructors }),
     command: { local: constructors },
+    $jsonStringify: (input: unknown) => output(JSON.stringify(input, (_, v) => unwrap(v))),
     $app: { name: 'boxlite-app', stage: 'dev' },
     $util: { output, secret: output },
     $resolve: (values: any[]) => output(values.map(unwrap)),
@@ -147,23 +148,88 @@ test('AWS refuses a GCP data disk size before creating resources', (t) => {
   assert.equal(resources.get('Runner')!.args.rootBlockDevice.volumeSize, 100)
 })
 
-test('GCP orders configure-thp before converge-unit-environment in a single runner-unit-env resourceGroup', (t) => {
+test('GCP orders configure-thp conditionally around converge-unit-environment depending on KRUN_USE_THP', (t) => {
   const { resources, output } = captureResources(t)
   const provider = gcpProvider(output)
-  provider(requestFor())
+  const secretFetch = () => ({ url: output('https://fetch.example.test'), enrolledInstanceIds: output(['12345']) })
 
-  const assignment = resources.get('RunnerBinary')
-  assert.ok(assignment)
-  const policyIds = assignment.args.osPolicies.map((policy: any) => policy.id)
-  assert.equal(policyIds.includes('runner-thp'), false)
-  assert.deepEqual(policyIds, ['runner-binary', 'runner-nfs-client', 'runner-unit-env'])
+  for (const runnerEnv of [undefined, '{}', '{"KRUN_USE_THP":"0"}']) {
+    resources.clear()
+    provider({
+      ...requestFor(),
+      environment: runnerEnv === undefined ? {} : { BOXLITE_RUNNER_ENV: runnerEnv },
+    })
+    const assignment = resources.get('RunnerBinary')
+    assert.ok(assignment)
+    const policyIds = assignment.args.osPolicies.map((policy: any) => policy.id)
+    assert.equal(policyIds.includes('runner-thp'), false)
+    assert.deepEqual(policyIds, ['runner-binary', 'runner-nfs-client', 'runner-unit-env'])
+    const unitEnv = assignment.args.osPolicies.find((policy: any) => policy.id === 'runner-unit-env')
+    assert.equal(unitEnv.resourceGroups.length, 1)
+    assert.deepEqual(
+      unitEnv.resourceGroups[0].resources.map((resource: any) => resource.id),
+      ['converge-unit-environment', 'configure-thp'],
+    )
 
-  const unitEnv = assignment.args.osPolicies.find((policy: any) => policy.id === 'runner-unit-env')
-  assert.equal(unitEnv.resourceGroups.length, 1)
+    resources.clear()
+    provider({
+      ...requestFor(),
+      environment: runnerEnv === undefined ? {} : { BOXLITE_RUNNER_ENV: runnerEnv },
+      deploySecretFetch: secretFetch,
+    })
+    const enrolledBinary = resources.get('RunnerBinary')
+    assert.ok(enrolledBinary)
+    const enrolled = enrolledBinary.args.osPolicies.find((policy: any) => policy.id === 'runner-enrolled-binary')
+    assert.equal(enrolled.resourceGroups.length, 1)
+    assert.deepEqual(
+      enrolled.resourceGroups[0].resources.map((resource: any) => resource.id),
+      ['converge-unit-environment', 'swap-binary', 'configure-thp'],
+    )
+  }
+
+  resources.clear()
+  provider({
+    ...requestFor(),
+    environment: { BOXLITE_RUNNER_ENV: '{"KRUN_USE_THP":"1"}' },
+  })
+  const optInAssignment = resources.get('RunnerBinary')
+  assert.ok(optInAssignment)
+  const optInUnitEnv = optInAssignment.args.osPolicies.find((policy: any) => policy.id === 'runner-unit-env')
+  assert.equal(optInUnitEnv.resourceGroups.length, 1)
   assert.deepEqual(
-    unitEnv.resourceGroups[0].resources.map((resource: any) => resource.id),
+    optInUnitEnv.resourceGroups[0].resources.map((resource: any) => resource.id),
     ['configure-thp', 'converge-unit-environment'],
   )
+
+  resources.clear()
+  provider({
+    ...requestFor(),
+    environment: { BOXLITE_RUNNER_ENV: '{"KRUN_USE_THP":"1"}' },
+    deploySecretFetch: secretFetch,
+  })
+  const optInEnrolledAssignment = resources.get('RunnerBinary')
+  assert.ok(optInEnrolledAssignment)
+  const optInEnrolled = optInEnrolledAssignment.args.osPolicies.find(
+    (policy: any) => policy.id === 'runner-enrolled-binary',
+  )
+  assert.equal(optInEnrolled.resourceGroups.length, 1)
+  assert.deepEqual(
+    optInEnrolled.resourceGroups[0].resources.map((resource: any) => resource.id),
+    ['configure-thp', 'converge-unit-environment', 'swap-binary'],
+  )
+
+  for (const invalidEnv of ['{', 'null', '[]', '{"KRUN_USE_THP":1}']) {
+    resources.clear()
+    assert.throws(
+      () =>
+        provider({
+          ...requestFor(),
+          environment: { BOXLITE_RUNNER_ENV: invalidEnv },
+        }),
+      /BOXLITE_RUNNER_ENV/,
+    )
+    assert.equal(resources.size, 0)
+  }
 })
 
 test('GCP boot installs THP before starting the runner while AWS boot omits THP setup', (t) => {

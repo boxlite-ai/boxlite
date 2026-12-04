@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { data, Evaluator, Lexer, Parser } from '@actions/expressions'
 import { load } from 'js-yaml'
@@ -11,6 +12,7 @@ import { selectRelease } from './release-selection.mjs'
 
 const readWorkflow = (name) =>
   load(readFileSync(new URL('../../../.github/workflows/' + name + '.yml', import.meta.url), 'utf8'))
+const workspace = fileURLToPath(new URL('../../../', import.meta.url))
 const release = readWorkflow('mbuild-release')
 const rollout = readWorkflow('mdeploy-all')
 
@@ -29,12 +31,12 @@ test('release deployment is a native dependency in the publisher run', () => {
 })
 
 test('each component can reach the draft before dev acceptance; the manifest waits for all uploads', () => {
-  const components = { runtime: 'build-runtime', wheels: 'build-wheels', node: 'build-node', c: 'build-c', runner: 'build-runner-binary' }
+  const components = { runtime: ['package-runtime'], wheels: ['build-wheels', 'build-wheels-other'], node: ['package-node'], c: ['build-c', 'build-c-other'], runner: ['build-runner-binary'] }
   for (const [component, producer] of Object.entries(components)) {
     const id = 'draft-' + component
     const job = release.jobs[id]
     assert.ok(job, 'Missing early draft upload for ' + component)
-    assert.deepEqual(job.needs, ['resolve', producer])
+    assert.deepEqual(job.needs, ['resolve', ...producer])
     assert.ok(release.jobs.distribution.needs.includes(id))
     assert.ok(!release.jobs.dev.needs.includes(id))
   }
@@ -92,7 +94,7 @@ test('release caller routes the pinned C SDK build to its qualified runner', () 
     ['publish-c', false, '', 'ubuntu-latest'],
     ['publish-runner', false, '', 'ubuntu-latest'],
   ]) {
-    const { mode } = selectRelease(command, buildOnly, '', source)
+    const { mode } = selectRelease(command, buildOnly, source)
     const standalone = mode === 'build'
     const caller = standalone ? readWorkflow('release-source-build').jobs['build-c'] : release.jobs['build-c']
     const context = standalone
@@ -291,7 +293,7 @@ test('prod may retry a previous attempt only with the exact dev acceptance recei
   }
 })
 
-test('npm preflights all packages before publishing and verifies missing packages in order', (t) => {
+test('npm preflights all packages and publishes in order while new versions await indexing', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'boxlite-npm-publication-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const tag = 'v1.2.3'
@@ -311,84 +313,100 @@ test('npm preflights all packages before publishing and verifies missing package
     'set -euo pipefail',
     'case "$1" in',
     '  view)',
-    '    entry="$RUNNER_TEMP/${2##*/}.integrity"',
-    '    if [[ ! -f "$entry" ]]; then echo "npm error code E404" >&2; exit 1; fi',
-    '    if [[ "${4:-}" == --json ]]; then jq -Rs . < "$entry"; else cat "$entry"; fi ;;',
+    '    if [[ -f "$RUNNER_TEMP/lookup-failure" ]]; then echo "npm error code E401" >&2; exit 1; fi',
+    '    if [[ ! -f "$RUNNER_TEMP/${2##*/}.visible" ]]; then echo "npm error code E404" >&2; exit 1; fi',
+    '    cat "$RUNNER_TEMP/${2##*/}.visible" ;;',
     '  publish)',
     "    id=$(tar -xOzf \"$2\" package/package.json | jq -r '.name + \"@\" + .version')",
-    '    echo "$id" >> "$RUNNER_TEMP/published"',
-    '    digest=$(openssl dgst -sha512 -binary "$2" | openssl base64 -A)',
-    '    printf %s "${CORRUPT:-sha512-$digest}" > "$RUNNER_TEMP/${id##*/}.integrity" ;;',
+    '    if [[ "${FAIL_PUBLISH:-}" == "$id" ]]; then exit 3; fi',
+    '    echo "$id" >> "$RUNNER_TEMP/published" ;;',
     '  *) exit 2 ;;',
     'esac',
   ].join('\n'), { mode: 0o755 })
   const script = release.jobs.npm.steps.find(step => step.name === 'Publish platform packages before the main package').run
   const publish = (extra = {}) => spawnSync('bash', ['-ec', script], {
     cwd: dir, encoding: 'utf8',
-    env: { ...process.env, PATH: dir + ':' + process.env.PATH, RELEASE_ASSET_DIR: dir, RUNNER_TEMP: dir, TAG: tag, ...extra },
+    env: { ...process.env, PATH: dir + ':' + process.env.PATH, RELEASE_ASSET_DIR: dir, RUNNER_TEMP: dir, GITHUB_WORKSPACE: workspace, GITHUB_STEP_SUMMARY: join(dir, 'summary'), TAG: tag, ...extra },
   })
-  const mainEntry = join(dir, 'boxlite@1.2.3.integrity')
-  writeFileSync(mainEntry, 'sha512-conflict')
-  assert.notEqual(publish().status, 0, 'existing main package conflicts')
-  assert.equal(readFileSync(record, 'utf8'), '', 'a later conflict must block even the first platform upload')
-  rmSync(mainEntry)
+  const lookupFailure = join(dir, 'lookup-failure')
+  writeFileSync(lookupFailure, '')
+  assert.notEqual(publish().status, 0)
+  assert.equal(readFileSync(record, 'utf8'), '', 'an unauthorized lookup must stop publication')
+  rmSync(lookupFailure)
+  assert.equal(publish({ FAIL_PUBLISH: platform }).status, 3)
+  assert.equal(readFileSync(record, 'utf8'), '', 'a platform publish failure must stop the main publish')
   const first = publish()
   assert.equal(first.status, 0, first.stderr)
   assert.deepEqual(readFileSync(record, 'utf8').trim().split('\n'), [platform, main])
+
   writeFileSync(record, '')
-  const retry = publish()
-  assert.equal(retry.status, 0, retry.stderr)
-  assert.equal(readFileSync(record, 'utf8'), '', 'matching packages must be reused')
-  rmSync(mainEntry)
-  assert.notEqual(publish({ CORRUPT: 'sha512-wrong' }).status, 0, 'the registry must report the uploaded digest')
+  const summary = join(dir, 'summary')
+  writeFileSync(summary, '')
+  const integrity = name => 'sha512-' + createHash('sha512').update(readFileSync(join(dir, name))).digest('base64')
+  const existing = (name, sri) => writeFileSync(join(dir, name + '@1.2.3.visible'), JSON.stringify({ version: '1.2.3', 'dist.integrity': sri }))
+  existing('boxlite-linux-x64-gnu', integrity('boxlite-ai-boxlite-linux-x64-gnu-1.2.3.tgz'))
+  assert.equal(publish().status, 0)
   assert.equal(readFileSync(record, 'utf8').trim(), main)
+  writeFileSync(record, '')
+  assert.equal(readFileSync(summary, 'utf8'), '', 'identical bytes are silent')
+  const other = 'sha512-' + createHash('sha512').update('other').digest('base64')
+  existing('boxlite', other)
+  assert.equal(publish().status, 0)
+  assert.equal(readFileSync(record, 'utf8'), '', 'published versions must be skipped')
+  assert.ok(readFileSync(summary, 'utf8').includes(other), 'report both digests for an existing, different tarball')
+  assert.ok(readFileSync(summary, 'utf8').includes(integrity('boxlite-ai-boxlite-1.2.3.tgz')))
+  existing('boxlite', null)
+  assert.equal(publish().status, 0)
+  assert.match(readFileSync(summary, 'utf8'), /could not compare/i)
+  assert.equal(readFileSync(record, 'utf8'), '')
 })
 
-test('PyPI publication rejects conflicting wheels before the upload action can run', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'pypi-preflight-'))
+function mockRegistry(dir) {
+  writeFileSync(join(dir, 'curl'), [
+    '#!/bin/bash', 'set -eu',
+    'while [[ "$1" == --* ]]; do',
+    '  case "$1" in --output) out=$2; shift 2 ;; --max-time|--retry|--user-agent|--write-out) shift 2 ;; *) shift ;; esac',
+    'done',
+    '[[ "$1" == "$EXPECTED_URL" ]]',
+    'cat "$RUNNER_TEMP/response" > "$out"',
+    'printf %s "$HTTP"',
+  ].join('\n'), { mode: 0o755 })
+}
+
+test('PyPI selects missing wheel filenames and reports only differing or unavailable checksums', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'boxlite-pypi-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const steps = release.jobs.pypi.steps
-  const source = join(dir, 'source'),
-    filename = 'boxlite-1.2.3-py3-none-any.whl'
-  mkdirSync(source)
-  writeFileSync(join(source, filename), 'accepted')
-  writeFileSync(
-    join(dir, 'curl'),
-    '#!/bin/bash\nset -eu\nwhile [[ $# -gt 0 ]]; do if [[ "$1" == "-o" ]]; then cp "$DATA" "$2"; shift; fi; shift; done\nprintf %s "$STATUS"\n',
-    { mode: 0o755 },
-  )
-  const env = {
-    ...process.env,
-    PATH: dir + ':' + process.env.PATH,
-    TAG: 'v1.2.3',
-    RELEASE_ASSET_DIR: source,
-    DATA: join(dir, 'pypi-response'),
-  }
-  const select = steps.findIndex((step) => step.name === 'Select accepted wheels')
-  const upload = steps.findIndex((step) => step.uses?.startsWith('pypa/'))
-  const repo = new URL('../../../', import.meta.url).pathname.replace(/\/$/, '')
-  const before = steps
-    .slice(select, upload)
-    .map((step) => step.run)
-    .join('\n')
-    .replaceAll('scripts/release/', repo + '/scripts/release/')
-  const after = steps[upload + 1].run.replaceAll('scripts/release/', repo + '/scripts/release/')
-  function check(script, status, sha) {
-    writeFileSync(env.DATA, JSON.stringify({ urls: sha ? [{ filename, digests: { sha256: sha } }] : [] }))
-    return spawnSync('bash', ['-ec', script], { cwd: dir, env: { ...env, STATUS: status }, encoding: 'utf8' }).status
-  }
-  const hash = execFileSync('shasum', ['-a', '256', join(source, filename)], { encoding: 'utf8' }).split(' ')[0]
-  for (const [status, sha, allowed, complete] of [
-    ['200', '0'.repeat(64), false, false],
-    ['200', hash, true, true],
-    ['404', '', true, false],
-    ['500', '', false, false],
-    ['200', '', true, false],
-  ]) {
+  const select = steps.find(step => step.name === 'Select accepted wheels')
+  const upload = steps.at(-1)
+  assert.equal(upload.uses, 'pypa/gh-action-pypi-publish@release/v1')
+  assert.equal(upload.with['skip-existing'], true)
+  const names = ['a.whl', 'b.whl', 'c.whl', 'd.whl']
+  for (const name of names) writeFileSync(join(dir, name), name)
+  const summary = join(dir, 'summary')
+  writeFileSync(summary, '')
+  const sum = text => createHash('sha256').update(text).digest('hex')
+  const urls = names.slice(0, 3).map((filename, i) => ({ filename, digests: { sha256: [sum(filename), sum('other'), null][i] } }))
+  mockRegistry(dir)
+  const run = (http, files) => {
     rmSync(join(dir, 'dist'), { recursive: true, force: true })
-    assert.equal(check(before, status, sha) === 0, allowed, 'before publisher ' + status + ' ' + sha)
-    assert.equal(check(after, status, sha) === 0, complete, 'after publisher ' + status + ' ' + sha)
+    writeFileSync(join(dir, 'response'), JSON.stringify({ urls: files }))
+    return spawnSync('bash', ['-ec', select.run], { cwd: dir, encoding: 'utf8',
+      env: { ...process.env, PATH: dir + ':' + process.env.PATH, GITHUB_WORKSPACE: workspace, RUNNER_TEMP: dir, RELEASE_ASSET_DIR: dir,
+        GITHUB_OUTPUT: join(dir, 'output'), GITHUB_STEP_SUMMARY: summary, TAG: 'v1.2.3', HTTP: http, EXPECTED_URL: 'https://pypi.org/pypi/boxlite/1.2.3/json' } })
   }
+  const mixed = run('200', urls)
+  assert.equal(mixed.status, 0, mixed.stderr)
+  assert.deepEqual(readdirSync(join(dir, 'dist')), ['d.whl'])
+  assert.match(readFileSync(summary, 'utf8'), /b\.whl/)
+  assert.match(readFileSync(summary, 'utf8'), /c\.whl.*could not compare/i)
+  assert.doesNotMatch(readFileSync(summary, 'utf8'), /a\.whl/)
+  assert.equal(run('404', []).status, 0)
+  assert.deepEqual(readdirSync(join(dir, 'dist')).sort(), names)
+  assert.equal(run('200', [...urls, { filename: 'd.whl', digests: { sha256: sum('d.whl') } }]).status, 0)
+  assert.match(readFileSync(join(dir, 'output'), 'utf8').trim(), /has_missing=false$/)
+  assert.match(upload.if, /steps\.wheels\.outputs\.has_missing == 'true'/)
+  assert.notEqual(run('503', []).status, 0, 'unavailable inventory is not an empty inventory')
 })
 
 test('build-only never enters deployment, checks, or reporting; failed E2E cannot stamp acceptance', () => {
@@ -417,7 +435,7 @@ test('build-only never enters deployment, checks, or reporting; failed E2E canno
   assert.equal(summary.env.E2E_RESULT, "${{ job.status == 'success' && steps.verdict.outputs.result || job.status }}")
   assert.match(release.jobs.report.if, /contains\(needs\.\*\.result, 'failure'\)/)
   assert.match(release.jobs.report.if, /contains\(needs\.\*\.result, 'cancelled'\)/)
-  for (const job of ['dev','attach','finalize','pypi','npm','publish_crates']) assert.ok(release.jobs.report.needs.includes(job))
+  for (const job of ['dev','package-runtime','package-node','attach','finalize','pypi','npm','publish_crates']) assert.ok(release.jobs.report.needs.includes(job), 'Missing failure reporting for ' + job)
   assert.match(release.jobs.prod.if, /needs\.dev\.outputs\.accepted_attempt != ''/)
 })
 
@@ -495,14 +513,13 @@ test('release SDK worktree uses the verified commit even when the remote has adv
   assert.equal(common('suite/target/e2e-release'), common('suite'))
 })
 
-test('component repairs use the accepted candidate and package publishers stay in the entry workflow', () => {
+test('component repairs snapshot the public Release and package publishers stay in the entry workflow', () => {
   const commands = release.on.workflow_dispatch.inputs.command.options
-  assert.deepEqual(commands.filter((name) => name.startsWith('repair-')), ['repair-runtime', 'repair-wheels', 'repair-node', 'repair-c'])
-  const locate = release.jobs['accepted-candidate']
-  const receipt = locate.steps.find((step) => step.id === 'receipt').run
-  assert.match(receipt, /head_branch == "main"/)
-  assert.match(receipt, /dev-accepted-\$ID/)
-  assert.match(receipt, /\.candidate == \$id and \.run == \$run/)
+  assert.deepEqual(commands.filter(name => name.startsWith('repair-')), ['repair-runtime', 'repair-wheels', 'repair-node', 'repair-c', 'repair-go'])
+  assert.equal(release.on.workflow_dispatch.inputs['candidate-id'], undefined)
+  const recovery = release.jobs['accepted-candidate']
+  assert.equal(recovery.concurrency.group, release.jobs.attach.concurrency.group)
+  assert.match(recovery.steps.find(step => step.id === 'repair').run, /release-candidate.mjs repair/)
   const attach = release.jobs.attach
   assert.ok(attach.needs.includes('accepted-candidate'))
   for (const [job, command] of [['npm','repair-node'],['pypi','repair-wheels']]) {
@@ -552,6 +569,45 @@ test('completed builds unlock dev and dev acceptance independently unlocks prod 
   assert.ok(jobs.publish_crates.needs.includes('finalize'))
 })
 
+test('crates.io publishes missing crates and only reports differences or unavailable comparisons for existing versions', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'boxlite-crates-publish-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const summary = join(dir, 'summary')
+  writeFileSync(summary, '')
+  mockRegistry(dir)
+  writeFileSync(join(dir, 'cargo'), [
+    '#!/bin/bash', 'set -eu', 'echo "$1" >> "$RUNNER_TEMP/calls"',
+    'if [[ "$1" == package ]]; then',
+    '  [[ "$PACK" == ok ]] || exit 3',
+    '  mkdir -p "$CARGO_TARGET_DIR/package"',
+    '  printf bytes > "$CARGO_TARGET_DIR/package/$3-1.2.3.crate"',
+    'elif [[ "$PUSH" == duplicate ]]; then echo "error: crate $3@1.2.3 already exists on crates.io index" >&2; exit 101',
+    'else exit "$PUSH"; fi',
+  ].join('\n'), { mode: 0o755 })
+  const tier = release.jobs.publish_crates.steps.find(step => step.name === 'Publish boxlite (Tier 2)')
+  symlinkSync(workspace, join(dir, '.release-ci'), 'dir')
+  const digest = bytes => createHash('sha256').update(bytes).digest('hex')
+  function run(http, checksum, { pack = 'ok', push = '0' } = {}) {
+    writeFileSync(join(dir, 'calls'), '')
+    writeFileSync(join(dir, 'response'), JSON.stringify({ version: { checksum } }))
+    const result = spawnSync('bash', ['-ec', tier.run], { cwd: dir, encoding: 'utf8',
+      env: { ...process.env, PATH: dir + ':' + process.env.PATH, RELEASE_TAG: 'v1.2.3', RUNNER_TEMP: dir, GITHUB_WORKSPACE: dir,
+        GITHUB_STEP_SUMMARY: summary, HTTP: http, EXPECTED_URL: 'https://crates.io/api/v1/crates/boxlite/1.2.3', PACK: pack, PUSH: push } })
+    return { status: result.status, calls: readFileSync(join(dir, 'calls'), 'utf8').trim(), stderr: result.stderr }
+  }
+  assert.equal(run('200', digest('bytes')).calls, 'package')
+  assert.equal(readFileSync(summary, 'utf8'), '')
+  assert.equal(run('200', digest('different')).status, 0)
+  assert.ok(readFileSync(summary, 'utf8').includes(digest('different')))
+  assert.ok(readFileSync(summary, 'utf8').includes(digest('bytes')))
+  assert.equal(run('200', digest('bytes'), { pack: 'fail' }).status, 0)
+  assert.match(readFileSync(summary, 'utf8'), /could not compare/i)
+  assert.equal(run('404', null).calls, 'publish')
+  assert.notEqual(run('404', null, { push: '7' }).status, 0)
+  assert.equal(run('404', null, { push: 'duplicate' }).status, 0)
+  assert.notEqual(run('503', null).status, 0)
+})
+
 test('Go tag stays unpublished until every C SDK can be downloaded anonymously for this public release', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'go-public-c-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -565,6 +621,9 @@ test('Go tag stays unpublished until every C SDK can be downloaded anonymously f
   const sha = git('rev-parse', 'HEAD')
   git('remote', 'add', 'origin', join(dir, 'origin.git'))
   git('push', 'origin', sha + ':refs/tags/' + tag)
+  git('-c', 'user.name=Fixture', '-c', 'user.email=ci@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-m', 'different')
+  const other = git('rev-parse', 'HEAD')
+  git('push', 'origin', other + ':refs/heads/other')
   for (const path of ['apps/infra/scripts/release-candidate.mjs', '.github/ci-config.json']) {
     mkdirSync(dirname(join(dir, path)), { recursive: true })
     copyFileSync(new URL(path, root), join(dir, path))
@@ -584,11 +643,17 @@ test('Go tag stays unpublished until every C SDK can be downloaded anonymously f
     'esac',
   ].join('\n'), { mode: 0o755 })
   writeFileSync(join(dir, 'public-fetch.mjs'), `
+    import { execFileSync } from 'node:child_process'
     globalThis.fetch = async (url, options) => {
       const request = new Request(url, options)
       const base = 'https://github.com/boxlite-ai/boxlite/releases/download/v1.2.3/'
       if (!request.url.startsWith(base) || request.method !== 'GET' || request.headers.has('authorization')) throw Error('unexpected request')
       const name = request.url.slice(base.length)
+      if (process.env.MOVE_PRODUCT_TAG && name === process.env.LAST_ARCHIVE) {
+        const ref = 'refs/tags/' + process.env.RELEASE_TAG
+        const update = process.env.MOVE_PRODUCT_TAG === 'delete' ? ['-d', ref] : [ref, process.env.MOVE_PRODUCT_TAG]
+        execFileSync('git', ['--git-dir=origin.git', 'update-ref', ...update])
+      }
       if (name === process.env.UNAVAILABLE) return new Response(null, { status: 404 })
       return new Response(name === process.env.CORRUPT ? 'wrong bytes' : name)
     }
@@ -599,7 +664,7 @@ test('Go tag stays unpublished until every C SDK can be downloaded anonymously f
     writeFileSync(join(dir, 'assets.json'), JSON.stringify([files]))
     return spawnSync('bash', ['-ec', steps.join('\n')], { cwd: dir, encoding: 'utf8',
       env: { ...process.env, FIXTURE: dir, PATH: dir + ':' + process.env.PATH, GITHUB_REPOSITORY: 'boxlite-ai/boxlite',
-        TAG: tag, RELEASE_TAG: tag, RELEASE_ID: '123', C_SHA: sha, NODE_OPTIONS: '--import=' + join(dir, 'public-fetch.mjs'), ...extra },
+        GITHUB_STEP_SUMMARY: join(dir, 'summary'), TAG: tag, RELEASE_TAG: tag, RELEASE_ID: '123', C_SHA: sha, NODE_OPTIONS: '--import=' + join(dir, 'public-fetch.mjs'), ...extra },
     })
   }
   for (const [reason, options] of [
@@ -610,20 +675,33 @@ test('Go tag stays unpublished until every C SDK can be downloaded anonymously f
     assert.equal(git('ls-remote', '--refs', 'origin', goRef), '', 'Go tag was pushed for ' + reason)
     assert.notEqual(result.status, 0, reason)
   }
+  for (const target of [other, 'delete']) {
+    const result = publish({ MOVE_PRODUCT_TAG: target, LAST_ARCHIVE: assets.at(-1).name })
+    assert.equal(git('ls-remote', '--refs', 'origin', 'refs/tags/' + tag).split('\t')[0], target === 'delete' ? '' : other)
+    assert.equal(git('ls-remote', '--refs', 'origin', goRef), '', 'a product tag changed during download must block the Go tag')
+    assert.notEqual(result.status, 0)
+    git('push', '--force', 'origin', sha + ':refs/tags/' + tag)
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
-    const result = publish()
+    const result = publish(attempt === 0 ? {} : { UNAVAILABLE: assets[0].name })
     assert.equal(result.status, 0, result.stderr)
     assert.equal(git('ls-remote', '--refs', 'origin', goRef), sha + '\t' + goRef)
   }
+  git('push', '--force', 'origin', other + ':' + goRef)
+  const skipped = publish()
+  assert.equal(skipped.status, 0, skipped.stderr)
+  assert.ok(readFileSync(join(dir, 'summary'), 'utf8').includes(other))
+  assert.ok(readFileSync(join(dir, 'summary'), 'utf8').includes(sha))
+  assert.equal(git('ls-remote', '--refs', 'origin', goRef), other + '\t' + goRef)
 })
 
 test('publication gates accept a skipped optional ancestor and require successful direct prerequisites', () => {
   for (const [id, prerequisites, commands] of [
     ['npm', ['attach'], ['publish', 'publish-node', 'repair-node']],
     ['pypi', ['attach'], ['publish', 'publish-wheels', 'repair-wheels']],
-    ['tag-go-module', ['finalize'], ['publish', 'publish-go']],
+    ['tag-go-module', ['finalize'], ['publish', 'publish-go', 'repair-go']],
     ['finalize', ['npm', 'pypi', 'attach'], ['publish']],
-    ['publish_crates', ['finalize'], ['publish', 'publish-runtime']],
+    ['publish_crates', ['finalize'], ['publish', 'publish-runtime', 'repair-runtime']],
   ]) {
     const condition = expression(release.jobs[id].if)
     const evaluate = new Function('github', 'inputs', 'needs', 'cancelled', 'contains', 'fromJSON',
@@ -655,7 +733,7 @@ test('single components select their producers and bypass rollout, including wit
   for (const [component, group] of Object.entries({ runtime: 'runtime-distribution', wheels: 'wheels-', node: 'node-packages', c: 'c-sdk-', go: '', runner: 'runner-linux-amd64' })) {
     const command = 'publish-' + component
     for (const buildOnly of [true, false]) {
-      const selection = selectRelease(command, buildOnly, '', '')
+      const selection = selectRelease(command, buildOnly, '')
       assert.equal(selection.group, group)
       const needs = Object.fromEntries(Object.keys(release.jobs).map(id => [id, { result: 'skipped', outputs: {} }]))
       needs.resolve = { result: 'success', outputs: { ...selection, builds: JSON.stringify(selection.builds) } }
@@ -706,7 +784,16 @@ test('single components select their producers and bypass rollout, including wit
       }
     }
   }
-  assert.throws(() => selectRelease('publish-c', false, '', 'feature'))
-  assert.throws(() => selectRelease('repair-node', false, '', ''))
-  assert.throws(() => selectRelease('publish-runner', false, '3', ''))
+  assert.throws(() => selectRelease('publish-c', false, 'feature'))
+  assert.equal(selectRelease('repair-node', false, '').mode, 'repair')
+  assert.throws(() => selectRelease('repair-node', true, ''))
+})
+
+test('the installer and its smoke test use the release source checkout', () => {
+  const steps = readWorkflow('package-runtime').jobs.package.steps
+  const smoke = steps.find(step => step.env?.BOXLITE_INSTALL_TEMPLATE)
+  const script = smoke.run.match(/bash ([^ ]*scripts\/release\/test_install\.sh)/)[1]
+  const checkout = steps.filter(step => step.uses?.startsWith('actions/checkout@'))
+    .find(step => script.startsWith((step.with.path ? step.with.path + '/' : '') + 'scripts/'))
+  assert.equal(checkout.with.ref, steps.find(step => step.uses?.startsWith('actions/checkout@')).with.ref)
 })

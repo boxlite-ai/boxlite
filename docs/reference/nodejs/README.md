@@ -630,7 +630,7 @@ interface SimpleBoxOptions {
   volumes?: JsVolumeSpec[]; // Volume mounts (managedVolume or hostPath)
   network?: NetworkSpec;
   ports?: PortSpec[];     // Port mappings
-  secrets?: Secret[];
+  secrets?: Array<Secret | { secret: string }>; // Named references use the hosted organization.
   advanced?: {
     capabilities?: {
       add?: string[];     // Add Linux capabilities

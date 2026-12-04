@@ -37,6 +37,7 @@ const render = (overrides: Partial<Parameters<typeof renderRunnerBoot>[0]> = {})
       apiUrl: 'https://api.dev.boxlite.ai/',
       otlpUrl: 'http://collector:4318',
       binary: {
+        identity: '0.10.0',
         tarballUrl: 'https://example.invalid/runner-v0.10.0.tar.gz',
         checksumUrl: 'https://example.invalid/runner-v0.10.0.tar.gz.sha256',
         tarballName: 'runner-v0.10.0.tar.gz',
@@ -111,6 +112,7 @@ test('an s3 address is read with the host’s own role, and needs a region', () 
   // A build-mode binary is staged rather than published, so nothing here is
   // fetched anonymously — and the region reaches a shell, so it is checked.
   const staged = {
+    identity: '0.10.0',
     tarballUrl: 's3://boxlite-app-dev-artifacts/runner/abc/runner.tar.gz',
     checksumUrl: 's3://boxlite-app-dev-artifacts/runner/abc/runner.tar.gz.sha256',
     tarballName: 'runner.tar.gz',

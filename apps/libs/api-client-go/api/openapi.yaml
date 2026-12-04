@@ -6404,6 +6404,8 @@ components:
             - read:apps
             - write:apps
             - delete:apps
+            - write:secrets
+            - read:secrets
             type: string
           type: array
         isGlobal:
@@ -6817,6 +6819,8 @@ components:
             - read:apps
             - write:apps
             - delete:apps
+            - write:secrets
+            - read:secrets
             type: string
           type: array
       required:
@@ -6868,6 +6872,8 @@ components:
             - read:apps
             - write:apps
             - delete:apps
+            - write:secrets
+            - read:secrets
             type: string
           type: array
       required:
@@ -7887,6 +7893,8 @@ components:
             - read:apps
             - write:apps
             - delete:apps
+            - write:secrets
+            - read:secrets
             type: string
           type: array
         expiresAt:
@@ -7950,6 +7958,8 @@ components:
             - read:apps
             - write:apps
             - delete:apps
+            - write:secrets
+            - read:secrets
             type: string
           type: array
         expiresAt:
@@ -8019,6 +8029,8 @@ components:
             - read:apps
             - write:apps
             - delete:apps
+            - write:secrets
+            - read:secrets
             type: string
           type: array
         lastUsedAt:

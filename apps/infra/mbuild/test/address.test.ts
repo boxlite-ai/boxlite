@@ -13,7 +13,30 @@ import {
   releaseImageDigests,
   resolveRegistry,
 } from '../src/address.ts'
-import { BuildConfigError, onlyArtifact, parseBuildConfig, registryFor } from '../src/config.ts'
+import {
+  BuildConfigError,
+  deploymentArtifacts,
+  onlyArtifact,
+  parseBuildConfig,
+  registryFor,
+} from '../src/config.ts'
+
+test('the deployment image set requires Secret Server in each deployment stage', () => {
+  const base = readFileSync(new URL('../../mstage.env.json', import.meta.url), 'utf8')
+  const stages = readFileSync(new URL('../../.mstage.config.example.json', import.meta.url), 'utf8')
+  const aws = parseBuildConfig({ base, stages, basePath: '/repo/mstage.env.json', stagePath: '/repo/stages.json' })
+  for (const stage of ['dev', 'prod']) {
+    assert.equal(deploymentArtifacts(aws, stage).artifacts['secret-server'], undefined, 'AWS ' + stage)
+  }
+  const config = { ...aws, stages: Object.fromEntries(['dev', 'stage', 'prod'].map(stage => [stage, aws.stages.dev2!])) }
+  for (const stage of ['dev', 'stage', 'prod']) {
+    assert.equal(
+      deploymentArtifacts(config, stage).artifacts['secret-server']?.dockerfile,
+      'apps/secret-server/Dockerfile',
+    )
+  }
+  assert.equal(deploymentArtifacts(config, 'preview').artifacts['secret-server'], undefined)
+})
 
 const SCAN = { blockOn: ['CRITICAL', 'HIGH'], timeoutSeconds: 300 }
 

@@ -155,7 +155,9 @@ export const releaseReport = ({ repo, tag, runId, results }) => {
   const release = VERSION.test(tag) ? tag : '(invalid release tag)'
   const rows = [
     ['Release ref', results.resolve?.result],
-    ...Object.entries(results).filter(([job]) => job.startsWith('build-')).map(([job, outcome]) => [job, outcome.result]),
+    ...Object.entries(results)
+      .filter(([job]) => job.startsWith('build-') || job.startsWith('package-'))
+      .map(([job, outcome]) => [job, outcome.result]),
     ['Image publication', results.publish?.result],
     ...(results['publish-runner'] ? [['Runner publication', results['publish-runner'].result]] : []),
     ['Release assets', results.distribution?.result],

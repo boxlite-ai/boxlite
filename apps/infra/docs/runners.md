@@ -111,13 +111,25 @@ for SDK opt-in and kernel persistence.
 GCP cloud deployment configures Linux Transparent Huge Pages on runner hosts with
 `enabled=madvise` and `defrag=defer` in
 [`mdeploy/stack/runner-thp.ts`](../mdeploy/stack/runner-thp.ts). First boot and
-GCP OS Config (`configure-thp`, ordered before `converge-unit-environment` in the
-`runner-unit-env` policy so `KRUN_USE_THP=1` is not applied if host THP fails)
-write `/etc/tmpfiles.d/boxlite-thp.conf` (`0644`) for reboot persistence and apply
+GCP OS Config (`configure-thp`, grouped with `converge-unit-environment` in
+`runner-unit-env`, or in `runner-enrolled-binary` alongside `swap-binary` when
+Secret Server enrollment is enabled) write `/etc/tmpfiles.d/boxlite-thp.conf`
+(`0644`, replacing any symlink at that path and failing explicitly if a real
+directory exists there) for reboot persistence and apply
 `/sys/kernel/mm/transparent_hugepage/{enabled,defrag}` immediately without
-restarting `boxlite-runner`. On an existing host where `boxlite-runner` is both
-disabled and inactive, OS Config skips writing THP configuration and reports
-compliant; the next convergence after the service is enabled or active applies it.
+restarting `boxlite-runner`.
+
+Step order follows the desired `KRUN_USE_THP` setting in `BOXLITE_RUNNER_ENV`:
+when `KRUN_USE_THP` is `"1"`, `configure-thp` runs before
+`converge-unit-environment` so `KRUN_USE_THP=1` is never applied if host THP
+fails; when `KRUN_USE_THP` is unset, removed, or any value other than `"1"`,
+`converge-unit-environment` (and `swap-binary` in `runner-enrolled-binary`) runs
+before `configure-thp` so removing `KRUN_USE_THP=1` during recovery, updating
+unrelated environment keys, and upgrading binaries are not blocked if host THP
+fails, while `configure-thp` still runs afterward and reports non-compliance on
+failure. On an existing host where `boxlite-runner` is both disabled and
+inactive, OS Config skips writing THP configuration and reports compliant; the
+next convergence after the service is enabled or active applies it.
 
 `KRUN_USE_THP` is not enabled by default. `BOXLITE_RUNNER_ENV` replaces the entire
 managed runner environment map, so edit the stage's current `BOXLITE_RUNNER_ENV`

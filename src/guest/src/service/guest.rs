@@ -143,7 +143,13 @@ impl GuestService for GuestServer {
         // the record is on disk before the RPC returns and the host reads the
         // exit file (its `stop()` reports that code as the box's exit status —
         // docker leaves ExitCode 137 after a `docker stop`).
-        let init_exits: Vec<_> = self.init_exits.lock().await.drain().collect();
+        let init_exits: Vec<_> = self
+            .init_exits
+            .lock()
+            .await
+            .iter()
+            .map(|(id, slot)| (id.clone(), slot.clone()))
+            .collect();
         for (container_id, exit_slot) in init_exits {
             match tokio::time::timeout(
                 std::time::Duration::from_millis(CONTAINER_SHUTDOWN_TIMEOUT_MS),
@@ -525,6 +531,32 @@ mod tests {
             .expect_err("a failed quiesce is reported to the host");
 
         assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        let written = boxlite_shared::layout::ExitRecord::read(&exit_file);
+        assert_eq!(written.map(|record| record.exit_code), Some(7));
+    }
+
+    /// Shutdown must keep `init_exits` populated so concurrent or subsequent
+    /// `init_exit_code` lookups still observe the container's exit status.
+    #[tokio::test]
+    async fn shutdown_preserves_init_exits_after_writing_exit_records() {
+        crate::test_syscalls::deny(nix::libc::SYS_sync);
+        let root = tempfile::tempdir().expect("tempdir");
+        let server = GuestServer::new(GuestLayout::with_base(root.path()));
+        let exit_file = server.layout.shared().container("c1").exit_file();
+        std::fs::create_dir_all(exit_file.parent().expect("container root"))
+            .expect("container dir");
+        server
+            .init_exits
+            .lock()
+            .await
+            .insert("c1".to_string(), ExitSlot::settled(ExitStatus::Code(7)));
+
+        server
+            .shutdown(Request::new(ShutdownRequest {}))
+            .await
+            .expect("shutdown succeeds");
+
+        assert_eq!(server.init_exit_code("c1").await, Some(7));
         let written = boxlite_shared::layout::ExitRecord::read(&exit_file);
         assert_eq!(written.map(|record| record.exit_code), Some(7));
     }

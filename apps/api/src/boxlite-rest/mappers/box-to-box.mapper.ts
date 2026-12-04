@@ -69,13 +69,17 @@ export function createBoxToCreateBox(dto: RestCreateBoxDto, target?: string): Cr
     volumeId: volume.managed_volume,
     mountPath: volume.guest_path,
   }))
-  createDto.secrets = dto.secrets?.map((secret) => ({
-    name: secret.name,
-    value: secret.value,
-    hosts: secret.hosts,
-    placeholder: secret.placeholder,
-    headers: secret.headers,
-  }))
+  createDto.secrets = dto.secrets?.map((secret) =>
+    'secret' in secret
+      ? { secret: secret.secret }
+      : {
+          name: secret.name,
+          value: secret.value,
+          hosts: secret.hosts,
+          placeholder: secret.placeholder,
+          headers: secret.headers,
+        },
+  )
   // Only an explicit inbound.mode=enabled enables inbound access. Omitting
   // inbound (including the legacy flat network shape) leaves it disabled.
   createDto.inboundEnabled = dto.network?.inbound?.mode === 'enabled'

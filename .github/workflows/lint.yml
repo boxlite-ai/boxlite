@@ -99,6 +99,7 @@ jobs:
             install_script:
               - 'scripts/release/**'
               - '.github/workflows/build-runtime.yml'
+              - '.github/workflows/package-runtime.yml'
               - 'make/test.mk'
 
   rustfmt:

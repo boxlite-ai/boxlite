@@ -226,9 +226,10 @@ It rejects QCOW2 layers with `extended_l2` (subcluster bitmaps) enabled and QCOW
 backing chains with mismatched `cluster_size` across layers before creating the output
 image.
 
-Snapshot, clone, and export execute in the caller's future, so cancellation does not guarantee
-completion of disk work or resume/thaw cleanup: a blocking worker may continue
+Snapshot, clone, and export run in the caller's future. Cancellation while awaiting
+a guest freeze or thaw can interrupt cleanup. Export's blocking worker can continue
 after the caller drops its guards.
+
 Lifecycle-read/disk-write composition is not provided.
 
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=operation_lock` for host
@@ -491,6 +492,20 @@ service Execution {
   rpc ResizeTty(ResizeTtyRequest) returns (ResizeTtyResponse);
 }
 ```
+
+### Execution streams and init exit status
+
+The host opens the `SendInput` stream only when stdin first receives data or its
+sender closes. Closing stdin without writing still sends an explicit EOF frame.
+Read-only attaches never open `SendInput`. The host drives stdin alongside `Wait`
+in one task, but a `Wait` result does not stop stdin forwarding: descendants may
+still be using stdin after the original process exits.
+
+Before starting a container command, the guest checks the init process's exit
+slot in memory. The reaper fills that slot before the exit action writes the
+shared exit file, so `Exec` can reject a stopped container with its init exit
+code without touching virtiofs. The shared exit file remains a durable record
+for the host.
 
 ### Initialization sequence
 

@@ -51,14 +51,25 @@ runner_thp_matches() {
 
 write_runner_thp_tmpfiles() {
   if runner_thp_tmpfiles_matches; then return 0; fi
+  if [ ! -L "$THP_TMPFILES_PATH" ] && [ -d "$THP_TMPFILES_PATH" ]; then
+    echo "FATAL: THP tmpfiles path is a directory: $THP_TMPFILES_PATH" >&2
+    return 1
+  fi
   local dir next
   dir="$(dirname "$THP_TMPFILES_PATH")"
   mkdir -p "$dir" || return 1
   next="$(mktemp "$dir/.boxlite-thp.XXXXXX")" || return 1
-  if printf '%s\\n' "$THP_TMPFILES_CONTENT" > "$next" &&
-      chmod 0644 "$next" &&
-      mv -f "$next" "$THP_TMPFILES_PATH"; then
-    return 0
+  if printf '%s\\n' "$THP_TMPFILES_CONTENT" > "$next" && chmod 0644 "$next"; then
+    if mv -Tf "$next" "$THP_TMPFILES_PATH" 2>/dev/null; then
+      return 0
+    fi
+    if [ -L "$THP_TMPFILES_PATH" ]; then
+      if rm -f "$THP_TMPFILES_PATH" && mv -f "$next" "$THP_TMPFILES_PATH"; then
+        return 0
+      fi
+    elif [ ! -d "$THP_TMPFILES_PATH" ] && mv -f "$next" "$THP_TMPFILES_PATH"; then
+      return 0
+    fi
   fi
   rm -f "$next"
   return 1

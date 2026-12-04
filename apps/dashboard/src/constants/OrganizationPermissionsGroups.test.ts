@@ -14,6 +14,10 @@ const PERMISSION_GROUPS: ReadonlyArray<readonly [string, ReadonlyArray<{ name: s
 ]
 
 describe('permission groups', () => {
+  it.each(PERMISSION_GROUPS)('offer list and management permissions for secrets in %s', (_source, groups) => {
+    expect(groups.find((group) => group.name === 'Secrets')?.permissions).toEqual(['read:secrets', 'write:secrets'])
+  })
+
   it.each(PERMISSION_GROUPS)('offer App resource permissions immediately after Boxes in %s', (_source, groups) => {
     const boxes = groups.findIndex((group) => group.name === 'Boxes')
     expect(groups[boxes + 1]).toEqual({ name: 'Apps', permissions: ['read:apps', 'write:apps', 'delete:apps'] })

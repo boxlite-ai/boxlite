@@ -106,7 +106,7 @@ test('only release test steps tolerate failure and the protected review gates bo
   const needs = {
     resolve: { outputs: { mode: 'release' } }, dev: { result: 'success', outputs: { e2e_result: 'failure', failure_evidence_id: '55', deployment_attempt: '2', accepted_attempt: '' } },
     'request-e2e-override': { result: 'success' }, 'e2e-override': { result: 'skipped', outputs: { attempt: '' } },
-    distribution: { result: 'success' }, 'build-go': { result: 'success' }, 'accepted-candidate': { result: 'skipped' },
+    distribution: { result: 'success' }, 'build-go': { result: 'success' }, 'build-go-other': { result: 'success' }, 'accepted-candidate': { result: 'skipped' },
   }
   function selected(id, cancelled = false) {
     const condition = jobs[id].if.replace(/^\$\{\{\s*|\s*\}\}$/g, '').replace(/needs\.([\w]+-[\w-]+)/g, "needs['$1']")

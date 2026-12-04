@@ -22,7 +22,7 @@ test('Go tests wait for matching native inputs and the Rust matrix starts after 
   const work = mkdtempSync(join(tmpdir(), 'native-matrix-'))
   t.after(() => rmSync(work, { recursive: true, force: true }))
   const file = join(work, 'output')
-  execFileSync('bash', ['-e', '-c', select], { env: { ...process.env, GITHUB_OUTPUT: file, PLATFORMS: JSON.stringify(platforms) } })
+  execFileSync('bash', ['-e', '-c', select], { env: { ...process.env, GITHUB_OUTPUT: file, PLATFORMS: JSON.stringify(platforms), PYTHON_MATRIX: '[]', NODE_MATRIX: '[]' } })
   const outputs = Object.fromEntries(readFileSync(file, 'utf8').trim().split('\n').map(line => line.split('=')))
   function evaluate(expression: string, context: object) {
     const ast = new Parser(new Lexer(expression.slice(3, -2)).lex().tokens, Object.keys(context), []).parse()
@@ -59,10 +59,12 @@ test('Go tests wait for matching native inputs and the Rust matrix starts after 
   assert.deepEqual(targets.sort(), platforms.map((p: any) => p.target).sort())
   const rust = jobs.rust
   assert.equal(rust.needs, 'changes')
-  const config = { outputs: { platforms: JSON.stringify(platforms) } }
-  const configured = evaluate(jobs.changes.outputs.platforms, { steps: { config } }).coerceString()
-  const matrix = evaluate(rust.strategy.matrix.platform, { needs: { changes: { outputs: { platforms: configured } } } }) as data.Array
-  assert.deepEqual(matrix.values().map(p => (p as data.Dictionary).get('target')?.coerceString()).sort(), targets.sort())
+  const matrix = evaluate(rust.strategy.matrix.platform, { needs: { changes: { outputs: native } } }) as data.Array
+  const linuxTargets = matrix.values().map(p => (p as data.Dictionary).get('target')?.coerceString()).sort()
+  assert.deepEqual(linuxTargets, ['linux-arm64-gnu', 'linux-x64-gnu'])
+  assert.equal(platform('rust-macos'), 'darwin-arm64')
+  assert.deepEqual(jobs['rust-macos'].steps, rust.steps)
+  assert.ok(jobs['test-conclusion'].needs.includes('rust-macos'))
   assert.equal(rust.strategy['fail-fast'], false)
   assert.ok(jobs['test-conclusion'].needs.includes('rust'))
 })
