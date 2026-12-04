@@ -24,7 +24,8 @@ operation availability.
 | Interaction | `turn.steer/interrupt`, `agent.requests/respond` | Same | Same | `Steer/Interrupt`, `Requests/Respond` |
 | Read-only state | `agent.state/config/capabilities()`, `turn.state()` | Properties | Properties | `State/Config/Capabilities()` |
 
-Rust also has `agent.id()`; the other SDKs do not yet.
+Read the agent ID directly with Rust's `agent.id()`, Go's `agent.ID()`, or C's
+`boxlite_agent_id`. Go and C also expose the implementation name.
 
 Python exposes both async and synchronous handles, including `SimpleBox`,
 `SyncBox` and `SyncSimpleBox`. Node exposes the namespace on native `JsBox`
@@ -209,7 +210,9 @@ connection without cancelling the turn. Agent writes return redirects as errors
 and make one attempt. A turn result is valid for `wait()` only when its status
 matches a `completed`, `failed`, or `cancelled` turn snapshot. An `unknown`
 turn returns `InvalidState` even when the server includes a result.
-Server handlers are unavailable.
+The Runner serves all nine Agent routes. See the
+[Runner request examples](../../apps/runner/README.md#agent-turns-and-event-streams).
+Standalone `boxlite serve` omits Agent route registration.
 
 ### Node agent JSON numbers
 
@@ -232,16 +235,17 @@ nullable fields as pointers. For example, an empty completed answer has
 a non-nil `Result.Text` pointing to `""`.
 
 ```go
-empty := ""
 agent, err := box.Agents().CreateWithPresence(ctx, "opencode",
-    boxlite.AgentCreateOptionsWithPresence{
-        Config: boxlite.AgentConfigWithPresence{Instructions: &empty},
-    })
+    boxlite.AgentCreateOptionsWithPresence{})
 if err != nil {
     return err
 }
 id := agent.ID()
 ```
+
+This example uses OpenCode's default configuration. OpenCode rejects explicit
+instructions, including an empty string. The SDK preserves presence for
+adapters that accept the option.
 
 Go captures `ID()` and `Implementation()` on create or get. Both remain
 readable after runtime shutdown. A nil or zero-value agent returns empty strings.

@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/pkg/api/middlewares"
 	"github.com/gin-gonic/gin"
 )
 
@@ -40,7 +41,7 @@ func agentSDKTestGroup(t *testing.T, upstream http.HandlerFunc) (*gin.Engine, *g
 	}
 	t.Cleanup(func() { rt.Close() })
 	router := gin.New()
-	router.UseRawPath = true
+	middlewares.UseEscapedPathParameters(router)
 	return router, router.Group("/v1/boxes", AgentAuthentication("secret")), func(ctx context.Context, id string) (*boxlite.Box, error) {
 		box, err := rt.Get(ctx, id)
 		if err == nil {
@@ -48,6 +49,95 @@ func agentSDKTestGroup(t *testing.T, upstream http.HandlerFunc) (*gin.Engine, *g
 		}
 		return box, err
 	}, rt
+}
+
+func TestAgentPathParametersDecodeOnce(t *testing.T) {
+	const boxLookup = "/v1/boxes/box+one"
+	const agent = "/v1/boxes/box1/agents/session+one"
+	const turn = agent + "/turns/t/1%2F"
+	router := newAgentSDKRouter(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case boxLookup:
+			io.WriteString(w, sdkBoxRecord)
+		case agent:
+			io.WriteString(w, strings.Replace(sdkAgentRecord, `"id":"session"`, `"id":"session+one"`, 1))
+		case turn:
+			io.WriteString(w, `{"id":"t/1%2F","agent_id":"session+one","status":"running","cursor":null,"result":null,"requests":[],"steering":[]}`)
+		default:
+			t.Errorf("unexpected upstream path %q", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+	req := httptest.NewRequest(http.MethodGet, boxLookup+"/agents/session+one/turns/t%2F1%252F", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	out := httptest.NewRecorder()
+	router.ServeHTTP(out, req)
+	if out.Code != http.StatusOK || !strings.Contains(out.Body.String(), `"id":"t/1%2F"`) {
+		t.Fatalf("status=%d body=%s", out.Code, out.Body)
+	}
+}
+
+func TestAgentRejectsNULInParentBoxBeforeLookup(t *testing.T) {
+	router := newAgentSDKRouter(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("SDK lookup reached %q", r.URL.Path)
+		http.NotFound(w, r)
+	})
+	for _, tc := range []struct{ method, path, body string }{
+		{"GET", "/v1/boxes/box1%00suffix/agents/session", ""},
+		{"POST", "/v1/boxes/box1%00suffix/agents", `{"agent":"opencode"}`},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer secret")
+		out := httptest.NewRecorder()
+		router.ServeHTTP(out, req)
+		if out.Code != http.StatusBadRequest || !strings.Contains(out.Body.String(), `"code":"invalid_argument"`) {
+			t.Errorf("%s status=%d body=%s", tc.method, out.Code, out.Body)
+		}
+	}
+}
+
+func TestAgentJSONBodySizeLimit(t *testing.T) {
+	const limit = 2 << 20
+	const start, end = `{"text":"`, `"}`
+	for _, tc := range []struct {
+		name         string
+		size, status int
+		chunked      bool
+	}{
+		{"exact limit", limit, http.StatusNotFound, false},
+		{"oversized with length", limit + 1, http.StatusRequestEntityTooLarge, false},
+		{"oversized chunked", limit + 1, http.StatusRequestEntityTooLarge, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := gin.New()
+			group := router.Group("/v1/boxes", AgentAuthentication("secret"))
+			lookups := 0
+			registerAgentRoutes(group, context.Background(), func(context.Context, string) (*boxlite.Box, error) {
+				lookups++
+				return nil, &boxlite.Error{Code: boxlite.ErrNotFound, Message: "box not found"}
+			})
+			body := start + strings.Repeat("x", tc.size-len(start)-len(end)) + end
+			req := httptest.NewRequest(http.MethodPost, "/v1/boxes/box1/agents/session/turns", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer secret")
+			if tc.chunked {
+				req.ContentLength = -1
+				req.TransferEncoding = []string{"chunked"}
+			}
+			out := httptest.NewRecorder()
+			router.ServeHTTP(out, req)
+			wantLookups := 0
+			if tc.status == http.StatusNotFound {
+				wantLookups = 1
+			}
+			if out.Code != tc.status || lookups != wantLookups {
+				t.Fatalf("status=%d lookups=%d body=%s", out.Code, lookups, out.Body)
+			}
+			if tc.status == http.StatusRequestEntityTooLarge && !strings.Contains(out.Body.String(), `"code":"resource_exhausted"`) {
+				t.Fatalf("body=%s", out.Body)
+			}
+		})
+	}
 }
 
 func TestAgentTurnForwardingThroughSDK(t *testing.T) {

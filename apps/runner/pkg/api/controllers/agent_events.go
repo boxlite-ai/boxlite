@@ -4,6 +4,7 @@
 package controllers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,21 +22,21 @@ import (
 
 const (
 	agentEventsRoute       = "/:boxId/agents/:agentId/events"
-	agentEventWriterKey    = "boxlite.agentEventWriter"
+	agentResponseWriterKey = "boxlite.agentResponseWriter"
 	agentHeartbeatInterval = 20 * time.Second
 	agentWriteTimeout      = 20 * time.Second
 )
 
-// PreserveAgentEventWriter keeps transport controls available through request logging.
-func PreserveAgentEventWriter(ctx *gin.Context) {
-	if ctx.FullPath() == "/v1/boxes"+agentEventsRoute {
-		ctx.Set(agentEventWriterKey, ctx.Writer)
+// PreserveAgentResponseWriter keeps transport controls available through request logging.
+func PreserveAgentResponseWriter(ctx *gin.Context) {
+	if path := ctx.FullPath(); path == "/v1/boxes/:boxId/agents" || strings.HasPrefix(path, "/v1/boxes/:boxId/agents/") {
+		ctx.Set(agentResponseWriterKey, ctx.Writer)
 	}
 }
 
-func agentEventResponseController(ctx *gin.Context) *http.ResponseController {
+func agentResponseController(ctx *gin.Context) *http.ResponseController {
 	transport := http.ResponseWriter(ctx.Writer)
-	if saved, ok := ctx.Get(agentEventWriterKey); ok {
+	if saved, ok := ctx.Get(agentResponseWriterKey); ok {
 		transport = saved.(http.ResponseWriter)
 	}
 	// Gin's Flush discards transport errors. Frame writes still go through ctx.Writer.
@@ -115,6 +116,11 @@ func (lookup agentBoxLookup) openEvents(ctx context.Context, boxID, agentID stri
 // Closing the HTTP stream releases its observer. Agent work continues.
 func agentEventsHandler(shutdown context.Context, open openAgentEvents, heartbeatInterval, writeTimeout time.Duration) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
+		if ctx.Request.ContentLength != 0 {
+			closeUnreadAgentBody(ctx)
+			invalidAgentInput(ctx, errors.New("event subscriptions accept no request body"))
+			return
+		}
 		query, err := readAgentEventQuery(ctx.Request)
 		if err != nil {
 			invalidAgentInput(ctx, err)
@@ -132,7 +138,7 @@ func agentEventsHandler(shutdown context.Context, open openAgentEvents, heartbea
 		defer runtime.KeepAlive(opened)
 		defer opened.stream.Close()
 
-		writer := agentEventResponseController(ctx)
+		writer := agentResponseController(ctx)
 		requestCtx := ctx.Request.Context()
 		var terminalErr error
 		writeStopped := make(chan struct{})
@@ -164,8 +170,8 @@ func agentEventsHandler(shutdown context.Context, open openAgentEvents, heartbea
 				return
 			}
 			_, body := agentError(terminalErr, ctx.GetHeader("X-Request-Id"))
-			if data, err := json.Marshal(body); err == nil {
-				_ = writeAgentFrame(requestCtx, ctx.Writer, writer, "event: error\ndata: "+string(data)+"\n\n", timeout)
+			if frame, err := encodeAgentFrame("error", nil, body); err == nil {
+				_ = writeAgentFrame(requestCtx, ctx.Writer, writer, frame, timeout)
 			}
 		}()
 		if streamCtx.Err() != nil {
@@ -177,7 +183,7 @@ func agentEventsHandler(shutdown context.Context, open openAgentEvents, heartbea
 		}
 		ctx.Header("Content-Type", "text/event-stream")
 		ctx.Header("Cache-Control", "no-cache")
-		if err := writeAgentFrame(streamCtx, ctx.Writer, writer, ": connected\n\n", writeTimeout); err != nil {
+		if err := writeAgentFrame(streamCtx, ctx.Writer, writer, []byte(": connected\n\n"), writeTimeout); err != nil {
 			if !ctx.Writer.Written() {
 				terminalErr = err
 			}
@@ -190,9 +196,9 @@ func agentEventsHandler(shutdown context.Context, open openAgentEvents, heartbea
 			readTimedOut := errors.Is(readCtx.Err(), context.DeadlineExceeded)
 			stopRead()
 
-			var frame string
+			var frame []byte
 			if readTimedOut && errors.Is(readErr, context.DeadlineExceeded) {
-				frame = ": heartbeat\n\n"
+				frame = []byte(": heartbeat\n\n")
 			} else if readErr != nil {
 				terminalErr = readErr
 				return
@@ -209,7 +215,7 @@ func agentEventsHandler(shutdown context.Context, open openAgentEvents, heartbea
 	}
 }
 
-func writeAgentFrame(ctx context.Context, w http.ResponseWriter, controller *http.ResponseController, frame string, timeout time.Duration) error {
+func writeAgentFrame(ctx context.Context, w http.ResponseWriter, controller *http.ResponseController, frame []byte, timeout time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -219,7 +225,7 @@ func writeAgentFrame(ctx context.Context, w http.ResponseWriter, controller *htt
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, err := io.WriteString(w, frame); err != nil {
+	if _, err := w.Write(frame); err != nil {
 		return err
 	}
 	if err := controller.Flush(); err != nil {
@@ -229,23 +235,32 @@ func writeAgentFrame(ctx context.Context, w http.ResponseWriter, controller *htt
 	return controller.SetWriteDeadline(time.Time{})
 }
 
-func agentEventFrame(event *boxlite.AgentEventWithPresence) (string, error) {
+func agentEventFrame(event *boxlite.AgentEventWithPresence) ([]byte, error) {
 	if event == nil || event.Cursor != nil && strings.ContainsAny(*event.Cursor, "\r\n\x00") {
-		return "", fmt.Errorf("invalid agent event cursor")
+		return nil, errors.New("invalid agent event cursor")
 	}
-	data, err := json.Marshal(struct {
+	return encodeAgentFrame("agent", event.Cursor, struct {
 		Cursor  *string         `json:"cursor"`
 		AgentID string          `json:"agent_id"`
 		TurnID  *string         `json:"turn_id"`
 		Kind    string          `json:"kind"`
 		Data    json.RawMessage `json:"data"`
 	}{event.Cursor, event.AgentID, event.TurnID, event.Kind, event.Data})
-	if err != nil {
-		return "", err
+}
+
+func encodeAgentFrame(name string, cursor *string, payload any) ([]byte, error) {
+	var frame bytes.Buffer
+	if cursor != nil {
+		frame.WriteString("id: ")
+		frame.WriteString(*cursor)
+		frame.WriteByte('\n')
 	}
-	id := ""
-	if event.Cursor != nil {
-		id = "id: " + *event.Cursor + "\n"
+	frame.WriteString("event: " + name + "\ndata: ")
+	encoder := json.NewEncoder(&frame)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(payload); err != nil {
+		return nil, err
 	}
-	return id + "event: agent\ndata: " + string(data) + "\n\n", nil
+	frame.WriteByte('\n')
+	return frame.Bytes(), nil
 }

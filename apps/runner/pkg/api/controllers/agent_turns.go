@@ -55,6 +55,12 @@ func (lookup agentBoxLookup) respond(c *gin.Context) {
 }
 
 func invalidAgentInput(c *gin.Context, err error) {
+	var limit *http.MaxBytesError
+	if errors.As(err, &limit) {
+		closeUnreadAgentBody(c)
+		writeAgentError(c, err)
+		return
+	}
 	writeAgentError(c, &boxlite.Error{Code: boxlite.ErrInvalidArgument, Message: err.Error()})
 }
 
@@ -88,8 +94,6 @@ func (lookup agentBoxLookup) writeTurn(c *gin.Context, status int, operation fun
 }
 
 func setCreatedAgentLocation(c *gin.Context, id string) {
-	// Use the IDs Gin resolved. Adding an escaped child can change how Gin
-	// interprets a literal '+' in a parent segment on the follow-up GET.
 	escapeID := func(value string) string {
 		return strings.ReplaceAll(url.PathEscape(value), "+", "%2B")
 	}

@@ -102,8 +102,8 @@ func (a *ApiServer) Start(ctx context.Context) error {
 	gin.DefaultErrorWriter = &log.ErrorLogWriter{}
 
 	a.router = gin.New()
-	a.router.UseRawPath = true
 	a.router.Use(common_errors.Recovery())
+	middlewares.UseEscapedPathParameters(a.router)
 
 	gin.SetMode(gin.ReleaseMode)
 	if config.GetEnvironment() == "development" {
@@ -111,7 +111,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 	}
 
 	if a.logRequests {
-		a.router.Use(controllers.PreserveAgentEventWriter, sloggin.New(a.logger))
+		a.router.Use(controllers.PreserveAgentResponseWriter, sloggin.New(a.logger))
 	}
 	a.router.Use(otelgin.Middleware("boxlite-runner"))
 	a.router.Use(common_errors.NewErrorMiddleware(common.HandlePossibleDockerError))

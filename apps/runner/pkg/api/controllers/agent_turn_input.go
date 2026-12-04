@@ -9,37 +9,71 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
+	"time"
 	"unicode/utf8"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/gin-gonic/gin"
 )
+
+const maxAgentJSONBodyBytes = 2 << 20
+
+func limitAgentJSONBody(ctx *gin.Context) {
+	if ctx.Request.Method != http.MethodPost {
+		return
+	}
+	if ctx.Request.ContentLength > maxAgentJSONBodyBytes {
+		ctx.Abort()
+		invalidAgentInput(ctx, &http.MaxBytesError{Limit: maxAgentJSONBodyBytes})
+		return
+	}
+	ctx.Request.Body = http.MaxBytesReader(ctx.Writer, ctx.Request.Body, maxAgentJSONBodyBytes)
+}
+
+// HTTP/1 can drain unread bodies both when writing headers and when finishing
+// the request. Closing the connection and expiring reads bound both paths.
+func closeUnreadAgentBody(ctx *gin.Context) {
+	if ctx.Request.ProtoMajor == 1 {
+		ctx.Header("Connection", "close")
+		_ = agentResponseController(ctx).SetReadDeadline(time.Now())
+	}
+}
+
+func agentJSONReadError(err error, message string) error {
+	var limit *http.MaxBytesError
+	if errors.As(err, &limit) {
+		return err
+	}
+	return errors.New(message)
+}
 
 // Read only the declared keys. Keep arbitrary JSON payloads as bytes so
 // numbers and nested fields survive the trip to the SDK.
 func readAgentObject(r io.Reader, keys ...string) (map[string]json.RawMessage, error) {
 	dec := json.NewDecoder(r)
 	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
-		return nil, errors.New("expected a JSON object")
+		return nil, agentJSONReadError(err, "expected a JSON object")
 	}
 	fields := make(map[string]json.RawMessage, len(keys))
 	for dec.More() {
 		token, err := dec.Token()
 		key, ok := token.(string)
 		if err != nil || !ok || !slices.Contains(keys, key) || fields[key] != nil {
-			return nil, errors.New("unexpected or duplicate field")
+			return nil, agentJSONReadError(err, "unexpected or duplicate field")
 		}
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil || !utf8.Valid(value) {
-			return nil, errors.New("invalid JSON value")
+			return nil, agentJSONReadError(err, "invalid JSON value")
 		}
 		fields[key] = value
 	}
 	if token, err := dec.Token(); err != nil || token != json.Delim('}') {
-		return nil, errors.New("incomplete JSON object")
+		return nil, agentJSONReadError(err, "incomplete JSON object")
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, errors.New("unexpected trailing JSON")
+		return nil, agentJSONReadError(err, "unexpected trailing JSON")
 	}
 	return fields, nil
 }

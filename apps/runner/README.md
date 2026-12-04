@@ -16,9 +16,14 @@ Under that resource, POST to `close` to close the agent. Under a turn, POST to
 accepted close or interrupt returns 204 with an empty body.
 
 Send a turn with `POST /v1/boxes/{boxId}/agents/{agentId}/turns` and a body such
-as `{"text":"Review the change","options":{"mode":"reject"}}`. On success the
+as `{"text":"Review the change"}`. OpenCode uses queue mode. On success the
 runner returns 201 with the turn snapshot. Follow its `Location` with GET to
 read the turn under the same Box and agent.
+
+Agent POST routes accept up to 2 MiB of JSON, including whitespace.
+Requests that exceed the limit return HTTP 413 with `resource_exhausted`.
+Encode identifiers as URL path segments. The runner decodes each segment once,
+preserving a literal `+` and keeping an encoded slash within the identifier.
 
 For a pending request, POST to `requests/{requestId}/respond` under the agent.
 Use `{"response":{"type":"answer","text":"yes"}}` to answer a question, or
@@ -31,7 +36,8 @@ mutation succeeds but its snapshot cannot be read, the client receives an error.
 The runner submits each mutation once.
 
 Open `GET /v1/boxes/{boxId}/agents/{agentId}/events` before sending a turn
-to observe its first event. The runner waits for the Go SDK subscription to
+to observe its first event. The GET request must have an empty body.
+The runner waits for the Go SDK subscription to
 open, then flushes `: connected` as the first SSE comment. If the flush
 fails, the runner releases the subscription before reading any events.
 With request logging enabled (`API_LOG_REQUESTS=true`), the same deadlines apply.

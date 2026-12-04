@@ -4,6 +4,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -50,10 +51,12 @@ func TestApiServerListensOnConfiguredHost(t *testing.T) {
 	address := held.Addr().String()
 	port := held.Addr().(*net.TCPAddr).Port
 	held.Close()
+	var requestLogs bytes.Buffer
 	server := NewApiServer(ApiServerConfig{
-		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
-		ApiPort:  port,
-		ApiToken: "listener-test",
+		Logger:      slog.New(slog.NewJSONHandler(&requestLogs, nil)),
+		ApiPort:     port,
+		ApiToken:    "listener-test",
+		LogRequests: true,
 	})
 	done := make(chan error, 1)
 	go func() { done <- server.Start(context.Background()) }()
@@ -78,6 +81,9 @@ func TestApiServerListensOnConfiguredHost(t *testing.T) {
 				t.Fatal("Stop did not signal agent streams")
 			}
 			<-done
+			if !strings.Contains(requestLogs.String(), `"params":{"boxId":"a+b,c"}`) {
+				t.Error("Box route did not preserve the literal plus in a+b,c")
+			}
 			if response.StatusCode != http.StatusOK {
 				t.Fatalf("health status = %d", response.StatusCode)
 			}
@@ -97,6 +103,7 @@ func testRunnerRouteContracts(t *testing.T, client *http.Client, baseURL string)
 		agent                           bool
 	}{
 		{"box info", "GET", "/boxes/box", "", "", 401, "UNAUTHORIZED", false},
+		{"escaped box name", "GET", "/boxes/a+b%2Cc", "", "", 401, "UNAUTHORIZED", false},
 		{"exec", "POST", "/v1/boxes/box/exec", "", "", 401, "UNAUTHORIZED", false},
 		{"files", "GET", "/v1/boxes/box/files?path=%2Ftmp%2Ffile", "", "", 401, "UNAUTHORIZED", false},
 		{"agent events", "GET", "/v1/boxes/box/agents/a%2Fb/events", "", "", 401, "unauthenticated", true},

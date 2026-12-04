@@ -30,6 +30,7 @@ func agentError(err error, requestID string) (int, agentErrorResponse) {
 	class := internalSDKError
 	message := "internal error"
 	var sdkError *boxlite.Error
+	var bodyLimit *http.MaxBytesError
 	switch {
 	case errors.Is(err, boxlite.ErrRuntimeClosed), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		// Runtime close carries ErrInvalidState in the SDK. A live HTTP caller
@@ -39,6 +40,10 @@ func agentError(err error, requestID string) (int, agentErrorResponse) {
 	case errors.As(err, &sdkError):
 		class = classifySDKError(sdkError.Code)
 		message = sdkError.Message
+	case errors.As(err, &bodyLimit):
+		class = classifySDKError(boxlite.ErrResourceExhausted)
+		class.status = http.StatusRequestEntityTooLarge
+		message = err.Error()
 	}
 	detail := agentErrorDetail{Message: message, Type: class.errorType, Code: class.code}
 	if requestID != "" {

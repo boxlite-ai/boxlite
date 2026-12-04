@@ -24,6 +24,7 @@ import (
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/api/middlewares"
 	runnerbox "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/gin-gonic/gin"
 )
@@ -137,7 +138,7 @@ func newAgentTestVM(t *testing.T, ctx context.Context) *agentTestVM {
 		t.Fatal(err)
 	}
 	router := gin.New()
-	router.UseRawPath = true
+	middlewares.UseEscapedPathParameters(router)
 	observerDone := make(chan struct{})
 	group := router.Group("/v1/boxes", AgentAuthentication("test-token"), func(c *gin.Context) {
 		if strings.HasSuffix(c.Request.URL.Path, "/events") {

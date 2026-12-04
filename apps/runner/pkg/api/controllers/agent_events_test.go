@@ -5,6 +5,7 @@ package controllers
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -66,7 +67,7 @@ func agentEventServer(t *testing.T, shutdown context.Context, stream *testAgentS
 		return &agentEvents{stream: stream}, nil
 	}
 	router := gin.New()
-	router.Use(PreserveAgentEventWriter, sloggin.New(slog.New(slog.DiscardHandler)))
+	router.Use(PreserveAgentResponseWriter, sloggin.New(slog.New(slog.DiscardHandler)))
 	router.GET("/v1/boxes/:boxId/agents/:agentId/events", agentEventsHandler(shutdown, open, agentHeartbeatInterval, agentWriteTimeout))
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
@@ -92,14 +93,111 @@ func TestAgentEventsOpeningFlushFailureClosesWithoutReading(t *testing.T) {
 		return &agentEvents{stream: stream}, nil
 	}
 	router := gin.New()
-	router.GET("/events", agentEventsHandler(context.Background(), open, time.Second, time.Second))
+	var logs bytes.Buffer
+	router.Use(PreserveAgentResponseWriter, sloggin.New(slog.New(slog.NewJSONHandler(&logs, nil))))
+	const path = "/v1/boxes/box/agents/session/events"
+	router.GET("/v1/boxes/:boxId/agents/:agentId/events", agentEventsHandler(context.Background(), open, time.Second, time.Second))
 	writer := &agentFlushFailure{ResponseRecorder: httptest.NewRecorder()}
-	router.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, "/events", nil))
+	router.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, path, nil))
 	if writer.flushes != 1 || stream.closes.Load() != 1 {
 		t.Fatalf("flushes=%d closes=%d", writer.flushes, stream.closes.Load())
 	}
 	if len(stream.failures) == 0 {
 		t.Fatal("runner read the subscription after the opening comment failed to flush")
+	}
+	const opening = ": connected\n\n"
+	if writer.Body.String() != opening {
+		t.Fatalf("body=%q want=%q", writer.Body, opening)
+	}
+	var entry struct{ Response struct{ Length int } }
+	if err := json.NewDecoder(&logs).Decode(&entry); err != nil || entry.Response.Length != len(opening) {
+		t.Fatalf("logged response length=%d want=%d decode=%v", entry.Response.Length, len(opening), err)
+	}
+}
+
+func TestAgentEventsRejectsUnfinishedRequestBody(t *testing.T) {
+	open := func(context.Context, string, string, agentEventQuery) (*agentEvents, error) {
+		stream := &testAgentStream{closed: make(chan struct{})}
+		return &agentEvents{stream: stream}, nil
+	}
+	router := gin.New()
+	router.GET("/events", agentEventsHandler(context.Background(), open, time.Second, time.Second))
+	server := httptest.NewServer(router)
+	t.Cleanup(server.Close)
+	conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, "GET /events HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	response, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusBadRequest || !response.Close {
+		t.Fatalf("status=%d closes=%t", response.StatusCode, response.Close)
+	}
+	var payload agentErrorResponse
+	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil || payload.Error.Code != "invalid_argument" {
+		t.Fatalf("body=%+v err=%v", payload, err)
+	}
+	if _, err := reader.Peek(1); err != io.EOF {
+		t.Fatalf("connection must close promptly, got %v", err)
+	}
+}
+
+func TestAgentEventsLargeFrameThroughRESTSDK(t *testing.T) {
+	const boxPath = "/v1/boxes/box1"
+	const agentPath = boxPath + "/agents/session"
+	value := strings.Repeat("<>&", 68*1024)
+	event := &boxlite.AgentEventWithPresence{
+		AgentID: "session", Kind: "message", Data: json.RawMessage(`{"text":"` + value + `"}`),
+	}
+	stream := &testAgentStream{events: make(chan *boxlite.AgentEventWithPresence, 1), closed: make(chan struct{})}
+	stream.events <- event
+	router := gin.New()
+	router.GET(boxPath, func(c *gin.Context) { c.Data(http.StatusOK, "application/json", []byte(sdkBoxRecord)) })
+	router.GET(agentPath, func(c *gin.Context) { c.Data(http.StatusOK, "application/json", []byte(sdkAgentRecord)) })
+	router.GET(agentPath+"/events", agentEventsHandler(context.Background(), func(context.Context, string, string, agentEventQuery) (*agentEvents, error) {
+		return &agentEvents{stream: stream}, nil
+	}, time.Second, time.Second))
+	server := httptest.NewServer(router)
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client, err := boxlite.NewRest(boxlite.BoxliteRestOptions{URL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	box, err := client.Get(ctx, "box1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	agent, err := box.Agents().Get(ctx, "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer, err := agent.EventsWithPresence(ctx, boxlite.AgentEventsOptionsWithPresence{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Close()
+	got, err := observer.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data struct{ Text string }
+	if err := json.Unmarshal(got.Data, &data); err != nil || data.Text != value {
+		t.Fatalf("decoded %d text bytes, want %d, error=%v", len(data.Text), len(value), err)
 	}
 }
 
@@ -235,10 +333,13 @@ func TestAgentEventsHeartbeatDuringQuietRead(t *testing.T) {
 	router.GET("/events", agentEventsHandler(context.Background(), open, 20*time.Millisecond, time.Second))
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
-	response, err := server.Client().Get(server.URL + "/events")
+	client := server.Client()
+	client.Timeout = 3 * time.Second
+	response, err := client.Get(server.URL + "/events")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer response.Body.Close()
 	reader := bufio.NewReader(response.Body)
 	for _, want := range []string{": connected\n", "\n", ": heartbeat\n"} {
 		got, err := reader.ReadString('\n')
@@ -353,7 +454,7 @@ func TestAgentEventFrameRejectsInvalidCursor(t *testing.T) {
 		t.Fatal("cursor can inject SSE fields")
 	}
 	frame, err := agentEventFrame(&boxlite.AgentEventWithPresence{AgentID: "a", Cursor: agentTestString("cursor"), Kind: "done", Data: json.RawMessage(`null`)})
-	if err != nil || !strings.HasPrefix(frame, "id: cursor\nevent: agent\n") {
+	if err != nil || !bytes.HasPrefix(frame, []byte("id: cursor\nevent: agent\n")) {
 		t.Fatalf("frame=%q err=%v", frame, err)
 	}
 }

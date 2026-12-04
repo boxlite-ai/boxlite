@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"runtime"
+	"strings"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/runner"
@@ -51,6 +52,12 @@ func RegisterAgentRoutes(group *gin.RouterGroup, shutdown context.Context) {
 }
 
 func registerAgentRoutes(group *gin.RouterGroup, shutdown context.Context, lookup agentBoxLookup) {
+	group.Use(func(ctx *gin.Context) {
+		if strings.ContainsRune(ctx.Param("boxId"), 0) {
+			ctx.Abort()
+			invalidAgentInput(ctx, errors.New("Box ID contains NUL"))
+		}
+	}, limitAgentJSONBody)
 	agentResources().register(group, lookup)
 	const agent = "/:boxId/agents/:agentId"
 	const turn = agent + "/turns/:turnId"
@@ -163,13 +170,13 @@ func readAgentControl(request *http.Request) (boxlite.AgentControlOptions, error
 		if errors.Is(err, io.EOF) {
 			return options, nil
 		}
-		return options, errors.New("invalid JSON body")
+		return options, agentJSONReadError(err, "invalid JSON body")
 	}
 	if body == nil {
 		return options, errors.New("body must be an object")
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return options, errors.New("unexpected trailing JSON")
+		return options, agentJSONReadError(err, "unexpected trailing JSON")
 	}
 	return options, nil
 }
