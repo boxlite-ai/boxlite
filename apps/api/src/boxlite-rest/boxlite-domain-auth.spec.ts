@@ -4,6 +4,7 @@ import { createSign, generateKeyPairSync } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { UnauthorizedException, type INestApplication } from '@nestjs/common'
+import { FakeRedis } from '../../test/fake-redis'
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import { PassportModule } from '@nestjs/passport'
 import { Test } from '@nestjs/testing'
@@ -66,17 +67,7 @@ describe('Domain acquisition authorization', () => {
     await new Promise<void>((resolve) => jwks.listen(0, '127.0.0.1', resolve))
     issuer = `http://127.0.0.1:${(jwks.address() as AddressInfo).port}`
 
-    const redis = {
-      get: async (key: string) => cache.get(key) ?? null,
-      set: async (key: string, value: string) => {
-        cache.set(key, value)
-        return 'OK'
-      },
-      setex: async (key: string, _ttl: number, value: string) => {
-        cache.set(key, value)
-        return 'OK'
-      },
-    }
+    const redis = new FakeRedis(cache)
     const users = {
       findOne: async (userId: string) => ({
         id: userId,
