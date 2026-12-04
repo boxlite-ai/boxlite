@@ -393,6 +393,16 @@ or events; the existing log and status report retain the detail, with the trace 
 or new metric reader is required: durations come from the existing tracing pipeline and
 are stored in `otel_traces` when the collector exports to ClickHouse.
 
+When `POST /exec` sets `"sync": true`, `BoxliteExec` bypasses `ExecManager` and
+stream broadcasters altogether: it validates `command` (non-empty), `tty: false`,
+`stdin == nil`, `timeout_seconds` (`0.1`–`300.0`, default `30s`), and
+`max_output_bytes` (`1024`–`10485760`, default `1048576`) up front (`400`
+`InvalidArgumentError`), then executes `bx.Command(...)` with `Cmd{Sync: true}`
+directly via `Cmd.Exec(ctx)`. Completed runs (including non-zero and negative
+signal exit codes) return `200 SyncExecResponse`; timeouts return `408`
+`TimeoutError`, stopped/invalid-state boxes return `409` `InvalidStateError`,
+and missing boxes return `404` `NotFoundError`.
+
 #### Execution lifecycle
 
 An execution moves through four phases. The diagram below shows every

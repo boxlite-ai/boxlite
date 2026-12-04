@@ -144,15 +144,18 @@ func BoxliteExec(ctx *gin.Context) {
 
 	if req.Sync {
 		boxliteExecSync(ctx, req)
+		if ctx.Writer.Status() < http.StatusBadRequest {
+			status = timing.OK
+		}
 		return
 	}
 
 	startPhase := time.Now()
-	execId, status, err := startAsyncExec(ctx, boxId, startOptionsFrom(req))
+	execId, httpStatus, err := startAsyncExec(ctx, boxId, startOptionsFrom(req))
 	ids.ExecID = execId
 	timing.Emit("exec", "exec.manager_start", timing.Status(err), startPhase, ids)
 	if err != nil {
-		ctx.JSON(status, gin.H{"error": err.Error()})
+		ctx.JSON(httpStatus, gin.H{"error": err.Error()})
 		return
 	}
 

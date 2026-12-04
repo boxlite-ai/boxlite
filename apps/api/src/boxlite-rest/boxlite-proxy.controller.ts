@@ -403,6 +403,7 @@ export class BoxliteProxyController {
               },
             }
           },
+          proxyTimeoutMs: EXEC_PROXY_TIMEOUT_MS,
         },
       )
     return req.method === 'POST'
