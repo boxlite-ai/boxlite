@@ -3,7 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { invalidateMembershipAccessCache, OrganizationAccessCache } from './organization-access-cache.service'
+import {
+  invalidateMembershipAccessCache,
+  invalidateOrganizationAccessCache,
+  OrganizationAccessCache,
+} from './organization-access-cache.service'
 import { Organization } from '../entities/organization.entity'
 
 class FakeRedis {
@@ -155,9 +159,30 @@ describe('OrganizationAccessCache degraded Redis', () => {
     await cache.getOrganization('ORG-1', loader)
 
     expect([...redis.values.keys()]).toEqual(['organization:org-1'])
-    await cache.invalidateOrganization('org-1')
+    await cache.invalidateOrganization('Org-1')
     expect(redis.values.has('organization:org-1')).toBe(false)
     expect([...redis.generations.keys()]).toEqual(['organization-access:generation:organization:org-1'])
+    expect(redis.generations.get('organization-access:generation:organization:org-1')).toBe(1)
+
+    await cache.getOrganization('org-1', loader)
+    await invalidateOrganizationAccessCache(redis as any, 'ORG-1')
+    expect(redis.values.has('organization:org-1')).toBe(false)
+    expect(redis.generations.get('organization-access:generation:organization:org-1')).toBe(2)
+  })
+
+  it('keys memberships by the exact user id, which PostgreSQL compares case-sensitively', async () => {
+    const redis = new FakeRedis()
+    const cache = new OrganizationAccessCache(redis as any)
+    const upper = jest.fn().mockResolvedValue({ organizationId: 'org-1', userId: 'User-1', role: 'admin' })
+    const lower = jest.fn().mockResolvedValue({ organizationId: 'org-1', userId: 'user-1', role: 'member' })
+
+    await expect(cache.getOrganizationUser('ORG-1', 'User-1', upper as any)).resolves.toMatchObject({ role: 'admin' })
+    await expect(cache.getOrganizationUser('org-1', 'user-1', lower as any)).resolves.toMatchObject({ role: 'member' })
+
+    expect([...redis.values.keys()]).toEqual(['organization-user:org-1:User-1', 'organization-user:org-1:user-1'])
+    await invalidateMembershipAccessCache(redis as any, 'org-1', 'User-1')
+    expect(redis.values.has('organization-user:org-1:User-1')).toBe(false)
+    expect(redis.values.has('organization-user:org-1:user-1')).toBe(true)
   })
 
   it('bounds the lifetime of a generation counter', async () => {

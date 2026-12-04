@@ -127,4 +127,25 @@ describe('attach audit resource ownership', () => {
     }
     expect(audit.updateLog).toHaveBeenCalledWith('audit-id', { statusCode: 0 }, 5000)
   })
+
+  it('writes nothing for a client that is already gone when the attach starts', async () => {
+    const audit = {
+      createLog: jest.fn().mockResolvedValue({ id: 'audit-id' }),
+      updateLog: jest.fn().mockResolvedValue(undefined),
+    }
+    const destroyed = socket()
+    destroyed.destroyed = true
+    const ended = socket()
+    ended.readableEnded = true
+    for (const client of [destroyed, ended]) {
+      expect(
+        await AttachAuditSession.start(audit as unknown as AuditService, client as unknown as Socket, identity, 'exec'),
+      ).toBeUndefined()
+      expect(client.destroy).toHaveBeenCalledTimes(1)
+      expect(client.eventNames()).toEqual([])
+    }
+    await new Promise(setImmediate)
+    expect(audit.createLog).not.toHaveBeenCalled()
+    expect(audit.updateLog).not.toHaveBeenCalled()
+  })
 })

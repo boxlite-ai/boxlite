@@ -122,8 +122,9 @@ deadline on both cached and database reads. A null deadline keeps a suspension i
 `OrganizationAccessCache` backs the HTTP guards and the WebSocket attach path with the
 same `organization:<id>` and `organization-user:<id>:<userId>` keys, JSON shapes and TTLs,
 so whichever writer landed last sets the expiry and every reader observes the same
-freshness. Identifiers are keyed in canonical lowercase, so a mixed-case UUID from a URL
-shares the entry its canonical form fills and invalidates. A Redis read, parse or write
+freshness. Organization identifiers are keyed in canonical lowercase, so a mixed-case UUID
+from a URL shares the entry its canonical form fills and invalidates; user ids stay
+verbatim, because PostgreSQL compares them case-sensitively. A Redis read, parse or write
 failure falls back to the database value instead of denying the request. Backfills run through `SET ... IF`
 against a per-key Redis generation counter, so a load that began before an invalidation
 cannot write its stale result back afterwards; concurrent misses for one key share a
@@ -1784,9 +1785,11 @@ runner origin; upgraded WebSocket sockets leave the free pool for their lifetime
 
 The WebSocket proxy verifies the runner's TLS certificate against the API process's
 trust store; an HTTPS runner must present a certificate the API trusts, through the
-system store, `NODE_EXTRA_CA_CERTS`, or a `ca` supplied through the optional
-`RUNNER_PROXY_TLS` provider (`{ provide: RUNNER_PROXY_TLS, useValue: { ca } }`). The REST
-proxy keeps its existing `secure: false`. Because Node does not reuse a TLS socket across
+bundled root certificates, `NODE_EXTRA_CA_CERTS`, or a `ca` supplied through the optional
+`RUNNER_PROXY_TLS` provider (`{ provide: RUNNER_PROXY_TLS, useValue: { ca } }`). That `ca`
+is trusted in addition to the bundled roots, so HTTPS runners with public certificates
+keep working; `NODE_EXTRA_CA_CERTS` is not consulted once `ca` is set, so pass those
+certificates in it as well. The REST proxy keeps its existing `secure: false`. Because Node does not reuse a TLS socket across
 requests with different verification settings, an HTTPS runner's WebSocket upgrade opens
 its own connection instead of reusing the REST socket; over plain HTTP the upgrade
 reuses the pooled socket. Only a
@@ -1936,7 +1939,8 @@ to make. Zero updated rows distinguish a foreign or missing job (404) from a ref
 transition. On completion the statement also strips `secretCredential` from a CREATE_BOX
 payload in SQL, then the normal completion handling runs. `completedAt` keeps the first
 terminal timestamp across idempotent retries, as `startedAt` does, so runner retries do
-not move the recorded completion time.
+not move the recorded completion time. It is never earlier than `startedAt`, which another
+API instance with a skewed clock may have recorded, so job durations are never negative.
 
 ## Box creation and readiness
 
