@@ -20,7 +20,7 @@ pub struct BoxMetricsStorage {
     // Timing metrics (set once, never change)
     /// Total time from create() call to LiteBox ready (includes all stages)
     pub(crate) total_create_duration_ms: Option<u128>,
-    /// Time from box subprocess spawn to guest agent ready
+    /// Guest connection duration during a cold boot (milliseconds), absent on reattach.
     pub(crate) guest_boot_duration_ms: Option<u128>,
 
     // Stage-level timing breakdown (set once during initialization)

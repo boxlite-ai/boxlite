@@ -2268,4 +2268,58 @@ mod tests {
             .expect_err("cluster starting past EOF must still fail");
         assert!(err.to_string().contains("unexpected EOF"), "{err}");
     }
+
+    #[test]
+    fn test_create_cow_child_disk_unsynced() {
+        use std::io::Read;
+
+        let dir = TempDir::new().unwrap();
+        let cluster_size = 1u64 << CLUSTER_BITS;
+        let virtual_size = cluster_size * 4;
+
+        let base = dir.path().join("base.raw");
+        write_raw_disk(&base, virtual_size);
+
+        let child = dir.path().join("child-unsynced.qcow2");
+        let disk = Qcow2Helper::create_cow_child_disk_unsynced(
+            &base,
+            BackingFormat::Raw,
+            &child,
+            virtual_size,
+        )
+        .unwrap();
+
+        assert!(child.exists(), "unsynced child disk file should exist");
+        assert_eq!(disk.path(), child.as_path());
+        assert_eq!(disk.format(), DiskFormat::Qcow2);
+        assert!(has_qcow2_magic(&child).unwrap());
+
+        let header = Qcow2Helper::read_qcow2_header(&child).unwrap();
+        assert_eq!(header.version, 3);
+        assert_eq!(header.size, virtual_size);
+        assert_eq!(header.cluster_bits, CLUSTER_BITS as u32);
+
+        let backing = read_backing_file_path(&child).unwrap();
+        assert_eq!(
+            backing,
+            Some(base.canonicalize().unwrap().to_string_lossy().to_string())
+        );
+
+        let mut hdr_bytes = [0u8; 120];
+        std::fs::File::open(&child)
+            .unwrap()
+            .read_exact(&mut hdr_bytes)
+            .unwrap();
+        let ext_type = u32::from_be_bytes(hdr_bytes[104..108].try_into().unwrap());
+        let ext_len = u32::from_be_bytes(hdr_bytes[108..112].try_into().unwrap());
+        assert_eq!(ext_type, 0xE2792ACA);
+        assert_eq!(ext_len, 3);
+        assert_eq!(&hdr_bytes[112..115], b"raw");
+
+        drop(disk);
+        assert!(
+            !child.exists(),
+            "non-persistent child disk should be removed on drop"
+        );
+    }
 }
