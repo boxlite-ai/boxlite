@@ -1776,7 +1776,8 @@ runner origin; upgraded WebSocket sockets leave the free pool for their lifetime
 
 The WebSocket proxy verifies the runner's TLS certificate against the API process's
 trust store; an HTTPS runner must present a certificate the API trusts, through the
-system store, `NODE_EXTRA_CA_CERTS`, or a `ca` passed to `RunnerProxyAgents`. The REST
+system store, `NODE_EXTRA_CA_CERTS`, or a `ca` supplied through the optional
+`RUNNER_PROXY_TLS` provider (`{ provide: RUNNER_PROXY_TLS, useValue: { ca } }`). The REST
 proxy keeps its existing `secure: false`. Because Node does not reuse a TLS socket across
 requests with different verification settings, an HTTPS runner's WebSocket upgrade opens
 its own connection instead of reusing the REST socket; over plain HTTP the upgrade
