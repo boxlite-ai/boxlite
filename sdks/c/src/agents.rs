@@ -959,6 +959,7 @@ fn open_subscription(
 }
 
 /// Return the session ID as owned UTF-8. Release it with boxlite_free_string.
+/// Provide a live agent, a writable out pointer, and a null or writable error pointer.
 /// A supplied output is cleared on failure, including an embedded NUL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_agent_id(
@@ -970,6 +971,7 @@ pub unsafe extern "C" fn boxlite_agent_id(
 }
 
 /// Return the implementation name as owned UTF-8. Release it with boxlite_free_string.
+/// Provide a live agent, a writable out pointer, and a null or writable error pointer.
 /// A supplied output is cleared on failure, including an embedded NUL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_agent_implementation(

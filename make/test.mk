@@ -820,7 +820,8 @@ test\:integration\:runner: dev\:go
 
 test\:integration\:runner\:agents: dev\:go $(if $(WITH_LOCAL_REGISTRY),_local-registry)
 	@test -f "$$BOXLITE_TEST_OPENCODE_BINARY" || { echo "Set BOXLITE_TEST_OPENCODE_BINARY to the guest OpenCode 2.2.2 executable" >&2; exit 1; }
-	@cd apps/runner && $(GO_DEV_ENV) $(WITH_LOCAL_REGISTRY) go test -count=1 -v -tags $(GO_DEV_TAGS),boxlite_runner,boxlite_integration -run '$(if $(FILTER),$(FILTER),^TestAgentVM)' ./pkg/api/controllers
+	@opencode_path="$$(realpath "$$BOXLITE_TEST_OPENCODE_BINARY")" && \
+		cd apps/runner && BOXLITE_TEST_OPENCODE_BINARY="$$opencode_path" $(GO_DEV_ENV) $(WITH_LOCAL_REGISTRY) go test -count=1 -v -tags $(GO_DEV_TAGS),boxlite_runner,boxlite_integration -run '$(if $(FILTER),$(FILTER),^TestAgentVM)' ./pkg/api/controllers
 
 test\:apps\:proxy:
 	@cd apps/proxy && go test ./... $(GOTEST_FILTER)

@@ -32,16 +32,18 @@ The runner submits each mutation once.
 
 Open `GET /v1/boxes/{boxId}/agents/{agentId}/events` before sending a turn
 to observe its first event. The runner waits for the Go SDK subscription to
-open, then flushes `: connected` as the first SSE comment. An idle stream
-receives a comment every 20 seconds. Use `?turn_id={turnId}` to subscribe
+open, then flushes `: connected` as the first SSE comment. If the flush
+fails, the runner releases the subscription before reading any events.
+With request logging enabled (`API_LOG_REQUESTS=true`), the same deadlines apply.
+An idle stream receives a comment every 20 seconds. Use `?turn_id={turnId}` to subscribe
 to a single turn under the agent. An explicitly empty `turn_id` still requests
 a turn lookup. OpenCode returns 404 before the stream opens.
 
 When resuming a subscription, `Last-Event-ID` takes precedence over `?after=`.
 An explicitly empty header overrides a nonempty query value. In outgoing
 events, a null cursor omits the SSE id line, and an empty id resets the client's cursor.
-Supply each of `turn_id` and `after` at most once. Repeating either query
-parameter returns 400 before the runner looks up the Box. The resume header
+Supply each of `turn_id` and `after` at most once. A repeated selector or malformed
+query encoding returns 400 before the runner looks up the Box. The resume header
 accepts printable ASCII and horizontal tabs, matching the Rust REST endpoint.
 Replay support depends on the adapter. An unsupported cursor returns a JSON
 error before the stream opens. If a read fails after the stream opens, the

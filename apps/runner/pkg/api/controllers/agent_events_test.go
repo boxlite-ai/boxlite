@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,7 @@ import (
 	"github.com/boxlite-ai/runner/pkg/api/middlewares"
 	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/gin-gonic/gin"
+	sloggin "github.com/samber/slog-gin"
 	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
 )
 
@@ -64,10 +66,41 @@ func agentEventServer(t *testing.T, shutdown context.Context, stream *testAgentS
 		return &agentEvents{stream: stream}, nil
 	}
 	router := gin.New()
+	router.Use(PreserveAgentEventWriter, sloggin.New(slog.New(slog.DiscardHandler)))
 	router.GET("/v1/boxes/:boxId/agents/:agentId/events", agentEventsHandler(shutdown, open, agentHeartbeatInterval, agentWriteTimeout))
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
 	return server, options
+}
+
+type agentFlushFailure struct {
+	*httptest.ResponseRecorder
+	flushes int
+}
+
+func (w *agentFlushFailure) SetWriteDeadline(time.Time) error { return nil }
+func (w *agentFlushFailure) Flush()                           { _ = w.FlushError() }
+func (w *agentFlushFailure) FlushError() error {
+	w.flushes++
+	return io.ErrClosedPipe
+}
+
+func TestAgentEventsOpeningFlushFailureClosesWithoutReading(t *testing.T) {
+	stream := &testAgentStream{failures: make(chan error, 1), closed: make(chan struct{})}
+	stream.failures <- io.EOF
+	open := func(context.Context, string, string, agentEventQuery) (*agentEvents, error) {
+		return &agentEvents{stream: stream}, nil
+	}
+	router := gin.New()
+	router.GET("/events", agentEventsHandler(context.Background(), open, time.Second, time.Second))
+	writer := &agentFlushFailure{ResponseRecorder: httptest.NewRecorder()}
+	router.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, "/events", nil))
+	if writer.flushes != 1 || stream.closes.Load() != 1 {
+		t.Fatalf("flushes=%d closes=%d", writer.flushes, stream.closes.Load())
+	}
+	if len(stream.failures) == 0 {
+		t.Fatal("runner read the subscription after the opening comment failed to flush")
+	}
 }
 
 func TestAgentEventsReadyAndShutdown(t *testing.T) {
@@ -461,6 +494,8 @@ func readAgentTestFrame(t *testing.T, r *bufio.Reader) string {
 func TestAgentEventsValidateSubscriptionBeforeLookup(t *testing.T) {
 	for _, tc := range []struct{ name, query, header, field string }{
 		{"two cursors", "after=a&after=b", "", "after"},
+		{"malformed turn selector", "turn_id=%ZZ", "", "query"},
+		{"malformed second cursor", "after=first&after=%ZZ", "", "query"},
 		{"two turns", "turn_id=t1&turn_id=t2", "", "turn_id"},
 		{"two cursors with header", "after=a&after=b", "c7", "after"},
 		{"invalid cursor header", "after=valid", "\xff", "Last-Event-ID"},

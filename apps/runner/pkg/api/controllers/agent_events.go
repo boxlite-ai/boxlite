@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"runtime"
 	"strings"
 	"time"
@@ -19,9 +20,30 @@ import (
 )
 
 const (
+	agentEventsRoute       = "/:boxId/agents/:agentId/events"
+	agentEventWriterKey    = "boxlite.agentEventWriter"
 	agentHeartbeatInterval = 20 * time.Second
 	agentWriteTimeout      = 20 * time.Second
 )
+
+// PreserveAgentEventWriter keeps transport controls available through request logging.
+func PreserveAgentEventWriter(ctx *gin.Context) {
+	if ctx.FullPath() == "/v1/boxes"+agentEventsRoute {
+		ctx.Set(agentEventWriterKey, ctx.Writer)
+	}
+}
+
+func agentEventResponseController(ctx *gin.Context) *http.ResponseController {
+	transport := http.ResponseWriter(ctx.Writer)
+	if saved, ok := ctx.Get(agentEventWriterKey); ok {
+		transport = saved.(http.ResponseWriter)
+	}
+	// Gin's Flush discards transport errors. Frame writes still go through ctx.Writer.
+	if ginWriter, ok := transport.(interface{ Unwrap() http.ResponseWriter }); ok {
+		transport = ginWriter.Unwrap()
+	}
+	return http.NewResponseController(transport)
+}
 
 // agentEvents holds the SDK handles for the lifetime of the subscription.
 type agentEvents struct {
@@ -38,7 +60,10 @@ type agentEventQuery struct {
 
 func readAgentEventQuery(r *http.Request) (agentEventQuery, error) {
 	var result agentEventQuery
-	values := r.URL.Query()
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return result, fmt.Errorf("invalid events query: %w", err)
+	}
 	turns, cursors := values["turn_id"], values["after"]
 	if len(turns) > 1 {
 		return result, errors.New("duplicate turn_id")
@@ -107,7 +132,7 @@ func agentEventsHandler(shutdown context.Context, open openAgentEvents, heartbea
 		defer runtime.KeepAlive(opened)
 		defer opened.stream.Close()
 
-		writer := http.NewResponseController(ctx.Writer)
+		writer := agentEventResponseController(ctx)
 		requestCtx := ctx.Request.Context()
 		var terminalErr error
 		writeStopped := make(chan struct{})

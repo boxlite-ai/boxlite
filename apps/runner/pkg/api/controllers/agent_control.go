@@ -60,7 +60,7 @@ func registerAgentRoutes(group *gin.RouterGroup, shutdown context.Context, looku
 	group.POST(turn+"/interrupt", lookup.control(interruptAgentTurn))
 	group.POST(turn+"/steer", lookup.steer)
 	group.POST(agent+"/requests/:requestId/respond", lookup.respond)
-	group.GET(agent+"/events", agentEventsHandler(shutdown, lookup.openEvents, agentHeartbeatInterval, agentWriteTimeout))
+	group.GET(agentEventsRoute, agentEventsHandler(shutdown, lookup.openEvents, agentHeartbeatInterval, agentWriteTimeout))
 }
 
 func (lookup agentBoxLookup) performControl(ctx context.Context, operation agentControlOperation, boxID, agentID, turnID string, options boxlite.AgentControlOptions) error {
