@@ -101,14 +101,17 @@ BOXLITE_E2E_PROFILE=p2 BOXLITE_E2E_FOREIGN_PROFILE=p1 \
 | Save and list the named secret | The create response contains only ID and name. The list preserves all five metadata fields, including the literal template and custom placeholder. Page size 101 returns 400. |
 | Use the foreign profile | Its list excludes the secret, and creating a Box with the same reference returns 404. |
 | A starts | The HTTPS verifier returns 204 with the inline header and 403 without it. A creates a child with 201 and reads it with 200. Omitting Authorization returns 401. |
+| The child starts with `secrets: []` | Its environment contains neither Secret placeholders nor original values. The same inline test header gets the verifier's empty 403 response, while A gets 204. |
 | A stops before B exists | The stopped Box alone blocks deletion of the shared secret with 409. |
 | B starts, then A restarts | B reads the same child, and A can use both credentials again. The environments of A, B, and restarted A contain their placeholders and neither original value. |
 | A is destroyed | A returns 404. B still reads the same child and blocks deletion with 409. |
 | B disappears from the Box API | Wait up to 30 seconds for secret deletion to return 204, retrying only 409. Repeat deletion returns 204, and the old ID is absent from the list. |
+| The shared secret is gone | The same child can still run a command and keeps its environment free of Secret placeholders and original values. |
 
 The verifier, child, and referring Boxes have unique names and bounded
 lifetimes. Teardown runs on failure and waits for destruction before retiring
-the named secret. Guest output and response bodies stay out of assertion messages.
+the named secret. GET requests retry one transport failure. Guest output and
+response bodies stay out of assertion messages.
 
 For direct private-row checks, run `test_named_secret_lifecycle` on a disposable
 deployment. Set `BOXLITE_E2E_SECRET_PGSERVICE` to a libpq service with read access

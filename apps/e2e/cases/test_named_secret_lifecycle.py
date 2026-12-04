@@ -31,6 +31,7 @@ PREVIEW_HEADER = "X-BoxLite-Skip-Preview-Warning: true"
 
 
 async def verify_environment(box, placeholders, original_values):
+    require(box is not None, "Box unavailable for the environment check")
     marker = "E2E_ENV_COMPLETE"
     execution = await box.exec("sh", ["-c", f"env && printf '\\n{marker}\\n'"], None)
     stdout, stderr = await drain(execution)
@@ -55,12 +56,9 @@ async def verify(box, uri, policies, original_values):
         box, {name: f"<BOXLITE_SECRET:{name}>" for _, name in policies}, original_values
     )
     for path, _ in policies:
+        headers = (PREVIEW_HEADER, f"X-Test-{path}: dummy")
         await guest_request(
-            box,
-            f"{uri}/{path}",
-            204,
-            f"{path} verdict",
-            headers=(PREVIEW_HEADER, f"X-Test-{path}: dummy"),
+            box, f"{uri}/{path}", 204, f"{path} verdict", headers=headers
         )
 
 
@@ -280,30 +278,29 @@ def cloud_foreign_identity(owner):
         foreign_prefix and owner.path_prefix and foreign_prefix != owner.path_prefix,
         "Cloud profiles must belong to different organizations",
     )
-    box_scopes = {"write:boxes", "delete:boxes"}
-    require(
-        box_scopes | {"read:secrets", "write:secrets"}
-        <= api_key_permissions(owner.url, owner.token),
-        "owner profile requires write:boxes, delete:boxes, read:secrets, and write:secrets",
+    scopes = {"write:boxes", "delete:boxes", "read:secrets"}
+    identities = (
+        ("owner", owner.token, scopes | {"write:secrets"}),
+        ("foreign", foreign_key, scopes),
     )
-    require(
-        box_scopes | {"read:secrets"} <= api_key_permissions(owner.url, foreign_key),
-        "foreign profile requires write:boxes, delete:boxes, and read:secrets",
-    )
+    for label, key, required in identities:
+        missing = required - api_key_permissions(owner.url, key)
+        require(not missing, f"{label} profile is missing {', '.join(sorted(missing))}")
     return E2EAuthContext(
         "api-key", profile_name, owner.url, foreign_key, foreign_prefix
     )
 
 
 def cloud_request(context, method, path, body=None):
-    try:
-        return request_json(
-            method, path, body, context=context, follow_redirects=False, timeout=20
-        )
-    except (OSError, ValueError) as error:
-        raise AssertionError(
-            f"Cloud API {method} failed ({type(error).__name__})"
-        ) from None
+    send = partial(request_json, context=context, follow_redirects=False, timeout=20)
+    for attempt in range(2):
+        try:
+            return send(method, path, body)
+        except (OSError, ValueError) as error:
+            if method == "GET" and attempt == 0 and isinstance(error, OSError):
+                continue
+            kind = type(error).__name__
+            raise AssertionError(f"Cloud API {method} failed ({kind})") from None
 
 
 def expect_status(status, expected, operation):
@@ -393,6 +390,7 @@ async def guest_request(
             return json.loads(payload)
         except ValueError:
             raise AssertionError(f"{operation}: response is not JSON") from None
+    return payload
 
 
 async def read_child(box, url, child_id, credential_env):
@@ -411,9 +409,7 @@ async def create_cloud_box(rt, cleanup, request, boxes_path, spec):
     body = with_bounded_lifetime({**spec, "name": name})
     status, created = await asyncio.to_thread(request, "POST", boxes_path, body)
     expect_status(status, 201, "create referring Box")
-    box = await rt.get(response_box_id(created))
-    require(box is not None, "created Box was unavailable for guest checks")
-    return box
+    return await rt.get(response_box_id(created))
 
 
 @pytest.mark.e2e
@@ -491,7 +487,11 @@ async def test_named_secret_cloud(rt, image, e2e_auth):
             "hosts": [urlsplit(uri).hostname],
             "headers": {"X-Test-Private": "{value}"},
         }
-        inline_headers = (PREVIEW_HEADER, "X-Test-Private: dummy")
+        inline_probe = partial(
+            guest_request,
+            url=private_url,
+            headers=(PREVIEW_HEADER, "X-Test-Private: dummy"),
+        )
         shared_placeholder = {shared_name: policy["placeholder"]}
         mixed_placeholders = {
             **shared_placeholder,
@@ -500,14 +500,13 @@ async def test_named_secret_cloud(rt, image, e2e_auth):
         spec_a = {"image": image, "auto_resume": False, "secrets": [inline, ref]}
         a = await create_cloud_box(rt, cleanup, owner_request, boxes_path, spec_a)
         await verify_environment(a, mixed_placeholders, originals)
-        await guest_request(
-            a, private_url, 204, "inline secret", headers=inline_headers
-        )
+        await inline_probe(a, expected=204, operation="inline secret")
         await guest_request(
             a, private_url, 403, "inline no-header control", headers=(PREVIEW_HEADER,)
         )
 
         child_name = reserve_cloud_box(cleanup, owner_request, boxes_path)
+        child_spec = {"name": child_name, "image": image, "secrets": []}
         boxes_url = e2e_auth.url_for(boxes_path)
         child = await guest_request(
             a,
@@ -515,10 +514,14 @@ async def test_named_secret_cloud(rt, image, e2e_auth):
             201,
             "create child with shared credential",
             credential_env=credential_env,
-            body=with_bounded_lifetime({"name": child_name, "image": image}),
+            body=with_bounded_lifetime(child_spec),
         )
         child_id = response_box_id(child)
         require(child.get("status") == "running", "new child Box was not running")
+        child_box = await rt.get(child_id)
+        await verify_environment(child_box, {}, originals)
+        body = await inline_probe(child_box, expected=403, operation="child HTTPS")
+        require(not body, "child HTTPS control returned an unexpected body")
         child_url = f"{boxes_url}/{child_id}"
         await read_child(a, child_url, child_id, credential_env)
         await guest_request(a, child_url, 401, "shared no-authorization control")
@@ -536,9 +539,7 @@ async def test_named_secret_cloud(rt, image, e2e_auth):
         await a.start()
         await wait_for_box_state(rt, a.id, "running")
         await verify_environment(a, mixed_placeholders, originals)
-        await guest_request(
-            a, private_url, 204, "inline secret after restart", headers=inline_headers
-        )
+        await inline_probe(a, expected=204, operation="inline secret after restart")
         await read_child(a, child_url, child_id, credential_env)
 
         await destroy_cloud_box(owner_request, boxes_path, a.id)
@@ -551,4 +552,4 @@ async def test_named_secret_cloud(rt, image, e2e_auth):
             listed_secret(secret_id, request=owner_request) is None,
             "deleted secret ID is still listed",
         )
-        await destroy_cloud_box(owner_request, boxes_path, child_id)
+        await verify_environment(child_box, {}, originals)
