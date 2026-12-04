@@ -81,7 +81,7 @@ export class AuditInterceptor implements NestInterceptor {
     let preparation: ReturnType<typeof startTimedOperation> | undefined
     try {
       const deadline = performance.now() + AUDIT_WRITE_TIMEOUT_MS
-      const asyncWrites = process.env.AUDIT_ASYNC_WRITES_ENABLED !== 'false'
+      const asyncWrites = process.env.AUDIT_ASYNC_WRITES_ENABLED === 'true'
       preparation = startTimedOperation('audit.request_prepare', { 'audit.async_writes': asyncWrites })
       const actor = this.resolveActor(request.user)
       const input = {
