@@ -1,8 +1,14 @@
-"""Boundary tests for managed-volume `sub_path` in Python options."""
+"""Boundary tests for managed-volume `sub_path` in Python options.
+
+The tests construct the native ``BoxOptions`` pyclass directly, so they need
+the built extension (`make dev:python`) and run with the integration suite.
+"""
 
 import pytest
 
 import boxlite
+
+pytestmark = pytest.mark.integration
 
 
 def test_py_managed_subpath_promotes_to_typed_mount():

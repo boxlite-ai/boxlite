@@ -397,4 +397,74 @@ func TestFilestoreMountRootRejectsSymlink(t *testing.T) {
 	}
 }
 
+// preflightVolumeSubPath is the recovery-side gate for both backends: it must
+// accept what Create can serve (existing chains, RW-deferred components) and
+// fail closed with the stable volume errors on everything else — missing
+// read-only roots, file or symlink components — without following links.
+func TestPreflightVolumeSubPathFailsClosedWithoutFollowingLinks(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "team", "backend"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "team", "marker"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(root, filepath.Join(root, "team", "link")); err != nil {
+		t.Fatal(err)
+	}
+	fileRoot := filepath.Join(root, "team", "marker")
+
+	t.Run("existing root and full chain are accepted", func(t *testing.T) {
+		for _, readOnly := range []bool{false, true} {
+			if err := preflightVolumeSubPath(ctx, root, "", readOnly); err != nil {
+				t.Fatalf("empty subpath on a real root (readOnly=%v): %v", readOnly, err)
+			}
+			if err := preflightVolumeSubPath(ctx, root, "team/backend", readOnly); err != nil {
+				t.Fatalf("existing chain (readOnly=%v): %v", readOnly, err)
+			}
+		}
+	})
+
+	t.Run("missing root fails closed for read-only and RW alike", func(t *testing.T) {
+		missing := filepath.Join(root, "absent")
+		err := preflightVolumeSubPath(ctx, missing, "", true)
+		if err == nil || !strings.Contains(err.Error(), "VOLUME_SUBPATH_NOT_FOUND") {
+			t.Fatalf("missing read-only root error = %v, want VOLUME_SUBPATH_NOT_FOUND", err)
+		}
+		err = preflightVolumeSubPath(ctx, missing, "", false)
+		if err == nil || !strings.Contains(err.Error(), "VOLUME_ROOT_INVALID") {
+			t.Fatalf("missing RW root error = %v, want VOLUME_ROOT_INVALID", err)
+		}
+	})
+
+	t.Run("file root is rejected", func(t *testing.T) {
+		err := preflightVolumeSubPath(ctx, fileRoot, "", false)
+		if err == nil || !strings.Contains(err.Error(), "VOLUME_ROOT_INVALID") {
+			t.Fatalf("file root error = %v, want VOLUME_ROOT_INVALID", err)
+		}
+	})
+
+	t.Run("missing component defers to Create only for RW", func(t *testing.T) {
+		if err := preflightVolumeSubPath(ctx, root, "team/absent", false); err != nil {
+			t.Fatalf("RW missing subpath must defer to Create: %v", err)
+		}
+		err := preflightVolumeSubPath(ctx, root, "team/absent", true)
+		if err == nil || !strings.Contains(err.Error(), "VOLUME_SUBPATH_NOT_FOUND") {
+			t.Fatalf("read-only missing subpath error = %v, want VOLUME_SUBPATH_NOT_FOUND", err)
+		}
+	})
+
+	t.Run("file and symlink components are rejected", func(t *testing.T) {
+		err := preflightVolumeSubPath(ctx, root, "team/marker", true)
+		if err == nil || !strings.Contains(err.Error(), "VOLUME_SUBPATH_INVALID") {
+			t.Fatalf("file component error = %v, want VOLUME_SUBPATH_INVALID", err)
+		}
+		err = preflightVolumeSubPath(ctx, root, "team/link/deeper", false)
+		if err == nil || !strings.Contains(err.Error(), "VOLUME_SUBPATH_INVALID") {
+			t.Fatalf("symlink component error = %v, want VOLUME_SUBPATH_INVALID", err)
+		}
+	})
+}
+
 func ptrTo(value string) *string { return &value }

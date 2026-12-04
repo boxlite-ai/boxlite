@@ -395,10 +395,7 @@ func normalizeLegacyCloudSubPath(subPath string) string {
 		return subPath
 	}
 
-	value := subPath
-	if strings.HasSuffix(value, "/") {
-		value = value[:len(value)-1]
-	}
+	value := strings.TrimSuffix(subPath, "/")
 	parts := strings.Split(value, "/")
 	cleaned := make([]string, 0, len(parts))
 	for _, part := range parts {

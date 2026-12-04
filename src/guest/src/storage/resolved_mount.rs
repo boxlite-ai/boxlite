@@ -369,7 +369,16 @@ mod tests {
                 matches!(&error, BoxliteError::InvalidArgument(_)),
                 "create_missing={create_missing}: {error:?}"
             );
-            assert!(!root.path().join("team/value").exists());
+            // `team` is a symlink to `secret`, so `team/value` names the
+            // pre-existing `secret/value`: rejection must leave that file
+            // untouched and create nothing new anywhere beneath the root.
+            assert_eq!(std::fs::read(secret.join("value")).unwrap(), b"secret");
+            let mut entries: Vec<String> = std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            entries.sort();
+            assert_eq!(entries, ["file", "secret", "team"]);
         }
 
         let error = open_subdir(root.path(), "file", false).unwrap_err();
