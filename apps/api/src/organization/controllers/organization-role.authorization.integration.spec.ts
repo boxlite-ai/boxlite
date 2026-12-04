@@ -24,6 +24,7 @@ import { OrganizationRoleService } from '../services/organization-role.service'
 import { OrganizationService } from '../services/organization.service'
 import { OrganizationUserService } from '../services/organization-user.service'
 import { OrganizationRoleController } from './organization-role.controller'
+import { FakeRedis } from '../../../test/fake-redis'
 
 const describeWithDatabase = process.env.DB_HOST ? describe : describe.skip
 const schema = `org_role_${randomUUID().replaceAll('-', '')}`
@@ -43,7 +44,7 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
   let roleA: OrganizationRole
   let roleB: OrganizationRole
   let globalRole: OrganizationRole
-  let roleRedis: { eval: jest.Mock }
+  let redis: FakeRedis
 
   beforeAll(async () => {
     if (!['127.0.0.1', 'localhost', '::1'].includes(process.env.DB_HOST ?? '')) {
@@ -67,9 +68,10 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
     roles = db.getRepository(OrganizationRole)
     memberships = db.getRepository(OrganizationUser)
     roleService = new OrganizationRoleService(roles)
-    roleRedis = { eval: jest.fn().mockResolvedValue(1) }
-    ;(roleService as any).redis = roleRedis
-    const redis = { get: async () => null, set: async () => 'OK' }
+    // One fake for the service, the membership service and the guard, so their
+    // generation-guarded fills and invalidations run as in production.
+    redis = new FakeRedis()
+    ;(roleService as any).redis = redis
     userService = new OrganizationUserService(memberships, roleService, {} as never, {} as never, db, redis as never)
     const organizationService = new OrganizationService(
       organizations,
@@ -281,13 +283,13 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
 
     it('deletes a role that still has assignments and invalidates the assigned memberships', async () => {
       await assign('member-a')
-      roleRedis.eval.mockClear()
+      const invalidate = jest.spyOn(redis, 'eval')
 
       expect((await call('delete', roleA.id)).status).toBe(200)
 
       expect(await roles.findOneBy({ id: roleA.id })).toBeNull()
       expect(await assigned()).toEqual([])
-      expect(roleRedis.eval).toHaveBeenCalledWith(
+      expect(invalidate).toHaveBeenCalledWith(
         expect.stringContaining('INCR'),
         2,
         expect.stringContaining(':generation:'),
