@@ -5,6 +5,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
@@ -50,8 +51,9 @@ func TestApiServerListensOnConfiguredHost(t *testing.T) {
 	port := held.Addr().(*net.TCPAddr).Port
 	held.Close()
 	server := NewApiServer(ApiServerConfig{
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-		ApiPort: port,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ApiPort:  port,
+		ApiToken: "listener-test",
 	})
 	done := make(chan error, 1)
 	go func() { done <- server.Start(context.Background()) }()
@@ -66,7 +68,15 @@ func TestApiServerListensOnConfiguredHost(t *testing.T) {
 		response, err := client.Get("http://" + address + "/")
 		if err == nil {
 			response.Body.Close()
+			t.Run("route contracts", func(t *testing.T) {
+				testRunnerRouteContracts(t, client, "http://"+address)
+			})
 			server.Stop()
+			select {
+			case <-server.streamCtx.Done():
+			default:
+				t.Fatal("Stop did not signal agent streams")
+			}
 			<-done
 			if response.StatusCode != http.StatusOK {
 				t.Fatalf("health status = %d", response.StatusCode)
@@ -76,4 +86,58 @@ func TestApiServerListensOnConfiguredHost(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("Runner listener did not become healthy")
+}
+
+func testRunnerRouteContracts(t *testing.T, client *http.Client, baseURL string) {
+	t.Helper()
+	for _, tc := range []struct {
+		name, method, path, token, body string
+		status                          int
+		code                            string
+		agent                           bool
+	}{
+		{"box info", "GET", "/boxes/box", "", "", 401, "UNAUTHORIZED", false},
+		{"exec", "POST", "/v1/boxes/box/exec", "", "", 401, "UNAUTHORIZED", false},
+		{"files", "GET", "/v1/boxes/box/files?path=%2Ftmp%2Ffile", "", "", 401, "UNAUTHORIZED", false},
+		{"agent events", "GET", "/v1/boxes/box/agents/a%2Fb/events", "", "", 401, "unauthenticated", true},
+		{"agent turn", "GET", "/v1/boxes/box/agents/agent/turns/turn", "wrong", "", 401, "unauthenticated", true},
+		{"agent close", "POST", "/v1/boxes/box/agents/agent/close", "listener-test", "{} {}", 400, "invalid_argument", true},
+		{"agent send", "POST", "/v1/boxes/box/agents/agent/turns", "listener-test", "{}", 400, "invalid_argument", true},
+		{"agent respond", "POST", "/v1/boxes/box/agents/agent/requests/r%2F1/respond", "listener-test", "{}", 400, "invalid_argument", true},
+		{"agent steer", "POST", "/v1/boxes/box/agents/agent/turns/t%2F1/steer", "listener-test", "{}", 400, "invalid_argument", true},
+		{"agent interrupt", "POST", "/v1/boxes/box/agents/agent/turns/turn/interrupt", "listener-test", "null", 400, "invalid_argument", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, baseURL+tc.path, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			req.Header.Set("X-Request-Id", "route-trace")
+			response, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			var body struct {
+				Code  string `json:"code"`
+				Error *struct {
+					Code      string `json:"code"`
+					RequestID string `json:"request_id"`
+				} `json:"error"`
+			}
+			if err := json.NewDecoder(response.Body).Decode(&body); err != nil || response.StatusCode != tc.status {
+				t.Fatalf("status=%d decode=%v", response.StatusCode, err)
+			}
+			if tc.agent {
+				if body.Error == nil || body.Error.Code != tc.code || body.Error.RequestID != "route-trace" {
+					t.Errorf("agent error = %+v", body.Error)
+				}
+			} else if body.Error != nil || body.Code != tc.code {
+				t.Errorf("runner error = %+v", body)
+			}
+		})
+	}
 }

@@ -157,7 +157,11 @@ func testQueueUnrelatedCallback(r *Runtime) (*agentTestBarrier, cgo.Handle) {
 
 // Invalid native arguments exercise synchronous rejection after Go registers a token.
 func testAgentRejectedOpen(a *Agent) (AgentEventStream, error) {
-	return openAgentEvents(context.Background(), a.native, AgentEventsOptions{}, func(_ *C.struct_CAgent, opts *C.struct_CAgentEventsOptions, token C.uintptr_t, err *C.CBoxliteError) C.enum_BoxliteErrorCode {
+	stream, err := openAgentEvents(context.Background(), a.native, nil, func(_ *C.struct_CAgent, opts *C.struct_CAgentEventsOptions, token C.uintptr_t, err *C.CBoxliteError) C.enum_BoxliteErrorCode {
 		return C.go_agent_events(nil, opts, token, err)
 	})
+	if err != nil {
+		return nil, err
+	}
+	return stream, nil
 }

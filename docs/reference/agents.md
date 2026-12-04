@@ -221,9 +221,34 @@ cannot be converted, subsequent reads report the same error.
 
 ### Go JSON mapping
 
-Go's internal agent converters use the core's snake_case JSON fields. Nullable
-strings become empty strings, a null turn result becomes nil, and null capability
-limits remain nil while a reported zero remains a pointer to zero.
+Go's agent converters read the core's snake_case JSON fields. With `State()`
+and `Events()`, nullable strings become empty strings. A null turn result
+becomes nil, and a zero capability limit remains a pointer to zero.
+
+Use `CreateWithPresence` to pass an explicit empty cwd or config string.
+`ConfigWithPresence()` preserves optional model, reasoning and instructions.
+On an agent or turn, `StateWithPresence()` reads one snapshot and preserves
+nullable fields as pointers. For example, an empty completed answer has
+a non-nil `Result.Text` pointing to `""`.
+
+```go
+empty := ""
+agent, err := box.Agents().CreateWithPresence(ctx, "opencode",
+    boxlite.AgentCreateOptionsWithPresence{
+        Config: boxlite.AgentConfigWithPresence{Instructions: &empty},
+    })
+if err != nil {
+    return err
+}
+id := agent.ID()
+```
+
+Go captures `ID()` and `Implementation()` on create or get. Both remain
+readable after runtime shutdown. A nil or zero-value agent returns empty strings.
+C callers receive owned UTF-8 from `boxlite_agent_id` and
+`boxlite_agent_implementation` and release each string with `boxlite_free_string`.
+A remote identity containing U+0000 cannot be represented by these C getters.
+Go then returns a local adoption error even if the remote agent already exists.
 
 Empty record arrays remain non-nil empty slices. Optional `json.RawMessage` data
 normalizes absent or top-level null to nil; false, zero, empty collections and
@@ -266,6 +291,11 @@ are released, including results already buffered when cancellation wins.
 `Runtime.Close` wakes pending calls with `ErrRuntimeClosed` and rejects new calls.
 
 ### Go event streams
+
+Use `EventsWithPresence(ctx, AgentEventsOptionsWithPresence{After: cursor})`
+on an agent or turn to distinguish a live subscription (nil) from an explicitly
+supplied cursor. The adapter decides whether replay is available. Its stream
+preserves `Cursor` and `TurnID` independently, including empty strings.
 
 Open events before sending work: `agent.Events(ctx, AgentEventsOptions{})` waits
 for native `on_open`. Opening errors return a nil stream. The opening context

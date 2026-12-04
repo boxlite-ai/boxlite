@@ -4,6 +4,81 @@ One runner service manages many BoxLite VMs and exposes their lifecycle, executi
 
 # BoxLite Runner
 
+## Agent turns and event streams
+
+Create an agent with an authenticated `POST /v1/boxes/{boxId}/agents` and
+`{"agent":"opencode"}`. The runner returns 201 with the adapter's agent ID
+and a `Location` header. GET that location to read the resource before sending
+a turn. OpenCode returns `state: null` while its state query is unsupported.
+
+Under that resource, POST to `close` to close the agent. Under a turn, POST to
+`steer` with steering input or to `interrupt` to request interruption. An
+accepted close or interrupt returns 204 with an empty body.
+
+Send a turn with `POST /v1/boxes/{boxId}/agents/{agentId}/turns` and a body such
+as `{"text":"Review the change","options":{"mode":"reject"}}`. On success the
+runner returns 201 with the turn snapshot. Follow its `Location` with GET to
+read the turn under the same Box and agent.
+
+For a pending request, POST to `requests/{requestId}/respond` under the agent.
+Use `{"response":{"type":"answer","text":"yes"}}` to answer a question, or
+`{"response":{"type":"permission","approved":false}}` to deny permission.
+A supported response returns 200 with the resulting turn snapshot. Adapters
+that lack this operation return 400 with the error code `unsupported`.
+
+Send and respond forward an optional `Idempotency-Key` to the adapter. If a
+mutation succeeds but its snapshot cannot be read, the client receives an error.
+The runner submits each mutation once.
+
+Open `GET /v1/boxes/{boxId}/agents/{agentId}/events` before sending a turn
+to observe its first event. The runner waits for the Go SDK subscription to
+open, then flushes `: connected` as the first SSE comment. An idle stream
+receives a comment every 20 seconds. Use `?turn_id={turnId}` to subscribe
+to a single turn under the agent. An explicitly empty `turn_id` still requests
+a turn lookup. OpenCode returns 404 before the stream opens.
+
+When resuming a subscription, `Last-Event-ID` takes precedence over `?after=`.
+An explicitly empty header overrides a nonempty query value. In outgoing
+events, a null cursor omits the SSE id line, and an empty id resets the client's cursor.
+Supply each of `turn_id` and `after` at most once. Repeating either query
+parameter returns 400 before the runner looks up the Box. The resume header
+accepts printable ASCII and horizontal tabs, matching the Rust REST endpoint.
+Replay support depends on the adapter. An unsupported cursor returns a JSON
+error before the stream opens. If a read fails after the stream opens, the
+runner writes an `error` event when the client is connected and the writer
+can still flush. If the Go SDK event buffer fills, the runner forwards the
+queued events in order, sends `resource_exhausted` in the terminal error
+event, then closes the stream. If the SDK runtime closes during a live
+subscription, the terminal error code is `upstream_unavailable`.
+
+Disconnecting an observer releases its subscription. The agent can continue
+processing the turn. Runner shutdown signals active streams to exit, and each
+write and flush has a deadline.
+
+To verify observer release on a real VM, set `BOXLITE_TEST_OPENCODE_BINARY`
+to the OpenCode 2.2.2 glibc Linux executable for the VM architecture and run
+`make test:integration:runner:agents`. The test opens an SSE subscription,
+sends a turn, disconnects while the model is answering, then reads the
+completed turn through the runner. Use `FILTER=TestAgentVMQuietStreamAndShutdown`
+to keep a subscription open across an idle heartbeat, observe a new turn on
+the same connection, then signal runner shutdown while the model is answering.
+The client receives the terminal error and the turn can still finish.
+
+Use `FILTER=TestAgentVMResourceOwnership` to verify turn lookup across two
+OpenCode sessions in one Box. The owner reads its turn. The second agent
+receives a JSON 404 for the same turn ID.
+
+The latency test measures the SDK's `Agents.Get` and the runner's
+`POST /turns` on a warm OpenCode service.
+It reports p50 and p95 across 20 calls at each concurrency level (1 and 4)
+and checks that all accepted turns complete. Use
+`FILTER=TestAgentVMResolutionCost` to run just the latency test.
+
+The close and interrupt routes resolve the requested agent under its Box, and
+interrupt also resolves its turn under that agent. They return 204 only when
+the SDK confirms the operation; an unsupported control remains an error. Steer
+returns the adapter's receipt, which does not itself prove the model applied it.
+
 ## Memory quotas
 
 Create and recovery `memoryQuota` values are GiB numbers, including exact fractions:

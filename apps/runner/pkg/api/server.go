@@ -55,6 +55,7 @@ type ApiServerConfig struct {
 }
 
 func NewApiServer(config ApiServerConfig) *ApiServer {
+	streamCtx, stopStreams := context.WithCancel(context.Background())
 	return &ApiServer{
 		logger:      config.Logger.With(slog.String("component", "server")),
 		apiPort:     config.ApiPort,
@@ -63,6 +64,8 @@ func NewApiServer(config ApiServerConfig) *ApiServer {
 		tlsKeyFile:  config.TLSKeyFile,
 		enableTLS:   config.EnableTLS,
 		logRequests: config.LogRequests,
+		streamCtx:   streamCtx,
+		stopStreams: stopStreams,
 	}
 }
 
@@ -76,6 +79,8 @@ type ApiServer struct {
 	httpServer  *http.Server
 	router      *gin.Engine
 	logRequests bool
+	streamCtx   context.Context
+	stopStreams context.CancelFunc
 }
 
 func (a *ApiServer) Start(ctx context.Context) error {
@@ -97,6 +102,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 	gin.DefaultErrorWriter = &log.ErrorLogWriter{}
 
 	a.router = gin.New()
+	a.router.UseRawPath = true
 	a.router.Use(common_errors.Recovery())
 
 	gin.SetMode(gin.ReleaseMode)
@@ -164,6 +170,9 @@ func (a *ApiServer) Start(ctx context.Context) error {
 		boxliteApi.DELETE("/:boxId/ssh", controllers.BoxliteSSHDisable)
 		boxliteApi.Handle(http.MethodConnect, "/:boxId/network/tunnel", controllers.BoxliteNetworkTunnel(boxControllerLogger))
 	}
+	agentApi := a.router.Group("/v1/boxes")
+	agentApi.Use(controllers.AgentAuthentication(a.apiToken))
+	controllers.RegisterAgentRoutes(agentApi, a.streamCtx)
 
 	a.httpServer = &http.Server{
 		Addr:    address,
@@ -190,6 +199,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 }
 
 func (a *ApiServer) Stop() {
+	a.stopStreams()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := a.httpServer.Shutdown(ctx); err != nil {

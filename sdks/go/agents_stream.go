@@ -171,13 +171,13 @@ func runtimeAgentClosed(r *Runtime) bool {
 	}
 }
 
-func openAgentEvents[P comparable](ctx context.Context, h *agentHandle[P], options AgentEventsOptions, submit func(P, *C.struct_CAgentEventsOptions, C.uintptr_t, *C.CBoxliteError) C.enum_BoxliteErrorCode) (AgentEventStream, error) {
+func openAgentEvents[P comparable](ctx context.Context, h *agentHandle[P], after *string, submit func(P, *C.struct_CAgentEventsOptions, C.uintptr_t, *C.CBoxliteError) C.enum_BoxliteErrorCode) (*agentEventStream, error) {
 	if err := agentContextError(ctx); err != nil {
 		return nil, err
 	}
 	var args agentArguments
 	defer args.free()
-	opts := C.struct_CAgentEventsOptions{after: args.string(options.After, "after", true)}
+	opts := C.struct_CAgentEventsOptions{after: args.optionalString(after, "after")}
 	if args.err != nil {
 		return nil, args.err
 	}
@@ -238,14 +238,48 @@ func openAgentEvents[P comparable](ctx context.Context, h *agentHandle[P], optio
 	}
 }
 func (a *Agent) Events(ctx context.Context, options AgentEventsOptions) (AgentEventStream, error) {
+	stream, err := a.openEvents(ctx, nonemptyAgentString(options.After))
+	if err != nil {
+		return nil, err
+	}
+	return stream, nil
+}
+
+// EventsWithPresence preserves a supplied resume cursor and optional fields in incoming events.
+func (a *Agent) EventsWithPresence(ctx context.Context, options AgentEventsOptionsWithPresence) (AgentEventStreamWithPresence, error) {
+	stream, err := a.openEvents(ctx, options.After)
+	if err != nil {
+		return nil, err
+	}
+	return &agentPresenceStream{stream}, nil
+}
+
+func (a *Agent) openEvents(ctx context.Context, after *string) (*agentEventStream, error) {
 	defer runtime.KeepAlive(a)
-	return openAgentEvents(ctx, agentSessionOf(a), options, func(p *C.struct_CAgent, o *C.struct_CAgentEventsOptions, t C.uintptr_t, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
+	return openAgentEvents(ctx, agentSessionOf(a), after, func(p *C.struct_CAgent, o *C.struct_CAgentEventsOptions, t C.uintptr_t, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
 		return C.go_agent_events(p, o, t, e)
 	})
 }
 func (t *AgentTurn) Events(ctx context.Context, options AgentEventsOptions) (AgentEventStream, error) {
+	stream, err := t.openEvents(ctx, nonemptyAgentString(options.After))
+	if err != nil {
+		return nil, err
+	}
+	return stream, nil
+}
+
+// EventsWithPresence preserves a supplied resume cursor and optional fields in incoming events.
+func (t *AgentTurn) EventsWithPresence(ctx context.Context, options AgentEventsOptionsWithPresence) (AgentEventStreamWithPresence, error) {
+	stream, err := t.openEvents(ctx, options.After)
+	if err != nil {
+		return nil, err
+	}
+	return &agentPresenceStream{stream}, nil
+}
+
+func (t *AgentTurn) openEvents(ctx context.Context, after *string) (*agentEventStream, error) {
 	defer runtime.KeepAlive(t)
-	return openAgentEvents(ctx, agentTurnOf(t), options, func(p *C.struct_CAgentTurn, o *C.struct_CAgentEventsOptions, t C.uintptr_t, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
+	return openAgentEvents(ctx, agentTurnOf(t), after, func(p *C.struct_CAgentTurn, o *C.struct_CAgentEventsOptions, t C.uintptr_t, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
 		return C.go_agent_turn_events(p, o, t, e)
 	})
 }
@@ -265,7 +299,18 @@ func (s *agentSubscription) readContextErrorLocked(ctx context.Context) error {
 	return readErr
 }
 
+type agentPresenceStream struct{ *agentEventStream }
+
+func (stream *agentPresenceStream) Next(ctx context.Context) (*AgentEventWithPresence, error) {
+	return stream.nextWithPresence(ctx)
+}
+
 func (stream *agentEventStream) Next(ctx context.Context) (*AgentEvent, error) {
+	event, err := stream.nextWithPresence(ctx)
+	return event.legacy(), err
+}
+
+func (stream *agentEventStream) nextWithPresence(ctx context.Context) (*AgentEventWithPresence, error) {
 	defer runtime.KeepAlive(stream)
 	if ctx == nil {
 		return nil, agentJSONError(ErrInvalidArgument, "nil context")
@@ -295,7 +340,7 @@ func (stream *agentEventStream) Next(ctx context.Context) (*AgentEvent, error) {
 			s.queue = s.queue[1:]
 			s.bytes -= len(raw)
 			s.mu.Unlock()
-			return parseAgentEvent(raw)
+			return parseAgentEventWithPresence(raw)
 		}
 		if s.err != nil {
 			err := s.err

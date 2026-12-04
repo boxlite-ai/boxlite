@@ -1061,6 +1061,16 @@ enum BoxliteErrorCode boxlite_agent_turn_events(struct CAgentTurn *handle,
                                                 void *user_data,
                                                 CBoxliteError *out_error);
 
+// Return the session ID as owned UTF-8. Release it with boxlite_free_string.
+// A supplied output is cleared on failure, including an embedded NUL.
+enum BoxliteErrorCode boxlite_agent_id(struct CAgent *agent, char **out, CBoxliteError *error);
+
+// Return the implementation name as owned UTF-8. Release it with boxlite_free_string.
+// A supplied output is cleared on failure, including an embedded NUL.
+enum BoxliteErrorCode boxlite_agent_implementation(struct CAgent *agent,
+                                                   char **out,
+                                                   CBoxliteError *error);
+
 // Read a consistent agent state snapshot.
 // Release a returned JSON string with boxlite_free_string.
 // out_json and out_error may be null or writable. out_json is cleared on error.

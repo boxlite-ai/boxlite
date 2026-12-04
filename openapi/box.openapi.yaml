@@ -1549,6 +1549,10 @@ paths:
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}:
@@ -1571,6 +1575,10 @@ paths:
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/close:
@@ -1597,6 +1605,9 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns:
@@ -1632,7 +1643,10 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
         "429": {$ref: "#/components/responses/AgentExhausted"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/events:
@@ -1663,6 +1677,10 @@ paths:
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/requests/{request_id}/respond:
@@ -1694,6 +1712,9 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns/{turn_id}/steer:
@@ -1725,7 +1746,10 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
         "429": {$ref: "#/components/responses/AgentExhausted"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns/{turn_id}/interrupt:
@@ -1753,6 +1777,9 @@ paths:
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
   /{prefix}/boxes/{box_id}/agents/{agent_id}/turns/{turn_id}:
@@ -1776,6 +1803,10 @@ paths:
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
 
@@ -2607,6 +2638,31 @@ components:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorResponse"}
           example: {error: {message: "queue full", type: ResourceExhaustedError, code: resource_exhausted, request_id: req_1}}
+
+    AgentSessionReaped:
+      description: The agent session has been reaped; this does not indicate an expired event cursor.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          example: {error: {message: "agent session has been reaped", type: SessionReapedError, code: session_reaped, request_id: req_1}}
+
+    AgentUnprocessable:
+      description: A core image or execution error occurred; idempotency-key conflicts do not use this response.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          examples:
+            image:
+              value: {error: {message: "image unavailable", type: ImageError, code: image_pull_failed, request_id: req_1}}
+            execution:
+              value: {error: {message: "execution failed", type: ExecutionError, code: execution_failed, request_id: req_1}}
+
+    AgentInternal:
+      description: An internal runtime or storage error occurred.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          example: {error: {message: "internal error", type: InternalError, code: internal, request_id: req_1}}
 
     AgentUnavailable:
       description: Agent unreachable or stop unconfirmed
