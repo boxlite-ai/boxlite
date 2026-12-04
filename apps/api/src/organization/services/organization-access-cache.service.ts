@@ -41,12 +41,18 @@ export type OrganizationMembershipReference = {
   userId: string
 }
 
-// PostgreSQL matches UUIDs case-insensitively while Redis keys are exact, so a
-// mixed-case organization identifier from a URL must share the entry its canonical
-// form fills and invalidates. Every reader and writer of `organization:<id>` goes
-// through here.
+// PostgreSQL reads a uuid from any of its text spellings (hyphenated, bare or
+// braced, in any case) while Redis keys are exact, so every spelling of an
+// organization identifier from a URL must share the entry its canonical form fills
+// and invalidates. Every reader and writer of `organization:<id>` goes through here.
+const UUID_HEX = /^[0-9a-f]{32}$/
 export function canonicalOrganizationId(organizationId: string): string {
-  return organizationId.toLowerCase()
+  const hex = organizationId
+    .toLowerCase()
+    .replace(/^urn:uuid:/, '')
+    .replace(/[{}-]/g, '')
+  if (!UUID_HEX.test(hex)) return organizationId.toLowerCase()
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
 // A user id is an opaque, case-sensitive string from the identity provider, and
@@ -177,7 +183,9 @@ export class OrganizationAccessCache {
     try {
       return await this.redis.get(key)
     } catch (error) {
-      logger.warn(`Could not read generation ${key}; loading uncached: ${error}`)
+      logger.warn(
+        `Could not read generation ${key}; loading from the database, coalescing under generation 0: ${error}`,
+      )
       return undefined
     }
   }

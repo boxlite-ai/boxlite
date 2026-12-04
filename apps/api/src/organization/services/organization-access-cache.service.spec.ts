@@ -170,6 +170,25 @@ describe('OrganizationAccessCache degraded Redis', () => {
     expect(redis.generations.get('organization-access:generation:organization:org-1')).toBe(2)
   })
 
+  // PostgreSQL reads a uuid from its hyphenated, bare or braced spelling alike.
+  it('keys every spelling of an organization uuid with one entry', async () => {
+    const redis = new FakeRedis()
+    const cache = new OrganizationAccessCache(redis as any)
+    const loader = jest.fn().mockResolvedValue(org('0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f'))
+
+    await cache.getOrganization('0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F', loader)
+    await cache.getOrganization('{0f0f0f0f-0F0F-0f0f-0F0F-0f0f0f0f0f0f}', loader)
+    await cache.getOrganization('0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f', loader)
+
+    expect(loader).toHaveBeenCalledTimes(1)
+    expect([...redis.values.keys()]).toEqual(['organization:0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f'])
+    await cache.invalidateOrganization('0F0F0F0F-0F0F-0F0F-0F0F-0F0F0F0F0F0F')
+    expect(redis.values.size).toBe(0)
+    expect([...redis.generations.keys()]).toEqual([
+      'organization-access:generation:organization:0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f',
+    ])
+  })
+
   it('keys memberships by the exact user id, which PostgreSQL compares case-sensitively', async () => {
     const redis = new FakeRedis()
     const cache = new OrganizationAccessCache(redis as any)
