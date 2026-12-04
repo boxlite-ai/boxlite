@@ -377,7 +377,7 @@ export interface JsBoxOptions {
   advanced?: JsAdvancedBoxOptions;
   security?: JsSecurityOptions;
   healthCheck?: JsHealthCheckOptions;
-  secrets?: JsSecret[];
+  secrets?: (JsSecret | { secret: string })[];
 }
 
 export interface JsOptions {

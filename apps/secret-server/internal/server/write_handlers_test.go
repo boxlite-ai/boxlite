@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -110,6 +111,189 @@ func TestIntegration(t *testing.T) {
 			t.Fatalf("status=%d body=%s, want %d %s", w.Code, w.Body.String(), status, code)
 		}
 	}
+	t.Run("organization creation and metadata-only resolution", func(t *testing.T) {
+		const otherOrg = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+		orgPath := func(id string) string { return "/internal/v1/organizations/" + id + "/secrets" }
+		request := func(id, suffix, body string) *httptest.ResponseRecorder {
+			return call(http.MethodPost, orgPath(id)+suffix, body, "token", "application/json")
+		}
+		data, err := json.Marshal(map[string]any{"created_by": "creator", "secret": first})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertCode(call(http.MethodPost, orgPath(org), string(data), "wrong", "application/json"), 401, "unauthorized")
+		created := request(org, "", string(data))
+		var reply map[string]string
+		if created.Code != 201 || json.Unmarshal(created.Body.Bytes(), &reply) != nil || len(reply) != 2 || reply["name"] != first.Name || !isUUID(reply["id"]) {
+			t.Fatalf("invalid organization secret creation response, status %d", created.Code)
+		}
+		var encrypted bool
+		if err := pool.QueryRow(ctx, "SELECT scope='org' AND box_id IS NULL AND ciphertext <> $2 AND organization_id=$3 FROM secret WHERE id=$1", reply["id"], []byte(first.Value), org).Scan(&encrypted); err != nil || !encrypted {
+			t.Fatalf("expected encrypted organization row: %v", err)
+		}
+		assertCode(request(org, "", strings.Replace(string(data), first.Name, "api_key", 1)), 409, "secret_name_conflict")
+		resolve := `{"names":["api_key"]}`
+		missing := request(otherOrg, "/resolve", resolve)
+		assertCode(missing, 404, "secret_not_found")
+		found := request(org, "/resolve", resolve)
+		var refs struct {
+			Secrets []map[string]json.RawMessage `json:"secrets"`
+		}
+		if found.Code != 200 || json.Unmarshal(found.Body.Bytes(), &refs) != nil || len(refs.Secrets) != 1 {
+			t.Fatal("expected one resolved secret")
+		}
+		metadata := refs.Secrets[0]
+		if len(metadata) != 5 || string(metadata["id"]) != strconv.Quote(reply["id"]) || string(metadata["name"]) != strconv.Quote(first.Name) || metadata["hosts"] == nil || metadata["headers"] == nil || string(metadata["placeholder"]) != strconv.Quote(first.Placeholder) || strings.Contains(found.Body.String(), first.Value) {
+			t.Fatal("resolution must return only identity and routing policy")
+		}
+		if request(otherOrg, "", string(data)).Code != 201 {
+			t.Fatal("another organization must be able to reuse the name")
+		}
+		if _, err := pool.Exec(ctx, "UPDATE secret SET disabled_at=now() WHERE id=$1", reply["id"]); err != nil {
+			t.Fatal(err)
+		}
+		disabled := request(org, "/resolve", resolve)
+		if disabled.Code != missing.Code || disabled.Body.String() != missing.Body.String() {
+			t.Fatal("unavailable names must be indistinguishable")
+		}
+		resource := orgPath(org) + "/" + reply["id"]
+		get := func(path string) *httptest.ResponseRecorder { return call(http.MethodGet, path, "", "token", "") }
+		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodDelete} {
+			target := resource
+			if method == http.MethodGet {
+				target = orgPath(org) + "?limit=1"
+			}
+			assertCode(call(method, target, "", "wrong", ""), 401, "unauthorized")
+		}
+		list := get(orgPath(org) + "?limit=1")
+		var page struct {
+			Secrets []map[string]json.RawMessage `json:"secrets"`
+		}
+		if list.Code != 200 || list.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(list.Body.Bytes(), &page) != nil || len(page.Secrets) != 1 {
+			t.Fatal("expected one organization secret")
+		}
+		want, err := json.Marshal(map[string]any{"id": reply["id"], "name": first.Name, "hosts": first.Hosts, "headers": first.Headers, "placeholder": first.Placeholder})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := json.Marshal(page.Secrets[0]); err != nil || !bytes.Equal(got, want) {
+			t.Fatal("expected exactly the stored identity, hosts, header templates and placeholder")
+		}
+		empty := get(orgPath(org) + "?limit=1&after=" + reply["id"])
+		if empty.Code != 200 || strings.TrimSpace(empty.Body.String()) != `{"secrets":[]}` {
+			t.Fatal("expected empty final page")
+		}
+		assertCode(get(orgPath(org)+"?limit=1002"), 422, "invalid_page")
+		assertCode(get(orgPath(org)+"?limit=1&after=bad"), 422, "invalid_page")
+		head := func(path string) int { return call(http.MethodHead, path, "", "token", "").Code }
+		remove := func(path string) int { return call(http.MethodDelete, path, "", "token", "").Code }
+		foreign := orgPath(otherOrg) + "/" + reply["id"]
+		if head(foreign) != 404 || remove(foreign) != 204 || head(resource) != 204 {
+			t.Fatal("foreign deletion changed the owner")
+		}
+		private := call(http.MethodPost, "/internal/v1/boxes/BoxListScope/secrets", encode(org, []wireSecret{second}), "token", "application/json")
+		var privateID string
+		if private.Code != 201 || pool.QueryRow(ctx, "SELECT id::text FROM secret WHERE box_id='BoxListScope'").Scan(&privateID) != nil {
+			t.Fatal("could not create private secret")
+		}
+		privatePath := orgPath(org) + "/" + privateID
+		if head(privatePath) != 404 || remove(privatePath) != 204 || get(orgPath(org)+"?limit=100").Body.String() != list.Body.String() {
+			t.Fatal("box-owned secret appeared in organization management")
+		}
+		var exists bool
+		if err := pool.QueryRow(ctx, "SELECT EXISTS (SELECT FROM secret WHERE id=$1)", privateID).Scan(&exists); err != nil || !exists {
+			t.Fatal("box-owned secret was deleted")
+		}
+		if remove(resource) != 204 || remove(resource) != 204 || head(resource) != 404 {
+			t.Fatal("expected idempotent scoped deletion")
+		}
+		recreated := request(org, "", string(data))
+		var replacement map[string]string
+		if recreated.Code != 201 || json.Unmarshal(recreated.Body.Bytes(), &replacement) != nil || replacement["id"] == reply["id"] || remove(resource) != 204 || request(org, "/resolve", resolve).Code != 200 {
+			t.Fatal("stale deletion affected recreated name")
+		}
+
+	})
+	t.Run("organization secret request validation", func(t *testing.T) {
+		const collection = "/internal/v1/organizations/" + org + "/secrets"
+		const badOwner = "/internal/v1/organizations/bad/secrets"
+		const resolve = collection + "/resolve"
+		tooManyNames := `{"names":[` + strings.Repeat(`"a",`, 64) + `"a"]}`
+		for _, tc := range []struct {
+			name, method, path, body string
+			status                   int
+			code, field              string
+		}{
+			{"list invalid owner", "GET", badOwner + "?limit=1", "", 422, "org_id_invalid", "org_id"},
+			{"create invalid owner", "POST", badOwner, "{}", 422, "org_id_invalid", "org_id"},
+			{"check invalid ID", "HEAD", collection + "/bad", "", 422, "", ""},
+			{"delete invalid owner", "DELETE", badOwner + "/" + org, "", 422, "invalid_secret_owner", "path"},
+			{"create unexpected field", "POST", collection, `{"org_id":"other"}`, 400, "malformed_json", ""},
+			{"create missing creator", "POST", collection, `{"secret":{}}`, 422, "created_by_invalid", "created_by"},
+			{"resolve oversize body", "POST", resolve, strings.Repeat("x", maxTransferBody+1), 413, "payload_too_large", ""},
+			{"resolve unexpected field", "POST", resolve, `{"name":"a"}`, 400, "malformed_json", ""},
+			{"resolve empty batch", "POST", resolve, `{"names":[]}`, 422, "invalid_count", "names"},
+			{"resolve over 64 names", "POST", resolve, tooManyNames, 422, "invalid_count", "names"},
+			{"resolve empty name", "POST", resolve, `{"names":[""]}`, 422, "name_invalid", "names"},
+			{"resolve equivalent names", "POST", resolve, `{"names":["api-key","API_KEY"]}`, 422, "name_invalid", "names"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				w := call(tc.method, tc.path, tc.body, "token", "application/json")
+				if w.Code != tc.status {
+					t.Fatalf("status = %d, want %d", w.Code, tc.status)
+				}
+				if tc.method == http.MethodHead {
+					return
+				}
+				var problem struct{ Code, Field string }
+				if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil || problem.Code != tc.code || problem.Field != tc.field {
+					t.Fatalf("problem = %+v, error = %v; want %s %q", problem, err, tc.code, tc.field)
+				}
+			})
+		}
+	})
+	t.Run("retirement is scoped and prevents delayed transfers", func(t *testing.T) {
+		const otherOrg = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+		forget := func(boxID, orgID string) *httptest.ResponseRecorder {
+			r := httptest.NewRequest(http.MethodDelete, "/internal/v1/boxes/"+boxID+"/secrets", nil)
+			r.Header.Set("Authorization", "Bearer token")
+			r.Header.Set("X-Boxlite-Organization-Id", orgID)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			return w
+		}
+		const a, b = "BoxRetire001", "BoxRetire002"
+		assertCode(forget(a, ""), 422, "org_id_invalid")
+		assertCode(forget("bad", org), 422, "box_id_invalid")
+		write := func(id string) *httptest.ResponseRecorder {
+			return call(http.MethodPost, "/internal/v1/boxes/"+id+"/secrets", encode(org, []wireSecret{second}), "token", "application/json")
+		}
+		if write(a).Code != 201 || write(b).Code != 201 {
+			t.Fatal("box transfer failed")
+		}
+		if forget(a, otherOrg).Code != 204 || write(a).Code != 200 {
+			t.Fatal("foreign cleanup affected owner")
+		}
+		for range 2 {
+			if forget(a, org).Code != 204 {
+				t.Fatal("repeated cleanup failed")
+			}
+		}
+		assertCode(write(a), 409, "box_retired")
+		var remaining []string
+		rows, err := pool.Query(ctx, "SELECT box_id FROM secret WHERE box_id=ANY($1) ORDER BY box_id", []string{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		remaining, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil || len(remaining) != 1 || remaining[0] != b {
+			t.Fatalf("unexpected remaining box owners: %v", remaining)
+		}
+		if forget("BoxLateWrite", org).Code != 204 {
+			t.Fatal("retirement before transfer failed")
+		}
+		assertCode(write("BoxLateWrite"), 409, "box_retired")
+	})
 	assertCode(call(http.MethodPost, path, "not json", "wrong", "application/json"), 401, "unauthorized")
 	assertCode(call(http.MethodPost, path, "{}", "token", "text/plain"), 415, "unsupported_media_type")
 	assertCode(post(`{"secrets":[]}`), 400, "malformed_json")
@@ -201,7 +385,7 @@ func TestIntegration(t *testing.T) {
 		status                    int
 	}{
 		{http.MethodGet, "/internal/v1/missing", "not_found", "", 404},
-		{http.MethodGet, path, "method_not_allowed", "POST", 405},
+		{http.MethodGet, path, "method_not_allowed", "POST, DELETE", 405},
 		{http.MethodPost, "/internal/v1/secrets/" + firstID, "method_not_allowed", "GET, HEAD", 405},
 	} {
 		w := call(tc.method, tc.path, "", "token", "")
@@ -419,19 +603,45 @@ func TestIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("metadata masks database errors", func(t *testing.T) {
+	t.Run("secret routes mask database errors", func(t *testing.T) {
 		closed, err := pgxpool.NewWithConfig(ctx, pool.Config())
 		if err != nil {
 			t.Fatal(err)
 		}
 		closed.Close()
-		r := httptest.NewRequest(http.MethodGet, "/internal/v1/secrets/"+firstID, nil)
-		r.Header.Set("Authorization", "Bearer token")
-		w := httptest.NewRecorder()
-		routes(config, closed.Ping, nil, nil, writeRoutes(closed, cipher)).ServeHTTP(w, r)
-		var problem struct{ Code, Title string }
-		if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil || w.Code != 500 || problem.Code != "internal_error" || problem.Title != http.StatusText(500) {
-			t.Fatalf("metadata: status=%d problem=%+v decode error=%v", w.Code, problem, err)
+		handler := routes(config, closed.Ping, nil, nil, writeRoutes(closed, cipher))
+		const collection = "/internal/v1/organizations/" + org + "/secrets"
+		create, err := json.Marshal(map[string]any{"created_by": "creator", "secret": first})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ method, path, body string }{
+			{"GET", "/internal/v1/secrets/" + firstID, ""},
+			{"GET", collection + "?limit=1", ""},
+			{"HEAD", collection + "/" + firstID, ""},
+			{"DELETE", collection + "/" + firstID, ""},
+			{"POST", collection, string(create)},
+			{"POST", collection + "/resolve", `{"names":["api_key"]}`},
+			{"DELETE", path, ""},
+		} {
+			t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+				r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+				r.Header.Set("Authorization", "Bearer token")
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("X-Boxlite-Organization-Id", org)
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				if w.Code != 500 {
+					t.Fatalf("status = %d, want 500", w.Code)
+				}
+				if tc.method == http.MethodHead {
+					return
+				}
+				var problem struct{ Code, Title string }
+				if err := json.Unmarshal(w.Body.Bytes(), &problem); err != nil || problem.Code != "internal_error" || problem.Title != http.StatusText(500) {
+					t.Fatalf("problem = %+v, decode error = %v", problem, err)
+				}
+			})
 		}
 	})
 

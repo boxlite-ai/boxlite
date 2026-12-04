@@ -5,6 +5,8 @@
  */
 
 import { Module } from '@nestjs/common'
+import { BoxSecretCleanupService } from './services/box-secret-cleanup.service'
+import { OrgSecretRetirementService } from './services/org-secret-retirement.service'
 import { SecretCredentialService } from './services/secret-credential.service'
 import { SecretCredentialController } from './controllers/secret-credential.controller'
 import { DataSource } from 'typeorm'
@@ -125,6 +127,8 @@ import { GcpDiskClient } from './services/gcp-disk-client'
     FeatureUsageController,
   ],
   providers: [
+    BoxSecretCleanupService,
+    OrgSecretRetirementService,
     SecretCredentialService,
     SecretServerClient,
     CheckpointService,
@@ -183,6 +187,8 @@ import { GcpDiskClient } from './services/gcp-disk-client'
     },
   ],
   exports: [
+    OrgSecretRetirementService,
+    SecretServerClient,
     CheckpointService,
     CheckpointRecoverService,
     BoxService,

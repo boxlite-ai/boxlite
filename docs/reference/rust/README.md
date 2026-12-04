@@ -99,7 +99,7 @@ let runtime = BoxliteRuntime::default_runtime();
 | `default_runtime` | `fn default_runtime() -> &'static Self` | Get/create global singleton |
 | `try_default_runtime` | `fn try_default_runtime() -> Option<&'static Self>` | Get global if initialized |
 | `init_default_runtime` | `fn init_default_runtime(options: BoxliteOptions) -> BoxliteResult<()>` | Initialize global with options |
-| `create` | `async fn create(&self, options: BoxOptions, name: Option<String>) -> BoxliteResult<LiteBox>` | Create a new box |
+| `create` | `async fn create(&self, options: CreateBoxOptions<impl Into<CreateSecret>>, name: Option<String>) -> BoxliteResult<LiteBox>` | Create a new box |
 | `get` | `async fn get(&self, id_or_name: &str) -> BoxliteResult<Option<LiteBox>>` | Get box by ID or name |
 | `get_info` | `async fn get_info(&self, id_or_name: &str) -> BoxliteResult<Option<BoxInfo>>` | Get box info without handle |
 | `list_info` | `async fn list_info(&self) -> BoxliteResult<Vec<BoxInfo>>` | List all boxes |
@@ -1074,7 +1074,7 @@ pub struct BoxOptions {
     /// Inbound reachability of exposed services
     pub inbound_network: NetworkSpec,
 
-    /// Secrets injected into a request header on outbound HTTPS requests
+    /// Inline secret values
     pub secrets: Vec<Secret>,
 
     /// Port mappings
@@ -1094,6 +1094,20 @@ pub struct BoxOptions {
     /// Advanced options for expert users (capabilities, security, mount isolation).
     pub advanced: AdvancedBoxOptions,
 }
+```
+
+`BoxOptions.secrets` accepts inline `Secret` values directly. On a hosted
+runtime, call `with_secret_reference(name)` once for each saved organization
+secret. Both `create` and `get_or_create` accept the result. Each call appends
+a reference in order and the SDK sends the entries together when creating the Box.
+
+```rust
+let options = boxlite::BoxOptions {
+    secrets: vec![inline_secret],
+    ..Default::default()
+};
+let options = options.with_secret_reference("openai");
+let worker = runtime.create(options, Some("worker".into())).await?;
 ```
 
 #### Example

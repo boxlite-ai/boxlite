@@ -217,6 +217,12 @@ export class VolumeSpecDto {
   read_only?: false
 }
 
+export class NamedSecretDto {
+  @IsString()
+  @IsNotEmpty()
+  secret: string
+}
+
 export class SecretSpecDto {
   @IsString()
   @IsNotEmpty()
@@ -339,8 +345,18 @@ export class CreateBoxDto {
   @IsOptional()
   @IsArray()
   @ValidateNested({ each: true })
-  @Type(() => SecretSpecDto)
-  secrets?: SecretSpecDto[]
+  @Transform(
+    ({ value }) =>
+      Array.isArray(value)
+        ? value.map((item) =>
+            item && typeof item === 'object' && 'secret' in item
+              ? plainToInstance(NamedSecretDto, item)
+              : plainToInstance(SecretSpecDto, item),
+          )
+        : value,
+    { toClassOnly: true },
+  )
+  secrets?: (SecretSpecDto | NamedSecretDto)[]
 
   // The remaining CreateBoxRequest fields this server does not implement.
   // Without these, whitelisting reports them as a bare "property X should not

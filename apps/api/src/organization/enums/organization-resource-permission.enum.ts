@@ -57,6 +57,8 @@ export enum OrganizationResourcePermission {
   READ_APPS = 'read:apps',
   WRITE_APPS = 'write:apps',
   DELETE_APPS = 'delete:apps',
+  WRITE_SECRETS = 'write:secrets',
+  READ_SECRETS = 'read:secrets',
 }
 
 export const APP_HOSTING_PERMISSIONS = [
