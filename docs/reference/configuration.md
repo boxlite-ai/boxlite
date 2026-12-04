@@ -495,25 +495,6 @@ export BOXLITE_HOME=/custom/boxlite
 python script.py
 ```
 
-### `BOXLITE_RUNTIME_DIR`
-
-Override the default directory BoxLite searches for runtime binaries such as
-`boxlite-shim` and `jailer`. Use a colon-separated list to search multiple directories
-in order.
-
-```bash
-export BOXLITE_RUNTIME_DIR=/custom/boxlite/runtime
-```
-
-Successful binary lookups are cached in memory per environment snapshot, keyed by
-`BOXLITE_RUNTIME_DIR` and the platform's dynamic library paths (`LD_LIBRARY_PATH`
-on Linux; `DYLD_LIBRARY_PATH` and `DYLD_FALLBACK_LIBRARY_PATH` on macOS). BoxLite
-only caches results when the search paths and the result are all absolute. Misses
-are retried on the next lookup so binaries that appear later can be found.
-
-Portal Unix socket connections start with a 1 ms retry delay that doubles up to
-100 ms, minimizing startup latency on local sockets.
-
 ### `RUST_LOG`
 
 Enable debug logging for troubleshooting.

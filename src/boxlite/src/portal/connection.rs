@@ -14,11 +14,8 @@ use tokio::sync::OnceCell;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
-const INITIAL_BACKOFF_MS: u64 = 1;
-const BACKOFF_FACTOR: f64 = 2.0;
-const MAX_RETRY_INTERVAL_MS: u64 = 100;
-// Leave enough attempts for the 30-second connection deadline to take precedence.
-const MAX_RETRIES: u32 = 320;
+const INITIAL_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(1);
+const MAX_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Lazy connection to guest.
 ///
@@ -84,9 +81,8 @@ async fn connect_unix(socket_path: &Path) -> BoxliteResult<Channel> {
 
 async fn connect_with_retry(socket_path: &Path) -> io::Result<UnixStream> {
     // Guest readiness can precede libkrun's host listener. Tonic's connect
-    // timeout bounds this entire future, including the sleeps.
-    let mut backoff_ms = INITIAL_BACKOFF_MS;
-    let mut retries = 0;
+    // timeout bounds this entire future, including every asynchronous backoff.
+    let mut retry_delay = INITIAL_CONNECT_RETRY_DELAY;
     loop {
         match UnixStream::connect(socket_path).await {
             Ok(stream) => return Ok(stream),
@@ -96,13 +92,8 @@ async fn connect_with_retry(socket_path: &Path) -> io::Result<UnixStream> {
                     ErrorKind::NotFound | ErrorKind::ConnectionRefused
                 ) =>
             {
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                retries += 1;
-                if retries >= MAX_RETRIES {
-                    return Err(error);
-                }
-                backoff_ms =
-                    ((backoff_ms as f64 * BACKOFF_FACTOR) as u64).min(MAX_RETRY_INTERVAL_MS);
+                tokio::time::sleep(retry_delay).await;
+                retry_delay = (retry_delay * 2).min(MAX_CONNECT_RETRY_DELAY);
             }
             Err(error) => return Err(error),
         }

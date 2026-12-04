@@ -7,70 +7,12 @@
 //! 2. Compile-time `BOXLITE_DEFAULT_RUNTIME_DIR` (in-tree: `target/<profile>/runtime`;
 //!    crates.io / dependency debug: `OUT_DIR/runtime`)
 //! 3. Embedded runtime cache (e.g., `~/.local/share/boxlite/runtimes/v{VERSION}-{COMMIT}-{HASH}/`) - Self-contained SDKs
-//! 4. `DYLD_LIBRARY_PATH` and `DYLD_FALLBACK_LIBRARY_PATH` (macOS) / `LD_LIBRARY_PATH` (Linux)
+//! 4. `DYLD_LIBRARY_PATH` (macOS) / `LD_LIBRARY_PATH` (Linux) - User-specified runtime location
 //! 5. dladdr-based detection - For packaged/installed scenarios
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
-
-const LIBRARY_PATH_VARS: &[&str] = &[
-    #[cfg(target_os = "macos")]
-    "DYLD_LIBRARY_PATH",
-    #[cfg(target_os = "macos")]
-    "DYLD_FALLBACK_LIBRARY_PATH",
-    #[cfg(target_os = "linux")]
-    "LD_LIBRARY_PATH",
-];
-
-#[derive(Clone, Default, Eq, Hash, PartialEq)]
-struct BinarySearchEnv {
-    runtime_dir: Option<String>,
-    library_paths: [Option<String>; LIBRARY_PATH_VARS.len()],
-}
-
-impl BinarySearchEnv {
-    fn capture() -> Self {
-        Self {
-            runtime_dir: std::env::var("BOXLITE_RUNTIME_DIR").ok(),
-            library_paths: std::array::from_fn(|i| std::env::var(LIBRARY_PATH_VARS[i]).ok()),
-        }
-    }
-}
-
-#[derive(Default)]
-struct BinaryPathCache {
-    paths: Mutex<HashMap<BinarySearchEnv, HashMap<String, PathBuf>>>,
-}
-
-impl BinaryPathCache {
-    fn find(&self, binary_name: &str, env: BinarySearchEnv) -> BoxliteResult<PathBuf> {
-        if let Some(path) = self
-            .paths
-            .lock()
-            .unwrap()
-            .get(&env)
-            .and_then(|paths| paths.get(binary_name))
-        {
-            return Ok(path.clone());
-        }
-
-        let finder = RuntimeBinaryFinder::from_search_env(&env);
-        let path = finder.find(binary_name)?;
-        // Relative search paths can change meaning when the working directory changes.
-        if path.is_absolute() && finder.search_paths.iter().all(|dir| dir.is_absolute()) {
-            self.paths
-                .lock()
-                .unwrap()
-                .entry(env)
-                .or_default()
-                .insert(binary_name.to_owned(), path.clone());
-        }
-        Ok(path)
-    }
-}
 
 /// Builder for configuring [`RuntimeBinaryFinder`] with custom search paths.
 ///
@@ -133,19 +75,12 @@ impl RuntimeBinaryFinder {
     /// 2. Compile-time default (`target/<profile>/runtime` in-tree, `OUT_DIR/runtime`
     ///    for crates.io / dependency debug builds that do not embed)
     /// 3. Embedded runtime cache
-    /// 4. `DYLD_LIBRARY_PATH` and `DYLD_FALLBACK_LIBRARY_PATH` / `LD_LIBRARY_PATH`
+    /// 4. `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` (user-specified runtime location)
     /// 5. dladdr-based detection (for packaged scenarios)
     pub fn from_env() -> Self {
-        Self::from_search_env(&BinarySearchEnv::capture())
-    }
-
-    fn from_search_env(env: &BinarySearchEnv) -> Self {
         let mut builder = Self::builder();
 
-        for path in runtime_dirs_from(
-            env.runtime_dir.as_deref(),
-            option_env!("BOXLITE_DEFAULT_RUNTIME_DIR"),
-        ) {
+        for path in configured_runtime_dirs() {
             builder = builder.with_path(path);
         }
 
@@ -156,9 +91,26 @@ impl RuntimeBinaryFinder {
         }
 
         // 3. Library path environment variables
-        for paths in env.library_paths.iter().flatten() {
-            for path in paths.split(':').filter(|s| !s.is_empty()) {
-                builder = builder.with_path(path);
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(dyld_path) = std::env::var("DYLD_LIBRARY_PATH") {
+                for path in dyld_path.split(':').filter(|s| !s.is_empty()) {
+                    builder = builder.with_path(path);
+                }
+            }
+            if let Ok(dyld_fallback) = std::env::var("DYLD_FALLBACK_LIBRARY_PATH") {
+                for path in dyld_fallback.split(':').filter(|s| !s.is_empty()) {
+                    builder = builder.with_path(path);
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(ld_path) = std::env::var("LD_LIBRARY_PATH") {
+                for path in ld_path.split(':').filter(|s| !s.is_empty()) {
+                    builder = builder.with_path(path);
+                }
             }
         }
 
@@ -202,8 +154,7 @@ impl RuntimeBinaryFinder {
 
 /// Find a runtime binary by name using the default search configuration.
 ///
-/// Successful lookups are cached per environment snapshot when all paths are absolute.
-/// Misses are retried on subsequent calls.
+/// This is a convenience wrapper around [`RuntimeBinaryFinder::from_env`].
 ///
 /// # Example
 ///
@@ -211,8 +162,7 @@ impl RuntimeBinaryFinder {
 /// let shim_path = find_binary("boxlite-shim")?;
 /// ```
 pub fn find_binary(binary_name: &str) -> BoxliteResult<PathBuf> {
-    static CACHE: LazyLock<BinaryPathCache> = LazyLock::new(BinaryPathCache::default);
-    CACHE.find(binary_name, BinarySearchEnv::capture())
+    RuntimeBinaryFinder::from_env().find(binary_name)
 }
 
 /// Directories from `BOXLITE_RUNTIME_DIR`, else the debug non-embed compile-time path.
@@ -306,66 +256,6 @@ mod tests {
 
         let result = finder.find("test-binary").unwrap();
         assert_eq!(result, temp_dir1.path().join("test-binary"));
-    }
-
-    fn search_env(dir: &TempDir) -> BinarySearchEnv {
-        BinarySearchEnv {
-            runtime_dir: Some(dir.path().to_str().unwrap().to_owned()),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn caches_hits_per_binary_and_environment_snapshot() {
-        let cache = BinaryPathCache::default();
-        let first = TempDir::new().unwrap();
-        let second = TempDir::new().unwrap();
-        let first_env = search_env(&first);
-        let second_env = search_env(&second);
-        let binary = "cache-test-binary";
-        let other_binary = "cache-test-other-binary";
-        let first_path = first.path().join(binary);
-        let second_path = second.path().join(binary);
-        let other_path = first.path().join(other_binary);
-        for path in [&first_path, &second_path, &other_path] {
-            fs::write(path, "fake binary").unwrap();
-        }
-
-        assert_eq!(cache.find(binary, first_env.clone()).unwrap(), first_path);
-        fs::remove_file(&first_path).unwrap();
-        assert_eq!(cache.find(binary, first_env.clone()).unwrap(), first_path);
-        assert_eq!(cache.find(other_binary, first_env).unwrap(), other_path);
-        assert_eq!(cache.find(binary, second_env).unwrap(), second_path);
-    }
-
-    #[test]
-    fn retries_misses_after_binary_appears_in_same_environment() {
-        let cache = BinaryPathCache::default();
-        let dir = TempDir::new().unwrap();
-        let env = search_env(&dir);
-        let binary = "cache-test-late-binary";
-        let path = dir.path().join(binary);
-
-        assert!(cache.find(binary, env.clone()).is_err());
-        fs::write(&path, "fake binary").unwrap();
-        assert_eq!(cache.find(binary, env).unwrap(), path);
-    }
-
-    #[test]
-    fn skips_caching_when_a_search_path_is_relative() {
-        let cache = BinaryPathCache::default();
-        let dir = TempDir::new().unwrap();
-        let env = BinarySearchEnv {
-            runtime_dir: Some(format!("{}:cache-test-relative", dir.path().display())),
-            ..Default::default()
-        };
-        let binary = "cache-test-absolute-binary";
-        let path = dir.path().join(binary);
-        fs::write(&path, "fake binary").unwrap();
-
-        assert_eq!(cache.find(binary, env.clone()).unwrap(), path);
-        fs::remove_file(&path).unwrap();
-        assert!(cache.find(binary, env).is_err());
     }
 
     #[test]
