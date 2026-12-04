@@ -8,6 +8,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { UNCONFIRMED_PROTECTED_PLACEHOLDER } from '../errors/protected-placeholder.error'
 import { ProxyRegistryStore, ProxyReservation } from '../outbound-proxy/proxy-registry.store'
+import { OutboundUdpMode } from '../runner-adapter/network-policy'
 import { RunnerAdapter } from '../runner-adapter/runnerAdapter'
 import { BoxRepository } from '../repositories/box.repository'
 import {
@@ -74,10 +75,11 @@ export class ManagedOutboundBootstrap {
     )
   }
 
-  async seed(manager: EntityManager, box: Box, proxyName: string | null) {
+  async seed(manager: EntityManager, box: Box, proxyName: string | null, udp?: OutboundUdpMode) {
     const record = outboundRecord(box)
     const bootstrap = await this.makeIntent(manager, box, proxyName)
-    const control = { ...record, bootstrap }
+    if (udp !== undefined) bootstrap.key.policy.policy.udp = udp
+    const control = { ...record, ...(udp === undefined ? {} : { udp }), bootstrap }
     await manager.update(Box, box.id, { outboundControl: control })
     box.outboundControl = control
   }
@@ -168,7 +170,9 @@ export class ManagedOutboundBootstrap {
 
     try {
       const volumeRestart = !record.bootstrap.claim && !!record.bootstrap.restart && !!current.volumes?.length
-      if (!(await control.supportsProtectedBootstrap(true, volumeRestart))) return 'pending'
+      const udp = record.bootstrap.key.policy.policy.udp !== undefined
+      if (!(await control.supportsProtectedBootstrap(true, volumeRestart, ...(udp ? ([true] as const) : []))))
+        return 'pending'
       if (record.bootstrap.epoch) return await this.release(current, control)
       if (record.bootstrap.claim) return await this.recover(current, control)
       if (!record.bootstrap.restart && !placeholder) return 'pending'

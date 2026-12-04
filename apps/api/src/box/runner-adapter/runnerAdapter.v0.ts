@@ -305,11 +305,15 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     }
   }
 
-  async supportsProtectedBootstrap(recovery = false, volumeRestart = false): Promise<boolean> {
-    return (await this.protectedBootstrapCapability(recovery, volumeRestart)) === 'supported'
+  async supportsProtectedBootstrap(recovery = false, volumeRestart = false, udp = false): Promise<boolean> {
+    return (await this.protectedBootstrapCapability(recovery, volumeRestart, udp)) === 'supported'
   }
 
-  async protectedBootstrapCapability(recovery = false, volumeRestart = false): Promise<ProtectedBootCapability> {
+  async protectedBootstrapCapability(
+    recovery = false,
+    volumeRestart = false,
+    udp = false,
+  ): Promise<ProtectedBootCapability> {
     if (!this.bootstrapApi) return 'unverified'
     try {
       const { data } = await this.bootstrapApi.get('/v1/outbound-proxy/bootstrap', { timeout: 3000 })
@@ -326,6 +330,7 @@ export class RunnerAdapterV0 implements RunnerAdapter {
           ]
         : ['prepare', 'start', 'receipt', 'retire']
       if (volumeRestart) required.push('restart-volumes')
+      if (udp) required.push('managed-proxy-udp-v1')
       if (
         data?.runner_id !== this.runner.id ||
         data.version !== 1 ||

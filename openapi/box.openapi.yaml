@@ -1527,9 +1527,13 @@ paths:
         another write. After unbind acknowledgement, confirm Runtime release
         through authenticated installed null at the acknowledged ETag.
 
-        New TCP/UDP flows use the replacement allowlist. Existing flows retain
-        their policy. Disabled suspends NIC traffic, including DNS and inbound,
-        while preserving the control channel for re-enabling.
+        New flows use the replacement allowlist. Established TCP and ordinary
+        direct UDP flows retain their policy while the NIC stays enabled.
+        A managed policy replacement closes the previous UDP relay even if the
+        proxy name stays the same. Later datagrams use the replacement policy.
+
+        Disabled suspends NIC traffic, including DNS and inbound, while
+        preserving the control channel for re-enabling.
 
         Success confirms the exact candidate's application and persistence.
         If-Match uses strong comparison at conditional publication; false
@@ -4054,6 +4058,17 @@ components:
             create leaves the Box unbound. Explicit null is an unbind on update.
             Binding requires a compatible BoxLite Cloud Runner. V0 uses
             HTTPS bootstrap and V2 uses the versioned Runner job protocol.
+        udp:
+          type: string
+          enum: [blocked, proxy]
+          description: |
+            Optional external UDP behavior for a BoxLite Cloud proxy binding.
+            A new binding blocks external datagrams when this field is omitted
+            or set to `blocked`. A replacement that omits the field keeps the
+            stored preference while bound.
+            `proxy` requires enabled outbound networking and a UDP-capable
+            Runner and proxy. SOCKS5 uses UDP ASSOCIATE and HTTP or HTTPS uses
+            HTTP/1.1 CONNECT-UDP. Unbinding clears the preference.
 
     OutboundSnapshot:
       type: object
@@ -4151,7 +4166,7 @@ components:
     InboundNetworkSpec:
       type: object
       description: >
-        Inbound service access policy. Aligned field-for-field with
+        Inbound service access policy. Uses the same mode values as
         OutboundNetworkSpec.
       additionalProperties: false
       required: [mode]
@@ -4168,10 +4183,8 @@ components:
           items:
             type: string
           description: |
-            Not supported yet: a non-empty value is rejected with 400. The
-            field exists for shape symmetry with `OutboundNetworkSpec`; no
-            layer enforces an inbound allowlist today, so inbound access is
-            controlled by `mode` alone. Omit it, or send an empty array.
+            Omit this field or send an empty array. A non-empty value returns
+            HTTP 400. The `mode` field controls inbound access.
 
     SecretSpec:
       type: object

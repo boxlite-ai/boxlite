@@ -1323,6 +1323,14 @@ pub struct OutboundNetworkConfig {
     pub allow_net: Vec<String>,
 }
 
+/// External datagram routing for a managed outbound proxy binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundUdpMode {
+    Blocked,
+    Proxy,
+}
+
 impl OutboundNetworkConfig {
     /// Validate a complete replacement before contacting the network backend.
     pub fn validate(&self) -> boxlite_shared::errors::BoxliteResult<()> {
@@ -1365,12 +1373,11 @@ impl OutboundNetworkConfig {
     }
 }
 
-/// Wire shape for the inbound direction, aligned field-for-field with
-/// [`OutboundNetworkConfig`]. `Enabled` means services the box exposes are
+/// Wire shape for the inbound direction with `mode` and `allow_net`.
+/// `Enabled` means services the box exposes are
 /// reachable under each tunnel's access policy (public: no sign-in;
 /// private: tunnel token or membership); `Disabled` means they are unreachable from
-/// outside the box. `allow_net` exists for shape symmetry with outbound but
-/// is rejected when non-empty — no layer enforces an inbound allowlist yet.
+/// outside the box. `allow_net` accepts an omitted or empty list.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InboundNetworkConfig {

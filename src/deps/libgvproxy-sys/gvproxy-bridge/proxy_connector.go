@@ -129,17 +129,36 @@ func withJoinedClose(conn net.Conn) net.Conn {
 
 func (c joinedCloseConn) Close() error { return c.closeOnce() }
 
+type proxyNegotiation func(context.Context, net.Conn, netip.AddrPort) (net.Conn, error)
+
 func (cfg proxyConnectorConfig) connect(ctx context.Context, dial dialFunc, target egressTarget) (net.Conn, error) {
+	return cfg.connectTarget(ctx, dial, target, true, cfg.negotiate)
+}
+
+func (cfg proxyConnectorConfig) connectDatagram(ctx context.Context, dial dialFunc, target egressTarget) (net.Conn, error) {
+	return cfg.connectTarget(ctx, dial, target, false, func(ctx context.Context, conn net.Conn, address netip.AddrPort) (net.Conn, error) {
+		if cfg.scheme == "socks5" {
+			return openSOCKS5Datagrams(ctx, conn, cfg.endpoint.Addr().Unmap(), address, cfg.credential, dial)
+		}
+		stream, err := cfg.proxyStream(ctx, conn)
+		if err != nil {
+			return nil, err
+		}
+		return openHTTPDatagrams(stream, cfg, address)
+	})
+}
+
+func (cfg proxyConnectorConfig) connectTarget(ctx context.Context, dial dialFunc, target egressTarget, requireIPv4 bool, negotiate proxyNegotiation) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, upstreamDialTimeout)
 	defer cancel()
 	if err := proxySetupError(ctx, nil); err != nil {
 		return nil, err
 	}
 	if cfg.endpoint.Port() == 0 || target.Port == 0 ||
-		!cfg.permitsAddress(cfg.endpoint.Addr(), false) || !cfg.permitsAddress(target.PolicyIP, true) {
+		!cfg.permitsAddress(cfg.endpoint.Addr(), false) || !cfg.permitsAddress(target.PolicyIP, requireIPv4) {
 		return nil, proxyHandshakeFailed
 	}
-	if !cfg.permitsAddress(target.ConnectionIP, true) {
+	if !cfg.permitsAddress(target.ConnectionIP, requireIPv4) {
 		return nil, errProxyCandidate
 	}
 
@@ -157,7 +176,13 @@ func (cfg proxyConnectorConfig) connect(ctx context.Context, dial dialFunc, targ
 	raw := withJoinedClose(socket)
 	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	authority := netip.AddrPortFrom(target.ConnectionIP.Unmap(), target.Port)
-	conn, err := cfg.negotiate(ctx, raw, authority)
+	var conn net.Conn
+	deadline, _ := ctx.Deadline()
+	if raw.SetDeadline(deadline) != nil {
+		err = proxyHandshakeFailed
+	} else {
+		conn, err = negotiate(ctx, raw, authority)
+	}
 	if err == nil && raw.SetDeadline(time.Time{}) != nil {
 		err = proxyHandshakeFailed
 	}
@@ -168,33 +193,40 @@ func (cfg proxyConnectorConfig) connect(ctx context.Context, dial dialFunc, targ
 	}
 	if err = proxySetupError(ctx, err); err != nil {
 		_ = raw.Close()
+		if conn != nil {
+			_ = conn.Close()
+		}
 		return nil, proxyDialFailure{err}
 	}
-	// Close the owned socket directly. TLS close-notify can block on a proxy
-	// that stopped reading.
-	return joinedCloseConn{Conn: conn, closeOnce: raw.Close}, nil
+	return conn, nil
 }
 
 func (cfg proxyConnectorConfig) negotiate(ctx context.Context, conn net.Conn, authority netip.AddrPort) (net.Conn, error) {
-	deadline, _ := ctx.Deadline()
-	if conn.SetDeadline(deadline) != nil {
-		return nil, proxyHandshakeFailed
-	}
 	if cfg.scheme == "socks5" {
 		return conn, connectSOCKS5(conn, authority, cfg.credential)
 	}
-	if cfg.scheme == "https" {
-		client := tls.Client(conn, &tls.Config{
-			ServerName: cfg.serverName,
-			RootCAs:    cfg.roots,
-			NextProtos: []string{"http/1.1"},
-		})
-		if client.HandshakeContext(ctx) != nil {
-			return nil, proxyHandshakeFailed
-		}
-		conn = client
+	stream, err := cfg.proxyStream(ctx, conn)
+	if err != nil {
+		return nil, err
 	}
-	return connectHTTP(conn, authority.String(), cfg.credential)
+	return connectHTTP(stream, authority.String(), cfg.credential)
+}
+
+func (cfg proxyConnectorConfig) proxyStream(ctx context.Context, conn net.Conn) (net.Conn, error) {
+	if cfg.scheme != "https" {
+		return conn, nil
+	}
+	client := tls.Client(conn, &tls.Config{
+		ServerName: cfg.serverName,
+		RootCAs:    cfg.roots,
+		NextProtos: []string{"http/1.1"},
+	})
+	if client.HandshakeContext(ctx) != nil {
+		return nil, proxyHandshakeFailed
+	}
+	// Close the owned socket directly. TLS close-notify can block on a proxy
+	// that stopped reading.
+	return joinedCloseConn{Conn: client, closeOnce: conn.Close}, nil
 }
 
 func proxySetupError(ctx context.Context, fallback error) error {

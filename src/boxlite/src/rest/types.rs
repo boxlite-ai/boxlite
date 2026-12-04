@@ -374,6 +374,8 @@ pub(crate) struct CreateBoxOutboundNetworkSpec {
     pub allow_net: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udp: Option<crate::OutboundUdpMode>,
 }
 
 #[derive(Debug, Serialize)]
@@ -412,6 +414,7 @@ impl CreateBoxNetworkSpec {
                     mode: mode_str(config.outbound.mode),
                     allow_net: config.outbound.allow_net,
                     proxy: proxy.map(|name| name.map(str::to_owned)),
+                    udp: None,
                 },
                 inbound: CreateBoxInboundNetworkSpec {
                     mode: mode_str(config.inbound.mode),

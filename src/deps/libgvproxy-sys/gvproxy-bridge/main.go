@@ -193,6 +193,7 @@ type GvproxyConfig struct {
 	AllowNet         []string        `json:"allow_net,omitempty"`
 	OutboundDisabled bool            `json:"outbound_disabled,omitempty"`
 	OutboundRevision string          `json:"outbound_revision,omitempty"`
+	OutboundUDP      string          `json:"outbound_udp,omitempty"`
 	RecoveryGate     *recoveryGateID `json:"recovery_gate,omitempty"`
 	Secrets          []SecretConfig  `json:"secrets,omitempty"`
 	CACertPEM        string          `json:"ca_cert_pem,omitempty"`
@@ -355,6 +356,15 @@ func startGvproxy(config GvproxyConfig, managed *managedNetworkStartup) (int64, 
 // prepareGuestSocket lets the socket lifecycle tests hold a real writer at
 // the final handoff while exercising the same owner on both host platforms.
 func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartup, protocol types.Protocol, prepareGuestSocket func(net.Conn) net.Conn) (int64, error) {
+	switch config.OutboundUDP {
+	case "", "blocked":
+	case "proxy":
+		if managed == nil || managed.route == nil || managed.route.Binding == nil || config.ControlSocketPath == "" {
+			return -1, fmt.Errorf("proxied UDP requires a managed binding and host control")
+		}
+	default:
+		return -1, fmt.Errorf("udp must be blocked or proxy")
+	}
 	if gate := config.RecoveryGate; gate != nil {
 		if managed == nil || config.ControlSocketPath == "" || !gate.valid() {
 			return -1, fmt.Errorf("recovery gate requires managed networking and host control")
@@ -552,7 +562,8 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 		if config.OutboundDisabled {
 			mode = "disabled"
 		}
-		policy, err = newOutboundPolicyController(vn, tapConfig, config.GuestIP, instance.ca, instance.secretMatcher, outboundPolicy{Mode: mode, AllowNet: config.AllowNet}, config.OutboundRevision)
+		initial := outboundPolicy{Mode: mode, AllowNet: config.AllowNet, UDP: config.OutboundUDP}
+		policy, err = newOutboundPolicyController(vn, tapConfig, config.GuestIP, instance.ca, instance.secretMatcher, initial, config.OutboundRevision)
 		if err != nil {
 			initErr <- fmt.Errorf("initialize outbound policy: %w", err)
 			return
@@ -594,6 +605,7 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 				mux.Handle(outboundStatusPath, policy)
 				mux.Handle(outboundSnapshotPath, policy)
 				mux.Handle(outboundRecoveryGatePath, policy)
+				mux.Handle(outboundProxyUDPPath, policy)
 				if gateway != nil {
 					mux.Handle("/services/dns/all", gateway)
 					mux.Handle("/services/dns/add", gateway)

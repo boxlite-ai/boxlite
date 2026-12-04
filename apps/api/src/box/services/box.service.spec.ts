@@ -442,7 +442,7 @@ describe('BoxService inbound defaults', () => {
     return { service, boxRepository, runnerService, warmPoolService }
   }
 
-  it('creates a fresh protected Box even when a matching warm Box is ready', async () => {
+  it.each([undefined, 'blocked', 'proxy'] as const)('creates a fresh protected Box with UDP mode %s', async (udp) => {
     const feature = jest.replaceProperty(process, 'env', { ...process.env, OUTBOUND_PROXY_REGISTRY_ENABLED: 'true' })
     try {
       const seed = jest.fn()
@@ -463,16 +463,24 @@ describe('BoxService inbound defaults', () => {
         { image: 'ubuntu:22.04', name: 'bound-fresh' },
         { id: 'org-1' } as any,
         Context.user(),
-        { outboundProxy: 'registered-proxy' },
+        { outboundProxy: 'registered-proxy', outboundUdp: udp },
       )
       expect(box.id).not.toBe('warm-box-ready')
       expect(warmPoolService.fetchWarmPoolBox).not.toHaveBeenCalled()
       expect(runnerService.getRandomAvailableRunner).toHaveBeenCalledWith(
         expect.objectContaining({ requiresProtectedProxyBootstrap: true }),
       )
+      expect(runnerService.getRandomAvailableRunner.mock.calls[0][0].requiresProtectedProxyUdp).toBe(
+        udp === 'proxy' ? true : undefined,
+      )
       expect(boxRepository.insert).toHaveBeenCalledTimes(1)
       expect(seed).toHaveBeenCalledTimes(1)
-      expect(seed).toHaveBeenCalledWith(transaction, expect.objectContaining({ id: box.id }), 'registered-proxy')
+      expect(seed).toHaveBeenCalledWith(
+        transaction,
+        expect.objectContaining({ id: box.id }),
+        'registered-proxy',
+        udp === 'proxy' ? 'proxy' : undefined,
+      )
       expect(spendColdPullBudget).toHaveBeenCalledTimes(1)
     } finally {
       feature.restore()

@@ -19,7 +19,9 @@ import {
   checkedManagedReceipt,
   checkedSealedEvidence,
   checkedManagedSnapshot,
+  sameManagedSnapshot,
 } from '../runner-adapter/protected-outbound'
+import { proxiesUdp } from '../runner-adapter/network-policy'
 import { checkedBootReceipt, ProtectedBootKey } from '../runner-adapter/protected-runner'
 import { validOutboundRevision } from '../runner-adapter/outbound-control'
 import {
@@ -86,7 +88,7 @@ export class ProtectedJobQueue {
 
   // Serialize only protected claims. Poll replies can be lost, so always return
   // the full bounded set, including claims made by a previous poll.
-  async poll(runnerId: string, token: string | undefined, ready = false, claimNew = true) {
+  async poll(runnerId: string, token: string | undefined, ready = false, claimNew = true, udp = false) {
     const connection = this.source.createQueryRunner('master')
     try {
       const repository = connection.manager.getRepository(Job)
@@ -124,7 +126,12 @@ export class ProtectedJobQueue {
         active.push(...pending.filter(({ id }) => claimed.has(id)))
       }
       if (connection.isTransactionActive) await connection.commitTransaction()
-      if (ready) await this.redis?.set(`runner:protected-outbound:v1:${runnerId}`, 'ready', 'EX', 15)
+      if (ready) {
+        await Promise.all([
+          this.redis?.set(`runner:protected-outbound:v1:${runnerId}`, 'ready', 'EX', 15),
+          this.redis?.set(`runner:protected-outbound:udp:v1:${runnerId}`, udp ? 'ready' : 'unsupported', 'EX', 15),
+        ])
+      }
       return active.map((job) => ({
         id: job.id,
         box_id: job.resourceId,
@@ -136,8 +143,9 @@ export class ProtectedJobQueue {
     }
   }
 
-  async ready(runnerId: string): Promise<boolean> {
-    return (await this.redis?.get(`runner:protected-outbound:v1:${runnerId}`)) === 'ready'
+  async ready(runnerId: string, udp = false): Promise<boolean> {
+    const capability = udp ? 'udp:v1' : 'v1'
+    return (await this.redis?.get(`runner:protected-outbound:${capability}:${runnerId}`)) === 'ready'
   }
 
   async ensureDowngradeReady(): Promise<void> {
@@ -553,6 +561,19 @@ export function requireCommandAuthority(
         )
           return
         break
+      case 'release_udp': {
+        const current = { snapshot: persistedOutbound(box), binding: managed.binding }
+        if (
+          !update &&
+          !managed.unbindRelease &&
+          managed.udpRelease?.revision === current.snapshot.revision &&
+          managed.udpRelease.generation === operation.generation &&
+          proxiesUdp(current.snapshot.policy) &&
+          sameManagedSnapshot(current, operation.expected)
+        )
+          return
+        break
+      }
     }
     return deny()
   }

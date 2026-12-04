@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::net::{OutboundRevision, OutboundSnapshotStatus};
+use crate::net::{ManagedOutboundSnapshotStatus, OutboundRevision};
 
 /// Non-secret identity published with the installed route.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -66,13 +66,29 @@ pub(crate) enum RecoveryGateAction {
     Seal,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedProxyUdpPhase {
+    InstalledClosed,
+    Open,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedProxyUdp {
+    pub epoch: OutboundRevision,
+    pub generation: OutboundRevision,
+    pub phase: ManagedProxyUdpPhase,
+}
+
 /// Installed policy and proxy identity from one immutable bridge snapshot.
 #[derive(Debug, Deserialize)]
 pub(crate) struct ManagedProxyStatus {
     #[serde(flatten)]
-    pub(crate) status: OutboundSnapshotStatus,
+    pub(crate) status: ManagedOutboundSnapshotStatus,
     pub(crate) binding: Option<ManagedProxyIdentity>,
     pub(crate) recovery_gate: Option<ManagedRecoveryGate>,
+    pub(crate) proxy_udp: Option<ManagedProxyUdp>,
     pub(crate) capabilities: Vec<String>,
     pub(crate) proxy_diagnostic: Option<serde_json::Value>,
 }

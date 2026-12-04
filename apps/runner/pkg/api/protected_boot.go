@@ -93,7 +93,7 @@ func registerProtectedBoot(group *gin.RouterGroup, c ProtectedBootConfig, versio
 		}
 		ctx.JSON(http.StatusOK, gin.H{
 			"runner_id": identity.RunnerID, "version": 1,
-			"operations": []string{"prepare", "start", "receipt", "retire", "release-gate", "seal-gate", "managed-route", "restart-volumes", "nonblocking-epoch-control"},
+			"operations": []string{"prepare", "start", "receipt", "retire", "release-gate", "seal-gate", "managed-route", "restart-volumes", "nonblocking-epoch-control", "managed-proxy-udp-v1"},
 		})
 	})
 	path := "/boxes/:boxId/network/outbound/bootstrap"

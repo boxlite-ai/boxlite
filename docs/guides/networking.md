@@ -42,6 +42,10 @@ box_handle.network().update_outbound(OutboundNetworkConfig {
 }).await?;
 ```
 
+For a registered Cloud proxy, Rust exposes `create_with_outbound_proxy_udp`
+and `update_outbound_proxy_udp`. Pass `OutboundUdpMode::Proxy` to opt in or
+`OutboundUdpMode::Blocked` to keep external UDP blocked.
+
 ```go
 network, err := box.Network()
 if err != nil { return err }
@@ -72,7 +76,8 @@ boxlite inspect mybox
 | Local/serve outbound | Requires a running box created with networking enabled. |
 | Local inbound | Unsupported; inbound visibility is enforced by the cloud proxy. |
 | No NIC, old backend | Explicit error; no implicit start, restart or hot-plug. |
-| Allowlist changes | New TCP/UDP flows use the new policy; existing flows retain theirs. |
+| Allowlist changes | New flows use the new policy. Established TCP and ordinary direct UDP flows retain their captured rules while the NIC stays enabled. |
+| Managed UDP replacement | Replacing a managed proxy policy closes the previous UDP relay, even when the proxy name stays the same. Later datagrams use the replacement policy. |
 | Runtime disabled | Suspends the NIC, including DNS and inbound traffic; control and exec remain available. |
 | Re-enable | Uses the supplied complete policy on the existing NIC. Existing connections may have timed out. |
 | Persistence | Successful outbound updates survive reattachment and normal stop/start. |

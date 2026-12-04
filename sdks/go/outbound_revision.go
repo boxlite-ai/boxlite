@@ -14,10 +14,19 @@ import (
 	"unsafe"
 )
 
+// OutboundUDPMode controls UDP when an outbound proxy is bound.
+type OutboundUDPMode string
+
+const (
+	OutboundUDPBlocked OutboundUDPMode = "blocked"
+	OutboundUDPProxy   OutboundUDPMode = "proxy"
+)
+
 // OutboundPolicy is the complete wire policy, separate from control metadata.
 type OutboundPolicy struct {
-	Mode     NetworkMode `json:"mode"`
-	AllowNet []string    `json:"allow_net"`
+	Mode     NetworkMode     `json:"mode"`
+	AllowNet []string        `json:"allow_net"`
+	UDP      OutboundUDPMode `json:"udp,omitempty"`
 }
 
 // OutboundSnapshot identifies durable policy; it alone does not confirm live state.

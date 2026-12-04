@@ -157,7 +157,7 @@ fn run_shim(
                 GvproxyInstance::from_config_with_revision(spec, &revision)?
             }
             ShimNetworkLaunch::Ordinary(None) => GvproxyInstance::from_config(spec)?,
-            ShimNetworkLaunch::Protected(network) => GvproxyInstance::from_managed_network(
+            ShimNetworkLaunch::Protected(network) => GvproxyInstance::from_protected_network(
                 spec,
                 &network.policy,
                 network.route.as_ref(),

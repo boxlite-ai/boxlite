@@ -49,6 +49,7 @@ import { RunnerAdapterV2 } from '../runner-adapter/runnerAdapter.v2'
 import { ProxyCredentialCipher } from '../outbound-proxy/proxy-credential-cipher'
 import { ProxyRegistryStore } from '../outbound-proxy/proxy-registry.store'
 import { ManagedCommand, ManagedReceipt } from '../runner-adapter/protected-outbound'
+import { OutboundPolicy } from '../runner-adapter/network-policy'
 import { ProtectedBootKey, ProtectedBootReceipt } from '../runner-adapter/protected-runner'
 import { ManagedOutboundBootstrap } from '../services/managed-outbound-bootstrap'
 import { ManagedOutboundCoordinator } from '../services/managed-outbound.coordinator'
@@ -1018,6 +1019,153 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       expect(start).toHaveBeenCalledTimes(1)
     },
   )
+
+  it.each(['pending attempt', 'durable mismatch'])(
+    'keeps UDP closed with a matching installation and %s',
+    async (failure) => {
+      const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
+      const managedCoordinator = new ManagedOutboundCoordinator(primary, registry)
+      const name = `proxy-${randomUUID()}`
+      await registry.create(org, { name, url: 'https://proxy.example.com' })
+      const epoch = 'udp-epoch'
+      const generation = 'udp-generation'
+      await store.locked(box.id, org, ({ write }) =>
+        write({ version: 1, revision: live.revision, managed: { runnerId, epoch, binding: null } }),
+      )
+      const baseline = { snapshot: live, binding: null }
+      let runtime: ManagedReceipt = {
+        runner_id: runnerId,
+        epoch,
+        durable: baseline,
+        installed: baseline,
+        pending_attempt: null,
+        unbind_settlement: null,
+        rollback: null,
+        retired_attempt: null,
+        proxy_udp_supported: true,
+      }
+      const runner = jest.fn(async (_epoch: string, command: ManagedCommand) => {
+        if (command.operation === 'prepare') {
+          runtime.pending_attempt = command.update.attempt_id
+        } else if (command.operation === 'apply') {
+          const { managed } = outboundRecord(await store.read(box.id, org))
+          runtime = {
+            ...runtime,
+            installed: managed.pending.candidate,
+            durable: failure === 'durable mismatch' ? baseline : managed.pending.candidate,
+            pending_attempt: failure === 'pending attempt' ? command.attempt_id : null,
+            proxy_udp: { epoch, generation, phase: 'installed_closed' },
+          }
+        } else if (command.operation === 'release_udp') {
+          const committed = await store.read(box.id, org)
+          expect(persistedOutbound(committed)).toEqual(command.expected.snapshot)
+          expect(outboundRecord(committed).managed.udpRelease).toEqual({
+            revision: command.expected.snapshot.revision,
+            generation,
+          })
+          expect(command.generation).toBe(generation)
+          runtime.proxy_udp = { epoch, generation, phase: 'open' }
+          throw new Error('Controlled UDP release reply loss')
+        }
+        return structuredClone(runtime)
+      })
+      const proxyControl = async (current: Box) => Object.assign(await control(current), { managed: runner })
+      const policy: OutboundPolicy = { mode: 'enabled', allow_net: [], udp: 'proxy' }
+      await expect(managedCoordinator.replace(box.id, org, policy, name, proxyControl)).rejects.toMatchObject({
+        status: 409,
+      })
+      expect(persistedOutbound(await store.read(box.id, org))).toEqual(baseline.snapshot)
+      expect(runner.mock.calls.some(([, command]) => command.operation === 'release_udp')).toBe(false)
+
+      runtime.durable = runtime.installed
+      runtime.pending_attempt = null
+      await managedCoordinator.advance(box.id, org, proxyControl)
+      const installed = await store.read(box.id, org)
+      expect(outboundRecord(installed).managed.udpRelease.generation).toBe(generation)
+      expect(runtime.proxy_udp.phase).toBe('installed_closed')
+      await managedCoordinator.advance(box.id, org, proxyControl)
+      expect(outboundRecord(await store.read(box.id, org)).managed.udpRelease.generation).toBe(generation)
+      await managedCoordinator.advance(box.id, org, proxyControl)
+      expect(outboundRecord(await store.read(box.id, org)).managed.udpRelease).toBeUndefined()
+      expect(runner.mock.calls.filter(([, command]) => command.operation === 'release_udp')).toHaveLength(1)
+    },
+  )
+
+  it.each([false, true])('retains proxy pins until exact UDP open proof (resume on next write: %s)', async (resume) => {
+    const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)
+    const coordinator = new ManagedOutboundCoordinator(primary, registry)
+    const previousName = `proxy-${randomUUID()}`
+    const nextName = `proxy-${randomUUID()}`
+    await registry.create(org, { name: previousName, url: 'https://old.proxy.example.com' })
+    await registry.create(org, { name: nextName, url: 'https://new.proxy.example.com' })
+    const epoch = 'udp-pin-epoch'
+    const generation = 'udp-pin-generation'
+    await store.locked(box.id, org, ({ write }) =>
+      write({ version: 1, revision: live.revision, managed: { runnerId, epoch, binding: null } }),
+    )
+    const initial = { snapshot: live, binding: null }
+    let runtime: ManagedReceipt = {
+      runner_id: runnerId,
+      epoch,
+      durable: initial,
+      installed: initial,
+      pending_attempt: null,
+      unbind_settlement: null,
+      rollback: null,
+      retired_attempt: null,
+      proxy_udp_supported: true,
+    }
+    const agent = jest.fn(async (_epoch: string, command: ManagedCommand) => {
+      if (command.operation === 'prepare') runtime.pending_attempt = command.update.attempt_id
+      if (command.operation === 'apply') {
+        const { candidate, predecessor } = outboundRecord(await store.read(box.id, org)).managed.pending
+        const udp = candidate.snapshot.policy.udp === 'proxy'
+        runtime = {
+          ...runtime,
+          installed: candidate,
+          durable: udp && resume ? predecessor : candidate,
+          pending_attempt: null,
+          proxy_udp: udp ? { epoch, generation, phase: 'installed_closed' } : undefined,
+        }
+      }
+      if (command.operation === 'release_udp') {
+        runtime.proxy_udp = { epoch, generation, phase: 'open' }
+        throw new Error('Controlled UDP release reply loss')
+      }
+      return structuredClone(runtime)
+    })
+    const proxyControl = async (b: Box) => Object.assign(await control(b), { managed: agent })
+    const policy: OutboundPolicy = { mode: 'enabled', allow_net: [] }
+    const bound = await coordinator.replace(box.id, org, policy, previousName, proxyControl)
+    const oldRegistration = outboundRecord(bound).managed.binding.registration_id
+    await expect(
+      coordinator.replace(box.id, org, { ...policy, udp: 'proxy' }, nextName, proxyControl),
+    ).rejects.toMatchObject({ status: 409 })
+
+    if (resume) {
+      runtime.durable = runtime.installed
+      await expect(coordinator.replace(box.id, org, policy, nextName, proxyControl)).rejects.toMatchObject({
+        status: 409,
+      })
+      expect(outboundRecord(await store.read(box.id, org)).managed.udpRelease?.generation).toBe(generation)
+      expect(outboundRecord(await store.read(box.id, org)).managed.pending).toBeUndefined()
+      await coordinator.advance(box.id, org, proxyControl)
+    }
+    const readPins = () =>
+      primary.query('SELECT kind, registration_id FROM outbound_proxy_reference WHERE box_id = $1 ORDER BY kind', [
+        box.id,
+      ])
+    const nextRegistration = runtime.installed.binding.registration_id
+    expect(await readPins()).toEqual([
+      { kind: 'committed', registration_id: nextRegistration },
+      { kind: 'retained', registration_id: oldRegistration },
+    ])
+    expect(outboundRecord(await store.read(box.id, org)).managed.udpRelease?.generation).toBe(generation)
+    await coordinator.advance(box.id, org, proxyControl)
+    expect(await readPins()).toEqual([{ kind: 'committed', registration_id: nextRegistration }])
+    expect(outboundRecord(await store.read(box.id, org)).managed.udpRelease).toBeUndefined()
+    expect(agent.mock.calls.filter(([, command]) => command.operation === 'release_udp')).toHaveLength(1)
+  })
 
   it('drives bind, registry rotation and explicit unbind through one durable Cloud coordinator', async () => {
     const registry = new ProxyRegistryStore(primary, new ProxyCredentialCipher(undefined), true)

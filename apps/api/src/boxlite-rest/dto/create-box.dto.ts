@@ -87,6 +87,11 @@ export class OutboundNetworkSpecDto {
   @IsOptional()
   @Matches(/^[a-z0-9][a-z0-9-]{0,62}$/)
   proxy?: string | null
+
+  /** External UDP for a managed proxy binding. Bound UDP defaults to blocked. */
+  @ValidateIf((_, value) => value !== undefined)
+  @IsIn(['blocked', 'proxy'])
+  udp?: 'blocked' | 'proxy'
 }
 
 // Rejects any non-empty inbound allowlist: no layer enforces it yet (the
@@ -104,12 +109,9 @@ class IsUnsupportedInboundAllowNetConstraint implements ValidatorConstraintInter
   }
 }
 
-// Aligned field-for-field with OutboundNetworkSpecDto: mode="enabled" means
-// services the box exposes are reachable through the proxy under each
-// tunnel's access policy (public: no sign-in; private: token or membership);
-// mode="disabled" makes them unreachable through the proxy, even with a
-// credential. allow_net exists for wire-shape symmetry but is rejected when
-// non-empty until enforcement exists.
+// Inbound policy uses mode and allow_net. Enabled exposes services through
+// the proxy under each tunnel's access policy. Disabled closes that path even
+// with a credential. The API accepts an omitted or empty allow_net.
 export class InboundNetworkSpecDto {
   @IsIn(['enabled', 'disabled'])
   mode: 'enabled' | 'disabled'

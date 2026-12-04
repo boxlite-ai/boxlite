@@ -279,6 +279,7 @@ fn replacement() -> OutboundReplacement {
 
 #[tokio::test]
 async fn managed_proxy_retains_the_acknowledged_unbind_revision() {
+    let udp_bound = r#"{"mode":"enabled","allow_net":["packages.example"],"proxy":"build-egress","udp":"proxy"}"#;
     let confirmed = r#"{"persisted":{"revision":"rev-b","policy":{"mode":"enabled","allow_net":["packages.example"]}},"application_state":"confirmed","proxy":{"runtime_readback":"authenticated","installed":{"policy_revision":"rev-b","proxy":null}}}"#;
     let stale = r#"{"persisted":{"revision":"rev-b","policy":{"mode":"enabled"}},"application_state":"confirmed","proxy":{"runtime_readback":"authenticated","installed":{"policy_revision":"rev-a","proxy":null}}}"#;
     let missing_proxy = r#"{"persisted":{"revision":"rev-b","policy":{"mode":"enabled"}},"application_state":"confirmed","proxy":{"runtime_readback":"authenticated","installed":{"policy_revision":"rev-b"}}}"#;
@@ -294,7 +295,7 @@ async fn managed_proxy_retains_the_acknowledged_unbind_revision() {
     ] {
         let (url, server) = scripted_peer(vec![
             (200, "", MANAGED_CAPABILITY),
-            (200, "ETag: \"rev-a\"\r\n", BOUND_POLICY),
+            (200, "ETag: \"rev-a\"\r\n", udp_bound),
             (200, "ETag: \"rev-b\"\r\n", "{}"),
             (status, "", body),
         ])
@@ -619,6 +620,38 @@ async fn outbound_rest_rejects_unconfirmed_acknowledgements_and_old_peers() {
         OutboundReplaceOutcome::PreconditionFailed
     );
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn outbound_rest_status_checks_udp_before_projecting_to_the_legacy_policy() {
+    for (observed_udp, succeeds) in [("proxy", true), ("blocked", false)] {
+        let body = serde_json::json!({
+            "persisted": {
+                "policy": {"mode":"enabled","allow_net":[],"udp":"proxy"},
+                "revision": "rev-a"
+            },
+            "observed": {
+                "policy": {"mode":"enabled","allow_net":[],"udp":observed_udp},
+                "revision": "rev-a",
+                "application_state": "confirmed"
+            },
+            "application_state": "confirmed"
+        })
+        .to_string();
+        let (handle, server) = peer(200, "", &body).await;
+        let status = handle.outbound_status().await;
+        assert_eq!(status.is_ok(), succeeds);
+        if let Ok(status) = status {
+            assert_eq!(
+                status.persisted.policy,
+                OutboundNetworkConfig {
+                    mode: crate::NetworkMode::Enabled,
+                    allow_net: Vec::new(),
+                }
+            );
+        }
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]

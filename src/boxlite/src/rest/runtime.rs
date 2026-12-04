@@ -550,9 +550,15 @@ impl RuntimeBackend for RestRuntime {
         options: BoxOptions,
         name: Option<String>,
         proxy: Option<&str>,
+        udp: Option<crate::OutboundUdpMode>,
     ) -> Result<LiteBox, crate::ManagedCreateError> {
         self.client.require_managed_proxy().await?;
-        let request = self.box_create_request(&options, name, Some(proxy)).await?;
+        let mut request = self.box_create_request(&options, name, Some(proxy)).await?;
+        if let Some(crate::rest::types::CreateBoxNetworkSpec::Nested(network)) =
+            &mut request.network
+        {
+            network.outbound.udp = udp.filter(|mode| *mode != crate::OutboundUdpMode::Blocked);
+        }
         let info = self.client.create_managed_box(&request).await?;
         Ok(litebox_from_rest(Arc::new(RestBox::new(
             self.client.clone(),
@@ -930,12 +936,110 @@ mod tests {
             Some(&serde_json::Value::Null)
         );
         assert_eq!(bodies[2]["network"]["outbound"]["proxy"], "build-egress");
+        assert!(bodies[2]["network"]["outbound"].get("udp").is_none());
         assert_eq!(
             bodies[3],
             serde_json::json!({"mode": "enabled", "allow_net": []})
         );
         assert_eq!(bodies[4].get("proxy"), Some(&serde_json::Value::Null));
         assert_eq!(bodies[5]["proxy"], "build-egress");
+        assert!(bodies[5].get("udp").is_none());
+    }
+
+    #[tokio::test]
+    async fn outbound_proxy_udp_blocked_create_preserves_default_wire_shape() {
+        let capability = r#"{"capabilities":{"outbound_proxy_registry_enabled":true}}"#;
+        let (port, server) = capture_server(vec![
+            (200, capability),
+            (201, BOX_RESPONSE),
+            (200, capability),
+            (201, BOX_RESPONSE),
+        ])
+        .await;
+        let runtime = crate::BoxliteRuntime::rest(BoxliteRestOptions::new(format!(
+            "http://127.0.0.1:{port}"
+        )))
+        .unwrap();
+        runtime
+            .create_with_managed_outbound_proxy(BoxOptions::default(), None, Some("build-egress"))
+            .await
+            .unwrap();
+        runtime
+            .create_with_outbound_proxy_udp(
+                BoxOptions::default(),
+                None,
+                "build-egress",
+                crate::OutboundUdpMode::Blocked,
+            )
+            .await
+            .unwrap();
+
+        let requests = server.await.unwrap();
+        for request in [&requests[1], &requests[3]] {
+            assert_eq!(request.0.lines().next(), Some("POST /v1/boxes HTTP/1.1"));
+            let body: serde_json::Value = serde_json::from_str(&request.1).unwrap();
+            assert_eq!(
+                body["network"]["outbound"],
+                serde_json::json!({"mode": "enabled", "proxy": "build-egress"})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_proxy_udp_is_serialized_on_create_and_replace() {
+        let (port, server) = capture_server(vec![
+            (
+                200,
+                r#"{"capabilities":{"outbound_proxy_registry_enabled":true}}"#,
+            ),
+            (201, BOX_RESPONSE),
+            (200, "{}"),
+        ])
+        .await;
+        let runtime = crate::BoxliteRuntime::rest(BoxliteRestOptions::new(format!(
+            "http://127.0.0.1:{port}"
+        )))
+        .unwrap();
+        let bx = runtime
+            .create_with_outbound_proxy_udp(
+                BoxOptions::default(),
+                None,
+                "build-egress",
+                crate::OutboundUdpMode::Proxy,
+            )
+            .await
+            .unwrap();
+        bx.network()
+            .update_outbound_proxy_udp(
+                crate::OutboundNetworkConfig::default(),
+                "build-egress",
+                crate::OutboundUdpMode::Blocked,
+            )
+            .await
+            .unwrap();
+        let captured = server.await.unwrap();
+        assert_eq!(
+            captured[0].0.lines().next(),
+            Some("GET /v1/config HTTP/1.1")
+        );
+        assert_eq!(
+            captured[1].0.lines().next(),
+            Some("POST /v1/boxes HTTP/1.1")
+        );
+        assert_eq!(
+            captured[2].0.lines().next(),
+            Some("PUT /v1/boxes/01HJK4TNRPQSXYZ8WM6NCVT9R5/network/outbound HTTP/1.1")
+        );
+        let create: serde_json::Value = serde_json::from_str(&captured[1].1).unwrap();
+        let replace: serde_json::Value = serde_json::from_str(&captured[2].1).unwrap();
+        assert_eq!(
+            create["network"]["outbound"],
+            serde_json::json!({"mode": "enabled", "proxy": "build-egress", "udp": "proxy"})
+        );
+        assert_eq!(
+            replace,
+            serde_json::json!({"mode": "enabled", "allow_net": [], "proxy": "build-egress", "udp": "blocked"})
+        );
     }
 
     #[tokio::test]

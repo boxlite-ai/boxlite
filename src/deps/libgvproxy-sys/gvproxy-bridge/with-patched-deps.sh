@@ -38,8 +38,9 @@ json_path() {
 }
 
 prepare_dependency() {
-  local module=$1 version=$2 file=$3 patch=$4
-  local staged="$workspace/$module" actual source
+  local module=$1 version=$2 patch=$3
+  shift 3
+  local staged="$workspace/$module" actual source file
   local version_format='{{.Version}}{{if .Replace}} (replaced){{end}}'
   if [[ -z $modfile ]]; then
     actual=$(go list -mod=vendor -m -f "$version_format" "$module")
@@ -52,10 +53,12 @@ prepare_dependency() {
   fi
 
   if [[ -z $modfile ]]; then
-    source="vendor/$module/$file"
-    mkdir -p "$staged/${file%/*}"
-    cp "$source" "$staged/$file"
-    chmod u+w "$staged/$file"
+    for file in "$@"; do
+      source="vendor/$module/$file"
+      mkdir -p "$staged/${file%/*}"
+      cp "$source" "$staged/$file"
+      chmod u+w "$staged/$file"
+    done
   else
     go mod download "-modfile=$modfile" "$module@$version"
     source=$(go list -mod=readonly "-modfile=$modfile" -m -f '{{.Dir}}' "$module")
@@ -66,19 +69,21 @@ prepare_dependency() {
   GIT_CEILING_DIRECTORIES="$workspace" git -C "$staged" apply -- "$bridge_dir/patches/$patch"
 
   if [[ -z $modfile ]]; then
-    local original_path patched_path
-    original_path=$(json_path "$source")
-    patched_path=$(json_path "$staged/$file")
-    overlay_entries+=("$original_path:$patched_path")
+    for file in "$@"; do
+      local original_path patched_path
+      original_path=$(json_path "vendor/$module/$file")
+      patched_path=$(json_path "$staged/$file")
+      overlay_entries+=("$original_path:$patched_path")
+    done
   else
     go mod edit "-modfile=$modfile" "-replace=$module@$version=$staged"
   fi
 }
 
 prepare_dependency gvisor.dev/gvisor v0.0.0-20240916094835-a174eb65023f \
-  pkg/tcpip/network/ipv4/ipv4.go gvisor-ipv4-owner.patch
+  gvisor-packet-owner.patch pkg/tcpip/network/ipv4/ipv4.go pkg/tcpip/network/ipv6/ipv6.go
 prepare_dependency github.com/containers/gvisor-tap-vsock v0.8.7 \
-  pkg/tap/switch.go tap-guest-frame-owner.patch
+  tap-guest-frame-owner.patch pkg/tap/switch.go
 
 if [[ -z $modfile ]]; then
   (IFS=,; printf '{"Replace":{%s}}\n' "${overlay_entries[*]}") > "$workspace/vendor-overlay.json"

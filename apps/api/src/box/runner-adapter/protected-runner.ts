@@ -13,14 +13,14 @@ import {
   sameManagedSnapshot,
   SealedEvidence,
 } from './protected-outbound'
-import { validOutboundRevision, validOutboundSnapshot } from './outbound-control'
+import { OutboundSnapshot, validOutboundRevision, validOutboundSnapshot } from './outbound-control'
 
 export type ProtectedBootKey = {
   runner_id: string
   attempt_id: string
   registration_id: string | null
   registration_revision: string | null
-  policy: { policy: { mode: 'enabled' | 'disabled'; allow_net: string[] }; revision: string }
+  policy: OutboundSnapshot
 }
 
 export type ProtectedBootRoute = {
@@ -52,7 +52,7 @@ export const PROTECTED_PREPARATION_TIMEOUT_MS = 120_000
 
 export interface ProtectedBootControl {
   readonly queued?: true
-  supportsProtectedBootstrap(recovery?: boolean, volumeRestart?: boolean): Promise<boolean>
+  supportsProtectedBootstrap(recovery?: boolean, volumeRestart?: boolean, udp?: boolean): Promise<boolean>
   startProtectedBox(
     boxId: string,
     key: ProtectedBootKey,
@@ -200,6 +200,7 @@ export function checkedBootReceipt(
     key.registration_revision !== expected.registration_revision ||
     key.policy?.revision !== expected.policy.revision ||
     key.policy?.policy?.mode !== expected.policy.policy.mode ||
+    key.policy?.policy?.udp !== expected.policy.policy.udp ||
     !Array.isArray(allowNet) ||
     allowNet.length !== expectedAllowNet.length ||
     allowNet.some((rule, index) => rule !== expectedAllowNet[index]) ||

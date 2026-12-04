@@ -24,6 +24,13 @@ export type ManagedCommand =
   | { operation: 'apply'; attempt_id: string; route: ManagedMaterial | null; predecessor_route: ManagedMaterial | null }
   | { operation: 'retire_prepared'; attempt_id: string; predecessor: ManagedSnapshot }
   | { operation: 'settle_unbind'; attempt_id: string; revision: string }
+  | { operation: 'release_udp'; expected: ManagedSnapshot; generation: string }
+
+export type ManagedUdpEvidence = {
+  epoch: string
+  generation: string
+  phase: 'installed_closed' | 'open'
+}
 
 export type ManagedReceipt = {
   runner_id: string
@@ -31,6 +38,8 @@ export type ManagedReceipt = {
   durable: ManagedSnapshot
   installed: ManagedSnapshot | null
   proxy_diagnostic?: ProxyConnectionDiagnostic
+  proxy_udp?: ManagedUdpEvidence
+  proxy_udp_supported?: true
   pending_attempt: string | null
   unbind_settlement: string | null
   rollback: { failed: ManagedUpdate; restored: ManagedSnapshot } | null
@@ -55,7 +64,10 @@ export function checkedManagedSnapshot(value: unknown, epoch: string): ManagedSn
   const input = record(value)
   if (!input || !validOutboundSnapshot(input.snapshot)) throw invalid()
   const { revision, policy } = input.snapshot
-  const sanitized = { revision, policy: { mode: policy.mode, allow_net: [...policy.allow_net] } }
+  const sanitized = {
+    revision,
+    policy: { mode: policy.mode, allow_net: [...policy.allow_net], ...(policy.udp ? { udp: policy.udp } : {}) },
+  }
   if (input.binding === null) return { snapshot: sanitized, binding: null }
   const binding = record(input.binding)
   if (
@@ -131,6 +143,27 @@ export function validManagedControl(value: unknown): boolean {
       )
         return false
     }
+    if (control.udpRelease !== undefined) {
+      const release = record(control.udpRelease)
+      if (
+        !release ||
+        control.pending ||
+        control.binding === null ||
+        !validOutboundRevision(release.revision) ||
+        !validOutboundRevision(release.generation)
+      )
+        return false
+      if (release.pins !== undefined) {
+        const pins = record(release.pins)
+        if (
+          !pins ||
+          Object.entries(pins).some(
+            ([kind, attempt]) => (kind !== 'pending' && kind !== 'retained') || !validOutboundRevision(attempt),
+          )
+        )
+          return false
+      }
+    }
     return true
   } catch {
     return false
@@ -163,6 +196,18 @@ function rollbackEvidence(value: unknown, epoch: string): ManagedReceipt['rollba
   }
 }
 
+function udpEvidence(value: unknown, epoch: string): ManagedUdpEvidence | undefined {
+  if (value === undefined) return undefined
+  const udp = record(value)
+  if (
+    udp?.epoch !== epoch ||
+    !validOutboundRevision(udp.generation) ||
+    (udp.phase !== 'installed_closed' && udp.phase !== 'open')
+  )
+    throw invalid()
+  return { epoch, generation: udp.generation, phase: udp.phase }
+}
+
 export function checkedSealedEvidence(value: unknown, epoch: string): SealedEvidence {
   const evidence = record(value)
   if (
@@ -192,12 +237,15 @@ export function checkedManagedReceipt(value: unknown, boxId: string, runnerId: s
     code === 'proxy_unreachable' ||
     code === 'proxy_timeout' ||
     code === 'proxy_handshake_failed'
+  const udp = udpEvidence(receipt.proxy_udp, epoch)
   return {
     runner_id: runnerId,
     epoch,
     durable: checkedManagedSnapshot(receipt.durable, epoch),
     installed: receipt.installed === null ? null : checkedManagedSnapshot(receipt.installed, epoch),
     ...(knownDiagnostic ? { proxy_diagnostic: code } : {}),
+    ...(udp ? { proxy_udp: udp } : {}),
+    ...(receipt.proxy_udp_supported === true ? { proxy_udp_supported: true } : {}),
     pending_attempt: token(receipt.pending_attempt),
     unbind_settlement: token(receipt.unbind_settlement),
     rollback: rollbackEvidence(receipt.rollback, epoch),

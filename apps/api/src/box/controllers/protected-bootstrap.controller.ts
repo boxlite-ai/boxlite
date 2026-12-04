@@ -35,8 +35,9 @@ export class ProtectedBootstrapController {
     @RunnerContextDecorator() context: RunnerContext,
     @Headers('authorization') authorization?: string,
     @Headers('x-boxlite-protected-ready') ready?: string,
+    @Headers('x-boxlite-protected-udp') udp?: string,
   ) {
-    return { jobs: await this.jobs.poll(context.runnerId, authorization, ready === 'true') }
+    return { jobs: await this.jobs.poll(context.runnerId, authorization, ready === 'true', true, udp === 'true') }
   }
 
   @Get('jobs/v1/recover')
@@ -44,8 +45,9 @@ export class ProtectedBootstrapController {
     @RunnerContextDecorator() context: RunnerContext,
     @Headers('authorization') authorization?: string,
     @Headers('x-boxlite-protected-ready') ready?: string,
+    @Headers('x-boxlite-protected-udp') udp?: string,
   ) {
-    return { jobs: await this.jobs.poll(context.runnerId, authorization, ready === 'true', false) }
+    return { jobs: await this.jobs.poll(context.runnerId, authorization, ready === 'true', false, udp === 'true') }
   }
 
   @Post('jobs/v1/:jobId/authorize')
