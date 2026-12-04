@@ -673,8 +673,8 @@ read-only policy. Roots open with the boot flags into `Fs::restoring`, which
 restores the session and both queue states before activation. Unactivated fs
 export and inactive fs restore are refused.
 
-Exports added through `register_fd` are saved unless `Detaching` and restored
-as `Mounted`, so the configuration lists them as shares too.
+Exports added through `register_fd` are saved with the session, so the restore
+configuration lists them as shares too.
 
 `Vm::run` installs the saved machine state in order.
 

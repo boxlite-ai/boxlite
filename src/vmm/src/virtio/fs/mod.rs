@@ -34,7 +34,7 @@ mod multikey;
 pub(crate) mod server;
 pub(crate) mod state;
 
-pub use aggregate::{AggregateFs, ExportPhase, Share};
+pub use aggregate::{AggregateFs, Share};
 
 use std::collections::BTreeMap;
 

@@ -19,7 +19,7 @@ use super::super::state::{
     ExportState, FileHandle, FsState, HandleState, IdentityState, NodeLocation, NodeState, refuse,
     refused,
 };
-use super::{AggregateFs, Export, ExportPhase, Handle, Node, NodeRecord, ROOT, StaleNode, errno};
+use super::{AggregateFs, Export, Handle, Node, NodeRecord, ROOT, StaleNode, errno};
 use crate::virtio::SnapshotError;
 
 /// What a snapshot takes under the two locks. Every host call runs once they are released.
@@ -140,18 +140,6 @@ impl AggregateFs {
                 refuse!("the device is not quiesced");
             }
             let state = self.state.lock().unwrap();
-            for export in registry.exports.values() {
-                let phase = registry
-                    .phases
-                    .get(&export.root)
-                    .copied()
-                    .unwrap_or(ExportPhase::Preparing);
-                // Only an export the guest is unmounting loses its nodes; a
-                // `Preparing` export is saved and restored as `Mounted`.
-                if phase == ExportPhase::Detaching {
-                    refuse!("export {} is {phase:?}", export.name.to_string_lossy());
-                }
-            }
             let mut listed = Listed {
                 groups: registry
                     .exports
@@ -357,7 +345,6 @@ impl AggregateFs {
                 read_only: entry.read_only,
             });
             Self::install_root(state, &export).lookups = root.lookups;
-            registry.phases.insert(entry.root, ExportPhase::Mounted);
             registry.exports.insert(entry.root, export);
         }
         // A visible inode number outlives its node, so the identities travel on their own.

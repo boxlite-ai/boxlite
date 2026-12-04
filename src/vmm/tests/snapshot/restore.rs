@@ -1574,16 +1574,11 @@ fn run_fs_snapshot_e2e() {
             "SNAP_PHASE1_OK and a tick",
         );
 
-        // A mount added while the VM runs. No controller reports it `Mounted`,
-        // so the export is still `Preparing` when the snapshot takes it.
+        // Register a runtime export and wait for the guest to read it before capture.
         let aggregate = crate::lookup_aggregate("snapfs").unwrap();
         aggregate
             .register_fd("mount-1".into(), File::open(&hot).unwrap(), false)
             .unwrap();
-        assert_eq!(
-            aggregate.export_phase("mount-1").unwrap(),
-            crate::ExportPhase::Preparing
-        );
         wait_for_guest(
             &source_log,
             |log| hot_flags(log).contains(&1),
