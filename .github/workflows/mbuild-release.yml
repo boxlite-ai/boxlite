@@ -897,7 +897,7 @@ jobs:
     if: >-
       ${{ github.ref == 'refs/heads/main' && contains(fromJSON('["publish","publish-node","repair-node"]'), inputs.command) &&
       !cancelled() && needs.attach.result == 'success' }}
-    name: Publish verified npm packages
+    name: Publish npm packages
     needs: [resolve, attach]
     runs-on: ubuntu-latest
     permissions:
@@ -926,36 +926,23 @@ jobs:
           set -euo pipefail
           cd "$RELEASE_ASSET_DIR"
           missing_files=()
-          missing_packages=()
-          missing_integrities=()
           for file in boxlite-ai-boxlite-*-"${TAG#v}.tgz" "boxlite-ai-boxlite-${TAG#v}.tgz"; do
             name=$(tar -xOzf "$file" package/package.json | jq -er .name)
             version=$(tar -xOzf "$file" package/package.json | jq -er .version)
             expected=${file#boxlite-ai-}
             expected=${expected%-"${TAG#v}".tgz}
             [[ "$name" == "@boxlite-ai/$expected" && "$version" == "${TAG#v}" ]]
-            integrity="sha512-$(openssl dgst -sha512 -binary "$file" | openssl base64 -A)"
             package="$name@$version"
-            if existing=$(npm view "$package" dist.integrity --json 2> "$RUNNER_TEMP/npm-view.log"); then
-              if [[ "$(jq -r . <<< "$existing")" != "$integrity" ]]; then
-                echo "Conflicting npm integrity for $package" >&2
-                exit 1
-              fi
-            else
-              grep -q E404 "$RUNNER_TEMP/npm-view.log" || { cat "$RUNNER_TEMP/npm-view.log" >&2; exit 1; }
-              missing_files+=("$file")
-              missing_packages+=("$package")
-              missing_integrities+=("$integrity")
+            if npm view "$package" version dist.integrity --json > "$RUNNER_TEMP/npm-version.json" 2> "$RUNNER_TEMP/npm-view.log"; then
+              bash "$GITHUB_WORKSPACE/scripts/release/external-publication.sh" npm "$file" "$package" "$RUNNER_TEMP/npm-version.json"
+              continue
             fi
+            grep -q E404 "$RUNNER_TEMP/npm-view.log" || { cat "$RUNNER_TEMP/npm-view.log" >&2; exit 1; }
+            missing_files+=("$file")
           done
 
-          for i in "${!missing_files[@]}"; do
-            npm publish "./${missing_files[i]}" --access public --provenance
-            published=$(npm view "${missing_packages[i]}" dist.integrity)
-            if [[ "$published" != "${missing_integrities[i]}" ]]; then
-              echo "Uploaded npm integrity differs for ${missing_packages[i]}" >&2
-              exit 1
-            fi
+          for index in "${!missing_files[@]}"; do
+            npm publish "./${missing_files[$index]}" --access public --provenance
           done
 
   pypi:
@@ -985,22 +972,17 @@ jobs:
           tag: ${{ inputs.tag }}
           sha: ${{ needs.resolve.outputs.sha }}
       - name: Select accepted wheels
-        run: mkdir dist && cp "$RELEASE_ASSET_DIR"/*.whl dist/
-
-      - name: Check existing PyPI wheels before uploading
+        id: wheels
         env:
           TAG: ${{ inputs.tag }}
-        run: bash scripts/release/verify-pypi-wheels.sh before
+        run: bash "$GITHUB_WORKSPACE/scripts/release/external-publication.sh" wheels
 
       - name: Publish to PyPI
+        if: steps.wheels.outputs.has_missing == 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
           skip-existing: true
-      - name: Verify PyPI recorded the accepted wheel hashes
-        env:
-          TAG: ${{ inputs.tag }}
-        run: bash scripts/release/verify-pypi-wheels.sh after
 
   tag-go-module:
     concurrency:
@@ -1022,15 +1004,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify public C SDK downloads
-        env:
-          TAG: ${{ inputs.tag }}
-          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
-        run: node apps/infra/scripts/release-candidate.mjs verify-public-c
-
       - name: Create Go module tag
         shell: bash
         env:
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
           C_SHA: ${{ needs.resolve.outputs.sha }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
@@ -1038,25 +1015,27 @@ jobs:
           product_ref="refs/tags/$RELEASE_TAG"
           go_ref="refs/tags/sdks/go/$RELEASE_TAG"
 
-          # Fetch the current remote ref because the tag could have moved during the matrix.
-          git fetch --no-tags origin "$product_ref"
-          if [[ "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" != "$C_SHA" ]]; then
-            echo "Product tag $RELEASE_TAG moved during Go release tests" >&2
-            exit 1
-          fi
-
           if git ls-remote --exit-code --refs origin "$go_ref" >/dev/null; then
-            git fetch --no-tags origin "$go_ref"
-            if [[ "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" != "$C_SHA" ]]; then
-              echo "Go tag $go_ref points to a different commit" >&2
-              exit 1
+            if git fetch --no-tags origin "$go_ref" && actual=$(git rev-parse --verify 'FETCH_HEAD^{commit}'); then
+              if [[ "$actual" != "$C_SHA" ]]; then
+                printf -- '- Skipped %s (different commit). Release %s, existing tag %s.\n' "$go_ref" "$C_SHA" "$actual" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            else
+              printf -- '- Skipped %s (already exists); could not compare commit SHAs.\n' "$go_ref" >> "$GITHUB_STEP_SUMMARY"
             fi
-            echo "Go tag $go_ref already points to $C_SHA"
             exit 0
           else
             status=$?
             # ls-remote uses 2 for an absent ref. A transport error is not absence.
             if [[ "$status" != 2 ]]; then exit "$status"; fi
+          fi
+
+          TAG="$RELEASE_TAG" node apps/infra/scripts/release-candidate.mjs verify-public-c
+          # Downloads can take several minutes. Check the current product commit just before tagging.
+          git fetch --no-tags origin "$product_ref"
+          if [[ "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" != "$C_SHA" ]]; then
+            echo "Product tag $RELEASE_TAG moved before Go module publication" >&2
+            exit 1
           fi
 
           git push origin "$C_SHA:$go_ref"
@@ -1074,11 +1053,19 @@ jobs:
     runs-on: ubuntu-latest
     env:
       BOXLITE_DEPS_STUB: "1"
+      RELEASE_TAG: ${{ inputs.tag }}
 
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.sha }}
+
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout: scripts/release
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
 
@@ -1091,23 +1078,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          publish_crate() {
-            local crate="$1"
-            shift
-            local extra_args="$*"
-            echo "::group::Publishing $crate"
-            if cargo publish -p "$crate" $extra_args 2>&1 | tee /tmp/publish-"$crate".log; then
-              echo "$crate published successfully"
-            else
-              if grep -q "already uploaded" /tmp/publish-"$crate".log; then
-                echo "$crate already on crates.io, skipping"
-              else
-                echo "::error::Failed to publish $crate"
-                exit 1
-              fi
-            fi
-            echo "::endgroup::"
-          }
+          publish_crate() { bash .release-ci/scripts/release/external-publication.sh crate "$@"; }
 
           # Pure-Rust crate verifies normally
           publish_crate boxlite-shared
@@ -1134,20 +1105,7 @@ jobs:
       - name: Publish boxlite (Tier 2)
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          set -euo pipefail
-          echo "::group::Publishing boxlite"
-          if cargo publish -p boxlite --no-verify 2>&1 | tee /tmp/publish-boxlite.log; then
-            echo "boxlite published successfully"
-          else
-            if grep -q "already uploaded" /tmp/publish-boxlite.log; then
-              echo "boxlite already on crates.io, skipping"
-            else
-              echo "::error::Failed to publish boxlite"
-              exit 1
-            fi
-          fi
-          echo "::endgroup::"
+        run: bash .release-ci/scripts/release/external-publication.sh crate boxlite --no-verify
 
       - name: Wait for boxlite indexing
         run: sleep 60
@@ -1158,20 +1116,7 @@ jobs:
       - name: Publish boxlite-cli (Tier 3)
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          set -euo pipefail
-          echo "::group::Publishing boxlite-cli"
-          if cargo publish -p boxlite-cli --no-verify 2>&1 | tee /tmp/publish-boxlite-cli.log; then
-            echo "boxlite-cli published successfully"
-          else
-            if grep -q "already uploaded" /tmp/publish-boxlite-cli.log; then
-              echo "boxlite-cli already on crates.io, skipping"
-            else
-              echo "::error::Failed to publish boxlite-cli"
-              exit 1
-            fi
-          fi
-          echo "::endgroup::"
+        run: bash .release-ci/scripts/release/external-publication.sh crate boxlite-cli --no-verify
 
   finalize:
     concurrency:

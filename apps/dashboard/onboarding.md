@@ -116,6 +116,8 @@ not need a second file or additional guest packages. See the
 CLI and REST discover the organization route through `/v1/me`;
 these examples require curl and jq. Piped API keys bypass terminal echo controls;
 an empty CLI tunnel response fails instead of printing an unusable preview URL.
+Python, Node, Go, Rust and C pass a socket address to their tunnel SDK.
+The CLI and REST API take a port.
 
 Templates live in `src/lib/quickstart/templates`. Explicit step markers delimit
 creation, execution and preview. Keep the Box and server running after the

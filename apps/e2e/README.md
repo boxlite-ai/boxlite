@@ -99,6 +99,18 @@ With the checkout's Python SDK installed and the API profile configured, run
 | A is destroyed | A's private row disappears. B makes a fresh HTTPS request and alone blocks deletion with 409. |
 | B is destroyed | Deleting the shared ID and repeating the delete both return 204. The ID disappears from the list. |
 
+### Dashboard Quickstart
+
+Every dev run renders and executes the Dashboard's **Copy full example**
+program for Python, Node, Go, Rust, C, CLI and REST using the Cloud API-key
+fixture. A tagged run uses that release's clients and SDK sources. A build or
+test failure is reported against the selected version.
+
+After each program exits, the test checks the command result and reads the page
+from the printed preview URL.
+
+The test removes the Box using the ID printed by the example.
+
 ### Existing coverage
 
 CLI cases invoke detached workloads as `boxlite run -d IMAGE sleep 300`.
