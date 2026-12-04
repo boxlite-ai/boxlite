@@ -1310,16 +1310,23 @@ timeouts are zero and writeback is not negotiated. Directory handles do not
 enable data caching. Linux boot tests check coordinated host rewrites through an
 open guest descriptor, reject shared mappings with ENODEV and read private mappings.
 
-Operations run under the host's existing authority, without changing credentials,
-capabilities or umask. CREATE/MKDIR/MKNOD/SYMLINK accept each uid/gid only when
-it is zero or matches the host; other identities get EPERM. SETATTR retains the
-source's host-authority semantics.
+Operations retain host credentials and process umask. CREATE/MKDIR/MKNOD/SYMLINK
+accept each uid/gid only when it is zero or matches the host; other identities
+get EPERM. CREATE/MKDIR and regular-file MKNOD preserve the host's inherited
+default ACL instead of restoring mode bits over it. Guest umask masking remains
+in effect; full POSIX ACL negotiation is not enabled.
+For flagged writes, the calling thread temporarily drops effective CAP_FSETID,
+as libkrun does, so the host kernel clears privileges during the write. The
+original capability is restored on success, failure and unwind; restoration
+failure terminates the process rather than reusing a thread with changed authority.
+SETATTR retains the source's host-authority semantics.
 Read-only enforcement also covers truncating opens and metadata changes.
-Raw parent lookup is refused for every export directory; nested listings omit
-host `..`, so an anchored directory moved outside an export cannot expose its
-new host parent. Symlink contents are resolved in the guest.
-FIFO/device/socket creation and data opens, credential switching, killpriv and
-creation security contexts are unsupported.
+Raw parent lookup is refused for every export directory. Nested directory
+streams include `..` after verifying that its host parent belongs to the same
+export. Failed verification omits that entry, preserving isolation when a host
+directory is moved outside the export. Symlink contents are resolved in the guest.
+FIFO/device/socket creation and data opens, credential switching, OPEN/CREATE
+killpriv flags and creation security contexts are unsupported.
 
 FSYNC/FSYNCDIR finish the host sync before replying and propagate errors;
 FLUSH and RELEASE (including RELEASE_FLUSH) do not promise durability.
@@ -1327,9 +1334,11 @@ FORGET/BATCH_FORGET/DESTROY use zero reply
 bytes but still complete the descriptor. Reset clears session state and objects
 after the caller has stopped callbacks; it keeps export roots and ID counters.
 
-Unsupported POLL/IOCTL requests return ENOSYS for Linux's standard opt-out;
-these do not claim a backend operation succeeded. Other unsupported operations,
-including SYNCFS, return EOPNOTSUPP rather than a kernel-cached success.
+Unhandled opcodes return ENOSYS for Linux's standard feature fallback, including
+STATX falling back to GETATTR without birth time. SYNCFS explicitly returns
+EOPNOTSUPP because no filesystem-wide sync is performed. Host syscall ENOSYS
+errors from implemented operations remain translated to EOPNOTSUPP so one
+export cannot disable a feature for the entire connection.
 Implemented FSYNC/FSYNCDIR always perform host synchronization and propagate errors.
 
 `VmConfig::filesystem` optionally configures one aggregate device with a mount

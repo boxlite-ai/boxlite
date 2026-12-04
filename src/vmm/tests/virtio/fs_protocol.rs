@@ -1350,16 +1350,19 @@ fn optional_kernel_requests_preserve_standard_enosys_fallback() {
     let directory = TempDir::new();
     let server = directory.server();
     init(&server);
-    // Only these opt-outs avoid both EPOLLERR and false synchronization success.
+    // Optional requests retain the kernel's standard ENOSYS fallback.
     for (opcode, size) in [(39, 32), (40, 24)] {
         let (result, reply) = execute(&server, &request(opcode, ROOT_ID, &vec![0; size]), &[16]);
         assert_eq!(result.unwrap(), 16);
         assert_eq!(header(&reply).error, -libc::ENOSYS);
     }
-    for opcode in [37, 48, 31, 50, u32::MAX] {
+    for opcode in [37, 48, 31, 52, u32::MAX] {
         let (_, reply) = execute(&server, &request(opcode, ROOT_ID, &[0; 32]), &[16]);
-        assert_eq!(header(&reply).error, -libc::EOPNOTSUPP);
+        assert_eq!(header(&reply).error, -libc::ENOSYS);
     }
+    // SYNCFS must not report success without synchronizing the filesystem.
+    let (_, reply) = execute(&server, &request(50, ROOT_ID, &[0; 32]), &[16]);
+    assert_eq!(header(&reply).error, -libc::EOPNOTSUPP);
     let root = lookup(&server, ROOT_ID, b"shared\0").nodeid;
     let (_, reply) = execute(
         &server,

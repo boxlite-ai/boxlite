@@ -204,14 +204,9 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Rename2 as u32 => self.rename2(in_header, r, w),
             x if x == Opcode::Lseek as u32 => self.lseek(in_header, r, w),
             x if x == Opcode::CopyFileRange as u32 => self.copyfilerange(in_header, r, w),
-            x if x == Opcode::Ioctl as u32 || x == Opcode::Poll as u32 => {
-                reply_errno(libc::ENOSYS, in_header.unique, w)
-            }
-            _ => reply_error(
-                io::Error::from_raw_os_error(libc::EOPNOTSUPP),
-                in_header.unique,
-                w,
-            ),
+            // FUSE_SYNCFS must not acknowledge synchronization without doing it.
+            50 => reply_errno(libc::EOPNOTSUPP, in_header.unique, w),
+            _ => reply_errno(libc::ENOSYS, in_header.unique, w),
         }
     }
 
