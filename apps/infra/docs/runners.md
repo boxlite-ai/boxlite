@@ -125,11 +125,20 @@ when `KRUN_USE_THP` is `"1"`, `configure-thp` runs before
 fails; when `KRUN_USE_THP` is unset, removed, or any value other than `"1"`,
 `converge-unit-environment` (and `swap-binary` in `runner-enrolled-binary`) runs
 before `configure-thp` so removing `KRUN_USE_THP=1` during recovery, updating
-unrelated environment keys, and upgrading binaries are not blocked if host THP
-fails, while `configure-thp` still runs afterward and reports non-compliance on
-failure. On an existing host where `boxlite-runner` is both disabled and
-inactive, OS Config skips writing THP configuration and reports compliant; the
-next convergence after the service is enabled or active applies it.
+unrelated environment keys, and swapping the binary on the current host can
+still finish if host THP fails afterward. However, because `configure-thp`
+remains in the same policy (`runner-unit-env`, or `runner-enrolled-binary` when
+enrolled), its failure still leaves that policy non-compliant on the host:
+during `runner:update`, the updater polls every policy on the canary for
+`COMPLIANT` up to its 900-second deadline and stops at the canary without
+submitting `<app>-<stage>-runner-binary-fleet` even when the canary binary swap
+completed; operators must repair the canary's THP failure before retrying
+`runner:update`. By contrast, `mdeploy` waits only for the canary assignment's
+OS Config rollout LRO rather than verifying policy compliance reports, so
+inspect the assignment compliance reports after `mdeploy`. On an
+existing host where `boxlite-runner` is both disabled and inactive, OS Config
+skips writing THP configuration and reports compliant; the next convergence
+after the service is enabled or active applies it.
 
 `KRUN_USE_THP` is not enabled by default. `BOXLITE_RUNNER_ENV` replaces the entire
 managed runner environment map, so edit the stage's current `BOXLITE_RUNNER_ENV`

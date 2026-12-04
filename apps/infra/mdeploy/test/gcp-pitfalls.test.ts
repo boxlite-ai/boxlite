@@ -994,15 +994,19 @@ test('a host that cannot be told the new control-plane name is converged to it',
     'THP must live inside the unit-env resource group rather than as an independent policy',
   )
   assert.match(source, /id: 'configure-thp'/, 'nothing converges host THP policy')
-  assert.match(source, /isThpOptInEnabled\(/, 'THP step ordering must depend on KRUN_USE_THP === "1"')
   assert.match(
     source,
-    /const enrolledResources = thpOptIn\s*\?\s*\[thpStep, environmentStep, swapBinaryStep\]\s*:\s*\[environmentStep, swapBinaryStep, thpStep\]/,
+    /const thpOptIn = \$resolve\(\[request\.environment\.BOXLITE_RUNNER_ENV \?\? ''\]\)\.apply\(\(\[runnerEnv\]\) =>\s*isThpOptInEnabled\(/,
+    'THP step ordering must derive inside apply on resolved BOXLITE_RUNNER_ENV for KRUN_USE_THP === "1"',
+  )
+  assert.match(
+    source,
+    /const enrolledResources = thpOptIn\.apply\(\(optIn: boolean\) =>\s*optIn \? \[thpStep, environmentStep, swapBinaryStep\] : \[environmentStep, swapBinaryStep, thpStep\],?\s*\)/,
     'enrolled policy must gate KRUN_USE_THP=1 activation without blocking opt-out or upgrades',
   )
   assert.match(
     source,
-    /const unitEnvResources = thpOptIn \? \[thpStep, environmentStep\] : \[environmentStep, thpStep\]/,
+    /const unitEnvResources = thpOptIn\.apply\(\(optIn: boolean\) =>\s*optIn \? \[thpStep, environmentStep\] : \[environmentStep, thpStep\],?\s*\)/,
     'runner-unit-env must gate KRUN_USE_THP=1 activation without blocking opt-out',
   )
   assert.match(source, /renderUnitEnvironmentPolicyScripts/)

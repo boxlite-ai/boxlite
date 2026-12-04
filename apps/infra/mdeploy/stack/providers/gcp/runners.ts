@@ -219,7 +219,7 @@ chmod +x /usr/local/bin/boxlite-runner-start.sh
 const VOLUME_BACKEND = 'gcs'
 
 /** Only `"1"` enables `KRUN_USE_THP` in `bwrap.rs`; keep step ordering consistent with runtime opt-in. */
-const isThpOptInEnabled = (raw?: $util.Input<string>): boolean => {
+const isThpOptInEnabled = (raw?: string): boolean => {
   if (raw === undefined || raw === '') return false
   if (typeof raw !== 'string') {
     throw new Error('BOXLITE_RUNNER_ENV must be a JSON object of strings')
@@ -272,7 +272,6 @@ export const gcpRunnerProvider =
         'GCP runner labels must be unique; DEFAULT_RUNNER_NAME overlaps another runner after normalization',
       )
     }
-    const thpOptIn = isThpOptInEnabled(request.environment.BOXLITE_RUNNER_ENV)
     const thp = thpDeployment()
     const platform: BootPlatform = {
       // Google's metadata server. `Metadata-Flavor` is what distinguishes a
@@ -785,12 +784,21 @@ udevadm trigger --name-match=kvm || true`,
         enforce: { interpreter: 'NONE', script: scripts.enforce },
       },
     }
-    // Gate KRUN_USE_THP=1 activation on host THP convergence, but allow opt-out,
-    // unrelated environment updates, and binary upgrades to proceed when disabled.
-    const enrolledResources = thpOptIn
-      ? [thpStep, environmentStep, swapBinaryStep]
-      : [environmentStep, swapBinaryStep, thpStep]
-    const unitEnvResources = thpOptIn ? [thpStep, environmentStep] : [environmentStep, thpStep]
+    const thpOptIn = $resolve([request.environment.BOXLITE_RUNNER_ENV ?? '']).apply(([runnerEnv]) =>
+      isThpOptInEnabled(runnerEnv as string | undefined),
+    )
+    // Gate KRUN_USE_THP=1 activation on host THP convergence. When disabled,
+    // opt-out, unrelated environment updates, and enrolled swap-binary complete
+    // before configure-thp on the current host, while a configure-thp failure
+    // still leaves that policy non-compliant: runner:update polls canary
+    // compliance for 900s and stops before the fleet assignment until repaired,
+    // whereas mdeploy only awaits the canary assignment rollout LRO.
+    const enrolledResources = thpOptIn.apply((optIn: boolean) =>
+      optIn ? [thpStep, environmentStep, swapBinaryStep] : [environmentStep, swapBinaryStep, thpStep],
+    )
+    const unitEnvResources = thpOptIn.apply((optIn: boolean) =>
+      optIn ? [thpStep, environmentStep] : [environmentStep, thpStep],
+    )
     let previousBatch: any
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments)) {
       previousBatch = new gcp.osconfig.OsPolicyAssignment(
