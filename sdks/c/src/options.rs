@@ -953,7 +953,7 @@ mod headers_map_tests {
         let guest = CString::new("/workspace").unwrap();
         let sub_path = CString::new("team/backend").unwrap();
         let mut handle = OptionsHandle {
-            options: BoxOptions::default(),
+            options: BoxOptions::default().into(),
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
