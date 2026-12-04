@@ -1774,7 +1774,7 @@ variable to false to wait for one best-effort upsert synchronously after each Bo
 commit, without retries.
 ## Direct CREATE_BOX dispatch POC
 
-`RUNNER_DIRECT_CREATE_ENABLED` defaults to false and can be set to true to enable direct dispatch. Only an ordinary fresh CREATE_BOX assigned to a READY v2 Runner whose latest scheduling record declares `direct-create-v1` and has an `apiUrl` uses direct dispatch. Other job types, checkpoint recovery, unsupported Runners, and disabled configurations retain PENDING insertion, Redis notification, and long-poll claiming.
+`RUNNER_DIRECT_CREATE_ENABLED` defaults to true and can be set to false for emergency rollback. Only an ordinary fresh CREATE_BOX assigned to a READY v2 Runner whose latest scheduling record declares `direct-create-v1` and has an `apiUrl` uses direct dispatch. Other job types, checkpoint recovery, unsupported Runners, and disabled configurations retain PENDING insertion, Redis notification, and long-poll claiming.
 
 The API inserts the Job once as IN_PROGRESS with its start/update timestamps, then sends the same local Job DTO to `POST <runner-api-url>/internal/jobs/<jobId>/direct-create` using the Runner's Bearer API key. The request carries payload and W3C `traceContext`; secret-bearing dispatch occurs only after the credential/Job transaction commits and releases the Box lock. No Job is re-read or claimed, and no Redis notification is emitted. The Runner returns 202 after registration only; it does not return native Create/Start output or an execution ACK. Executor completion still uses the existing job-status HTTP callback, BoxStateWaiter, and JobStateHandler.
 
@@ -1934,7 +1934,7 @@ real PostgreSQL/Redis admission, concurrency, rollback, recovery, and reconcilia
 
 ### Speculative commercial admission
 
-`BOX_CREATION_SPECULATIVE_CREATE_ENABLED` defaults to false and requires Redis Box creation quota,
+`BOX_CREATION_SPECULATIVE_CREATE_ENABLED` defaults to true and requires Redis Box creation quota,
 because post-dispatch admission uses Redis reservations. When both are enabled, ordinary fresh
 and warm-pool creates persist `creationAdmission=pending`,
 dispatch Runner creation, and resolve Commerce concurrency and per-box limits concurrently with
