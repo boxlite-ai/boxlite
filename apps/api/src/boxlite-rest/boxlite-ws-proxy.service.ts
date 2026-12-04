@@ -102,9 +102,10 @@ export class BoxliteWsProxyService {
   }
 
   private createProxy(agent: Agent): RequestHandler {
+    // Upstream TLS stays verified: a runner certificate the API does not trust
+    // must fail the upgrade rather than receive the runner bearer token.
     return createProxyMiddleware({
       agent,
-      secure: false,
       ws: true,
       changeOrigin: true,
       plugins: [errorResponsePlugin],
