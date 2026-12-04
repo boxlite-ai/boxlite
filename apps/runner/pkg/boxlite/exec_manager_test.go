@@ -991,6 +991,23 @@ func TestExecFinishedLogNamesWhoEndedTheExec(t *testing.T) {
 			},
 			want: `"termination":"reaper"`,
 		},
+		{
+			// A signal the process ignores is not what ended it: the client
+			// reattaches, the escalation clock resets, and the attribution
+			// goes with it.
+			name: "reattach after an ignored reaper signal",
+			end: func(t *testing.T, _ *ExecManager, execution *ManagedExec, release chan<- struct{}) {
+				execution.LastDisconnectAt = time.Now().Add(-time.Hour)
+				if got := execution.tryEscalate(time.Now(), time.Minute, time.Minute); got != escalateHUP {
+					t.Fatalf("escalation = %v, want %v", got, escalateHUP)
+				}
+				execution.FinishEscalation()
+				if !execution.MarkConnected() {
+					t.Fatal("reattach was refused")
+				}
+				close(release)
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

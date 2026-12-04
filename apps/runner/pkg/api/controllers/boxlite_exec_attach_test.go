@@ -29,6 +29,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // stubAttachExec is a substitutable attachExec for unit-testing the
@@ -1536,9 +1537,11 @@ func TestBoxliteExecAttach_SessionEndLog_Panic(t *testing.T) {
 }
 
 // A request that is not a WebSocket upgrade fails after the slot was
-// claimed; it is logged as upgrade_failed and the slot is released.
+// claimed; it is logged as upgrade_failed and the slot is released. The
+// assertion goes through the OTel bridge, because that export is where a
+// reason passed as a named string type turns into "unhandled" text.
 func TestBoxliteExecAttach_SessionEndLog_UpgradeFailed(t *testing.T) {
-	logs := captureAttachLogs(t)
+	rec := captureOTelLogs(t)
 	before := counterValue(t, common.ExecAttachSessions.WithLabelValues("upgrade_failed"))
 
 	stub := newStubAttachExec()
@@ -1557,9 +1560,23 @@ func TestBoxliteExecAttach_SessionEndLog_UpgradeFailed(t *testing.T) {
 		t.Fatalf("expected 400 from the upgrader, got %d", resp.StatusCode)
 	}
 
-	assertLogHas(t, logs, []string{"exec attach upgrade failed", `"execId":"exec-up"`}, []string{
-		`"level":"WARN"`, `"boxId":"box"`, `"execId":"exec-up"`, `"reason":"upgrade_failed"`, `"error":`,
-	}, "secret-query-value")
+	line := rec.waitLine(t, "boxlite exec attach upgrade failed")
+	if line.severity != log.SeverityWarn {
+		t.Errorf("upgrade failure exported at %v, want WARN", line.severity)
+	}
+	for key, want := range map[string]string{"boxId": "box", "execId": "exec-up", "reason": "upgrade_failed"} {
+		if got := line.attrs[key]; got != want {
+			t.Errorf("upgrade failure exported %s %q, want %q", key, got, want)
+		}
+	}
+	if line.attrs["error"] == "" {
+		t.Error("upgrade failure exported no error")
+	}
+	for key, value := range line.attrs {
+		if strings.Contains(value, "secret-query-value") {
+			t.Errorf("upgrade failure exported %s with the request's query string", key)
+		}
+	}
 	if stub.connected.Load() {
 		t.Error("attach slot still held after the failed upgrade")
 	}
@@ -1578,8 +1595,10 @@ type recordingLoggerProvider struct {
 }
 
 type exportedLine struct {
-	message string
-	attrs   map[string]string
+	message  string
+	severity log.Severity
+	attrs    map[string]string
+	traceID  trace.TraceID
 }
 
 func (p *recordingLoggerProvider) Logger(string, ...log.LoggerOption) log.Logger {
@@ -1593,8 +1612,14 @@ type recordingLogger struct {
 
 func (recordingLogger) Enabled(context.Context, log.EnabledParameters) bool { return true }
 
-func (l recordingLogger) Emit(_ context.Context, r log.Record) {
-	line := exportedLine{message: r.Body().AsString(), attrs: map[string]string{}}
+func (l recordingLogger) Emit(ctx context.Context, r log.Record) {
+	// The log store takes the trace from the emit context, as the SDK does.
+	line := exportedLine{
+		message:  r.Body().AsString(),
+		severity: r.Severity(),
+		attrs:    map[string]string{},
+		traceID:  trace.SpanContextFromContext(ctx).TraceID(),
+	}
 	r.WalkAttributes(func(kv log.KeyValue) bool {
 		if kv.Value.Kind() == log.KindString {
 			line.attrs[kv.Key] = kv.Value.AsString()
@@ -1606,26 +1631,48 @@ func (l recordingLogger) Emit(_ context.Context, r log.Record) {
 	l.provider.mu.Unlock()
 }
 
-// attribute returns the exported value of key on the line with that message.
-func (p *recordingLoggerProvider) attribute(message, key string) string {
+// line returns what the log store received for the message.
+func (p *recordingLoggerProvider) line(message string) (exportedLine, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, l := range p.lines {
 		if l.message == message {
-			return l.attrs[key]
+			return l, true
 		}
 	}
-	return ""
+	return exportedLine{}, false
+}
+
+// waitLine waits for the message: a handler logs from its server goroutine.
+func (p *recordingLoggerProvider) waitLine(t *testing.T, message string) exportedLine {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if line, ok := p.line(message); ok {
+			return line
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("no %q line reached the log store", message)
+	return exportedLine{}
+}
+
+// captureOTelLogs routes the default slog logger through the real OTel
+// bridge into a recorder, the way the runner's logs reach the log store.
+func captureOTelLogs(t *testing.T) *recordingLoggerProvider {
+	t.Helper()
+	rec := &recordingLoggerProvider{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(otelslog.NewHandler("boxlite-runner", otelslog.WithLoggerProvider(rec))))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return rec
 }
 
 // The OTel bridge exports only unnamed string values. A named string type
 // reaches the log store as "unhandled: (<type>) <value>", which is what
 // every attach reason used to become: the line was there, the reason was not.
 func TestAttachReasonSurvivesOTelExport(t *testing.T) {
-	rec := &recordingLoggerProvider{}
-	prev := slog.Default()
-	slog.SetDefault(slog.New(otelslog.NewHandler("boxlite-runner", otelslog.WithLoggerProvider(rec))))
-	t.Cleanup(func() { slog.SetDefault(prev) })
+	rec := captureOTelLogs(t)
 
 	logAttachSessionEnd(attachSessionReport{
 		boxId:  "box",
@@ -1638,10 +1685,31 @@ func TestAttachReasonSurvivesOTelExport(t *testing.T) {
 	})
 	logAttachRefused("box", "exec-export", newStubAttachExec())
 
-	if got := rec.attribute("boxlite exec attach session ended", "reason"); got != "exec_done" {
-		t.Errorf("session end exported reason %q, want exec_done", got)
+	for message, want := range map[string]string{
+		"boxlite exec attach session ended": "exec_done",
+		"boxlite exec attach refused":       "slot_occupied",
+	} {
+		line, ok := rec.line(message)
+		if !ok || line.attrs["reason"] != want {
+			t.Errorf("%s exported reason %q, want %q", message, line.attrs["reason"], want)
+		}
 	}
-	if got := rec.attribute("boxlite exec attach refused", "reason"); got != "slot_occupied" {
-		t.Errorf("refusal exported reason %q, want slot_occupied", got)
+}
+
+// A line carries the trace of the context it is logged with. The exec
+// handler hands the refusal line the request context for that reason: a
+// gin.Context hides its values from context.Context callers unless
+// ContextWithFallback is on, and the runner's router does not turn it on.
+func TestExecStartRefusedLogCarriesRequestTrace(t *testing.T) {
+	rec := captureOTelLogs(t)
+	traceID, _ := trace.TraceIDFromHex("0102030405060708090a0b0c0d0e0f10")
+	spanID, _ := trace.SpanIDFromHex("0102030405060708")
+	ctx := trace.ContextWithSpanContext(context.Background(),
+		trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: spanID}))
+
+	logExecStartRefused(ctx, "box-1", "start", http.StatusConflict, "stopped", nil)
+
+	if line, _ := rec.line("boxlite exec start refused"); line.traceID != traceID {
+		t.Errorf("refusal exported trace %s, want %s", line.traceID, traceID)
 	}
 }

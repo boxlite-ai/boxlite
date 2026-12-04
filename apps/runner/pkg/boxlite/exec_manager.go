@@ -168,7 +168,8 @@ type ManagedExec struct {
 	Escalating bool
 	// termination is who ended the exec when the runner did: a client kill
 	// or the cleanup loop. Empty while the process is left to exit itself.
-	// See logFinished.
+	// A reattach drops a pending cleanup-loop signal, as it resets the
+	// escalation clock. See logFinished.
 	termination string
 }
 
@@ -636,8 +637,8 @@ func (e *ManagedExec) logFinished(recovered bool) {
 	slog.Info("boxlite exec finished", args...)
 }
 
-// noteReaper marks the cleanup loop as the one ending this exec, unless a
-// client kill already claimed it. The caller holds attachMu.
+// noteReaper marks the cleanup loop as ending this exec, unless a client
+// kill already claimed it. The caller holds attachMu.
 func (e *ManagedExec) noteReaper() {
 	if e.termination == "" {
 		e.termination = terminationReaper
@@ -1024,7 +1025,8 @@ func (m *ExecManager) evictExited(e *ManagedExec) {
 // MarkConnected claims the single-attach slot. Returns false if another
 // client is already attached OR the reaper has claimed a terminal kill.
 // A successful claim resets the escalation flags so a subsequent
-// disconnect starts a fresh reap clock.
+// disconnect starts a fresh reap clock, and drops a pending reaper
+// attribution with them: the client is back, so the signal did not end it.
 func (e *ManagedExec) MarkConnected() bool {
 	e.attachMu.Lock()
 	defer e.attachMu.Unlock()
@@ -1037,6 +1039,9 @@ func (e *ManagedExec) MarkConnected() bool {
 	e.LastDisconnectAt = time.Time{}
 	e.SignaledHUP = false
 	e.SignaledTERM = false
+	if e.termination == terminationReaper {
+		e.termination = ""
+	}
 	return true
 }
 

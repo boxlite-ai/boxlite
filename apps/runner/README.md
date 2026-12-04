@@ -514,6 +514,8 @@ unbounded). `finished` carries `boxId`, `execId`, `exitCode` and
   `DELETE /executions/{id}`; `reaper` is a signal or kill from the cleanup
   loop. It is absent when the process exited on its own. The first cause
   wins: a client kill that the cleanup loop finishes stays a `client_kill`.
+  A reattach drops a pending `reaper` signal with the escalation clock it
+  resets, so a signal the process ignored is not held against it.
 - `error`: `Wait` failed, for example because the box stopped.
 - `recovered=true`: the exec was found after a restart, so it has no
   `durationMs`.
