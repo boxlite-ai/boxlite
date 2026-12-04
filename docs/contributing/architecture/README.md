@@ -276,8 +276,10 @@ gRPC-based communication layer between host and guest.
 
 Guest-ready confirms the guest agent's listener, while libkrun initializes the
 host Unix listener asynchronously. The portal attempts to connect immediately,
-then retries missing or refused sockets with asynchronous backoff from 10 ms to
-100 ms, bounded by the existing 30-second connection timeout.
+then retries missing or refused sockets with asynchronous exponential backoff
+starting at 1 ms and doubling up to 100 ms, bounded by the 30-second connection
+timeout. Starting at 1 ms avoids a coarse initial wait when the host listener
+appears within a few milliseconds of guest-ready.
 
 Other connection errors return immediately. A socket that never becomes
 connectable reaches the timeout; the retry covers connection establishment and
