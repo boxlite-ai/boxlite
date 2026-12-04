@@ -295,7 +295,26 @@ test('the policy compares against the exact line the boot script wrote', () => {
 test('boot expands the runner map as quoted environment, never the wrapper itself', () => {
   const script = render({ environment: { BOXLITE_RUNNER_ENV: '{"BOXLITE_EXPERIMENTAL":"nested-virtualization"}' } })
   assert.match(script, /^BOXLITE_EXPERIMENTAL="nested-virtualization"$/m)
+  assert.doesNotMatch(script, /^KRUN_USE_THP=/m)
   assert.doesNotMatch(script, /^BOXLITE_RUNNER_ENV=/m)
+})
+
+test('boot omits THP setup unless prepareThp is supplied, and runs prepareThp before starting the runner', () => {
+  const without = render()
+  assert.doesNotMatch(without, /install_runner_thp/)
+  assert.doesNotMatch(without, /boxlite-thp\.conf/)
+
+  const withThp = render({
+    platform: platform({ prepareThp: '# configure host thp\ninstall_runner_thp' }),
+  })
+  const installThp = withThp.indexOf('\ninstall_runner_thp\n')
+  assert.ok(installThp >= 0, 'boot did not include prepareThp hook')
+  assert.ok(installThp < withThp.indexOf('systemctl start boxlite-runner'))
+})
+
+test('boot writes KRUN_USE_THP="1" only when BOXLITE_RUNNER_ENV sets it', () => {
+  const script = render({ environment: { BOXLITE_RUNNER_ENV: '{"KRUN_USE_THP":"1"}' } })
+  assert.match(script, /^KRUN_USE_THP="1"$/m)
 })
 
 test('invalid maps and deployment-owned keys fail before rendering boot or policy', () => {

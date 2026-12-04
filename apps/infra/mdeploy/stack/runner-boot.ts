@@ -85,6 +85,11 @@ export type BootPlatform = {
    */
   prepareHome: string
   /**
+   * Shell that configures host Transparent Huge Pages before the runner starts,
+   * or omitted where the platform does not converge host THP.
+   */
+  prepareThp?: string
+  /**
    * A start wrapper for cloud credentials and host enrollment when required.
    *
    * A wrapper rather than a one-time fetch so a `systemctl restart` picks up a
@@ -177,6 +182,8 @@ chmod +x /usr/local/bin/boxlite-runner
 ${input.binary.release ? recordRunnerDigest : `installed_identity='${input.binary.identity}'\n${recordInstalledRunnerVersion}`}
 
 ${kernelDeployment().install}
+
+${platform.prepareThp ?? ''}
 
 ${platform.hostAddress}
 ${platform.startWrapper?.script ?? ''}
