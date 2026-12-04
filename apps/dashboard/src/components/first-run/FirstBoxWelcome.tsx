@@ -1,6 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { Button } from '@/components/ui/button'
-import { lazy, Suspense, useState } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Navigate } from 'react-router-dom'
 import { AsciiButton } from '@/components/ascii'
 import { Check, ChevronRight, Code2, Terminal, Globe, Bot, Container, SparklesIcon } from '@/components/ui/icon'
@@ -8,6 +8,7 @@ import { useApi } from '@/hooks/useApi'
 import { useQuery } from '@tanstack/react-query'
 import { useAuth } from 'react-oidc-context'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
+import { recordConsoleOnboardingStep } from '@/hooks/useConsoleAnalytics'
 import { useWelcomeOnboarding } from '@/hooks/useWelcomeOnboarding'
 import { RoutePath } from '@/enums/RoutePath'
 import { FIRST_RUN_USE_CASES, type FirstRunWelcome, type FirstRunUseCase } from '@/lib/first-run'
@@ -76,6 +77,7 @@ export default function FirstBoxWelcome() {
     return (
       <WelcomeForm
         key={`trial:${user?.profile.sub}:${orgId}`}
+        organizationId={selectedOrganization.id}
         initial={
           new URLSearchParams(window.location.search).get('step') === 'plans'
             ? { organizationName: selectedOrganization.name, useCase: 'exploring', note: '', completedAt: null }
@@ -83,14 +85,32 @@ export default function FirstBoxWelcome() {
         }
       />
     )
-  return <WelcomeForm key={`${user?.profile.sub}:${orgId}`} initial={initial} />
+  return (
+    <WelcomeForm key={`${user?.profile.sub}:${orgId}`} initial={initial} organizationId={selectedOrganization.id} />
+  )
 }
 
-function WelcomeForm({ initial }: { initial: FirstRunWelcome }) {
-  const { welcome, action, complete, billingEnabled } = useWelcomeOnboarding(initial)
+function WelcomeForm({ initial, organizationId }: { initial: FirstRunWelcome; organizationId: string }) {
+  const active = useRef(false)
+  useLayoutEffect(() => {
+    active.current = true
+    return () => {
+      active.current = false
+    }
+  }, [])
+  const { welcome, action, complete, billingEnabled } = useWelcomeOnboarding(initial, (savedOrganizationId) => {
+    if (!trialPreviewEnabled && active.current) recordConsoleOnboardingStep('use_case_selected', savedOrganizationId)
+  })
   const [step, setStep] = useState<'organization' | 'intent' | 'credits'>(
     billingEnabled && welcome.useCase ? 'credits' : welcome.organizationName ? 'intent' : 'organization',
   )
+  const lastStep = useRef<typeof step | null>(null)
+  useEffect(() => {
+    if (!trialPreviewEnabled && welcome.completedAt == null && step === 'organization' && lastStep.current !== step) {
+      recordConsoleOnboardingStep('org_create_started', organizationId)
+    }
+    lastStep.current = step
+  }, [organizationId, step, welcome.completedAt])
   const [termsAccepted, setTermsAccepted] = useState(false)
   const [name, setName] = useState(welcome.organizationName)
   const [useCase, setUseCase] = useState<FirstRunUseCase | null>(welcome.useCase)

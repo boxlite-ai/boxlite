@@ -12,7 +12,11 @@ import {
   ProductAnalyticsSettings,
 } from '../ProductAnalyticsPreferences'
 import { captureSignupEntry } from '@/lib/signup-attribution'
-import { recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
+import { recordConsoleOnboardingStep, recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
+import { BOX_TEMPLATES } from '@/lib/quickstart/box-templates'
+import { getOnboardingInterfaces } from '@/lib/onboarding-code-examples'
+import { validOnboardingInteraction } from '../../../../shared/console-analytics'
+import { RoutePath } from '@/enums/RoutePath'
 
 const http = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), post: vi.fn() }))
 vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ axiosInstance: http }) }))
@@ -33,15 +37,22 @@ let organizationId: string
 let allowed: boolean | null
 const pause = () => new Promise<void>((r) => setTimeout(r, 5))
 
-async function mount() {
+async function mount(path = '/dashboard/boxes?secret=raw-query') {
   await act(async () => {
     root.render(
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={['/dashboard/boxes?secret=raw-query']}>
+        <MemoryRouter initialEntries={[path]}>
           <ProductAnalyticsProvider>
             <AnalyticsConsentCard />
             <ProductAnalyticsSettings />
             <button data-console-action="new_box">Private project name</button>
+            <button data-console-action="quickstart_template_selected" data-console-selection="pgvector">
+              Select pgvector
+            </button>
+            <button data-console-action="quickstart_template_create_click">Create Box</button>
+            <div data-console-tab-selections>
+              <button role="tab">Raw SDK click</button>
+            </div>
             <Link to="/dashboard/boxes/private-box-id?utm_source=private-referrer">Open private box</Link>
             <div className="xterm">
               <button>terminal content</button>
@@ -280,4 +291,44 @@ it('sends a pending signup source only after the Settings grant is saved', async
   await click('Product analytics', 'switch')
   expect(claims()).toHaveLength(1)
   expect(claims()[0][1]).toMatchObject({ source: 't.co', kind: 'referrer' })
+})
+
+it('sends one onboarding event per tagged Quickstart interaction', async () => {
+  allowed = true
+  await mount('/dashboard/quickstart')
+  expect(http.post.mock.calls.map(([, event]) => event.event)).toEqual(['$pageview'])
+  http.post.mockClear()
+  await click('Select pgvector')
+  await click('Select pgvector')
+  await click('Create Box')
+  await click('Raw SDK click', 'tab')
+  await act(async () => recordConsoleTabSelection('quickstart_sdk_tab_selected', 'python'))
+  expect(http.post.mock.calls.map(([, event]) => [event.event, event.action, event.selection])).toEqual([
+    ['console_onboarding_step', 'quickstart_template_selected', 'pgvector'],
+    ['console_onboarding_step', 'quickstart_template_selected', 'pgvector'],
+    ['console_onboarding_step', 'quickstart_template_create_click', undefined],
+    ['console_onboarding_step', 'quickstart_sdk_tab_selected', 'python'],
+  ])
+})
+
+it('drops Welcome steps before grant and from a different organization', async () => {
+  await mount('/dashboard/welcome')
+  await act(async () => recordConsoleOnboardingStep('org_create_started', organizationId))
+  await click('Allow analytics')
+  expect(http.post).not.toHaveBeenCalled()
+  await act(async () => recordConsoleOnboardingStep('use_case_selected', 'old-org'))
+  await act(async () => recordConsoleOnboardingStep('org_create_started', organizationId))
+  expect(http.post).toHaveBeenCalledTimes(1)
+  expect(http.post.mock.calls[0][1]).toMatchObject({ event: 'console_onboarding_step', action: 'org_create_started' })
+})
+
+it('admits every public Quickstart interface and template ID', () => {
+  for (const [action, control, entries] of [
+    ['quickstart_sdk_tab_selected', 'tab', getOnboardingInterfaces()],
+    ['quickstart_template_selected', 'button', BOX_TEMPLATES],
+  ] as const) {
+    for (const { id } of entries) {
+      expect(validOnboardingInteraction({ page: RoutePath.QUICKSTART, action, control, selection: id })).toBe(true)
+    }
+  }
 })

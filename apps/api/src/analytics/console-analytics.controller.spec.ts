@@ -238,4 +238,61 @@ describe('Console analytics HTTP boundary', () => {
       { users: ['member'], organizations: [org] },
     )
   })
+
+  it('admits only scoped onboarding actions, controls, and selections', async () => {
+    const path = '/analytics/organizations/' + org + '/console-events'
+    const base = { event: 'console_onboarding_step', occurredAt: new Date().toISOString() }
+    const welcome = { ...base, page: '/dashboard/welcome', action: 'org_create_started' }
+    const quickstart = { ...base, page: '/dashboard/quickstart' }
+    const selections = [
+      { ...quickstart, action: 'quickstart_deploy_mode_selected', control: 'button', selection: 'sdk_cli' },
+      { ...quickstart, action: 'quickstart_sdk_tab_selected', control: 'tab', selection: 'typescript' },
+      { ...quickstart, action: 'quickstart_template_selected', control: 'button', selection: 'pgvector' },
+    ]
+    const legacy = { ...quickstart, event: 'console_control_click', action: 'create_box', control: 'button' }
+    capture.mockClear()
+    for (const input of [
+      welcome,
+      { ...quickstart, action: 'quickstart_template_create_click', control: 'button' },
+      ...selections,
+    ]) {
+      expect((await request(path, 'POST', bearer, input)).status).toBe(204)
+      const { page, event, occurredAt, ...properties } = input
+      expect(capture).toHaveBeenLastCalledWith(
+        {
+          event,
+          distinctId: 'member',
+          groups: { organization: org },
+          timestamp: new Date(occurredAt),
+          properties: { $pathname: page, ...properties },
+        },
+        { users: ['member'], organizations: [org] },
+      )
+    }
+    expect(capture).toHaveBeenCalledTimes(5)
+    capture.mockClear()
+    for (const input of [
+      ...[legacy, selections[0]].flatMap((value) => [
+        { ...value, page: undefined },
+        { ...value, page: '/dashboard/private' },
+        { ...value, occurredAt: undefined },
+        { ...value, occurredAt: 'now' },
+      ]),
+      ...selections.map((value) => ({ ...value, selection: undefined })),
+      { ...selections[0], selection: 'unlisted' },
+      { ...selections[0], selection: null },
+      { ...selections[1], control: 'button' },
+      { ...welcome, action: undefined },
+      { ...welcome, page: '/dashboard/boxes' },
+      { ...welcome, control: 'button' },
+      { ...welcome, destination: '/dashboard/boxes' },
+      { ...welcome, billingTab: 'plans' },
+      { ...welcome, selection: 'console' },
+      { ...legacy, selection: 'console' },
+      { ...welcome, event: '$pageview', action: undefined, selection: 'console' },
+    ]) {
+      expect((await request(path, 'POST', bearer, input)).status).toBe(400)
+    }
+    expect(capture).not.toHaveBeenCalled()
+  })
 })

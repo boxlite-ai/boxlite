@@ -13,13 +13,17 @@ import {
 } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
 import { AuthGuard } from '@nestjs/passport'
-import { IsBoolean, IsIn, IsISO8601, IsOptional, IsString, Matches, MaxLength } from 'class-validator'
+import { IsBoolean, IsIn, IsISO8601, IsOptional, IsString, Matches, MaxLength, ValidateIf } from 'class-validator'
 import {
   analyticsNoticeVersion,
   billingTabs,
   consoleActions,
   consoleControls,
+  consoleEventNames,
   consolePages,
+  onboardingActions,
+  validOnboardingInteraction,
+  type ConsoleInteraction,
 } from '../../../shared/console-analytics'
 import { v5 } from 'uuid'
 import {
@@ -50,12 +54,13 @@ class SignupSourceInput implements SignupSource {
 }
 
 class ConsoleEvent {
-  @IsIn(['$pageview', 'console_control_click']) event: '$pageview' | 'console_control_click'
+  @IsIn(consoleEventNames) event: ConsoleInteraction['event']
   @IsIn(consolePages) page: RoutePath
   @IsISO8601({ strict: true }) occurredAt: string
   @IsOptional() @IsIn(consoleControls) control?: string
   @IsOptional() @IsIn(consolePages) destination?: RoutePath
-  @IsOptional() @IsIn(consoleActions) action?: string
+  @IsOptional() @IsIn([...consoleActions, ...onboardingActions]) action?: string
+  @ValidateIf((_input, value) => value !== undefined) @IsString() selection?: string
   @IsOptional() @IsIn(billingTabs) billingTab?: string
 }
 
@@ -130,7 +135,16 @@ export class ConsoleAnalyticsController {
     @Body() input: ConsoleEvent,
   ) {
     await this.consent.requireMember(actor.userId, organizationId)
-    if (input.event === 'console_control_click' && !input.control) throw new BadRequestException('Missing control')
+    if (input.event === 'console_onboarding_step') {
+      if (input.destination !== undefined || input.billingTab !== undefined || !validOnboardingInteraction(input)) {
+        throw new BadRequestException('Invalid onboarding interaction')
+      }
+    } else {
+      if (input.selection !== undefined || (input.action && onboardingActions.includes(input.action))) {
+        throw new BadRequestException('Invalid Console interaction')
+      }
+      if (input.event === 'console_control_click' && !input.control) throw new BadRequestException('Missing control')
+    }
     this.analytics.capture(
       {
         event: input.event,
@@ -144,6 +158,11 @@ export class ConsoleAnalyticsController {
             control: input.control,
             action: input.action,
             destination: input.destination,
+          }),
+          ...(input.event === 'console_onboarding_step' && {
+            action: input.action,
+            ...(input.control && { control: input.control }),
+            ...(input.selection && { selection: input.selection }),
           }),
         },
       },

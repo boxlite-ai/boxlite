@@ -1241,6 +1241,15 @@ to report truncation. Include requested/exception outcomes plus successes for `o
 `user.login` and `user.registration`; ordinary success records confirm requests already listed.
 Only requested outcomes contribute to operation totals. Preview presence remains anonymous and sampled.
 
+### Console onboarding analytics
+
+Filter `console_onboarding_step` by `action` for Welcome and Quickstart interactions. Use `selection` to
+break down the deployment mode, SDK tab or template selected. The Create Box button in the Quickstart
+template picker records `quickstart_template_create_click`.
+
+The organization ID is the `organization` group. These events use the existing Console consent checks,
+and entries before an active grant are not replayed.
+
 ### Signup attribution
 
 The Console keeps the first eligible source in the current tab for up to 24 hours. At a signup entry it checks `utm_source`, `ref`, the hostname forwarded by the website, then the browser’s external HTTP(S) referrer. An untagged link from X can produce `x.com` or `t.co`, depending on the hostname the browser supplies.

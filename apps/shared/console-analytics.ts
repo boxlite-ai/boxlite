@@ -37,6 +37,81 @@ export const consoleActions = [
   'view_custom_domains',
   'view_managed_domains',
 ]
+export const consoleEventNames = ['$pageview', 'console_control_click', 'console_onboarding_step'] as const
+
+type OnboardingInteraction = { page: RoutePath; control?: string; selections?: readonly string[] }
+
+const welcomeStep = { page: RoutePath.WELCOME }
+const welcomeClick = { ...welcomeStep, control: 'button' }
+const subscriptionClick = { page: RoutePath.BILLING_PLAN_CHANGE, control: 'button' }
+const quickstartClick = { page: RoutePath.QUICKSTART, control: 'button' }
+
+const onboardingInteractions: Readonly<Record<string, OnboardingInteraction>> = {
+  org_create_started: welcomeStep,
+  use_case_selected: welcomeStep,
+  choose_starter_click: welcomeClick,
+  choose_team_click: welcomeClick,
+  start_sub_click: subscriptionClick,
+  team_sub_click: subscriptionClick,
+  verify_card_click: welcomeClick,
+  redeem_click: welcomeClick,
+  quickstart_code_copied: quickstartClick,
+  quickstart_template_create_click: quickstartClick,
+  quickstart_prompt_prepared: quickstartClick,
+  quickstart_prompt_copied: quickstartClick,
+  quickstart_deploy_mode_selected: { ...quickstartClick, selections: ['sdk_cli', 'console', 'prompt'] },
+  quickstart_sdk_tab_selected: {
+    ...quickstartClick,
+    control: 'tab',
+    selections: ['python', 'typescript', 'go', 'rust', 'c', 'cli', 'rest'],
+  },
+  quickstart_template_selected: {
+    ...quickstartClick,
+    selections: [
+      'python',
+      'node',
+      'go',
+      'rust',
+      'linux',
+      'uv',
+      'bun',
+      'maven',
+      'gcc',
+      'browserless',
+      'crawl4ai',
+      'lightpanda',
+      'jupyter',
+      'scipy',
+      'r',
+      'gotenberg',
+      'tika',
+      'ocr',
+      'pandoc',
+      'ffmpeg',
+      'qdrant',
+      'pgvector',
+      'valkey',
+      'wiremock',
+      'k6',
+    ],
+  },
+}
+export const onboardingActions = Object.keys(onboardingInteractions)
+
+export function validOnboardingInteraction({
+  page,
+  action,
+  control,
+  selection,
+}: Pick<ConsoleInteraction, 'page' | 'action' | 'control' | 'selection'>): boolean {
+  if (!action || !Object.hasOwn(onboardingInteractions, action)) return false
+  const expected = onboardingInteractions[action]
+  if (expected.page !== page || expected.control !== control) return false
+  return expected.selections
+    ? selection !== undefined && expected.selections.includes(selection)
+    : selection === undefined
+}
+
 export const billingTabs = ['overview', 'plans', 'usage', 'wallet']
 export const consoleControls = ['a', 'button', 'menuitem', 'tab']
 export const analyticsNoticeVersion = 1
@@ -44,11 +119,12 @@ export const analyticsNoticeVersion = 1
 export type AnalyticsPreference = { allowed: boolean | null; version: number; decidedAt: string | null }
 
 export type ConsoleInteraction = {
-  event: '$pageview' | 'console_control_click'
+  event: (typeof consoleEventNames)[number]
   page: RoutePath
   occurredAt: string
   control?: string
   destination?: RoutePath
   action?: string
+  selection?: string
   billingTab?: string
 }

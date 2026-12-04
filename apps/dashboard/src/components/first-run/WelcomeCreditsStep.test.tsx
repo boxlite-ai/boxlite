@@ -3,6 +3,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { MemoryRouter } from 'react-router-dom'
+import { ConsoleTrackerFixture } from '../tests/ConsoleTrackerFixture'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import WelcomeCreditsStep from './WelcomeCreditsStep'
 
@@ -12,8 +14,8 @@ const billingApi = vi.hoisted(() => ({
   getOrganizationCheckoutUrl: vi.fn(),
   redeemCoupon: vi.fn(),
 }))
-const membership = vi.hoisted(() => ({ role: 'owner' }))
-vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ billingApi }) }))
+const membership = vi.hoisted(() => ({ role: 'owner', post: vi.fn() }))
+vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ billingApi, axiosInstance: { post: membership.post } }) }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: { id: 'org-1', name: 'Acme', isDefaultForAuthenticatedUser: true },
@@ -46,6 +48,7 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   vi.resetAllMocks()
   membership.role = 'owner'
+  membership.post.mockResolvedValue({})
   billingApi.getOrganizationWallet.mockResolvedValue(wallet)
   billingApi.listAllPaymentMethods.mockResolvedValue([])
   billingApi.getOrganizationCheckoutUrl.mockResolvedValue(checkoutUrl)
@@ -90,7 +93,11 @@ async function renderStep() {
   await act(async () => {
     root.render(
       <QueryClientProvider client={client}>
-        <WelcomeCreditsStep onBack={onBack} onContinue={onContinue} useCase="coding-agent" />
+        <MemoryRouter initialEntries={['/dashboard/welcome']}>
+          <ConsoleTrackerFixture>
+            <WelcomeCreditsStep onBack={onBack} onContinue={onContinue} useCase="coding-agent" />
+          </ConsoleTrackerFixture>
+        </MemoryRouter>
       </QueryClientProvider>,
     )
   })
@@ -210,6 +217,11 @@ it('uses hosted checkout and confirms a connected card from a fresh wallet read 
   expect(host.textContent).not.toContain('Save your card')
   expect(host.textContent).not.toContain('Card connected')
   expect(billingApi.getOrganizationCheckoutUrl).toHaveBeenCalledWith('org-1')
+  expect(membership.post).toHaveBeenLastCalledWith(
+    '/analytics/organizations/org-1/console-events',
+    expect.objectContaining({ event: 'console_onboarding_step', action: 'verify_card_click' }),
+    expect.any(Object),
+  )
   await act(async () => resolveCheckout(checkoutUrl))
   await eventually(() => expect(checkoutWindow.location.href).toBe(checkoutUrl))
 
@@ -307,6 +319,12 @@ it('redeems the entered code and shows the server message without declaring a cr
   await click('Redeem')
   await eventually(() => expect(host.textContent).toContain(message))
   expect(billingApi.redeemCoupon).toHaveBeenCalledWith('org-1', 'BoXlite20')
+  expect(membership.post).toHaveBeenLastCalledWith(
+    '/analytics/organizations/org-1/console-events',
+    expect.objectContaining({ event: 'console_onboarding_step', action: 'redeem_click' }),
+    expect.any(Object),
+  )
+  expect(JSON.stringify(membership.post.mock.calls)).not.toContain('BoXlite20')
   expect(billingApi.getOrganizationWallet.mock.calls.length).toBeGreaterThan(1)
   expect(host.textContent).not.toContain('$20')
   expect(host.textContent).not.toContain('Your credits are ready.')

@@ -5,8 +5,15 @@ import { MemoryRouter, Routes, Route } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import FirstBoxWelcome from './FirstBoxWelcome'
+import { recordConsoleOnboardingStep } from '@/hooks/useConsoleAnalytics'
+import { ConsoleTrackerFixture } from '../tests/ConsoleTrackerFixture'
+vi.mock('@/hooks/useConsoleAnalytics', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useConsoleAnalytics')>()
+  return { ...actual, recordConsoleOnboardingStep: vi.fn(actual.recordConsoleOnboardingStep) }
+})
 const api = vi.hoisted(() => ({
   profile: vi.fn(),
+  post: vi.fn(),
   rename: vi.fn(),
   save: vi.fn(),
   credits: vi.fn(),
@@ -19,6 +26,7 @@ const api = vi.hoisted(() => ({
 }))
 vi.mock('@/hooks/useApi', () => ({
   useApi: () => ({
+    axiosInstance: { post: api.post },
     getOrganizationOnboarding: api.profile,
     saveOrganizationOnboarding: api.save,
     organizationsApi: { updateOrganizationName: api.rename },
@@ -45,6 +53,7 @@ let host: HTMLDivElement, root: Root, client: QueryClient
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   vi.resetAllMocks()
+  api.post.mockResolvedValue({})
   api.billingApiUrl = 'https://billing.example.test'
   localStorage.clear()
   api.organizationId = 'org-1'
@@ -73,11 +82,13 @@ async function mount() {
   await act(async () =>
     root.render(
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={['/welcome']}>
-          <Routes>
-            <Route path="/welcome" element={<FirstBoxWelcome />} />
-            <Route path="/dashboard/quickstart" element={<p>Quickstart destination</p>} />
-          </Routes>
+        <MemoryRouter initialEntries={['/dashboard/welcome']}>
+          <ConsoleTrackerFixture organizationId={api.organizationId}>
+            <Routes>
+              <Route path="/dashboard/welcome" element={<FirstBoxWelcome />} />
+              <Route path="/dashboard/quickstart" element={<p>Quickstart destination</p>} />
+            </Routes>
+          </ConsoleTrackerFixture>
         </MemoryRouter>
       </QueryClientProvider>,
     ),
@@ -102,6 +113,7 @@ async function input(id: string, value: string) {
 it('saves the name and selected intent before offering optional credits', async () => {
   await mount()
   expect(host.textContent).toContain('Name your organization')
+  expect(recordConsoleOnboardingStep).toHaveBeenCalledExactlyOnceWith('org_create_started', 'org-1')
   await input('welcome-organization', 'New team')
   expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true)
   await act(async () => host.querySelector<HTMLInputElement>('#welcome-terms')!.click())
@@ -112,6 +124,15 @@ it('saves the name and selected intent before offering optional credits', async 
   await input('welcome-note', 'Run an agent overnight')
   await click('Continue')
   expect(api.save).toHaveBeenCalledWith('org-1', { useCase: 'long-running-agent', note: 'Run an agent overnight' })
+  expect(recordConsoleOnboardingStep).toHaveBeenLastCalledWith('use_case_selected', 'org-1')
+  const steps = api.post.mock.calls.filter(([, body]) => body.event === 'console_onboarding_step')
+  expect(steps).toEqual(
+    ['org_create_started', 'use_case_selected'].map((action) => [
+      '/analytics/organizations/org-1/console-events',
+      expect.objectContaining({ event: 'console_onboarding_step', action }),
+      expect.any(Object),
+    ]),
+  )
   expect(host.textContent).toContain('3 Get credits')
   expect(host.textContent).toContain('Verify card')
   expect(api.credits).not.toHaveBeenCalled()
@@ -211,4 +232,19 @@ it('keeps another organization on its own unfinished credits step', async () => 
   expect(JSON.parse(localStorage.getItem('boxlite:welcome:user-1:org-2')!)).toMatchObject({
     completedAt: expect.any(Number),
   })
+})
+
+it('continues to Quickstart when reporting a successful Welcome save throws', async () => {
+  api.billingApiUrl = ''
+  localStorage.setItem('boxlite:welcome:user-1:org-1', JSON.stringify({ organizationName: 'Existing workspace' }))
+  api.save.mockResolvedValue({})
+  vi.mocked(recordConsoleOnboardingStep).mockImplementation(() => {
+    throw Error('analytics unavailable')
+  })
+  await mount()
+  await act(async () => host.querySelector<HTMLInputElement>('input[value="exploring"]')!.click())
+  await click('Start quickstart')
+  expect(recordConsoleOnboardingStep).toHaveBeenCalledExactlyOnceWith('use_case_selected', 'org-1')
+  expect(client.getQueryData(['organization-onboarding', 'org-1'])).toMatchObject({ useCase: 'exploring' })
+  expect(host.textContent).toContain('Quickstart destination')
 })

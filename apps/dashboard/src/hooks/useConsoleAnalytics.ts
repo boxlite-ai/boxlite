@@ -4,6 +4,7 @@ import {
   consoleActions,
   consoleControls,
   consolePages,
+  validOnboardingInteraction,
   type ConsoleInteraction,
 } from '../../../shared/console-analytics'
 import { billingTab } from '@/lib/billing-tab'
@@ -11,15 +12,29 @@ import { RoutePath } from '@/enums/RoutePath'
 import { useConfig } from './useConfig'
 import { useApi } from './useApi'
 
-const tabSelections = new EventTarget()
+const explicitInteractions = new EventTarget()
+type ExplicitInteraction =
+  | { action: string; selection?: string; control: 'tab' }
+  | { action: 'org_create_started' | 'use_case_selected'; organizationId: string }
 const routes = [
   ...consolePages.filter((route) => !route.includes(':')),
   ...consolePages.filter((route) => route.includes(':')),
 ]
 const consolePage = (path: string) => routes.find((route) => matchPath(route, path))
 
-export function recordConsoleTabSelection(action: string) {
-  tabSelections.dispatchEvent(new CustomEvent('select', { detail: action }))
+function recordExplicitInteraction(detail: ExplicitInteraction) {
+  explicitInteractions.dispatchEvent(new CustomEvent('interaction', { detail }))
+}
+
+export function recordConsoleTabSelection(action: string, selection?: string) {
+  recordExplicitInteraction({ action, selection, control: 'tab' })
+}
+
+export function recordConsoleOnboardingStep(
+  action: 'org_create_started' | 'use_case_selected',
+  organizationId: string,
+) {
+  recordExplicitInteraction({ action, organizationId })
 }
 
 /** Record only transitions and interactions that occur during an active grant. */
@@ -73,6 +88,11 @@ export function useConsoleAnalytics(organizationId: string, enabledFrom: string 
       view.sent = true
       send('$pageview', view.at)
     }
+    const sendOnboarding = (action: string | undefined, control?: string, selection?: string) => {
+      if (!validOnboardingInteraction({ page, action, control, selection })) return false
+      send('console_onboarding_step', new Date(), { action, control, selection })
+      return true
+    }
     const click = (event: MouseEvent) => {
       if (
         !(event.target instanceof Element) ||
@@ -84,7 +104,9 @@ export function useConsoleAnalytics(organizationId: string, enabledFrom: string 
       const control = target.getAttribute('role') ?? target.tagName.toLowerCase()
       if (!consoleControls.includes(control) || (control === 'tab' && target.closest('[data-console-tab-selections]')))
         return
-      const action = target.getAttribute('data-console-action')
+      const action = target.getAttribute('data-console-action') ?? undefined
+      const selection = target.getAttribute('data-console-selection') ?? undefined
+      if (sendOnboarding(action, control, selection)) return
       const destination =
         target instanceof HTMLAnchorElement && target.origin === window.location.origin
           ? consolePage(target.pathname)
@@ -95,14 +117,21 @@ export function useConsoleAnalytics(organizationId: string, enabledFrom: string 
         destination,
       })
     }
-    const select = (event: Event) => {
-      const action = (event as CustomEvent<string>).detail
-      if (consoleActions.includes(action)) send('console_control_click', new Date(), { control: 'tab', action })
+    const record = (event: Event) => {
+      const { detail } = event as CustomEvent<ExplicitInteraction>
+      if ('organizationId' in detail) {
+        if (detail.organizationId === organizationId) sendOnboarding(detail.action)
+        return
+      }
+      const { action, control, selection } = detail
+      if (!sendOnboarding(action, control, selection) && consoleActions.includes(action)) {
+        send('console_control_click', new Date(), { control, action })
+      }
     }
-    tabSelections.addEventListener('select', select)
+    explicitInteractions.addEventListener('interaction', record)
     document.addEventListener('click', click, true)
     return () => {
-      tabSelections.removeEventListener('select', select)
+      explicitInteractions.removeEventListener('interaction', record)
       document.removeEventListener('click', click, true)
     }
   }, [api, enabledFrom, billingApiUrl, key, organizationId, pathname, search])

@@ -168,6 +168,7 @@ export default function WelcomeCreditsStep({
               variant="primary"
               disabled={busy}
               className="flex h-12 items-center justify-between px-5 font-display text-body"
+              data-console-action="verify_card_click"
               onClick={() => {
                 setCheckoutStarted(true)
                 void connectCard()
@@ -245,7 +246,12 @@ export default function WelcomeCreditsStep({
                     aria-describedby={couponError ? 'welcome-promo-error' : undefined}
                     className="h-11 min-w-0 flex-1 border border-border bg-background px-3 font-mono text-body outline-none focus:border-foreground disabled:opacity-50"
                   />
-                  <AsciiButton type="submit" disabled={busy} className="h-11 px-4 font-display text-body">
+                  <AsciiButton
+                    type="submit"
+                    disabled={busy}
+                    className="h-11 px-4 font-display text-body"
+                    data-console-action="redeem_click"
+                  >
                     Redeem
                   </AsciiButton>
                 </div>
