@@ -7,6 +7,7 @@ import { Inject, Injectable, OnModuleDestroy, Optional } from '@nestjs/common'
 import http from 'node:http'
 import https from 'node:https'
 import type { Socket } from 'node:net'
+import { rootCertificates } from 'node:tls'
 
 export const RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS = 45_000
 const MAX_SOCKETS_PER_ORIGIN = 64
@@ -28,9 +29,11 @@ export class RunnerProxyAgents implements OnModuleDestroy {
   private readonly trackedSockets = new WeakSet<Socket>()
 
   /**
-   * `ca` trusts a runner certificate authority in addition to the platform trust
-   * store. Runner TLS is always verified; HTTPS runners must present a certificate
-   * the API process trusts, through the store or through this option.
+   * `ca` trusts a runner certificate authority alongside Node's bundled root
+   * certificates. Runner TLS is always verified; an HTTPS runner must present a
+   * certificate the API process trusts: a bundled root, `NODE_EXTRA_CA_CERTS`, or
+   * this option. Node drops both of the first two once `ca` is set, so the bundled
+   * roots are merged in here and any `NODE_EXTRA_CA_CERTS` file must be passed too.
    */
   constructor(@Optional() @Inject(RUNNER_PROXY_TLS) tls: RunnerProxyTlsOptions = {}) {
     const options = {
@@ -39,8 +42,14 @@ export class RunnerProxyAgents implements OnModuleDestroy {
       maxFreeSockets: MAX_FREE_SOCKETS_PER_ORIGIN,
       maxTotalSockets: MAX_TOTAL_SOCKETS_PER_PROTOCOL,
     }
+    const runnerCa = tls.ca ? (Array.isArray(tls.ca) ? tls.ca : [tls.ca]) : []
     this.http = this.manageIdleSockets(new http.Agent(options))
-    this.https = this.manageIdleSockets(new https.Agent({ ...options, ...(tls.ca ? { ca: tls.ca } : {}) }))
+    this.https = this.manageIdleSockets(
+      new https.Agent({
+        ...options,
+        ...(runnerCa.length > 0 ? { ca: [...rootCertificates, ...runnerCa] } : {}),
+      }),
+    )
   }
 
   forTarget(target: string): http.Agent | https.Agent {

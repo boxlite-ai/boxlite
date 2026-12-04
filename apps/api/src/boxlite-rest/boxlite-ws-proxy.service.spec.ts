@@ -322,8 +322,9 @@ describe('BoxliteWsProxyService', () => {
     expect(redis.values.has(organizationMembershipCacheKey('org-1', 'user-1'))).toBe(true)
   })
 
-  it('authenticates JWT bearer tokens for websocket attach', async () => {
-    const { service, organizationUserService, jwtStrategy } = buildAuthHarness()
+  it('authenticates JWT bearer tokens for websocket attach without an API key lookup', async () => {
+    const { service, organizationUserService, jwtStrategy, apiKeyService, redis } = buildAuthHarness()
+    const redisGet = jest.spyOn(redis, 'get')
     const jwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEifQ.signature'
     jwtStrategy.verifyToken.mockResolvedValue({ sub: 'user-1', email: 'dev@acme.test' })
     organizationUserService.findOne.mockResolvedValue({
@@ -339,6 +340,9 @@ describe('BoxliteWsProxyService', () => {
     })
     expect(jwtStrategy.verifyToken).toHaveBeenCalledWith(jwt)
     expect(organizationUserService.findOne).toHaveBeenCalledWith('org-1', 'user-1')
+    // A JWT is never an API key: no Redis read and no PostgreSQL miss before the JWT path.
+    expect(redisGet).not.toHaveBeenCalledWith(expect.stringMatching(/^api-key:validation:/))
+    expect(apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
   })
 
   it('rejects invalid JWT bearer tokens for websocket attach', async () => {

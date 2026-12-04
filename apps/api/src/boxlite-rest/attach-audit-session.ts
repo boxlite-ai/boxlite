@@ -53,6 +53,12 @@ export class AttachAuditSession {
     executionId: string,
   ): AttachAuditSession | undefined {
     const session = new AttachAuditSession(audit, client, identity, executionId)
+    // A client that is already gone never attached, so there is no row to insert or complete.
+    if (session.closed || client.destroyed || client.readableEnded) {
+      client.destroy()
+      session.onClose()
+      return undefined
+    }
     session.enqueueWrite(reportCreateFailure, async () => {
       const log = await audit.createLog(
         {
@@ -66,11 +72,6 @@ export class AttachAuditSession {
       )
       session.logId = log.id
     })
-    if (session.closed || client.destroyed || client.readableEnded) {
-      client.destroy()
-      session.onClose()
-      return undefined
-    }
     return session
   }
 

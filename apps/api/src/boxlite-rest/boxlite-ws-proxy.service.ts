@@ -8,6 +8,7 @@ import type { Agent, ClientRequest, IncomingMessage } from 'http'
 import type { Socket } from 'net'
 import { createProxyMiddleware, type RequestHandler } from 'http-proxy-middleware'
 import { ApiKeyStrategy, type ApiKeyUserCache } from '../auth/api-key.strategy'
+import { JWT_REGEX } from '../auth/constants/jwt-regex.constant'
 import { JwtStrategy, jwtUserId } from '../auth/jwt.strategy'
 import { OrganizationUserService } from '../organization/services/organization-user.service'
 import { OrganizationService } from '../organization/services/organization.service'
@@ -310,7 +311,8 @@ export class BoxliteWsProxyService {
       // 1. API key — org comes from the key itself; the URL tenant is ignored, as
       //    before. A *throw* means "not an API key" or "expired", so it is caught
       //    here to fall through to JWT rather than being rejected by the outer guard.
-      const apiKey = await this.apiKeyStrategy.findApiKey(token).catch(() => null)
+      //    A JWT-shaped token skips the lookup, as ApiKeyStrategy does for Passport.
+      const apiKey = JWT_REGEX.test(token) ? null : await this.apiKeyStrategy.findApiKey(token).catch(() => null)
       if (apiKey) {
         const user = await this.findUser(apiKey.userId)
         if (!user) return null

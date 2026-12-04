@@ -7,6 +7,7 @@ import { EventEmitter, once } from 'node:events'
 import http, { type Server } from 'node:http'
 import https from 'node:https'
 import type { AddressInfo, Socket } from 'node:net'
+import { rootCertificates } from 'node:tls'
 import { WebSocket, WebSocketServer } from 'ws'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
 import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
@@ -397,6 +398,17 @@ describe.each(['http', 'https'] as const)('shared runner proxy agents over %s', 
       }
     })
   }
+})
+
+describe('RunnerProxyAgents trust store', () => {
+  it('adds the runner CA to the bundled roots instead of replacing them', () => {
+    const plain = new RunnerProxyAgents()
+    expect(plain.https.options.ca).toBeUndefined()
+    const withCa = new RunnerProxyAgents({ ca: TEST_CA })
+    expect(withCa.https.options.ca).toEqual([...rootCertificates, TEST_CA])
+    withCa.onModuleDestroy()
+    plain.onModuleDestroy()
+  })
 })
 
 describe('RunnerProxyAgents idle socket lifecycle', () => {

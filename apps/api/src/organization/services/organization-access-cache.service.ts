@@ -42,14 +42,18 @@ export type OrganizationMembershipReference = {
 }
 
 // PostgreSQL matches UUIDs case-insensitively while Redis keys are exact, so a
-// mixed-case identifier from a URL must share the entry its canonical form fills
-// and invalidates.
-function canonicalId(id: string): string {
-  return id.toLowerCase()
+// mixed-case organization identifier from a URL must share the entry its canonical
+// form fills and invalidates. Every reader and writer of `organization:<id>` goes
+// through here.
+export function canonicalOrganizationId(organizationId: string): string {
+  return organizationId.toLowerCase()
 }
 
+// A user id is an opaque, case-sensitive string from the identity provider, and
+// `organization_user.userId` is a varchar column, so it stays verbatim: two ids
+// that differ only in case are two users and must never share an entry.
 export function organizationMembershipCacheKey(organizationId: string, userId: string): string {
-  return `organization-user:${canonicalId(organizationId)}:${canonicalId(userId)}`
+  return `organization-user:${canonicalOrganizationId(organizationId)}:${userId}`
 }
 
 function generationKey(cacheKey: string): string {
@@ -65,7 +69,7 @@ async function invalidate(redis: Redis, cacheKey: string): Promise<void> {
 }
 
 export async function invalidateOrganizationAccessCache(redis: Redis, organizationId: string): Promise<void> {
-  await invalidate(redis, `organization:${organizationId}`)
+  await invalidate(redis, `organization:${canonicalOrganizationId(organizationId)}`)
 }
 
 export async function invalidateMembershipAccessCache(
@@ -99,14 +103,19 @@ export class OrganizationAccessCache {
     organizationId: string,
     loader: () => Promise<Organization | null>,
   ): Promise<Organization | null> {
-    return this.read(`organization:${canonicalId(organizationId)}`, ORGANIZATION_CACHE_TTL_SECONDS, loader, (raw) => {
-      const organization = Object.assign(Object.create(Organization.prototype), JSON.parse(raw)) as Organization
-      for (const field of ['createdAt', 'updatedAt', 'suspendedAt', 'suspendedUntil'] as const) {
-        const value = organization[field]
-        if (value != null) (organization as any)[field] = new Date(value)
-      }
-      return organization
-    })
+    return this.read(
+      `organization:${canonicalOrganizationId(organizationId)}`,
+      ORGANIZATION_CACHE_TTL_SECONDS,
+      loader,
+      (raw) => {
+        const organization = Object.assign(Object.create(Organization.prototype), JSON.parse(raw)) as Organization
+        for (const field of ['createdAt', 'updatedAt', 'suspendedAt', 'suspendedUntil'] as const) {
+          const value = organization[field]
+          if (value != null) (organization as any)[field] = new Date(value)
+        }
+        return organization
+      },
+    )
   }
 
   async getOrganizationUser(
