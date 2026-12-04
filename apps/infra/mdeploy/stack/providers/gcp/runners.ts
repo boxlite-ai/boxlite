@@ -240,6 +240,7 @@ export const gcpRunnerProvider =
         'GCP runner labels must be unique; DEFAULT_RUNNER_NAME overlaps another runner after normalization',
       )
     }
+    const thp = thpDeployment()
     const platform: BootPlatform = {
       // Google's metadata server. `Metadata-Flavor` is what distinguishes a
       // real request from a browser that wandered onto the address.
@@ -268,6 +269,7 @@ udevadm control --reload-rules
 udevadm trigger --name-match=kvm || true`,
       // Box state on a disk of its own: see `renderDataDiskMount`.
       prepareHome: PREPARE_HOME,
+      prepareThp: thp.install,
       startWrapper: null,
       unitEnvironment: {
         /*
@@ -644,7 +646,6 @@ udevadm trigger --name-match=kvm || true`,
       binary: request.binary,
       port: RUNNER_PORT,
     })
-    const thpScripts = thpDeployment().policyScripts
     let previousBatch: any
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments)) {
       previousBatch = new gcp.osconfig.OsPolicyAssignment(
@@ -694,10 +695,14 @@ udevadm trigger --name-match=kvm || true`,
                 },
               ],
             },
-            // Configure host THP before unit-env convergence so enabling KRUN_USE_THP=1
-            // never restarts the runner before host defrag=defer is in place.
+            // The binary and environment policies can restart the runner; the NFS package
+            // is independent so a current binary cannot skip installation on an older host.
+            // Configure host THP before unit-env convergence inside one resourceGroup:
+            // OS Config runs resources in a single resourceGroup sequentially and skips
+            // converge-unit-environment if configure-thp fails, ensuring KRUN_USE_THP=1
+            // never takes effect before host defrag=defer is in place.
             {
-              id: 'runner-thp',
+              id: 'runner-unit-env',
               mode: 'ENFORCEMENT',
               resourceGroups: [
                 {
@@ -705,22 +710,10 @@ udevadm trigger --name-match=kvm || true`,
                     {
                       id: 'configure-thp',
                       exec: {
-                        validate: { interpreter: 'NONE', script: thpScripts.validate },
-                        enforce: { interpreter: 'NONE', script: thpScripts.enforce },
+                        validate: { interpreter: 'NONE', script: thp.policyScripts.validate },
+                        enforce: { interpreter: 'NONE', script: thp.policyScripts.enforce },
                       },
                     },
-                  ],
-                },
-              ],
-            },
-            // The binary and environment policies can restart the runner; the NFS package
-            // is independent so a current binary cannot skip installation on an older host.
-            {
-              id: 'runner-unit-env',
-              mode: 'ENFORCEMENT',
-              resourceGroups: [
-                {
-                  resources: [
                     {
                       id: 'converge-unit-environment',
                       exec: {

@@ -41,12 +41,12 @@ Each assignment has a 40-minute create/update timeout, covering convergence and 
 the initial migration from a whole-fleet assignment. This is an upper bound, not an added wait:
 completed operations proceed immediately. Deletion keeps the provider's default timeout.
 
-Each assignment carries binary, NFS client package, host THP (`runner-thp`, ordered before `runner-unit-env`), and unit-environment policies. An update converges
+Each assignment carries binary, NFS client package, and unit-environment policies; `runner-unit-env` runs host THP (`configure-thp`) before `converge-unit-environment` in one resource group so `KRUN_USE_THP=1` is not applied if host THP fails. An update converges
 the API address, volume backend, registry proxy host, host THP (`enabled=madvise`, `defrag=defer`) and `nfs-common`; the package policy also covers
 existing hosts whose startup script predates Filestore, without requiring SSH or a boot-script rerun.
-`runner:update` preserves existing package and host policies (`runner-nfs-client` and `runner-thp`) but cannot add one to an older assignment; run
-mdeploy first to add `runner-nfs-client` or `runner-thp`. New hosts install the same package and THP configuration from their boot script.
-To enable `KRUN_USE_THP` on a stage's runners, set `BOXLITE_RUNNER_ENV='{"KRUN_USE_THP":"1"}'` in `mstage`. Existing hosts retain their disks, image
+`runner:update` preserves existing package and environment policies (`runner-nfs-client` and `runner-unit-env`, including `configure-thp`) but cannot add new policies or resources to an older assignment; run
+mdeploy first to add `runner-nfs-client` or `configure-thp`. New hosts install the same package and THP configuration from their boot script.
+To enable `KRUN_USE_THP` on a stage's runners, inspect the stage's current `BOXLITE_RUNNER_ENV` JSON object in `mstage` and add or update `"KRUN_USE_THP":"1"` while preserving all existing keys (such as `BOXLITE_EXPERIMENTAL`): `BOXLITE_RUNNER_ENV` replaces the entire managed runner environment map, so do not overwrite an existing map with a single-key `BOXLITE_RUNNER_ENV='{"KRUN_USE_THP":"1"}'` assignment. Existing hosts retain their disks, image
 caches and local box state; machine-type and boot-image/startup changes do not resize or replace them.
 New hosts use the current [runner sizing settings](../configuration.md#runner-sizing).
 

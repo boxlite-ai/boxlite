@@ -111,13 +111,20 @@ for SDK opt-in and kernel persistence.
 GCP cloud deployment configures Linux Transparent Huge Pages on runner hosts with
 `enabled=madvise` and `defrag=defer` in
 [`mdeploy/stack/runner-thp.ts`](../mdeploy/stack/runner-thp.ts). First boot and
-GCP OS Config (`runner-thp`) write `/etc/tmpfiles.d/boxlite-thp.conf` (`0644`)
-for reboot persistence and apply `/sys/kernel/mm/transparent_hugepage/{enabled,defrag}`
-immediately without restarting `boxlite-runner`.
+GCP OS Config (`configure-thp`, ordered before `converge-unit-environment` in the
+`runner-unit-env` policy so `KRUN_USE_THP=1` is not applied if host THP fails)
+write `/etc/tmpfiles.d/boxlite-thp.conf` (`0644`) for reboot persistence and apply
+`/sys/kernel/mm/transparent_hugepage/{enabled,defrag}` immediately without
+restarting `boxlite-runner`. On an existing host where `boxlite-runner` is both
+disabled and inactive, OS Config skips writing THP configuration and reports
+compliant; the next convergence after the service is enabled or active applies it.
 
-`KRUN_USE_THP` is not enabled by default. Operators enable it per stage through
-`mstage` by setting `BOXLITE_RUNNER_ENV='{"KRUN_USE_THP":"1"}'` (and disable it
-by removing the key or setting `BOXLITE_RUNNER_ENV='{"KRUN_USE_THP":"0"}'`).
+`KRUN_USE_THP` is not enabled by default. `BOXLITE_RUNNER_ENV` replaces the entire
+managed runner environment map, so edit the stage's current `BOXLITE_RUNNER_ENV`
+JSON object in `mstage` to add, update, or remove only `KRUN_USE_THP` while
+preserving all existing keys (such as `BOXLITE_EXPERIMENTAL`) instead of
+overwriting the map with a single-key example such as
+`BOXLITE_RUNNER_ENV='{"KRUN_USE_THP":"1"}'` or `BOXLITE_RUNNER_ENV='{"KRUN_USE_THP":"0"}'`.
 
 ## Upgrade or roll back a release
 

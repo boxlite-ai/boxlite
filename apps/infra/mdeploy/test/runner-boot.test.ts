@@ -294,10 +294,20 @@ test('boot expands the runner map as quoted environment, never the wrapper itsel
   const script = render({ environment: { BOXLITE_RUNNER_ENV: '{"BOXLITE_EXPERIMENTAL":"nested-virtualization"}' } })
   assert.match(script, /^BOXLITE_EXPERIMENTAL="nested-virtualization"$/m)
   assert.doesNotMatch(script, /^KRUN_USE_THP=/m)
-  const installThp = script.indexOf('\ninstall_runner_thp\n')
-  assert.ok(installThp >= 0, 'cloud boot did not install host THP policy')
-  assert.ok(installThp < script.indexOf('systemctl start boxlite-runner'))
   assert.doesNotMatch(script, /^BOXLITE_RUNNER_ENV=/m)
+})
+
+test('boot omits THP setup unless prepareThp is supplied, and runs prepareThp before starting the runner', () => {
+  const without = render()
+  assert.doesNotMatch(without, /install_runner_thp/)
+  assert.doesNotMatch(without, /boxlite-thp\.conf/)
+
+  const withThp = render({
+    platform: platform({ prepareThp: '# configure host thp\ninstall_runner_thp' }),
+  })
+  const installThp = withThp.indexOf('\ninstall_runner_thp\n')
+  assert.ok(installThp >= 0, 'boot did not include prepareThp hook')
+  assert.ok(installThp < withThp.indexOf('systemctl start boxlite-runner'))
 })
 
 test('boot writes KRUN_USE_THP="1" only when BOXLITE_RUNNER_ENV sets it', () => {

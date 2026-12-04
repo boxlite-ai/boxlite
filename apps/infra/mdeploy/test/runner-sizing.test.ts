@@ -146,3 +146,47 @@ test('AWS refuses a GCP data disk size before creating resources', (t) => {
   assert.equal(resources.get('Runner')!.args.instanceType, 'c8i.12xlarge')
   assert.equal(resources.get('Runner')!.args.rootBlockDevice.volumeSize, 100)
 })
+
+test('GCP orders configure-thp before converge-unit-environment in a single runner-unit-env resourceGroup', (t) => {
+  const { resources, output } = captureResources(t)
+  const provider = gcpProvider(output)
+  provider(requestFor())
+
+  const assignment = resources.get('RunnerBinary')
+  assert.ok(assignment)
+  const policyIds = assignment.args.osPolicies.map((policy: any) => policy.id)
+  assert.equal(policyIds.includes('runner-thp'), false)
+  assert.deepEqual(policyIds, ['runner-binary', 'runner-nfs-client', 'runner-unit-env'])
+
+  const unitEnv = assignment.args.osPolicies.find((policy: any) => policy.id === 'runner-unit-env')
+  assert.equal(unitEnv.resourceGroups.length, 1)
+  assert.deepEqual(
+    unitEnv.resourceGroups[0].resources.map((resource: any) => resource.id),
+    ['configure-thp', 'converge-unit-environment'],
+  )
+})
+
+test('GCP boot installs THP before starting the runner while AWS boot omits THP setup', (t) => {
+  const { resources, output } = captureResources(t)
+  const gcp = gcpProvider(output)
+  gcp(requestFor())
+  const gcpHost = resources.get('Runner')
+  assert.ok(gcpHost)
+  const gcpScript: string = gcpHost.args.metadataStartupScript.value
+  const installThp = gcpScript.indexOf('\ninstall_runner_thp\n')
+  assert.ok(installThp >= 0, 'GCP boot script did not install host THP policy')
+  assert.ok(installThp < gcpScript.indexOf('systemctl start boxlite-runner'))
+
+  resources.clear()
+  const aws = awsRunnerProvider({
+    ...common,
+    region: 'us-east-1',
+    placement: { cloud: 'aws', exposure: 'egress-only-public', subnets: ['subnet'], securityGroups: [] } as any,
+  })
+  aws(requestFor())
+  const awsHost = resources.get('Runner')
+  assert.ok(awsHost)
+  const awsUserData = Buffer.from(awsHost.args.userDataBase64.value, 'base64').toString('utf8')
+  assert.doesNotMatch(awsUserData, /install_runner_thp/)
+  assert.doesNotMatch(awsUserData, /boxlite-thp\.conf/)
+})

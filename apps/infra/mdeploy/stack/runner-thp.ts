@@ -35,7 +35,12 @@ runner_thp_sysfs_has() {
 }
 
 runner_thp_tmpfiles_matches() {
-  [ -f "$THP_TMPFILES_PATH" ] && [ "$(cat "$THP_TMPFILES_PATH" 2>/dev/null)" = "$THP_TMPFILES_CONTENT" ]
+  local mode
+  [ ! -L "$THP_TMPFILES_PATH" ] &&
+    [ -f "$THP_TMPFILES_PATH" ] &&
+    mode=$(stat -c '%04a' "$THP_TMPFILES_PATH" 2>/dev/null || stat -f '%Mp%03Lp' "$THP_TMPFILES_PATH" 2>/dev/null || true) &&
+    [ "$mode" = "0644" ] &&
+    [ "$(cat "$THP_TMPFILES_PATH" 2>/dev/null)" = "$THP_TMPFILES_CONTENT" ]
 }
 
 runner_thp_matches() {

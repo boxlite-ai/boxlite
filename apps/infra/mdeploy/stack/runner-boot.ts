@@ -40,7 +40,6 @@
 import { registrySetup, runnerInstallLock, recordRunnerDigest } from './runner-registry.ts'
 import { fetchVerifiedRunner, type RunnerArtifact } from './runner-binary.ts'
 import { kernelDeployment } from './runner-kernel.ts'
-import { thpDeployment } from './runner-thp.ts'
 import { renderRunnerEnvironment } from './runner-environment.ts'
 
 /**
@@ -85,6 +84,11 @@ export type BootPlatform = {
    * run at every boot.
    */
   prepareHome: string
+  /**
+   * Shell that configures host Transparent Huge Pages before the runner starts,
+   * or omitted where the platform does not converge host THP.
+   */
+  prepareThp?: string
   /**
    * A start wrapper that re-fetches every secret the unit needs, or null where
    * the host has none to fetch.
@@ -174,7 +178,7 @@ chmod +x /usr/local/bin/boxlite-runner
 
 ${kernelDeployment().install}
 
-${thpDeployment().install}
+${platform.prepareThp ?? ''}
 
 ${platform.hostAddress}
 ${platform.startWrapper?.script ?? ''}

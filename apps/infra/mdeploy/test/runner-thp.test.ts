@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -37,6 +37,7 @@ exit 0
   if (options?.tmpfiles !== undefined) {
     mkdirSync(join(root, 'etc', 'tmpfiles.d'), { recursive: true })
     writeFileSync(tmpfilesPath, options.tmpfiles)
+    chmodSync(tmpfilesPath, 0o644)
   }
 
   return { root, bin, sysfs, enabledPath, defragPath, tmpfilesPath, eventsPath }
@@ -229,4 +230,47 @@ exec /bin/cat "$@"
   const res = runScript(thp.policyScripts.enforce, fixture)
   assert.equal(res.status, 101)
   assert.match(res.stderr, /did not select \[madvise\]/)
+})
+
+test('validate detects tmpfiles.d mode drift (0666) and enforce/install restore 0644', (t) => {
+  const fixture = setupFixture(t, {
+    enabled: 'always [madvise] never\n',
+    defrag: 'always [defer] defer+madvise madvise never\n',
+    tmpfiles:
+      'w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise\nw /sys/kernel/mm/transparent_hugepage/defrag - - - - defer\n',
+  })
+  const thp = thpDeployment()
+
+  assert.equal(runScript(thp.policyScripts.validate, fixture).status, 100)
+
+  chmodSync(fixture.tmpfilesPath, 0o666)
+  assert.equal(runScript(thp.policyScripts.validate, fixture).status, 101)
+  assert.equal(runScript(thp.policyScripts.enforce, fixture).status, 100)
+  assert.equal(statSync(fixture.tmpfilesPath).mode & 0o777, 0o644)
+  assert.equal(runScript(thp.policyScripts.validate, fixture).status, 100)
+
+  chmodSync(fixture.tmpfilesPath, 0o666)
+  assert.equal(runScript(`set -euo pipefail\n${thp.install}`, fixture).status, 0)
+  assert.equal(statSync(fixture.tmpfilesPath).mode & 0o777, 0o644)
+})
+
+test('validate rejects symlinked tmpfiles.d and enforce replaces it with a regular 0644 file', (t) => {
+  const fixture = setupFixture(t, {
+    enabled: 'always [madvise] never\n',
+    defrag: 'always [defer] defer+madvise madvise never\n',
+  })
+  const target = join(fixture.root, 'target.conf')
+  writeFileSync(
+    target,
+    'w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise\nw /sys/kernel/mm/transparent_hugepage/defrag - - - - defer\n',
+  )
+  chmodSync(target, 0o644)
+  mkdirSync(join(fixture.root, 'etc', 'tmpfiles.d'), { recursive: true })
+  symlinkSync(target, fixture.tmpfilesPath)
+
+  const thp = thpDeployment()
+  assert.equal(runScript(thp.policyScripts.validate, fixture).status, 101)
+  assert.equal(runScript(thp.policyScripts.enforce, fixture).status, 100)
+  assert.equal(statSync(fixture.tmpfilesPath).mode & 0o777, 0o644)
+  assert.equal(runScript(thp.policyScripts.validate, fixture).status, 100)
 })
