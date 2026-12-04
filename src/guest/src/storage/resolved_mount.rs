@@ -2,8 +2,8 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
-use nix::fcntl::{OFlag, OpenHow, ResolveFlag, open, openat2};
-use nix::mount::{MsFlags, mount, umount};
+use nix::fcntl::{open, openat2, OFlag, OpenHow, ResolveFlag};
+use nix::mount::{mount, umount, MsFlags};
 use nix::sys::stat::Mode;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;

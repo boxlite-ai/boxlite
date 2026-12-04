@@ -1578,8 +1578,8 @@ mod tests {
             sub_path: Some("team/backend".into()),
         }];
 
-        let core =
-            BoxOptions::try_from(CreateBoxOptions::try_from(options).unwrap()).expect("typed mount converts");
+        let core = BoxOptions::try_from(CreateBoxOptions::try_from(options).unwrap())
+            .expect("typed mount converts");
         core.mounts[0].validate().expect("typed mount is valid");
         assert!(core.volumes.is_empty());
         assert_eq!(
@@ -1743,7 +1743,9 @@ mod tests {
 
         let error = spec.into_core().expect_err("a host bind has no sub_path");
         assert!(
-            error.to_string().contains("sub_path requires managed_volume"),
+            error
+                .to_string()
+                .contains("sub_path requires managed_volume"),
             "{error}"
         );
     }
