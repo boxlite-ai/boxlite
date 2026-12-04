@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { Button } from '@/components/ui/button'
+import { WelcomeAnalyticsConsent } from '@/components/ProductAnalyticsPreferences'
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Navigate } from 'react-router-dom'
 import { AsciiButton } from '@/components/ascii'
@@ -225,6 +226,7 @@ function WelcomeForm({ initial, organizationId }: { initial: FirstRunWelcome; or
                 .
               </span>
             </div>
+            {!trialPreviewEnabled && <WelcomeAnalyticsConsent />}
             <AsciiButton
               type="submit"
               variant="primary"

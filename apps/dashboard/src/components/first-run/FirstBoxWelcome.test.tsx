@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import FirstBoxWelcome from './FirstBoxWelcome'
 import { recordConsoleOnboardingStep } from '@/hooks/useConsoleAnalytics'
+import { ProductAnalyticsProvider } from '../ProductAnalyticsPreferences'
 import { ConsoleTrackerFixture } from '../tests/ConsoleTrackerFixture'
 vi.mock('@/hooks/useConsoleAnalytics', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/hooks/useConsoleAnalytics')>()
@@ -14,6 +15,8 @@ vi.mock('@/hooks/useConsoleAnalytics', async (importOriginal) => {
 const api = vi.hoisted(() => ({
   profile: vi.fn(),
   post: vi.fn(),
+  getConsent: vi.fn(),
+  saveConsent: vi.fn(),
   rename: vi.fn(),
   save: vi.fn(),
   credits: vi.fn(),
@@ -26,7 +29,7 @@ const api = vi.hoisted(() => ({
 }))
 vi.mock('@/hooks/useApi', () => ({
   useApi: () => ({
-    axiosInstance: { post: api.post },
+    axiosInstance: { post: api.post, get: api.getConsent, put: api.saveConsent },
     getOrganizationOnboarding: api.profile,
     saveOrganizationOnboarding: api.save,
     organizationsApi: { updateOrganizationName: api.rename },
@@ -44,8 +47,15 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
   }),
 }))
 vi.mock('@/hooks/useOrganizations', () => ({ useOrganizations: () => ({ refreshOrganizations: api.refresh }) }))
-vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: api.billingApiUrl }) }))
-vi.mock('react-oidc-context', () => ({ useAuth: () => ({ user: { profile: { sub: api.userId } } }) }))
+vi.mock('@/hooks/useConfig', () => ({
+  useConfig: () => ({
+    billingApiUrl: api.billingApiUrl,
+    posthog: { host: 'https://example.invalid', apiKey: 'phc_test' },
+  }),
+}))
+vi.mock('react-oidc-context', () => ({
+  useAuth: () => ({ isAuthenticated: true, user: { profile: { sub: api.userId } } }),
+}))
 vi.mock('./FirstBoxAtmosphere', () => ({
   default: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }))
@@ -54,6 +64,7 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   vi.resetAllMocks()
   api.post.mockResolvedValue({})
+  api.getConsent.mockResolvedValue({ data: { allowed: null, enabledFrom: null } })
   api.billingApiUrl = 'https://billing.example.test'
   localStorage.clear()
   api.organizationId = 'org-1'
@@ -78,17 +89,22 @@ async function settle() {
     await new Promise((r) => setTimeout(r, 20))
   })
 }
-async function mount() {
+async function mount(withConsent = false) {
+  const routes = (
+    <Routes>
+      <Route path="/dashboard/welcome" element={<FirstBoxWelcome />} />
+      <Route path="/dashboard/quickstart" element={<p>Quickstart destination</p>} />
+    </Routes>
+  )
   await act(async () =>
     root.render(
       <QueryClientProvider client={client}>
         <MemoryRouter initialEntries={['/dashboard/welcome']}>
-          <ConsoleTrackerFixture organizationId={api.organizationId}>
-            <Routes>
-              <Route path="/dashboard/welcome" element={<FirstBoxWelcome />} />
-              <Route path="/dashboard/quickstart" element={<p>Quickstart destination</p>} />
-            </Routes>
-          </ConsoleTrackerFixture>
+          {withConsent ? (
+            <ProductAnalyticsProvider>{routes}</ProductAnalyticsProvider>
+          ) : (
+            <ConsoleTrackerFixture organizationId={api.organizationId}>{routes}</ConsoleTrackerFixture>
+          )}
         </MemoryRouter>
       </QueryClientProvider>,
     ),
@@ -110,6 +126,35 @@ async function input(id: string, value: string) {
     e.dispatchEvent(new Event('input', { bubbles: true }))
   })
 }
+it('continues through Welcome with the analytics checkbox unchecked', async () => {
+  await mount(true)
+  expect(host.querySelector<HTMLInputElement>('#welcome-product-analytics')?.checked).toBe(false)
+  await input('welcome-organization', 'New team')
+  await act(async () => host.querySelector<HTMLInputElement>('#welcome-terms')!.click())
+  await click('Continue')
+  expect(api.rename).toHaveBeenCalledWith('org-1', { name: 'New team' })
+  expect(api.saveConsent).not.toHaveBeenCalled()
+  expect(host.textContent).toContain('What are you building?')
+  expect(host.querySelector('#welcome-product-analytics')).toBeNull()
+})
+it('saves analytics consent separately from the Welcome terms and allows withdrawal', async () => {
+  await mount(true)
+  await input('welcome-organization', 'New team')
+  const analytics = host.querySelector<HTMLInputElement>('#welcome-product-analytics')!
+  const terms = host.querySelector<HTMLInputElement>('#welcome-terms')!
+  api.getConsent.mockResolvedValue({ data: { allowed: true, enabledFrom: new Date().toISOString() } })
+  api.saveConsent.mockResolvedValueOnce({ data: { allowed: true } }).mockResolvedValueOnce({ data: { allowed: false } })
+  await act(async () => analytics.click())
+  await settle()
+  expect(analytics.checked).toBe(true)
+  expect(terms.checked).toBe(false)
+  expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true)
+  expect(api.saveConsent).toHaveBeenNthCalledWith(1, '/analytics/consent', { allowed: true, version: 1 })
+  await act(async () => analytics.click())
+  await settle()
+  expect(analytics.checked).toBe(false)
+  expect(api.saveConsent).toHaveBeenNthCalledWith(2, '/analytics/consent', { allowed: false, version: 1 })
+})
 it('saves the name and selected intent before offering optional credits', async () => {
   await mount()
   expect(host.textContent).toContain('Name your organization')
