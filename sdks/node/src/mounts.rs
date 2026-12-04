@@ -1,7 +1,4 @@
-use std::str::FromStr;
-
-use boxlite::runtime::options::{MountSpec, MountType};
-use boxlite::{BoxliteError, MountHandle, MountInfo, MountOptions};
+use boxlite::{MountHandle, MountInfo, MountOptions};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
@@ -9,8 +6,6 @@ use crate::util::map_err;
 
 #[napi(object)]
 pub struct JsMountOptions {
-    #[napi(js_name = "type")]
-    pub kind: Option<String>,
     pub source: Option<String>,
     pub target: String,
     pub read_only: Option<bool>,
@@ -57,33 +52,14 @@ impl JsMountHandle {
     /// box saves it for its next start and answers `configured`.
     #[napi]
     pub async fn add(&self, options: JsMountOptions) -> Result<JsMountInfo> {
-        let mount_options = if let Some(kind) = options.kind {
-            let mount_type = MountType::from_str(&kind).map_err(map_err)?;
-            if options.managed_volume.is_some() {
-                return Err(map_err(BoxliteError::InvalidArgument(
-                    "an explicit mount type cannot be combined with managed_volume".into(),
-                )));
-            }
-            let spec = MountSpec {
-                mount_type,
-                source: options.source,
-                target: options.target,
-                read_only: options.read_only.unwrap_or_default(),
-                sub_path: None,
-            };
-            spec.validate().map_err(map_err)?;
-            spec.into()
-        } else {
-            MountOptions {
+        self.0
+            .add(MountOptions {
                 source: options.source.unwrap_or_default().into(),
                 target: options.target.into(),
                 read_only: options.read_only.unwrap_or_default(),
                 managed_volume: options.managed_volume,
                 sub_path: None,
-            }
-        };
-        self.0
-            .add(mount_options)
+            })
             .await
             .map(JsMountInfo::from)
             .map_err(map_err)

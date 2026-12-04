@@ -324,22 +324,19 @@ for runtime support, connection lifetime and persistence.
 
 ### Runtime directory mounts (release candidate)
 
-Manage host directories and local volumes on a Linux x86_64 native Box. Enable `native-vmm`
+Manage host directory mounts on a Linux x86_64 native Box. Enable `native-vmm`
 for mounts and `custom-kernel` when reopening a Box that uses a custom kernel:
 
 ```bash
 export BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel
-boxlite mount add dev --type bind --source /srv/projects/demo --target /workspace --read-only
-boxlite mount add dev --type volume --source data --target /data
+boxlite mount add dev --source /srv/projects/demo --box-path /workspace --read-only
 boxlite mount ls dev
-boxlite mount inspect dev --target /workspace --format json
-boxlite mount rm dev --target /workspace
+boxlite mount inspect dev --box-path /workspace --format json
+boxlite mount rm dev --box-path /workspace
 ```
 
 None of these commands starts a stopped Box, and `mount` appears in help only with
-`native-vmm` enabled. With `--url`, sources belong to the server host. Without
-`--type`, `--source` still selects a host directory, and `--volume` selects a local
-volume; `--box-path` remains an alias for `--target`. `--type` conflicts with `--volume`.
+`native-vmm` enabled. With `--url`, `--source` names a directory on the server host.
 See the [CLI reference](../../docs/reference/cli/README.md#boxlite-mount) for flags,
 mount states and errors.
 

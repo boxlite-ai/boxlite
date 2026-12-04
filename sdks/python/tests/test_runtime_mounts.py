@@ -114,8 +114,7 @@ def stopped_box(replies, record):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mount_type", [None, "bind"])
-async def test_runtime_mounts_async_and_simple_box(mount_server, mount_type):
+async def test_runtime_mounts_async_and_simple_box(mount_server):
     url, replies, requests, record = mount_server
     runtime = Boxlite.rest(BoxliteRestOptions(url=url))
     box = await runtime.get(BOX)
@@ -123,9 +122,7 @@ async def test_runtime_mounts_async_and_simple_box(mount_server, mount_type):
         image="alpine:latest", runtime=runtime, name=BOX, reuse_existing=True
     ) as simple:
         mount = simple.mount
-        added = await mount.add(
-            MountOptions(type=mount_type, source="/host/project", target=TARGET)
-        )
+        added = await mount.add(MountOptions(source="/host/project", target=TARGET))
         assert fields(added) == ("/host/project", TARGET, False, "mounted")
         assert added.managed_volume is None
         assert added.sub_path is None
@@ -228,33 +225,21 @@ async def test_absent_and_unsupported_mounts_keep_their_error_classes(mount_serv
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "selector,source,mount_type",
+    "selector,source",
     [
-        ("my-data", None, None),
-        ("7adf5f5d-9830-4424-894e-58b36e97cc87", None, None),
-        ("my-data", "", None),
-        ("my-data", "my-data", "volume"),
-        (
-            "7adf5f5d-9830-4424-894e-58b36e97cc87",
-            "7adf5f5d-9830-4424-894e-58b36e97cc87",
-            "volume",
-        ),
+        ("my-data", None),
+        ("7adf5f5d-9830-4424-894e-58b36e97cc87", None),
+        ("my-data", ""),
     ],
 )
-async def test_runtime_mounts_managed_volume_add(
-    mount_server, selector, source, mount_type
-):
+async def test_runtime_mounts_managed_volume_add(mount_server, selector, source):
     url, replies, requests, record = mount_server
     volume_id = "7adf5f5d-9830-4424-894e-58b36e97cc87"
     record.update(source="", managed_volume=volume_id, read_only=True)
     runtime = Boxlite.rest(BoxliteRestOptions(url=url))
     box = await runtime.get(BOX)
 
-    options = {"target": TARGET, "read_only": True}
-    if mount_type is None:
-        options["managed_volume"] = selector
-    else:
-        options["type"] = mount_type
+    options = {"managed_volume": selector, "target": TARGET, "read_only": True}
     if source is not None:
         options["source"] = source
     added = await box.mount.add(MountOptions(**options))
@@ -277,38 +262,6 @@ async def test_runtime_mounts_managed_volume_add(
     assert ("DELETE", DETAIL, "") in requests
     replies["GET", DETAIL] = (200, None)
     assert await box.mount.get(TARGET) is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "options",
-    [
-        {"type": "unknown", "source": "/host/project"},
-        {"type": "", "source": "/host/project"},
-        {"type": "Bind", "source": "/host/project"},
-        {"type": "volume ", "source": "my-data"},
-        {"type": "bind", "source": "/host/project", "managed_volume": "my-data"},
-        {"type": "volume", "source": "my-data", "managed_volume": "my-data"},
-        {"type": "volume", "managed_volume": "my-data"},
-        {"type": "bind"},
-        {"type": "bind", "source": ""},
-        {"type": "bind", "source": " \t"},
-        {"type": "volume"},
-        {"type": "volume", "source": ""},
-        {"type": "volume", "source": " \t"},
-    ],
-)
-async def test_typed_runtime_mounts_reject_invalid_input_before_post(
-    mount_server, options
-):
-    url, _, requests, _ = mount_server
-    runtime = Boxlite.rest(BoxliteRestOptions(url=url))
-    box = await runtime.get(BOX)
-
-    with pytest.raises(InvalidArgumentError):
-        await box.mount.add(MountOptions(**options, target=TARGET))
-
-    assert ("POST", COLLECTION) not in routes(requests)
 
 
 @pytest.mark.asyncio

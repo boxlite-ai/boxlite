@@ -510,52 +510,6 @@ async fn a_creation_volume_is_listed_and_removable_while_stopped() {
 }
 
 #[tokio::test]
-async fn typed_sources_share_legacy_declarations() {
-    let fx = Fixture::new(BoxStatus::Stopped);
-    let bx = fx.handle();
-    fx.runtime.local_volume_store.create(Some("data")).unwrap();
-    for (mount_type, source, legacy) in [
-        (MountType::Bind, fx.source.clone(), fx.request()),
-        (
-            MountType::Volume,
-            PathBuf::from("data"),
-            volume_request("data", WORK),
-        ),
-    ] {
-        let typed = MountSpec {
-            mount_type,
-            source: Some(source.into_os_string().into_string().unwrap()),
-            target: WORK.into(),
-            read_only: false,
-            sub_path: None,
-        };
-        typed.validate().unwrap();
-        let added = bx.mount_add(typed.into()).await.unwrap();
-        assert_eq!(
-            bx.mount_get(Path::new(WORK)).await.unwrap(),
-            Some(added.clone())
-        );
-        bx.mount_remove(Path::new(WORK)).await.unwrap();
-        let compatible = bx.mount_add(legacy).await.unwrap();
-        assert_eq!(added, compatible);
-        bx.mount_remove(Path::new(WORK)).await.unwrap();
-
-        let spec = MountSpec {
-            mount_type,
-            source: None,
-            target: WORK.into(),
-            read_only: false,
-            sub_path: None,
-        };
-        assert!(matches!(
-            bx.mount_add(spec.into()).await,
-            Err(BoxliteError::InvalidArgument(_))
-        ));
-        assert!(bx.mount_list().await.unwrap().is_empty());
-    }
-}
-
-#[tokio::test]
 async fn a_volume_request_is_checked_before_anything_is_declared() {
     let fx = Fixture::new(BoxStatus::Stopped);
     let bx = fx.handle();

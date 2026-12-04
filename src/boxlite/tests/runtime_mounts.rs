@@ -245,10 +245,7 @@ async fn live_mounts_keep_lazy_references_and_support_remount() {
         bx.start().await.unwrap();
         let mounts = bx.mount();
         let (added, command) = tokio::join!(
-            mounts.add(MountSpec::bind_mount(
-                data.path().to_str().unwrap(),
-                "/work"
-            )),
+            mounts.add(request(data.path(), "/work", false)),
             run(&bx, "echo alive")
         );
         let added = added.unwrap();
@@ -739,7 +736,7 @@ async fn managed_volumes_are_added_at_runtime() {
 
         // By name, while the box runs: the entry keeps the id.
         let added = mounts
-            .add(MountSpec::volume_mount("volume", "/data"))
+            .add(volume_request("volume", "/data", false))
             .await
             .unwrap();
         assert_eq!(

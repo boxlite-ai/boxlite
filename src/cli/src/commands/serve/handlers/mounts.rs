@@ -1,7 +1,8 @@
 //! Directory declarations use the same handle as embedded clients. The runtime
 //! owns source authorization and delivery, including each subsequent start.
-//! Requests accept an explicit `type` with `source` and `target`, or the legacy
-//! host `source` / local `managed_volume` fields. Responses retain `MountInfo`.
+//! A request body is a `MountOptions`: a host directory in `source`, or a
+//! managed volume of the server's local runtime in `managed_volume`, by id or
+//! name, with `source` omitted.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -13,58 +14,14 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use boxlite::experimental::{ExperimentalFeature, ExperimentalFeatures};
-use boxlite::runtime::options::{MountSpec, MountType};
 use boxlite::{BoxliteError, MountHandle, MountOptions};
 use percent_encoding::percent_decode_str;
-use serde::Deserialize;
 
 use super::super::types::ListMountsResponse;
 use super::super::{AppState, error_from_boxlite, get_or_fetch_box};
 
 fn invalid_request(message: &str) -> Response {
     error_from_boxlite(&BoxliteError::InvalidArgument(message.into()))
-}
-
-#[derive(Deserialize)]
-pub(in crate::commands::serve) struct AddMountRequest {
-    #[serde(rename = "type")]
-    mount_type: Option<String>,
-    #[serde(default)]
-    source: String,
-    target: String,
-    #[serde(default)]
-    read_only: bool,
-    managed_volume: Option<String>,
-    sub_path: Option<String>,
-}
-
-impl AddMountRequest {
-    fn into_options(self) -> Result<MountOptions, BoxliteError> {
-        let Some(mount_type) = self.mount_type else {
-            return Ok(MountOptions {
-                source: self.source.into(),
-                target: self.target.into(),
-                read_only: self.read_only,
-                managed_volume: self.managed_volume,
-                sub_path: self.sub_path,
-            });
-        };
-        let mount_type = mount_type.parse::<MountType>()?;
-        if self.managed_volume.is_some() {
-            return Err(BoxliteError::InvalidArgument(
-                "explicit mount type conflicts with managed_volume".into(),
-            ));
-        }
-        let spec = MountSpec {
-            mount_type,
-            source: Some(self.source),
-            target: self.target,
-            read_only: self.read_only,
-            sub_path: self.sub_path,
-        };
-        spec.validate()?;
-        Ok(MountOptions::from(spec))
-    }
 }
 
 /// A target identifies a mount, so it must arrive exactly once and as valid
@@ -103,15 +60,11 @@ async fn with_mounts<T: IntoResponse>(
 pub(in crate::commands::serve) async fn add(
     State(state): State<Arc<AppState>>,
     Path(box_id): Path<String>,
-    body: Result<Json<AddMountRequest>, JsonRejection>,
+    body: Result<Json<MountOptions>, JsonRejection>,
 ) -> Response {
     let request = match body {
         Ok(Json(request)) => request,
         Err(error) => return error_from_boxlite(&BoxliteError::InvalidArgument(error.body_text())),
-    };
-    let request = match request.into_options() {
-        Ok(options) => options,
-        Err(error) => return error_from_boxlite(&error),
     };
     with_mounts(&state, &box_id, async move |mount| {
         Ok((StatusCode::CREATED, Json(mount.add(request).await?)))

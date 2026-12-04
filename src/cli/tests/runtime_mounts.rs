@@ -125,38 +125,31 @@ async fn local_volume(home: &PerTestBoxHome, name: &str) -> String {
     volume.id
 }
 
-#[rstest::rstest]
-#[case::canonical(true)]
-#[case::legacy(false)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires native runtime, KVM and VMM_KERNEL"]
-async fn runtime_mounts_round_trip_across_cli_processes(#[case] canonical: bool) {
+async fn runtime_mounts_round_trip_across_cli_processes() {
     let home = PerTestBoxHome::new();
     let id = native_box(&home).await;
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().canonicalize().unwrap().join("source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("value"), "from host\n").unwrap();
-    let target_flag = if canonical { "--target" } else { "--box-path" };
-    let mut add = vec![
+    let add = [
         "mount",
         "add",
         &id,
         "--source",
         source.to_str().unwrap(),
-        target_flag,
+        "--box-path",
         TARGET,
         "--read-only",
     ];
-    if canonical {
-        add.extend(["--type", "bind"]);
-    }
-    let remove = ["mount", "rm", &id, target_flag, TARGET];
+    let remove = ["mount", "rm", &id, "--box-path", TARGET];
     let inspect = [
         "mount",
         "inspect",
         &id,
-        target_flag,
+        "--box-path",
         TARGET,
         "--format",
         "json",
@@ -235,12 +228,9 @@ async fn runtime_mounts_round_trip_across_cli_processes(#[case] canonical: bool)
     output(&home_path, remote, &["rm", "--force", &id]).await;
 }
 
-#[rstest::rstest]
-#[case::canonical(true)]
-#[case::legacy(false)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires native runtime, KVM and VMM_KERNEL"]
-async fn rest_mounts_deliver_a_local_volume_by_name(#[case] canonical: bool) {
+async fn rest_mounts_deliver_a_local_volume_by_name() {
     let home = PerTestBoxHome::new();
     let volume = local_volume(&home, "data").await;
     let id = native_box(&home).await;
@@ -255,12 +245,13 @@ async fn rest_mounts_deliver_a_local_volume_by_name(#[case] canonical: bool) {
     output(&home_path, remote, &["start", &id]).await;
 
     let mounts = format!("{url}/v1/boxes/{id}/mounts");
-    let request = if canonical {
-        json!({"type": "volume", "source": "data", "target": "/data"})
-    } else {
-        json!({"managed_volume": "data", "target": "/data"})
-    };
-    let response = client.post(&mounts).json(&request).send().await.unwrap();
+    // A volume request names no host directory.
+    let response = client
+        .post(&mounts)
+        .json(&json!({"target": "/data", "managed_volume": "data"}))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
     let added: Value = response.json().await.unwrap();
     assert_eq!(
@@ -315,16 +306,6 @@ async fn rest_mounts_deliver_a_local_volume_by_name(#[case] canonical: bool) {
             "invalid_argument",
         ),
         (
-            json!({"type": "volume", "source": "data", "target": "/mixed", "managed_volume": "data"}),
-            reqwest::StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        ),
-        (
-            json!({"type": "Volume", "source": "data", "target": "/unknown"}),
-            reqwest::StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        ),
-        (
             json!({"target": "/neither"}),
             reqwest::StatusCode::BAD_REQUEST,
             "invalid_argument",
@@ -361,12 +342,9 @@ async fn rest_mounts_deliver_a_local_volume_by_name(#[case] canonical: bool) {
     output(&home_path, remote, &["rm", "--force", &id]).await;
 }
 
-#[rstest::rstest]
-#[case::canonical(true)]
-#[case::legacy(false)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires native runtime, KVM and VMM_KERNEL"]
-async fn cli_mounts_deliver_a_local_volume_by_name(#[case] canonical: bool) {
+async fn cli_mounts_deliver_a_local_volume_by_name() {
     let home = PerTestBoxHome::new();
     let volume = local_volume(&home, "data").await;
     let id = native_box(&home).await;
@@ -374,14 +352,20 @@ async fn cli_mounts_deliver_a_local_volume_by_name(#[case] canonical: bool) {
     // A live add needs the container's init; `exec` returns once it runs.
     output(&home.path, None, &["exec", &id, "--", "true"]).await;
 
-    let target_flag = if canonical { "--target" } else { "--box-path" };
-    let mut add = vec!["mount", "add", &id, target_flag, "/data"];
-    if canonical {
-        add.extend(["--type", "volume", "--source", "data"]);
-    } else {
-        add.extend(["--volume", "data"]);
-    }
-    let added = output(&home.path, None, &add).await;
+    let added = output(
+        &home.path,
+        None,
+        &[
+            "mount",
+            "add",
+            &id,
+            "--volume",
+            "data",
+            "--box-path",
+            "/data",
+        ],
+    )
+    .await;
     let added = String::from_utf8(added).unwrap();
     assert!(added.contains("mounted"));
     assert!(added.contains(&format!("volume:{volume}")));
@@ -406,7 +390,7 @@ async fn cli_mounts_deliver_a_local_volume_by_name(#[case] canonical: bool) {
     output(
         &home.path,
         None,
-        &["mount", "rm", &id, target_flag, "/data"],
+        &["mount", "rm", &id, "--box-path", "/data"],
     )
     .await;
     assert_eq!(
@@ -417,7 +401,7 @@ async fn cli_mounts_deliver_a_local_volume_by_name(#[case] canonical: bool) {
                 "mount",
                 "inspect",
                 &id,
-                target_flag,
+                "--box-path",
                 "/data",
                 "--format",
                 "json"
