@@ -17,7 +17,7 @@ use std::{
         mpsc,
     },
     thread::{self, ThreadId},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use mio::{
@@ -66,6 +66,17 @@ type QuiesceHook = Box<dyn FnMut() -> Result<(), DeviceError> + Send>;
 
 fn ok() -> Hook {
     Box::new(|_, _| Ok(()))
+}
+
+fn wait_until(predicate: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !predicate() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for worker phase"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// The events a probe saw, in order, with the thread that delivered each.
@@ -1476,7 +1487,7 @@ fn pause_waits_for_in_flight_event_quiesces_and_resume_delivers_held_events() {
 
     let workers = Arc::clone(&rig.runtime);
     let pause_rx = spawn(move || workers.pause());
-    thread::sleep(BLOCKED);
+    wait_until(|| rig.workers.is_pausing("blk"));
     assert!(
         pause_rx.try_recv().is_err(),
         "pause must wait for in-flight"
@@ -1544,7 +1555,7 @@ fn pause_preserves_concurrent_kicks_from_same_round() {
     gate.wait_entered(1);
     let runtime = Arc::clone(&rig.runtime);
     let pause_rx = spawn(move || runtime.pause());
-    thread::sleep(BLOCKED);
+    wait_until(|| rig.workers.is_pausing("net"));
     gate.open();
     assert_eq!(pause_rx.recv_timeout(WAIT).unwrap(), Ok(()));
     assert_eq!(dev.seen.events(), [kick(0)]);
@@ -1842,7 +1853,7 @@ fn needs_reset_during_pausing_halts_slot_and_resume_does_not_revive_it() {
 
     let runtime = Arc::clone(&rig.runtime);
     let pause_rx = spawn(move || runtime.pause());
-    thread::sleep(BLOCKED);
+    wait_until(|| rig.workers.is_pausing("blk"));
     gate.open();
     assert_eq!(pause_rx.recv_timeout(WAIT).unwrap(), Ok(()));
     assert_ne!(dev.interrupt.device_status() & NEEDS_RESET, 0);
@@ -2125,7 +2136,7 @@ fn pause_rejects_existing_failed_slot_and_fatal_during_pausing() {
 
         let runtime = Arc::clone(&rig.runtime);
         let pause_rx = spawn(move || runtime.pause());
-        thread::sleep(BLOCKED);
+        wait_until(|| rig.workers.is_pausing("b"));
         gate.open();
 
         assert_eq!(
@@ -2152,7 +2163,10 @@ fn pause_rejects_existing_failed_slot_and_fatal_during_pausing() {
 fn pause_waits_for_in_flight_stopping_slot_within_deadline() {
     // Stuck in-flight callback in Phase::Stopping must hit PauseError::Timeout
     // rather than deadlocking Pass 3 on slot.device.lock().
-    let rig = Rig::new();
+    let rig = Rig::with_timeouts(Timeouts {
+        stop: Duration::from_millis(500),
+        shutdown: Duration::from_secs(2),
+    });
     let gate = Arc::new(Gate::default());
     let gate_hook = Arc::clone(&gate);
     let dev = rig.device(
@@ -2170,7 +2184,7 @@ fn pause_waits_for_in_flight_stopping_slot_within_deadline() {
 
     let worker = Arc::clone(&dev.worker);
     let stop_rx = spawn(move || worker.stop());
-    thread::sleep(BLOCKED);
+    wait_until(|| rig.workers.is_stopping("stopping"));
 
     let runtime = Arc::clone(&rig.runtime);
     let pause_rx = spawn(move || runtime.pause());

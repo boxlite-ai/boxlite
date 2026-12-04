@@ -952,10 +952,12 @@ through `ActivationContext`.
   `MmioInterrupt::save_state` and `restore_state`) persist and restore
   register, queue, interrupt, and active device state for devices declaring
   `SnapshotSupport::Stopped`. `restore_state` requires a cold reset
-  transport, validates all invariants and ready-queue guest memory before
-  mutating state, restores interrupt registers without pulsing the edge line,
-  and rolls back worker preparation, device state, and interrupt registers if
-  `prepare`, `device.restore_state`, or `start` fails.
+  transport, validates all invariants and (for active snapshots) ready-queue
+  guest memory before mutating state while preserving staged `QueueReady`
+  registers on inactive `FEATURES_OK` snapshots without validating ring memory,
+  restores interrupt registers without pulsing the edge line, and rolls back
+  worker preparation and interrupt registers (with best-effort device reset)
+  if `prepare`, `device.restore_state`, or `start` fails.
 
 ## Virtio workers
 
@@ -969,11 +971,11 @@ replace the shared one without changing the transport, the devices or `Vm`.
   one `virtio-worker` thread that starts at the first `start`. Every device's
   `on_event` runs there under the device lock. A synchronous request can block
   other devices; the common one-chain budget bounds work count, not duration.
-- **Generations.** Each slot is stopped, prepared, running, halted, stopping
-  or failed. `prepare` opens a generation and clears its kicks; `stop` and
-  `cancel_prepare` close it with its sources, and kicks and sources never
-  reach a later generation. `stop` waits up to 300 s for the event in flight
-  and never joins the thread.
+- **Generations.** Each slot is stopped, prepared, running, pausing, paused,
+  halted, stopping or failed. `prepare` opens a generation and clears its
+  kicks; `stop` and `cancel_prepare` close it with its sources, and kicks and
+  sources never reach a later generation. `stop` waits up to 300 s for the event
+  in flight and never joins the thread.
 - **Kicks.** `kick(index)` sets the queue's bit and wakes the poller only when
   the bit was clear. Each pass delivers one `QueueKick` per set bit, so kicks
   that arrive before their event runs coalesce, and one that arrives during
