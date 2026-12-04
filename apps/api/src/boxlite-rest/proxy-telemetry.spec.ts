@@ -419,7 +419,7 @@ describe('runner proxy telemetry', () => {
     const upstreamReq = proxyRequest()
     options.on!.proxyReqWs!(upstreamReq as any, req as any, clientSocket as any, {} as any, Buffer.alloc(0))
 
-    jest.advanceTimersByTime(9_999)
+    jest.advanceTimersByTime(119_999)
     expect(upstreamReq.destroy).not.toHaveBeenCalled()
     jest.advanceTimersByTime(1)
 

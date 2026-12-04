@@ -337,7 +337,7 @@ export class BoxService {
     organization = Object.assign(Object.create(Object.getPrototypeOf(organization)) as Organization, organization, {
       nestedVirtualizationEnabled,
     })
-    validateSecrets(createBoxDto.secrets)
+    validateSecrets(createBoxDto.secrets?.filter((secret): secret is BoxSecret => !('secret' in secret)))
     const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
     if (hasDisabledOutboundRules(outboundEnabled ? 'enabled' : 'disabled', createBoxDto.outboundAllowNet)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
@@ -351,6 +351,7 @@ export class BoxService {
     const limits = await this.organizationBoxLimits.resolve(organization)
     assertWithinPerBoxLimits(cpu, mem, disk, limits)
     this.organizationService.assertOrganizationIsNotSuspended(organization)
+    await this.imageAdmissionService.assert(organization, createBoxDto.image)
     const resolvedImage = await this.imageResolverService.resolve(organization, createBoxDto.image)
 
     if (createBoxDto.volumes?.length) {
@@ -435,11 +436,6 @@ export class BoxService {
       const secrets = entries.length ? await this.secretServerClient.resolveForBox(organization.id, entries) : []
       validateSecrets(secrets)
 
-      // Admission decides whether this organization may boot from this image at
-      // all; it is the gate that replaced "curated images only". It runs after
-      // the suspension check, and before the resolver, so a refused image never
-      // reaches the catalog query.
-      await this.imageAdmissionService.assert(organization, createBoxDto.image)
       // Resolution turns what the caller asked for into the ref a runner is
       // given: the curated set answers its own selectors without a query, and
       // anything else is looked up in this organization's catalog — pinned to

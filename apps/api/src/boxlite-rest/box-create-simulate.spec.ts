@@ -40,6 +40,7 @@ function makeController() {
     boxStateWaiter,
     commerce,
     checkpointRecover,
+    {},
     hostForStat,
   ) as BoxliteBoxController
   return { controller, boxService, boxStateWaiter, commerce, checkpointRecover, hostForStat }

@@ -6,7 +6,6 @@ const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { test } = require('node:test')
 const { Socket } = require('node:net')
-const { join } = require('node:path')
 const { NestFactory } = require('@nestjs/core')
 const { DataSource, getMetadataArgsStorage } = require('typeorm')
 
@@ -19,7 +18,9 @@ test('production API bundle has valid PostgreSQL entity metadata', { timeout: 15
   process.env.OTEL_ENABLED = 'false'
   delete process.env.CERT_PATH
   delete process.env.CERT_KEY_PATH
-  t.mock.method(Socket.prototype, 'connect', () => assert.fail('Metadata validation must not open a network connection'))
+  t.mock.method(Socket.prototype, 'connect', () =>
+    assert.fail('Metadata validation must not open a network connection'),
+  )
   // Load the shipped entrypoint, but stop before Nest initializes services.
   // An unresolved promise holds bootstrap here without keeping Node alive.
   const create = t.mock.method(NestFactory, 'create', () => new Promise(() => {}))
