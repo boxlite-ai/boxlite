@@ -655,7 +655,6 @@ export interface JsSshHandle {
 }
 
 export interface MountOptions {
-  type?: "bind" | "volume";
   source?: string;
   target: string;
   readOnly?: boolean;

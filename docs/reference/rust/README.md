@@ -572,24 +572,19 @@ directories and of the local runtime's managed volumes require the
 Changes require a container configured without `CAP_SYS_ADMIN`.
 
 REST runtimes expose the same four methods against a local `boxlite serve`
-with `runtime_mounts_enabled`. Explicit `type: "bind"` uses `source` as a
-directory on the server host; `type: "volume"` uses it as a local volume ID
-or name. Requests without `type` retain the existing `source` or
-`managed_volume` forms.
+with `runtime_mounts_enabled`: `source` names a directory on the server host,
+and `managed_volume` a managed volume of the server's local runtime, by id or
+name, with `source` omitted.
 See the [local REST contract](../../../src/cli/src/commands/serve/README.md#runtime-directory-mounts).
 JSON mount details use lowercase state names, while SQLite keeps its existing
 state representation.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `add` | `async fn add(&self, options: impl Into<MountOptions>) -> BoxliteResult<MountInfo>` | Accept a creation-time `MountSpec` or compatible `MountOptions`, saving and delivering it if running |
+| `add` | `async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo>` | Save a host directory or a managed volume, and deliver it immediately if the container is running |
 | `remove` | `async fn remove(&self, target: impl AsRef<Path>) -> BoxliteResult<()>` | Remove a declaration and lazily detach its live mount |
 | `list` | `async fn list(&self) -> BoxliteResult<Vec<MountInfo>>` | Read saved mounts and current delivery progress |
 | `get` | `async fn get(&self, target: impl AsRef<Path>) -> BoxliteResult<Option<MountInfo>>` | Read one entry by normalized container path, or `None` if absent |
-
-Use the same `MountSpec::bind_mount` and `MountSpec::volume_mount` constructors
-for creation declarations and runtime additions. Existing `MountOptions`
-calls remain supported.
 
 `MountOptions` names exactly one source: an absolute host directory in
 `source`, or a managed volume of the local runtime in `managed_volume`, by id
@@ -665,9 +660,15 @@ configured with `auto_delete: Some(0)`, save a read-only workspace and start it.
 
 ```rust
 let mounts = litebox.mount();
-let mut workspace = MountSpec::bind_mount("/srv/project", "/workspace");
-workspace.read_only = true;
-let info = mounts.add(workspace).await?;
+let info = mounts
+    .add(MountOptions {
+        source: "/srv/project".into(),
+        target: "/workspace".into(),
+        read_only: true,
+        managed_volume: None,
+        sub_path: None,
+    })
+    .await?;
 assert_eq!(info.state, MountState::Configured);
 litebox.start().await?;
 assert_eq!(mounts.get("/workspace").await?.unwrap().state, MountState::Mounted);
@@ -676,7 +677,15 @@ assert!(mounts.get("/workspace").await?.is_none());
 
 // A managed volume, by name, while the box runs.
 let volume = runtime.volumes()?.create(Some("data")).await?;
-let info = mounts.add(MountSpec::volume_mount("data", "/data")).await?;
+let info = mounts
+    .add(MountOptions {
+        source: "".into(),
+        target: "/data".into(),
+        read_only: false,
+        managed_volume: Some("data".into()),
+        sub_path: None,
+    })
+    .await?;
 assert_eq!(info.managed_volume.as_deref(), Some(volume.id.as_str()));
 assert_eq!(info.state, MountState::Mounted);
 ```
