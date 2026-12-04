@@ -350,7 +350,8 @@ test('a scoped stage Runner uses the build version from the selected commit', (t
   const git = gitIn(dir)
   git('init', '-q')
   writeFileSync(join(dir, 'Cargo.toml'), '[workspace.package]\nversion = "0.16.1"\n')
-  git('add', 'Cargo.toml')
+  writeFileSync(join(dir, 'tomllib.py'), '') // Inert name collision in the candidate tree.
+  git('add', 'Cargo.toml', 'tomllib.py')
   git('commit', '-qm', 'candidate')
   const sha = git('rev-parse', 'HEAD')
   writeFileSync(join(dir, 'Cargo.toml'), '[workspace.package]\nversion = "0.17.0"\n')

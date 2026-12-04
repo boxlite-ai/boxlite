@@ -76,9 +76,11 @@ printf '%s  %s\\n' "\${RUNNER_ARCHIVE#sha256:}" "$RUNNER_ARCHIVE_FILE" | sha256s
 
 // Installed by the same lock holder that verified and extracted the archive.
 export const installedRunnerVersionFile = '/usr/local/bin/boxlite-runner.installed-version'
-export const recordInstalledRunnerVersion = `binary_sha=$(sha256sum /usr/local/bin/boxlite-runner)
-printf '%s %s\\n' "$installed_identity" "\${binary_sha%% *}" > ${installedRunnerVersionFile}.new
+export const writeInstalledRunnerVersion = `printf '%s %s\\n' "$installed_identity" "\${binary_sha%% *}" > ${installedRunnerVersionFile}.new
 mv -f ${installedRunnerVersionFile}.new ${installedRunnerVersionFile}`
+
+export const recordInstalledRunnerVersion = `binary_sha=$(sha256sum /usr/local/bin/boxlite-runner)
+${writeInstalledRunnerVersion}`
 
 export const recordRunnerDigest = `installed_identity=\${RUNNER_TAG#v}
 ${recordInstalledRunnerVersion}
