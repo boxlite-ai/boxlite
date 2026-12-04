@@ -25,7 +25,10 @@ use std::{
 };
 
 use boxlite_hypervisor::{MemoryRegion, Vm};
-use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemoryRegion, GuestRegionMmap};
+use serde::{Deserialize, Serialize};
+use vm_memory::{
+    Bytes, GuestAddress, GuestAddressSpace, GuestMemoryRegion, GuestRegionMmap, MemoryRegionAddress,
+};
 
 use crate::memory::{GuestMemoryMmap, GuestMemoryView};
 
@@ -43,6 +46,160 @@ const BLOCKS_PER_SLOT: usize = (SLOT_SIZE / BLOCK_SIZE) as usize;
 const HOTPLUG_MIN_ADDR: u64 = 1 << 32;
 /// Exclusive pluggable limit of the bundled guest's four-level direct map.
 const GUEST_PLUGGABLE_END: u64 = 1 << 46;
+/// Maximum number of 128 MiB hotplug slots accepted in a snapshot (4 TiB).
+pub(crate) const MAX_HOTPLUG_SLOTS: usize = 32_768;
+
+/// Snapshot metadata for the hotplug window, target size, and plugged 2 MiB blocks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HotplugSnapshot {
+    pub(crate) base: u64,
+    pub(crate) requested: u64,
+    /// One bitmask per 128 MiB slot (`BLOCKS_PER_SLOT == 64`; bit `b` is block `b`).
+    #[serde(deserialize_with = "deserialize_slot_bitmaps")]
+    pub(crate) slot_bitmaps: Vec<u64>,
+}
+
+fn deserialize_slot_bitmaps<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedBitmaps;
+
+    impl<'de> serde::de::Visitor<'de> for BoundedBitmaps {
+        type Value = Vec<u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "at most {MAX_HOTPLUG_SLOTS} hotplug slot bitmaps with an exact declared length"
+            )
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let len = seq
+                .size_hint()
+                .filter(|&len| len <= MAX_HOTPLUG_SLOTS)
+                .ok_or_else(|| serde::de::Error::custom("hotplug slot bitmap sequence too long"))?;
+            let mut values = Vec::with_capacity(len);
+            for i in 0..len {
+                values.push(
+                    seq.next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?,
+                );
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::invalid_length(len + 1, &self));
+            }
+            Ok(values)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedBitmaps)
+}
+
+impl HotplugSnapshot {
+    pub(crate) fn validate_static(&self) -> io::Result<()> {
+        let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
+        if self.slot_bitmaps.is_empty() || self.slot_bitmaps.len() > MAX_HOTPLUG_SLOTS {
+            return Err(invalid("invalid hotplug slot count in snapshot"));
+        }
+        if self.base < HOTPLUG_MIN_ADDR || !self.base.is_multiple_of(SLOT_SIZE) {
+            return Err(invalid("misaligned or low hotplug base in snapshot"));
+        }
+        let size = (self.slot_bitmaps.len() as u64)
+            .checked_mul(SLOT_SIZE)
+            .ok_or_else(|| invalid("hotplug snapshot size overflow"))?;
+        let end = self
+            .base
+            .checked_add(size)
+            .ok_or_else(|| invalid("hotplug snapshot end overflow"))?;
+        if end > GUEST_PLUGGABLE_END {
+            return Err(invalid("hotplug snapshot exceeds guest physical limit"));
+        }
+        if !self.requested.is_multiple_of(SLOT_SIZE) || self.requested > size {
+            return Err(invalid("invalid hotplug requested size in snapshot"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn plugged_bytes(&self) -> u64 {
+        self.slot_bitmaps
+            .iter()
+            .map(|bits| u64::from(bits.count_ones()))
+            .sum::<u64>()
+            * BLOCK_SIZE
+    }
+}
+
+/// Restored hotplug slot mappings loaded from a snapshot before KVM registration.
+pub(crate) struct RestoredHotplug {
+    window: HotplugWindow,
+    requested: u64,
+    slots: Vec<Option<Arc<GuestRegionMmap>>>,
+    plugged: Vec<bool>,
+}
+
+impl RestoredHotplug {
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        expect(dead_code, reason = "Only Linux x86_64 cold restore reads the window.")
+    )]
+    pub(crate) fn window(&self) -> HotplugWindow {
+        self.window
+    }
+
+    pub(crate) fn requested(&self) -> u64 {
+        self.requested
+    }
+
+    pub(crate) fn read_image(
+        snapshot: HotplugSnapshot,
+        reader: &mut impl io::Read,
+    ) -> io::Result<Self> {
+        snapshot.validate_static()?;
+        let requested = snapshot.requested;
+        let window = HotplugWindow {
+            base: snapshot.base,
+            slots: snapshot.slot_bitmaps.len(),
+        };
+        let mut slots = vec![None; window.slots];
+        let mut plugged = vec![false; window.slots * BLOCKS_PER_SLOT];
+        let mut buffer = vec![0u8; MIB as usize];
+        for (slot_idx, &bitmap) in snapshot.slot_bitmaps.iter().enumerate() {
+            if bitmap == 0 {
+                continue;
+            }
+            let addr = GuestAddress(window.base + slot_idx as u64 * SLOT_SIZE);
+            let region = Arc::new(
+                GuestRegionMmap::from_range(addr, SLOT_SIZE as usize, None)
+                    .map_err(io::Error::other)?,
+            );
+            let mut bits = bitmap;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                plugged[slot_idx * BLOCKS_PER_SLOT + bit] = true;
+                let block_offset = bit as u64 * BLOCK_SIZE;
+                for chunk_offset in (0..BLOCK_SIZE).step_by(buffer.len()) {
+                    reader.read_exact(&mut buffer)?;
+                    region
+                        .write_slice(&buffer, MemoryRegionAddress(block_offset + chunk_offset))
+                        .map_err(io::Error::other)?;
+                }
+            }
+            slots[slot_idx] = Some(region);
+        }
+        Ok(Self {
+            window,
+            requested,
+            slots,
+            plugged,
+        })
+    }
+}
 
 /// An x86_64 virtio-mem window checked against boot RAM, Linux and KVM.
 #[derive(Clone, Copy, Debug)]
@@ -51,25 +208,58 @@ pub(crate) struct HotplugWindow {
     slots: usize,
 }
 
+fn boot_end_and_alignment(boot_ranges: &[(GuestAddress, usize)]) -> io::Result<(u64, u64)> {
+    let overflow = || io::Error::new(io::ErrorKind::InvalidInput, "hotplug address overflow");
+    let boot_end = boot_ranges
+        .iter()
+        .try_fold(0u64, |highest, (start, size)| {
+            let end = start.0.checked_add(*size as u64).ok_or_else(overflow)?;
+            Ok::<_, io::Error>(highest.max(end))
+        })?;
+    // The bundled Linux x86_64 guest uses probe_memory_block_size() with
+    // the hypervisor bit set. At 64 GiB it scales up to a divisor of boot_end.
+    let alignment = if boot_end < 1 << 36 {
+        SLOT_SIZE
+    } else {
+        (1u64 << boot_end.trailing_zeros().min(31)).max(SLOT_SIZE)
+    };
+    Ok((boot_end, alignment))
+}
+
 impl HotplugWindow {
+    fn checked(
+        base: u64,
+        size: u64,
+        physical_end: u64,
+        available_slots: usize,
+        kind: io::ErrorKind,
+    ) -> io::Result<Self> {
+        let end = base
+            .checked_add(size)
+            .ok_or_else(|| io::Error::new(kind, "hotplug address overflow"))?;
+        if end > physical_end.min(GUEST_PLUGGABLE_END) {
+            return Err(io::Error::new(
+                kind,
+                "hotplug window exceeds the guest physical address limit",
+            ));
+        }
+        let slots = (size / SLOT_SIZE) as usize;
+        if slots > available_slots {
+            return Err(io::Error::new(
+                kind,
+                "hotplug capacity exceeds the available KVM memory slots",
+            ));
+        }
+        Ok(Self { base, slots })
+    }
+
     pub(crate) fn plan(
         boot_ranges: &[(GuestAddress, usize)],
         capacity_mib: u32,
         physical_end: u64,
         available_slots: usize,
     ) -> io::Result<Self> {
-        let overflow = || io::Error::new(io::ErrorKind::InvalidInput, "hotplug address overflow");
-        let boot_end = boot_ranges.iter().try_fold(0, |highest, (start, size)| {
-            let end = start.0.checked_add(*size as u64).ok_or_else(overflow)?;
-            Ok::<_, io::Error>(highest.max(end))
-        })?;
-        // The bundled Linux x86_64 guest uses probe_memory_block_size() with
-        // the hypervisor bit set. At 64 GiB it scales up to a divisor of boot_end.
-        let alignment = if boot_end < 1 << 36 {
-            SLOT_SIZE
-        } else {
-            (1u64 << boot_end.trailing_zeros().min(31)).max(SLOT_SIZE)
-        };
+        let (boot_end, alignment) = boot_end_and_alignment(boot_ranges)?;
         let size = u64::from(capacity_mib) * MIB;
         if size == 0 || !size.is_multiple_of(alignment) {
             return Err(io::Error::new(
@@ -83,22 +273,44 @@ impl HotplugWindow {
         let base = boot_end
             .max(HOTPLUG_MIN_ADDR)
             .checked_next_multiple_of(alignment)
-            .ok_or_else(overflow)?;
-        let end = base.checked_add(size).ok_or_else(overflow)?;
-        if end > physical_end.min(GUEST_PLUGGABLE_END) {
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "hotplug address overflow")
+            })?;
+        Self::checked(
+            base,
+            size,
+            physical_end,
+            available_slots,
+            io::ErrorKind::InvalidInput,
+        )
+    }
+
+    pub(crate) fn validate_restored(
+        snapshot: &HotplugSnapshot,
+        boot_ranges: &[(GuestAddress, usize)],
+        physical_end: u64,
+        available_slots: usize,
+    ) -> io::Result<Self> {
+        snapshot.validate_static()?;
+        let (boot_end, alignment) = boot_end_and_alignment(boot_ranges)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let size = snapshot.slot_bitmaps.len() as u64 * SLOT_SIZE;
+        if snapshot.base < boot_end.max(HOTPLUG_MIN_ADDR)
+            || !snapshot.base.is_multiple_of(alignment)
+            || !size.is_multiple_of(alignment)
+        {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "hotplug window exceeds the guest physical address limit",
+                io::ErrorKind::InvalidData,
+                "hotplug snapshot window is misaligned or overlaps boot RAM",
             ));
         }
-        let slots = (size / SLOT_SIZE) as usize;
-        if slots > available_slots {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "hotplug capacity exceeds the available KVM memory slots",
-            ));
-        }
-        Ok(Self { base, slots })
+        Self::checked(
+            snapshot.base,
+            size,
+            physical_end,
+            available_slots,
+            io::ErrorKind::InvalidData,
+        )
     }
 }
 
@@ -183,13 +395,69 @@ impl<V: Vm + ?Sized> HotplugMemory<V> {
             match self.map_slot(slot) {
                 Ok(region) => added.push((slot, region)),
                 Err(error) => {
-                    for (slot, region) in added.into_iter().rev() {
-                        self.release(slot, region);
-                    }
+                    self.release_added(added);
                     return Err(error);
                 }
             }
         }
+        self.publish_added(added)?;
+        self.plugged[blocks].fill(true);
+        Ok(())
+    }
+
+    /// Captures the window base, target size, and per-slot plugged block bitmaps.
+    pub(crate) fn snapshot(&self, requested: u64) -> HotplugSnapshot {
+        let slot_bitmaps = self
+            .plugged
+            .as_chunks::<BLOCKS_PER_SLOT>()
+            .0
+            .iter()
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0u64, |mask, (bit, &is_plugged)| {
+                        mask | (u64::from(is_plugged) << bit)
+                    })
+            })
+            .collect();
+        HotplugSnapshot {
+            base: self.base,
+            requested,
+            slot_bitmaps,
+        }
+    }
+
+    /// Registers restored slot mappings with KVM and publishes them into the view.
+    pub(crate) fn restore_slots(&mut self, restored: RestoredHotplug) -> io::Result<()> {
+        if self.base != restored.window.base
+            || self.slots.len() != restored.window.slots
+            || self.slots.iter().any(Option::is_some)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "hotplug memory does not match restored window",
+            ));
+        }
+        let mut added = Vec::new();
+        for (slot, region) in restored.slots.into_iter().enumerate() {
+            let Some(region) = region else {
+                continue;
+            };
+            // SAFETY: `region` is a private anonymous mapping owned by this
+            // struct until unmapped or dropped.
+            if let Err(error) = unsafe { self.vm.map_memory(&kvm_region(&region)) } {
+                self.release_added(added);
+                return Err(io::Error::other(error));
+            }
+            added.push((slot, region));
+        }
+        self.publish_added(added)?;
+        self.plugged = restored.plugged;
+        Ok(())
+    }
+
+    fn publish_added(&mut self, added: Vec<(usize, Arc<GuestRegionMmap>)>) -> io::Result<()> {
         if !added.is_empty() {
             let mut regions = added.iter().map(|(_, region)| Arc::clone(region));
             let published = self.publish(|map| {
@@ -198,17 +466,20 @@ impl<V: Vm + ?Sized> HotplugMemory<V> {
                 })
             });
             if let Err(error) = published {
-                for (slot, region) in added.into_iter().rev() {
-                    self.release(slot, region);
-                }
+                self.release_added(added);
                 return Err(error);
             }
         }
         for (slot, region) in added {
             self.slots[slot] = Some(region);
         }
-        self.plugged[blocks].fill(true);
         Ok(())
+    }
+
+    fn release_added(&self, added: Vec<(usize, Arc<GuestRegionMmap>)>) {
+        for (slot, region) in added.into_iter().rev() {
+            self.release(slot, region);
+        }
     }
 
     /// Unplugs `blocks`. A slot left empty is unregistered, removed from the

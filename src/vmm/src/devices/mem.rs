@@ -13,16 +13,19 @@
 use std::{io, sync::Arc};
 
 use boxlite_hypervisor::Vm;
-use virtio_queue::DescriptorChain;
+use serde::{Deserialize, Serialize};
+use virtio_queue::{DescriptorChain, QueueState};
 use vm_memory::Bytes;
 
 use crate::{
+    bus::DeviceSnapshot,
     control::{MemoryRequest, MemoryRequests},
-    hotplug::{BLOCK_SIZE, BlockState, HotplugMemory, SLOT_SIZE},
+    hotplug::{BLOCK_SIZE, BlockState, HotplugMemory, HotplugSnapshot, RestoredHotplug, SLOT_SIZE},
     memory::GuestMemoryMmap,
     virtio::{
-        ActivationContext, DeviceError, DeviceEvent, DeviceSpec, FeatureError, SnapshotSupport,
-        SourceId, VirtioDevice, queue::Completion,
+        ActivationContext, DeviceError, DeviceEvent, DeviceSpec, FeatureError, RestoreContext,
+        SnapshotError, SnapshotSupport, SourceId, VirtioDevice,
+        queue::{Completion, QueueSnapshot, VirtQueues},
     },
 };
 
@@ -35,9 +38,18 @@ const SPEC: DeviceSpec = DeviceSpec {
     features: UNPLUGGED_INACCESSIBLE,
     config_len: 56,
     queue_max: &[128],
-    snapshot: SnapshotSupport::Unsupported,
+    snapshot: SnapshotSupport::Stopped,
 };
+const SNAPSHOT_FORMAT: u32 = u32::from_le_bytes(*b"VMEM");
+const SNAPSHOT_VERSION: u32 = 1;
+const MAX_SNAPSHOT_PAYLOAD_LEN: usize = 256;
 const MIB: u64 = 1 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct MemSnapshot {
+    negotiated_features: u64,
+    queue: QueueSnapshot,
+}
 
 const PLUG: u16 = 0;
 const UNPLUG: u16 = 1;
@@ -75,6 +87,10 @@ struct Active {
     control: SourceId,
 }
 
+/// Weak handle to the registered `virtio-mem` device so the chipset remains the sole strong owner.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) type VirtioMemHandle<H> = std::sync::Weak<std::sync::Mutex<VirtioMem<H>>>;
+
 /// Adds the device on `slot` and registers its VM control endpoint.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn add<H: Vm + Send + Sync + 'static>(
@@ -82,13 +98,15 @@ pub(crate) fn add<H: Vm + Send + Sync + 'static>(
     ctx: &mut crate::virtio::DeviceContext<'_>,
     slot: crate::virtio::mmio::Slot,
     memory: HotplugMemory<H>,
-) -> crate::Result<()> {
+) -> crate::Result<VirtioMemHandle<H>> {
     let controls = ctx
         .controls
         .register_memory()
         .map_err(crate::Error::RegisterMemoryControl)?;
     let device = Arc::new(std::sync::Mutex::new(VirtioMem::new(memory, controls)));
-    crate::virtio::mmio::add_device(chipset, ctx, SPEC.name, slot, device)
+    let handle = Arc::downgrade(&device);
+    crate::virtio::mmio::add_device(chipset, ctx, SPEC.name, slot, device)?;
+    Ok(handle)
 }
 
 impl<H: Vm + ?Sized> VirtioMem<H> {
@@ -100,6 +118,49 @@ impl<H: Vm + ?Sized> VirtioMem<H> {
             features: 0,
             active: None,
         }
+    }
+
+    #[cfg_attr(
+        all(not(test), not(all(target_os = "linux", target_arch = "x86_64"))),
+        expect(
+            dead_code,
+            reason = "Only Linux x86_64 cold restore installs hotplug slots."
+        )
+    )]
+    pub(crate) fn install_restored_memory(&mut self, restored: RestoredHotplug) -> io::Result<()> {
+        let requested = restored.requested();
+        if !requested.is_multiple_of(SLOT_SIZE) || requested > self.memory.size() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "restored hotplug requested size is invalid",
+            ));
+        }
+        self.memory.restore_slots(restored)?;
+        self.requested = requested;
+        Ok(())
+    }
+
+    fn attach_active(&mut self, ctx: ActivationContext) -> std::result::Result<(), DeviceError> {
+        if self.active.is_some()
+            || self.features & UNPLUGGED_INACCESSIBLE == 0
+            || ctx.queues.len() != 1
+            || !ctx.queues.is_ready(0)
+        {
+            return Err(DeviceError::NeedsReset("virtio-mem activation"));
+        }
+        let control = self
+            .controls
+            .prepare()
+            .and_then(|source| ctx.events.register(source).map_err(io::Error::other))
+            .map_err(|error| {
+                tracing::warn!(%error, "virtio-mem control source was not registered");
+                DeviceError::NeedsReset("virtio-mem control source")
+            })?;
+        self.active = Some(Active {
+            context: ctx,
+            control,
+        });
+        Ok(())
     }
 
     fn apply_controls(&mut self) {
@@ -279,25 +340,119 @@ impl<H: Vm + Send + Sync + ?Sized> VirtioDevice for VirtioMem<H> {
     }
 
     fn activate(&mut self, ctx: ActivationContext) -> std::result::Result<(), DeviceError> {
-        if self.active.is_some()
-            || self.features & UNPLUGGED_INACCESSIBLE == 0
-            || ctx.queues.len() != 1
-            || !ctx.queues.is_ready(0)
-        {
-            return Err(DeviceError::NeedsReset("virtio-mem activation"));
+        self.attach_active(ctx)?;
+        self.controls.resume();
+        Ok(())
+    }
+
+    fn quiesce(&mut self) -> std::result::Result<(), DeviceError> {
+        self.controls.pause();
+        Ok(())
+    }
+
+    fn resume(&mut self) -> std::result::Result<(), DeviceError> {
+        self.controls.resume();
+        Ok(())
+    }
+
+    fn hotplug_state(&self) -> Option<HotplugSnapshot> {
+        Some(self.memory.snapshot(self.requested))
+    }
+
+    fn save_state(&self) -> std::result::Result<DeviceSnapshot, SnapshotError> {
+        let Some(active) = self.active.as_ref() else {
+            return Err(SnapshotError::InvalidState(
+                "virtio-mem device is not active",
+            ));
+        };
+        let states = active.context.queues.save()?;
+        let Ok([queue]): Result<[QueueState; 1], _> = states.try_into() else {
+            return Err(SnapshotError::InvalidState(
+                "virtio-mem queue count mismatch",
+            ));
+        };
+        if queue.next_avail != queue.next_used {
+            return Err(SnapshotError::InvalidState(
+                "virtio-mem queue indices diverge",
+            ));
         }
-        let control = self
-            .controls
-            .prepare()
-            .and_then(|source| ctx.events.register(source).map_err(io::Error::other))
-            .map_err(|error| {
-                tracing::warn!(%error, "virtio-mem control source was not registered");
-                DeviceError::NeedsReset("virtio-mem control source")
-            })?;
-        self.active = Some(Active {
-            context: ctx,
-            control,
-        });
+        let snap = MemSnapshot {
+            negotiated_features: self.features,
+            queue: QueueSnapshot::from(queue),
+        };
+        let payload = postcard::to_allocvec(&snap)
+            .map_err(|_| SnapshotError::InvalidState("encoding virtio-mem snapshot failed"))?;
+        Ok(DeviceSnapshot {
+            format: SNAPSHOT_FORMAT,
+            version: SNAPSHOT_VERSION,
+            payload,
+        })
+    }
+
+    fn restore_state(
+        &mut self,
+        state: DeviceSnapshot,
+        ctx: RestoreContext,
+    ) -> std::result::Result<(), DeviceError> {
+        if self.active.is_some() {
+            return Err(DeviceError::NeedsReset(
+                "virtio-mem device is already active",
+            ));
+        }
+        if state.format != SNAPSHOT_FORMAT {
+            return Err(DeviceError::NeedsReset(
+                "invalid virtio-mem snapshot format",
+            ));
+        }
+        if state.version != SNAPSHOT_VERSION {
+            return Err(DeviceError::NeedsReset(
+                "unsupported virtio-mem snapshot version",
+            ));
+        }
+        if state.payload.len() > MAX_SNAPSHOT_PAYLOAD_LEN {
+            return Err(DeviceError::NeedsReset(
+                "oversized virtio-mem snapshot payload",
+            ));
+        }
+        let (snap, trailing) = postcard::take_from_bytes::<MemSnapshot>(&state.payload)
+            .map_err(|_| DeviceError::NeedsReset("invalid virtio-mem snapshot payload"))?;
+        if !trailing.is_empty() {
+            return Err(DeviceError::NeedsReset(
+                "trailing bytes in virtio-mem snapshot",
+            ));
+        }
+        if snap.negotiated_features != self.features || self.features & UNPLUGGED_INACCESSIBLE == 0
+        {
+            return Err(DeviceError::NeedsReset(
+                "virtio-mem snapshot feature mismatch",
+            ));
+        }
+        if ctx.event_idx || ctx.indirect {
+            return Err(DeviceError::NeedsReset(
+                "virtio-mem snapshot ring features unsupported",
+            ));
+        }
+        if snap.queue.next_avail != snap.queue.next_used {
+            return Err(DeviceError::NeedsReset(
+                "virtio-mem snapshot queue indices diverge",
+            ));
+        }
+        let queues = VirtQueues::restore(
+            &[QueueState::from(snap.queue)],
+            SPEC.queue_max,
+            ctx.event_idx,
+            ctx.indirect,
+            ctx.memory.clone(),
+        )
+        .map_err(|err| match err {
+            SnapshotError::Memory => DeviceError::NeedsReset("virtio-mem queue memory"),
+            SnapshotError::InvalidState(reason) => DeviceError::NeedsReset(reason),
+            SnapshotError::Device(device_err) => device_err,
+            SnapshotError::Unsupported | SnapshotError::DeferredChains { .. } => {
+                DeviceError::NeedsReset("virtio-mem queue restore")
+            }
+        })?;
+        self.attach_active(ctx.into_activation(queues))?;
         Ok(())
     }
 

@@ -408,6 +408,11 @@ pub(crate) trait VirtioDevice: Send {
     fn resume(&mut self) -> Result<(), DeviceError> {
         Ok(())
     }
+
+    /// Returns any hotplug memory snapshot owned by this device.
+    fn hotplug_state(&self) -> Option<crate::hotplug::HotplugSnapshot> {
+        None
+    }
 }
 
 #[cfg(test)]
