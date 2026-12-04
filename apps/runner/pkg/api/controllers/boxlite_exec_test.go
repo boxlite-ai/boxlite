@@ -324,25 +324,30 @@ func TestBoxliteExecSignalClosedReturns409(t *testing.T) {
 // The status mapping is the runner's half of the #2116 contract: an unknown
 // exec user must reach the caller as 400 (the REST client maps it back to
 // InvalidArgument), and a %w-wrapped SDK error must still classify — the
-// exec manager wraps every start failure before it gets here.
+// exec manager wraps every start failure before it gets here. The refused
+// log's reason comes from the same predicates.
 func TestExecStartStatus(t *testing.T) {
 	wrap := func(err error) error {
 		return fmt.Errorf("failed to start execution: %w", err)
 	}
 	cases := []struct {
-		name string
-		err  error
-		want int
+		name       string
+		err        error
+		wantStatus int
+		wantReason string
 	}{
-		{"stopped", wrap(&sdkboxlite.Error{Code: sdkboxlite.ErrStopped, Message: "stopped"}), http.StatusConflict},
-		{"invalid state", wrap(&sdkboxlite.Error{Code: sdkboxlite.ErrInvalidState, Message: "bad state"}), http.StatusConflict},
-		{"invalid argument", wrap(&sdkboxlite.Error{Code: sdkboxlite.ErrInvalidArgument, Message: "User 'x' not found"}), http.StatusBadRequest},
-		{"plain invalid argument", &sdkboxlite.Error{Code: sdkboxlite.ErrInvalidArgument, Message: "User 'x' not found"}, http.StatusBadRequest},
-		{"runner fault", wrap(errors.New("seccomp failed")), http.StatusInternalServerError},
+		{"stopped", wrap(&sdkboxlite.Error{Code: sdkboxlite.ErrStopped, Message: "stopped"}), http.StatusConflict, "stopped"},
+		{"invalid state", wrap(&sdkboxlite.Error{Code: sdkboxlite.ErrInvalidState, Message: "bad state"}), http.StatusConflict, "invalid_state"},
+		{"invalid argument", wrap(&sdkboxlite.Error{Code: sdkboxlite.ErrInvalidArgument, Message: "User 'x' not found"}), http.StatusBadRequest, "invalid_argument"},
+		{"plain invalid argument", &sdkboxlite.Error{Code: sdkboxlite.ErrInvalidArgument, Message: "User 'x' not found"}, http.StatusBadRequest, "invalid_argument"},
+		{"runner fault", wrap(errors.New("seccomp failed")), http.StatusInternalServerError, "internal"},
 	}
 	for _, tc := range cases {
-		if got := execStartStatus(tc.err); got != tc.want {
-			t.Errorf("%s: execStartStatus() = %d, want %d", tc.name, got, tc.want)
+		if got := execStartStatus(tc.err); got != tc.wantStatus {
+			t.Errorf("%s: execStartStatus() = %d, want %d", tc.name, got, tc.wantStatus)
+		}
+		if got := execStartReason(tc.err); got != tc.wantReason {
+			t.Errorf("%s: execStartReason() = %q, want %q", tc.name, got, tc.wantReason)
 		}
 	}
 }
@@ -907,4 +912,23 @@ func TestBoxliteExecSyncSDKErrorMapping(t *testing.T) {
 			assertErrorEnvelope(t, w, tc.wantStatus, tc.wantType, tc.wantCode)
 		})
 	}
+}
+
+// The refusal line names the stage and a fixed reason. A 4xx carries no
+// error text: it repeats what the client received and can quote its input.
+// A 5xx is the runner's own failure and keeps the text.
+func TestExecStartRefusedLogCarriesErrorOnlyForServerFailures(t *testing.T) {
+	logs := captureAttachLogs(t)
+	ctx := context.Background()
+
+	logExecStartRefused(ctx, "box-1", "start", http.StatusConflict, "stopped", errors.New("User 'x' not found"))
+	logExecStartRefused(ctx, "box-1", "start", http.StatusInternalServerError, "internal", errors.New("seccomp failed"))
+	logExecStartRefused(ctx, "box-1", "decode", http.StatusBadRequest, "invalid_request", nil)
+
+	assertLogHas(t, logs, []string{"exec start refused", `"stage":"start"`, `"status":409`},
+		[]string{`"level":"WARN"`, `"boxId":"box-1"`, `"reason":"stopped"`}, "User")
+	assertLogHas(t, logs, []string{"exec start refused", `"status":500`},
+		[]string{`"reason":"internal"`, `"error":"seccomp failed"`})
+	assertLogHas(t, logs, []string{"exec start refused", `"stage":"decode"`},
+		[]string{`"status":400`, `"reason":"invalid_request"`}, `"error":`)
 }
