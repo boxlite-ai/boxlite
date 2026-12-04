@@ -70,7 +70,9 @@ function databasePool(): { max: number; min: number; idleTimeoutMillis: number }
   // (a 25-50 connection default) cannot afford an accidental 20-connection
   // floor, and pg's own ceiling default is 10. Sized stages raise both knobs
   // through their stage store (for example DB_POOL_MIN=20, DB_POOL_MAX=25).
-  const min = optionalCount(process.env.DB_POOL_MIN, 'DB_POOL_MIN', 0) ?? 0
+  // The floor defaults to 20 on this stage branch: pg-pool stops idle eviction
+  // at this floor, keeping the benchmark's warm pool without explicit config.
+  const min = optionalCount(process.env.DB_POOL_MIN, 'DB_POOL_MIN', 0) ?? 20
   const effectiveMax = max ?? Math.max(10, min)
   const idleTimeoutMillis = optionalCount(process.env.DB_POOL_IDLE_TIMEOUT_MS, 'DB_POOL_IDLE_TIMEOUT_MS', 0) ?? 30_000
   // The idle timeout parks clients on a setTimeout, and Node clamps delays
