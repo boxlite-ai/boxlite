@@ -86,6 +86,7 @@ Pending or missing discovery waits up to the configured timeout; failed or unsup
 Confirmed missing manifests exit `66`; authentication, transport and other registry errors fail separately.
 
 Stage-to-stage promotion copies existing image bytes within one cloud registry kind. Cross-cloud promotion is refused.
+When no artifact is specified, the destination stage's cloud and name determine which images to promote.
 The caller needs source read and destination write access; `promoteFrom` lets bootstrap prepare
 those permissions. On AWS, the current CLI uses one resolved account for both registry addresses.
 

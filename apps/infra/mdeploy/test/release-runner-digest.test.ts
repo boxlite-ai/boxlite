@@ -297,6 +297,22 @@ export -f systemctl curl sleep gcloud`
   assert.equal(readFileSync(binary + '.installed-version', 'utf8').trim(),
     current.identity + ' ' + createHash('sha256').update('verified release').digest('hex'))
   assert.equal(run(policy.validate).status, 100)
+
+  const currentChecksum = hash(readFileSync(binary)).slice(7)
+  const staleChecksum = hash('different build').slice(7)
+  const record = binary + '.installed-version'
+  for (const [version, checksum] of [['1.2.5', currentChecksum], [current.identity, staleChecksum]]) {
+    writeFileSync(record, `${version} ${checksum}\n`)
+    healthy = false
+    assert.equal(run(upgrade.validate).status, 1, 'a stale record cannot authorize an offline upgrade')
+
+    healthy = true
+    assert.equal(run(policy.validate).status, 101, 'a stale installation record needs enforcement')
+    const refresh = run(policy.enforce)
+    assert.equal(refresh.status, 100, refresh.stderr)
+    assert.equal(readFileSync(record, 'utf8'), `${current.identity} ${currentChecksum}\n`)
+    assert.equal(run(policy.validate).status, 100)
+  }
   assert.equal(existsSync(join(dir, 'mutations')), false)
   healthy = false
   assert.equal(run(upgrade.validate).status, 101)

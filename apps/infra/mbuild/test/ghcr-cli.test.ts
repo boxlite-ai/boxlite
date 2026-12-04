@@ -28,8 +28,10 @@ const fixture = (t: TestContext, cloud = false, prod?: 'aws' | 'gcp' | 'undeclar
   const gcp = { home: 'gcp', region: 'us-east1', project: 'project', registry: { kind: 'artifact-registry', repository: 'images', immutableTags: true, scanOnPush: true }, scan: { blockOn: 'DISABLED' } }
   const aws = { home: 'aws', region: 'us-east-1', registry: { ...gcp.registry, kind: 'ecr' }, scan: gcp.scan }
   writeFileSync(join(directory, '.mstage.config.json'), JSON.stringify({ stages: {
-    dev: gcp,
-    ...(prod === 'aws' ? { prod: aws } : prod === 'gcp' ? { prod: gcp } : {}),
+    dev: prod === 'aws' ? { ...aws, registry: { ...aws.registry, repository: 'images-dev' } } : gcp,
+    ...(prod === 'aws'
+      ? { prod: { ...aws, registry: { ...aws.registry, repository: 'images-prod' } } }
+      : prod === 'gcp' ? { prod: gcp } : {}),
   } }))
   script('curl', `status=200
 case "$*" in
@@ -42,6 +44,16 @@ if [[ "$*" == *'%{content_type}'* ]]; then printf '\\n%s' "$type"; fi`)
   script('gcloud', `if [[ "$*" == *'repositories describe'* ]]; then printf True;
 elif [[ "$*" == *'--format=json'* ]]; then printf '%s' '${JSON.stringify([{ version: digest, tags: [tag] }])}';
 elif [[ "$*" == *'images list'* ]]; then printf '%s' '${digest}'; fi`)
+  script('aws', `case "$1 $2" in
+  "sts get-caller-identity") echo 123456789012 ;;
+  "ecr describe-images")
+    if [[ "$*" == *images-prod* || "$*" == *-secret-server* ]]; then
+      echo ImageNotFoundException >&2
+      exit 254
+    fi ;;
+  "ecr describe-repositories"|"ecr get-login-password") ;;
+  *) echo "unexpected mock AWS operation: $1 $2" >&2; exit 99 ;;
+esac`)
   script('docker', 'exit 0')
   const env = { ...process.env, PATH: `${directory}:${process.env.PATH}`, MSTAGE_ENV_CONFIG: join(directory, 'mstage.env.json'), MSTAGE_CONFIG: join(directory, cloud ? '.mstage.config.json' : 'missing-stage-config.json'),
     GHCR_USERNAME: 'actor', GHCR_TOKEN: 'test-token', GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'boxlite-ai/boxlite',
@@ -88,4 +100,16 @@ for (const prod of ['aws', 'gcp', 'undeclared'] as const) test(`GHCR verify uses
       assert.match(check.stderr, /declares no stage "prod"\. Declared: dev/)
     }
   }
+})
+
+test('AWS promotion copies the four images required by prod', (t) => {
+  const run = fixture(t, true, 'aws')
+  const verified = run(['verify', '--stage', 'dev', '--tag', sha])
+  assert.equal(verified.status, 0, verified.stderr)
+
+  const result = run(['promote', '--from', 'dev', '--to', 'prod', '--tag', sha])
+  assert.equal(result.status, 0, result.stderr)
+  const addresses = result.stdout.trim().split('\n').map((line) => line.split('='))
+  assert.deepEqual(addresses.map(([name]) => name).sort(), ['api', 'otel-collector', 'proxy', 'registry-proxy'])
+  for (const [name, address] of addresses) assert.match(address!, new RegExp(`/images-prod:${sha}-${name}$`))
 })

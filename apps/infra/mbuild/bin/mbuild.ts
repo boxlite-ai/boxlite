@@ -271,7 +271,7 @@ const main = async (): Promise<number> => {
     // reusing the source's would push the promoted image at the wrong one while
     // reporting the right name.
     const outcomes = await promote({
-      config: narrowed(config, argv),
+      config: narrowed(config, argv, toStage),
       tag,
       from: {
         stage: fromStage,

@@ -439,7 +439,9 @@ if [ -z "$CURRENT" ]; then
 fi
 ` : ''}echo "current identity: \${CURRENT:-<not serving>}"
 if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${validatePolicy ? ' && runner_kernel_matches' : ''}; then
-  ${target.requireServingVersion ? `if [[ ! -e ${installedRunnerVersionFile} ]]; then
+  ${target.requireServingVersion ? `if [[ ! -f ${installedRunnerVersionFile} ]] ||
+     ! installed_binary_hash=$(sha256sum /usr/local/bin/boxlite-runner) ||
+     [[ "$(cat ${installedRunnerVersionFile} 2>/dev/null)" != "$CURRENT \${installed_binary_hash%% *}" ]]; then
     ${validatePolicy ? 'exit 101' : `(
     WORK=$(mktemp -d)
     trap 'rm -rf "$WORK"' EXIT
