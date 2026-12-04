@@ -534,15 +534,28 @@ mod tests {
         let digest_ref = format!("quay.io/acme/app@{FIRST}");
         let (_dir, images) = seeded(&[(tag, FIRST)]).await;
 
-        let from_tag = images.pull(tag).await.unwrap().load_config().await.unwrap();
+        let from_tag = images
+            .pull(tag)
+            .await
+            .unwrap()
+            .load_config_shared()
+            .await
+            .unwrap();
         let from_digest = images
             .pull(&digest_ref)
             .await
             .unwrap()
-            .load_config()
+            .load_config_shared()
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&from_tag, &from_digest));
+
+        // Public `load_config()` returns an owned `ImageConfiguration` so
+        // external callers can mutate it without cloning out of an `Arc`.
+        let mut owned = images.pull(tag).await.unwrap().load_config().await.unwrap();
+        owned.set_author(Some("boxlite-test".to_string()));
+        assert_eq!(owned.author().as_deref(), Some("boxlite-test"));
+        assert_ne!(from_tag.author().as_deref(), Some("boxlite-test"));
 
         // Removing the digest alias also invalidates the tag's memory entry.
         assert_eq!(
@@ -553,7 +566,13 @@ mod tests {
                 .unwrap(),
             1
         );
-        let reloaded = images.pull(tag).await.unwrap().load_config().await.unwrap();
+        let reloaded = images
+            .pull(tag)
+            .await
+            .unwrap()
+            .load_config_shared()
+            .await
+            .unwrap();
         assert!(!Arc::ptr_eq(&from_tag, &reloaded));
     }
 

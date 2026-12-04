@@ -97,16 +97,21 @@ flight, and a completed flight does not change how later requests use the cache.
 - **System CA roots** are loaded on first use and shared process-wide, in
   addition to the bundled roots. Restart the process to pick up changes to the
   system trust store, `SSL_CERT_FILE`, or `SSL_CERT_DIR`.
-- **Registry clients** are built lazily and reused per registry host within an
-  image store. This reuses connections while keeping registry TLS settings,
+- **Registry clients** are built lazily and reused per registry host in a
+  bounded LRU cache (up to 32 hosts) within an image store; failed client
+  builds are not retained, and evicted clients already in use continue
+  unaffected. This reuses connections while keeping registry TLS settings,
   proxy configuration, and auth state separate across hosts and across image
   stores.
 - **Verified manifests and parsed image configs** are cached per image store.
-  On a memory hit, image resolution skips the on-disk index, blob reads, and
-  layer checks. On a memory miss, loading from disk checks config bytes against
-  their digest and verifies cached layers with `verify_layer` before populating
-  the memory cache. Tag and digest references to the same manifest share that
-  parsed config. Local OCI bundles read their config from the bundle instead.
+  On a ref-cache hit, image resolution skips the on-disk index, blob reads, and
+  layer checks. On a ref-cache miss, loading from disk verifies cached layers
+  with `verify_layer`, reuses an already-cached parsed config when another cached
+  reference resolves to the same manifest and config digest, and only on a
+  parsed-config miss reads, digest-checks, and parses the config blob before
+  populating the memory cache. Tag and digest references to the same manifest
+  share that parsed config. Local OCI bundles read their config from the bundle
+  instead.
 
 Through the image store, removing or replacing an index entry invalidates its
 in-memory entry and any cached references that depend on it as a digest alias.

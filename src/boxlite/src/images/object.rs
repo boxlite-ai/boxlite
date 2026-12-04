@@ -132,11 +132,27 @@ impl ImageObject {
     ///
     /// Use `ContainerConfig::from_oci_config()` if you need extracted container
     /// runtime configuration (entrypoint, env, workdir).
-    pub async fn load_config(&self) -> BoxliteResult<Arc<oci_spec::image::ImageConfiguration>> {
+    pub async fn load_config(&self) -> BoxliteResult<oci_spec::image::ImageConfiguration> {
+        if let Some(config) = &self.manifest.verified_config {
+            return Ok((**config).clone());
+        }
+
+        self.read_config_from_disk().await
+    }
+
+    /// Load original OCI image configuration, sharing the pre-parsed `Arc`
+    /// across callers when the manifest came from the in-memory cache.
+    pub(crate) async fn load_config_shared(
+        &self,
+    ) -> BoxliteResult<Arc<oci_spec::image::ImageConfiguration>> {
         if let Some(config) = &self.manifest.verified_config {
             return Ok(Arc::clone(config));
         }
 
+        self.read_config_from_disk().await.map(Arc::new)
+    }
+
+    async fn read_config_from_disk(&self) -> BoxliteResult<oci_spec::image::ImageConfiguration> {
         let config_path = self.blob_source.config_path(&self.manifest.config_digest);
         let config_json = tokio::fs::read_to_string(&config_path).await.map_err(|e| {
             BoxliteError::Storage(format!(
@@ -147,7 +163,6 @@ impl ImageObject {
         })?;
 
         serde_json::from_str(&config_json)
-            .map(Arc::new)
             .map_err(|e| BoxliteError::Storage(format!("Failed to parse image config: {}", e)))
     }
 
