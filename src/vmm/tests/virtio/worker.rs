@@ -28,7 +28,9 @@ use mio::{
 use virtio_queue::{Queue, QueueT as _};
 use vm_memory::GuestAddress;
 
-use super::{SharedRuntime, ShutdownError, SlotId, Timeouts, VirtioWorkers, WorkerRuntime};
+use super::{
+    PauseError, SharedRuntime, ShutdownError, SlotId, Timeouts, VirtioWorkers, WorkerRuntime,
+};
 use crate::{
     bus::BusDevice,
     error::Error,
@@ -158,7 +160,10 @@ struct Probe {
     activations: VecDeque<Result<(), DeviceError>>,
     resets: usize,
     quiesces: usize,
+    resumes: usize,
     shutdown_hook: Option<QuiesceHook>,
+    resume_hook: Option<QuiesceHook>,
+    lifecycle_log: Option<Arc<Mutex<Vec<&'static str>>>>,
 }
 
 impl VirtioDevice for Probe {
@@ -192,6 +197,9 @@ impl VirtioDevice for Probe {
     /// Runs the hook, then records the event, so a test that sees the event
     /// also sees what the hook did.
     fn on_event(&mut self, event: DeviceEvent) -> Result<(), DeviceError> {
+        if let Some(log) = &self.lifecycle_log {
+            log.lock().unwrap().push("on_event");
+        }
         let ctx = self
             .ctx
             .as_ref()
@@ -203,7 +211,18 @@ impl VirtioDevice for Probe {
 
     fn quiesce(&mut self) -> Result<(), DeviceError> {
         self.quiesces += 1;
+        if let Some(log) = &self.lifecycle_log {
+            log.lock().unwrap().push("quiesce");
+        }
         self.shutdown_hook.as_mut().map_or(Ok(()), |hook| hook())
+    }
+
+    fn resume(&mut self) -> Result<(), DeviceError> {
+        self.resumes += 1;
+        if let Some(log) = &self.lifecycle_log {
+            log.lock().unwrap().push("resume");
+        }
+        self.resume_hook.as_mut().map_or(Ok(()), |hook| hook())
     }
 }
 
@@ -314,16 +333,28 @@ impl Rig {
         hook: Hook,
         shutdown_hook: Option<QuiesceHook>,
     ) -> Dev {
+        self.device_with_spec(spec(name), hook, shutdown_hook)
+    }
+
+    fn device_with_spec(
+        &self,
+        device_spec: DeviceSpec,
+        hook: Hook,
+        shutdown_hook: Option<QuiesceHook>,
+    ) -> Dev {
         let seen = Arc::new(Seen::default());
         let device = Arc::new(Mutex::new(Probe {
-            spec: spec(name),
+            spec: device_spec,
             seen: Arc::clone(&seen),
             hook,
             ctx: None,
             activations: VecDeque::new(),
             resets: 0,
             quiesces: 0,
+            resumes: 0,
             shutdown_hook,
+            resume_hook: None,
+            lifecycle_log: None,
         }));
         let interrupt = Arc::new(MmioInterrupt::new(IrqLine::new(Arc::new(MockVm::new()), 5)));
         let shared: Arc<Mutex<dyn VirtioDevice>> = device.clone();
@@ -361,7 +392,7 @@ fn spec(name: &'static str) -> DeviceSpec {
         features: 0,
         config_len: 0,
         queue_max: QUEUES,
-        snapshot: SnapshotSupport::Unsupported,
+        snapshot: SnapshotSupport::Stopped,
     }
 }
 
@@ -919,7 +950,10 @@ fn a_driver_status_write_cannot_clear_needs_reset() {
         activations: VecDeque::new(),
         resets: 0,
         quiesces: 0,
+        resumes: 0,
         shutdown_hook: None,
+        resume_hook: None,
+        lifecycle_log: None,
     }));
     let shared: Arc<Mutex<dyn VirtioDevice>> = device.clone();
     let worker = workers.add(shared, Arc::clone(&interrupt) as Arc<dyn VirtioInterrupt>);
@@ -1259,6 +1293,16 @@ impl WorkerRuntime for FakeRuntime {
             None => Ok(()),
         }
     }
+
+    fn pause(&self) -> Result<(), PauseError> {
+        self.record("pause".to_owned());
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), PauseError> {
+        self.record("resume".to_owned());
+        Ok(())
+    }
 }
 
 struct NoRegistrar;
@@ -1285,7 +1329,10 @@ fn a_fake_runtime_drives_the_transport() {
         activations: VecDeque::new(),
         resets: 0,
         quiesces: 0,
+        resumes: 0,
         shutdown_hook: None,
+        resume_hook: None,
+        lifecycle_log: None,
     }));
     let interrupt = Arc::new(MmioInterrupt::new(IrqLine::new(Arc::new(MockVm::new()), 5)));
     let shared: Arc<Mutex<dyn VirtioDevice>> = device.clone();
@@ -1368,4 +1415,771 @@ fn bring_up(transport: &mut MmioTransport) {
     ] {
         write(transport, offset, value);
     }
+}
+
+struct BellTrackedSource {
+    inner: Box<dyn EventSource>,
+    started: Arc<AtomicU8>,
+    stopped: Arc<AtomicU8>,
+}
+
+impl EventSource for BellTrackedSource {
+    fn as_source(&mut self) -> &mut dyn Source {
+        self.inner.as_source()
+    }
+
+    fn worker_started(&mut self) {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        self.inner.worker_started();
+    }
+
+    fn worker_stopped(&mut self) {
+        self.stopped.fetch_add(1, Ordering::SeqCst);
+        self.inner.worker_stopped();
+    }
+}
+
+#[test]
+fn pause_waits_for_in_flight_event_quiesces_and_resume_delivers_held_events() {
+    let rig = Rig::with_timeouts(Timeouts {
+        stop: Duration::from_secs(2),
+        shutdown: Duration::from_secs(2),
+    });
+    let gate = Arc::new(Gate::default());
+    let gate_hook = Arc::clone(&gate);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let dev = rig.device(
+        "blk",
+        Box::new(move |_, event| {
+            if event == kick(0) {
+                gate_hook.pass();
+            }
+            Ok(())
+        }),
+    );
+    dev.device.lock().unwrap().lifecycle_log = Some(Arc::clone(&log));
+
+    let events = dev.start();
+    let pipe = Pipe::new();
+    let started = Arc::new(AtomicU8::new(0));
+    let stopped = Arc::new(AtomicU8::new(0));
+    let source_id = events
+        .register(Box::new(BellTrackedSource {
+            inner: pipe.source(),
+            started: Arc::clone(&started),
+            stopped: Arc::clone(&stopped),
+        }))
+        .unwrap();
+
+    dev.worker.kick(0);
+    gate.wait_entered(1);
+
+    let workers = Arc::clone(&rig.runtime);
+    let pause_rx = spawn(move || workers.pause());
+    thread::sleep(BLOCKED);
+    assert!(
+        pause_rx.try_recv().is_err(),
+        "pause must wait for in-flight"
+    );
+
+    gate.open();
+    assert_eq!(pause_rx.recv_timeout(WAIT).unwrap(), Ok(()));
+    assert_eq!(dev.device.lock().unwrap().quiesces, 1);
+    assert_eq!(stopped.load(Ordering::SeqCst), 0);
+    assert_eq!(pipe.log(), ["register"]);
+
+    // Kicks and pipe edge events while paused must not run before resume.
+    dev.worker.kick(1);
+    pipe.write();
+    thread::sleep(BLOCKED);
+    assert_eq!(dev.seen.events(), [kick(0)]);
+
+    rig.workers.resume().unwrap();
+    let delivered = dev.seen.wait_for(3);
+    assert_eq!(
+        delivered,
+        [kick(0), kick(1), DeviceEvent::BackendReady(source_id)]
+    );
+
+    let threads = dev.seen.threads();
+    assert_eq!(threads[0].0, threads[1].0);
+    assert_eq!(threads[0].0, threads[2].0);
+    assert_eq!(stopped.load(Ordering::SeqCst), 0);
+
+    let recorded = log.lock().unwrap().clone();
+    let resume_pos = recorded.iter().position(|&x| x == "resume").unwrap();
+    let quiesce_pos = recorded.iter().position(|&x| x == "quiesce").unwrap();
+    assert!(quiesce_pos < resume_pos);
+    assert_eq!(recorded[resume_pos + 1], "on_event");
+
+    rig.workers.shutdown().unwrap();
+    assert_eq!(stopped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn pause_preserves_concurrent_kicks_from_same_round() {
+    let rig = Rig::with_timeouts(Timeouts {
+        stop: Duration::from_secs(2),
+        shutdown: Duration::from_secs(2),
+    });
+    let gate = Arc::new(Gate::default());
+    let gate_hook = Arc::clone(&gate);
+    let dev = rig.device(
+        "net",
+        Box::new(move |_, event| {
+            if event == kick(0) {
+                gate_hook.pass();
+            }
+            Ok(())
+        }),
+    );
+
+    // Prepare, kick both queues before start so both bits are set in the same round.
+    let ctx = dev.worker.prepare().unwrap();
+    dev.activate(ctx);
+    dev.worker.kick(0);
+    dev.worker.kick(1);
+    dev.worker.start().unwrap();
+
+    gate.wait_entered(1);
+    let runtime = Arc::clone(&rig.runtime);
+    let pause_rx = spawn(move || runtime.pause());
+    thread::sleep(BLOCKED);
+    gate.open();
+    assert_eq!(pause_rx.recv_timeout(WAIT).unwrap(), Ok(()));
+    assert_eq!(dev.seen.events(), [kick(0)]);
+
+    rig.workers.resume().unwrap();
+    assert_eq!(dev.seen.wait_for(2), [kick(0), kick(1)]);
+    thread::sleep(BLOCKED);
+    assert_eq!(dev.seen.events(), [kick(0), kick(1)]);
+
+    rig.workers.shutdown().unwrap();
+}
+
+#[test]
+fn pause_and_resume_handle_mixed_slots_and_empty_or_unstarted_runtime() {
+    // Empty runtime.
+    let empty = Rig::new();
+    empty.workers.pause().unwrap();
+    empty.workers.resume().unwrap();
+    empty.workers.shutdown().unwrap();
+
+    // Unstarted runtime (prepared only).
+    let unstarted = Rig::new();
+    let udev = unstarted.device("u", ok());
+    let ctx = udev.worker.prepare().unwrap();
+    udev.activate(ctx);
+    unstarted.workers.pause().unwrap();
+    unstarted.workers.resume().unwrap();
+    unstarted.workers.shutdown().unwrap();
+
+    // Mixed slots: Running, Halted, Stopped.
+    let rig = Rig::new();
+    let running = rig.device("running", ok());
+    let halted = rig.device(
+        "halted",
+        Box::new(|_, _| Err(DeviceError::NeedsReset("halt"))),
+    );
+    let stopped = rig.device("stopped", ok());
+
+    running.start();
+    halted.start();
+    halted.worker.kick(0);
+    halted.seen.wait_for(1);
+
+    rig.workers.pause().unwrap();
+    assert_eq!(running.device.lock().unwrap().quiesces, 1);
+    assert_eq!(halted.device.lock().unwrap().quiesces, 1);
+    assert_eq!(stopped.device.lock().unwrap().quiesces, 1);
+
+    rig.workers.resume().unwrap();
+    assert_eq!(running.device.lock().unwrap().resumes, 1);
+    assert_eq!(
+        halted.device.lock().unwrap().resumes,
+        0,
+        "halted device must not be resumed"
+    );
+    assert_eq!(stopped.device.lock().unwrap().resumes, 1);
+
+    running.worker.kick(0);
+    assert_eq!(running.seen.wait_for(1), [kick(0)]);
+
+    // Halted slot remains halted.
+    halted.worker.kick(1);
+    thread::sleep(BLOCKED);
+    assert_eq!(halted.seen.events(), [kick(0)]);
+
+    rig.workers.shutdown().unwrap();
+}
+
+#[test]
+fn cold_restore_into_paused_runtime_waits_for_resume_before_dispatch() {
+    let rig = Rig::new();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let dev = rig.device("blk", ok());
+    dev.device.lock().unwrap().lifecycle_log = Some(Arc::clone(&log));
+
+    rig.workers.pause().unwrap();
+
+    let ctx = dev.worker.prepare().unwrap();
+    let events = Arc::clone(&ctx.events);
+    dev.activate(ctx);
+    let pipe = Pipe::new();
+    let source_id = events.register(pipe.source()).unwrap();
+    dev.worker.start().unwrap();
+
+    dev.worker.kick(0);
+    pipe.write();
+    thread::sleep(BLOCKED);
+    assert!(
+        dev.seen.events().is_empty(),
+        "events must not dispatch while runtime is paused"
+    );
+
+    rig.workers.resume().unwrap();
+    assert_eq!(
+        dev.seen.wait_for(2),
+        [kick(0), DeviceEvent::BackendReady(source_id)]
+    );
+
+    let recorded = log.lock().unwrap().clone();
+    assert_eq!(recorded, ["quiesce", "resume", "on_event", "on_event"]);
+
+    rig.workers.shutdown().unwrap();
+}
+
+#[test]
+fn stop_and_shutdown_from_paused_state() {
+    let rig = Rig::new();
+    let dev1 = rig.device("d1", ok());
+    let dev2 = rig.device("d2", ok());
+    dev1.start();
+    dev2.start();
+
+    rig.workers.pause().unwrap();
+    dev1.worker.stop().unwrap();
+    rig.workers.shutdown().unwrap();
+}
+
+#[test]
+fn pause_and_resume_negative_paths() {
+    let rig = Rig::new();
+    assert_eq!(
+        rig.workers.resume(),
+        Err(PauseError::InvalidState("virtio workers are not paused"))
+    );
+
+    rig.workers.pause().unwrap();
+    assert_eq!(
+        rig.workers.pause(),
+        Err(PauseError::InvalidState(
+            "virtio workers are already paused"
+        ))
+    );
+    rig.workers.resume().unwrap();
+
+    rig.workers.shutdown().unwrap();
+    assert_eq!(rig.workers.pause(), Err(PauseError::ShutDown));
+    assert_eq!(rig.workers.resume(), Err(PauseError::ShutDown));
+}
+
+#[test]
+fn pause_timeout_rolls_back_without_losing_new_kicks() {
+    let rig = Rig::new();
+    let gate = Arc::new(Gate::default());
+    let gate_hook = Arc::clone(&gate);
+    let dev = rig.device(
+        "slow",
+        Box::new(move |_, event| {
+            if event == kick(0) {
+                gate_hook.pass();
+            }
+            Ok(())
+        }),
+    );
+    dev.start();
+    dev.worker.kick(0);
+    gate.wait_entered(1);
+
+    assert_eq!(
+        rig.workers.pause(),
+        Err(PauseError::Timeout { device: "slow" })
+    );
+
+    gate.open();
+    assert_eq!(dev.seen.wait_for(1), [kick(0)]);
+
+    // Runtime rolled back to Running, so new kicks still work.
+    dev.worker.kick(1);
+    assert_eq!(dev.seen.wait_for(2), [kick(0), kick(1)]);
+
+    rig.workers.shutdown().unwrap();
+}
+
+#[test]
+fn pause_quiesce_failure_and_panic_roll_back_earlier_slots() {
+    // Fatal quiesce error on second device.
+    let mut rig = Rig::new();
+    let dev_a = rig.device("a", ok());
+    let dev_b = rig.device_with_shutdown(
+        "b",
+        ok(),
+        Some(Box::new(|| Err(DeviceError::Fatal("quiesce failed")))),
+    );
+    dev_a.start();
+    dev_b.start();
+
+    assert_eq!(
+        rig.workers.pause(),
+        Err(PauseError::Device {
+            device: "b",
+            reason: "quiesce failed",
+        })
+    );
+    assert_eq!(dev_a.device.lock().unwrap().resumes, 1);
+    assert!(matches!(
+        rig.failure(),
+        Event::DeviceFailed(Error::VirtioDevice {
+            device: "b",
+            reason: "quiesce failed"
+        })
+    ));
+
+    // dev_a rolled back to Running and continues handling kicks.
+    dev_a.worker.kick(0);
+    assert_eq!(dev_a.seen.wait_for(1), [kick(0)]);
+    assert!(matches!(
+        rig.workers.shutdown(),
+        Err(ShutdownError::Quiesce {
+            device: "b",
+            reason: "quiesce failed"
+        })
+    ));
+
+    // Panic in quiesce on second device.
+    let mut rig = Rig::new();
+    let dev_a = rig.device("a", ok());
+    let dev_b = rig.device_with_shutdown("b", ok(), Some(Box::new(|| panic!("boom"))));
+    dev_a.start();
+    dev_b.start();
+
+    assert_eq!(
+        rig.workers.pause(),
+        Err(PauseError::Device {
+            device: "b",
+            reason: "quiesce panicked",
+        })
+    );
+    assert_eq!(dev_a.device.lock().unwrap().resumes, 1);
+    assert!(matches!(
+        rig.failure(),
+        Event::DeviceFailed(Error::VirtioDevice {
+            device: "b",
+            reason: "quiesce panicked"
+        })
+    ));
+    assert!(matches!(
+        rig.workers.shutdown(),
+        Err(ShutdownError::Quiesce {
+            device: "b",
+            reason: "device lock is poisoned"
+        })
+    ));
+
+    // NeedsReset in quiesce on second device.
+    let rig = Rig::new();
+    let dev_a = rig.device("a", ok());
+    let dev_b = rig.device_with_shutdown(
+        "b",
+        ok(),
+        Some(Box::new(|| Err(DeviceError::NeedsReset("reset me")))),
+    );
+    dev_a.start();
+    dev_b.start();
+
+    assert_eq!(
+        rig.workers.pause(),
+        Err(PauseError::Device {
+            device: "b",
+            reason: "reset me",
+        })
+    );
+    assert_eq!(dev_a.device.lock().unwrap().resumes, 1);
+    assert_ne!(dev_b.interrupt.device_status() & NEEDS_RESET, 0);
+    dev_a.worker.kick(0);
+    assert_eq!(dev_a.seen.wait_for(1), [kick(0)]);
+    assert!(matches!(
+        rig.workers.shutdown(),
+        Err(ShutdownError::Quiesce {
+            device: "b",
+            reason: "reset me"
+        })
+    ));
+}
+
+#[test]
+fn needs_reset_during_pausing_halts_slot_and_resume_does_not_revive_it() {
+    let rig = Rig::with_timeouts(Timeouts {
+        stop: Duration::from_secs(2),
+        shutdown: Duration::from_secs(2),
+    });
+    let gate = Arc::new(Gate::default());
+    let gate_hook = Arc::clone(&gate);
+    let dev = rig.device(
+        "blk",
+        Box::new(move |_, event| {
+            if event == kick(0) {
+                gate_hook.pass();
+                return Err(DeviceError::NeedsReset("corrupt"));
+            }
+            Ok(())
+        }),
+    );
+    dev.start();
+    dev.worker.kick(0);
+    gate.wait_entered(1);
+
+    let runtime = Arc::clone(&rig.runtime);
+    let pause_rx = spawn(move || runtime.pause());
+    thread::sleep(BLOCKED);
+    gate.open();
+    assert_eq!(pause_rx.recv_timeout(WAIT).unwrap(), Ok(()));
+    assert_ne!(dev.interrupt.device_status() & NEEDS_RESET, 0);
+
+    rig.workers.resume().unwrap();
+    assert_eq!(
+        dev.device.lock().unwrap().resumes,
+        0,
+        "halted device must not be resumed"
+    );
+
+    dev.worker.kick(1);
+    thread::sleep(BLOCKED);
+    assert_eq!(dev.seen.events(), [kick(0)]);
+
+    rig.workers.shutdown().unwrap();
+}
+
+#[test]
+fn pause_rejects_unsupported_device_without_quiescing_any_slot() {
+    let rig = Rig::new();
+    let ok_dev = rig.device("blk", ok());
+    let fs_dev = rig.device_with_spec(
+        DeviceSpec {
+            snapshot: SnapshotSupport::Unsupported,
+            ..spec("fs")
+        },
+        ok(),
+        None,
+    );
+    ok_dev.start();
+    fs_dev.start();
+
+    let err = rig.workers.pause().unwrap_err();
+    assert_eq!(err, PauseError::Unsupported { device: "fs" });
+    assert_eq!(err.to_string(), "pausing fs is not supported");
+    assert_eq!(ok_dev.device.lock().unwrap().quiesces, 0);
+    assert_eq!(fs_dev.device.lock().unwrap().quiesces, 0);
+
+    // Runtime remains active and unpaused.
+    ok_dev.worker.kick(0);
+    assert_eq!(ok_dev.seen.wait_for(1), [kick(0)]);
+    rig.workers.shutdown().unwrap();
+}
+
+#[test]
+fn resume_hook_failures_keep_healthy_slots_running_and_clear_paused() {
+    // 1. NeedsReset on resume: failing slot halts, healthy slot resumes and paused clears.
+    {
+        let rig = Rig::new();
+        let healthy = rig.device("healthy", ok());
+        let bad = rig.device("bad", ok());
+        bad.device.lock().unwrap().resume_hook =
+            Some(Box::new(|| Err(DeviceError::NeedsReset("resume reset"))));
+        healthy.start();
+        bad.start();
+
+        rig.workers.pause().unwrap();
+        let err = rig.workers.resume().unwrap_err();
+        assert_eq!(
+            err,
+            PauseError::Device {
+                device: "bad",
+                reason: "resume reset",
+            }
+        );
+        assert_eq!(err.to_string(), "virtio device bad failed: resume reset");
+        assert_ne!(bad.interrupt.device_status() & NEEDS_RESET, 0);
+
+        // Healthy slot runs again and runtime is no longer paused.
+        healthy.worker.kick(0);
+        assert_eq!(healthy.seen.wait_for(1), [kick(0)]);
+        bad.worker.kick(0);
+        thread::sleep(BLOCKED);
+        assert!(bad.seen.events().is_empty());
+
+        // Subsequent pause succeeds because paused was cleared and bad is Halted (not Failed).
+        rig.workers.pause().unwrap();
+        rig.workers.resume().unwrap();
+        rig.workers.shutdown().unwrap();
+    }
+
+    // 2. Fatal on resume: failing slot fails and emits DeviceFailed, healthy slot runs.
+    {
+        let mut rig = Rig::new();
+        let healthy = rig.device("healthy", ok());
+        let bad = rig.device("bad", ok());
+        bad.device.lock().unwrap().resume_hook =
+            Some(Box::new(|| Err(DeviceError::Fatal("resume fatal"))));
+        healthy.start();
+        bad.start();
+
+        rig.workers.pause().unwrap();
+        assert_eq!(
+            rig.workers.resume(),
+            Err(PauseError::Device {
+                device: "bad",
+                reason: "resume fatal",
+            })
+        );
+        assert!(matches!(
+            rig.failure(),
+            Event::DeviceFailed(Error::VirtioDevice {
+                device: "bad",
+                reason: "resume fatal"
+            })
+        ));
+        healthy.worker.kick(1);
+        assert_eq!(healthy.seen.wait_for(1), [kick(1)]);
+        rig.workers.shutdown().unwrap();
+    }
+
+    // 3. Panic in resume: failing slot poisons and emits DeviceFailed, healthy slot runs.
+    {
+        let mut rig = Rig::new();
+        let healthy = rig.device("healthy", ok());
+        let bad = rig.device("bad", ok());
+        bad.device.lock().unwrap().resume_hook = Some(Box::new(|| panic!("resume boom")));
+        healthy.start();
+        bad.start();
+
+        rig.workers.pause().unwrap();
+        assert_eq!(
+            rig.workers.resume(),
+            Err(PauseError::Device {
+                device: "bad",
+                reason: "resume panicked",
+            })
+        );
+        assert!(matches!(
+            rig.failure(),
+            Event::DeviceFailed(Error::VirtioDevice {
+                device: "bad",
+                reason: "resume panicked"
+            })
+        ));
+        healthy.worker.kick(2);
+        assert_eq!(healthy.seen.wait_for(1), [kick(2)]);
+        assert!(matches!(
+            rig.workers.shutdown(),
+            Err(ShutdownError::Quiesce {
+                device: "bad",
+                reason: "device lock is poisoned"
+            })
+        ));
+    }
+}
+
+#[test]
+fn pause_quiesce_rollback_handles_resume_hook_failure_without_reviving_slot() {
+    // dev_a succeeds quiesce then fails resume with NeedsReset during rollback when dev_b fails quiesce.
+    {
+        let mut rig = Rig::new();
+        let dev_a = rig.device("a", ok());
+        dev_a.device.lock().unwrap().resume_hook =
+            Some(Box::new(|| Err(DeviceError::NeedsReset("rollback reset"))));
+        let dev_b = rig.device_with_shutdown(
+            "b",
+            ok(),
+            Some(Box::new(|| Err(DeviceError::Fatal("quiesce b failed")))),
+        );
+        dev_a.start();
+        dev_b.start();
+
+        assert_eq!(
+            rig.workers.pause(),
+            Err(PauseError::Device {
+                device: "b",
+                reason: "quiesce b failed",
+            })
+        );
+        assert_ne!(dev_a.interrupt.device_status() & NEEDS_RESET, 0);
+        assert!(matches!(
+            rig.failure(),
+            Event::DeviceFailed(Error::VirtioDevice {
+                device: "b",
+                reason: "quiesce b failed"
+            })
+        ));
+
+        // dev_a is Halted, not revived to Running.
+        dev_a.worker.kick(0);
+        thread::sleep(BLOCKED);
+        assert!(dev_a.seen.events().is_empty());
+        let _ = rig.workers.shutdown();
+    }
+
+    // dev_a fails resume with Fatal during rollback -> emits DeviceFailed and stays Failed.
+    {
+        let mut rig = Rig::new();
+        let dev_a = rig.device("a", ok());
+        dev_a.device.lock().unwrap().resume_hook =
+            Some(Box::new(|| Err(DeviceError::Fatal("rollback fatal"))));
+        let dev_b = rig.device_with_shutdown(
+            "b",
+            ok(),
+            Some(Box::new(|| Err(DeviceError::NeedsReset("quiesce b reset")))),
+        );
+        dev_a.start();
+        dev_b.start();
+
+        assert_eq!(
+            rig.workers.pause(),
+            Err(PauseError::Device {
+                device: "b",
+                reason: "quiesce b reset",
+            })
+        );
+        assert!(matches!(
+            rig.failure(),
+            Event::DeviceFailed(Error::VirtioDevice {
+                device: "a",
+                reason: "rollback fatal"
+            })
+        ));
+        dev_a.worker.kick(0);
+        thread::sleep(BLOCKED);
+        assert!(dev_a.seen.events().is_empty());
+        let _ = rig.workers.shutdown();
+    }
+}
+
+#[test]
+fn pause_rejects_existing_failed_slot_and_fatal_during_pausing() {
+    // 1. Existing Failed slot in Pass 1 rolls back earlier Pausing slot.
+    {
+        let mut rig = Rig::new();
+        let dev_a = rig.device("a", ok());
+        let dev_b = rig.device("b", Box::new(|_, _| Err(DeviceError::Fatal("b failed"))));
+        dev_a.start();
+        dev_b.start();
+
+        dev_b.worker.kick(0);
+        dev_b.seen.wait_for(1);
+        assert!(matches!(
+            rig.failure(),
+            Event::DeviceFailed(Error::VirtioDevice {
+                device: "b",
+                reason: "b failed"
+            })
+        ));
+
+        assert_eq!(
+            rig.workers.pause(),
+            Err(PauseError::Device {
+                device: "b",
+                reason: "virtio worker failed",
+            })
+        );
+        // dev_a was rolled back from Pausing to Running.
+        dev_a.worker.kick(0);
+        assert_eq!(dev_a.seen.wait_for(1), [kick(0)]);
+        rig.workers.shutdown().unwrap();
+    }
+
+    // 2. Fatal in-flight event during Pausing fails pause and rolls back healthy slot.
+    {
+        let mut rig = Rig::with_timeouts(Timeouts {
+            stop: Duration::from_secs(2),
+            shutdown: Duration::from_secs(2),
+        });
+        let gate = Arc::new(Gate::default());
+        let gate_hook = Arc::clone(&gate);
+        let dev_a = rig.device("a", ok());
+        let dev_b = rig.device(
+            "b",
+            Box::new(move |_, event| {
+                if event == kick(0) {
+                    gate_hook.pass();
+                    return Err(DeviceError::Fatal("in-flight boom"));
+                }
+                Ok(())
+            }),
+        );
+        dev_a.start();
+        dev_b.start();
+
+        dev_b.worker.kick(0);
+        gate.wait_entered(1);
+
+        let runtime = Arc::clone(&rig.runtime);
+        let pause_rx = spawn(move || runtime.pause());
+        thread::sleep(BLOCKED);
+        gate.open();
+
+        assert_eq!(
+            pause_rx.recv_timeout(WAIT).unwrap(),
+            Err(PauseError::Device {
+                device: "b",
+                reason: "virtio worker failed",
+            })
+        );
+        assert!(matches!(
+            rig.failure(),
+            Event::DeviceFailed(Error::VirtioDevice {
+                device: "b",
+                reason: "in-flight boom"
+            })
+        ));
+        dev_a.worker.kick(1);
+        assert_eq!(dev_a.seen.wait_for(1), [kick(1)]);
+        rig.workers.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn pause_waits_for_in_flight_stopping_slot_within_deadline() {
+    // Stuck in-flight callback in Phase::Stopping must hit PauseError::Timeout
+    // rather than deadlocking Pass 3 on slot.device.lock().
+    let rig = Rig::new();
+    let gate = Arc::new(Gate::default());
+    let gate_hook = Arc::clone(&gate);
+    let dev = rig.device(
+        "stopping",
+        Box::new(move |_, event| {
+            if event == kick(0) {
+                gate_hook.pass();
+            }
+            Ok(())
+        }),
+    );
+    dev.start();
+    dev.worker.kick(0);
+    gate.wait_entered(1);
+
+    let worker = Arc::clone(&dev.worker);
+    let stop_rx = spawn(move || worker.stop());
+    thread::sleep(BLOCKED);
+
+    let runtime = Arc::clone(&rig.runtime);
+    let pause_rx = spawn(move || runtime.pause());
+    assert_eq!(
+        pause_rx.recv_timeout(WAIT).unwrap(),
+        Err(PauseError::Timeout { device: "stopping" })
+    );
+
+    gate.open();
+    let _ = stop_rx.recv_timeout(WAIT).unwrap();
+    rig.workers.shutdown().unwrap();
 }

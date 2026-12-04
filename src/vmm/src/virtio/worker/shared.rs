@@ -32,17 +32,18 @@ use std::{
         mpsc::{self, RecvTimeoutError},
     },
     thread::{self, JoinHandle},
+    time::Instant,
 };
 
 use mio::{Events, Interest, Poll, Registry, Token};
 
-use super::{ShutdownError, SlotId, Timeouts, WorkerRuntime};
+use super::{PauseError, ShutdownError, SlotId, Timeouts, WorkerRuntime};
 use crate::{
     error::Error,
     events::{Event, EventSender, RECHECK},
     virtio::{
-        DeviceError, DeviceEvent, EventError, EventRegistrar, EventSource, MAX_QUEUES, SourceId,
-        VirtioDevice, VirtioInterrupt, WorkerContext,
+        DeviceError, DeviceEvent, EventError, EventRegistrar, EventSource, MAX_QUEUES,
+        SnapshotSupport, SourceId, VirtioDevice, VirtioInterrupt, WorkerContext,
     },
 };
 
@@ -70,6 +71,10 @@ enum Phase {
     Prepared,
     /// Events are delivered.
     Running,
+    /// `pause` waits for the event in flight.
+    Pausing,
+    /// Events are paused; sources remain registered.
+    Paused,
     /// The device asked for a reset; nothing is delivered until Status=0.
     Halted,
     /// `stop` waits for the event in flight.
@@ -101,8 +106,29 @@ impl SlotState {
         self.generation == generation
             && matches!(
                 self.phase,
-                Phase::Prepared | Phase::Running | Phase::Halted | Phase::Stopping
+                Phase::Prepared
+                    | Phase::Running
+                    | Phase::Pausing
+                    | Phase::Paused
+                    | Phase::Halted
+                    | Phase::Stopping
             )
+    }
+}
+
+/// What triggered one dispatched event.
+#[derive(Clone, Copy)]
+enum EventTrigger {
+    Kick(u16),
+    Source(SourceId),
+}
+
+impl EventTrigger {
+    fn into_event(self) -> DeviceEvent {
+        match self {
+            Self::Kick(index) => DeviceEvent::QueueKick(index),
+            Self::Source(id) => DeviceEvent::BackendReady(id),
+        }
     }
 }
 
@@ -128,6 +154,7 @@ enum Delivery {
 struct Slot {
     id: u32,
     name: &'static str,
+    snapshot: SnapshotSupport,
     device: Arc<Mutex<dyn VirtioDevice>>,
     interrupt: Arc<dyn VirtioInterrupt>,
     /// One bit per kicked queue, taken by the next pass.
@@ -142,10 +169,10 @@ impl Slot {
         lock(&self.state)
     }
 
-    /// Called only after joining dispatch, without holding the slot state.
+    /// Called only without holding the slot state.
     fn quiesce(&self) -> Result<(), DeviceError> {
         // Keep the guard inside catch_unwind so a panic poisons this device,
-        // but cannot stop cleanup of the other slots or poison the thread lock.
+        // but cannot stop cleanup of the other slots or poison the lifecycle lock.
         panic::catch_unwind(AssertUnwindSafe(|| {
             self.device
                 .lock()
@@ -153,6 +180,17 @@ impl Slot {
                 .quiesce()
         }))
         .unwrap_or(Err(DeviceError::Fatal("quiesce panicked")))
+    }
+
+    /// Called only without holding the slot state.
+    fn resume_device(&self) -> Result<(), DeviceError> {
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            self.device
+                .lock()
+                .map_err(|_| DeviceError::Fatal("device lock is poisoned"))?
+                .resume()
+        }))
+        .unwrap_or(Err(DeviceError::Fatal("resume panicked")))
     }
 
     fn stop_sources(state: &mut SlotState) {
@@ -174,17 +212,23 @@ impl Slot {
         }
     }
 
-    /// Claims the slot for one event of `generation`, from `source` if set.
-    fn begin(&self, generation: u64, source: Option<SourceId>) -> Begin {
+    /// Claims the slot for one event of `generation` from `trigger`.
+    fn begin(&self, generation: u64, trigger: EventTrigger) -> Begin {
         let mut state = self.lock();
         if state.phase != Phase::Running || state.generation != generation {
             return Begin::Stopped;
         }
-        if let Some(id) = source {
-            match state.sources.get_mut(&id) {
+        match trigger {
+            EventTrigger::Kick(index) => {
+                let bit = 1_u32 << index;
+                if self.kicks.fetch_and(!bit, Ordering::SeqCst) & bit == 0 {
+                    return Begin::SourceGone;
+                }
+            }
+            EventTrigger::Source(id) => match state.sources.get_mut(&id) {
                 Some(registered) if registered.ready => registered.ready = false,
                 _ => return Begin::SourceGone,
-            }
+            },
         }
         state.in_flight = true;
         Begin::Deliver
@@ -214,7 +258,7 @@ impl Slot {
                 );
             }
             Err(DeviceError::NeedsReset(_)) => {
-                if current && state.phase == Phase::Running {
+                if current && matches!(state.phase, Phase::Running | Phase::Pausing) {
                     state.phase = Phase::Halted;
                     Self::stop_sources(&mut state);
                 }
@@ -272,10 +316,16 @@ enum Thread {
     Joined(Option<(&'static str, &'static str)>),
 }
 
+/// Serializes runtime-wide lifecycle transitions (`start`, `pause`, `resume`, `shutdown`).
+struct Lifecycle {
+    thread: Thread,
+    paused: bool,
+}
+
 /// One poller and one thread for every device.
 pub(crate) struct SharedRuntime {
     shared: Arc<Shared>,
-    thread: Mutex<Thread>,
+    lifecycle: Mutex<Lifecycle>,
 }
 
 impl SharedRuntime {
@@ -295,7 +345,10 @@ impl SharedRuntime {
                 slots: Mutex::new(Vec::new()),
                 poll: Mutex::new(Some(poll)),
             }),
-            thread: Mutex::new(Thread::Idle),
+            lifecycle: Mutex::new(Lifecycle {
+                thread: Thread::Idle,
+                paused: false,
+            }),
         })
     }
 
@@ -308,10 +361,9 @@ impl SharedRuntime {
         )
     }
 
-    /// Starts the worker thread unless it runs already.
-    fn ensure_thread(&self) -> Result<(), DeviceError> {
-        let mut thread = lock(&self.thread);
-        match *thread {
+    /// Starts the worker thread unless it runs already. Caller must hold `self.lifecycle`.
+    fn ensure_thread_locked(&self, lifecycle: &mut Lifecycle) -> Result<(), DeviceError> {
+        match lifecycle.thread {
             Thread::Running { .. } => return Ok(()),
             Thread::Joined(_) => return Err(SHUT_DOWN),
             Thread::Idle => {}
@@ -328,7 +380,7 @@ impl SharedRuntime {
             });
         match spawned {
             Ok(handle) => {
-                *thread = Thread::Running { handle, exited };
+                lifecycle.thread = Thread::Running { handle, exited };
                 Ok(())
             }
             Err(error) => {
@@ -365,11 +417,17 @@ impl WorkerRuntime for SharedRuntime {
         device: Arc<Mutex<dyn VirtioDevice>>,
         interrupt: Arc<dyn VirtioInterrupt>,
     ) -> SlotId {
+        let snapshot = device
+            .lock()
+            .expect("a virtio device lock is poisoned")
+            .spec()
+            .snapshot;
         let mut slots = lock(&self.shared.slots);
         let id = u32::try_from(slots.len()).expect("fewer than 2^32 virtio devices");
         slots.push(Arc::new(Slot {
             id,
             name,
+            snapshot,
             device,
             interrupt,
             kicks: AtomicU32::new(0),
@@ -414,7 +472,11 @@ impl WorkerRuntime for SharedRuntime {
 
     fn start(&self, slot: SlotId) -> Result<(), DeviceError> {
         let slot = self.slot(slot);
-        self.ensure_thread()?;
+        let mut lifecycle = lock(&self.lifecycle);
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err(SHUT_DOWN);
+        }
+        self.ensure_thread_locked(&mut lifecycle)?;
         let mut state = slot.lock();
         if self.shared.closed.load(Ordering::SeqCst) {
             return Err(SHUT_DOWN);
@@ -422,13 +484,21 @@ impl WorkerRuntime for SharedRuntime {
         if state.phase != Phase::Prepared {
             return Err(DeviceError::Fatal("virtio worker is not prepared"));
         }
-        state.phase = Phase::Running;
+        state.phase = if lifecycle.paused {
+            Phase::Paused
+        } else {
+            Phase::Running
+        };
         for registered in state.sources.values_mut() {
             registered.source.worker_started();
         }
+        let wake_worker = !lifecycle.paused;
         drop(state);
-        // Readiness marked while the slot was prepared runs in the next pass.
-        wake(&self.shared.waker);
+        drop(lifecycle);
+        if wake_worker {
+            // Readiness marked while the slot was prepared runs in the next pass.
+            wake(&self.shared.waker);
+        }
         Ok(())
     }
 
@@ -449,11 +519,11 @@ impl WorkerRuntime for SharedRuntime {
         match state.phase {
             Phase::Stopped => return Ok(()),
             Phase::Failed => return Err(FAILED),
-            Phase::Prepared | Phase::Halted => {
+            Phase::Prepared | Phase::Paused | Phase::Halted => {
                 slot.close(&mut state, &self.shared.registry, Phase::Stopped);
                 return Ok(());
             }
-            Phase::Running | Phase::Stopping => state.phase = Phase::Stopping,
+            Phase::Running | Phase::Pausing | Phase::Stopping => state.phase = Phase::Stopping,
         }
         Slot::stop_sources(&mut state);
         let (mut state, wait) = slot
@@ -483,8 +553,12 @@ impl WorkerRuntime for SharedRuntime {
         }
     }
 
+    fn pending_kicks(&self, slot: SlotId) -> u32 {
+        self.slot(slot).kicks.load(Ordering::SeqCst)
+    }
+
     fn shutdown(&self) -> Result<(), ShutdownError> {
-        let mut thread = lock(&self.thread);
+        let mut lifecycle = lock(&self.lifecycle);
         self.shared.closed.store(true, Ordering::SeqCst);
         for slot in self.shared.slots() {
             let mut state = slot.lock();
@@ -492,14 +566,14 @@ impl WorkerRuntime for SharedRuntime {
                 slot.close(&mut state, &self.shared.registry, Phase::Stopped);
             }
         }
-        let failure = match std::mem::replace(&mut *thread, Thread::Joined(None)) {
+        let failure = match std::mem::replace(&mut lifecycle.thread, Thread::Joined(None)) {
             Thread::Joined(failure) => failure,
             pending => {
                 if let Thread::Running { handle, exited } = pending {
                     wake(&self.shared.waker);
                     match exited.recv_timeout(self.shared.timeouts.shutdown) {
                         Err(RecvTimeoutError::Timeout) => {
-                            *thread = Thread::Running { handle, exited };
+                            lifecycle.thread = Thread::Running { handle, exited };
                             return Err(ShutdownError::Join(io::Error::new(
                                 io::ErrorKind::TimedOut,
                                 "the virtio worker thread did not stop in time",
@@ -514,9 +588,152 @@ impl WorkerRuntime for SharedRuntime {
                 self.quiesce_devices()
             }
         };
-        *thread = Thread::Joined(failure);
+        lifecycle.thread = Thread::Joined(failure);
         match failure {
             Some((device, reason)) => Err(ShutdownError::Quiesce { device, reason }),
+            None => Ok(()),
+        }
+    }
+
+    fn pause(&self) -> Result<(), PauseError> {
+        let mut lifecycle = lock(&self.lifecycle);
+        if self.shared.closed.load(Ordering::SeqCst)
+            || matches!(lifecycle.thread, Thread::Joined(_))
+        {
+            return Err(PauseError::ShutDown);
+        }
+        if lifecycle.paused {
+            return Err(PauseError::InvalidState(
+                "virtio workers are already paused",
+            ));
+        }
+        let slots = self.shared.slots();
+        for slot in &slots {
+            if slot.snapshot != SnapshotSupport::Stopped {
+                return Err(PauseError::Unsupported { device: slot.name });
+            }
+        }
+
+        // Pass 1: reject failed slots, move Running slots to Pausing, and track
+        // Stopping slots with an in-flight callback so Pass 2 waits within the
+        // shared stop deadline instead of blocking Pass 3 on slot.device.lock().
+        let mut pausing = Vec::new();
+        for slot in &slots {
+            let mut state = slot.lock();
+            match state.phase {
+                Phase::Failed => {
+                    drop(state);
+                    rollback_paused_slots(&slots, &self.shared.waker);
+                    return Err(PauseError::Device {
+                        device: slot.name,
+                        reason: "virtio worker failed",
+                    });
+                }
+                Phase::Running => {
+                    state.phase = Phase::Pausing;
+                    pausing.push(Arc::clone(slot));
+                }
+                Phase::Stopping if state.in_flight => {
+                    pausing.push(Arc::clone(slot));
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 2: wait for any in-flight event up to the shared stop deadline.
+        let deadline = Instant::now() + self.shared.timeouts.stop;
+        for slot in &pausing {
+            let mut state = slot.lock();
+            if state.in_flight
+                && let Some(remaining) = deadline.checked_duration_since(Instant::now())
+            {
+                let (next_state, _) = slot
+                    .idle
+                    .wait_timeout_while(state, remaining, |s| s.in_flight)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = next_state;
+            }
+            if state.in_flight {
+                drop(state);
+                rollback_paused_slots(&slots, &self.shared.waker);
+                return Err(PauseError::Timeout { device: slot.name });
+            }
+            match state.phase {
+                Phase::Pausing => state.phase = Phase::Paused,
+                Phase::Failed => {
+                    drop(state);
+                    rollback_paused_slots(&slots, &self.shared.waker);
+                    return Err(PauseError::Device {
+                        device: slot.name,
+                        reason: "virtio worker failed",
+                    });
+                }
+                Phase::Stopped
+                | Phase::Prepared
+                | Phase::Running
+                | Phase::Paused
+                | Phase::Halted
+                | Phase::Stopping => {}
+            }
+        }
+
+        // Pass 3: quiesce every device without holding any slot.state lock.
+        for (idx, slot) in slots.iter().enumerate() {
+            if let Err(error) = slot.quiesce() {
+                let reason = handle_device_hook_failure(&self.shared, slot, error);
+                for prev in &slots[..idx] {
+                    let skip = matches!(prev.lock().phase, Phase::Failed | Phase::Halted);
+                    if !skip && let Err(resume_error) = prev.resume_device() {
+                        handle_device_hook_failure(&self.shared, prev, resume_error);
+                    }
+                }
+                rollback_paused_slots(&slots, &self.shared.waker);
+                return Err(PauseError::Device {
+                    device: slot.name,
+                    reason,
+                });
+            }
+        }
+
+        lifecycle.paused = true;
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), PauseError> {
+        let mut lifecycle = lock(&self.lifecycle);
+        if self.shared.closed.load(Ordering::SeqCst)
+            || matches!(lifecycle.thread, Thread::Joined(_))
+        {
+            return Err(PauseError::ShutDown);
+        }
+        if !lifecycle.paused {
+            return Err(PauseError::InvalidState("virtio workers are not paused"));
+        }
+        let slots = self.shared.slots();
+        let mut first_error = None;
+        for slot in &slots {
+            let skip = matches!(slot.lock().phase, Phase::Failed | Phase::Halted);
+            if skip {
+                continue;
+            }
+            if let Err(error) = slot.resume_device() {
+                let reason = handle_device_hook_failure(&self.shared, slot, error);
+                first_error.get_or_insert(PauseError::Device {
+                    device: slot.name,
+                    reason,
+                });
+            }
+        }
+        for slot in &slots {
+            let mut state = slot.lock();
+            if state.phase == Phase::Paused {
+                state.phase = Phase::Running;
+            }
+        }
+        lifecycle.paused = false;
+        wake(&self.shared.waker);
+        match first_error {
+            Some(error) => Err(error),
             None => Ok(()),
         }
     }
@@ -610,6 +827,54 @@ fn wake(waker: &mio::Waker) {
     }
 }
 
+/// Restores `Pausing`/`Paused` slots to `Running` and wakes the worker thread.
+fn rollback_paused_slots(slots: &[Arc<Slot>], waker: &mio::Waker) {
+    for slot in slots {
+        let mut state = slot.lock();
+        if matches!(state.phase, Phase::Pausing | Phase::Paused) {
+            state.phase = Phase::Running;
+        }
+    }
+    wake(waker);
+}
+
+/// Classifies a `quiesce` or `resume` hook failure, updates slot phase, and
+/// emits `Event::DeviceFailed` on fatal errors. Caller must not hold `slot.state`.
+fn handle_device_hook_failure(shared: &Shared, slot: &Slot, error: DeviceError) -> &'static str {
+    match error {
+        DeviceError::NeedsReset(reason) => {
+            tracing::warn!(device = slot.name, reason, "virtio device needs a reset");
+            slot.interrupt.set_needs_reset();
+            slot.interrupt.raise_config();
+            let mut state = slot.lock();
+            if matches!(
+                state.phase,
+                Phase::Prepared | Phase::Running | Phase::Pausing | Phase::Paused
+            ) {
+                state.phase = Phase::Halted;
+                Slot::stop_sources(&mut state);
+            }
+            reason
+        }
+        DeviceError::Fatal(reason) | DeviceError::Unsupported(reason) => {
+            let mut state = slot.lock();
+            let should_send = state.phase != Phase::Failed;
+            if should_send {
+                slot.close(&mut state, &shared.registry, Phase::Failed);
+            }
+            drop(state);
+            if should_send {
+                tracing::warn!(device = slot.name, reason, "virtio device failed");
+                shared.sender.send(Event::DeviceFailed(Error::VirtioDevice {
+                    device: slot.name,
+                    reason,
+                }));
+            }
+            reason
+        }
+    }
+}
+
 /// The worker thread: serves until shutdown and turns a failure of its own
 /// into one `DeviceFailed` event.
 fn run(shared: &Shared) {
@@ -685,47 +950,27 @@ fn serve_slot(shared: &Shared, slot: &Slot) {
             .map(|(&id, _)| id)
             .collect();
         ready.sort_unstable_by_key(|id| id.0);
-        // Taken under the lock, so the kicks belong to this generation.
-        (
-            state.generation,
-            slot.kicks.swap(0, Ordering::SeqCst),
-            ready,
-        )
+        // Read under the lock; each bit is cleared individually in `Slot::begin`
+        // so a mid-pass pause does not drop remaining kicks.
+        (state.generation, slot.kicks.load(Ordering::SeqCst), ready)
     };
     let queues = (0..MAX_QUEUES as u16).filter(|&index| kicks & (1_u32 << index) != 0);
     for index in queues {
-        if !dispatch(
-            shared,
-            slot,
-            generation,
-            DeviceEvent::QueueKick(index),
-            None,
-        ) {
+        if !dispatch(shared, slot, generation, EventTrigger::Kick(index)) {
             return;
         }
     }
     for id in ready {
-        if !dispatch(
-            shared,
-            slot,
-            generation,
-            DeviceEvent::BackendReady(id),
-            Some(id),
-        ) {
+        if !dispatch(shared, slot, generation, EventTrigger::Source(id)) {
             return;
         }
     }
 }
 
-/// Delivers `event` of `generation`, from `source` if set. Returns whether the
-/// slot takes more events this pass.
-fn dispatch(
-    shared: &Shared,
-    slot: &Slot,
-    generation: u64,
-    event: DeviceEvent,
-    source: Option<SourceId>,
-) -> bool {
+/// Delivers `trigger` of `generation`. Returns whether the slot takes more
+/// events this pass.
+fn dispatch(shared: &Shared, slot: &Slot, generation: u64, trigger: EventTrigger) -> bool {
+    let event = trigger.into_event();
     // The device lock is taken inside `catch_unwind`, so a panic in `on_event`
     // unwinds through the guard and poisons it.
     let caught = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -733,7 +978,7 @@ fn dispatch(
             Ok(device) => (device, false),
             Err(error) => (error.into_inner(), true),
         };
-        match slot.begin(generation, source) {
+        match slot.begin(generation, trigger) {
             Begin::Deliver if poisoned => {
                 Delivery::Ran(Err(DeviceError::Fatal("device lock is poisoned")))
             }
