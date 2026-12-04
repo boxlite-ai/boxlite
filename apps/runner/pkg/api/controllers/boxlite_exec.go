@@ -131,7 +131,7 @@ const (
 func BoxliteExec(ctx *gin.Context) {
 	var req ExecRequest
 	if err := ctx.ShouldBindJSON(&req); err != nil {
-		ctx.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("invalid request: %s", err)})
+		respondError(ctx, http.StatusBadRequest, fmt.Sprintf("invalid request: %s", err), "InvalidArgumentError", "invalid_argument")
 		return
 	}
 
@@ -199,9 +199,11 @@ func isSyncTimeoutError(err error) bool {
 		return true
 	}
 	var sdkErr *sdkboxlite.Error
-	return errors.As(err, &sdkErr) &&
-		sdkErr.Code == sdkboxlite.ErrInternal &&
-		strings.Contains(strings.ToLower(err.Error()), "timed out")
+	if !errors.As(err, &sdkErr) || sdkErr.Code != sdkboxlite.ErrInternal {
+		return false
+	}
+	msg := strings.TrimSpace(strings.ToLower(sdkErr.Message))
+	return msg == "internal error: execution timed out" || msg == "execution timed out"
 }
 
 func respondSyncExecError(ctx *gin.Context, err error) {
@@ -212,19 +214,7 @@ func respondSyncExecError(ctx *gin.Context, err error) {
 		respondError(ctx, http.StatusRequestTimeout, "execution timed out", "TimeoutError", "timeout")
 		return
 	}
-	if sdkboxlite.IsInvalidArgument(err) {
-		respondError(ctx, http.StatusBadRequest, err.Error(), "InvalidArgumentError", "invalid_argument")
-		return
-	}
-	if sdkboxlite.IsStopped(err) || sdkboxlite.IsInvalidState(err) {
-		respondError(ctx, http.StatusConflict, err.Error(), "InvalidStateError", "invalid_state")
-		return
-	}
-	if sdkboxlite.IsNotFound(err) {
-		respondError(ctx, http.StatusNotFound, err.Error(), "NotFoundError", "not_found")
-		return
-	}
-	respondError(ctx, http.StatusInternalServerError, err.Error(), "InternalError", "internal_error")
+	respondCopyError(ctx, err)
 }
 
 func boxliteExecSync(ctx *gin.Context, req ExecRequest) {
@@ -236,7 +226,7 @@ func boxliteExecSync(ctx *gin.Context, req ExecRequest) {
 
 	bx, err := getExecutionBox(ctx, ctx.Param("boxId"))
 	if err != nil {
-		respondSyncExecError(ctx, err)
+		respondCopyError(ctx, err)
 		return
 	}
 
