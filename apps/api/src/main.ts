@@ -23,6 +23,7 @@ import { TypedConfigService } from './config/typed-config.service'
 import { FailedAuthTrackerService } from './auth/failed-auth-tracker.service'
 import { DataSource, MigrationExecutor } from 'typeorm'
 import { getOpenApiConfig } from './openapi.config'
+import { setupPlatformSwagger } from './platform-swagger'
 import { AuditInterceptor } from './audit/interceptors/audit.interceptor'
 import { extname, join } from 'node:path'
 import { ApiKeyService } from './api-key/api-key.service'
@@ -153,26 +154,15 @@ async function bootstrap() {
   const globalPrefix = 'api'
   app.setGlobalPrefix(globalPrefix, { exclude: [...MCP_ROOT_ROUTES, SECRET_CREDENTIAL_PATH] })
 
-  // Built once: the Swagger UI serves it, and the MCP catalog reads the dashboard routes from it.
+  // MCP uses the scanned controller routes; Swagger also documents the Applet contract.
   const document = SwaggerModule.createDocument(app, getOpenApiConfig(configService.get('oidc.issuer')))
-  const appsDocumentUrl = '/api/apps.openapi.yaml'
-  SwaggerModule.setup('api', app, () => document, {
-    explorer: true,
-    swaggerOptions: {
-      urls: [
-        { name: 'BoxLite platform', url: '/api-json' },
-        { name: 'Hosted Apps', url: appsDocumentUrl },
-      ],
-      initOAuth: {
-        clientId: configService.get('oidc.clientId'),
-        appName: 'BoxLite AI',
-        scopes: ['openid', 'profile', 'email'],
-        additionalQueryStringParams: {
-          audience: configService.get('oidc.audience'),
-        },
-      },
-    },
-  })
+  const specDirectory = process.env.BOXLITE_OPENAPI_DIR || join(__dirname, 'assets', 'openapi')
+  setupPlatformSwagger(
+    app,
+    document,
+    { clientId: configService.get('oidc.clientId'), audience: configService.get('oidc.audience') },
+    specDirectory,
+  )
 
   // Replace dashboard api url before serving
   if (configService.get('production')) {
@@ -207,12 +197,6 @@ async function bootstrap() {
   const port = configService.get('port')
 
   if (isApiEnabled()) {
-    const specDirectory = process.env.BOXLITE_OPENAPI_DIR || join(__dirname, 'assets', 'openapi')
-    const appsDocument = readFileSync(join(specDirectory, 'apps.openapi.yaml'), 'utf8')
-    app
-      .getHttpAdapter()
-      .getInstance()
-      .get(appsDocumentUrl, (_req, res) => res.type('application/yaml').send(appsDocument))
     // MCP tools come from the v1 specs (bundled as assets) and the dashboard document,
     // limited to the routes this app registered, so init() runs first.
     await app.init()

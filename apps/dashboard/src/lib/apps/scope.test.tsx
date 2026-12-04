@@ -194,6 +194,7 @@ describe('cloud App organization isolation', () => {
     expect(host.textContent).toContain('with permission to view and manage apps')
     expect(host.textContent).not.toContain('boxlite auth login')
     expect(host.querySelector('a[href="/dashboard/keys"]')?.textContent).toBe('API Keys')
+    expect(host.querySelector('a[href="https://boxlite.ai/agent.applet.md"]')?.textContent).toBe('Applet agent guide')
     const copy = [...host.querySelectorAll('button')].find((button) => button.textContent === 'Copy')
     expect(copy).toBeDefined()
     act(() => copy!.click())
@@ -377,6 +378,7 @@ describe('cloud App organization isolation', () => {
         path,
       )
       expect(host.querySelector('h1')?.textContent).toBe('Applet')
+      expect(host.querySelector('a[href="https://boxlite.ai/agent.applet.md"]')?.textContent).toBe('Applet agent guide')
       expect(host.textContent).toContain('From insight to a cloud app.')
       expect(host.textContent).toContain('experimental feature')
       expect(host.textContent).toContain('the BoxLite team will contact you by email')

@@ -473,13 +473,24 @@ one particular instance name.
 
 ## The cloud legs (CI)
 
-`.github/workflows/e2e-cloud.yml` runs this suite against a deployed
-stage. It is dispatch-only, plus one call from `deploy-infra.yml`:
+`.github/workflows/e2e-cloud.yml` runs this suite against a deployed stage
+on dispatch or when called by a deployment workflow.
 
 | Stage | Target | Selection | Sweep |
 | --- | --- | --- | --- |
 | `dev` | `api.dev.boxlite.ai` | everything | yes |
+| `stage` | `api.stage.boxlite.ai` | main, identity and catalog suites | no |
 | `prod` | `api.boxlite.ai` | `-m smoke` | no |
+
+The cloud smoke suite opens the configured API homepage anonymously in Chrome
+on dev, stage and prod. It checks that the default Swagger page displays the
+box, volumes and Applet groups, opens without fetching a separate definition,
+and publishes every Applet operation from `openapi/apps.openapi.yaml`. To run
+just this case with Google Chrome, pytest, Playwright and PyYAML installed:
+
+```bash
+API_URL=https://api.stage.boxlite.ai python -m pytest apps/e2e/cloud/test_swagger.py
+```
 
 The workflow writes the selected stage's credentials to
 `~/.boxlite/credentials.toml` with mode `0600`. The workflow discovers each key's
