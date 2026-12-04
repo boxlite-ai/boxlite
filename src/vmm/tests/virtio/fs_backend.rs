@@ -17,7 +17,10 @@ use std::time::Duration;
 use crate::virtio::fs::filesystem::{
     Context, Extensions, FileSystem, FsOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
 };
-use crate::virtio::fs::{AggregateFs, Share, insert_aggregate, lookup_aggregate, remove_aggregate};
+use crate::virtio::fs::{
+    AggregateFs, RestoreExport, Share, insert_aggregate, lookup_aggregate, remove_aggregate, state,
+};
+use crate::virtio::queue::QueueSnapshot;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Directory(PathBuf);
@@ -1450,6 +1453,84 @@ fn register_fd_publishes_a_delivered_directory_descriptor() {
         libc::EACCES,
     );
     fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn snapshot_skips_the_identities_of_a_removed_export() {
+    if !super::linux_tests::in_unprivileged_child() {
+        return;
+    }
+    let dir = Directory::new();
+    fs::write(dir.0.join("note"), b"fd").unwrap();
+    let fs = dir.backend();
+    fs.register_fd("late".into(), File::open(&dir.0).unwrap(), false)
+        .unwrap();
+    let root = lookup(&fs, 1, c"late");
+    fs.forget(ctx(), lookup(&fs, root, c"note"), 1);
+    fs.forget(ctx(), root, 1);
+    fs.remove("late").unwrap();
+    fs.freeze();
+    let session = fs
+        .export_state("snapshot", (true, FsOptions::DO_READDIRPLUS.bits()))
+        .unwrap();
+    state::encode(&state::FsSnapshot {
+        session: session.clone(),
+        queues: vec![QueueSnapshot::default(); 2],
+    })
+    .unwrap();
+    assert!(
+        session
+            .identities
+            .iter()
+            .all(|identity| identity.export_root != root)
+    );
+}
+
+#[test]
+fn snapshot_restore_replaces_a_saved_identity_key_with_the_reopened_one() {
+    if !super::linux_tests::in_unprivileged_child() {
+        return;
+    }
+    let dir = Directory::new();
+    fs::write(dir.0.join("child"), b"data").unwrap();
+    let fs = AggregateFs::new(vec![Share {
+        name: "share".into(),
+        path: dir.0.clone(),
+        read_only: false,
+    }])
+    .unwrap();
+    let root = lookup(&fs, 1, c"share");
+    let child = fs.lookup(ctx(), root, c"child").unwrap();
+    let handshake = (true, FsOptions::DO_READDIRPLUS.bits());
+    fs.freeze();
+    let mut saved = fs.export_state("snapshot", handshake).unwrap();
+    saved
+        .identities
+        .iter_mut()
+        .find(|identity| identity.identity == child.attr.st_ino)
+        .unwrap()
+        .mount_id += 1;
+    let directories = vec![RestoreExport {
+        name: "share".into(),
+        directory: File::open(&dir.0).unwrap(),
+        read_only: false,
+    }];
+    let restored = AggregateFs::restore(&saved, directories).unwrap();
+    restored.freeze();
+    let session = restored.export_state("snapshot", handshake).unwrap();
+    state::encode(&state::FsSnapshot {
+        session: session.clone(),
+        queues: vec![QueueSnapshot::default(); 2],
+    })
+    .unwrap();
+    assert_eq!(
+        session
+            .identities
+            .iter()
+            .filter(|identity| identity.identity == child.attr.st_ino)
+            .count(),
+        1
+    );
 }
 
 #[test]

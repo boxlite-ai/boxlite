@@ -437,6 +437,8 @@ impl VirtioDevice for VirtioBlk {
             SnapshotError::Unsupported | SnapshotError::DeferredChains { .. } => {
                 DeviceError::NeedsReset("block queue restore")
             }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            SnapshotError::Refused(_) => DeviceError::NeedsReset("block queue restore"),
         })?;
         self.attach_active(ctx.into_activation(queues))
     }

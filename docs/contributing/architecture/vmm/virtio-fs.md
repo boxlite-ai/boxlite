@@ -321,6 +321,190 @@ after the callback finishes. Both cases pass with
 `make test:unit:vmm FILTER=blocked_fs`. This verifies host ownership and cleanup;
 it does not exercise a real hypervisor or physical slow storage.
 
+## Freeze, save and restore
+
+A VM snapshot carries guest memory and the guest's live FUSE session, so the
+guest does not send another `FUSE_INIT` after restore. An active virtio-fs
+snapshot uses format `26`, version `3`, and preserves the session and both queue
+states, including their available and used cursors.
+
+```mermaid
+sequenceDiagram
+    participant C as VM control
+    participant V as vCPUs
+    participant W as Virtio workers
+    participant F as Fs
+    C->>V: Complete pending I/O and park
+    C->>W: Pause and wait for callbacks
+    C->>F: Quiesce and freeze exports
+    C->>F: Export session and both queues
+    C->>F: Resume and unfreeze exports
+    C->>W: Resume dispatch
+    C->>V: Reopen guest entry
+```
+
+The virtio-fs snapshot payload and cold restore are available on Linux x86_64,
+matching the device module and whole-VM snapshot support.
+
+`Fs::quiesce` freezes the namespace: it sets one flag on the aggregate and
+touches nothing else. The handshake, every node and every handle stay, and the
+device remains published under its tag. While the device is frozen,
+`register_fd` and `remove` fail with `EBUSY`, so the export
+table is read-only. `Fs::resume` clears the flag. Reset and drop still close
+the session: reset keeps the export configuration, and drop unpublishes the tag
+first so a control operation that still holds an `Arc<AggregateFs>` cannot
+reach a dead device.
+
+Boot exports and exports added through `register_fd` are saved with the FUSE
+session. Cold restore reopens each export from the directory supplied by the caller.
+
+`Fs::save_state` requires an activated, quiesced device with frozen exports.
+The VM parks vCPUs and pauses worker dispatch before quiescing devices, then
+export captures device states. Freezing alone cannot prevent a running FUSE
+request from changing the session.
+
+The returned `DeviceSnapshot { format: 26, version: 3, payload }` contains a
+Postcard-encoded `FsSnapshot` with the `FsState` session and both queue states:
+
+| Group | What it keeps |
+| --- | --- |
+| Session | Device tag; whether `FUSE_INIT` completed, the negotiated options and the protocol version |
+| Queues | Both priority and request queue states, including available and used cursors and negotiated queue features |
+| Exports | Root number, visible inode number, name, read-only flag and the backend's two allocators |
+| Nodes | Number, visible inode number, lookups, backend number, path below the export or `Invalid`, host device and inode, and an optional file-system handle for a valid path |
+| Handles | Number, node, backend number, POSIX open flags and whether it is a directory handle |
+| Identities | Every inode number the guest has seen for a host `(dev, ino, mount ID)` below a registered export, including those of forgotten nodes |
+| Allocators | The three aggregate allocators (`next_node`, `next_identity`, `next_handle`) |
+
+Host descriptors, directory contents, read offsets, mount tables and host paths
+are not part of the state. Identities of an export removed from the registry are
+not saved. The tables are listed under the two aggregate locks, and paths and
+file handles are read only after the locks are released.
+
+Each file is reopened from the directory the caller supplies. The reopened
+descriptor's current `statx` identity `(dev, ino, mnt_id)` repopulates both the
+backend and aggregate identity tables directly. A successful reopen replaces the
+saved identity key with the reopened object's key.
+
+An identity saved on its own keeps the mount ID it was saved with, so it
+matches again only when the export is restored from the same mount.
+
+An unactivated device returns `SnapshotError::InvalidState`. An active save
+returns `SnapshotError::Refused` with the affected object and reason under
+these conditions:
+
+- The device has not been quiesced and frozen.
+- A live node belongs to an export that has been unmounted.
+- The host path of an export root cannot be read, so no node path can be made relative to it.
+
+If `/proc/self/fd` cannot supply a node's path or the path lies outside the
+export, the save records `NodeLocation::Invalid` and omits the file-system
+handle. When the final path component ends in ` (deleted)`, the backend probes
+that relative path once to distinguish the kernel's procfs deletion marker from
+a live file whose name ends in ` (deleted)`. It preserves every other node
+field and any open guest handles, logs one warning naming the node and its
+export, and continues.
+
+If `name_to_handle_at` fails for a node with a valid path, including an export
+root, the save omits its file-system handle and restore checks only device and
+inode. `EOPNOTSUPP` and `ENOSYS` are silent. Any other error produces one
+warning with the node number, export name and errno.
+
+Cold restore uses `RestoreConfig.filesystem` with the boot `FsConfig` tag,
+share names and read-only policy. Share paths supply the saved export roots.
+The builder opens those roots with the boot flags and passes them to
+`Fs::restoring`, which starts without configured exports.
+
+Exports added through `register_fd` are listed as shares with their
+directories; a session whose exports do not match the supplied directories is
+refused.
+
+`Fs::restore_state` requires a cold device and an active saved transport;
+inactive virtio-fs snapshots are refused. It restores the FUSE session and both
+queues before activation.
+
+While restoring, it freezes the previous empty aggregate so concurrent control
+calls fail with `EBUSY`; failure restores its previous freeze state.
+`Fs::reset` clears the freeze flag and session.
+
+The device retains one opened directory per export, keyed by export name.
+The reader treats the payload as untrusted and checks format, version, device
+tag and protocol version. It refuses oversized payloads before decoding.
+
+Deserialization enforces collection, path and handle bounds and refuses trailing
+bytes. Before reopening files, decoded tables must agree, including reserved
+root identities and initialized-session requirements for active nodes and handles.
+The writer applies the same checks.
+
+| Bound | Limit |
+| --- | --- |
+| Device payload | 64 MiB |
+| Exports | 65,536 |
+| Nodes and handles | 1,048,576 each |
+| Identities | 4,194,304 |
+| Path | 4096 bytes |
+| File handle | 128 bytes, the kernel's `MAX_HANDLE_SZ` |
+
+The MMIO envelope allows 4096 bytes plus the device's 64 MiB payload bound.
+Whole-VM `MachineState` encoding and decoding impose a stricter 32 MiB total
+limit. Oversized exports fail before either output file is created.
+
+A new aggregate is then built beside the old one:
+
+1. Match the supplied directories to all saved exports by count, name and
+   read-only flag. Each directory must be usable and its root node present.
+   Verify each root's device, inode and any saved file-system handle.
+2. Reopen each non-root node beneath its export in one `openat2` call with
+   `O_PATH | O_NOFOLLOW` and `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, keeping
+   the entire walk confined even across concurrent host directory renames.
+   Compare its device and inode. If the snapshot has a file-system handle,
+   obtain it again and compare it without the mount ID. Device and inode alone
+   cannot detect a reused inode number. An `Invalid` location, reopen failure,
+   identity mismatch, unavailable saved handle or backend registration failure
+   makes just this node stale. Keep its number, identity and lookup count, omit
+   it from `local_ids`, and log one warning naming the node and the reason.
+   For live nodes, record the reopened object's actual `(dev, ino, mnt_id)` in
+   both the backend and aggregate identity maps.
+3. Reopen handles with their saved access mode and `O_APPEND`, stripping
+   `O_CREAT`, `O_EXCL` and `O_TRUNC`. A handle on a stale node, a writable
+   handle on a read-only export, or one that cannot reopen on a live node stays
+   under its saved number as stale and counts toward the node's open count.
+   A restored directory handle answers `ESTALE` to `READDIR` and `READDIRPLUS`
+   at a non-zero offset until a read at offset 0 restarts it: the saved cookie
+   belongs to a previous host open.
+4. Restore every allocator to its saved value and install the handshake result.
+   A device saved before `FUSE_INIT` waits for the guest's handshake.
+
+The device publishes the new aggregate only after decoding succeeds and every
+export and root passes validation. A failure at that level leaves the device
+and its publication untouched. Several devices can restore the same state.
+Each reopens its own handles, and writable exports share one host directory.
+
+**Stale nodes and handles.** A guest request using a stale node or handle
+returns `ESTALE`, including operations that use a stale directory as a parent.
+`FORGET` releases lookup references, and `RELEASE` or `RELEASEDIR` removes the
+handle. Cleanup of a stale object requires no backend call and logs no error.
+A fresh lookup under a live parent gives a replacement file a new node number
+or returns `ENOENT` if the name was deleted.
+
+A later save records a stale node as `Invalid` without a file-system handle. It
+keeps the guest inode number and the lookup count so open guest handles still
+refer to it. For a stale handle on a live node, the next save preserves its
+open flags and the next restore retries the open, making the same handle number
+usable again on success.
+
+Two test-only interposers in test binaries keep the suite free of mount
+privileges and host file system quirks:
+
+- The `statx` interposer in the Linux backend tests assigns mount IDs by path.
+- The `name_to_handle_at` interposer in the snapshot tests answers like a file
+  system without handles, or like a failing host call.
+
+The snapshot tests cover the refused resume and the restart at offset 0 of a
+restored directory handle. They do not cover a save inside the real jail, a KVM
+guest resuming after a restore, or directory reads on OverlayFS merged
+directories.
+
 ## Verification record
 
 The table below records the source implementation's results before integration
@@ -417,6 +601,29 @@ attempt failed first because Go was absent from PATH. Retrying with the installe
 Go toolchain built libgvproxy, then failed in libkrunfw install-name adjustment
 because the required executable was unavailable. No release archive was produced.
 These are open acceptance items, not passing results.
+
+### Snapshot checks
+
+Snapshot validation centers on
+`kvm_linux_virtio_fs_pause_export_resume_and_import`, using a real Linux x86_64
+guest. It keeps file and directory descriptors open, registers a runtime export,
+then pauses, exports, resumes and cold-restores the VM.
+
+The source and restored guests must finish their journal at tick 30 without
+replaying initialization. Every restored tick reads the runtime export, and the
+saved filesystem payload must exceed the transport's 4096-byte base allowance.
+
+| Check | Coverage |
+| --- | --- |
+| `make test:unit:vmm FILTER=virtio::fs::` | Existing filesystem protocol, backend and worker tests |
+| `make test:unit:vmm FILTER=virtio::mmio::` | Inactive-device snapshot refusal and transport lifecycle checks |
+| `make test:unit:vmm CARGOTEST_FILTER='snapshot::tests::machine_import_rejects_invalid_device_snapshots snapshot::tests::machine_state_above_the_file_bound_fails_to_encode'` | Device-record and machine-state size bounds |
+| `make test:integration:vmm:linux` | Real guest snapshot and restore, including runtime exports |
+
+The KVM test exercises session, queue and handle continuity together. It does
+not independently enumerate malformed FUSE states, stale-node recovery or every
+snapshot refusal. A real Box snapshot inside the shim's bubblewrap mount
+namespace remains untested.
 
 ## Acceptance IDs and evidence layers
 

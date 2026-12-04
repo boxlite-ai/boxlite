@@ -25,6 +25,7 @@ use super::filesystem::{
 };
 use super::linux::passthrough::{InodeAltKey, PassthroughFs};
 
+mod snapshot;
 const ROOT: u64 = 1;
 const TIMEOUT: Duration = Duration::ZERO;
 const INTERNAL: Context = Context {
@@ -62,15 +63,23 @@ struct Node {
     // The export Arc keeps a removed share's backend alive for this node.
     export: Arc<Export>,
     local: u64,
+    // Restored nodes without a backend inode retain their identity for the next save.
+    stale: Option<StaleNode>,
     root: bool,
     // Retired roots release their backend reference when their final guest
     // lookup, handle, and in-flight request have finished.
     retired: AtomicBool,
 }
 
+/// The host identity a stale node keeps for the next save.
+struct StaleNode {
+    dev: u64,
+    ino: u64,
+}
+
 impl Drop for Node {
     fn drop(&mut self) {
-        if !self.root || self.retired.load(Ordering::Acquire) {
+        if self.stale.is_none() && (!self.root || self.retired.load(Ordering::Acquire)) {
             self.export.backend.forget(INTERNAL, self.local, 1);
         }
     }
@@ -88,11 +97,17 @@ struct Handle {
     local: u64,
     directory: bool,
     flags: u32,
+    stale: bool,
+    /// Set on a directory handle that a restore reopened: its saved cookie belongs to a
+    /// previous host open, so a read that does not start at offset 0 is refused.
+    resumed: AtomicBool,
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        if let Some(node) = &self.node {
+        if let Some(node) = &self.node
+            && !self.stale
+        {
             // Removing a guest handle prevents new requests. Its last owned Arc
             // releases the backend handle only after existing requests finish.
             let result = if self.directory {
@@ -140,6 +155,8 @@ struct Registry {
 pub struct AggregateFs {
     registry: Mutex<Registry>,
     state: Mutex<State>,
+    /// Set while a snapshot owns the namespace: mount changes fail until it is cleared.
+    frozen: AtomicBool,
 }
 
 fn errno(code: i32) -> io::Error {
@@ -218,6 +235,7 @@ impl AggregateFs {
                 next_handle: 1,
                 ..State::default()
             }),
+            frozen: AtomicBool::new(false),
         };
         for share in shares {
             fs.register(share)?;
@@ -228,9 +246,11 @@ impl AggregateFs {
 
     /// Adds an export under `name`. The backend is constructed outside every
     /// lock so a slow source cannot stall device callbacks; the registry and
-    /// state updates are short critical sections. Returns the export's root
-    /// inode, which is also its registry key and its stable identity.
+    /// state updates are short critical sections.
+    /// Returns the export's root inode, which is also its registry key and its
+    /// stable identity.
     pub(crate) fn register(&self, share: Share) -> io::Result<u64> {
+        self.check_thawed()?;
         let backend = Arc::new(PassthroughFs::new(share.path)?);
         self.insert_export(share.name, backend, share.read_only)
     }
@@ -238,6 +258,8 @@ impl AggregateFs {
     /// Registers a backend over a directory descriptor delivered by the
     /// runtime. `from_dir_fd` validates its type; host permissions apply per operation.
     pub fn register_fd(&self, name: String, file: File, read_only: bool) -> io::Result<u64> {
+        // A frozen device answers EBUSY before it looks at the descriptor.
+        self.check_thawed()?;
         let backend = Arc::new(PassthroughFs::from_dir_fd(file)?);
         self.insert_export(name, backend, read_only)
     }
@@ -254,6 +276,7 @@ impl AggregateFs {
         if !registry.alive {
             return Err(errno(libc::ENODEV));
         }
+        self.check_thawed()?;
         if registry.exports.values().any(|export| export.name == name) {
             return Err(errno(libc::EEXIST));
         }
@@ -267,20 +290,7 @@ impl AggregateFs {
             backend,
             read_only,
         });
-        state.local_ids.insert((root, ROOT), root);
-        state.nodes.entry(root).or_insert_with(|| NodeRecord {
-            node: Arc::new(Node {
-                global: root,
-                identity,
-                export: export.clone(),
-                local: ROOT,
-                root: true,
-                retired: AtomicBool::new(false),
-            }),
-            lookups: 0,
-            opens: 0,
-        });
-        registry.exports.insert(root, export.clone());
+        Self::publish(&mut registry, &mut state, export);
         Ok(root)
     }
 
@@ -294,12 +304,8 @@ impl AggregateFs {
         if !registry.alive {
             return Err(errno(libc::ENODEV));
         }
-        let root = registry
-            .exports
-            .values()
-            .find(|export| export.name == name)
-            .map(|export| export.root)
-            .ok_or_else(|| errno(libc::ENOENT))?;
+        self.check_thawed()?;
+        let root = Self::named(&registry, &name)?;
         registry.exports.remove(&root);
         let mut state = self.state.lock().unwrap();
         if let Some(record) = state.nodes.get_mut(&root) {
@@ -309,50 +315,107 @@ impl AggregateFs {
         Ok(())
     }
 
+    /// `EBUSY` while a snapshot owns the namespace and mount changes must stop.
+    fn check_thawed(&self) -> io::Result<()> {
+        if self.is_frozen() {
+            Err(errno(libc::EBUSY))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The root of the export published under `name`.
+    fn named(registry: &Registry, name: &CStr) -> io::Result<u64> {
+        registry
+            .exports
+            .values()
+            .find(|export| export.name == name)
+            .map(|export| export.root)
+            .ok_or_else(|| errno(libc::ENOENT))
+    }
+
+    /// Publishes an export: its root node and its registry entry.
+    fn publish(registry: &mut Registry, state: &mut State, export: Arc<Export>) {
+        Self::install_root(state, &export);
+        registry.exports.insert(export.root, export);
+    }
+
+    /// Installs an export root unless it is already there: the alias of the
+    /// backend root and the root node. Returns the root's record.
+    fn install_root<'a>(state: &'a mut State, export: &Arc<Export>) -> &'a mut NodeRecord {
+        state.local_ids.insert((export.root, ROOT), export.root);
+        state
+            .nodes
+            .entry(export.root)
+            .or_insert_with(|| NodeRecord {
+                node: Arc::new(Node {
+                    global: export.root,
+                    identity: export.identity,
+                    export: export.clone(),
+                    local: ROOT,
+                    stale: None,
+                    root: true,
+                    retired: AtomicBool::new(false),
+                }),
+                lookups: 0,
+                opens: 0,
+            })
+    }
+
+    /// Freezes the namespace for a snapshot. The session, its nodes and its
+    /// handles stay; only mount changes are refused until [`Self::unfreeze`].
+    pub(crate) fn freeze(&self) {
+        self.frozen.store(true, Ordering::Release);
+    }
+
+    /// Ends a freeze started by [`Self::freeze`].
+    pub(crate) fn unfreeze(&self) {
+        self.frozen.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::Acquire)
+    }
+
+    /// Whether any export is registered.
+    pub(crate) fn has_exports(&self) -> bool {
+        !self.registry.lock().unwrap().exports.is_empty()
+    }
+
     fn install_roots(&self) {
         let registry = self.registry.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         for export in registry.exports.values() {
-            state.local_ids.insert((export.root, ROOT), export.root);
-            state
-                .nodes
-                .entry(export.root)
-                .or_insert_with(|| NodeRecord {
-                    node: Arc::new(Node {
-                        global: export.root,
-                        identity: export.identity,
-                        export: export.clone(),
-                        local: ROOT,
-                        root: true,
-                        retired: AtomicBool::new(false),
-                    }),
-                    lookups: 0,
-                    opens: 0,
-                });
+            Self::install_root(&mut state, export);
         }
     }
 
     fn node(&self, inode: u64) -> io::Result<Arc<Node>> {
-        self.state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        let node = &state
             .nodes
             .get(&inode)
-            .map(|record| record.node.clone())
-            .ok_or_else(|| errno(libc::EBADF))
+            .ok_or_else(|| errno(libc::EBADF))?
+            .node;
+        if node.stale.is_some() {
+            return Err(errno(libc::ESTALE));
+        }
+        Ok(node.clone())
     }
 
     fn handle(&self, inode: u64, handle: u64, directory: Option<bool>) -> io::Result<Arc<Handle>> {
-        self.state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        let held = state
             .handles
             .get(&handle)
             .filter(|data| {
                 data.inode == inode && directory.is_none_or(|kind| data.directory == kind)
             })
-            .cloned()
-            .ok_or_else(|| errno(libc::EBADF))
+            .ok_or_else(|| errno(libc::EBADF))?;
+        if held.stale {
+            return Err(errno(libc::ESTALE));
+        }
+        Ok(held.clone())
     }
 
     fn writable(&self, node: &Node) -> io::Result<()> {
@@ -371,6 +434,20 @@ impl AggregateFs {
         let node = self.node(inode)?;
         self.writable(&node)?;
         Ok(node)
+    }
+
+    /// LINK and RENAME must check both operands, even when one is the synthetic root.
+    fn mutation_nodes(&self, source: u64, target: u64) -> io::Result<(Arc<Node>, Arc<Node>)> {
+        let lookup = |inode| (inode != ROOT).then(|| self.node(inode)).transpose();
+        let (source, target) = (lookup(source)?, lookup(target)?);
+        let (Some(source), Some(target)) = (source, target) else {
+            return Err(errno(libc::EROFS));
+        };
+        if !Arc::ptr_eq(&source.export, &target.export) {
+            return Err(errno(libc::EXDEV));
+        }
+        self.writable(&target)?;
+        Ok((source, target))
     }
 
     fn map_entry(&self, export: &Arc<Export>, entry: Entry) -> io::Result<Entry> {
@@ -420,6 +497,7 @@ impl AggregateFs {
                             identity,
                             export: export.clone(),
                             local,
+                            stale: None,
                             root: false,
                             retired: AtomicBool::new(false),
                         }),
@@ -456,7 +534,7 @@ impl AggregateFs {
             let removed = Self::collect_zero(&mut state, inode);
             (node, released, removed)
         };
-        if forward {
+        if forward && node.stale.is_none() {
             node.export.backend.forget(INTERNAL, node.local, released);
         }
         drop(removed);
@@ -478,6 +556,8 @@ impl AggregateFs {
             local,
             directory,
             flags,
+            stale: false,
+            resumed: AtomicBool::new(false),
         });
         let mut state = self.state.lock().unwrap();
         let id = allocate(&mut state.next_handle)?;
@@ -552,6 +632,20 @@ impl AggregateFs {
         let local = local.ok_or_else(|| errno(libc::EIO))?;
         let handle = self.add_handle(inode, Some(node), local, directory, flags)?;
         Ok((Some(handle), options))
+    }
+
+    /// A directory handle that a restore reopened continues no enumeration: the
+    /// cookie the guest saved belongs to a previous host open. Such a handle
+    /// answers `ESTALE` until a read from offset 0 restarts it.
+    fn restart_resumed(held: &Handle, offset: u64) -> io::Result<()> {
+        if !held.resumed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if offset != 0 {
+            return Err(errno(libc::ESTALE));
+        }
+        held.resumed.store(false, Ordering::Release);
+        Ok(())
     }
 
     fn directory_dots<F>(
@@ -701,6 +795,9 @@ impl FileSystem for AggregateFs {
         let exports = {
             let mut registry = self.registry.lock().unwrap();
             registry.alive = false;
+            // A freeze exists for the session that is ending; no later resume follows.
+            // Clear it only after `alive` is false so concurrent mount calls cannot slip in.
+            self.unfreeze();
             registry.exports.values().cloned().collect::<Vec<_>>()
         };
         let (handles, nodes) = {
@@ -799,10 +896,10 @@ impl FileSystem for AggregateFs {
             return Err(errno(libc::EROFS));
         }
         let node = self.node(inode)?;
-        self.writable(&node)?;
         let held = handle
             .map(|handle| self.handle(inode, handle, None))
             .transpose()?;
+        self.writable(&node)?;
         let (mut attr, timeout) = node.export.backend.setattr(
             ctx,
             node.local,
@@ -964,16 +1061,7 @@ impl FileSystem for AggregateFs {
     ) -> io::Result<()> {
         component(oldname, true)?;
         component(newname, true)?;
-        if olddir == ROOT || newdir == ROOT {
-            return Err(errno(libc::EROFS));
-        }
-        let source = self.node(olddir)?;
-        let target = self.node(newdir)?;
-        if !Arc::ptr_eq(&source.export, &target.export) {
-            return Err(errno(libc::EXDEV));
-        }
-        self.writable(&source)?;
-        self.writable(&target)?;
+        let (source, target) = self.mutation_nodes(olddir, newdir)?;
         source
             .export
             .backend
@@ -981,15 +1069,7 @@ impl FileSystem for AggregateFs {
     }
     fn link(&self, ctx: Context, inode: u64, newparent: u64, newname: &CStr) -> io::Result<Entry> {
         component(newname, true)?;
-        if inode == ROOT || newparent == ROOT {
-            return Err(errno(libc::EROFS));
-        }
-        let source = self.node(inode)?;
-        let target = self.node(newparent)?;
-        if !Arc::ptr_eq(&source.export, &target.export) {
-            return Err(errno(libc::EXDEV));
-        }
-        self.writable(&target)?;
+        let (source, target) = self.mutation_nodes(inode, newparent)?;
         self.map_entry(
             &source.export,
             source
@@ -1085,6 +1165,7 @@ impl FileSystem for AggregateFs {
             return self.root_directory(ctx, handle, size, offset, false, |dirent, _| add(dirent));
         }
         let held = self.handle(inode, handle, Some(true))?;
+        Self::restart_resumed(&held, offset)?;
         let node = held.node.as_ref().ok_or_else(|| errno(libc::EBADF))?;
         if size == 0 || !self.directory_dots(ctx, node, offset, |dirent, _| add(dirent))? {
             return Ok(());
@@ -1142,6 +1223,7 @@ impl FileSystem for AggregateFs {
             return self.root_directory(ctx, handle, size, offset, true, add);
         }
         let held = self.handle(inode, handle, Some(true))?;
+        Self::restart_resumed(&held, offset)?;
         let node = held.node.as_ref().ok_or_else(|| errno(libc::EBADF))?;
         if size == 0 || !self.directory_dots(ctx, node, offset, &mut add)? {
             return Ok(());

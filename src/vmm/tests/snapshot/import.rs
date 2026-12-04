@@ -285,19 +285,20 @@ fn machine_import_rejects_duplicate_irqchip_ids() {
     ));
 }
 
-#[test]
-fn machine_import_rejects_invalid_device_snapshots() {
-    use crate::bus::{DeviceSnapshot, NamedDeviceSnapshot};
-
-    let dev = |name: &str, payload_len: usize| NamedDeviceSnapshot {
+/// A device record with a zeroed payload of `payload_len` bytes.
+fn dev(name: &str, payload_len: usize) -> crate::bus::NamedDeviceSnapshot {
+    crate::bus::NamedDeviceSnapshot {
         name: name.to_owned(),
-        state: DeviceSnapshot {
+        state: crate::bus::DeviceSnapshot {
             format: 1,
             version: 1,
             payload: vec![0; payload_len],
         },
-    };
+    }
+}
 
+#[test]
+fn machine_import_rejects_invalid_device_snapshots() {
     // > 32 devices
     let mut too_many = machine(1);
     too_many.devices = (0..33).map(|i| dev(&format!("dev-{i}"), 0)).collect();
@@ -325,14 +326,44 @@ fn machine_import_rejects_invalid_device_snapshots() {
         io::ErrorKind::InvalidData
     );
 
-    // payload > 64 KiB
+    // A virtio-fs record between the old 64 KiB cap and the shared per-record
+    // bound decodes; the reader no longer rejects what the device accepts.
+    let mut large = machine(1);
+    large.devices = vec![dev("virtio-fs", 64 * 1024 + 1)];
+    let bytes = postcard::to_allocvec(&large).unwrap();
+    let decoded = state::MachineState::decode(&bytes, 1).unwrap();
+    assert_eq!(decoded.devices[0].state.payload.len(), 64 * 1024 + 1);
+
+    // A record above the shared bound is refused before any device restores.
     let mut oversized = machine(1);
-    oversized.devices = vec![dev("blk0", 64 * 1024 + 1)];
-    let (bytes, _) = snapshot(1, &oversized.encode().unwrap());
-    assert_eq!(
-        reject_before_host_prepare(bytes.as_slice()).kind(),
-        io::ErrorKind::InvalidData
+    oversized.devices = vec![dev("virtio-fs", state::MAX_DEVICE_PAYLOAD_BYTES + 1)];
+    let bytes = postcard::to_allocvec(&oversized).unwrap();
+    let error = state::MachineState::decode(&bytes, 1).unwrap_err();
+    assert!(
+        matches!(&error, Error::Snapshot(io_err) if io_err.kind() == io::ErrorKind::InvalidData),
+        "{error}"
     );
+}
+
+#[test]
+fn machine_state_above_the_file_bound_fails_to_encode() {
+    let mut oversized = machine(1);
+    let bound = crate::snapshot::image::MAX_MACHINE_STATE_LEN as usize;
+    oversized.devices = vec![dev("virtio-fs", bound)];
+    let error = oversized.encode().unwrap_err();
+    assert!(
+        matches!(&error, Error::Snapshot(io_err) if io_err.kind() == io::ErrorKind::InvalidData),
+        "{error}"
+    );
+
+    // The device record adds 16 bytes around its payload: the name, the
+    // format and version, and the devices-sequence prefix.
+    let base = machine(1).encode().unwrap().len();
+    let mut fitting = machine(1);
+    fitting.devices = vec![dev("virtio-fs", bound - base - 16)];
+    assert!(fitting.encode().is_ok());
+    fitting.devices[0].state.payload.push(0);
+    assert!(fitting.encode().is_err());
 }
 
 #[test]

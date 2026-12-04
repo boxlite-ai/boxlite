@@ -15,7 +15,7 @@ use crate::{
     Error, RestoreConfig, Result, Vm,
     cpu_features::X86MemoryCaps,
     devices::{
-        add_restorable_devices,
+        Filesystem, add_restorable_devices,
         console::{ConsoleWorker, DEFAULT_QUEUE_BYTES},
     },
     memory::{GuestRam, X86_LAYOUT},
@@ -127,7 +127,13 @@ where
             create,
             Some(worker),
             |chipset, mut ctx, _| {
-                add_restorable_devices(chipset, &mut ctx, &config.disks, writer)?;
+                add_restorable_devices(
+                    chipset,
+                    &mut ctx,
+                    &config.disks,
+                    config.filesystem.as_ref().map(Filesystem::Restored),
+                    writer,
+                )?;
                 Ok(())
             },
         )
