@@ -504,6 +504,15 @@ for (const storage of ['sqlite', 'postgres'])
           ])
         }
         let started = false
+        // These retries must keep the same execution owner while the GitHub session fails.
+        const retryWithSameOwner =
+          scenario === 'retries an offline assignment after a statless cancellation releases the other candidate' ||
+          scenario === 'requires spare quota to reacquire one of several ambiguous requests'
+        const useDefaultLease =
+          retryWithSameOwner ||
+          checksBackoff ||
+          checksJitRecovery ||
+          scenario === 'rejects a charged retry against a stale quota record'
         const start = (queued = true) => {
           const controller = new AbortController()
           listener = new Listener({

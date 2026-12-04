@@ -4850,6 +4850,7 @@ pub(super) mod tests {
                 config_digest: config_digest.clone(),
                 verified_config: None,
                 diff_ids: vec![layer_digest.clone()],
+                verified_config: None,
             }
         };
         store
@@ -5059,6 +5060,7 @@ pub(super) mod tests {
                 config_digest: config_digest.clone(),
                 verified_config: None,
                 diff_ids: vec![layer_digest.clone()],
+                verified_config: None,
             };
             (manifest, layer_path)
         };
