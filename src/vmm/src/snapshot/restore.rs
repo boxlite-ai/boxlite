@@ -127,7 +127,13 @@ where
             create,
             Some(worker),
             |chipset, mut ctx, _| {
-                add_restorable_devices(chipset, &mut ctx, &config.disks, writer)?;
+                add_restorable_devices(
+                    chipset,
+                    &mut ctx,
+                    &config.disks,
+                    writer,
+                    config.vsock.as_ref(),
+                )?;
                 Ok(())
             },
         )
