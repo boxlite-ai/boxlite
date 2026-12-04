@@ -7,8 +7,11 @@ import { sendSlack } from './release-pipeline.mjs'
 
 const origins = new Map([
   ['dev', 'https://backoffice.dev.boxlite.ai'],
+  ['stage', 'https://backoffice.stage.boxlite.ai'],
   ['prod', 'https://backoffice.boxlite.ai'],
 ])
+const releaseTag = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+const developmentRef = /^(?:#[1-9]\d*|[a-f0-9]{40})$/
 const timeoutCodes = new Set(['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'])
 const problemCodes = new Set([
   'invalid_environment_request', 'invalid_release_token', 'release_workflow_denied',
@@ -17,12 +20,13 @@ const problemCodes = new Set([
 ])
 
 // A timeout can follow a committed write. The same bearer identifies every replay.
-export async function applyReleaseEnvironment(stage, tag, getIDToken, {
+export async function applyReleaseEnvironment(stage, ref, getIDToken, {
   request = fetch, wait = sleep, timeoutMs = 30_000,
 } = {}) {
   const origin = origins.get(stage)
-  if (!origin || !/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(tag) || /\s/.test(tag))
-    return { attempts: 0, reason: 'Invalid release stage or tag' }
+  if (!origin || typeof ref !== 'string' || ref.length > 100 || /\s/.test(ref)
+    || !(releaseTag.test(ref) || (stage !== 'prod' && developmentRef.test(ref))))
+    return { attempts: 0, reason: 'Invalid deployment stage or ref' }
 
   let token
   try {
@@ -31,7 +35,7 @@ export async function applyReleaseEnvironment(stage, tag, getIDToken, {
   } catch {
     return { attempts: 0, reason: 'Could not obtain the release OIDC token' }
   }
-  const body = JSON.stringify({ ref: tag })
+  const body = JSON.stringify({ ref })
   const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }
   for (let attempts = 1; ; attempts++) {
     const signal = AbortSignal.timeout(timeoutMs)
@@ -70,9 +74,9 @@ export function notifyReleaseEnvironment(env, notify = sendSlack) {
   const run = env.GITHUB_SERVER_URL + '/' + env.GITHUB_REPOSITORY + '/actions/runs/' + env.GITHUB_RUN_ID
   const attempts = env.ATTEMPTS ? ' · POST attempts: ' + env.ATTEMPTS : ''
   const text = [
-    'Release environment · ' + env.STAGE + ' · ' + env.TAG,
+    'Release environment · ' + env.STAGE + ' · ' + env.REF,
     (env.REASON || 'Environment application was not verified') + attempts,
-    'Continuing deployment with the latest mstage environment. ' + run,
+    'Continuing ' + env.OPERATION + ' with the latest mstage environment. ' + run,
   ].join('\n')
   return notify(env.SLACK_WEBHOOK_URL, { text })
 }

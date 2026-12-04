@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -8,9 +9,14 @@ import { applyReleaseEnvironment, notifyReleaseEnvironment } from './release-env
 
 const receipt = (stage) => Response.json({ stage, mstageVersion: 'verified-1' })
 
-test('dev and prod submit the release tag to their own Backoffice with a stage-bound token', async () => {
-  for (const [stage, host] of [['dev', 'backoffice.dev.boxlite.ai'], ['prod', 'backoffice.boxlite.ai']]) {
-    const result = await applyReleaseEnvironment(stage, 'v1.2.3', async (audience) => {
+test('each deployment stage submits its original ref with a stage-bound token', async () => {
+  for (const [stage, host, ref] of [
+    ['dev', 'backoffice.dev.boxlite.ai', '#72'],
+    ['stage', 'backoffice.stage.boxlite.ai', 'a'.repeat(40)],
+    ['stage', 'backoffice.stage.boxlite.ai', 'v1.2.3'],
+    ['prod', 'backoffice.boxlite.ai', 'v1.2.3'],
+  ]) {
+    const result = await applyReleaseEnvironment(stage, ref, async (audience) => {
       assert.equal(audience, 'urn:boxlite:backoffice:' + stage + ':environment-release')
       return 'signed'
     }, { request: async (url, init) => {
@@ -18,11 +24,19 @@ test('dev and prod submit the release tag to their own Backoffice with a stage-b
       assert.equal(init.method, 'POST')
       assert.equal(init.redirect, 'manual')
       assert.deepEqual(init.headers, { Authorization: 'Bearer signed', 'Content-Type': 'application/json' })
-      assert.deepEqual(JSON.parse(init.body), { ref: 'v1.2.3' })
+      assert.deepEqual(JSON.parse(init.body), { ref })
       return receipt(stage)
     } })
     assert.deepEqual(result, { attempts: 1, version: 'verified-1' })
   }
+})
+
+test('a verified prepared environment needs no replay', async () => {
+  const result = await applyReleaseEnvironment('stage', '#72', () => 'signed', {
+    request: () => Response.json({ extraMetadata: 'ignored', stage: 'stage', mstageVersion: 'existing' }),
+    wait: assert.fail,
+  })
+  assert.deepEqual(result, { attempts: 1, version: 'existing' })
 })
 
 test('a lost response body and a gateway timeout replay one identity until the receipt is read', async (t) => {
@@ -95,43 +109,76 @@ test('three extra attempts are allowed only for timeouts', async () => {
     })
     assert.deepEqual(malformed, { attempts: 1, reason: 'Response unavailable or invalid (write outcome unknown)' })
   }
-  for (const [stage, tag, attempts] of [['stage', 'v1.2.3', 0], ['prod', 'main', 0], ['dev', 'v1.2.3', 0]]) {
-    const failed = await applyReleaseEnvironment(stage, tag, () => { throw Error('private token URL') }, { request: assert.fail })
-    assert.equal(failed.attempts, attempts)
-    assert.doesNotMatch(failed.reason, /private token URL/)
+  for (const [stage, ref] of [['prod', '#72'], ['prod', 'a'.repeat(40)], ['dev', '#0'],
+    ['stage', '#01'], ['dev', '#5\n'], ['dev', 'a'.repeat(39)], ['dev', 'v1.2.3 '],
+    ['stage', '#' + '1'.repeat(100)], ['unknown', 'v1.2.3']]) {
+    let tokens = 0
+    const invalid = await applyReleaseEnvironment(stage, ref, () => { tokens++; return 'token' }, { request: assert.fail })
+    assert.equal(tokens, 0)
+    assert.equal(invalid.attempts, 0)
+  }
+  const denied = await applyReleaseEnvironment('dev', 'v1.2.3', () => { throw Error('private token URL') }, { request: assert.fail })
+  assert.equal(denied.attempts, 0)
+  assert.doesNotMatch(denied.reason, /private token URL/)
+})
+
+test('preview and apply prepare the stage once, before the deployment reads env', () => {
+  const { jobs, concurrency } = load(readFileSync(new URL('../../../.github/workflows/mdeploy-all.yml', import.meta.url)))
+  assert.equal(concurrency.group, 'mdeploy-all-${{ inputs.stage }}')
+  for (const job of ['plan', 'deploy']) {
+    const { steps, environment } = jobs[job]
+    assert.equal(environment, '${{ inputs.stage }}')
+    const apply = steps.find(step => step.id === 'release_env')
+    assert.ok(apply, job + ' must prepare the environment')
+    const notice = steps[steps.indexOf(apply) + 1]
+    const deployment = steps.find(step => step.uses === './.github/actions/mdeploy')
+    assert.ok(steps.indexOf(apply) < steps.indexOf(deployment))
+    assert.equal(apply.env.REF, '${{ inputs.ref || github.sha }}')
+    assert.equal(notice.env.REF, apply.env.REF)
+    assert.equal(notice.if, "${{ !cancelled() && steps.release_env.outcome == 'failure' }}")
+    assert.ok(apply['continue-on-error'] && notice['continue-on-error'])
+    const selected = new Function('github', 'needs', 'inputs', 'return Boolean(' + apply.if + ')')
+    for (const delegated of [true, false]) {
+      for (const doApply of [true, false]) {
+        for (const component of job === 'plan' ? ['api', 'runner', 'release'] : [undefined]) {
+          const inputs = { apply: doApply, release_sha: delegated ? 'verified' : '' }
+          const needs = { resolve: { outputs: { version: component === 'release' ? 'v1.2.3' : '' } } }
+          assert.equal(selected({ job }, needs, inputs), job === 'deploy' || component === 'release')
+        }
+      }
+    }
+    if (job === 'plan') assert.ok(steps.indexOf(steps.find(s => s.name?.startsWith('Verify dev acceptance'))) < steps.indexOf(apply))
   }
 })
 
-test('only an actual delegated release applies configuration, with Slack failure isolated from deploy', async () => {
-  const workflow = (name) => load(readFileSync(new URL('../../../.github/workflows/' + name + '.yml', import.meta.url)))
-  const rollout = workflow('mdeploy-all')
-  const jobs = workflow('mbuild-release').jobs
-  const steps = rollout.jobs.plan.steps
-  const apply = steps.find(step => step.id === 'release_env')
-  const notice = steps[steps.indexOf(apply) + 1]
-  const deploy = steps[steps.indexOf(notice) + 1]
-  assert.equal(rollout.on.workflow_dispatch.inputs.release_sha, undefined)
-  assert.equal(rollout.jobs.plan.environment, '${{ inputs.stage }}')
-  assert.ok(steps.indexOf(steps.find(s => s.name?.startsWith('Verify dev acceptance'))) < steps.indexOf(apply))
-  for (const stage of ['dev', 'prod']) {
-    assert.equal(jobs[stage].with.release_sha, '${{ needs.resolve.outputs.sha }}')
-    const selected = new Function('inputs', 'matrix', 'return Boolean(' + apply.if + ')')
-    for (const [release_sha, doApply, component, expected] of [
-      ['abc', true, 'release', true], ['', true, 'release', false],
-      ['abc', false, 'release', false], ['abc', true, 'api', false],
-    ]) assert.equal(selected({ release_sha, apply: doApply, stage }, { component }), expected)
+test('protected stages must be confirmed before env can be written', () => {
+  const { jobs } = load(readFileSync(new URL('../../../.github/workflows/mdeploy-all.yml', import.meta.url)))
+  for (const { steps } of [jobs.plan, jobs.deploy]) {
+    const check = steps.find(step => step.id === 'confirm_env')
+    const apply = steps.find(step => step.id === 'release_env')
+    assert.equal(check.if, apply.if)
+    assert.equal(steps.indexOf(check) + 1, steps.indexOf(apply))
+    assert.ok(!check['continue-on-error'])
+    for (const [declaration, confirmed, allowed] of [
+      [{ prod: { protect: true } }, 'false', false], [{ prod: { protect: true } }, 'true', true],
+      [{ prod: { protect: false } }, 'false', true], [{ prod: {} }, 'false', true], [{}, 'true', false],
+    ]) {
+      const { status } = spawnSync('bash', ['-c', check.run], {
+        env: { ...process.env, STAGE: 'prod', STAGE_CONFIG: JSON.stringify(declaration), CONFIRMED: confirmed },
+      })
+      assert.equal(status, allowed ? 0 : 1)
+    }
   }
-  assert.equal(notice.if, "${{ !cancelled() && steps.release_env.outcome == 'failure' }}")
-  assert.equal(notice.env.SLACK_WEBHOOK_URL, '${{ secrets.SLACK_WEBHOOK_URL }}')
-  assert.equal(deploy.uses, './.github/actions/mdeploy')
-  assert.ok(apply['continue-on-error'] && notice['continue-on-error'])
+})
+
+test('a terminal failure reports the ref and isolates Slack delivery errors', async () => {
   let sends = 0
-  await assert.rejects(notifyReleaseEnvironment({ STAGE: 'prod', TAG: 'v1.2.3', ATTEMPTS: '4',
+  await assert.rejects(notifyReleaseEnvironment({ STAGE: 'prod', REF: 'v1.2.3', OPERATION: 'preview', ATTEMPTS: '4',
     REASON: 'HTTP 504 (write outcome unknown)', SLACK_WEBHOOK_URL: 'fixture', GITHUB_RUN_ID: '123',
     GITHUB_REPOSITORY: 'boxlite-ai/boxlite', GITHUB_SERVER_URL: 'https://github.com' }, async (url, payload) => {
     sends++
     assert.equal(url, 'fixture')
-    for (const part of ['prod', 'v1.2.3', '504', 'attempts: 4', 'latest mstage', '/actions/runs/123'])
+    for (const part of ['prod', 'v1.2.3', '504', 'attempts: 4', 'Continuing preview with the latest mstage', '/actions/runs/123'])
       assert.ok(payload.text.includes(part))
     throw Error('Slack offline')
   }), /Slack offline/)
