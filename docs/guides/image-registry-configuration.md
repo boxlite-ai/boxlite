@@ -20,7 +20,7 @@ HTTPS pulls trust the operating system's certificate store in addition to the Mo
 - **macOS**: add it to the System keychain and mark it trusted.
 - **Windows (WSL2)**: add it to the WSL distribution's trust store as on Linux; the Windows certificate store is not read.
 
-The store is read on every pull, so a newly installed CA applies without restarting the application. When `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, BoxLite reads only those locations in place of the system store; the bundled roots still apply. Certificates the store holds but rustls cannot parse are skipped. `skip_verify: true` disables verification for that registry, so no store is consulted.
+The store is read once on first use and cached for the lifetime of the process, so changes to the system trust store, `SSL_CERT_FILE`, or `SSL_CERT_DIR` require restarting the application. When `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, BoxLite reads only those locations in place of the system store; the bundled roots still apply. Certificates the store holds but rustls cannot parse are skipped. `skip_verify: true` disables verification for that registry, so no store is consulted.
 
 ## Pull proxy
 

@@ -61,8 +61,9 @@ Layer downloads are checked against their SHA-256 digest before entering the
 cache. After fetching a manifest, when `download_layers` reuses a cached layer,
 `verify_layer` checks that it is a regular file of the expected size, avoiding a
 full rehash (or streams the file to recompute the digest if the expected size is
-unknown). Whole-image cache hits — both cache-first `pull` and offline fallbacks
-during a `refresh` — also verify cached layers with `verify_layer`.
+unknown). Disk-backed whole-image cache hits — both cache-first `pull` and
+offline fallbacks during a `refresh` — also verify cached layers with
+`verify_layer` before entering the in-memory cache.
 
 ## When the registry is asked
 
@@ -90,6 +91,31 @@ Concurrent calls to `ImageStore::resolve` for the exact same raw image
 reference string and cache policy share one in-flight result, avoiding duplicate
 manifest lookups and pulls. Cache-first pulls and refreshes do not share a
 flight, and a completed flight does not change how later requests use the cache.
+
+## In-memory caches
+
+- **System CA roots** are loaded on first use and shared process-wide, in
+  addition to the bundled roots. Restart the process to pick up changes to the
+  system trust store, `SSL_CERT_FILE`, or `SSL_CERT_DIR`.
+- **Registry clients** are built lazily and reused per registry host within an
+  image store. This reuses connections while keeping registry TLS settings,
+  proxy configuration, and auth state separate across hosts and across image
+  stores.
+- **Verified manifests and parsed image configs** are cached per image store.
+  On a memory hit, image resolution skips the on-disk index, blob reads, and
+  layer checks. On a memory miss, loading from disk checks config bytes against
+  their digest and verifies cached layers with `verify_layer` before populating
+  the memory cache. Tag and digest references to the same manifest share that
+  parsed config. Local OCI bundles read their config from the bundle instead.
+
+Through the image store, removing or replacing an index entry invalidates its
+in-memory entry and any cached references that depend on it as a digest alias.
+When a cached layer is missing or fails verification during a lookup or pull,
+manifests in memory that use it (and their cached configs) are evicted so the
+next lookup checks disk again; the layer file on disk is replaced atomically
+only after a verified re-download. Direct edits to the files or index outside
+the store are not tracked; restart the process to clear the in-memory cache
+after such changes.
 
 ## Registry tags and catalog aliases
 
