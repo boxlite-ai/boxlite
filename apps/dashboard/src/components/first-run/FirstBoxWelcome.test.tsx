@@ -137,23 +137,30 @@ it('continues through Welcome with the analytics checkbox unchecked', async () =
   expect(host.textContent).toContain('What are you building?')
   expect(host.querySelector('#welcome-product-analytics')).toBeNull()
 })
-it('saves analytics consent separately from the Welcome terms and allows withdrawal', async () => {
+it('locks the Welcome analytics opt-in without making Continue wait for it', async () => {
   await mount(true)
   await input('welcome-organization', 'New team')
   const analytics = host.querySelector<HTMLInputElement>('#welcome-product-analytics')!
   const terms = host.querySelector<HTMLInputElement>('#welcome-terms')!
+  const submit = host.querySelector<HTMLButtonElement>('button[type="submit"]')!
+  const grant = Promise.withResolvers<{ data: { allowed: boolean } }>()
   api.getConsent.mockResolvedValue({ data: { allowed: true, enabledFrom: new Date().toISOString() } })
-  api.saveConsent.mockResolvedValueOnce({ data: { allowed: true } }).mockResolvedValueOnce({ data: { allowed: false } })
+  api.saveConsent.mockReturnValueOnce(grant.promise)
   await act(async () => analytics.click())
+  expect(analytics.disabled).toBe(true)
+  expect(terms.checked).toBe(false)
+  expect(submit.disabled).toBe(true)
+  await act(async () => terms.click())
+  expect(submit.disabled).toBe(false)
+  await act(async () => grant.resolve({ data: { allowed: true } }))
   await settle()
   expect(analytics.checked).toBe(true)
-  expect(terms.checked).toBe(false)
-  expect(host.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true)
-  expect(api.saveConsent).toHaveBeenNthCalledWith(1, '/analytics/consent', { allowed: true, version: 1 })
+  expect(analytics.disabled).toBe(true)
   await act(async () => analytics.click())
-  await settle()
-  expect(analytics.checked).toBe(false)
-  expect(api.saveConsent).toHaveBeenNthCalledWith(2, '/analytics/consent', { allowed: false, version: 1 })
+  expect(analytics.checked).toBe(true)
+  expect(api.saveConsent).toHaveBeenCalledExactlyOnceWith('/analytics/consent', { allowed: true, version: 1 })
+  await click('Continue')
+  expect(host.textContent).toContain('What are you building?')
 })
 it('saves the name and selected intent before offering optional credits', async () => {
   await mount()

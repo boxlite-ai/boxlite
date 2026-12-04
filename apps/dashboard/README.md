@@ -189,7 +189,7 @@ contract and is not inferred from a saved use case.
 
 ### Product analytics preferences
 
-The Welcome organization form offers an optional PostHog analytics checkbox next to the Terms of Service and Privacy Policy acknowledgment. A user without an existing grant can leave it unchecked and continue. Changing the checkbox saves the account's analytics preference. Collection starts after an explicit grant. Earlier visits and interactions are discarded.
+The Welcome organization form offers an optional PostHog analytics checkbox next to the Terms of Service and Privacy Policy acknowledgment. A user without an existing grant can leave it unchecked and continue. Checking it saves the account's grant and locks the Welcome checkbox. To withdraw consent, use Privacy Preferences in Settings. Collection starts after an explicit grant. Earlier visits and interactions are discarded.
 
 Open **Org → Management → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change **Product analytics**. Each choice covers the signed-in account and organizations it created. A member’s interaction also requires the organization creator’s grant. The Console submits route templates and recognized control actions to the Cloud API. Raw URLs, referral parameters, terminal contents and control text are excluded. Functional feature flags remain available for every choice.
 

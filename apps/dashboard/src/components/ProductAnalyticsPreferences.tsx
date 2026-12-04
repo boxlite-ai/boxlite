@@ -115,14 +115,15 @@ function AccountPreference({
 export function WelcomeAnalyticsConsent() {
   const choice = useContext(Preferences)
   if (!choice || choice.allowed === undefined) return null
+  const optedIn = choice.allowed === true
   return (
     <div data-analytics-preferences className="mt-3 flex items-start gap-2.5 text-muted-foreground">
       <input
         id="welcome-product-analytics"
         type="checkbox"
-        checked={choice.allowed === true}
-        disabled={choice.saving}
-        onChange={(event) => choice.save(event.currentTarget.checked)}
+        checked={optedIn}
+        disabled={choice.saving || optedIn}
+        onChange={() => choice.save(true)}
         className="mt-1 size-4 shrink-0 cursor-pointer accent-foreground"
       />
       <div>
