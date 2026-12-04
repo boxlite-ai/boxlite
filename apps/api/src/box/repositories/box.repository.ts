@@ -16,7 +16,7 @@ import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
-import { ConflictException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common'
+import { ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, Optional } from '@nestjs/common'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { InjectDataSource } from '@nestjs/typeorm'
 import { EventEmitter2 } from '@nestjs/event-emitter'
@@ -85,10 +85,12 @@ type PendingOrganizationActivity = OrganizationActivity & { organizationId: stri
 type AdmissionLockBudget = { remainingMs: number }
 
 @Injectable()
-export class BoxRepository extends BaseRepository<Box> {
+export class BoxRepository extends BaseRepository<Box> implements OnModuleDestroy {
   private readonly logger = new Logger(BoxRepository.name)
   private readonly pendingOrganizationActivity = new Map<string, PendingOrganizationActivity>()
   private organizationActivityFlushTimer?: NodeJS.Timeout
+  private organizationActivityFlushing = false
+  private organizationActivityFlushStopped = false
 
   /** Bound background lookups without inheriting waits from the query cache. */
   async findOne({ lockTimeoutMs, ...options }: FindOneOptions<Box> & { lockTimeoutMs?: number }): Promise<Box | null> {
@@ -808,7 +810,19 @@ export class BoxRepository extends BaseRepository<Box> {
       modifiedAt: newest(previous?.modifiedAt, activity.modifiedAt),
     })
 
-    if (this.organizationActivityFlushTimer) return
+    this.scheduleOrganizationActivityFlush()
+  }
+
+  // One flush at a time: a flush in flight holds the schedule, and anything
+  // buffered meanwhile is written by the flush this schedules when it finishes.
+  private scheduleOrganizationActivityFlush(): void {
+    if (
+      this.organizationActivityFlushStopped ||
+      this.organizationActivityFlushTimer ||
+      this.organizationActivityFlushing
+    ) {
+      return
+    }
     this.organizationActivityFlushTimer = setTimeout(() => {
       this.organizationActivityFlushTimer = undefined
       void this.flushOrganizationActivity()
@@ -817,16 +831,35 @@ export class BoxRepository extends BaseRepository<Box> {
   }
 
   private async flushOrganizationActivity(): Promise<void> {
+    if (this.organizationActivityFlushing || this.organizationActivityFlushStopped) return
+    this.organizationActivityFlushing = true
+    try {
+      if (this.organizationActivityFlushTimer) {
+        clearTimeout(this.organizationActivityFlushTimer)
+        this.organizationActivityFlushTimer = undefined
+      }
+      const updates = [...this.pendingOrganizationActivity.values()].sort((left, right) =>
+        left.organizationId.localeCompare(right.organizationId),
+      )
+      this.pendingOrganizationActivity.clear()
+      for (let offset = 0; offset < updates.length; offset += ORGANIZATION_ACTIVITY_FLUSH_BATCH_SIZE) {
+        await this.writeOrganizationActivity(
+          updates.slice(offset, offset + ORGANIZATION_ACTIVITY_FLUSH_BATCH_SIZE),
+          true,
+        )
+      }
+    } finally {
+      this.organizationActivityFlushing = false
+      if (this.pendingOrganizationActivity.size > 0) this.scheduleOrganizationActivityFlush()
+    }
+  }
+
+  /** Stops the activity flush timer so shutdown does not fire it against a closed DataSource. */
+  onModuleDestroy(): void {
+    this.organizationActivityFlushStopped = true
     if (this.organizationActivityFlushTimer) {
       clearTimeout(this.organizationActivityFlushTimer)
       this.organizationActivityFlushTimer = undefined
-    }
-    const updates = [...this.pendingOrganizationActivity.values()].sort((left, right) =>
-      left.organizationId.localeCompare(right.organizationId),
-    )
-    this.pendingOrganizationActivity.clear()
-    for (let offset = 0; offset < updates.length; offset += ORGANIZATION_ACTIVITY_FLUSH_BATCH_SIZE) {
-      await this.writeOrganizationActivity(updates.slice(offset, offset + ORGANIZATION_ACTIVITY_FLUSH_BATCH_SIZE), true)
     }
   }
 
@@ -876,8 +909,20 @@ export class BoxRepository extends BaseRepository<Box> {
         })
         return
       } catch (error) {
-        if ((error as { code?: string }).code === PG_FOREIGN_KEY_VIOLATION_CODE && updates.length > 1) {
-          for (const update of updates) await this.writeOrganizationActivity([update], retry)
+        if ((error as { code?: string }).code === PG_FOREIGN_KEY_VIOLATION_CODE) {
+          if (updates.length > 1) {
+            for (const update of updates) await this.writeOrganizationActivity([update], retry)
+            return
+          }
+          // The referenced organization row is gone; retries and backoff cannot restore it.
+          this.logger.error({
+            event: 'organization.activity.dropped',
+            boxId,
+            organizationId: updates[0].organizationId,
+            organizationCount: updates.length,
+            attempt: attempt + 1,
+            error: error instanceof Error ? error.message : String(error),
+          })
           return
         }
         const message = error instanceof Error ? error.message : String(error)

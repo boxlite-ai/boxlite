@@ -1631,7 +1631,11 @@ run after the Box transaction without delaying its caller. A one-second in-memor
 buffer coalesces each organization's maximum timestamps and flushes pending
 organizations in ID order, in chunks of at most 1000 with one transaction and
 upsert per chunk, with at most three attempts and
-jittered exponential backoff. `GREATEST` keeps timestamps monotonic. A final
+jittered exponential backoff. At most one flush runs per process; writes buffered
+while a flush is in flight are written by the flush scheduled after it finishes.
+A write whose organization row no longer exists fails the foreign-key check once
+and is dropped without retries. Module shutdown cancels the scheduled flush.
+`GREATEST` keeps timestamps monotonic. A final
 failure or process exit before flushing can lose activity updates; set the
 variable to false to wait for one best-effort upsert synchronously after each Box
 commit, without retries.

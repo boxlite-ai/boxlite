@@ -249,6 +249,90 @@ describe('BoxRepository organization activity', () => {
       jest.useRealTimers()
     }
   })
+
+  it('drops a single-organization foreign-key violation without retrying', async () => {
+    jest.useFakeTimers()
+    try {
+      const { repo, manager } = makeRepository(jest.fn())
+      const error = jest.spyOn((repo as any).logger, 'error')
+      manager.transaction = jest
+        .fn()
+        .mockRejectedValue(Object.assign(new Error('violates foreign key constraint'), { code: '23503' }))
+      const box = Object.assign(new Box('region-1'), {
+        id: 'box-1',
+        organizationId: 'org-1',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      })
+
+      await (repo as any).afterBoxWrite(box)
+      await jest.advanceTimersByTimeAsync(2_000)
+
+      expect(manager.transaction).toHaveBeenCalledTimes(1)
+      expect(error).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'organization.activity.dropped', organizationId: 'org-1', attempt: 1 }),
+      )
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('keeps a single flush in flight and drains activity buffered during it', async () => {
+    jest.useFakeTimers()
+    try {
+      const { repo } = makeRepository(jest.fn())
+      const manager = (repo as any).manager
+      const pendingTransactions: Array<() => void> = []
+      manager.transaction = jest.fn(() => new Promise<void>((resolve) => pendingTransactions.push(resolve)))
+      const boxOf = (organizationId: string) =>
+        Object.assign(new Box('region-1'), {
+          organizationId,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        })
+
+      await (repo as any).afterBoxWrite(boxOf('org-1'))
+      await jest.advanceTimersByTimeAsync(1_000)
+      expect(manager.transaction).toHaveBeenCalledTimes(1)
+
+      await (repo as any).afterBoxWrite(boxOf('org-2'))
+      await jest.advanceTimersByTimeAsync(2_000)
+      expect(manager.transaction).toHaveBeenCalledTimes(1)
+
+      pendingTransactions[0]()
+      await jest.advanceTimersByTimeAsync(1_000)
+      expect(manager.transaction).toHaveBeenCalledTimes(2)
+
+      pendingTransactions[1]()
+      await jest.advanceTimersByTimeAsync(1_000)
+      expect((repo as any).pendingOrganizationActivity.size).toBe(0)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('stops scheduling activity flushes once the module is destroyed', async () => {
+    jest.useFakeTimers()
+    try {
+      const { repo, manager } = makeRepository(jest.fn())
+      const box = Object.assign(new Box('region-1'), {
+        organizationId: 'org-1',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      })
+
+      await (repo as any).afterBoxWrite(box)
+      repo.onModuleDestroy()
+      await jest.advanceTimersByTimeAsync(2_000)
+      expect(manager.transaction).not.toHaveBeenCalled()
+
+      await (repo as any).afterBoxWrite(box)
+      await jest.advanceTimersByTimeAsync(2_000)
+      expect(manager.transaction).not.toHaveBeenCalled()
+    } finally {
+      jest.useRealTimers()
+    }
+  })
 })
 
 describe('BoxRepository.requestDestroy', () => {
