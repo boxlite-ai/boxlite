@@ -1,0 +1,240 @@
+import { EventEmitter } from 'node:events'
+
+type FakePort = EventEmitter & { postMessage: jest.Mock; close: jest.Mock }
+
+const port = new EventEmitter() as unknown as FakePort
+port.postMessage = jest.fn()
+port.close = jest.fn()
+let activePort: FakePort | null = port
+
+const mockDatabase: Record<string, unknown> = {}
+const mockClient = {
+  query: jest.fn(),
+  release: jest.fn().mockResolvedValue(undefined),
+  connection: { stream: { destroy: jest.fn() } },
+}
+const mockPool = {
+  connect: jest.fn().mockResolvedValue(mockClient),
+  end: jest.fn().mockResolvedValue(undefined),
+}
+
+jest.mock('node:worker_threads', () => ({
+  get parentPort() {
+    return activePort
+  },
+  get workerData() {
+    return { database: mockDatabase }
+  },
+}))
+const mockPoolCalls: unknown[][] = []
+jest.mock('pg', () => ({
+  // A regular function so `new Pool(...)` accepts the returned object override.
+  Pool: function (...args: unknown[]) {
+    mockPoolCalls.push(args)
+    return mockPool
+  },
+}))
+
+function audit(id: string) {
+  return { id, actorId: 'actor', actorEmail: 'actor@example.test', action: 'box.create', createdAt: new Date(0) }
+}
+
+function defaultDatabase(): Record<string, unknown> {
+  return {
+    host: 'db.internal',
+    port: 5432,
+    username: 'audit',
+    password: 'secret',
+    database: 'application_ctx',
+    schema: '',
+    tls: { enabled: false, rejectUnauthorized: false },
+    pool: { connectionTimeoutMillis: 1000, idleTimeoutMillis: 1000 },
+  }
+}
+
+function importWorker(overrides: Record<string, unknown> = {}): unknown {
+  Object.assign(mockDatabase, defaultDatabase(), overrides)
+  jest.resetModules()
+  mockPool.connect.mockResolvedValue(mockClient)
+  mockClient.query.mockResolvedValue({ rows: [], rowCount: 0 })
+  let thrown: unknown
+  jest.isolateModules(() => {
+    try {
+      require('./audit-write.worker')
+    } catch (error) {
+      thrown = error
+    }
+  })
+  return thrown
+}
+
+async function until(condition: () => boolean, tries = 100): Promise<void> {
+  for (let i = 0; i < tries && !condition(); i++) await new Promise((resolve) => setTimeout(resolve, 5))
+  expect(condition()).toBe(true)
+}
+
+function posted(kind: string) {
+  return port.postMessage.mock.calls.map(([message]) => message).filter((message) => message.kind === kind)
+}
+
+function send(message: Record<string, unknown>): void {
+  port.emit('message', message)
+}
+
+async function awaitShutdown(): Promise<void> {
+  send({ kind: 'shutdown' })
+  await until(() => port.close.mock.calls.length > 0)
+}
+
+beforeEach(() => {
+  activePort = port
+  port.removeAllListeners()
+  port.postMessage.mockClear()
+  port.close.mockClear()
+  mockPool.connect.mockClear()
+  mockPool.end.mockClear()
+  mockClient.query.mockReset()
+  mockClient.release.mockClear()
+  mockClient.connection.stream.destroy.mockClear()
+})
+
+afterEach(() => {
+  activePort = null
+})
+
+describe('audit write worker entry', () => {
+  it('refuses to start outside a worker thread', () => {
+    activePort = null
+    const thrown = importWorker()
+    expect(thrown).toBeInstanceOf(Error)
+    expect((thrown as Error).message).toBe('Audit writer must run inside a worker thread')
+    expect(mockPoolCalls).toHaveLength(0)
+  })
+
+  it('rejects a malformed database schema before creating the pool', () => {
+    const thrown = importWorker({ schema: 'bad schema name' })
+    expect(thrown).toBeInstanceOf(Error)
+    expect((thrown as Error).message).toBe('Invalid audit worker schema')
+    expect(mockPoolCalls).toHaveLength(0)
+  })
+
+  it('builds a single-connection pool from the handed database settings', () => {
+    importWorker({ schema: 'audit_tenant', tls: { enabled: true, rejectUnauthorized: false } })
+
+    expect(mockPoolCalls).toHaveLength(1)
+    expect(mockPoolCalls[0][0]).toMatchObject({
+      host: 'db.internal',
+      port: 5432,
+      user: 'audit',
+      password: 'secret',
+      database: 'application_ctx',
+      ssl: { rejectUnauthorized: false },
+      max: 1,
+      connectionTimeoutMillis: 1000,
+      idleTimeoutMillis: 1000,
+      application_name: 'boxlite-audit-worker',
+      options: '-c search_path=audit_tenant,public',
+    })
+    awaitShutdown()
+  })
+
+  it('answers metrics with the batcher snapshot', async () => {
+    importWorker()
+    send({ kind: 'metrics' })
+    await until(() => posted('snapshot').length > 0)
+
+    expect(posted('snapshot')[0]).toEqual({ kind: 'snapshot', snapshot: { queueDepth: 0, oldestCommandAgeMs: 0 } })
+    awaitShutdown()
+  })
+
+  it('persists an INSERT command and reports a result without error', async () => {
+    importWorker()
+    send({ kind: 'commands', commands: [{ requestId: 'r1', commandType: 'insert', id: 'id-1', log: audit('id-1') }] })
+    await until(() => posted('result').length > 0)
+
+    const insertCalls = mockClient.query.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO audit_log'))
+    expect(insertCalls).toHaveLength(1)
+    expect(insertCalls[0][1]).toEqual(expect.arrayContaining(['id-1']))
+    expect(posted('result')[0]).toMatchObject({ kind: 'result', requestId: 'r1', auditId: 'id-1' })
+    expect(posted('result')[0].error).toBeUndefined()
+    expect(posted('telemetry').some((message) => message.event?.type === 'flush')).toBe(true)
+    awaitShutdown()
+  })
+
+  it('folds a completion into a queued INSERT and resolves both requests', async () => {
+    importWorker()
+    send({
+      kind: 'commands',
+      commands: [
+        { requestId: 'r1', commandType: 'insert', id: 'id-2', log: audit('id-2') },
+        { requestId: 'r2', commandType: 'complete-handler', id: 'id-2', update: { statusCode: 201 } },
+      ],
+    })
+    await until(() => posted('result').length >= 2)
+
+    const insertCalls = mockClient.query.mock.calls.filter(([sql]) => String(sql).includes('INSERT INTO audit_log'))
+    expect(insertCalls).toHaveLength(1)
+    expect(insertCalls[0][1]).toEqual(expect.arrayContaining([201]))
+    for (const requestId of ['r1', 'r2']) {
+      const message = posted('result').find((item) => item.requestId === requestId)
+      expect(message).toMatchObject({ requestId, auditId: 'id-2' })
+      expect(message.error).toBeUndefined()
+    }
+    expect(posted('telemetry').some((message) => message.event?.type === 'folded')).toBe(true)
+    awaitShutdown()
+  })
+
+  it('reports an error result when a completion misses its row', async () => {
+    importWorker()
+    send({
+      kind: 'commands',
+      commands: [{ requestId: 'r3', commandType: 'complete-response', id: 'id-3', update: { statusCode: 200 } }],
+    })
+    await until(() => posted('result').length > 0)
+
+    expect(posted('result')[0]).toMatchObject({ kind: 'result', requestId: 'r3', auditId: 'id-3' })
+    expect(posted('result')[0].error).toContain('Pending audit log not found')
+    awaitShutdown()
+  })
+
+  it('renews a lease successfully when the row is still pending', async () => {
+    importWorker()
+    mockClient.query.mockResolvedValue({ rows: [{ id: 'id-4' }], rowCount: 1 })
+    send({ kind: 'commands', commands: [{ requestId: 'r4', commandType: 'lease', id: 'id-4', initial: true }] })
+    await until(() => posted('result').length > 0)
+
+    expect(posted('result')[0]).toMatchObject({ requestId: 'r4', auditId: 'id-4' })
+    expect(posted('result')[0].error).toBeUndefined()
+    expect(mockClient.query.mock.calls.some(([sql]) => String(sql).includes('SET "leaseExpiresAt"'))).toBe(true)
+    awaitShutdown()
+  })
+
+  it('relays statement failures as error results', async () => {
+    importWorker()
+    mockClient.query.mockRejectedValue(new Error('audit relation missing'))
+    send({ kind: 'commands', commands: [{ requestId: 'r5', commandType: 'insert', id: 'id-5', log: audit('id-5') }] })
+    await until(() => posted('result').length > 0)
+
+    expect(posted('result')[0].error).toContain('audit relation missing')
+    expect(mockClient.release).toHaveBeenCalled()
+    awaitShutdown()
+  })
+
+  it('rejects an unknown command type', async () => {
+    importWorker()
+    send({ kind: 'command', requestId: 'r6', commandType: 'explode', id: 'id-6' })
+    await until(() => posted('result').length > 0)
+
+    expect(posted('result')[0].error).toBe('Unknown audit command: explode')
+    awaitShutdown()
+  })
+
+  it('ends the pool and closes the port after an acknowledged shutdown', async () => {
+    importWorker()
+    send({ kind: 'shutdown' })
+    await until(() => port.close.mock.calls.length > 0)
+
+    expect(mockPool.end).toHaveBeenCalled()
+    expect(posted('shutdown')).toHaveLength(1)
+  })
+})
