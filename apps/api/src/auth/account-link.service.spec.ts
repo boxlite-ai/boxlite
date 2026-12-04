@@ -8,7 +8,13 @@ import { SignJWT } from 'jose'
 import { TypedConfigService } from '../config/typed-config.service'
 import { LinkedIdentityService } from '../user/linked-identity.service'
 import { UserService } from '../user/user.service'
-import { ADOPT_AUDIENCE, AccountLinkService, STATUS_AUDIENCE } from './account-link.service'
+import {
+  ADOPT_AUDIENCE,
+  AccountLinkService,
+  PREPARE_AUDIENCE,
+  REGISTRATION_PROOF_AUDIENCE,
+  STATUS_AUDIENCE,
+} from './account-link.service'
 
 const SECRET = 's'.repeat(32)
 const PRIMARY = 'auth0|primary'
@@ -34,13 +40,60 @@ describe('AccountLinkService', () => {
   beforeEach(() => {
     adopt = jest.fn().mockResolvedValue(undefined)
     findOne = jest.fn().mockResolvedValue(null)
-    const config = { getOrThrow: jest.fn(() => SECRET) } as unknown as TypedConfigService
+    const config = { get: jest.fn(), getOrThrow: jest.fn(() => SECRET) } as unknown as TypedConfigService
     service = new AccountLinkService(
       config,
       { adopt } as unknown as LinkedIdentityService,
       { findOne } as unknown as UserService,
       { createLog: jest.fn().mockResolvedValue({ id: 'audit' }), updateLog: jest.fn().mockResolvedValue({}) } as any,
+      {} as import('./account-link-consent-jobs.service').AccountLinkConsentJobs,
     )
+  })
+
+  it('leaves preparation auditing to the jobs transaction', async () => {
+    const operationId = 'a227821b-70b4-4761-8b54-52981b71b2c3'
+    const attemptId = '79338e51-d810-484f-bab3-fbb72c57ff27'
+    const audit = {
+      createLog: jest.fn().mockResolvedValue({ id: 'audit' }),
+      updateLog: jest.fn().mockResolvedValue({}),
+    }
+    const prepare = jest.fn().mockResolvedValue({ operationId, ready: false })
+    const accountLink = new AccountLinkService(
+      { getOrThrow: () => SECRET } as never,
+      {} as never,
+      {} as never,
+      audit as never,
+      { prepare } as never,
+    )
+    const token = await sign(
+      { sub: SOCIAL, primary_user_id: PRIMARY, operation_id: attemptId },
+      {
+        audience: PREPARE_AUDIENCE,
+      },
+    )
+    expect(await accountLink.prepare(token)).toEqual({ operationId, ready: false })
+    expect(prepare).toHaveBeenCalledWith({ id: attemptId, source_id: SOCIAL, target_id: PRIMARY })
+    expect(audit.createLog).not.toHaveBeenCalled()
+    expect(audit.updateLog).not.toHaveBeenCalled()
+  })
+
+  it('issues a proof only for the Action token audience and signed subject', async () => {
+    const registrationProof = jest.fn().mockResolvedValue({ state: 'ordinary' })
+    const accountLink = new AccountLinkService(
+      { getOrThrow: () => SECRET } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      { registrationProof } as never,
+    )
+    await expect(
+      accountLink.registrationProof(await sign({ sub: SOCIAL }, { audience: STATUS_AUDIENCE })),
+    ).rejects.toBeInstanceOf(UnauthorizedException)
+    expect(registrationProof).not.toHaveBeenCalled()
+    await expect(
+      accountLink.registrationProof(await sign({ sub: SOCIAL }, { audience: REGISTRATION_PROOF_AUDIENCE })),
+    ).resolves.toEqual({ state: 'ordinary' })
+    expect(registrationProof).toHaveBeenCalledWith(SOCIAL)
   })
 
   describe('adopt', () => {

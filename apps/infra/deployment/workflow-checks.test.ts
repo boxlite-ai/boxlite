@@ -389,10 +389,16 @@ function checkCoverageJob(suite: string, command: string, report: string) {
 
 for (const [suite, command, report] of [
   ['plugins', 'make plugin:boxlite:coverage', 'target/coverage/plugins/coverage.xml'],
-  ['infra', 'make coverage:infra', 'target/coverage/infra/lcov.info'],
+  ['infra', 'make coverage:infra', 'target/coverage/infra/lcov.info,target/coverage/auth0-action/lcov.info'],
 ]) {
   test(`${suite} coverage runs on drafts and propagates report/upload failures`, () => checkCoverageJob(suite, command, report))
 }
+
+test('account link flow changes run the Action coverage collection', () => {
+  const job = coverageWorkflow.jobs.infra
+  assert.ok(testSuites(['apps/api/src/auth/account-link.flow.spec.ts']).includes('infra'))
+  assert.ok(job.steps.some((step: any) => step.run?.split('\n').includes('make coverage:auth0-action')))
+})
 
 function selectsEmptyCoverage(outputs: Record<string, string>, result = 'success', event = 'pull_request') {
   const job = coverageWorkflow.jobs['coverage-empty']

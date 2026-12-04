@@ -292,18 +292,27 @@ Action folds a login into the account that already holds its address once the
 person proves that account is theirs, and nobody is asked to set a password.
 BoxLite never receives a password.
 
-Moving BoxLite's own rows is the one step Auth0 cannot take. Before it links,
-the Action asks the API with `POST /api/auth/link/adopt`, a server-to-server
-call carrying an HS256 bearer token signed with `OIDC_ACCOUNT_LINK_SECRET`. The
-token names the user being folded as `sub` and the account that stays as
-`primary_user_id`, with the audience `boxlite-account-link-adopt`, and is
-refused once it is older than a minute. `GET /api/auth/link/status`, signed the
-same way for the audience `boxlite-account-link-status`, answers
-`{"known": true}` when BoxLite already has the user named in `sub`. Without the
-secret both endpoints answer 404; a key shorter than 32 characters stops the
-API at boot. The key reaches the API on both deploy paths: SST declares
-`OIDC_ACCOUNT_LINK_SECRET` as a secret that defaults to empty, and mdeploy
-fetches it from the stage's optional API group.
+Before linking, the Action calls `POST /api/auth/link/prepare` with both
+identities and an attempt ID. The API returns the operation ID and dispatch
+deadline. The Action reports a confirmed result to `POST /api/auth/link/result`.
+
+BoxLite moves resources and consent after confirmation from the Action or its
+read-only Auth0 lookup. When consent moves, BoxLite preserves the recorded
+accepting identity. For older records with an empty accepting identity, BoxLite
+records the source account as the accepting identity during the transfer.
+
+A later sign-in can retry the same unresolved pair after the dispatch window
+and a negative lookup.
+
+The Action signs each call with an endpoint-specific HS256 audience and a
+one-minute lifetime. `GET /api/auth/link/status` reports whether BoxLite knows
+the named user. The legacy `POST /api/auth/link/adopt` supports rolling out the
+API before the new Action while legal enforcement is disabled.
+
+Set `OIDC_ACCOUNT_LINK_SECRET` to a value of at least 32 characters on both
+sides. The stage also needs `OIDC_ACCOUNT_LINK_READ_CLIENT_ID` and
+`OIDC_ACCOUNT_LINK_READ_CLIENT_SECRET` for a dedicated Auth0 client granted
+`read:users`. Both deployment paths deliver these through the API secret group.
 
 ### The Action's part
 
@@ -336,9 +345,11 @@ The flow:
    Gmail address, and a password sign-up's first login, whose address Universal
    Login verified moments ago, have proven it already. Otherwise the link page
    asks to continue to a code, and the email Form mails one there.
-5. Once proven, the Action asks the API to move the data of every user it
-   folds, then links them through the Management API, and makes the account
-   that stays the token's subject.
+5. Once proven, the Action reserves the pair in BoxLite and sends the link to
+   Auth0 within the remaining login budget. On success, it selects the
+   surviving identity as the token subject and reports the outcome. The API
+   transfers local ownership on confirmation. A timed-out write stays pending
+   for the reconciliation worker.
 
 A password proves its own account, and social accounts apart from it join at
 their own next login; a Gmail sign-in proves the mailbox, so it folds them all
@@ -415,7 +426,11 @@ Auth0 never returns a secret's value, so every such apply rewrites all three;
 that is how a rotated key arrives. The journal keeps the Action's code and no
 secret, so `--rollback` restores the code and leaves the secrets in place.
 
-Give the API the same key and
+Create a dedicated Auth0 machine-to-machine application with only `read:users`.
+Store its client ID and secret in the API stage before deploying. The Action
+setup command provisions a separate client for writing links.
+
+Give the API the same signing key and
 [deploy the stage](deployment.md#deploy-through-github-actions) before that
 apply turns the link on. Until the API runs with the key, both endpoints answer
 404 and the Action denies every login it would link.
@@ -424,6 +439,10 @@ apply turns the link on. Until the API runs with the key, both endpoints answer
 export AUTH0_ACCOUNT_LINK_SECRET="$(openssl rand -base64 48)"
 printf %s "$AUTH0_ACCOUNT_LINK_SECRET" |
   npm run mstage env set -- OIDC_ACCOUNT_LINK_SECRET --stage <stage>
+printf %s "$AUTH0_ACCOUNT_LINK_READ_CLIENT_ID" |
+  npm run mstage env set -- OIDC_ACCOUNT_LINK_READ_CLIENT_ID --stage <stage>
+printf %s "$AUTH0_ACCOUNT_LINK_READ_CLIENT_SECRET" |
+  npm run mstage env set -- OIDC_ACCOUNT_LINK_READ_CLIENT_SECRET --stage <stage>
 # Deploy the stage, then turn the link on:
 npm run auth0:configure-login -- --tenant <tenant.auth0.com> \
   --client-id <boxlite-spa-client-id> --connection <database-connection-name> \
@@ -454,6 +473,19 @@ such as `ci (google-oauth2)`, numbered when that name is taken too. Boxes,
 volumes, and usage belong to organizations and stay where they are. The staying
 user keeps its own default organization; the moved one becomes its default only
 when it had none. Organizations are never merged.
+
+After Auth0 unlinks a previously registered identity, its next independent
+sign-in can set up a fresh default organization. With legal terms enabled,
+registration requires the current standalone proof and acceptance of the
+configured terms. The original organization and any transferred consent
+record stay with the primary account. Automatic linking skips a candidate
+whose standalone status is confirmed or whose eligibility cannot be verified.
+
+BoxLite returns HTTP 409 if someone tries to unlink a pair whose ownership
+transfer is pending. Retry after reconciliation completes. During reconciliation
+the API checks Auth0 while holding both local identity locks. For coordinated
+changes use the BoxLite unlink endpoint. Direct tenant-admin edits in Auth0
+can race the database commit.
 
 The API caches a validated key with its owner for
 `API_KEY_VALIDATION_CACHE_TTL_SECONDS` (10 by default). Once the move commits,

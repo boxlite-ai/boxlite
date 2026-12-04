@@ -345,6 +345,7 @@ jobs:
               - '.github/workflows/test.yml'
             infra:
               - 'apps/infra/**/!(*.md)'
+              - 'apps/api/src/auth/account-link*.ts'
               - '.github/**/!(*.md)'
               - 'sdks/python/pyproject.toml'
               - 'Makefile'
@@ -410,11 +411,15 @@ jobs:
       - name: Type-check and test infrastructure scripts and workflows with coverage
         if: needs.changes.outputs.infra == 'true'
         run: make coverage:infra
+      - name: Collect coverage from the Auth0 account-link flow
+        run: |
+          corepack enable
+          make coverage:auth0-action
       - name: Upload infrastructure coverage to Codecov
         if: needs.changes.outputs.infra == 'true'
         uses: codecov/codecov-action@v5
         with:
-          files: target/coverage/infra/lcov.info
+          files: target/coverage/infra/lcov.info,target/coverage/auth0-action/lcov.info
           flags: infra
           use_oidc: true
           disable_search: true

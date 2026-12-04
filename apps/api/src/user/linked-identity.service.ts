@@ -18,21 +18,17 @@ interface Membership {
   isDefaultForUser: boolean
 }
 
+export interface OwnershipMove {
+  primary: string
+  secondary: string
+  memberships: number
+  apiKeys: number
+  cacheKeys: string[]
+}
+
 /**
- * Local bookkeeping for an identity Auth0 is about to fold into a primary
- * account, merging a person's logins into one. It runs before the tenant
- * link, so that a link which then fails leaves a state the next login can
- * simply repeat.
- *
- * BoxLite provisions a user, and a default organization, from the token
- * subject the first time it sees one. Once Auth0 links one account into
- * another, tokens stop carrying the folded account's subject, and every
- * organization that subject belonged to would stop appearing: the membership
- * rows still name the old id. This moves them to the primary account.
- *
- * Boxes, volumes and usage belong to organizations, not users, so none of them
- * move. The old user row stays: nothing reads it once its memberships and keys
- * are gone, and deleting it would buy nothing but a failure mode.
+ * Moves local memberships, roles and API keys between identities. The source
+ * user stays in place for independent registration if Auth0 unlinks it.
  */
 @Injectable()
 export class LinkedIdentityService {
@@ -54,50 +50,64 @@ export class LinkedIdentityService {
       throw new Error(`cannot link ${primaryUserId} to itself`)
     }
 
-    const movedCacheKeys = await this.dataSource.transaction(async (em) => {
-      // Serialise concurrent adoptions of one secondary, so two links
-      // racing over the same identity cannot both copy its memberships.
-      const secondary = await em
-        .createQueryBuilder(User, 'user')
-        .setLock('pessimistic_write')
-        .where('user.id = :id', { id: secondaryUserId })
-        .getOne()
-      if (!secondary) {
-        return []
-      }
+    const move = await this.dataSource.transaction((em) =>
+      this.adoptInTransaction(em, primaryUserId, secondaryUserId, false),
+    )
+    await this.afterCommit(move)
+  }
 
-      await this.ensurePrimaryUser(em, primaryUserId, secondary)
-      const moved = await this.moveMemberships(em, primaryUserId, secondaryUserId)
-      const keyHashes = await this.moveApiKeys(em, primaryUserId, secondaryUserId)
-      const [organizations]: [{ id: string }[], number] = await em.query(
-        'UPDATE organization SET "createdBy" = $1 WHERE "createdBy" = $2 RETURNING id',
-        [primaryUserId, secondaryUserId],
-      )
+  async adoptInTransaction(
+    em: EntityManager,
+    primaryUserId: string,
+    secondaryUserId: string,
+    registrationConsentPending: boolean,
+  ): Promise<OwnershipMove | undefined> {
+    // Serialise concurrent adoptions of one secondary, so two links
+    // racing over the same identity cannot both copy its memberships.
+    const secondary = await em
+      .createQueryBuilder(User, 'user')
+      .setLock('pessimistic_write')
+      .where('user.id = :id', { id: secondaryUserId })
+      .getOne()
+    if (!secondary) {
+      return
+    }
 
-      this.logger.log(
-        `Moved ${moved} membership(s) and ${keyHashes.length} API key(s) from ${secondaryUserId} to ${primaryUserId}`,
-      )
-      return [
+    await this.ensurePrimaryUser(em, primaryUserId, secondary, registrationConsentPending)
+    const moved = await this.moveMemberships(em, primaryUserId, secondaryUserId)
+    const keyHashes = await this.moveApiKeys(em, primaryUserId, secondaryUserId)
+    const [organizations]: [{ id: string }[], number] = await em.query(
+      'UPDATE organization SET "createdBy" = $1 WHERE "createdBy" = $2 RETURNING id',
+      [primaryUserId, secondaryUserId],
+    )
+
+    return {
+      primary: primaryUserId,
+      secondary: secondaryUserId,
+      memberships: moved,
+      apiKeys: keyHashes.length,
+      cacheKeys: [
         ...keyHashes.map(apiKeyValidationCacheKey),
         ...organizations.map(({ id }) => analyticsConsentCacheKey('creator', id)),
-      ]
-    })
-    await this.forgetCachedOwners(movedCacheKeys)
+      ],
+    }
   }
 
   /**
-   * ApiKeyStrategy caches a validated key with its owner for a few seconds.
-   * Until that entry goes, a moved key keeps authenticating as the secondary,
-   * which no longer belongs to any organization. Dropped after the move
-   * commits: any earlier, a request could read the old owner from the
-   * database and cache it again.
+   * Drop cached API-key owners and organization creator consent after the move
+   * commits. Before commit, a concurrent request can still read and cache the
+   * old ownership from the database.
    */
-  private async forgetCachedOwners(keys: string[]): Promise<void> {
-    if (keys.length === 0) {
+  async afterCommit(move?: OwnershipMove): Promise<void> {
+    if (!move) return
+    this.logger.log(
+      `Moved ${move.memberships} membership(s) and ${move.apiKeys} API key(s) from ${move.secondary} to ${move.primary}`,
+    )
+    if (move.cacheKeys.length === 0) {
       return
     }
     try {
-      await this.redis.del(...keys)
+      await this.redis.del(...move.cacheKeys)
     } catch (error) {
       // The entries expire on their own; the move has committed and stands.
       this.logger.error('Could not drop cached owners after account link:', error)
@@ -112,19 +122,28 @@ export class LinkedIdentityService {
    * one of them empty, when the organization they have been using is the one
    * that should stay their default.
    */
-  private async ensurePrimaryUser(em: EntityManager, primaryUserId: string, secondary: User): Promise<void> {
-    const existing = await em.findOne(User, { where: { id: primaryUserId } })
-    if (existing) {
-      return
-    }
-    await em.insert(User, {
-      id: primaryUserId,
-      name: secondary.name,
-      email: secondary.email,
-      emailVerified: secondary.emailVerified,
-      publicKeys: secondary.publicKeys,
-      role: secondary.role,
-    })
+  private async ensurePrimaryUser(
+    em: EntityManager,
+    primaryUserId: string,
+    secondary: User,
+    registrationConsentPending: boolean,
+  ): Promise<void> {
+    await em
+      .createQueryBuilder()
+      .insert()
+      .into(User)
+      .values({
+        id: primaryUserId,
+        name: secondary.name,
+        email: secondary.email,
+        emailVerified: secondary.emailVerified,
+        registrationConsentPending,
+        publicKeys: secondary.publicKeys,
+        role: secondary.role,
+      })
+      .orIgnore()
+      .execute()
+    await em.findOneOrFail(User, { where: { id: primaryUserId }, lock: { mode: 'pessimistic_write' } })
   }
 
   private async moveMemberships(em: EntityManager, primaryUserId: string, secondaryUserId: string): Promise<number> {

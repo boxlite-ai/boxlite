@@ -164,6 +164,13 @@ coverage\:infra: _ensure-infra-deps
 		--reporter=lcov --reporter=text-summary --reports-dir=target/coverage/infra \
 		$(MAKE) test:apps:infra
 
+.PHONY: coverage\:auth0-action
+coverage\:auth0-action: _ensure-apps-deps _ensure-infra-deps
+	@NX_SKIP_NX_CACHE=true apps/infra/node_modules/.bin/c8 --include='apps/infra/bootstrap/auth0/login-policy.js' \
+		--exclude-after-remap=false --reporter=lcov --reports-dir=target/coverage/auth0-action \
+		$(MAKE) test:apps:api TEST_FILES='account-link.flow\.spec\.ts'
+	@awk '/^LH:[1-9]/{ hits=1 } END { exit !hits }' target/coverage/auth0-action/lcov.info
+
 coverage\:python\:integration: dev\:python _local-registry
 	@mkdir -p target/coverage/python
 	@. .venv/bin/activate && cd sdks/python && \
