@@ -1,9 +1,12 @@
 package controllers
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
@@ -20,6 +23,26 @@ var getExecutionBox = func(ctx *gin.Context, boxID string) (*sdkboxlite.Box, err
 		return nil, err
 	}
 	return r.Boxlite.GetBox(ctx.Request.Context(), boxID)
+}
+
+var runSyncCmd = func(ctx context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
+	return cmd.Exec(ctx)
+}
+
+var startAsyncExec = func(ctx *gin.Context, boxID string, opts boxlite.StartOptions) (string, int, error) {
+	r, err := runner.GetInstance(nil)
+	if err != nil {
+		return "", http.StatusInternalServerError, err
+	}
+	bx, err := r.Boxlite.GetBox(ctx.Request.Context(), boxID)
+	if err != nil {
+		return "", http.StatusNotFound, fmt.Errorf("box not found: %s", err)
+	}
+	execID, err := execManager.Start(ctx.Request.Context(), bx, boxID, opts)
+	if err != nil {
+		return "", execStartStatus(err), fmt.Errorf("exec failed: %s", err)
+	}
+	return execID, http.StatusCreated, nil
 }
 
 func resolveManagedExecution(ctx *gin.Context, boxID, execID string, attach bool) (*boxlite.ManagedExec, error) {
@@ -69,10 +92,22 @@ type ExecRequest struct {
 	WorkingDir     *string           `json:"working_dir"`
 	TTY            bool              `json:"tty"`
 	User           string            `json:"user"`
+	Sync           bool              `json:"sync"`
+	MaxOutputBytes *int              `json:"max_output_bytes"`
+	Stdin          *string           `json:"stdin"`
 }
 
 type ExecResponse struct {
 	ExecutionID string `json:"execution_id"`
+}
+
+type SyncExecResponse struct {
+	ExitCode        int     `json:"exit_code"`
+	Stdout          string  `json:"stdout"`
+	Stderr          string  `json:"stderr"`
+	StdoutTruncated bool    `json:"stdout_truncated"`
+	StderrTruncated bool    `json:"stderr_truncated"`
+	ErrorMessage    *string `json:"error_message,omitempty"`
 }
 
 type SignalRequest struct {
@@ -84,34 +119,146 @@ type ResizeRequest struct {
 	Rows uint32 `json:"rows"`
 }
 
+const (
+	defaultSyncTimeoutSeconds = 30.0
+	minSyncTimeoutSeconds     = 0.1
+	maxSyncTimeoutSeconds     = 300.0
+	defaultSyncMaxOutputBytes = 1048576
+	minSyncMaxOutputBytes     = 1024
+	maxSyncMaxOutputBytes     = 10485760
+)
+
 func BoxliteExec(ctx *gin.Context) {
-	r, err := runner.GetInstance(nil)
-	if err != nil {
-		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	boxId := ctx.Param("boxId")
-
 	var req ExecRequest
 	if err := ctx.ShouldBindJSON(&req); err != nil {
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("invalid request: %s", err)})
 		return
 	}
 
-	bx, err := r.Boxlite.GetBox(ctx.Request.Context(), boxId)
-	if err != nil {
-		ctx.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("box not found: %s", err)})
+	if req.Sync {
+		boxliteExecSync(ctx, req)
 		return
 	}
 
-	execId, err := execManager.Start(ctx.Request.Context(), bx, boxId, startOptionsFrom(req))
+	execId, status, err := startAsyncExec(ctx, ctx.Param("boxId"), startOptionsFrom(req))
 	if err != nil {
-		ctx.JSON(execStartStatus(err), gin.H{"error": fmt.Sprintf("exec failed: %s", err)})
+		ctx.JSON(status, gin.H{"error": err.Error()})
 		return
 	}
 
 	ctx.JSON(http.StatusCreated, ExecResponse{ExecutionID: execId})
+}
+
+func validateSyncExec(req ExecRequest) (time.Duration, int, string) {
+	if req.Command == "" {
+		return 0, 0, "command must not be empty"
+	}
+	if req.TTY {
+		return 0, 0, "exec_sync does not support tty"
+	}
+	if req.Stdin != nil {
+		return 0, 0, "stdin is not supported for synchronous exec"
+	}
+
+	timeout := time.Duration(defaultSyncTimeoutSeconds * float64(time.Second))
+	if req.TimeoutSeconds != nil {
+		v := *req.TimeoutSeconds
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < minSyncTimeoutSeconds || v > maxSyncTimeoutSeconds {
+			return 0, 0, "timeout_seconds must be between 0.1 and 300.0"
+		}
+		timeout = time.Duration(v * float64(time.Second))
+	}
+
+	maxOutputBytes := defaultSyncMaxOutputBytes
+	if req.MaxOutputBytes != nil {
+		v := *req.MaxOutputBytes
+		if v < minSyncMaxOutputBytes || v > maxSyncMaxOutputBytes {
+			return 0, 0, "max_output_bytes must be between 1024 and 10485760"
+		}
+		maxOutputBytes = v
+	}
+
+	return timeout, maxOutputBytes, ""
+}
+
+func buildSyncCmd(bx *sdkboxlite.Box, req ExecRequest, timeout time.Duration, maxOutputBytes int) *sdkboxlite.Cmd {
+	cmd := bx.Command(req.Command, req.Args...)
+	cmd.Sync = true
+	cmd.Env = req.Env
+	if req.WorkingDir != nil {
+		cmd.Dir = *req.WorkingDir
+	}
+	cmd.User = req.User
+	cmd.Timeout = timeout
+	cmd.MaxOutputBytes = maxOutputBytes
+	return cmd
+}
+
+func isSyncTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var sdkErr *sdkboxlite.Error
+	return errors.As(err, &sdkErr) &&
+		sdkErr.Code == sdkboxlite.ErrInternal &&
+		strings.Contains(strings.ToLower(err.Error()), "timed out")
+}
+
+func respondSyncExecError(ctx *gin.Context, err error) {
+	if ctx.Request.Context().Err() != nil && errors.Is(err, context.Canceled) {
+		return
+	}
+	if isSyncTimeoutError(err) {
+		respondError(ctx, http.StatusRequestTimeout, "execution timed out", "TimeoutError", "timeout")
+		return
+	}
+	if sdkboxlite.IsInvalidArgument(err) {
+		respondError(ctx, http.StatusBadRequest, err.Error(), "InvalidArgumentError", "invalid_argument")
+		return
+	}
+	if sdkboxlite.IsStopped(err) || sdkboxlite.IsInvalidState(err) {
+		respondError(ctx, http.StatusConflict, err.Error(), "InvalidStateError", "invalid_state")
+		return
+	}
+	if sdkboxlite.IsNotFound(err) {
+		respondError(ctx, http.StatusNotFound, err.Error(), "NotFoundError", "not_found")
+		return
+	}
+	respondError(ctx, http.StatusInternalServerError, err.Error(), "InternalError", "internal_error")
+}
+
+func boxliteExecSync(ctx *gin.Context, req ExecRequest) {
+	timeout, maxOutputBytes, errMsg := validateSyncExec(req)
+	if errMsg != "" {
+		respondError(ctx, http.StatusBadRequest, errMsg, "InvalidArgumentError", "invalid_argument")
+		return
+	}
+
+	bx, err := getExecutionBox(ctx, ctx.Param("boxId"))
+	if err != nil {
+		respondSyncExecError(ctx, err)
+		return
+	}
+
+	cmd := buildSyncCmd(bx, req, timeout, maxOutputBytes)
+	res, err := runSyncCmd(ctx.Request.Context(), cmd)
+	if err != nil {
+		respondSyncExecError(ctx, err)
+		return
+	}
+
+	resp := SyncExecResponse{
+		ExitCode:        res.ExitCode,
+		Stdout:          res.Stdout,
+		Stderr:          res.Stderr,
+		StdoutTruncated: res.StdoutTruncated,
+		StderrTruncated: res.StderrTruncated,
+	}
+	if res.ErrorMessage != "" {
+		msg := res.ErrorMessage
+		resp.ErrorMessage = &msg
+	}
+	ctx.JSON(http.StatusOK, resp)
 }
 
 // startOptionsFrom translates the wire request into the exec start options.
