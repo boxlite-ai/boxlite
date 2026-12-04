@@ -98,9 +98,13 @@ function WelcomeForm({ initial, organizationId }: { initial: FirstRunWelcome; or
       active.current = false
     }
   }, [])
-  const { welcome, action, complete, billingEnabled } = useWelcomeOnboarding(initial, (savedOrganizationId) => {
-    if (!trialPreviewEnabled && active.current) recordConsoleOnboardingStep('use_case_selected', savedOrganizationId)
-  })
+  const { welcome, action, complete, billingEnabled } = useWelcomeOnboarding(
+    initial,
+    (savedOrganizationId, useCase) => {
+      if (!trialPreviewEnabled && active.current)
+        recordConsoleOnboardingStep('use_case_selected', savedOrganizationId, useCase)
+    },
+  )
   const [step, setStep] = useState<'organization' | 'intent' | 'credits'>(
     billingEnabled && welcome.useCase ? 'credits' : welcome.organizationName ? 'intent' : 'organization',
   )

@@ -316,7 +316,7 @@ it('drops Welcome steps before grant and from a different organization', async (
   await act(async () => recordConsoleOnboardingStep('org_create_started', organizationId))
   await click('Allow analytics')
   expect(http.post).not.toHaveBeenCalled()
-  await act(async () => recordConsoleOnboardingStep('use_case_selected', 'old-org'))
+  await act(async () => recordConsoleOnboardingStep('use_case_selected', 'old-org', 'browser-agent'))
   await act(async () => recordConsoleOnboardingStep('org_create_started', organizationId))
   expect(http.post).toHaveBeenCalledTimes(1)
   expect(http.post.mock.calls[0][1]).toMatchObject({ event: 'console_onboarding_step', action: 'org_create_started' })

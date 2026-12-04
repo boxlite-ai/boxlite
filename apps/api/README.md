@@ -1244,8 +1244,9 @@ Only requested outcomes contribute to operation totals. Preview presence remains
 ### Console onboarding analytics
 
 Filter `console_onboarding_step` by `action` for Welcome and Quickstart interactions. Use `selection` to
-break down the deployment mode, SDK tab or template selected. The Create Box button in the Quickstart
-template picker records `quickstart_template_create_click`.
+break down the saved Use Case, deployment mode, SDK tab or template. Welcome Starter subscription
+confirmation records `starter_sub_click`. The Quickstart template picker records
+`quickstart_template_create_click` when the user clicks Create Box.
 
 The organization ID is the `organization` group. These events use the existing Console consent checks,
 and entries before an active grant are not replayed.

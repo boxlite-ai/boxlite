@@ -334,7 +334,7 @@ async function expectWelcomeCompleted() {
 }
 
 it.each([
-  ['Starter', 'choose_starter_click', 'start_sub_click'],
+  ['Starter', 'choose_starter_click', 'starter_sub_click'],
   ['Team', 'choose_team_click', 'team_sub_click'],
 ])('reports Welcome %s choice and subscription under the active organization', async (name, choose, subscribe) => {
   api.listPlans.mockResolvedValue([{ ...pro, name }])

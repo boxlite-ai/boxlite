@@ -244,15 +244,18 @@ describe('Console analytics HTTP boundary', () => {
     const base = { event: 'console_onboarding_step', occurredAt: new Date().toISOString() }
     const welcome = { ...base, page: '/dashboard/welcome', action: 'org_create_started' }
     const quickstart = { ...base, page: '/dashboard/quickstart' }
+    const starter = { ...base, page: '/dashboard/billing/plan/:planId', action: 'starter_sub_click', control: 'button' }
     const selections = [
       { ...quickstart, action: 'quickstart_deploy_mode_selected', control: 'button', selection: 'sdk_cli' },
       { ...quickstart, action: 'quickstart_sdk_tab_selected', control: 'tab', selection: 'typescript' },
       { ...quickstart, action: 'quickstart_template_selected', control: 'button', selection: 'pgvector' },
+      { ...welcome, action: 'use_case_selected', selection: 'browser-agent' },
     ]
     const legacy = { ...quickstart, event: 'console_control_click', action: 'create_box', control: 'button' }
     capture.mockClear()
     for (const input of [
       welcome,
+      starter,
       { ...quickstart, action: 'quickstart_template_create_click', control: 'button' },
       ...selections,
     ]) {
@@ -269,7 +272,7 @@ describe('Console analytics HTTP boundary', () => {
         { users: ['member'], organizations: [org] },
       )
     }
-    expect(capture).toHaveBeenCalledTimes(5)
+    expect(capture).toHaveBeenCalledTimes(7)
     capture.mockClear()
     for (const input of [
       ...[legacy, selections[0]].flatMap((value) => [
@@ -280,6 +283,8 @@ describe('Console analytics HTTP boundary', () => {
       ]),
       ...selections.map((value) => ({ ...value, selection: undefined })),
       { ...selections[0], selection: 'unlisted' },
+      { ...welcome, action: 'use_case_selected', selection: 'console' },
+      { ...starter, action: 'start_sub_click' },
       { ...selections[0], selection: null },
       { ...selections[1], control: 'button' },
       { ...welcome, action: undefined },

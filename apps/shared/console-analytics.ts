@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 import { RoutePath } from './console-routes'
+import { ONBOARDING_USE_CASES } from './onboarding-use-cases'
 
 export const consolePages = Object.values(RoutePath).filter((page) => page.startsWith('/dashboard/'))
 export const consoleActions = [
@@ -48,10 +49,10 @@ const quickstartClick = { page: RoutePath.QUICKSTART, control: 'button' }
 
 const onboardingInteractions: Readonly<Record<string, OnboardingInteraction>> = {
   org_create_started: welcomeStep,
-  use_case_selected: welcomeStep,
+  use_case_selected: { ...welcomeStep, selections: ONBOARDING_USE_CASES },
   choose_starter_click: welcomeClick,
   choose_team_click: welcomeClick,
-  start_sub_click: subscriptionClick,
+  starter_sub_click: subscriptionClick,
   team_sub_click: subscriptionClick,
   verify_card_click: welcomeClick,
   redeem_click: welcomeClick,

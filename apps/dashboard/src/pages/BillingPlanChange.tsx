@@ -299,7 +299,7 @@ function BillingPlanChange() {
               variant="primary"
               disabled={pending}
               data-console-action={
-                welcomeTier === 1 ? 'start_sub_click' : welcomeTier === 2 ? 'team_sub_click' : 'confirm_plan_change'
+                welcomeTier === 1 ? 'starter_sub_click' : welcomeTier === 2 ? 'team_sub_click' : 'confirm_plan_change'
               }
               onClick={handleConfirm}
               className="inline-flex items-center gap-2"

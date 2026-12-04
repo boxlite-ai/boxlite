@@ -124,14 +124,16 @@ it('saves the name and selected intent before offering optional credits', async 
   await input('welcome-note', 'Run an agent overnight')
   await click('Continue')
   expect(api.save).toHaveBeenCalledWith('org-1', { useCase: 'long-running-agent', note: 'Run an agent overnight' })
-  expect(recordConsoleOnboardingStep).toHaveBeenLastCalledWith('use_case_selected', 'org-1')
+  expect(recordConsoleOnboardingStep).toHaveBeenLastCalledWith('use_case_selected', 'org-1', 'long-running-agent')
   const steps = api.post.mock.calls.filter(([, body]) => body.event === 'console_onboarding_step')
   expect(steps).toEqual(
-    ['org_create_started', 'use_case_selected'].map((action) => [
-      '/analytics/organizations/org-1/console-events',
-      expect.objectContaining({ event: 'console_onboarding_step', action }),
-      expect.any(Object),
-    ]),
+    [{ action: 'org_create_started' }, { action: 'use_case_selected', selection: 'long-running-agent' }].map(
+      (properties) => [
+        '/analytics/organizations/org-1/console-events',
+        expect.objectContaining({ event: 'console_onboarding_step', ...properties }),
+        expect.any(Object),
+      ],
+    ),
   )
   expect(host.textContent).toContain('3 Get credits')
   expect(host.textContent).toContain('Verify card')
@@ -244,7 +246,7 @@ it('continues to Quickstart when reporting a successful Welcome save throws', as
   await mount()
   await act(async () => host.querySelector<HTMLInputElement>('input[value="exploring"]')!.click())
   await click('Start quickstart')
-  expect(recordConsoleOnboardingStep).toHaveBeenCalledExactlyOnceWith('use_case_selected', 'org-1')
+  expect(recordConsoleOnboardingStep).toHaveBeenCalledExactlyOnceWith('use_case_selected', 'org-1', 'exploring')
   expect(client.getQueryData(['organization-onboarding', 'org-1'])).toMatchObject({ useCase: 'exploring' })
   expect(host.textContent).toContain('Quickstart destination')
 })
