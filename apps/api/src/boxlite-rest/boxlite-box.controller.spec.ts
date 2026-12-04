@@ -210,7 +210,6 @@ describe('BoxliteBoxController volume attachment authorization', () => {
       commerceBoxLimitService as any,
       {} as any,
       {} as any,
-      {} as any,
       config,
     )
     return { controller, boxService }
