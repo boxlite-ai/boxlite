@@ -28,7 +28,7 @@ import {
   Header,
 } from '@nestjs/common'
 import { ApiTags, ApiBearerAuth, ApiExcludeController } from '@nestjs/swagger'
-import { createProxyMiddleware, fixRequestBody, Options } from 'http-proxy-middleware'
+import { createProxyMiddleware, fixRequestBody } from 'http-proxy-middleware'
 import { Request, Response, NextFunction } from 'express'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
@@ -52,6 +52,11 @@ import { recordBusinessEvent, recordOutcomes } from '../common/utils/business-ev
 import { noEffect } from '../common/replay-no-effect'
 import { ReplayParseIntPipe, ReplayValidationPipe } from '../common/replay-validation.pipe'
 import { trackReplayUpstream } from './request-replay-response'
+
+const RUNNER_ROUTE = Symbol('runnerRoute')
+type RunnerProxyRequest = Request & {
+  [RUNNER_ROUTE]: { target: string; path: string; apiKey: string; timeout: number }
+}
 
 type ProxyActivityPolicy = { activity: boolean; autoResume: boolean }
 const USER_OPERATION: ProxyActivityPolicy = { activity: true, autoResume: true }
@@ -113,6 +118,25 @@ function requireSshRunning(box: Box, boxId: string): void {
 @ApiBearerAuth()
 export class BoxliteProxyController {
   private readonly logger = new Logger(BoxliteProxyController.name)
+
+  private readonly runnerProxy = createProxyMiddleware<RunnerProxyRequest, Response>({
+    secure: false,
+    changeOrigin: true,
+    autoRewrite: true,
+    router: (req, _res, options) => {
+      // The middleware gives each request its own options copy before routing.
+      options.proxyTimeout = req[RUNNER_ROUTE].timeout
+      return req[RUNNER_ROUTE].target
+    },
+    pathRewrite: (_path, req) => req[RUNNER_ROUTE].path,
+    on: {
+      proxyReq: (outgoing, req) => {
+        outgoing.setHeader('Authorization', `Bearer ${req[RUNNER_ROUTE].apiKey}`)
+        fixRequestBody(outgoing, req)
+      },
+      proxyRes: trackReplayUpstream,
+    },
+  })
 
   constructor(
     private readonly boxService: BoxService,
@@ -521,7 +545,7 @@ export class BoxliteProxyController {
     policy: ProxyActivityPolicy,
     // admit throws to refuse the request after activity is recorded and before
     // any resume.
-    opts?: { ws?: boolean; proxyTimeoutMs?: number; admit?: ProxyAdmission; operation?: ProxiedOperation },
+    opts?: { proxyTimeoutMs?: number; admit?: ProxyAdmission; operation?: ProxiedOperation },
   ) {
     const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (!box) {
@@ -582,24 +606,15 @@ export class BoxliteProxyController {
       throw new NotFoundException(`Runner endpoint for box ${boxId} not found`)
     }
 
-    const proxyOptions: Options = {
-      target: targetUrl,
-      secure: false,
-      changeOrigin: true,
-      autoRewrite: true,
-      ws: opts?.ws ?? false,
-      pathRewrite: () => targetPathForRunnerBox(box.id),
-      on: {
-        proxyReq: (proxyReq, originalReq) => {
-          proxyReq.setHeader('Authorization', `Bearer ${runner.apiKey}`)
-          fixRequestBody(proxyReq, originalReq)
-        },
-        proxyRes: trackReplayUpstream,
+    const request = Object.assign(req, {
+      [RUNNER_ROUTE]: {
+        target: targetUrl,
+        path: targetPathForRunnerBox(box.id),
+        apiKey: runner.apiKey,
+        timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
       },
-      proxyTimeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
-    }
-
-    return createProxyMiddleware(proxyOptions)(req, res, next)
+    })
+    return this.runnerProxy(request, res, next)
   }
 
   /**

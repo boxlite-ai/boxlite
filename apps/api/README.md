@@ -177,6 +177,14 @@ schema and drops it afterward; it skips without `DB_HOST`. Authentication guards
 and enrichment dependencies are replaced in this harness, so it does not establish
 credential-policy enforcement or deployed infrastructure behavior.
 
+## HTTP forwarding to runners
+
+The REST controller owns one HTTP proxy for execution, file, metrics and SSH
+management requests. After admission it resolves the runner for the current Box.
+The destination, internal Box path, credential and timeout belong to that request.
+File transfers disable the upstream timeout, while other routes use five minutes.
+Overlapping operations can complete or disconnect independently.
+
 ## Request idempotency and replay
 
 Hosted `/api/v1` writes returning finite JSON or empty responses honour an optional
