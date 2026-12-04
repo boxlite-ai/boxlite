@@ -272,7 +272,7 @@ process inside a VM. The endpoints below split create / status / kill
 
 | Method   | Path                    | Controller              | Purpose                                                         |
 | -------- | ----------------------- | ----------------------- | --------------------------------------------------------------- |
-| `POST`   | `exec`                  | `BoxliteExec`           | Create execution; returns `{execution_id}`                      |
+| `POST`   | `exec`                  | `BoxliteExec`           | Async execution (`201 {execution_id}`) or synchronous (`sync: true` → `200 SyncExecResponse`) |
 | `GET`    | `executions`            | `BoxliteListExecutions` | Live guest inventory, including main; never boots a stopped box |
 | `GET`    | `executions/:id/attach` | `BoxliteExecAttach`     | WebSocket upgrade; bidirectional stdio + control                |
 | `GET`    | `executions/:id`        | `BoxliteGetExecution`   | Status (`running` / `completed`, `exit_code` when done)         |
@@ -301,7 +301,8 @@ handle. Indentation = "calls".
 ```
 pkg/api/controllers/boxlite_exec.go
 ├─ BoxliteExec(ctx)                           POST /exec
-│  └─ ExecManager.Start(ctx, bx, ...)         spawns process + Wait goroutine
+│  ├─ (sync: false / default)                 ExecManager.Start(ctx, bx, ...) → 201 {execution_id}
+│  └─ (sync: true)                            validateSyncExec → Go SDK Cmd{Sync: true}.Exec → 200 SyncExecResponse (bypasses ExecManager)
 ├─ BoxliteGetExecution(ctx)                   GET /executions/:id (status)
 │  └─ ExecManager.Resolve(ctx, bx, id, boxID)  recover control; select on Done
 ├─ BoxliteExecKill(ctx)                       DELETE /executions/:id
@@ -343,6 +344,16 @@ pkg/boxlite/exec_manager.go
 ├─ execHandle (interface)                     Signal | Kill | ResizeTTY | Wait | Close
 └─ sdkExec (struct)                           adapter → *boxlite.Execution (FFI to Rust)
 ```
+
+When `POST /exec` sets `"sync": true`, `BoxliteExec` bypasses `ExecManager` and
+stream broadcasters altogether: it validates `command` (non-empty), `tty: false`,
+`stdin == nil`, `timeout_seconds` (`0.1`–`300.0`, default `30s`), and
+`max_output_bytes` (`1024`–`10485760`, default `1048576`) up front (`400`
+`InvalidArgumentError`), then executes `bx.Command(...)` with `Cmd{Sync: true}`
+directly via `Cmd.Exec(ctx)`. Completed runs (including non-zero and negative
+signal exit codes) return `200 SyncExecResponse`; timeouts return `408`
+`TimeoutError`, stopped/invalid-state boxes return `409` `InvalidStateError`,
+and missing boxes return `404` `NotFoundError`.
 
 #### Execution lifecycle
 
@@ -1163,7 +1174,7 @@ the Swagger UI (development only).
 | `POST`   | `/artifacts/tag`                             | Re-tag (deprecated)                                                                 |
 | `POST`   | `/artifacts/inspect`                         | Remote digest + size                                                                |
 | `GET`    | `/artifacts/logs`                            | Stream build log (`follow=true` polls until image exists)                           |
-| `POST`   | `/v1/boxes/:boxId/exec`                      | Create execution                                                                    |
+| `POST`   | `/v1/boxes/:boxId/exec`                      | Create async execution (`201`) or run synchronous execution with `sync: true` (`200`) |
 | `GET`    | `/v1/boxes/:boxId/executions`                | Live guest inventory (including main), without booting                              |
 | `GET`    | `/v1/boxes/:boxId/executions/:execId`        | Execution status                                                                    |
 | `DELETE` | `/v1/boxes/:boxId/executions/:execId`        | Kill + evict                                                                        |

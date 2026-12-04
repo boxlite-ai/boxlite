@@ -77,3 +77,10 @@ describe('volume storage capability discovery', () => {
     },
   )
 })
+
+describe('exec capability discovery', () => {
+  it('advertises sync_exec_enabled: true', () => {
+    const controller = new BoxliteConfigController(createConfig({}))
+    expect(controller.getConfig().capabilities.sync_exec_enabled).toBe(true)
+  })
+})

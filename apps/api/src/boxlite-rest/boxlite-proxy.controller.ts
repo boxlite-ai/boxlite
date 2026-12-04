@@ -56,6 +56,8 @@ import { trackReplayUpstream } from './request-replay-response'
 type ProxyActivityPolicy = { activity: boolean; autoResume: boolean }
 const USER_OPERATION: ProxyActivityPolicy = { activity: true, autoResume: true }
 const OBSERVATION_ONLY: ProxyActivityPolicy = { activity: false, autoResume: false }
+// Allow up to 300s sync exec plus auto-resume, network, and kill overhead.
+const EXEC_PROXY_TIMEOUT_MS = 6 * 60 * 1000
 
 // The runner can implicitly boot a stopped box on exec, so disabled cloud
 // auto-resume must be enforced before forwarding the request.
@@ -148,6 +150,7 @@ export class BoxliteProxyController {
       {
         operation: req.method === 'POST' ? 'box.exec' : undefined,
         admit: req.method === 'POST' ? requireExecReady : undefined,
+        proxyTimeoutMs: EXEC_PROXY_TIMEOUT_MS,
       },
     )
   }
