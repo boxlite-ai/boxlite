@@ -537,7 +537,16 @@ void boxlite_runtime_free(CBoxliteRuntime* runtime);
 #### Runtime directory mounts (release candidate)
 
 Call `boxlite_box_mount_add` for a host directory or
-`boxlite_box_mount_add_managed_volume` for a local volume selected by id or name.
+`boxlite_box_mount_add_managed_volume` for a local volume selected by id or name:
+
+```c
+boxlite_box_mount_add(box, "/srv/projects/demo", "/workspace",
+                      true, on_mount, user_data, &error);
+boxlite_box_mount_add_managed_volume(box, "data", "/data",
+                                     false, on_mount, user_data, &error);
+```
+
+Existing host-directory calls keep their signatures and behavior.
 Use `boxlite_box_mount_remove`, `boxlite_box_mount_list`, and `boxlite_box_mount_get`
 for either source. Drain the runtime for the `CBoxMountCb` result: JSON for add,
 list and get (JSON `null` for an absent target or a completed removal), or a typed

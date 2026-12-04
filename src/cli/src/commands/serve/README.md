@@ -199,14 +199,26 @@ BOXLITE_EXPERIMENTAL=native-vmm boxlite serve
 | GET | `/mounts/by-target?target=...` | `200` with details or `null` |
 | DELETE | `/mounts/by-target?target=...` | `204`; an absent target is `404` |
 
-POST takes `target` with exactly one source: a host directory in `source`, for example
-`{"source":"/srv/projects/demo","target":"/workspace","read_only":true}`, or a managed volume
-of the server's local runtime in `managed_volume`, by id or name, for example
-`{"target":"/data","managed_volume":"my-data"}`. `read_only` is optional (default `false`).
-Details and listings name a volume by its id in `managed_volume`; a volume the box was created
-with also carries `sub_path`, which a request cannot set. Both sources, neither, `sub_path`, or
-a malformed volume id or name return `400`; a well-formed volume that does not exist returns
-`404`.
+POST accepts `type`, `source`, and `target`, with optional `read_only` (default `false`):
+
+```json
+{"type":"bind","source":"/srv/projects/demo","target":"/workspace","read_only":true}
+```
+
+```json
+{"type":"volume","source":"my-data","target":"/data"}
+```
+
+`bind` selects a server host directory; `volume` selects a server-local managed
+volume by ID or name. Without `type`, the existing host `source` or
+`managed_volume` input remains accepted, for example `{"target":"/data","managed_volume":"my-data"}`.
+With an explicit `type`, `managed_volume` conflicts, the type must be `bind` or
+`volume`, and `source` must be nonempty; violations return `400` before resolving the box.
+
+Details and listings retain the existing fields: volumes have an empty `source`
+and their ID in `managed_volume`. A creation-time volume can also carry `sub_path`;
+runtime additions reject it. Both legacy sources, neither source, or a malformed
+volume ID/name return `400`; a well-formed missing volume returns `404`.
 All routes use the server's authentication and browser guard, never start a box, and
 answer `unsupported` until the feature is enabled. `GET /v1/config` then advertises
 `runtime_mounts_enabled`. A missing box returns `404`; a malformed body or target

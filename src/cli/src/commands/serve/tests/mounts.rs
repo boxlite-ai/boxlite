@@ -120,14 +120,14 @@ async fn runtime_mount_routes_preserve_authentication_and_strict_targets() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
-async fn runtime_mount_add_parses_a_volume_request_without_source() {
+async fn runtime_mount_add_parses_typed_and_legacy_requests() {
     let (url, server) = start_app(true, false).await;
     let client = reqwest::Client::new();
     // A body that parses stops at box resolution, which this app cannot reach.
-    async fn post(client: &reqwest::Client, url: &str, body: Value) -> (StatusCode, Value) {
+    async fn post(client: &reqwest::Client, url: &str, body: &Value) -> (StatusCode, Value) {
         let response = client
             .post(format!("{url}{COLLECTION}"))
-            .json(&body)
+            .json(body)
             .send()
             .await
             .unwrap();
@@ -138,23 +138,34 @@ async fn runtime_mount_add_parses_a_volume_request_without_source() {
     let directory = post(
         &client,
         &url,
-        serde_json::json!({"source": "/srv/data", "target": "/data"}),
+        &serde_json::json!({"source": "/srv/data", "target": "/data"}),
     )
     .await;
-    let volume = post(
-        &client,
-        &url,
+    for body in [
         serde_json::json!({"target": "/data", "managed_volume": "data"}),
-    )
-    .await;
-    assert_eq!(volume, directory, "a volume request needs no `source`");
-    let (status, error) = post(
-        &client,
-        &url,
+        serde_json::json!({"type": "bind", "source": "/srv/data", "target": "/data"}),
+        serde_json::json!({"type": "volume", "source": "data", "target": "/data"}),
+    ] {
+        let response = post(&client, &url, &body).await;
+        assert_eq!(response, directory, "valid request: {body}");
+    }
+    for body in [
         serde_json::json!({"target": "/data", "managed_volume": 5}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(error["error"]["code"], "invalid_argument");
+        serde_json::json!({"type": "Volume", "source": "data", "target": "/data"}),
+        serde_json::json!({"type": "tmpfs", "source": "data", "target": "/data"}),
+        serde_json::json!({"type": 5, "source": "data", "target": "/data"}),
+        serde_json::json!({"type": "bind", "source": "/srv/data", "target": "/data", "managed_volume": "data"}),
+        serde_json::json!({"type": "volume", "source": "data", "target": "/data", "managed_volume": "data"}),
+        serde_json::json!({"type": "volume", "target": "/data", "managed_volume": "data"}),
+        serde_json::json!({"type": "bind", "target": "/data"}),
+        serde_json::json!({"type": "volume", "source": "", "target": "/data"}),
+    ] {
+        let (status, error) = post(&client, &url, &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {error}");
+        assert_eq!(
+            error["error"]["code"], "invalid_argument",
+            "{body}: {error}"
+        );
+    }
     server.abort();
 }

@@ -1282,18 +1282,22 @@ completion until opted in.
 
 ```bash
 export BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel
-boxlite mount add mybox --source /srv/project --box-path /work --read-only
-boxlite mount add mybox --volume data --box-path /data
+boxlite mount add mybox --type bind --source /srv/project --target /work --read-only
+boxlite mount add mybox --type volume --source data --target /data
 boxlite mount ls mybox --format json
-boxlite mount inspect mybox --box-path /work --format json
-boxlite mount rm mybox --box-path /work
+boxlite mount inspect mybox --target /work --format json
+boxlite mount rm mybox --target /work
 ```
 
-`add` requires exactly one of `--source HOST_DIR` or `--volume VOLUME` and a
-`--box-path CONTAINER_PATH`. A volume selector accepts a local volume's ID or
-name. Both sources together, or neither, fail during argument parsing.
+`add --type bind|volume --source SOURCE --target CONTAINER_PATH` selects a host
+directory or a local volume's ID/name. `--type` is optional: without it, `--source`
+names a host directory, and the compatible `--volume VOLUME` option selects a
+managed volume. Exactly one of `--source` or `--volume` is required; `--type` and
+`--volume` conflict. Unknown types fail during argument parsing.
+
+`--box-path` remains an alias for `--target` in `add`, `rm`, and `inspect`.
 Mounts are writable by default; `--read-only` denies writes. `rm` and `inspect`
-require `--box-path`. `ls` and `inspect` accept `--format table|json|yaml`
+require `--target`. `ls` and `inspect` accept `--format table|json|yaml`
 (default `table`). The table's SOURCE column shows `volume:<id>` for a volume;
 JSON retains `managed_volume` and an empty `source`. JSON inspection of a missing
 target returns `null`; removal of a missing target fails with `NotFound`.
@@ -1304,8 +1308,8 @@ Other current-run progress is `preparing` or `detaching`. Removal drops the
 declaration and, on a running Box, lazily detaches the directory while keeping
 open references usable.
 
-Local and `--url` connections use the same commands. For REST, `--source`
-names a directory on the server host and `--volume` selects a volume in the
+Local and `--url` connections use the same commands. With `--type bind`, `--source`
+names a directory on the server host; `--type volume` selects a volume in the
 server's local volume store. The server runtime must enable `native-vmm`.
 See the [CLI example](../../../src/cli/README.md#runtime-directory-mounts-release-candidate).
 

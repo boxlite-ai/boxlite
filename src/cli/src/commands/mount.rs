@@ -2,8 +2,9 @@ use std::borrow::Cow;
 use std::io::Write;
 use std::path::PathBuf;
 
+use boxlite::runtime::options::{MountSpec, MountType};
 use boxlite::{BoxliteError, MountInfo, MountOptions, experimental::ExperimentalFeature};
-use clap::{ArgGroup, Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand, builder::TypedValueParser};
 use tabled::Tabled;
 
 use crate::cli::GlobalFlags;
@@ -26,18 +27,21 @@ enum MountCommand {
         /// Box ID or name
         #[arg(value_name = "BOX")]
         box_id: String,
-        /// Host directory to deliver
+        /// Host directory, or local volume ID/name with `--type volume`
         ///
-        /// It must exist when added and whenever the box starts. With `--url`,
-        /// this is a directory on the server host.
-        #[arg(long, value_name = "HOST_DIR")]
-        source: Option<PathBuf>,
+        /// A host directory must exist when added and whenever the box starts.
+        /// With `--url`, sources belong to the server host.
+        #[arg(long, value_name = "SOURCE")]
+        source: Option<String>,
+        /// Interpret the source as a host directory or local managed volume
+        #[arg(long = "type", value_parser = clap::builder::PossibleValuesParser::new(["bind", "volume"]).try_map(|value| value.parse::<MountType>()), conflicts_with = "volume")]
+        mount_type: Option<MountType>,
         /// Local managed volume ID or name
         #[arg(long, value_name = "VOLUME")]
         volume: Option<String>,
         /// Absolute container path to mount at
-        #[arg(long, value_name = "CONTAINER_PATH")]
-        box_path: PathBuf,
+        #[arg(long = "target", alias = "box-path", value_name = "CONTAINER_PATH")]
+        box_path: String,
         /// Deny writes from the box
         #[arg(long)]
         read_only: bool,
@@ -51,7 +55,7 @@ enum MountCommand {
         #[arg(value_name = "BOX")]
         box_id: String,
         /// Container path of the mount to remove
-        #[arg(long, value_name = "CONTAINER_PATH")]
+        #[arg(long = "target", alias = "box-path", value_name = "CONTAINER_PATH")]
         box_path: PathBuf,
     },
     /// List the directory mounts of a box
@@ -75,7 +79,7 @@ enum MountCommand {
         #[arg(value_name = "BOX")]
         box_id: String,
         /// Container path of the mount to show
-        #[arg(long, value_name = "CONTAINER_PATH")]
+        #[arg(long = "target", alias = "box-path", value_name = "CONTAINER_PATH")]
         box_path: PathBuf,
         #[arg(long, value_enum, default_value = "table")]
         format: OutputFormat,
@@ -139,20 +143,33 @@ pub async fn execute(args: MountArgs, global: &GlobalFlags) -> anyhow::Result<()
     match args.command {
         MountCommand::Add {
             source,
+            mount_type,
             volume,
             box_path,
             read_only,
             ..
         } => {
-            let info = mount
-                .add(MountOptions {
-                    source: source.unwrap_or_default(),
-                    target: box_path,
+            let options = match mount_type {
+                Some(mount_type) => {
+                    let spec = MountSpec {
+                        mount_type,
+                        source,
+                        target: box_path,
+                        read_only,
+                        sub_path: None,
+                    };
+                    spec.validate()?;
+                    MountOptions::from(spec)
+                }
+                None => MountOptions {
+                    source: source.unwrap_or_default().into(),
+                    target: box_path.into(),
                     read_only,
                     managed_volume: volume,
                     sub_path: None,
-                })
-                .await?;
+                },
+            };
+            let info = mount.add(options).await?;
             print_mounts(&Some(info), OutputFormat::Table)
         }
         MountCommand::Rm { box_path, .. } => Ok(mount.remove(box_path).await?),
@@ -174,30 +191,61 @@ mod tests {
     fn mount_add_requires_exactly_one_source() {
         for (source_flags, expected) in [
             (vec![], ErrorKind::MissingRequiredArgument),
+            (vec!["--type", "bind"], ErrorKind::MissingRequiredArgument),
             (
                 vec!["--source", "/srv/data", "--volume", "data"],
                 ErrorKind::ArgumentConflict,
             ),
-        ] {
-            let mut argv = vec!["boxlite", "mount", "add", "box", "--box-path", "/data"];
-            argv.extend(source_flags);
-            let error = crate::cli::try_parse_from(argv).unwrap_err();
-            assert_eq!(error.kind(), expected);
-        }
-        for flag in ["--source", "--volume"] {
-            assert!(
-                crate::cli::try_parse_from([
-                    "boxlite",
-                    "mount",
-                    "add",
-                    "box",
-                    flag,
+            (
+                vec!["--type", "volume", "--volume", "data"],
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                vec![
+                    "--type",
+                    "bind",
+                    "--source",
+                    "/srv/data",
+                    "--volume",
                     "data",
-                    "--box-path",
-                    "/data",
-                ])
-                .is_ok()
-            );
+                ],
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                vec!["--type", "Volume", "--source", "data"],
+                ErrorKind::InvalidValue,
+            ),
+            (
+                vec!["--type", "tmpfs", "--source", "data"],
+                ErrorKind::InvalidValue,
+            ),
+        ] {
+            for target in ["--target", "--box-path"] {
+                let mut argv = vec!["boxlite", "mount", "add", "box", target, "/data"];
+                argv.extend(source_flags.iter().copied());
+                let error = crate::cli::try_parse_from(argv).unwrap_err();
+                assert_eq!(error.kind(), expected);
+            }
+        }
+        for target in ["--target", "--box-path"] {
+            for source_flags in [
+                vec!["--source", "/srv/data"],
+                vec!["--volume", "data"],
+                vec!["--type", "bind", "--source", "/srv/data"],
+                vec!["--type", "volume", "--source", "data"],
+            ] {
+                let mut argv = vec!["boxlite", "mount", "add", "box", target, "/data"];
+                argv.extend(source_flags);
+                assert!(crate::cli::try_parse_from(argv).is_ok());
+            }
+            for operation in ["rm", "inspect"] {
+                assert!(
+                    crate::cli::try_parse_from([
+                        "boxlite", "mount", operation, "box", target, "/data",
+                    ])
+                    .is_ok()
+                );
+            }
         }
     }
 

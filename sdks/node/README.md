@@ -149,6 +149,7 @@ const box = await runtime.get("dev");
 if (!box) throw new Error("Native Box 'dev' was not found");
 
 const options: MountOptions = {
+  type: "bind",
   source: "/srv/projects/demo",
   target: "/workspace",
   readOnly: true,
@@ -159,9 +160,14 @@ const mounts = await box.mount.list();
 await box.mount.remove("/workspace");
 ```
 
-For a local managed volume, set `managedVolume` to its name or id instead of `source`:
-`await box.mount.add({ managedVolume: "my-data", target: "/data" })`.
+For a local managed volume, use its name or id as `source` with `type: "volume"`:
+`await box.mount.add({ type: "volume", source: "my-data", target: "/data" })`.
+The explicit `type` accepts exactly `"bind"` or `"volume"`, requires a nonblank `source`,
+and cannot be combined with `managedVolume`.
+Existing calls without `type` remain supported: `source` selects a host directory,
+and `managedVolume: "my-data"` selects a local volume when `source` is omitted or empty.
 Exactly one source is required; the runtime rejects both or neither.
+Creation-time `BoxOptions.volumes` inputs remain unchanged.
 Returned entries expose `source`, `target`, `readOnly`, `state`, `managedVolume`, and
 `subPath`. A volume entry has an empty `source` and its canonical id in `managedVolume`;
 `subPath` identifies a creation-time volume subdirectory. Both nullable fields are

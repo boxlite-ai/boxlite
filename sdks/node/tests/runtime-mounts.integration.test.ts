@@ -9,6 +9,7 @@ import {
   SimpleBox,
   errorCode,
   type Boxlite,
+  type MountOptions,
 } from "../lib/index.js";
 
 const boxId = "runtime-mounts-box";
@@ -63,7 +64,7 @@ describe("runtime mounts on a REST runtime", () => {
     await closed;
   });
 
-  test("runtime mounts share the Node and SimpleBox REST contract", async () => {
+  test("typed bind mounts share the Node and SimpleBox REST contract", async () => {
     const options = { source: "/host/project", target };
     const mount = { ...options, read_only: false, state: "mounted" };
     replies.set("GET /v1/config", {
@@ -88,7 +89,7 @@ describe("runtime mounts on a REST runtime", () => {
     expect(() => simple.mount).toThrow("Box has not been created");
     expect(await simple.getId()).toBe(boxId);
     const box = (await runtime.get(boxId))!;
-    expect(await simple.mount.add(options)).toEqual({
+    expect(await simple.mount.add({ ...options, type: "bind" })).toEqual({
       ...options,
       readOnly: false,
       state: "mounted",
@@ -187,12 +188,22 @@ describe("runtime mounts on a REST runtime", () => {
   });
 
   test.each([
-    { selector: "my-data", source: undefined },
-    { selector: "7adf5f5d-9830-4424-894e-58b36e97cc87", source: undefined },
-    { selector: "my-data", source: "" },
+    { selector: "my-data", source: undefined, type: undefined },
+    {
+      selector: "7adf5f5d-9830-4424-894e-58b36e97cc87",
+      source: undefined,
+      type: undefined,
+    },
+    { selector: "my-data", source: "", type: undefined },
+    { selector: "my-data", source: "my-data", type: "volume" as const },
+    {
+      selector: "7adf5f5d-9830-4424-894e-58b36e97cc87",
+      source: "7adf5f5d-9830-4424-894e-58b36e97cc87",
+      type: "volume" as const,
+    },
   ])(
-    "runtime mounts accept a managed volume $selector with source $source",
-    async ({ selector, source }) => {
+    "runtime mounts accept a managed volume $selector with type $type and source $source",
+    async ({ selector, source, type }) => {
       const volumeId = "7adf5f5d-9830-4424-894e-58b36e97cc87";
       const mount = {
         source: "",
@@ -217,7 +228,8 @@ describe("runtime mounts on a REST runtime", () => {
       const box = (await runtime.get(boxId))!;
 
       const added = await box.mount.add({
-        managedVolume: selector,
+        managedVolume: type === undefined ? selector : undefined,
+        type,
         source,
         target,
         readOnly: true,
@@ -250,6 +262,40 @@ describe("runtime mounts on a REST runtime", () => {
       expect(requests.map(({ route }) => route)).toContain(`DELETE ${detail}`);
       replies.set(`GET ${detail}`, { status: 200, body: null });
       expect(await box.mount.get(target)).toBeNull();
+    },
+  );
+
+  test.each([
+    { type: "unknown", source: "/host/project" },
+    { type: "", source: "/host/project" },
+    { type: "Bind", source: "/host/project" },
+    { type: "volume ", source: "my-data" },
+    { type: "bind", source: "/host/project", managedVolume: "my-data" },
+    { type: "volume", source: "my-data", managedVolume: "my-data" },
+    { type: "volume", managedVolume: "my-data" },
+    { type: "bind" },
+    { type: "bind", source: "" },
+    { type: "bind", source: " \t" },
+    { type: "volume" },
+    { type: "volume", source: "" },
+    { type: "volume", source: " \t" },
+  ])(
+    "typed runtime mounts reject invalid input before POST: %j",
+    async (input) => {
+      replies.set("GET /v1/config", {
+        status: 200,
+        body: { capabilities: { runtime_mounts_enabled: true } },
+      });
+      replies.set(`GET /v1/boxes/${boxId}`, { status: 200, body: boxInfo });
+      const box = (await runtime.get(boxId))!;
+
+      await expect(
+        box.mount.add({ ...input, target } as MountOptions).catch(errorCode),
+      ).resolves.toBe("invalid_argument");
+
+      expect(requests.map(({ route }) => route)).not.toContain(
+        `POST ${collection}`,
+      );
     },
   );
 

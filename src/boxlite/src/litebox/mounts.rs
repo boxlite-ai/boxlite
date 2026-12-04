@@ -22,6 +22,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::backend::BoxBackend;
+use crate::runtime::options::{MountSpec, MountType};
 #[cfg(all(test, feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod tests;
 
@@ -131,6 +132,21 @@ impl MountOptions {
         }
     }
 }
+impl From<MountSpec> for MountOptions {
+    fn from(spec: MountSpec) -> Self {
+        let (source, managed_volume) = match spec.mount_type {
+            MountType::Bind => (spec.source.unwrap_or_default().into(), None),
+            MountType::Volume => (PathBuf::new(), Some(spec.source.unwrap_or_default())),
+        };
+        Self {
+            source,
+            target: spec.target.into(),
+            read_only: spec.read_only,
+            managed_volume,
+            sub_path: spec.sub_path,
+        }
+    }
+}
 
 /// A caller's target, checked and normalized.
 pub(crate) fn target_key(target: &Path) -> BoxliteResult<String> {
@@ -167,8 +183,8 @@ impl MountHandle {
     /// Save a declaration, of a host directory or a managed volume. A stopped box
     /// returns [`MountState::Configured`]. A running box returns [`MountState::Mounted`]
     /// after guest confirmation and commit.
-    pub async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo> {
-        self.backend.mount_add(options).await
+    pub async fn add(&self, options: impl Into<MountOptions>) -> BoxliteResult<MountInfo> {
+        self.backend.mount_add(options.into()).await
     }
 
     /// Remove the declaration at `target`. On a running box the guest detaches the
