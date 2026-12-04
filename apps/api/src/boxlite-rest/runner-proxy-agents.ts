@@ -20,7 +20,12 @@ export class RunnerProxyAgents implements OnModuleDestroy {
   private readonly idleSockets = new Map<Socket, NodeJS.Timeout>()
   private readonly trackedSockets = new WeakSet<Socket>()
 
-  constructor() {
+  /**
+   * `ca` trusts a runner certificate authority in addition to the platform trust
+   * store. Runner TLS is always verified; HTTPS runners must present a certificate
+   * the API process trusts, through the store or through this option.
+   */
+  constructor(tls: { ca?: string | Buffer | Array<string | Buffer> } = {}) {
     const options = {
       keepAlive: true,
       maxSockets: MAX_SOCKETS_PER_ORIGIN,
@@ -28,7 +33,7 @@ export class RunnerProxyAgents implements OnModuleDestroy {
       maxTotalSockets: MAX_TOTAL_SOCKETS_PER_PROTOCOL,
     }
     this.http = this.manageIdleSockets(new http.Agent(options))
-    this.https = this.manageIdleSockets(new https.Agent(options))
+    this.https = this.manageIdleSockets(new https.Agent({ ...options, ...(tls.ca ? { ca: tls.ca } : {}) }))
   }
 
   forTarget(target: string): http.Agent | https.Agent {

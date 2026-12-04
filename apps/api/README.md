@@ -1780,7 +1780,15 @@ isolation are unchanged.
 `BoxliteProxyController` and WebSocket attach share one `RunnerProxyAgents` provider per
 API process, holding one HTTP and one HTTPS agent for runner forwarding only. Each
 protocol is capped at 512 total sockets, with at most 64 sockets and 16 free sockets per
-runner origin; upgraded WebSocket sockets leave the free pool for their lifetime. Only a
+runner origin; upgraded WebSocket sockets leave the free pool for their lifetime.
+
+The WebSocket proxy verifies the runner's TLS certificate against the API process's
+trust store; an HTTPS runner must present a certificate the API trusts, through the
+system store, `NODE_EXTRA_CA_CERTS`, or a `ca` passed to `RunnerProxyAgents`. The REST
+proxy keeps its existing `secure: false`. Because Node does not reuse a TLS socket across
+requests with different verification settings, an HTTPS runner's WebSocket upgrade opens
+its own connection instead of reusing the REST socket; over plain HTTP the upgrade
+reuses the pooled socket. Only a
 socket still parked in the pool is destroyed after 45 seconds idle: Node hands a free
 socket to a new request or an upgrade without emitting any event, so the expiry check
 looks at the pool rather than relying on a reuse notification. Module shutdown clears
