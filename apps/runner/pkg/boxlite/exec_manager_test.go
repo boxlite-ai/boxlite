@@ -7,7 +7,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,6 +31,7 @@ type stubExecHandle struct {
 	killed   int
 	signalFn func(int) error
 	killFn   func() error
+	waitFn   func(context.Context) (int, error)
 }
 
 func (s *stubExecHandle) Signal(_ context.Context, sig int) error {
@@ -54,7 +58,12 @@ func (s *stubExecHandle) Kill(_ context.Context) error {
 
 func (s *stubExecHandle) ResizeTTY(_ context.Context, _, _ int) error { return nil }
 func (s *stubExecHandle) Close() error                                { return nil }
-func (s *stubExecHandle) Wait(_ context.Context) (int, error)         { return 0, nil }
+func (s *stubExecHandle) Wait(ctx context.Context) (int, error) {
+	if s.waitFn != nil {
+		return s.waitFn(ctx)
+	}
+	return 0, nil
+}
 
 func (s *stubExecHandle) snapshot() (signals []int, killed int) {
 	s.mu.Lock()
@@ -829,5 +838,202 @@ func TestSdkExecSignalReturnsUnsupported(t *testing.T) {
 	err := h.Signal(context.Background(), int(syscall.SIGHUP))
 	if !errors.Is(err, ErrSignalUnsupported) {
 		t.Fatalf("expected ErrSignalUnsupported, got %v", err)
+	}
+}
+
+// lockedBuffer is a bytes.Buffer the wait goroutine can write while the
+// test goroutine reads.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// captureExecLogs points slog at a buffer for the duration of the test.
+// Safe because no test in this package calls t.Parallel.
+func captureExecLogs(t *testing.T) *lockedBuffer {
+	t.Helper()
+	buf := &lockedBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return buf
+}
+
+// execLogLine returns the line holding every substring. It does not poll:
+// the finished line is written before Done closes, so a test that has
+// observed Done already has the line.
+func execLogLine(t *testing.T, logs *lockedBuffer, substrs ...string) string {
+	t.Helper()
+	for _, line := range strings.Split(logs.String(), "\n") {
+		found := true
+		for _, s := range substrs {
+			if !strings.Contains(line, s) {
+				found = false
+				break
+			}
+		}
+		if found {
+			return line
+		}
+	}
+	t.Fatalf("no log line with %q; captured:\n%s", substrs, logs.String())
+	return ""
+}
+
+// durationMsOf reads durationMs out of a finished line.
+func durationMsOf(t *testing.T, line string) int {
+	t.Helper()
+	const key = `"durationMs":`
+	start := strings.Index(line, key)
+	if start < 0 {
+		t.Fatalf("finished line lacks durationMs: %s", line)
+	}
+	start += len(key)
+	end := start
+	for end < len(line) && line[end] >= '0' && line[end] <= '9' {
+		end++
+	}
+	ms, err := strconv.Atoi(line[start:end])
+	if err != nil {
+		t.Fatalf("bad durationMs in %q: %v", line[start:end], err)
+	}
+	return ms
+}
+
+// For an exec this runner started, the terminal line says how long it ran
+// and carries only what applies.
+func TestExecFinishedLogForAProcessThisRunnerStarted(t *testing.T) {
+	logs := captureExecLogs(t)
+	exec := &ManagedExec{ID: "exec-own", BoxID: "box-1", ExitCode: 3, created: time.Now().Add(-2 * time.Second)}
+	exec.logFinished(false)
+
+	line := execLogLine(t, logs, "boxlite exec finished", `"execId":"exec-own"`)
+	for _, want := range []string{`"level":"INFO"`, `"boxId":"box-1"`, `"exitCode":3`} {
+		if !strings.Contains(line, want) {
+			t.Errorf("finished line lacks %q: %s", want, line)
+		}
+	}
+	if ms := durationMsOf(t, line); ms < 2000 || ms > 5000 {
+		t.Errorf("finished line ran for %d ms, want about 2000: %s", ms, line)
+	}
+	for _, absent := range []string{`"termination"`, `"recovered"`, `"error"`} {
+		if strings.Contains(line, absent) {
+			t.Errorf("finished line has %q: %s", absent, line)
+		}
+	}
+}
+
+// The terminal line names who ended the exec when the runner did, and the
+// first cause wins. These execs run through watchRecovered, the wait path
+// a stub can stand in for, so each line also says it was recovered.
+func TestExecFinishedLogNamesWhoEndedTheExec(t *testing.T) {
+	cases := []struct {
+		name string
+		// failFirstKill makes the first Kill fail, as a failed DELETE
+		// handler does, so the cleanup loop has to finish the job.
+		failFirstKill bool
+		end           func(t *testing.T, m *ExecManager, execution *ManagedExec, release chan<- struct{})
+		want          string
+	}{
+		{
+			name: "exited on its own",
+			end: func(_ *testing.T, _ *ExecManager, _ *ManagedExec, release chan<- struct{}) {
+				close(release)
+			},
+		},
+		{
+			name: "client kill",
+			end: func(t *testing.T, m *ExecManager, execution *ManagedExec, _ chan<- struct{}) {
+				if err := m.Kill(execution.ID); err != nil {
+					t.Fatalf("kill: %v", err)
+				}
+			},
+			want: `"termination":"client_kill"`,
+		},
+		{
+			name: "reaper kill",
+			end: func(_ *testing.T, m *ExecManager, execution *ManagedExec, _ chan<- struct{}) {
+				m.killAndEvict(execution)
+			},
+			want: `"termination":"reaper"`,
+		},
+		{
+			name:          "client kill the reaper finishes",
+			failFirstKill: true,
+			end: func(t *testing.T, m *ExecManager, execution *ManagedExec, _ chan<- struct{}) {
+				if err := m.Kill(execution.ID); err == nil {
+					t.Fatal("the first kill should have failed")
+				}
+				m.killAndEvict(execution)
+			},
+			want: `"termination":"client_kill"`,
+		},
+		{
+			name: "reaper signal",
+			end: func(t *testing.T, _ *ExecManager, execution *ManagedExec, release chan<- struct{}) {
+				execution.LastDisconnectAt = time.Now().Add(-time.Hour)
+				if got := execution.tryEscalate(time.Now(), time.Minute, time.Minute); got != escalateHUP {
+					t.Fatalf("escalation = %v, want %v", got, escalateHUP)
+				}
+				close(release)
+			},
+			want: `"termination":"reaper"`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureExecLogs(t)
+			manager := newQuietManager(t)
+			release := make(chan struct{})
+			kills := 0
+			stub := &stubExecHandle{
+				waitFn: func(context.Context) (int, error) {
+					<-release
+					return 137, nil
+				},
+				killFn: func() error {
+					kills++
+					if tc.failFirstKill && kills == 1 {
+						return errors.New("kill refused")
+					}
+					close(release)
+					return nil
+				},
+			}
+			execution := registerStub(t, manager, "exec-"+strings.ReplaceAll(tc.name, " ", "-"), stub)
+			go manager.watchRecovered(execution)
+
+			tc.end(t, manager, execution, release)
+			<-execution.Done
+
+			line := execLogLine(t, logs, "boxlite exec finished", fmt.Sprintf(`"execId":%q`, execution.ID))
+			for _, want := range []string{`"exitCode":137`, `"recovered":true`} {
+				if !strings.Contains(line, want) {
+					t.Errorf("finished line lacks %q: %s", want, line)
+				}
+			}
+			if strings.Contains(line, `"durationMs"`) {
+				t.Errorf("a recovered exec has no known runtime: %s", line)
+			}
+			if tc.want == "" {
+				if strings.Contains(line, `"termination"`) {
+					t.Errorf("nobody ended this exec: %s", line)
+				}
+			} else if !strings.Contains(line, tc.want) {
+				t.Errorf("finished line lacks %q: %s", tc.want, line)
+			}
+		})
 	}
 }

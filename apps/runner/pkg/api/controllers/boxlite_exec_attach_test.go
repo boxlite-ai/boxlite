@@ -5,6 +5,7 @@ package controllers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,8 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"go.opentelemetry.io/contrib/bridges/otelslog"
+	"go.opentelemetry.io/otel/log"
 )
 
 // stubAttachExec is a substitutable attachExec for unit-testing the
@@ -1109,7 +1112,7 @@ func (s *syncBuffer) String() string {
 }
 
 // captureAttachLogs points the default slog logger at a buffer for the
-// duration of the test, at DEBUG so the normal-end lines show up too. Safe
+// duration of the test, at DEBUG so no line is filtered out. Safe
 // because no test in this package calls t.Parallel.
 func captureAttachLogs(t *testing.T) *syncBuffer {
 	t.Helper()
@@ -1358,7 +1361,7 @@ func TestBoxliteExecAttach_SessionEndLog_ExecDone(t *testing.T) {
 	}
 
 	assertLogHas(t, logs, []string{"exec attach session ended", `"execId":"exec-done"`}, []string{
-		`"level":"DEBUG"`, `"boxId":"box"`, `"execId":"exec-done"`, `"reason":"exec_done"`,
+		`"level":"INFO"`, `"boxId":"box"`, `"execId":"exec-done"`, `"reason":"exec_done"`,
 		`"execDone":true`, `"exitFrameSent":true`, `"execAttachSessions":1`,
 		`"stdoutReplayedBytes":0`, `"stdoutSentBytes":20`, `"stdoutDroppedBytes":0`,
 		`"stderrReplayedBytes":0`, `"stderrSentBytes":0`, `"stderrDroppedBytes":0`,
@@ -1432,7 +1435,7 @@ func TestBoxliteExecAttach_SessionEndLog_ClientClose(t *testing.T) {
 	}
 
 	assertLogHas(t, logs, []string{"exec attach session ended", `"execId":"exec-close"`}, []string{
-		`"level":"DEBUG"`, `"execId":"exec-close"`, `"reason":"client_close"`,
+		`"level":"INFO"`, `"execId":"exec-close"`, `"reason":"client_close"`,
 		`"clientCloseCode":1000`, `"execDone":false`, `"exitFrameSent":false`,
 		`"firstError":"read client frame: websocket: close 1000 (normal): reconnecting"`,
 	})
@@ -1562,5 +1565,83 @@ func TestBoxliteExecAttach_SessionEndLog_UpgradeFailed(t *testing.T) {
 	}
 	if counterValue(t, common.ExecAttachSessions.WithLabelValues("upgrade_failed"))-before < 1 {
 		t.Error("upgrade_failed counter did not move")
+	}
+}
+
+// recordingLoggerProvider keeps what the OpenTelemetry slog bridge emits:
+// the message and every string attribute, copied at emit time because the
+// bridge reuses its record.
+type recordingLoggerProvider struct {
+	log.LoggerProvider // nil: satisfies only the interface's unexported method
+	mu                 sync.Mutex
+	lines              []exportedLine
+}
+
+type exportedLine struct {
+	message string
+	attrs   map[string]string
+}
+
+func (p *recordingLoggerProvider) Logger(string, ...log.LoggerOption) log.Logger {
+	return recordingLogger{provider: p}
+}
+
+type recordingLogger struct {
+	log.Logger // nil: satisfies only the interface's unexported method
+	provider   *recordingLoggerProvider
+}
+
+func (recordingLogger) Enabled(context.Context, log.EnabledParameters) bool { return true }
+
+func (l recordingLogger) Emit(_ context.Context, r log.Record) {
+	line := exportedLine{message: r.Body().AsString(), attrs: map[string]string{}}
+	r.WalkAttributes(func(kv log.KeyValue) bool {
+		if kv.Value.Kind() == log.KindString {
+			line.attrs[kv.Key] = kv.Value.AsString()
+		}
+		return true
+	})
+	l.provider.mu.Lock()
+	l.provider.lines = append(l.provider.lines, line)
+	l.provider.mu.Unlock()
+}
+
+// attribute returns the exported value of key on the line with that message.
+func (p *recordingLoggerProvider) attribute(message, key string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, l := range p.lines {
+		if l.message == message {
+			return l.attrs[key]
+		}
+	}
+	return ""
+}
+
+// The OTel bridge exports only unnamed string values. A named string type
+// reaches the log store as "unhandled: (<type>) <value>", which is what
+// every attach reason used to become: the line was there, the reason was not.
+func TestAttachReasonSurvivesOTelExport(t *testing.T) {
+	rec := &recordingLoggerProvider{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(otelslog.NewHandler("boxlite-runner", otelslog.WithLoggerProvider(rec))))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	logAttachSessionEnd(attachSessionReport{
+		boxId:  "box",
+		execId: "exec-export",
+		reason: attachEndExecDone,
+		outputs: [2]*attachOutput{
+			{stream: &stubStream{}, channel: chanStdout},
+			{stream: &stubStream{}, channel: chanStderr},
+		},
+	})
+	logAttachRefused("box", "exec-export", newStubAttachExec())
+
+	if got := rec.attribute("boxlite exec attach session ended", "reason"); got != "exec_done" {
+		t.Errorf("session end exported reason %q, want exec_done", got)
+	}
+	if got := rec.attribute("boxlite exec attach refused", "reason"); got != "slot_occupied" {
+		t.Errorf("refusal exported reason %q, want slot_occupied", got)
 	}
 }

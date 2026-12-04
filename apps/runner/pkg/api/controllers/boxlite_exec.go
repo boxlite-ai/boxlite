@@ -1,8 +1,10 @@
 package controllers
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -95,19 +97,23 @@ func BoxliteExec(ctx *gin.Context) {
 
 	var req ExecRequest
 	if err := ctx.ShouldBindJSON(&req); err != nil {
+		logExecStartRefused(ctx, boxId, "decode", http.StatusBadRequest, "invalid_request", nil)
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("invalid request: %s", err)})
 		return
 	}
 
 	bx, err := r.Boxlite.GetBox(ctx.Request.Context(), boxId)
 	if err != nil {
+		logExecStartRefused(ctx, boxId, "box_lookup", http.StatusNotFound, "box_not_found", nil)
 		ctx.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("box not found: %s", err)})
 		return
 	}
 
 	execId, err := execManager.Start(ctx.Request.Context(), bx, boxId, startOptionsFrom(req))
 	if err != nil {
-		ctx.JSON(execStartStatus(err), gin.H{"error": fmt.Sprintf("exec failed: %s", err)})
+		status := execStartStatus(err)
+		logExecStartRefused(ctx, boxId, "start", status, execStartReason(err), err)
+		ctx.JSON(status, gin.H{"error": fmt.Sprintf("exec failed: %s", err)})
 		return
 	}
 
@@ -156,6 +162,33 @@ func execStartStatus(err error) int {
 		return http.StatusBadRequest
 	}
 	return http.StatusInternalServerError
+}
+
+// execStartReason names why the SDK refused a start. It uses the same
+// predicates as execStartStatus, so each reason maps to one status.
+func execStartReason(err error) string {
+	switch {
+	case sdkboxlite.IsStopped(err):
+		return "stopped"
+	case sdkboxlite.IsInvalidState(err):
+		return "invalid_state"
+	case sdkboxlite.IsInvalidArgument(err):
+		return "invalid_argument"
+	default:
+		return "internal"
+	}
+}
+
+// logExecStartRefused records why POST /exec created no execution. stage is
+// where the handler gave up and reason a fixed word, so nothing from the
+// request is logged. The error text of a 4xx repeats what the client
+// received and can quote its input, so only a 5xx carries it.
+func logExecStartRefused(ctx context.Context, boxId, stage string, status int, reason string, err error) {
+	args := []any{"boxId", boxId, "stage", stage, "status", status, "reason", reason}
+	if status >= http.StatusInternalServerError && err != nil {
+		args = append(args, "error", err.Error())
+	}
+	slog.WarnContext(ctx, "boxlite exec start refused", args...)
 }
 
 // allowedExecSignals is the whitelist of POSIX signal numbers callers may
