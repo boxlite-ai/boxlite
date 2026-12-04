@@ -99,10 +99,17 @@ describe('runner proxy telemetry', () => {
       desiredState: 'started',
     }
     let releaseBox!: (value: typeof box) => void
+    let rejectBox!: (error: unknown) => void
     const boxService = {
       findOneByIdOrName:
         disconnectBeforeLookup || deferLookup
-          ? jest.fn(() => new Promise((resolve) => (releaseBox = resolve)))
+          ? jest.fn(
+              () =>
+                new Promise((resolve, reject) => {
+                  releaseBox = resolve
+                  rejectBox = reject
+                }),
+            )
           : jest.fn().mockResolvedValue(box),
       updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
     }
@@ -145,6 +152,7 @@ describe('runner proxy telemetry', () => {
       completion,
       releaseMiddleware,
       releaseLookup: () => releaseBox(box),
+      rejectLookup: (error: unknown) => rejectBox(error),
     }
   }
 
@@ -334,6 +342,16 @@ describe('runner proxy telemetry', () => {
     await completion
     expect(spans('box.runner_proxy_setup')).toHaveLength(1)
     expect(spans('box.runner_proxy_setup')[0].status.code).toBe(SpanStatusCode.OK)
+  })
+
+  it('records proxy setup as an error when box lookup rejects', async () => {
+    const { completion, rejectLookup } = await httpHarness({ deferLookup: true })
+
+    rejectLookup(new Error('lookup failed'))
+
+    await expect(completion).rejects.toThrow('lookup failed')
+    expect(spans('box.runner_proxy_setup')).toHaveLength(1)
+    expect(spans('box.runner_proxy_setup')[0].status.code).toBe(SpanStatusCode.ERROR)
   })
 
   it('finishes proxy setup before the middleware response completes', async () => {
