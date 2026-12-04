@@ -37,7 +37,7 @@
  * the wrapper fetches it like any other secret.
  */
 
-import { registrySetup, runnerInstallLock, recordRunnerDigest } from './runner-registry.ts'
+import { registrySetup, runnerInstallLock, recordRunnerDigest, recordInstalledRunnerVersion } from './runner-registry.ts'
 import { fetchVerifiedRunner, type RunnerArtifact } from './runner-binary.ts'
 import { kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment } from './runner-environment.ts'
@@ -85,8 +85,7 @@ export type BootPlatform = {
    */
   prepareHome: string
   /**
-   * A start wrapper that re-fetches every secret the unit needs, or null where
-   * the host has none to fetch.
+   * A start wrapper for cloud credentials and host enrollment when required.
    *
    * A wrapper rather than a one-time fetch so a `systemctl restart` picks up a
    * rotated credential, and fail-closed so a host that cannot read one refuses
@@ -103,7 +102,7 @@ export type BootInput = {
   /** Where it ships telemetry. */
   otlpUrl: string
   /** Release candidate or per-commit artifact verified before extracting. */
-  binary: RunnerArtifact
+  binary: RunnerArtifact & { identity: string }
   /** The region an `s3://` address is read from. Null for a public one. */
   region?: string | null
   /** The port the runner multiplexes everything onto. */
@@ -111,6 +110,7 @@ export type BootInput = {
   /** Values the unit carries beyond what this file decides. */
   environment: Record<string, string>
   platform: BootPlatform
+  reservedEnvironment?: readonly string[]
 }
 
 /**
@@ -126,6 +126,7 @@ export const renderRunnerBoot = (input: BootInput): string => {
   const customEnvironment = renderRunnerEnvironment(BOXLITE_RUNNER_ENV, [
     ...Object.keys(environment),
     ...Object.keys(platform.unitEnvironment),
+    ...(input.reservedEnvironment ?? []),
   ])
   const region = input.region ?? null
   const execStart = platform.startWrapper ? platform.startWrapper.path : '/usr/local/bin/boxlite-runner'
@@ -141,6 +142,9 @@ export const renderRunnerBoot = (input: BootInput): string => {
     ...platform.unitEnvironment,
   }
 
+  if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:\+[a-f0-9]{40})?$/.test(input.binary.identity)) {
+    throw new Error('Invalid Runner boot identity')
+  }
   const script = `#!/bin/bash
 exec > /var/log/runner-setup.log 2>&1
 # Fail fast and loud: a half-finished bootstrap must not leave a runner that
@@ -170,6 +174,7 @@ ${fetchVerifiedRunner(input.binary, 'boot', region)}
 tar -xzf /tmp/boxlite-runner.tar.gz -C /usr/local/bin/
 rm -f /tmp/boxlite-runner.tar.gz /tmp/boxlite-runner.sha256
 chmod +x /usr/local/bin/boxlite-runner
+${input.binary.release ? recordRunnerDigest : `installed_identity='${input.binary.identity}'\n${recordInstalledRunnerVersion}`}
 
 ${kernelDeployment().install}
 
@@ -217,7 +222,6 @@ mkdir -p ${RUNNER_HOME}
 systemctl daemon-reload
 systemctl enable boxlite-runner
 systemctl start boxlite-runner
-${input.binary.release ? recordRunnerDigest : ''}
 
 echo "Runner setup complete"
 `

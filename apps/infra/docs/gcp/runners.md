@@ -56,6 +56,12 @@ revision. A failed update, missing report or stale revision stops progression. T
 running, and runner labels must be unique after normalization. The command refuses `--host`;
 the next mdeploy reasserts the checkout's policy target. Both paths verify binary checksums and readiness.
 Already-converged hosts need no restart. Release downgrades require the explicit `--allow-downgrade` update command.
+The installer records the version and SHA-256 of the installed executable.
+If a healthy enrolled Runner has a missing or stale record, OS Config verifies the pinned OCI release or checksummed
+commit archive and compares its executable with the serving systemd process before writing the record.
+This refresh leaves the process running. If an enrolled Runner cannot serve its health endpoint,
+OS Config can install a strictly newer release when the recorded hash matches the binary on disk. A host with missing or stale
+installation evidence must recover its health endpoint or receive an explicit operator update.
 IAP/OS Login remains available for authorized administration, but normal updates do not require per-user SSH.
 
 For an existing deployment, run mdeploy once to narrow the original assignment to the first runner and
