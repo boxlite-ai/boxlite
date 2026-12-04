@@ -439,19 +439,26 @@ if [ -z "$CURRENT" ]; then
 fi
 ` : ''}echo "current identity: \${CURRENT:-<not serving>}"
 if [ "$CURRENT" = "$TARGET" ]${target.binary.release ? ` && [ "$(cat ${runnerDigestFile} 2>/dev/null)" = "$RUNNER_MANIFEST $RUNNER_ARCHIVE" ]` : ''}${validatePolicy ? ' && runner_kernel_matches' : ''}; then
-  ${target.requireServingVersion && target.binary.release ? `if [[ ! -e ${installedRunnerVersionFile} ]]; then
-    ${validatePolicy ? 'exit 101' : `# Bind the hash to the executable of the same live MainPID throughout the health check.
+  ${target.requireServingVersion ? `if [[ ! -e ${installedRunnerVersionFile} ]]; then
+    ${validatePolicy ? 'exit 101' : `(
+    WORK=$(mktemp -d)
+    trap 'rm -rf "$WORK"' EXIT
+    ${fetchVerifiedRunner(target.binary, 'upgrade', target.region)}
+    tar -xzf "$WORK/runner.tar.gz" -C "$WORK"
+    expected_sha=$(sha256sum "$WORK/boxlite-runner")
+    # Bind the verified archive bytes to the same live MainPID throughout the health check.
     pid=$(systemctl show --property=MainPID --value boxlite-runner)
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] || exit 1
     executable="/proc/$pid/exe"
     binary_sha=$(sha256sum "$executable")
-    if [[ "$(probe_identity || true)" != "$TARGET" || "$(systemctl show --property=MainPID --value boxlite-runner)" != "$pid" ||
+    if [[ "\${binary_sha%% *}" != "\${expected_sha%% *}" || "$(probe_identity || true)" != "$TARGET" || "$(systemctl show --property=MainPID --value boxlite-runner)" != "$pid" ||
           ! "$executable" -ef /usr/local/bin/boxlite-runner ]]; then
       echo "Cannot verify the serving Runner executable for installation record" >&2
       exit 1
     fi
     installed_identity="$TARGET"
-    ${writeInstalledRunnerVersion}`}
+    ${writeInstalledRunnerVersion}
+    )`}
   fi` : ''}
   echo "already serving $TARGET; leaving the unit untouched"
   ${satisfied}

@@ -71,6 +71,7 @@ export type ArtifactConfig = {
   /** Build context, repository-relative. Usually the root, for a workspace. */
   context: string
   /** Which deployments require the image. Release publication builds every declared artifact. */
+  deployCloud?: StageConfig['home']
   deployStages?: string[]
 }
 
@@ -251,7 +252,11 @@ const parseArtifacts = (raw: unknown, where: string): Record<string, ArtifactCon
       throw new BuildConfigError(`${where}: artifact "${name}" must match ${ARTIFACT_NAME.source}`)
     }
     const artifact = assertObject(block[name], `${where}.${name}`)
-    assertKeys(artifact, ['dockerfile', 'context', 'deployStages'], `${where}.${name}`, ['deployStages'])
+    assertKeys(artifact, ['dockerfile', 'context', 'deployCloud', 'deployStages'], `${where}.${name}`, ['deployCloud', 'deployStages'])
+    const cloud = artifact.deployCloud
+    if (cloud !== undefined && cloud !== 'aws' && cloud !== 'gcp') {
+      throw new BuildConfigError(`${where}.${name}.deployCloud must be aws or gcp`)
+    }
     const stages = artifact.deployStages
     if (
       stages !== undefined &&
@@ -264,6 +269,7 @@ const parseArtifacts = (raw: unknown, where: string): Record<string, ArtifactCon
     parsed[name] = {
       dockerfile: assertContainedPath(artifact.dockerfile, `${where}.${name}.dockerfile`),
       context: assertContainedPath(artifact.context, `${where}.${name}.context`),
+      ...(cloud && { deployCloud: cloud }),
       ...(stages && { deployStages: stages }),
     }
   }
@@ -521,7 +527,8 @@ export const onlyArtifact = (config: BuildConfig, artifact: string): BuildConfig
 
 export function deploymentArtifacts(config: BuildConfig, stage: string): BuildConfig {
   const artifacts = Object.entries(config.artifacts).filter(
-    ([, artifact]) => !artifact.deployStages || artifact.deployStages.includes(stage),
+    ([, artifact]) => (!artifact.deployStages || artifact.deployStages.includes(stage)) &&
+      (!artifact.deployCloud || config.stages[stage]?.home === artifact.deployCloud),
   )
   return { ...config, artifacts: Object.fromEntries(artifacts) }
 }

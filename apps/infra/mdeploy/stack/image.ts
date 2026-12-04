@@ -36,14 +36,15 @@ export type Images = Record<string, $util.Output<string>>
 export const awsImages =
   ({ stage, region, config = loadBuildConfig() }: { stage: string; region: string; config?: BuildConfig }) =>
   (request: ImagesRequest): Images => {
+    const selected = deploymentArtifacts(config, stage)
     const accountId = aws.getCallerIdentityOutput({}).accountId
     return Object.fromEntries(
-      Object.keys(config.artifacts).map((artifact) => [
+      Object.keys(selected.artifacts).map((artifact) => [
         artifact,
         accountId.apply(
           (account: string) =>
             addressesFor({
-              config,
+              config: selected,
               registry: resolveRegistry({ config, stage, region, accountId: account }),
               tag: request.tag,
               digests: imageDigests(request.tag, process.env.BOXLITE_RELEASE_DIGESTS),

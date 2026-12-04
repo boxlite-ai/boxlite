@@ -172,7 +172,7 @@ const target = (overrides: Partial<UpgradeTarget> = {}): UpgradeTarget => ({
  */
 const guard = (current: string, wanted: string, { allowDowngrade = false } = {}) => {
   const payload = renderUpgradePayload(target({ identity: wanted, allowDowngrade }))
-  const fragment = payload.slice(payload.indexOf('live_is_newer() {'), payload.indexOf('WORK=$(mktemp -d)'))
+  const fragment = payload.slice(payload.indexOf('live_is_newer() {'), payload.indexOf('WORK=$(mktemp -d)', payload.indexOf('live_is_newer() {')))
   return bash(`TARGET="${wanted}"\nCURRENT="${current}"\nALLOW_DOWNGRADE="${allowDowngrade ? '1' : ''}"\n${fragment}\necho ok`)
 }
 
@@ -214,7 +214,7 @@ test('a host that is not serving is never newer, so an unhealthy one is repaired
 
 test('an enrolled release waits for the running version before deciding to downgrade', () => {
   const payload = renderUpgradePayload(target({ requireServingVersion: true }))
-  const checks = payload.slice(payload.indexOf('CURRENT=$(probe_identity'), payload.indexOf('WORK=$(mktemp -d)'))
+  const checks = payload.slice(payload.indexOf('CURRENT=$(probe_identity'), payload.indexOf('WORK=$(mktemp -d)', payload.indexOf('live_is_newer() {')))
   for (const ready of [true, false]) {
     const result = bash(`TARGET=0.10.0; ALLOW_DOWNGRADE=0; CURRENT=''; tries=0
 sleep() { tries=$((tries+1)); }

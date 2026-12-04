@@ -9,7 +9,7 @@ mbuild publishes, verifies, and promotes the container artifacts declared by mst
 Run from `apps/infra`. Bootstrap the registry and sign in before commands that contact it.
 The image declaration includes `api` (with dashboard), `proxy`, `otel-collector`, `registry-proxy`, and `secret-server`.
 Release publishing builds the declared images. Deployment verification and release import honor an artifact's optional
-`deployStages` list. Dev, stage and prod require the Secret Server image. For a full production rollout or
+`deployStages` list and `deployCloud` provider. GCP dev, stage and prod require the Secret Server image. For a full GCP production rollout or
 rollback, select a published release that includes this image.
 Runner binaries use the separate [runner commands](../docs/runners.md).
 

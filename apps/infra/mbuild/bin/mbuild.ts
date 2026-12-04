@@ -179,7 +179,8 @@ const coordinates = (config: BuildConfig, stage: string): Promise<Coordinates> =
 const main = async (): Promise<number> => {
   const [command, ...argv] = process.argv.slice(2)
   const ghcr = option(argv, 'ghcr')
-  const config = ghcr !== undefined && command !== 'import-release' ? loadArtifactConfig() : loadBuildConfig()
+  const config = ghcr !== undefined && command !== 'import-release' && !(command === 'verify' && option(argv, 'stage'))
+    ? loadArtifactConfig() : loadBuildConfig()
 
   if (ghcr !== undefined) {
     if (!['publish', 'verify', 'import-release'].includes(command ?? '')) throw new Error('--ghcr requires publish, verify or import-release')

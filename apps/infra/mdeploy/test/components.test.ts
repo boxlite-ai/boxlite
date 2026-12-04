@@ -10,7 +10,7 @@ import { componentTargets, deploymentComponents, type DeployedResource } from '.
 import { runnerFleetFrom } from '../src/stack-env.ts'
 import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
-import { gcpImages } from '../stack/image.ts'
+import { awsImages, gcpImages } from '../stack/image.ts'
 import { gcpTarget, pulumiDeploy } from '../src/pulumi.ts'
 import { gcpProgram, type ProgramInput } from '../pulumi/program.ts'
 import type { StackOutputs } from '../stack/index.ts'
@@ -429,6 +429,26 @@ for (const [label, components, images, runner, error] of [
     if (error) assert.match(logs.join('\n'), error)
   })
 }
+
+test('AWS dev and prod resolve all four release image pins without Secret Server', (t) => {
+  const awsDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'aws')
+  const saved = process.env.BOXLITE_RELEASE_DIGESTS
+  t.after(() => {
+    if (awsDescriptor) Object.defineProperty(globalThis, 'aws', awsDescriptor)
+    else Reflect.deleteProperty(globalThis, 'aws')
+    if (saved === undefined) delete process.env.BOXLITE_RELEASE_DIGESTS
+    else process.env.BOXLITE_RELEASE_DIGESTS = saved
+  })
+  Object.assign(globalThis, { aws: { getCallerIdentityOutput: () => ({ accountId: output('123456789012') }) } })
+  const build = loadBuildConfig({ cwd, environment })
+  const sha = 'a'.repeat(40)
+  process.env.BOXLITE_RELEASE_DIGESTS = JSON.stringify({ tag: 'v0.16.1', sha, images: oldImages })
+  for (const stage of ['dev', 'prod']) {
+    const addresses = awsImages({ config: build, stage, region: 'us-east-1' })({ tag: 'v0.16.1-' + sha })
+    assert.deepEqual(Object.keys(addresses).sort(), Object.keys(oldImages).sort())
+    for (const [name, digest] of Object.entries(oldImages)) assert.ok(unwrap(addresses[name]).endsWith('@' + digest))
+  }
+})
 
 test('GCP environments that deploy Secret Server require its pinned release image', (t) => {
   mockRunnerStack(t)
