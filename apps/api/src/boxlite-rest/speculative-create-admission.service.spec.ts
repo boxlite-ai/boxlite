@@ -25,6 +25,7 @@ function makeService() {
     quota as any,
     repository as any,
     compensation as any,
+    { get: () => true } as any,
   )
   const work = { maxCreatedBoxes: Promise.resolve(3), resourceLimits: Promise.resolve(limits.resolve()) }
   return { service, commerce, limits, quota, repository, compensation, work }
