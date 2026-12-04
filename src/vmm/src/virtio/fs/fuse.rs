@@ -190,8 +190,6 @@ pub enum Opcode {
     Access = 34,
     Create = 35,
     Destroy = 38,
-    Ioctl = 39,
-    Poll = 40,
     BatchForget = 42,
     Fallocate = 43,
     Readdirplus = 44,

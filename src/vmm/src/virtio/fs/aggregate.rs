@@ -565,16 +565,25 @@ impl AggregateFs {
         F: FnMut(DirEntry, Entry) -> io::Result<usize>,
     {
         for (name, cookie) in [(c".", 1), (c"..", 2)] {
-            if offset >= cookie || (name == c".." && !node.root) {
+            if offset >= cookie {
                 continue;
             }
             let entry = if name == c"." {
                 let (mut attr, _) = node.export.backend.getattr(ctx, node.local, None)?;
                 attr.st_ino = node.identity;
                 entry_from_attr(node.global, attr)
-            } else {
+            } else if node.root {
                 let count = self.registry.lock().unwrap().exports.len();
                 entry_from_attr(ROOT, synthetic_attr(count))
+            } else {
+                let Ok(parent) = node.export.backend.parent_entry(node.local) else {
+                    // A moved-out or unsearchable directory cannot disclose a parent.
+                    continue;
+                };
+                let entry = self.map_entry(&node.export, parent)?;
+                // Linux does not acquire lookup references for dot entries.
+                self.forget_entry(entry.inode, 1, true);
+                entry
             };
             let result = add(
                 DirEntry {

@@ -15,7 +15,8 @@ use std::sync::{
 use std::time::Duration;
 
 use crate::virtio::fs::filesystem::{
-    Context, Extensions, FileSystem, FsOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
+    Context, DirEntry, Extensions, FileSystem, FsOptions, SetattrValid, ZeroCopyReader,
+    ZeroCopyWriter,
 };
 use crate::virtio::fs::{AggregateFs, Share, insert_aggregate, lookup_aggregate, remove_aggregate};
 
@@ -994,6 +995,380 @@ fn readdirplus_dot_entries_do_not_pin_forgotten_directories() {
     fs.rmdir(ctx(), rw, c"parent").unwrap();
     fs.forget(ctx(), parent, 1);
     error(fs.getattr(ctx(), parent, None), libc::EBADF);
+}
+
+fn parity_nested_directory_entries(plus: bool) {
+    let dir = Directory::new();
+    fs::create_dir_all(dir.0.join("parent/child")).unwrap();
+    fs::write(dir.0.join("parent/child/payload"), b"bytes").unwrap();
+    let fs = dir.backend();
+    let (rw, _, _) = roots(&fs);
+    let parent = lookup(&fs, rw, c"parent");
+    let child = lookup(&fs, parent, c"child");
+    let handle = fs.opendir(ctx(), child, 0).unwrap().0.unwrap();
+    let list = |offset, limit| {
+        let mut entries = Vec::new();
+        let mut add = |entry: DirEntry<'_>| {
+            if entries.len() == limit {
+                return Ok(0);
+            }
+            entries.push((entry.name.to_vec(), entry.ino, entry.offset));
+            Ok(if plus { 160 } else { 32 })
+        };
+        let size = if plus { 160 } else { 32 } * limit as u32;
+        if plus {
+            fs.readdirplus(ctx(), child, handle, size, offset, |dirent, entry| {
+                assert_eq!(dirent.ino, entry.inode);
+                assert_eq!(dirent.ino, entry.attr.st_ino);
+                add(dirent)
+            })
+            .unwrap();
+        } else {
+            fs.readdir(ctx(), child, handle, size, offset, add).unwrap();
+        }
+        entries
+    };
+    let all = list(0, 8);
+    let mut names: Vec<_> = all.iter().map(|entry| entry.0.as_slice()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [b".".as_slice(), b"..".as_slice(), b"payload".as_slice()]
+    );
+    assert_eq!(all[0], (b".".to_vec(), child, 1));
+    assert_eq!(all[1], (b"..".to_vec(), parent, 2));
+    assert_eq!(list(0, 1), all[..1]);
+    assert_eq!(list(1, 1), all[1..2]);
+    assert_eq!(list(2, 1), all[2..]);
+    assert!(all[2].2 > 2);
+    assert!(list(all[2].2, 1).is_empty());
+    fs.releasedir(ctx(), child, 0, handle).unwrap();
+}
+
+#[test]
+fn parity_nested_readdir_includes_guest_parent_and_resumes_after_dot_cookies() {
+    parity_nested_directory_entries(false);
+}
+
+#[test]
+fn parity_nested_readdirplus_includes_guest_parent_and_resumes_after_dot_cookies() {
+    parity_nested_directory_entries(true);
+}
+
+#[test]
+fn parity_nonsearchable_directory_omits_unverifiable_parent_without_failing() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    const CHILD: &str = "BOXLITE_FS_PARITY_NONSEARCH_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1");
+        if ctx().uid == 0 {
+            command.gid(65534).uid(65534);
+        }
+        assert!(command.status().unwrap().success(), "non-root child failed");
+        return;
+    }
+    assert_ne!(ctx().uid, 0, "permission check requires a non-root process");
+    let dir = Directory::new();
+    let path = dir.0.join("child");
+    fs::create_dir(&path).unwrap();
+    let fs = dir.backend();
+    let (rw, _, _) = roots(&fs);
+    let child = lookup(&fs, rw, c"child");
+    let handle = fs.opendir(ctx(), child, 0).unwrap().0.unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let mut plain = Vec::new();
+    let result = fs.readdir(ctx(), child, handle, 4096, 0, |entry| {
+        plain.push(entry.name.to_vec());
+        Ok(1)
+    });
+    let mut plus = Vec::new();
+    let plus_result = fs.readdirplus(ctx(), child, handle, 4096, 0, |entry, _| {
+        plus.push(entry.name.to_vec());
+        Ok(1)
+    });
+    // Restore search permission even when the operation under test failed.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    result.unwrap();
+    plus_result.unwrap();
+    assert_eq!(plain, [b".".to_vec()]);
+    assert_eq!(plus, [b".".to_vec()]);
+    fs.releasedir(ctx(), child, 0, handle).unwrap();
+}
+
+fn parity_acl(mask: u16) -> Vec<u8> {
+    let mut acl = 2_u32.to_le_bytes().to_vec();
+    // Linux POSIX ACL xattr v2: tag:u16, permissions:u16, id:u32.
+    for (tag, permissions, id) in [
+        (0x01_u16, 7_u16, u32::MAX),
+        (0x02, 5, ctx().uid.checked_add(1).unwrap()),
+        (0x04, 5, u32::MAX),
+        (0x10, mask, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&permissions.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
+    }
+    acl
+}
+
+fn parity_inherited_acl(create: impl Fn(&AggregateFs, u64, &CStr, u32) -> libc::stat64) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    struct SearchableOnDrop(PathBuf);
+    impl Drop for SearchableOnDrop {
+        fn drop(&mut self) {
+            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    for parent_mode in [0o755, 0o333] {
+        let dir = Directory::new();
+        let parent_path = dir.0.join("parent");
+        fs::create_dir(&parent_path).unwrap();
+        let _cleanup = SearchableOnDrop(parent_path.clone());
+        let acl = parity_acl(5);
+        let path = c(parent_path.as_os_str().as_bytes());
+        // SAFETY: both C strings and the ACL bytes remain valid for the syscall.
+        let result = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                c"system.posix_acl_default".as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
+        };
+        assert_eq!(
+            result,
+            0,
+            "install default ACL: {}",
+            io::Error::last_os_error()
+        );
+        let fs = dir.backend();
+        let (rw, _, _) = roots(&fs);
+        let parent = lookup(&fs, rw, c"parent");
+        fs::set_permissions(&parent_path, fs::Permissions::from_mode(parent_mode)).unwrap();
+        for (name, umask, expected_mode, acl_mask) in
+            [(c"mask022", 0o022, 0o750, 5), (c"mask077", 0o077, 0o700, 0)]
+        {
+            let attr = create(&fs, parent, name, umask);
+            assert_eq!(attr.st_mode & 0o777, expected_mode);
+            let child_path = parent_path.join(name.to_str().unwrap());
+            assert_eq!(
+                fs::metadata(&child_path).unwrap().permissions().mode() & 0o777,
+                expected_mode
+            );
+            let child_path = c(child_path.as_os_str().as_bytes());
+            let mut inherited = [0_u8; 128];
+            // SAFETY: the C strings and writable output buffer outlive the syscall.
+            let length = unsafe {
+                libc::getxattr(
+                    child_path.as_ptr(),
+                    c"system.posix_acl_access".as_ptr(),
+                    inherited.as_mut_ptr().cast(),
+                    inherited.len(),
+                )
+            };
+            assert!(
+                length >= 0,
+                "read inherited ACL: {}",
+                io::Error::last_os_error()
+            );
+            assert_eq!(&inherited[..length as usize], parity_acl(acl_mask));
+        }
+    }
+}
+
+#[test]
+fn parity_create_preserves_default_acl_and_applies_guest_umask() {
+    parity_inherited_acl(|fs, parent, name, umask| {
+        let (entry, handle, _) = fs
+            .create(
+                ctx(),
+                parent,
+                name,
+                0o777,
+                false,
+                libc::O_RDWR as u32,
+                umask,
+                Extensions::default(),
+            )
+            .unwrap();
+        fs.release(ctx(), entry.inode, 0, handle.unwrap(), false, false, None)
+            .unwrap();
+        entry.attr
+    });
+}
+
+#[test]
+fn parity_mkdir_preserves_default_acl_and_applies_guest_umask() {
+    parity_inherited_acl(|fs, parent, name, umask| {
+        fs.mkdir(ctx(), parent, name, 0o777, umask, Extensions::default())
+            .unwrap()
+            .attr
+    });
+}
+
+#[test]
+fn parity_mknod_preserves_default_acl_and_applies_guest_umask() {
+    parity_inherited_acl(|fs, parent, name, umask| {
+        fs.mknod(
+            ctx(),
+            parent,
+            name,
+            libc::S_IFREG | 0o777,
+            0,
+            umask,
+            Extensions::default(),
+        )
+        .unwrap()
+        .attr
+    });
+}
+
+fn parity_thread_caps() -> u64 {
+    let status = fs::read_to_string("/proc/thread-self/status").unwrap();
+    let effective = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:\t"))
+        .expect("thread status includes CapEff");
+    u64::from_str_radix(effective.trim(), 16).unwrap()
+}
+
+#[test]
+fn parity_flagged_write_changes_bytes_clears_setuid_and_restores_thread_caps() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Directory::new();
+    let path = dir.0.join("file");
+    fs::write(&path, b"before").unwrap();
+    let fs = dir.backend();
+    let (rw, _, _) = roots(&fs);
+    let inode = lookup(&fs, rw, c"file");
+    let handle = open(&fs, inode, libc::O_RDWR);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o4755)).unwrap();
+    let caps = parity_thread_caps();
+    let result = fs.write(
+        ctx(),
+        inode,
+        handle,
+        Input(Cursor::new(b"after!".to_vec())),
+        6,
+        0,
+        None,
+        false,
+        true,
+        0,
+    );
+    assert_eq!(parity_thread_caps(), caps);
+    assert_eq!(result.unwrap(), 6);
+    assert_eq!(fs::read(&path).unwrap(), b"after!");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o4000,
+        0
+    );
+    fs.release(ctx(), inode, 0, handle, false, false, None)
+        .unwrap();
+}
+
+#[test]
+fn parity_flagged_write_drops_fsetid_through_io_and_restores_on_error_in_user_namespace() {
+    use std::os::unix::fs::PermissionsExt;
+    const CHILD: &str = "BOXLITE_FS_PARITY_FSETID_CHILD";
+    const CAP_FSETID: u64 = 1 << 4;
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let status = std::process::Command::new("unshare")
+            .arg("-Ur")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .expect("start isolated user namespace");
+        assert!(
+            status.success(),
+            "user namespace setup or test failed: {status}"
+        );
+        return;
+    }
+    let caps = parity_thread_caps();
+    assert_ne!(
+        caps & CAP_FSETID,
+        0,
+        "namespace must grant actual CAP_FSETID"
+    );
+    struct RacingInput<'a> {
+        input: Input,
+        path: &'a std::path::Path,
+        readonly: Option<&'a File>,
+        entered: &'a mut bool,
+    }
+    impl Read for RacingInput<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.input.read(bytes)
+        }
+    }
+    impl ZeroCopyReader for RacingInput<'_> {
+        fn read_to(&mut self, file: &File, count: usize, offset: u64) -> io::Result<usize> {
+            *self.entered = true;
+            assert_eq!(parity_thread_caps() & CAP_FSETID, 0);
+            // Reintroduce setuid inside the write interval: pre-write chmod alone
+            // cannot clear this bit. The real write must run without CAP_FSETID.
+            fs::set_permissions(self.path, fs::Permissions::from_mode(0o4755))?;
+            self.input
+                .read_to(self.readonly.unwrap_or(file), count, offset)
+        }
+    }
+    let dir = Directory::new();
+    let path = dir.0.join("file");
+    fs::write(&path, b"before").unwrap();
+    let readonly = File::open(&path).unwrap();
+    let fs = dir.backend();
+    let (rw, _, _) = roots(&fs);
+    let inode = lookup(&fs, rw, c"file");
+    let handle = open(&fs, inode, libc::O_RDWR);
+    for fail in [false, true] {
+        let mut entered = false;
+        let result = fs.write(
+            ctx(),
+            inode,
+            handle,
+            RacingInput {
+                input: Input(Cursor::new(b"after!".to_vec())),
+                path: &path,
+                readonly: fail.then_some(&readonly),
+                entered: &mut entered,
+            },
+            6,
+            0,
+            None,
+            false,
+            true,
+            0,
+        );
+        assert_eq!(
+            parity_thread_caps(),
+            caps,
+            "restore all effective capabilities"
+        );
+        if fail {
+            error(result, libc::EBADF);
+        } else {
+            assert_eq!(result.unwrap(), 6);
+            assert_eq!(fs::read(&path).unwrap(), b"after!");
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o4000,
+                0
+            );
+        }
+        assert!(entered, "flagged request must reach actual file I/O");
+    }
+    fs.release(ctx(), inode, 0, handle, false, false, None)
+        .unwrap();
 }
 
 #[test]
