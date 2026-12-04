@@ -212,7 +212,6 @@ unsafe fn import_box(
         let runtime_ref = &*runtime;
         let runtime = runtime_ref.runtime.clone();
         let tokio_rt = runtime_ref.tokio_rt.clone();
-        let liveness = runtime_ref.liveness.clone();
         let queue = runtime_ref.queue.clone();
         let liveness = Arc::clone(&runtime_ref.liveness);
         let box_tokio_rt = tokio_rt.clone();
@@ -232,7 +231,6 @@ unsafe fn import_box(
                     handle: Arc::new(handle),
                     box_id,
                     tokio_rt: box_tokio_rt,
-                    liveness,
                     queue: box_queue,
                     liveness,
                 }))

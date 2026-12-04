@@ -167,18 +167,19 @@ class TestWrapperForwardingAndGuards:
         native_box.exec_sync.assert_not_called()
 
     def test_sync_box_exec_sync_forwards_arguments(self):
+        import asyncio
+
         pytest.importorskip("greenlet")
         from boxlite.sync_api._box import SyncBox
 
         expected = MagicMock()
-        coro = object()
         async_box = MagicMock()
-        async_box.exec_sync.return_value = coro
+        async_box.exec_sync = AsyncMock(return_value=expected)
         runtime = MagicMock()
 
         sync_box = SyncBox(runtime, async_box)
         sync_box._sync_helper = MagicMock()
-        sync_box._sync_helper._sync.return_value = expected
+        sync_box._sync_helper._sync.side_effect = asyncio.run
         res = sync_box.exec_sync(
             "ls",
             args=["-la"],
@@ -190,7 +191,7 @@ class TestWrapperForwardingAndGuards:
         )
 
         assert res is expected
-        async_box.exec_sync.assert_called_once_with(
+        async_box.exec_sync.assert_awaited_once_with(
             "ls",
             args=["-la"],
             env=[("A", "1")],
@@ -199,7 +200,7 @@ class TestWrapperForwardingAndGuards:
             cwd="/var",
             max_output_bytes=2048,
         )
-        sync_box._sync_helper._sync.assert_called_once_with(coro)
+        sync_box._sync_helper._sync.assert_called_once()
 
     def test_sync_simplebox_exec_sync_requires_running(self):
         pytest.importorskip("greenlet")
@@ -232,13 +233,9 @@ class TestWrapperForwardingAndGuards:
             stdout_truncated=False,
             stderr_truncated=True,
         )
-        coro = object()
-        async_box = MagicMock()
-        async_box.exec_sync.return_value = coro
         sync_box = MagicMock()
-        sync_box._box = async_box
+        sync_box.exec_sync.return_value = sync_res
         runtime = MagicMock()
-        runtime._sync.return_value = sync_res
 
         box = SyncSimpleBox.__new__(SyncSimpleBox)
         box._started = True
@@ -264,7 +261,7 @@ class TestWrapperForwardingAndGuards:
             stdout_truncated=False,
             stderr_truncated=True,
         )
-        async_box.exec_sync.assert_called_once_with(
+        sync_box.exec_sync.assert_called_once_with(
             "cat",
             args=["/etc/hosts"],
             env=[("K", "V")],
@@ -273,7 +270,7 @@ class TestWrapperForwardingAndGuards:
             cwd="/",
             max_output_bytes=8192,
         )
-        runtime._sync.assert_called_once_with(coro)
+        runtime._sync.assert_not_called()
 
     def test_sync_simplebox_exec_default_uses_streaming(self):
         import asyncio
@@ -340,7 +337,7 @@ class TestWrapperForwardingAndGuards:
         assert box.id == "box-id-123"
         with pytest.raises(RuntimeError, match="not running"):
             box.exec("echo", "after-exit", sync=True)
-        sync_box._box.exec_sync.assert_not_called()
+        sync_box.exec_sync.assert_not_called()
 
         # 2. Failed __exit__ stop still marks _started=False and stops owned runtime.
         failing_box = MagicMock()
@@ -363,15 +360,12 @@ class TestWrapperForwardingAndGuards:
             stdout_truncated=False,
             stderr_truncated=False,
         )
-        coro = object()
         sync_box2 = MagicMock()
         sync_box2.id = "box-id-456"
-        sync_box2._box = MagicMock()
-        sync_box2._box.exec_sync.return_value = coro
+        sync_box2.exec_sync.return_value = sync_res
         sync_box2.stop.side_effect = [OSError("transient stop failure"), None]
         runtime2 = MagicMock()
         runtime2.create.return_value = sync_box2
-        runtime2._sync.return_value = sync_res
 
         box2 = make_box(runtime2)
         box2.__enter__()
@@ -381,14 +375,65 @@ class TestWrapperForwardingAndGuards:
         assert box2.exec("echo", "still-running", sync=True) == ExecResult(
             exit_code=0, stdout="ok", stderr=""
         )
-        sync_box2._box.exec_sync.assert_called_once()
+        sync_box2.exec_sync.assert_called_once()
 
         # 4. Successful stop() marks _started=False while keeping .id readable.
         box2.stop()
         assert box2.id == "box-id-456"
         with pytest.raises(RuntimeError, match="not running"):
             box2.exec("echo", "after-stop", sync=True)
-        assert sync_box2._box.exec_sync.call_count == 1
+        assert sync_box2.exec_sync.call_count == 1
+
+    def test_sync_box_exec_sync_closed_loop_does_not_call_underlying_exec_sync(self):
+        import asyncio
+
+        pytest.importorskip("greenlet")
+        from boxlite.sync_api._box import SyncBox
+
+        closed_loop = asyncio.new_event_loop()
+        closed_loop.close()
+        runtime = MagicMock()
+        runtime.loop = closed_loop
+        runtime.dispatcher_fiber = MagicMock()
+        async_box = MagicMock()
+
+        sync_box = SyncBox(runtime, async_box)
+
+        async def invoke_under_active_loop():
+            with pytest.raises(RuntimeError, match="Event loop is closed"):
+                sync_box.exec_sync("echo", args=["hi"])
+
+        asyncio.run(invoke_under_active_loop())
+        async_box.exec_sync.assert_not_called()
+
+    def test_sync_simplebox_exec_sync_closed_loop_does_not_call_underlying_exec_sync(
+        self,
+    ):
+        import asyncio
+
+        pytest.importorskip("greenlet")
+        from boxlite.sync_api._box import SyncBox
+        from boxlite.sync_api._simplebox import SyncSimpleBox
+
+        closed_loop = asyncio.new_event_loop()
+        closed_loop.close()
+        box_runtime = MagicMock()
+        box_runtime.loop = closed_loop
+        box_runtime.dispatcher_fiber = MagicMock()
+        async_box = MagicMock()
+        sync_box = SyncBox(box_runtime, async_box)
+
+        box = SyncSimpleBox.__new__(SyncSimpleBox)
+        box._started = True
+        box._box = sync_box
+        box._runtime = MagicMock()
+
+        async def invoke_under_active_loop():
+            with pytest.raises(RuntimeError, match="Event loop is closed"):
+                box.exec("echo", "hi", sync=True)
+
+        asyncio.run(invoke_under_active_loop())
+        async_box.exec_sync.assert_not_called()
 
 
 @requires_native
@@ -579,3 +624,77 @@ class TestSyncExecOverRest:
         box = await runtime.get(BOX_ID)
         with pytest.raises(InternalError, match="201 Created"):
             await box.exec_sync("true")
+
+    def test_sync_wrappers_closed_loop_with_active_runtime_send_no_requests(
+        self, rest_server
+    ):
+        import asyncio
+
+        pytest.importorskip("greenlet")
+        from boxlite.sync_api._simplebox import SyncSimpleBox
+
+        url, _, requests = rest_server
+
+        with boxlite.SyncBoxlite.rest(boxlite.BoxliteRestOptions(url=url)) as rt1:
+            sync_box = rt1.get(BOX_ID)
+            assert sync_box is not None
+            simple_box = SyncSimpleBox.__new__(SyncSimpleBox)
+            simple_box._runtime = rt1
+            simple_box._box = sync_box
+            simple_box._started = True
+
+        exec_requests_before = [
+            req for req in requests if req[0] == "POST" and req[1].endswith("/exec")
+        ]
+        assert exec_requests_before == []
+
+        with boxlite.SyncBoxlite.rest(boxlite.BoxliteRestOptions(url=url)):
+            with pytest.raises(RuntimeError, match="Event loop is closed"):
+                sync_box.exec_sync("true")
+            with pytest.raises(RuntimeError):
+                simple_box.exec("true", sync=True)
+
+        async def call_inside_running_event_loop():
+            with pytest.raises(RuntimeError, match="Event loop is closed"):
+                sync_box.exec_sync("true")
+            with pytest.raises(RuntimeError):
+                simple_box.exec("true", sync=True)
+
+        asyncio.run(call_inside_running_event_loop())
+
+        exec_requests_after = [
+            req for req in requests if req[0] == "POST" and req[1].endswith("/exec")
+        ]
+        assert exec_requests_after == []
+
+    def test_sync_simplebox_after_same_runtime_restart_rejects_with_zero_requests(
+        self, rest_server
+    ):
+        pytest.importorskip("greenlet")
+        from boxlite.sync_api._simplebox import SyncSimpleBox
+
+        url, _, requests = rest_server
+
+        rt = boxlite.SyncBoxlite.rest(boxlite.BoxliteRestOptions(url=url))
+        rt.start()
+        try:
+            sync_box = rt.get(BOX_ID)
+            assert sync_box is not None
+            simple_box = SyncSimpleBox.__new__(SyncSimpleBox)
+            simple_box._runtime = rt
+            simple_box._box = sync_box
+            simple_box._started = True
+        finally:
+            rt.stop()
+
+        rt.start()
+        try:
+            with pytest.raises(RuntimeError, match="Event loop is closed"):
+                simple_box.exec("true", sync=True)
+        finally:
+            rt.stop()
+
+        exec_requests = [
+            req for req in requests if req[0] == "POST" and req[1].endswith("/exec")
+        ]
+        assert exec_requests == []

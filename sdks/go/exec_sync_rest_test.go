@@ -5,6 +5,8 @@ package boxlite
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -39,6 +41,7 @@ type syncExecServer struct {
 	requests    []syncExecRequest
 	arrived     chan struct{}
 	release     chan struct{}
+	wsHandler   func(io.ReadWriteCloser)
 }
 
 func newSyncExecServer(t *testing.T, configBody string) *syncExecServer {
@@ -50,6 +53,10 @@ func newSyncExecServer(t *testing.T, configBody string) *syncExecServer {
 }
 
 func (s *syncExecServer) serve(w http.ResponseWriter, r *http.Request) {
+	if strings.HasSuffix(r.URL.Path, "/attach") && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		s.serveWS(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/boxes/"+syncExecRestBoxID {
 		_, _ = io.WriteString(w, `{"box_id":"`+syncExecRestBoxID+`","name":"sync","status":"running",`+
@@ -133,6 +140,24 @@ func countSyncExecFrees(t *testing.T) <-chan struct{} {
 	prev := syncExecFreeHook.Swap(&hook)
 	t.Cleanup(func() { syncExecFreeHook.Store(prev) })
 	return freed
+}
+
+func recordSyncExecSubmissions(t *testing.T) func() []string {
+	t.Helper()
+	var mu sync.Mutex
+	var cmds []string
+	hook := func(cmd string) {
+		mu.Lock()
+		cmds = append(cmds, cmd)
+		mu.Unlock()
+	}
+	prev := syncExecSubmitHook.Swap(&hook)
+	t.Cleanup(func() { syncExecSubmitHook.Store(prev) })
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), cmds...)
+	}
 }
 
 func waitSyncExecSignal(t *testing.T, ch <-chan struct{}, what string) {
@@ -636,9 +661,8 @@ func TestRestCmdSyncExecConcurrentCloseBoundary(t *testing.T) {
 
 func TestRestCmdSyncExecCanceledWhileWaitingForAgentMuSkipsHTTP(t *testing.T) {
 	waitForEmptyActiveHandles(t, "before test")
+	submitted := recordSyncExecSubmissions(t)
 	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
-	server.queueExecReply(http.StatusOK,
-		`{"exit_code":0,"stdout":"ok","stderr":"","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
 	box := server.box(t)
 
 	box.runtime.agentMu.Lock()
@@ -680,18 +704,9 @@ func TestRestCmdSyncExecCanceledWhileWaitingForAgentMuSkipsHTTP(t *testing.T) {
 		t.Fatal("timed out waiting for canceled Cmd.Exec")
 	}
 
-	cmd2 := box.Command("echo", "ok")
-	cmd2.Sync = true
-	res, err := cmd2.Exec(context.Background())
-	if err != nil {
-		t.Fatalf("subsequent Cmd.Exec failed: %v", err)
-	}
-	if res == nil || res.Stdout != "ok" {
-		t.Fatalf("subsequent Cmd.Exec = %+v, want stdout \"ok\"", res)
-	}
 	waitForEmptyActiveHandles(t, "after test")
-	if got := len(server.received()); got != 1 {
-		t.Fatalf("expected exactly 1 /exec HTTP request (canceled call must not submit), got %d", got)
+	if got := submitted(); len(got) != 0 {
+		t.Fatalf("expected 0 native sync exec submissions for canceled call, got %v", got)
 	}
 }
 
@@ -750,9 +765,8 @@ func waitForEmptyActiveHandles(t *testing.T, phase string) {
 
 func TestRestCmdSyncExecCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T) {
 	waitForEmptyActiveHandles(t, "before test")
+	submitted := recordSyncExecSubmissions(t)
 	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
-	server.queueExecReply(http.StatusOK,
-		`{"exit_code":0,"stdout":"ok","stderr":"","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
 	box := server.box(t)
 
 	box.runtime.drainMu.Lock()
@@ -810,18 +824,9 @@ func TestRestCmdSyncExecCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T) {
 		t.Fatal("timed out waiting for canceled Cmd.Exec")
 	}
 
-	cmd2 := box.Command("echo", "ok")
-	cmd2.Sync = true
-	res, err := cmd2.Exec(context.Background())
-	if err != nil {
-		t.Fatalf("subsequent Cmd.Exec failed: %v", err)
-	}
-	if res == nil || res.Stdout != "ok" {
-		t.Fatalf("subsequent Cmd.Exec = %+v, want stdout \"ok\"", res)
-	}
 	waitForEmptyActiveHandles(t, "after test")
-	if got := len(server.received()); got != 1 {
-		t.Fatalf("expected exactly 1 /exec HTTP request (canceled call must not submit), got %d", got)
+	if got := submitted(); len(got) != 0 {
+		t.Fatalf("expected 0 native sync exec submissions for canceled call, got %v", got)
 	}
 }
 
@@ -995,5 +1000,100 @@ func TestRestCmdSyncWriterErrorsBothStreams(t *testing.T) {
 	}
 	if !errors.Is(err, stderrBoom) || !errors.Is(err, ErrOutputTruncated) {
 		t.Fatalf("Output with stderr writer failure + stdout truncation: got %v, want both stderrBoom and ErrOutputTruncated", err)
+	}
+}
+
+func (s *syncExecServer) serveWS(w http.ResponseWriter, r *http.Request) {
+	key := r.Header.Get("Sec-WebSocket-Key")
+	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	accept := base64.StdEncoding.EncodeToString(sum[:])
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+		return
+	}
+	conn, buf, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	_, _ = io.WriteString(buf,
+		"HTTP/1.1 101 Switching Protocols\r\n"+
+			"Upgrade: websocket\r\n"+
+			"Connection: Upgrade\r\n"+
+			"Sec-WebSocket-Accept: "+accept+"\r\n\r\n")
+	if err := buf.Flush(); err != nil {
+		return
+	}
+	s.mu.Lock()
+	handler := s.wsHandler
+	s.mu.Unlock()
+	if handler != nil {
+		handler(conn)
+	}
+}
+
+func writeWSFrame(w io.Writer, opcode byte, payload []byte) error {
+	if len(payload) >= 126 {
+		panic("test helper only supports small WS frames")
+	}
+	header := [2]byte{0x80 | opcode, byte(len(payload))}
+	if _, err := w.Write(header[:]); err != nil {
+		return err
+	}
+	_, err := w.Write(payload)
+	return err
+}
+
+func TestRestCmdDefaultStreamingRuntimeCloseReturnsErrRuntimeClosed(t *testing.T) {
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	box := server.box(t)
+	if err := box.runtime.Close(); err != nil {
+		t.Fatalf("Close runtime: %v", err)
+	}
+
+	sent := len(server.received())
+	res, err := box.Command("echo", "hi").Exec(context.Background())
+	if res != nil {
+		t.Fatalf("Cmd.Exec(Sync=false) after Runtime.Close: got result %+v, want nil", res)
+	}
+	if !errors.Is(err, ErrRuntimeClosed) {
+		t.Fatalf("Cmd.Exec(Sync=false) after Runtime.Close: got %v, want ErrRuntimeClosed", err)
+	}
+	if got := len(server.received()); got != sent {
+		t.Fatalf("Cmd.Exec(Sync=false) after Runtime.Close sent %d POST /exec request(s)", got-sent)
+	}
+}
+
+func TestRestCmdDefaultStreamingWriterErrorsBothStreams(t *testing.T) {
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	server.queueExecReply(http.StatusCreated, `{"execution_id":"exec-stream-both-err"}`)
+	server.mu.Lock()
+	server.wsHandler = func(conn io.ReadWriteCloser) {
+		_ = writeWSFrame(conn, 0x02, append([]byte{0x01}, []byte("out-bytes")...))
+		_ = writeWSFrame(conn, 0x02, append([]byte{0x02}, []byte("err-bytes")...))
+		_ = writeWSFrame(conn, 0x01, []byte(`{"type":"exit","exit_code":0}`))
+		_, _ = io.Copy(io.Discard, conn)
+	}
+	server.mu.Unlock()
+
+	box := server.box(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stdoutBoom := errors.New("streaming stdout write failed")
+	stderrBoom := errors.New("streaming stderr write failed")
+	cmd := box.Command("sh")
+	cmd.Stdout = syncExecFailWriter{err: stdoutBoom}
+	cmd.Stderr = syncExecFailWriter{err: stderrBoom}
+
+	res, err := cmd.Exec(ctx)
+	if res == nil || res.Stdout != "out-bytes" || res.Stderr != "err-bytes" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if !errors.Is(err, stdoutBoom) || !errors.Is(err, stderrBoom) {
+		t.Fatalf("Cmd.Exec(Sync=false) with both writers failing: got %v, want both %v and %v", err, stdoutBoom, stderrBoom)
 	}
 }

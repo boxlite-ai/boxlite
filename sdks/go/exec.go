@@ -598,7 +598,10 @@ type Cmd struct {
 	// or 30s default when Sync is true.
 	Timeout time.Duration
 	// Sync opts in to the synchronous non-interactive fast path (POST /exec
-	// with sync: true) instead of streaming execution.
+	// with sync: true) instead of streaming execution. When Sync is true,
+	// canceling ctx only stops waiting locally and does not terminate a
+	// command already submitted to the runtime or guest; set Timeout to
+	// bound command execution duration.
 	Sync bool
 	// MaxOutputBytes caps per-stream captured output in bytes when Sync is
 	// true (0 = runtime default 1 MiB). Setting MaxOutputBytes when Sync is
@@ -614,6 +617,9 @@ type Cmd struct {
 // When Sync is true, it uses the synchronous non-interactive fast path and
 // populates StdoutTruncated, StderrTruncated, and ErrorMessage; if Stdout or
 // Stderr writers are set, the captured output is also written to them.
+// Canceling ctx while Sync is true only stops waiting locally and does not
+// terminate a command already submitted to the runtime or guest; set
+// Cmd.Timeout to bound command execution duration.
 func (c *Cmd) Exec(ctx context.Context) (*ExecResult, error) {
 	if c == nil || c.box == nil {
 		return nil, errBoxClosed
@@ -655,6 +661,22 @@ func (c *Cmd) Exec(ctx context.Context) (*ExecResult, error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.box.runtime == nil {
+		return nil, errBoxClosed
+	}
+	c.box.runtime.agentMu.RLock()
+	runtimeClosed := c.box.runtime.agentClosed
+	if !runtimeClosed && c.box.runtime.closing != nil {
+		select {
+		case <-c.box.runtime.closing:
+			runtimeClosed = true
+		default:
+		}
+	}
+	c.box.runtime.agentMu.RUnlock()
+	if runtimeClosed {
+		return nil, ErrRuntimeClosed
 	}
 
 	var stdoutBuf, stderrBuf []byte
@@ -701,15 +723,15 @@ func (c *Cmd) Exec(ctx context.Context) (*ExecResult, error) {
 		Stdout:   string(stdoutBuf),
 		Stderr:   string(stderrBuf),
 	}
+	var writeErr error
 	if stdoutCapture != nil {
-		if werr := stdoutCapture.firstErr(); werr != nil {
-			return res, werr
-		}
+		writeErr = joinErrors(writeErr, stdoutCapture.firstErr())
 	}
 	if stderrCapture != nil {
-		if werr := stderrCapture.firstErr(); werr != nil {
-			return res, werr
-		}
+		writeErr = joinErrors(writeErr, stderrCapture.firstErr())
+	}
+	if writeErr != nil {
+		return res, writeErr
 	}
 	return res, nil
 }

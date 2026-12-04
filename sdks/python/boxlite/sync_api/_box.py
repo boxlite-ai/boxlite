@@ -170,8 +170,9 @@ class SyncBox:
         Returns:
             SyncExecResult with exit_code, stdout, stderr, truncation flags, and error_message.
         """
-        return self._sync(
-            self._box.exec_sync(
+
+        async def _exec_sync():
+            return await self._box.exec_sync(
                 command,
                 args=args,
                 env=env,
@@ -180,7 +181,8 @@ class SyncBox:
                 cwd=cwd,
                 max_output_bytes=max_output_bytes,
             )
-        )
+
+        return self._sync(_exec_sync())
 
     def stop(self) -> None:
         """Stop the box (preserves state for potential restart)."""
