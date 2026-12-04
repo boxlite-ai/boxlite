@@ -83,21 +83,37 @@ native stub checks do not satisfy this real VM/storage acceptance case.
 
 ### Named secret lifecycle
 
-Run the named secret case against a disposable deployment with Secret Server write and fetch roles, a registered Runner, and HTTPS preview access.
+The Cloud identity step on dev and stage runs `test_named_secret_cloud` with
+`p2` as the owner and `p1` as the foreign organization. Both keys need
+`write:boxes`, `delete:boxes`, and `read:secrets`. The owner also needs
+`write:secrets`. Configure both profiles for the same HTTPS API with Secret
+Server write and fetch roles, a registered Runner, and HTTPS Preview access.
 
-- Give the owner API key Box creation, `read:secrets`, and `write:secrets` permissions.
-- Set `BOXLITE_E2E_FOREIGN_PROFILE` to a Box creator in a second organization on the same API.
-- Set `BOXLITE_E2E_SECRET_PGSERVICE` to a libpq service that can count Box-owned rows in the Secret Server's `secret` table.
+With the Python SDK installed and the two Cloud profiles configured, run:
 
-With the checkout's Python SDK installed and the API profile configured, run
-`pytest apps/e2e/cases/test_named_secret_lifecycle.py -v` from the repository root.
+```bash
+BOXLITE_E2E_PROFILE=p2 BOXLITE_E2E_FOREIGN_PROFILE=p1 \
+  BOXLITE_E2E_SKIP_PATH_VERIFY=1 make test:rest:e2e AUTH=api-key FILTER=named_secret_cloud
+```
 
-| Box lifecycle | Expected result |
+| Lifecycle | Cloud assertion |
 | --- | --- |
-| A runs, then stops before B exists | Both HTTPS requests succeed while A runs. Stopped A alone blocks deletion of the shared ID with 409. |
-| B starts, then A restarts | B uses the shared secret. A repeats the private and shared HTTPS requests successfully. |
-| A is destroyed | A's private row disappears. B makes a fresh HTTPS request and alone blocks deletion with 409. |
-| B is destroyed | Deleting the shared ID and repeating the delete both return 204. The ID disappears from the list. |
+| Save and list the named secret | The create response contains only ID and name. The list preserves all five metadata fields, including the literal template and custom placeholder. Page size 101 returns 400. |
+| Use the foreign profile | Its list excludes the secret, and creating a Box with the same reference returns 404. |
+| A starts | The HTTPS verifier returns 204 with the inline header and 403 without it. A creates a child with 201 and reads it with 200. Omitting Authorization returns 401. |
+| A stops before B exists | The stopped Box alone blocks deletion of the shared secret with 409. |
+| B starts, then A restarts | B reads the same child, and A can use both credentials again. The environments of A, B, and restarted A contain their placeholders and neither original value. |
+| A is destroyed | A returns 404. B still reads the same child and blocks deletion with 409. |
+| B is destroyed | The first and repeat requests return 204, and the old ID is absent from the list. |
+
+The verifier, child, and referring Boxes have unique names and bounded
+lifetimes. Teardown runs on failure and waits for destruction before retiring
+the named secret. Guest output and response bodies stay out of assertion messages.
+
+For direct private-row checks, run `test_named_secret_lifecycle` on a disposable
+deployment. Set `BOXLITE_E2E_SECRET_PGSERVICE` to a libpq service with read access
+to the Secret Server's `secret` table. That case verifies the private row
+survives stop and disappears after A is destroyed.
 
 ### Dashboard Quickstart
 

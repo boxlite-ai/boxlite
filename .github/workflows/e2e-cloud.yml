@@ -50,7 +50,8 @@
 # and the credential step says so by name.
 #
 # The main suite reads [profiles.p1]. Dev and stage additionally test private access
-# with p2 as owner, p2_readonly in the same org, and p1 in a different org.
+# and named secrets with p2 as owner and p1 in a different org.
+# Private access also uses p2_readonly in p2's org.
 # The image catalog lane also uses p2, isolating its quota from the main suite.
 # Profiles are written to ~/.boxlite/credentials.toml and every request is
 # `Authorization: Bearer <token>` (apps/e2e/lib/e2e_auth.py).
@@ -563,7 +564,7 @@ jobs:
         id: identity
         continue-on-error: &capture-release-e2e ${{ inputs.allow_e2e_override && inputs.stage == 'dev' && inputs.candidate_id != '' && inputs.deployment_attempt != '' }}
         if: ${{ (inputs.stage || 'dev') == 'dev' || inputs.stage == 'stage' }}
-        timeout-minutes: 5
+        timeout-minutes: 10
         env:
           BOXLITE_E2E_EXIT_FILE: ${{ inputs.allow_e2e_override && format('{0}/pytest-identities.exitcode', github.workspace) || '' }}
           BOXLITE_E2E_SKIP_PATH_VERIFY: '1'
@@ -577,7 +578,7 @@ jobs:
             --junit-xml=${{ github.workspace }}/pytest-identities.xml
         run: |
           unset BOXLITE_E2E_API_URL BOXLITE_E2E_API_KEY BOXLITE_E2E_PREFIX
-          make test:rest:e2e AUTH=api-key FILTER=preview_private_identity_permissions
+          make test:rest:e2e AUTH=api-key FILTER='preview_private_identity_permissions or named_secret_cloud'
 
       # Catalog lifecycle tests must reach the registry even if the main
       # suite's organization has exhausted its image slots. Reuse the SDK
@@ -619,7 +620,7 @@ jobs:
             --junit-xml=${{ github.workspace }}/pytest-junit.xml
         run: |
           set -euo pipefail
-          selection='not preview_private_identity_permissions'
+          selection='not (preview_private_identity_permissions or named_secret_cloud)'
           if [ "$STAGE" = prod ]; then
             export PYTEST_ADDOPTS="$PYTEST_ADDOPTS -m smoke"
             selection=''
