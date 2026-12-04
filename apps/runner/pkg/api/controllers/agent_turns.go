@@ -55,9 +55,9 @@ func (lookup agentBoxLookup) respond(c *gin.Context) {
 }
 
 func invalidAgentInput(c *gin.Context, err error) {
+	closeUnreadAgentBody(c)
 	var limit *http.MaxBytesError
 	if errors.As(err, &limit) {
-		closeUnreadAgentBody(c)
 		writeAgentError(c, err)
 		return
 	}

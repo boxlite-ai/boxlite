@@ -117,7 +117,6 @@ func (lookup agentBoxLookup) openEvents(ctx context.Context, boxID, agentID stri
 func agentEventsHandler(shutdown context.Context, open openAgentEvents, heartbeatInterval, writeTimeout time.Duration) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		if ctx.Request.ContentLength != 0 {
-			closeUnreadAgentBody(ctx)
 			invalidAgentInput(ctx, errors.New("event subscriptions accept no request body"))
 			return
 		}

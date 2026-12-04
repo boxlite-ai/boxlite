@@ -35,7 +35,7 @@ func limitAgentJSONBody(ctx *gin.Context) {
 // HTTP/1 can drain unread bodies both when writing headers and when finishing
 // the request. Closing the connection and expiring reads bound both paths.
 func closeUnreadAgentBody(ctx *gin.Context) {
-	if ctx.Request.ProtoMajor == 1 {
+	if ctx.Request.ProtoMajor == 1 && ctx.Request.ContentLength != 0 {
 		ctx.Header("Connection", "close")
 		_ = agentResponseController(ctx).SetReadDeadline(time.Now())
 	}

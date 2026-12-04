@@ -122,6 +122,11 @@ func TestAgentEventsRejectsUnfinishedRequestBody(t *testing.T) {
 	}
 	router := gin.New()
 	router.GET("/events", agentEventsHandler(context.Background(), open, time.Second, time.Second))
+	checkAgentHTTPRejectionCloses(t, router, "GET /events HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n", "event subscriptions accept no request body")
+}
+
+func checkAgentHTTPRejectionCloses(t *testing.T, router http.Handler, request, message string) {
+	t.Helper()
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
 	conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
@@ -132,7 +137,7 @@ func TestAgentEventsRejectsUnfinishedRequestBody(t *testing.T) {
 	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.WriteString(conn, "GET /events HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n"); err != nil {
+	if _, err := io.WriteString(conn, request); err != nil {
 		t.Fatal(err)
 	}
 	reader := bufio.NewReader(conn)
@@ -145,7 +150,7 @@ func TestAgentEventsRejectsUnfinishedRequestBody(t *testing.T) {
 		t.Fatalf("status=%d closes=%t", response.StatusCode, response.Close)
 	}
 	var payload agentErrorResponse
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil || payload.Error.Code != "invalid_argument" {
+	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil || payload.Error.Code != "invalid_argument" || payload.Error.Message != message {
 		t.Fatalf("body=%+v err=%v", payload, err)
 	}
 	if _, err := reader.Peek(1); err != io.EOF {

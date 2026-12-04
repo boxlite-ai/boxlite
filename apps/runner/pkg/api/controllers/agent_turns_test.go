@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -17,6 +18,7 @@ import (
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/middlewares"
 	"github.com/gin-gonic/gin"
+	sloggin "github.com/samber/slog-gin"
 )
 
 const sdkBoxRecord = `{"box_id":"box1","name":"test","status":"configured","created_at":"2026-07-14T00:00:00Z","updated_at":"2026-07-14T00:00:00Z","pid":null,"image":"alpine","cpus":1,"memory_mib":256}`
@@ -138,6 +140,20 @@ func TestAgentJSONBodySizeLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAgentPOSTRejectsUnfinishedRequestBody(t *testing.T) {
+	router := gin.New()
+	router.Use(PreserveAgentResponseWriter, sloggin.New(slog.New(slog.DiscardHandler)))
+	group := router.Group("/v1/boxes", AgentAuthentication("secret"))
+	registerAgentRoutes(group, t.Context(), func(context.Context, string) (*boxlite.Box, error) {
+		t.Error("invalid request reached the SDK lookup")
+		return nil, &boxlite.Error{Code: boxlite.ErrNotFound, Message: "box not found"}
+	})
+	const request = "POST /v1/boxes/box1/agents/session/turns HTTP/1.1\r\n" +
+		"Host: localhost\r\nAuthorization: Bearer secret\r\nContent-Length: 3\r\n" +
+		"Idempotency-Key: first\r\nIdempotency-Key: second\r\n\r\n"
+	checkAgentHTTPRejectionCloses(t, router, request, "invalid idempotency key")
 }
 
 func TestAgentTurnForwardingThroughSDK(t *testing.T) {
