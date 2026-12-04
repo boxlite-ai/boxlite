@@ -1726,6 +1726,26 @@ mod tests {
         });
     }
 
+    /// The core-conversion guard is the typed contract's last line of defense:
+    /// a `sub_path` without a managed volume has no server-side selector to
+    /// name, so `into_core` must reject it even when extraction let it through.
+    #[test]
+    fn into_core_rejects_sub_path_without_a_managed_volume() {
+        let spec = PyVolumeSpec {
+            managed_volume: None,
+            host_path: "/tmp/data".to_owned(),
+            guest_path: "/data".to_owned(),
+            read_only: false,
+            sub_path: Some("team/backend".to_owned()),
+        };
+
+        let error = spec.into_core().expect_err("a host bind has no sub_path");
+        assert!(
+            error.to_string().contains("sub_path requires managed_volume"),
+            "{error}"
+        );
+    }
+
     /// `tty` is a concrete `bool` on core `BoxOptions`, not an `Option`, so the
     /// conversion has to distinguish "caller asked" from "caller said nothing".
     /// Without the `if let Some(tty)` arm this silently stays false and

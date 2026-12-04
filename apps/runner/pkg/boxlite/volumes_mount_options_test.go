@@ -467,4 +467,71 @@ func TestPreflightVolumeSubPathFailsClosedWithoutFollowingLinks(t *testing.T) {
 	})
 }
 
+// preflight mount checks must fail closed before any mount command runs: a
+// file or symlink at the mount point can never become a volume boundary, and
+// an incomplete filestore target has no address to mount from.
+func TestEnsureVolumeMountPreflightChecksFailBeforeMounting(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	useVolumeMountBasePath(t, base)
+	c := filestoreTestClient(t)
+
+	t.Run("fuse mount point rejects a regular file", func(t *testing.T) {
+		file := filepath.Join(base, "mount-file")
+		if err := os.WriteFile(file, []byte("data"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		err := c.ensureVolumeFuseMounted(ctx, "vol-1", file)
+		if err == nil || !strings.Contains(err.Error(), "VOLUME_SUBPATH_INVALID") {
+			t.Fatalf("file mount point error = %v, want VOLUME_SUBPATH_INVALID", err)
+		}
+	})
+
+	t.Run("fuse mount point rejects a symlink up front", func(t *testing.T) {
+		real := filepath.Join(base, "real-dir")
+		if err := os.Mkdir(real, 0755); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(base, "mount-link")
+		if err := os.Symlink(real, link); err != nil {
+			t.Fatal(err)
+		}
+
+		err := c.ensureVolumeFuseMounted(ctx, "vol-1", link)
+		if err == nil || !strings.Contains(err.Error(), "VOLUME_SUBPATH_INVALID") {
+			t.Fatalf("symlink mount point error = %v, want VOLUME_SUBPATH_INVALID", err)
+		}
+	})
+
+	t.Run("fuse mount point rejects an uninspectable path", func(t *testing.T) {
+		// A mount point beneath a regular file makes lstat fail with ENOTDIR,
+		// which is not IsNotExist: the flow must report it as an invalid root
+		// rather than treat the path as absent and create it.
+		file := filepath.Join(base, "mount-file")
+		if err := os.WriteFile(file, []byte("data"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		err := c.ensureVolumeFuseMounted(ctx, "vol-1", filepath.Join(file, "mount"))
+		if err == nil || !strings.Contains(err.Error(), "VOLUME_ROOT_INVALID") {
+			t.Fatalf("uninspectable mount point error = %v, want VOLUME_ROOT_INVALID", err)
+		}
+	})
+
+	t.Run("filestore target requires server and export", func(t *testing.T) {
+		instance := "ml-scratch"
+		err := c.ensureFilestoreMounted(ctx, &dto.FilestoreRef{Instance: instance, Export: "/vol1"}, filepath.Join(base, "nfs-root"), filestoreMountPrefix+instance)
+		if err == nil || !strings.Contains(err.Error(), instance) {
+			t.Fatalf("missing server error = %v, want an error naming the instance", err)
+		}
+		err = c.ensureFilestoreMounted(ctx, &dto.FilestoreRef{Instance: instance, Server: "10.0.0.7"}, filepath.Join(base, "nfs-root"), filestoreMountPrefix+instance)
+		if err == nil || !strings.Contains(err.Error(), instance) {
+			t.Fatalf("missing export error = %v, want an error naming the instance", err)
+		}
+		if err := validateFilestoreTarget(&dto.FilestoreRef{Instance: instance, Server: "10.0.0.7", Export: "/vol1"}); err != nil {
+			t.Fatalf("complete target rejected: %v", err)
+		}
+	})
+}
+
 func ptrTo(value string) *string { return &value }

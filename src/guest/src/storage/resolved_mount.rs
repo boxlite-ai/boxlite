@@ -2,8 +2,8 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
-use nix::fcntl::{open, openat2, OFlag, OpenHow, ResolveFlag};
-use nix::mount::{mount, umount, MsFlags};
+use nix::fcntl::{OFlag, OpenHow, ResolveFlag, open, openat2};
+use nix::mount::{MsFlags, mount, umount};
 use nix::sys::stat::Mode;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -230,16 +230,14 @@ fn open_subdir(
 
 fn sub_path_error(sub_path: &str, error: nix::errno::Errno) -> BoxliteError {
     match error {
-        nix::errno::Errno::ENOENT => {
-            BoxliteError::NotFound(format!(
+        nix::errno::Errno::ENOENT => BoxliteError::NotFound(format!(
             "VOLUME_SUBPATH_NOT_FOUND: volume sub_path {sub_path:?} does not exist"
-        ))
-        }
-        nix::errno::Errno::ELOOP | nix::errno::Errno::ENOTDIR => BoxliteError::InvalidArgument(
-            format!(
+        )),
+        nix::errno::Errno::ELOOP | nix::errno::Errno::ENOTDIR => {
+            BoxliteError::InvalidArgument(format!(
                 "VOLUME_SUBPATH_INVALID: volume sub_path {sub_path:?} contains a symlink or non-directory component"
-            ),
-        ),
+            ))
+        }
         nix::errno::Errno::ENOSYS => BoxliteError::Unsupported(format!(
             "VOLUME_SUBPATH_UNSUPPORTED: volume sub_path {sub_path:?} requires openat2 support: {error}"
         )),
@@ -483,6 +481,48 @@ mod tests {
         assert!(
             matches!(&error, BoxliteError::NotFound(_))
                 && error.to_string().contains("VOLUME_SUBPATH_NOT_FOUND"),
+            "{error:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn validate_rejects_length_and_trailing_slash_spellings() {
+        let directory = tempfile::tempdir().unwrap();
+        let invalid: [String; 4] = [
+            "team/".to_owned(),
+            format!("a/{}", "b".repeat(256)),
+            "b".repeat(4097),
+            format!("team/{}/end", "c".repeat(256)),
+        ];
+        for invalid in invalid {
+            let error = open_subdir(directory.path(), &invalid, false)
+                .err()
+                .unwrap_or_else(|| panic!("{invalid:?} must be rejected"));
+            assert!(
+                matches!(&error, BoxliteError::InvalidArgument(_))
+                    && error.to_string().contains("VOLUME_SUBPATH_INVALID"),
+                "{invalid:?}: {error:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rw_resolution_reports_mkdirat_failures_instead_of_masking_them() {
+        let root = tempfile::tempdir().unwrap();
+        // A read-only root cannot host the mkdirat fallback: the failure must
+        // surface as its own storage error, not as a silent ENOENT.
+        std::fs::set_permissions(
+            root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o500),
+        )
+        .unwrap();
+
+        let error = open_subdir(root.path(), "missing", true).expect_err("mkdirat must fail");
+        assert!(
+            matches!(&error, BoxliteError::Storage(_))
+                && error.to_string().contains("create volume sub_path"),
             "{error:?}"
         );
     }
