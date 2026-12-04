@@ -6,11 +6,10 @@ const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { test } = require('node:test')
 const { Socket } = require('node:net')
-const { join } = require('node:path')
 const { NestFactory } = require('@nestjs/core')
 const { DataSource, getMetadataArgsStorage } = require('typeorm')
 
-test('the API package contains the downloadable hosted Apps contract', () => {
+test('the API package contains the Applet contract used by Swagger', () => {
   const shipped = readFileSync(join(__dirname, '../../dist/apps/api/assets/openapi/apps.openapi.yaml'))
   assert.deepEqual(shipped, readFileSync(join(__dirname, '../../../openapi/apps.openapi.yaml')))
 })

@@ -6,7 +6,6 @@
 
 import type { NestFactory } from '@nestjs/core'
 import express from 'express'
-import type { AddressInfo } from 'node:net'
 import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
 
@@ -23,7 +22,7 @@ jest.mock('typeorm', () => ({ DataSource: class {}, MigrationExecutor: class {} 
 jest.mock('kafkajs', () => ({ Partitioners: {} }))
 jest.mock('nestjs-pino', () => ({ Logger: class {}, LoggerErrorInterceptor: jest.fn() }))
 jest.mock('@nestjs/swagger', () => ({
-  SwaggerModule: { createDocument: jest.fn(() => ({})), setup: jest.fn() },
+  SwaggerModule: { createDocument: jest.fn(() => ({ paths: {} })), setup: jest.fn() },
 }))
 jest.mock('node:fs', () => ({ readFileSync: jest.fn(() => '{}') }))
 jest.mock('./config/typed-config.service', () => ({ TypedConfigService: class {} }))
@@ -125,20 +124,13 @@ describe('API bootstrap listener', () => {
       exclude: ['internal/v1/credentials/introspect'],
     })
     const { SwaggerModule } = require('@nestjs/swagger') as typeof import('@nestjs/swagger')
-    expect(SwaggerModule.setup).toHaveBeenCalledWith(
-      'api',
-      app,
-      expect.any(Function),
-      expect.objectContaining({
-        explorer: true,
-        swaggerOptions: expect.objectContaining({
-          urls: [
-            { name: 'BoxLite platform', url: '/api-json' },
-            { name: 'Hosted Apps', url: '/api/apps.openapi.yaml' },
-          ],
-        }),
-      }),
-    )
+    const [mount, , document, options] = jest.mocked(SwaggerModule.setup).mock.calls[0]
+    expect(mount).toBe('api')
+    expect(options).not.toHaveProperty('explorer')
+    expect(options.swaggerOptions).not.toHaveProperty('urls')
+    const swagger = typeof document === 'function' ? document() : document
+    expect(swagger.paths['/api/v1/{organizationId}/apps'].get.tags).toEqual(['Applet'])
+    expect(service.register).toHaveBeenCalledWith(expect.objectContaining({ dashboard: { paths: {} } }))
     const socket = { end: jest.fn(), destroy: jest.fn() }
     const head = Buffer.from('upgrade head')
     const connect = { url: '/api/v1/org/apps/demo/envs/main/db/connect' }
@@ -163,16 +155,6 @@ describe('API bootstrap listener', () => {
     } else {
       expect(readFileSync).toHaveBeenCalledWith(expect.stringContaining('/assets/openapi/box.openapi.yaml'), 'utf8')
     }
-    const server = router.listen(0, '127.0.0.1')
-    try {
-      await new Promise<void>((resolve, reject) => server.once('listening', resolve).once('error', reject))
-      const { port } = server.address() as AddressInfo
-      const response = await fetch(`http://127.0.0.1:${port}/api/apps.openapi.yaml`)
-      expect(response.status).toBe(200)
-      expect(response.headers.get('content-type')).toContain('application/yaml')
-      expect(await response.text()).toBe(expected)
-    } finally {
-      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())))
-    }
+    expect(router.router.stack.map((layer) => layer.route?.path)).not.toContain('/api/apps.openapi.yaml')
   })
 })
