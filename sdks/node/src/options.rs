@@ -979,7 +979,8 @@ mod tests {
             sub_path: Some("team/backend".into()),
         }]);
 
-        let core = BoxOptions::try_from(options).expect("typed mount converts");
+        let core =
+            BoxOptions::try_from(CreateBoxOptions::try_from(options).unwrap()).expect("typed mount converts");
         core.mounts[0].validate().expect("typed mount is valid");
         assert!(core.volumes.is_empty());
         assert_eq!(
@@ -1005,7 +1006,8 @@ mod tests {
             sub_path: Some(String::new()),
         }]);
 
-        let core = BoxOptions::try_from(options).expect("the binding preserves the boundary value");
+        let core = BoxOptions::try_from(CreateBoxOptions::try_from(options).unwrap())
+            .expect("the binding preserves the boundary value");
         let error = core.mounts[0]
             .validate()
             .expect_err("an empty subPath is invalid");
