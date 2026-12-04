@@ -25,7 +25,10 @@
 //! or sends [`Event::DeviceFailed`] to the run thread without stopping the
 //! worker slot synchronously.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
 
 use serde::{Deserialize, Serialize};
 use virtio_queue::{Queue, QueueT};
@@ -235,13 +238,6 @@ pub(crate) struct QueueConfig {
 }
 
 /// Serializable snapshot of [`MmioTransport`] and its active device state.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Used by whole-VM virtio snapshot in later stages."
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MmioTransportState {
     pub(crate) device_id: u32,
@@ -331,13 +327,6 @@ impl MmioTransport {
 
     /// Captures the transport's register, queue, interrupt, and active device
     /// state for snapshot persistence.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Used by whole-VM virtio snapshot in later stages."
-        )
-    )]
     pub(crate) fn save_state(&self) -> std::result::Result<MmioTransportState, SnapshotError> {
         if self.spec.snapshot != SnapshotSupport::Stopped {
             return Err(SnapshotError::Unsupported);
@@ -380,13 +369,6 @@ impl MmioTransport {
     ///
     /// Requires the transport to be in its cold reset state and rolls back any
     /// partial side effects if activation or worker startup fails.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Used by whole-VM virtio snapshot in later stages."
-        )
-    )]
     pub(crate) fn restore_state(
         &mut self,
         mut state: MmioTransportState,
@@ -1094,6 +1076,18 @@ impl MmioTransport {
     }
 }
 
+const MMIO_SNAPSHOT_FORMAT: u32 = u32::from_le_bytes(*b"VMMI");
+const MMIO_SNAPSHOT_VERSION: u32 = 1;
+const MAX_MMIO_SNAPSHOT_PAYLOAD_LEN: usize = 4096;
+
+fn snapshot_error_to_vmm(err: SnapshotError) -> Error {
+    let kind = match err {
+        SnapshotError::Unsupported => io::ErrorKind::Unsupported,
+        _ => io::ErrorKind::InvalidData,
+    };
+    Error::Snapshot(io::Error::new(kind, err))
+}
+
 impl BusDevice for MmioTransport {
     fn read(&mut self, offset: u64, data: &mut [u8]) {
         if offset < CONFIG_OFFSET {
@@ -1164,6 +1158,52 @@ impl BusDevice for MmioTransport {
             return;
         }
         tracing::debug!(offset, len = data.len(), "ignoring an MMIO write");
+    }
+
+    fn snapshot_support(&self) -> SnapshotSupport {
+        self.spec.snapshot
+    }
+
+    fn save_state(&self) -> Result<DeviceSnapshot> {
+        let state = MmioTransport::save_state(self).map_err(snapshot_error_to_vmm)?;
+        let payload = postcard::to_allocvec(&state)
+            .map_err(|err| Error::Snapshot(io::Error::new(io::ErrorKind::InvalidData, err)))?;
+        Ok(DeviceSnapshot {
+            format: MMIO_SNAPSHOT_FORMAT,
+            version: MMIO_SNAPSHOT_VERSION,
+            payload,
+        })
+    }
+
+    fn restore_state(&mut self, state: DeviceSnapshot) -> Result<()> {
+        if state.format != MMIO_SNAPSHOT_FORMAT {
+            return Err(Error::Snapshot(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid virtio-mmio snapshot format",
+            )));
+        }
+        if state.version != MMIO_SNAPSHOT_VERSION {
+            return Err(Error::Snapshot(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported virtio-mmio snapshot version",
+            )));
+        }
+        if state.payload.len() > MAX_MMIO_SNAPSHOT_PAYLOAD_LEN {
+            return Err(Error::Snapshot(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized virtio-mmio snapshot payload",
+            )));
+        }
+        let (decoded, trailing) =
+            postcard::take_from_bytes::<MmioTransportState>(&state.payload)
+                .map_err(|err| Error::Snapshot(io::Error::new(io::ErrorKind::InvalidData, err)))?;
+        if !trailing.is_empty() {
+            return Err(Error::Snapshot(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing bytes in virtio-mmio snapshot payload",
+            )));
+        }
+        MmioTransport::restore_state(self, decoded).map_err(snapshot_error_to_vmm)
     }
 }
 

@@ -21,17 +21,35 @@
 //! periodic and update-ended interrupts.
 
 use std::{
+    io,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
-    bus::{BusDevice, UNCLAIMED_READ},
+    bus::{BusDevice, DeviceSnapshot, SnapshotSupport, UNCLAIMED_READ},
     error::Error,
     events::{Event, EventSender},
     irq::IrqLine,
 };
+
+const SNAPSHOT_FORMAT: u32 = u32::from_le_bytes(*b"CMOS");
+const SNAPSHOT_VERSION: u32 = 1;
+const MAX_SNAPSHOT_PAYLOAD_LEN: usize = 256;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CmosSnapshot {
+    selected: u8,
+    registers: [[u8; 32]; 4],
+    century_written: bool,
+    offset_from_clock: i64,
+    matched: bool,
+    armed_target_second: Option<i64>,
+    armed_observed_second: Option<i64>,
+}
 
 /// The clock the RTC follows, in nanoseconds since the Unix epoch.
 pub(crate) type Clock = Box<dyn Fn() -> i64 + Send>;
@@ -153,6 +171,7 @@ impl CmosRtc {
                     armed: Some(armed),
                     matched: false,
                     aie: false,
+                    paused: false,
                     stopping: false,
                 }),
                 changed: Condvar::new(),
@@ -178,8 +197,11 @@ impl CmosRtc {
 
     /// Whether the time advances: set mode is off and the divider is not in reset.
     fn clock_running(&self) -> bool {
-        self.registers[STATUS_B] & SET_MODE == 0
-            && self.registers[STATUS_A] & DIVIDER_BITS <= DIVIDER_32KHZ
+        Self::clock_running_for(&self.registers)
+    }
+
+    fn clock_running_for(registers: &[u8; 128]) -> bool {
+        registers[STATUS_B] & SET_MODE == 0 && registers[STATUS_A] & DIVIDER_BITS <= DIVIDER_32KHZ
     }
 
     fn read_register(&mut self, register: usize) -> u8 {
@@ -332,11 +354,29 @@ impl CmosRtc {
 
     /// A time register value, or `None` for a byte that is not BCD in BCD mode.
     fn decode(&self, raw: u8) -> Option<i64> {
-        if self.in_binary_mode() {
+        Self::decode_for(&self.registers, raw)
+    }
+
+    fn decode_for(registers: &[u8; 128], raw: u8) -> Option<i64> {
+        if registers[STATUS_B] & BINARY_MODE != 0 {
             return Some(raw.into());
         }
         let (tens, ones) = (raw >> 4, raw & 0x0f);
         (tens <= 9 && ones <= 9).then(|| i64::from(tens * 10 + ones))
+    }
+
+    fn alarm_fields_for(registers: &[u8; 128]) -> Option<AlarmFields> {
+        let field = |register: usize, limit: i64| match registers[register] {
+            raw if raw >= ALARM_ANY => Some(None),
+            raw => Self::decode_for(registers, raw)
+                .filter(|value| *value < limit)
+                .map(Some),
+        };
+        Some(AlarmFields {
+            second: field(SECONDS_ALARM, 60)?,
+            minute: field(MINUTES_ALARM, 60)?,
+            hour: field(HOURS_ALARM, 24)?,
+        })
     }
 
     /// The next matching guest second while the clock runs and the alarm
@@ -345,15 +385,7 @@ impl CmosRtc {
         if !self.clock_running() {
             return None;
         }
-        let field = |register: usize, limit: i64| match self.registers[register] {
-            raw if raw >= ALARM_ANY => Some(None),
-            raw => self.decode(raw).filter(|value| *value < limit).map(Some),
-        };
-        let fields = AlarmFields {
-            second: field(SECONDS_ALARM, 60)?,
-            minute: field(MINUTES_ALARM, 60)?,
-            hour: field(HOURS_ALARM, 24)?,
-        };
+        let fields = Self::alarm_fields_for(&self.registers)?;
         Some(Armed::after(fields, now.div_euclid(NANOS_PER_SECOND)))
     }
 }
@@ -374,6 +406,135 @@ impl BusDevice for CmosRtc {
             (1, [value]) => self.write_register(self.selected, *value),
             _ => {}
         }
+    }
+
+    fn snapshot_support(&self) -> SnapshotSupport {
+        SnapshotSupport::Stopped
+    }
+
+    fn pause(&mut self) -> crate::error::Result<()> {
+        let mut state = self.alarm.state();
+        state.paused = true;
+        self.alarm.changed.notify_all();
+        drop(state);
+        Ok(())
+    }
+
+    fn resume(&mut self) -> crate::error::Result<()> {
+        let mut state = self.alarm.state();
+        state.paused = false;
+        let start_worker = state.armed.is_some() && !state.stopping;
+        self.alarm.changed.notify_all();
+        drop(state);
+        if start_worker {
+            self.start_worker();
+        }
+        Ok(())
+    }
+
+    fn save_state(&self) -> crate::error::Result<DeviceSnapshot> {
+        let selected = u8::try_from(self.selected)
+            .ok()
+            .filter(|selected| usize::from(*selected) < self.registers.len())
+            .ok_or_else(|| {
+                Error::Snapshot(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid CMOS selected register",
+                ))
+            })?;
+        let state = self.alarm.state();
+        let registers = std::array::from_fn(|bank| {
+            std::array::from_fn(|offset| self.registers[bank * 32 + offset])
+        });
+        let (armed_target_second, armed_observed_second) = match &state.armed {
+            Some(armed) => (Some(armed.target_second), Some(armed.observed_second)),
+            None => (None, None),
+        };
+        let snap = CmosSnapshot {
+            selected,
+            registers,
+            century_written: self.century_written,
+            offset_from_clock: state.offset_from_clock,
+            matched: state.matched,
+            armed_target_second,
+            armed_observed_second,
+        };
+        drop(state);
+        let payload =
+            postcard::to_allocvec(&snap).map_err(|err| Error::Snapshot(io::Error::other(err)))?;
+        Ok(DeviceSnapshot {
+            format: SNAPSHOT_FORMAT,
+            version: SNAPSHOT_VERSION,
+            payload,
+        })
+    }
+
+    fn restore_state(&mut self, state: DeviceSnapshot) -> crate::error::Result<()> {
+        let invalid = |msg: &str| Error::Snapshot(io::Error::new(io::ErrorKind::InvalidData, msg));
+        if state.format != SNAPSHOT_FORMAT {
+            return Err(invalid("invalid CMOS snapshot format"));
+        }
+        if state.version != SNAPSHOT_VERSION {
+            return Err(invalid("unsupported CMOS snapshot version"));
+        }
+        if state.payload.len() > MAX_SNAPSHOT_PAYLOAD_LEN {
+            return Err(invalid("oversized CMOS snapshot payload"));
+        }
+        let (snap, trailing) = postcard::take_from_bytes::<CmosSnapshot>(&state.payload)
+            .map_err(|err| Error::Snapshot(io::Error::new(io::ErrorKind::InvalidData, err)))?;
+        if !trailing.is_empty() {
+            return Err(invalid("trailing bytes in CMOS snapshot"));
+        }
+        let selected = usize::from(snap.selected);
+        if selected >= self.registers.len() {
+            return Err(invalid("CMOS selected register out of range"));
+        }
+        let mut registers = [0u8; 128];
+        for (bank, chunk) in snap.registers.iter().enumerate() {
+            registers[bank * 32..(bank + 1) * 32].copy_from_slice(chunk);
+        }
+        if registers[STATUS_A] & UPDATE_IN_PROGRESS != 0 {
+            return Err(invalid("CMOS snapshot has UPDATE_IN_PROGRESS set"));
+        }
+        if registers[STATUS_B] & HOURS_24_MODE == 0 {
+            return Err(invalid("CMOS snapshot missing HOURS_24_MODE"));
+        }
+        if registers[STATUS_D] != TIME_VALID {
+            return Err(invalid("CMOS snapshot has invalid STATUS_D"));
+        }
+        let armed_pair = match (snap.armed_target_second, snap.armed_observed_second) {
+            (Some(target_second), Some(observed_second)) => Some((target_second, observed_second)),
+            (None, None) => None,
+            _ => return Err(invalid("inconsistent CMOS armed state")),
+        };
+        let clock_running = Self::clock_running_for(&registers);
+        let alarm_fields = Self::alarm_fields_for(&registers);
+        if armed_pair.is_some() != (clock_running && alarm_fields.is_some()) {
+            return Err(invalid("CMOS armed state does not match registers"));
+        }
+
+        let armed =
+            armed_pair
+                .zip(alarm_fields)
+                .map(|((target_second, observed_second), fields)| Armed {
+                    target_second,
+                    observed_second,
+                    fields,
+                });
+        self.selected = selected;
+        self.registers = registers;
+        self.century_written = snap.century_written;
+
+        let mut alarm_state = self.alarm.state();
+        alarm_state.offset_from_clock = snap.offset_from_clock;
+        alarm_state.matched = snap.matched;
+        let aie = self.registers[STATUS_B] & ALARM_INTERRUPT_ENABLE != 0;
+        alarm_state.aie = aie;
+        alarm_state.armed = armed;
+        alarm_state.paused = true;
+        alarm_state.irq.restore_level(snap.matched && aie);
+        self.alarm.changed.notify_all();
+        Ok(())
     }
 }
 
@@ -450,6 +611,7 @@ struct AlarmState {
     armed: Option<Armed>,
     matched: bool,
     aie: bool,
+    paused: bool,
     stopping: bool,
 }
 
@@ -509,8 +671,9 @@ impl Alarm {
     fn run(&self) {
         let mut state = self.state();
         while !state.stopping {
-            if state.armed.is_none() || state.matched {
-                // Further matches coalesce while AF is pending.
+            if state.paused || state.armed.is_none() || state.matched {
+                // Further matches coalesce while AF is pending, and paused
+                // holds the worker idle without sampling the clock or IRQ.
                 state = self
                     .changed
                     .wait(state)
