@@ -108,9 +108,8 @@ pub(crate) fn add_all<H: boxlite_hypervisor::Vm + Send + Sync + 'static>(
         })?;
     }
     if config.virtio_console {
-        let device = Arc::new(Mutex::new(virtio_console::VirtioConsole::new(console)));
         add_slot_device(&mut slots, &mut used, |slot| {
-            mmio::add_device(chipset, &ctx, "virtio-console", slot, device)
+            virtio_console::add(chipset, &ctx, slot, console)
         })?;
     }
     if let Some(window) = hotplug_window {
@@ -132,7 +131,7 @@ pub(crate) fn add_all<H: boxlite_hypervisor::Vm + Send + Sync + 'static>(
 /// Takes the next slot, runs `attach` with it, and records it for
 /// [`mmio::announce`]; a failed attach fails the build.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn add_slot_device(
+pub(crate) fn add_slot_device(
     slots: &mut Slots,
     used: &mut Vec<Slot>,
     attach: impl FnOnce(Slot) -> Result<()>,

@@ -103,7 +103,9 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// `state_path` and `memory_path` must come from the same successful export and
     /// remain unchanged during import. `config.disks` must match the snapshot's
     /// disk slot order, using copies of the disk images (or qcow2 overlays)
-    /// captured while the source VM was paused.
+    /// captured while the source VM was paused. A snapshot that holds a
+    /// virtio-console port restores it, and the port writes hvc0 output to
+    /// `console`, the same sink as COM1.
     /// Import allocates and fills anonymous host RAM sized by the snapshot header's
     /// logical `ram_len`, so callers should check their memory budget before importing.
     ///
