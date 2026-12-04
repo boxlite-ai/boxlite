@@ -125,15 +125,18 @@ it('saves the name and selected intent before offering optional credits', async 
   await click('Continue')
   expect(api.save).toHaveBeenCalledWith('org-1', { useCase: 'long-running-agent', note: 'Run an agent overnight' })
   expect(recordConsoleOnboardingStep).toHaveBeenLastCalledWith('use_case_selected', 'org-1', 'long-running-agent')
-  const steps = api.post.mock.calls.filter(([, body]) => body.event === 'console_onboarding_step')
+  const steps = api.post.mock.calls.filter(([, body]) => body.event !== '$pageview')
   expect(steps).toEqual(
-    [{ action: 'org_create_started' }, { action: 'use_case_selected', selection: 'long-running-agent' }].map(
-      (properties) => [
-        '/analytics/organizations/org-1/console-events',
-        expect.objectContaining({ event: 'console_onboarding_step', ...properties }),
-        expect.any(Object),
-      ],
-    ),
+    [
+      { action: 'org_create_started' },
+      { action: 'org_name_submit_click', control: 'button' },
+      { action: 'use_case_submit_click', control: 'button' },
+      { action: 'use_case_selected', selection: 'long-running-agent' },
+    ].map((properties) => [
+      '/analytics/organizations/org-1/console-events',
+      expect.objectContaining({ event: 'console_onboarding_step', ...properties }),
+      expect.any(Object),
+    ]),
   )
   expect(host.textContent).toContain('3 Get credits')
   expect(host.textContent).toContain('Verify card')

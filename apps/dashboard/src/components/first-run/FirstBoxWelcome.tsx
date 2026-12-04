@@ -229,6 +229,7 @@ function WelcomeForm({ initial, organizationId }: { initial: FirstRunWelcome; or
               type="submit"
               variant="primary"
               className="mt-8 h-11 w-full font-display"
+              data-console-action="org_name_submit_click"
               disabled={!name.trim() || !termsAccepted || action.isPending}
             >
               {action.isPending ? 'Saving…' : 'Continue'}
@@ -331,6 +332,7 @@ function WelcomeForm({ initial, organizationId }: { initial: FirstRunWelcome; or
                 type="submit"
                 variant="primary"
                 className="h-10 min-w-[120px] border border-transparent px-6 font-display text-body focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:border-border disabled:bg-card disabled:text-muted-foreground disabled:opacity-100"
+                data-console-action="use_case_submit_click"
                 disabled={!useCase || action.isPending}
               >
                 {action.isPending

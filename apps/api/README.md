@@ -1248,6 +1248,9 @@ break down the saved Use Case, deployment mode, SDK tab or template. Welcome Sta
 confirmation records `starter_sub_click`. The Quickstart template picker records
 `quickstart_template_create_click` when the user clicks Create Box.
 
+Welcome form clicks record `org_name_submit_click` or `use_case_submit_click`. A successful Use Case
+save separately records `use_case_selected` with the saved option.
+
 The organization ID is the `organization` group. These events use the existing Console consent checks,
 and entries before an active grant are not replayed.
 

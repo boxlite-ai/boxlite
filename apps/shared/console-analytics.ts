@@ -49,6 +49,8 @@ const quickstartClick = { page: RoutePath.QUICKSTART, control: 'button' }
 
 const onboardingInteractions: Readonly<Record<string, OnboardingInteraction>> = {
   org_create_started: welcomeStep,
+  org_name_submit_click: welcomeClick,
+  use_case_submit_click: welcomeClick,
   use_case_selected: { ...welcomeStep, selections: ONBOARDING_USE_CASES },
   choose_starter_click: welcomeClick,
   choose_team_click: welcomeClick,

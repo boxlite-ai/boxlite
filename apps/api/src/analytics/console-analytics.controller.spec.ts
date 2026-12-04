@@ -256,6 +256,8 @@ describe('Console analytics HTTP boundary', () => {
     for (const input of [
       welcome,
       starter,
+      { ...welcome, action: 'org_name_submit_click', control: 'button' },
+      { ...welcome, action: 'use_case_submit_click', control: 'button' },
       { ...quickstart, action: 'quickstart_template_create_click', control: 'button' },
       ...selections,
     ]) {
@@ -272,7 +274,7 @@ describe('Console analytics HTTP boundary', () => {
         { users: ['member'], organizations: [org] },
       )
     }
-    expect(capture).toHaveBeenCalledTimes(7)
+    expect(capture).toHaveBeenCalledTimes(9)
     capture.mockClear()
     for (const input of [
       ...[legacy, selections[0]].flatMap((value) => [
