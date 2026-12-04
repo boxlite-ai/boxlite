@@ -283,8 +283,27 @@ describe('BoxRepository.requestDestroy', () => {
       BoxDesiredState.DESTROYED,
       BoxState.STOPPED,
       false,
+      true,
     ])
     expect(updated).toMatchObject({ desiredState: BoxDesiredState.DESTROYED, pending: true })
+  })
+
+  it('preserves the invariant pending value for an already-destroyed Box', async () => {
+    const { repo, query } = makeRepository(jest.fn())
+    const box = Object.assign(destroyableBox(), {
+      state: BoxState.DESTROYED,
+      desiredState: BoxDesiredState.DESTROYED,
+      runnerId: 'runner-1',
+    })
+    query.mockResolvedValue([{ id: box.id, runnerId: null }])
+    jest.spyOn(repo as any, 'afterBoxWrite').mockResolvedValue(undefined)
+
+    const updated = await (repo as any).requestDestroy(box)
+
+    const [sql, parameters] = query.mock.calls[0]
+    expect(sql).toContain('SET pending = $7')
+    expect(parameters[6]).toBe(false)
+    expect(updated).toMatchObject({ pending: false, runnerId: null })
   })
 
   it('persists the Runner release required for an archived Box', async () => {

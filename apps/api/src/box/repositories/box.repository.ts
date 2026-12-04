@@ -501,7 +501,7 @@ export class BoxRepository extends BaseRepository<Box> {
     const destroyed = await this.manager.query(
       `WITH destroyed AS (
          UPDATE box
-         SET pending = true,
+         SET pending = $7,
              "desiredState" = $4,
              name = $2,
              "updatedAt" = $3${runnerRelease}
@@ -514,7 +514,7 @@ export class BoxRepository extends BaseRepository<Box> {
          WHERE box_id IN (SELECT id FROM destroyed)
        )
        SELECT id, "runnerId" FROM destroyed`,
-      [box.id, box.name, box.updatedAt, BoxDesiredState.DESTROYED, previousBox.state, previousBox.pending],
+      [box.id, box.name, box.updatedAt, BoxDesiredState.DESTROYED, previousBox.state, previousBox.pending, box.pending],
     )
     if (destroyed.length !== 1) throw new BoxConflictError()
     box.runnerId = destroyed[0].runnerId

@@ -139,6 +139,20 @@ import { BoxEvents } from '../constants/box-events.constants'
     expect((await db.query('SELECT "runnerId" FROM box WHERE id = $1', [box.id]))[0].runnerId).toBeNull()
   })
 
+  it('keeps terminal pending=false when destroy retries an already-destroyed Box', async () => {
+    await db.getRepository(Box).update(box.id, {
+      state: BoxState.DESTROYED,
+      desiredState: BoxDesiredState.DESTROYED,
+      pending: false,
+      runnerId: null,
+    })
+    const terminal = await db.getRepository(Box).findOneByOrFail({ id: box.id })
+
+    await repository.requestDestroy(terminal)
+
+    expect((await db.query('SELECT pending FROM box WHERE id = $1', [box.id]))[0].pending).toBe(false)
+  })
+
   it('duplicate rejected job should leave exactly one credential', async () => {
     const jobs = new JobService(db.getRepository(Job), { lpush: jest.fn() } as any, {} as any)
     const adapter = new RunnerAdapterV2(repository, db.getRepository(Job), jobs)

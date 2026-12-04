@@ -1613,7 +1613,9 @@ Ordinary destroy persistence uses one conditional `UPDATE` CTE that also deletes
 mismatch returns a Box conflict, and because credential deletion selects only
 updated rows, a conflict cannot revoke credentials. The CTE returns the committed
 `runnerId` and places it on the event's Box. A migration import that commits before
-the update therefore cannot send reconciliation to the previous Runner. Checkpoint
+the update therefore cannot send reconciliation to the previous Runner. The CTE also
+binds the post-invariant `pending` value, so re-destroying an already-destroyed Box
+keeps its terminal `pending=false` instead of recording a new state change. Checkpoint
 targets retain their separate multi-row locking and cancellation transaction. The explicit
 `DESTROYED` event carries the committed Box and post-cancellation checkpoint
 snapshot, which the manager uses after acquiring the lifecycle Redis lock.
