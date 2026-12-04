@@ -51,7 +51,11 @@ import { OtelConfigDto } from '../dto/otel-config.dto'
 import { boxLookupCacheKeyByAuthToken } from '../../box/utils/box-lookup-cache.util'
 import { BoxRepository } from '../../box/repositories/box.repository'
 import { Domain } from '../../box/entities/domain.entity'
-import { invalidateMembershipAccessCache, invalidateOrganizationAccessCache } from './organization-access-cache.service'
+import {
+  canonicalOrganizationId,
+  invalidateMembershipAccessCache,
+  invalidateOrganizationAccessCache,
+} from './organization-access-cache.service'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
 
@@ -155,14 +159,16 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     if (!result.affected) {
       throw new NotFoundException(`Organization with ID ${organizationId} not found`)
     }
-    this.nestedVirtualizationCache.delete(organizationId)
+    this.nestedVirtualizationCache.delete(canonicalOrganizationId(organizationId))
     await invalidateOrganizationAccessCache(this.redis, organizationId)
   }
 
   /** Admission-time read: bounded by the 60-second cache, shared across concurrent creates. */
   async isNestedVirtualizationEnabled(organizationId: string): Promise<boolean> {
     const cacheEnabled = this.configService.get('apiModuleCache.enabled') === true
-    const cached = cacheEnabled ? this.nestedVirtualizationCache.get(organizationId) : undefined
+    const cached = cacheEnabled
+      ? this.nestedVirtualizationCache.get(canonicalOrganizationId(organizationId))
+      : undefined
     if (cached !== undefined) return cached
 
     return this.nestedVirtualizationSingleflight.run(organizationId, () =>
@@ -192,7 +198,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       throw new NotFoundException(`Organization with ID ${organizationId} not found`)
     }
     const enabled = organization.nestedVirtualizationEnabled === true
-    if (cacheEnabled) this.nestedVirtualizationCache.set(organizationId, enabled)
+    if (cacheEnabled) this.nestedVirtualizationCache.set(canonicalOrganizationId(organizationId), enabled)
     return enabled
   }
 

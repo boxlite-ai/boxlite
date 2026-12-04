@@ -207,6 +207,21 @@ describe('OrganizationService.unsuspend', () => {
       // The next read observes the new policy rather than the cached one.
       await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(true)
     })
+
+    // A write endpoint receives the identifier as typed in the URL; PostgreSQL matches the
+    // uuid either way, so the eviction must reach the entry its canonical form filled.
+    it('drops the local nested-policy entry when the policy change arrives with a mixed-case id', async () => {
+      const { service, organizationRepository, configService } = makeService(
+        organization({ nestedVirtualizationEnabled: false }),
+      )
+      configService.get.mockImplementation((key: string) => key === 'apiModuleCache.enabled')
+      await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(false)
+
+      organizationRepository.findOne.mockResolvedValue(organization({ nestedVirtualizationEnabled: true }))
+      await service.setNestedVirtualizationEnabled('ORG-1', true)
+
+      await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(true)
+    })
   })
 
   // An admin may have re-suspended for a different reason after a credit hold

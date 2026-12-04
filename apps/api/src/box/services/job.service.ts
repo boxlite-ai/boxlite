@@ -321,7 +321,8 @@ export class JobService {
              ELSE "startedAt"
            END,
            "completedAt"=CASE
-             WHEN $3 IN ('COMPLETED', 'FAILED') THEN COALESCE(j."completedAt", $6)
+             WHEN $3 IN ('COMPLETED', 'FAILED')
+               THEN COALESCE(j."completedAt", GREATEST($6, COALESCE(j."startedAt", $6)))
              ELSE "completedAt"
            END,
            payload=CASE

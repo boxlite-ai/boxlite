@@ -198,6 +198,18 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     },
   )
 
+  // `startedAt` can come from another API instance whose clock is ahead, and the admin
+  // overview subtracts the two directly: completedAt must not precede it.
+  it('never records completedAt before startedAt', async () => {
+    const job = await insertJob(JobStatus.IN_PROGRESS)
+    const startedAt = new Date(Date.now() + 3_600_000)
+    await repository.update(job.id, { startedAt })
+
+    const completed = await updateRunnerJobStatus(service, job.id, runnerId, JobStatus.COMPLETED)
+
+    expect(completed.completedAt).toEqual(startedAt)
+  })
+
   it.each([JobStatus.COMPLETED, JobStatus.FAILED])('removes secretCredential on %s', async (status) => {
     const job = await insertJob(
       JobStatus.IN_PROGRESS,
