@@ -24,6 +24,11 @@ import { OnAsyncEvent } from '../../common/decorators/on-async-event.decorator'
 import { UserService } from '../../user/user.service'
 import { UserEvents } from '../../user/constants/user-events.constant'
 import { UserDeletedEvent } from '../../user/events/user-deleted.event'
+import {
+  invalidateMembershipAccessCache,
+  OrganizationAccessCache,
+  organizationMembershipCacheKey,
+} from './organization-access-cache.service'
 
 @Injectable()
 export class OrganizationUserService {
@@ -41,7 +46,7 @@ export class OrganizationUserService {
 
   /** Redis key for the membership snapshot used by resource authorization. */
   static membershipCacheKey(organizationId: string, userId: string): string {
-    return `organization-user:${organizationId}:${userId}`
+    return organizationMembershipCacheKey(organizationId, userId)
   }
 
   async findAll(organizationId: string): Promise<OrganizationUserDto[]> {
@@ -93,23 +98,19 @@ export class OrganizationUserService {
     })
   }
 
+  private accessCache?: OrganizationAccessCache
+
+  /** Membership through the shared access cache: the same entry the WS attach path reads. */
   async findOneCached(organizationId: string, userId: string): Promise<OrganizationUser | null> {
     if (!organizationId || !userId) {
       return null
     }
 
-    const cacheKey = OrganizationUserService.membershipCacheKey(organizationId, userId)
     try {
-      const cached = await this.redis.get(cacheKey)
-      if (cached) {
-        return JSON.parse(cached)
-      }
-
-      const membership = await this.findOne(organizationId, userId)
-      if (membership) {
-        await this.redis.set(cacheKey, JSON.stringify(membership), 'EX', 10)
-      }
-      return membership
+      this.accessCache ??= new OrganizationAccessCache(this.redis)
+      return await this.accessCache.getOrganizationUser(organizationId, userId, () =>
+        this.findOne(organizationId, userId),
+      )
     } catch (error) {
       this.logger.error('Error getting cached organization user:', error)
       return null
@@ -215,6 +216,8 @@ export class OrganizationUserService {
       organizationUser = await this.organizationUserRepository.save(organizationUser)
     }
 
+    await invalidateMembershipAccessCache(this.redis, organizationId, userId)
+
     const user = await this.userService.findOne(userId)
 
     return OrganizationUserDto.fromEntities(organizationUser, user)
@@ -250,12 +253,7 @@ export class OrganizationUserService {
   @OnAsyncEvent({ event: OrganizationEvents.USER_REMOVED })
   async handleOrganizationUserRemovedEvent(event: OrganizationUserRemovedEvent): Promise<void> {
     event.afterCommit(async () => {
-      const cacheKey = OrganizationUserService.membershipCacheKey(event.organizationId, event.userId)
-      try {
-        await this.redis.del(cacheKey)
-      } catch (error) {
-        this.logger.error(`Failed to invalidate membership cache ${cacheKey}:`, error)
-      }
+      await invalidateMembershipAccessCache(this.redis, event.organizationId, event.userId)
     })
   }
 

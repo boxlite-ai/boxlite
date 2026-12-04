@@ -24,6 +24,7 @@ import { OrganizationRoleService } from '../services/organization-role.service'
 import { OrganizationService } from '../services/organization.service'
 import { OrganizationUserService } from '../services/organization-user.service'
 import { OrganizationRoleController } from './organization-role.controller'
+import { FakeRedis } from '../../../test/fake-redis'
 
 const describeWithDatabase = process.env.DB_HOST ? describe : describe.skip
 const schema = `org_role_${randomUUID().replaceAll('-', '')}`
@@ -43,6 +44,7 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
   let roleA: OrganizationRole
   let roleB: OrganizationRole
   let globalRole: OrganizationRole
+  let redis: FakeRedis
 
   beforeAll(async () => {
     if (!['127.0.0.1', 'localhost', '::1'].includes(process.env.DB_HOST ?? '')) {
@@ -66,7 +68,10 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
     roles = db.getRepository(OrganizationRole)
     memberships = db.getRepository(OrganizationUser)
     roleService = new OrganizationRoleService(roles)
-    const redis = { get: async () => null, set: async () => 'OK' }
+    // One fake for the service, the membership service and the guard, so their
+    // generation-guarded fills and invalidations run as in production.
+    redis = new FakeRedis()
+    ;(roleService as any).redis = redis
     userService = new OrganizationUserService(memberships, roleService, {} as never, {} as never, db, redis as never)
     const organizationService = new OrganizationService(
       organizations,
@@ -226,6 +231,71 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
     expect(
       hasOrganizationResourcePermissions({ role: SystemRole.USER, organizationUser: after }, [Permission.WRITE_BOXES]),
     ).toBe(false)
+  })
+
+  // `save()` with a loaded `users` array writes the junction table back from that
+  // snapshot, so the snapshot must never be the entity that reaches `save()`.
+  describe('assignment changes concurrent with a role write', () => {
+    const assign = (userId: string) =>
+      db.query(`INSERT INTO organization_role_assignment ("organizationId","userId","roleId") VALUES ($1,$2,$3)`, [
+        orgA.id,
+        userId,
+        roleA.id,
+      ])
+    const unassign = (userId: string) =>
+      db.query(`DELETE FROM organization_role_assignment WHERE "userId"=$1 AND "roleId"=$2`, [userId, roleA.id])
+    const assigned = async () =>
+      (
+        (await db.query(`SELECT "userId" FROM organization_role_assignment WHERE "roleId"=$1 ORDER BY 1`, [
+          roleA.id,
+        ])) as Array<{ userId: string }>
+      ).map((row) => row.userId)
+
+    // Runs the concurrent write after the service's snapshot and before its own write.
+    function interleave(method: 'save' | 'remove', write: () => Promise<unknown>) {
+      const real = roles[method].bind(roles)
+      return jest.spyOn(roles, method).mockImplementationOnce((async (entity: unknown) => {
+        await write()
+        return (real as (entity: unknown) => Promise<unknown>)(entity)
+      }) as never)
+    }
+
+    it('keeps an assignment made while the role was being updated', async () => {
+      await assign('member-a')
+      const spy = interleave('save', () => assign('owner-a'))
+
+      expect((await call('put', roleA.id, changed)).status).toBe(200)
+
+      spy.mockRestore()
+      expect(await assigned()).toEqual(['member-a', 'owner-a'])
+    })
+
+    it('keeps a removal made while the role was being updated', async () => {
+      await assign('member-a')
+      await assign('owner-a')
+      const spy = interleave('save', () => unassign('member-a'))
+
+      expect((await call('put', roleA.id, changed)).status).toBe(200)
+
+      spy.mockRestore()
+      expect(await assigned()).toEqual(['owner-a'])
+    })
+
+    it('deletes a role that still has assignments and invalidates the assigned memberships', async () => {
+      await assign('member-a')
+      const invalidate = jest.spyOn(redis, 'eval')
+
+      expect((await call('delete', roleA.id)).status).toBe(200)
+
+      expect(await roles.findOneBy({ id: roleA.id })).toBeNull()
+      expect(await assigned()).toEqual([])
+      expect(invalidate).toHaveBeenCalledWith(
+        expect.stringContaining('INCR'),
+        2,
+        expect.stringContaining(':generation:'),
+        `organization-user:${orgA.id}:member-a`,
+      )
+    })
   })
 
   describe.each(['update', 'delete'] as const)('%s identifiers', (operation) => {
