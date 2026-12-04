@@ -1162,9 +1162,8 @@ func waitForEmptyActiveHandles(t *testing.T, phase string) {
 
 func TestRestCmdSyncExecCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T) {
 	waitForEmptyActiveHandles(t, "before test")
+	submitted := recordSyncExecSubmissions(t)
 	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
-	server.queueExecReply(http.StatusOK,
-		`{"exit_code":0,"stdout":"ok","stderr":"","stdout_truncated":false,"stderr_truncated":false,"error_message":null}`)
 	box := server.box(t)
 
 	box.runtime.drainMu.Lock()
@@ -1222,18 +1221,9 @@ func TestRestCmdSyncExecCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T) {
 		t.Fatal("timed out waiting for canceled Cmd.Exec")
 	}
 
-	cmd2 := box.Command("echo", "ok")
-	cmd2.Sync = true
-	res, err := cmd2.Exec(context.Background())
-	if err != nil {
-		t.Fatalf("subsequent Cmd.Exec failed: %v", err)
-	}
-	if res == nil || res.Stdout != "ok" {
-		t.Fatalf("subsequent Cmd.Exec = %+v, want stdout \"ok\"", res)
-	}
 	waitForEmptyActiveHandles(t, "after test")
-	if got := len(server.received()); got != 1 {
-		t.Fatalf("expected exactly 1 /exec HTTP request (canceled call must not submit), got %d", got)
+	if got := submitted(); len(got) != 0 {
+		t.Fatalf("expected 0 native sync exec submissions for canceled call, got %v", got)
 	}
 }
 

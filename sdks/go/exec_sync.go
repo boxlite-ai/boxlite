@@ -193,6 +193,10 @@ func (b *Box) execSync(
 		(*hook)(name)
 	}
 
+	if hook := syncExecSubmitHook.Load(); hook != nil && *hook != nil {
+		(*hook)(name)
+	}
+
 	ch := make(chan syncExecResultMsg, 1)
 	h := registerHandleForDispatch(cgo.NewHandle(ch))
 	var cerr C.CBoxliteError
