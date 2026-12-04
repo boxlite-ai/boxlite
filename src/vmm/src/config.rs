@@ -114,6 +114,10 @@ pub struct RestoreConfig {
     /// The disks to attach on cold restore, in slot order (`vda`, `vdb`, ...).
     /// Must match the snapshot's disk layout.
     pub disks: Vec<DiskConfig>,
+    /// The virtio-net endpoint to connect on cold restore, when the snapshot
+    /// held a network device. Its MAC must equal the source's; its gvproxy
+    /// path must be a fresh instance, because gvproxy serves one VM.
+    pub network: Option<NetConfig>,
 }
 
 fn validate_disks(disks: &[DiskConfig]) -> Result<()> {

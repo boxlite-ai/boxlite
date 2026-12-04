@@ -350,7 +350,7 @@ fn configuration_features_and_device_activation() {
         harness.net.read_config(2, &mut config).unwrap();
         assert_eq!(config, mac[2..]);
         let _peer = harness.activate(8);
-        assert_eq!(harness.net.spec().snapshot, SnapshotSupport::Unsupported);
+        assert_eq!(harness.net.spec().snapshot, SnapshotSupport::Stopped);
     }
 }
 
@@ -1056,30 +1056,21 @@ fn backend_events_use_registrar_ids_and_idle_polling_does_not_spin() {
     assert!(h.registrar.state.lock().unwrap().sources.is_empty());
 }
 
+mod snapshot;
+
+/// Shutdown quiesces every device, so a device that already lost its stream
+/// must not fail the hook; `save_state` refuses it instead.
 #[test]
-fn quiesce_succeeds_and_snapshots_are_explicitly_unsupported() {
-    let (mut h, _peer) = Harness::connected();
-    assert_eq!(h.net.spec().snapshot, SnapshotSupport::Unsupported);
+fn quiesce_succeeds_after_the_device_failed() {
+    let (mut h, peer) = Harness::connected();
+    drop(peer);
+    h.assert_reset(DeviceEvent::BackendReady(
+        h.net.active.as_ref().unwrap().source_id,
+    ));
     assert_eq!(h.net.quiesce(), Ok(()));
-    assert_eq!(h.net.save_state(), Err(SnapshotError::Unsupported));
     assert_eq!(
-        h.net.restore_state(
-            DeviceSnapshot {
-                format: 0,
-                version: 0,
-                payload: vec![]
-            },
-            RestoreContext {
-                memory: h.memory.clone().into(),
-                interrupt: h.interrupt.clone(),
-                events: h.registrar.clone(),
-                waker: Arc::new(|| {}),
-                sender: h._event_loop.sender(),
-                event_idx: false,
-                indirect: false,
-            }
-        ),
-        Err(DeviceError::Unsupported("restore_state"))
+        h.net.save_state(),
+        Err(SnapshotError::InvalidState("net device failed"))
     );
 }
 
