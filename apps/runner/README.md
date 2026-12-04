@@ -357,8 +357,11 @@ stream broadcasters altogether: it validates `command` (non-empty), `tty: false`
 `InvalidArgumentError`), then executes `bx.Command(...)` with `Cmd{Sync: true}`
 directly via `Cmd.Exec(ctx)`. Completed runs (including non-zero and negative
 signal exit codes) return `200 SyncExecResponse`; timeouts return `408`
-`TimeoutError`, stopped/invalid-state boxes return `409` `InvalidStateError`,
-and missing boxes return `404` `NotFoundError`.
+`TimeoutError` (`timeout`), stopped boxes return `409` `StoppedError` (`stopped`),
+invalid-state boxes return `409` `InvalidStateError` (`invalid_state`), missing
+boxes return `404` `NotFoundError` (`not_found`), and all other SDK error codes
+map via the standard OpenAPI `ErrorModel` (`respondCopyError`, e.g., `400`
+`InvalidArgumentError`, `503` `UpstreamUnavailableError`, `500` `InternalError`).
 
 #### Timing spans
 
