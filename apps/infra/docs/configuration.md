@@ -215,6 +215,9 @@ databases use Neon. The API group declares `NEON_API_KEY`, `NEON_ORG_ID`, `NEON_
 `CLOUD_APP_OAUTH_CLIENTS` and `NEON_API_KEY` are secret references: store their values in the
 cloud secret manager and store `{"address":"projects/<project>/secrets/<name>/versions/<version>"}`
 in the GCP stage store. OAuth clients are a provider-keyed JSON object in the referenced secret.
+Register `https://<stage-api-host>/api/apps/auth/callback/<provider>` on each managed
+OAuth client before deployment. App owners can copy the same URL from the Dashboard's
+sign-in settings when configuring their own client.
 Every API and worker revision receives the same pinned secret versions.
 The session secret and RSA identity key references are required by the API and secret groups;
 preview and apply reject either missing key before creating a revision. Neon credentials remain
