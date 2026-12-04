@@ -537,7 +537,9 @@ jobs:
         run: bash scripts/ci/install-e2e-release.sh python
 
       - name: Install pytest dependencies
-        run: pip install --break-system-packages --quiet pytest pytest-asyncio pytest-timeout greenlet
+        run: >-
+          pip install --break-system-packages --quiet
+          pytest pytest-asyncio pytest-timeout greenlet playwright==1.58.0 pyyaml
 
       # ── Run pytest ───────────────────────────────────────────────
       # --ignore rationale:
@@ -610,6 +612,7 @@ jobs:
           BOXLITE_E2E_QUICKSTART: ${{ (inputs.stage || 'dev') == 'dev' && '1' || '0' }}
           BOXLITE_E2E_DOMAIN: ${{ (inputs.stage || 'dev') == 'dev' && vars.BOXLITE_E2E_DOMAIN || '' }}
           PYTEST_ADDOPTS: >-
+            cloud/test_swagger.py
             --ignore=cases/test_c_entry.py --ignore=cases/test_c_coverage.py
             --ignore=cases/test_go_entry.py --ignore=cases/test_go_coverage.py
             --ignore=cases/test_node_entry.py --ignore=cases/test_exec_timeout.py
