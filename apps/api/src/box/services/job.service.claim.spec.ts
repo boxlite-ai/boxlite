@@ -8,6 +8,7 @@ import { JobController } from '../controllers/job.controller'
 import { RunnerContext } from '../../common/interfaces/runner-context.interface'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { JobService } from './job.service'
+import { MoreThan } from 'typeorm'
 
 function makeClaimedRow(id: string): Job {
   return {

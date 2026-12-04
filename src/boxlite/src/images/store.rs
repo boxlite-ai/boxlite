@@ -1106,8 +1106,8 @@ impl ImageStore {
                         );
                     }
                 }
-                // Keep eviction and unlink together so a concurrent lookup
-                // cannot cache an entry just before its layer is removed.
+                // Evict affected entries before the verified download atomically
+                // replaces the cached layer.
                 let mut inner = self.inner.write().await;
                 inner.verified.retain(|_, entry| {
                     !entry
@@ -1116,7 +1116,6 @@ impl ImageStore {
                         .iter()
                         .any(|l| l.digest == layer.digest)
                 });
-                let _ = std::fs::remove_file(storage.layer_tarball_path(&layer.digest));
             }
             layers_to_download.push(layer);
         }
@@ -3801,9 +3800,15 @@ pub(super) mod tests {
                 }],
                 config_digest: config_digest.clone(),
                 diff_ids: vec![layer_digest.clone()],
+                verified_config: None,
             }
         };
-        store.update_index(&image_ref, &manifest).await.unwrap();
+        store
+            .inner
+            .write()
+            .await
+            .upsert(&image_ref, &manifest)
+            .unwrap();
 
         let err = store
             .refresh(&image_ref)
@@ -4004,10 +4009,16 @@ pub(super) mod tests {
                 }],
                 config_digest: config_digest.clone(),
                 diff_ids: vec![layer_digest.clone()],
+                verified_config: None,
             };
             (manifest, layer_path)
         };
-        store.update_index(&image_ref, &manifest).await.unwrap();
+        store
+            .inner
+            .write()
+            .await
+            .upsert(&image_ref, &manifest)
+            .unwrap();
 
         // 1. refresh fails on truncated layer + 503.
         let err = store

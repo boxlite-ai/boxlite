@@ -46,6 +46,11 @@ function fakeRedis() {
         values.delete(valueKey)
         return 1
       }
+      if (args.length === 2) {
+        if (values.has(valueKey)) return 0
+        values.set(generationKey, args[0])
+        return 1
+      }
       const [expectedGeneration, value] = args
       if ((generations.get(generationKey) ?? 0).toString() !== expectedGeneration) return 0
       values.set(valueKey, value)
@@ -586,7 +591,7 @@ describe('BoxliteWsProxyService', () => {
         await upgrades[0]
 
         expect(harness.autoResume.ensureReady).toHaveBeenCalledTimes(1)
-        expect(harness.runnerService.findOne).not.toHaveBeenCalled()
+        expect(harness.runnerService.findProxyTarget).not.toHaveBeenCalled()
         expect(harness.audit.createLog).not.toHaveBeenCalled()
         expect(proxyHandler.upgrade).not.toHaveBeenCalled()
       } finally {
