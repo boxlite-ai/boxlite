@@ -126,9 +126,12 @@ others continue to provide protection.
 | cgroups v2 | Limit CPU, memory, PIDs |
 
 Linux seccomp profiles are allowlists, so any syscall used by the VMM must be
-listed explicitly. The x86_64 and ARM64 GNU/musl profiles allow `renameat2`
-because libkrun's virtio-fs passthrough uses it when a guest renames a file on
-a writable shared filesystem; trapping that syscall kills the VMM.
+listed explicitly. The x86_64 profiles allow every syscall the virtio-fs
+passthrough issues for guest requests, from `renameat2`, `mknodat` and `syncfs`
+to `utimensat`, `fchownat` and `fallocate`; trapping one of them kills the VMM.
+`tests/seccomp_virtio_fs.rs` runs each of them under the filter and keeps the
+profiles complete. The ARM64 profiles allow only `renameat2`, `mknodat` and
+`syncfs` so far.
 
 #### macOS Implementation
 

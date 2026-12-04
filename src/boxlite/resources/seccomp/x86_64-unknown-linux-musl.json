@@ -551,6 +551,50 @@
         "comment": "libkrun virtio-fs passthrough: guest file renames use SYS_renameat2. A blocked rename SIGSYS-kills the VMM."
       },
       {
+        "syscall": "mknodat",
+        "comment": "virtio-fs passthrough: guest MKNOD creates regular files, FIFOs and sockets with SYS_mknodat. A blocked call SIGSYS-kills the VMM."
+      },
+      {
+        "syscall": "syncfs",
+        "comment": "virtio-fs passthrough: guest syncfs() uses SYS_syncfs. A blocked call SIGSYS-kills the VMM."
+      },
+      {
+        "syscall": "fchmodat",
+        "comment": "virtio-fs passthrough: modes of created directories and nodes and SETATTR mode use SYS_fchmodat. A blocked call SIGSYS-kills the VMM."
+      },
+      {
+        "syscall": "fstatfs",
+        "comment": "virtio-fs passthrough: guest STATFS uses SYS_fstatfs. A blocked call SIGSYS-kills the VMM."
+      },
+      {
+        "syscall": "utimensat",
+        "comment": "virtio-fs passthrough: SETATTR timestamps use SYS_utimensat. A blocked call SIGSYS-kills the VMM."
+      },
+      {
+        "syscall": "fchownat",
+        "comment": "virtio-fs passthrough: SETATTR ownership uses SYS_fchownat. A blocked call SIGSYS-kills the VMM."
+      },
+      {
+        "syscall": "fallocate",
+        "comment": "virtio-fs passthrough: guest FALLOCATE uses SYS_fallocate. A blocked call SIGSYS-kills the VMM."
+      },
+      {
+        "syscall": "fdatasync",
+        "comment": "virtio-fs passthrough: FSYNC with datasync uses SYS_fdatasync. A blocked call SIGSYS-kills the VMM."
+      },
+      {
+        "syscall": "faccessat",
+        "comment": "virtio-fs passthrough: guest ACCESS uses SYS_faccessat. A blocked call SIGSYS-kills the VMM."
+      },
+      {
+        "syscall": "symlinkat",
+        "comment": "virtio-fs passthrough: guest SYMLINK uses SYS_symlinkat. A blocked call SIGSYS-kills the VMM."
+      },
+      {
+        "syscall": "linkat",
+        "comment": "virtio-fs passthrough: guest LINK uses SYS_linkat. A blocked call SIGSYS-kills the VMM."
+      },
+      {
         "syscall": "clone3",
         "comment": "libkrun: modern thread creation (glibc 2.34+, used for vCPU threads)"
       },
@@ -733,6 +777,10 @@
       {
         "syscall": "geteuid",
         "comment": "libkrun: get effective user ID"
+      },
+      {
+        "syscall": "getegid",
+        "comment": "virtio-fs: aggregate root attributes use the shim's effective group ID"
       },
       {
         "syscall": "getsockopt",
