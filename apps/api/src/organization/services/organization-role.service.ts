@@ -85,8 +85,12 @@ export class OrganizationRoleService {
     role.description = updateOrganizationRoleDto.description
     role.permissions = updateOrganizationRoleDto.permissions
 
-    const saved = await this.organizationRoleRepository.save(role)
-    await invalidateMembershipAccessCaches(this.redis, role.users ?? [])
+    // `save()` reconciles a loaded `users` array against organization_role_assignment,
+    // undoing every assignment change made since the read above; only scalar columns
+    // may reach it. The array just names the memberships whose cached roles change.
+    const { users, ...scalars } = role
+    const saved = await this.organizationRoleRepository.save(scalars as OrganizationRole)
+    await invalidateMembershipAccessCaches(this.redis, users ?? [])
     return saved
   }
 
@@ -111,7 +115,10 @@ export class OrganizationRoleService {
       throw new ForbiddenException('Global roles cannot be deleted')
     }
 
-    await this.organizationRoleRepository.remove(role)
-    await invalidateMembershipAccessCaches(this.redis, role.users ?? [])
+    // `remove()` deletes the junction rows from the database state by itself; the
+    // loaded `users` only names the memberships to invalidate.
+    const { users, ...scalars } = role
+    await this.organizationRoleRepository.remove(scalars as OrganizationRole)
+    await invalidateMembershipAccessCaches(this.redis, users ?? [])
   }
 }

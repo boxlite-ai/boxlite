@@ -8,7 +8,8 @@ for its interfaces.
 ## Development runtime
 
 API development and tests require Node.js 22.14+ within the 22.x line, or 24.10+,
-as declared in [`../package.json`](../package.json).
+as declared in [`../package.json`](../package.json). The database must be PostgreSQL
+16 or later; startup reads `server_version_num` and refuses to serve on an older server.
 Use Node.js 24 locally to match the production image:
 
 ```bash
@@ -104,7 +105,9 @@ A's route returns 404. A MEMBER of A receives 403 on all four role routes.
 Updated permissions apply to assigned members when their membership is reloaded;
 OrganizationAccessGuard caches memberships for up to ten seconds. Role update and
 delete invalidate every member holding the role after the write commits, so a
-permission change does not wait out the TTL.
+permission change does not wait out the TTL. The loaded member list only names those
+memberships: update writes the role row alone, and delete removes the role's
+assignments itself, so an assignment changed concurrently is left as it is.
 
 Run `make test:apps:api TEST_FILES='organization-action.guard.spec|organization-role.authorization'`
 with `DB_HOST=127.0.0.1`, `DB_PORT`, `DB_USERNAME`, `DB_DATABASE`, and any required
@@ -156,7 +159,9 @@ effect on the next dispatch on every instance; a nested Box is never downgraded 
 the fact, so this is the one read that must not be stale. `ENABLE_API_MODULE_CACHE`
 defaults to true; set it to false to read the policy from PostgreSQL on every call.
 `setNestedVirtualizationEnabled` drops the local entry, so an administrator change
-reaches the instance that made it immediately. Both `ENABLE_API_MODULE_CACHE` and
+reaches the instance that made it immediately. Warm-pool eligibility is part of admission,
+so for up to 60 seconds after enabling, another instance may still claim a plain warm
+Box; disabling is immediate on every instance. Both `ENABLE_API_MODULE_CACHE` and
 `ENABLE_RUNNER_AUTH_CACHE` are read when configuration loads; changing either requires
 a restart.
 
@@ -1941,6 +1946,7 @@ payload in SQL, then the normal completion handling runs. `completedAt` keeps th
 terminal timestamp across idempotent retries, as `startedAt` does, so runner retries do
 not move the recorded completion time. It is never earlier than `startedAt`, which another
 API instance with a skewed clock may have recorded, so job durations are never negative.
+The jsonb guard is `pg_input_is_valid`, the reason for the PostgreSQL 16 floor above.
 
 ## Box creation and readiness
 
