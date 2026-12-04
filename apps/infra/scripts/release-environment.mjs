@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 BoxLite AI
+
+import { setTimeout as sleep } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
+import { sendSlack } from './release-pipeline.mjs'
+
+const origins = new Map([
+  ['dev', 'https://backoffice.dev.boxlite.ai'],
+  ['prod', 'https://backoffice.boxlite.ai'],
+])
+const timeoutCodes = new Set(['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'])
+const problemCodes = new Set([
+  'invalid_environment_request', 'invalid_release_token', 'release_workflow_denied',
+  'environment_application_not_found', 'environment_set_conflict',
+  'environment_set_unverified', 'environment_control_unavailable',
+])
+
+// A timeout can follow a committed write. The same bearer identifies every replay.
+export async function applyReleaseEnvironment(stage, tag, getIDToken, {
+  request = fetch, wait = sleep, timeoutMs = 30_000,
+} = {}) {
+  const origin = origins.get(stage)
+  if (!origin || !/^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(tag) || /\s/.test(tag))
+    return { attempts: 0, reason: 'Invalid release stage or tag' }
+
+  let token
+  try {
+    token = await getIDToken('urn:boxlite:backoffice:' + stage + ':environment-release')
+    if (!token) throw new Error('Missing token')
+  } catch {
+    return { attempts: 0, reason: 'Could not obtain the release OIDC token' }
+  }
+  const body = JSON.stringify({ ref: tag })
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }
+  for (let attempts = 1; ; attempts++) {
+    const signal = AbortSignal.timeout(timeoutMs)
+    let timeoutReason = 'Request timed out'
+    try {
+      const response = await request(origin + '/api/admin/v1/environment/release', {
+        method: 'POST', headers, body, signal, redirect: 'manual',
+      })
+      if (response.status === 504) {
+        timeoutReason = 'HTTP 504'
+        // A closed gateway connection still counts as a 504.
+        await response.body?.cancel().catch(() => {})
+      } else if (response.status !== 200) {
+        const problem = await response.json().catch(() => null)
+        const code = problemCodes.has(problem?.code) ? ' ' + problem.code : ''
+        const uncertain = problem?.code === 'environment_set_unverified' ? ' (write outcome unknown)' : ''
+        return { attempts, reason: 'HTTP ' + response.status + code + uncertain }
+      } else {
+        const receipt = await response.json()
+        if (receipt?.stage !== stage || typeof receipt.mstageVersion !== 'string' || !receipt.mstageVersion.trim())
+          return { attempts, reason: 'Invalid success receipt (write outcome unknown)' }
+        return { attempts, version: receipt.mstageVersion }
+      }
+    } catch (error) {
+      const timedOut = signal.aborted || error?.name === 'TimeoutError' || timeoutCodes.has(error?.cause?.code ?? error?.code)
+      if (!timedOut) {
+        return { attempts, reason: 'Response unavailable or invalid (write outcome unknown)' }
+      }
+    }
+    if (attempts === 4) return { attempts, reason: timeoutReason + ' (write outcome unknown)' }
+    await wait(1000 * 2 ** (attempts - 1))
+  }
+}
+
+export function notifyReleaseEnvironment(env, notify = sendSlack) {
+  const run = env.GITHUB_SERVER_URL + '/' + env.GITHUB_REPOSITORY + '/actions/runs/' + env.GITHUB_RUN_ID
+  const attempts = env.ATTEMPTS ? ' · POST attempts: ' + env.ATTEMPTS : ''
+  const text = [
+    'Release environment · ' + env.STAGE + ' · ' + env.TAG,
+    (env.REASON || 'Environment application was not verified') + attempts,
+    'Continuing deployment with the latest mstage environment. ' + run,
+  ].join('\n')
+  return notify(env.SLACK_WEBHOOK_URL, { text })
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await notifyReleaseEnvironment(process.env)
+}
