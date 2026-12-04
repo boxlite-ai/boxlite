@@ -376,16 +376,14 @@ matching the device module and whole-VM snapshot support.
 `Fs::quiesce` freezes the namespace: it sets one flag on the aggregate and
 touches nothing else. The handshake, every node and every handle stay, and the
 device remains published under its tag. While the device is frozen,
-`register_fd`, `set_export_phase` and `remove` fail with `EBUSY`, so the export
+`register_fd` and `remove` fail with `EBUSY`, so the export
 table is read-only. `Fs::resume` clears the flag. Reset and drop still close
 the session: reset keeps the export configuration, and drop unpublishes the tag
 first so a control operation that still holds an `Arc<AggregateFs>` cannot
 reach a dead device.
 
-Exports configured at boot start in `Mounted`. Dynamic `register_fd` exports
-start in `Preparing` and are saved with the session; cold restore records them
-as `Mounted`. The mount controller does not report phase transitions through
-`set_export_phase`.
+Boot exports and exports added through `register_fd` are saved with the FUSE
+session. Cold restore reopens each export from the directory supplied by the caller.
 
 `Fs::save_state` requires an activated, quiesced device with frozen exports.
 The VM parks vCPUs and pauses worker dispatch before quiescing devices, then
@@ -423,7 +421,6 @@ returns `SnapshotError::Refused` with the affected object and reason under
 these conditions:
 
 - The device has not been quiesced and frozen.
-- An export is `Detaching`: the guest is unmounting it and its nodes are leaving the session.
 - A live node belongs to an export that has been unmounted.
 - The host path of an export root cannot be read, so no node path can be made relative to it.
 
@@ -659,7 +656,7 @@ saved filesystem payload must exceed the transport's 4096-byte base allowance.
 
 The KVM test exercises session, queue and handle continuity together. It does
 not independently enumerate malformed FUSE states, stale-node recovery or every
-export-phase refusal. A real Box snapshot inside the shim's bubblewrap mount
+snapshot refusal. A real Box snapshot inside the shim's bubblewrap mount
 namespace remains untested.
 
 ## Acceptance IDs and evidence layers

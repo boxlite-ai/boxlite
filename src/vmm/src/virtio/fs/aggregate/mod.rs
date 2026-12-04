@@ -34,17 +34,6 @@ const INTERNAL: Context = Context {
     pid: 0,
 };
 
-/// Where an export is in the life cycle the mount controller drives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExportPhase {
-    /// Registered; the guest has not finished mounting it.
-    Preparing,
-    /// Mounted in the guest.
-    Mounted,
-    /// The guest is unmounting it.
-    Detaching,
-}
-
 #[derive(Debug)]
 pub struct Share {
     pub name: String,
@@ -156,8 +145,6 @@ struct State {
 /// backend I/O.
 struct Registry {
     exports: BTreeMap<u64, Arc<Export>>,
-    /// The phase of every export, keyed like `exports`.
-    phases: BTreeMap<u64, ExportPhase>,
     /// Cleared by `destroy`; mutations refuse the dead session.
     alive: bool,
 }
@@ -240,7 +227,6 @@ impl AggregateFs {
         let fs = Self {
             registry: Mutex::new(Registry {
                 exports: BTreeMap::new(),
-                phases: BTreeMap::new(),
                 alive: true,
             }),
             state: Mutex::new(State {
@@ -258,26 +244,24 @@ impl AggregateFs {
         Ok(fs)
     }
 
-    /// Adds an export under `name` that is mounted from the start. The backend
-    /// is constructed outside every lock so a slow source cannot stall device
-    /// callbacks; the registry and state updates are short critical sections.
+    /// Adds an export under `name`. The backend is constructed outside every
+    /// lock so a slow source cannot stall device callbacks; the registry and
+    /// state updates are short critical sections.
     /// Returns the export's root inode, which is also its registry key and its
     /// stable identity.
     pub(crate) fn register(&self, share: Share) -> io::Result<u64> {
         self.check_thawed()?;
         let backend = Arc::new(PassthroughFs::new(share.path)?);
-        self.insert_export(share.name, backend, share.read_only, ExportPhase::Mounted)
+        self.insert_export(share.name, backend, share.read_only)
     }
 
     /// Registers a backend over a directory descriptor delivered by the
-    /// runtime. The export starts in [`ExportPhase::Preparing`] until the mount
-    /// controller reports that the guest mounted it. `from_dir_fd` validates
-    /// the descriptor's type; host permissions apply per operation.
+    /// runtime. `from_dir_fd` validates its type; host permissions apply per operation.
     pub fn register_fd(&self, name: String, file: File, read_only: bool) -> io::Result<u64> {
         // A frozen device answers EBUSY before it looks at the descriptor.
         self.check_thawed()?;
         let backend = Arc::new(PassthroughFs::from_dir_fd(file)?);
-        self.insert_export(name, backend, read_only, ExportPhase::Preparing)
+        self.insert_export(name, backend, read_only)
     }
 
     fn insert_export(
@@ -285,7 +269,6 @@ impl AggregateFs {
         name: String,
         backend: Arc<PassthroughFs>,
         read_only: bool,
-        phase: ExportPhase,
     ) -> io::Result<u64> {
         let name = CString::new(name).map_err(|_| errno(libc::EINVAL))?;
         component(&name, true)?;
@@ -307,7 +290,7 @@ impl AggregateFs {
             backend,
             read_only,
         });
-        Self::publish(&mut registry, &mut state, export, phase);
+        Self::publish(&mut registry, &mut state, export);
         Ok(root)
     }
 
@@ -324,7 +307,6 @@ impl AggregateFs {
         self.check_thawed()?;
         let root = Self::named(&registry, &name)?;
         registry.exports.remove(&root);
-        registry.phases.remove(&root);
         let mut state = self.state.lock().unwrap();
         if let Some(record) = state.nodes.get_mut(&root) {
             record.node.retired.store(true, Ordering::Release);
@@ -352,15 +334,9 @@ impl AggregateFs {
             .ok_or_else(|| errno(libc::ENOENT))
     }
 
-    /// Publishes an export: its root node, its phase and its registry entry.
-    fn publish(
-        registry: &mut Registry,
-        state: &mut State,
-        export: Arc<Export>,
-        phase: ExportPhase,
-    ) {
+    /// Publishes an export: its root node and its registry entry.
+    fn publish(registry: &mut Registry, state: &mut State, export: Arc<Export>) {
         Self::install_root(state, &export);
-        registry.phases.insert(export.root, phase);
         registry.exports.insert(export.root, export);
     }
 
@@ -404,32 +380,6 @@ impl AggregateFs {
     /// Whether any export is registered.
     pub(crate) fn has_exports(&self) -> bool {
         !self.registry.lock().unwrap().exports.is_empty()
-    }
-
-    /// Records that the export published under `name` entered `phase`, as the
-    /// mount controller observed it.
-    pub fn set_export_phase(&self, name: &str, phase: ExportPhase) -> io::Result<()> {
-        let name = CString::new(name).map_err(|_| errno(libc::EINVAL))?;
-        let mut registry = self.registry.lock().unwrap();
-        if !registry.alive {
-            return Err(errno(libc::ENODEV));
-        }
-        self.check_thawed()?;
-        let root = Self::named(&registry, &name)?;
-        registry.phases.insert(root, phase);
-        Ok(())
-    }
-
-    /// The phase of the export published under `name`.
-    pub fn export_phase(&self, name: &str) -> io::Result<ExportPhase> {
-        let name = CString::new(name).map_err(|_| errno(libc::EINVAL))?;
-        let registry = self.registry.lock().unwrap();
-        let root = Self::named(&registry, &name)?;
-        registry
-            .phases
-            .get(&root)
-            .copied()
-            .ok_or_else(|| errno(libc::EIO))
     }
 
     fn install_roots(&self) {
