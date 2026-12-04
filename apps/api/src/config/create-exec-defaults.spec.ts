@@ -21,12 +21,12 @@ describe('create/exec optimization defaults', () => {
     return require('./configuration').configuration
   }
 
-  it('enables Redis quota and disables speculative/direct creation by default', () => {
+  it('enables Redis quota and speculative/direct creation by default', () => {
     const config = read()
 
     expect(config.boxCreationQuota.redisEnabled).toBe(true)
-    expect(config.boxCreationSpeculativeCreate.enabled).toBe(false)
-    expect(config.runnerDirectCreate.enabled).toBe(false)
+    expect(config.boxCreationSpeculativeCreate.enabled).toBe(true)
+    expect(config.runnerDirectCreate.enabled).toBe(true)
   })
 
   it('allows create optimizations to be explicitly enabled', () => {
