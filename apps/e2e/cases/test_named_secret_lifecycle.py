@@ -545,7 +545,7 @@ async def test_named_secret_cloud(rt, image, e2e_auth):
         await read_child(b, child_url, child_id, credential_env)
         expect_status(deletion()[0], 409, "B is the last reference")
         await destroy_cloud_box(owner_request, boxes_path, b.id)
-        expect_status(deletion()[0], 204, "delete the unreferenced secret")
+        await delete_after_destruction(secret_path, request=owner_request, timeout=30)
         expect_status(deletion()[0], 204, "repeat secret deletion")
         require(
             listed_secret(secret_id, request=owner_request) is None,

@@ -104,7 +104,7 @@ BOXLITE_E2E_PROFILE=p2 BOXLITE_E2E_FOREIGN_PROFILE=p1 \
 | A stops before B exists | The stopped Box alone blocks deletion of the shared secret with 409. |
 | B starts, then A restarts | B reads the same child, and A can use both credentials again. The environments of A, B, and restarted A contain their placeholders and neither original value. |
 | A is destroyed | A returns 404. B still reads the same child and blocks deletion with 409. |
-| B is destroyed | The first and repeat requests return 204, and the old ID is absent from the list. |
+| B disappears from the Box API | Wait up to 30 seconds for secret deletion to return 204, retrying only 409. Repeat deletion returns 204, and the old ID is absent from the list. |
 
 The verifier, child, and referring Boxes have unique names and bounded
 lifetimes. Teardown runs on failure and waits for destruction before retiring
