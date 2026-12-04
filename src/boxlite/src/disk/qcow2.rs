@@ -1156,6 +1156,35 @@ fn has_qcow2_magic(path: &Path) -> BoxliteResult<bool> {
     }
 }
 
+/// Test a chain against a canonical candidate without treating failed reads as a negative.
+pub(super) fn chain_references(root: &Path, candidate: &Path) -> BoxliteResult<bool> {
+    let mut current = root.to_owned();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let canonical = current.canonicalize()?;
+        if canonical == candidate {
+            return Ok(true);
+        }
+        if !seen.insert(canonical) || !current.metadata()?.is_file() {
+            return Err(BoxliteError::Storage(format!(
+                "Cannot verify QCOW2 backing chain at {}",
+                current.display()
+            )));
+        }
+        // Managed roots are QCOW2; their backing chains can terminate in raw images.
+        if current != root
+            && !current.extension().is_some_and(|ext| ext == "qcow2")
+            && !has_qcow2_magic(&current)?
+        {
+            return Ok(false);
+        }
+        let Some(backing) = read_backing_file_path(&current)? else {
+            return Ok(false);
+        };
+        current.set_file_name(backing);
+    }
+}
+
 /// Check if `target` appears in the backing chain of `chain_root`.
 ///
 /// Walks the full qcow2 backing chain from `chain_root` and returns `true`

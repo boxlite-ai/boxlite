@@ -1643,6 +1643,15 @@ impl BoxImpl {
         self.with_operation(self.quiesce_inner(fut)).await
     }
 
+    /// The caller holds lifecycle admission. A synchronous copy keeps SIGSTOP
+    /// and SIGCONT in the same poll of the calling task.
+    pub(super) async fn copy_with_quiesce<R>(
+        &self,
+        copy: impl FnOnce() -> BoxliteResult<R>,
+    ) -> BoxliteResult<R> {
+        self.quiesce_inner(async { copy() }).await
+    }
+
     async fn quiesce_inner<Fut, R>(&self, fut: Fut) -> BoxliteResult<R>
     where
         Fut: Future<Output = BoxliteResult<R>>,

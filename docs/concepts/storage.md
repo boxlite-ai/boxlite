@@ -57,6 +57,39 @@ configuration references that id. See [Mounting volumes](../guides/volumes.md).
 - Snapshot support
 - Shared base images across Boxes
 
+## Online disk snapshots
+
+A local libkrun box can take a snapshot of its managed ext4 container disk while it runs.
+BoxLite attempts to freeze guest filesystems, sends `SIGSTOP` to the shim, and
+copies the writable QCOW2 layer to `snapshots/<name>/disk.qcow2` before sending
+`SIGCONT`. The box continues to write its original disk.
+
+Online copies share the source disk's existing backing images. Administrators must
+keep those images available and read-only for the lifetime of the snapshot.
+
+Guest filesystem freezing is best effort. Snapshot restore requires a stopped box.
+
+An interruption before registration in SQLite can leave a snapshot directory
+behind. Online and stopped snapshot creation both reject an existing directory
+with the requested name, even if the directory has no snapshot record.
+
+## Online disk clones
+
+Cloning a running box uses the same QCOW2 copy operation. A batch shares one
+base copy under `bases/`, and each clone writes to its own COW layer. The source
+box resumes writing its original disk before the base and clones are registered.
+
+```text
+Attempt guest freeze → SIGSTOP → synchronous QCOW2 copy → SIGCONT → thaw if frozen
+```
+
+On a single-threaded Tokio runtime, other tasks on that thread wait for the copy to finish.
+
+Removing a box can reclaim its clone base when no registered box or managed
+disk still uses it. A clone being registered or an incomplete disk check leaves
+the base in place. If the batch fails before any clone registers, the base can
+remain on disk.
+
 ## File copy conflicts
 
 With `CopyOptions::no_overwrite()`, local copies add new files into existing

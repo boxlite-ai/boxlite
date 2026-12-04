@@ -226,9 +226,10 @@ It rejects QCOW2 layers with `extended_l2` (subcluster bitmaps) enabled and QCOW
 backing chains with mismatched `cluster_size` across layers before creating the output
 image.
 
-Snapshot, clone, and export execute in the caller's future, so cancellation does not guarantee
-completion of disk work or resume/thaw cleanup: a blocking worker may continue
+Snapshot, clone, and export run in the caller's future. Cancellation while awaiting
+a guest freeze or thaw can interrupt cleanup. Export's blocking worker can continue
 after the caller drops its guards.
+
 Lifecycle-read/disk-write composition is not provided.
 
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=operation_lock` for host

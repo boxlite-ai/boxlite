@@ -1220,7 +1220,7 @@ impl RuntimeImpl {
 
             // 4. GC each affected base (may cascade to parents)
             for base_id in affected_base_ids {
-                self.base_disk_mgr.try_gc_base(&base_id);
+                self.gc_removed_box_base(id, &base_id);
             }
 
             // Invalidate cache (removes from in-memory maps)
@@ -1246,6 +1246,62 @@ impl RuntimeImpl {
 
         // Box not found anywhere
         Err(BoxliteError::NotFound(id.to_string()))
+    }
+
+    /// Other boxes can fork or move a backing file between directories. Keep their
+    /// disk admissions stable from the first header read through the final unlink.
+    /// Removal owns the victim's admission; a busy clone keeps its creator's admission
+    /// through registration, even if its client has dropped the request.
+    fn gc_removed_box_base(&self, removed: &BoxID, base_id: &crate::BaseDiskID) {
+        let store = self.base_disk_mgr.store();
+        if store.has_dependents(base_id).unwrap_or(true) {
+            return;
+        }
+        let Ok(Some(base)) = store.find_by_id(base_id) else {
+            return;
+        };
+
+        let disk_admissions = || -> Option<Vec<_>> {
+            let mut admissions: Vec<_> = self
+                .box_manager
+                .all_boxes(true)
+                .ok()?
+                .into_iter()
+                .filter(|(config, _)| &config.id != removed)
+                .map(|(config, state)| Some((config.id, state.lock_id?)))
+                .collect::<Option<_>>()?;
+            if let Some(creator) = admissions
+                .iter()
+                .position(|(id, _)| id.as_str() == base.source_box_id())
+            {
+                admissions.swap(0, creator);
+            }
+            Some(admissions)
+        };
+        let Some(admissions) = disk_admissions() else {
+            return;
+        };
+        let Some(lockers) = admissions
+            .iter()
+            .map(|(_, id)| self.disk_lock_manager.retrieve(*id).ok())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        let Some(_guards) = lockers
+            .iter()
+            .map(|locker| crate::lock::ReadLockGuard::try_new(locker.as_ref()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+
+        // A clone can commit or a lock ID can be recycled while acquiring the guards.
+        if disk_admissions().as_ref() != Some(&admissions) {
+            return;
+        }
+        let boxes_dir = self.layout.boxes_dir();
+        self.base_disk_mgr.try_gc_base(base_id, &boxes_dir);
     }
 
     /// Caller must hold this box's lifecycle and disk write admissions and pass
@@ -1318,7 +1374,7 @@ impl RuntimeImpl {
 
         // 4. GC each affected base (may cascade to parents)
         for base_id in affected_base_ids {
-            self.base_disk_mgr.try_gc_base(&base_id);
+            self.gc_removed_box_base(id, &base_id);
         }
 
         // Delete box directory + its socket binding symlink
