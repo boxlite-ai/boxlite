@@ -241,9 +241,8 @@ impl LocalVolumeStore {
                     Err(BoxliteError::NotFound(format!("volume {id}")))
                 };
             }
-            // Refuse deletion while any box still declares this volume: a
-            // creation mount of it in either format that no change removed, or
-            // a mount saved through `mount()`.
+            // Refuse deletion while a box declares this volume or retains it in
+            // delivery or cleanup progress for its current VM run.
             for config in self.box_manager.all_box_configs()? {
                 if self.box_manager.store().declares_volume(
                     config.id.as_str(),
@@ -474,6 +473,23 @@ impl LocalVolumeStore {
         self.with_registry_lock(false, || {
             let volume = self.resolve_selector(selector, VolumeReferenceMode::Selector)?;
             Ok((volume.id.clone(), self.payload_dir(&volume.id)))
+        })
+    }
+
+    /// Confirm a resolved volume still exists and commit its reference before
+    /// removal can inspect the registry. Host directories need no registry lock.
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn with_mount_reference<T>(
+        &self,
+        volume: Option<&str>,
+        commit: impl FnOnce() -> BoxliteResult<T>,
+    ) -> BoxliteResult<T> {
+        let Some(id) = volume else {
+            return commit();
+        };
+        self.with_registry_lock(false, || {
+            self.resolve_selector(id, VolumeReferenceMode::CanonicalId)?;
+            commit()
         })
     }
 

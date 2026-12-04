@@ -669,11 +669,13 @@ impl BoxImpl {
             self.runtime.box_manager.store(),
             self.id().as_str(),
             move |store, id| {
-                require_disjoint_source(&volumes, &store.mounts(id)?, &request, &root)?;
-                store.update_mounts(id, |mounts| {
-                    require_free(mounts, &request.target)?;
-                    mounts.declare(stored);
-                    Ok(())
+                volumes.with_mount_reference(request.managed_volume.as_deref(), || {
+                    require_disjoint_source(&volumes, &store.mounts(id)?, &request, &root)?;
+                    store.update_mounts(id, |mounts| {
+                        require_free(mounts, &request.target)?;
+                        mounts.declare(stored);
+                        Ok(())
+                    })
                 })
             },
         )
@@ -736,29 +738,31 @@ impl BoxImpl {
     ) -> BoxliteResult<MountInfo> {
         let target = request.target.clone();
         let stored = request.request();
-        // The lifecycle lock is held, so every earlier add of this run has
-        // committed its declaration.
-        let (volumes, checked) = (run.volumes.clone(), request.clone());
+        let request_id: MountRequestId = uuid::Uuid::new_v4().into_bytes();
+        let (volumes, checked, admitted) = (run.volumes.clone(), request.clone(), run.run);
+        // Reserve the target under the registry lock. Its progress retains the
+        // volume after the lock is released, including an unknown delivery outcome.
         on_mount_store(&run.store, run.id.as_str(), move |store, id| {
-            require_disjoint_source(&volumes, &store.mounts(id)?, &checked, &root)
+            volumes.with_mount_reference(checked.managed_volume.as_deref(), || {
+                require_disjoint_source(&volumes, &store.mounts(id)?, &checked, &root)?;
+                store.update_mounts(id, |mounts| {
+                    mounts.ensure_run(admitted.pid, admitted.started_at)?;
+                    require_free(mounts, &checked.target)?;
+                    mounts.progress.insert(
+                        checked.target.clone(),
+                        MountProgress {
+                            request: checked.request(),
+                            state: MountState::Preparing,
+                            request_id,
+                            export: None,
+                            delivered_at_start: false,
+                        },
+                    );
+                    Ok(())
+                })
+            })
         })
         .await?;
-        let request_id: MountRequestId = uuid::Uuid::new_v4().into_bytes();
-        // Reserve the target and publish `Preparing` before anything is registered.
-        run.update(|mounts| {
-            require_free(mounts, &target)?;
-            mounts.progress.insert(
-                target.clone(),
-                MountProgress {
-                    request: stored.clone(),
-                    state: MountState::Preparing,
-                    request_id,
-                    export: None,
-                    delivered_at_start: false,
-                },
-            );
-            Ok(())
-        })?;
         let registered = run
             .control("register the directory", {
                 let (target, source) = (target.clone(), request.source.clone());
@@ -944,5 +948,166 @@ mod tests {
                 "an entry the removal found {found:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_volume_deleted_after_open_cannot_be_declared() {
+        for status in [BoxStatus::Configured, BoxStatus::Stopped] {
+            let fx = Fixture::new(status);
+            let volume = fx.runtime.local_volume_store.create(Some("data")).unwrap();
+            let options = MountOptions {
+                source: PathBuf::new(),
+                managed_volume: Some(volume.id.clone()),
+                ..fx.request()
+            };
+            let (request, _directory, root) = checked_request(&options)
+                .unwrap()
+                .open(&fx.runtime.local_volume_store)
+                .unwrap();
+
+            // Pause the add after opening its source, and let removal finish first.
+            fx.runtime
+                .local_volume_store
+                .remove(&volume.id, false)
+                .unwrap();
+            let result = fx.handle().add_while_stopped(&request, &root).await;
+            assert!(
+                matches!(result, Err(BoxliteError::NotFound(_))),
+                "a deleted volume must not become a saved mount: {result:?}"
+            );
+            assert!(
+                fx.handle()
+                    .mount_get(Path::new(WORK))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_volume_in_flight_is_protected_only_for_its_vm_run() {
+        for progress in [MountState::Preparing, MountState::Detaching] {
+            for finish in ["cleanup", "stop", "next-pid", "next-start"] {
+                let fx = Fixture::new(BoxStatus::Running);
+                let volume = fx.runtime.local_volume_store.create(Some("data")).unwrap();
+                let mut state = fx.runtime.box_manager.update_box(&fx.id).unwrap();
+                let run = running(&fx, &state).await;
+                let request_id = [9; 16];
+                run.update(|mounts| {
+                    mounts.progress.insert(
+                        WORK.into(),
+                        MountProgress {
+                            request: MountOptions {
+                                source: PathBuf::new(),
+                                managed_volume: Some(volume.id.clone()),
+                                ..fx.request()
+                            },
+                            state: progress,
+                            request_id,
+                            export: None,
+                            delivered_at_start: false,
+                        },
+                    );
+                    Ok(())
+                })
+                .unwrap();
+
+                let result = fx.runtime.local_volume_store.remove(&volume.id, false);
+                assert!(
+                    matches!(&result, Err(BoxliteError::InvalidState(message)) if message.contains(fx.id.as_str())),
+                    "{progress:?} must retain its volume until {finish}: {result:?}"
+                );
+                assert_eq!(
+                    fx.runtime.local_volume_store.get(&volume.id).unwrap().id,
+                    volume.id
+                );
+
+                match finish {
+                    "cleanup" => run.release(WORK, request_id).unwrap(),
+                    _ => {
+                        match finish {
+                            "stop" => {
+                                state.status = BoxStatus::Stopped;
+                                state.set_pid(None);
+                            }
+                            "next-pid" => state.set_pid(Some(4243)),
+                            "next-start" => state.started_at = Some(chrono::Utc::now()),
+                            _ => unreachable!(),
+                        }
+                        run.store.update_state(fx.id.as_str(), &state).unwrap();
+                    }
+                }
+                fx.runtime
+                    .local_volume_store
+                    .remove(&volume.id, false)
+                    .unwrap();
+                assert!(matches!(
+                    fx.runtime.local_volume_store.get(&volume.id),
+                    Err(BoxliteError::NotFound(_))
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_volume_reference_commit_excludes_removal() {
+        let fx = Fixture::new(BoxStatus::Stopped);
+        let volume = fx.runtime.local_volume_store.create(Some("data")).unwrap();
+        let options = MountOptions {
+            source: PathBuf::new(),
+            managed_volume: Some(volume.id.clone()),
+            ..fx.request()
+        };
+        let volumes = fx.runtime.local_volume_store.clone();
+        let payload = volumes.payload_dir(&volume.id);
+        let registry = payload
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(".registry.lock");
+        let probe = File::options()
+            .read(true)
+            .write(true)
+            .open(registry)
+            .unwrap();
+        volumes
+            .with_mount_reference(Some(&volume.id), || {
+                // Probe the same exclusive lock removal needs, without scheduler timing.
+                let locked = unsafe {
+                    libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+                };
+                let error = io::Error::last_os_error();
+                assert!(
+                    locked == -1 && error.kind() == io::ErrorKind::WouldBlock,
+                    "deletion could acquire the registry before the reference commit: {locked}, {error}"
+                );
+                fx.runtime.box_manager.store().update_mounts(fx.id.as_str(), |mounts| {
+                    mounts.declare(options);
+                    Ok(())
+                })
+            })
+            .unwrap();
+        let locked = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(
+            locked, 0,
+            "the reference commit must release the registry lock"
+        );
+        drop(probe);
+        assert!(matches!(
+            volumes.remove(&volume.id, false),
+            Err(BoxliteError::InvalidState(_))
+        ));
+        assert_eq!(volumes.get(&volume.id).unwrap().id, volume.id);
+        assert_eq!(
+            fx.handle()
+                .mount_get(Path::new(WORK))
+                .await
+                .unwrap()
+                .unwrap()
+                .managed_volume,
+            Some(volume.id)
+        );
     }
 }
