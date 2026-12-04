@@ -153,6 +153,12 @@ it('restores saved intent, supports going back, and keeps failed submissions ret
   expect(host.querySelector<HTMLTextAreaElement>('#welcome-note')!.value).toBe('Saved note')
   await click('Back')
   expect(host.querySelector<HTMLInputElement>('#welcome-organization')!.value).toBe('Existing workspace')
+  const interactions = api.post.mock.calls.filter(([, body]) => body.event !== '$pageview')
+  expect(interactions.map(([, body]) => [body.event, body.action, body.control])).toEqual([
+    ['console_onboarding_step', 'welcome_back_to_use_case_click', 'button'],
+    ['console_onboarding_step', 'welcome_back_to_org_click', 'button'],
+    ['console_onboarding_step', 'org_create_started', undefined],
+  ])
   await act(async () => host.querySelector<HTMLInputElement>('#welcome-terms')!.click())
   await click('Continue')
   await act(async () => host.querySelector<HTMLInputElement>('input[value="exploring"]')!.click())

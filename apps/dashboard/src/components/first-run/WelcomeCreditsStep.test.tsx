@@ -135,6 +135,11 @@ it('shows the card offer, promo input and an Explore exit before any payment act
   expect(billingApi.getOrganizationCheckoutUrl).not.toHaveBeenCalled()
   expect(billingApi.redeemCoupon).not.toHaveBeenCalled()
   await click('Explore with BoxLite')
+  expect(membership.post).toHaveBeenLastCalledWith(
+    '/analytics/organizations/org-1/console-events',
+    expect.objectContaining({ event: 'console_onboarding_step', action: 'explore_boxlite_click', control: 'button' }),
+    expect.any(Object),
+  )
   expect(onContinue).toHaveBeenCalledTimes(1)
 })
 
@@ -242,6 +247,11 @@ it('uses hosted checkout and confirms a connected card from a fresh wallet read 
   expect(host.textContent).not.toContain('Your credits are ready.')
   expect(onContinue).not.toHaveBeenCalled()
   await click('Start quickstart')
+  expect(membership.post).toHaveBeenLastCalledWith(
+    '/analytics/organizations/org-1/console-events',
+    expect.objectContaining({ event: 'console_onboarding_step', action: 'start_quickstart_click', control: 'button' }),
+    expect.any(Object),
+  )
   expect(onContinue).toHaveBeenCalledTimes(1)
 })
 
@@ -256,6 +266,11 @@ it('offers a card-status retry after a failed return read without treating check
   expect(onContinue).not.toHaveBeenCalled()
   billingApi.getOrganizationWallet.mockResolvedValue({ ...wallet, creditCardConnected: true })
   await click('Check card status')
+  expect(membership.post).toHaveBeenLastCalledWith(
+    '/analytics/organizations/org-1/console-events',
+    expect.objectContaining({ event: 'console_onboarding_step', action: 'check_card_status_click', control: 'button' }),
+    expect.any(Object),
+  )
   await eventually(() => expect(host.textContent).toContain('Card connected'))
 })
 

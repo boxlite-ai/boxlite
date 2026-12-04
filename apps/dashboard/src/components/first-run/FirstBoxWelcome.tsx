@@ -319,6 +319,7 @@ function WelcomeForm({ initial, organizationId }: { initial: FirstRunWelcome; or
             <div className="mt-5 flex items-center justify-between">
               <button
                 type="button"
+                data-console-action={trialPreviewEnabled ? undefined : 'welcome_back_to_org_click'}
                 disabled={action.isPending}
                 className="py-2 text-body text-muted-foreground underline-offset-4 hover:text-foreground focus-visible:underline"
                 onClick={() => {

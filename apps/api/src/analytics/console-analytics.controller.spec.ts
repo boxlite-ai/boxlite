@@ -258,6 +258,13 @@ describe('Console analytics HTTP boundary', () => {
       starter,
       { ...welcome, action: 'org_name_submit_click', control: 'button' },
       { ...welcome, action: 'use_case_submit_click', control: 'button' },
+      ...[
+        'welcome_back_to_org_click',
+        'welcome_back_to_use_case_click',
+        'check_card_status_click',
+        'explore_boxlite_click',
+        'start_quickstart_click',
+      ].map((action) => ({ ...welcome, action, control: 'button' })),
       { ...quickstart, action: 'quickstart_template_create_click', control: 'button' },
       ...selections,
     ]) {
@@ -274,7 +281,7 @@ describe('Console analytics HTTP boundary', () => {
         { users: ['member'], organizations: [org] },
       )
     }
-    expect(capture).toHaveBeenCalledTimes(9)
+    expect(capture).toHaveBeenCalledTimes(14)
     capture.mockClear()
     for (const input of [
       ...[legacy, selections[0]].flatMap((value) => [
