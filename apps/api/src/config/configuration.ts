@@ -753,6 +753,9 @@ const configuration = {
   },
   domain: domainConfig(),
   audit: {
+    asyncWritesEnabled: process.env.AUDIT_ASYNC_WRITES_ENABLED !== 'false',
+    writeBatchingEnabled: process.env.AUDIT_WRITE_BATCHING_ENABLED !== 'false',
+    consumerThreadEnabled: process.env.BOXLITE_AUDIT_CONSUMER_THREAD_ENABLED !== 'false',
     retentionDays: process.env.AUDIT_LOG_RETENTION_DAYS
       ? parseInt(process.env.AUDIT_LOG_RETENTION_DAYS, 10)
       : undefined,

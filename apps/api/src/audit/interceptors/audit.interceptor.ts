@@ -68,8 +68,8 @@ export class AuditInterceptor implements NestInterceptor {
     })
   }
 
-  // An audit log must be created before the request is passed to the request handler
-  // After the request handler returns, the audit log is optimistically updated with the outcome
+  // Synchronous auditing persists the pending row before invoking the handler.
+  // Asynchronous auditing generates the stable UUID up front and orders its writes separately.
   private async handleAuditedRequest(
     auditContext: AuditContext,
     request: RequestWithUser,
@@ -79,33 +79,35 @@ export class AuditInterceptor implements NestInterceptor {
   ): Promise<void> {
     try {
       const deadline = performance.now() + AUDIT_WRITE_TIMEOUT_MS
+      const asyncWrites = this.auditService.asyncWritesEnabled
       const actor = this.resolveActor(request.user)
-      const auditLog = await this.auditService.createLog(
-        {
-          actorId: actor.actorId,
-          actorEmail: actor.actorEmail,
-          organizationId: this.resolveOrganizationId(auditContext, request) ?? actor.organizationId,
-          action: auditContext.action,
-          targetType: auditContext.targetType,
-          targetId: this.resolveTargetId(auditContext, request),
-          ipAddress: request.ip,
-          userAgent: request.get('user-agent'),
-          source: request.get(CustomHeaders.SOURCE.name),
-          metadata: this.resolveRequestMetadata(auditContext, request),
-        },
-        remainingAuditTime(deadline),
-      )
+      const input = {
+        actorId: actor.actorId,
+        actorEmail: actor.actorEmail,
+        organizationId: this.resolveOrganizationId(auditContext, request) ?? actor.organizationId,
+        action: auditContext.action,
+        targetType: auditContext.targetType,
+        targetId: this.resolveTargetId(auditContext, request),
+        ipAddress: request.ip,
+        userAgent: request.get('user-agent'),
+        source: request.get(CustomHeaders.SOURCE.name),
+        metadata: this.resolveRequestMetadata(auditContext, request),
+      }
+      const auditLog = asyncWrites
+        ? new AuditLog(input)
+        : await this.auditService.createLog(input, remainingAuditTime(deadline))
+      const pendingWrite = asyncWrites
+        ? this.auditService.createLogAsync(auditLog, remainingAuditTime(deadline))
+        : Promise.resolve(auditLog)
+      if (asyncWrites) void pendingWrite.catch(() => undefined)
 
-      const completeResponse =
-        auditContext.completion === 'response'
-          ? this.observeResponse(
-              auditContext,
-              auditLog,
-              request,
-              response,
-              await this.auditService.keepPendingLogAlive(auditLog.id, remainingAuditTime(deadline)),
-            )
-          : undefined
+      let completeResponse: ((statusCode: number, errorMessage?: string) => void) | undefined
+      if (auditContext.completion === 'response') {
+        const lease = asyncWrites
+          ? this.auditService.leasePendingLog(auditLog.id, remainingAuditTime(deadline), pendingWrite)
+          : await this.auditService.keepPendingLogAlive(auditLog.id, remainingAuditTime(deadline))
+        completeResponse = this.observeResponse(auditContext, auditLog, request, response, lease, !asyncWrites)
+      }
       try {
         remainingAuditTime(deadline)
       } catch (error) {
@@ -129,14 +131,18 @@ export class AuditInterceptor implements NestInterceptor {
         }
         const targetId = this.resolveTargetId(auditContext, request)
         const statusCode = response.statusCode || HttpStatus.NO_CONTENT
-        if (!completeResponse)
-          await this.recordHandlerSuccess(
+        if (!completeResponse) {
+          const record = this.recordHandlerSuccess(
             auditLog,
             organizationId,
             targetId,
             statusCode,
             request[AUDIT_RESULT_METADATA],
+            asyncWrites ? pendingWrite : undefined,
           )
+          if (asyncWrites) void record
+          else await record
+        }
 
         observer.next(result)
         observer.complete()
@@ -148,7 +154,15 @@ export class AuditInterceptor implements NestInterceptor {
         if (completeResponse) {
           completeResponse(statusCode, 'Request failed.')
         } else {
-          await this.recordHandlerError(auditLog, errorMessage, statusCode, request[AUDIT_TARGET_ID])
+          const record = this.recordHandlerError(
+            auditLog,
+            errorMessage,
+            statusCode,
+            request[AUDIT_TARGET_ID],
+            asyncWrites ? pendingWrite : undefined,
+          )
+          if (asyncWrites) void record
+          else await record
         }
 
         observer.error(handlerError)
@@ -167,6 +181,7 @@ export class AuditInterceptor implements NestInterceptor {
     request: RequestWithUser,
     response: Response,
     lease: PendingAuditLease,
+    destroyOnLeaseLoss: boolean,
   ) {
     let completed = false
     const finish = () => complete(response.statusCode)
@@ -178,7 +193,7 @@ export class AuditInterceptor implements NestInterceptor {
     const error = () => complete(0, 'Response failed before completion.')
     const abort = () => {
       complete(0, 'Response audit lease lost.')
-      response.destroy()
+      if (destroyOnLeaseLoss) response.destroy()
     }
     const complete = (statusCode: number, errorMessage?: string) => {
       if (completed) return
@@ -281,18 +296,17 @@ export class AuditInterceptor implements NestInterceptor {
     targetId: string | null,
     statusCode: number,
     metadata?: AuditLogMetadata,
+    pending?: Promise<unknown>,
   ): Promise<void> {
     try {
-      await this.auditService.updateLog(
-        auditLog.id,
-        {
-          organizationId,
-          targetId,
-          statusCode,
-          ...(metadata && { metadata }),
-        },
-        AUDIT_WRITE_TIMEOUT_MS,
-      )
+      const update = {
+        organizationId,
+        targetId,
+        statusCode,
+        ...(metadata && { metadata }),
+      }
+      if (pending) await this.auditService.updateLogAsync(auditLog.id, update, pending)
+      else await this.auditService.updateLog(auditLog.id, update, AUDIT_WRITE_TIMEOUT_MS)
     } catch (error) {
       this.logger.error('Failed to record handler result:', error)
     }
@@ -303,17 +317,16 @@ export class AuditInterceptor implements NestInterceptor {
     errorMessage: string,
     statusCode: number,
     targetId?: string,
+    pending?: Promise<unknown>,
   ): Promise<void> {
     try {
-      await this.auditService.updateLog(
-        auditLog.id,
-        {
-          errorMessage,
-          statusCode,
-          ...(targetId ? { targetId } : {}),
-        },
-        AUDIT_WRITE_TIMEOUT_MS,
-      )
+      const update = {
+        errorMessage,
+        statusCode,
+        ...(targetId ? { targetId } : {}),
+      }
+      if (pending) await this.auditService.updateLogAsync(auditLog.id, update, pending)
+      else await this.auditService.updateLog(auditLog.id, update, AUDIT_WRITE_TIMEOUT_MS)
     } catch (error) {
       this.logger.error('Failed to record handler error:', error)
     }

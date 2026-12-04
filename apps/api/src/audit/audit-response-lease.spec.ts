@@ -17,6 +17,29 @@ describe('response audit lease lifecycle', () => {
     return { service, query }
   }
 
+  it('uses direct lease writes when asynchronous auditing is disabled', async () => {
+    const query = jest.fn().mockResolvedValue([[{ id: 'audit' }], 1])
+    const batcher = { renewLease: jest.fn(), completeResponse: jest.fn() }
+    const service = new AuditService(
+      {} as never,
+      { get: (key: string) => key === 'audit.writeBatchingEnabled' } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      undefined,
+      batcher as never,
+    )
+    jest
+      .spyOn(service as any, 'writeWithDeadline')
+      .mockImplementation(async (_deadline, operation: any) => operation({ query }))
+
+    const lease = await service.keepPendingLogAlive('audit')
+    await lease.complete({ statusCode: 204 })
+    expect(query).toHaveBeenCalledTimes(2)
+    expect(batcher.renewLease).not.toHaveBeenCalled()
+    expect(batcher.completeResponse).not.toHaveBeenCalled()
+  })
+
   it('stops renewal synchronously and completes only once after an in-flight renewal', async () => {
     const { service, query } = setup()
     const lease = await service.keepPendingLogAlive('audit')
