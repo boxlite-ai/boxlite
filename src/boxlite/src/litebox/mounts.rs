@@ -1,4 +1,5 @@
-//! Persistent host directory mounts for local Linux x86_64 native boxes.
+//! Persistent mounts for local Linux x86_64 native boxes: host directories
+//! and managed volumes.
 //!
 //! SQLite holds the declarations a box boots with and the last committed
 //! progress of its current VM. A running change also coordinates a shim export
@@ -24,10 +25,13 @@ use crate::runtime::backend::BoxBackend;
 #[cfg(all(test, feature = "native", target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod tests;
 
-/// A host directory and its destination in the container.
+/// A directory to deliver and its destination in the container: a host
+/// directory, or a managed volume of the local runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountOptions {
-    /// Host directory to deliver. A symbolic link is refused at open.
+    /// Host directory to deliver. A symbolic link is refused at open. Empty
+    /// when `managed_volume` is set; JSON for a volume may then omit it.
+    #[serde(default)]
     pub source: PathBuf,
     /// Absolute container path below `/`, without `..`. Missing directories
     /// are created; a path that has entries, or one reached through a symbolic
@@ -36,6 +40,14 @@ pub struct MountOptions {
     /// Whether the container sees the directory read-only.
     #[serde(default)]
     pub read_only: bool,
+    /// A managed volume instead of `source`, by its id. `add` also takes a
+    /// name and keeps the id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_volume: Option<String>,
+    /// A directory inside `managed_volume` instead of all of it. Only a
+    /// volume the box was created with has one: `add` delivers whole volumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_path: Option<String>,
 }
 
 /// Last committed state of a directory mount.
@@ -75,12 +87,18 @@ enum PublicMountState {
 /// A mount as callers see it. The identities the shim and the guest record stay internal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountInfo {
-    /// Host directory the content comes from.
+    /// Host directory the content comes from. Empty for a managed volume.
     pub source: PathBuf,
     /// Container path the directory is visible at.
     pub target: PathBuf,
     /// Whether the container sees the directory read-only.
     pub read_only: bool,
+    /// The managed volume the content comes from, by its id, instead of `source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_volume: Option<String>,
+    /// The directory inside `managed_volume` when the box was created with a `sub_path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_path: Option<String>,
     /// Where the mount is in its lifecycle.
     #[serde(with = "PublicMountState")]
     pub state: MountState,
@@ -107,6 +125,8 @@ impl MountOptions {
             source: self.source.clone(),
             target: self.target.clone(),
             read_only: self.read_only,
+            managed_volume: self.managed_volume.clone(),
+            sub_path: self.sub_path.clone(),
             state,
         }
     }
@@ -144,8 +164,9 @@ impl MountHandle {
         Self { backend }
     }
 
-    /// Save a directory declaration. A stopped box returns [`MountState::Configured`].
-    /// A running box returns [`MountState::Mounted`] after guest confirmation and commit.
+    /// Save a declaration, of a host directory or a managed volume. A stopped box
+    /// returns [`MountState::Configured`]. A running box returns [`MountState::Mounted`]
+    /// after guest confirmation and commit.
     pub async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo> {
         self.backend.mount_add(options).await
     }

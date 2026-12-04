@@ -379,8 +379,9 @@ See [fractional CPUs](../../docs/guides/resource-limits.md#fractional-cpus-linux
 
 `box.Mount()` exposes `Add`, `Remove`, `List`, and `Get` for a Linux x86_64
 native Box. For a local Box with a custom kernel, use
-`WithExperimentalFeatures("native-vmm", "custom-kernel")`. For REST, `Source` names
-a directory on the server host.
+`WithExperimentalFeatures("native-vmm", "custom-kernel")`. Set exactly one of
+`MountOptions.Source` (a host directory) and `MountOptions.ManagedVolume` (a local
+volume id or name). For REST, both sources refer to resources on the server host.
 
 ```go
 mount := box.Mount()
@@ -388,6 +389,12 @@ info, err := mount.Add(ctx, boxlite.MountOptions{
     Source: "/srv/projects/demo", Target: "/workspace", ReadOnly: true,
 })
 ```
+
+To mount a whole managed volume, use
+`boxlite.MountOptions{ManagedVolume: "data", Target: "/data"}` instead.
+`MountInfo.ManagedVolume` contains its volume id and `Source` is empty.
+`List` and `Get` also report creation-time volume subdirectories in `SubPath`.
+Runtime additions accept whole volumes only.
 
 `Add` returns the mount for that operation: `MountMounted` on a running Box, or
 `MountConfigured` when a stopped Box saves it for its next start. `Get` returns `nil`

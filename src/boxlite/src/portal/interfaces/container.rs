@@ -174,24 +174,24 @@ impl ContainerInterface {
         let proto_mounts: Vec<BindMount> = mounts
             .into_iter()
             .map(|m| {
-                let (kind, subpath, record) = match m.payload {
+                let (kind, subpath) = match m.payload {
                     crate::volumes::ContainerMountPayload::WholeDirectory => {
-                        (BindMountKind::WholeDirectory, String::new(), None)
+                        (BindMountKind::WholeDirectory, String::new())
                     }
                     crate::volumes::ContainerMountPayload::SingleFile { file_name } => {
-                        (BindMountKind::SingleFile, file_name, None)
+                        (BindMountKind::SingleFile, file_name)
                     }
                     crate::volumes::ContainerMountPayload::ManagedSubDirectory { sub_path } => {
-                        (BindMountKind::ManagedSubDirectory, sub_path, None)
+                        (BindMountKind::ManagedSubDirectory, sub_path)
                     }
-                    // The runtime mounts the directory as it mounts a whole
-                    // directory; the guest records that mount under the key.
-                    crate::volumes::ContainerMountPayload::RecordedDirectory { key, added } => (
-                        BindMountKind::WholeDirectory,
-                        String::new(),
-                        Some((key, added)),
-                    ),
                 };
+                // The runtime mounts a recorded mount as its kind says; the
+                // guest then records the mount it made under the key.
+                let (record_key, added) = m
+                    .record
+                    .as_ref()
+                    .map(|record| (record.key.clone(), record.added))
+                    .unwrap_or_default();
                 BindMount {
                     volume_name: m.volume_name,
                     destination: m.destination,
@@ -200,11 +200,8 @@ impl ContainerInterface {
                     owner_gid: m.owner_gid,
                     kind: kind as i32,
                     subpath,
-                    record_key: record
-                        .as_ref()
-                        .map(|(key, _)| key.clone())
-                        .unwrap_or_default(),
-                    added: record.is_some_and(|(_, added)| added),
+                    record_key,
+                    added,
                 }
             })
             .collect();
@@ -682,13 +679,14 @@ mod tests {
     async fn container_init_sends_explicit_mount_kinds() {
         let seen = Arc::new(Mutex::new(None));
         let mut iface = interface_recording(StartReply::Success, None, Arc::clone(&seen)).await;
-        let mount = |payload| ContainerMount {
+        let mount = |payload, record| ContainerMount {
             volume_name: "uservol0".to_string(),
             destination: "/data".to_string(),
             read_only: false,
             owner_uid: 0,
             owner_gid: 0,
             payload,
+            record,
         };
 
         iface
@@ -697,13 +695,24 @@ mod tests {
                 image: crate::images::ContainerImageConfig::default(),
                 rootfs: ContainerRootfsInitConfig::Merged,
                 mounts: vec![
-                    mount(crate::volumes::ContainerMountPayload::WholeDirectory),
-                    mount(crate::volumes::ContainerMountPayload::SingleFile {
-                        file_name: "app.conf".to_string(),
-                    }),
-                    mount(crate::volumes::ContainerMountPayload::ManagedSubDirectory {
-                        sub_path: "team/backend".to_string(),
-                    }),
+                    mount(crate::volumes::ContainerMountPayload::WholeDirectory, None),
+                    mount(
+                        crate::volumes::ContainerMountPayload::SingleFile {
+                            file_name: "app.conf".to_string(),
+                        },
+                        None,
+                    ),
+                    // A record rides on any kind: the guest pins the directory
+                    // and records the mount it made.
+                    mount(
+                        crate::volumes::ContainerMountPayload::ManagedSubDirectory {
+                            sub_path: "team/backend".to_string(),
+                        },
+                        Some(crate::volumes::MountRecord {
+                            key: "delivery-1".to_string(),
+                            added: true,
+                        }),
+                    ),
                 ],
                 ca_certs: Vec::new(),
                 tty: false,
@@ -716,17 +725,26 @@ mod tests {
 
         let request = seen.lock().unwrap().take().expect("guest saw Init");
         let expected = [
-            (boxlite_shared::BindMountKind::WholeDirectory, ""),
-            (boxlite_shared::BindMountKind::SingleFile, "app.conf"),
+            (boxlite_shared::BindMountKind::WholeDirectory, "", "", false),
+            (
+                boxlite_shared::BindMountKind::SingleFile,
+                "app.conf",
+                "",
+                false,
+            ),
             (
                 boxlite_shared::BindMountKind::ManagedSubDirectory,
                 "team/backend",
+                "delivery-1",
+                true,
             ),
         ];
         assert_eq!(request.mounts.len(), expected.len());
-        for (mount, (kind, subpath)) in request.mounts.iter().zip(expected) {
+        for (mount, (kind, subpath, key, added)) in request.mounts.iter().zip(expected) {
             assert_eq!(mount.kind, kind as i32);
             assert_eq!(mount.subpath, subpath);
+            assert_eq!(mount.record_key, key);
+            assert_eq!(mount.added, added);
         }
     }
 

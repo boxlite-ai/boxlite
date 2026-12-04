@@ -159,6 +159,14 @@ const mounts = await box.mount.list();
 await box.mount.remove("/workspace");
 ```
 
+For a local managed volume, set `managedVolume` to its name or id instead of `source`:
+`await box.mount.add({ managedVolume: "my-data", target: "/data" })`.
+Exactly one source is required; the runtime rejects both or neither.
+Returned entries expose `source`, `target`, `readOnly`, `state`, `managedVolume`, and
+`subPath`. A volume entry has an empty `source` and its canonical id in `managedVolume`;
+`subPath` identifies a creation-time volume subdirectory. Both nullable fields are
+`null` when absent. Runtime additions mount the whole volume.
+
 No mount operation starts the Box: `add` saves a stopped Box's mount for its next start as
 `configured`, and returns `mounted` on a running Box after guest confirmation. `get` and
 `list` include saved mounts. `remove` drops a saved declaration or lazily detaches a live
@@ -166,7 +174,7 @@ mount, preserving open descriptors, and fails with code `not_found` for an absen
 The four states are described in the [CLI reference](../../docs/reference/cli/README.md#boxlite-mount).
 
 `SimpleBox.mount` forwards to its existing Box and throws before that Box exists.
-For REST, enable the feature on the server; source paths refer to that server's filesystem.
+For REST, enable the feature on the server; source paths and managed volumes refer to that server's filesystem and local volume store.
 Mount methods take no `AbortSignal`; abandoning a Promise only stops waiting, so inspect with
 `get` or `list` before retrying.
 

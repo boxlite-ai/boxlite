@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::io::Write;
 use std::path::PathBuf;
 
 use boxlite::{BoxliteError, MountInfo, MountOptions, experimental::ExperimentalFeature};
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 use tabled::Tabled;
 
 use crate::cli::GlobalFlags;
@@ -16,10 +17,11 @@ pub struct MountArgs {
 
 #[derive(Subcommand, Debug)]
 enum MountCommand {
-    /// Add a host directory to a box
+    /// Add a host directory or local managed volume to a box
     ///
-    /// A running box mounts the directory after guest confirmation. A stopped
-    /// box stays stopped and saves a `configured` declaration for its next start.
+    /// A running box mounts it after guest confirmation. A stopped box
+    /// stays stopped and saves a `configured` declaration for its next start.
+    #[command(group(ArgGroup::new("mount_source").args(["source", "volume"]).required(true).multiple(false)))]
     Add {
         /// Box ID or name
         #[arg(value_name = "BOX")]
@@ -29,8 +31,11 @@ enum MountCommand {
         /// It must exist when added and whenever the box starts. With `--url`,
         /// this is a directory on the server host.
         #[arg(long, value_name = "HOST_DIR")]
-        source: PathBuf,
-        /// Absolute container path to mount the directory at
+        source: Option<PathBuf>,
+        /// Local managed volume ID or name
+        #[arg(long, value_name = "VOLUME")]
+        volume: Option<String>,
+        /// Absolute container path to mount at
         #[arg(long, value_name = "CONTAINER_PATH")]
         box_path: PathBuf,
         /// Deny writes from the box
@@ -80,7 +85,7 @@ enum MountCommand {
 #[derive(Tabled)]
 struct MountRow<'a> {
     #[tabled(rename = "SOURCE")]
-    source: std::path::Display<'a>,
+    source: Cow<'a, str>,
     #[tabled(rename = "TARGET")]
     target: std::path::Display<'a>,
     #[tabled(rename = "MODE")]
@@ -92,7 +97,10 @@ struct MountRow<'a> {
 impl<'a> From<&'a MountInfo> for MountRow<'a> {
     fn from(info: &'a MountInfo) -> Self {
         Self {
-            source: info.source.display(),
+            source: match &info.managed_volume {
+                Some(volume) => Cow::Owned(format!("volume:{volume}")),
+                None => info.source.to_string_lossy(),
+            },
             target: info.target.display(),
             mode: if info.read_only { "ro" } else { "rw" },
             state: info.state,
@@ -131,15 +139,18 @@ pub async fn execute(args: MountArgs, global: &GlobalFlags) -> anyhow::Result<()
     match args.command {
         MountCommand::Add {
             source,
+            volume,
             box_path,
             read_only,
             ..
         } => {
             let info = mount
                 .add(MountOptions {
-                    source,
+                    source: source.unwrap_or_default(),
                     target: box_path,
                     read_only,
+                    managed_volume: volume,
+                    sub_path: None,
                 })
                 .await?;
             print_mounts(&Some(info), OutputFormat::Table)
@@ -155,8 +166,54 @@ pub async fn execute(args: MountArgs, global: &GlobalFlags) -> anyhow::Result<()
 #[cfg(test)]
 mod tests {
     use assert_cmd::Command;
+    use clap::error::ErrorKind;
     use predicates::prelude::PredicateBooleanExt;
     use predicates::str::contains;
+
+    #[test]
+    fn mount_add_requires_exactly_one_source() {
+        for (source_flags, expected) in [
+            (vec![], ErrorKind::MissingRequiredArgument),
+            (
+                vec!["--source", "/srv/data", "--volume", "data"],
+                ErrorKind::ArgumentConflict,
+            ),
+        ] {
+            let mut argv = vec!["boxlite", "mount", "add", "box", "--box-path", "/data"];
+            argv.extend(source_flags);
+            let error = crate::cli::try_parse_from(argv).unwrap_err();
+            assert_eq!(error.kind(), expected);
+        }
+        for flag in ["--source", "--volume"] {
+            assert!(
+                crate::cli::try_parse_from([
+                    "boxlite",
+                    "mount",
+                    "add",
+                    "box",
+                    flag,
+                    "data",
+                    "--box-path",
+                    "/data",
+                ])
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn mount_volume_row_displays_volume_id() {
+        let info: boxlite::MountInfo = serde_json::from_value(serde_json::json!({
+            "source": "",
+            "target": "/data",
+            "read_only": false,
+            "managed_volume": "c53a7e8e-761b-4f33-8499-0d23705c5051",
+            "state": "mounted",
+        }))
+        .unwrap();
+        let table = crate::formatter::create_table([super::MountRow::from(&info)]).to_string();
+        assert!(table.contains("volume:c53a7e8e-761b-4f33-8499-0d23705c5051"));
+    }
 
     #[test]
     fn runtime_mount_command_is_hidden_until_opted_in() {

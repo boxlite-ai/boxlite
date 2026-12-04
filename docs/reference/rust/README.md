@@ -449,7 +449,7 @@ HTTP contract, reconfiguration, disable, and generation semantics.
 | `metrics` | `async fn metrics(&self) -> BoxliteResult<BoxMetrics>` | Get box metrics |
 | `stop` | `async fn stop(&self) -> BoxliteResult<()>` | Stop the box |
 | `executions` | `fn executions(&self) -> ExecutionsHandle` | Live session inventory and control recovery; never boots a box |
-| `mount` | `fn mount(&self) -> MountHandle` | Manage persistent host directory mounts on a local native box |
+| `mount` | `fn mount(&self) -> MountHandle` | Manage persistent mounts of host directories and managed volumes on a local native box |
 | `attach` | `async fn attach(&self, options: AttachOptions) -> BoxliteResult<Execution>` | Attach to init or a named live session; only one output reader is allowed |
 
 #### Synchronous exec
@@ -566,25 +566,33 @@ conflict rather than silently returning no output.
 
 #### MountHandle
 
-`LiteBox::mount()` returns an owned, cloneable `MountHandle`. Directory mounts
-require the `native-vmm` experimental feature and the local Linux x86_64 native
-engine. Changes require a container configured without `CAP_SYS_ADMIN`.
+`LiteBox::mount()` returns an owned, cloneable `MountHandle`. Mounts of host
+directories and of the local runtime's managed volumes require the
+`native-vmm` experimental feature and the local Linux x86_64 native engine.
+Changes require a container configured without `CAP_SYS_ADMIN`.
 
 REST runtimes expose the same four methods against a local `boxlite serve`
-with `runtime_mounts_enabled`. `source` names a directory on the server host.
+with `runtime_mounts_enabled`: `source` names a directory on the server host,
+and `managed_volume` a managed volume of the server's local runtime, by id or
+name, with `source` omitted.
 See the [local REST contract](../../../src/cli/src/commands/serve/README.md#runtime-directory-mounts).
 JSON mount details use lowercase state names, while SQLite keeps its existing
 state representation.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `add` | `async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo>` | Save a directory and deliver it immediately if the container is running |
+| `add` | `async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo>` | Save a host directory or a managed volume, and deliver it immediately if the container is running |
 | `remove` | `async fn remove(&self, target: impl AsRef<Path>) -> BoxliteResult<()>` | Remove a declaration and lazily detach its live mount |
-| `list` | `async fn list(&self) -> BoxliteResult<Vec<MountInfo>>` | Read saved directories and current delivery progress |
+| `list` | `async fn list(&self) -> BoxliteResult<Vec<MountInfo>>` | Read saved mounts and current delivery progress |
 | `get` | `async fn get(&self, target: impl AsRef<Path>) -> BoxliteResult<Option<MountInfo>>` | Read one entry by normalized container path, or `None` if absent |
 
-`MountOptions` configures an absolute host directory, a UTF-8 target below `/`,
-and `read_only`, using the same `Options` naming as snapshot, clone, and export.
+`MountOptions` names exactly one source: an absolute host directory in
+`source`, or a managed volume of the local runtime in `managed_volume`, by id
+or by name. With both or neither, or with `sub_path`, it returns
+`InvalidArgument`: `add` delivers whole volumes. A volume that is neither an
+existing id nor a name returns `NotFound`, and the entry `add` returns names
+the volume by its id. Either way it takes a UTF-8 target below `/` and
+`read_only`, using the same `Options` naming as snapshot, clone, and export.
 The target may omit intermediate directories and must exclude
 `..`. A directory added at runtime, and a saved one at its next start, lands
 on a target the guest creates when missing; a target with entries, or one
@@ -593,25 +601,31 @@ returns `InvalidState`, and so does a target with another mount below it: the
 new mount would cover that one. A target below an existing mount is allowed.
 A target at, below or above `/proc`, `/dev`, `/sys` or `/tmp` returns
 `InvalidArgument`: the container mounts those itself. A source that is, holds
-or lies inside a delivered directory returns `InvalidState`: the next start
-delivers each directory as its own share, and refuses overlapping ones.
+or lies inside a delivered directory returns `InvalidState`, and so does a
+volume the box already mounts, in either creation format or through `add`: the
+next start delivers each declaration as its own share, refuses overlapping
+ones, and mounts a volume once. The error names the target the volume is
+mounted at.
 
 On a stopped or newly created box, `add` returns `Configured` and leaves the
-box idle. The next start delivers each saved directory before the first user
+box idle. The next start delivers each saved mount before the first user
 process runs. A delivery failure identifies the target, and so does a start
 that finds a saved directory which would cover a mount applied before it or
 which a mount applied after it would cover, or which shares a mount with
 another directory through an image link or two spellings of one target. You
 can remove its declaration even if the host directory has disappeared; the
-target is then free for good. Directory binds from either creation format,
-`BoxOptions.volumes` or `BoxOptions.mounts`, can also be queried and removed on
-a supported box. A clone or an export carries every committed `add` and
-`remove`.
+target is then free for good. Directory binds and managed volumes from either
+creation format, `BoxOptions.volumes` or `BoxOptions.mounts`, belong to the
+same declarations: `list` and `get` report a volume by its id and, for a
+volume the box was created with, its `sub_path`, and `remove` takes it like
+any other mount. A declared volume that no longer exists is reported by the
+next start, which names the volume; the declaration stays until removed. A
+clone or an export carries every committed `add` and `remove`.
 
 A guest agent or kernel that cannot record mounts still starts a box whose
-directories were all created with it: they stay plain binds, so `remove` asks
-for a stop. A box with a directory added at runtime does not start there
-until that declaration is removed while the box is stopped.
+mounts were all created with it: they are delivered without a record, so
+`remove` asks for a stop. A box with a mount added at runtime does not start
+there until that declaration is removed while the box is stopped.
 
 On a running box, `add` returns `Mounted` after guest confirmation and the
 SQLite commit. `remove` returns `()` after the guest detaches the mount, the
@@ -651,6 +665,8 @@ let info = mounts
         source: "/srv/project".into(),
         target: "/workspace".into(),
         read_only: true,
+        managed_volume: None,
+        sub_path: None,
     })
     .await?;
 assert_eq!(info.state, MountState::Configured);
@@ -658,6 +674,20 @@ litebox.start().await?;
 assert_eq!(mounts.get("/workspace").await?.unwrap().state, MountState::Mounted);
 mounts.remove("/workspace").await?;
 assert!(mounts.get("/workspace").await?.is_none());
+
+// A managed volume, by name, while the box runs.
+let volume = runtime.volumes()?.create(Some("data")).await?;
+let info = mounts
+    .add(MountOptions {
+        source: "".into(),
+        target: "/data".into(),
+        read_only: false,
+        managed_volume: Some("data".into()),
+        sub_path: None,
+    })
+    .await?;
+assert_eq!(info.managed_volume.as_deref(), Some(volume.id.as_str()));
+assert_eq!(info.state, MountState::Mounted);
 ```
 
 #### Lifecycle

@@ -485,9 +485,13 @@ const COMMAND_SCOPES: &[CommandScope] = &[
 /// are folded explicitly because propagation selects one level's `MatchedArg`
 /// rather than appending values from independently defined levels.
 pub fn command() -> Command {
-    let mounts_enabled = experimental_features_from_env()
+    let native_enabled = experimental_features_from_env()
         .is_ok_and(|features| features.is_enabled(ExperimentalFeature::NativeVmm));
-    let command = Cli::command().mut_subcommand("mount", |command| command.hide(!mounts_enabled));
+    let command = Cli::command()
+        .mut_subcommand("mount", |command| command.hide(!native_enabled))
+        .mut_subcommand("create", |command| {
+            command.mut_arg("engine", |argument| argument.hide(!native_enabled))
+        });
     let global_args = command
         .get_arguments()
         .filter(|argument| argument.is_global_set())

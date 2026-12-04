@@ -4,7 +4,8 @@ The native engine runs a box on BoxLite's own VMM (`boxlite-vmm`) instead of
 libkrun. It is a release-candidate feature for the VMM milestones: disabled by
 default, Linux x86_64 only, supported only by the local runtime, and it may
 change without the compatibility guarantees of BoxLite's stable CLI and Rust
-API. It has no CLI flag yet.
+API. The CLI selects it with `boxlite create --engine native`, a flag listed only
+when `BOXLITE_EXPERIMENTAL` contains `native-vmm`.
 
 The experimental integration attaches virtio-blk, reporting balloon, vsock,
 aggregate virtio-fs, Linux gvproxy networking and virtio-console. It boots the
@@ -36,6 +37,13 @@ custom_kernel::configure(
 native_vmm::configure(&mut options);
 
 let box_ = runtime.create(options, None).await?;
+```
+
+The CLI reads the same opt-in from the environment:
+
+```bash
+BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel \
+  boxlite create --engine native --kernel /absolute/path/to/vmlinux alpine:latest
 ```
 
 The engine choice is persisted with the box and rechecked on every start, so a
@@ -89,6 +97,8 @@ substitution, security enforcement, network policy and directory volumes at
 guest-to-host writes, stop and removal; security enforcement checks mixed
 read-only and writable exports. Secret-substitution cases are configuration
 checks, and mount ID-mapping output is diagnostic rather than an acceptance assertion.
+With `ENGINE=native`, M3 also runs `runtime_mounts`: host directories and managed
+volumes added, listed and removed at runtime, including mounts declared at creation.
 Kernel/guest probes are run separately with `make test:integration:vmm:native`,
 `make test:integration:vmm:linux` and `make test:integration:vmm:mounts`.
 

@@ -43,7 +43,8 @@ host export's permission policy. A retry must match the incarnation's source,
 mode, destination, and actual mounted tree.
 
 A `BindMount` with a `record_key` on `Container.Init` is mounted by the container
-runtime like any whole-directory bind. Once the container is created, before
+runtime like any mount of its kind: a whole directory, or the pinned
+sub-directory of a managed volume. Once the container is created, before
 init runs, the agent records that mount under the key: it resolves the
 destination through init's `/proc/<pid>/root` the way the runtime did, keeps an
 `O_PATH` descriptor on the mount point, and reads the mount ID. It also notes
@@ -55,13 +56,13 @@ directory may sit below an earlier mount and have later ones below it, but it
 must not cover an earlier mount, and no later mount may cover it. Its owner is
 not remapped. `Ping` advertises this with `records_boot_mounts`, which is set
 only where the kernel identifies a mount namespace. A guest without it
-receives the directories created with the box as plain binds.
+receives the mounts created with the box as declared, without a record.
 
 Two recorded mounts that resolve to one mount, through an image link between
 their destinations or two spellings of one target, fail `Container.Init`:
-neither could be detached alone. `Detach` also refuses a recorded directory
-that has one of the runtime's other mounts at or below it, files and volumes
-included, because a lazy detach would take that mount along.
+neither could be detached alone. `Detach` also refuses a recorded mount that
+has one of the runtime's other mounts at or below it, files included, because
+a lazy detach would take that mount along.
 
 The incarnation record retains the original cloned-tree descriptor. This pins
 the mounted tree rather than the directory underneath it, preventing mount-ID
