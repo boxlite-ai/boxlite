@@ -61,11 +61,19 @@ test('stage release tags and explicitly selected dev PR heads deploy their resol
     assert.equal(readFileSync(output, 'utf8'), `sha=${expected}\n`)
   }
   assert.equal(step(deployment.jobs.resolve, 'infra').env.COMPONENTS, '${{ inputs.components }}')
-  for (const job of [deployment.jobs.plan, deployment.jobs.deploy]) {
-    const checkouts = job.steps.filter((item: { uses?: string }) => item.uses?.startsWith('actions/checkout@'))
-    assert.equal(checkouts.length, 1)
-    assert.equal(checkouts[0].with.ref, '${{ needs.resolve.outputs.infra_sha }}')
-  }
+  const checkouts = (job: any) => job.steps.filter((item: { uses?: string }) => item.uses?.startsWith('actions/checkout@'))
+  const [build] = checkouts(deployment.jobs.plan)
+  assert.equal(build.with.ref, '${{ needs.resolve.outputs.infra_sha }}')
+  const deploy = deployment.jobs.deploy
+  const [workflow, candidateCheckout] = checkouts(deploy)
+  assert.equal(workflow.with.ref, '${{ github.sha }}')
+  assert.equal(workflow.with['fetch-depth'], 0)
+  const prepare = step(deploy, 'release_env')
+  assert.ok(deploy.steps.indexOf(workflow) < deploy.steps.indexOf(prepare))
+  assert.ok(deploy.steps.indexOf(prepare) < deploy.steps.indexOf(candidateCheckout))
+  assert.equal(candidateCheckout.if, 'needs.resolve.outputs.infra_sha != github.sha')
+  assert.equal(candidateCheckout.with.ref, '${{ needs.resolve.outputs.infra_sha }}')
+  assert.ok(deploy.steps.indexOf(candidateCheckout) < deploy.steps.findIndex((s: any) => s.uses === './.github/actions/mdeploy'))
 })
 
 test('stage refuses any API-only revision without the worker role before preparing artifacts', (t) => {

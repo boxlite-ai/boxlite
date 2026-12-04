@@ -30,15 +30,19 @@ The C SDK and Runner workflows each load CI configuration and validate the build
 
 The Runner package at `ghcr.io/boxlite-ai/boxlite/runner` must allow anonymous pulls from hosts. First boot and in-place upgrade verify the OCI manifest against the release tag, source commit and archive digest before extracting the binary. Dev and prod receive those pins from the candidate. A version-only manual rollout reads the same pins from the published `release-candidate.json`.
 
-### Apply environment configuration for a release
+### Prepare the environment for preview or apply
 
-Before releasing `v1.2.3`, approve an environment application named exactly `v1.2.3` in each desired Backoffice stage. The most recently approved match supplies the full snapshot for that stage, including removals.
+A full release and a standalone `mdeploy-all` both request the approved environment for the original ref. For example, approve an application named `v1.2.3` in each target stage before releasing that version. The most recently approved match supplies the full snapshot, including key removals.
 
-The protected dev and prod rollout jobs request that snapshot after approval while holding the stage lock. Each job uses its stage-bound GitHub Actions identity. Manual deployments, previews, component publication and build-only runs skip this request.
+Run the workflow from `main` for Backoffice authorization. Dev and stage also accept a PR number such as `#72` or a full lowercase commit SHA. An empty dispatch ref uses the workflow commit.
 
-A verified response records the mstage version in the job log. A client timeout or HTTP 504 retries with the same token and tag up to three more times. Other failures, including a missing approval (404) or unverified write (409), send one release Slack notification. A timeout can follow a successful write.
+Each run makes the request once inside the target stage lock, after GitHub Environment approval and before mdeploy reads the deploy group. Preview can therefore **write the approved mstage configuration**. Pulumi then previews the infrastructure changes using the latest values.
 
-After the request, deployment reads the latest stage configuration and runs its normal digest checks. A Slack delivery failure also allows deployment to continue.
+Apply uses the same preparation and proceeds to infrastructure deployment.
+
+A verified HTTP 200 logs the mstage version. A client timeout or HTTP 504 retries up to three more times with the same token and ref. A timeout can follow a successful write.
+
+A terminal failure, including a missing approval (404) or unverified write (409), sends one warning to the usual deployment Slack channel. Both modes continue from the latest mstage environment and run their normal digest checks, even if Slack delivery fails.
 
 ### Review a failed dev E2E
 
