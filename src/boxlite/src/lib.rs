@@ -60,7 +60,7 @@ pub use litebox::snapshot_mgr::SnapshotInfo;
 pub use litebox::{
     AttachOptions, BoxCommand, CopyOptions, ExecResult, ExecStderr, ExecStdin, ExecStdout,
     Execution, ExecutionId, ExecutionInfo, ExecutionsHandle, HealthState, HealthStatus,
-    MountHandle, MountInfo, MountRequest, MountState, SyncExecResult, collect_sync_execution,
+    MountHandle, MountInfo, MountOptions, MountState, SyncExecResult, collect_sync_execution,
     validate_sync_exec,
 };
 pub use litebox::{

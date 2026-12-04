@@ -167,6 +167,7 @@ class ReleaseInstallTest(unittest.TestCase):
         self.assertIn("--ignore-scripts", npm["args"])
         self.assertIn("--workspaces=false", npm["args"])
         self.assertIn("--save-prod", npm["args"])
+        self.assertIn("typescript@5.9.3", npm["args"])
         self.assertNotIn("--omit=optional", npm["args"])
         self.assertEqual(npx["args"][:3], ["--no-install", "tsx", "--eval"])
         self.assertEqual(node["tool"], "node")

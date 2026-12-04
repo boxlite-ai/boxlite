@@ -179,6 +179,10 @@ test('SDK test documentation does not rebuild SDKs: sdks/python/tests/README.md'
   assert.deepEqual(testSuites(['sdks/python/tests/README.md']), [])
 })
 
+test('changing only the Python packaging configuration selects the Python and infra suites', () => {
+  assert.deepEqual(testSuites(['sdks/python/pyproject.toml']), ['python', 'infra'])
+})
+
 // The infra job runs the script tests on any tests/scripts change; that
 // directory's prose still builds no SDK.
 test('script test documentation selects only the infra suite: tests/scripts/README.md', () => {
@@ -656,6 +660,35 @@ function workflowConfig(fullMatrix: string) {
   }
 }
 
+test('only ordinary queue entries remove macOS rows from the SDK matrices', t => {
+  const changes = coverageWorkflow.jobs.changes
+  const selection = changes.steps.find((step: any) => step.id === 'native')
+  assert.equal(selection.env.IS_RELEASE, '${{ steps.release.outputs.is-release }}')
+  const dir = mkdtempSync(join(tmpdir(), 'test-platforms-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  for (const [name, release, full] of [
+    ['routine queue', 'false', 'false'], ['release queue', 'true', 'false'],
+    ['PR or push', '', 'false'], ['weekly or manual', '', 'true'],
+  ]) {
+    const { values, result } = workflowConfig(full)
+    assert.equal(result.status, 0, result.stderr)
+    const output = join(dir, name)
+    const run = spawnSync('bash', ['-ec', selection.run], { encoding: 'utf8', env: { ...process.env,
+      GITHUB_OUTPUT: output, IS_RELEASE: release, PLATFORMS: values.get('platforms'),
+      PYTHON_MATRIX: values.get('python-test-matrix'), NODE_MATRIX: values.get('node-test-matrix'),
+    } })
+    assert.equal(run.status, 0, run.stderr)
+    const matrices = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(row => row.split('=')))
+    for (const sdk of ['python', 'node']) {
+      const key = sdk + '-test-matrix'
+      assert.equal(changes.outputs[key], `\${{ steps.native.outputs.${key} }}`)
+      const configured = JSON.parse(values.get(key)!)
+      const expected = release === 'false' ? configured.filter((r: any) => r.platform.target !== 'darwin-arm64') : configured
+      assert.deepEqual(JSON.parse(matrices[key]), expected, name + ' ' + sdk)
+    }
+  }
+})
+
 for (const [sdk, compactCount, fullCount] of [['python', 6, 12], ['node', 5, 9]] as const) {
   test(`${sdk} PR matrix covers every version and platform without the full cross product`, () => {
     const { result, values } = workflowConfig('false')
@@ -743,6 +776,15 @@ test('invalid image selections fail before any Docker invocation', () => {
     const { result, builds } = buildImages(selection)
     assert.equal(result.status, 1, selection)
     assert.deepEqual(builds, [], selection)
+  }
+})
+
+test('Linux wheel containers receive the release workflow download retries', () => {
+  const project = parseToml(readFileSync(join(REPO_ROOT, 'sdks/python/pyproject.toml'), 'utf8')) as any
+  const pass = project.tool.cibuildwheel.linux['environment-pass'] as string[]
+  for (const name of ['PIP_RETRIES', 'UV_HTTP_RETRIES']) {
+    assert.equal(workflow('build-wheels.yml').env[name], '3')
+    assert.ok(pass.includes(name), `wheel container must inherit ${name}`)
   }
 })
 

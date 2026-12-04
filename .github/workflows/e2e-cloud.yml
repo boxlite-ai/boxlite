@@ -509,6 +509,12 @@ jobs:
           bash scripts/ci/install-e2e-release.sh c
           make build:e2e:release-drivers
 
+      - name: Build Quickstart examples
+        if: ${{ (inputs.stage || 'dev') == 'dev' }}
+        env:
+          QUICKSTART_CLIENTS: ${{ inputs.tag && 'release' || 'source' }}
+        run: make build:e2e:quickstart
+
       # ── Python SDK (maturin + PyO3) ──────────────────────────────
       - name: Build & install Python SDK
         if: ${{ inputs.tag == '' }}
@@ -601,6 +607,7 @@ jobs:
           BOXLITE_E2E_EXIT_FILE: ${{ inputs.allow_e2e_override && format('{0}/pytest-junit.exitcode', github.workspace) || '' }}
           BOXLITE_E2E_SKIP_PATH_VERIFY: '1'
           BOXLITE_E2E_PROFILE: p1
+          BOXLITE_E2E_QUICKSTART: ${{ (inputs.stage || 'dev') == 'dev' && '1' || '0' }}
           BOXLITE_E2E_DOMAIN: ${{ (inputs.stage || 'dev') == 'dev' && vars.BOXLITE_E2E_DOMAIN || '' }}
           PYTEST_ADDOPTS: >-
             --ignore=cases/test_c_entry.py --ignore=cases/test_c_coverage.py

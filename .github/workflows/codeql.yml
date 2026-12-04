@@ -72,7 +72,7 @@ jobs:
         if: matrix.language == 'go'
       - name: Install Go autobuild dependencies
         if: matrix.language == 'go'
-        run: sudo apt-get install -y --no-install-recommends gcc libc6-dev
+        run: sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends gcc libc6-dev
       - uses: ./.github/actions/setup-go
         if: matrix.language == 'go'
         with:

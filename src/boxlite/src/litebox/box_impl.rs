@@ -1868,9 +1868,9 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
     async fn mount_add(
         &self,
-        request: crate::litebox::mounts::MountRequest,
+        options: crate::litebox::mounts::MountOptions,
     ) -> BoxliteResult<crate::litebox::mounts::MountInfo> {
-        BoxImpl::mount_add(self, request).await
+        BoxImpl::mount_add(self, options).await
     }
 
     #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]

@@ -241,7 +241,7 @@ async fn resize_with_lost_shim_reply(
 async fn online_resize_allows_other_execs_to_exit() {
     const ORIGINAL_TOOL: &str = "BOXLITE_TEST_ORIGINAL_RESIZE2FS";
     let Some(original) = std::env::var_os(ORIGINAL_TOOL) else {
-        // GuestArtifacts caches its resolution per process. Override only this VM's tool.
+        // Override BOXLITE_RUNTIME_DIR in a child process so only this test VM's tool resolution sees it.
         let tool = boxlite::util::find_binary("guest-resize2fs").unwrap();
         let shim = boxlite::util::find_binary("boxlite-shim").unwrap();
         let probe = std::env::var_os("VMM_GUEST_PROBE").expect("set VMM_GUEST_PROBE");

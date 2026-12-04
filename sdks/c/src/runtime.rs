@@ -601,6 +601,13 @@ unsafe fn dispatch_event(event: RuntimeEvent) {
             RuntimeEvent::AgentCompletion(dispatch) | RuntimeEvent::AgentSubscription(dispatch) => {
                 dispatch()
             }
+            RuntimeEvent::Mounts {
+                cb,
+                user_data,
+                result,
+            } => {
+                crate::mounts::dispatch_mounts(result, cb, user_data);
+            }
             RuntimeEvent::AgentCreate {
                 callback,
                 user_data,

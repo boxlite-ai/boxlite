@@ -1,3 +1,4 @@
+/// <reference lib="es2024.promise" />
 /*
  * Copyright 2025 Daytona Platforms Inc.
  * Modified by BoxLite AI, 2025-2026
@@ -6,7 +7,9 @@
 
 import { createProxyMiddleware } from 'http-proxy-middleware'
 import type { IncomingMessage } from 'http'
-import { EventEmitter } from 'node:events'
+import { EventEmitter, once } from 'node:events'
+import { createServer, request } from 'node:http'
+import { connect, createServer as createTcpServer, type AddressInfo, type Socket } from 'node:net'
 import { BoxliteWsProxyService } from './boxlite-ws-proxy.service'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { AttachTicketService } from '../box/services/attach-ticket.service'
@@ -32,6 +35,22 @@ function fakeRedis() {
       return value
     },
   }
+}
+
+/** The socket surface `upgrade()` uses; `destroy()` marks it gone as Node does. */
+function fakeSocket() {
+  const socket = new EventEmitter() as EventEmitter & {
+    destroyed: boolean
+    write: jest.Mock
+    destroy: jest.Mock
+  }
+  socket.destroyed = false
+  socket.write = jest.fn()
+  socket.destroy = jest.fn(() => {
+    socket.destroyed = true
+    socket.emit('close')
+  })
+  return socket
 }
 
 describe('BoxliteWsProxyService', () => {
@@ -140,7 +159,7 @@ describe('BoxliteWsProxyService', () => {
       const harness = buildAuthHarness()
       const req = authRequest('blk_live_test')
       req.headers['idempotency-key'] = key
-      const socket = { write: jest.fn(), destroy: jest.fn() }
+      const socket = fakeSocket()
       const proxyHandler = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
       const consume = jest.spyOn(harness.attachTickets, 'consume')
 
@@ -173,7 +192,7 @@ describe('BoxliteWsProxyService', () => {
       autoResume: true,
     })
     autoResume.ensureReady.mockRejectedValue(new Error('start failed'))
-    const socket = { write: jest.fn(), destroy: jest.fn() }
+    const socket = fakeSocket()
     const proxyHandler = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
 
     await (service as unknown as BoxliteWsProxyService).upgrade(
@@ -345,12 +364,274 @@ describe('BoxliteWsProxyService', () => {
     expect(organizationUserService.findOne).not.toHaveBeenCalled()
   })
 
+  describe('the client socket', () => {
+    const proxyHandlerOf = () => jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
+
+    const admitWriteKey = (harness: ReturnType<typeof buildAuthHarness>) => {
+      harness.apiKeyService.getApiKeyByValue.mockResolvedValue({
+        organizationId: 'org-1',
+        userId: 'user-1',
+        expiresAt: null,
+        permissions: [OrganizationResourcePermission.WRITE_BOXES],
+      })
+      harness.organizationUserService.findOne.mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' })
+    }
+
+    /** A Box whose resume stays pending until `resolve()`; `ensureReady` is its 30 s budget. */
+    const resumingBox = (harness: ReturnType<typeof buildAuthHarness>) => {
+      harness.boxService.findOneByIdOrName.mockResolvedValue({
+        id: 'box-uuid',
+        runnerId: 'runner-1',
+        autoResume: true,
+      })
+      const resume = Promise.withResolvers<void>()
+      harness.autoResume.ensureReady.mockImplementation(() => resume.promise)
+      return resume
+    }
+
+    /** The API's side of a real attach upgrade, routed as `main.ts` routes it. */
+    async function openUpgrade(harness: ReturnType<typeof buildAuthHarness>) {
+      const server = createServer()
+      const upgrades: Promise<void>[] = []
+      server.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => {
+        upgrades.push((harness.service as unknown as BoxliteWsProxyService).upgrade(req, socket, head))
+      })
+      server.listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      const client = connect((server.address() as AddressInfo).port, '127.0.0.1')
+      await once(client, 'connect')
+      const upgraded = once(server, 'upgrade') as Promise<[IncomingMessage, Socket, Buffer]>
+      client.write(
+        'GET /api/v1/org-1/boxes/public-box/executions/exec-1/attach HTTP/1.1\r\n' +
+          'Host: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+          'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n' +
+          'Authorization: Bearer blk_live_test\r\n\r\n',
+      )
+      const [, socket] = await upgraded
+      return {
+        socket,
+        upgrades,
+        reset: () => client.resetAndDestroy(),
+        close: () => {
+          client.destroy()
+          server.close()
+        },
+      }
+    }
+
+    // `events.once` adds an `error` listener of its own; this waits for the production
+    // handler's effect alone, so an unhandled `error` still fails the test.
+    const whenClosed = (socket: Socket) => {
+      const { promise, resolve } = Promise.withResolvers<void>()
+      socket.once('close', resolve)
+      return promise
+    }
+
+    it('survives a client reset while authentication is pending', async () => {
+      const harness = buildAuthHarness()
+      const key = Promise.withResolvers<null>()
+      harness.apiKeyService.getApiKeyByValue.mockImplementation(() => key.promise)
+      const proxyHandler = proxyHandlerOf()
+      const { socket, upgrades, reset, close } = await openUpgrade(harness)
+      try {
+        reset()
+        await whenClosed(socket)
+        key.resolve(null)
+        await upgrades[0]
+
+        expect(proxyHandler.upgrade).not.toHaveBeenCalled()
+        expect(harness.audit.createLog).not.toHaveBeenCalled()
+      } finally {
+        close()
+      }
+    })
+
+    it('survives a client reset while the Box resumes', async () => {
+      const harness = buildAuthHarness()
+      admitWriteKey(harness)
+      const resume = resumingBox(harness)
+      const proxyHandler = proxyHandlerOf()
+      const { socket, upgrades, reset, close } = await openUpgrade(harness)
+      try {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        reset()
+        await whenClosed(socket)
+        resume.resolve()
+        await upgrades[0]
+
+        expect(harness.autoResume.ensureReady).toHaveBeenCalledTimes(1)
+        expect(harness.runnerService.findOne).not.toHaveBeenCalled()
+        expect(harness.audit.createLog).not.toHaveBeenCalled()
+        expect(proxyHandler.upgrade).not.toHaveBeenCalled()
+      } finally {
+        close()
+      }
+    })
+
+    it('answers 504 when the handshake reaches 120 s before the runner request', async () => {
+      jest.useFakeTimers()
+      try {
+        const harness = buildAuthHarness()
+        admitWriteKey(harness)
+        const resume = resumingBox(harness)
+        const socket = fakeSocket()
+        const proxyHandler = proxyHandlerOf()
+
+        const pending = (harness.service as unknown as BoxliteWsProxyService).upgrade(
+          authRequest('blk_live_test'),
+          socket as never,
+          Buffer.alloc(0),
+        )
+        await jest.advanceTimersByTimeAsync(119_999)
+        expect(socket.write).not.toHaveBeenCalled()
+
+        await jest.advanceTimersByTimeAsync(1)
+        expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('HTTP/1.1 504 Gateway Timeout'))
+        expect(socket.destroy).toHaveBeenCalled()
+        resume.resolve()
+        await pending
+        expect(proxyHandler.upgrade).not.toHaveBeenCalled()
+        expect(harness.audit.createLog).not.toHaveBeenCalled()
+      } finally {
+        jest.useRealTimers()
+      }
+    })
+
+    describe('once the runner request is sent', () => {
+      const fakeProxyReq = () => {
+        const proxyReq = new EventEmitter() as EventEmitter & { destroy: jest.Mock; setHeader: jest.Mock }
+        proxyReq.destroy = jest.fn()
+        proxyReq.setHeader = jest.fn()
+        return proxyReq
+      }
+
+      /** What httpxy does once it installed its socket handler: emit `proxyReqWs`. */
+      async function handOff(harness: ReturnType<typeof buildAuthHarness>) {
+        admitWriteKey(harness)
+        const socket = fakeSocket()
+        const req = authRequest('blk_live_test')
+        const proxyReqWs = jest.mocked(createProxyMiddleware).mock.calls[0][0].on?.proxyReqWs
+        if (!proxyReqWs) throw new Error('the proxy has no proxyReqWs hook')
+        await (harness.service as unknown as BoxliteWsProxyService).upgrade(req, socket as never, Buffer.alloc(0))
+        return { socket, req, proxyReqWs }
+      }
+
+      // Only the deadline is faked; Node's networking keeps its own scheduling.
+      const fakeSetTimeoutOnly = () =>
+        jest.useFakeTimers({
+          doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate', 'hrtime', 'performance', 'Date'],
+        })
+
+      /**
+       * A real runner leg: the `ClientRequest` httpxy would open toward `port`, with
+       * httpxy's persistent `error` handler, which outlives the handshake's own.
+       */
+      async function requestRunner(harness: ReturnType<typeof buildAuthHarness>, port: number) {
+        const { socket, req, proxyReqWs } = await handOff(harness)
+        const proxyReq = request({
+          host: '127.0.0.1',
+          port,
+          path: '/v1/boxes/box-uuid/executions/exec-1/attach',
+          headers: { connection: 'Upgrade', upgrade: 'websocket' },
+        })
+        const errors: Error[] = []
+        proxyReq.on('error', (error) => errors.push(error))
+        proxyReqWs(proxyReq, req, socket as never, {} as never, Buffer.alloc(0))
+        proxyReq.end()
+        return { socket, proxyReq, errors }
+      }
+
+      it('answers 504 and destroys the runner request when the runner never answers', async () => {
+        jest.useFakeTimers()
+        try {
+          const { socket, req, proxyReqWs } = await handOff(buildAuthHarness())
+          const proxyReq = fakeProxyReq()
+          proxyReqWs(proxyReq as never, req, socket as never, {} as never, Buffer.alloc(0))
+          await jest.advanceTimersByTimeAsync(120_000)
+
+          expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('504 Gateway Timeout'))
+          expect(socket.destroy).toHaveBeenCalled()
+          expect(proxyReq.destroy).toHaveBeenCalledWith(expect.any(Error))
+        } finally {
+          jest.useRealTimers()
+        }
+      })
+
+      it('drops the deadline once the runner answers 101', async () => {
+        jest.useFakeTimers()
+        try {
+          const { socket, req, proxyReqWs } = await handOff(buildAuthHarness())
+          const proxyReq = fakeProxyReq()
+          proxyReqWs(proxyReq as never, req, socket as never, {} as never, Buffer.alloc(0))
+          proxyReq.emit('upgrade', undefined, fakeSocket(), Buffer.alloc(0))
+          await jest.advanceTimersByTimeAsync(120_000)
+
+          expect(socket.write).not.toHaveBeenCalled()
+          expect(socket.destroy).not.toHaveBeenCalled()
+          expect(proxyReq.destroy).not.toHaveBeenCalled()
+        } finally {
+          jest.useRealTimers()
+        }
+      })
+
+      it('closes a real runner connection and completes the audit when the runner stalls', async () => {
+        fakeSetTimeoutOnly()
+        const runner = createTcpServer()
+        runner.listen(0, '127.0.0.1')
+        await once(runner, 'listening')
+        try {
+          const harness = buildAuthHarness()
+          const { socket, errors } = await requestRunner(harness, (runner.address() as AddressInfo).port)
+          const [runnerSocket] = await once(runner, 'connection')
+          runnerSocket.resume()
+          const runnerClosed = whenClosed(runnerSocket)
+
+          await jest.advanceTimersByTimeAsync(120_000)
+          await runnerClosed
+
+          expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('504 Gateway Timeout'))
+          expect(errors.map((error) => error.message)).toEqual(['attach handshake timed out'])
+          expect(harness.audit.updateLog).toHaveBeenCalledWith('audit-1', { statusCode: 0 }, 5000)
+        } finally {
+          runner.close()
+          jest.useRealTimers()
+        }
+      })
+
+      it('keeps a real runner connection past the deadline once the runner answers 101', async () => {
+        fakeSetTimeoutOnly()
+        const runner = createTcpServer()
+        runner.listen(0, '127.0.0.1')
+        await once(runner, 'listening')
+        // After the upgrade Node marks the request destroyed, so only its two sockets end the connection.
+        const sockets: Socket[] = []
+        try {
+          const { socket, proxyReq } = await requestRunner(buildAuthHarness(), (runner.address() as AddressInfo).port)
+          const [runnerSocket] = await once(runner, 'connection')
+          sockets.push(runnerSocket)
+          runnerSocket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+          const [, connection] = await once(proxyReq, 'upgrade')
+          sockets.push(connection)
+
+          await jest.advanceTimersByTimeAsync(120_000)
+
+          expect(socket.write).not.toHaveBeenCalled()
+          expect(connection.destroyed).toBe(false)
+        } finally {
+          sockets.forEach((socket) => socket.destroy())
+          runner.close()
+          jest.useRealTimers()
+        }
+      })
+    })
+  })
+
   describe('one-time attach tickets', () => {
     const attachUrl = (ticket: string, execId = 'exec-1') =>
       `/api/v1/org-1/boxes/public-box/executions/${execId}/attach?ticket=${ticket}&stdin=1`
 
     async function upgradeWithTicket(harness: ReturnType<typeof buildAuthHarness>, url: string) {
-      const socket = Object.assign(new EventEmitter(), { write: jest.fn(), destroy: jest.fn() })
+      const socket = fakeSocket()
       const req = { url, headers: {} } as IncomingMessage
       await (harness.service as unknown as BoxliteWsProxyService).upgrade(req, socket as never, Buffer.alloc(0))
       return { req, socket }
