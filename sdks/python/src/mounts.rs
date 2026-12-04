@@ -1,10 +1,14 @@
-use boxlite::{MountHandle, MountInfo, MountOptions};
+use std::str::FromStr;
+
+use boxlite::runtime::options::{MountSpec, MountType};
+use boxlite::{BoxliteError, MountHandle, MountInfo, MountOptions};
 use pyo3::prelude::*;
 
 use crate::util::map_err;
 
 #[pyclass(name = "MountOptions", get_all, set_all)]
 pub(crate) struct PyMountOptions {
+    r#type: Option<String>,
     source: Option<String>,
     target: String,
     read_only: bool,
@@ -14,14 +18,16 @@ pub(crate) struct PyMountOptions {
 #[pymethods]
 impl PyMountOptions {
     #[new]
-    #[pyo3(signature = (*, source = None, target, read_only = false, managed_volume = None))]
+    #[pyo3(signature = (*, r#type = None, source = None, target, read_only = false, managed_volume = None))]
     fn new(
+        r#type: Option<String>,
         source: Option<String>,
         target: String,
         read_only: bool,
         managed_volume: Option<String>,
     ) -> Self {
         Self {
+            r#type,
             source,
             target,
             read_only,
@@ -70,16 +76,34 @@ impl PyMountHandle {
     /// box saves it for its next start and answers `configured`.
     fn add<'py>(&self, py: Python<'py>, options: &PyMountOptions) -> PyResult<Bound<'py, PyAny>> {
         let mount = self.0.clone();
-        let options = MountOptions {
-            source: options.source.as_deref().unwrap_or_default().into(),
-            target: (&options.target).into(),
-            read_only: options.read_only,
-            managed_volume: options.managed_volume.clone(),
-            sub_path: None,
+        let mount_options = if let Some(kind) = options.r#type.as_deref() {
+            let mount_type = MountType::from_str(kind).map_err(map_err)?;
+            if options.managed_volume.is_some() {
+                return Err(map_err(BoxliteError::InvalidArgument(
+                    "an explicit mount type cannot be combined with managed_volume".into(),
+                )));
+            }
+            let spec = MountSpec {
+                mount_type,
+                source: options.source.clone(),
+                target: options.target.clone(),
+                read_only: options.read_only,
+                sub_path: None,
+            };
+            spec.validate().map_err(map_err)?;
+            spec.into()
+        } else {
+            MountOptions {
+                source: options.source.as_deref().unwrap_or_default().into(),
+                target: (&options.target).into(),
+                read_only: options.read_only,
+                managed_volume: options.managed_volume.clone(),
+                sub_path: None,
+            }
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             mount
-                .add(options)
+                .add(mount_options)
                 .await
                 .map(PyMountInfo::from)
                 .map_err(map_err)

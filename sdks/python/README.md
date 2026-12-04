@@ -272,16 +272,23 @@ if box is None:
     raise LookupError("native Box 'dev' was not found")
 
 mounted = await box.mount.add(
-    MountOptions(source="/srv/projects/demo", target="/workspace", read_only=True)
+    MountOptions(
+        type="bind", source="/srv/projects/demo", target="/workspace", read_only=True
+    )
 )
 current = await box.mount.get("/workspace")  # None when absent
 mounts = await box.mount.list()
 await box.mount.remove("/workspace")
 ```
 
-For a local managed volume, set `managed_volume` to its name or id instead of `source`:
-`await box.mount.add(MountOptions(managed_volume="my-data", target="/data"))`.
+For a local managed volume, use its name or id as `source` with `type="volume"`:
+`await box.mount.add(MountOptions(type="volume", source="my-data", target="/data"))`.
+The explicit `type` accepts exactly `"bind"` or `"volume"`, requires a nonblank `source`,
+and cannot be combined with `managed_volume`.
+Existing calls without `type` remain supported: `source` selects a host directory,
+and `managed_volume="my-data"` selects a local volume when `source` is omitted or empty.
 Exactly one source is required; the runtime rejects both or neither.
+Creation-time `BoxOptions.volumes` inputs remain unchanged.
 Returned entries expose `source`, `target`, `read_only`, `state`, `managed_volume`, and
 `sub_path`. A volume entry has an empty `source` and its canonical id in `managed_volume`;
 `sub_path` identifies a creation-time volume subdirectory. Both optional fields are

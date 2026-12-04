@@ -16,8 +16,10 @@ import (
 )
 
 // MountOptions delivers a host directory or local managed volume at Target.
-// Set exactly one of Source and ManagedVolume (a volume id or name).
+// Set Type to "bind" or "volume" and Source to its host path or volume id/name.
+// With empty Type, set exactly one of Source and ManagedVolume.
 type MountOptions struct {
+	Type          string
 	Source        string
 	ManagedVolume string
 	Target        string
@@ -56,12 +58,25 @@ func (b *Box) Mount() *Mount { return &Mount{box: b} }
 // as MountMounted by a running box. A stopped box is never started: it saves
 // the mount and reports MountConfigured.
 func (m *Mount) Add(ctx context.Context, options MountOptions) (MountInfo, error) {
-	if (options.Source == "") == (options.ManagedVolume == "") {
+	if options.Type != "" {
+		if options.ManagedVolume != "" {
+			return MountInfo{}, &Error{Code: ErrInvalidArgument, Message: "Type and ManagedVolume cannot be combined"}
+		}
+		if options.Source == "" {
+			return MountInfo{}, &Error{Code: ErrInvalidArgument, Message: "Source is required with Type"}
+		}
+	} else if (options.Source == "") == (options.ManagedVolume == "") {
 		return MountInfo{}, &Error{Code: ErrInvalidArgument, Message: "set exactly one of Source and ManagedVolume"}
 	}
 	source := options.Source
 	if options.ManagedVolume != "" {
 		source = options.ManagedVolume
+	}
+	if err := validateMountInput(options.Type); err != nil {
+		return MountInfo{}, err
+	}
+	if options.Type != "" && options.Type != "bind" && options.Type != "volume" {
+		return MountInfo{}, &Error{Code: ErrInvalidArgument, Message: "Type must be bind or volume"}
 	}
 	if err := validateMountInput(source); err != nil {
 		return MountInfo{}, err
@@ -74,7 +89,7 @@ func (m *Mount) Add(ctx context.Context, options MountOptions) (MountInfo, error
 		defer C.free(unsafe.Pointer(cSource))
 		target := toCString(options.Target)
 		defer C.free(unsafe.Pointer(target))
-		if options.ManagedVolume != "" {
+		if options.Type == "volume" || options.ManagedVolume != "" {
 			return C.boxlite_box_mount_add_managed_volume(box, cSource, target, C.bool(options.ReadOnly), C.cbMount(), data, cerr)
 		}
 		return C.boxlite_box_mount_add(box, cSource, target, C.bool(options.ReadOnly), C.cbMount(), data, cerr)
