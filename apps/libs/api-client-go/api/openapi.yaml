@@ -4670,10 +4670,12 @@ components:
           mountPath: /data
           filestore: ""
           subpath: users/alice
+          readOnly: false
         - volumeId: volume123
           mountPath: /data
           filestore: ""
           subpath: users/alice
+          readOnly: false
         createdAt: 2024-10-01T12:00:00Z
         updatedAt: 2024-10-01T12:00:00Z
         lastActivityAt: 2024-10-01T12:00:00Z
@@ -4870,10 +4872,12 @@ components:
             mountPath: /data
             filestore: ""
             subpath: users/alice
+            readOnly: false
           - volumeId: volume123
             mountPath: /data
             filestore: ""
             subpath: users/alice
+            readOnly: false
           createdAt: 2024-10-01T12:00:00Z
           updatedAt: 2024-10-01T12:00:00Z
           lastActivityAt: 2024-10-01T12:00:00Z
@@ -4910,10 +4914,12 @@ components:
             mountPath: /data
             filestore: ""
             subpath: users/alice
+            readOnly: false
           - volumeId: volume123
             mountPath: /data
             filestore: ""
             subpath: users/alice
+            readOnly: false
           createdAt: 2024-10-01T12:00:00Z
           updatedAt: 2024-10-01T12:00:00Z
           lastActivityAt: 2024-10-01T12:00:00Z
