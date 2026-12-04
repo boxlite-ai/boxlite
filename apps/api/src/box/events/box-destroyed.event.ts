@@ -5,7 +5,11 @@
  */
 
 import { Box } from '../entities/box.entity'
+import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 
 export class BoxDestroyedEvent {
-  constructor(public readonly box: Box) {}
+  constructor(
+    public readonly box: Box,
+    public readonly committedState?: { checkpointState: BoxCheckpointState | null },
+  ) {}
 }

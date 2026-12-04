@@ -44,7 +44,7 @@ describe('Hosted API key scope discovery and Box deletion', () => {
       where.organizationId === box.organizationId && (where.id === box.id || where.name === box.name) ? box : null,
     ),
     findWithCheckpointState: async () => ({ box, checkpointState: null }),
-    updateWhere: async (_id: string, { updateData }: { updateData: Partial<Box> }) => Object.assign(box, updateData),
+    requestDestroy: async (target: Box) => Object.assign(target, Box.getSoftDeleteUpdate(target)),
   }
 
   beforeAll(async () => {
