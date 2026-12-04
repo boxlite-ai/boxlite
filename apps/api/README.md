@@ -1252,6 +1252,20 @@ to report truncation. Include requested/exception outcomes plus successes for `o
 `user.login` and `user.registration`; ordinary success records confirm requests already listed.
 Only requested outcomes contribute to operation totals. Preview presence remains anonymous and sampled.
 
+### Console onboarding analytics
+
+Filter `console_onboarding_step` by `action` for Welcome and Quickstart interactions. Use `selection` to
+break down the saved Use Case, deployment mode, SDK tab or template. Welcome Starter subscription
+confirmation records `starter_sub_click`. The Quickstart template picker records
+`quickstart_template_create_click` when the user clicks Create Box.
+
+Welcome form clicks record `org_name_submit_click` or `use_case_submit_click`. A successful Use Case
+save separately records `use_case_selected` with the saved option. Use Case and Credits record separate
+Back actions. Check card status, Explore with BoxLite and Start quickstart also have distinct actions.
+
+The organization ID is the `organization` group. These events use the existing Console consent checks,
+and entries before an active grant are not replayed.
+
 ### Signup attribution
 
 The Console keeps the first eligible source in the current tab for up to 24 hours. At a signup entry it checks `utm_source`, `ref`, the hostname forwarded by the website, then the browser’s external HTTP(S) referrer. An untagged link from X can produce `x.com` or `t.co`, depending on the hostname the browser supplies.
@@ -1263,6 +1277,13 @@ An identifier that fits the same format can also pass, so keep personal identifi
 Signup attribution uses the same **Product analytics** choice as Console page visits and clicks. After a saved grant, the Console may submit the pending source to `POST /analytics/signup-source`. The API verifies the grant, the account creation window and the creator-owned default organization.
 
 The API accepts one eligible claim per account, including across UTC midnight and concurrent tabs. It marks the claim in the existing consent row and submits `signup_attributed` with `signup.source` and `signup.source_type` for best-effort delivery. A delivery failure after the claim can therefore leave the signup unattributed.
+
+Filter the API's info logs by `event.name = signup.attribution`. The `received` outcome lists the
+validated source and source type, plus medium and campaign when present. It is emitted before eligibility
+checks, so a receipt can be followed by a skip or no PostHog delivery.
+
+The `skipped` outcome includes a `reason`, `sending` marks the HTTP request start, and `delivered`
+includes the observed PostHog 2xx `http_status`. Visibility in PostHog queries depends on subsequent ingestion.
 
 A refusal, account switch or expiry discards the pending source. Earlier page visits and clicks are never replayed.
 

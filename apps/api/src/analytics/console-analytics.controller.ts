@@ -13,13 +13,17 @@ import {
 } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
 import { AuthGuard } from '@nestjs/passport'
-import { IsBoolean, IsIn, IsISO8601, IsOptional, IsString, Matches, MaxLength } from 'class-validator'
+import { IsBoolean, IsIn, IsISO8601, IsOptional, IsString, Matches, MaxLength, ValidateIf } from 'class-validator'
 import {
   analyticsNoticeVersion,
   billingTabs,
   consoleActions,
   consoleControls,
+  consoleEventNames,
   consolePages,
+  onboardingActions,
+  validOnboardingInteraction,
+  type ConsoleInteraction,
 } from '../../../shared/console-analytics'
 import { v5 } from 'uuid'
 import {
@@ -33,6 +37,7 @@ import { AuthContext } from '../common/decorators/auth-context.decorator'
 import type { AuthContext as Principal } from '../common/interfaces/auth-context.interface'
 import { AnalyticsService } from './services/analytics.service'
 import { AnalyticsConsentService } from './services/analytics-consent.service'
+import { logSignupAttribution, logSignupAttributionSkip, signupAttributionEvent } from './signup-attribution-log'
 
 class ConsentChoice {
   @IsBoolean() allowed: boolean
@@ -49,12 +54,13 @@ class SignupSourceInput implements SignupSource {
 }
 
 class ConsoleEvent {
-  @IsIn(['$pageview', 'console_control_click']) event: '$pageview' | 'console_control_click'
+  @IsIn(consoleEventNames) event: ConsoleInteraction['event']
   @IsIn(consolePages) page: RoutePath
   @IsISO8601({ strict: true }) occurredAt: string
   @IsOptional() @IsIn(consoleControls) control?: string
   @IsOptional() @IsIn(consolePages) destination?: RoutePath
-  @IsOptional() @IsIn(consoleActions) action?: string
+  @IsOptional() @IsIn([...consoleActions, ...onboardingActions]) action?: string
+  @ValidateIf((_input, value) => value !== undefined) @IsString() selection?: string
   @IsOptional() @IsIn(billingTabs) billingTab?: string
 }
 
@@ -88,23 +94,32 @@ export class ConsoleAnalyticsController {
   @Post('signup-source')
   @HttpCode(204)
   async attributeSignup(@AuthContext() actor: Principal, @Body() input: SignupSourceInput) {
-    if (!validSource(input.source, input.kind)) throw new BadRequestException('Invalid signup source')
+    if (!validSource(input.source, input.kind)) {
+      logSignupAttributionSkip('invalid_source')
+      throw new BadRequestException('Invalid signup source')
+    }
+    const sourceFields = {
+      'signup.source': input.source.toLowerCase(),
+      'signup.source_type': input.kind,
+      ...(input.medium && { 'signup.medium': input.medium }),
+      ...(input.campaign && { 'signup.campaign': input.campaign }),
+    }
+    logSignupAttribution({ outcome: 'received', ...sourceFields })
     const enteredAt = new Date(input.enteredAt)
     const age = Date.now() - enteredAt.getTime()
-    if (!Number.isFinite(age) || age < 0 || age >= signupSourceLifetimeMs || !this.analytics.enabled) return
+    if (!Number.isFinite(age) || age < 0) return logSignupAttributionSkip('invalid_entry_time')
+    if (age >= signupSourceLifetimeMs) return logSignupAttributionSkip('expired_entry_time')
+    if (!this.analytics.enabled) return logSignupAttributionSkip('analytics_disabled')
     const organizationId = await this.consent.claimSignupOrganization(actor.userId, enteredAt)
-    if (!organizationId) return
+    if (!organizationId) return logSignupAttributionSkip('claim_not_accepted')
     this.analytics.capture(
       {
-        event: 'signup_attributed',
+        event: signupAttributionEvent,
         distinctId: actor.userId,
         uuid: v5('boxlite:signup-attributed:' + actor.userId, v5.URL),
         groups: { organization: organizationId },
         properties: {
-          'signup.source': input.source.toLowerCase(),
-          'signup.source_type': input.kind,
-          ...(input.medium && { 'signup.medium': input.medium }),
-          ...(input.campaign && { 'signup.campaign': input.campaign }),
+          ...sourceFields,
           ...(input.content && { 'signup.content': input.content }),
         },
       },
@@ -120,7 +135,16 @@ export class ConsoleAnalyticsController {
     @Body() input: ConsoleEvent,
   ) {
     await this.consent.requireMember(actor.userId, organizationId)
-    if (input.event === 'console_control_click' && !input.control) throw new BadRequestException('Missing control')
+    if (input.event === 'console_onboarding_step') {
+      if (input.destination !== undefined || input.billingTab !== undefined || !validOnboardingInteraction(input)) {
+        throw new BadRequestException('Invalid onboarding interaction')
+      }
+    } else {
+      if (input.selection !== undefined || (input.action && onboardingActions.includes(input.action))) {
+        throw new BadRequestException('Invalid Console interaction')
+      }
+      if (input.event === 'console_control_click' && !input.control) throw new BadRequestException('Missing control')
+    }
     this.analytics.capture(
       {
         event: input.event,
@@ -134,6 +158,11 @@ export class ConsoleAnalyticsController {
             control: input.control,
             action: input.action,
             destination: input.destination,
+          }),
+          ...(input.event === 'console_onboarding_step' && {
+            action: input.action,
+            ...(input.control && { control: input.control }),
+            ...(input.selection && { selection: input.selection }),
           }),
         },
       },

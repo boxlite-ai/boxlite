@@ -112,40 +112,31 @@ function AccountPreference({
   )
 }
 
-export function AnalyticsConsentCard() {
+export function WelcomeAnalyticsConsent() {
   const choice = useContext(Preferences)
-  if (!choice || choice.allowed !== null) return null
+  if (!choice || choice.allowed === undefined) return null
+  const optedIn = choice.allowed === true
   return (
-    <section
-      data-analytics-preferences
-      aria-labelledby="analytics-card-title"
-      className="mx-4 my-3 max-w-xl border border-border bg-background p-4 sm:mx-5"
-    >
-      <h2 id="analytics-card-title" className="text-body font-semibold">
-        Share usage analytics?
-      </h2>
-      <p className="mt-1 text-body text-muted-foreground">
-        Allow BoxLite to send Console page visits and feature interactions to PostHog to help improve the product. You
-        can turn this off anytime in Settings.
-      </p>
-      <details className="mt-2 text-meta text-muted-foreground">
-        <summary className="cursor-pointer">What this choice covers</summary>Your choice covers your account activity
-        and Cloud activity in organizations you created. Activity linked to another member also needs their permission.
-      </details>
-      <div className="mt-3 flex flex-wrap gap-2">
-        <Button variant="outline" disabled={choice.saving} onClick={() => choice.save(true)}>
-          Allow analytics
-        </Button>
-        <Button variant="outline" disabled={choice.saving} onClick={() => choice.save(false)}>
-          No thanks
-        </Button>
+    <div data-analytics-preferences className="mt-3 flex items-start gap-2.5 text-muted-foreground">
+      <input
+        id="welcome-product-analytics"
+        type="checkbox"
+        checked={optedIn}
+        disabled={choice.saving || optedIn}
+        onChange={() => choice.save(true)}
+        className="mt-1 size-4 shrink-0 cursor-pointer accent-foreground"
+      />
+      <div>
+        <label htmlFor="welcome-product-analytics" className="cursor-pointer text-body leading-6">
+          Share Console/Feature usage with PostHog to help improve BoxLite.
+        </label>
+        {choice.error && (
+          <p role="alert" className="mt-2 text-meta text-destructive">
+            {choice.error}
+          </p>
+        )}
       </div>
-      {choice.error && (
-        <p role="alert" className="mt-2 text-meta text-destructive">
-          {choice.error}
-        </p>
-      )}
-    </section>
+    </div>
   )
 }
 
