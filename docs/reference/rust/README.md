@@ -607,6 +607,12 @@ next start delivers each declaration as its own share, refuses overlapping
 ones, and mounts a volume once. The error names the target the volume is
 mounted at.
 
+A managed volume stays protected from deletion while a box declares it or the
+current VM has delivery or cleanup in progress. Adding a volume establishes
+that reference atomically with respect to deletion: if deletion wins first,
+the add returns `NotFound`. Pending progress releases its reference after
+cleanup or when that VM run ends.
+
 On a stopped or newly created box, `add` returns `Configured` and leaves the
 box idle. The next start delivers each saved mount before the first user
 process runs. A delivery failure identifies the target, and so does a start

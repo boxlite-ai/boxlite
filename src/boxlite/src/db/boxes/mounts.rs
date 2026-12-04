@@ -37,6 +37,32 @@ struct Saved {
     run: Option<Run>,
 }
 
+impl Saved {
+    fn load(conn: &Connection, id: &str) -> BoxliteResult<Option<(BoxState, Self)>> {
+        // Read state and progress from the same WAL snapshot, without inspecting sources.
+        let row: Option<(String, Option<String>)> = db_err!(
+            conn.query_row(
+                "SELECT json, json ->> '$.mounts' FROM box_state WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+        )?;
+        let Some((state, saved)) = row else {
+            return Ok(None);
+        };
+        let state: BoxState = db_err!(serde_json::from_str(&state))?;
+        let mut saved: Self = match saved {
+            Some(json) => db_err!(serde_json::from_str(&json))?,
+            None => Self::default(),
+        };
+        saved.run = saved
+            .run
+            .filter(|run| Some(run.pid) == state.pid && run.started_at == state.started_at);
+        Ok(Some((state, saved)))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Run {
     pid: u32,
@@ -182,28 +208,10 @@ impl Creation {
 
 impl Mounts {
     fn load(conn: &Connection, id: &str, creation: Creation) -> BoxliteResult<Self> {
-        // One statement, so the state and the mounts come from the same WAL snapshot.
-        let row: Option<(String, Option<String>)> = db_err!(
-            conn.query_row(
-                "SELECT json, json ->> '$.mounts' FROM box_state WHERE id = ?1",
-                params![id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-        )?;
-        let (state, saved) = row.ok_or_else(|| BoxliteError::NotFound(id.to_owned()))?;
-        let state: BoxState = db_err!(serde_json::from_str(&state))?;
-        let saved: Saved = match saved {
-            Some(json) => db_err!(serde_json::from_str(&json))?,
-            None => Saved::default(),
-        };
+        let (state, saved) =
+            Saved::load(conn, id)?.ok_or_else(|| BoxliteError::NotFound(id.to_owned()))?;
         let mut this = Self {
-            // Progress belongs to one run. A stopped box, or a later run, has none.
-            progress: saved
-                .run
-                .filter(|run| Some(run.pid) == state.pid && run.started_at == state.started_at)
-                .map(|run| run.targets)
-                .unwrap_or_default(),
+            progress: saved.run.map(|run| run.targets).unwrap_or_default(),
             state,
             declarations: creation.declarations,
             files: creation.files,
@@ -438,17 +446,19 @@ impl BoxStore {
         Mounts::load(&self.db.conn(), id, creation)
     }
 
-    /// Whether box `id` declares managed volume `volume`: a creation mount of
-    /// it that no saved change removed or replaced, or a mount saved through
-    /// `mount()`. Only the saved changes are read, never the host directories
-    /// on record, so a volume's removal may ask while it holds the registry.
+    /// Whether box `id` declares managed volume `volume` or retains it in the
+    /// current VM's delivery progress. No source paths are inspected while
+    /// removal holds the registry lock.
     pub(crate) fn declares_volume(
         &self,
         id: &str,
         options: &BoxOptions,
         volume: &str,
     ) -> BoxliteResult<bool> {
-        let changes = self.saved_changes(id)?;
+        let saved = Saved::load(&self.db.conn(), id)?
+            .map(|(_, saved)| saved)
+            .unwrap_or_default();
+        let changes = &saved.changes;
         let replaced =
             |target: &str| normalize_target(target).is_some_and(|key| changes.contains_key(&key));
         let of_volume = |selector: Option<&str>| selector == Some(volume);
@@ -460,28 +470,11 @@ impl BoxStore {
                 && !replaced(&mount.target)
         });
         let declared = |request: &MountOptions| of_volume(request.managed_volume.as_deref());
-        Ok(created || changes.values().flatten().any(declared))
-    }
-
-    /// The changes saved through `mount()` of box `id`, by target: a
-    /// declaration, or `None` where one was removed. A box without a state
-    /// row has none.
-    fn saved_changes(&self, id: &str) -> BoxliteResult<BTreeMap<String, Option<MountOptions>>> {
-        let changes: Option<String> = db_err!(
-            self.db
-                .conn()
-                .query_row(
-                    "SELECT json ->> '$.mounts.changes' FROM box_state WHERE id = ?1",
-                    params![id],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()
-        )?
-        .flatten();
-        Ok(changes
-            .map(|json| db_err!(serde_json::from_str(&json)))
-            .transpose()?
-            .unwrap_or_default())
+        let in_flight = saved
+            .run
+            .as_ref()
+            .is_some_and(|run| run.targets.values().any(|entry| declared(&entry.request)));
+        Ok(created || changes.values().flatten().any(declared) || in_flight)
     }
 
     /// Apply `change` to the declarations and progress of box `id`, with the
