@@ -293,7 +293,7 @@ describe('BoxliteProxyController', () => {
     const fileOptions = jest.mocked(createProxyMiddleware).mock.calls[0][0]
     const execOptions = jest.mocked(createProxyMiddleware).mock.calls[1][0]
     expect(fileOptions.proxyTimeout).toBe(0)
-    expect(execOptions.proxyTimeout).toBe(300000)
+    expect(execOptions.proxyTimeout).toBe(360000)
   })
 
   it('returns the public endpoint for JSON tunnel requests', async () => {
@@ -676,6 +676,18 @@ describe('BoxliteProxyController business events', () => {
     res.emit('finish')
 
     expect(events[1]).toEqual(['box.exec exception', expect.objectContaining({ 'exception.type': 'http_502' })])
+  })
+
+  it('records a sync exec timeout (408) as an exception', async () => {
+    const { controller } = harness()
+    const res = response()
+
+    await controller.proxyExec(activeAuth as never, 'public-box', request('POST', '/exec'), res as never, jest.fn())
+    res.statusCode = 408
+    res.emit('finish')
+
+    expect(events.map(([message]) => message)).toEqual(['box.exec requested', 'box.exec exception'])
+    expect(events[1][1]).toEqual(expect.objectContaining({ 'exception.type': 'http_408' }))
   })
 
   it.each(
