@@ -1,5 +1,9 @@
 describe('create/exec optimization defaults', () => {
-  const names = ['BOX_CREATION_QUOTA_REDIS_ENABLED', 'RUNNER_DIRECT_CREATE_ENABLED'] as const
+  const names = [
+    'BOX_CREATION_QUOTA_REDIS_ENABLED',
+    'BOX_CREATION_SPECULATIVE_CREATE_ENABLED',
+    'RUNNER_DIRECT_CREATE_ENABLED',
+  ] as const
   const original = new Map(names.map((name) => [name, process.env[name]]))
 
   afterEach(() => {
@@ -17,10 +21,21 @@ describe('create/exec optimization defaults', () => {
     return require('./configuration').configuration
   }
 
-  it('enables Redis quota and direct Runner create without deployment configuration', () => {
+  it('enables Redis quota and disables speculative/direct creation by default', () => {
     const config = read()
 
     expect(config.boxCreationQuota.redisEnabled).toBe(true)
+    expect(config.boxCreationSpeculativeCreate.enabled).toBe(false)
+    expect(config.runnerDirectCreate.enabled).toBe(false)
+  })
+
+  it('allows create optimizations to be explicitly enabled', () => {
+    for (const name of names) process.env[name] = 'true'
+    jest.resetModules()
+    const config = require('./configuration').configuration
+
+    expect(config.boxCreationQuota.redisEnabled).toBe(true)
+    expect(config.boxCreationSpeculativeCreate.enabled).toBe(true)
     expect(config.runnerDirectCreate.enabled).toBe(true)
   })
 
@@ -30,6 +45,7 @@ describe('create/exec optimization defaults', () => {
     const config = require('./configuration').configuration
 
     expect(config.boxCreationQuota.redisEnabled).toBe(false)
+    expect(config.boxCreationSpeculativeCreate.enabled).toBe(false)
     expect(config.runnerDirectCreate.enabled).toBe(false)
   })
 })

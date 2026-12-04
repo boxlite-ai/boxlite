@@ -1944,8 +1944,7 @@ variable to false to wait for one best-effort upsert synchronously after each Bo
 commit, without retries.
 ## Direct CREATE_BOX dispatch POC
 
-## Runner forwarding connections
-`RUNNER_DIRECT_CREATE_ENABLED` defaults to true and can be set to false for emergency rollback. Only an ordinary fresh CREATE_BOX assigned to a READY v2 Runner whose latest scheduling record declares `direct-create-v1` and has an `apiUrl` uses direct dispatch. Other job types, checkpoint recovery, unsupported Runners, and disabled configurations retain PENDING insertion, Redis notification, and long-poll claiming.
+`RUNNER_DIRECT_CREATE_ENABLED` defaults to false and can be set to true to enable direct dispatch. Only an ordinary fresh CREATE_BOX assigned to a READY v2 Runner whose latest scheduling record declares `direct-create-v1` and has an `apiUrl` uses direct dispatch. Other job types, checkpoint recovery, unsupported Runners, and disabled configurations retain PENDING insertion, Redis notification, and long-poll claiming.
 
 WebSocket attach authenticates through `ApiKeyStrategy`'s read-only lookups: the
 bearer's key and its user come from the same Redis entries and TTLs that HTTP
@@ -2143,10 +2142,11 @@ real PostgreSQL/Redis admission, concurrency, rollback, recovery, and reconcilia
 
 ### Speculative commercial admission
 
-Speculative commercial admission applies when Redis Box creation quota is enabled. Ordinary fresh
+`BOX_CREATION_SPECULATIVE_CREATE_ENABLED` defaults to false and requires Redis Box creation quota,
+because post-dispatch admission uses Redis reservations. When both are enabled, ordinary fresh
 and warm-pool creates persist `creationAdmission=pending`,
 dispatch Runner creation, and resolve Commerce concurrency and per-box limits concurrently with
-startup. Checkpoint creates and deployments without Redis quota retain synchronous admission.
+startup. Checkpoint creates and deployments with either switch disabled retain synchronous admission.
 A successful HTTP response still requires both `admitted` and
 `STARTED`; this mode does not return a Box before startup.
 
@@ -2176,14 +2176,14 @@ Run the focused unit coverage with
 
 ## Mutation auditing
 
-Business writes use `@Audit`. By default, the interceptor creates a stable audit UUID and
-queues the pending insertion without waiting for PostgreSQL before invoking the handler;
-the outcome write uses the same ordered path. This is best-effort auditing: an insertion,
-completion, or queued-command failure is logged without changing the business result, and
-process termination can lose queued writes. Set `AUDIT_ASYNC_WRITES_ENABLED=false` to
-insert the pending row before the handler and refuse the mutation when that insertion fails.
-Completion failures after a successful insertion leave a pending row for reconciliation;
-audit status is the HTTP outcome, not an execution's exit code.
+`AUDIT_ASYNC_WRITES_ENABLED` defaults to false, so business writes wait for the pending
+`audit_log` INSERT and response lease before invoking the handler; an initial audit failure
+refuses the mutation. Set it to true to construct the pending identity and start its INSERT
+without waiting for that write before invoking the handler. Async audit insertion or completion
+failures do not roll back the business mutation and can leave a missing or unknown (`0`)
+record. Each request serializes its own pending INSERT, response lease and completion write.
+Response listeners are registered synchronously before forwarding, so a fast response is
+still captured. Audit status remains the HTTP outcome, not an execution's exit code.
 
 The portable REST aliases share auditing for volume creation/deletion, image deletion,
 domain claim/bind/unbind, execution start/signal/termination, file upload, SSH

@@ -4,10 +4,6 @@
  */
 
 import { GUARDS_METADATA } from '@nestjs/common/constants'
-<<<<<<< HEAD
-=======
-import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
->>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
 import { RunnerAuthGuard } from '../../auth/runner-auth.guard'
 import { RunnerContext } from '../../common/interfaces/runner-context.interface'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
@@ -16,21 +12,12 @@ import { JobAccessGuard } from '../guards/job-access.guard'
 import { JobController } from './job.controller'
 
 describe('JobController runner status updates', () => {
-<<<<<<< HEAD
   it('authenticates the class through the runner-only guard path and keeps per-method access guards', () => {
     expect(Reflect.getMetadata(GUARDS_METADATA, JobController)).toEqual([RunnerAuthGuard])
     expect(Reflect.getMetadata(GUARDS_METADATA, JobController.prototype.getJob)).toContain(JobAccessGuard)
     expect(Reflect.getMetadata(GUARDS_METADATA, JobController.prototype.updateJobStatus) ?? []).not.toContain(
       JobAccessGuard,
     )
-=======
-  it('keeps class authentication and removes the duplicate job read only from status updates', () => {
-    expect(Reflect.getMetadata(GUARDS_METADATA, JobController)).toEqual([CombinedAuthGuard, RunnerAuthGuard])
-    expect(Reflect.getMetadata(GUARDS_METADATA, JobController.prototype.updateJobStatus) ?? []).not.toContain(
-      JobAccessGuard,
-    )
-    expect(Reflect.getMetadata(GUARDS_METADATA, JobController.prototype.getJob)).toContain(JobAccessGuard)
->>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
   })
 
   it('passes the authenticated runner ID to the runner-facing service method', async () => {

@@ -53,11 +53,7 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     ownsSchema = true
     await dataSource.synchronize()
     repository = dataSource.getRepository(Job)
-<<<<<<< HEAD
     service = new JobService(repository, {} as any, {} as any, jobStateHandlerService as any)
-=======
-    service = new JobService(repository, {} as any, jobStateHandlerService as any)
->>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
   })
 
   afterAll(async () => {
@@ -179,11 +175,7 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
   })
 
   it.each([JobStatus.COMPLETED, JobStatus.FAILED])(
-<<<<<<< HEAD
     'keeps the first completedAt and invokes completion handling on every %s retry',
-=======
-    'rewrites completedAt and invokes completion handling on every %s retry',
->>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
     async (status) => {
       const job = await insertJob(JobStatus.IN_PROGRESS, null, {
         errorMessage: 'original error',
@@ -192,36 +184,20 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
 
       const first = await updateRunnerJobStatus(service, job.id, runnerId, status, '', '')
       await new Promise((resolve) => setTimeout(resolve, 5))
-<<<<<<< HEAD
       const retry = await updateRunnerJobStatus(service, job.id, runnerId, status, 'new error', '{"new":true}')
-=======
-      const retry = await updateRunnerJobStatus(
-        service,
-        job.id,
-        runnerId,
-        status,
-        'new error',
-        '{"new":true}',
-      )
->>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
 
       expect(first.errorMessage).toBe('original error')
       expect(first.getResultMetadata()).toEqual({ old: true })
       expect(retry.errorMessage).toBe('new error')
       expect(retry.getResultMetadata()).toEqual({ new: true })
       expect(retry.completedAt).toBeInstanceOf(Date)
-<<<<<<< HEAD
       expect(retry.completedAt).toEqual(first.completedAt)
-=======
-      expect(retry.completedAt!.getTime()).toBeGreaterThan(first.completedAt!.getTime())
->>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
       expect(retry.version).toBe(3)
       expect(jobStateHandlerService.handleJobCompletion).toHaveBeenCalledTimes(2)
       expect(jobStateHandlerService.handleJobCompletion).toHaveBeenNthCalledWith(2, retry)
     },
   )
 
-<<<<<<< HEAD
   // `startedAt` can come from another API instance whose clock is ahead, and the admin
   // overview subtracts the two directly: completedAt must not precede it.
   it('never records completedAt before startedAt', async () => {
@@ -234,8 +210,6 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     expect(completed.completedAt).toEqual(startedAt)
   })
 
-=======
->>>>>>> 331a9f4c3 (perf(api): reduce box creation and attach latency)
   it.each([JobStatus.COMPLETED, JobStatus.FAILED])('removes secretCredential on %s', async (status) => {
     const job = await insertJob(
       JobStatus.IN_PROGRESS,
