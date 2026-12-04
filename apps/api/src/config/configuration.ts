@@ -858,6 +858,10 @@ const configuration = {
   boxCreationQuota: {
     redisEnabled: process.env.BOX_CREATION_QUOTA_REDIS_ENABLED === 'true',
   },
+  boxCreationSpeculativeCreate: {
+    enabled: process.env.BOX_CREATION_SPECULATIVE_CREATE_ENABLED === 'true',
+    inflightLimit: parseInt(process.env.BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT || '100', 10),
+  },
   organizationBoxDefaultLimitedNetworkEgress: process.env.ORGANIZATION_BOX_DEFAULT_LIMITED_NETWORK_EGRESS === 'true',
   pylonAppId: process.env.PYLON_APP_ID,
   billingApiUrl: billingApiUrlConfig(),

@@ -1,5 +1,9 @@
-describe('create/exec optimization defaults', () => {
-  const names = ['BOX_CREATION_QUOTA_REDIS_ENABLED', 'RUNNER_DIRECT_CREATE_ENABLED'] as const
+describe('speculative create optimization defaults', () => {
+  const names = [
+    'BOX_CREATION_QUOTA_REDIS_ENABLED',
+    'BOX_CREATION_SPECULATIVE_CREATE_ENABLED',
+    'BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT',
+  ] as const
   const original = new Map(names.map((name) => [name, process.env[name]]))
 
   afterEach(() => {
@@ -17,19 +21,33 @@ describe('create/exec optimization defaults', () => {
     return require('./configuration').configuration
   }
 
-  it('enables Redis quota and direct Runner create without deployment configuration', () => {
+  it('keeps speculative create and Redis quota opt-in with a bounded in-flight default', () => {
     const config = read()
 
+    expect(config.boxCreationQuota.redisEnabled).toBe(false)
+    expect(config.boxCreationSpeculativeCreate.enabled).toBe(false)
+    expect(config.boxCreationSpeculativeCreate.inflightLimit).toBe(100)
+  })
+
+  it('allows the optimization and its resource bound to be explicitly enabled', () => {
+    process.env.BOX_CREATION_QUOTA_REDIS_ENABLED = 'true'
+    process.env.BOX_CREATION_SPECULATIVE_CREATE_ENABLED = 'true'
+    process.env.BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT = '25'
+    jest.resetModules()
+    const config = require('./configuration').configuration
+
     expect(config.boxCreationQuota.redisEnabled).toBe(true)
-    expect(config.runnerDirectCreate.enabled).toBe(true)
+    expect(config.boxCreationSpeculativeCreate.enabled).toBe(true)
+    expect(config.boxCreationSpeculativeCreate.inflightLimit).toBe(25)
   })
 
   it('retains explicit false as an emergency fallback', () => {
-    for (const name of names) process.env[name] = 'false'
+    process.env.BOX_CREATION_QUOTA_REDIS_ENABLED = 'false'
+    process.env.BOX_CREATION_SPECULATIVE_CREATE_ENABLED = 'false'
     jest.resetModules()
     const config = require('./configuration').configuration
 
     expect(config.boxCreationQuota.redisEnabled).toBe(false)
-    expect(config.runnerDirectCreate.enabled).toBe(false)
+    expect(config.boxCreationSpeculativeCreate.enabled).toBe(false)
   })
 })

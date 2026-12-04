@@ -10,6 +10,7 @@ import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
 import { BOX_CREATION_LIMIT_EXCLUDED_STATES } from '../box/repositories/box.repository'
 import { assertWithinPerBoxLimits } from '../box/services/per-box-limits'
 import { SpeculativeAdmissionWork } from '../box/services/box.service'
+import { TypedConfigService } from '../config/typed-config.service'
 
 @Injectable()
 export class SpeculativeCreateAdmissionService {
@@ -19,10 +20,12 @@ export class SpeculativeCreateAdmissionService {
     private readonly creationQuota: BoxCreationQuotaService,
     private readonly boxRepository: BoxRepository,
     private readonly compensation: BoxCreationCompensationService,
+    private readonly configService: TypedConfigService,
   ) {}
 
   isEnabled(): boolean {
-    return this.creationQuota.enabled
+    // Post-dispatch quota reservations require Redis quota.
+    return this.creationQuota.enabled && this.configService.get('boxCreationSpeculativeCreate.enabled') === true
   }
 
   start(organization: Organization): SpeculativeAdmissionWork {
