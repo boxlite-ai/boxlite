@@ -142,6 +142,9 @@ an error wrapping `ErrOutputTruncated` (check with
 (`Stdout`/`Stderr` non-nil) is truncated (either because it exceeded
 `MaxOutputBytes` or guest output buffering dropped data); `cmd.Output(ctx)` and
 `cmd.CombinedOutput(ctx)` return the captured bytes alongside that error.
+When `Sync` is `true`, canceling `ctx` only stops waiting locally and does not
+terminate a command already submitted to the runtime or guest; set `Cmd.Timeout`
+to bound command execution duration.
 `Box.Exec` and default `Box.Command` remain streaming.
 
 ```go

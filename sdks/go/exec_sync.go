@@ -31,6 +31,7 @@ type syncExecResultMsg struct {
 }
 
 var syncExecFreeHook atomic.Pointer[func()]
+var syncExecSubmitHook atomic.Pointer[func(cmd string)]
 
 func freeSyncExecResult(res *C.CSyncExecResult) {
 	if res == nil {
@@ -180,6 +181,10 @@ func (b *Box) execSync(
 		b.runtime.agentMu.RUnlock()
 		unlock()
 		return nil, err
+	}
+
+	if hook := syncExecSubmitHook.Load(); hook != nil && *hook != nil {
+		(*hook)(name)
 	}
 
 	ch := make(chan syncExecResultMsg, 1)
