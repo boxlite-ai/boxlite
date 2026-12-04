@@ -226,7 +226,7 @@ function WelcomeForm({ initial, organizationId }: { initial: FirstRunWelcome; or
                 .
               </span>
             </div>
-            {!trialPreviewEnabled && <WelcomeAnalyticsConsent />}
+            <WelcomeAnalyticsConsent />
             <AsciiButton
               type="submit"
               variant="primary"
