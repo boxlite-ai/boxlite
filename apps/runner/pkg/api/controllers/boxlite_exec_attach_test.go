@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,13 +24,16 @@ import (
 
 	"github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/common"
+	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"go.opentelemetry.io/contrib/bridges/otelslog"
+	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -1626,8 +1630,8 @@ func TestBoxliteExecAttach_SessionEndLog_UpgradeFailed(t *testing.T) {
 }
 
 // recordingLoggerProvider keeps what the OpenTelemetry slog bridge emits:
-// the message and every string attribute, copied at emit time because the
-// bridge reuses its record.
+// the message, severity, trace and every attribute, copied at emit time
+// because the bridge reuses its record.
 type recordingLoggerProvider struct {
 	log.LoggerProvider // nil: satisfies only the interface's unexported method
 	mu                 sync.Mutex
@@ -1661,9 +1665,7 @@ func (l recordingLogger) Emit(ctx context.Context, r log.Record) {
 		traceID:  trace.SpanContextFromContext(ctx).TraceID(),
 	}
 	r.WalkAttributes(func(kv log.KeyValue) bool {
-		if kv.Value.Kind() == log.KindString {
-			line.attrs[kv.Key] = kv.Value.AsString()
-		}
+		line.attrs[kv.Key] = attrText(kv.Value)
 		return true
 	})
 	l.provider.mu.Lock()
@@ -1736,20 +1738,57 @@ func TestAttachReasonSurvivesOTelExport(t *testing.T) {
 	}
 }
 
-// A line carries the trace of the context it is logged with. The exec
-// handler hands the refusal line the request context for that reason: a
-// gin.Context hides its values from context.Context callers unless
-// ContextWithFallback is on, and the runner's router does not turn it on.
-func TestExecStartRefusedLogCarriesRequestTrace(t *testing.T) {
+// attrText renders an exported attribute the way a log store shows it.
+func attrText(v log.Value) string {
+	switch v.Kind() {
+	case log.KindInt64:
+		return strconv.FormatInt(v.AsInt64(), 10)
+	case log.KindFloat64:
+		return strconv.FormatFloat(v.AsFloat64(), 'g', -1, 64)
+	case log.KindBool:
+		return strconv.FormatBool(v.AsBool())
+	}
+	return v.AsString()
+}
+
+// A refusal goes out with the trace of the request that was refused. The
+// handler hands the line the request context itself: a gin.Context hides its
+// values from context.Context callers unless ContextWithFallback is on, and
+// the runner's router does not turn it on.
+func TestBoxliteExecRefusalLogCarriesRequestTrace(t *testing.T) {
 	rec := captureOTelLogs(t)
+	gin.SetMode(gin.TestMode)
+	previous := lookupRunner
+	lookupRunner = func() (*runner.Runner, error) { return &runner.Runner{}, nil }
+	t.Cleanup(func() { lookupRunner = previous })
+	previousProvider := otel.GetTracerProvider()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample())))
+	t.Cleanup(func() { otel.SetTracerProvider(previousProvider) })
+	previousPropagator := otel.GetTextMapPropagator()
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() { otel.SetTextMapPropagator(previousPropagator) })
+
+	router := gin.New() // ContextWithFallback stays off, as in server.go.
+	router.Use(otelgin.Middleware("boxlite-runner"))
+	router.POST("/v1/boxes/:boxId/exec", BoxliteExec)
+
+	// The proxy calls the runner inside its own span and passes it along.
 	traceID, _ := trace.TraceIDFromHex("0102030405060708090a0b0c0d0e0f10")
-	spanID, _ := trace.SpanIDFromHex("0102030405060708")
-	ctx := trace.ContextWithSpanContext(context.Background(),
-		trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: spanID}))
+	parent, _ := trace.SpanIDFromHex("0102030405060708")
+	upstream := trace.ContextWithSpanContext(context.Background(),
+		trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: parent, TraceFlags: trace.FlagsSampled}))
+	request := httptest.NewRequest(http.MethodPost, "/v1/boxes/box-1/exec", strings.NewReader("not json"))
+	otel.GetTextMapPropagator().Inject(upstream, propagation.HeaderCarrier(request.Header))
 
-	logExecStartRefused(ctx, "box-1", "start", http.StatusConflict, "stopped", nil)
+	router.ServeHTTP(httptest.NewRecorder(), request)
 
-	if line, _ := rec.line("boxlite exec start refused"); line.traceID != traceID {
-		t.Errorf("refusal exported trace %s, want %s", line.traceID, traceID)
+	line := rec.waitLine(t, "boxlite exec start refused")
+	for key, want := range map[string]string{"stage": "decode", "status": "400", "reason": "invalid_request"} {
+		if got := line.attrs[key]; got != want {
+			t.Errorf("refusal exported %s %q, want %q", key, got, want)
+		}
+	}
+	if line.traceID != traceID {
+		t.Errorf("refusal exported trace %s, want the request's %s", line.traceID, traceID)
 	}
 }

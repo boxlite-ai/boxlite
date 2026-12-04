@@ -18,6 +18,10 @@ import (
 
 var execManager = boxlite.NewExecManager()
 
+// lookupRunner is how the exec handler reaches the runner. A test swaps it
+// to drive a refusal through the handler without a live instance.
+var lookupRunner = func() (*runner.Runner, error) { return runner.GetInstance(nil) }
+
 var getExecutionBox = func(ctx *gin.Context, boxID string) (*sdkboxlite.Box, error) {
 	r, err := runner.GetInstance(nil)
 	if err != nil {
@@ -31,7 +35,7 @@ var runSyncCmd = func(ctx context.Context, cmd *sdkboxlite.Cmd) (*sdkboxlite.Exe
 }
 
 var startAsyncExec = func(ctx *gin.Context, boxID string, opts boxlite.StartOptions) (string, int, error) {
-	r, err := runner.GetInstance(nil)
+	r, err := lookupRunner()
 	if err != nil {
 		return "", http.StatusInternalServerError, err
 	}
