@@ -1,4 +1,4 @@
-//! OpenSpec PR-3 acceptance on Linux x86_64 KVM.
+//! OpenSpec PR-3 and `unify-mount-declarations` acceptance on Linux x86_64 KVM.
 //! Run with `BOXLITE_TEST_ENGINE=native make test:integration:vmm:m2:run MATRIX_TEST_SUITES=runtime_mounts`.
 
 #![cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
@@ -27,6 +27,8 @@ fn request(source: &Path, target: &str, read_only: bool) -> MountOptions {
         source: source.into(),
         target: target.into(),
         read_only,
+        managed_volume: None,
+        sub_path: None,
     }
 }
 
@@ -154,15 +156,15 @@ async fn first_process(bx: &LiteBox, start: usize, expected: &str) {
     );
 }
 
-// Open both references before removal; release them only after the replacement is visible.
-async fn hold(bx: &LiteBox) -> Execution {
-    let held = bx
-        .exec(BoxCommand::new("sh").args([
-            "-c",
-            "exec 3</work/probe; exec 4</work; touch /tmp/held-ready; \
+// Open both references before removal; release them only after the path is empty.
+async fn hold(bx: &LiteBox, target: &str) -> Execution {
+    let script = format!(
+        "exec 3<{target}/probe; exec 4<{target}; touch /tmp/held-ready; \
          while [ ! -e /tmp/held-go ]; do sleep 0.02; done; \
-         cat <&3 > /tmp/held-file; cat /proc/self/fd/4/probe > /tmp/held-dir",
-        ]))
+         cat <&3 > /tmp/held-file; cat /proc/self/fd/4/probe > /tmp/held-dir"
+    );
+    let held = bx
+        .exec(BoxCommand::new("sh").args(["-c", script.as_str()]))
         .await
         .unwrap();
     wait_for(bx, "test -e /tmp/held-ready").await;
@@ -260,7 +262,7 @@ async fn live_mounts_keep_lazy_references_and_support_remount() {
             std::fs::read_to_string(data.path().join("from-guest")).unwrap(),
             "guest"
         );
-        let held = hold(&bx).await;
+        let held = hold(&bx, "/work").await;
         mounts.remove("/work").await.unwrap();
         demand(&bx, "test ! -e /work/probe").await;
         assert!(mounts.get("/work").await.unwrap().is_none());
@@ -623,6 +625,250 @@ async fn directories_nested_at_runtime_come_back_in_order_after_a_restart() {
         bx.mount().remove("/nest").await.unwrap();
         assert!(bx.mount().list().await.unwrap().is_empty());
         bx.stop().await.unwrap();
+    })
+    .await;
+}
+
+/// Options whose first process reports the probe under `path`.
+fn probing(path: &str) -> BoxOptions {
+    let mut opts = options();
+    opts.cmd = Some(vec![
+        "sh".into(),
+        "-c".into(),
+        format!(
+            "probe=$(cat {path}/probe 2>/dev/null || echo absent); \
+             printf '%s\\n' \"$probe\" >> /first-process; exec sleep 300"
+        ),
+    ]);
+    opts
+}
+
+/// A managed volume holding `probe`: its id and its payload directory.
+async fn volume(lab: &Lab, probe: &str) -> (String, std::path::PathBuf) {
+    let volume = lab
+        .runtime()
+        .volumes()
+        .unwrap()
+        .create(Some(probe))
+        .await
+        .unwrap();
+    let payload = lab.home.path.join("volumes").join(&volume.id).join("_data");
+    std::fs::write(payload.join("probe"), probe).unwrap();
+    (volume.id, payload)
+}
+
+/// A managed volume at `target`, instead of a host directory.
+fn volume_request(selector: &str, target: &str, read_only: bool) -> MountOptions {
+    MountOptions {
+        source: "".into(),
+        target: target.into(),
+        read_only,
+        managed_volume: Some(selector.into()),
+        sub_path: None,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires native runtime, KVM and VMM_KERNEL"]
+async fn creation_volumes_are_declarations_and_detach_online() {
+    scenario(async |lab| {
+        let (id, payload) = volume(lab, "volume").await;
+        std::fs::create_dir_all(payload.join("team")).unwrap();
+        std::fs::write(payload.join("team/probe"), "team").unwrap();
+        for (legacy, target, expected) in [(true, "/data", "volume"), (false, "/team", "team")] {
+            let sub_path = (!legacy).then(|| "team".to_string());
+            let mut opts = probing(target);
+            if legacy {
+                opts.volumes.push(VolumeSpec::managed_volume(&id, target));
+            } else {
+                let mut mount = MountSpec::volume_mount(&id, target);
+                mount.sub_path = sub_path.clone();
+                opts.mounts.push(mount);
+            }
+            let bx = lab.create(opts).await;
+            let declared = bx
+                .mount()
+                .get(target)
+                .await
+                .unwrap()
+                .expect("the creation volume is declared");
+            assert_eq!(
+                (
+                    declared.managed_volume.as_deref(),
+                    declared.sub_path.clone(),
+                    declared.state,
+                ),
+                (Some(id.as_str()), sub_path, MountState::Configured)
+            );
+            assert_eq!(bx.mount().list().await.unwrap(), [declared]);
+
+            bx.start().await.unwrap();
+            first_process(&bx, 1, expected).await;
+            assert_eq!(
+                bx.mount().get(target).await.unwrap().unwrap().state,
+                MountState::Mounted
+            );
+            let held = hold(&bx, target).await;
+            bx.mount().remove(target).await.unwrap();
+            assert!(bx.mount().get(target).await.unwrap().is_none());
+            demand(&bx, &format!("test ! -e {target}/probe")).await;
+            release(&bx, held, expected).await;
+            bx.stop().await.unwrap();
+
+            let next = lab.handle(bx.id().as_str()).await;
+            next.start().await.unwrap();
+            first_process(&next, 2, "absent").await;
+            assert!(next.mount().get(target).await.unwrap().is_none());
+            next.stop().await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires native runtime, KVM and VMM_KERNEL"]
+async fn managed_volumes_are_added_at_runtime() {
+    scenario(async |lab| {
+        let (id, payload) = volume(lab, "volume").await;
+        let bx = lab.create(probing("/data")).await;
+        bx.start().await.unwrap();
+        let mounts = bx.mount();
+
+        // By name, while the box runs: the entry keeps the id.
+        let added = mounts
+            .add(volume_request("volume", "/data", false))
+            .await
+            .unwrap();
+        assert_eq!(
+            (added.state, added.managed_volume.as_deref()),
+            (MountState::Mounted, Some(id.as_str()))
+        );
+        demand(&bx, "cat /data/probe; printf guest > /data/from-guest").await;
+        assert_eq!(
+            std::fs::read_to_string(payload.join("from-guest")).unwrap(),
+            "guest"
+        );
+
+        // The same volume again, at another target.
+        let error = mounts
+            .add(volume_request(&id, "/again", false))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, BoxliteError::InvalidState(_)) && error.to_string().contains("/data"),
+            "{error}"
+        );
+        assert!(mounts.get("/again").await.unwrap().is_none());
+        assert!(matches!(
+            mounts
+                .add(volume_request("missing-volume", "/missing", false))
+                .await,
+            Err(BoxliteError::NotFound(_))
+        ));
+        for request in [
+            MountOptions {
+                source: Path::new("/srv/data").into(),
+                ..volume_request(&id, "/both", false)
+            },
+            MountOptions {
+                managed_volume: None,
+                ..volume_request(&id, "/neither", false)
+            },
+            MountOptions {
+                sub_path: Some("team".into()),
+                ..volume_request(&id, "/sub", false)
+            },
+        ] {
+            assert!(matches!(
+                mounts.add(request).await,
+                Err(BoxliteError::InvalidArgument(_))
+            ));
+        }
+
+        // Read-only, while the box runs: readable, not writable, and the
+        // payload on the host unchanged.
+        let (ro, ro_payload) = volume(lab, "reader").await;
+        let added = mounts
+            .add(volume_request("reader", "/ro", true))
+            .await
+            .unwrap();
+        assert_eq!((added.state, added.read_only), (MountState::Mounted, true));
+        assert_eq!(run(&bx, "cat /ro/probe").await, (0, "reader".into()));
+        assert_ne!(run(&bx, "touch /ro/denied").await.0, 0);
+        assert!(!ro_payload.join("denied").exists());
+        mounts.remove("/ro").await.unwrap();
+
+        // A volume a box still declares stays.
+        let error = lab
+            .runtime()
+            .volumes()
+            .unwrap()
+            .remove(&id, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, BoxliteError::InvalidState(_))
+                && error.to_string().contains(bx.id().as_str()),
+            "{error}"
+        );
+
+        // What was added online comes back after a restart, until it is removed.
+        bx.stop().await.unwrap();
+        let next = lab.handle(bx.id().as_str()).await;
+        assert_eq!(
+            next.mount().get("/data").await.unwrap().unwrap().state,
+            MountState::Configured
+        );
+        next.start().await.unwrap();
+        first_process(&next, 2, "volume").await;
+        assert_eq!(
+            next.mount().get("/data").await.unwrap().unwrap().state,
+            MountState::Mounted
+        );
+        next.mount().remove("/data").await.unwrap();
+        next.stop().await.unwrap();
+        let again = lab.handle(bx.id().as_str()).await;
+        again.start().await.unwrap();
+        first_process(&again, 3, "absent").await;
+        again.stop().await.unwrap();
+
+        // Added while stopped, read-only: the next start delivers it before
+        // the first process.
+        let stopped = lab.handle(bx.id().as_str()).await;
+        let saved = stopped
+            .mount()
+            .add(volume_request("volume", "/data", true))
+            .await
+            .unwrap();
+        assert_eq!(
+            (saved.state, saved.managed_volume.as_deref()),
+            (MountState::Configured, Some(id.as_str()))
+        );
+        assert_eq!(stopped.info().await.unwrap().status, BoxStatus::Stopped);
+        let started = lab.handle(bx.id().as_str()).await;
+        started.start().await.unwrap();
+        first_process(&started, 4, "volume").await;
+        assert_ne!(run(&started, "touch /data/denied").await.0, 0);
+        assert_eq!(run(&started, "cat /data/probe").await, (0, "volume".into()));
+        started.mount().remove("/data").await.unwrap();
+        started.stop().await.unwrap();
+        let last = lab.handle(bx.id().as_str()).await;
+        last.start().await.unwrap();
+        first_process(&last, 5, "absent").await;
+        last.stop().await.unwrap();
+
+        lab.runtime()
+            .volumes()
+            .unwrap()
+            .remove(&id, false)
+            .await
+            .unwrap();
+        lab.runtime()
+            .volumes()
+            .unwrap()
+            .remove(&ro, false)
+            .await
+            .unwrap();
     })
     .await;
 }

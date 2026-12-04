@@ -15,11 +15,13 @@ import (
 	"unsafe"
 )
 
-// MountOptions delivers Source from the runtime host at Target in the box.
+// MountOptions delivers a host directory or local managed volume at Target.
+// Set exactly one of Source and ManagedVolume (a volume id or name).
 type MountOptions struct {
-	Source   string
-	Target   string
-	ReadOnly bool
+	Source        string
+	ManagedVolume string
+	Target        string
+	ReadOnly      bool
 }
 
 // MountState reports the progress of a runtime mount.
@@ -33,12 +35,14 @@ const (
 	MountDetaching  MountState = "detaching"
 )
 
-// MountInfo describes one directory mount of a box.
+// MountInfo describes one directory or managed volume mount of a box.
 type MountInfo struct {
-	Source   string     `json:"source"`
-	Target   string     `json:"target"`
-	ReadOnly bool       `json:"read_only"`
-	State    MountState `json:"state"`
+	Source        string     `json:"source"`
+	Target        string     `json:"target"`
+	ReadOnly      bool       `json:"read_only"`
+	State         MountState `json:"state"`
+	ManagedVolume string     `json:"managed_volume,omitempty"`
+	SubPath       string     `json:"sub_path,omitempty"`
 }
 
 // Mount controls runtime directory mounts of one box. It refers to its Box,
@@ -48,29 +52,39 @@ type Mount struct{ box *Box }
 // Mount returns the mount namespace without starting the box.
 func (b *Box) Mount() *Mount { return &Mount{box: b} }
 
-// Add delivers a directory and reports the mount for those options, confirmed
+// Add delivers a directory or managed volume and reports its mount, confirmed
 // as MountMounted by a running box. A stopped box is never started: it saves
 // the mount and reports MountConfigured.
 func (m *Mount) Add(ctx context.Context, options MountOptions) (MountInfo, error) {
-	if err := validateMountPath(options.Source); err != nil {
+	if (options.Source == "") == (options.ManagedVolume == "") {
+		return MountInfo{}, &Error{Code: ErrInvalidArgument, Message: "set exactly one of Source and ManagedVolume"}
+	}
+	source := options.Source
+	if options.ManagedVolume != "" {
+		source = options.ManagedVolume
+	}
+	if err := validateMountInput(source); err != nil {
 		return MountInfo{}, err
 	}
-	if err := validateMountPath(options.Target); err != nil {
+	if err := validateMountInput(options.Target); err != nil {
 		return MountInfo{}, err
 	}
 	return callMounts[MountInfo](ctx, m.box, func(box *C.CBoxHandle, data unsafe.Pointer, cerr *C.CBoxliteError) C.enum_BoxliteErrorCode {
-		source := toCString(options.Source)
-		defer C.free(unsafe.Pointer(source))
+		cSource := toCString(source)
+		defer C.free(unsafe.Pointer(cSource))
 		target := toCString(options.Target)
 		defer C.free(unsafe.Pointer(target))
-		return C.boxlite_box_mount_add(box, source, target, C.bool(options.ReadOnly), C.cbMount(), data, cerr)
+		if options.ManagedVolume != "" {
+			return C.boxlite_box_mount_add_managed_volume(box, cSource, target, C.bool(options.ReadOnly), C.cbMount(), data, cerr)
+		}
+		return C.boxlite_box_mount_add(box, cSource, target, C.bool(options.ReadOnly), C.cbMount(), data, cerr)
 	})
 }
 
 // Remove lazily detaches a runtime mount, so existing references stay usable.
 // On a stopped box it discards the saved mount instead. The box is never started.
 func (m *Mount) Remove(ctx context.Context, target string) error {
-	if err := validateMountPath(target); err != nil {
+	if err := validateMountInput(target); err != nil {
 		return err
 	}
 	// The C side reports a completed removal as the JSON text null.
@@ -92,7 +106,7 @@ func (m *Mount) List(ctx context.Context) ([]MountInfo, error) {
 
 // Get reports the mount at target, or nil when the target has no mount.
 func (m *Mount) Get(ctx context.Context, target string) (*MountInfo, error) {
-	if err := validateMountPath(target); err != nil {
+	if err := validateMountInput(target); err != nil {
 		return nil, err
 	}
 	return callMounts[*MountInfo](ctx, m.box, func(box *C.CBoxHandle, data unsafe.Pointer, cerr *C.CBoxliteError) C.enum_BoxliteErrorCode {
@@ -102,11 +116,11 @@ func (m *Mount) Get(ctx context.Context, target string) (*MountInfo, error) {
 	})
 }
 
-// validateMountPath refuses a path that would not cross the C boundary
+// validateMountInput refuses an input that would not cross the C boundary
 // unchanged: C.CString stops at a NUL byte, and Rust rejects invalid UTF-8.
-func validateMountPath(path string) error {
-	if !utf8.ValidString(path) || strings.IndexByte(path, 0) >= 0 {
-		return &Error{Code: ErrInvalidArgument, Message: "mount path must be valid UTF-8 without NUL"}
+func validateMountInput(input string) error {
+	if !utf8.ValidString(input) || strings.IndexByte(input, 0) >= 0 {
+		return &Error{Code: ErrInvalidArgument, Message: "mount input must be valid UTF-8 without NUL"}
 	}
 	return nil
 }

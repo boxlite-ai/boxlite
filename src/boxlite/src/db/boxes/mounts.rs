@@ -24,7 +24,7 @@ use crate::litebox::mounts::{MountInfo, MountOptions, MountProgress, MountState}
 use crate::runtime::advanced_options::AdvancedBoxOptions;
 use crate::runtime::options::{BoxOptions, MountSpec, MountType, VolumeSpec};
 use crate::runtime::types::BoxState;
-use crate::volumes::{ContainerMount, ContainerMountPayload};
+use crate::volumes::{ContainerMount, MountRecord};
 
 /// What the row keeps besides the creation options.
 #[derive(Default, Serialize, Deserialize)]
@@ -50,13 +50,12 @@ pub(crate) struct Mounts {
     /// The state the declarations were read with. A start stores its live
     /// state again together with the mounts it confirmed.
     pub state: BoxState,
-    /// The directories the box boots with, by normalized target: the ones it
-    /// was created with, with every committed change applied.
+    /// The directories the box boots with, by normalized target: host
+    /// directories and managed volumes, the ones it was created with, with
+    /// every committed change applied.
     pub declarations: BTreeMap<String, MountOptions>,
     /// Last committed progress of the current VM run, by target.
     pub progress: BTreeMap<String, MountProgress>,
-    /// Creation targets that are no directory declaration: files and managed volumes.
-    pub(crate) unmanaged: BTreeSet<String>,
     /// Creation targets whose source is a file: no directory can sit below one.
     pub(crate) files: BTreeSet<String>,
     changes: BTreeMap<String, Option<MountOptions>>,
@@ -65,8 +64,7 @@ pub(crate) struct Mounts {
 /// The mounts of the creation formats, split by what their sources are on the
 /// host.
 struct Creation {
-    directories: BTreeMap<String, MountOptions>,
-    unmanaged: BTreeSet<String>,
+    declarations: BTreeMap<String, MountOptions>,
     files: BTreeSet<String>,
 }
 
@@ -89,21 +87,49 @@ impl Creation {
         let volumes: Vec<VolumeSpec> = db_err!(serde_json::from_str(&volumes))?;
         let mounts: Vec<MountSpec> = db_err!(serde_json::from_str(&mounts))?;
         let mut this = Self {
-            unmanaged: volumes
-                .iter()
-                .filter(|volume| volume.managed_volume.is_some())
-                .map(|volume| volume.guest_path.as_str())
-                .chain(
-                    mounts
-                        .iter()
-                        .filter(|mount| mount.mount_type != MountType::Bind)
-                        .map(|mount| mount.target.as_str()),
-                )
-                .filter_map(normalize_target)
-                .collect(),
-            directories: BTreeMap::new(),
+            declarations: BTreeMap::new(),
             files: BTreeSet::new(),
         };
+        // Managed volumes first, in both formats: a target that also names a
+        // directory keeps the volume as its declaration.
+        let managed = volumes
+            .iter()
+            .filter_map(|volume| {
+                Some((
+                    volume.managed_volume.as_deref()?,
+                    volume.guest_path.as_str(),
+                    volume.read_only,
+                    None,
+                ))
+            })
+            .chain(
+                mounts
+                    .iter()
+                    .filter(|mount| mount.mount_type == MountType::Volume)
+                    .filter_map(|mount| {
+                        Some((
+                            mount.source.as_deref()?,
+                            mount.target.as_str(),
+                            mount.read_only,
+                            mount.sub_path.as_deref(),
+                        ))
+                    }),
+            );
+        for (volume, target, read_only, sub_path) in managed {
+            let Some(key) = normalize_target(target) else {
+                continue;
+            };
+            this.declarations.insert(
+                key.clone(),
+                MountOptions {
+                    source: "".into(),
+                    target: key.into(),
+                    read_only,
+                    managed_volume: Some(volume.to_owned()),
+                    sub_path: sub_path.map(str::to_owned),
+                },
+            );
+        }
         let directories = volumes
             .iter()
             .filter(|volume| volume.managed_volume.is_none())
@@ -130,20 +156,22 @@ impl Creation {
             let Some(key) = normalize_target(target) else {
                 continue;
             };
+            if this.declarations.contains_key(&key) {
+                continue;
+            }
             // Both creation formats take a file in the same field. A bind whose
             // source is gone still counts as a directory, so it stays removable.
-            if this.unmanaged.contains(&key) {
-                this.unmanaged.insert(key);
-            } else if std::fs::metadata(source).is_ok_and(|metadata| !metadata.is_dir()) {
-                this.unmanaged.insert(key.clone());
+            if std::fs::metadata(source).is_ok_and(|metadata| !metadata.is_dir()) {
                 this.files.insert(key);
             } else {
-                this.directories.insert(
+                this.declarations.insert(
                     key.clone(),
                     MountOptions {
                         source: source.into(),
                         target: key.into(),
                         read_only,
+                        managed_volume: None,
+                        sub_path: None,
                     },
                 );
             }
@@ -177,8 +205,7 @@ impl Mounts {
                 .map(|run| run.targets)
                 .unwrap_or_default(),
             state,
-            declarations: creation.directories,
-            unmanaged: creation.unmanaged,
+            declarations: creation.declarations,
             files: creation.files,
             changes: BTreeMap::new(),
         };
@@ -206,7 +233,7 @@ impl Mounts {
     /// Whether a target has a mount on record.
     pub(crate) fn occupied(&self, target: &str) -> bool {
         self.declarations.contains_key(target)
-            || self.unmanaged.contains(target)
+            || self.files.contains(target)
             || self.progress.contains_key(target)
     }
 
@@ -215,7 +242,7 @@ impl Mounts {
     pub(crate) fn below(&self, target: &str) -> Option<&str> {
         self.declarations
             .keys()
-            .chain(self.unmanaged.iter())
+            .chain(self.files.iter())
             .chain(self.progress.keys())
             .find(|other| path_is_below(other, target))
             .map(String::as_str)
@@ -236,7 +263,6 @@ impl Mounts {
             }
             None => {
                 self.declarations.remove(target);
-                self.unmanaged.remove(target);
                 self.files.remove(target);
             }
         }
@@ -278,7 +304,8 @@ impl Mounts {
     }
 
     /// Write the committed changes into the options a box boots under: removed
-    /// targets go, added directories join in the box's own creation format.
+    /// targets go, added mounts join in the box's own creation format, a volume
+    /// as a volume.
     pub(crate) fn apply_to_boot(&self, options: &mut BoxOptions) {
         if self.changes.is_empty() {
             return;
@@ -294,30 +321,43 @@ impl Mounts {
         let legacy = !options.volumes.is_empty();
         for request in self.changes.values().flatten() {
             // A declaration always comes from a checked request.
-            let bind = (
+            let (source, target) = (
                 request.source.to_string_lossy(),
                 request.target.to_string_lossy(),
             );
-            if legacy {
-                options.volumes.push(VolumeSpec {
+            match (&request.managed_volume, legacy) {
+                // The payload of a volume is the store's to resolve at start.
+                (Some(volume), true) => options.volumes.push(VolumeSpec {
                     read_only: request.read_only,
-                    ..VolumeSpec::bind_mount(bind.0, bind.1)
-                });
-            } else {
-                options.mounts.push(MountSpec {
+                    ..VolumeSpec::managed_volume(volume, target)
+                }),
+                (Some(volume), false) => options.mounts.push(MountSpec {
                     read_only: request.read_only,
-                    ..MountSpec::bind_mount(bind.0, bind.1)
-                });
+                    ..MountSpec::volume_mount(volume, target)
+                }),
+                (None, true) => options.volumes.push(VolumeSpec {
+                    read_only: request.read_only,
+                    ..VolumeSpec::bind_mount(source, target)
+                }),
+                (None, false) => options.mounts.push(MountSpec {
+                    read_only: request.read_only,
+                    ..MountSpec::bind_mount(source, target)
+                }),
             }
         }
     }
 
-    /// Refuse a declared source that is no longer a directory, before the
-    /// volume resolver runs: it would mount a file in the directory's place,
-    /// or fail without naming the target. A directory added through `mount()`
-    /// also refuses a link, as it did when it was added.
+    /// Refuse a declared host directory that is no longer a directory, before
+    /// the volume resolver runs: it would mount a file in the directory's
+    /// place, or fail without naming the target. A directory added through
+    /// `mount()` also refuses a link, as it did when it was added. A managed
+    /// volume is the resolver's to report, by its id.
     pub(crate) fn check_sources(&self) -> BoxliteResult<()> {
-        for (target, request) in &self.declarations {
+        let host_directories = self
+            .declarations
+            .iter()
+            .filter(|(_, request)| request.managed_volume.is_none());
+        for (target, request) in host_directories {
             let added = self.is_added(target);
             let metadata = if added {
                 // A trailing separator or dot would make the kernel follow a final link.
@@ -339,8 +379,8 @@ impl Mounts {
     }
 
     /// Have the guest record the mount the container runtime makes for each
-    /// declared directory, so an online removal can select it. Returns the
-    /// progress the start confirms for them.
+    /// declared host directory or managed volume, so an online removal can
+    /// select it. Returns the progress the start confirms for them.
     pub(crate) fn record(
         &self,
         mounts: &mut [ContainerMount],
@@ -363,10 +403,10 @@ impl Mounts {
                 continue;
             }
             let key = uuid::Uuid::new_v4();
-            mount.payload = ContainerMountPayload::RecordedDirectory {
+            mount.record = Some(MountRecord {
                 key: key.to_string(),
                 added,
-            };
+            });
             confirmed.insert(
                 target,
                 MountProgress {
@@ -396,6 +436,52 @@ impl BoxStore {
     pub(crate) fn mounts(&self, id: &str) -> BoxliteResult<Mounts> {
         let creation = Creation::read(&self.db.conn(), id)?;
         Mounts::load(&self.db.conn(), id, creation)
+    }
+
+    /// Whether box `id` declares managed volume `volume`: a creation mount of
+    /// it that no saved change removed or replaced, or a mount saved through
+    /// `mount()`. Only the saved changes are read, never the host directories
+    /// on record, so a volume's removal may ask while it holds the registry.
+    pub(crate) fn declares_volume(
+        &self,
+        id: &str,
+        options: &BoxOptions,
+        volume: &str,
+    ) -> BoxliteResult<bool> {
+        let changes = self.saved_changes(id)?;
+        let replaced =
+            |target: &str| normalize_target(target).is_some_and(|key| changes.contains_key(&key));
+        let of_volume = |selector: Option<&str>| selector == Some(volume);
+        let created = options.volumes.iter().any(|mount| {
+            of_volume(mount.managed_volume.as_deref()) && !replaced(&mount.guest_path)
+        }) || options.mounts.iter().any(|mount| {
+            mount.mount_type == MountType::Volume
+                && of_volume(mount.source.as_deref())
+                && !replaced(&mount.target)
+        });
+        let declared = |request: &MountOptions| of_volume(request.managed_volume.as_deref());
+        Ok(created || changes.values().flatten().any(declared))
+    }
+
+    /// The changes saved through `mount()` of box `id`, by target: a
+    /// declaration, or `None` where one was removed. A box without a state
+    /// row has none.
+    fn saved_changes(&self, id: &str) -> BoxliteResult<BTreeMap<String, Option<MountOptions>>> {
+        let changes: Option<String> = db_err!(
+            self.db
+                .conn()
+                .query_row(
+                    "SELECT json ->> '$.mounts.changes' FROM box_state WHERE id = ?1",
+                    params![id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
+        )?
+        .flatten();
+        Ok(changes
+            .map(|json| db_err!(serde_json::from_str(&json)))
+            .transpose()?
+            .unwrap_or_default())
     }
 
     /// Apply `change` to the declarations and progress of box `id`, with the

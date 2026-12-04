@@ -1,4 +1,5 @@
-//! Persistent host directory mounts of a box: admission, then the change.
+//! Persistent mounts of a box, host directories and managed volumes: admission,
+//! then the change.
 //!
 //! Every operation first requires the `native-vmm` experimental opt-in and
 //! the native engine, so an unsupported box is refused before anything is
@@ -30,6 +31,7 @@ use crate::runtime::id::BoxID;
 use crate::runtime::types::BoxStatus;
 use crate::vmm::VmmKind;
 use crate::vmm::controller::mount_control::{MountControlClient, MountRequestId};
+use crate::volumes::LocalVolumeStore;
 
 /// How long one guest mount or detach may take before its outcome is unknown.
 const GUEST_STEP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -37,6 +39,8 @@ const GUEST_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// The running VM a change acts on, with the store that tracks its progress.
 struct Running {
     store: BoxStore,
+    /// The local volumes, for the mounts on record that name one.
+    volumes: LocalVolumeStore,
     id: BoxID,
     /// The run every store write must still name.
     run: BoxRun,
@@ -225,22 +229,34 @@ fn owned<'a>(
         .filter(|entry| entry.request_id == request_id)
 }
 
-/// A request as the shim, the guest and the store take it: an absolute UTF-8
-/// source, and the target as every plane records it.
+/// A request as the shim, the guest and the store take it: the directory to
+/// open, and the target as every plane records it.
 #[derive(Clone)]
 struct CheckedRequest {
+    /// The host directory as given, or the payload directory of
+    /// `managed_volume` once `open` resolved it.
     source: String,
     target: String,
     read_only: bool,
+    /// The volume to deliver instead of `source`: its id or name as given,
+    /// and its id once `open` resolved it.
+    managed_volume: Option<String>,
 }
 
 impl CheckedRequest {
-    /// The request to keep as a declaration and as progress.
+    /// The request to keep as a declaration and as progress. A volume is
+    /// kept by its id: every delivery resolves its payload again.
     fn request(&self) -> MountOptions {
         MountOptions {
-            source: PathBuf::from(&self.source),
+            source: if self.managed_volume.is_some() {
+                PathBuf::new()
+            } else {
+                PathBuf::from(&self.source)
+            },
             target: PathBuf::from(&self.target),
             read_only: self.read_only,
+            managed_volume: self.managed_volume.clone(),
+            sub_path: None,
         }
     }
 
@@ -248,20 +264,71 @@ impl CheckedRequest {
     fn info(&self, state: MountState) -> MountInfo {
         self.request().info(state)
     }
+
+    /// What messages call the directory: the host path, or the volume's id
+    /// once resolved. The store's layout stays out of them.
+    fn name(&self) -> String {
+        match &self.managed_volume {
+            Some(volume) => format!("volume {volume}"),
+            None => format!("source {}", self.source),
+        }
+    }
+
+    /// Resolve the volume, then open the directory to deliver and report
+    /// where it really is.
+    fn open(&self, volumes: &LocalVolumeStore) -> BoxliteResult<(Self, File, PathBuf)> {
+        let mut request = self.clone();
+        if let Some(volume) = &request.managed_volume {
+            let (id, payload) = volumes.resolve_mount(volume)?;
+            request.managed_volume = Some(id);
+            request.source = payload.to_string_lossy().into_owned();
+        }
+        let (directory, root) = open_source(Path::new(&request.source), &request.name())?;
+        Ok((request, directory, root))
+    }
 }
 
 /// Validate a request. Invalid input stops here, before any descriptor, record
 /// or declaration exists.
 fn checked_request(request: &MountOptions) -> BoxliteResult<CheckedRequest> {
-    if !request.source.is_absolute() {
-        return Err(BoxliteError::InvalidArgument(format!(
-            "source must be an absolute host path: {:?}",
-            request.source
-        )));
+    if request.sub_path.is_some() {
+        return Err(BoxliteError::InvalidArgument(
+            "a mount added at runtime delivers a whole volume; sub_path is only for a volume the \
+             box was created with"
+                .into(),
+        ));
     }
-    let source = request.source.to_str().ok_or_else(|| {
-        BoxliteError::InvalidArgument(format!("source must be valid UTF-8: {:?}", request.source))
-    })?;
+    let (source, managed_volume) = match (
+        request.managed_volume.as_deref(),
+        request.source.as_os_str().is_empty(),
+    ) {
+        (Some(_), false) => {
+            return Err(BoxliteError::InvalidArgument(
+                "a mount takes a host directory or a managed volume, not both".into(),
+            ));
+        }
+        (None, true) => {
+            return Err(BoxliteError::InvalidArgument(
+                "a mount takes a host directory or a managed volume".into(),
+            ));
+        }
+        (Some(volume), true) => (String::new(), Some(volume.to_owned())),
+        (None, false) => {
+            if !request.source.is_absolute() {
+                return Err(BoxliteError::InvalidArgument(format!(
+                    "source must be an absolute host path: {:?}",
+                    request.source
+                )));
+            }
+            let source = request.source.to_str().ok_or_else(|| {
+                BoxliteError::InvalidArgument(format!(
+                    "source must be valid UTF-8: {:?}",
+                    request.source
+                ))
+            })?;
+            (source.to_owned(), None)
+        }
+    };
     let target = target_key(&request.target)?;
     // The runtime mounts its own filesystems before any user mount applies,
     // so a directory there, above or below one would hide it.
@@ -271,15 +338,16 @@ fn checked_request(request: &MountOptions) -> BoxliteResult<CheckedRequest> {
         )));
     }
     Ok(CheckedRequest {
-        source: source.to_owned(),
+        source,
         target,
         read_only: request.read_only,
+        managed_volume,
     })
 }
 
 /// Open a directory without following a symbolic link in its final component,
-/// and report where it really is.
-fn open_source(source: &Path) -> BoxliteResult<(File, PathBuf)> {
+/// and report where it really is. `name` is what errors call it.
+fn open_source(source: &Path, name: &str) -> BoxliteResult<(File, PathBuf)> {
     // A trailing slash or dot makes Linux follow the preceding component even
     // with O_NOFOLLOW. Strip that spelling while preserving `..` resolution.
     let directory = std::fs::OpenOptions::new()
@@ -287,20 +355,16 @@ fn open_source(source: &Path) -> BoxliteResult<(File, PathBuf)> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(source.components().as_path())
         .map_err(|error| match error.raw_os_error() {
-            Some(libc::ENOENT) => {
-                BoxliteError::NotFound(format!("source {} does not exist", source.display()))
+            Some(libc::ENOENT) => BoxliteError::NotFound(format!("{name} does not exist")),
+            Some(libc::ENOTDIR | libc::ELOOP) => {
+                BoxliteError::InvalidArgument(format!("{name} is not a directory"))
             }
-            Some(libc::ENOTDIR | libc::ELOOP) => BoxliteError::InvalidArgument(format!(
-                "source {} is not a directory",
-                source.display()
-            )),
-            _ => BoxliteError::Storage(format!("open source {}: {error}", source.display())),
+            _ => BoxliteError::Storage(format!("open {name}: {error}")),
         })?;
     // The descriptor names the directory the kernel opened, whichever way the
     // path spells it.
-    let root = std::fs::canonicalize(format!("/proc/self/fd/{}", directory.as_raw_fd())).map_err(
-        |error| BoxliteError::Storage(format!("resolve source {}: {error}", source.display())),
-    )?;
+    let root = std::fs::canonicalize(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+        .map_err(|error| BoxliteError::Storage(format!("resolve {name}: {error}")))?;
     Ok((directory, root))
 }
 
@@ -384,13 +448,14 @@ async fn on_mount_store<T: Send + 'static>(
 }
 
 /// Refuse a source that is, holds or lies inside the directory of another
-/// mount on record. The next start delivers every declaration as its own
-/// share, and refuses two shares whose roots overlap. The record at `target`
-/// itself is left to the target's own check.
+/// mount on record, a volume on record counted at its payload directory. The
+/// next start delivers every declaration as its own share, and refuses two
+/// shares whose roots overlap. The record at `target` itself is left to the
+/// target's own check.
 fn require_disjoint_source(
+    volumes: &LocalVolumeStore,
     mounts: &Mounts,
-    target: &str,
-    source: &str,
+    request: &CheckedRequest,
     root: &Path,
 ) -> BoxliteResult<()> {
     let on_record = mounts.declarations.iter().chain(
@@ -399,18 +464,23 @@ fn require_disjoint_source(
             .iter()
             .map(|(other, entry)| (other, &entry.request)),
     );
-    for (other, request) in on_record {
-        if other == target {
+    for (other, on_record) in on_record {
+        if other == &request.target {
             continue;
         }
-        // A source that cannot be resolved is named by the next start.
-        let Ok(resolved) = request.source.canonicalize() else {
-            continue;
+        let resolved = if let Some(volume) = on_record.managed_volume.as_deref() {
+            volumes.payload_dir(volume)
+        } else {
+            // A host directory that cannot be resolved is named by the next start.
+            let Ok(resolved) = on_record.source.canonicalize() else {
+                continue;
+            };
+            resolved
         };
         if resolved.starts_with(root) || root.starts_with(&resolved) {
             return Err(BoxliteError::InvalidState(format!(
-                "source {source} overlaps the directory mounted at {other}; a start could not \
-                 deliver both"
+                "{} overlaps the directory mounted at {other}; a start could not deliver both",
+                request.name()
             )));
         }
     }
@@ -449,16 +519,16 @@ impl BoxImpl {
         }
     }
 
-    /// Deliver a host directory into the container, or save it for the next
-    /// start of a stopped box.
+    /// Deliver a host directory or a managed volume into the container, or
+    /// save it for the next start of a stopped box.
     pub(crate) async fn mount_add(&self, options: MountOptions) -> BoxliteResult<MountInfo> {
         self.require_runtime_mounts()?;
         self.require_aggregate_mounts()?;
         let request = checked_request(&options)?;
         // The host filesystem may sit on slow storage.
-        let source = request.source.clone();
-        let (directory, root) =
-            tokio::task::spawn_blocking(move || open_source(Path::new(&source)))
+        let volumes = self.runtime.local_volume_store.clone();
+        let (request, directory, root) =
+            tokio::task::spawn_blocking(move || request.open(&volumes))
                 .await
                 .map_err(|error| BoxliteError::Internal(format!("open source task: {error}")))??;
         self.mount_change(
@@ -572,6 +642,7 @@ impl BoxImpl {
         self.ensure_container_started(live).await?;
         let guest = live.guest_session.container().await?;
         Ok(Running {
+            volumes: self.runtime.local_volume_store.clone(),
             store: self.runtime.box_manager.store().clone(),
             id: self.id().clone(),
             run,
@@ -589,28 +660,25 @@ impl BoxImpl {
         request: &CheckedRequest,
         root: &Path,
     ) -> BoxliteResult<MountInfo> {
-        let (source, target, root) = (
-            request.source.clone(),
-            request.target.clone(),
-            root.to_owned(),
-        );
-        let stored = request.request();
+        let (request, root) = (request.clone(), root.to_owned());
+        let (stored, info) = (request.request(), request.info(MountState::Configured));
         // The overlap check reads the store before the transaction: two stopped
         // adds that pass it together are named by the next start.
+        let volumes = self.runtime.local_volume_store.clone();
         on_mount_store(
             self.runtime.box_manager.store(),
             self.id().as_str(),
             move |store, id| {
-                require_disjoint_source(&store.mounts(id)?, &target, &source, &root)?;
+                require_disjoint_source(&volumes, &store.mounts(id)?, &request, &root)?;
                 store.update_mounts(id, |mounts| {
-                    require_free(mounts, &target)?;
+                    require_free(mounts, &request.target)?;
                     mounts.declare(stored);
                     Ok(())
                 })
             },
         )
         .await?;
-        Ok(request.info(MountState::Configured))
+        Ok(info)
     }
 
     /// Drop the declaration at `target`. The host source plays no part, so a
@@ -670,9 +738,9 @@ impl BoxImpl {
         let stored = request.request();
         // The lifecycle lock is held, so every earlier add of this run has
         // committed its declaration.
-        let (source, checked) = (request.source.clone(), target.clone());
+        let (volumes, checked) = (run.volumes.clone(), request.clone());
         on_mount_store(&run.store, run.id.as_str(), move |store, id| {
-            require_disjoint_source(&store.mounts(id)?, &checked, &source, &root)
+            require_disjoint_source(&volumes, &store.mounts(id)?, &checked, &root)
         })
         .await?;
         let request_id: MountRequestId = uuid::Uuid::new_v4().into_bytes();
@@ -812,6 +880,7 @@ mod tests {
             .connect_lazy();
         Running {
             store: fx.runtime.box_manager.store().clone(),
+            volumes: fx.runtime.local_volume_store.clone(),
             id: fx.id.clone(),
             run: BoxRun {
                 pid: state.pid.expect("the fixture gives a running box a pid"),

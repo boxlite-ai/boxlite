@@ -5,20 +5,27 @@ use crate::util::map_err;
 
 #[pyclass(name = "MountOptions", get_all, set_all)]
 pub(crate) struct PyMountOptions {
-    source: String,
+    source: Option<String>,
     target: String,
     read_only: bool,
+    managed_volume: Option<String>,
 }
 
 #[pymethods]
 impl PyMountOptions {
     #[new]
-    #[pyo3(signature = (*, source, target, read_only = false))]
-    fn new(source: String, target: String, read_only: bool) -> Self {
+    #[pyo3(signature = (*, source = None, target, read_only = false, managed_volume = None))]
+    fn new(
+        source: Option<String>,
+        target: String,
+        read_only: bool,
+        managed_volume: Option<String>,
+    ) -> Self {
         Self {
             source,
             target,
             read_only,
+            managed_volume,
         }
     }
 }
@@ -29,6 +36,8 @@ pub(crate) struct PyMountInfo {
     target: String,
     read_only: bool,
     state: String,
+    managed_volume: Option<String>,
+    sub_path: Option<String>,
 }
 
 impl From<MountInfo> for PyMountInfo {
@@ -38,11 +47,13 @@ impl From<MountInfo> for PyMountInfo {
             target: info.target.display().to_string(),
             read_only: info.read_only,
             state: info.state.to_string(),
+            managed_volume: info.managed_volume,
+            sub_path: info.sub_path,
         }
     }
 }
 
-/// Runtime directory mounts of one box, reached as `box.mount`.
+/// Runtime directory and managed volume mounts of one box, reached as `box.mount`.
 ///
 /// A mount's `state` is `configured` while it is saved for the box's next
 /// start, `preparing` until the guest confirms it, `mounted` once it is
@@ -53,16 +64,18 @@ pub(crate) struct PyMountHandle(pub(crate) MountHandle);
 
 #[pymethods]
 impl PyMountHandle {
-    /// Deliver a host directory into the container.
+    /// Deliver a host directory or local managed volume into the container.
     ///
     /// A running box answers once the guest confirmed the mount. A stopped
     /// box saves it for its next start and answers `configured`.
     fn add<'py>(&self, py: Python<'py>, options: &PyMountOptions) -> PyResult<Bound<'py, PyAny>> {
         let mount = self.0.clone();
         let options = MountOptions {
-            source: (&options.source).into(),
+            source: options.source.as_deref().unwrap_or_default().into(),
             target: (&options.target).into(),
             read_only: options.read_only,
+            managed_volume: options.managed_volume.clone(),
+            sub_path: None,
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             mount
