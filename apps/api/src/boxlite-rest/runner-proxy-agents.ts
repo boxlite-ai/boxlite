@@ -3,7 +3,7 @@
  * Copyright (c) 2026 BoxLite AI
  */
 
-import { Injectable, OnModuleDestroy } from '@nestjs/common'
+import { Inject, Injectable, OnModuleDestroy, Optional } from '@nestjs/common'
 import http from 'node:http'
 import https from 'node:https'
 import type { Socket } from 'node:net'
@@ -12,6 +12,13 @@ export const RUNNER_PROXY_IDLE_SOCKET_TIMEOUT_MS = 45_000
 const MAX_SOCKETS_PER_ORIGIN = 64
 const MAX_FREE_SOCKETS_PER_ORIGIN = 16
 const MAX_TOTAL_SOCKETS_PER_PROTOCOL = 512
+
+/**
+ * Optional provider carrying the runner TLS options. A module that trusts a
+ * private runner CA registers `{ provide: RUNNER_PROXY_TLS, useValue: { ca } }`.
+ */
+export const RUNNER_PROXY_TLS = Symbol('RUNNER_PROXY_TLS')
+export type RunnerProxyTlsOptions = { ca?: string | Buffer | Array<string | Buffer> }
 
 @Injectable()
 export class RunnerProxyAgents implements OnModuleDestroy {
@@ -25,7 +32,7 @@ export class RunnerProxyAgents implements OnModuleDestroy {
    * store. Runner TLS is always verified; HTTPS runners must present a certificate
    * the API process trusts, through the store or through this option.
    */
-  constructor(tls: { ca?: string | Buffer | Array<string | Buffer> } = {}) {
+  constructor(@Optional() @Inject(RUNNER_PROXY_TLS) tls: RunnerProxyTlsOptions = {}) {
     const options = {
       keepAlive: true,
       maxSockets: MAX_SOCKETS_PER_ORIGIN,
