@@ -57,6 +57,13 @@ Registry (Docker Hub, GHCR, ECR, etc.)
 - **Layer deduplication**: Common base layers (e.g., debian:slim) extracted once
 - **Copy-on-write**: Boxes share base layers, only modifications are per-Box
 
+Layer downloads are checked against their SHA-256 digest before entering the
+cache. After fetching a manifest, when `download_layers` reuses a cached layer,
+`verify_layer` checks that it is a regular file of the expected size, avoiding a
+full rehash (or streams the file to recompute the digest if the expected size is
+unknown). Whole-image cache hits — both cache-first `pull` and offline fallbacks
+during a `refresh` — also verify cached layers with `verify_layer`.
+
 ## When the registry is asked
 
 A box's disk is built from its image once, at its first start. That build is the one
@@ -78,6 +85,11 @@ With nothing cached, a rate limit is reported as a resource-exhausted error that
 retry later. A registry that answers, for example that the image does not exist, is
 reported as an error. `images().pull()` answers from the cache first and does not re-check
 a cached tag.
+
+Concurrent calls to `ImageStore::resolve` for the exact same raw image
+reference string and cache policy share one in-flight result, avoiding duplicate
+manifest lookups and pulls. Cache-first pulls and refreshes do not share a
+flight, and a completed flight does not change how later requests use the cache.
 
 ## Registry tags and catalog aliases
 
