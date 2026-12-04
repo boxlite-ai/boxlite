@@ -390,6 +390,93 @@ describe('BoxService image reporting', () => {
   })
 })
 
+describe('BoxService stale runner state reports', () => {
+  function makeLifecycleService(box: { id: string; state: BoxState; desiredState: BoxDesiredState; pending: boolean }) {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const updateWhere = jest.fn()
+    Object.assign(service as any, {
+      boxRepository: { findOne: jest.fn().mockResolvedValue(box), updateWhere },
+      logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
+      imageRegistrarService: { onBoxStarted: jest.fn().mockResolvedValue(undefined) },
+      imagePullFailureService: passThroughPullFailures(),
+    })
+    return { service, updateWhere, box }
+  }
+
+  /**
+   * A stale runner snapshot can say a box that is already up is still creating
+   * (a configured-but-never-booted local record folds into Creating). Writing
+   * it would walk STARTED back to CREATING, leave desiredState at STARTED, and
+   * the pending invariant would then block destroy with "state change in
+   * progress". The report is stale, not the box: it is acknowledged without a
+   * write, so an older runner gains nothing from retrying.
+   */
+  it('ignores a stale creating report for a started box without writing', async () => {
+    const { service, updateWhere, box } = makeLifecycleService({
+      id: 'box-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+    })
+
+    await expect(service.updateState('box-1', BoxState.CREATING)).resolves.toBeUndefined()
+
+    expect(updateWhere).not.toHaveBeenCalled()
+    expect(box.state).toBe(BoxState.STARTED)
+    expect(box.desiredState).toBe(BoxDesiredState.STARTED)
+    expect(box.pending).toBe(false)
+  })
+
+  /**
+   * Only the stale regression is filtered. A real runtime exit reported by the
+   * runner is news the control plane must record.
+   */
+  it('still records a stopped report for a started box', async () => {
+    const { service, updateWhere } = makeLifecycleService({
+      id: 'box-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+    })
+
+    await service.updateState('box-1', BoxState.STOPPED)
+
+    expect(updateWhere).toHaveBeenCalledWith(
+      'box-1',
+      expect.objectContaining({
+        updateData: expect.objectContaining({ state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED }),
+      }),
+    )
+  })
+
+  /**
+   * An error report from a runner names a real failure and may mark the box
+   * recoverable; filtering it would leave the control plane believing a dead
+   * box is up.
+   */
+  it('still records an error report for a started box', async () => {
+    const { service, updateWhere } = makeLifecycleService({
+      id: 'box-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+    })
+
+    await service.updateState('box-1', BoxState.ERROR, true, 'runtime failed')
+
+    expect(updateWhere).toHaveBeenCalledWith(
+      'box-1',
+      expect.objectContaining({
+        updateData: expect.objectContaining({
+          state: BoxState.ERROR,
+          recoverable: true,
+          errorReason: 'runtime failed',
+        }),
+      }),
+    )
+  })
+})
+
 describe('BoxService inbound defaults', () => {
   function makeCreateService(overrides: Record<string, unknown> = {}) {
     const boxRepository = {

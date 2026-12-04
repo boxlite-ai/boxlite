@@ -595,6 +595,17 @@ Image-preparation timeouts retain `progress` and `Retry-After`. The ID remains
 available even if the best-effort progress lookup fails. HTTP status, message,
 and synchronous SDK behavior are unchanged; a timeout is not a running Box.
 
+## Runner state reports
+
+Runners push their local view to `PUT /box/{boxId}/state`, and `BoxService.updateState`
+is the entry point. A report matching the stored state is a no-op, and a stale
+`creating` report for a `started` Box is acknowledged without writing: writing it
+would move the Box backwards, leave `desiredState` at `started`, and the pending
+invariant would then block destroy with "state change in progress". Real runtime
+exits (`stopped`, `error`) still write. A `started` report for a Box still shown
+as starting completes its stalled startup job once that job has stopped making
+progress on its own.
+
 ## Registry credential rotation
 
 `PUT /api/images/registries/{id}` replaces a stored username and password/token with `write:registries` permission.

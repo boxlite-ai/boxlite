@@ -176,7 +176,12 @@ the in-process TTL caches under `pkg/cache/`.
    - `BoxSyncService.StartSyncProcess` — every 10 s, list local
      boxes, ask the API for boxes still marked STARTED upstream,
      and push any state mismatch to the API. One-way: **local state is
-     authoritative**, the API is the replica being corrected.
+     authoritative**, the API is the replica being corrected. One
+     exception: a box the API already shows STARTED is never told
+     `creating` — a configured-but-never-booted local record folds
+     into Creating, and reporting it stale would walk the box
+     backwards and raise a false pending that blocks destroy. Real
+     runtime exits (stopped, error) still push through.
    - `metrics.Collector.Start` — periodic CPU and allocation sampling
      for the `/info` and `/metrics` endpoints (see _Metrics_).
    - `healthcheck.Service.Start` and `poller.Service.Start` — only if
