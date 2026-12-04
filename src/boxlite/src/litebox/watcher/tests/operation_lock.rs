@@ -1,4 +1,5 @@
 use super::*;
+use crate::litebox::box_impl::BoxImpl;
 use crate::lock::LockGuard;
 use crate::runtime::options::{BoxOptions, BoxliteOptions};
 use crate::runtime::types::BoxStatus;
@@ -44,7 +45,13 @@ async fn watched_box_with_policy(removes: bool) -> (tempfile::TempDir, Arc<BoxIm
         runtime.box_manager.save_box(bx.id(), &state).unwrap();
         state.started_at
     };
-    let watcher = BoxWatcher::new(&bx, pid, started_at, None);
+    let watcher = BoxWatcher::new(
+        &bx.runtime,
+        &bx.shutdown_token,
+        bx.id(),
+        BoxRun { pid, started_at },
+        None,
+    );
     (home, bx, watcher)
 }
 

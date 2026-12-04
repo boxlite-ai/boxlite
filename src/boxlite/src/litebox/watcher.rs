@@ -3,16 +3,17 @@
 //! Monitoring and guest probes do not hold lifecycle locks. The facade owns
 //! admission, run identity checks, state persistence, and exit cleanup.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use boxlite_shared::errors::BoxliteError;
+use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
-use super::box_impl::{BoxEvent, BoxImpl, BoxRun};
+use super::box_impl::{BoxEvent, BoxRun};
 use crate::portal::interfaces::GuestInterface;
 use crate::runtime::rt_impl::RuntimeImpl;
 use crate::{BoxID, HealthCheckOptions, HealthState};
@@ -26,7 +27,7 @@ mod operation_lock_tests;
 /// Installed only by a *fresh boot* (start or restart) with a HEALTHCHECK: that
 /// path has the live guest and arms the watcher itself, under the state lock, so
 /// its probe cannot be raced away. An *adopted* box — recovered already Running —
-/// is armed exit-only by the handout that first observed it and never carries a
+/// is watched for exit during runtime recovery and never carries a
 /// probe (adopted boxes are exit-only by design). Owns the ping and its timing /
 /// threshold config; state writes are reported through the BoxImpl operation gate.
 pub(crate) struct HealthProbe {
@@ -72,6 +73,57 @@ impl HealthProbe {
     }
 }
 
+/// Task controls retained until the recovered run stops or is removed.
+pub(crate) type RecoveredWatchers = HashMap<BoxID, (BoxRun, AbortHandle)>;
+
+/// Synchronous SDK constructors may have no executor, or one that stops being
+/// driven once the caller returns. Drive only the startup batch on its own thread.
+pub(crate) fn watch_recovered(watchers: Vec<BoxWatcher>) -> BoxliteResult<RecoveredWatchers> {
+    if watchers.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let (ready, registrations) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("boxlite-recovery".into())
+        .spawn(move || {
+            let driver = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(driver) => driver,
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            let mut tasks = JoinSet::new();
+            let mut registered = HashMap::new();
+            for watcher in watchers {
+                let id = watcher.box_id.clone();
+                let run = watcher.observed_run();
+                let task = tasks.spawn_on(watcher.run(), driver.handle());
+                registered.insert(id, (run, task));
+            }
+            if ready.send(Ok(registered)).is_ok() {
+                driver.block_on(async {
+                    while let Some(result) = tasks.join_next().await {
+                        if let Err(error) = result
+                            && error.is_panic()
+                        {
+                            tracing::error!(%error, "Recovered box watcher panicked");
+                        }
+                    }
+                });
+            }
+        })?;
+    let registered = registrations.recv().map_err(|_| {
+        BoxliteError::Internal("Recovery watcher thread exited during registration".into())
+    })?;
+    registered
+        .map_err(|error| BoxliteError::Internal(format!("Starting recovery executor: {error}")))
+}
+
 /// A single task that observes one box's process for its whole life.
 pub(crate) struct BoxWatcher {
     shim_pid: u32,
@@ -89,20 +141,19 @@ pub(crate) struct BoxWatcher {
 }
 
 impl BoxWatcher {
-    /// Build a watcher for `box`'s shim. `health` is `Some` only when the box has
-    /// a HEALTHCHECK and a reachable guest (the caller supplies the probe).
     pub(crate) fn new(
-        bx: &BoxImpl,
-        shim_pid: u32,
-        started_at: Option<chrono::DateTime<chrono::Utc>>,
+        runtime: &Arc<RuntimeImpl>,
+        shutdown: &CancellationToken,
+        box_id: &BoxID,
+        run: BoxRun,
         health: Option<HealthProbe>,
     ) -> Self {
         Self {
-            shim_pid,
-            started_at,
-            runtime: Arc::downgrade(&bx.runtime),
-            shutdown: bx.shutdown_token.child_token(),
-            box_id: bx.config.id.clone(),
+            shim_pid: run.pid,
+            started_at: run.started_at,
+            runtime: Arc::downgrade(runtime),
+            shutdown: shutdown.child_token(),
+            box_id: box_id.clone(),
             health,
         }
     }

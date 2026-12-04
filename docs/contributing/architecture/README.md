@@ -139,6 +139,14 @@ this refresh, under the same admission as boot. For example, `metrics()` waiting
 behind a stop must not restart a job whose command already ran. Explicit `start()`
 still permits a restart; attach-before-start still permits preparing a fresh box.
 
+On startup, the native runtime registers an exit watcher for each live shim it adopts.
+One thread drives the recovered tasks even when the SDK caller has no active Tokio
+executor. A metadata-only client can read the terminal state and guest exit code
+through `list_info()` without first opening a box handle.
+
+Opening a handle for the same PID and start time reuses the recovered task.
+Runtime shutdown cancels the tasks. The thread exits when the last task finishes.
+
 Watcher observes processes and probes health without holding admission. It reports
 events through `RuntimeImpl::apply_box_observation` using a weak runtime reference;
 resolving an event does not arm another watcher. Successful observation resolution

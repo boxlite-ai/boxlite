@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 use tokio::sync::OnceCell;
+use tokio::task::AbortHandle;
+#[cfg(test)]
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -158,11 +160,9 @@ pub(crate) struct BoxImpl {
     // --- Lazily initialized ---
     live: OnceCell<LiveState>,
 
-    /// The box's [`BoxWatcher`](super::watcher::BoxWatcher) task. Set once, on the
-    /// first arm — `arm_watcher` is called on every handle the runtime hands out
-    /// (and on start), so the `OnceLock` makes "one watcher per box" race-free,
-    /// exactly as [`Self::live`] does for the VM. Held so `stop()` can abort it.
-    watcher: std::sync::OnceLock<JoinHandle<()>>,
+    /// The task this facade can abort on stop. Recovery supplies its existing
+    /// task; a fresh boot or a handle without one initializes the slot once.
+    watcher: std::sync::OnceLock<AbortHandle>,
 
     /// Runs the container's init exactly once. Booting only *creates* the
     /// container now (docker's create); running its init is a separate step so a
@@ -221,19 +221,13 @@ impl BoxImpl {
         }
     }
 
-    /// Watch this box's main command, if it is running and nobody is watching it
-    /// yet.
-    ///
-    /// Armed both when we start a box — with `health` = a guest probe when a
-    /// HEALTHCHECK is configured — and when the runtime adopts one already
-    /// running (`health` = None: adopted boxes are watched exit-only by design;
-    /// only a fresh boot installs a probe). Without the second case, a long-lived
-    /// runtime that never touches such a box (`boxlite serve` after a restart,
-    /// the cloud) would keep reporting it Running behind a main command that
-    /// exited hours ago — the lie [`BoxWatcher`](super::watcher::BoxWatcher)
-    /// exists to stop telling.
-    ///
-    /// Must be called from a tokio context.
+    /// Connect a new facade to the task that recovery started for this run.
+    pub(crate) fn use_recovered_watcher(&mut self, task: AbortHandle) {
+        self.watcher = task.into();
+    }
+
+    /// Arm an unobserved running box on handle handout or boot.
+    /// Only fresh boots provide a guest health probe.
     pub(crate) fn arm_watcher(&self, health: Option<super::watcher::HealthProbe>) {
         let state = self.state.read();
         let Some(shim_pid) = state.pid else {
@@ -258,7 +252,18 @@ impl BoxImpl {
         health: Option<super::watcher::HealthProbe>,
     ) {
         self.watcher.get_or_init(|| {
-            super::watcher::BoxWatcher::new(self, shim_pid, started_at, health).spawn()
+            super::watcher::BoxWatcher::new(
+                &self.runtime,
+                &self.shutdown_token,
+                self.id(),
+                BoxRun {
+                    pid: shim_pid,
+                    started_at,
+                },
+                health,
+            )
+            .spawn()
+            .abort_handle()
         });
     }
 
