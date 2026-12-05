@@ -236,20 +236,28 @@ async fn prepare_loopback() -> BoxliteResult<()> {
     Ok(())
 }
 
+async fn poll_or_spawn(fut: impl Future<Output = ()> + Send + 'static) {
+    let mut fut = Box::pin(fut);
+    // Initiate the connect before synchronous boot preparation, without
+    // yielding the boot task or waiting for the notification to complete.
+    if futures::poll!(&mut fut).is_pending() {
+        tokio::spawn(fut);
+    }
+}
+
 async fn serve_after_bind(
     serve: impl Future<Output = Result<(), tonic::transport::Error>>,
     notify_uri: Option<String>,
     layout: GuestLayout,
     loopback_ready: bool,
 ) -> BoxliteResult<()> {
-    if notify_uri.is_some() {
-        tokio::spawn(async move {
-            if let Err(e) = notify_host_ready(notify_uri).await {
+    if let Some(uri) = notify_uri {
+        poll_or_spawn(async move {
+            if let Err(e) = notify_host_ready(uri).await {
                 warn!("Failed to notify host: {e}");
             }
-        });
-        // Let the notification task initiate its connect before synchronous boot preparation.
-        tokio::task::yield_now().await;
+        })
+        .await;
     }
 
     crate::sysctl::apply_boot_hardening()?;
@@ -269,15 +277,7 @@ async fn serve_after_bind(
 /// Notify host that guest is ready by connecting to the notify URI.
 ///
 /// The connection itself is the signal - no data needs to be sent.
-async fn notify_host_ready(notify_uri: Option<String>) -> BoxliteResult<()> {
-    let uri = match notify_uri {
-        Some(uri) => uri,
-        None => {
-            debug!("No notify URI provided, skipping host notification");
-            return Ok(());
-        }
-    };
-
+async fn notify_host_ready(uri: String) -> BoxliteResult<()> {
     let transport = BoxTransport::from_uri(uri.as_str()).map_err(|e| {
         boxlite_shared::errors::BoxliteError::Internal(format!(
             "Invalid notify URI '{}': {}",
@@ -348,3 +348,7 @@ mod tests {
         assert!(!is_host_vsock_peer(VsockAddr::new(42, 1234)));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/server_ready.rs"]
+mod ready_tests;
