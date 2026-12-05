@@ -213,7 +213,13 @@ async fn run_container_rootfs(
         working_dir_override,
     );
 
-    let disk = create_cow_disk(&rootfs_result, layout, disk_size_gb)?;
+    let layout_clone = layout.clone();
+    let span = tracing::Span::current();
+    let disk = tokio::task::spawn_blocking(move || {
+        span.in_scope(|| create_cow_disk(&rootfs_result, &layout_clone, disk_size_gb))
+    })
+    .await
+    .map_err(|e| BoxliteError::Internal(format!("COW disk creation task failed: {e}")))??;
 
     Ok((
         container_image_config,
@@ -454,18 +460,9 @@ async fn prepare_disk_rootfs(
     image_disk_mgr: &ImageDiskManager,
     image: &crate::images::ImageObject,
 ) -> BoxliteResult<ContainerRootfsPrepResult> {
-    let disk = image_disk_mgr.get_or_create(image).await?;
-
-    let disk_path = disk.path().to_path_buf();
-    let disk_size = std::fs::metadata(&disk_path)
-        .map(|m| m.len())
-        .unwrap_or(64 * 1024 * 1024);
-
-    // Ownership stays with cache — prevent drop cleanup
-    let _ = disk.leak();
-
+    let (base_disk_path, disk_size) = image_disk_mgr.get_or_create_info(image).await?;
     Ok(ContainerRootfsPrepResult::DiskImage {
-        base_disk_path: disk_path,
+        base_disk_path,
         disk_size,
     })
 }
@@ -817,3 +814,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/container_rootfs_cow.rs"]
+mod cow_tests;
