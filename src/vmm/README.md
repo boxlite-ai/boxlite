@@ -1313,8 +1313,9 @@ timeouts are zero and writeback is not negotiated. Directory handles do not
 enable data caching. INIT advertises `FUSE_DIRECT_IO_ALLOW_MMAP` and
 `FUSE_ALLOW_IDMAP` when the guest offers extended INIT flags. Shared and private
 mappings work: a mapped write reaches the host on `msync`, `munmap` or kernel
-writeback, and a mapping sees later host rewrites only after direct I/O in the
-same range invalidates its pages. Linux boot tests check coordinated host
+writeback. A mapping sees later host rewrites only after a direct write in the
+same range invalidates its pages; a direct read flushes dirty mapped pages and
+keeps the mapping's cached pages. Linux boot tests check coordinated host
 rewrites through an open guest descriptor and read both mappings.
 Operations retain host credentials and process umask. CREATE/MKDIR/MKNOD/SYMLINK
 accept each uid/gid only when it is zero or matches the host; other identities

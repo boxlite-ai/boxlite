@@ -244,7 +244,7 @@ Read-only mutation policy belongs to the aggregate layer. Protocol lengths, desc
 INIT advertises `FUSE_DIRECT_IO_ALLOW_MMAP` and `FUSE_ALLOW_IDMAP` when the
 guest offers extended INIT flags. Shared and private mappings therefore work:
 a mapped write reaches the host on `msync`, `munmap` or kernel writeback, and a
-mapping sees later host rewrites only after direct I/O in the same range
+mapping sees later host rewrites only after a direct write in the same range
 invalidates its pages. The idmapped-mount flag lets the guest agent show an
 export's host owner as the container user; creation requests keep accepting
 only root or the host identity. A write flagged `FUSE_WRITE_KILL_SUIDGID` and

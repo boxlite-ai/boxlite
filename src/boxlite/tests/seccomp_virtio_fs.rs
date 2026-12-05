@@ -1,5 +1,5 @@
-//! Regression coverage for the syscalls the virtio-fs passthrough issues in
-//! the VMM seccomp allowlist.
+//! Regression coverage for the syscalls the virtio-fs backend issues in the
+//! VMM seccomp allowlist.
 
 #![cfg(target_os = "linux")]
 
@@ -21,13 +21,14 @@ const SHARED_CALLS: [(&str, libc::c_long); 3] = [
 
 /// Every syscall the virtio-fs backend issues while serving a guest request.
 /// The x86_64 profiles allow all of them; the VMM filter traps anything else
-/// with SIGSYS, which kills the Box.
+/// with SIGSYS, which kills the Box. The backend's ACCESS check calls
+/// `faccessat(AT_EACCESS)`, which libc serves through `faccessat2`.
 const PASSTHROUGH_SYSCALLS: [(&str, libc::c_long); 40] = [
     ("capget", libc::SYS_capget),
     ("capset", libc::SYS_capset),
     ("close", libc::SYS_close),
     ("copy_file_range", libc::SYS_copy_file_range),
-    ("faccessat", libc::SYS_faccessat),
+    ("faccessat2", libc::SYS_faccessat2),
     ("fallocate", libc::SYS_fallocate),
     ("fchmod", libc::SYS_fchmod),
     ("fchmodat", libc::SYS_fchmodat),
@@ -65,6 +66,40 @@ const PASSTHROUGH_SYSCALLS: [(&str, libc::c_long); 40] = [
     ("utimensat", libc::SYS_utimensat),
 ];
 
+/// Runs `call` in a forked child under the filter and fails with `name` when
+/// the child dies instead of returning.
+fn survives_the_filter(vmm_filter: &[u64], name: &str, call: impl FnOnce()) {
+    // fork() so a SIGSYS from the `trap` default action kills only the child.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed");
+    if pid == 0 {
+        if apply_filter(vmm_filter).is_err() {
+            unsafe { libc::_exit(2) };
+        }
+        call();
+        unsafe { libc::_exit(0) };
+    }
+
+    let mut status = 0;
+    loop {
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if waited == pid {
+            break;
+        }
+        // waitpid returns -1/EINTR if a signal lands in the parent test
+        // thread; retry, but surface any other failure.
+        assert!(
+            waited == -1 && unsafe { *libc::__errno_location() } == libc::EINTR,
+            "waitpid failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "{name} is trapped by the VMM filter (SIGSYS=31): status {status}"
+    );
+}
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -73,13 +108,12 @@ const PASSTHROUGH_SYSCALLS: [(&str, libc::c_long); 40] = [
 fn test_vmm_filter_allows_virtio_fs_syscalls() {
     use std::os::fd::AsRawFd;
 
-    // The raw syscall numbers are the exact operations that reach the
-    // seccomp-filtered VMM process, whatever wrapper the libc offers.
     let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/seccomp_filter.bpf"));
     let filters = deserialize_binary(&bytes[..]).expect("deserialize embedded filter");
     let vmm_filter = get_filter(&filters, SeccompRole::Vmm).expect("vmm filter present");
     let scratch = tempfile::tempdir().unwrap();
     let file = std::fs::File::create(scratch.path().join("probe")).unwrap();
+    let fd = file.as_raw_fd();
 
     // The ARM64 profiles allow only the shared calls so far.
     let probed: &[(&str, libc::c_long)] = if cfg!(target_arch = "x86_64") {
@@ -87,42 +121,27 @@ fn test_vmm_filter_allows_virtio_fs_syscalls() {
     } else {
         &SHARED_CALLS
     };
+    // The raw syscall numbers are the exact operations that reach the
+    // seccomp-filtered VMM process, whatever wrapper the libc offers.
     for &(name, number) in probed {
-        // fork() so a SIGSYS from the `trap` default action kills only the child.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "fork failed");
-        if pid == 0 {
-            if apply_filter(vmm_filter).is_err() {
-                unsafe { libc::_exit(2) };
-            }
-            // An allowed syscall answers an errno for this descriptor used as
-            // every argument; a trapped one never returns.
-            let fd = file.as_raw_fd();
+        // An allowed syscall answers an errno for this descriptor used as
+        // every argument; a trapped one never returns.
+        survives_the_filter(vmm_filter, name, || {
             // SAFETY: the call only touches a descriptor owned by the test.
             unsafe {
                 libc::syscall(number, fd, fd, fd, fd, fd, fd);
-                libc::_exit(0);
             }
-        }
-
-        let mut status = 0;
-        loop {
-            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-            if waited == pid {
-                break;
+        });
+    }
+    if cfg!(target_arch = "x86_64") {
+        // The backend checks ACCESS through faccessat(AT_EACCESS), and libc
+        // serves that call through faccessat2, not faccessat.
+        survives_the_filter(vmm_filter, "libc faccessat(AT_EACCESS)", || {
+            // SAFETY: the call only touches a descriptor owned by the test.
+            unsafe {
+                libc::faccessat(fd, c"".as_ptr(), libc::R_OK, libc::AT_EACCESS);
             }
-            // waitpid returns -1/EINTR if a signal lands in the parent test
-            // thread; retry, but surface any other failure.
-            assert!(
-                waited == -1 && unsafe { *libc::__errno_location() } == libc::EINTR,
-                "waitpid failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        assert!(
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-            "{name} is trapped by the VMM filter (SIGSYS=31): status {status}"
-        );
+        });
     }
 }
 

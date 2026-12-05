@@ -706,8 +706,19 @@ fn metadata_changes_reach_whiteouts_but_not_other_host_device_nodes() {
     fs.rename(ctx(), 1, c"white", 1, c"moved", libc::RENAME_WHITEOUT)
         .unwrap();
     let target = CString::new(directory.0.join("device").as_os_str().as_encoded_bytes()).unwrap();
+    // Dropped before the backend and directory, which are declared earlier: a
+    // descriptor the backend still holds would keep an eager unmount busy.
+    struct DetachOnDrop(CString);
+    impl Drop for DetachOnDrop {
+        fn drop(&mut self) {
+            // SAFETY: the name is the mount this test created.
+            unsafe {
+                libc::umount2(self.0.as_ptr(), libc::MNT_DETACH);
+            }
+        }
+    }
     // SAFETY: the bind mount stays inside the child's private mount namespace,
-    // and `DetachOnDrop` removes it before the directory is deleted.
+    // and the guard removes it before the directory is deleted, also on panic.
     assert_eq!(
         unsafe {
             libc::mount(
@@ -722,6 +733,7 @@ fn metadata_changes_reach_whiteouts_but_not_other_host_device_nodes() {
         "bind mount of /dev/null: {}",
         std::io::Error::last_os_error()
     );
+    let _mount = DetachOnDrop(target);
     let whiteout = fs.lookup(ctx(), 1, c"white").unwrap();
     let device = fs.lookup(ctx(), 1, c"device").unwrap();
     assert_eq!(
@@ -740,18 +752,6 @@ fn metadata_changes_reach_whiteouts_but_not_other_host_device_nodes() {
         fs.setattr(ctx(), device.inode, attr, None, SetattrValid::MODE),
         libc::EOPNOTSUPP,
     );
-    // Dropped before the backend and directory, which are declared earlier: a
-    // descriptor the backend still holds would keep an eager unmount busy.
-    struct DetachOnDrop(CString);
-    impl Drop for DetachOnDrop {
-        fn drop(&mut self) {
-            // SAFETY: the name is the mount this test created.
-            unsafe {
-                libc::umount2(self.0.as_ptr(), libc::MNT_DETACH);
-            }
-        }
-    }
-    let _mount = DetachOnDrop(target);
 }
 
 #[test]

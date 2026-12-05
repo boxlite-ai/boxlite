@@ -583,8 +583,12 @@
         "comment": "virtio-fs passthrough: FSYNC with datasync uses SYS_fdatasync. A blocked call SIGSYS-kills the VMM."
       },
       {
+        "syscall": "faccessat2",
+        "comment": "virtio-fs passthrough: ACCESS checks call faccessat with AT_EACCESS, which libc serves through SYS_faccessat2. A blocked call SIGSYS-kills the VMM."
+      },
+      {
         "syscall": "faccessat",
-        "comment": "virtio-fs passthrough: guest ACCESS uses SYS_faccessat. A blocked call SIGSYS-kills the VMM."
+        "comment": "virtio-fs passthrough: plain faccessat. The backend's ACCESS check passes AT_EACCESS and uses faccessat2 instead."
       },
       {
         "syscall": "symlinkat",
