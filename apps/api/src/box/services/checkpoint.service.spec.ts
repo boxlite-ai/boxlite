@@ -1,0 +1,54 @@
+import { CheckpointService } from './checkpoint.service'
+import { Box } from '../entities/box.entity'
+import { BoxState } from '../enums/box-state.enum'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
+
+describe('CheckpointService cache projection', () => {
+  it('invalidates with the committed pending state', async () => {
+    const box = new Box('us-east', 'source')
+    Object.assign(box, {
+      id: 'box-1',
+      organizationId: 'org-1',
+      runnerId: 'runner-1',
+      state: BoxState.STOPPED,
+      desiredState: BoxDesiredState.STOPPED,
+      pending: false,
+      volumes: [],
+      secrets: [],
+    })
+    const manager = {
+      query: jest.fn().mockResolvedValue(undefined),
+      exists: jest.fn().mockResolvedValue(false),
+      findOne: jest.fn(async (entity) => {
+        if (entity === Box) return box
+        if (entity === BoxCheckpointState) return { boxId: box.id, activeJobId: null }
+        return null
+      }),
+      findOneBy: jest.fn().mockResolvedValue({ id: 'runner-1' }),
+      countBy: jest.fn().mockResolvedValue(0),
+      create: jest.fn((_entity, value) => value),
+      insert: jest.fn().mockResolvedValue(undefined),
+      save: jest.fn().mockResolvedValue(undefined),
+      update: jest.fn().mockResolvedValue(undefined),
+    }
+    const cache = { invalidate: jest.fn() }
+    const jobs = {
+      createJob: jest.fn().mockResolvedValue({ id: 'job-1' }),
+      notifyRunner: jest.fn().mockResolvedValue(undefined),
+    }
+    const service = Object.assign(Object.create(CheckpointService.prototype), {
+      dataSource: { transaction: async (callback) => callback(manager) },
+      config: {
+        get: () => ({ enabled: true, archivePrefix: 'archive/', maxPerOrganization: 10 }),
+      },
+      jobs,
+      cache,
+    }) as CheckpointService
+
+    await service.create('org-1', 'box-1')
+
+    expect(cache.invalidate).toHaveBeenCalledWith(box)
+    expect(box.pending).toBe(true)
+  })
+})

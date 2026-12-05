@@ -986,6 +986,15 @@ export class BoxService {
     return boxes
   }
 
+  // POST exec needs only this admission projection. Callers that need the
+  // complete entity must keep using findOneByIdOrName instead.
+  @WithInstrumentation('box.exec_snapshot_lookup')
+  async findStartedExecAdmissionById(boxId: string, organizationId: string): Promise<Box | null> {
+    const snapshot = await this.boxLookupCacheInvalidationService.getStartedExecSnapshot(boxId, organizationId)
+    if (!snapshot) return null
+    return this.boxRepository.manager.create(Box, { ...snapshot, updatedAt: new Date(snapshot.updatedAt) })
+  }
+
   @WithInstrumentation('box.lookup')
   async findOneByIdOrName(
     boxIdOrName: string,

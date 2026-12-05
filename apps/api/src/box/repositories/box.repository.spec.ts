@@ -52,8 +52,9 @@ function makeRepository(execute: jest.Mock, configService?: { get: (key: string)
   const repo = new BoxRepository(dataSource, { emit: jest.fn() } as any, {} as any, configService as any)
   // invalidateLookupCacheOnUpdate touches the real cache service; stub it out —
   // it is incidental to the lock-timeout behavior under test.
-  jest.spyOn(repo as any, 'invalidateLookupCacheOnUpdate').mockImplementation(() => undefined)
-  return { repo, query, execute, create, findOne, entityManager, manager }
+  const invalidate = jest.spyOn(repo as any, 'invalidateLookupCacheOnUpdate').mockResolvedValue(undefined)
+  const emit = jest.spyOn(repo as any, 'emitUpdateEvents').mockImplementation(() => undefined)
+  return { repo, query, execute, create, findOne, manager, entityManager, invalidate, emit }
 }
 
 describe('BoxRepository organization activity', () => {
@@ -415,6 +416,34 @@ describe('BoxRepository.requestDestroy', () => {
 })
 
 describe('BoxRepository.updateWhere', () => {
+  it('does not emit or write a snapshot when the transaction rolls back', async () => {
+    const { repo, manager, findOne, invalidate, emit, entityManager } = makeRepository(jest.fn())
+    const box = new Box('us-east', 'box-1')
+    Object.assign(box, {
+      id: 'box123456789',
+      organizationId: 'org-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+    })
+    findOne.mockResolvedValue(box)
+    const rollback = new Error('rollback')
+    manager.transaction.mockImplementation(async (callback) => {
+      await callback(entityManager)
+      throw rollback
+    })
+
+    await expect(
+      repo.updateWhere('box-1', {
+        updateData: { pending: true, desiredState: BoxDesiredState.STOPPED },
+        whereCondition: { pending: false, state: BoxState.STARTED },
+      }),
+    ).rejects.toBe(rollback)
+
+    expect(invalidate).not.toHaveBeenCalled()
+    expect(emit).not.toHaveBeenCalled()
+  })
+
   it.each([500, undefined])(
     'uses the optional lock timeout (%s) and propagates a row-lock failure',
     async (lockTimeoutMs) => {
@@ -495,6 +524,19 @@ const startedRow = {
 }
 
 describe('BoxRepository.conditionalStartForProxy', () => {
+  it('does not write a snapshot when the transaction rolls back', async () => {
+    const execute = jest.fn().mockResolvedValue({ raw: [startedRow] })
+    const { repo, manager, invalidate, entityManager } = makeRepository(execute)
+    const rollback = new Error('rollback')
+    manager.transaction.mockImplementation(async (callback) => {
+      await callback(entityManager)
+      throw rollback
+    })
+
+    await expect(repo.conditionalStartForProxy('box-1', 'org-1')).rejects.toBe(rollback)
+    expect(invalidate).not.toHaveBeenCalled()
+  })
+
   it('bounds the row-lock wait with a lock_timeout before the UPDATE', async () => {
     const execute = jest.fn().mockResolvedValue({ raw: [startedRow] })
     const { repo, query, create } = makeRepository(execute)
