@@ -6,6 +6,8 @@
 import { Injectable, InternalServerErrorException } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository } from 'typeorm'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
+import { Singleflight } from '../../common/utils/singleflight.util'
 import { assertSupportedImage } from '../../box/constants/curated-images.constant'
 import { Organization } from '../../organization/entities/organization.entity'
 import { RegistryCredentialService } from '../../registry/services/registry-credential.service'
@@ -61,11 +63,24 @@ export type ResolvedImage = {
  */
 @Injectable()
 export class ImageResolverService {
+  // Local catalog reads are bounded to ten seconds across deployments. Writes
+  // invalidate this instance immediately; singleflight coalesces cold JOINs.
+  private readonly catalogCache = new TtlLruCache<string, ResolvedImage>(10_000, 10_000)
+  private readonly singleflight = new Singleflight()
+  // A global epoch bounds memory and prevents any invalidated in-flight read
+  // from repopulating a local cache. Unrelated loads may merely lose one fill.
+  private catalogGeneration = 0
+
   constructor(
     @InjectRepository(ImageVersion)
     private readonly versionRepository: Repository<ImageVersion>,
     private readonly registryCredentials: RegistryCredentialService,
   ) {}
+
+  invalidateOrganization(organizationId: string): void {
+    this.catalogGeneration += 1
+    this.catalogCache.deleteWhere((key) => key.startsWith(`${organizationId}\n`))
+  }
 
   async resolve(organization: Organization, image: string | undefined): Promise<ResolvedImage> {
     if (isCuratedSelector(image)) {
@@ -76,12 +91,12 @@ export class ImageResolverService {
     const { host, repository, tag, digest } = parseImageRef(ref)
     const name = `${host}/${repository}`
 
-    const resolved = digest
-      ? await this.resolveByDigest(organization, name, ref, digest)
-      : await this.resolveByTag(organization, name, ref, tag ?? IMPLICIT_TAG)
+    const catalog = this.resolveCatalog(organization, ref, name, digest, tag)
+    const throughProxy = this.resolveCredentialRoute(organization.id, host, repository)
+    const [resolved, useProxy] = await Promise.all([catalog, throughProxy])
 
     assertPinnedOnCatalogHit(resolved)
-    if (!(await this.registryCredentials.routesThroughProxy(organization.id, host, repository))) {
+    if (!useProxy) {
       // Admission asked the same question a moment ago, and a login removed
       // since would make that answer stale: its host admitted for the proxy,
       // then handed to the runner direct. So a direct ref is held to the
@@ -91,6 +106,37 @@ export class ImageResolverService {
     }
     // routesThroughProxy is false without a proxy host, so it is set here.
     return { ...resolved, ref: proxyRefOf(registryProxyHost() as string, organization.id, parseImageRef(resolved.ref)) }
+  }
+
+  private async resolveCatalog(
+    organization: Organization,
+    ref: string,
+    name: string,
+    digest: string | undefined,
+    tag: string | undefined,
+  ): Promise<ResolvedImage> {
+    const key = `${organization.id}\n${ref}`
+    const cached = this.catalogCache.get(key)
+    if (cached) return { ...cached }
+
+    const resolved = await this.singleflight.run(`catalog:${key}`, async () => {
+      const generation = this.catalogGeneration
+      const resolved = digest
+        ? await this.resolveByDigest(organization, name, ref, digest)
+        : await this.resolveByTag(organization, name, ref, tag ?? IMPLICIT_TAG)
+      assertPinnedOnCatalogHit(resolved)
+      if (this.catalogGeneration === generation) this.catalogCache.set(key, { ...resolved })
+      return resolved
+    })
+    return { ...resolved }
+  }
+
+  private async resolveCredentialRoute(organizationId: string, host: string, repository: string): Promise<boolean> {
+    // Coalesce only concurrent reads. Sequential creates revalidate credential
+    // additions and removals before choosing the final runner image reference.
+    return this.singleflight.run(`credential:${organizationId}\n${host}\n${repository}`, () =>
+      this.registryCredentials.routesThroughProxy(organizationId, host, repository),
+    )
   }
 
   /**

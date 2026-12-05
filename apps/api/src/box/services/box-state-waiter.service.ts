@@ -76,7 +76,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     const current = await this.boxService.findOneByIdOrName(boxId, organizationId)
     if (current.state === targetState) {
       onReached?.()
-      return this.boxService.toBoxDto(current)
+      return this.boxService.toBoxDto(current, { lastActivityAt: current.updatedAt })
     }
     await this.ensureSubscribed()
     this.assertNotFailed(current.id, current.state, current.errorReason)
@@ -97,7 +97,11 @@ export class BoxStateWaiterService implements OnModuleDestroy {
         cleanup()
         try {
           onReached?.()
-          resolve(await this.boxService.toBoxDto(eventBox))
+          resolve(
+            await this.boxService.toBoxDto(eventBox, {
+              lastActivityAt: eventBox.updatedAt ? new Date(eventBox.updatedAt) : undefined,
+            }),
+          )
         } catch (error) {
           reject(error)
         }
@@ -127,7 +131,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       // Re-read after subscribing so an event between the first read and
       // registration cannot leave this waiter sleeping until timeout.
       this.boxService
-        .findOneByIdOrName(boxId, organizationId)
+        .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
         .then((box) => {
           if (box.state === targetState) return finish(box)
           this.assertNotFailed(box.id, box.state, box.errorReason)

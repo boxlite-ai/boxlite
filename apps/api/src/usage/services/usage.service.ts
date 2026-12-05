@@ -37,6 +37,16 @@ import {
   sameShape,
 } from './expected-usage-period'
 
+const USAGE_STATE_TRANSITIONS = new Set([
+  BoxState.STARTED,
+  BoxState.STOPPING,
+  BoxState.STOPPED,
+  BoxState.ERROR,
+  BoxState.ARCHIVED,
+  BoxState.DESTROYING,
+  BoxState.DESTROYED,
+])
+
 /** How many drifted boxes one reconcile pass repairs per runner shard. */
 const RECONCILE_BATCH_SIZE = 100
 
@@ -120,6 +130,8 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
   @OnEvent(BoxEvents.STATE_UPDATED)
   @TrackJobExecution()
   async handleBoxStateUpdate(event: BoxStateUpdatedEvent) {
+    if (!USAGE_STATE_TRANSITIONS.has(event.newState)) return
+
     const lease = await this.waitForLock(event.box.id)
 
     await this.withLease(
