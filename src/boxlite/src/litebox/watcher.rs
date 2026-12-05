@@ -3,16 +3,19 @@
 //! Monitoring and guest probes do not hold lifecycle locks. The facade owns
 //! admission, run identity checks, state persistence, and exit cleanup.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
-use boxlite_shared::errors::BoxliteError;
+use crate::util::{PidRecord, ProcessMonitor};
+use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
-use super::box_impl::{BoxEvent, BoxImpl, BoxRun};
+use super::box_impl::{BoxEvent, BoxRun};
 use crate::portal::interfaces::GuestInterface;
 use crate::runtime::rt_impl::RuntimeImpl;
 use crate::{BoxID, HealthCheckOptions, HealthState};
@@ -26,7 +29,7 @@ mod operation_lock_tests;
 /// Installed only by a *fresh boot* (start or restart) with a HEALTHCHECK: that
 /// path has the live guest and arms the watcher itself, under the state lock, so
 /// its probe cannot be raced away. An *adopted* box — recovered already Running —
-/// is armed exit-only by the handout that first observed it and never carries a
+/// is watched for exit during runtime recovery and never carries a
 /// probe (adopted boxes are exit-only by design). Owns the ping and its timing /
 /// threshold config; state writes are reported through the BoxImpl operation gate.
 pub(crate) struct HealthProbe {
@@ -72,9 +75,63 @@ impl HealthProbe {
     }
 }
 
+/// Task controls retained until the recovered run stops or is removed.
+pub(crate) type RecoveredWatchers = HashMap<BoxID, (BoxRun, AbortHandle)>;
+
+/// Synchronous SDK constructors may have no executor, or one that stops being
+/// driven once the caller returns. Drive only the startup batch on its own thread.
+pub(crate) fn watch_recovered(
+    watchers: Vec<BoxWatcher>,
+    tracker: TaskTracker,
+) -> BoxliteResult<RecoveredWatchers> {
+    if watchers.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let (ready, registrations) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("boxlite-recovery".into())
+        .spawn(move || {
+            let driver = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(driver) => driver,
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            let mut tasks = JoinSet::new();
+            let mut registered = HashMap::new();
+            for watcher in watchers {
+                let id = watcher.box_id.clone();
+                let run = watcher.observed_run();
+                let task = tasks.spawn_on(tracker.track_future(watcher.run()), driver.handle());
+                registered.insert(id, (run, task));
+            }
+            if ready.send(Ok(registered)).is_ok() {
+                driver.block_on(async {
+                    while let Some(result) = tasks.join_next().await {
+                        if let Err(error) = result
+                            && error.is_panic()
+                        {
+                            tracing::error!(%error, "Recovered box watcher panicked");
+                        }
+                    }
+                });
+            }
+        })?;
+    let registered = registrations.recv().map_err(|_| {
+        BoxliteError::Internal("Recovery watcher thread exited during registration".into())
+    })?;
+    registered
+        .map_err(|error| BoxliteError::Internal(format!("Starting recovery executor: {error}")))
+}
+
 /// A single task that observes one box's process for its whole life.
 pub(crate) struct BoxWatcher {
-    shim_pid: u32,
+    shim: PidRecord,
     started_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Weak, and load-bearing. The task parks on the shim for the box's life, and
     /// `RuntimeImpl::Drop` runs `shutdown_sync` to kill shims. A strong `Arc`
@@ -89,20 +146,20 @@ pub(crate) struct BoxWatcher {
 }
 
 impl BoxWatcher {
-    /// Build a watcher for `box`'s shim. `health` is `Some` only when the box has
-    /// a HEALTHCHECK and a reachable guest (the caller supplies the probe).
     pub(crate) fn new(
-        bx: &BoxImpl,
-        shim_pid: u32,
+        runtime: &Arc<RuntimeImpl>,
+        shutdown: &CancellationToken,
+        box_id: &BoxID,
+        shim: PidRecord,
         started_at: Option<chrono::DateTime<chrono::Utc>>,
         health: Option<HealthProbe>,
     ) -> Self {
         Self {
-            shim_pid,
+            shim,
             started_at,
-            runtime: Arc::downgrade(&bx.runtime),
-            shutdown: bx.shutdown_token.child_token(),
-            box_id: bx.config.id.clone(),
+            runtime: Arc::downgrade(runtime),
+            shutdown: shutdown.child_token(),
+            box_id: box_id.clone(),
             health,
         }
     }
@@ -114,7 +171,7 @@ impl BoxWatcher {
     }
 
     async fn run(mut self) {
-        let shim = crate::util::ProcessMonitor::new(self.shim_pid);
+        let shim = ProcessMonitor::from_record(self.shim);
         // Cloned so the nested probe select can watch shim-exit/cancellation with
         // locals while `on_health_tick` borrows `self` mutably.
         let shutdown = self.shutdown.clone();
@@ -158,24 +215,42 @@ impl BoxWatcher {
 
     /// Report process exit; BoxImpl owns state changes and configured cleanup.
     async fn on_shim_exit(&mut self) {
-        if self.shutdown.is_cancelled() {
-            return;
-        }
-        let Some(runtime) = self.runtime.upgrade() else {
-            return;
-        };
-        if let Err(error) = runtime
-            .apply_box_observation(
-                &self.box_id,
-                self.observed_run(),
-                BoxEvent::Exited {
-                    health_checked: self.health.is_some(),
-                },
-            )
-            .await
-            && !matches!(error, BoxliteError::NotFound(_) | BoxliteError::Stopped(_))
-        {
-            tracing::warn!(box_id = %self.box_id, %error, "Failed to report box exit");
+        let mut backoff = Duration::from_millis(100);
+        loop {
+            let result = {
+                let Some(runtime) = self.runtime.upgrade() else {
+                    return;
+                };
+                // Dropping the pending operation releases its facade and runtime,
+                // including when admission is still waiting on another holder.
+                tokio::select! {
+                    biased;
+                    _ = self.shutdown.cancelled() => return,
+                    result = runtime.apply_box_observation(
+                        &self.box_id, self.observed_run(),
+                        BoxEvent::Exited { health_checked: self.health.is_some() },
+                    ) => result,
+                }
+            };
+            match result {
+                Ok(_) | Err(BoxliteError::Stopped(_)) => return,
+                Err(
+                    error @ (BoxliteError::Database(_)
+                    | BoxliteError::Storage(_)
+                    | BoxliteError::NotFound(_)),
+                ) => {
+                    tracing::warn!(box_id = %self.box_id, %error, ?backoff, "Retrying box exit persistence");
+                }
+                Err(error) => {
+                    tracing::warn!(box_id = %self.box_id, %error, "Failed to report box exit");
+                    return;
+                }
+            }
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return,
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(30));
         }
     }
 
@@ -220,9 +295,14 @@ impl BoxWatcher {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn simulate_pid_reuse(&mut self, replacement: u32) {
+        self.shim.pid = replacement;
+    }
+
     fn observed_run(&self) -> BoxRun {
         BoxRun {
-            pid: self.shim_pid,
+            pid: self.shim.pid,
             started_at: self.started_at,
         }
     }

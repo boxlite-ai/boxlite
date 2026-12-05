@@ -561,89 +561,77 @@ async fn a_failed_attach_does_not_poison_the_next_start() {
     let _ = runtime.shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT)).await;
 }
 
-/// A box the runtime *adopts* — already running when this process found it —
-/// must be followed to its exit too, not just one this process started.
-///
-/// The watcher used to be armed only by our own `start()`. But a long-lived
-/// runtime meets already-running boxes on every restart: `boxlite serve` comes
-/// back up, recovers them, and may never touch them again. Such a box would run
-/// to completion entirely unobserved and be reported Running forever — which is
-/// the exact lie the watcher exists to stop telling, told to precisely the
-/// audience it was written for.
+/// Recovery must observe exit even if a metadata-only client never opens the box.
 #[tokio::test]
-async fn an_adopted_running_box_is_followed_to_its_exit() {
+async fn recovery_observes_detached_exit_without_a_handle() {
+    use boxlite::runtime::options::VolumeSpec;
+    use std::time::Duration;
+
     let home = boxlite_test_utils::home::PerTestBoxHome::new();
-    let opts = || boxlite::runtime::options::BoxliteOptions {
+    let gate = tempfile::tempdir_in("/tmp").expect("create host gate");
+    let options = boxlite::runtime::options::BoxliteOptions {
         home_dir: home.path.clone(),
         image_registries: common::test_registries(),
         ..Default::default()
     };
-
-    // A first runtime starts a detached box, then goes away without stopping it.
-    // `detach` is what lets the shim outlive its runtime.
-    {
-        let first = common::TestRuntime::new(opts()).expect("create runtime");
-        let mut box_opts = main_command_opts(&["sh", "-c", "sleep 5; exit 9"], false);
-        box_opts.detach = true;
-        let handle = first
-            .create(box_opts, Some("adopted".to_string()))
-            .await
-            .expect("create box");
+    let id = {
+        let first = common::TestRuntime::new(options.clone()).expect("create first runtime");
+        let mut opts = main_command_opts(
+            &[
+                "sh",
+                "-c",
+                concat!(
+                    "touch /gate/ready; ",
+                    "for i in $(seq 120); do [ -e /gate/release ] && exit 7; sleep 1; done; ",
+                    "exit 99",
+                ),
+            ],
+            false,
+        );
+        opts.detach = true;
+        opts.volumes = vec![VolumeSpec::bind_mount(
+            gate.path().to_str().unwrap(),
+            "/gate",
+        )];
+        let handle = first.create(opts, None).await.expect("create detached box");
         handle.start().await.expect("start box");
-        // `start()` only *spawns* the container start — boot creates the
-        // container, running its init is the separate step (docker's create →
-        // attach → start), and `start()` returns as soon as the VM is up.
-        // Leaving the block here would drop the runtime mid-spawn and race it,
-        // testing that race instead of the adoption below. `exec` single-flights
-        // on the same `container_start` cell, so it both performs and awaits
-        // that step: past this point the main command is genuinely running.
-        handle
-            .exec(BoxCommand::new("true"))
-            .await
-            .expect("run the container init before abandoning the runtime")
-            .wait()
-            .await
-            .expect("await the probe exec");
-    }
+        wait_for_file(&handle, "/gate/ready").await;
+        handle.id().clone()
+    };
 
-    // A second runtime adopts it: `get()` hands out a handle, which is where the
-    // watcher gets armed for a box we did not start.
-    let second = common::TestRuntime::new(opts()).expect("create second runtime");
-    let adopted = second
-        .get("adopted")
-        .await
-        .expect("get box")
-        .expect("box exists");
-    assert_eq!(
-        adopted.info().await.expect("get box info").status,
-        boxlite::BoxStatus::Running,
-        "precondition: the box must still be running when we adopt it"
-    );
+    // SDKs can construct the native runtime before entering an async executor.
+    let second = std::thread::spawn(move || common::TestRuntime::new(options))
+        .join()
+        .unwrap()
+        .expect("recover runtime on a plain thread");
+    let metadata = async || {
+        second
+            .list_info()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|info| info.id == id)
+            .expect("detached box is listed")
+    };
+    assert_eq!(metadata().await.status, boxlite::BoxStatus::Running);
+    std::fs::write(gate.path().join("release"), []).expect("release guest main command");
 
-    // Its main command now exits on its own. Nothing in this process started the
-    // box, so only an armed watcher can notice.
-    let mut info = adopted.info().await.expect("get box info");
+    let mut info = metadata().await;
     for _ in 0..60 {
-        info = adopted.info().await.expect("get box info");
         if info.status != boxlite::BoxStatus::Running {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        info = metadata().await;
     }
-
-    assert_ne!(
-        info.status,
-        boxlite::BoxStatus::Running,
-        "an adopted box's exit must be observed — otherwise it is reported Running forever"
-    );
+    second
+        .remove(id.as_str(), true)
+        .await
+        .expect("remove test box");
     assert_eq!(
-        info.exit_code,
-        Some(9),
-        "and its exit code must be surfaced, not just its death"
+        (info.status, info.exit_code),
+        (boxlite::BoxStatus::Stopped, Some(7))
     );
-
-    let _ = second.remove(adopted.id().as_str(), true).await;
-    let _ = second.shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT)).await;
 }
 
 /// A box that stopped itself must never accept `start()` on the spent handle

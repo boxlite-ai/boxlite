@@ -3,7 +3,10 @@ use crate::experimental::ExperimentalFeatures;
 use crate::images::{ImageDiskManager, ImageManager};
 use crate::litebox::box_impl::{BoxEvent, BoxRun};
 use crate::litebox::config::BoxConfig;
-use crate::litebox::{BoxManager, LiteBox, LocalSnapshotBackend, SharedBoxImpl};
+use crate::litebox::{
+    BoxManager, BoxWatcher, LiteBox, LocalSnapshotBackend, RecoveredWatchers, SharedBoxImpl,
+    watch_recovered,
+};
 use crate::lock::{FileLockManager, LockGuard, LockManager, Locker};
 use crate::metrics::{RuntimeMetrics, RuntimeMetricsStorage};
 use crate::rootfs::guest::{GuestRootfs, GuestRootfsManager};
@@ -21,17 +24,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 fn litebox_from_impl(box_impl: SharedBoxImpl) -> LiteBox {
-    // Every handle this runtime hands out starts following its box's main
-    // command, if the box is running and nobody is following it yet.
-    //
-    // `start()` arms the watcher for boxes *we* start. This covers the ones we
-    // merely adopt — recovered from a previous process, already Running with a
-    // live shim. That is what a long-lived runtime meets on every restart
-    // (`boxlite serve`, the cloud), and without it such a box would run to
-    // completion entirely unobserved and be reported Running forever: exactly
-    // the lie the watcher exists to stop telling.
+    // A recovered facade already has its run’s exit watcher.
     box_impl.arm_watcher(None);
 
     let box_backend: Arc<dyn crate::runtime::backend::BoxBackend> = box_impl.clone();
@@ -186,6 +182,7 @@ pub struct RuntimeImpl {
     /// Use `.is_cancelled()` for sync checks, `.cancelled()` for async select!.
     /// Child tokens are passed to each box via `.child_token()`.
     pub(crate) shutdown_token: CancellationToken,
+    recovery_tasks: TaskTracker,
 }
 
 /// Synchronized state protected by RwLock.
@@ -193,6 +190,7 @@ pub struct RuntimeImpl {
 /// Acquire this when you need atomicity across multiple operations on
 /// box_manager or image_manager.
 pub struct SynchronizedState {
+    recovered_watchers: RecoveredWatchers,
     /// Cache of active BoxImpl instances by ID.
     /// Uses Weak to allow automatic cleanup when all handles are dropped.
     active_boxes_by_id: HashMap<BoxID, Weak<crate::litebox::box_impl::BoxImpl>>,
@@ -391,6 +389,7 @@ impl RuntimeImpl {
 
         let inner = Arc::new(Self {
             sync_state: RwLock::new(SynchronizedState {
+                recovered_watchers: HashMap::new(),
                 active_boxes_by_id: HashMap::new(),
                 active_boxes_by_name: HashMap::new(),
             }),
@@ -411,12 +410,18 @@ impl RuntimeImpl {
             network_factory: crate::net::default_factory(),
             _runtime_lock: runtime_lock,
             shutdown_token: CancellationToken::new(),
+            recovery_tasks: TaskTracker::new(),
         });
 
         tracing::debug!("initialized runtime");
 
-        // Recover boxes from database
-        inner.recover_boxes()?;
+        let recovered = inner.recover_boxes()?;
+        {
+            // A fast exit must only invalidate a registration after it is published.
+            let mut sync = inner.sync_state.write().unwrap();
+            sync.recovered_watchers = watch_recovered(recovered, inner.recovery_tasks.clone())?;
+            inner.recovery_tasks.close();
+        }
 
         Ok(inner)
     }
@@ -845,6 +850,7 @@ impl RuntimeImpl {
     /// 1. Marks the runtime as shut down (no new operations allowed)
     /// 2. Cancels the shutdown token (signals in-flight operations)
     /// 3. Stops all active non-detached boxes with the given timeout
+    /// 4. Waits for recovered observers to release their runtime references
     ///
     /// Detached boxes (`detach=true`) are skipped — they are designed to
     /// survive parent process exit and runtime shutdown.
@@ -855,6 +861,12 @@ impl RuntimeImpl {
     /// # Returns
     /// Ok(()) if all boxes stopped successfully, Err if any box failed to stop.
     pub async fn shutdown(&self, timeout: Option<i32>) -> BoxliteResult<()> {
+        let result = self.shutdown_active_boxes(timeout).await;
+        self.recovery_tasks.wait().await;
+        result
+    }
+
+    async fn shutdown_active_boxes(&self, timeout: Option<i32>) -> BoxliteResult<()> {
         // Check if already shut down (idempotent)
         if self.shutdown_token.is_cancelled() {
             return Ok(());
@@ -1597,8 +1609,8 @@ impl RuntimeImpl {
     }
 
     /// Recover boxes from persistent storage on runtime startup.
-    fn recover_boxes(&self) -> BoxliteResult<()> {
-        use crate::util::{PidFileReader, ProcessIdentity};
+    fn recover_boxes(self: &Arc<Self>) -> BoxliteResult<Vec<BoxWatcher>> {
+        use crate::util::{PidFileReader, PidRecord};
 
         // Check for system reboot and reset active boxes
         self.box_manager.check_and_handle_reboot()?;
@@ -1717,6 +1729,7 @@ impl RuntimeImpl {
             }
         }
 
+        let mut watchers = Vec::new();
         for (config, mut state) in persisted {
             let box_id = &config.id;
             let original_status = state.status;
@@ -1733,11 +1746,17 @@ impl RuntimeImpl {
             let exit_path = box_layout.exit_file_path();
             let had_stale_exit = exit_path.exists();
 
-            // Truth-source precedence: a live shim (ProcessIdentity) is
+            // Truth-source precedence: a live shim in the PID file is
             // ground truth. The exit file is at-best an artifact of a past
             // lifecycle, so it only matters when no shim is alive.
-            match PidFileReader::at(&pid_path).process_identity() {
-                ProcessIdentity::Verified(pid) => {
+            let live = PidFileReader::at(&pid_path)
+                .live_shim()
+                .map(|shim| shim.identity());
+            match live {
+                Some(PidRecord {
+                    pid,
+                    start_time: Some(_),
+                }) => {
                     state.adopt_recovered_shim(pid);
                     // Live shim wins — archive any prior-lifecycle exit
                     // file so the next crash gets the canonical slot.
@@ -1756,7 +1775,10 @@ impl RuntimeImpl {
                         "Recovered running box from PID file"
                     );
                 }
-                ProcessIdentity::Legacy(pid) => {
+                Some(PidRecord {
+                    pid,
+                    start_time: None,
+                }) => {
                     // Pre-fingerprint PID file. Adopt the live PID so VMs
                     // aren't lost on upgrade; the next stop/start writes a
                     // two-line file and the fingerprint check takes over.
@@ -1776,7 +1798,7 @@ impl RuntimeImpl {
                          restart to upgrade"
                     );
                 }
-                ProcessIdentity::Absent => {
+                None => {
                     // PID is dead or missing — clean the stale PID file.
                     let _ = std::fs::remove_file(&pid_path);
 
@@ -1824,6 +1846,17 @@ impl RuntimeImpl {
                 }
             }
 
+            if let Some(shim) = live {
+                watchers.push(BoxWatcher::new(
+                    self,
+                    &self.shutdown_token,
+                    box_id,
+                    shim,
+                    state.started_at,
+                    None,
+                ));
+            }
+
             // Save updated state to database if changed
             if state.status != original_status
                 || state.pid != original_pid
@@ -1846,7 +1879,7 @@ impl RuntimeImpl {
         }
 
         tracing::info!("Box recovery complete");
-        Ok(())
+        Ok(watchers)
     }
 
     /// Scan filesystem for orphaned box directories and remove them.
@@ -1979,7 +2012,14 @@ impl RuntimeImpl {
         // Create new BoxImpl and cache in both maps
         // Pass a child token so box can be cancelled independently or via runtime shutdown
         let box_token = self.shutdown_token.child_token();
-        let box_impl = Arc::new(BoxImpl::new(config, state, Arc::clone(self), box_token));
+        let recovered = sync.recovered_watchers.get(&box_id).filter(|(run, task)| {
+            state.pid == Some(run.pid) && state.started_at == run.started_at && !task.is_finished()
+        });
+        let mut box_impl = BoxImpl::new(config, state, Arc::clone(self), box_token);
+        if let Some((_, task)) = recovered {
+            box_impl.use_recovered_watcher(task.clone());
+        }
+        let box_impl = Arc::new(box_impl);
         let weak = Arc::downgrade(&box_impl);
 
         sync.active_boxes_by_id.insert(box_id.clone(), weak.clone());
@@ -1999,6 +2039,7 @@ impl RuntimeImpl {
     /// new handles from runtime.get() will get a fresh BoxImpl.
     pub(crate) fn invalidate_box_impl(&self, box_id: &BoxID, box_name: Option<&str>) {
         let mut sync = self.sync_state.write().unwrap();
+        sync.recovered_watchers.remove(box_id);
         sync.active_boxes_by_id.remove(box_id);
         if let Some(name) = box_name {
             sync.active_boxes_by_name.remove(name);
@@ -2302,7 +2343,9 @@ impl Drop for RuntimeImpl {
 // ============================================================================
 
 #[cfg(test)]
+#[path = "tests"]
 mod tests {
+    mod recovered_exit;
     use super::*;
     use crate::experimental::custom_kernel::KernelOptions;
     use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
@@ -3568,8 +3611,55 @@ mod tests {
         std::fs::write(pid_file, format!("{pid}\n{st}\n")).expect("write shim.pid");
     }
 
-    #[test]
-    fn test_recovery_promotes_configured_box_with_verified_live_shim() {
+    #[tokio::test]
+    async fn recovered_handles_share_observation_until_runtime_shutdown() {
+        let (first, home) = create_test_runtime();
+        let (pid, child) = spawn_dummy_process();
+        let _child = ChildGuard(child);
+        let config = test_box_config_in_layout(true, &first);
+        let layout = first.layout.box_layout(config.id.as_str(), false).unwrap();
+        write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+        first
+            .box_manager
+            .add_box(&config, &running_state(pid))
+            .unwrap();
+        drop(first);
+
+        let options = BoxliteOptions {
+            home_dir: home.path().into(),
+            ..Default::default()
+        };
+        let recovered = RuntimeImpl::new_for_test(options.clone()).unwrap();
+        let scheduler = tokio::runtime::Handle::current().metrics();
+        let before = scheduler.num_alive_tasks();
+        for _ in 0..2 {
+            let handle = recovered.get(config.id.as_str()).await.unwrap().unwrap();
+            drop(handle);
+        }
+        assert_eq!(
+            scheduler.num_alive_tasks(),
+            before,
+            "handle handouts spawned additional watchers"
+        );
+        drop(recovered);
+
+        let reopened = RuntimeImpl::new_for_test(options).expect("recover the same home again");
+        assert_eq!(
+            reopened
+                .get_info(config.id.as_str())
+                .await
+                .unwrap()
+                .unwrap()
+                .pid,
+            Some(pid)
+        );
+        reopened.remove_box(&config.id, true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_recovery_promotes_configured_box_with_verified_live_shim() {
+        // Give the shim a distinct start tick from this test process on Linux.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let (runtime, _dir) = create_test_runtime();
         let (pid, child) = spawn_dummy_process();
         let child = ChildGuard(child);
@@ -3592,7 +3682,16 @@ mod tests {
         assert_eq!(persisted_before.status, BoxStatus::Configured);
         assert!(persisted_before.pid.is_none());
 
-        runtime.recover_boxes().expect("Failed to recover boxes");
+        let mut watchers = runtime.recover_boxes().expect("Failed to recover boxes");
+        assert_eq!(watchers.len(), 1);
+        let mut watcher = watchers.pop().unwrap();
+        // The lookup now addresses a different, live OS process. Recovery and
+        // the actual watcher supply the fingerprint and decide whether to wait.
+        watcher.simulate_pid_reuse(std::process::id());
+        tokio::time::timeout(std::time::Duration::from_secs(2), watcher.spawn())
+            .await
+            .expect("recovered watcher waited for the replacement process")
+            .unwrap();
 
         let (_, recovered) = runtime.box_manager.box_by_id(&config.id).unwrap().unwrap();
         assert_eq!(recovered.status, BoxStatus::Running);

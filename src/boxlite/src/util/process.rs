@@ -52,12 +52,23 @@ pub enum ProcessExit {
 /// ```
 pub struct ProcessMonitor {
     pid: u32,
+    start_time: Option<u64>,
 }
 
 impl ProcessMonitor {
     /// Create a new process monitor for the given PID.
     pub fn new(pid: u32) -> Self {
-        Self { pid }
+        Self {
+            pid,
+            start_time: None,
+        }
+    }
+
+    pub(crate) fn from_record(record: crate::util::PidRecord) -> Self {
+        Self {
+            pid: record.pid,
+            start_time: record.start_time,
+        }
     }
 
     /// Get the monitored process ID.
@@ -78,6 +89,14 @@ impl ProcessMonitor {
     /// - `Some(ProcessExit::Unknown)` - Process dead, but we're not parent (ECHILD)
     /// - `None` - Process still running
     pub fn try_wait(&self) -> Option<ProcessExit> {
+        if let Some(expected) = self.start_time {
+            match process_start_time(self.pid) {
+                Some(current) if current != expected => return Some(ProcessExit::Unknown),
+                // A failed fingerprint read alone does not establish an exit.
+                None => return (!self.is_alive()).then_some(ProcessExit::Unknown),
+                _ => {}
+            }
+        }
         let mut status: i32 = 0;
         let result = unsafe { libc::waitpid(self.pid as i32, &mut status, libc::WNOHANG) };
 
@@ -186,7 +205,8 @@ fn process_start_time_macos(pid: u32) -> Option<u64> {
         libc::proc_pidinfo(
             pid as i32,
             libc::PROC_PIDTBSDINFO,
-            0,
+            // XNU includes unreaped children in this lookup when arg is nonzero.
+            1,
             info.as_mut_ptr().cast(),
             expected_size,
         )
@@ -286,6 +306,57 @@ fn is_process_zombie_macos(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_exit_recognizes_replacement_process_without_reaping_it() {
+        let recorded = crate::util::PidRecord::current();
+        // Use two OS generations while keeping the monitored numeric PID live.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut replacement = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = replacement.id();
+        let monitor = ProcessMonitor::from_record(crate::util::PidRecord { pid, ..recorded });
+        let observed = monitor.try_wait();
+        replacement.kill().unwrap();
+        let reaped = replacement.wait().unwrap();
+        assert!(!reaped.success());
+        assert_ne!(recorded.start_time, None);
+        assert_eq!(observed, Some(ProcessExit::Unknown));
+    }
+
+    #[tokio::test]
+    async fn recovered_exit_reaps_only_the_verified_child() {
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = process_start_time(pid).unwrap();
+        drop(child.stdin.take());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while is_process_alive(pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let observe = |start| {
+            ProcessMonitor::from_record(crate::util::PidRecord {
+                pid,
+                start_time: Some(start),
+            })
+            .try_wait()
+        };
+        let other = observe(start + 1);
+        let original = observe(start);
+        let remaining = child.wait();
+        assert_eq!(other, Some(ProcessExit::Unknown));
+        assert_eq!(original, Some(ProcessExit::Code(0)));
+        assert_eq!(remaining.unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    }
 
     #[test]
     fn test_is_process_alive_current() {
