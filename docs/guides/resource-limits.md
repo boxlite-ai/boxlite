@@ -211,6 +211,21 @@ print(f"Memory: {memory_mb:.2f} MB")
 - Check stderr for OOM messages
 - Increase `memory_mib` if needed
 
+## Host cgroup setup (Linux)
+
+The jailer applies host limits to a separate cgroup for each Box. It caches
+successful cgroup v2 controller delegation in-process, keyed by the parent
+cgroup path, so later launches under the same parent skip the delegation check.
+If creating a child cgroup or writing a controller file returns `ENOENT` (not
+found), the jailer refreshes delegation and retries the failed operation once.
+Concurrent callers that observed the same stale entry can share the refresh.
+Other errors do not trigger a retry, and limits are still written per Box.
+
+Jailer preparation uses a lightweight `SandboxContext` containing launch
+metadata such as resource limits. It does not build the filesystem or Unix
+socket policy. The jailer builds that policy once when constructing the launch
+command, after socket paths are prepared and writable files are created.
+
 ## Limits visible inside the container
 
 Runtimes such as the JDK and Go read their CPU and memory budget from cgroup v2 files.
