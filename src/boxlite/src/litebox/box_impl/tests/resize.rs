@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{OnceLock, Weak};
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tonic::{Request, Response, Status};
 
 struct GuestGate {

@@ -139,7 +139,15 @@ this refresh, under the same admission as boot. For example, `metrics()` waiting
 behind a stop must not restart a job whose command already ran. Explicit `start()`
 still permits a restart; attach-before-start still permits preparing a fresh box.
 
-Watcher observes processes and probes health without holding admission. It reports
+Each native runtime registers one watcher per box ID, shim PID and run start time.
+For example, repeated Runner SSH usage reads can release every SDK handle between
+samples while the same watcher continues observing the shim. Fresh boot registers
+its health probe when it publishes Running. Explicit stop can abort the watcher
+through a newly acquired handle, and the task releases its registration when it exits.
+The runtime hands that registration to the task after unlocking the watcher table.
+If Tokio has already shut down, the handoff releases the entry on the caller's thread.
+
+The watcher observes processes and probes health without holding admission. It reports
 events through `RuntimeImpl::apply_box_observation` using a weak runtime reference;
 resolving an event does not arm another watcher. Successful observation resolution
 reuses the in-process handle cache without reading config/state; a cache miss loads them.
