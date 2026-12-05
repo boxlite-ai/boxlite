@@ -15,6 +15,8 @@ import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { TypedConfigService } from '../../config/typed-config.service'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
+import { Singleflight } from '../../common/utils/singleflight.util'
 
 const REDIS_ACTIVITY_KEY = 'box:activity'
 
@@ -26,6 +28,8 @@ interface BoxActivityUpdate {
 @Injectable()
 export class BoxActivityService {
   private readonly logger = new Logger(BoxActivityService.name)
+  private readonly updateSingleflight = new Singleflight()
+  private localThrottle?: TtlLruCache<string, true>
 
   constructor(
     @InjectRedis() private readonly redis: Redis,
@@ -41,6 +45,37 @@ export class BoxActivityService {
    */
   async updateLastActivityAt(boxId: string, lastActivityAt: Date, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted()
+    const throttle = this.getLocalThrottle()
+    if (throttle.get(boxId)) return
+
+    if (signal) {
+      // A preview caller keeps its own cancellation boundary; sharing another
+      // request's signal would let that request cancel this activity update.
+      await this.updateLastActivityAtRemote(boxId, lastActivityAt, signal)
+      throttle.set(boxId, true)
+      return
+    }
+
+    await this.updateSingleflight.run(boxId, async () => {
+      if (throttle.get(boxId)) return
+      await this.updateLastActivityAtRemote(boxId, lastActivityAt)
+      // Activity is approximate telemetry, not an admission or lifecycle
+      // decision. Remote failures are not cached and remain retryable.
+      throttle.set(boxId, true)
+    })
+  }
+
+  private getLocalThrottle(): TtlLruCache<string, true> {
+    if (!this.localThrottle) {
+      this.localThrottle = new TtlLruCache(
+        10_000,
+        this.configService.getOrThrow('boxActivity.throttleTtlSeconds') * 1000,
+      )
+    }
+    return this.localThrottle
+  }
+
+  private async updateLastActivityAtRemote(boxId: string, lastActivityAt: Date, signal?: AbortSignal): Promise<void> {
     const lockKey = `box:update-last-activity:${boxId}`
     const owner = new LockCode(randomUUID())
     const acquired = await this.redisLockProvider.lock(
