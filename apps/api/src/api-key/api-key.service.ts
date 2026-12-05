@@ -27,10 +27,14 @@ import { TypedConfigService } from '../config/typed-config.service'
 import { randomUUID } from 'crypto'
 import { Context } from '../common/context/context'
 import { mutationFailureType, recordOutcomes } from '../common/utils/business-event.util'
+import { TtlLruCache } from '../common/utils/ttl-lru-cache.util'
+import { Singleflight } from '../common/utils/singleflight.util'
 
 @Injectable()
 export class ApiKeyService {
   private readonly logger = new Logger(ApiKeyService.name)
+  private readonly lastUsedThrottle = new TtlLruCache<string, true>(10_000, 10_000)
+  private readonly lastUsedSingleflight = new Singleflight()
 
   constructor(
     @InjectRepository(ApiKey)
@@ -185,23 +189,27 @@ export class ApiKeyService {
 
   async updateLastUsedAt(organizationId: string, userId: string, name: string, lastUsedAt: Date): Promise<void> {
     const cooldownKey = `api-key-last-used-update-${organizationId}-${userId}-${name}`
+    if (this.lastUsedThrottle.get(cooldownKey)) return
 
-    const aquired = await this.redisLockProvider.lock(cooldownKey, 10)
+    await this.lastUsedSingleflight.run(cooldownKey, async () => {
+      if (this.lastUsedThrottle.get(cooldownKey)) return
 
-    // redis for cooldown period - 10 seconds
-    // prevents database flooding when multiple requests are made at the same time
-    if (!aquired) {
-      return
-    }
+      const acquired = await this.redisLockProvider.lock(cooldownKey, 10)
+      if (acquired) {
+        await this.apiKeyRepository.update(
+          {
+            organizationId,
+            userId,
+            name,
+          },
+          { lastUsedAt },
+        )
+      }
 
-    await this.apiKeyRepository.update(
-      {
-        organizationId,
-        userId,
-        name,
-      },
-      { lastUsedAt },
-    )
+      // lastUsedAt is approximate telemetry. Cache only a successful update or
+      // an existing remote cooldown; failures remain retryable on the next request.
+      this.lastUsedThrottle.set(cooldownKey, true)
+    })
   }
 
   private async deleteWithEntityManager(entityManager: EntityManager, apiKey: ApiKey): Promise<void> {

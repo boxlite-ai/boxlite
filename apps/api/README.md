@@ -1901,16 +1901,21 @@ while the initial insert is pending prevents forwarding once that insert returns
 `finish` confirms server-side transmission, not client receipt.
 
 Before forwarding, response-completion audits acquire a five-minute database lease,
-renewed every minute. Active uploads and streaming responses remain pending beyond
-30 minutes. A failed renewal closes the response in synchronous mode; asynchronous mode
-records unknown without destroying the response. A crashed owner's expired lease allows
-the usual age-based reconciliation. Completion stops renewal and conditionally updates only
-the still-pending, unexpired row, so a late response cannot overwrite an unknown result or
-recreate a published record. In synchronous mode, initial audit insertion and lease acquisition
-share one five-second deadline before the handler is called. Pre-handler acquisition failures
-and database timeouts return 503 without invoking the handler; unexpected audit failures return 500. Asynchronous mode enqueues the initial lease renewal with the batched INSERT, so the
-lease becomes effective when that flush lands rather than before the handler runs; asynchronous
-acquisition and result-write failures log their cause and preserve the handler's result.
+renewed every minute. In synchronous mode the pending row's INSERT initializes that
+lease in PostgreSQL, so no separate lease write precedes the handler. Asynchronous
+mode enqueues the initial lease renewal with the batched INSERT, so the lease becomes
+effective when that flush lands rather than before the handler runs. Active uploads and
+streaming responses remain pending beyond 30 minutes. A failed renewal closes the
+response in synchronous mode; asynchronous mode records unknown without destroying the
+response. A crashed owner's expired lease allows the usual age-based reconciliation.
+Completion stops renewal and conditionally updates only the still-pending, unexpired
+row, so a late response cannot overwrite an unknown result or recreate a published
+record. In synchronous mode, initial audit insertion and lease acquisition share one
+five-second deadline before the handler is called. Later renewals and result writes
+each have their own five-second deadline. Pre-handler acquisition failures and database
+timeouts return 503 without invoking the handler; unexpected audit failures return 500.
+Result-write failures log their cause and preserve the handler's result; in
+asynchronous mode so do acquisition failures.
 Deploy the additive lease-column migration before the API; all reconcilers must be
 upgraded before this protection applies. Remove new API writers before rolling back
 the column.
@@ -1971,17 +1976,18 @@ shared HTTP audit deadline: driver cleanup can finish after the caller has timed
 Late acquisitions are released without executing SQL. Time limits bound waiting duration,
 not the number of queued requests under arbitrary load.
 
-For example, 100 synchronous audit requests can reuse a smaller connection pool; requests wait
-for available connections within their deadlines. If initial insertion takes four seconds,
-the response lease has about one second left before forwarding must be refused.
+For example, 100 synchronous audit requests can reuse a smaller connection pool; requests
+wait for available connections within their deadlines. If initial insertion takes four
+seconds, about one second of the shared request deadline remains before forwarding must be
+refused.
 
 ```text
-Synchronous: HTTP request -> audit insert -> initial lease -> handler -> result audit
-                          <--- shared five seconds --->              < five seconds >
-                                expiry -> 503, no handler
+Synchronous:  HTTP request -> audit insert with lease -> handler -> result audit
+                              <--- shared five seconds -->          < five seconds >
+                                     expiry -> 503, no handler
 
-Asynchronous:  HTTP request -> handler -> response
-                    └-> IPC -> resident audit worker -> ordered queue -> PostgreSQL
+Asynchronous: HTTP request -> handler -> response
+                  └-> IPC -> resident audit worker -> ordered queue -> PostgreSQL
 ```
 
 Closed attach sessions remove listeners and socket/request references without waiting
@@ -2131,7 +2137,7 @@ with a different definition.
 For online rollback, use TypeORM revert with `--transaction none` when this is
 the latest applied migration. The concurrent drop does not require an API rollback.
 
-### Create metadata I/O and cache consistency
+### Create and exec metadata I/O and cache consistency
 
 Create and readiness responses reuse the Box's committed `updatedAt` as last
 activity and skip image-preparation reads when create orchestration already knows
@@ -2152,6 +2158,15 @@ are coalesced only while concurrent reads are in flight: sequential creates stil
 revalidate additions and removals before selecting the runner image reference.
 Commerce box-count, resource-limit, and plan-catalog caches retain bounded 30-second
 windows.
+
+Response-audit INSERT initializes its lease with the PostgreSQL clock, so acquiring
+the response lease does not issue a separate UPDATE. API-key `lastUsedAt` and Box
+activity use bounded process-local pre-throttles before their existing Redis
+coordination. Failed writes are not cached locally, and a signaled activity caller
+never shares another request's cancellation boundary. Runner attach reuses only a
+live, non-recovered execution already held by that runner. Missing, completed, or
+recovered executions use the normal box-resolution and attach path; box mismatches
+remain errors.
 
 CREATE completion uses one PostgreSQL statement to lock the eligible Box row,
 update it to `STARTED`, upsert last activity, and return both the new row and
