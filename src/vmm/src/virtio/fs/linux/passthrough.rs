@@ -10,7 +10,8 @@
 
 //! Per-share Linux backend adapted from libkrun e12b9b3. O_PATH descriptors
 //! anchor object identity; data descriptors belong to independently released
-//! handles. Requests never change host credentials, capabilities, or umask.
+//! handles. Requests keep host credentials and umask; flagged writes scope the
+//! calling thread's effective CAP_FSETID as in libkrun.
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -28,6 +29,8 @@ use super::super::filesystem::{
 };
 use super::super::multikey::MultikeyBTreeMap;
 
+use caps::{CapSet, Capability};
+
 const ROOT: u64 = 1;
 
 pub(crate) fn errno(code: i32) -> io::Error {
@@ -39,6 +42,32 @@ fn cvt(result: i32) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+struct ScopedFsetid;
+
+impl ScopedFsetid {
+    fn new() -> io::Result<Option<Self>> {
+        let effective = caps::has_cap(None, CapSet::Effective, Capability::CAP_FSETID)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if !effective {
+            return Ok(None);
+        }
+        caps::drop(None, CapSet::Effective, Capability::CAP_FSETID)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(Some(Self))
+    }
+}
+
+impl Drop for ScopedFsetid {
+    fn drop(&mut self) {
+        if let Err(error) = caps::raise(None, CapSet::Effective, Capability::CAP_FSETID) {
+            // The shared worker catches panics and can serve other devices.
+            // It must never continue with a changed capability set.
+            tracing::error!(%error, "could not restore CAP_FSETID after filesystem write");
+            std::process::abort();
+        }
     }
 }
 
@@ -507,6 +536,38 @@ impl PassthroughFs {
         Ok(found)
     }
 
+    /// Resolves a directory's parent only while it belongs to this export.
+    pub(crate) fn parent_entry(&self, inode: u64) -> io::Result<Entry> {
+        let node = self.inode(inode)?;
+        let parent = openat(
+            node.data.file.as_raw_fd(),
+            c"..",
+            libc::O_PATH | libc::O_DIRECTORY,
+            0,
+        )?;
+        let mut ancestor = parent.try_clone()?;
+        // Bound work even if concurrent host renames keep changing the walk.
+        for _ in 0..256 {
+            let (attr, mount) = statx(&ancestor)?;
+            let key = InodeAltKey::new(&attr, mount);
+            if key == self.root_key {
+                return self.register(parent).map(|(found, _held)| found);
+            }
+            let upper = openat(
+                ancestor.as_raw_fd(),
+                c"..",
+                libc::O_PATH | libc::O_DIRECTORY,
+                0,
+            )?;
+            let (attr, mount) = statx(&upper)?;
+            if InodeAltKey::new(&attr, mount) == key {
+                return Err(errno(libc::EPERM));
+            }
+            ancestor = upper;
+        }
+        Err(errno(libc::ELOOP))
+    }
+
     fn proc_name(file: &File) -> io::Result<CString> {
         CString::new(file.as_raw_fd().to_string()).map_err(|_| errno(libc::EINVAL))
     }
@@ -558,6 +619,28 @@ impl PassthroughFs {
         ))
         .map_err(|_| errno(libc::EINVAL))?;
         Ok((path, node))
+    }
+
+    fn has_default_acl(&self, inode: u64) -> io::Result<bool> {
+        let (path, _held) = self.xattr_path(inode)?;
+        // No data-open permission is needed to query the parent's system ACL.
+        // SAFETY: the pinned path and NUL-terminated xattr name outlive the call.
+        let size = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                c"system.posix_acl_default".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if size >= 0 {
+            return Ok(size > 0);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(false),
+            _ => Err(error),
+        }
     }
 
     fn creation_credentials(&self, ctx: Context) -> io::Result<()> {
@@ -739,7 +822,7 @@ impl PassthroughFs {
             }
             let name =
                 CStr::from_bytes_until_nul(&remaining[19..length]).map_err(|_| errno(libc::EIO))?;
-            // The kernel adds dot entries; never expose a host parent above root.
+            // AggregateFs emits dot entries after checking the export boundary.
             if name != c"."
                 && name != c".."
                 && add(
@@ -767,7 +850,7 @@ impl FileSystem for PassthroughFs {
 
     fn init(&self, capable: FsOptions) -> io::Result<FsOptions> {
         self.install_root();
-        // No writeback, security contexts, killpriv handling, locks, or DAX.
+        // No writeback, security contexts, negotiated killpriv, locks, or DAX.
         Ok(capable & (FsOptions::DO_READDIRPLUS | FsOptions::READDIRPLUS_AUTO))
     }
 
@@ -870,6 +953,7 @@ impl FileSystem for PassthroughFs {
         }
         let parent = self.inode(parent)?;
         let mode = mode & !umask & 0o7777;
+        let inherit_acl = self.has_default_acl(parent.data.inode)?;
         // O_EXCL pins a new regular file. Existing names are first opened with
         // O_PATH so CREATE cannot block on a FIFO or open a device or symlink.
         let file = match openat_beneath(
@@ -879,9 +963,11 @@ impl FileSystem for PassthroughFs {
             mode,
         ) {
             Ok(file) => {
-                // Restore guest mode without changing the process-wide umask.
-                // SAFETY: this is the new regular file returned by O_EXCL.
-                cvt(unsafe { libc::fchmod(file.as_raw_fd(), mode) })?;
+                if !inherit_acl {
+                    // Restore guest mode without changing the process-wide umask.
+                    // SAFETY: this is the new regular file returned by O_EXCL.
+                    cvt(unsafe { libc::fchmod(file.as_raw_fd(), mode) })?;
+                }
                 file
             }
             Err(error)
@@ -935,6 +1021,7 @@ impl FileSystem for PassthroughFs {
         self.creation_credentials(ctx)?;
         let parent = self.inode(parent)?;
         let mode = mode & !umask & 0o7777;
+        let inherit_acl = self.has_default_acl(parent.data.inode)?;
         // SAFETY: the parent descriptor and component remain alive.
         cvt(unsafe { libc::mkdirat(parent.data.file.as_raw_fd(), name.as_ptr(), mode) })?;
         let file = openat_beneath(
@@ -943,7 +1030,9 @@ impl FileSystem for PassthroughFs {
             libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY,
             0,
         )?;
-        self.chmod(&file, mode)?;
+        if !inherit_acl {
+            self.chmod(&file, mode)?;
+        }
         // Failed post-create work leaves the host object in place; deleting by
         // name could remove a concurrent replacement. No lookup was published.
         self.register(file).map(|(found, _held)| found)
@@ -967,6 +1056,7 @@ impl FileSystem for PassthroughFs {
         }
         let parent = self.inode(parent)?;
         let mode = mode & !umask & 0o7777;
+        let inherit_acl = self.has_default_acl(parent.data.inode)?;
         // SAFETY: this creates only an ordinary regular file, never a special node.
         cvt(unsafe {
             libc::mknodat(
@@ -985,7 +1075,9 @@ impl FileSystem for PassthroughFs {
         if stat(&file)?.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(errno(libc::EOPNOTSUPP));
         }
-        self.chmod(&file, mode)?;
+        if !inherit_acl {
+            self.chmod(&file, mode)?;
+        }
         self.register(file).map(|(found, _held)| found)
     }
 
@@ -1123,9 +1215,11 @@ impl FileSystem for PassthroughFs {
         _flags: u32,
     ) -> io::Result<usize> {
         checked_range(offset, size)?;
-        if kill_priv {
-            return Err(errno(libc::EOPNOTSUPP));
-        }
+        let _killpriv_guard = if kill_priv {
+            ScopedFsetid::new()?
+        } else {
+            None
+        };
         let data = self.handle(inode, handle, Some(false))?;
         reader.read_to(&data.file, size as usize, offset)
     }
