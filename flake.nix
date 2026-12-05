@@ -30,16 +30,27 @@
       devShells.x86_64-linux.default = pkgs.mkShell {
         packages = with pkgs; [
           rustup gcc gnumake git curl wget file pkg-config patchelf
+          cargo-nextest cargo-llvm-cov
           openssl gperf
           (python3.withPackages (ps: [ ps.pip ps.pyelftools ps.pytest ]))
-          go
-          nodejs_22 corepack postgresql_17 redis mountpoint-s3 docker-compose
+          # Same minor as apps/go.work and CI.
+          go_1_25
+          golangci-lint jdk21_headless
+          nodejs_22 corepack postgresql_17 redis mountpoint-s3 docker-client docker-compose
+          # clang-tools comes first: its clang-tidy wrapper adds the libc include
+          # paths, which the bare libclang tools lack on a host without /usr/include.
+          clang-tools
           llvm libclang
+          # Make recipes call jq and rg by name.
+          jq ripgrep prek gh
+          zip unzip perl xz zstd
+          util-linux
           flex bison bc elfutils
-          meson ninja libcap
+          meson ninja libcap libseccomp
           protobuf cmake
         ];
         LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
+        JAVA_HOME = "${pkgs.jdk21_headless}";
         # Static glibc only for -static links; as a package it breaks dynamic ones.
         LIBRARY_PATH = "${pkgs.glibc.static}/lib";
         BOXLITE_LIBRESOLV_DIR = "${resolvDir}";

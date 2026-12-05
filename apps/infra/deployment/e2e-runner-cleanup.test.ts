@@ -63,11 +63,14 @@ for path in "$@"; do
   resolved=$(realpath -m -- "$path")
   [[ "$resolved" == "$FIXTURE_ROOT/"* ]] || exit 91
 done
-exec /bin/rm "$@"
+exec "$REAL_RM" "$@"
 `, { mode: 0o755 })
+  const realRm = spawnSync('sh', ['-c', 'command -v rm'], { encoding: 'utf8' })
+  assert.equal(realRm.status, 0, realRm.stderr)
   const env = {
     ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: home, TMPDIR: temp,
     GITHUB_WORKSPACE: workspace, FIXTURE_ROOT: dir, BLOCKING_PATH: cache,
+    REAL_RM: realRm.stdout.trim(),
     PRESSURE_BYTES: String(10 * gib), PRESSURE_PCT: '90',
   }
   function run(step = preflight, extra = {}, cwd = workspace) {

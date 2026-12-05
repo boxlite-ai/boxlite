@@ -186,6 +186,8 @@ test('release admission checks caller, tag, reviewers and deployment attempt bef
   const guard = rollout.jobs.resolve.steps.find((step) => step.name === 'Validate release caller and published commit')
   const repo = 'boxlite-ai/boxlite'
   const base = {
+    // Preserve the supplied PATH when NixOS initializes a top-level Bash process.
+    SHLVL: '1',
     PATH: dir + ':' + process.env.PATH,
     GITHUB_REPOSITORY: repo,
     GITHUB_REF: 'refs/heads/main',

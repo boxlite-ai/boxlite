@@ -182,8 +182,10 @@ run `make coverage:infra` in a separate, path-filtered job whose failures block
 `Test (conclusion)`. It preserves tooling typechecks and all infrastructure suites, collects
 TypeScript source coverage with c8, and uploads `target/coverage/infra/lcov.info` using OIDC
 under the `infra` flag. These changes cannot select the empty-upload path.
-The `nix` job builds the CLI in the flake dev shell, with the runner's
-environment and Rust homes dropped, and boots `alpine:latest`. It runs when the
+The `nix` job checks C lint and formatting, development-tool contracts and infrastructure
+tests in the clean flake dev shell. It builds the CLI with the runner's
+environment and Rust homes dropped, checks CI tools and the Go minor against
+`apps/go.work`, and boots `alpine:latest`. It runs when the
 flake or an input of `make cli` changes (Make recipes, build scripts,
 `src/deps/`, `build.rs`, Cargo manifests, the toolchain), or on manual
 dispatch; not weekly, because `flake.lock` pins its inputs. It is not yet in

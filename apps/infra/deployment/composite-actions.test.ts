@@ -14,9 +14,9 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { accessSync, chmodSync, constants, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
@@ -30,11 +30,30 @@ const LOCAL_ACTION = './.github/actions/'
 const readAction = (name: string): any =>
   loadYaml(readFileSync(join(ACTIONS_DIR, name, 'action.yml'), 'utf8'))
 
+/** Expose only the caller's required system tools, keeping fixture commands isolated. */
+const linkSystemTools = (bin: string, ...names: string[]) => {
+  for (const name of names) {
+    const executable = (process.env.PATH ?? '').split(delimiter)
+      .map((directory) => resolve(directory, name))
+      .find((candidate) => {
+        try {
+          accessSync(candidate, constants.X_OK)
+          return true
+        } catch {
+          return false
+        }
+      })
+    assert.ok(executable, `required fixture utility is not on PATH: ${name}`)
+    symlinkSync(executable, join(bin, name))
+  }
+}
+
 /** Run a bash fragment in a throwaway directory and hand back its result plus that directory. */
 const runShell = (script: string, env: Record<string, string>, cwd: string) =>
-  spawnSync('/usr/bin/env', ['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', script], {
+  spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', script], {
     cwd,
-    env,
+    // NixOS Bash resets PATH for a top-level shell, bypassing the fixture's isolated tools.
+    env: { ...env, SHLVL: '1' },
     encoding: 'utf8',
   })
 
@@ -181,9 +200,12 @@ const manylinuxAssembly = (): string => {
 const generatedScript = (callerScript: string): string => {
   const dir = mkdtempSync(join(tmpdir(), 'boxlite-manylinux-'))
   try {
+    const bin = join(dir, 'bin')
+    mkdirSync(bin)
+    linkSystemTools(bin, 'bash', 'cat')
     const result = runShell(
       manylinuxAssembly(),
-      { PATH: '/usr/bin:/bin', RUNNER_TEMP: dir, BUILD_SCRIPT: callerScript, TARGET: 'linux-x64-gnu' },
+      { PATH: bin, RUNNER_TEMP: dir, BUILD_SCRIPT: callerScript, TARGET: 'linux-x64-gnu' },
       dir,
     )
     assert.equal(result.status, 0, `assembly failed: ${result.stderr}`)
@@ -256,6 +278,7 @@ for (const cached of [true, false]) {
     try {
       const bin = join(dir, 'bin')
       mkdirSync(bin)
+      linkSystemTools(bin, 'bash', 'cat', 'id')
       mkdirSync(join(dir, 'sccache'), { recursive: true })
       for (const [name, body] of Object.entries({
         docker: 'printf "docker\\n" >> "$TRACE"; printf "%s\\n" "$@" > "$ARGS"; exit 17',
@@ -265,7 +288,7 @@ for (const cached of [true, false]) {
         writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
       }
       const result = runShell(String(readAction('run-in-manylinux').runs.steps[0].run), {
-        PATH: `${bin}:/usr/bin:/bin`, RUNNER_TEMP: dir, GITHUB_WORKSPACE: dir,
+        PATH: bin, RUNNER_TEMP: dir, GITHUB_WORKSPACE: dir,
         BUILD_SCRIPT: '', TARGET: 'linux-arm64-gnu', TRACE: join(dir, 'trace'),
         SCCACHE_DIR: join(dir, 'sccache'),
         ARGS: join(dir, 'args'), OWNER_ARGS: join(dir, 'owner-args'),
@@ -296,13 +319,14 @@ for (const status of [0, 17]) {
   test(`the container flushes its disk cache when the build exits ${status}`, () => {
     const dir = mkdtempSync(join(tmpdir(), 'boxlite-container-'))
     try {
+      linkSystemTools(dir, 'bash')
       mkdirSync(join(dir, 'scripts'))
       writeFileSync(join(dir, 'scripts/util.sh'), '#!/bin/sh\necho x86_64-unknown-linux-musl\n', { mode: 0o755 })
       for (const name of ['git', 'make', 'sccache']) {
         writeFileSync(join(dir, name), `#!/bin/sh\nprintf '${name} %s\\n' "$*" >> "$TRACE"\n`, { mode: 0o755 })
       }
       const result = runShell(generatedScript(`exit ${status}`), {
-        PATH: `${dir}:/usr/bin:/bin`, CARGO_HOME: dir, TRACE: join(dir, 'trace'),
+        PATH: dir, CARGO_HOME: dir, TRACE: join(dir, 'trace'),
       }, dir)
       assert.equal(result.status, status)
       assert.match(readFileSync(join(dir, 'trace'), 'utf8'), /sccache --stop-server\n$/)
@@ -346,6 +370,7 @@ const sccacheEnvironment = ({
   try {
     const binDir = join(dir, 'bin')
     mkdirSync(binDir)
+    linkSystemTools(binDir, 'bash', 'mkdir')
     if (onPath) {
       const stub = join(binDir, 'sccache')
       // A binary that is present but cannot serve is the case that separates "export the wrapper
@@ -359,7 +384,7 @@ const sccacheEnvironment = ({
     const result = runShell(
       String(step.run),
       {
-        PATH: `${binDir}:/usr/bin:/bin`,
+        PATH: binDir,
         GITHUB_ENV: envFile,
         GITHUB_WORKSPACE: dir,
         RUNNER_TEMP: dir,
@@ -434,12 +459,15 @@ test('compiler cache save reuses the lockfile hash captured before container bui
   const evaluate = (value: string) => value.replace(/\$\{\{\s*(.*?)\s*\}\}/g,
     (_match, expression: string) => String(runInNewContext(expression, context)))
   try {
+    const bin = join(directory, 'bin')
+    mkdirSync(bin)
+    linkSystemTools(bin, 'bash')
     // Execute the action's preparation shell and retain its outputs as the runner does.
     for (const step of steps.slice(0, archive)) {
       assert.ok(step.run && step.id, 'cache preparation must expose its result')
       const output = join(directory, step.id)
       const env = Object.fromEntries(Object.entries<string>(step.env ?? {}).map(([name, value]) => [name, evaluate(value)]))
-      const result = runShell(evaluate(step.run), { ...env, PATH: '/usr/bin:/bin', GITHUB_OUTPUT: output }, directory)
+      const result = runShell(evaluate(step.run), { ...env, PATH: bin, GITHUB_OUTPUT: output }, directory)
       assert.equal(result.status, 0, result.stderr)
       context.steps[step.id] = { outputs: Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => {
         const separator = line.indexOf('=')
@@ -612,6 +640,7 @@ const restoreDeclaration = ({
   try {
     const binDir = join(dir, 'bin')
     mkdirSync(binDir)
+    linkSystemTools(binDir, 'bash', 'jq', 'mkdir', 'rm')
     /*
      * `npm run --silent mstage config get -- --stage=<name>`, to its contract:
      * the variable is the only copy on a runner, and the answer is that one
@@ -642,7 +671,7 @@ const restoreDeclaration = ({
     const result = runShell(
       String(step.run),
       {
-        PATH: `${binDir}:/usr/bin:/bin`,
+        PATH: binDir,
         RUNNER_TEMP: runnerTemp,
         STAGES: stages,
         BOXLITE_MSTAGE_BOXLITE_APP_CONFIG: config,

@@ -39,7 +39,7 @@ repos:
         pass_filenames: false
         verbose: true
         stages: [pre-push]
-        # Only run when source/test files change (mirrors CI dorny/paths-filter).
+        # Include build scripts and environment inputs as well as product sources.
         files: >-
           (?x)^(
             src/boxlite/|
@@ -52,6 +52,13 @@ repos:
             \.github/workflows/|
             \.github/actions/|
             apps/.*|
+            Makefile$|
+            make/|
+            scripts/|
+            tests/scripts/|
+            flake\.(nix|lock)$|
+            rust-toolchain\.toml$|
+            \.pre-commit-config\.yaml$|
             .*/Cargo\.toml$|
             Cargo\.lock$
           )

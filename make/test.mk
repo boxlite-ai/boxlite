@@ -1,6 +1,7 @@
 PHONY_TARGETS += test test\:unit\:cli test\:unit\:vmm test\:unit\:guest test\:guest-perms test\:guest-artifacts test\:perf\:import-export _ensure-infra-deps test\:apps\:infra test\:apps\:infra-config test\:skill\:boxlite-diagrams
 PHONY_TARGETS += test\:integration\:vmm\:kvm test\:integration\:vmm\:elf test\:integration\:vmm\:linux _ensure-kvm _ensure-vmm-kernel test\:vmm\:boot
 PHONY_TARGETS += test\:integration\:vmm\:hvf _ensure-hvf
+PHONY_TARGETS += test\:dev-tools test\:changed\:dev
 PHONY_TARGETS += test\:apps\:runner
 PHONY_TARGETS += test\:unit\:openapi\:server
 PHONY_TARGETS += test\:apps\:infra-local
@@ -190,6 +191,10 @@ test\:changed\:openapi:
 # the deploy step list, and the composite actions' own shell), and it finishes in seconds.
 test\:changed\:ci:
 	@$(MAKE) test:apps:infra
+
+# Environment and build tooling changes have a non-VM contract suite.
+test\:changed\:dev:
+	@$(MAKE) test:dev-tools
 
 # Integration-only for changed components (used by E2E CI on PRs).
 test\:integration\:changed:
@@ -625,8 +630,12 @@ test\:unit\:openapi:
 test\:unit\:openapi\:server: _ensure-python-deps
 	@. .venv/bin/activate && PYTHONPATH=openapi/reference-server/tests uv run --with fastapi --with uvicorn --with sse-starlette --with PyJWT --with python-multipart --with python-dotenv --with pyyaml --python .venv/bin/python python -m unittest -v test_handle_cache test_exec_sync
 
+# Development environment, submodule setup and build-script contracts.
+test\:dev-tools:
+	$(call run_suites,test:setup:submodules test:unit:scripts test:vmm:boot)
+
 test\:unit\:scripts:
-	@python3 -m unittest discover -s tests/scripts -p 'test_*.py' -v
+	@python3 -m unittest discover -s tests/scripts -p 'test_*.py' -v $(if $(FILTER),-k '$(FILTER)',)
 
 # CLI integration tests.
 test\:integration\:cli: $(if $(SETUP_DONE),,runtime\:debug)

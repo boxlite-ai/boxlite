@@ -203,6 +203,7 @@ exec bash ./start`
         encoding: 'utf8',
         env: {
           PATH: dir + ':' + process.env.PATH,
+          SHLVL: '1',
           VM_ID: id,
           BOXLITE_RUNNER_HOST_NAME: 'boxlite-app-dev-runner',
           BOXLITE_RUNNER_ENV_FILE: envFile,
@@ -248,6 +249,7 @@ exec bash ./start`
         encoding: 'utf8',
         env: {
           PATH: dir + ':' + process.env.PATH,
+          SHLVL: '1',
           BOXLITE_RUNNER_ENV_FILE: join(dir, 'etc', 'runner.env'),
           BOXLITE_RUNNER_HOST_NAME: 'boxlite-app-dev-runner',
           BOXLITE_RUNNER_UNIT_DIR: join(dir, 'unit.d'),

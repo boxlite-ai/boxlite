@@ -1160,6 +1160,11 @@ jobs:
       - name: Check the flake
         run: nix flake check
 
+      - name: Check development gates in the dev shell
+        run: |
+          nix develop --ignore-environment --keep HOME --keep USER \
+            -c make lint:c fmt:check:c test:dev-tools test:apps:infra
+
       # Drop the runner's environment so preinstalled compilers cannot mask a
       # tool missing from flake.nix. The flake puts $CARGO_HOME/bin first on
       # PATH, where the runner preinstalls rustup, so both Rust homes start
@@ -1176,6 +1181,22 @@ jobs:
             --keep CARGO_HOME --keep RUSTUP_HOME --keep RUSTC_WRAPPER \
             --keep CARGO_INCREMENTAL --keep SCCACHE_IGNORE_SERVER_IO_ERROR \
             -c make cli
+
+      - name: Check CI tools in the dev shell
+        run: |
+          export CARGO_HOME="$RUNNER_TEMP/cargo" RUSTUP_HOME="$RUNNER_TEMP/rustup"
+          nix develop --ignore-environment --keep HOME --keep USER \
+            --keep CARGO_HOME --keep RUSTUP_HOME -c bash -euc '
+              cargo nextest --version
+              cargo llvm-cov show-env --sh > /dev/null
+              test "$(go env GOVERSION | cut -d. -f1-2)" = "go$(sed -n "s/^go \([0-9]*\.[0-9]*\).*/\1/p" apps/go.work)"
+              pkg-config --modversion libseccomp
+              java -version
+              golangci-lint version
+              xz --version
+              zstd --version
+              gh --version
+            '
 
       - name: Enable KVM and verify unprivileged user namespaces
         run: |

@@ -1,12 +1,19 @@
-# Detect changed components by diffing against main (or HEAD~1 if on main).
-# Returns a space-separated list of component tags: rust cli ffi python node c go apps ci openapi
+# Detect changed components from branch commits, index and working tree changes.
+# Prefer origin's main/master merge-base, falling back to local main/master only
+# when no remote base is available. Local default branches may contain unpushed
+# commits that must remain in the topic selection. On main/master, use HEAD~1.
+# Returns component tags: rust cli ffi python node c go apps ci openapi dev
 define detect_changes
 $(shell \
   BRANCH=$$(git rev-parse --abbrev-ref HEAD 2>/dev/null); \
   if [ "$$BRANCH" = "main" ] || [ "$$BRANCH" = "master" ]; then \
     BASE=HEAD~1; \
   else \
-    BASE=$$(git merge-base HEAD main 2>/dev/null || git merge-base HEAD master 2>/dev/null || echo HEAD~1); \
+    BASE=""; \
+    for ref in refs/remotes/origin/main refs/remotes/origin/master refs/heads/main refs/heads/master; do \
+      if BASE=$$(git merge-base HEAD "$$ref" 2>/dev/null); then break; fi; \
+    done; \
+    if [ -z "$$BASE" ]; then BASE=HEAD~1; fi; \
   fi; \
   CHANGED=$$(git diff --name-only $$BASE HEAD 2>/dev/null; git diff --name-only 2>/dev/null; git diff --cached --name-only 2>/dev/null); \
   if [ -z "$$CHANGED" ]; then exit 0; fi; \
@@ -28,6 +35,7 @@ $(shell \
   echo "$$CHANGED" | grep -q '^Cargo\.lock$$' && printf 'rust '; \
   echo "$$CHANGED" | grep -q '^\.github/workflows/' && printf 'ci '; \
   echo "$$CHANGED" | grep -q '^\.github/actions/' && printf 'ci '; \
+  echo "$$CHANGED" | grep -Eq '^(Makefile$$|make/|scripts/|tests/scripts/|rust-toolchain\.toml$$|flake\.(nix|lock)$$|\.pre-commit-config\.yaml$$)' && printf 'dev '; \
 )
 endef
 
@@ -35,8 +43,6 @@ CHANGED_COMPONENTS := $(sort $(detect_changes))
 
 # Map test components to format/lint surfaces.
 # cli doesn't need a separate formatter — cargo fmt --all and clippy --workspace cover it.
-# ci and openapi are filtered out rather than mapped: quality.mk expands fmt:<comp> and
-# lint:<comp> for every tag here, and there is no formatter for workflow YAML or for the
-# Box API contract. Leaving either in would make `make lint:fix` — the pre-commit hook's
-# own entry point — invoke a target that does not exist.
-FMT_COMPONENTS := $(sort $(filter-out ci openapi,$(subst cli,rust,$(CHANGED_COMPONENTS))))
+# ci, openapi and dev have no language formatter/linter targets. Keep them out
+# of quality.mk's per-component dispatch.
+FMT_COMPONENTS := $(sort $(filter-out ci openapi dev,$(subst cli,rust,$(CHANGED_COMPONENTS))))
