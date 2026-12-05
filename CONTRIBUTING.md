@@ -286,6 +286,8 @@ Follow the [Rust style guide](./docs/contributing/development/rust-style.md), wh
 - [Microsoft Rust Guidelines](https://microsoft.github.io/rust-guidelines)
 - BoxLite-specific patterns (async-first, centralized errors, thread-safe types)
 
+For new or changed public interfaces, also follow the [API and SDK style guide](./docs/contributing/development/api-style.md).
+
 **Quick reference:**
 
 - `make fmt` / `make fmt:check` for formatting checks

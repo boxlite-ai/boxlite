@@ -26,6 +26,7 @@ How to build, test, and change the code.
 
 - [Building from source](development/building.md): prerequisites and build commands.
 - [Rust style guide](development/rust-style.md): conventions for Rust code.
+- [API and SDK style guide](development/api-style.md): naming, options, errors, REST, environment variables, and parity for public interfaces.
 - [CLI development](development/cli.md): building, testing, and extending the `boxlite` CLI.
 - [E2E local CI runbook](development/e2e-local.md): the self-hosted runner behind `e2e-local.yml`.
 - [REST API testing](development/rest-api-testing.md): API-key and OIDC coverage across the SDK, CLI, API, runner, and VM.
