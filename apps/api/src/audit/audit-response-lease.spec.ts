@@ -1,4 +1,5 @@
 import { AuditService } from './services/audit.service'
+import { AuditAction } from './enums/audit-action.enum'
 
 describe('response audit lease lifecycle', () => {
   beforeEach(() => jest.useFakeTimers())
@@ -9,6 +10,7 @@ describe('response audit lease lifecycle', () => {
 
   function setup(consoleLogEnabled = false) {
     const query = jest.fn().mockResolvedValue([[{ id: 'audit' }], 1])
+    const insert = jest.fn().mockResolvedValue(undefined)
     const service = new AuditService(
       {} as never,
       { get: () => consoleLogEnabled } as never,
@@ -19,8 +21,8 @@ describe('response audit lease lifecycle', () => {
     // The deadline mechanism has its own database/connection tests; control writes at its boundary here.
     jest
       .spyOn(service as any, 'writeWithDeadline')
-      .mockImplementation(async (_deadline, operation: any) => operation({ query }))
-    return { service, query }
+      .mockImplementation(async (_deadline, operation: any) => operation({ query, insert }))
+    return { service, query, insert }
   }
 
   it('uses direct lease writes when asynchronous auditing is disabled', async () => {
@@ -58,17 +60,17 @@ describe('response audit lease lifecycle', () => {
     )
     await jest.advanceTimersByTimeAsync(60_000)
     await jest.advanceTimersByTimeAsync(120_000)
-    expect(query).toHaveBeenCalledTimes(2)
+    expect(query).toHaveBeenCalledTimes(1)
     const completion = lease.complete({ statusCode: 204 })
     expect(lease.complete({ statusCode: 500 })).toBe(completion)
     expect(jest.getTimerCount()).toBe(0)
-    expect(query).toHaveBeenCalledTimes(2)
+    expect(query).toHaveBeenCalledTimes(1)
     release([[{ id: 'audit' }], 1])
     await completion
-    expect(query).toHaveBeenCalledTimes(3)
-    expect(query.mock.calls[2][1][1]).toBe(204)
+    expect(query).toHaveBeenCalledTimes(2)
+    expect(query.mock.calls[1][1][1]).toBe(204)
     await jest.advanceTimersByTimeAsync(120_000)
-    expect(query).toHaveBeenCalledTimes(3)
+    expect(query).toHaveBeenCalledTimes(2)
   })
 
   it.each([false, true])(
@@ -94,14 +96,13 @@ describe('response audit lease lifecycle', () => {
       expect(outcome).toBe(terminalFailure ? 'failed' : 'completed')
       expect(jest.getTimerCount()).toBe(0)
       await jest.advanceTimersByTimeAsync(120_000)
-      expect(query).toHaveBeenCalledTimes(3)
+      expect(query).toHaveBeenCalledTimes(2)
     },
   )
 
-  it('does not start a timer when acquisition fails', async () => {
-    const { service, query } = setup()
-    query.mockRejectedValueOnce(new Error('database unavailable'))
-    const lease = await service.keepPendingLogAlive('audit')
+  it('does not start a timer when the pending INSERT fails', async () => {
+    const { service } = setup()
+    const lease = await service.keepPendingLogAlive('audit', Promise.reject(new Error('database unavailable')))
     await expect(lease.ready).rejects.toThrow('database unavailable')
     expect(jest.getTimerCount()).toBe(0)
   })
@@ -113,7 +114,7 @@ describe('response audit lease lifecycle', () => {
     await expect(lease.complete({ statusCode: 204 })).rejects.toThrow('lease lost')
     expect(jest.getTimerCount()).toBe(0)
     await jest.advanceTimersByTimeAsync(120_000)
-    expect(query).toHaveBeenCalledTimes(2)
+    expect(query).toHaveBeenCalledTimes(1)
   })
 
   it('logs the completed audit entry without its lease when console logging is enabled', async () => {

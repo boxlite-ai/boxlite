@@ -27,6 +27,7 @@ import {
   AuditTargetId,
 } from '../decorators/audit.decorator'
 import { AuditLog, AuditLogMetadata } from '../entities/audit-log.entity'
+import { CreateAuditLogInternalDto } from '../dto/create-audit-log-internal.dto'
 import { AuditService, PendingAuditLease } from '../services/audit.service'
 import { AuthContextType, isAuthContext } from '../../common/interfaces/auth-context.interface'
 import { CustomHeaders } from '../../common/constants/header.constants'

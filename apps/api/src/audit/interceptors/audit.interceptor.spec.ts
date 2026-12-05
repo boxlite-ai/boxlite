@@ -150,6 +150,7 @@ describe('AuditInterceptor', () => {
 
     finishInsert({ id: 'audit-1' })
     await expect(result).resolves.toBeUndefined()
+    expect(auditService.createLog).toHaveBeenCalledWith(expect.any(AuditLog), expect.any(Number), true)
   })
 
   // The context below is synthetic on purpose: since the admin observability
