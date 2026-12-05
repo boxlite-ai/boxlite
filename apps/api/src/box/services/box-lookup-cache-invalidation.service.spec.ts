@@ -9,8 +9,9 @@ import { boxOrgIdCacheKeyById } from '../utils/box-lookup-cache.util'
 describe('BoxLookupCacheInvalidationService organization cache', () => {
   function makeService() {
     const remove = jest.fn().mockResolvedValue(undefined)
-    const service = new BoxLookupCacheInvalidationService({ queryResultCache: { remove } } as any)
-    return { service, remove }
+    const del = jest.fn().mockResolvedValue(1)
+    const service = new BoxLookupCacheInvalidationService({ queryResultCache: { remove } } as any, { del } as any)
+    return { service, remove, del }
   }
 
   it('coalesces loads, reuses positive results, and expires them after 120 seconds', async () => {
@@ -44,8 +45,8 @@ describe('BoxLookupCacheInvalidationService organization cache', () => {
     expect(loader).toHaveBeenCalledTimes(2)
   })
 
-  it('invalidates local and shared ID and name variants', async () => {
-    const { service, remove } = makeService()
+  it('invalidates local and shared ID and name variants with one multi-key DEL', async () => {
+    const { service, remove, del } = makeService()
     const key = boxOrgIdCacheKeyById({ id: 'box-1', organizationId: 'org-1' })
     await service.getOrganizationId(key, async () => 'org-1')
 
@@ -54,6 +55,8 @@ describe('BoxLookupCacheInvalidationService organization cache', () => {
     await service.getOrganizationId(key, loader)
 
     expect(loader).toHaveBeenCalledTimes(1)
-    expect(remove).toHaveBeenCalledWith(expect.arrayContaining([key]))
+    expect(del).toHaveBeenCalledTimes(1)
+    expect(del.mock.calls[0]).toEqual(expect.arrayContaining([`typeorm:${key}`]))
+    expect(remove).not.toHaveBeenCalled()
   })
 })

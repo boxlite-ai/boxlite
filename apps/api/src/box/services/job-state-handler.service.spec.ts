@@ -30,6 +30,7 @@ describe('JobStateHandlerService migration job routing', () => {
         boxMigrationJobReceiver,
         {
           reasonFor: jest.fn(async (_box: unknown, reason: string) => reason),
+          isImageRelatedFailure: jest.fn().mockReturnValue(false),
         } as any,
         checkpointJobReceiver,
       ),
@@ -111,6 +112,7 @@ describe('JobStateHandlerService failed pulls', () => {
     } as any
     const imagePullFailureService = {
       reasonFor: jest.fn(async (_box: unknown, reason: string) => `explained: ${reason}`),
+      isImageRelatedFailure: jest.fn().mockReturnValue(false),
     }
     const service = new JobStateHandlerService(
       boxRepository,
@@ -154,6 +156,44 @@ describe('JobStateHandlerService failed pulls', () => {
         }),
       }),
     )
+  })
+
+  it('invalidates the organization catalog for an image-related CREATE_BOX failure', async () => {
+    const h = makeService()
+    const imageResolver = { invalidateOrganization: jest.fn().mockResolvedValue(undefined) }
+    h.imagePullFailureService.isImageRelatedFailure.mockReturnValue(true)
+    const service = new JobStateHandlerService(
+      h.boxRepository,
+      { unlock: jest.fn().mockResolvedValue(undefined) } as any,
+      { handleJobCompletion: jest.fn() } as any,
+      h.imagePullFailureService as any,
+      { handleJobCompletion: jest.fn() } as any,
+      undefined,
+      imageResolver as any,
+    )
+
+    await service.handleJobCompletion(failed(JobType.CREATE_BOX))
+
+    expect(imageResolver.invalidateOrganization).toHaveBeenCalledWith('org-1')
+  })
+
+  it('does not invalidate the catalog for a non-image CREATE_BOX failure', async () => {
+    const h = makeService()
+    const imageResolver = { invalidateOrganization: jest.fn().mockResolvedValue(undefined) }
+    const service = new JobStateHandlerService(
+      h.boxRepository,
+      { unlock: jest.fn().mockResolvedValue(undefined) } as any,
+      { handleJobCompletion: jest.fn() } as any,
+      h.imagePullFailureService as any,
+      { handleJobCompletion: jest.fn() } as any,
+      undefined,
+      imageResolver as any,
+    )
+
+    await service.handleJobCompletion(failed(JobType.CREATE_BOX))
+
+    expect(h.imagePullFailureService.isImageRelatedFailure).toHaveBeenCalled()
+    expect(imageResolver.invalidateOrganization).not.toHaveBeenCalled()
   })
 
   it('leaves a failed stop alone, since stopping pulls nothing', async () => {

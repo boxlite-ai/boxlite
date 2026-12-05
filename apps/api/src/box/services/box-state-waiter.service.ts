@@ -16,7 +16,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { BoxService } from './box.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
-import { context } from '@opentelemetry/api'
+import { context, trace } from '@opentelemetry/api'
 
 type InitialWaitBox = Pick<BoxDto, 'id' | 'state' | 'errorReason'>
 
@@ -86,6 +86,13 @@ export class BoxStateWaiterService implements OnModuleDestroy {
   ): Promise<BoxDto> {
     if (signal?.aborted) throw this.abortError()
     const current = initialBox ?? (await this.boxService.findOneByIdOrName(boxId, organizationId))
+    const current = await this.boxService.findOneByIdOrName(boxId, organizationId)
+    const waitSpan = trace.getSpan(context.active())
+    waitSpan?.setAttributes({
+      'box.initial_state': current.state,
+      'box.initial_desired_state': current.desiredState,
+      'box.initial_pending': current.pending,
+    })
     if (current.state === targetState) {
       onReached?.()
       // A snapshot skips the pre-subscription read; one that already sits at the
@@ -127,6 +134,12 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       }
       const abort = () => fail(this.abortError())
       const handleStateUpdated = (event: BoxStateUpdatedEvent) => {
+        waitSpan?.setAttributes({
+          'box.event_state': event.box.state,
+          'box.event_desired_state': event.box.desiredState,
+          'box.event_pending': event.box.pending,
+          'box.event_received_at': Date.now(),
+        })
         if (event.box.state === targetState) {
           finish(event.box).catch(fail)
           return
@@ -150,8 +163,14 @@ export class BoxStateWaiterService implements OnModuleDestroy {
       // Re-read after subscribing so an event between the first read and
       // registration cannot leave this waiter sleeping until timeout.
       this.boxService
-        .findOneByIdOrName(boxId, organizationId)
+        .findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
         .then((box) => {
+          waitSpan?.setAttributes({
+            'box.reread_state': box.state,
+            'box.reread_desired_state': box.desiredState,
+            'box.reread_pending': box.pending,
+            'box.reread_cache': false,
+          })
           if (box.state === targetState) return finish(box)
           this.assertNotFailed(box.id, box.state, box.errorReason)
         })
@@ -171,7 +190,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
 
   @WithInstrumentation('box.state_wait_dto')
   private async toBoxDto(box: BoxStateUpdatedEvent['box']): Promise<BoxDto> {
-    return this.boxService.toBoxDto(box)
+    return this.boxService.toBoxDto(box, { lastActivityAt: box.updatedAt ? new Date(box.updatedAt) : undefined })
   }
 
   /**

@@ -6,6 +6,8 @@
 
 import { Injectable, Logger } from '@nestjs/common'
 import { DataSource } from 'typeorm'
+import { InjectRedis } from '@nestjs-modules/ioredis'
+import { Redis } from 'ioredis'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
 import {
@@ -35,7 +37,10 @@ export class BoxLookupCacheInvalidationService {
   private readonly organizationIdCache = new TtlLruCache<string, string>(10_000, BOX_ORG_ID_CACHE_TTL_MS)
   private readonly organizationIdSingleflight = new Singleflight()
 
-  constructor(private readonly dataSource: DataSource) {}
+  constructor(
+    private readonly dataSource: DataSource,
+    @InjectRedis() private readonly redis: Redis,
+  ) {}
 
   async getOrganizationId(cacheKey: string, loader: () => Promise<string | null>): Promise<string | null> {
     const cached = this.getCachedOrganizationId(cacheKey)
@@ -59,8 +64,8 @@ export class BoxLookupCacheInvalidationService {
     }
 
     if ('authToken' in args) {
-      cache
-        .remove([boxLookupCacheKeyByAuthToken({ authToken: args.authToken })])
+      this.redis
+        .del(`typeorm:${boxLookupCacheKeyByAuthToken({ authToken: args.authToken })}`)
         .then(() => this.logger.debug(`Invalidated box lookup cache for authToken ${args.authToken}`))
         .catch((error) =>
           this.logger.warn(
@@ -107,8 +112,8 @@ export class BoxLookupCacheInvalidationService {
       return
     }
 
-    cache
-      .remove(cacheIds)
+    this.redis
+      .del(...cacheIds.map((cacheId) => `typeorm:${cacheId}`))
       .then(() => this.logger.debug(`Invalidated box lookup cache for ${args.id}`))
       .catch((error) =>
         this.logger.warn(
@@ -164,8 +169,8 @@ export class BoxLookupCacheInvalidationService {
     const cache = this.dataSource.queryResultCache
     if (!cache) return
 
-    cache
-      .remove(cacheIds)
+    this.redis
+      .del(...cacheIds.map((cacheId) => `typeorm:${cacheId}`))
       .then(() => this.logger.debug(`Invalidated box orgId cache for ${args.id}`))
       .catch((error) =>
         this.logger.warn(

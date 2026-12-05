@@ -40,6 +40,26 @@ describe('BoxStateWaiterService', () => {
     expect((waiter as any).callbacks.has('box-1')).toBe(false)
   })
 
+  it('uses a fresh read for the post-subscription gap check', async () => {
+    const { waiter, boxService } = makeWaiter()
+    const controller = new AbortController()
+    const pending = waiter.waitForStarted('box-1', 'org-1', 30, undefined, controller.signal).catch((error) => error)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect(boxService.findOneByIdOrName.mock.calls[1]).toEqual(['box-1', 'org-1', undefined, undefined, false])
+    controller.abort()
+    await pending
+  })
+
+  it('keeps the immediate ready path on the initial cached read', async () => {
+    const { waiter, boxService } = makeWaiter(BoxState.STARTED)
+
+    await waiter.waitForStarted('box-1', 'org-1', 5)
+
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    expect(boxService.findOneByIdOrName.mock.calls[0][4]).not.toBe(false)
+  })
+
   it('resolves concurrent waiters for the same box from one state event', async () => {
     const { waiter, subscriber } = makeWaiter()
     const first = waiter.waitForStarted('box-1', 'org-1', 5)
@@ -82,6 +102,20 @@ describe('BoxStateWaiterService', () => {
     expect(onReached).toHaveBeenCalledTimes(1)
     expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
     expect(subscriber.subscribe).not.toHaveBeenCalled()
+
+  it('uses the event updatedAt for the final DTO activity', async () => {
+    const { waiter, subscriber, boxService } = makeWaiter()
+    const waiting = waiter.waitForStarted('box-1', 'org-1', 5)
+    await new Promise((resolve) => setImmediate(resolve))
+    const updatedAt = '2026-12-05T00:00:00.000Z'
+
+    subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED, updatedAt } }))
+    await waiting
+
+    expect(boxService.toBoxDto).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'box-1' }),
+      { lastActivityAt: new Date(updatedAt) },
+    )
   })
 
   it('returns the failed Box identity and a stable error code', async () => {
