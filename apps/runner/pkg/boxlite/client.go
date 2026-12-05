@@ -604,7 +604,9 @@ func (c *Client) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, s
 	for _, vol := range volumeMounts {
 		// The bucket is already FUSE-mounted on this host, so the runner is a
 		// host-bind consumer even though the box is mounting a managed volume.
-		opts = append(opts, boxlite.WithBindMount(vol.hostPath, vol.mountPath))
+		// hostPath stays at the volume root; subPath and readOnly remain part
+		// of the mount configuration so guest resolution can enforce them.
+		opts = append(opts, bindMountOption(vol))
 	}
 
 	if len(volumeMounts) > 0 {
@@ -773,6 +775,9 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 		if isFilestoreVolumePreparationError(err) {
 			return "", err
 		}
+		// Other preparation failures must not block the native box lookup: the
+		// recovery path logs what it could not re-establish and lets the box's
+		// own mount configuration decide the outcome.
 		c.logger.ErrorContext(ctx, "failed to ensure volume mounts", "box", boxId, "error", err)
 	}
 

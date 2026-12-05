@@ -123,6 +123,15 @@ export class PollJobsRequestDto {
   })
   @IsOptional()
   limit?: number
+
+  @ApiPropertyOptional({
+    description:
+      'Capabilities the polling runner binary itself provides. Jobs that require a capability only ever return to a poll that declares it: a stored report can outlive the binary that wrote it, so the report alone cannot tell which binary is claiming.',
+    example: ['filestore', 'volume-mount-options'],
+    type: [String],
+  })
+  @IsOptional()
+  capabilities?: string[]
 }
 
 @ApiSchema({ name: 'PollJobsResponse' })

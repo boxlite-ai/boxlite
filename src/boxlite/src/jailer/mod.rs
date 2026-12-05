@@ -340,7 +340,7 @@ fn build_path_access(
     // A managed volume names no host path, so there is nothing to grant; the
     // local runtime rejects one before boot anyway (`resolve_user_volumes`).
     for vol in volumes {
-        if vol.managed_volume.is_some() {
+        if vol.managed_volume.is_some() && !vol.has_cloud_compat_marker() {
             continue;
         }
         let p = PathBuf::from(&vol.host_path);
@@ -1108,12 +1108,14 @@ mod tests {
                 host_path: vol_ro.to_string_lossy().to_string(),
                 guest_path: "/mnt/input".to_string(),
                 read_only: true,
+                ..Default::default()
             },
             VolumeSpec {
                 managed_volume: None,
                 host_path: vol_rw.to_string_lossy().to_string(),
                 guest_path: "/mnt/output".to_string(),
                 read_only: false,
+                ..Default::default()
             },
         ];
 
@@ -1133,6 +1135,41 @@ mod tests {
     }
 
     #[test]
+    fn test_build_path_access_cloud_compat_marker_matches_read_only() {
+        let dir = tempdir().unwrap();
+        let layout = test_layout(dir.path().to_path_buf());
+        let cloud_root = dir.path().join("cloud-root");
+        std::fs::create_dir_all(&cloud_root).unwrap();
+
+        let volumes = vec![
+            VolumeSpec::cloud_bind_mount(
+                cloud_root.to_string_lossy().to_string(),
+                "/rw",
+                "team",
+                false,
+            ),
+            VolumeSpec::cloud_bind_mount(
+                cloud_root.to_string_lossy().to_string(),
+                "/ro",
+                "team",
+                true,
+            ),
+        ];
+        let paths = build_path_access(&layout, &volumes, &[]);
+
+        let rw = paths
+            .iter()
+            .find(|access| access.path == cloud_root && access.writable)
+            .expect("grant the RW cloud root");
+        assert!(rw.writable);
+        let ro = paths
+            .iter()
+            .find(|access| access.path == cloud_root && !access.writable)
+            .expect("grant the RO cloud root read-only");
+        assert!(!ro.writable);
+    }
+
+    #[test]
     fn test_build_path_access_nonexistent_volume_skipped() {
         let dir = tempdir().unwrap();
         let layout = test_layout(dir.path().to_path_buf());
@@ -1142,6 +1179,7 @@ mod tests {
             host_path: "/does/not/exist".to_string(),
             guest_path: "/mnt/data".to_string(),
             read_only: true,
+            ..Default::default()
         }];
 
         let paths = build_path_access(&layout, &volumes, &[]);
@@ -1167,6 +1205,7 @@ mod tests {
             host_path: file.to_string_lossy().to_string(),
             guest_path: "/etc/app.conf".to_string(),
             read_only: true,
+            ..Default::default()
         }];
 
         let paths = build_path_access(&layout, &volumes, &[]);
@@ -1420,6 +1459,7 @@ mod tests {
                 host_path: vol_dir.to_string_lossy().to_string(),
                 guest_path: "/mnt/data".to_string(),
                 read_only: false,
+                ..Default::default()
             }])
             .build()
             .unwrap();

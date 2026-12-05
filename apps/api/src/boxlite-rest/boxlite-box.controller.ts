@@ -21,11 +21,13 @@ import {
   Res,
   Req,
   BadRequestException,
+  Optional,
   ForbiddenException,
   HttpException,
 } from '@nestjs/common'
 import { SkipThrottle } from '@nestjs/throttler'
 import { ApiTags, ApiBearerAuth, ApiResponse, ApiExcludeController } from '@nestjs/swagger'
+import { ConfigService } from '@nestjs/config'
 import { Request, Response } from 'express'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import {
@@ -95,6 +97,7 @@ export class BoxliteBoxController {
     private readonly commerceBoxLimitService: CommerceBoxLimitService,
     private readonly checkpointRecoverService: CheckpointRecoverService,
     private readonly boxUsageService: BoxUsageService,
+    @Optional() private readonly config?: ConfigService,
   ) {}
 
   @Post()
@@ -145,7 +148,27 @@ export class BoxliteBoxController {
     if (dto.checkpoint_id !== undefined) {
       return this.createBoxFromCheckpoint(authContext, dto, ctx, request)
     }
-    if (dto.volumes?.length) this.assertCanAttachVolumes(authContext)
+
+    const readOnlyRequested =
+      dto.volumes?.some((volume) => volume.read_only === true) || dto.mounts?.some((mount) => mount.read_only === true)
+    if (readOnlyRequested && this.config?.get('volume.readOnlyEnabled') !== true) {
+      throw new BadRequestException(
+        'VOLUME_READ_ONLY_DISABLED: read-only managed volumes are not enabled for this deployment',
+      )
+    }
+    if (dto.mounts?.length && this.config?.get('volume.typedMountsEnabled') !== true) {
+      throw new BadRequestException('VOLUME_MOUNT_OPTIONS_DISABLED: typed mounts are not enabled for this deployment')
+    }
+
+    // Attaching a volume grants the box access to its data, so it is authorized
+    // independently of WRITE_BOXES: the caller must hold the volume permissions
+    // too. WRITE_BOXES alone must not reach another key's volumes.
+    if (dto.volumes?.length) {
+      this.assertCanAttachVolumes(authContext)
+    }
+    if (dto.mounts?.length) {
+      this.assertCanAttachVolumes(authContext)
+    }
     const organization = authContext.organization
     const createBoxDto = createBoxToCreateBox(dto)
     const maxCreatedBoxes = await this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
