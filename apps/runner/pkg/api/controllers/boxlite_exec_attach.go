@@ -222,14 +222,21 @@ func BoxliteExecAttach(ctx *gin.Context) {
 	if err != nil {
 		// Upgrade already wrote an error response on its own.
 		common.ExecAttachSessions.WithLabelValues(string(attachEndUpgradeFailed)).Inc()
-		slog.Warn("boxlite exec attach upgrade failed",
-			"boxId", boxId, "execId", execId,
-			"reason", attachEndUpgradeFailed, "error", err)
+		logAttachUpgradeFailed(boxId, execId, err)
 		target.MarkDisconnected()
 		return
 	}
 
 	runAttachLoop(ctx.Request.Context(), conn, target, boxId, execId)
+}
+
+// logAttachUpgradeFailed writes the line for an upgrade that failed after
+// the slot was claimed. reason is a plain string because that is the only
+// string kind the OpenTelemetry slog bridge exports.
+func logAttachUpgradeFailed(boxId, execId string, err error) {
+	slog.Warn("boxlite exec attach upgrade failed",
+		"boxId", boxId, "execId", execId,
+		"reason", string(attachEndUpgradeFailed), "error", err)
 }
 
 // attachEndReason is how an attach session ended. It is the `reason` label
@@ -381,7 +388,7 @@ func logAttachRefused(boxId, execId string, exec attachExec) {
 
 	args := []any{
 		"boxId", boxId, "execId", execId,
-		"reason", reason,
+		"reason", string(reason),
 		"execDone", execFinished(exec),
 	}
 	if state.Connected && !state.ConnectedAt.IsZero() {
@@ -626,7 +633,7 @@ type attachSessionReport struct {
 }
 
 // logAttachSessionEnd writes the session-end line and bumps the counter.
-// The reason decides the level: a normal end and a client Close are DEBUG,
+// The reason decides the level: a normal end and a client Close are INFO,
 // everything a healthy fleet should not produce is WARN, a panic is ERROR.
 func logAttachSessionEnd(r attachSessionReport) {
 	common.ExecAttachSessions.WithLabelValues(string(r.reason)).Inc()
@@ -634,14 +641,14 @@ func logAttachSessionEnd(r attachSessionReport) {
 	level := slog.LevelWarn
 	switch r.reason {
 	case attachEndExecDone, attachEndClientClose:
-		level = slog.LevelDebug
+		level = slog.LevelInfo
 	case attachEndPanic:
 		level = slog.LevelError
 	}
 
 	args := []any{
 		"boxId", r.boxId, "execId", r.execId,
-		"reason", r.reason,
+		"reason", string(r.reason),
 		"connectedForMs", r.connectedFor.Milliseconds(),
 		"execAttachSessions", r.sessionCount,
 		"execDone", r.execDone,
