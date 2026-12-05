@@ -205,7 +205,7 @@ exist in GHCR; the workflow imports their digests into the target stage's AR/ECR
 enforces that stage's scan policy before deployment. Missing GHCR images stop the run and print
 a manual `mbuild-release` dispatch command. Deployment never starts a release build.
 GCP imports and scans use `GCP_IMAGE_PUBLISHER`; the job restores `GCP_DEPLOYER` before image verification and apply.
-It is the public rollout entrypoint; the internal CLI receives the same `components` selection for preview and apply.
+The workflow uses the CLI default for a full preview or apply and passes an explicit component for a scoped deployment.
 
 | Selection | GCP deployment scope |
 | --- | --- |
@@ -234,7 +234,7 @@ For a commit, API-only runs verify and, when necessary, build the single API ima
 For an intentional host downgrade, use `runner:update --allow-downgrade` from a checkout that understands the deployed policy.
 Local provider/target tests do not prove live Cloud Run health or OS Config host compliance.
 
-Dev and stage accept a full SHA, an open mergeable PR into `main`, or `HEAD` (the workflow commit). Commit deployments run infrastructure and build the selected components at that resolved SHA. A stable version uses the workflow commit for infrastructure and pinned release artifacts in every stage. Prod requires `main`. Dev and stage also admit custom workflow branches.
+Dev and stage accept a full SHA, an open mergeable PR into `main`, or `HEAD` (the workflow commit). Commit deployments run infrastructure and build the selected components at that resolved SHA. A stable version uses the workflow commit for infrastructure and pinned release artifacts in every stage. Prod requires the workflow on `main` and a release commit reachable from `main`. Dev and stage also admit custom workflow branches.
 
 The Runner archive version comes from the same commit as the build, including when the deployment workflow runs from another branch.
 Release deployments import the existing version-qualified images from GHCR.

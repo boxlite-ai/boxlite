@@ -192,6 +192,28 @@ test('HEAD and blank select the workflow SHA; a custom branch admits release imp
   }
 })
 
+test('prod requires the published tag commit on main while dev and stage admit an off-main tag', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'tag-ancestry-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const git = gitIn(cwd)
+  git('init', '-q', '-b', 'main')
+  git('commit', '-qm', 'published main', '--allow-empty')
+  git('tag', 'v1.0.0')
+  git('checkout', '-qb', 'candidate')
+  git('commit', '-qm', 'only on candidate', '--allow-empty')
+  git('tag', 'v1.0.1')
+  const action = step(deployment.jobs.resolve, 'ref')
+  const evaluate = (value: string) => new Function('inputs', 'github', 'return (' +
+    (action.with.branch?.slice(3, -2) || "''") + ')')({ stage: value }, { ref_name: 'main' })
+  for (const stage of ['prod', 'stage', 'dev']) {
+    for (const tag of ['v1.0.0', 'v1.0.1']) {
+      const result = run(readAction('resolve-ref').runs.steps[0].run, { REF: 'refs/tags/' + tag, BRANCH: evaluate(stage),
+        GITHUB_OUTPUT: join(cwd, 'output') }, cwd)
+      assert.equal(result.status === 0, stage !== 'prod' || tag === 'v1.0.0', [stage, tag, result.stderr].join(' '))
+    }
+  }
+})
+
 test('stage shares dev branch access and keeps the existing branch containment action', () => {
   assert.deepEqual(deployment.on.workflow_dispatch.inputs.stage.options, ['dev', 'stage', 'prod'])
   for (const name of ['resolve', 'plan', 'deploy']) {
@@ -204,7 +226,6 @@ test('stage shares dev branch access and keeps the existing branch containment a
   const resolve = step(deployment.jobs.resolve, 'ref')
   assert.equal(resolve.uses, './.github/actions/resolve-ref')
   assert.match(resolve.with.ref, /refs\/tags\//)
-  assert.equal(resolve.with.branch, undefined)
   assert.equal(deployment.jobs.plan.steps.find((candidate: any) => candidate.uses === './.github/actions/mbuild').with.stage, '${{ inputs.stage }}')
 })
 

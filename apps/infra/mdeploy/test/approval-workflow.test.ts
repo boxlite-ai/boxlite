@@ -98,6 +98,20 @@ test('apply notices precede each protected batch and never fall back to another 
   }
 })
 
+test('dev release E2E runs after a skipped ancestor only for a recorded successful apply', () => {
+  const condition = workflow.jobs.e2e.if.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+  // A job condition without a status function gets an implicit success() over all ancestors.
+  const gated = /\b(?:success|failure|cancelled|always)\(/.test(condition) ? condition : 'success() && (' + condition + ')'
+  const eligible = new Function('inputs', 'needs', 'github', 'success', 'cancelled', 'return Boolean(' + gated + ')')
+  for (const [plan, attempt, cancelled, expected] of [
+    ['success', '2', false, true], ['success', '', false, false], ['success', '1', false, false],
+    ['failure', '2', false, false], ['skipped', '2', false, false], ['success', '2', true, false],
+  ]) {
+    assert.equal(eligible({ apply: true, release_sha: 'abc', stage: 'dev' }, { plan: { result: plan, outputs: { deployment_attempt: attempt } } },
+      { run_attempt: '2' }, () => false, () => cancelled), expected, String([plan, attempt, cancelled]))
+  }
+})
+
 test('shared operations declare every input they read and preserve the original requested ref', () => {
   for (const name of ['mbuild', 'mdeploy', 'build-staged-runner']) {
     const source = actionSource(name)
@@ -169,7 +183,7 @@ test('composite boolean strings preserve preview and protected confirmation argu
       assert.equal(result.status, 0, result.stderr)
       assert.equal(
         readFileSync(calls, 'utf8').trim(),
-        '--conditions=development ' + directory + '/apps/infra/scripts/verified-mdeploy.mjs --stage ' + stage + ' --components ' + components +
+        '--conditions=development ' + directory + '/apps/infra/scripts/verified-mdeploy.mjs --stage ' + stage +
           (apply === 'false' ? ' --diff' : confirm === 'true' ? ' --confirm' : ''),
       )
     }

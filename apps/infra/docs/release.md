@@ -4,7 +4,7 @@ Start `mbuild-release` on `main` to build a draft release, test its files on dev
 
 ## Release runbook
 
-Merge the version bump and tag its commit on `main`. The tag must match the stable workspace version in `Cargo.toml`.
+Prod checks that the stable tag's commit is reachable from `main`. Merge the version bump and tag its commit on `main`. The tag must match the stable workspace version in `Cargo.toml`.
 
 ```bash
 TAG=v0.15.0
@@ -20,7 +20,7 @@ The run creates the draft or selects the existing draft for that tag. Configure 
 | Build | Runtime and CLI, wheels, npm packages and C SDK archives build in parallel and enter Actions Artifacts. Go tests and the Linux Runner build link the C archives from this run. |
 | Fill the draft | Each completed Runtime, wheels, Node, C or Runner component uploads its verified assets to the draft. The complete distribution job checks all asset digests and writes `release-candidate.json` last. |
 | Prepare dev | `mbuild publish` pushes the declared images to GHCR. The Runner job uploads the original tarball as an OCI layer. Once the GHCR producers and Linux x64 Runtime, C, wheel and Node jobs finish, dev preparation verifies the image and Runner digests, saves the deployment candidate and requests approval. A failed prerequisite stops dev before it acquires the stage lock. |
-| Dev approval and E2E | Approve the dev Environment in the run. The cloud suite reads only the Linux x64 CLI, Python wheel, C SDK and two npm tarballs from this run. It records their checksums with the accepted deployment digests. |
+| Dev approval and E2E | Approve the dev Environment in the run. The cloud suite starts once the release plan succeeds and records a successful dev apply for the current attempt. It reads only the Linux x64 CLI, Python wheel, C SDK and two npm tarballs from this run. It records their checksums with the accepted deployment digests. |
 | Publish | A passing dev E2E or a recorded [waiver](#review-a-failed-dev-e2e) opens prod approval immediately. In parallel, publication waits for the complete distribution and Go tests, compares the tested client bytes against the draft and records the accepted candidate. The top-level PyPI and npm jobs publish the accepted packages. |
 | Release and prod | When those publishers succeed, the workflow marks the draft public. Rust crates can then publish, and the Go job verifies the public C SDK downloads before tagging the tested commit. Approved prod deployment uses the same GHCR digests and can finish while the release is still a draft. |
 
@@ -56,7 +56,7 @@ Use **Re-run all jobs** to retest. Each attempt requires fresh deployment, evide
 
 The [read-only Actions check](https://github.com/boxlite-ai/boxlite/actions/runs/47512699539) retrieved three distinct waiver review IDs from the historical release run using the same token permissions as the waiver jobs. The cross-attempt regression reuses the tag and SHA and requires a new approval for the second evidence artifact.
 
-Linux `make coverage:infra` ran `make test:apps:infra` with 2,278 passing tests and two skips. Local HTTP tests verify the callback bytes and retry count. All 12 snapshot tests also passed against the `v0.16.1` deployment code with a simulated cloud store and Pulumi engine. They check that a receipt for V2 still supplies V2 to preview and apply after latest advances to V3, and that an invalid digest results in zero Pulumi calls.
+Linux `make coverage:infra` ran `make test:apps:infra` with 2,283 passing tests and two skips. Local HTTP tests verify the callback bytes and retry count. All 12 snapshot tests also passed against the `v0.16.1` deployment code with a simulated cloud store and Pulumi engine. The same workflow arguments exercised the full preview and apply paths on the historical `v0.13.1` checkout. The snapshot tests check that a receipt for V2 still supplies V2 to preview and apply after latest advances to V3, and that an invalid digest results in zero Pulumi calls.
 
 ### Retries
 

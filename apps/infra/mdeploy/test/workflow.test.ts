@@ -60,8 +60,7 @@ test('the public workflow forwards every component selection through preview and
           join(directory, 'apps/infra/scripts/verified-mdeploy.mjs'),
           '--stage',
           'dev',
-          '--components',
-          components,
+          ...(components === 'api+runner' ? [] : ['--components', components]),
           applying ? '--confirm' : '--diff',
         ])
       }

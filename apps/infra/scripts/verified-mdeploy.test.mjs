@@ -3,6 +3,9 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { load } from 'js-yaml'
 import { resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
@@ -41,7 +44,26 @@ function snapshot(version, corrupt) {
   return seal(JSON.stringify(values), key, 'fixture')
 }
 
+// Capture the exact deployment arguments before executing the selected checkout's parser and engine adapter.
+function workflowArgs(intent) {
+  const action = load(readFileSync(new URL('../../../.github/actions/mdeploy/action.yml', import.meta.url), 'utf8'))
+  const apply = action.runs.steps.find(step => step.id === 'apply')
+  const inputs = { stage: 'dev2', apply: intent === 'up', confirm: true }
+  const script = apply.run.replace(/\$\{\{ inputs\.(\w+) \}\}/g, (_, key) => String(inputs[key]))
+  const cwd = mkdtempSync(resolve(tmpdir(), 'mdeploy-workflow-'))
+  try {
+    mkdirSync(resolve(cwd, 'node_modules/.bin'), { recursive: true })
+    writeFileSync(resolve(cwd, 'node_modules/.bin/tsx'), '#!/bin/sh\nshift 2\nprintf "%s\\n" "$@"\n', { mode: 0o755 })
+    return execFileSync('bash', ['-c', script], { cwd, encoding: 'utf8', env: {
+      PATH: process.env.PATH, GITHUB_WORKSPACE: cwd, COMPONENTS: 'api+runner',
+    } }).trimEnd().split('\n')
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+}
+
 for (const intent of ['preview', 'up']) {
+  const argv = workflowArgs(intent)
   for (const scenario of ['pinned', 'deleted', 'latest only', 'bad pinned digest', 'bad latest digest', 'latest unavailable']) {
     test('Pulumi ' + intent + ' consumes one verified snapshot: ' + scenario, async () => {
       const reads = [], engine = [], logs = []
@@ -52,7 +74,6 @@ for (const intent of ['preview', 'up']) {
         if (!versionId && scenario === 'latest unavailable') throw Error('unavailable')
         return snapshot(versionId || 'V3', scenario.startsWith('bad '))
       } }
-      const argv = ['--stage', 'dev2', ...(intent === 'preview' ? ['--diff'] : [])]
       const once = version => verifiedDeploy({ argv, version, versioned: scenario !== 'latest only',
         compareDigest, readEnvironment, valuesOfGroup, fetchStageEnvironment, retryLatest: () => { advisories++ },
         run: args => run({ ...args, cwd: infra, environment, log: line => logs.push(line), checkLogin: async () => 0,

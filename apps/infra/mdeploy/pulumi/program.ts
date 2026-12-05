@@ -263,6 +263,7 @@ export const gcpProgram =
     const outputs = deployStack({
       providers: gcpStackProviders({
         // A Runner-only update targets OS policies and their grant. Those resources consume the Runner archive.
+        apiOnly: components === 'api',
         releaseImageManifest: components === 'runner' ? undefined : environment.BOXLITE_RELEASE_DIGESTS,
         stage,
         region,

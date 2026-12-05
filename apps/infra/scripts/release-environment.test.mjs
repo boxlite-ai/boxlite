@@ -243,9 +243,24 @@ test('protected stages must be confirmed before env can be written', () => {
       [{ prod: { protect: false } }, 'false', true], [{ prod: {} }, 'false', true], [{}, 'true', false],
     ]) {
       const { status } = spawnSync('bash', ['-c', check.run], {
-        env: { ...process.env, STAGE: 'prod', STAGE_CONFIG: JSON.stringify(declaration), CONFIRMED: confirmed },
+        env: { ...process.env, STAGE: 'prod', STAGE_CONFIG: JSON.stringify(declaration), COMPONENTS: 'api+runner', CONFIRMED: confirmed },
       })
       assert.equal(status, allowed ? 0 : 1)
+    }
+  }
+})
+
+test('an unsupported single component cannot reach either stage callback', () => {
+  const { jobs } = load(readFileSync(new URL('../../../.github/workflows/mdeploy-all.yml', import.meta.url)))
+  for (const { steps } of [jobs.prepare, jobs.plan]) {
+    const guard = steps.find(step => step.id === 'confirm_env')
+    assert.ok(steps.indexOf(guard) < steps.findIndex(step => step.id === 'release_env'))
+    for (const home of ['aws', 'gcp']) {
+      for (const components of ['api', 'runner', 'api+runner', 'unknown']) {
+        const { status } = spawnSync('bash', ['-c', guard.run], { env: { ...process.env, STAGE: 'dev',
+          STAGE_CONFIG: JSON.stringify({ dev: { home } }), CONFIRMED: 'true', COMPONENTS: components } })
+        assert.equal(status === 0, components === 'api+runner' || (home === 'gcp' && components !== 'unknown'), home + '/' + components)
+      }
     }
   }
 })

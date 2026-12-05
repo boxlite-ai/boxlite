@@ -42,9 +42,9 @@ GitHub fixes the workflow commit at dispatch. All local action definitions, incl
 | Open, mergeable PR into `main` | Merge SHA verified at resolve | Build or reuse that merge SHA |
 | Stable `vX.Y.Z` | Workflow commit | Import the published tag and commit’s verified digests |
 
-Dev and stage admit custom workflow branches for preview and apply. Prod requires a stable release from `main` and retains production approval. Recheck the resolved SHA when starting a new run for a PR.
+Dev and stage admit custom workflow branches for preview and apply. Prod verifies that the workflow runs from `main` and the stable tag's commit belongs to `main` before requesting production approval. Recheck the resolved SHA when starting a new run for a PR.
 
-The release manifest supplies the digests. API-only imports the API image. A full deployment requires every image selected by its current declaration. For example, `v0.16.1` includes the API and Runner but predates the Secret Server image. A missing required digest stops that import.
+The release manifest supplies the digests. API-only imports the API image and pins that same digest for the targeted API and CloudAppWorker services. A full deployment requires every image selected by its current declaration. For example, `v0.16.1` includes the API and Runner but predates the Secret Server image. A missing required digest stops that import.
 
 Example stage preview after its prerequisites and artifacts are prepared:
 
@@ -69,7 +69,7 @@ gh workflow run mdeploy-all.yml --ref main -f stage=dev -f ref='<full-main-sha>'
 ```
 
 For environment changes alone, reuse the deployed component's ref; its existing env group remains the configuration source.
-The internal CLI receives `--components` from the workflow; no separate public deployment workflow is introduced.
+Single-component runs pass `--components api` or `--components runner` to the deployment CLI. Full deployments use the CLI default, including when selecting a historical infrastructure SHA. AWS rejects single-component requests before the Backoffice callback.
 
 Image releases are published to GHCR through [mbuild-release](../../../.github/workflows/mbuild-release.yml).
 Release deployment imports these existing images into the target stage's AR/ECR repository,

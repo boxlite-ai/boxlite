@@ -329,6 +329,7 @@ jobs:
         uses: ./.github/actions/resolve-ref
         with:
           ref: ${{ steps.classify.outputs.version && format('refs/tags/{0}', steps.classify.outputs.version) || steps.classify.outputs.candidate }}
+          branch: ${{ inputs.stage == 'prod' && 'main' || '' }}
 
       # The one commit this run is about, and the image address's tag, composed
       # once. Exactly one of the two steps above ran, and this is the only place
@@ -558,8 +559,15 @@ jobs:
           STAGE: ${{ inputs.stage }}
           STAGE_CONFIG: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
           CONFIRMED: ${{ inputs.confirm }}
+          COMPONENTS: ${{ inputs.components }}
         run: |
           set -euo pipefail
+          if ! jq -e --arg stage "$STAGE" --arg components "$COMPONENTS" '
+            $components == "api+runner" or (.[$stage].home == "gcp" and ($components == "api" or $components == "runner"))
+          ' <<< "$STAGE_CONFIG" >/dev/null; then
+            echo '::error title=components::Select api+runner, or api or runner on a GCP stage'
+            exit 1
+          fi
           if ! jq -e --arg stage "$STAGE" --arg confirmed "$CONFIRMED" '
             .[$stage] | type == "object" and ((.protect // false) == false or $confirmed == "true")
           ' <<< "$STAGE_CONFIG" >/dev/null; then
@@ -899,7 +907,9 @@ jobs:
   e2e:
     name: Dev release E2E
     needs: [resolve, plan]
-    if: inputs.apply && inputs.release_sha && inputs.stage == 'dev'
+    if: >-
+      ${{ !cancelled() && inputs.apply && inputs.release_sha && inputs.stage == 'dev'
+      && needs.plan.result == 'success' && needs.plan.outputs.deployment_attempt == github.run_attempt }}
     permissions:
       contents: read
       actions: read
@@ -912,7 +922,7 @@ jobs:
       candidate_id: ${{ needs.resolve.outputs.candidate_id }}
       candidate_digest: ${{ needs.resolve.outputs.candidate_digest }}
       allow_e2e_override: ${{ inputs.allow_e2e_override }}
-      deployment_attempt: ${{ needs.plan.outputs.deployment_attempt || 'missing' }}
+      deployment_attempt: ${{ needs.plan.outputs.deployment_attempt }}
     secrets:
       BOXLITE_DEV_API_KEY: ${{ secrets.BOXLITE_DEV_API_KEY }}
       BOXLITE_DEV_P2_API_KEY: ${{ secrets.BOXLITE_DEV_P2_API_KEY }}
