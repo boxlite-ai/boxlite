@@ -69,6 +69,21 @@ describe('CuratedImagePinService', () => {
     expect(await pins.refFor('runner-1', CURATED)).toBe(`ghcr.io/boxlite-ai/boxlite-agent-base@${DIGEST}`)
   })
 
+  it('serves repeated positive lookups from the local cache', async () => {
+    await pins.remember('runner-1', CURATED, DIGEST)
+    await pins.refFor('runner-1', CURATED)
+    await pins.refFor('runner-1', CURATED)
+
+    expect(redis.hget).not.toHaveBeenCalled()
+  })
+
+  it('does not cache a missing pin', async () => {
+    await pins.refFor('runner-1', CURATED)
+    await pins.refFor('runner-1', CURATED)
+
+    expect(redis.hget).toHaveBeenCalledTimes(2)
+  })
+
   it('leaves a curated ref the operator already pinned alone', async () => {
     const pinned = `ghcr.io/boxlite-ai/boxlite-agent-base@${OTHER_DIGEST}`
     await pins.remember('runner-1', pinned, DIGEST)

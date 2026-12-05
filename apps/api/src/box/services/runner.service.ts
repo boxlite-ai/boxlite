@@ -74,6 +74,11 @@ export class RunnerService {
   private readonly scoreConfig: AvailabilityScoreConfig
   private readonly lookupSingleflight = new Singleflight()
   private readonly proxyTargetCache = new TtlLruCache<string, RunnerProxyTarget>(10_000, 60_000)
+  // Full snapshots include READY, scores and health timestamps. Three seconds
+  // bounds staleness when subscriber/disk-expansion writes bypass this local
+  // invalidation; singleflight only coalesces cold reads for the same runner.
+  private readonly runnerLookupCache = new TtlLruCache<string, Runner>(10_000, 3_000)
+  private readonly runnerApiVersionCache = new TtlLruCache<string, string>(10_000, 60 * 60 * 1000)
 
   constructor(
     @InjectRepository(Runner)
@@ -218,6 +223,9 @@ export class RunnerService {
 
   @WithInstrumentation('box.runner_lookup')
   async findOne(id: string): Promise<Runner | null> {
+    const local = this.runnerLookupCache.get(id)
+    if (local) return copyEntity(local)
+
     const runner = await this.lookupSingleflight.run(runnerLookupCacheKeyById(id), () =>
       this.runnerRepository.findOne({
         where: { id },
@@ -227,6 +235,10 @@ export class RunnerService {
         },
       }),
     )
+    if (runner) {
+      this.runnerLookupCache.set(id, runner)
+      this.runnerApiVersionCache.set(id, runner.apiVersion)
+    }
     return runner ? copyEntity(runner) : null
   }
 
@@ -402,6 +414,7 @@ export class RunnerService {
     })
     this.invalidateRunnerCache(id)
     this.invalidateRunnerProxyTargetCache(id)
+    this.runnerApiVersionCache.delete(id)
   }
 
   async updateRunnerHealth(
@@ -908,16 +921,21 @@ export class RunnerService {
   }
 
   async getRunnerApiVersion(runnerId: string): Promise<string> {
-    const result = await this.runnerRepository.findOneOrFail({
-      select: ['apiVersion'],
-      where: { id: runnerId },
-      cache: {
-        id: `runner:apiVersion:${runnerId}`,
-        milliseconds: 60 * 60 * 1000, // Cache for 1 hour
-      },
-    })
+    const cached = this.runnerApiVersionCache.get(runnerId)
+    if (cached !== undefined) return cached
 
-    return result.apiVersion
+    return this.lookupSingleflight.run(`runner:apiVersion:${runnerId}`, async () => {
+      const result = await this.runnerRepository.findOneOrFail({
+        select: ['apiVersion'],
+        where: { id: runnerId },
+        cache: {
+          id: `runner:apiVersion:${runnerId}`,
+          milliseconds: 60 * 60 * 1000,
+        },
+      })
+      this.runnerApiVersionCache.set(runnerId, result.apiVersion)
+      return result.apiVersion
+    })
   }
 
   private async updateRunner(
@@ -927,6 +945,7 @@ export class RunnerService {
     const result = await this.runnerRepository.update(id, data)
     this.invalidateRunnerCache(id)
     if ('apiUrl' in data || 'proxyUrl' in data || 'apiKey' in data) this.invalidateRunnerProxyTargetCache(id)
+    if ('apiVersion' in data) this.runnerApiVersionCache.delete(id)
     return result
   }
 
@@ -937,10 +956,12 @@ export class RunnerService {
     const result = await this.runnerRepository.update({ id, state: Not(RunnerState.DECOMMISSIONED) }, data)
     this.invalidateRunnerCache(id)
     if ('apiUrl' in data || 'proxyUrl' in data || 'apiKey' in data) this.invalidateRunnerProxyTargetCache(id)
+    if ('apiVersion' in data) this.runnerApiVersionCache.delete(id)
     return (result.affected ?? 0) > 0
   }
 
   private invalidateRunnerCache(runnerId: string): void {
+    this.runnerLookupCache.delete(runnerId)
     const cache = this.dataSource.queryResultCache
     if (!cache) {
       return

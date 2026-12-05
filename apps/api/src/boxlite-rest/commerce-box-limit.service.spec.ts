@@ -66,6 +66,14 @@ beforeEach(() => {
   cacheAccess.mockClear()
 })
 
+function mockCommerce(catalogResult: unknown, organizationResult: unknown): void {
+  get.mockImplementation(async (url: string) => {
+    const result = String(url).includes('/organization/') ? organizationResult : catalogResult
+    if (result instanceof Error) throw result
+    return { data: result }
+  })
+}
+
 describe('CommerceBoxLimitService', () => {
   it('does not contact Commerce when BILLING_API_URL is absent', async () => {
     const { service, redis } = makeService({ billingApiUrl: undefined })
@@ -79,7 +87,7 @@ describe('CommerceBoxLimitService', () => {
     ['limit:8', 8],
     ['unlimited', undefined],
   ])('uses the cached resolved limit %s without contacting Commerce', async (cached, expected) => {
-    get.mockResolvedValueOnce({ data: catalog }).mockResolvedValueOnce({ data: { plan: { planId: 'pro' } } })
+    mockCommerce(catalog, { plan: { planId: 'pro' } })
     const { service, redis } = makeService({}, { get: jest.fn().mockResolvedValue(cached) })
 
     await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(expected)
@@ -101,49 +109,47 @@ describe('CommerceBoxLimitService', () => {
   it('fetches the catalog and organization plan in parallel and resolves the subscribed limit', async () => {
     let resolveCatalog!: (value: { data: unknown }) => void
     let resolveOrganization!: (value: { data: unknown }) => void
-    get
-      .mockReturnValueOnce(new Promise((resolve) => (resolveCatalog = resolve)))
-      .mockReturnValueOnce(new Promise((resolve) => (resolveOrganization = resolve)))
+    get.mockImplementation(async (url: string) => {
+      if (String(url).includes('/organization/')) {
+        return new Promise((resolve) => (resolveOrganization = resolve))
+      }
+      return new Promise((resolve) => (resolveCatalog = resolve))
+    })
 
     const { service, redis } = makeService()
     const resolving = service.resolveMaxCreatedBoxes('org/with space')
 
     await new Promise(setImmediate)
     expect(get).toHaveBeenCalledTimes(2)
-    expect(get).toHaveBeenNthCalledWith(
-      1,
-      'https://commerce.test/api/billing/plan',
-      expect.objectContaining({ timeout: 2_000, headers: { authorization: 'Bearer shared-token' } }),
+    const calls = get.mock.calls.map(([url, config]) => ({ url: String(url), config }))
+    expect(calls.map(({ url }) => url)).toEqual(
+      expect.arrayContaining([
+        'https://commerce.test/api/billing/plan',
+        'https://commerce.test/api/billing/organization/org%2Fwith%20space/plan',
+      ]),
     )
-    expect(get).toHaveBeenNthCalledWith(
-      2,
-      'https://commerce.test/api/billing/organization/org%2Fwith%20space/plan',
-      expect.objectContaining({ timeout: 2_000, headers: { authorization: 'Bearer shared-token' } }),
-    )
+    expect(calls[0].config).toEqual(expect.objectContaining({ timeout: 2_000, headers: { authorization: 'Bearer shared-token' } }))
+    expect(calls[1].config).toEqual(expect.objectContaining({ timeout: 2_000, headers: { authorization: 'Bearer shared-token' } }))
 
     resolveCatalog({ data: catalog })
     resolveOrganization({ data: { plan: { planId: 'pro', entitlements: 'active' } } })
     await expect(resolving).resolves.toBe(8)
-    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org%2Fwith%20space', 'limit:8', 'EX', 30)
+    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org%2Fwith%20space', 'limit:8', 'EX', 120)
   })
 
   it.each([
     ['zero', [{ id: 'free', concurrencyLimit: 0 }], 'free', 0, 'limit:0'],
     ['unlimited', [{ id: 'enterprise', concurrencyLimit: null }], 'enterprise', undefined, 'unlimited'],
   ])('caches a successful %s limit without losing its meaning', async (_label, plans, planId, expected, cached) => {
-    get.mockResolvedValueOnce({ data: plans }).mockResolvedValueOnce({ data: { plan: { planId } } })
+    mockCommerce(plans, { plan: { planId } })
     const { service, redis } = makeService()
 
     await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(expected)
-    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', cached, 'EX', 30)
+    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', cached, 'EX', expected === undefined ? 30 : 120)
   })
 
   it('coalesces concurrent cache misses for the same organization', async () => {
-    get
-      .mockResolvedValueOnce({ data: catalog })
-      .mockResolvedValueOnce({ data: { plan: { planId: 'pro' } } })
-      .mockResolvedValueOnce({ data: catalog })
-      .mockResolvedValueOnce({ data: { plan: { planId: 'pro' } } })
+    mockCommerce(catalog, { plan: { planId: 'pro' } })
     const { service, redis } = makeService()
 
     const resolved = await Promise.all([
@@ -152,11 +158,62 @@ describe('CommerceBoxLimitService', () => {
     ])
 
     expect(resolved).toEqual([8, 8])
-    expect(redis.get).toHaveBeenCalledTimes(1)
+    expect(redis.get).toHaveBeenCalledTimes(2)
     expect(get).toHaveBeenCalledTimes(2)
     expect(redis.set).toHaveBeenCalledTimes(1)
     expect(cacheAccess).toHaveBeenCalledTimes(1)
     expect(cacheAccess).toHaveBeenCalledWith('commerce_box_limit', 'miss')
+  })
+
+  it('uses the local resolved limit without another Redis read', async () => {
+    mockCommerce(catalog, { plan: { planId: 'pro' } })
+    const { service, redis } = makeService()
+
+    await service.resolveMaxCreatedBoxes('org-1')
+    await service.resolveMaxCreatedBoxes('org-1')
+
+    expect(redis.get).toHaveBeenCalledTimes(2)
+    expect(get).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not let an older finite local limit override a newer unlimited result', async () => {
+    const plans = [
+      { id: 'pro', concurrencyLimit: 8 },
+      { id: 'enterprise', concurrencyLimit: null },
+    ]
+    const { service } = makeService()
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+    try {
+      mockCommerce(plans, { plan: { planId: 'pro' } })
+      await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
+
+      now.mockReturnValue(62_000)
+      mockCommerce(plans, { plan: { planId: 'enterprise' } })
+      await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBeUndefined()
+      await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBeUndefined()
+    } finally {
+      now.mockRestore()
+    }
+  })
+
+  it('shares one global plan catalog request across organizations', async () => {
+    get.mockImplementation(async (url: string) =>
+      url.includes('/organization/')
+        ? { data: { plan: { planId: 'pro', entitlements: 'active' } } }
+        : { data: catalog },
+    )
+    const { service, redis } = makeService()
+
+    await Promise.all([service.resolveMaxCreatedBoxes('org-1'), service.resolveMaxCreatedBoxes('org-2')])
+
+    expect(get.mock.calls.filter(([url]) => String(url).endsWith('/plan') && !String(url).includes('/organization/'))).toHaveLength(1)
+    expect(get.mock.calls.filter(([url]) => String(url).includes('/organization/'))).toHaveLength(2)
+    expect(redis.set).toHaveBeenCalledWith(
+      'commerce:plan-catalog:v1:https%3A%2F%2Fcommerce.test%2Fapi%2Fbilling',
+      expect.any(String),
+      'EX',
+      900,
+    )
   })
 
   it('shares the organization plan response with per-box limits in one create scope', async () => {
@@ -188,8 +245,23 @@ describe('CommerceBoxLimitService', () => {
     expect(get.mock.calls.filter(([url]) => String(url).includes('/organization/'))).toHaveLength(1)
   })
 
+  it('uses local per-box limits without another Redis or Commerce request', async () => {
+    get.mockResolvedValueOnce({
+      data: { plan: { planId: 'pro', perBoxLimits: { maxCpuPerBox: 16, maxMemoryPerBox: 32, maxDiskPerBox: 100 } } },
+    })
+    const { configService, redis } = makeService()
+    const service = new OrganizationBoxLimitsService(configService as never, redis as never)
+    const organization = { id: 'org-1', maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
+
+    await service.resolve(organization)
+    await service.resolve(organization)
+
+    expect(redis.get).toHaveBeenCalledTimes(1)
+    expect(get).toHaveBeenCalledTimes(1)
+  })
+
   it('falls back to Commerce when Redis reads or writes fail', async () => {
-    get.mockResolvedValueOnce({ data: catalog }).mockResolvedValueOnce({ data: { plan: { planId: 'pro' } } })
+    mockCommerce(catalog, { plan: { planId: 'pro' } })
     const { service, redis } = makeService(
       {},
       {
@@ -199,7 +271,7 @@ describe('CommerceBoxLimitService', () => {
     )
 
     await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
-    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 30)
+    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 120)
     expect(cacheAccess).toHaveBeenCalledWith('commerce_box_limit', 'miss')
   })
 
@@ -207,25 +279,19 @@ describe('CommerceBoxLimitService', () => {
     ['no subscription', {}],
     ['suspended entitlements', { plan: { planId: 'pro', entitlements: 'suspended' } }],
   ])('uses the first public plan for %s', async (_label, organizationPlan) => {
-    get.mockResolvedValueOnce({ data: catalog }).mockResolvedValueOnce({ data: organizationPlan })
+    mockCommerce(catalog, organizationPlan)
 
     await expect(makeService().service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(2)
   })
 
   it('treats a null concurrency limit as unlimited', async () => {
-    get
-      .mockResolvedValueOnce({ data: [{ id: 'enterprise', concurrencyLimit: null }] })
-      .mockResolvedValueOnce({ data: { plan: { planId: 'enterprise' } } })
+    mockCommerce([{ id: 'enterprise', concurrencyLimit: null }], { plan: { planId: 'enterprise' } })
 
     await expect(makeService().service.resolveMaxCreatedBoxes('org-1')).resolves.toBeUndefined()
   })
 
   it('does not cache an unmatched subscribed plan and rechecks Commerce on the next request', async () => {
-    get
-      .mockResolvedValueOnce({ data: catalog })
-      .mockResolvedValueOnce({ data: { plan: { planId: 'custom' } } })
-      .mockResolvedValueOnce({ data: catalog })
-      .mockResolvedValueOnce({ data: { plan: { planId: 'pro' } } })
+    mockCommerce(catalog, { plan: { planId: 'custom' } })
     let cachedLimit: string | null = null
     const { service, redis } = makeService(
       {},
@@ -240,11 +306,12 @@ describe('CommerceBoxLimitService', () => {
     const warn = jest.spyOn((service as unknown as { logger: { warn: (message: string) => void } }).logger, 'warn')
 
     await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBeUndefined()
+    mockCommerce(catalog, { plan: { planId: 'pro' } })
     await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
     expect(warn).toHaveBeenCalledWith(expect.stringMatching(/org-1.*custom.*public catalog/))
-    expect(get).toHaveBeenCalledTimes(4)
-    expect(redis.set).toHaveBeenCalledTimes(1)
-    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 30)
+    expect(get).toHaveBeenCalledTimes(3)
+    expect(redis.set).toHaveBeenCalledTimes(2)
+    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 120)
   })
 
   it('rejects a configured Commerce API without the shared token before making a request', async () => {
@@ -259,7 +326,7 @@ describe('CommerceBoxLimitService', () => {
     ['timeout', Object.assign(new Error('timeout'), { code: 'ECONNABORTED' })],
     ['Commerce 5xx', Object.assign(new Error('unavailable'), { response: { status: 502 } })],
   ])('temporarily allows creation without caching when Commerce is unavailable due to %s', async (_label, failure) => {
-    get.mockRejectedValueOnce(failure).mockResolvedValueOnce({ data: {} })
+    mockCommerce(failure, { data: {} })
     const { service, redis } = makeService()
     const warn = jest.spyOn((service as unknown as { logger: { warn: (message: string) => void } }).logger, 'warn')
 
@@ -275,15 +342,11 @@ describe('CommerceBoxLimitService', () => {
     ['invalid organization response', { data: catalog }, { data: { plan: null } }],
     ['unexpected no-plan fields', { data: catalog }, { data: { subscription: null } }],
   ])('fails closed for %s', async (_label, catalogResult, organizationResult) => {
-    if (catalogResult instanceof Error) {
-      get.mockRejectedValueOnce(catalogResult).mockResolvedValueOnce(organizationResult)
-    } else {
-      get.mockResolvedValueOnce(catalogResult).mockResolvedValueOnce(organizationResult)
-    }
+    mockCommerce(catalogResult, organizationResult)
 
     const { service, redis } = makeService()
     const error = await service.resolveMaxCreatedBoxes('org-1').catch((caught) => caught)
     expectUnavailable(error)
-    expect(redis.set).not.toHaveBeenCalled()
+    expect(redis.set.mock.calls.filter(([key]) => String(key).startsWith('commerce:box-limit:'))).toHaveLength(0)
   })
 })

@@ -25,12 +25,20 @@ describe('JobStateHandlerService business events', () => {
     desiredState: BoxDesiredState,
     update = jest.fn().mockResolvedValue(undefined),
     organizationId = 'org-1',
+    completeCreateBox?: jest.Mock,
   ) {
     const box = { id: 'box-1', organizationId, desiredState }
-    const boxRepository = { findOne: jest.fn().mockResolvedValue(box), update } as any
+    const boxRepository = {
+      findOne: jest.fn().mockResolvedValue(box),
+      update,
+      completeCreateBox: completeCreateBox ?? jest.fn().mockResolvedValue(box),
+    } as any
     const redisLockProvider = { unlock: jest.fn().mockResolvedValue(undefined) } as any
     // A failed create or start asks for the pull failure's reason; pass the job's own through.
-    const pullFailures = { reasonFor: jest.fn(async (_box: unknown, reason: string) => reason) } as any
+    const pullFailures = {
+      reasonFor: jest.fn(async (_box: unknown, reason: string) => reason),
+      isImageRelatedFailure: jest.fn().mockReturnValue(false),
+    } as any
     return new JobStateHandlerService(boxRepository, redisLockProvider, {} as any, pullFailures, {} as any)
   }
 
@@ -146,9 +154,27 @@ describe('JobStateHandlerService business events', () => {
     expect(recordBusinessEvent).not.toHaveBeenCalled()
   })
 
+  it('completes CREATE_BOX without a separate Box SELECT', async () => {
+    const service = makeService(BoxDesiredState.STARTED)
+
+    await service.handleJobCompletion(job(JobType.CREATE_BOX, JobStatus.COMPLETED))
+
+    const boxRepository = (service as any).boxRepository
+    expect(boxRepository.completeCreateBox).toHaveBeenCalledWith(
+      'box-1',
+      expect.objectContaining({ state: 'started', errorReason: null }),
+    )
+    expect(boxRepository.findOne).not.toHaveBeenCalled()
+  })
+
   // The event claims the outcome was persisted, so a failed write must not emit it.
   it('records nothing when the box row cannot be written', async () => {
-    const service = makeService(BoxDesiredState.STARTED, jest.fn().mockRejectedValue(new Error('conflict')))
+    const service = makeService(
+      BoxDesiredState.STARTED,
+      jest.fn(),
+      'org-1',
+      jest.fn().mockRejectedValue(new Error('conflict')),
+    )
 
     await service.handleJobCompletion(job(JobType.CREATE_BOX, JobStatus.COMPLETED))
 
