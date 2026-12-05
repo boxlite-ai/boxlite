@@ -11,6 +11,7 @@ import { firstValueFrom, of, throwError } from 'rxjs'
 import { AuditContext } from '../decorators/audit.decorator'
 import { AuditAction } from '../enums/audit-action.enum'
 import { AuditTarget } from '../enums/audit-target.enum'
+import { AuditLog } from '../entities/audit-log.entity'
 import { AuditInterceptor } from './audit.interceptor'
 import { trace, SpanStatusCode } from '@opentelemetry/api'
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base'
@@ -149,6 +150,7 @@ describe('AuditInterceptor', () => {
 
     finishInsert({ id: 'audit-1' })
     await expect(result).resolves.toBeUndefined()
+    expect(auditService.createLog).toHaveBeenCalledWith(expect.any(AuditLog), expect.any(Number), true)
   })
 
   // The context below is synthetic on purpose: since the admin observability
@@ -276,9 +278,7 @@ describe('AuditInterceptor', () => {
 
   it('measures audit preparation separately from a failing downstream handler', async () => {
     const exporter = new InMemorySpanExporter()
-    trace.setGlobalTracerProvider(
-      new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] }),
-    )
+    trace.setGlobalTracerProvider(new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] }))
     const auditContext: AuditContext = { action: AuditAction.CREATE, targetType: AuditTarget.BOX }
     const auditService = {
       createLog: jest.fn().mockResolvedValue({ id: 'audit-1' }),

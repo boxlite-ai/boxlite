@@ -27,6 +27,7 @@ import {
   AuditTargetId,
 } from '../decorators/audit.decorator'
 import { AuditLog, AuditLogMetadata } from '../entities/audit-log.entity'
+import { CreateAuditLogInternalDto } from '../dto/create-audit-log-internal.dto'
 import { AuditService, PendingAuditLease } from '../services/audit.service'
 import { AuthContextType, isAuthContext } from '../../common/interfaces/auth-context.interface'
 import { CustomHeaders } from '../../common/constants/header.constants'
@@ -96,19 +97,19 @@ export class AuditInterceptor implements NestInterceptor {
         source: request.get(CustomHeaders.SOURCE.name),
         metadata: this.resolveRequestMetadata(auditContext, request),
       }
-      const auditLog = asyncWrites
-        ? new AuditLog(input)
-        : await this.auditService.createLog(input, remainingAuditTime(deadline))
-      const pendingWrite = asyncWrites
-        ? this.auditService.createLog(auditLog, remainingAuditTime(deadline))
-        : Promise.resolve(auditLog)
+      const createLog = (log: CreateAuditLogInternalDto | AuditLog) =>
+        auditContext.completion === 'response'
+          ? this.auditService.createLog(log, remainingAuditTime(deadline), true)
+          : this.auditService.createLog(log, remainingAuditTime(deadline))
+      const auditLog = asyncWrites ? new AuditLog(input) : await createLog(input)
+      const pendingWrite = asyncWrites ? createLog(auditLog) : Promise.resolve(auditLog)
       if (asyncWrites) void pendingWrite.catch(() => undefined)
 
       let completeResponse: ((statusCode: number, errorMessage?: string) => void) | undefined
       if (auditContext.completion === 'response') {
         const lease = asyncWrites
-          ? this.auditService.leasePendingLog(auditLog.id, remainingAuditTime(deadline), pendingWrite)
-          : await this.auditService.keepPendingLogAlive(auditLog.id, remainingAuditTime(deadline))
+          ? this.auditService.leasePendingLog(auditLog.id, pendingWrite)
+          : await this.auditService.keepPendingLogAlive(auditLog.id)
         if (!asyncWrites) await lease.ready
         completeResponse = this.observeResponse(auditContext, auditLog, request, response, lease, !asyncWrites)
       }

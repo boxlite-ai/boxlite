@@ -77,8 +77,8 @@ databaseSuite.each([false, true])('response audit lifetime on PostgreSQL (async:
       publisher,
     )
     const acquire = service.keepPendingLogAlive.bind(service)
-    jest.spyOn(service, 'keepPendingLogAlive').mockImplementation(async (id, timeout, pending) => {
-      const lease = await acquire(id, timeout, pending)
+    jest.spyOn(service, 'keepPendingLogAlive').mockImplementation(async (id, pending) => {
+      const lease = await acquire(id, pending)
       leaseAcquired = true
       return {
         signal: lease.signal,
@@ -87,8 +87,8 @@ databaseSuite.each([false, true])('response audit lifetime on PostgreSQL (async:
       }
     })
     const acquireAsync = service.leasePendingLog.bind(service)
-    jest.spyOn(service, 'leasePendingLog').mockImplementation((id, timeout, pending) => {
-      const lease = acquireAsync(id, timeout, pending)
+    jest.spyOn(service, 'leasePendingLog').mockImplementation((id, pending) => {
+      const lease = acquireAsync(id, pending)
       leaseAcquired = true
       return {
         signal: lease.signal,
