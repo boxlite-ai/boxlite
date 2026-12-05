@@ -21,6 +21,7 @@ import { RunnerProxyAgents } from './runner-proxy-agents'
 import { SystemRole } from '../user/enums/system-role.enum'
 import type { ApiKey } from '../api-key/api-key.entity'
 import { BoxService } from '../box/services/box.service'
+import { isBoxCommerciallyAdmitted } from '../box/utils/box-admission.util'
 import { RunnerService } from '../box/services/runner.service'
 import type { Runner } from '../box/entities/runner.entity'
 import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
@@ -384,6 +385,10 @@ export class BoxliteWsProxyService {
         this.boxService.findOneByIdOrName(match.boxId, auth.organization.id),
       )
       if (socket.destroyed) return
+      if (!isBoxCommerciallyAdmitted(box)) {
+        respondAndClose(socket, 409, 'Conflict')
+        return
+      }
       if (!box?.runnerId) {
         lookup.finish('error', new Error('box or runner not found'))
         root.finish('error', new Error('box or runner not found'))

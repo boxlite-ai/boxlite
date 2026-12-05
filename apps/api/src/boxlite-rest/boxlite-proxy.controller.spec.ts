@@ -84,6 +84,29 @@ describe('BoxliteProxyController', () => {
     expect(proxyHandler).not.toHaveBeenCalled()
   })
 
+  it.each(['pending', 'rejected'])('refuses %s commercial admission before proxy side effects', async (creationAdmission) => {
+    const { controller, boxService, autoResume, proxyHandler, tunnelService } = makeHarness()
+    boxService.findOneByIdOrName.mockResolvedValue({
+      id: 'box-uuid',
+      runnerId: 'runner-1',
+      autoResume: true,
+      state: 'started',
+      inboundEnabled: true,
+      creationAdmission,
+    } as never)
+
+    await expect(
+      controller.proxyExec(activeAuth as never, 'box-uuid', { method: 'POST' } as never, new EventEmitter() as never, jest.fn()),
+    ).rejects.toMatchObject({ status: 409 })
+    expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
+    expect(autoResume.ensureReady).not.toHaveBeenCalled()
+    expect(proxyHandler).not.toHaveBeenCalled()
+    await expect(
+      controller.proxyNetworkTunnel(activeAuth as never, 'box-uuid', 3000, Context.user(), {}),
+    ).rejects.toMatchObject({ status: 409 })
+    expect(tunnelService.prepare).not.toHaveBeenCalled()
+  })
+
   it('passes the private choice and returns only the URI and access descriptor', async () => {
     const { controller, tunnelService } = makeHarness()
     tunnelService.prepare.mockResolvedValue({ isPublic: false, token: 'blt_first-secret' })

@@ -5,7 +5,11 @@ describe('BoxRepository creation admission', () => {
   function makeRepository(rows: Record<string, unknown>[]) {
     const query = jest.fn().mockResolvedValue([rows, rows.length])
     const repository = Object.create(BoxRepository.prototype) as BoxRepository
-    Object.assign(repository as any, { repository: { manager: { query } } })
+    const create = jest.fn((_entity, value) => value)
+    Object.assign(repository as any, {
+      repository: { manager: { query, create } },
+      boxLookupCacheInvalidationService: { invalidate: jest.fn() },
+    })
     return { repository, query }
   }
 

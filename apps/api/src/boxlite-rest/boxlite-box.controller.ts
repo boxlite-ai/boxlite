@@ -41,7 +41,7 @@ import { ThrottlerScope } from '../common/decorators/throttler-scope.decorator'
 import { UserContext } from '../common/decorators/user-context.decorator'
 import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
 import { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
-import { BoxService } from '../box/services/box.service'
+import { BoxService, type SpeculativeAdmissionWork } from '../box/services/box.service'
 import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
 import { CheckpointRecoverService } from '../box/services/checkpoint-recover.service'
 import { recordBoxRequested } from '../box/utils/box-business-event.util'
@@ -63,6 +63,7 @@ import { Context } from '../common/context/context'
 import { BoxPageQuery } from './dto/box-page-query.dto'
 import { ObserveBoxReadiness, ON_BOX_STARTED } from '../box/interceptors/box-readiness.interceptor'
 import { WithInstrumentation } from '../common/decorators/otel.decorator'
+import { SpeculativeCreateAdmissionService } from './speculative-create-admission.service'
 
 const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
@@ -99,6 +100,7 @@ export class BoxliteBoxController {
     private readonly checkpointRecoverService: CheckpointRecoverService,
     private readonly boxUsageService: BoxUsageService,
     @Optional() private readonly config?: ConfigService,
+    @Optional() private readonly speculativeAdmission?: SpeculativeCreateAdmissionService,
   ) {}
 
   @Post()
@@ -173,19 +175,60 @@ export class BoxliteBoxController {
     }
     const organization = authContext.organization
     const createBoxDto = createBoxToCreateBox(dto)
-    const maxCreatedBoxes = this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
-    void maxCreatedBoxes.catch(() => undefined)
-
+    let speculativeWork: SpeculativeAdmissionWork | undefined
     let boxId: string | undefined
     try {
+      if (this.speculativeAdmission?.isEnabled()) {
+        speculativeWork = await this.speculativeAdmission.start(organization)
+        void speculativeWork.resourceLimits.catch(() => undefined)
+      }
+      const maxCreatedBoxes =
+        speculativeWork?.maxCreatedBoxes ?? this.commerceBoxLimitService.resolveMaxCreatedBoxes(organization.id)
+      void maxCreatedBoxes.catch(() => undefined)
+
       let box = await this.boxService.create(createBoxDto, organization, ctx, {
-        maxCreatedBoxesPromise: maxCreatedBoxes,
+        ...(speculativeWork
+          ? { speculativeAdmission: speculativeWork }
+          : { maxCreatedBoxesPromise: maxCreatedBoxes }),
         createdBy: authContext.userId,
         onStarted: request?.[ON_BOX_STARTED],
       })
       boxId = box.id
       if (request) request[AUDIT_TARGET_ID] = box.id
-      if (box.state !== BoxState.STARTED) {
+
+      if (speculativeWork) {
+        const abort = new AbortController()
+        const admission = this.speculativeAdmission!.finalize(box, speculativeWork, {
+          cpu: box.cpu,
+          mem: box.memory,
+          disk: box.disk,
+        }, abort.signal).catch(async (error) => {
+          abort.abort()
+          await this.speculativeAdmission!.reject(box, error)
+          throw error
+        })
+        const started =
+          box.state === BoxState.STARTED
+            ? Promise.resolve(box)
+            : this.boxStateWaiter.waitForStarted(
+                box.id,
+                organization.id,
+                30,
+                request?.[ON_BOX_STARTED],
+                {
+                  id: box.id,
+                  state: box.state,
+                  errorReason: box.errorReason,
+                },
+                abort.signal,
+              )
+        const observedStartup = started.catch((error) => {
+          abort.abort()
+          throw error
+        })
+        const [, startedBox] = await Promise.all([admission, observedStartup])
+        box = startedBox
+      } else if (box.state !== BoxState.STARTED) {
         box = await this.boxStateWaiter.waitForStarted(box.id, organization.id, 30, request?.[ON_BOX_STARTED], {
           id: box.id,
           state: box.state,
@@ -196,6 +239,8 @@ export class BoxliteBoxController {
     } catch (error) {
       this.logCreateFailure(error, dto, organization.id, boxId)
       throw error
+    } finally {
+      await speculativeWork?.done()
     }
   }
 

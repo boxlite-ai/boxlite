@@ -533,6 +533,29 @@ describe('BoxService inbound defaults', () => {
     return { service, boxRepository, runnerService, warmPoolService }
   }
 
+  it('defers commercial reads and persists speculative creation as pending admission', async () => {
+    const { service, boxRepository } = makeCreateService()
+    const organizationBoxLimits = (service as any).organizationBoxLimits
+    const work = {
+      maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
+      resourceLimits: new Promise<any>(() => undefined),
+      done: jest.fn(),
+    }
+
+    await service.create(
+      { name: 'speculative-box', image: 'quay.io/acme/app:v1' } as any,
+      { id: 'org-1' } as any,
+      Context.user(),
+      { speculativeAdmission: work },
+    )
+
+    expect(organizationBoxLimits.resolve).not.toHaveBeenCalled()
+    expect(boxRepository.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ creationAdmission: 'pending' }),
+      undefined,
+    )
+  })
+
   it('starts nested-policy, region and per-box-limit reads together', async () => {
     let resolveNested!: (value: boolean) => void
     const organizationService = {

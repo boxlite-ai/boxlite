@@ -23,8 +23,10 @@ function makeService() {
     getRepository: jest.fn(),
   }
   const config = { get: jest.fn(() => true) }
-  const service = new BoxCreationQuotaService(redis as never, dataSource as never, config as never)
-  return { service, redis, dataSource, entityManager, config }
+  const lease = { signal: new AbortController().signal, release: jest.fn().mockResolvedValue(undefined) }
+  const locks = { acquireLease: jest.fn().mockResolvedValue(lease) }
+  const service = new BoxCreationQuotaService(redis as never, dataSource as never, config as never, locks as never)
+  return { service, redis, dataSource, entityManager, config, locks, lease }
 }
 
 function box() {
@@ -84,8 +86,20 @@ describe('BoxCreationQuotaService', () => {
 
     await service.run(organizationId, 'box-1', 10, persist)
 
-    expect(reconcile).toHaveBeenCalledWith(organizationId)
+    expect(reconcile).toHaveBeenCalledWith(organizationId, expect.any(AbortSignal), undefined)
     expect(persist).toHaveBeenCalledTimes(1)
+  })
+
+  it('retains initialization work when another replica owns the lease', async () => {
+    const { service, redis, locks } = makeService()
+    redis.eval.mockResolvedValue([-1, 0])
+    locks.acquireLease.mockResolvedValue(null)
+
+    await expect(service.reserveExisting(organizationId, 'box-1', 10)).rejects.toBeInstanceOf(
+      BoxCreationAdmissionUnavailableError,
+    )
+
+    expect((service as any).dirtyOrganizations.has(organizationId)).toBe(true)
   })
 
   it('fails closed when Redis admission is unavailable', async () => {
@@ -155,6 +169,32 @@ describe('BoxCreationQuotaService', () => {
     await service.handleBoxStateUpdated(new BoxStateUpdatedEvent(value, BoxState.STARTED, BoxState.ERROR))
 
     expect(redis.eval).not.toHaveBeenCalled()
+  })
+
+  it('does not repeat reconciliation when another replica owns the lease', async () => {
+    const { service, locks, redis } = makeService()
+    locks.acquireLease.mockResolvedValue(null)
+    const reconcile = jest.spyOn(service, 'reconcileOrganization')
+
+    await (service as any).reconcileShared(organizationId)
+
+    expect(reconcile).not.toHaveBeenCalled()
+    ;(service as any).dirtyOrganizations.add(organizationId)
+    ;(redis as any).scan = jest.fn().mockResolvedValue(['0', []])
+    await service.reconcileDirty()
+    expect((service as any).dirtyOrganizations.has(organizationId)).toBe(true)
+  })
+
+  it('does not release an active Box observed after the PG snapshot', async () => {
+    const { service, redis, dataSource } = makeService()
+    dataSource.getRepository.mockReturnValue({ find: jest.fn().mockResolvedValue([]) })
+    redis.hgetall.mockResolvedValue({ 'new-box': 'active:2000' })
+    jest.spyOn(Date, 'now').mockReturnValue(1_000)
+
+    await service.reconcileOrganization(organizationId)
+
+    expect(redis.eval.mock.calls.some(([script]) => String(script).includes("redis.call('HDEL'"))).toBe(false)
+    jest.restoreAllMocks()
   })
 
   it('ignores state changes that do not cross the quota boundary', async () => {

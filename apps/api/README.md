@@ -1867,43 +1867,57 @@ path closes the client socket. A fresh runner connection keeps the 120-second
 client-facing deadline and its `504 Gateway Timeout`. Established WebSockets have no
 deadline, and proxying does not retry non-idempotent POSTs.
 
-### Redis Box creation quota POC
+## Speculative commercial admission
 
-`BOX_CREATION_QUOTA_REDIS_ENABLED=true` selects Redis admission for organization Box
-creation limits. The default is false and retains the PostgreSQL advisory-lock and COUNT
-path. Redis mode initializes an organization from its counted PostgreSQL Box IDs, then uses
-one atomic Lua operation to reserve a Box ID with INCR. Over-limit reservations are
-immediately decremented and never enter the Box persistence transaction. Successful creates
-remain counted; definite rollback releases the reservation. A duplicate Box ID conflicts
-without releasing the existing owner's reservation. Existing Box transactions, related
-writes, and row locks are unchanged.
+`BOX_CREATION_QUOTA_REDIS_ENABLED` and `BOX_CREATION_SPECULATIVE_CREATE_ENABLED` are
+independent and default to false. Speculative creation requires both. When enabled,
+fresh and warm-pool creates persist `creationAdmission=pending`, dispatch Runner
+creation, and resolve Commerce concurrency and per-box limits concurrently with
+startup. A successful response still requires both `admitted` and `STARTED`;
+checkpoint creation retains synchronous admission.
 
-Each organization has a count, a Box-ID hash, and a ready marker. These keys have no TTL.
-Missing count/ready metadata, or a positive count without its Box hash, revokes ready until
-rebuild completion rather than exposing partially backfilled counts. Unlimited creates use
-the ordinary persistence path and are tracked asynchronously so a later plan limit starts
-with existing Boxes included. Counted-to-excluded state transitions
-release a reservation, while excluded-to-counted transitions such as ERROR recovery count it
-again. Repeated events cannot decrement or increment the same Box twice.
+Only commercial checks move after dispatch. Authentication, organization and data
+permissions, suspension, local validation, registry admission, image resolution,
+and cold-pull accounting retain their existing boundaries. Proxy execution and
+WebSocket attach reject pending/rejected Boxes before activity, resume, audit, or
+Runner side effects. External created notifications and webhooks wait for the
+separate admitted event; the internal created event still drives Runner dispatch.
 
-A limited create returns 503 when Redis admission is unavailable or initialization fails.
-Unlimited creates remain available and rely on later tracking. Running Redis and legacy
-PostgreSQL admission together during a mixed-version rollout can overshoot because their
-checks do not coordinate.
+`BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT` defaults to 100 per organization. A Redis
+sorted set provides one atomic cross-instance reservation before persistence.
+Success, rejection, and failure release the token once. Abandoned tokens are
+removed after ten minutes during later admissions. This is a soft quota with a
+bounded in-flight burst, not a hard limit on every transient resource.
 
-Every API process runs best-effort reconciliation each minute for dirty and initialized
-organizations. It uses idempotent per-Box corrections and aligns the count with the Redis
-hash; it never assigns a PostgreSQL COUNT directly. Recent reservations are preserved for up
-to five minutes unless their persisted Box is already excluded. Reconciliation repairs the
-counter and blocks further overshoot, but never deletes an excess Box.
+Redis quota count, Box-ID hash, and readiness marker have no TTL. Atomic INCR and
+Box-ID ownership protect the last slot. Definite rollback releases once; duplicate
+IDs never release another owner's reservation. Unknown commit outcomes remain
+for reconciliation. Reconciliation uses a renewable per-organization distributed
+lease, and active observations carry timestamps so an old PG snapshot cannot remove
+a Box admitted after that snapshot. Replicas do not repeat the same full repair.
 
-This POC has no distributed scheduler lease. API replicas can scan the same organization,
-process exit can lose local dirty work, and zero API replicas means no reconciliation. Event
-reordering can require another pass. A distributed lease or dedicated worker is the future
-direction when bounded recovery time and continuous repair are required.
+Post-dispatch quota errors preserve their HTTP response but are not marked
+`noEffect`, so replay cannot execute the same request as if nothing happened. Once
+ADMITTED commits, later observation failures do not release quota or roll back to
+REJECTED. Rejection persists before quota release and compensation scheduling.
 
-Run `make test:apps:api TEST_FILES='box-creation-quota'` with `DB_*` and `REDIS_*` set for the
-real PostgreSQL/Redis admission, concurrency, rollback, recovery, and reconciliation tests.
+Compensation coalesces per-Box work, with at most 16 active and 128 queued cleanups
+per API process. PG remains the recovery source after queue overflow or process
+exit. An unfinished CREATE/DESTROY Job blocks cleanup; a settled ERROR with no active Job
+does not remain stranded merely because `pending=true`. A leased ten-second worker
+expires five-minute-old pending admissions, retries rejected work, and reports the
+true rejected backlog and oldest age. Permanent Runner loss still has no cleanup
+latency guarantee; this mechanism does not claim Runner-local self-destruction.
+
+The admission migration uses a constant existing-row default, a nullable timestamp,
+`NOT VALID` followed by `VALIDATE`, and a concurrent partial index. It runs without
+an enclosing transaction and supports retry after partial completion. Deploy the
+schema and workers before enabling speculative traffic. Rollback must drain or
+retain ownership of pending/rejected work.
+
+Run `make test:apps:api TEST_FILES='speculative-create-admission|box-creation|creation-admission|create-exec-defaults|box.service|boxlite-proxy.controller|boxlite-ws-proxy.service|notification.service|webhook-event-handler'`.
+Set loopback `DB_*` and `REDIS_*` for the real PostgreSQL/Redis quota and migration
+suites.
 
 ## Mutation auditing
 

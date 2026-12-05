@@ -47,7 +47,8 @@ import { BoxError } from '../../exceptions/box-error.exception'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
-import { ImageAdmissionService } from '../../image/services/image-admission.service'
+import { ImageAdmissionService, type ColdPullTicket } from '../../image/services/image-admission.service'
+import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { ImagePreparationService } from '../../image/services/image-preparation.service'
 import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
 import { ImageResolverService } from '../../image/services/image-resolver.service'
@@ -153,6 +154,7 @@ const PREVIEW_ACTIVITY_TIMEOUT_MS = 1500
 export type SpeculativeAdmissionWork = {
   maxCreatedBoxes: Promise<number | undefined>
   resourceLimits: Promise<PerBoxLimits>
+  done: () => Promise<void>
 }
 
 export type BoxCreationOptions = {

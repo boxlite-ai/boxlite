@@ -1,6 +1,10 @@
 import { SpeculativeCreateAdmissionService } from './speculative-create-admission.service'
 import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
+import { BoxConflictError } from '../box/errors/box-conflict.error'
+import { BoxCreationLimitExceededError } from '../box/errors/box-creation-limit.error'
 import { BoxState } from '../box/enums/box-state.enum'
+import { BoxEvents } from '../box/constants/box-events.constants'
+import { hasNoEffect } from '../common/replay-no-effect'
 
 function makeService() {
   const commerce = { resolveMaxCreatedBoxes: jest.fn().mockResolvedValue(3) }
@@ -13,27 +17,43 @@ function makeService() {
     releaseExisting: jest.fn().mockResolvedValue(undefined),
     trackCommitted: jest.fn().mockResolvedValue(undefined),
   }
-  const admitted = { id: 'box-1', organizationId: 'org-1', state: BoxState.STARTED }
+  const admitted = {
+    id: 'box-1',
+    organizationId: 'org-1',
+    state: BoxState.STARTED,
+    creationAdmission: BoxCreationAdmission.ADMITTED,
+  }
   const repository = {
     transitionCreationAdmission: jest.fn().mockResolvedValue(admitted),
     findOne: jest.fn().mockResolvedValue(admitted),
   }
   const compensation = { request: jest.fn().mockResolvedValue(undefined) }
+  const eventEmitter = { emitAsync: jest.fn().mockResolvedValue([]) }
+  const redis = { eval: jest.fn().mockResolvedValue([1, 1]), zrem: jest.fn().mockResolvedValue(1) }
+  const config = {
+    get: jest.fn((key: string) => (key === 'boxCreationSpeculativeCreate.inflightLimit' ? 2 : true)),
+  }
   const service = new SpeculativeCreateAdmissionService(
     commerce as any,
     limits as any,
     quota as any,
     repository as any,
     compensation as any,
-    { get: () => true } as any,
+    config as any,
+    eventEmitter as any,
+    redis as any,
   )
-  const work = { maxCreatedBoxes: Promise.resolve(3), resourceLimits: Promise.resolve(limits.resolve()) }
-  return { service, commerce, limits, quota, repository, compensation, work }
+  const work = {
+    maxCreatedBoxes: Promise.resolve(3),
+    resourceLimits: Promise.resolve(limits.resolve()),
+    done: jest.fn().mockResolvedValue(undefined),
+  }
+  return { service, commerce, limits, quota, repository, compensation, eventEmitter, redis, work }
 }
 
 describe('SpeculativeCreateAdmissionService', () => {
   it('reserves quota after Runner dispatch and then marks the Box admitted', async () => {
-    const { service, quota, repository, work } = makeService()
+    const { service, quota, repository, eventEmitter, work } = makeService()
     const order: string[] = []
     quota.reserveExisting.mockImplementation(async () => void order.push('reserve'))
     repository.transitionCreationAdmission.mockImplementation(async () => {
@@ -44,17 +64,9 @@ describe('SpeculativeCreateAdmissionService', () => {
     await service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 })
 
     expect(order).toEqual(['reserve', 'admit'])
-    expect(quota.reserveExisting).toHaveBeenCalledWith('org-1', 'box-1', 3)
     expect(quota.trackCommitted).toHaveBeenCalledWith('org-1', 'box-1')
-  })
-
-  it('releases the reservation when CREATE already reached an excluded state', async () => {
-    const { service, quota, repository, work } = makeService()
-    repository.findOne.mockResolvedValue({ id: 'box-1', state: BoxState.ERROR })
-
-    await service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 })
-
-    expect(quota.releaseExisting).toHaveBeenCalledWith('org-1', 'box-1')
+    expect(repository.findOne).not.toHaveBeenCalled()
+    expect(eventEmitter.emitAsync).toHaveBeenCalledWith(BoxEvents.ADMITTED, expect.anything())
   })
 
   it('rejects commercial per-box limits before reserving quota', async () => {
@@ -65,6 +77,68 @@ describe('SpeculativeCreateAdmissionService', () => {
     ).rejects.toThrow()
 
     expect(quota.reserveExisting).not.toHaveBeenCalled()
+  })
+
+  it('does not release quota or destroy an already admitted Box after a later failure', async () => {
+    const { service, quota, repository, compensation, work } = makeService()
+    quota.trackCommitted.mockRejectedValue(new Error('Redis unavailable'))
+
+    await expect(
+      service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 }),
+    ).rejects.toThrow('Redis unavailable')
+    repository.transitionCreationAdmission.mockRejectedValue(new BoxConflictError())
+    await service.reject({ id: 'box-1', organizationId: 'org-1' }, new Error('later failure'))
+
+    expect(quota.releaseExisting).not.toHaveBeenCalled()
+    expect(compensation.request).not.toHaveBeenCalled()
+  })
+
+  it('retains quota when the admission UPDATE outcome is unknown', async () => {
+    const { service, quota, repository, compensation, work } = makeService()
+    repository.transitionCreationAdmission.mockRejectedValue(new Error('commit outcome unknown'))
+
+    await expect(
+      service.finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 }),
+    ).rejects.toThrow('commit outcome unknown')
+    await service.reject({ id: 'box-1', organizationId: 'org-1' }, new Error('unknown outcome'))
+
+    expect(quota.releaseExisting).not.toHaveBeenCalled()
+    expect(compensation.request).not.toHaveBeenCalled()
+  })
+
+  it('aborts deferred admission after startup fails without reserving or committing', async () => {
+    const { service, quota, repository } = makeService()
+    const controller = new AbortController()
+    let resolveLimits!: (value: any) => void
+    const work = {
+      maxCreatedBoxes: Promise.resolve(3),
+      resourceLimits: new Promise<any>((resolve) => (resolveLimits = resolve)),
+      done: jest.fn(),
+    }
+    const finalizing = service.finalize(
+      { id: 'box-1', organizationId: 'org-1' },
+      work,
+      { cpu: 1, mem: 1, disk: 1 },
+      controller.signal,
+    )
+    controller.abort(new Error('startup failed'))
+    resolveLimits({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 })
+
+    await expect(finalizing).rejects.toThrow('startup failed')
+    expect(quota.reserveExisting).not.toHaveBeenCalled()
+    expect(repository.transitionCreationAdmission).not.toHaveBeenCalled()
+  })
+
+  it('removes the no-effect replay marker from a post-dispatch quota rejection', async () => {
+    const { service, quota, work } = makeService()
+    quota.reserveExisting.mockRejectedValue(new BoxCreationLimitExceededError(3, 3))
+
+    const error = await service
+      .finalize({ id: 'box-1', organizationId: 'org-1' }, work, { cpu: 1, mem: 1, disk: 1 })
+      .catch((failure) => failure)
+
+    expect(error.getStatus()).toBe(429)
+    expect(hasNoEffect(error)).toBe(false)
   })
 
   it('persists rejection and schedules compensation', async () => {
@@ -80,5 +154,23 @@ describe('SpeculativeCreateAdmissionService', () => {
     )
     expect(quota.releaseExisting).toHaveBeenCalledWith('org-1', 'box-1')
     expect(compensation.request).toHaveBeenCalledWith('box-1')
+  })
+
+  it('releases the in-flight token once and coalesces duplicate done calls', async () => {
+    const { service, redis } = makeService()
+
+    const work = await service.start({ id: 'org-1' } as any)
+    await work.done()
+    await work.done()
+
+    expect(redis.eval).toHaveBeenCalledTimes(1)
+    expect(redis.zrem).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects excess in-flight work before the caller creates a Box', async () => {
+    const { service, redis } = makeService()
+    redis.eval.mockResolvedValue([0, 2])
+
+    await expect(service.start({ id: 'org-1' } as any)).rejects.toMatchObject({ status: 503 })
   })
 })

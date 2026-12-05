@@ -23,10 +23,14 @@ function makeService(initial = box(BoxState.STARTED, false)) {
     updateWhere: jest.fn().mockImplementation(async (_id, { updateData }) => ({ ...initial, ...updateData })),
     findExpiredPendingAdmission: jest.fn().mockResolvedValue([]),
     findRejectedForCompensation: jest.fn().mockResolvedValue([]),
+    countRejectedForCompensation: jest.fn().mockResolvedValue(0),
     transitionCreationAdmission: jest.fn(),
   }
+  const jobs = { exists: jest.fn().mockResolvedValue(false) }
+  Object.assign(boxRepository, { manager: { getRepository: () => jobs } })
   const eventEmitter = { emit: jest.fn() }
-  const lock = { lock: jest.fn().mockResolvedValue(true), unlock: jest.fn().mockResolvedValue(undefined) }
+  const lease = { signal: new AbortController().signal, release: jest.fn().mockResolvedValue(undefined) }
+  const lock = { acquireLease: jest.fn().mockResolvedValue(lease) }
   const quota = { releaseExisting: jest.fn().mockResolvedValue(undefined) }
   const service = new BoxCreationCompensationService(
     boxRepository as any,
@@ -34,17 +38,31 @@ function makeService(initial = box(BoxState.STARTED, false)) {
     lock as any,
     quota as any,
   )
-  return { service, boxRepository, eventEmitter, lock, quota }
+  return { service, boxRepository, eventEmitter, lock, quota, jobs, lease }
 }
 
 describe('BoxCreationCompensationService', () => {
   it('waits for CREATE to settle before destroying a rejected Box', async () => {
-    const { service, boxRepository, eventEmitter } = makeService(box(BoxState.CREATING, true))
+    const { service, boxRepository, eventEmitter, jobs } = makeService(box(BoxState.CREATING, true))
+    jobs.exists.mockResolvedValue(true)
 
     await service.request('box-1')
 
     expect(boxRepository.updateWhere).not.toHaveBeenCalled()
     expect(eventEmitter.emit).not.toHaveBeenCalled()
+  })
+
+  it('does not strand a rejected ERROR Box after its lifecycle job settles', async () => {
+    const { service, boxRepository, eventEmitter, jobs } = makeService(box(BoxState.ERROR, true))
+    jobs.exists.mockResolvedValue(false)
+
+    await service.request('box-1')
+
+    expect(boxRepository.updateWhere).toHaveBeenCalledWith(
+      'box-1',
+      expect.objectContaining({ whereCondition: { pending: true, state: BoxState.ERROR } }),
+    )
+    expect(eventEmitter.emit).toHaveBeenCalledWith(BoxEvents.DESTROYED, expect.anything())
   })
 
   it('reuses the existing destroy lifecycle after CREATE settles', async () => {
@@ -64,7 +82,7 @@ describe('BoxCreationCompensationService', () => {
 
   it('rejects expired pending admissions and releases their reservations', async () => {
     const pending = { ...box(BoxState.CREATING, true), creationAdmission: BoxCreationAdmission.PENDING }
-    const { service, boxRepository, quota, lock } = makeService(pending)
+    const { service, boxRepository, quota, lease } = makeService(pending)
     boxRepository.findExpiredPendingAdmission.mockResolvedValue([pending])
 
     await service.reconcile()
@@ -76,7 +94,7 @@ describe('BoxCreationCompensationService', () => {
       'Commercial admission did not complete',
     )
     expect(quota.releaseExisting).toHaveBeenCalledWith('org-1', 'box-1')
-    expect(lock.unlock).toHaveBeenCalledWith('box-creation-compensation')
+    expect(lease.release).toHaveBeenCalled()
   })
 
   it('bounds queued compensation while retaining PostgreSQL as the retry source', async () => {
