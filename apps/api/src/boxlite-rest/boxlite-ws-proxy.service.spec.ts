@@ -176,6 +176,36 @@ describe('BoxliteWsProxyService', () => {
     },
   )
 
+  it.each(['pending', 'rejected'])('refuses a %s Box before WebSocket runner effects', async (creationAdmission) => {
+    const harness = buildAuthHarness()
+    harness.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      organizationId: 'org-1',
+      userId: 'user-1',
+      expiresAt: null,
+      permissions: [OrganizationResourcePermission.WRITE_BOXES],
+    })
+    harness.organizationUserService.findOne.mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' })
+    harness.boxService.findOneByIdOrName.mockResolvedValue({
+      id: 'box-uuid',
+      runnerId: 'runner-1',
+      autoResume: true,
+      creationAdmission,
+    })
+    const socket = fakeSocket()
+    const proxyHandler = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
+
+    await (harness.service as unknown as BoxliteWsProxyService).upgrade(
+      authRequest('blk_live_test'),
+      socket as never,
+      Buffer.alloc(0),
+    )
+
+    expect(socket.write).toHaveBeenCalledWith(expect.stringContaining('409 Conflict'))
+    expect(harness.autoResume.ensureReady).not.toHaveBeenCalled()
+    expect(harness.audit.createLog).not.toHaveBeenCalled()
+    expect(proxyHandler.upgrade).not.toHaveBeenCalled()
+  })
+
   it('does not upgrade the websocket when strict AutoResume fails', async () => {
     const harness = buildAuthHarness()
     const { service, apiKeyService, organizationUserService, autoResume } = harness

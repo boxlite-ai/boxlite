@@ -10,6 +10,7 @@ import { WebhookService } from './webhook.service'
 import { BoxEvents } from '../../box/constants/box-events.constants'
 import { VolumeEvents } from '../../box/constants/volume-events'
 import { BoxCreatedEvent } from '../../box/events/box-create.event'
+import { isBoxCommerciallyAdmitted } from '../../box/utils/box-admission.util'
 import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
 import { VolumeCreatedEvent } from '../../box/events/volume-created.event'
 import { VolumeStateUpdatedEvent } from '../../box/events/volume-state-updated.event'
@@ -29,9 +30,17 @@ export class WebhookEventHandlerService {
 
   @OnEvent(BoxEvents.CREATED)
   async handleBoxCreated(event: BoxCreatedEvent) {
-    if (!this.webhookService.isEnabled()) {
-      return
-    }
+    if (!isBoxCommerciallyAdmitted(event.box)) return
+    await this.publishBoxCreated(event)
+  }
+
+  @OnEvent(BoxEvents.ADMITTED)
+  async handleBoxAdmitted(event: BoxCreatedEvent) {
+    await this.publishBoxCreated(event)
+  }
+
+  private async publishBoxCreated(event: BoxCreatedEvent) {
+    if (!this.webhookService.isEnabled()) return
 
     try {
       const payload = BoxCreatedWebhookDto.fromEvent(event, WebhookEvent.BOX_CREATED)

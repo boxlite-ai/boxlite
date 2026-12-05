@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { randomUUID } from 'node:crypto'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Injectable, Logger } from '@nestjs/common'
 import { OnEvent } from '@nestjs/event-emitter'
@@ -18,6 +19,7 @@ import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { BoxCreationAdmissionUnavailableError, BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { BoxConflictError } from '../errors/box-conflict.error'
+import { LockOwnershipLostError, RedisLockProvider, withRedisLockLease } from '../common/redis-lock.provider'
 import { BOX_CREATION_LIMIT_EXCLUDED_STATES } from '../repositories/box.repository'
 
 const ACQUIRE = `
@@ -38,10 +40,19 @@ if current > tonumber(ARGV[1]) then
   redis.call('DECR', KEYS[1])
   return {0, current - 1}
 end
-redis.call('HSET', KEYS[2], ARGV[2], 'reserved:' .. ARGV[3])
+redis.call('HSET', KEYS[2], ARGV[2], 'reserved:' .. ARGV[3] .. ':' .. ARGV[4])
 return {1, current}`
 
 const RELEASE = `
+local removed = redis.call('HDEL', KEYS[2], ARGV[1])
+if removed == 1 and redis.call('EXISTS', KEYS[1]) == 1 then
+  return redis.call('DECR', KEYS[1])
+end
+return 0`
+
+const RELEASE_OBSERVED = `
+if ARGV[2] ~= '' and redis.call('GET', KEYS[3]) ~= ARGV[2] then return -2 end
+if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[3] then return 0 end
 local removed = redis.call('HDEL', KEYS[2], ARGV[1])
 if removed == 1 and redis.call('EXISTS', KEYS[1]) == 1 then
   return redis.call('DECR', KEYS[1])
@@ -59,25 +70,33 @@ if current > 0 and redis.call('EXISTS', KEYS[2]) == 0 then
   return -1
 end
 if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then
-  redis.call('HSET', KEYS[2], ARGV[1], 'active')
+  redis.call('HSET', KEYS[2], ARGV[1], 'active:' .. ARGV[2])
   return 0
 end
-redis.call('HSET', KEYS[2], ARGV[1], 'active')
+redis.call('HSET', KEYS[2], ARGV[1], 'active:' .. ARGV[2])
 redis.call('INCR', KEYS[1])
 return 1`
 
 const ENSURE_ACTIVE = `
-for _, boxId in ipairs(ARGV) do
-  if redis.call('HEXISTS', KEYS[2], boxId) == 1 then
-    redis.call('HSET', KEYS[2], boxId, 'active')
+if ARGV[2] ~= '' and redis.call('GET', KEYS[3]) ~= ARGV[2] then return -2 end
+local observedAt = tonumber(ARGV[1])
+for index = 3, #ARGV do
+  local boxId = ARGV[index]
+  local existing = redis.call('HGET', KEYS[2], boxId)
+  if existing then
+    local existingAt = tonumber(string.match(existing, '^active:(%d+)$') or '0')
+    if existingAt < observedAt then
+      redis.call('HSET', KEYS[2], boxId, 'active:' .. ARGV[1])
+    end
   else
-    redis.call('HSET', KEYS[2], boxId, 'active')
+    redis.call('HSET', KEYS[2], boxId, 'active:' .. ARGV[1])
     redis.call('INCR', KEYS[1])
   end
 end
 return 0`
 
 const BEGIN_RECONCILIATION = `
+if ARGV[1] ~= '' and redis.call('GET', KEYS[4]) ~= ARGV[1] then return -2 end
 if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('EXISTS', KEYS[3]) == 0 then
   redis.call('DEL', KEYS[3])
 else
@@ -90,6 +109,7 @@ redis.call('SET', KEYS[1], '0', 'NX')
 return 0`
 
 const FINISH_RECONCILIATION = `
+if ARGV[1] ~= '' and redis.call('GET', KEYS[4]) ~= ARGV[1] then return -2 end
 if redis.call('EXISTS', KEYS[1]) == 0 then
   redis.call('DEL', KEYS[3])
   return -1
@@ -110,12 +130,13 @@ type QuotaKeys = { count: string; boxes: string; ready: string }
 export class BoxCreationQuotaService {
   private readonly logger = new Logger(BoxCreationQuotaService.name)
   private readonly dirtyOrganizations = new Set<string>()
-  private readonly reconciliations = new Map<string, Promise<void>>()
+  private readonly reconciliations = new Map<string, Promise<boolean>>()
 
   constructor(
     @InjectRedis() private readonly redis: Redis,
     private readonly dataSource: DataSource,
     private readonly configService: TypedConfigService,
+    private readonly redisLockProvider: RedisLockProvider,
   ) {}
 
   get enabled(): boolean {
@@ -135,6 +156,7 @@ export class BoxCreationQuotaService {
       admission = await this.acquire(organizationId, boxId, limit)
     }
     if (admission[0] === -1) {
+      this.dirtyOrganizations.add(organizationId)
       throw new BoxCreationAdmissionUnavailableError('Box creation quota is not initialized', 5)
     }
     if (admission[0] === 2) {
@@ -177,7 +199,15 @@ export class BoxCreationQuotaService {
     if (!this.enabled || organizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) return
     const keys = this.keys(organizationId)
     try {
-      const tracked = (await this.redis.eval(TRACK_ACTIVE, 3, keys.count, keys.boxes, keys.ready, boxId)) as number
+      const tracked = (await this.redis.eval(
+        TRACK_ACTIVE,
+        3,
+        keys.count,
+        keys.boxes,
+        keys.ready,
+        boxId,
+        String(Date.now()),
+      )) as number
       if (tracked === -1) this.dirtyOrganizations.add(organizationId)
     } catch (error) {
       this.dirtyOrganizations.add(organizationId)
@@ -204,9 +234,8 @@ export class BoxCreationQuotaService {
     }
   }
 
-  // POC: process-local scheduling permits replica overlap, loses work on exit,
-  // and stops at zero replicas. Corrections are idempotent by Box ID. A future
-  // distributed lease or dedicated worker must provide bounded recovery time.
+  // Local singleflight avoids duplicate work within a process; each organization
+  // also has a renewable distributed lease so replicas do not repeat full scans.
   @Cron(CronExpression.EVERY_MINUTE, { name: 'box-creation-quota-reconciliation', waitForCompletion: true })
   async reconcileDirty(): Promise<void> {
     if (!this.enabled) return
@@ -219,7 +248,7 @@ export class BoxCreationQuotaService {
     }
     for (const organizationId of organizations) {
       try {
-        await this.reconcileShared(organizationId)
+        if (!(await this.reconcileShared(organizationId))) this.dirtyOrganizations.add(organizationId)
       } catch (error) {
         this.dirtyOrganizations.add(organizationId)
         this.logger.warn(`Redis quota reconciliation failed for ${organizationId}: ${this.errorMessage(error)}`)
@@ -227,9 +256,20 @@ export class BoxCreationQuotaService {
     }
   }
 
-  async reconcileOrganization(organizationId: string): Promise<void> {
+  async reconcileOrganization(organizationId: string, signal?: AbortSignal, fencingToken?: string): Promise<void> {
     const keys = this.keys(organizationId)
-    await this.redis.eval(BEGIN_RECONCILIATION, 3, keys.count, keys.boxes, keys.ready)
+    const begun = await this.redis.eval(
+      BEGIN_RECONCILIATION,
+      4,
+      keys.count,
+      keys.boxes,
+      keys.ready,
+      this.leaseKey(organizationId),
+      fencingToken ?? '',
+    )
+    this.assertLeaseOwned(begun)
+    signal?.throwIfAborted()
+    const startedAt = Date.now()
     const boxRepository = this.dataSource.getRepository(Box)
     const activeBoxes = await boxRepository.find({
       where: {
@@ -244,15 +284,31 @@ export class BoxCreationQuotaService {
     const ids = Array.from(activeIds)
     for (let offset = 0; offset < ids.length; offset += RECONCILE_BATCH_SIZE) {
       const batch = ids.slice(offset, offset + RECONCILE_BATCH_SIZE)
-      await this.redis.eval(ENSURE_ACTIVE, 2, keys.count, keys.boxes, ...batch)
+      signal?.throwIfAborted()
+      const ensured = await this.redis.eval(
+        ENSURE_ACTIVE,
+        3,
+        keys.count,
+        keys.boxes,
+        this.leaseKey(organizationId),
+        String(startedAt),
+        fencingToken ?? '',
+        ...batch,
+      )
+      this.assertLeaseOwned(ensured)
     }
 
     const recorded = await this.redis.hgetall(keys.boxes)
     const now = Date.now()
     for (const [boxId, value] of Object.entries(recorded)) {
+      signal?.throwIfAborted()
       if (activeIds.has(boxId)) continue
+      const activeAt = Number(value.startsWith('active:') ? value.slice('active:'.length) : 0)
+      // The PG snapshot predates this observation; never release a Box that
+      // finalized after reconciliation started.
+      if (Number.isFinite(activeAt) && activeAt >= startedAt) continue
       if (value.startsWith('reserved:')) {
-        const reservedAt = Number(value.slice('reserved:'.length))
+        const reservedAt = Number(value.slice('reserved:'.length).split(':', 1)[0])
         if (Number.isFinite(reservedAt) && now - reservedAt < RESERVATION_GRACE_MS) {
           const excluded = await boxRepository.exists({
             where: {
@@ -264,9 +320,19 @@ export class BoxCreationQuotaService {
           if (!excluded) continue
         }
       }
-      await this.release(organizationId, boxId)
+      await this.releaseObserved(organizationId, boxId, value, fencingToken)
     }
-    const ready = (await this.redis.eval(FINISH_RECONCILIATION, 3, keys.count, keys.boxes, keys.ready)) as number
+    signal?.throwIfAborted()
+    const ready = (await this.redis.eval(
+      FINISH_RECONCILIATION,
+      4,
+      keys.count,
+      keys.boxes,
+      keys.ready,
+      this.leaseKey(organizationId),
+      fencingToken ?? '',
+    )) as number
+    this.assertLeaseOwned(ready)
     if (ready === -1) throw new Error('Redis quota keys disappeared during reconciliation')
   }
 
@@ -282,6 +348,7 @@ export class BoxCreationQuotaService {
         String(limit),
         boxId,
         String(Date.now()),
+        randomUUID(),
       )) as AdmissionResult
     } catch (error) {
       this.logger.warn(`Redis box quota is unavailable for ${organizationId}: ${this.errorMessage(error)}`)
@@ -294,6 +361,26 @@ export class BoxCreationQuotaService {
     await this.redis.eval(RELEASE, 2, keys.count, keys.boxes, boxId)
   }
 
+  private async releaseObserved(
+    organizationId: string,
+    boxId: string,
+    observedValue: string,
+    fencingToken?: string,
+  ): Promise<void> {
+    const keys = this.keys(organizationId)
+    const released = await this.redis.eval(
+      RELEASE_OBSERVED,
+      3,
+      keys.count,
+      keys.boxes,
+      this.leaseKey(organizationId),
+      boxId,
+      fencingToken ?? '',
+      observedValue,
+    )
+    this.assertLeaseOwned(released)
+  }
+
   private async releaseAfterFailure(organizationId: string, boxId: string): Promise<void> {
     try {
       await this.release(organizationId, boxId)
@@ -303,14 +390,25 @@ export class BoxCreationQuotaService {
     }
   }
 
-  private reconcileShared(organizationId: string): Promise<void> {
+  private reconcileShared(organizationId: string): Promise<boolean> {
     const current = this.reconciliations.get(organizationId)
     if (current) return current
-    const running = this.reconcileOrganization(organizationId).finally(() => {
+    const running = this.reconcileWithLease(organizationId).finally(() => {
       this.reconciliations.delete(organizationId)
     })
     this.reconciliations.set(organizationId, running)
     return running
+  }
+
+  private async reconcileWithLease(organizationId: string): Promise<boolean> {
+    const lease = await this.redisLockProvider.acquireLease(this.leaseKey(organizationId), 60)
+    // Another replica owns the repair. Keep scheduled dirty work for the next
+    // pass; initialization callers still recheck admission after this attempt.
+    if (!lease) return false
+    await withRedisLockLease(lease, (signal) =>
+      this.reconcileOrganization(organizationId, signal, lease.fencingToken),
+    )
+    return true
   }
 
   private async readyOrganizations(): Promise<string[]> {
@@ -330,6 +428,14 @@ export class BoxCreationQuotaService {
   private keys(organizationId: string): QuotaKeys {
     const prefix = `box:quota:{${encodeURIComponent(organizationId)}}`
     return { count: `${prefix}:count`, boxes: `${prefix}:boxes`, ready: `${prefix}:ready` }
+  }
+
+  private leaseKey(organizationId: string): string {
+    return `box:quota:{${encodeURIComponent(organizationId)}}:reconcile`
+  }
+
+  private assertLeaseOwned(result: unknown): void {
+    if (result === -2) throw new LockOwnershipLostError('Redis quota reconciliation lease was lost')
   }
 
   private errorMessage(error: unknown): string {

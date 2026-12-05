@@ -21,6 +21,7 @@ import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.erro
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { BoxRepository } from '../repositories/box.repository'
 import { BoxCreationQuotaService } from './box-creation-quota.service'
+import { LockOwnershipLostError, RedisLockProvider } from '../common/redis-lock.provider'
 
 const describeIfServices = process.env.DB_HOST && process.env.REDIS_HOST ? describe : describe.skip
 const schemaName = `redis_box_quota_${process.pid}_${randomUUID().replaceAll('-', '')}`
@@ -93,7 +94,7 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
         return undefined
       }),
     }
-    quota = new BoxCreationQuotaService(redis, dataSource, config as never)
+    quota = new BoxCreationQuotaService(redis, dataSource, config as never, new RedisLockProvider(redis))
     events = new EventEmitter2()
     events.on(BoxEvents.STATE_UPDATED, (event: BoxStateUpdatedEvent) => {
       void quota.handleBoxStateUpdated(event)
@@ -272,9 +273,9 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
     expect(await postgresBoxCount()).toBe(1)
   }, 20_000)
 
-  it('keeps concurrent replica reconciliation idempotent without a distributed lease', async () => {
+  it('keeps concurrent replica reconciliation idempotent', async () => {
     await boxes.insert(Array.from({ length: 5 }, (_, index) => newBox(`replica-${index}`)))
-    const otherReplica = new BoxCreationQuotaService(redis, dataSource, { get: () => true } as never)
+    const otherReplica = new BoxCreationQuotaService(redis, dataSource, { get: () => true } as never, new RedisLockProvider(redis))
 
     await Promise.all([quota.reconcileOrganization(organizationId), otherReplica.reconcileOrganization(organizationId)])
 
@@ -315,6 +316,137 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
 
     await expectRedisCount(organizationId, 1)
     expect(await postgresBoxCount()).toBe(1)
+  }, 20_000)
+
+  it('does not scan a ready organization while another replica owns its lease', async () => {
+    await quota.reconcileOrganization(organizationId)
+    const locks = new RedisLockProvider(redis)
+    const lease = await locks.acquireLease(`box:quota:{${encodeURIComponent(organizationId)}}:reconcile`, 60)
+    expect(lease).not.toBeNull()
+    const reconcile = jest.spyOn(quota, 'reconcileOrganization')
+    try {
+      await quota.reconcileDirty()
+      expect(reconcile).not.toHaveBeenCalled()
+    } finally {
+      await lease?.release()
+      reconcile.mockRestore()
+    }
+  }, 20_000)
+
+  it('fences mutations from a superseded reconciliation owner', async () => {
+    const locks = new RedisLockProvider(redis)
+    const key = `box:quota:{${encodeURIComponent(organizationId)}}:reconcile`
+    const first = await locks.acquireLease(key, 60)
+    expect(first).not.toBeNull()
+    await redis.del(key)
+    const successor = await locks.acquireLease(key, 60)
+    expect(successor).not.toBeNull()
+    try {
+      await expect(
+        quota.reconcileOrganization(organizationId, undefined, first!.fencingToken),
+      ).rejects.toBeInstanceOf(LockOwnershipLostError)
+    } finally {
+      await first?.release()
+      await successor?.release()
+    }
+  }, 20_000)
+
+  it('does not release an active Box admitted after the PG snapshot', async () => {
+    await quota.reconcileOrganization(organizationId)
+    const find = boxes.find.bind(boxes)
+    let releaseSnapshot!: () => void
+    let snapshotReady!: () => void
+    const ready = new Promise<void>((resolve) => (snapshotReady = resolve))
+    const release = new Promise<void>((resolve) => (releaseSnapshot = resolve))
+    const spy = jest.spyOn(boxes, 'find').mockImplementation(async (options?: any) => {
+      const snapshot = await find(options)
+      snapshotReady()
+      await release
+      return snapshot
+    })
+    try {
+      const reconciling = quota.reconcileOrganization(organizationId)
+      await ready
+      const admitted = newBox('admitted-during-reconcile')
+      await boxes.insert(admitted)
+      await quota.trackCommitted(organizationId, admitted.id)
+      releaseSnapshot()
+      await reconciling
+    } finally {
+      releaseSnapshot()
+      spy.mockRestore()
+    }
+
+    await expectRedisCount(organizationId, 1)
+  }, 20_000)
+
+  it('does not release a reservation that becomes active after the Redis snapshot', async () => {
+    await quota.reconcileOrganization(organizationId)
+    const boxId = 'activated-during-reconcile'
+    await redis.hset(keys(organizationId).boxes, boxId, 'reserved:1')
+    await redis.incr(keys(organizationId).count)
+
+    const readHash = redis.hgetall.bind(redis)
+    let releaseSnapshot!: () => void
+    let snapshotReady!: () => void
+    const ready = new Promise<void>((resolve) => (snapshotReady = resolve))
+    const release = new Promise<void>((resolve) => (releaseSnapshot = resolve))
+    const spy = jest.spyOn(redis, 'hgetall').mockImplementation(async (key: string) => {
+      const snapshot = await readHash(key)
+      snapshotReady()
+      await release
+      return snapshot
+    })
+    try {
+      const reconciling = quota.reconcileOrganization(organizationId)
+      await ready
+      await quota.trackCommitted(organizationId, boxId)
+      releaseSnapshot()
+      await reconciling
+    } finally {
+      releaseSnapshot()
+      spy.mockRestore()
+    }
+
+    await expectRedisCount(organizationId, 1)
+    expect((await redis.hget(keys(organizationId).boxes, boxId))?.startsWith('active:')).toBe(true)
+  }, 20_000)
+
+  it('does not release a same-ID reservation recreated with the same timestamp', async () => {
+    await quota.reconcileOrganization(organizationId)
+    const boxId = 'recreated-reservation'
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1)
+    await quota.reserveExisting(organizationId, boxId, 10)
+
+    const readHash = redis.hgetall.bind(redis)
+    let releaseSnapshot!: () => void
+    let snapshotReady!: () => void
+    const ready = new Promise<void>((resolve) => (snapshotReady = resolve))
+    const release = new Promise<void>((resolve) => (releaseSnapshot = resolve))
+    const hashSpy = jest.spyOn(redis, 'hgetall').mockImplementation(async (key: string) => {
+      const snapshot = await readHash(key)
+      snapshotReady()
+      await release
+      return snapshot
+    })
+    try {
+      now.mockReturnValue(2_000_000_000_000)
+      const reconciling = quota.reconcileOrganization(organizationId)
+      await ready
+      await quota.releaseExisting(organizationId, boxId)
+      now.mockReturnValue(1)
+      await quota.reserveExisting(organizationId, boxId, 10)
+      now.mockReturnValue(2_000_000_000_000)
+      releaseSnapshot()
+      await reconciling
+    } finally {
+      releaseSnapshot()
+      hashSpy.mockRestore()
+      now.mockRestore()
+    }
+
+    await expectRedisCount(organizationId, 1)
+    expect(await redis.hexists(keys(organizationId).boxes, boxId)).toBe(1)
   }, 20_000)
 
   it('isolates quota counters by organization', async () => {

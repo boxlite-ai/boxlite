@@ -184,6 +184,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     })
   }
 
+  async countRejectedForCompensation(): Promise<number> {
+    return this.repository.count({
+      where: { creationAdmission: BoxCreationAdmission.REJECTED, state: Not(BoxState.DESTROYED) },
+    })
+  }
+
   async findExpiredPendingAdmission(olderThan: Date, limit = 100): Promise<Box[]> {
     return this.repository.find({
       where: {
@@ -212,7 +218,13 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       [id, from, to, reason ?? null],
     )) as [Record<string, unknown>[], number]
     if (rows.length !== 1) throw new BoxConflictError()
-    return this.manager.create(Box, rows[0])
+    const box = this.manager.create(Box, rows[0])
+    this.boxLookupCacheInvalidationService.invalidate({
+      id: box.id,
+      organizationId: box.organizationId,
+      name: box.name,
+    })
+    return box
   }
 
 

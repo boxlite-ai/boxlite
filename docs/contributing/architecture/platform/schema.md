@@ -509,6 +509,12 @@ index instead of a scan. `enforceInvariants()` on the entity re-derives
 `pending` on every write, and nulls `runnerId` once a box reaches `destroyed`
 or `archived`.
 
+`creationAdmission` is independent of lifecycle state. Pending/rejected rows remain
+available for control-plane diagnosis and compensation, but proxy, WebSocket attach,
+and tunnel creation reject them. Admission transitions are conditional UPDATEs and
+invalidate Box lookup variants. Rejected rows are soft-deleted by the compensation
+worker after no active CREATE/DESTROY job remains.
+
 | Column | Type | Notes |
 | ------ | ---- | ----- |
 | `id` | `character varying(12)` | primary key |
@@ -525,6 +531,9 @@ or `archived`.
 | `state` | `enum` | 13 values, default `unknown` |
 | `desiredState` | `enum` | `started` \| `stopped` \| `destroyed` \| `resized` |
 | `pending` | `boolean` | default `false` |
+| `creationAdmission` | `text` | `pending` \| `admitted` \| `rejected`; existing rows default `admitted` |
+| `creationAdmissionReason` | `text` | nullable rejection reason |
+| `creationAdmissionUpdatedAt` | `timestamptz` | nullable; application-stamped on new writes and admission transitions |
 | `recoverable` | `boolean` | default `false` |
 | `errorReason` | `character varying` | nullable |
 | `cpu` | `double precision` | default `2`; CPU allocation in cores, precision `0.001` |
@@ -574,7 +583,9 @@ after the owning App or environment is purged.
 
 **Partial indexes:** `(runnerId, state, desiredState)` where `pending = false`
 · `(id)` where `pending = true` · `(id)` where
-`state NOT IN ('destroyed','archived')`.
+`state NOT IN ('destroyed','archived')` · `(creationAdmission,
+creationAdmissionUpdatedAt)` where `creationAdmission <> 'admitted'`, created
+concurrently before speculative creation is enabled.
 
 **GIN indexes:** `labels` and `volumes`, both `jsonb_path_ops`.
 

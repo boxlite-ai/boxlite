@@ -247,8 +247,8 @@ export class Box {
   @Column({ type: 'text', nullable: true })
   creationAdmissionReason?: string | null
 
-  @Column({ type: 'timestamptz', default: () => 'now()' })
-  creationAdmissionUpdatedAt: Date = new Date()
+  @Column({ type: 'timestamptz', nullable: true })
+  creationAdmissionUpdatedAt?: Date | null
 
   @Column({ type: 'character varying' })
   authToken = nanoid(32).toLowerCase()

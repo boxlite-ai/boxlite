@@ -17,6 +17,7 @@ import type { User } from '../user/user.entity'
 import { SystemRole } from '../user/enums/system-role.enum'
 import type { ApiKey } from '../api-key/api-key.entity'
 import { BoxService } from '../box/services/box.service'
+import { isBoxCommerciallyAdmitted } from '../box/utils/box-admission.util'
 import { RunnerService } from '../box/services/runner.service'
 import type { Runner } from '../box/entities/runner.entity'
 import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
@@ -160,6 +161,10 @@ export class BoxliteWsProxyService {
     try {
       const box = await this.boxService.findOneByIdOrName(match.boxId, auth.organization.id)
       if (socket.destroyed) return
+      if (!isBoxCommerciallyAdmitted(box)) {
+        respondAndClose(socket, 409, 'Conflict')
+        return
+      }
       if (!box?.runnerId) {
         respondAndClose(socket, 404, 'Not Found')
         return
