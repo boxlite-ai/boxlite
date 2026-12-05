@@ -356,7 +356,18 @@ fn inspect_system_dirs(root: &Path) -> Vec<SystemDir> {
 /// non-`NotFound` metadata errors.
 fn resolve_destination(dest: &Path) -> Option<PathBuf> {
     let dest: PathBuf = dest.components().collect();
-    for ancestor in dest.ancestors() {
+    match dest.canonicalize() {
+        Ok(canonical) => return Some(canonical),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // `canonicalize` returns `NotFound` for dangling symlinks too.
+            if std::fs::symlink_metadata(&dest).is_ok() {
+                return None;
+            }
+        }
+        Err(_) => return None,
+    }
+
+    for ancestor in dest.ancestors().skip(1) {
         match std::fs::symlink_metadata(ancestor) {
             Ok(_) => {
                 let canonical = ancestor.canonicalize().ok()?;
@@ -386,7 +397,7 @@ impl BwrapCommand {
     /// Create a new bwrap command builder with default isolation settings.
     pub fn new() -> Self {
         Self {
-            args: Vec::new(),
+            args: Vec::with_capacity(64),
             env_vars: Vec::new(),
         }
     }
@@ -439,18 +450,54 @@ impl BwrapCommand {
 
     pub(crate) fn with_system_dirs(&mut self, extra_destinations: &[&Path]) -> &mut Self {
         let dirs = SYSTEM_DIRS.get_or_init(|| inspect_system_dirs(Path::new("/")));
+        let entries: Vec<(&Path, Option<&Path>)> =
+            extra_destinations.iter().map(|&d| (d, None)).collect();
+        self.add_system_dirs(dirs, &entries)
+    }
+
+    pub(crate) fn with_system_dirs_resolved(
+        &mut self,
+        extra_destinations: &[(&Path, Option<&Path>)],
+    ) -> &mut Self {
+        let dirs = SYSTEM_DIRS.get_or_init(|| inspect_system_dirs(Path::new("/")));
         self.add_system_dirs(dirs, extra_destinations)
     }
 
-    fn add_system_dirs(&mut self, dirs: &[SystemDir], extra_destinations: &[&Path]) -> &mut Self {
-        let resolved_destinations: Vec<_> = extra_destinations
+    fn add_system_dirs(
+        &mut self,
+        dirs: &[SystemDir],
+        extra_destinations: &[(&Path, Option<&Path>)],
+    ) -> &mut Self {
+        if !dirs.iter().any(|d| matches!(d, SystemDir::UsrAlias { .. })) {
+            for dir in dirs {
+                if let SystemDir::Bind(path) = dir {
+                    self.ro_bind(path, path);
+                }
+            }
+            return self;
+        }
+
+        let mut seen: std::collections::HashMap<&Path, Option<PathBuf>> =
+            std::collections::HashMap::with_capacity(extra_destinations.len());
+        let resolved_destinations: Vec<(&Path, Option<PathBuf>)> = extra_destinations
             .iter()
-            .map(|dest| {
-                let resolved = (dest.is_absolute()
-                    && !dest.components().any(|part| part == Component::ParentDir))
-                .then(|| resolve_destination(dest))
-                .flatten();
-                (*dest, resolved)
+            .map(|&(dest, pre_resolved)| {
+                let resolved = if let Some(cached) = seen.get(dest) {
+                    cached.clone()
+                } else {
+                    let valid = dest.is_absolute()
+                        && !dest.components().any(|part| part == Component::ParentDir);
+                    let r = if !valid {
+                        None
+                    } else if let Some(canonical) = pre_resolved {
+                        Some(canonical.to_path_buf())
+                    } else {
+                        resolve_destination(dest)
+                    };
+                    seen.insert(dest, r.clone());
+                    r
+                };
+                (dest, resolved)
             })
             .collect();
 

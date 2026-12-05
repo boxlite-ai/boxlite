@@ -217,3 +217,116 @@ fn apply_readonly_parent_suppresses_writable_child_in_bwrap() {
         "independent writable control directory must be writable"
     );
 }
+
+#[test]
+fn apply_skips_network_binds_when_network_disabled() {
+    let limits = ResourceLimits::default();
+    let ctx = SandboxContext {
+        id: "test-net-disabled",
+        paths: Vec::new(),
+        unix_sockets: Default::default(),
+        resource_limits: &limits,
+        network_enabled: false,
+        sandbox_profile: None,
+        shim_cache_dir: None,
+        detached: true,
+    };
+
+    let cmd = Command::new("/bin/true");
+    let bwrap_cmd = BwrapSandbox::new().build_bwrap_command(&ctx, &cmd);
+    let args = bwrap_cmd.get_args();
+
+    for network_path in [
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/nsswitch.conf",
+        "/dev/net/tun",
+    ] {
+        assert!(
+            !args.iter().any(|arg| arg == network_path),
+            "unexpected network bind {network_path} when network_enabled=false: {args:?}"
+        );
+    }
+}
+
+#[test]
+fn apply_binds_existing_network_paths_when_network_enabled() {
+    let limits = ResourceLimits::default();
+    let ctx = SandboxContext {
+        id: "test-net-enabled",
+        paths: Vec::new(),
+        unix_sockets: Default::default(),
+        resource_limits: &limits,
+        network_enabled: true,
+        sandbox_profile: None,
+        shim_cache_dir: None,
+        detached: true,
+    };
+
+    let cmd = Command::new("/bin/true");
+    let bwrap_cmd = BwrapSandbox::new().build_bwrap_command(&ctx, &cmd);
+    let args = bwrap_cmd.get_args();
+
+    for network_path in [
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/nsswitch.conf",
+        "/dev/net/tun",
+    ] {
+        if Path::new(network_path).exists() {
+            assert!(
+                args.iter().any(|arg| arg == network_path),
+                "expected network bind {network_path} when network_enabled=true: {args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bind_mounts_resolved_matches_bind_mounts() {
+    let (_dir, root) = tempdir_with(&["work/sub", "work/locked", "aliases"]);
+    std::os::unix::fs::symlink("../work/sub", root.join("aliases/link")).unwrap();
+
+    let limits = ResourceLimits::default();
+    let ctx = SandboxContext {
+        id: "test-resolved-equiv",
+        paths: vec![
+            PathAccess {
+                path: root.join("work/sub"),
+                writable: true,
+            },
+            PathAccess {
+                path: root.join("work/locked"),
+                writable: false,
+            },
+            PathAccess {
+                path: root.join("work"),
+                writable: true,
+            },
+            PathAccess {
+                path: root.join("aliases/link"),
+                writable: false,
+            },
+        ],
+        unix_sockets: Default::default(),
+        resource_limits: &limits,
+        network_enabled: false,
+        sandbox_profile: None,
+        shim_cache_dir: None,
+        detached: false,
+    };
+
+    let paths: Vec<_> = ctx.writable_paths().chain(ctx.readonly_paths()).collect();
+    let resolved: Vec<_> = paths.iter().map(|pa| pa.path.canonicalize().ok()).collect();
+
+    let from_ctx: Vec<_> = bind_mounts(&ctx)
+        .into_iter()
+        .map(|pa| (pa.path.clone(), pa.writable))
+        .collect();
+    let from_resolved: Vec<_> = bind_mounts_resolved(&paths, &resolved)
+        .into_iter()
+        .map(|pa| (pa.path.clone(), pa.writable))
+        .collect();
+
+    assert_eq!(from_resolved, from_ctx);
+}

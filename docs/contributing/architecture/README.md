@@ -264,6 +264,12 @@ described in [Security](../../concepts/security.md).
 
 **Source:** `src/boxlite/src/jailer/`
 
+On Linux (`bwrap`), `BwrapSandbox::apply` canonicalizes sandbox paths once and shares successful
+`canonicalize` results between `BwrapCommand::with_system_dirs_resolved` (falling back to
+`resolve_destination` on failures, with per-destination deduplication) and `bind_mounts_resolved`,
+and omits `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`, and `/dev/net/tun` mounts when
+`network_enabled` is `false`.
+
 ### Portal (host-guest communication)
 
 gRPC-based communication layer between host and guest.
