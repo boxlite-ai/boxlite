@@ -296,8 +296,8 @@ impl BoxWatcher {
     }
 
     #[cfg(test)]
-    pub(crate) fn shim_identity(&self) -> PidRecord {
-        self.shim
+    pub(crate) fn simulate_pid_reuse(&mut self, replacement: u32) {
+        self.shim.pid = replacement;
     }
 
     fn observed_run(&self) -> BoxRun {

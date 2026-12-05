@@ -205,7 +205,8 @@ fn process_start_time_macos(pid: u32) -> Option<u64> {
         libc::proc_pidinfo(
             pid as i32,
             libc::PROC_PIDTBSDINFO,
-            0,
+            // XNU includes unreaped children in this lookup when arg is nonzero.
+            1,
             info.as_mut_ptr().cast(),
             expected_size,
         )
@@ -323,6 +324,38 @@ mod tests {
         assert!(!reaped.success());
         assert_ne!(recorded.start_time, None);
         assert_eq!(observed, Some(ProcessExit::Unknown));
+    }
+
+    #[tokio::test]
+    async fn recovered_exit_reaps_only_the_verified_child() {
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = process_start_time(pid).unwrap();
+        drop(child.stdin.take());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while is_process_alive(pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let observe = |start| {
+            ProcessMonitor::from_record(crate::util::PidRecord {
+                pid,
+                start_time: Some(start),
+            })
+            .try_wait()
+        };
+        let other = observe(start + 1);
+        let original = observe(start);
+        let remaining = child.wait();
+        assert_eq!(other, Some(ProcessExit::Unknown));
+        assert_eq!(original, Some(ProcessExit::Code(0)));
+        assert_eq!(remaining.unwrap_err().raw_os_error(), Some(libc::ECHILD));
     }
 
     #[test]

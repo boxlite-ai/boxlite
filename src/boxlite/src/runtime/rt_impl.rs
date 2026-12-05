@@ -3656,8 +3656,10 @@ mod tests {
         reopened.remove_box(&config.id, true).unwrap();
     }
 
-    #[test]
-    fn test_recovery_promotes_configured_box_with_verified_live_shim() {
+    #[tokio::test]
+    async fn test_recovery_promotes_configured_box_with_verified_live_shim() {
+        // Give the shim a distinct start tick from this test process on Linux.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let (runtime, _dir) = create_test_runtime();
         let (pid, child) = spawn_dummy_process();
         let child = ChildGuard(child);
@@ -3680,16 +3682,16 @@ mod tests {
         assert_eq!(persisted_before.status, BoxStatus::Configured);
         assert!(persisted_before.pid.is_none());
 
-        let watchers = runtime.recover_boxes().expect("Failed to recover boxes");
-        let expected_start = crate::util::process_start_time(pid).unwrap();
+        let mut watchers = runtime.recover_boxes().expect("Failed to recover boxes");
         assert_eq!(watchers.len(), 1);
-        assert_eq!(
-            watchers[0].shim_identity(),
-            crate::util::PidRecord {
-                pid,
-                start_time: Some(expected_start),
-            }
-        );
+        let mut watcher = watchers.pop().unwrap();
+        // The lookup now addresses a different, live OS process. Recovery and
+        // the actual watcher supply the fingerprint and decide whether to wait.
+        watcher.simulate_pid_reuse(std::process::id());
+        tokio::time::timeout(std::time::Duration::from_secs(2), watcher.spawn())
+            .await
+            .expect("recovered watcher waited for the replacement process")
+            .unwrap();
 
         let (_, recovered) = runtime.box_manager.box_by_id(&config.id).unwrap().unwrap();
         assert_eq!(recovered.status, BoxStatus::Running);

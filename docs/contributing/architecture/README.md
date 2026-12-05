@@ -149,6 +149,16 @@ verified value and checks it on each poll. A different fingerprint means the
 original shim has exited, even if its numeric PID is live. A PID-only file
 provides liveness alone.
 
+```text
+Shim exits → acquire lifecycle lock → refresh PID and box start time
+             ↑                        ├─ newer run or missing row → done
+             │                        └─ same run → write Stopped
+             │                                      ├─ success → done
+             └────────── backoff (100 ms to 30 s) ←─┘ failure
+
+Runtime shutdown → cancel lock waits and backoff → drain recovered tasks → return
+```
+
 Opening a handle for the same persisted PID and box start time reuses the
 recovered task. Async runtime shutdown cancels these tasks, including any wait
 for lifecycle admission or retry, and waits for them to release their runtime
