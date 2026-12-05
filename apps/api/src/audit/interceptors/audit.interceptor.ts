@@ -80,21 +80,22 @@ export class AuditInterceptor implements NestInterceptor {
     try {
       const deadline = performance.now() + AUDIT_WRITE_TIMEOUT_MS
       const actor = this.resolveActor(request.user)
-      const auditLog = await this.auditService.createLog(
-        {
-          actorId: actor.actorId,
-          actorEmail: actor.actorEmail,
-          organizationId: this.resolveOrganizationId(auditContext, request) ?? actor.organizationId,
-          action: auditContext.action,
-          targetType: auditContext.targetType,
-          targetId: this.resolveTargetId(auditContext, request),
-          ipAddress: request.ip,
-          userAgent: request.get('user-agent'),
-          source: request.get(CustomHeaders.SOURCE.name),
-          metadata: this.resolveRequestMetadata(auditContext, request),
-        },
-        remainingAuditTime(deadline),
-      )
+      const input = {
+        actorId: actor.actorId,
+        actorEmail: actor.actorEmail,
+        organizationId: this.resolveOrganizationId(auditContext, request) ?? actor.organizationId,
+        action: auditContext.action,
+        targetType: auditContext.targetType,
+        targetId: this.resolveTargetId(auditContext, request),
+        ipAddress: request.ip,
+        userAgent: request.get('user-agent'),
+        source: request.get(CustomHeaders.SOURCE.name),
+        metadata: this.resolveRequestMetadata(auditContext, request),
+      }
+      const auditLog =
+        auditContext.completion === 'response'
+          ? await this.auditService.createLog(input, remainingAuditTime(deadline), true)
+          : await this.auditService.createLog(input, remainingAuditTime(deadline))
 
       const completeResponse =
         auditContext.completion === 'response'
@@ -103,7 +104,7 @@ export class AuditInterceptor implements NestInterceptor {
               auditLog,
               request,
               response,
-              await this.auditService.keepPendingLogAlive(auditLog.id, remainingAuditTime(deadline)),
+              await this.auditService.keepPendingLogAlive(auditLog.id),
             )
           : undefined
       try {

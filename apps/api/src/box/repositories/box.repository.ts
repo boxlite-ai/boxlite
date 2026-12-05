@@ -283,30 +283,29 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     box.assertValid()
     const invariantChanges = box.enforceInvariants()
 
-    await this.withCreationAdmission(box.organizationId, maxCreatedBoxes, async (entityManager) => {
-      const result = await entityManager.update(
-        Box,
-        {
-          id: previousBox.id,
-          state: previousBox.state,
-          desiredState: previousBox.desiredState,
-          pending: previousBox.pending,
-          organizationId: previousBox.organizationId,
-        },
-        { ...updateData, ...invariantChanges },
-      )
-      if (!result.affected) {
-        throw new BoxConflictError()
-      }
-      box.updatedAt = new Date()
-
-      if (
-        (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
-        ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)
-      ) {
-        await this.upsertLastActivity(entityManager, id, box.updatedAt)
-      }
-    })
+    const activityChanged =
+      (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
+      ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)
+    if (maxCreatedBoxes === undefined && activityChanged) {
+      box.updatedAt = await this.updateWithLastActivity(previousBox, { ...updateData, ...invariantChanges })
+    } else {
+      await this.withCreationAdmission(box.organizationId, maxCreatedBoxes, async (entityManager) => {
+        const result = await entityManager.update(
+          Box,
+          {
+            id: previousBox.id,
+            state: previousBox.state,
+            desiredState: previousBox.desiredState,
+            pending: previousBox.pending,
+            organizationId: previousBox.organizationId,
+          },
+          { ...updateData, ...invariantChanges },
+        )
+        if (!result.affected) throw new BoxConflictError()
+        box.updatedAt = new Date()
+        if (activityChanged) await this.upsertLastActivity(entityManager, id, box.updatedAt)
+      })
+    }
 
     this.emitUpdateEvents(box, previousBox)
     this.invalidateLookupCacheOnUpdate(box, previousBox)
@@ -767,6 +766,74 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       .execute()
 
     return (claimed.raw as Array<{ boxId: string }>).length
+  }
+
+  async completeCreateBox(boxId: string, updateData: Partial<Box>): Promise<Box | null> {
+    const update = this.manager
+      .createQueryBuilder()
+      .update(Box)
+      .set({ ...updateData, pending: false })
+      .where({ id: boxId, desiredState: BoxDesiredState.STARTED, pending: true })
+      .andWhere('state IN (:...states)', {
+        states: [BoxState.UNKNOWN, BoxState.CREATING, BoxState.STARTING],
+      })
+      .andWhere('EXISTS (SELECT 1 FROM previous_box WHERE previous_box.id = "box"."id")')
+      .returning('*')
+    const [updateStatement, parameters] = update.getQueryAndParameters()
+    const previousIdParameter = parameters.length + 1
+    const rows: Array<Partial<Box> & { previousState: BoxState }> = await this.manager.query(
+      `WITH previous_box AS (
+         SELECT id, state FROM box WHERE id = $${previousIdParameter} FOR UPDATE
+       ), updated_box AS (${updateStatement}), activity AS (
+         INSERT INTO box_last_activity ("boxId", "lastActivityAt")
+         SELECT id, "updatedAt" FROM updated_box
+         ON CONFLICT ("boxId") DO UPDATE SET "lastActivityAt" = EXCLUDED."lastActivityAt"
+         RETURNING "boxId"
+       )
+       SELECT updated_box.*, previous_box.state AS "previousState"
+       FROM updated_box JOIN previous_box ON previous_box.id = updated_box.id`,
+      [...parameters, boxId],
+    )
+    if (rows.length === 0) return null
+
+    const { previousState, ...raw } = rows[0]
+    const box = this.manager.create(Box, raw)
+    const previousBox = this.manager.create(Box, { ...raw, state: previousState, pending: true })
+    this.emitUpdateEvents(box, previousBox)
+    this.invalidateLookupCacheOnUpdate(box, previousBox)
+    await this.afterBoxWrite(box, previousBox)
+    return box
+  }
+
+  private async updateWithLastActivity(
+    previousBox: Pick<Box, 'id' | 'state' | 'desiredState' | 'pending' | 'organizationId'>,
+    updateData: Partial<Box>,
+  ): Promise<Date> {
+    const update = this.manager
+      .createQueryBuilder()
+      .update(Box)
+      .set(updateData)
+      .where({
+        id: previousBox.id,
+        state: previousBox.state,
+        desiredState: previousBox.desiredState,
+        pending: previousBox.pending,
+        organizationId: previousBox.organizationId,
+      })
+      .returning(['id', 'updatedAt'])
+    const [updateStatement, parameters] = update.getQueryAndParameters()
+    const rows: Array<{ updatedAt: Date }> = await this.manager.query(
+      `WITH updated_box AS (${updateStatement}), activity AS (
+         INSERT INTO box_last_activity ("boxId", "lastActivityAt")
+         SELECT id, "updatedAt" FROM updated_box
+         ON CONFLICT ("boxId") DO UPDATE SET "lastActivityAt" = EXCLUDED."lastActivityAt"
+         RETURNING "boxId"
+       )
+       SELECT "updatedAt" FROM updated_box`,
+      parameters,
+    )
+    if (rows.length === 0) throw new BoxConflictError()
+    return new Date(rows[0].updatedAt)
   }
 
   /**

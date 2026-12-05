@@ -129,7 +129,7 @@ describe('UsageService.handleBoxStateUpdate', () => {
         }),
     )
 
-    const handling = service.handleBoxStateUpdate(event(BoxState.STARTING)).catch((error) => error)
+    const handling = service.handleBoxStateUpdate(event(BoxState.STARTED)).catch((error) => error)
     await Promise.resolve()
     await service.onApplicationShutdown()
 
@@ -298,12 +298,13 @@ describe('UsageService.handleBoxStateUpdate', () => {
     expect(open.endAt).toBeInstanceOf(Date)
   })
 
-  it('releases the per-box lock even when the transition is not billable', async () => {
-    const { service, lease } = makeService()
+  it.each([BoxState.CREATING, BoxState.STARTING])('does not acquire the per-box lock for %s', async (state) => {
+    const { service, redisLockProvider, lease } = makeService()
 
-    await service.handleBoxStateUpdate(event(BoxState.STARTING))
+    await service.handleBoxStateUpdate(event(state))
 
-    expect(lease.release).toHaveBeenCalledTimes(1)
+    expect(redisLockProvider.waitForLease).not.toHaveBeenCalled()
+    expect(lease.release).not.toHaveBeenCalled()
   })
 
   it('does not reopen a period after lease ownership is lost while closing it', async () => {

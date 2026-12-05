@@ -10,6 +10,9 @@ import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
 import { BoxActivityService } from './box-activity.service'
+import { BoxRepository } from '../repositories/box.repository'
+import { BoxState } from '../enums/box-state.enum'
+import { BoxEvents } from '../constants/box-events.constants'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 const schemaName = `box_activity_flush_${process.pid}_${randomUUID().replaceAll('-', '')}`
@@ -139,6 +142,50 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
     // Null is not "later than everything" to Postgres — the comparison alone
     // would answer NULL and drop the write, so the guard names this case.
     expect((await activity.findOneByOrFail({ boxId: target.id })).lastActivityAt).toEqual(lastActivityAt)
+  })
+
+  it('persists a state transition and its activity through the single-statement repository path', async () => {
+    const target = box('state-activity')
+    target.pending = true
+    await boxes.insert(target)
+    const repository = new BoxRepository(
+      dataSource,
+      { emit: jest.fn() } as any,
+      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { get: () => true } as any,
+    )
+
+    const updated = await repository.update(target.id, {
+      updateData: { state: BoxState.CREATING },
+      entity: target,
+    })
+
+    expect(updated.state).toBe(BoxState.CREATING)
+    expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.CREATING)
+    expect((await activity.findOneByOrFail({ boxId: target.id })).lastActivityAt).toEqual(updated.updatedAt)
+  })
+
+  it('completes CREATE with the previous state and no separate repository read', async () => {
+    const target = box('complete-create')
+    target.pending = true
+    await boxes.insert(target)
+    const eventEmitter = { emit: jest.fn() }
+    const repository = new BoxRepository(
+      dataSource,
+      eventEmitter as any,
+      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { get: () => true } as any,
+    )
+
+    const updated = await repository.completeCreateBox(target.id, { state: BoxState.STARTED, errorReason: null })
+
+    expect(updated).toMatchObject({ state: BoxState.STARTED, pending: false })
+    expect((await boxes.findOneByOrFail({ id: target.id })).state).toBe(BoxState.STARTED)
+    expect((await activity.findOneByOrFail({ boxId: target.id })).lastActivityAt).toEqual(updated!.updatedAt)
+    expect(eventEmitter.emit).toHaveBeenCalledWith(
+      BoxEvents.STATE_UPDATED,
+      expect.objectContaining({ oldState: BoxState.UNKNOWN, newState: BoxState.STARTED }),
+    )
   })
 
   it('flushes the boxes that still exist when one in the batch is gone', async () => {

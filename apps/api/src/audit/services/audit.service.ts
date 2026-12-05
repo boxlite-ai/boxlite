@@ -74,10 +74,17 @@ export class AuditService implements OnApplicationBootstrap {
     }
   }
 
-  async createLog(createDto: CreateAuditLogInternalDto, timeoutMs?: number): Promise<AuditLog> {
+  async createLog(
+    createDto: CreateAuditLogInternalDto,
+    timeoutMs?: number,
+    withInitialLease = false,
+  ): Promise<AuditLog> {
     const auditLog = new AuditLog(createDto)
+    const values = withInitialLease
+      ? { ...auditLog, leaseExpiresAt: () => "clock_timestamp() + interval '5 minutes'" }
+      : auditLog
 
-    await this.writeWithDeadline(timeoutMs, (repository) => repository.insert(auditLog))
+    await this.writeWithDeadline(timeoutMs, (repository) => repository.insert(values))
     if (auditLog.statusCode !== undefined && this.configService.get('audit.consoleLogEnabled')) {
       this.logger.log(`AUDIT_ENTRY: ${JSON.stringify(auditLog)}`)
     }
@@ -124,20 +131,19 @@ export class AuditService implements OnApplicationBootstrap {
     return updated
   }
 
-  async keepPendingLogAlive(id: string, initialTimeoutMs = AUDIT_WRITE_TIMEOUT_MS): Promise<PendingAuditLease> {
+  async keepPendingLogAlive(id: string): Promise<PendingAuditLease> {
     const controller = new AbortController()
-    const renew = async (initial = false) => {
-      await this.writeWithDeadline(initial ? initialTimeoutMs : AUDIT_WRITE_TIMEOUT_MS, async (repository) => {
+    const renew = async () => {
+      await this.writeWithDeadline(AUDIT_WRITE_TIMEOUT_MS, async (repository) => {
         const [rows] = await repository.query(
           `UPDATE audit_log SET "leaseExpiresAt" = clock_timestamp() + interval '5 minutes'
            WHERE id = $1 AND "statusCode" IS NULL
-           ${initial ? '' : 'AND "leaseExpiresAt" > clock_timestamp()'} RETURNING id`,
+           AND "leaseExpiresAt" > clock_timestamp() RETURNING id`,
           [id],
         )
         if (rows.length !== 1) throw new Error('Pending audit lease lost')
       })
     }
-    await renew(true)
     let stopped = false
     let completion: Promise<void> | undefined
     let renewal: Promise<void> | undefined

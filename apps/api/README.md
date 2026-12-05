@@ -1752,15 +1752,17 @@ claimed once before persisting, and its listeners are removed. A client disconne
 while the initial insert is pending prevents forwarding once that insert returns.
 `finish` confirms server-side transmission, not client receipt.
 
-Before forwarding, response-completion audits acquire a five-minute database lease,
-renewed every minute. Active uploads and streaming responses remain pending beyond
-30 minutes. A failed renewal closes the response; a crashed owner's expired lease
-allows the usual age-based reconciliation. Completion stops renewal and conditionally
-updates only the still-pending, unexpired row, so a late response cannot overwrite an
-unknown result or recreate a published record. Initial audit insertion and lease acquisition
-share one five-second deadline before the handler is called. Later renewals and result
-writes each have their own five-second deadline. Pre-handler acquisition failures and
-database timeouts return 503 without invoking the handler; unexpected audit failures return 500. Result-write failures log their cause and preserve the handler's result.
+Before forwarding, response-completion audits insert a pending row with a
+five-minute lease initialized by PostgreSQL, then renew it every minute. Active
+uploads and streaming responses remain pending beyond 30 minutes. A failed renewal
+closes the response; a crashed owner's expired lease allows the usual age-based
+reconciliation. Completion stops renewal and conditionally updates only the
+still-pending, unexpired row, so a late response cannot overwrite an unknown result
+or recreate a published record. Initial audit insertion and its lease share one
+five-second deadline before the handler is called. Later renewals and result writes
+each have their own five-second deadline. Pre-handler insertion failures and
+database timeouts return 503 without invoking the handler; unexpected audit failures
+return 500. Result-write failures log their cause and preserve the handler's result.
 Deploy the additive lease-column migration before the API; all reconcilers must be
 upgraded before this protection applies. Remove new API writers before rolling back
 the column.
@@ -1817,12 +1819,12 @@ not the number of queued requests under arbitrary load.
 
 For example, 100 audit requests can reuse a smaller connection pool; requests wait for
 available connections within their deadlines. If initial insertion takes four seconds,
-the response lease has about one second left before forwarding must be refused.
+about one second of the shared request deadline remains before forwarding must be refused.
 
 ```text
-HTTP request -> audit insert -> initial lease -> handler -> result audit
-               <--- shared five seconds --->              < five seconds >
-                     expiry -> 503, no handler
+HTTP request -> audit insert with lease -> handler -> result audit
+               <--- shared five seconds -->          < five seconds >
+                      expiry -> 503, no handler
 ```
 
 Closed attach sessions remove listeners and socket/request references without waiting
@@ -1907,6 +1909,47 @@ with a different definition.
 
 For online rollback, use TypeORM revert with `--transaction none` when this is
 the latest applied migration. The concurrent drop does not require an API rollback.
+
+### Create and exec metadata I/O and cache consistency
+
+Create and readiness responses reuse the Box's committed `updatedAt` as last
+activity and skip image-preparation reads when create orchestration already knows
+that value. State-notification conversion uses the event's `updatedAt` as well.
+These paths must not add an activity or preparation query back into response DTO
+conversion.
+
+Cold lookups for the same Box, runner, or image share an in-flight read. Proxy
+lifecycle admission and the post-subscription readiness gap check bypass cached
+Box reads. Runner snapshots have a three-second local TTL; API-version reads keep
+the existing one-hour shared TTL and invalidate both local and shared entries when
+the version changes.
+
+Image catalog entries have a ten-second local TTL. Local catalog writes and
+image-related create failures invalidate that organization's entries, and an
+invalidated in-flight read cannot repopulate the cache. Registry credential routes
+are coalesced only while concurrent reads are in flight: sequential creates still
+revalidate additions and removals before selecting the runner image reference.
+Commerce box-count, resource-limit, and plan-catalog caches retain bounded 30-second
+windows.
+
+Response-audit INSERT initializes its lease with the PostgreSQL clock, so acquiring
+the response lease does not issue a separate UPDATE. API-key `lastUsedAt` and Box
+activity use bounded process-local pre-throttles before their existing Redis
+coordination. Failed writes are not cached locally, and a signaled activity caller
+never shares another request's cancellation boundary. Runner attach reuses only a
+live, non-recovered execution already held by that runner. Missing, completed, or
+recovered executions use the normal box-resolution and attach path; box mismatches
+remain errors.
+
+CREATE completion uses one PostgreSQL statement to lock the eligible Box row,
+update it to `STARTED`, upsert last activity, and return both the new row and
+previous state. Cache invalidation, events, and organization activity run after the
+write. TypeORM uses Redis key prefix `typeorm:`; direct Box-cache invalidation must
+preserve that prefix and delete every current and previous lookup-key variant.
+
+Run `make test:apps:api TEST_FILES='box-activity.service.integration|box.repository.spec|box.service|box-state-waiter|job-state-handler|runner.service|commerce-box-limit|image-'`.
+Set the normal loopback `DB_*` variables to execute the real-PostgreSQL CTE cases;
+without `DB_HOST`, that integration suite skips.
 
 ## Native hosted CI Listener (in development)
 
