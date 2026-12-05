@@ -1,5 +1,8 @@
 //! Directory declarations use the same handle as embedded clients. The runtime
 //! owns source authorization and delivery, including each subsequent start.
+//! A request body is a `MountOptions`: a host directory in `source`, or a
+//! managed volume of the server's local runtime in `managed_volume`, by id or
+//! name, with `source` omitted.
 
 use std::borrow::Cow;
 use std::sync::Arc;

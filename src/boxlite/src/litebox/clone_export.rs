@@ -419,6 +419,8 @@ mod tests {
                     source: added.path().into(),
                     target: "/added".into(),
                     read_only: true,
+                    managed_volume: None,
+                    sub_path: None,
                 });
                 Ok(())
             })

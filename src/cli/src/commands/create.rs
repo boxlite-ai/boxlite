@@ -2,7 +2,7 @@ use crate::cli::{
     CapabilityFlags, GlobalFlags, KernelFlags, NetworkFlags, PublishFlags, ResourceFlags,
     VolumeFlags,
 };
-use boxlite::{BoxOptions, RootfsSpec};
+use boxlite::{BoxOptions, RootfsSpec, experimental::ExperimentalFeature, vmm::VmmKind};
 use clap::Args;
 
 /// Create a new box
@@ -20,6 +20,10 @@ pub struct CreateArgs {
     /// the saved settings, so only --name may accompany it.
     #[arg(long = "checkpoint", value_name = "CHECKPOINT")]
     pub checkpoint: Option<String>,
+
+    /// Select the native VMM (requires the native-vmm experimental feature)
+    #[arg(long, value_name = "ENGINE", value_parser = ["native"], hide = true)]
+    pub engine: Option<String>,
 
     #[command(flatten)]
     pub management: crate::cli::ManagementFlags,
@@ -86,6 +90,11 @@ pub async fn execute(args: CreateArgs, global: &GlobalFlags) -> anyhow::Result<(
 impl CreateArgs {
     fn to_box_options(&self, global: &GlobalFlags) -> anyhow::Result<BoxOptions> {
         self.boot.require_enabled(global.experimental_features())?;
+        if self.engine.is_some() {
+            global
+                .experimental_features()
+                .require(ExperimentalFeature::NativeVmm)?;
+        }
         self.management
             .require_enabled(global.experimental_features())?;
         self.management.require_sweeper(global.targets_rest()?)?;
@@ -93,6 +102,9 @@ impl CreateArgs {
         self.resource.apply_to(&mut options);
         self.capability.apply_to(&mut options);
         self.boot.apply_to(&mut options);
+        if self.engine.is_some() {
+            options.advanced.engine = Some(VmmKind::Native);
+        }
         self.management.apply_to(&mut options)?;
         self.publish.apply_to(&mut options)?;
         self.volume.apply_to(&mut options, global.home.as_deref())?;
@@ -146,12 +158,94 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn create_native_engine_reaches_box_options() {
+        let mut cli =
+            crate::cli::try_parse_from(["boxlite", "create", "--engine", "native", "alpine"])
+                .unwrap();
+        cli.global.experimental_features =
+            boxlite::experimental::ExperimentalFeatures::parse("native-vmm").unwrap();
+        let Commands::Create(args) = cli.command else {
+            panic!("expected create command");
+        };
+        let options = args.to_box_options(&cli.global).unwrap();
+        assert_eq!(options.advanced.engine, Some(VmmKind::Native));
+    }
+
+    #[test]
+    fn create_native_engine_requires_experimental_feature() {
+        let cli = crate::cli::try_parse_from(["boxlite", "create", "--engine", "native", "alpine"])
+            .unwrap();
+        let Commands::Create(args) = cli.command else {
+            panic!("expected create command");
+        };
+        let error = args.to_box_options(&cli.global).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<boxlite::BoxliteError>(),
+            Some(boxlite::BoxliteError::Config(_))
+        ));
+        assert!(
+            error
+                .to_string()
+                .contains("BOXLITE_EXPERIMENTAL=native-vmm")
+        );
+    }
+
+    #[test]
+    fn create_engine_accepts_only_native() {
+        for engine in ["libkrun", "unknown", ""] {
+            let error =
+                crate::cli::try_parse_from(["boxlite", "create", "--engine", engine, "alpine"])
+                    .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        }
+    }
+
+    #[test]
+    fn create_native_engine_is_hidden_until_opted_in() {
+        use assert_cmd::Command;
+        use predicates::prelude::PredicateBooleanExt;
+        use predicates::str::contains;
+
+        let cli = crate::ssh_cloud_fixture::cli_executable();
+        Command::new(&cli)
+            .env_remove("BOXLITE_EXPERIMENTAL")
+            .args(["create", "--help"])
+            .assert()
+            .success()
+            .stdout(contains("--engine").not());
+        Command::new(&cli)
+            .env("BOXLITE_EXPERIMENTAL", "native-vmm")
+            .args(["create", "--help"])
+            .assert()
+            .success()
+            .stdout(contains("--engine <ENGINE>"));
+        Command::new(&cli)
+            .env_remove("BOXLITE_EXPERIMENTAL")
+            .args(["create", "--engine", "native", "alpine"])
+            .assert()
+            .failure()
+            .stderr(contains("BOXLITE_EXPERIMENTAL=native-vmm"));
+        for (features, visible) in [(None, false), (Some("native-vmm"), true)] {
+            let mut command = Command::new(&cli);
+            match features {
+                Some(value) => command.env("BOXLITE_EXPERIMENTAL", value),
+                None => command.env_remove("BOXLITE_EXPERIMENTAL"),
+            };
+            let output = command.args(["completion", "bash"]).output().unwrap();
+            assert!(output.status.success());
+            let completion = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(completion.contains("--engine"), visible);
+        }
+    }
+
+    #[test]
     fn checkpoint_create_rejects_explicit_defaults() {
         for flags in [
             vec!["--auto-delete", "0"],
             vec!["--network", "enabled"],
             vec!["--inbound", "disabled"],
             vec!["--env", "BOXLITE_CHECKPOINT_UNSET_TEST_VARIABLE"],
+            vec!["--engine", "native"],
         ] {
             let mut argv = vec!["boxlite", "create", "--checkpoint", "base"];
             argv.extend(flags);

@@ -642,6 +642,7 @@ start it implicitly, because starting it runs that command. Start it deliberatel
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
+| `--engine native` | — | Select the native VMM; requires `BOXLITE_EXPERIMENTAL=native-vmm` |
 | `--env KEY[=VALUE]` | `-e` | Set environment variables; a bare key inherits its host value (repeatable) |
 | `--workdir PATH` | `-w` | Working directory inside the box |
 | `--entrypoint EXEC` | — | Replace the image entrypoint with one executable |
@@ -650,6 +651,12 @@ Also uses [`CapabilityFlags`](#capabilityflags) + [`ResourceFlags`](#resourcefla
 
 > Note: `create` accepts `--env` and `--workdir` directly rather than via `ProcessFlags` (no `-i`/`-t`/`-u` here, since no command is being executed).
 
+The default engine is libkrun. `--engine native` appears in help and completions
+only when `native-vmm` is enabled; using it without that flag is refused.
+Native Boxes currently also need `--kernel PATH` and the `custom-kernel`
+experimental flag. Like other creation overrides, `--engine` cannot accompany
+`--checkpoint`.
+
 **Examples:**
 
 ```bash
@@ -657,6 +664,7 @@ boxlite create --name mybox alpine:latest
 boxlite create -p 8080:80 -v /data:/app/data --name web nginx:alpine
 boxlite create --cap-drop ALL --cap-add NET_BIND_SERVICE --name web nginx:alpine
 boxlite create --rootfs /path/to/rootfs --name local-rootfs
+BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel boxlite create --engine native --kernel /path/to/vmlinux alpine
 ```
 
 ---
@@ -1275,14 +1283,19 @@ completion until opted in.
 ```bash
 export BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel
 boxlite mount add mybox --source /srv/project --box-path /work --read-only
+boxlite mount add mybox --volume data --box-path /data
 boxlite mount ls mybox --format json
 boxlite mount inspect mybox --box-path /work --format json
 boxlite mount rm mybox --box-path /work
 ```
 
-`add` requires `--source HOST_DIR` and `--box-path CONTAINER_PATH`; its default
-mode is writable. `rm` and `inspect` require `--box-path`. `ls` and `inspect`
-accept `--format table|json|yaml` (default `table`). JSON inspection of a missing
+`add` requires exactly one of `--source HOST_DIR` or `--volume VOLUME` and a
+`--target CONTAINER_PATH` (`--box-path` is also accepted). A volume selector accepts a local volume's ID or
+name. Both sources together, or neither, fail during argument parsing.
+Mounts are writable by default; `--read-only` denies writes. `rm` and `inspect`
+require `--target` or its `--box-path` alias. `ls` and `inspect` accept `--format table|json|yaml`
+(default `table`). The table's SOURCE column shows `volume:<id>` for a volume;
+JSON retains `managed_volume` and an empty `source`. JSON inspection of a missing
 target returns `null`; removal of a missing target fails with `NotFound`.
 
 All four operations leave a stopped Box stopped. An add saves `configured` for
@@ -1292,7 +1305,8 @@ declaration and, on a running Box, lazily detaches the directory while keeping
 open references usable.
 
 Local and `--url` connections use the same commands. For REST, `--source`
-names a directory on the server host, whose runtime must enable `native-vmm`.
+names a directory on the server host and `--volume` selects a volume in the
+server's local volume store. The server runtime must enable `native-vmm`.
 See the [CLI example](../../../src/cli/README.md#runtime-directory-mounts-release-candidate).
 
 ---

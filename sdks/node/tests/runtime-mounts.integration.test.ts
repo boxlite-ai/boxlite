@@ -92,6 +92,8 @@ describe("runtime mounts on a REST runtime", () => {
       ...options,
       readOnly: false,
       state: "mounted",
+      managedVolume: null,
+      subPath: null,
     });
     const posted = requests.filter(
       ({ route }) => route === `POST ${collection}`,
@@ -102,7 +104,13 @@ describe("runtime mounts on a REST runtime", () => {
     mount.state = "detaching";
     expect((await box.mount.get(target))?.state).toBe("detaching");
     expect(await simple.mount.list()).toEqual([
-      { ...options, readOnly: false, state: "detaching" },
+      {
+        ...options,
+        readOnly: false,
+        state: "detaching",
+        managedVolume: null,
+        subPath: null,
+      },
     ]);
     await simple.mount.remove(target);
     replies.set(`GET ${detail}`, { status: 200, body: null });
@@ -160,7 +168,13 @@ describe("runtime mounts on a REST runtime", () => {
     });
     expect(await simple.getId()).toBe(boxId);
     const box = (await runtime.get(boxId))!;
-    const expected = { ...options, readOnly: false, state: "configured" };
+    const expected = {
+      ...options,
+      readOnly: false,
+      state: "configured",
+      managedVolume: null,
+      subPath: null,
+    };
     expect(await simple.mount.add(options)).toEqual(expected);
     expect(await box.mount.get(target)).toEqual(expected);
     expect(await simple.mount.list()).toEqual([expected]);
@@ -171,4 +185,130 @@ describe("runtime mounts on a REST runtime", () => {
     expect(await simple.mount.list()).toEqual([]);
     expect(requests.map(({ route }) => route)).not.toContain(`POST ${start}`);
   });
+
+  test.each([
+    { selector: "my-data", source: undefined },
+    { selector: "7adf5f5d-9830-4424-894e-58b36e97cc87", source: undefined },
+    { selector: "my-data", source: "" },
+  ])(
+    "runtime mounts accept a managed volume $selector with source $source",
+    async ({ selector, source }) => {
+      const volumeId = "7adf5f5d-9830-4424-894e-58b36e97cc87";
+      const mount = {
+        source: "",
+        target,
+        read_only: true,
+        state: "mounted",
+        managed_volume: volumeId,
+        sub_path: undefined as string | undefined,
+      };
+      replies.set("GET /v1/config", {
+        status: 200,
+        body: { capabilities: { runtime_mounts_enabled: true } },
+      });
+      replies.set(`GET /v1/boxes/${boxId}`, { status: 200, body: boxInfo });
+      replies.set(`POST ${collection}`, { status: 201, body: mount });
+      replies.set(`GET ${collection}`, {
+        status: 200,
+        body: { mounts: [mount] },
+      });
+      replies.set(`GET ${detail}`, { status: 200, body: mount });
+      replies.set(`DELETE ${detail}`, { status: 204 });
+      const box = (await runtime.get(boxId))!;
+
+      const added = await box.mount.add({
+        managedVolume: selector,
+        source,
+        target,
+        readOnly: true,
+      });
+
+      const posted = requests.filter(
+        ({ route }) => route === `POST ${collection}`,
+      );
+      expect(posted.map(({ body }) => JSON.parse(body))).toEqual([
+        { source: "", managed_volume: selector, target, read_only: true },
+      ]);
+      const expected = {
+        source: "",
+        target,
+        readOnly: true,
+        state: "mounted",
+        managedVolume: volumeId,
+        subPath: null,
+      };
+      expect(added).toEqual(expected);
+      mount.sub_path = "team/backend";
+      expect(await box.mount.list()).toEqual([
+        { ...expected, subPath: "team/backend" },
+      ]);
+      expect(await box.mount.get(target)).toEqual({
+        ...expected,
+        subPath: "team/backend",
+      });
+      await box.mount.remove(target);
+      expect(requests.map(({ route }) => route)).toContain(`DELETE ${detail}`);
+      replies.set(`GET ${detail}`, { status: 200, body: null });
+      expect(await box.mount.get(target)).toBeNull();
+    },
+  );
+
+  test.each([
+    {
+      source: "/host/project",
+      managedVolume: "my-data",
+      status: 400,
+      code: "invalid_argument",
+    },
+    {
+      source: undefined,
+      managedVolume: undefined,
+      status: 400,
+      code: "invalid_argument",
+    },
+    {
+      source: undefined,
+      managedVolume: "../bad",
+      status: 400,
+      code: "invalid_argument",
+    },
+    {
+      source: undefined,
+      managedVolume: "missing",
+      status: 404,
+      code: "not_found",
+    },
+  ])(
+    "runtime mounts preserve source error $code for $managedVolume and $source",
+    async ({ source, managedVolume, status, code }) => {
+      replies.set("GET /v1/config", {
+        status: 200,
+        body: { capabilities: { runtime_mounts_enabled: true } },
+      });
+      replies.set(`GET /v1/boxes/${boxId}`, { status: 200, body: boxInfo });
+      replies.set(`POST ${collection}`, {
+        status,
+        body: { error: { code, message: "mount source rejected" } },
+      });
+      const box = (await runtime.get(boxId))!;
+
+      await expect(
+        box.mount.add({ source, managedVolume, target }).catch(errorCode),
+      ).resolves.toBe(code);
+
+      const posted = requests.filter(
+        ({ route }) => route === `POST ${collection}`,
+      );
+      expect(posted.map(({ body }) => JSON.parse(body))).toEqual([
+        {
+          source: source ?? "",
+          ...(managedVolume === undefined
+            ? {}
+            : { managed_volume: managedVolume }),
+          target,
+          read_only: false,
+        },
+      ]);
+    },
+  );
 });

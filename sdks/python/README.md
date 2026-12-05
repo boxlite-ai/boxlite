@@ -279,6 +279,14 @@ mounts = await box.mount.list()
 await box.mount.remove("/workspace")
 ```
 
+For a local managed volume, set `managed_volume` to its name or id instead of `source`:
+`await box.mount.add(MountOptions(managed_volume="my-data", target="/data"))`.
+Exactly one source is required; the runtime rejects both or neither.
+Returned entries expose `source`, `target`, `read_only`, `state`, `managed_volume`, and
+`sub_path`. A volume entry has an empty `source` and its canonical id in `managed_volume`;
+`sub_path` identifies a creation-time volume subdirectory. Both optional fields are
+`None` when absent. Runtime additions mount the whole volume.
+
 No mount operation starts the Box: `add` saves a stopped Box's mount for its next start as
 `configured`, and returns `mounted` on a running Box after guest confirmation. `get` and
 `list` include saved mounts. `remove` drops a saved declaration or lazily detaches a live
@@ -288,7 +296,7 @@ The four states are described in the [CLI reference](../../docs/reference/cli/RE
 `SyncBox.mount` provides the same calls without `await`; construct its runtime with
 `SyncBoxlite(Options(), experimental_features=...)`. `SimpleBox.mount` and `SyncSimpleBox.mount`
 forward to their existing Box and raise `RuntimeError` before that Box exists.
-For REST, enable the feature on the server; source paths refer to that server's filesystem.
+For REST, enable the feature on the server; source paths and managed volumes refer to that server's filesystem and local volume store.
 Cancelling an await only stops waiting, so inspect with `get` or `list` before retrying.
 
 ### Remote BoxLite server (REST)

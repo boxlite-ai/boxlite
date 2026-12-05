@@ -497,6 +497,8 @@ mod tests {
                         source: "/srv/data".into(),
                         target: target.into(),
                         read_only: true,
+                        managed_volume: None,
+                        sub_path: None,
                     });
                     Ok(())
                 })
@@ -534,10 +536,12 @@ mod tests {
             if typed {
                 let mut mount = MountSpec::bind_mount(dir.path().to_str().unwrap(), "//work/./");
                 mount.read_only = true;
+                let mut volume = MountSpec::volume_mount("volume-id", "/managed");
+                volume.sub_path = Some("team/backend".to_string());
                 config.options.mounts = vec![
                     mount,
                     MountSpec::bind_mount(file.to_str().unwrap(), "/file"),
-                    MountSpec::volume_mount("volume-id", "/managed"),
+                    volume,
                 ];
             } else {
                 let mut volume = VolumeSpec::bind_mount(dir.path().to_str().unwrap(), "//work/./");
@@ -553,16 +557,29 @@ mod tests {
             // A row without the mounts field reads as its creation options.
             let reopened = BoxStore::new(Database::open(&path).unwrap());
             let mounts = reopened.mounts(TEST_ID_1).unwrap();
+            let managed = crate::MountInfo {
+                source: PathBuf::new(),
+                target: "/managed".into(),
+                read_only: false,
+                managed_volume: Some("volume-id".into()),
+                sub_path: typed.then(|| "team/backend".to_string()),
+                state: crate::MountState::Configured,
+            };
             assert_eq!(
                 mounts.visible(),
-                vec![crate::MountInfo {
-                    source: dir.path().into(),
-                    target: "/work".into(),
-                    read_only: true,
-                    state: crate::MountState::Configured,
-                }]
+                [
+                    managed,
+                    crate::MountInfo {
+                        source: dir.path().into(),
+                        target: "/work".into(),
+                        read_only: true,
+                        managed_volume: None,
+                        sub_path: None,
+                        state: crate::MountState::Configured,
+                    }
+                ]
             );
-            assert!(mounts.occupied("/managed") && mounts.occupied("/file"));
+            assert!(mounts.occupied("/file"));
             reopened
                 .update_mounts(TEST_ID_1, |mounts| {
                     mounts.forget("/work");
@@ -570,6 +587,8 @@ mod tests {
                         source: "/srv/data".into(),
                         target: "/late".into(),
                         read_only: false,
+                        managed_volume: None,
+                        sub_path: None,
                     });
                     Ok(())
                 })
@@ -586,6 +605,33 @@ mod tests {
                 .chain(options.mounts.iter().map(|mount| mount.target.as_str()))
                 .collect();
             assert_eq!(targets, ["/file", "/managed", "/late"]);
+
+            // A host directory keeps the shape earlier releases wrote, and
+            // reads back without the volume fields.
+            let written: String = reopened
+                .db
+                .conn()
+                .query_row(
+                    "SELECT json ->> '$.mounts.changes.\"/late\"' FROM box_state WHERE id = ?1",
+                    [TEST_ID_1],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                written,
+                r#"{"source":"/srv/data","target":"/late","read_only":false}"#
+            );
+            assert_eq!(
+                mounts.lookup("/late"),
+                Some(crate::MountInfo {
+                    source: "/srv/data".into(),
+                    target: "/late".into(),
+                    read_only: false,
+                    managed_volume: None,
+                    sub_path: None,
+                    state: crate::MountState::Configured,
+                })
+            );
             assert!(!mounts.occupied("/work") && mounts.is_added("/late"));
 
             // A file bind whose file is gone reads as a directory, so the box

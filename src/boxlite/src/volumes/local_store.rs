@@ -241,18 +241,14 @@ impl LocalVolumeStore {
                     Err(BoxliteError::NotFound(format!("volume {id}")))
                 };
             }
-            // Refuse deletion while any box still mounts this volume, in
-            // either the legacy or typed mount format.
+            // Refuse deletion while a box declares this volume or retains it in
+            // delivery or cleanup progress for its current VM run.
             for config in self.box_manager.all_box_configs()? {
-                let legacy_holder = config
-                    .options
-                    .volumes
-                    .iter()
-                    .any(|mount| mount.managed_volume.as_deref() == Some(id));
-                let typed_holder = config.options.mounts.iter().any(|mount| {
-                    mount.mount_type == MountType::Volume && mount.source.as_deref() == Some(id)
-                });
-                if legacy_holder || typed_holder {
+                if self.box_manager.store().declares_volume(
+                    config.id.as_str(),
+                    &config.options,
+                    id,
+                )? {
                     return Err(BoxliteError::InvalidState(format!(
                         "volume {id} is still referenced by box {}",
                         config.id
@@ -461,6 +457,39 @@ impl LocalVolumeStore {
                 });
             }
             Ok(resolved)
+        })
+    }
+
+    /// Where a volume's payload lives: the directory a mount of it delivers.
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn payload_dir(&self, volume: &str) -> PathBuf {
+        self.root.join(volume).join(PAYLOAD_DIR)
+    }
+
+    /// The volume a mount added at runtime names, by id or by name as a
+    /// creation selector does: its id, and the directory a mount delivers.
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn resolve_mount(&self, selector: &str) -> BoxliteResult<(String, PathBuf)> {
+        self.with_registry_lock(false, || {
+            let volume = self.resolve_selector(selector, VolumeReferenceMode::Selector)?;
+            Ok((volume.id.clone(), self.payload_dir(&volume.id)))
+        })
+    }
+
+    /// Confirm a resolved volume still exists and commit its reference before
+    /// removal can inspect the registry. Host directories need no registry lock.
+    #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn with_mount_reference<T>(
+        &self,
+        volume: Option<&str>,
+        commit: impl FnOnce() -> BoxliteResult<T>,
+    ) -> BoxliteResult<T> {
+        let Some(id) = volume else {
+            return commit();
+        };
+        self.with_registry_lock(false, || {
+            self.resolve_selector(id, VolumeReferenceMode::CanonicalId)?;
+            commit()
         })
     }
 

@@ -6,17 +6,20 @@ use crate::util::map_err;
 
 #[napi(object)]
 pub struct JsMountOptions {
-    pub source: String,
+    pub source: Option<String>,
     pub target: String,
     pub read_only: Option<bool>,
+    pub managed_volume: Option<String>,
 }
 
-#[napi(object)]
+#[napi(object, use_nullable = true)]
 pub struct JsMountInfo {
     pub source: String,
     pub target: String,
     pub read_only: bool,
     pub state: String,
+    pub managed_volume: Option<String>,
+    pub sub_path: Option<String>,
 }
 
 impl From<MountInfo> for JsMountInfo {
@@ -26,11 +29,13 @@ impl From<MountInfo> for JsMountInfo {
             target: info.target.display().to_string(),
             read_only: info.read_only,
             state: info.state.to_string(),
+            managed_volume: info.managed_volume,
+            sub_path: info.sub_path,
         }
     }
 }
 
-/// Runtime directory mounts of one box, reached as `box.mount`.
+/// Runtime directory and managed volume mounts of one box, reached as `box.mount`.
 ///
 /// A mount's `state` is `configured` while it is saved for the box's next
 /// start, `preparing` until the guest confirms it, `mounted` once it is
@@ -41,7 +46,7 @@ pub struct JsMountHandle(pub(crate) MountHandle);
 
 #[napi]
 impl JsMountHandle {
-    /// Deliver a host directory into the container.
+    /// Deliver a host directory or local managed volume into the container.
     ///
     /// A running box answers once the guest confirmed the mount. A stopped
     /// box saves it for its next start and answers `configured`.
@@ -49,9 +54,11 @@ impl JsMountHandle {
     pub async fn add(&self, options: JsMountOptions) -> Result<JsMountInfo> {
         self.0
             .add(MountOptions {
-                source: options.source.into(),
+                source: options.source.unwrap_or_default().into(),
                 target: options.target.into(),
                 read_only: options.read_only.unwrap_or_default(),
+                managed_volume: options.managed_volume,
+                sub_path: None,
             })
             .await
             .map(JsMountInfo::from)

@@ -331,7 +331,7 @@ typedef struct DomainHandle CBoxliteDomainHandle;
 // name and `port` a guest port. Passed in, the strings are borrowed for the
 // call; inside a `CDomain`, they belong to it.
 //
-// App targets use `app` with a null `box` and zero `port`; binding is reserved.
+// App targets use `app` with a null `box` and zero `port`, selecting the main environment.
 typedef struct CDomainTarget {
   int32_t type;
   const char *box;
@@ -1715,6 +1715,20 @@ enum BoxliteErrorCode boxlite_box_mount_add(CBoxHandle *handle,
                                             void *user_data,
                                             CBoxliteError *out_error);
 
+// Deliver a local managed volume, selected by id or name, to a Box. The
+// callback receives JSON with source (empty), target, read_only, state,
+// managed_volume (the volume id), and sub_path (present for creation-time
+// volumes). A running Box reports `mounted`; a stopped one saves the mount
+// and reports `configured` for its next start. The Box is never started.
+// Input strings are required and copied before returning.
+enum BoxliteErrorCode boxlite_box_mount_add_managed_volume(CBoxHandle *handle,
+                                                           const char *managed_volume,
+                                                           const char *target,
+                                                           bool read_only,
+                                                           CBoxMountCb cb,
+                                                           void *user_data,
+                                                           CBoxliteError *out_error);
+
 // Lazily detach the mount at target, or discard one a stopped Box saved as
 // `configured`. On success the callback receives JSON null. The Box is never
 // started.
@@ -1725,13 +1739,18 @@ enum BoxliteErrorCode boxlite_box_mount_remove(CBoxHandle *handle,
                                                CBoxliteError *out_error);
 
 // Read the mounts of the Box as a JSON array, including any saved as
-// `configured` for its next start. The Box is never started.
+// `configured` for its next start. Each entry has source, target, read_only
+// and state. Volume entries have an empty source and managed_volume (id),
+// plus sub_path for creation-time volumes with a subdirectory.
+// The Box is never started.
 enum BoxliteErrorCode boxlite_box_mount_list(CBoxHandle *handle,
                                              CBoxMountCb cb,
                                              void *user_data,
                                              CBoxliteError *out_error);
 
 // Read the mount at target as JSON. An absent target returns JSON null.
+// Fields match list entries: source, target, read_only, state, and for
+// volumes an empty source, managed_volume (id), and optional sub_path.
 enum BoxliteErrorCode boxlite_box_mount_get(CBoxHandle *handle,
                                             const char *target,
                                             CBoxMountCb cb,

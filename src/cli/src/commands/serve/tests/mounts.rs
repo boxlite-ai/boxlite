@@ -117,3 +117,44 @@ async fn runtime_mount_routes_preserve_authentication_and_strict_targets() {
     assert_error(response, StatusCode::BAD_REQUEST, "invalid_argument").await;
     server.abort();
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn runtime_mount_add_parses_a_volume_request_without_source() {
+    let (url, server) = start_app(true, false).await;
+    let client = reqwest::Client::new();
+    // A body that parses stops at box resolution, which this app cannot reach.
+    async fn post(client: &reqwest::Client, url: &str, body: Value) -> (StatusCode, Value) {
+        let response = client
+            .post(format!("{url}{COLLECTION}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let json = response.json::<Value>().await.unwrap();
+        (status, json)
+    }
+    let directory = post(
+        &client,
+        &url,
+        serde_json::json!({"source": "/srv/data", "target": "/data"}),
+    )
+    .await;
+    let volume = post(
+        &client,
+        &url,
+        serde_json::json!({"target": "/data", "managed_volume": "data"}),
+    )
+    .await;
+    assert_eq!(volume, directory, "a volume request needs no `source`");
+    let (status, error) = post(
+        &client,
+        &url,
+        serde_json::json!({"target": "/data", "managed_volume": 5}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"]["code"], "invalid_argument");
+    server.abort();
+}
