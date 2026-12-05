@@ -59,7 +59,14 @@ import { startTimedOperation, TimedOperation, withResponseInstrumentation } from
 
 const RUNNER_ROUTE = Symbol('runnerRoute')
 type RunnerProxyRequest = Request & {
-  [RUNNER_ROUTE]: { target: string; path: string; apiKey: string; timeout: number }
+  [RUNNER_ROUTE]: {
+    target: string
+    path: string
+    apiKey: string
+    timeout: number
+    boxId: string
+    context: TelemetryContext
+  }
 }
 
 type ProxyActivityPolicy = { activity: boolean; autoResume: boolean }
@@ -128,6 +135,8 @@ export class BoxliteProxyController {
     { connection: TimedOperation; upstream: TimedOperation; ttfb: TimedOperation }
   >()
 
+  private readonly proxyCloseHandlers = new WeakMap<Request, () => void>()
+
   private readonly runnerProxy = createProxyMiddleware<RunnerProxyRequest, Response>({
     plugins: [errorResponsePlugin],
     secure: false,
@@ -146,9 +155,9 @@ export class BoxliteProxyController {
         const attributes = {
           component: BoxliteProxyController.name,
           method: 'proxyToRunner',
-          box_id: req.params.boxId,
+          box_id: req[RUNNER_ROUTE].boxId,
           'runner.protocol': protocol,
-          ...(typeof req.params.execId === 'string' ? { execution_id: req.params.execId } : {}),
+          ...(typeof req.params?.execId === 'string' ? { execution_id: req.params.execId } : {}),
         }
         const metricAttributes: Record<string, string> = {
           component: BoxliteProxyController.name,
@@ -156,7 +165,7 @@ export class BoxliteProxyController {
           protocol,
           reused_socket: 'unknown',
         }
-        const parent = context.active()
+        const parent = req[RUNNER_ROUTE].context
         const upstream = startTimedOperation('box.runner_proxy_upstream', attributes, metricAttributes, parent)
         this.proxyTimings.set(req, {
           connection: startRunnerConnectionInstrumentation(
@@ -179,6 +188,7 @@ export class BoxliteProxyController {
           timing?.ttfb.finish('error', error)
           timing?.upstream.finish('error', error)
         }
+        this.proxyCloseHandlers.set(req, onClientClose)
         res.once('close', onClientClose)
         if (res.destroyed && !res.writableFinished) onClientClose()
         const recordSocket = () => {
@@ -212,11 +222,17 @@ export class BoxliteProxyController {
         const timing = this.proxyTimings.get(request)
         this.proxyTimings.delete(request)
         const responseAttributes = { 'http.status_code': proxyRes.statusCode ?? 0 }
-        response.off('close', onClientClose)
+        const onClientClose = this.proxyCloseHandlers.get(request)
+        this.proxyCloseHandlers.delete(request)
+        if (onClientClose) response.off('close', onClientClose)
         trackReplayUpstream(proxyRes, request, response)
         timing?.ttfb.finish((proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success', undefined, responseAttributes)
         proxyRes.once('end', () => {
-          timing?.upstream.finish((proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success', undefined, responseAttributes)
+          timing?.upstream.finish(
+            (proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success',
+            undefined,
+            responseAttributes,
+          )
         })
         proxyRes.once('error', (error) => {
           timing?.ttfb.finish('error', error)
@@ -659,10 +675,10 @@ export class BoxliteProxyController {
     const parentContext = context.active()
     const attributes = { component: BoxliteProxyController.name, method: 'proxyToRunner' }
     const setup = startTimedOperation('box.runner_proxy_setup', attributes, attributes, parentContext)
-    let proxyOptions: Options | undefined
+    let request: RunnerProxyRequest | undefined
     let setupError: unknown
     try {
-      proxyOptions = await context.with(setup.ctx, () =>
+      request = await context.with(setup.ctx, () =>
         this.prepareRunnerProxy(authContext, boxId, targetPathForRunnerBox, req, res, parentContext, policy, opts),
       )
     } catch (error) {
@@ -672,8 +688,8 @@ export class BoxliteProxyController {
       const closedEarly = res.destroyed && !res.writableFinished
       setup.finish(setupError === undefined && !closedEarly ? 'success' : 'error', setupError)
     }
-    if (!proxyOptions || res.destroyed || res.writableEnded) return
-    return context.with(parentContext, () => createProxyMiddleware(proxyOptions)(req, res, next))
+    if (!request || res.destroyed || res.writableEnded) return
+    return context.with(parentContext, () => this.runnerProxy(request, res, next))
   }
 
   private async prepareRunnerProxy(
@@ -753,9 +769,11 @@ export class BoxliteProxyController {
         path: targetPathForRunnerBox(box.id),
         apiKey: runner.apiKey,
         timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
+        boxId: box.id,
+        context: parentContext,
       },
     })
-    return this.runnerProxy(request, res, next)
+    return request
   }
 
   /**

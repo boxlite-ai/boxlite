@@ -377,7 +377,8 @@ describe('runner proxy telemetry', () => {
   it('does not forward when the client disconnected during box lookup', async () => {
     await httpHarness({ disconnectBeforeLookup: true })
 
-    expect(createProxyMiddleware).not.toHaveBeenCalled()
+    expect(spans('box.runner_proxy_upstream')).toHaveLength(0)
+    expect(spans('box.runner_proxy_ttfb')).toHaveLength(0)
     expect(spans('box.runner_proxy_setup')[0].status.code).toBe(SpanStatusCode.ERROR)
   })
 
