@@ -32,29 +32,25 @@ The Runner package at `ghcr.io/boxlite-ai/boxlite/runner` must allow anonymous p
 
 ### Prepare the environment for preview or apply
 
-A full release and a standalone `mdeploy-all` both request the approved environment for the original ref. For example, approve an application named `v1.2.3` in each target stage before releasing that version. The most recently approved match supplies the full snapshot, including key removals.
+Both entry points prepare the selected GitHub Environment while holding the stage lock. A preview can write the approved mstage configuration. Confirm a protected stage before requesting preview or apply.
 
-Run the workflow from `main` for Backoffice authorization. Dev and stage also accept a PR number such as `#72` or a full lowercase commit SHA. An empty dispatch ref uses the workflow commit.
+The callback job name records the stage, canonical selector and pinned infrastructure SHA. It uses the workflow checkout to obtain a stage-scoped OIDC token and sends an empty POST to Backoffice. An independent deployment selects the most recently approved exact-name application in that stage. A Backoffice dispatch can acknowledge its prepared version with `already_set`.
 
-Each run makes the request once inside the target stage lock, after GitHub Environment approval and before mdeploy reads the deploy group. Preview can therefore **write the approved mstage configuration**. Pulumi then previews the infrastructure changes using the latest values.
+The deploy process reads the receipt’s `mstageVersion` once. It verifies the candidate’s declared digest and selects the deploy and service groups from that same in-memory snapshot. A concurrent change to latest cannot change those inputs.
 
-Apply uses the same preparation and proceeds to infrastructure deployment.
-
-A verified HTTP 200 logs the mstage version. A client timeout or HTTP 504 retries up to three more times with the same token and ref. A timeout can follow a successful write.
-
-A terminal failure, including a missing approval (404) or unverified write (409), sends one warning to the usual deployment Slack channel. Both modes continue from the latest mstage environment and run their normal digest checks, even if Slack delivery fails.
+Timeouts and HTTP 504 permit three retries after the first request with the same bearer. A terminal callback failure sends one advisory to the selected deployment Slack channel and continues with latest. A lost response or unverified write leaves the write outcome unknown. An unreadable pinned version or latest-only tool also sends one advisory and reads latest once. A digest mismatch, missing required group value or unreadable latest blocks the engine. Slack delivery failure does not block deployment.
 
 ### Review a failed dev E2E
 
 During a full release on `main`, all three dev test lanes must produce JUnit results. If a test fails, the release webhook sends **View failed E2E logs** and **Review E2E waiver** to Release Slack. A deployment failure, missing client, missing report, pytest setup error or cancellation stops the release.
 
 1. Inspect the failed attempt, then open **Review deployments → release-e2e-override** in the same run.
-2. To proceed, enter `waive <evidence-ID> <reason>` in the review comment and approve. Copy the evidence ID from Slack or the run summary, for example `waive 809 known failure tracked in #123`. Rejecting the request blocks automatic publication and prod.
-3. The workflow records the GitHub reviewer and reason against the tested artifacts, then starts publication and requests the separate prod approval. The prod webhook reports **dev E2E failed · waived**.
+2. Check the tag, commit, attempt, failure evidence and E2E logs in the run summary. Enter the reason in the review comment and approve. Publication resumes and production still requires its own Environment approval.
+3. The release summary records **dev E2E failed, manually waived**. The acceptance receipt retains the candidate ID and digest, tag, SHA, attempt, failed artifact ID, GitHub review ID, reviewer and reason.
 
-The waiver Environment requires reviewers, allows the `main` branch only, and has no cloud credentials. The dev deployment lock is free while reviewers decide. To retest, cancel the waiting run and choose **Re-run all jobs** so the same attempt deploys and tests the candidate.
+Before the protected job becomes eligible, its prerequisite binds the run and attempt to the candidate and immutable evidence artifact. It records every existing waiver review ID. After approval the job verifies the same binding and requires exactly one new approved review by a user configured as a required reviewer, with a nonblank reason. Rejection, ambiguity or incomplete GitHub history blocks the release.
 
-A new failure artifact needs its own approval. Standalone E2E runs keep their normal failure behavior.
+Use **Re-run all jobs** to retest. Each attempt requires fresh deployment, evidence and approval even when the tag, SHA and reason are identical. The waiver Environment is restricted to `main`. The dev stage lock is free while reviewers decide.
 
 ### Retries
 

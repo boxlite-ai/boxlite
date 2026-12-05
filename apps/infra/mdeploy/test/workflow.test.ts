@@ -9,7 +9,7 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -37,7 +37,8 @@ test('the public workflow forwards every component selection through preview and
   const directory = mkdtempSync(join(tmpdir(), 'mdeploy-components-'))
   try {
     const trace = join(directory, 'arguments')
-    const npm = join(directory, 'npm')
+    mkdirSync(join(directory, 'node_modules/.bin'), { recursive: true })
+    const npm = join(directory, 'node_modules/.bin/tsx')
     writeFileSync(npm, '#!/bin/bash\nprintf "%s\\n" "$@" > "$TRACE"\n')
     chmodSync(npm, 0o755)
     for (const components of ['api', 'runner', 'api+runner'])
@@ -45,18 +46,18 @@ test('the public workflow forwards every component selection through preview and
         const script = apply.run.replace(/\$\{\{([^}]+)\}\}/g, (_match: string, expression: string) => {
           if (expression.trim() === 'inputs.stage') return 'dev'
           if (expression.trim() === 'inputs.apply') return String(applying)
-          if (expression.includes('inputs.confirm')) return '--confirm'
+          if (expression.includes('inputs.confirm')) return 'true'
           throw new Error(`Unexpected workflow expression: ${expression}`)
         })
         const result = spawnSync('bash', ['-c', script], {
           encoding: 'utf8',
-          env: { PATH: `${directory}:${process.env.PATH}`, COMPONENTS: components, TRACE: trace },
+          cwd: directory,
+          env: { GITHUB_WORKSPACE: directory, PATH: process.env.PATH, COMPONENTS: components, TRACE: trace },
         })
         assert.equal(result.status, 0, result.stderr)
         assert.deepEqual(readFileSync(trace, 'utf8').trim().split('\n'), [
-          'run',
-          'mdeploy',
-          '--',
+          '--conditions=development',
+          join(directory, 'apps/infra/scripts/verified-mdeploy.mjs'),
           '--stage',
           'dev',
           '--components',
@@ -207,11 +208,11 @@ test('the AWS role is composed from the account id, as every other workflow does
 })
 
 test('every gate runs before the apply, because a refusal afterwards is not a gate', () => {
-  const digest = commands.indexOf('mstage env digest')
+  const confirm = commands.indexOf('stageIn(loadConfig(), process.env.STAGE).protect')
   const images = commands.indexOf('mbuild verify')
-  const apply = commands.indexOf('npm run mdeploy -- --stage')
+  const apply = commands.indexOf('verified-mdeploy.mjs')
   for (const [name, index] of [
-    ['the digest check', digest],
+    ['protected stage confirmation', confirm],
     ['the image check', images],
   ] as const) {
     assert.notEqual(index, -1, `${name} is missing`)
@@ -223,7 +224,7 @@ test('the image check comes before anything that changes a shared resource', () 
   // A deploy dispatched while its commit is still being published used to fail
   // minutes in, on a task that could not pull, after the apply had already
   // created resources.
-  assert.ok(commands.indexOf('mbuild verify') < commands.indexOf('npm run mdeploy -- --stage'))
+  assert.ok(commands.indexOf('mbuild verify') < commands.indexOf('verified-mdeploy.mjs'))
 })
 
 test('a read is retried and the apply is not', () => {
@@ -258,7 +259,7 @@ test('a protected stage is confirmed, and the confirmation reaches mdeploy', () 
   assert.match(commands, /require\('mstage\/config'\)/)
   assert.match(commands, /stageIn\(loadConfig\(\), process\.env\.STAGE\)\.protect/)
   assert.doesNotMatch(commands, /require\("\.\/mstage\.config\.json"\)/)
-  assert.match(commands, /inputs\.confirm == 'true' && '--confirm'/)
+  assert.match(commands, /args\+=\(--confirm\)/)
 })
 
 test('every job or shared action restores the stage declaration before reading it', () => {
@@ -325,24 +326,8 @@ test('every staged-runner question names the commit, the way the image question 
   }
 })
 
-test('every deploy-path ref is pinned to the branch it was dispatched from', () => {
-  /*
-   * `resolve-ref` took a 40-character string on trust: it matched the shape and
-   * became the deploy's commit without anything asking whether this repository
-   * had ever held it. A typo then travelled as far as the registry, which
-   * answered that the images were missing — true, and about the wrong commit.
-   *
-   * The branch is the second half. A commit on an abandoned branch, or on one
-   * force-pushed away, still resolves and still names bytes, and deploying it
-   * puts a stage on something no branch here will produce again. Asserted
-   * across every call in the deploy workflows, because the guard is only worth
-   * as much as the call site that forgets it.
-   */
-  // mbuild.yml is absent deliberately: it is callee-only and no longer
-  // resolves anything. Its caller hands it a SHA already resolved and already
-  // proved — and for a pull request that proof cannot be a branch, because a
-  // merge commit sits on none. What mbuild.yml owes instead is asserted below.
-  const workflows = ['mdeploy-all.yml', 'mbuild-release.yml']
+test('release builds keep their source branch constraint', () => {
+  const workflows = ['mbuild-release.yml']
   for (const name of workflows) {
     const text = workflowSource(name)
     const uses = [...text.matchAll(/uses: \.\/\.github\/actions\/resolve-ref\n\s*with:\n((?:\s{10}\S[^\n]*\n)+)/g)]
@@ -416,14 +401,13 @@ test('both deployment paths reuse one ordered set of apply gates', () => {
   const protectedJobs = Object.entries<any>(parsed.jobs)
     .filter(([, job]) => job.environment)
     .map(([name]) => name)
-  assert.deepEqual(protectedJobs, ['plan', 'deploy'])
-  for (const name of protectedJobs) {
+  assert.deepEqual(protectedJobs, ['prepare', 'plan', 'deploy'])
+  for (const name of ['plan', 'deploy']) {
     assert.equal(parsed.jobs[name].steps.filter((step: any) => step.uses === './.github/actions/mdeploy').length, 1)
   }
   const steps = actionSteps('mdeploy')
   const apply = steps.findIndex((step) => step.name === 'Apply')
   for (const check of [
-    'Verify the stage configuration still matches its own fingerprint',
     'Verify the images',
     'Confirm a protected stage',
   ]) {

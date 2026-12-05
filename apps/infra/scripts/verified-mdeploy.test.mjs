@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 BoxLite AI
+
+import assert from 'node:assert/strict'
+import { resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import test from 'node:test'
+import { verifiedDeploy } from './verified-mdeploy.mjs'
+
+// A second invocation of this fixture can point to a historical checkout.
+const infra = process.env.MDEPLOY_TEST_INFRA || fileURLToPath(new URL('../', import.meta.url))
+const source = path => import(pathToFileURL(resolve(infra, path)).href)
+const { run } = await source('mdeploy/src/run.ts')
+const { gcpTarget } = await source('mdeploy/src/pulumi.ts')
+const { fetchStageEnvironment } = await source('mdeploy/src/env.ts')
+const { loadConfig } = await source('mstage/src/config/load.ts')
+const { readEnvironment } = await source('mstage/src/environment/store.ts')
+const { compareDigest, digestOfGroup } = await source('mstage/src/environment/digest.ts')
+const { valuesOfGroup } = await source('mstage/src/environment/select-group.ts')
+const { seal } = await source('mstage/src/environment/backend.ts')
+const environment = { MSTAGE_CONFIG: resolve(infra, '.mstage.config.example.json') }
+const config = loadConfig({ cwd: infra, environment })
+const key = Buffer.alloc(32, 3)
+
+function snapshot(version, corrupt) {
+  const values = Object.fromEntries(Object.values(config.envSelectGroup).flat().map(k => [k, version]))
+  values.STACK_DOMAIN = '' // DNS preflight has no domain to look up in this simulation.
+  const { group, key: digestKey } = config.envDigest
+  values[digestKey] = corrupt ? 'bad' : digestOfGroup({
+    values: valuesOfGroup({ group, groups: config.envSelectGroup, values, where: 'fixture' }), digestKey,
+  })
+  values.UNSELECTED = 'excluded'
+  return seal(JSON.stringify(values), key, 'fixture')
+}
+
+for (const intent of ['preview', 'up']) {
+  for (const scenario of ['pinned', 'deleted', 'latest only', 'bad pinned digest', 'bad latest digest', 'latest unavailable']) {
+    test('Pulumi ' + intent + ' consumes one verified snapshot: ' + scenario, async () => {
+      const reads = [], engine = [], logs = []
+      let advisories = 0
+      const backend = { home: 'gcp', passphrase: async () => key, read: async ({ versionId }) => {
+        reads.push(versionId || 'latest')
+        if (versionId && ['deleted', 'bad latest digest', 'latest unavailable'].includes(scenario)) throw Error('gone')
+        if (!versionId && scenario === 'latest unavailable') throw Error('unavailable')
+        return snapshot(versionId || 'V3', scenario.startsWith('bad '))
+      } }
+      const argv = ['--stage', 'dev2', ...(intent === 'preview' ? ['--diff'] : [])]
+      const once = version => verifiedDeploy({ argv, version, versioned: scenario !== 'latest only',
+        compareDigest, readEnvironment, valuesOfGroup, fetchStageEnvironment, retryLatest: () => { advisories++ },
+        run: args => run({ ...args, cwd: infra, environment, log: line => logs.push(line), checkLogin: async () => 0,
+          targetWith: async ({ config, scope }) => gcpTarget({ config, scope, backend,
+            identity: { assertUsableFor: async () => {}, childEnvironment: async () => ({ env: {} }) },
+            stateBucket: async () => 'fixture', createStackWith: async input => ({
+              setAllConfig: async () => {},
+              preview: async () => engine.push(['preview', input.envVars]),
+              up: async () => engine.push(['up', input.envVars]),
+            }),
+          }),
+        }),
+      })
+      const deploy = async () => { await once('V2'); if (advisories) await once('') }
+      if (scenario.startsWith('bad ') || scenario === 'latest unavailable') {
+        await assert.rejects(deploy(), /digest mismatch|snapshot is unreadable/)
+        assert.equal(engine.length, 0)
+      } else {
+        await deploy()
+        assert.equal(engine.length, 1)
+        const [method, env] = engine[0]
+        assert.equal(method, intent)
+        assert.equal(env.PULUMI_CONFIG_PASSPHRASE, scenario === 'pinned' ? 'V2' : 'V3')
+        assert.equal(env.ADMIN_API_KEY, env.PULUMI_CONFIG_PASSPHRASE)
+        assert.equal(env.UNSELECTED, undefined)
+      }
+      const pinned = ['pinned', 'bad pinned digest'].includes(scenario)
+      assert.deepEqual(reads, pinned ? ['V2'] : scenario === 'latest only' ? ['latest'] : ['V2', 'latest'])
+      assert.equal(advisories, pinned ? 0 : 1)
+      assert.doesNotMatch(logs.join(' '), /V2|V3|excluded/)
+    })
+  }
+}

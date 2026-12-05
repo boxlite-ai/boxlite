@@ -1,6 +1,12 @@
 name: Verify and deploy a stage
 description: Verify selected artifacts and apply or preview the target stage
 inputs:
+  mstage-version:
+    description: Verified cloud snapshot version from the stage callback
+    required: false
+  slack-webhook:
+    description: Selected deployment channel for a snapshot read advisory
+    required: false
   ref:
     description: Original deployment request for the summary
     default: ''
@@ -59,6 +65,7 @@ runs:
     - uses: ./.github/actions/setup-infra
       id: infra
       with:
+        source-root: candidate-source
         stages: ${{ inputs.stage }}
         stage-config: ${{ inputs.stage-config }}
 
@@ -115,7 +122,7 @@ runs:
     # and nothing after this point knows the answer in advance.
     - name: Resolve the stage
       id: config
-      working-directory: apps/infra
+      working-directory: candidate-source/apps/infra
       shell: bash
       run: |
         set -Eeuo pipefail
@@ -161,7 +168,7 @@ runs:
     # ----------------------------------------------------------- 3/5
     # A read, so a transient failure says nothing about the answer: retried.
     - name: Verify the session through mstage
-      working-directory: apps/infra
+      working-directory: candidate-source/apps/infra
       shell: bash
       run: |
         set -Eeuo pipefail
@@ -172,13 +179,6 @@ runs:
         done
         echo "::error title=mstage::No usable session for ${{ steps.config.outputs.kind }} after 3 attempts"
         exit 1
-
-    # Both of these answer about the stage's own contents, so a second ask
-    # returns the same answer: neither is retried.
-    - name: Verify the stage configuration still matches its own fingerprint
-      working-directory: apps/infra
-      shell: bash
-      run: npm run --silent mstage env digest -- --stage "${{ inputs.stage }}"
 
     # ----------------------------------------------------------- 4/5
     # Does this stage hold these images yet? mbuild answers, because mbuild
@@ -193,18 +193,21 @@ runs:
 
     - name: Import release images from GHCR
       if: inputs.api-route == 'release-import'
-      working-directory: apps/infra
+      working-directory: candidate-source/apps/infra
       env:
         SHA: ${{ inputs.sha }}
         VERSION: ${{ inputs.version }}
         GHCR_REPOSITORY: ${{ github.repository }}
+        COMPONENTS: ${{ inputs.components }}
         STAGE: ${{ inputs.stage }}
       shell: bash
       run: |
         set -Eeuo pipefail
         install -d -m 700 "$RUNNER_TEMP/docker"
         export DOCKER_CONFIG="$RUNNER_TEMP/docker"
-        npm run --silent mbuild import-release -- --tag "$SHA" --version "$VERSION" --ghcr "$GHCR_REPOSITORY" --stage "$STAGE"
+        args=(--tag "$SHA" --version "$VERSION" --ghcr "$GHCR_REPOSITORY" --stage "$STAGE")
+        if [[ "$COMPONENTS" == api ]]; then args+=(--artifact api); fi
+        npm run --silent mbuild import-release -- "${args[@]}"
 
     - name: Restore the GCP deployment identity
       if: inputs.api-route == 'release-import' && steps.config.outputs.kind == 'artifact-registry'
@@ -215,7 +218,7 @@ runs:
 
     - name: Verify the images
       if: inputs.components != 'runner' && inputs.api-route != 'release-import'
-      working-directory: apps/infra
+      working-directory: candidate-source/apps/infra
       env:
         STAGE: ${{ inputs.stage }}
         API_ONLY: ${{ inputs.components == 'api' }}
@@ -233,7 +236,7 @@ runs:
     # a refusal in the apply comes after this job has federated an identity
     # and taken the stage's concurrency group.
     - name: Confirm a protected stage
-      working-directory: apps/infra
+      working-directory: candidate-source/apps/infra
       env:
         STAGE: ${{ inputs.stage }}
         CONFIRMED: ${{ inputs.confirm }}
@@ -254,17 +257,39 @@ runs:
     # worth reading. Clearing it by hand is a first-class command:
     # `npm run mstage state unlock -- --stage <stage>`.
     - name: Apply
-      working-directory: apps/infra
+      id: apply
+      working-directory: candidate-source/apps/infra
       env:
         COMPONENTS: ${{ inputs.components }}
+        MSTAGE_VERSION: ${{ inputs.mstage-version }}
       shell: bash
-      run: |
+      run: &deploy-command |
         set -Eeuo pipefail
-        if [ "${{ inputs.apply }}" = "true" ]; then
-          npm run mdeploy -- --stage "${{ inputs.stage }}" --components "$COMPONENTS" ${{ inputs.confirm == 'true' && '--confirm' || '' }}
-        else
-          npm run mdeploy -- --stage "${{ inputs.stage }}" --components "$COMPONENTS" --diff
-        fi
+        args=(--stage "${{ inputs.stage }}" --components "$COMPONENTS")
+        if [[ "${{ inputs.apply }}" != true ]]; then args+=(--diff)
+        elif [[ "${{ inputs.confirm }}" == true ]]; then args+=(--confirm); fi
+        node_modules/.bin/tsx --conditions=development "$GITHUB_WORKSPACE/apps/infra/scripts/verified-mdeploy.mjs" "${args[@]}"
+
+    - name: Notify Slack that the pinned snapshot was unreadable
+      if: steps.apply.outputs.retry_latest == 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        SLACK_WEBHOOK_URL: ${{ inputs.slack-webhook }}
+        STAGE: ${{ inputs.stage }}
+        REF: ${{ inputs.ref }}
+        OPERATION: ${{ inputs.apply == 'true' && 'apply' || 'preview' }}
+        REASON: The named mstage snapshot could not be read by this deployment.
+      run: node apps/infra/scripts/release-environment.mjs
+
+    - name: Deploy with verified latest
+      if: steps.apply.outputs.retry_latest == 'true'
+      working-directory: candidate-source/apps/infra
+      shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
+        MSTAGE_VERSION: ''
+      run: *deploy-command
 
     # Apply can generate the platform. Save it before returning to a caller
     # that may change the workspace, retaining the key from this restore.
@@ -272,10 +297,10 @@ runs:
       if: >-
         steps.infra.outputs.platform-cache-hit != 'true'
         && steps.infra.outputs.platform-cache-key != ''
-        && hashFiles('apps/infra/mdeploy/.sst/platform/**') != ''
+        && hashFiles('candidate-source/apps/infra/mdeploy/.sst/platform/**') != ''
       uses: actions/cache/save@v4
       with:
-        path: apps/infra/mdeploy/.sst/platform
+        path: candidate-source/apps/infra/mdeploy/.sst/platform
         key: ${{ steps.infra.outputs.platform-cache-key }}
 
     - name: Report

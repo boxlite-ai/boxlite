@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -16,6 +16,7 @@ const approvedJobs = (stage: string, version: string) => {
   const github = { ref: 'refs/heads/main' }
   const needs = {
     resolve: { result: 'success', outputs: { version } },
+    prepare: { result: version ? 'skipped' : 'success' },
     plan: {
       result: 'success',
     },
@@ -36,7 +37,7 @@ const approvedJobs = (stage: string, version: string) => {
 }
 
 test('commit deployments plan and build under one approval, then separately approve deployment', () => {
-  for (const stage of ['dev', 'stage']) assert.deepEqual(approvedJobs(stage, ''), ['plan', 'deploy'])
+  for (const stage of ['dev', 'stage']) assert.deepEqual(approvedJobs(stage, ''), ['prepare', 'plan', 'deploy'])
 })
 
 test('published releases require one target Environment approval for verification, import and apply', () => {
@@ -51,7 +52,7 @@ test('apply notices precede each protected batch and never fall back to another 
   assert.deepEqual(notices.map((step: any) => step.env.SLACK_WEBHOOK_URL), [devSecret, prodSecret])
   assert.deepEqual(resolve.steps.slice(-2), notices)
   for (const step of notices) assert.equal(step['continue-on-error'], true)
-  assert.deepEqual(plan.needs, ['resolve'])
+  assert.deepEqual(plan.needs, ['resolve', 'prepare'])
   assert.deepEqual(second.needs, ['resolve', 'plan'])
   assert.ok(deploy.needs.includes('notify-deploy'))
   assert.equal(second.environment, undefined)
@@ -107,7 +108,7 @@ test('shared operations declare every input they read and preserve the original 
   }
   for (const name of ['plan', 'deploy']) {
     const action = workflow.jobs[name].steps.find((step: any) => step.uses === './.github/actions/mdeploy')
-    assert.equal(action.with.ref, '$' + '{{ inputs.ref }}')
+    assert.equal(action.with.ref, '$' + '{{ needs.resolve.outputs.selector }}')
   }
 })
 
@@ -147,7 +148,8 @@ test('composite boolean strings preserve preview and protected confirmation argu
   const directory = mkdtempSync(join(tmpdir(), 'mdeploy-apply-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const calls = join(directory, 'calls')
-  writeFileSync(join(directory, 'npm'), '#!/bin/bash\nprintf "%s\\n" "$*" >> "$APPLY_CALLS"\n', { mode: 0o755 })
+  mkdirSync(join(directory, 'node_modules/.bin'), { recursive: true })
+  writeFileSync(join(directory, 'node_modules/.bin/tsx'), '#!/bin/bash\nprintf "%s\\n" "$*" >> "$APPLY_CALLS"\n', { mode: 0o755 })
   const script = actionSteps('mdeploy').find((step) => step.name === 'Apply').run
   const stage = workflow.on.workflow_dispatch.inputs.stage.options[0]
   const components = workflow.on.workflow_dispatch.inputs.components.default
@@ -159,14 +161,15 @@ test('composite boolean strings preserve preview and protected confirmation argu
         new Function('inputs', 'return (' + expression + ')')(inputs),
       )
       const result = spawnSync('bash', ['-c', rendered], {
+        cwd: directory,
         encoding: 'utf8',
         timeout: 10_000,
-        env: { ...process.env, PATH: directory + ':' + process.env.PATH, APPLY_CALLS: calls, COMPONENTS: components },
+        env: { ...process.env, PATH: directory + ':' + process.env.PATH, GITHUB_WORKSPACE: directory, APPLY_CALLS: calls, COMPONENTS: components },
       })
       assert.equal(result.status, 0, result.stderr)
       assert.equal(
         readFileSync(calls, 'utf8').trim(),
-        'run mdeploy -- --stage ' + stage + ' --components ' + components +
+        '--conditions=development ' + directory + '/apps/infra/scripts/verified-mdeploy.mjs --stage ' + stage + ' --components ' + components +
           (apply === 'false' ? ' --diff' : confirm === 'true' ? ' --confirm' : ''),
       )
     }

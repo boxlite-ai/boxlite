@@ -33,31 +33,19 @@ It defaults to a preview. Example: preview an open PR's merge result in `dev`:
 gh workflow run mdeploy-all.yml --ref main   -f stage=dev -f ref='#123' -f components=api+runner -f apply=false
 ```
 
-Replace `#123` with the intended PR, or use a full commit SHA. Review the resolved SHA, stage identity,
-artifact identities and complete resource diff. For a branch-contained SHA or release, reuse that ref with `apply=true`.
-For a PR, repeat `#123` and compare its newly resolved merge SHA with the preview before approving the Environment.
-A moved PR/base can change that merge SHA; a merge candidate outside the selected branch cannot be reapplied as a bare SHA.
+GitHub fixes the workflow commit at dispatch. All local action definitions, including nested composites, come from that checkout. Each job reads the pinned candidate from a separate directory.
 
-| Ref | Allowed stages | Artifact path |
+| Ref | Infrastructure and mstage declaration | Images and Runner |
 | --- | --- | --- |
-| Full SHA | `dev`, `stage` | Ensure commit images and runner build exist; the commit must belong to the selected workflow branch |
-| Open PR `#number` | `dev`, `stage` | Use the current open, mergeable PR's merge commit for images and runner build |
-| Stable `vX.Y.Z` tag | `stage` | Resolve to a commit on the selected branch; use commit images and runner build |
-| Published `vX.Y.Z` release | `dev`, `prod` | Version-qualified images and published runner release |
+| Empty or `HEAD` | Workflow commit | Build or reuse that commit |
+| Full SHA | Specified commit | Build or reuse that commit |
+| Open, mergeable PR into `main` | Merge SHA verified at resolve | Build or reuse that merge SHA |
+| Stable `vX.Y.Z` | Workflow commit | Import the published tag and commit’s verified digests |
 
-Dev/prod release dispatches run from `main`. Production accepts releases only. For a protected production apply:
+Dev and stage admit custom workflow branches for preview and apply. Prod requires a stable release from `main` and retains production approval. Recheck the resolved SHA when starting a new run for a PR.
 
-```bash
-gh workflow run mdeploy-all.yml --ref main   -f stage=prod -f ref=vX.Y.Z -f components=api+runner -f apply=true -f confirm=true
-```
+The release manifest supplies the digests. API-only imports the API image. A full deployment requires every image selected by its current declaration. For example, `v0.16.1` includes the API and Runner but predates the Secret Server image. A missing required digest stops that import.
 
-Stage candidate dispatches may use a workflow branch and accept its full SHAs or open PR merge candidates.
-Stage also accepts stable tags as commit references: it resolves the tag once, then builds or reuses artifacts for that SHA.
-It does not require a GitHub Release or use its published Runner assets.
-Dev/prod published stable releases still run from `main`; RC inputs remain refused.
-Dev/prod import existing release images from GHCR; stage is an independent deployment target.
-Production requires a stable release on main and protected apply confirmation.
-Selections that include Runner also require its published tarball and checksum.
 Example stage preview after its prerequisites and artifacts are prepared:
 
 ```bash
@@ -96,9 +84,8 @@ When the target Environment has required reviewers:
 
 | Path | Protected work | Approval rounds |
 | --- | --- | --- |
-| Commit or PR to dev/stage | Parallel per-artifact plan/build jobs, then a separate deploy job | 2 batches |
-| Published release to dev/prod | Verify release artifacts, import GHCR images and deploy in one job | 1 |
-| Stable tag to stage | Resolve as a commit and follow the commit path | 2 |
+| Commit or PR to dev/stage | Prepare the environment, plan/build selected components in parallel, then deploy | 3 batches |
+| Published release to any admitted stage | Verify release artifacts, prepare the environment, import and deploy in one job | 1 |
 
 Ref validation runs before either protected path.
 Both paths retain stage concurrency, image verification, scan policy, configuration fingerprint and protected-stage confirmation.

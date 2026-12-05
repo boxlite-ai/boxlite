@@ -16,7 +16,7 @@ const timeoutCodes = new Set(['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_H
 const problemCodes = new Set([
   'invalid_environment_request', 'invalid_release_token', 'release_workflow_denied',
   'environment_application_not_found', 'environment_set_conflict',
-  'environment_set_unverified', 'environment_control_unavailable',
+  'environment_set_unverified', 'environment_release_preparation_unverified', 'environment_control_unavailable',
 ])
 
 // A timeout can follow a committed write. The same bearer identifies every replay.
@@ -35,27 +35,29 @@ export async function applyReleaseEnvironment(stage, ref, getIDToken, {
   } catch {
     return { attempts: 0, reason: 'Could not obtain the release OIDC token' }
   }
-  const body = JSON.stringify({ ref })
-  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }
+  const headers = { Authorization: 'Bearer ' + token }
   for (let attempts = 1; ; attempts++) {
     const signal = AbortSignal.timeout(timeoutMs)
     let timeoutReason = 'Request timed out'
     try {
       const response = await request(origin + '/api/admin/v1/environment/release', {
-        method: 'POST', headers, body, signal, redirect: 'manual',
+        method: 'POST', headers, signal, redirect: 'manual',
       })
       if (response.status === 504) {
         timeoutReason = 'HTTP 504'
         // A closed gateway connection still counts as a 504.
         await response.body?.cancel().catch(() => {})
       } else if (response.status !== 200) {
-        const problem = await response.json().catch(() => null)
+        const problem = await response.json().catch(error => {
+          if (signal.aborted) throw error
+          return null
+        })
         const code = problemCodes.has(problem?.code) ? ' ' + problem.code : ''
-        const uncertain = problem?.code === 'environment_set_unverified' ? ' (write outcome unknown)' : ''
+        const uncertain = signal.aborted || attempts > 1 || problem?.code === 'environment_set_unverified' ? ' (write outcome unknown)' : ''
         return { attempts, reason: 'HTTP ' + response.status + code + uncertain }
       } else {
         const receipt = await response.json()
-        if (receipt?.stage !== stage || typeof receipt.mstageVersion !== 'string' || !receipt.mstageVersion.trim())
+        if (receipt?.stage !== stage || typeof receipt.mstageVersion !== 'string' || !/^[\x21-\x7e]{1,1024}$/.test(receipt.mstageVersion))
           return { attempts, reason: 'Invalid success receipt (write outcome unknown)' }
         return { attempts, version: receipt.mstageVersion }
       }
