@@ -7,6 +7,8 @@ import axios from 'axios'
 import { Redis } from 'ioredis'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { PerBoxLimits } from '../../box/services/per-box-limits'
+import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
 
 const DEFAULT_LIMITS: PerBoxLimits = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
 const CACHE_TTL_SECONDS = 30
@@ -64,6 +66,7 @@ export class OrganizationBoxLimitsService {
     return Object.entries(DEFAULT_LIMITS).every(([key, value]) => limits[key] === value)
   }
 
+  @WithInstrumentation('commerce.box_resource_limits_resolve')
   private async resolveFromCacheOrCommerce(
     organizationId: string,
     cacheKey: string,
@@ -82,17 +85,27 @@ export class OrganizationBoxLimitsService {
     return limits
   }
 
+  @WithInstrumentation('commerce.box_resource_limits_cache_read')
   private async getCachedLimits(cacheKey: string): Promise<PerBoxLimits | undefined> {
     try {
       const cached = await this.withCacheTimeout(this.redis.get(cacheKey))
-      if (cached === null) return undefined
+      if (cached === null) {
+        recordApiModuleCacheAccess('commerce_box_resource_limits', 'miss')
+        return undefined
+      }
       const record: unknown = JSON.parse(cached)
       if (!isRecord(record) || typeof record.expiresAt !== 'number' || !Number.isSafeInteger(record.expiresAt)) {
         throw new Error('Invalid cached Box limits')
       }
-      if (record.expiresAt <= Date.now()) return undefined
-      return this.parseLimitValues(record.limits)
+      const limits = this.parseLimitValues(record.limits)
+      if (record.expiresAt <= Date.now() || !limits) {
+        recordApiModuleCacheAccess('commerce_box_resource_limits', 'miss')
+        return undefined
+      }
+      recordApiModuleCacheAccess('commerce_box_resource_limits', 'hit')
+      return limits
     } catch {
+      recordApiModuleCacheAccess('commerce_box_resource_limits', 'miss')
       this.logger.warn(`Unable to read Box resource limit cache for ${cacheKey}; checking Commerce`)
       return undefined
     }

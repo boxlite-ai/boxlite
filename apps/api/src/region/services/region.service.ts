@@ -27,6 +27,7 @@ import { RegionEvents } from '../constants/region-events.constant'
 import { RegionCreatedEvent } from '../events/region-created.event'
 import { RegionDeletedEvent } from '../events/region-deleted.event'
 import { UpdateRegionDto } from '../dto/update-region.dto'
+import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 @Injectable()
 export class RegionService {
@@ -100,6 +101,7 @@ export class RegionService {
    * @param id - The ID of the region.
    * @returns The region if found, or null otherwise.
    */
+  @WithInstrumentation('region.lookup')
   async findOne(id: string, cache = false): Promise<Region | null> {
     return await this.regionRepository.findOne({
       where: {
