@@ -52,12 +52,23 @@ pub enum ProcessExit {
 /// ```
 pub struct ProcessMonitor {
     pid: u32,
+    start_time: Option<u64>,
 }
 
 impl ProcessMonitor {
     /// Create a new process monitor for the given PID.
     pub fn new(pid: u32) -> Self {
-        Self { pid }
+        Self {
+            pid,
+            start_time: None,
+        }
+    }
+
+    pub(crate) fn from_record(record: crate::util::PidRecord) -> Self {
+        Self {
+            pid: record.pid,
+            start_time: record.start_time,
+        }
     }
 
     /// Get the monitored process ID.
@@ -78,6 +89,14 @@ impl ProcessMonitor {
     /// - `Some(ProcessExit::Unknown)` - Process dead, but we're not parent (ECHILD)
     /// - `None` - Process still running
     pub fn try_wait(&self) -> Option<ProcessExit> {
+        if let Some(expected) = self.start_time {
+            match process_start_time(self.pid) {
+                Some(current) if current != expected => return Some(ProcessExit::Unknown),
+                // A failed fingerprint read alone does not establish an exit.
+                None => return (!self.is_alive()).then_some(ProcessExit::Unknown),
+                _ => {}
+            }
+        }
         let mut status: i32 = 0;
         let result = unsafe { libc::waitpid(self.pid as i32, &mut status, libc::WNOHANG) };
 
@@ -286,6 +305,25 @@ fn is_process_zombie_macos(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_exit_recognizes_replacement_process_without_reaping_it() {
+        let recorded = crate::util::PidRecord::current();
+        // Use two OS generations while keeping the monitored numeric PID live.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut replacement = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = replacement.id();
+        let monitor = ProcessMonitor::from_record(crate::util::PidRecord { pid, ..recorded });
+        let observed = monitor.try_wait();
+        replacement.kill().unwrap();
+        let reaped = replacement.wait().unwrap();
+        assert!(!reaped.success());
+        assert_ne!(recorded.start_time, None);
+        assert_eq!(observed, Some(ProcessExit::Unknown));
+    }
 
     #[test]
     fn test_is_process_alive_current() {

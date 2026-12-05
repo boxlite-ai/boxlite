@@ -144,8 +144,15 @@ One thread drives the recovered tasks even when the SDK caller has no active Tok
 executor. A metadata-only client can read the terminal state and guest exit code
 through `list_info()` without first opening a box handle.
 
-Opening a handle for the same PID and start time reuses the recovered task.
-Runtime shutdown cancels the tasks. The thread exits when the last task finishes.
+When `shim.pid` contains an OS start-time fingerprint, the watcher keeps the
+verified value and checks it on each poll. A different fingerprint means the
+original shim has exited, even if its numeric PID is live. A PID-only file
+provides liveness alone.
+
+Opening a handle for the same persisted PID and box start time reuses the
+recovered task. Async runtime shutdown cancels these tasks, including any wait
+for lifecycle admission or retry, and waits for them to release their runtime
+references. The thread exits when the last task finishes.
 
 Watcher observes processes and probes health without holding admission. It reports
 events through `RuntimeImpl::apply_box_observation` using a weak runtime reference;
@@ -166,16 +173,18 @@ idempotent even after its row and lock are gone. Unrelated missing state is not
 treated as completed automatic removal.
 
 Stop finalization publishes its in-memory terminal state only after persistence
-succeeds (or the row is already gone). A failed write leaves the run identity
-retryable instead of making the handle appear to belong to an earlier VM.
+succeeds (or the row is already gone). If storage rejects the exit write or the
+entity lock is missing while the row still exists, the watcher retains the exit
+and retries after 100 ms, doubling the delay up to 30 s. Each attempt refreshes
+the persisted run identity under lifecycle admission. A missing row, a newer
+run, or shutdown ends the pending report.
 
 Natural exit commits the stopped state and releases lifecycle admission before
 waiting for disk admission to complete remove-on-stop cleanup. Under both admissions,
 it rechecks persisted stopped status, absent PID, remove-on-stop policy, incomplete
-removal, and lock identity before deletion. The watcher ignores `NotFound` and
-`Stopped` cleanup errors and warns on other errors, without retries. Cleanup runs
-in the exit callback's future; aborting the watcher can cancel it, with startup
-`recover_boxes` remaining the fallback.
+removal, and lock identity before deletion. Cleanup runs in the exit callback's
+future. Startup recovery handles interrupted remove-on-stop cleanup after the
+terminal state has been persisted.
 
 Explicit start keeps `Container.Start` background and cancellable. Outbound updates
 use the host network backend without awaiting that RPC: a pending container start

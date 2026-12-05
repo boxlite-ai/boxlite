@@ -256,10 +256,11 @@ impl BoxImpl {
                 &self.runtime,
                 &self.shutdown_token,
                 self.id(),
-                BoxRun {
+                crate::util::PidRecord {
                     pid: shim_pid,
-                    started_at,
+                    start_time: None,
                 },
+                started_at,
                 health,
             )
             .spawn()
