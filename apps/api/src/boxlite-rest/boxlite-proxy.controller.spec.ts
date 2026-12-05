@@ -33,6 +33,7 @@ function makeHarness() {
   const proxyHandler = jest.fn()
   jest.mocked(createProxyMiddleware).mockReturnValue(proxyHandler as never)
   const boxService = {
+    findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
     findOneByIdOrName: jest.fn().mockResolvedValue({
       id: 'box-uuid',
       runnerId: 'runner-1',
@@ -154,6 +155,34 @@ describe('BoxliteProxyController', () => {
     expect(pathRewrite('/api/v1/boxes/public-box/exec', req)).toBe('/v1/boxes/box-uuid/exec')
     expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('public-box', 'org-1')
     expect(proxyHandler).toHaveBeenCalledWith(req, res, next)
+  })
+
+  it('uses a started exec snapshot without the full Box lookup', async () => {
+    const proxyHandler = jest.fn()
+    jest.mocked(createProxyMiddleware).mockReturnValue(proxyHandler as never)
+    const { controller, boxService } = makeHarness()
+    boxService.findStartedExecAdmissionById.mockResolvedValue({
+      id: 'snapshot-box',
+      organizationId: 'org-1',
+      name: 'my-box',
+      runnerId: 'runner-1',
+      state: 'started',
+      desiredState: 'started',
+      pending: false,
+      autoResume: true,
+      autoStop: 0,
+      updatedAt: Date.now(),
+    })
+    const req = { url: '/api/v1/boxes/snapshot-box/exec', method: 'POST', params: {} }
+    const res = new EventEmitter()
+
+    await controller.proxyExec(activeAuth as never, 'snapshot-box', req as never, res as never, jest.fn())
+
+    expect(boxService.findStartedExecAdmissionById).toHaveBeenCalledWith('snapshot-box', 'org-1')
+    expect(boxService.findOneByIdOrName).not.toHaveBeenCalled()
+    const proxyOptions = jest.mocked(createProxyMiddleware).mock.calls[0][0]
+    const pathRewrite = proxyOptions.pathRewrite as (path: string, req: unknown) => string
+    expect(pathRewrite('/ignored', req)).toBe('/v1/boxes/snapshot-box/exec')
   })
 
   it('marks an admission refusal before auto-resume and dispatch as no-effect', async () => {

@@ -173,7 +173,10 @@ export class CheckpointService {
         return checkpoint
       })
       await this.jobs.notifyRunner(checkpoint.sourceRunnerId, checkpoint.exportJobId!)
-      if (sourceBox) this.cache.invalidate(sourceBox)
+      if (sourceBox) {
+        sourceBox.pending = true
+        this.cache.invalidate(sourceBox)
+      }
       return checkpoint
     } catch (error) {
       if (error?.code === '23505' && error.constraint === 'checkpoint_org_name_key')

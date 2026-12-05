@@ -220,12 +220,15 @@ export class BoxMigrationJobReceiver {
         //  compares against, and this is the last step that reads it: past the
         //  commit point the migration only discards what it left behind, and a
         //  re-drain re-copies the box's own `updatedAt` when it claims the row.
-        await entityManager
+        const movedUpdate = await entityManager
           .createQueryBuilder()
           .update(Box)
           .set({ runnerId: targetRunnerId })
           .where('id = :id', { id: box.id })
+          .returning(['updatedAt'])
           .execute()
+        box.runnerId = targetRunnerId
+        box.updatedAt = movedUpdate.raw[0]?.updatedAt ?? box.updatedAt
 
         await this.updateMigration(entityManager, box.id, BoxMigrationState.PENDING_IMPORT, {
           state: BoxMigrationState.PENDING_DISCARD_EXPORTED,
@@ -243,6 +246,13 @@ export class BoxMigrationJobReceiver {
         id: moved.id,
         organizationId: moved.organizationId,
         name: moved.name,
+        runnerId: moved.runnerId,
+        state: moved.state,
+        desiredState: moved.desiredState,
+        pending: moved.pending,
+        autoResume: moved.autoResume,
+        autoStop: moved.autoStop,
+        updatedAt: moved.updatedAt,
       })
     }
   }

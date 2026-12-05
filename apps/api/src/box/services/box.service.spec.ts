@@ -11,6 +11,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { BoxEvents } from '../constants/box-events.constants'
+import { Box } from '../entities/box.entity'
 import { Repository } from 'typeorm'
 import { ImageVersion } from '../../image/entities/image-version.entity'
 import { ImageResolverService } from '../../image/services/image-resolver.service'
@@ -582,7 +583,11 @@ describe('BoxService inbound defaults', () => {
   it('uses a no-external-IO DTO for create orchestration', async () => {
     const { service } = makeCreateService()
 
-    await service.create({ name: 'lightweight-box', image: 'quay.io/acme/app:v1' } as any, { id: 'org-1' } as any, Context.user())
+    await service.create(
+      { name: 'lightweight-box', image: 'quay.io/acme/app:v1' } as any,
+      { id: 'org-1' } as any,
+      Context.user(),
+    )
 
     expect((service as any).toBoxDto).toHaveBeenCalledWith(expect.anything(), {
       lastActivityAt: undefined,
@@ -1888,5 +1893,48 @@ describe('BoxService volume reference resolution', () => {
         volumes: [{ volumeId: 'vol-uuid-2', mountPath: '/data' }],
       }),
     )
+  })
+})
+
+describe('BoxService started exec admission snapshot', () => {
+  it('materializes only a snapshot returned by the cache boundary', async () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const snapshot = {
+      id: 'box-1',
+      organizationId: 'org-1',
+      name: 'my-box',
+      runnerId: 'runner-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+      autoResume: true,
+      autoStop: 0,
+      updatedAt: Date.parse('2026-12-05T00:00:00Z'),
+    }
+    const create = jest.fn((_entity, raw) => raw)
+    Object.assign(service as any, {
+      boxLookupCacheInvalidationService: { getStartedExecSnapshot: jest.fn().mockResolvedValue(snapshot) },
+      boxRepository: { manager: { create } },
+    })
+
+    const box = await service.findStartedExecAdmissionById('box-1', 'org-1')
+
+    expect(create).toHaveBeenCalledWith(
+      Box,
+      expect.objectContaining({ id: 'box-1', runnerId: 'runner-1', updatedAt: new Date(snapshot.updatedAt) }),
+    )
+    expect(box).toMatchObject({ id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED })
+  })
+
+  it('returns null for a cache miss without touching TypeORM', async () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const create = jest.fn()
+    Object.assign(service as any, {
+      boxLookupCacheInvalidationService: { getStartedExecSnapshot: jest.fn().mockResolvedValue(null) },
+      boxRepository: { manager: { create } },
+    })
+
+    await expect(service.findStartedExecAdmissionById('box-1', 'org-1')).resolves.toBeNull()
+    expect(create).not.toHaveBeenCalled()
   })
 })

@@ -103,13 +103,14 @@ function makeWriteRecorder() {
         Object.assign(recorded.params, params)
         return builder
       },
+      returning: () => builder,
       execute: async () => {
         if (removing) {
           deletes.push({ table: recorded.table, params: recorded.params })
         } else {
           writes.push(recorded)
         }
-        return { affected: 1 }
+        return { affected: 1, raw: [{ updatedAt: STAMPED }] }
       },
     }
     return builder
@@ -298,11 +299,15 @@ describe('BoxMigrationJobReceiver IMPORT_BOX', () => {
 
     await h.receiver.handleJobCompletion(makeJob(JobType.IMPORT_BOX))
 
-    expect(h.boxLookupCacheInvalidationService.invalidate).toHaveBeenCalledWith({
-      id: BOX_ID,
-      organizationId: ORG_ID,
-      name: 'box-one',
-    })
+    expect(h.boxLookupCacheInvalidationService.invalidate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: BOX_ID,
+        organizationId: ORG_ID,
+        name: 'box-one',
+        runnerId: TARGET_RUNNER,
+        updatedAt: STAMPED,
+      }),
+    )
   })
 
   // Only the export drops its migration on failure; every other leg still has
