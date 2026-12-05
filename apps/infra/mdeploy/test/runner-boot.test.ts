@@ -37,6 +37,7 @@ const render = (overrides: Partial<Parameters<typeof renderRunnerBoot>[0]> = {})
       apiUrl: 'https://api.dev.boxlite.ai/',
       otlpUrl: 'http://collector:4318',
       binary: {
+        identity: '0.10.0',
         tarballUrl: 'https://example.invalid/runner-v0.10.0.tar.gz',
         checksumUrl: 'https://example.invalid/runner-v0.10.0.tar.gz.sha256',
         tarballName: 'runner-v0.10.0.tar.gz',
@@ -111,6 +112,7 @@ test('an s3 address is read with the host’s own role, and needs a region', () 
   // A build-mode binary is staged rather than published, so nothing here is
   // fetched anonymously — and the region reaches a shell, so it is checked.
   const staged = {
+    identity: '0.10.0',
     tarballUrl: 's3://boxlite-app-dev-artifacts/runner/abc/runner.tar.gz',
     checksumUrl: 's3://boxlite-app-dev-artifacts/runner/abc/runner.tar.gz.sha256',
     tarballName: 'runner.tar.gz',
@@ -293,7 +295,26 @@ test('the policy compares against the exact line the boot script wrote', () => {
 test('boot expands the runner map as quoted environment, never the wrapper itself', () => {
   const script = render({ environment: { BOXLITE_RUNNER_ENV: '{"BOXLITE_EXPERIMENTAL":"nested-virtualization"}' } })
   assert.match(script, /^BOXLITE_EXPERIMENTAL="nested-virtualization"$/m)
+  assert.doesNotMatch(script, /^KRUN_USE_THP=/m)
   assert.doesNotMatch(script, /^BOXLITE_RUNNER_ENV=/m)
+})
+
+test('boot omits THP setup unless prepareThp is supplied, and runs prepareThp before starting the runner', () => {
+  const without = render()
+  assert.doesNotMatch(without, /install_runner_thp/)
+  assert.doesNotMatch(without, /boxlite-thp\.conf/)
+
+  const withThp = render({
+    platform: platform({ prepareThp: '# configure host thp\ninstall_runner_thp' }),
+  })
+  const installThp = withThp.indexOf('\ninstall_runner_thp\n')
+  assert.ok(installThp >= 0, 'boot did not include prepareThp hook')
+  assert.ok(installThp < withThp.indexOf('systemctl start boxlite-runner'))
+})
+
+test('boot writes KRUN_USE_THP="1" only when BOXLITE_RUNNER_ENV sets it', () => {
+  const script = render({ environment: { BOXLITE_RUNNER_ENV: '{"KRUN_USE_THP":"1"}' } })
+  assert.match(script, /^KRUN_USE_THP="1"$/m)
 })
 
 test('invalid maps and deployment-owned keys fail before rendering boot or policy', () => {

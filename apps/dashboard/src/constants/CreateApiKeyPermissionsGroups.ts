@@ -8,12 +8,24 @@ import { CreateApiKeyPermissionsEnum } from '@boxlite-ai/api-client'
 
 export const CREATE_API_KEY_PERMISSIONS_GROUPS: { name: string; permissions: CreateApiKeyPermissionsEnum[] }[] = [
   {
+    name: 'Secrets',
+    permissions: [CreateApiKeyPermissionsEnum.READ_SECRETS, CreateApiKeyPermissionsEnum.WRITE_SECRETS],
+  },
+  {
     name: 'Members',
     permissions: [CreateApiKeyPermissionsEnum.READ_MEMBERS, CreateApiKeyPermissionsEnum.WRITE_MEMBERS],
   },
   {
     name: 'Boxes',
     permissions: [CreateApiKeyPermissionsEnum.WRITE_BOXES, CreateApiKeyPermissionsEnum.DELETE_BOXES],
+  },
+  {
+    name: 'Apps',
+    permissions: [
+      CreateApiKeyPermissionsEnum.READ_APPS,
+      CreateApiKeyPermissionsEnum.WRITE_APPS,
+      CreateApiKeyPermissionsEnum.DELETE_APPS,
+    ],
   },
   {
     // Write creates and deletes catalog aliases without silent replacement.
@@ -42,5 +54,26 @@ export const CREATE_API_KEY_PERMISSIONS_GROUPS: { name: string; permissions: Cre
       CreateApiKeyPermissionsEnum.WRITE_VOLUMES,
       CreateApiKeyPermissionsEnum.DELETE_VOLUMES,
     ],
+  },
+  {
+    // The API still stores these permissions for the retired template subsystem.
+    name: 'Templates (legacy)',
+    permissions: [CreateApiKeyPermissionsEnum.WRITE_TEMPLATES, CreateApiKeyPermissionsEnum.DELETE_TEMPLATES],
+  },
+  {
+    name: 'Regions',
+    permissions: [CreateApiKeyPermissionsEnum.WRITE_REGIONS, CreateApiKeyPermissionsEnum.DELETE_REGIONS],
+  },
+  {
+    name: 'Runners',
+    permissions: [
+      CreateApiKeyPermissionsEnum.READ_RUNNERS,
+      CreateApiKeyPermissionsEnum.WRITE_RUNNERS,
+      CreateApiKeyPermissionsEnum.DELETE_RUNNERS,
+    ],
+  },
+  {
+    name: 'Audit logs',
+    permissions: [CreateApiKeyPermissionsEnum.READ_AUDIT_LOGS],
   },
 ]

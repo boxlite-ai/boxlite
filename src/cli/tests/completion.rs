@@ -136,6 +136,26 @@ fn completion_invalid_shell_fails() {
         .stderr(predicate::str::contains("invalid"));
 }
 
+#[rstest]
+#[case("bash", "boxlite__subcmd__app__subcmd__vars__subcmd__set)", "--secret")]
+#[case(
+    "zsh",
+    "boxlite app vars set commands",
+    "--secret[Read a new App secret from stdin"
+)]
+#[case("fish", "leaf app vars set' -l secret", "group app vars' -f -a set")]
+fn completion_includes_cloud_app_tree(
+    #[case] shell: &str,
+    #[case] nested: &str,
+    #[case] option: &str,
+) {
+    boxlite_cmd()
+        .args(["completion", shell])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(nested).and(predicate::str::contains(option)));
+}
+
 #[test]
 fn completion_not_shown_in_help() {
     let assert = boxlite_cmd().arg("--help").assert().success();

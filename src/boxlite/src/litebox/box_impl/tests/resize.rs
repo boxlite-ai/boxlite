@@ -429,6 +429,18 @@ async fn clone_copy_uses_latest_saved_disk_size() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn online_capture_clones_from_local_set() {
+    let (fixture, _shim) = copy_fixture().await;
+    let local = tokio::task::LocalSet::new();
+    let clone = local
+        .run_until(fixture.bx.clone_box(Default::default(), None))
+        .await
+        .unwrap();
+    assert_ne!(fixture.bx.id(), clone.id());
+    assert_eq!(fixture.inner.state.read().status, BoxStatus::Running);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resize_persists_after_guest_success_when_caller_cancels() {
     let gate = GuestGate::new();
     let fixture = fixture(gate.clone(), VmmKind::Native).await;

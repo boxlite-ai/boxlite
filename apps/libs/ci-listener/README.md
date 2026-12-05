@@ -229,6 +229,10 @@ duplicates converge; conflicting bodies/events or job identities are rejected.
 A new delivery updates record versions, so settlement using an older captured
 version fails rather than removing newer work. The API uses the same inbox through its binding-authorized PostgreSQL adapter.
 
+If the scheduler settles a wake during webhook admission, the inbox retries the
+whole transaction up to three times. Each attempt rechecks the binding and reads
+the current receipt, wake and job state.
+
 `ListenerState` stores durable records through either the host's PostgreSQL pool
 or the Node 24 SQLite adapter. PostgreSQL uses the single `ci_listener_state` table;
 the API migration creates it. SQLite keeps `listener.sqlite` and its WAL/SHM files
@@ -974,8 +978,11 @@ test database snapshot because the lease can expire during shutdown. To test own
 turnover, commit the initial records under a valid lease, then expire it in test
 storage before checking renewal, takeover and recovery under the new owner.
 
-The scale-set tests for JIT recovery, stale quota records and worker startup
-backoff use the default execution lease. To check the backoff after two startup
+The scale-set integration tests run with the default execution lease. When a
+scenario restarts the Listener, the fixture waits for shutdown, then expires the
+stored lease so the next owner can take over immediately.
+
+To check the backoff after two startup
 failures, advance the test clock to 1,999 ms and then 2,000 ms after failure.
 Use a monotonic clock for test deadlines so a paused wall clock cannot hide a hang.
 

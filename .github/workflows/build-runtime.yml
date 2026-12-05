@@ -5,6 +5,14 @@ on:
     - cron: '0 1 * * 1'
   workflow_call:
     inputs:
+      spec_platform:
+        description: Select all, linux-x64, or except-linux-x64.
+        type: string
+        default: all
+      build_plan:
+        description: Verified build plan for a full release run.
+        type: string
+        default: ''
       ref:
         required: true
         type: string
@@ -23,6 +31,8 @@ env:
 jobs:
   config:
     uses: ./.github/workflows/config.yml
+    with:
+      spec_platform: ${{ inputs.spec_platform || 'all' }}
 
   build:
     name: Build Runtime (${{ matrix.target }})
@@ -31,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.config.outputs.platforms) }}
+        include: ${{ fromJSON(needs.config.outputs.platforms) }}
 
     steps:
       - name: Check out BoxLite runner setup
@@ -51,22 +61,42 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
+      - name: Check out release cache tooling
+        if: inputs.build_plan != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout: .github/actions/release-build-cache
+          persist-credentials: false
+
+      - name: Restore release build cache
+        id: cache
+        if: inputs.build_plan != ''
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: restore
+          unit: runtime-${{ matrix.target }}
+          plan: ${{ inputs.build_plan }}
+
       - uses: ./.github/actions/setup-rust
+        if: steps.cache.outputs.hit != 'true'
         with:
           toolchain: ${{ needs.config.outputs.rust-toolchain }}
           cache: ${{ runner.os != 'Linux' }}
 
       - uses: ./.github/actions/sccache
+        if: steps.cache.outputs.hit != 'true'
         with:
           tolerate-failure: ${{ github.event_name != 'schedule' }}
 
       - uses: ./.github/actions/build-guest
-        if: runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'Linux')
         with:
           show-sccache-stats: ${{ github.event_name == 'schedule' }}
 
       - name: Build and package runtime (Linux)
-        if: runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'Linux')
         uses: ./.github/actions/run-in-manylinux
         with:
           target: ${{ matrix.target }}
@@ -74,7 +104,7 @@ jobs:
             bash scripts/build/package-runtime.sh "$BOXLITE_CI_TARGET"
 
       - name: Build and package runtime (macOS)
-        if: runner.os == 'macOS'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'macOS')
         env:
           BOXLITE_CI_TARGET: ${{ matrix.target }}
         run: |
@@ -82,27 +112,55 @@ jobs:
           bash scripts/build/package-runtime.sh "$BOXLITE_CI_TARGET"
           command -v sccache &>/dev/null && sccache --show-stats || true
 
+      - name: Verify runtime archive for upload
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(boxlite-runtime-v*.tar.gz)
+          if [[ ${#archives[@]} != 1 || "${archives[0]}" != *-"$TARGET".tar.gz ||
+                ! -f "${archives[0]}" || ! -r "${archives[0]}" || -L "${archives[0]}" ]]; then
+            echo "::error::Expected one readable runtime archive for $TARGET"
+            exit 1
+          fi
+
       - name: Upload runtime artifact
         uses: actions/upload-artifact@v4
         with:
           overwrite: true
           if-no-files-found: error
           name: runtime-${{ matrix.target }}
-          path: boxlite-runtime-v*-${{ matrix.target }}.tar.gz
+          path: boxlite-runtime-v*.tar.gz
           retention-days: 7
 
       - name: Package CLI binary
+        if: steps.cache.outputs.hit != 'true'
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
           CLI_BIN="target/release/boxlite"
           [ -f "$CLI_BIN" ] || { echo "ERROR: CLI binary not found at $CLI_BIN"; exit 1; }
-          tar czf "boxlite-cli-v${VERSION}-${{ matrix.rust_target }}.tar.gz" -C target/release boxlite
+          tar czf "boxlite-cli-v${VERSION}-$RUST_TARGET.tar.gz" -C target/release boxlite
 
       - name: Record CLI build origin
-        if: inputs.tag && matrix.target == 'linux-x64-gnu'
+        if: steps.cache.outputs.hit != 'true' && (inputs.tag && (inputs.build_plan || matrix.target == 'linux-x64-gnu'))
         run: |
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{sha:$sha,run:$run,attempt:$attempt}' > producer.json
+
+      - name: Stage archive for CLI upload
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          REQUIRE_ORIGIN: ${{ inputs.tag != '' && (inputs.build_plan != '' || matrix.target == 'linux-x64-gnu') }}
+        run: |
+          set -euo pipefail
+          archives=(boxlite-cli-v*-"$RUST_TARGET".tar.gz)
+          [[ ${#archives[@]} == 1 ]]
+          mkdir cli-upload
+          ln "${archives[0]}" cli-upload/
+          if [[ "$REQUIRE_ORIGIN" == true ]]; then ln producer.json cli-upload/; fi
 
       - name: Upload CLI artifact
         uses: actions/upload-artifact@v4
@@ -110,120 +168,30 @@ jobs:
           overwrite: true
           if-no-files-found: error
           name: cli-${{ matrix.target }}
-          path: |
-            boxlite-cli-v*-${{ matrix.rust_target }}.tar.gz
-            producer.json
+          path: cli-upload/
           retention-days: 7
 
+      - name: Save release build cache
+        id: saved
+        if: inputs.build_plan != '' && steps.cache.outputs.hit != 'true'
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: save
+          unit: runtime-${{ matrix.target }}
+          plan: ${{ inputs.build_plan }}
+
+      - name: Build cache receipt ${{ steps.saved.outputs.record }}
+        if: steps.saved.outputs.record != ''
+        run: echo 'Recorded build output digests for whole-run retries.'
+
   package:
-    name: Stage runtime distribution
     needs: build
-    runs-on: boxlite
-    if: inputs.tag != ''
+    if: inputs.tag != '' && inputs.spec_platform == 'all'
+    uses: ./.github/workflows/package-runtime.yml
     permissions:
       contents: read
       id-token: write
       attestations: write
-
-    steps:
-      - name: Install packaging tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends jq
-
-      - name: Checkout (for scripts/release/install.sh.template)
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-
-      - name: Download all build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: "@(runtime|cli)-*"
-          path: dist
-          merge-multiple: true
-
-      # Per-tarball sidecars come first so the install.sh render step can read
-      # them to embed checksums for the fast path.
-      - name: Generate per-tarball .sha256 sidecars
-        working-directory: dist
-        run: |
-          for f in boxlite-runtime-*.tar.gz boxlite-cli-*.tar.gz; do
-            sha256sum "$f" > "$f.sha256"
-          done
-          ls -1 *.sha256
-
-      - name: Render install.sh for this release
-        working-directory: dist
-        env:
-          VERSION: ${{ inputs.tag }}
-        run: |
-          sha_for() {
-            awk '{print $1}' < "boxlite-cli-${VERSION}-$1.tar.gz.sha256"
-          }
-          DARWIN_ARM64=$(sha_for aarch64-apple-darwin)
-          LINUX_X64=$(sha_for x86_64-unknown-linux-gnu)
-          LINUX_ARM64=$(sha_for aarch64-unknown-linux-gnu)
-
-          sed \
-            -e "s|__VERSION__|${VERSION}|g" \
-            -e "s|__SHA_AARCH64_APPLE_DARWIN__|${DARWIN_ARM64}|g" \
-            -e "s|__SHA_X86_64_UNKNOWN_LINUX_GNU__|${LINUX_X64}|g" \
-            -e "s|__SHA_AARCH64_UNKNOWN_LINUX_GNU__|${LINUX_ARM64}|g" \
-            ../scripts/release/install.sh.template > install.sh
-          chmod +x install.sh
-
-          # Sanity-check substitution succeeded.
-          if grep -q '__VERSION__\|__SHA_' install.sh; then
-            echo "ERROR: install.sh still contains placeholders" >&2
-            exit 1
-          fi
-          # Gate the release on a rendered-script syntax check; a broken
-          # installer would otherwise only surface on user machines.
-          sh -n install.sh
-          head -25 install.sh
-
-      # install.sh sidecar lives in the same integrity envelope as the
-      # tarballs: users who pipe `curl ... install.sh | sh` are running this
-      # script as their own user, so the wrapper itself must be verifiable
-      # (sha256 + sigstore attestation), not just its tarball payload.
-      - name: Generate install.sh.sha256 sidecar
-        working-directory: dist
-        run: |
-          sha256sum install.sh > install.sh.sha256
-          cat install.sh.sha256
-
-      - name: Generate SHA256SUMS
-        working-directory: dist
-        run: |
-          sha256sum boxlite-runtime-*.tar.gz boxlite-cli-*.tar.gz install.sh > SHA256SUMS
-          cat SHA256SUMS
-
-      # Final gate against installer regressions before the release goes
-      # public. The lint workflow also runs this on PRs touching the
-      # template; this re-run validates the actually-rendered dist/install.sh
-      # (placeholders substituted, real digests embedded).
-      - name: Validate rendered installer
-        env:
-          BOXLITE_INSTALL_TEMPLATE: dist/install.sh
-        run: bash scripts/release/test_install.sh
-
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: |
-            dist/boxlite-runtime-*.tar.gz
-            dist/boxlite-cli-*.tar.gz
-            dist/install.sh
-
-      - name: Record build origin
-        working-directory: dist
-        run: |
-          jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
-            '{sha: $sha, run: $run, attempt: $attempt}' > producer.json
-
-      - name: Stage release files
-        uses: actions/upload-artifact@v4
-        with:
-          overwrite: true
-          if-no-files-found: error
-          name: runtime-distribution
-          path: dist/
+    with:
+      ref: ${{ inputs.ref }}
+      tag: ${{ inputs.tag }}

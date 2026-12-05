@@ -7,7 +7,10 @@ mbuild publishes, verifies, and promotes the container artifacts declared by mst
 [Infrastructure index](../README.md) · [Deployment](../docs/deployment.md) · [Configuration](../docs/configuration.md)
 
 Run from `apps/infra`. Bootstrap the registry and sign in before commands that contact it.
-The four declared artifacts are `api` (including dashboard), `proxy`, `otel-collector`, and `registry-proxy`.
+The image declaration includes `api` (with dashboard), `proxy`, `otel-collector`, `registry-proxy`, and `secret-server`.
+Release publishing builds the declared images. Deployment verification and release import honor an artifact's optional
+`deployStages` list and `deployCloud` provider. GCP dev, stage and prod require the Secret Server image. For a full GCP production rollout or
+rollback, select a published release that includes this image.
 Runner binaries use the separate [runner commands](../docs/runners.md).
 
 ## Commands
@@ -57,7 +60,9 @@ The address is `ghcr.io/<owner>/<repository>/<artifact>:vX.Y.Z-<full-sha>`.
 Artifact names and tags match Artifact Registry's layout; GHCR has no stage suffix.
 Set `GHCR_USERNAME` and `GHCR_TOKEN`, or use `GITHUB_ACTOR` and `GH_TOKEN` in Actions.
 Publishing needs package write access; verification/import needs package read access.
-`publish` and `verify` with `--ghcr` read the artifact declaration without a cloud stage file.
+GHCR publication and GHCR verification without a target stage read the artifact declaration without a cloud stage file.
+For `verify --ghcr --stage <name>`, declare that stage in the mstage config. Its cloud and name
+select the deployment images to verify in GHCR.
 For publication, use `MSTAGE_ENV_CONFIG` to select the release source's declaration and build context.
 `import-release` imports and verifies the artifacts required by its current declaration;
 an older release lacking a required artifact fails this import.
@@ -81,6 +86,7 @@ Pending or missing discovery waits up to the configured timeout; failed or unsup
 Confirmed missing manifests exit `66`; authentication, transport and other registry errors fail separately.
 
 Stage-to-stage promotion copies existing image bytes within one cloud registry kind. Cross-cloud promotion is refused.
+When no artifact is specified, the destination stage's cloud and name determine which images to promote.
 The caller needs source read and destination write access; `promoteFrom` lets bootstrap prepare
 those permissions. On AWS, the current CLI uses one resolved account for both registry addresses.
 
@@ -122,10 +128,10 @@ and rerun deliberately; the workflow will not retry the failed audit automatical
 
 The API, proxy, collector and registry-proxy publications share this `apps/` audit;
 a vulnerable workspace dependency can block all four before any image is built.
-The workspace requires `ws ^8.21.3` and uses a Yarn resolution to upgrade copies
+The workspace requires `ws ^8.23.0` and uses a Yarn resolution to upgrade copies
 pinned by transitive dependencies, including Engine.IO and module federation.
-This covers [GHSA-96hv-2xvq-fx4p](https://github.com/advisories/GHSA-96hv-2xvq-fx4p),
-which affects `ws >=8.0.0 <8.21.0`. Remove the resolution only when the direct and
+This covers [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr),
+which affects `ws >=8.0.0 <8.23.0`. Remove the resolution only when the direct and
 transitive requirements all select patched versions; check `corepack yarn why ws`
 and regenerate the lockfile before rerunning the audit.
 

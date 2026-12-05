@@ -226,9 +226,10 @@ It rejects QCOW2 layers with `extended_l2` (subcluster bitmaps) enabled and QCOW
 backing chains with mismatched `cluster_size` across layers before creating the output
 image.
 
-Snapshot, clone, and export execute in the caller's future, so cancellation does not guarantee
-completion of disk work or resume/thaw cleanup: a blocking worker may continue
+Snapshot, clone, and export run in the caller's future. Cancellation while awaiting
+a guest freeze or thaw can interrupt cleanup. Export's blocking worker can continue
 after the caller drops its guards.
+
 Lifecycle-read/disk-write composition is not provided.
 
 Run `BOXLITE_DEPS_STUB=1 make test:unit:rust FILTER=operation_lock` for host
@@ -275,8 +276,10 @@ gRPC-based communication layer between host and guest.
 
 Guest-ready confirms the guest agent's listener, while libkrun initializes the
 host Unix listener asynchronously. The portal attempts to connect immediately,
-then retries missing or refused sockets with asynchronous backoff from 10 ms to
-100 ms, bounded by the existing 30-second connection timeout.
+then retries missing or refused sockets with asynchronous exponential backoff
+starting at 1 ms and doubling up to 100 ms, bounded by the 30-second connection
+timeout. Starting at 1 ms avoids a coarse initial wait when the host listener
+appears within a few milliseconds of guest-ready.
 
 Other connection errors return immediately. A socket that never becomes
 connectable reaches the timeout; the retry covers connection establishment and
@@ -491,6 +494,20 @@ service Execution {
   rpc ResizeTty(ResizeTtyRequest) returns (ResizeTtyResponse);
 }
 ```
+
+### Execution streams and init exit status
+
+The host opens the `SendInput` stream only when stdin first receives data or its
+sender closes. Closing stdin without writing still sends an explicit EOF frame.
+Read-only attaches never open `SendInput`. The host drives stdin alongside `Wait`
+in one task, but a `Wait` result does not stop stdin forwarding: descendants may
+still be using stdin after the original process exits.
+
+Before starting a container command, the guest checks the init process's exit
+slot in memory. The reaper fills that slot before the exit action writes the
+shared exit file, so `Exec` can reject a stopped container with its init exit
+code without touching virtiofs. The shared exit file remains a durable record
+for the host.
 
 ### Initialization sequence
 

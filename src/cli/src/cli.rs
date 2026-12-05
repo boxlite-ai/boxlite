@@ -2,6 +2,8 @@
 //! This module contains all CLI-related code including the main CLI structure,
 //! subcommands, and flag definitions.
 
+mod app_completion;
+
 use anyhow::Context;
 use boxlite::experimental::custom_kernel::{KernelFormat, KernelOptions, configure};
 use boxlite::experimental::{
@@ -263,6 +265,13 @@ const fn box_command_scope(name: &'static str, children: &'static [CommandScope]
     }
 }
 
+const MOUNT_SCOPES: &[CommandScope] = &[
+    box_command_scope("add", &[]),
+    box_command_scope("rm", &[]),
+    box_command_scope("ls", &[]),
+    box_command_scope("inspect", &[]),
+];
+
 const AGENT_SCOPES: &[CommandScope] = &[
     box_command_scope("create", &[]),
     box_command_scope("close", &[]),
@@ -297,6 +306,16 @@ const VOLUME_SCOPES: &[CommandScope] = &[
     },
 ];
 const COMMAND_SCOPES: &[CommandScope] = &[
+    CommandScope {
+        name: "api",
+        globals: VOLUME_GLOBALS,
+        children: &[],
+    },
+    CommandScope {
+        name: "app",
+        globals: VOLUME_GLOBALS,
+        children: &[],
+    },
     CommandScope {
         name: "ci",
         globals: VOLUME_GLOBALS,
@@ -417,6 +436,7 @@ const COMMAND_SCOPES: &[CommandScope] = &[
         globals: BOX_GLOBALS,
         children: NETWORK_SCOPES,
     },
+    box_command_scope("mount", MOUNT_SCOPES),
     CommandScope {
         name: "ssh",
         globals: BOX_GLOBALS,
@@ -465,7 +485,9 @@ const COMMAND_SCOPES: &[CommandScope] = &[
 /// are folded explicitly because propagation selects one level's `MatchedArg`
 /// rather than appending values from independently defined levels.
 pub fn command() -> Command {
-    let command = Cli::command();
+    let mounts_enabled = experimental_features_from_env()
+        .is_ok_and(|features| features.is_enabled(ExperimentalFeature::NativeVmm));
+    let command = Cli::command().mut_subcommand("mount", |command| command.hide(!mounts_enabled));
     let global_args = command
         .get_arguments()
         .filter(|argument| argument.is_global_set())
@@ -532,14 +554,35 @@ fn apply_command_scopes(
                     .expect("scoped argument must be a declared global option");
                 argument.global(option.propagates_value())
             });
-        apply_command_scopes(subcommand.args(scoped_args), scope.children, global_args)
+        let subcommand = subcommand.args(scoped_args);
+        if scope.name == "app" {
+            // All hosted App commands share one platform context.
+            subcommand
+        } else {
+            apply_command_scopes(subcommand, scope.children, global_args)
+        }
     })
 }
 
 /// Parse through [`command`] so the runtime parser and rendered help use the
 /// same command-capability policy.
 pub fn parse() -> Cli {
-    try_parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+    let args: Vec<_> = std::env::args_os().collect();
+    try_parse_from(&args).unwrap_or_else(|error| {
+        if error.use_stderr()
+            && command()
+                .ignore_errors(true)
+                .try_get_matches_from(&args)
+                .is_ok_and(|m| m.subcommand_name() == Some("app"))
+        {
+            crate::commands::app::report_usage(
+                &error.to_string(),
+                args.iter().any(|arg| arg == "--json"),
+            );
+            std::process::exit(1);
+        }
+        error.exit()
+    })
 }
 
 pub(crate) fn try_parse_from<I, T>(args: I) -> Result<Cli, clap::Error>
@@ -707,6 +750,9 @@ fn command_scope(path: &[&str]) -> Option<&'static CommandScope> {
     let mut selected = None;
     for name in path {
         let scope = scopes.iter().find(|scope| scope.name == *name)?;
+        if scope.name == "app" {
+            return Some(scope);
+        }
         selected = Some(scope);
         scopes = scope.children;
     }
@@ -764,6 +810,11 @@ fn normalize_empty_urls(cli: &mut Cli) {
 #[derive(Subcommand, Debug)]
 #[non_exhaustive]
 pub enum Commands {
+    /// Send an authenticated HTTP request to the selected organization.
+    Api(crate::commands::api::ApiArgs),
+    /// Deploy and operate hosted Apps. Use `boxlite app --help` for commands.
+    #[command(version, display_name = "boxlite app")]
+    App(crate::commands::app::AppArgs),
     /// Connect GitHub Actions to BoxLite.
     Ci(crate::commands::ci::CiArgs),
     /// Manage the current local or remote target.
@@ -826,6 +877,10 @@ pub enum Commands {
 
     /// Manage box networking
     Network(crate::commands::network::NetworkArgs),
+
+    /// Manage runtime directory mounts
+    #[command(hide = true)]
+    Mount(crate::commands::mount::MountArgs),
 
     /// Connect to guest SSH using system OpenSSH
     ///
@@ -936,23 +991,30 @@ end"
         let scoped = format!("-n \"{path_helper} {leaf}\"");
         generated = generated.replace(&condition, &scoped);
     }
-    out.write_all(generated.as_bytes())
-        .expect("write Fish completion");
+    let app_condition = format!("-n \"__fish_{escaped_name}_using_subcommand app");
+    for line in generated
+        .lines()
+        .filter(|line| !line.contains(&app_condition))
+    {
+        writeln!(out, "{line}").expect("write Fish completion");
+    }
+    app_completion::write_fish(command.find_subcommand("app").unwrap(), name, out)
+        .expect("write Fish App completions");
 }
 
 fn completion_command() -> Command {
-    // clap_complete's AOT generators enumerate hidden arguments. Runtime,
-    // help, and scoped globals already share `command()`; this final projection
-    // removes only experimental arguments from completion discovery.
-    command()
+    // AOT generators enumerate hidden arguments and commands.
+    let command = command()
         .mut_subcommand("run", without_hidden_arguments)
-        .mut_subcommand("create", without_hidden_arguments)
+        .mut_subcommand("create", without_hidden_arguments);
+    without_hidden_arguments(command).version(env!("CARGO_PKG_VERSION"))
 }
 
 fn without_hidden_arguments(command: Command) -> Command {
     let name = match command.get_name() {
         "run" => "run",
         "create" => "create",
+        "boxlite" => "boxlite",
         other => panic!("completion projection is not defined for {other}"),
     };
     let about = command.get_about().cloned();
@@ -963,7 +1025,11 @@ fn without_hidden_arguments(command: Command) -> Command {
         .filter(|argument| !argument.is_hide_set())
         .cloned()
         .collect::<Vec<_>>();
-    let subcommands = command.get_subcommands().cloned().collect::<Vec<_>>();
+    let subcommands = command
+        .get_subcommands()
+        .filter(|child| child.get_name() != "mount" || !child.is_hide_set())
+        .cloned()
+        .collect::<Vec<_>>();
 
     let mut projected = Command::new(name)
         .display_order(display_order)

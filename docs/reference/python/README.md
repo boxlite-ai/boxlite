@@ -231,7 +231,7 @@ Configuration options for creating a box.
 | `volumes` | `List[Tuple \| Dict]` | `[]` | Volume mounts; tuple = host bind, dict = `managed_volume` or `host_path` |
 | `network` | `NetworkSpec \| None` | `None` | Structured network configuration. Omit for default enabled networking. |
 | `ports` | `List[Tuple \| Dict]` | `[]` | Local TCP forwarding; omit `host_port` in a dict for automatic allocation |
-| `secrets` | `List[Secret]` | `[]` | Secrets rendered into configured headers of outbound HTTPS requests |
+| `secrets` | `list` | `[]` | Inline `Secret` objects and hosted organization references such as `{"secret": "openai"}` for outbound HTTPS headers |
 | `advanced` | `AdvancedBoxOptions \| None` | `None` | Expert-only options, including `capabilities.add` and `capabilities.drop` |
 | `auto_delete` | `int \| None` | `None` | `0` keeps the box after stop; above `0`, a REST runtime deletes it that many seconds after stop and a local runtime at stop. `None` keeps the runtime's default (`auto_remove` locally) |
 | `auto_remove` | `bool` | `True` | Deprecated: use `auto_delete`. Auto cleanup when stopped |
@@ -535,7 +535,7 @@ Both `boxlite.Box` and `boxlite.SimpleBox` expose `box.network`.
 | Tunnel | `await box.network.tunnel(target, options=None) -> BoxTunnel` | Prepare a tunnel; `target` is a socket address tuple `(ip, port)` (loopback or the guest IP), `options` is `TunnelOptions(is_public=False)` for a private cloud tunnel, public by default |
 | Token | `tunnel.token() -> str \| None` | Full on creation, masked on later preparations; `is_public()` reports the mode |
 | Revoke | `await box.network.revoke_tunnel(port) -> None` | Withdraw the port's tunnel; open connections stay open |
-| Domains | `runtime.domains -> DomainHandle` | `await handle.list() -> DomainList` returns full `hostname` values, no short `name`, and quota fields (`limit`, `used`, `remaining`, `min_length`). `target` is `None` while unbound. `await handle.bind(domain, DomainTarget(type="box", box=..., port=...))` requires an owned full hostname; request new names in Dashboard > Domains first; `await handle.unbind(hostname)` requires the full hostname and retains ownership. `DomainTarget(type="app", app=...)` is reserved; App binding is rejected. The sync API's `SyncBoxlite.domains` mirrors it. Hosted runtimes only; see [Domains](../../concepts/networking.md#domains). |
+| Domains | `runtime.domains -> DomainHandle` | `await handle.list() -> DomainList` returns full `hostname` values, no short `name`, and quota fields (`limit`, `used`, `remaining`, `min_length`). `target` is `None` while unbound. `await handle.bind(domain, DomainTarget(type="box", box=..., port=...))` requires an owned full hostname; request new names in Dashboard > Domains first; `await handle.unbind(hostname)` requires the full hostname and retains ownership. `DomainTarget(type="app", app=...)` binds the App’s `main` environment; the REST target also accepts an explicit `environment`. The sync API's `SyncBoxlite.domains` mirrors it. Hosted runtimes only; see [Domains](../../concepts/networking.md#domains). |
 | Forward | `await tunnel.forward(listen) -> TunnelForwarder` | Bind one local listener and forward every client |
 | Inspect | `tunnel.uri() -> str \| None` | Read the prepared public URL; `None` for a local box |
 | Connect | `await tunnel.connect() -> BoxConnection` | Consume the prepared tunnel into its byte stream |

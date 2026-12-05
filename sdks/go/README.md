@@ -375,6 +375,32 @@ A macOS REST client can request fractional CPUs from a supporting Linux server.
 Rebuild against the matching C header/library because CPU fields and parameters now use `double`.
 See [fractional CPUs](../../docs/guides/resource-limits.md#fractional-cpus-linux) for validation, cgroup delegation, and REST support.
 
+## Runtime directory mounts (release candidate)
+
+`box.Mount()` exposes `Add`, `Remove`, `List`, and `Get` for a Linux x86_64
+native Box. For a local Box with a custom kernel, use
+`WithExperimentalFeatures("native-vmm", "custom-kernel")`. For REST, `Source` names
+a directory on the server host.
+
+```go
+mount := box.Mount()
+info, err := mount.Add(ctx, boxlite.MountOptions{
+    Source: "/srv/projects/demo", Target: "/workspace", ReadOnly: true,
+})
+```
+
+`Add` returns the mount for that operation: `MountMounted` on a running Box, or
+`MountConfigured` when a stopped Box saves it for its next start. `Get` returns `nil`
+for an absent target, and `Remove` of one fails with an error recognized by `IsNotFound`.
+These calls never start a Box; see the [CLI contract](../../docs/reference/cli/README.md#boxlite-mount)
+for the states and lazy removal.
+
+Cancelling the Go context only ends the wait, so inspect with `Get` or `List` before
+retrying. After `Runtime.Close`, mount calls return `ErrRuntimeClosed` before submission;
+after `Runtime.Shutdown`, they return an error recognized by `IsStopped`.
+
+Use the C SDK library and header shipped with the matching Go SDK version.
+
 ## Service Tunnels
 
 The same route workflow works with local and remote runtimes:
@@ -414,8 +440,7 @@ On a hosted runtime the organization can route a name of its own
   keeps the name.
 
 `Domain` has `Hostname`, `URL` and `Target`; there is no short `Name`.
-`DomainTargetApp` with `App` reserves an App reference; servers currently reject
-App binding with `app_target_not_supported`.
+`DomainTargetApp` with `App` selects a hosted App's main environment.
 
 Each call is one blocking request, like `Network.Tunnel`: `ctx` is checked
 before and after waiting for another call on the same handle. Cancellation

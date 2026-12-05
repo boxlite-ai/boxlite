@@ -226,5 +226,5 @@ export class CreateBoxDto {
   })
   @IsOptional()
   @IsArray()
-  secrets?: BoxSecret[]
+  secrets?: (BoxSecret | { secret: string })[]
 }

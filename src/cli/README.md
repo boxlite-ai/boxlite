@@ -37,6 +37,28 @@ Other commands use `--agent ID` and `--turn TURN` to select existing work.
 See the [agent CLI reference](../../docs/reference/cli/README.md#boxlite-agent)
 for commands, grouped options and error behavior.
 
+## Hosted Apps
+
+`boxlite app` deploys a project and manages its hosted environments. These commands ship in the
+[BoxLite CLI](#installation).
+
+```sh
+boxlite auth login
+boxlite app list
+boxlite app init shop --create
+boxlite app deploy --check
+boxlite app deploy -m "Publish storefront"
+boxlite app logs --follow
+```
+
+In CI, pass an organization key to `boxlite auth login --api-key-stdin` on
+stdin. Use `boxlite --context NAME app …` to select a platform login.
+`boxlite auth whoami` checks that credential. `boxlite app status --json` shows
+the selected environment, its URL and the App’s available sign-in providers.
+The App’s **Authentication** tab manages site sign-in providers and visitors.
+For example, `boxlite api GET /apps/shop/envs/main/auth` reads their configuration.
+See the [App command reference](../../docs/reference/cli/app.md).
+
 ## GitHub CI connect (in development)
 
 `boxlite --context dev ci connect GITHUB_ACCOUNT` binds a GitHub App installation
@@ -299,6 +321,24 @@ Omit `--allow-net` for the default empty list; `''` is rejected, as at create.
 Inbound accepts no list; disabled outbound accepts no `--allow-net`. Each command replaces
 one direction without retaining earlier rules. See [networking](../../docs/guides/networking.md#updating-a-running-box)
 for runtime support, connection lifetime and persistence.
+
+### Runtime directory mounts (release candidate)
+
+Manage host directory mounts on a Linux x86_64 native Box. Enable `native-vmm`
+for mounts and `custom-kernel` when reopening a Box that uses a custom kernel:
+
+```bash
+export BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel
+boxlite mount add dev --source /srv/projects/demo --box-path /workspace --read-only
+boxlite mount ls dev
+boxlite mount inspect dev --box-path /workspace --format json
+boxlite mount rm dev --box-path /workspace
+```
+
+None of these commands starts a stopped Box, and `mount` appears in help only with
+`native-vmm` enabled. With `--url`, `--source` names a directory on the server host.
+See the [CLI reference](../../docs/reference/cli/README.md#boxlite-mount) for flags,
+mount states and errors.
 
 ### Guest SSH
 

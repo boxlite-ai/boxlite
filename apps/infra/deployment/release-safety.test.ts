@@ -1309,14 +1309,15 @@ test('commit Runner builds consume the C SDK artifact from the same reusable run
   // fallback still parses.
   const cValidateRun = cWorkflow.jobs['resolve-ref'].steps.find((step: any) => step.name === 'Validate build commit')?.run
   assert.ok(cValidateRun, 'build-c.yml lost its Validate build commit step')
-  assert.match(cValidateRun, /^\s*git cat-file -e "\$candidate\^\{commit\}" 2>\/dev\/null \|\| git fetch origin "\$candidate"/m)
+  const fetchMissing = /^\s*git cat-file -e "\$candidate\^\{commit\}" 2>\/dev\/null \|\| sh scripts\/build\/retry-fetch\.sh git fetch origin "\$candidate"/m
+  assert.match(cValidateRun, fetchMissing)
   const runnerValidateRun = runnerWorkflow.jobs['resolve-ref'].steps.find(
     (step: any) => step.name === 'Validate build commit',
   )?.run
   assert.ok(runnerValidateRun, 'build-runner-binary.yml lost its Validate build commit step')
   assert.match(
     runnerValidateRun,
-    /^\s*git cat-file -e "\$candidate\^\{commit\}" 2>\/dev\/null \|\| git fetch origin "\$candidate"/m,
+    fetchMissing,
   )
 
   // The upload/download names are the handshake between the two runs: build-c publishes
@@ -1461,7 +1462,12 @@ test('cloud E2E requires the dev identity lane and forwards its scoped credentia
   assert.equal(identity.env.BOXLITE_E2E_REQUIRE_IDENTITIES, '1')
   assertShellLine(identity.run, /make test:rest:e2e.*FILTER=preview_private_identity_permissions/)
   assertShellLine(identity.run, /unset BOXLITE_E2E_API_URL BOXLITE_E2E_API_KEY BOXLITE_E2E_PREFIX/)
-  assert.equal(identity['continue-on-error'], undefined)
+  assert.equal(
+    identity['continue-on-error'],
+    "${{ inputs.allow_e2e_override && inputs.stage == 'dev' && inputs.candidate_id != '' && inputs.deployment_attempt != '' }}",
+  )
+  assert.equal(workflow.on.workflow_call.inputs.allow_e2e_override.default, false)
+  assert.equal(steps.find((step: any) => step.id === 'verdict').env.IDENTITY_RESULT, '${{ steps.identity.outcome }}')
 
   const configure = steps.find((step: any) => step.name === 'Configure pytest profiles')
   assert.ok(configure)
@@ -1483,6 +1489,21 @@ test('cloud E2E requires the dev identity lane and forwards its scoped credentia
   const upload = steps.find((step: any) => step.name === 'Upload pytest junit XML')
   assert.match(upload.with.path, /pytest-identities.xml/)
   assert.equal(upload.if, 'always()')
+})
+
+test('dev Cloud E2E runs Quickstart with source or release clients', () => {
+  const workflow = load(readFileSync(E2E_CLOUD_WORKFLOW, 'utf8'))
+  const steps = workflow.jobs.e2e.steps
+  const build = steps.find((step: any) => step.name === 'Build Quickstart examples')
+  const releaseClients = steps.find((step: any) => step.name === 'Build release C, Go and Rust subdomain clients')
+  const suite = steps.find((step: any) => step.id === 'suite')
+
+  assert.equal(suite.env.BOXLITE_E2E_QUICKSTART, "${{ (inputs.stage || 'dev') == 'dev' && '1' || '0' }}")
+  assert.equal(build?.if, "${{ (inputs.stage || 'dev') == 'dev' }}")
+  assert.equal(build.env.QUICKSTART_CLIENTS, "${{ inputs.tag && 'release' || 'source' }}")
+  assertShellLine(build.run, /^make build:e2e:quickstart$/)
+  assert.ok(steps.indexOf(releaseClients) < steps.indexOf(build))
+  assert.ok(steps.indexOf(build) < steps.indexOf(suite))
 })
 
 test('the deploy role cannot reach another stage in the SST backing store', () => {
@@ -1711,7 +1732,7 @@ test('a job calling a reusable workflow grants at least what that workflow asks 
     }
   }
   // Keep the permission sweep in sync with every local workflow call.
-  assert.equal(checked, 16, `expected every local reusable call to be swept, saw ${checked}`)
+  assert.equal(checked, 38, `expected every local reusable call to be swept, saw ${checked}`)
 })
 
 test('every reusable workflow is called with the inputs it declares', () => {
@@ -1751,8 +1772,8 @@ test('every reusable workflow is called with the inputs it declares', () => {
       checked += 1
     }
   }
-  // Three configuration calls, four deploy-infra calls, eight release calls and one mdeploy-all E2E call.
-  assert.equal(checked, 16, `expected every reusable-workflow call swept, saw ${checked}`)
+  // Three configuration calls, four deploy-infra calls, fourteen release calls, six standalone build calls and one mdeploy-all E2E call.
+  assert.equal(checked, 38, `expected every reusable-workflow call swept, saw ${checked}`)
 })
 
 /**
@@ -1844,7 +1865,7 @@ test('every workflow that selects a deployment Environment does so from an allow
     // line. Listed here deliberately: the point of pinning the set is that a
     // seventh deploy workflow is a reviewed addition rather than one that
     // appeared.
-    ['build-apps-api-image.yml', 'deploy-infra.yml', 'deploy-release.yml', 'mbuild.yml', 'mdeploy-all.yml', 'publish-plugins.yml'],
+    ['build-apps-api-image.yml', 'deploy-infra.yml', 'deploy-release.yml', 'mbuild-release.yml', 'mbuild.yml', 'mdeploy-all.yml', 'publish-plugins.yml'],
     'the swept set no longer matches the deployment workflows',
   )
 })

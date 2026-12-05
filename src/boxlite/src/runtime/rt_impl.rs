@@ -1220,7 +1220,7 @@ impl RuntimeImpl {
 
             // 4. GC each affected base (may cascade to parents)
             for base_id in affected_base_ids {
-                self.base_disk_mgr.try_gc_base(&base_id);
+                self.gc_removed_box_base(id, &base_id);
             }
 
             // Invalidate cache (removes from in-memory maps)
@@ -1246,6 +1246,62 @@ impl RuntimeImpl {
 
         // Box not found anywhere
         Err(BoxliteError::NotFound(id.to_string()))
+    }
+
+    /// Other boxes can fork or move a backing file between directories. Keep their
+    /// disk admissions stable from the first header read through the final unlink.
+    /// Removal owns the victim's admission; a busy clone keeps its creator's admission
+    /// through registration, even if its client has dropped the request.
+    fn gc_removed_box_base(&self, removed: &BoxID, base_id: &crate::BaseDiskID) {
+        let store = self.base_disk_mgr.store();
+        if store.has_dependents(base_id).unwrap_or(true) {
+            return;
+        }
+        let Ok(Some(base)) = store.find_by_id(base_id) else {
+            return;
+        };
+
+        let disk_admissions = || -> Option<Vec<_>> {
+            let mut admissions: Vec<_> = self
+                .box_manager
+                .all_boxes(true)
+                .ok()?
+                .into_iter()
+                .filter(|(config, _)| &config.id != removed)
+                .map(|(config, state)| Some((config.id, state.lock_id?)))
+                .collect::<Option<_>>()?;
+            if let Some(creator) = admissions
+                .iter()
+                .position(|(id, _)| id.as_str() == base.source_box_id())
+            {
+                admissions.swap(0, creator);
+            }
+            Some(admissions)
+        };
+        let Some(admissions) = disk_admissions() else {
+            return;
+        };
+        let Some(lockers) = admissions
+            .iter()
+            .map(|(_, id)| self.disk_lock_manager.retrieve(*id).ok())
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        let Some(_guards) = lockers
+            .iter()
+            .map(|locker| crate::lock::ReadLockGuard::try_new(locker.as_ref()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+
+        // A clone can commit or a lock ID can be recycled while acquiring the guards.
+        if disk_admissions().as_ref() != Some(&admissions) {
+            return;
+        }
+        let boxes_dir = self.layout.boxes_dir();
+        self.base_disk_mgr.try_gc_base(base_id, &boxes_dir);
     }
 
     /// Caller must hold this box's lifecycle and disk write admissions and pass
@@ -1318,7 +1374,7 @@ impl RuntimeImpl {
 
         // 4. GC each affected base (may cascade to parents)
         for base_id in affected_base_ids {
-            self.base_disk_mgr.try_gc_base(&base_id);
+            self.gc_removed_box_base(id, &base_id);
         }
 
         // Delete box directory + its socket binding symlink
@@ -2041,17 +2097,23 @@ async fn sanitize_local_options(
 
 #[async_trait::async_trait]
 impl super::backend::RuntimeBackend for LocalRuntime {
-    async fn create(&self, options: BoxOptions, name: Option<String>) -> BoxliteResult<LiteBox> {
-        let options = sanitize_local_options(&self.0.experimental_features, options).await?;
+    async fn create(
+        &self,
+        options: crate::CreateBoxOptions,
+        name: Option<String>,
+    ) -> BoxliteResult<LiteBox> {
+        let options =
+            sanitize_local_options(&self.0.experimental_features, options.try_into()?).await?;
         self.0.create(options, name).await
     }
 
     async fn get_or_create(
         &self,
-        options: BoxOptions,
+        options: crate::CreateBoxOptions,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
-        let options = sanitize_local_options(&self.0.experimental_features, options).await?;
+        let options =
+            sanitize_local_options(&self.0.experimental_features, options.try_into()?).await?;
         self.0.get_or_create(options, name).await
     }
 
@@ -2351,7 +2413,7 @@ mod tests {
                 cpus: Some(cpus),
                 ..Default::default()
             };
-            let error = RuntimeBackend::create(&local, options, Some(name.clone()))
+            let error = RuntimeBackend::create(&local, options.into_entries(), Some(name.clone()))
                 .await
                 .err()
                 .expect("cpus outside 0.125..=16 must be rejected at create");
@@ -2376,7 +2438,7 @@ mod tests {
                 cpus,
                 ..Default::default()
             };
-            RuntimeBackend::create(&local, options, None)
+            RuntimeBackend::create(&local, options.into_entries(), None)
                 .await
                 .unwrap_or_else(|error| panic!("cpus {cpus:?} must be accepted: {error}"));
         }
@@ -2401,16 +2463,23 @@ mod tests {
             ..Default::default()
         };
 
-        let (_, created) =
-            RuntimeBackend::get_or_create(&local, request(), Some("legacy".to_string()))
-                .await
-                .expect("an existing box is reused whatever cpus it was created with");
+        let (_, created) = RuntimeBackend::get_or_create(
+            &local,
+            request().into_entries(),
+            Some("legacy".to_string()),
+        )
+        .await
+        .expect("an existing box is reused whatever cpus it was created with");
         assert!(!created);
 
-        let error = RuntimeBackend::get_or_create(&local, request(), Some("fresh".to_string()))
-            .await
-            .err()
-            .expect("a new box beyond the guest kernel's vCPUs must be rejected");
+        let error = RuntimeBackend::get_or_create(
+            &local,
+            request().into_entries(),
+            Some("fresh".to_string()),
+        )
+        .await
+        .err()
+        .expect("a new box beyond the guest kernel's vCPUs must be rejected");
         assert!(
             matches!(error, BoxliteError::InvalidArgument(_)),
             "{error:?}"
@@ -2720,7 +2789,8 @@ mod tests {
                 volumes: vec![VolumeSpec::managed_volume("workspace", "/workspace")],
                 auto_delete: Some(0),
                 ..Default::default()
-            },
+            }
+            .into_entries(),
             None,
         )
         .await
@@ -2746,7 +2816,8 @@ mod tests {
                 ],
                 auto_delete: Some(0),
                 ..Default::default()
-            },
+            }
+            .into_entries(),
             None,
         )
         .await
@@ -2765,7 +2836,8 @@ mod tests {
                 ],
                 auto_delete: Some(0),
                 ..Default::default()
-            },
+            }
+            .into_entries(),
             None,
         )
         .await
@@ -2797,17 +2869,22 @@ mod tests {
     async fn get_or_create_adopts_an_existing_box_despite_a_pre_rule_secret() {
         let (runtime, _dir) = create_test_runtime();
         let local = LocalRuntime(Arc::clone(&runtime));
-        RuntimeBackend::create(&local, BoxOptions::default(), Some("replayed".into()))
-            .await
-            .expect("create a box without secrets");
+        RuntimeBackend::create(
+            &local,
+            BoxOptions::default().into_entries(),
+            Some("replayed".into()),
+        )
+        .await
+        .expect("create a box without secrets");
 
         let options = BoxOptions {
             secrets: vec![secret_without_hosts()],
             ..Default::default()
         };
-        let (_, created) = RuntimeBackend::get_or_create(&local, options, Some("replayed".into()))
-            .await
-            .expect("adopting an existing box must not validate the request's secrets");
+        let (_, created) =
+            RuntimeBackend::get_or_create(&local, options.into_entries(), Some("replayed".into()))
+                .await
+                .expect("adopting an existing box must not validate the request's secrets");
         assert!(!created);
     }
 
@@ -2819,10 +2896,11 @@ mod tests {
             secrets: vec![secret_without_hosts()],
             ..Default::default()
         };
-        let error = RuntimeBackend::get_or_create(&local, options, Some("new-box".into()))
-            .await
-            .err()
-            .expect("a new box must hold to the secret rules");
+        let error =
+            RuntimeBackend::get_or_create(&local, options.into_entries(), Some("new-box".into()))
+                .await
+                .err()
+                .expect("a new box must hold to the secret rules");
         assert!(
             matches!(error, BoxliteError::InvalidArgument(_)),
             "{error:?}"
@@ -4376,10 +4454,13 @@ mod tests {
                 cpus: Some(saved_cpus),
                 ..Default::default()
             };
-            let (created, is_new) =
-                RuntimeBackend::get_or_create(&local, options.clone(), Some("fractional".into()))
-                    .await
-                    .unwrap();
+            let (created, is_new) = RuntimeBackend::get_or_create(
+                &local,
+                options.clone().into_entries(),
+                Some("fractional".into()),
+            )
+            .await
+            .unwrap();
             assert!(is_new);
             assert_eq!(created.info().await.unwrap().cpus, saved_cpus);
 
@@ -4389,7 +4470,8 @@ mod tests {
                     BoxOptions {
                         cpus,
                         ..options.clone()
-                    },
+                    }
+                    .into_entries(),
                     Some("fractional".into()),
                 )
                 .await
@@ -4410,7 +4492,8 @@ mod tests {
                 BoxOptions {
                     cpus: Some(1.5),
                     ..options
-                },
+                }
+                .into_entries(),
                 Some("fractional".into()),
             )
             .await

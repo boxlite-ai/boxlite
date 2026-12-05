@@ -3,11 +3,20 @@ name: Build Node.js
 on:
   workflow_call:
     inputs:
+      spec_platform:
+        description: Select all, linux-x64, or except-linux-x64.
+        type: string
+        default: all
+      build_plan:
+        description: Verified build plan for a full release run.
+        type: string
+        default: ''
       ref:
         required: true
         type: string
 
 env:
+  npm_config_fetch_retries: '3'
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
 
@@ -17,6 +26,8 @@ permissions:
 jobs:
   config:
     uses: ./.github/workflows/config.yml
+    with:
+      spec_platform: ${{ inputs.spec_platform || 'all' }}
 
   # ============================================================================
   # BUILD
@@ -40,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.config.outputs.platforms) }}
+        include: ${{ fromJSON(needs.config.outputs.platforms) }}
 
     steps:
       - name: Check out BoxLite runner setup
@@ -60,23 +71,44 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           submodules: recursive
 
+      - name: Check out release cache tooling
+        if: inputs.build_plan != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout: .github/actions/release-build-cache
+          persist-credentials: false
+
+      - name: Restore release build cache
+        id: cache
+        if: inputs.build_plan != ''
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: restore
+          unit: node-${{ matrix.target }}
+          plan: ${{ inputs.build_plan }}
+
       - name: Set up Node.js
+        if: steps.cache.outputs.hit != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: ${{ needs.config.outputs.node-build-version }}
 
       - uses: ./.github/actions/setup-rust
+        if: steps.cache.outputs.hit != 'true'
         with:
           toolchain: ${{ needs.config.outputs.rust-toolchain }}
           cache: ${{ runner.os != 'Linux' }}
 
       - uses: ./.github/actions/sccache
+        if: steps.cache.outputs.hit != 'true'
 
       - uses: ./.github/actions/build-guest
-        if: runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'Linux')
 
       - name: Build Node.js package (Linux)
-        if: runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'Linux')
         uses: ./.github/actions/run-in-manylinux
         with:
           target: ${{ matrix.target }}
@@ -88,7 +120,7 @@ jobs:
             npm run artifacts
 
       - name: Build Node.js package (macOS)
-        if: runner.os == 'macOS'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'macOS')
         run: |
           make setup:build runtime
 
@@ -104,7 +136,17 @@ jobs:
       # GitHub Actions upload-artifact uses ZIP which doesn't preserve permissions.
       # See: https://github.com/actions/upload-artifact/issues/38
       - name: Create artifact tarball
-        run: tar -cvf sdks/node/artifacts-${{ matrix.target }}.tar -C sdks/node native/boxlite.js npm/
+        if: steps.cache.outputs.hit != 'true'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: tar -cvf "sdks/node/artifacts-$TARGET.tar" -C sdks/node native/boxlite.js npm/
+
+      - name: Stage archive for Node upload
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir node-upload
+          ln "sdks/node/artifacts-$TARGET.tar" node-upload/
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -112,10 +154,11 @@ jobs:
           overwrite: true
           if-no-files-found: error
           name: artifacts-${{ matrix.target }}
-          path: sdks/node/artifacts-${{ matrix.target }}.tar
+          path: node-upload/
           retention-days: ${{ needs.config.outputs.artifact-retention-days }}
 
       - name: Pack the native package and the Linux acceptance clients
+        if: steps.cache.outputs.hit != 'true'
         working-directory: sdks/node
         env:
           TARGET: ${{ matrix.target }}
@@ -140,6 +183,21 @@ jobs:
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{sha:$sha,run:$run,attempt:$attempt}' > "$dest/producer.json"
 
+      - name: Extract the compiled SDK from the main npm package
+        if: matrix.target == 'linux-x64-gnu'
+        working-directory: sdks/node
+        run: tar -xzf packages/boxlite-ai-boxlite-[0-9]*.tgz --strip-components=1 package/dist
+
+      - name: Upload the compiled SDK for smoke tests
+        if: matrix.target == 'linux-x64-gnu'
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-sdk-dist
+          path: sdks/node/dist
+          if-no-files-found: error
+          overwrite: true
+          retention-days: ${{ needs.config.outputs.artifact-retention-days }}
+
       - name: Stage platform npm packages
         uses: actions/upload-artifact@v4
         with:
@@ -147,6 +205,19 @@ jobs:
           overwrite: true
           if-no-files-found: error
           path: sdks/node/packages/
+
+      - name: Save release build cache
+        id: saved
+        if: inputs.build_plan != '' && steps.cache.outputs.hit != 'true'
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: save
+          unit: node-${{ matrix.target }}
+          plan: ${{ inputs.build_plan }}
+
+      - name: Build cache receipt ${{ steps.saved.outputs.record }}
+        if: steps.saved.outputs.record != ''
+        run: echo 'Recorded build output digests for whole-run retries.'
 
   # ============================================================================
   # TEST
@@ -202,54 +273,31 @@ jobs:
 
       # Extract tar to restore file permissions (see build job comment)
       - name: Extract artifacts
-        run: tar -xvf sdks/node/artifacts-${{ matrix.platform.target }}.tar -C sdks/node
+        env:
+          TARGET: ${{ matrix.platform.target }}
+        run: tar -xvf "sdks/node/artifacts-$TARGET.tar" -C sdks/node
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: inputs.spec_platform != 'except-linux-x64'
+        with:
+          name: node-sdk-dist
+          path: sdks/node/dist
 
       - name: Test package
+        env:
+          BUILD_DIST: ${{ inputs.spec_platform == 'except-linux-x64' }}
         run: |
           cd sdks/node
           npm install --ignore-scripts
-          npm run build
+          if [[ "$BUILD_DIST" == true ]]; then npm run build; fi
           node -e "import('./dist/index.js').then(m => console.log('BoxLite loaded:', Object.keys(m)))"
 
   # ============================================================================
   # PUBLISH TO NPM
 
   package:
-    name: Pack npm distributions
-    needs: [ config, build, test ]
-    runs-on: boxlite-4vcpu-16gbmem-30gbdisk
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-
-      - name: Install packaging tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends jq
-
-      - name: Collect the packages built by each platform
-        uses: actions/download-artifact@v4
-        with:
-          pattern: npm-*
-          path: staged-npm
-
-      - name: Assemble npm distributions without repacking
-        run: |
-          mkdir -p sdks/node/packages
-          cp staged-npm/*/*.tgz sdks/node/packages/
-
-      - name: Record build origin
-        working-directory: sdks/node/packages
-        run: |
-          jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
-            '{sha: $sha, run: $run, attempt: $attempt}' > producer.json
-
-      - name: Stage npm distributions
-        uses: actions/upload-artifact@v4
-        with:
-          overwrite: true
-          if-no-files-found: error
-          name: node-packages
-          path: |
-            sdks/node/packages/*.tgz
-            sdks/node/packages/producer.json
+    needs: test
+    if: inputs.spec_platform == 'all'
+    uses: ./.github/workflows/package-node.yml
+    with:
+      ref: ${{ inputs.ref }}

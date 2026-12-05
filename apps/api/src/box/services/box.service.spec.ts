@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ForbiddenException } from '@nestjs/common'
+import { ForbiddenException, NotFoundException } from '@nestjs/common'
 import { plainToInstance } from 'class-transformer'
 import { BoxService } from './box.service'
 import { BoxState } from '../enums/box-state.enum'
@@ -29,7 +29,18 @@ import { SecretServerClient } from './secret-server-client'
 import { createServer } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { Volume } from '../entities/volume.entity'
+import { CheckpointRecoverService } from './checkpoint-recover.service'
+import { VolumeService } from './volume.service'
 import { VolumeState } from '../enums/volume-state.enum'
+import { Test } from '@nestjs/testing'
+import { BoxliteBoxController } from '../../boxlite-rest/boxlite-box.controller'
+import { BoxStateWaiterService } from './box-state-waiter.service'
+import { CommerceBoxLimitService } from '../../boxlite-rest/commerce-box-limit.service'
+import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
+import { OrganizationResourceActionGuard } from '../../organization/guards/organization-resource-action.guard'
+import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
+import { BoxUsageService } from '../../usage/services/box-usage.service'
+import { OrganizationResourcePermission } from '../../organization/enums/organization-resource-permission.enum'
 
 const disabledSecretServer = () => new SecretServerClient({ get: () => false } as any)
 
@@ -379,9 +390,103 @@ describe('BoxService image reporting', () => {
   })
 })
 
+describe('BoxService stale runner state reports', () => {
+  function makeLifecycleService(box: { id: string; state: BoxState; desiredState: BoxDesiredState; pending: boolean }) {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const updateWhere = jest.fn()
+    Object.assign(service as any, {
+      boxRepository: { findOne: jest.fn().mockResolvedValue(box), updateWhere },
+      logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
+      imageRegistrarService: { onBoxStarted: jest.fn().mockResolvedValue(undefined) },
+      imagePullFailureService: passThroughPullFailures(),
+    })
+    return { service, updateWhere, box }
+  }
+
+  /**
+   * A stale runner snapshot can say a box that is already up is still creating
+   * (a configured-but-never-booted local record folds into Creating). Writing
+   * it would walk STARTED back to CREATING, leave desiredState at STARTED, and
+   * the pending invariant would then block destroy with "state change in
+   * progress". The report is stale, not the box: it is acknowledged without a
+   * write, so an older runner gains nothing from retrying.
+   */
+  it('ignores a stale creating report for a started box without writing', async () => {
+    const { service, updateWhere, box } = makeLifecycleService({
+      id: 'box-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+    })
+
+    await expect(service.updateState('box-1', BoxState.CREATING)).resolves.toBeUndefined()
+
+    expect(updateWhere).not.toHaveBeenCalled()
+    expect(box.state).toBe(BoxState.STARTED)
+    expect(box.desiredState).toBe(BoxDesiredState.STARTED)
+    expect(box.pending).toBe(false)
+  })
+
+  /**
+   * Only the stale regression is filtered. A real runtime exit reported by the
+   * runner is news the control plane must record.
+   */
+  it('still records a stopped report for a started box', async () => {
+    const { service, updateWhere } = makeLifecycleService({
+      id: 'box-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+    })
+
+    await service.updateState('box-1', BoxState.STOPPED)
+
+    expect(updateWhere).toHaveBeenCalledWith(
+      'box-1',
+      expect.objectContaining({
+        updateData: expect.objectContaining({ state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED }),
+      }),
+    )
+  })
+
+  /**
+   * An error report from a runner names a real failure and may mark the box
+   * recoverable; filtering it would leave the control plane believing a dead
+   * box is up.
+   */
+  it('still records an error report for a started box', async () => {
+    const { service, updateWhere } = makeLifecycleService({
+      id: 'box-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+    })
+
+    await service.updateState('box-1', BoxState.ERROR, true, 'runtime failed')
+
+    expect(updateWhere).toHaveBeenCalledWith(
+      'box-1',
+      expect.objectContaining({
+        updateData: expect.objectContaining({
+          state: BoxState.ERROR,
+          recoverable: true,
+          errorReason: 'runtime failed',
+        }),
+      }),
+    )
+  })
+})
+
 describe('BoxService inbound defaults', () => {
   function makeCreateService(overrides: Record<string, unknown> = {}) {
-    const boxRepository = { insert: jest.fn(async (box: any) => box) } as any
+    const boxRepository = {
+      insert: jest.fn(async (box: any) => box),
+      manager: {
+        query: jest.fn(async (_sql, [_organizationId, environmentId]) =>
+          environmentId === 'missing' ? [] : [{ id: environmentId === 'other-app' ? 'app-b' : 'app-a' }],
+        ),
+      },
+    } as any
     const warmPoolService = { fetchWarmPoolBox: jest.fn().mockResolvedValue(undefined) }
     const runner = { id: 'runner-1', draining: false, state: RunnerState.READY }
     const runnerService = {
@@ -465,7 +570,7 @@ describe('BoxService inbound defaults', () => {
         transfer = {
           boxId: request.url.split('/')[4],
           payload: JSON.parse(Buffer.concat(chunks).toString()),
-          insertCalls: boxRepository.insert.mock.calls.length,
+          insertCalls: persist.mock.calls.length,
         }
         if (status === -1) {
           response.writeHead(201)
@@ -488,12 +593,22 @@ describe('BoxService inbound defaults', () => {
       const { service, boxRepository, warmPoolService } = makeCreateService({
         secretServerClient: new SecretServerClient({ get: (key: string) => values[key] } as any),
       })
+      const persist = jest.fn(async (box) => box)
+      const manager = { query: jest.fn(async () => [[{ box_id: 'claimed' }], 1]) }
+      Object.assign(boxRepository, { manager })
+      boxRepository.insert.mockImplementation(async (box, _limit, callback, initialize) => {
+        await initialize?.(manager)
+        await persist(box)
+        await callback?.(manager, box)
+        return box
+      })
       const events = (service as any).eventEmitter
       return {
         service,
         boxRepository,
         warmPoolService,
         events,
+        persist,
         transfer: () => transfer,
         close: async () => {
           server.closeAllConnections()
@@ -506,9 +621,8 @@ describe('BoxService inbound defaults', () => {
       const f = await fixture()
       const onPersist = jest.fn()
       const snapshots: unknown[] = []
-      f.boxRepository.insert.mockImplementation(async (box, _limit, callback) => {
+      f.persist.mockImplementation(async (box) => {
         snapshots.push(structuredClone(box.secrets))
-        await callback({}, box)
         return box
       })
       try {
@@ -549,7 +663,7 @@ describe('BoxService inbound defaults', () => {
           await expect(
             f.service.create({ name: 'refused', secrets }, activeOrg, Context.user(), { createdBy: 'user' }),
           ).rejects.toMatchObject({ status: 503, response: { code: 'secret_store_unavailable' } })
-          expect(f.boxRepository.insert).not.toHaveBeenCalled()
+          expect(f.persist).not.toHaveBeenCalled()
           expect(f.events.emitAsync).not.toHaveBeenCalled()
         } finally {
           await f.close()
@@ -614,7 +728,7 @@ describe('BoxService inbound defaults', () => {
 
     it('keeps plaintext out of failed inserts and emits no creation event', async () => {
       const f = await fixture()
-      f.boxRepository.insert.mockRejectedValue(new Error('insert failed'))
+      f.persist.mockRejectedValue(new Error('insert failed'))
       try {
         await expect(
           f.service.create({ name: 'failed-insert', secrets }, activeOrg, Context.user(), { createdBy: 'user' }),
@@ -627,6 +741,180 @@ describe('BoxService inbound defaults', () => {
         await f.close()
       }
     })
+  })
+
+  it('persists App ownership on each Box without requiring a volume', async () => {
+    const { service, boxRepository, warmPoolService } = makeCreateService({
+      imageResolverService: { resolve: jest.fn().mockResolvedValue({ ref: 'ubuntu:22.04', isOrgOwned: false }) },
+      redis: { exists: jest.fn().mockResolvedValue(0) },
+    })
+    for (const name of ['web', 'worker']) {
+      await service.create({ image: 'ubuntu:22.04', name }, activeOrg, Context.user(), {
+        appEnvironmentId: 'main',
+      })
+    }
+    expect(boxRepository.insert).toHaveBeenCalledTimes(2)
+    for (const [box] of boxRepository.insert.mock.calls) {
+      expect(box.appId).toBe('app-a')
+      expect(box.environmentId).toBe('main')
+    }
+    expect(warmPoolService.fetchWarmPoolBox).not.toHaveBeenCalled()
+  })
+
+  it('leaves standalone Boxes unowned even with App-looking variables and labels', async () => {
+    const { service, boxRepository } = makeCreateService()
+    await service.create(
+      {
+        image: 'node:test',
+        name: 'scratch',
+        env: { BOXLITE_ENV_ID: 'main' },
+        labels: { app_id: 'app-a' },
+      },
+      activeOrg,
+      Context.user(),
+    )
+    const [box] = boxRepository.insert.mock.calls[0]
+    expect(box.appId).toBeNull()
+    expect(box.environmentId).toBeNull()
+  })
+
+  it('refuses an App environment outside the creation organization', async () => {
+    const { service, boxRepository } = makeCreateService()
+    await expect(
+      service.create({ image: 'node:test', name: 'foreign' }, activeOrg, Context.user(), {
+        appEnvironmentId: 'missing',
+      }),
+    ).rejects.toBeInstanceOf(NotFoundException)
+    expect(boxRepository.insert).not.toHaveBeenCalled()
+  })
+
+  async function appVolumeService() {
+    let stored: unknown
+    const volumes = new VolumeService(
+      {
+        findOne: async () => null,
+        find: async () => [stored],
+        save: async (volume) => (stored = volume),
+        manager: {
+          query: async (_sql, [_organizationId, environmentId]) => [
+            { id: environmentId === 'other-app' ? 'app-b' : 'app-a' },
+          ],
+        },
+      } as never,
+      {} as never,
+      { assertOrganizationIsNotSuspended: () => undefined } as never,
+      { get: () => 'gcs' } as never,
+      {} as never,
+      {} as never,
+    )
+    const volume = await volumes.create({ id: 'org-1' } as never, { name: 'app-data' }, Context.user(), {
+      appId: 'app-a',
+      environmentId: 'main',
+    })
+    volume.state = VolumeState.READY
+    return { volumes, volume }
+  }
+
+  it.each(['main', 'staging'])('mounts App-owned volumes for a trusted %s App Box', async (environmentId) => {
+    const { volumes, volume } = await appVolumeService()
+    const { service, boxRepository } = makeCreateService({ volumeService: volumes })
+    await service.create(
+      { name: 'app-box', image: 'node:test', volumes: [{ volumeId: volume.name, mountPath: '/data' }] } as never,
+      { id: 'org-1' } as never,
+      Context.user(),
+      { appEnvironmentId: environmentId },
+    )
+    expect(boxRepository.insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        volumes: [{ volumeId: volume.id, mountPath: '/data' }],
+      }),
+      undefined,
+    )
+  })
+
+  it('refuses another App at the shared Box creation boundary', async () => {
+    const { volumes, volume } = await appVolumeService()
+    const { service, boxRepository } = makeCreateService({ volumeService: volumes })
+    await expect(
+      service.create(
+        {
+          name: 'foreign-app-box',
+          image: 'node:test',
+          volumes: [{ volumeId: volume.id, mountPath: '/data' }],
+        } as never,
+        { id: 'org-1' } as never,
+        Context.user(),
+        { appEnvironmentId: 'other-app' },
+      ),
+    ).rejects.toBeInstanceOf(ForbiddenException)
+    expect(boxRepository.insert).not.toHaveBeenCalled()
+  })
+
+  it('the public REST route cannot claim App ownership through process variables', async () => {
+    const { volumes, volume } = await appVolumeService()
+    const { service, boxRepository } = makeCreateService({ volumeService: volumes })
+    const builder = Test.createTestingModule({
+      controllers: [BoxliteBoxController],
+      providers: [
+        { provide: BoxService, useValue: service },
+        { provide: BoxStateWaiterService, useValue: {} },
+        { provide: CheckpointRecoverService, useValue: {} },
+        { provide: BoxUsageService, useValue: {} },
+        { provide: CommerceBoxLimitService, useValue: { resolveMaxCreatedBoxes: async () => undefined } },
+      ],
+    })
+    builder.overrideGuard(CombinedAuthGuard).useValue({
+      canActivate: (context) => {
+        context.switchToHttp().getRequest().user = {
+          userId: 'owner',
+          role: 'admin',
+          organizationId: 'org-1',
+          organization: { id: 'org-1' },
+          organizationUser: { role: 'owner' },
+          apiKey: { permissions: Object.values(OrganizationResourcePermission) },
+        }
+        return true
+      },
+    })
+    builder.overrideGuard(OrganizationResourceActionGuard).useValue({ canActivate: () => true })
+    builder.overrideGuard(AuthenticatedRateLimitGuard).useValue({ canActivate: () => true })
+    const application = (await builder.compile()).createNestApplication()
+    try {
+      await application.listen(0, '127.0.0.1')
+      const response = await fetch(`${await application.getUrl()}/v1/boxes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'standalone',
+          image: 'node:test',
+          env: { BOXLITE_ENV_ID: 'main' },
+          volumes: [{ managed_volume: volume.id, guest_path: '/data' }],
+        }),
+      })
+      expect(response.status).toBe(403)
+      expect((await response.json()).message).toContain('belongs to App')
+      expect(boxRepository.insert).not.toHaveBeenCalled()
+    } finally {
+      await application.close()
+    }
+  })
+
+  it('caller-supplied labels grant no App volume access at the shared creation boundary', async () => {
+    const { volumes, volume } = await appVolumeService()
+    const { service, boxRepository } = makeCreateService({ volumeService: volumes })
+    await expect(
+      service.create(
+        {
+          name: 'standalone',
+          image: 'node:test',
+          labels: { 'boxlite.io/managed-by': 'cloud-app', app_id: 'app-a' },
+          volumes: [{ volumeId: volume.id, mountPath: '/data' }],
+        } as never,
+        { id: 'org-1' } as never,
+        Context.user(),
+      ),
+    ).rejects.toBeInstanceOf(ForbiddenException)
+    expect(boxRepository.insert).not.toHaveBeenCalled()
   })
 
   /**
@@ -756,7 +1044,7 @@ describe('BoxService inbound defaults', () => {
       Context.user(),
     )
 
-    expect(validateVolumes).toHaveBeenCalledWith('org-1', ['shared-data'])
+    expect(validateVolumes).toHaveBeenCalledWith('org-1', ['shared-data'], undefined)
     expect(boxRepository.insert).toHaveBeenCalledWith(
       expect.objectContaining({ volumes: [{ volumeId: volume.id, mountPath: '/data' }] }),
       undefined,

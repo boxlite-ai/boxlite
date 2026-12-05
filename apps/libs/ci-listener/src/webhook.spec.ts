@@ -203,10 +203,71 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       }
     })
     const records = async () => state.recover((await state.acquire(randomUUID(), 10000))!)
+    if (backend === 'postgres') {
+      it('stores a new delivery when the scheduler settles the wake read by ingress', async () => {
+        await inbox.receive(verifyWebhook(signed(), secret)!)
+        const lease = (await state.acquire(randomUUID(), 30000))!
+        const [wake] = await state.read(['wake/9/21'])
+        const transaction = db.transaction.bind(db)
+        jest.spyOn(db, 'transaction').mockImplementation((namespace, work, mode) =>
+          transaction(
+            namespace,
+            async (tx) => {
+              const put = tx.put.bind(tx)
+              tx.put = async (record, expected) => {
+                if (record.key === wake.key && expected === wake.version) {
+                  await state.commit(lease, [{ key: wake.key, expected: wake.version }])
+                }
+                return put(record, expected)
+              }
+              return work(tx)
+            },
+            mode,
+          ),
+        )
+        const replacement = verifyWebhook(
+          signed({ ...payload(), workflow_job: { ...payload().workflow_job, id: 56 } }),
+          secret,
+        )!
+        expect(await inbox.receive(replacement)).toBe('stored')
+        expect(await inbox.receive(replacement)).toBe('duplicate')
+        const rows = await state.read([wake.key, 'notice/9/56', `receipt/${replacement.delivery}`])
+        expect(rows.map((row) => row.key).sort()).toEqual(
+          [wake.key, 'notice/9/56', `receipt/${replacement.delivery}`].sort(),
+        )
+        expect(rows.find((row) => row.key === wake.key)!.version).not.toBe(wake.version)
+      })
+    }
+    it.each([
+      [new StateConflict(), 4],
+      [new StateCorrupt(), 1],
+    ] as const)('limits ingress attempts for %s', async (error, attempts) => {
+      const ingress = jest.spyOn(state, 'ingress').mockRejectedValue(error)
+      await expect(inbox.receive(verifyWebhook(signed(), secret)!)).rejects.toBe(error)
+      expect(ingress).toHaveBeenCalledTimes(attempts)
+    })
     it('requires labels from a verified observation before publishing job demand', async () => {
       const { observation: _observation, ...notification } = verifyWebhook(signed(), secret)!
       await expect(inbox.receive(notification)).rejects.toMatchObject({ status: 400 })
       expect(await records()).toEqual([])
+    })
+    it('restores the installation inventory wake when settlement races a refresh', async () => {
+      const identity = { installationId: 9, accountId: 19 }
+      const lease = (await state.acquire(randomUUID(), 10000))!
+      await inbox.inventory(identity)
+      const [wake] = await state.read(['wake/9/0'])
+      const ingest = state.ingest.bind(state)
+      jest.spyOn(state, 'ingest').mockImplementationOnce(async (changes) => {
+        await state.commit(lease, [{ key: wake.key, expected: wake.version }])
+        return ingest(changes)
+      })
+
+      await inbox.inventory(identity)
+
+      const rows = await state.recover(lease)
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({ key: wake.key, payload: { ...identity, repositoryId: 0 } })
+      expect(rows[0].version).not.toBe(wake.version)
     })
     it('stores installation inventory without job facts, demand or executable notices', async () => {
       const notification = verifyWebhook(

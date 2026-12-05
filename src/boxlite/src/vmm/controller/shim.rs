@@ -369,13 +369,36 @@ impl VmmController for ShimController {
 
         // Measure subprocess spawn time
         let shim_spawn_start = Instant::now();
+        let shim_cache_dir = FilesystemLayout::shims_dir_for(&config.home_dir);
+        // Stage the shim off the Tokio worker thread; keep `cmd.spawn()` on the
+        // caller thread so Linux `--die-with-parent` isn't tied to a transient
+        // blocking-pool thread and cancelled starts cannot spawn orphaned shims.
+        let staged_shim = if self.options.advanced.security.jailer_enabled {
+            let binary_path = self.binary_path.clone();
+            let cache_dir = shim_cache_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::jailer::shim_cache::stage_shim(&binary_path, &cache_dir)
+            })
+            .await
+            .map_err(|e| BoxliteError::Engine(format!("Failed to join shim staging task: {}", e)))?
+            {
+                Ok(staged) => crate::jailer::StagedShim::Staged(staged),
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to stage shim, using original");
+                    crate::jailer::StagedShim::Fallback
+                }
+            }
+        } else {
+            crate::jailer::StagedShim::Unstaged
+        };
         let spawner = ShimSpawner::new(
             &self.binary_path,
             &self.layout,
             self.box_id.as_str(),
             &self.options,
         )
-        .with_shim_cache_dir(FilesystemLayout::shims_dir_for(&config.home_dir))
+        .with_shim_cache_dir(shim_cache_dir)
+        .with_staged_shim(staged_shim)
         .with_nested_virtualization(config.nested_virtualization)
         .with_volume_access(config.volume_access.clone());
         let spawned = spawner.spawn(&config_json, config.detach)?;

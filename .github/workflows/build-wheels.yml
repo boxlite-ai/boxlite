@@ -3,11 +3,21 @@ name: Build Wheels
 on:
   workflow_call:
     inputs:
+      spec_platform:
+        description: Select all, linux-x64, or except-linux-x64.
+        type: string
+        default: all
+      build_plan:
+        description: Verified build plan for a full release run.
+        type: string
+        default: ''
       ref:
         required: true
         type: string
 
 env:
+  PIP_RETRIES: '3'
+  UV_HTTP_RETRIES: '3'
   SKIP_INSTALL_NODEJS: '1'
   CARGO_INCREMENTAL: '0'
 
@@ -15,6 +25,8 @@ jobs:
   # Load shared configuration
   config:
     uses: ./.github/workflows/config.yml
+    with:
+      spec_platform: ${{ inputs.spec_platform || 'all' }}
 
   build_wheels:
     name: Build wheels on ${{ matrix.os }}
@@ -23,7 +35,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        include: ${{ fromJson(needs.config.outputs.platforms) }}
+        include: ${{ fromJSON(needs.config.outputs.platforms) }}
 
     steps:
       - name: Check out BoxLite runner setup
@@ -46,23 +58,44 @@ jobs:
 
       # cibuildwheel uses this interpreter range with environment updates disabled.
       # Its host interpreter needs the library path from the BoxLite tool cache.
+      - name: Check out release cache tooling
+        if: inputs.build_plan != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout: .github/actions/release-build-cache
+          persist-credentials: false
+
+      - name: Restore release build cache
+        id: cache
+        if: inputs.build_plan != ''
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: restore
+          unit: wheels-${{ matrix.target }}
+          plan: ${{ inputs.build_plan }}
+
       - name: Set up the Python interpreter used by cibuildwheel
-        if: matrix.os == 'ubuntu-latest'
+        if: steps.cache.outputs.hit != 'true' && (matrix.os == 'ubuntu-latest')
         uses: actions/setup-python@v6
         with:
           python-version: '3.11 - 3.13'
 
       - uses: ./.github/actions/setup-rust
+        if: steps.cache.outputs.hit != 'true'
         with:
           toolchain: ${{ needs.config.outputs.rust-toolchain }}
           cache: ${{ runner.os != 'Linux' }}
 
       - uses: ./.github/actions/sccache
+        if: steps.cache.outputs.hit != 'true'
 
       - uses: ./.github/actions/build-guest
-        if: runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (runner.os == 'Linux')
 
       - name: Build wheels
+        if: steps.cache.outputs.hit != 'true'
         uses: pypa/cibuildwheel@v3.2.0
         env:
           CIBW_BUILD_VERBOSITY: 0
@@ -72,13 +105,14 @@ jobs:
           package-dir: sdks/python
 
       - name: Return container cache to the runner
-        if: always() && runner.os == 'Linux'
+        if: steps.cache.outputs.hit != 'true' && (always() && runner.os == 'Linux')
         run: |
           if [ -d "$SCCACHE_DIR" ]; then
             sudo chown -R "$(id -u):$(id -g)" "$SCCACHE_DIR"
           fi
 
       - name: Record build origin
+        if: steps.cache.outputs.hit != 'true'
         working-directory: wheelhouse
         run: |
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
@@ -94,3 +128,16 @@ jobs:
             ./wheelhouse/*.whl
             wheelhouse/producer.json
           retention-days: 7
+
+      - name: Save release build cache
+        id: saved
+        if: inputs.build_plan != '' && steps.cache.outputs.hit != 'true'
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: save
+          unit: wheels-${{ matrix.target }}
+          plan: ${{ inputs.build_plan }}
+
+      - name: Build cache receipt ${{ steps.saved.outputs.record }}
+        if: steps.saved.outputs.record != ''
+        run: echo 'Recorded build output digests for whole-run retries.'

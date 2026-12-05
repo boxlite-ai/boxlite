@@ -23,6 +23,7 @@ import { TypedConfigService } from './config/typed-config.service'
 import { FailedAuthTrackerService } from './auth/failed-auth-tracker.service'
 import { DataSource, MigrationExecutor } from 'typeorm'
 import { getOpenApiConfig } from './openapi.config'
+import { setupPlatformSwagger } from './platform-swagger'
 import { AuditInterceptor } from './audit/interceptors/audit.interceptor'
 import { extname, join } from 'node:path'
 import { ApiKeyService } from './api-key/api-key.service'
@@ -47,6 +48,8 @@ import { RequestReplayInterceptor } from './boxlite-rest/request-replay.intercep
 import { RequestReplayPolicy } from './boxlite-rest/request-replay-policy'
 import { ReplayValidationPipe } from './common/replay-validation.pipe'
 import { captureRequestTiming } from './common/utils/request-timing.util'
+import { CloudAppService } from './cloud-app/cloud-app.service'
+import { CloudAppWebsocket } from './cloud-app/cloud-app-websocket'
 
 // https options
 const httpsEnabled = process.env.CERT_PATH && process.env.CERT_KEY_PATH
@@ -61,6 +64,7 @@ async function bootstrap() {
   }
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     bufferLogs: true,
+    rawBody: true,
     httpsOptions: httpsEnabled ? httpsOptions : undefined,
     // `useApiBodyParsers` registers the parsers, so `/mcp` reads its body only
     // after authentication.
@@ -150,20 +154,15 @@ async function bootstrap() {
   const globalPrefix = 'api'
   app.setGlobalPrefix(globalPrefix, { exclude: [...MCP_ROOT_ROUTES, SECRET_CREDENTIAL_PATH] })
 
-  // Built once: the Swagger UI serves it, and the MCP catalog reads the dashboard routes from it.
+  // MCP uses the scanned controller routes; Swagger also documents the Applet contract.
   const document = SwaggerModule.createDocument(app, getOpenApiConfig(configService.get('oidc.issuer')))
-  SwaggerModule.setup('api', app, () => document, {
-    swaggerOptions: {
-      initOAuth: {
-        clientId: configService.get('oidc.clientId'),
-        appName: 'BoxLite AI',
-        scopes: ['openid', 'profile', 'email'],
-        additionalQueryStringParams: {
-          audience: configService.get('oidc.audience'),
-        },
-      },
-    },
-  })
+  const specDirectory = process.env.BOXLITE_OPENAPI_DIR || join(__dirname, 'assets', 'openapi')
+  setupPlatformSwagger(
+    app,
+    document,
+    { clientId: configService.get('oidc.clientId'), audience: configService.get('oidc.audience') },
+    specDirectory,
+  )
 
   // Replace dashboard api url before serving
   if (configService.get('production')) {
@@ -201,7 +200,6 @@ async function bootstrap() {
     // MCP tools come from the v1 specs (bundled as assets) and the dashboard document,
     // limited to the routes this app registered, so init() runs first.
     await app.init()
-    const specDirectory = process.env.BOXLITE_OPENAPI_DIR || join(__dirname, 'assets', 'openapi')
     const openapi = (name: string) => parseYaml(readFileSync(join(specDirectory, name), 'utf8'))
     const wsProxy = app.get(BoxliteWsProxyService)
     app.get(McpTools).register({
@@ -246,7 +244,20 @@ async function bootstrap() {
     // paths fall through to socket.io rather than destroying the socket out
     // from under it; everything else is unauthenticated traffic and gets
     // closed here.
+    const cloudApps = app.get(CloudAppService)
+    const cloudAppWebsocket = app.get(CloudAppWebsocket)
     httpServer.on('upgrade', (req: IncomingMessage, socket: Socket, head: Buffer) => {
+      if (cloudAppWebsocket.matches(req.url)) {
+        void cloudAppWebsocket.upgrade(req, socket, head)
+        return
+      }
+      const appIngress = /^\/api\/internal\/apps\/ingress\/([^/?]+)/.exec(req.url || '')
+      if (appIngress) {
+        void cloudApps.upgradeIngress(req, socket, head, appIngress[1]).catch(() => {
+          socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+        })
+        return
+      }
       if (wsProxy.matchAttachPath(req.url)) {
         void wsProxy.upgrade(req, socket, head)
         return

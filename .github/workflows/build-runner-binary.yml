@@ -3,6 +3,10 @@ name: Build Runner Binary
 on:
   workflow_call:
     inputs:
+      build_plan:
+        description: Verified build plan for a full release run.
+        type: string
+        default: ''
       release_tag:
         description: Product release whose runner is assembled from the same-run C artifact.
         required: false
@@ -49,7 +53,7 @@ jobs:
           # open pull request — same-repo or fork — isn't on any of them, so it isn't here yet;
           # fetch it directly by SHA. (Unlike a ref name, a bare SHA is only a "want" GitHub can
           # refuse, so this is a fallback, not the first attempt.)
-          git cat-file -e "$candidate^{commit}" 2>/dev/null || git fetch origin "$candidate"
+          git cat-file -e "$candidate^{commit}" 2>/dev/null || sh scripts/build/retry-fetch.sh git fetch origin "$candidate"
           git cat-file -e "$candidate^{commit}"
           echo "sha=$candidate" >> "$GITHUB_OUTPUT"
 
@@ -67,13 +71,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve-ref.outputs.sha }}
+      - name: Check out the workflow's download helpers
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .ci-tools
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/build/download-archive.sh
+            /scripts/build/retry-fetch.sh
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-go
         with:
           go-version: ${{ needs.resolve-ref.outputs.go-version }}
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxtst-dev libxinerama-dev
+        run: sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && sudo apt-get install -y -o Acquire::Retries=3 libx11-dev libxtst-dev libxinerama-dev
 
       - name: Resolve artifact identity
         id: artifact
@@ -120,7 +134,8 @@ jobs:
           ARCHIVE="boxlite-c-v${VERSION}-linux-x64-gnu.tar.gz"
           URL="https://github.com/${GH_REPO}/releases/download/v${VERSION}/${ARCHIVE}"
           echo "Downloading $URL"
-          curl -fsSL "$URL" | tar xz -C /tmp/
+          sh .ci-tools/scripts/build/download-archive.sh "$URL" "$RUNNER_TEMP/$ARCHIVE"
+          tar xzf "$RUNNER_TEMP/$ARCHIVE" -C /tmp/
           cp "/tmp/boxlite-c-v${VERSION}-linux-x64-gnu/lib/libboxlite.a" sdks/go/libboxlite.a
 
       - name: Download commit libboxlite.a
@@ -145,17 +160,39 @@ jobs:
           # failed this step with the library sitting right there.
           cp "/tmp/$(basename "$archive" .tar.gz)/lib/libboxlite.a" sdks/go/libboxlite.a
 
+      - name: Check out release cache tooling
+        if: inputs.build_plan != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: .release-ci
+          sparse-checkout: .github/actions/release-build-cache
+          persist-credentials: false
+
+      - name: Restore release build cache
+        id: cache
+        if: inputs.build_plan != ''
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: restore
+          unit: runner
+          plan: ${{ inputs.build_plan }}
+          dependency: sdks/go/libboxlite.a
+
       - name: Rewrite go.work for minimal modules
+        if: steps.cache.outputs.hit != 'true'
         run: |
           printf 'go 1.25.4\n\nuse (\n\t./runner\n\t./libs/common-go\n\t./libs/api-client-go\n\t../sdks/go\n)\n' > apps/go.work
 
       - name: Download Go dependencies
+        if: steps.cache.outputs.hit != 'true'
         run: |
-          go -C apps/runner mod download
-          go -C apps/libs/common-go mod download
-          go -C apps/libs/api-client-go mod download
+          for module in apps/runner apps/libs/common-go apps/libs/api-client-go; do
+            sh .ci-tools/scripts/build/retry-fetch.sh go -C "$module" mod download
+          done
 
       - name: Build runner
+        if: steps.cache.outputs.hit != 'true'
         env:
           VERSION_IDENTITY: ${{ steps.artifact.outputs.identity }}
         run: |
@@ -166,6 +203,7 @@ jobs:
             ./runner/cmd/runner/
 
       - name: Package runner binary
+        if: steps.cache.outputs.hit != 'true'
         env:
           ARCHIVE: ${{ steps.artifact.outputs.archive }}
         run: |
@@ -175,6 +213,7 @@ jobs:
           sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
 
       - name: Record build origin
+        if: steps.cache.outputs.hit != 'true'
         working-directory: .
         run: |
           jq -n --arg sha "$(git rev-parse HEAD)" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
@@ -191,3 +230,17 @@ jobs:
             boxlite-runner-*-linux-amd64.tar.gz.sha256
             producer.json
           retention-days: ${{ needs.resolve-ref.outputs.artifact-retention-days }}
+
+      - name: Save release build cache
+        id: saved
+        if: inputs.build_plan != '' && steps.cache.outputs.hit != 'true'
+        uses: ./.release-ci/.github/actions/release-build-cache
+        with:
+          mode: save
+          unit: runner
+          plan: ${{ inputs.build_plan }}
+          dependency: sdks/go/libboxlite.a
+
+      - name: Build cache receipt ${{ steps.saved.outputs.record }}
+        if: steps.saved.outputs.record != ''
+        run: echo 'Recorded build output digests for whole-run retries.'

@@ -136,6 +136,40 @@ main();
 
 ## API Reference
 
+### Runtime directory mounts (release candidate)
+
+Directory mounts require a Linux x86_64 native Box and the `native-vmm` experimental feature.
+Reopen an existing Box after its creator releases the runtime home, or connect through REST when `boxlite serve` owns that home; see [creating a native Box](../../docs/guides/native-vmm.md).
+
+```typescript
+import { JsBoxlite, type MountOptions } from "@boxlite-ai/boxlite";
+
+const runtime = new JsBoxlite({}, "native-vmm,custom-kernel");
+const box = await runtime.get("dev");
+if (!box) throw new Error("Native Box 'dev' was not found");
+
+const options: MountOptions = {
+  source: "/srv/projects/demo",
+  target: "/workspace",
+  readOnly: true,
+};
+const mounted = await box.mount.add(options);
+const current = await box.mount.get("/workspace"); // null when absent
+const mounts = await box.mount.list();
+await box.mount.remove("/workspace");
+```
+
+No mount operation starts the Box: `add` saves a stopped Box's mount for its next start as
+`configured`, and returns `mounted` on a running Box after guest confirmation. `get` and
+`list` include saved mounts. `remove` drops a saved declaration or lazily detaches a live
+mount, preserving open descriptors, and fails with code `not_found` for an absent target.
+The four states are described in the [CLI reference](../../docs/reference/cli/README.md#boxlite-mount).
+
+`SimpleBox.mount` forwards to its existing Box and throws before that Box exists.
+For REST, enable the feature on the server; source paths refer to that server's filesystem.
+Mount methods take no `AbortSignal`; abandoning a Promise only stops waiting, so inspect with
+`get` or `list` before retrying.
+
 ### Remote BoxLite server (REST)
 
 Connect to a remote BoxLite server instead of the local runtime.

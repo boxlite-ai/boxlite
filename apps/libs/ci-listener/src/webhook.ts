@@ -1,6 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
-import { ListenerState } from './state/store'
+import { IngressTransaction, ListenerState } from './state/store'
 import { Json, StateConflict, StateCorrupt } from './state/database'
 import { parseResourceLabels } from './resource-labels'
 import { JobIdentityConflict, JobObservation, jobObservationChanges } from './job-observation'
@@ -156,6 +156,16 @@ export function verifyWebhook(
   return { ...verified, observation, jobTiming: jobTiming(job, observation) }
 }
 
+async function retryStateConflict<T>(operation: () => Promise<T>): Promise<T> {
+  for (let retries = 0; ; retries++) {
+    try {
+      return await operation()
+    } catch (error) {
+      if (!(error instanceof StateConflict) || retries === 3) throw error
+    }
+  }
+}
+
 /** Both hosts use this inbox. Its database adapter must enforce the live binding in the ingress transaction. */
 export class ListenerInbox {
   constructor(private readonly state: ListenerState) {}
@@ -164,7 +174,7 @@ export class ListenerInbox {
     const { installationId, accountId } = supplied
     if (!id(installationId) || !id(accountId)) throw new WebhookError(400, 'Invalid inventory identity')
     const key = `wake/${installationId}/0`
-    for (let attempt = 0; attempt < 4; attempt++) {
+    await retryStateConflict(async () => {
       const [prior] = await this.state.read([key])
       if (
         prior &&
@@ -174,15 +184,10 @@ export class ListenerInbox {
           prior.payload.repositoryId !== 0)
       )
         throw new StateCorrupt()
-      try {
-        await this.state.ingest([
-          { key, expected: prior?.version ?? null, payload: { installationId, accountId, repositoryId: 0 } },
-        ])
-        return
-      } catch (error) {
-        if (!(error instanceof StateConflict) || attempt === 3) throw error
-      }
-    }
+      await this.state.ingest([
+        { key, expected: prior?.version ?? null, payload: { installationId, accountId, repositoryId: 0 } },
+      ])
+    })
   }
   async receive(notification: VerifiedWebhook): Promise<'stored' | 'duplicate'> {
     const observation = notification.observation
@@ -217,7 +222,7 @@ export class ListenerInbox {
     const receipt = `receipt/${delivery}`,
       wake = `wake/${hint.installationId}/${hint.repositoryId}`,
       notice = hint.job ? `notice/${hint.installationId}/${hint.job.id}` : undefined
-    return this.state.ingress(`${hint.installationId}/${hint.repositoryId}`, async (tx) => {
+    const persist = async (tx: IngressTransaction): Promise<'stored' | 'duplicate'> => {
       const fact = hint.job ? `job-fact/${hint.installationId}/${hint.job.id}` : undefined
       const rows = new Map(
         (await tx.read([receipt, wake, ...(notice && fact ? [notice, fact] : [])])).map((row) => [row.key, row]),
@@ -287,6 +292,7 @@ export class ListenerInbox {
             : []),
       ])
       return 'stored'
-    })
+    }
+    return retryStateConflict(() => this.state.ingress(`${hint.installationId}/${hint.repositoryId}`, persist))
   }
 }

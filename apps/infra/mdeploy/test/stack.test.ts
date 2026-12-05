@@ -90,6 +90,21 @@ const inputs = (overrides: Partial<StackInputs> = {}): StackInputs => ({
   ...overrides,
 })
 
+test('the API and Runner receive the endpoints published by their own Secret Server roles', () => {
+  const { providers, seen } = bundle()
+  const writeUrl = out('https://write.run.app')
+  const fetchUrl = out('https://fetch.run.app')
+  const deployFetch = () => ({ url: fetchUrl, enrolledInstanceIds: out(['12345']) })
+  deployStack({
+    providers: { ...providers, secretServer: () => ({ writeUrl, deployFetch }) },
+    config,
+    inputs: { ...inputs(), runnerEnvironment: { SECRET_SERVER_URL: 'https://stale.example.test' } },
+  })
+  assert.equal(seen.api.request.environment.SECRET_SERVER_URL, writeUrl)
+  assert.equal(seen.runners.request.environment.SECRET_SERVER_URL, undefined)
+  assert.equal(seen.runners.request.deploySecretFetch, deployFetch)
+})
+
 test('filestore projects become the final API capability', () => {
   const { providers, seen } = bundle()
   deployStack({
@@ -227,6 +242,7 @@ const bundle = ({
         proxy: out(`registry/${request.tag}-proxy`),
         'otel-collector': out(`registry/${request.tag}-otel`),
         'registry-proxy': out(`registry/${request.tag}-registry-proxy`),
+        'secret-server': out(`registry/${request.tag}-secret-server`),
       }),
     network: (request: any) => record('network', { ...network, request }),
     storage: (request: any) => record('storage', { ...storage, request }),
@@ -639,6 +655,7 @@ test('the API is granted exactly the capabilities its storage supports', () => {
   deployStack({ providers, config, inputs: inputs() })
   assert.deepEqual(seen.api.request.capabilities.map((capability: any) => capability.kind).sort(), [
     'list-own-bucket',
+    'manage-app-source',
     'manage-volume-buckets',
     'read-telemetry',
     'resize-runner-disks',
@@ -657,7 +674,8 @@ test('adding the resize grant does not shift the checkpoint grant an existing st
   const after = bundle({ checkpoints: true, resizeRunnerDisks: true })
   deployStack({ providers: after.providers, config, inputs: inputs() })
 
-  assert.deepEqual(kinds(after), [...kinds(before), 'resize-runner-disks'])
+  assert.equal(kinds(before).at(-1), 'manage-app-source')
+  assert.deepEqual(kinds(after), [...kinds(before).slice(0, -1), 'resize-runner-disks', 'manage-app-source'])
 })
 
 test('checkpoints are on only where storage keeps a bucket for them, for the API and the hosts alike', () => {

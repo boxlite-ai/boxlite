@@ -28,6 +28,7 @@ import { boxImageIsOrgOwned } from '../utils/image-ownership.util'
 import { boxVolumeForDispatch } from '../utils/box-volume.util'
 import { isFilestoreVolume } from '../entities/volume.entity'
 import { CreateBoxDto } from '../dto/create-box.dto'
+import { appForEnvironment } from './app-environment'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxClass } from '../enums/box-class.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -110,6 +111,7 @@ import { BoxActivityService } from './box-activity.service'
 import { assertWithinPerBoxLimits } from './per-box-limits'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
+import { reserveBoxSecretTransfer } from './box-secret-cleanup.service'
 import { SecretServerClient } from './secret-server-client'
 import { OutboundPolicy, setRunnerOutbound } from '../runner-adapter/network-policy'
 import { isCuratedSelector, withoutRegistryProxy } from '../../image/utils/image-ref.util'
@@ -141,11 +143,13 @@ export type BoxCreationOptions = {
   createdBy?: string
   /** Internal transactional admission/ownership; never accepted from a public DTO. */
   onPersist?: (manager: EntityManager, box: Box) => Promise<void>
+  /** Trusted Cloud App provisioning context, supplied independently of the public DTO. */
+  appEnvironmentId?: string
 }
 
 export type ProxyAdmission = (box: Box, boxId: string) => void
 
-function validateSecrets(secrets: BoxSecret[] | undefined): void {
+export function validateSecrets(secrets: BoxSecret[] | undefined): void {
   const forbidden = new Set([
     'host',
     'connection',
@@ -175,7 +179,7 @@ function validateSecrets(secrets: BoxSecret[] | undefined): void {
     if (!headers || typeof headers !== 'object' || Array.isArray(headers) || Object.keys(headers).length === 0) {
       throw new BadRequestError(`secret ${JSON.stringify(secret.name)} has no headers; recreate the box with headers`)
     }
-    if (typeof secret.value !== 'string' || controls.test(secret.value)) {
+    if (!secret.secretId && (typeof secret.value !== 'string' || controls.test(secret.value))) {
       throw new BadRequestError(`Secret ${secret.name} has an invalid header value`)
     }
     const ownHeaders = new Set<string>()
@@ -330,7 +334,6 @@ export class BoxService {
     organization = Object.assign(Object.create(Object.getPrototypeOf(organization)) as Organization, organization, {
       nestedVirtualizationEnabled,
     })
-    validateSecrets(createBoxDto.secrets)
     const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
     if (hasDisabledOutboundRules(outboundEnabled ? 'enabled' : 'disabled', createBoxDto.outboundAllowNet)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
@@ -351,6 +354,10 @@ export class BoxService {
       assertWithinPerBoxLimits(cpu, mem, disk, limits)
       this.organizationService.assertOrganizationIsNotSuspended(organization)
 
+      const entries = createBoxDto.secrets ?? []
+      const secrets = entries.length ? await this.secretServerClient.resolveForBox(organization.id, entries) : []
+      validateSecrets(secrets)
+
       // Admission decides whether this organization may boot from this image at
       // all; it is the gate that replaced "curated images only". It runs after
       // the suspension check, and before the resolver, so a refused image never
@@ -366,12 +373,18 @@ export class BoxService {
       // `box.image` records for a private image.
       const resolvedImage = await this.imageResolverService.resolve(organization, createBoxDto.image)
       const image = resolvedImage.ref
-      const needsFreshBox = !!options.onPersist || requiresFreshBox(createBoxDto, organization, resolvedImage)
+      const appId =
+        options.appEnvironmentId === undefined
+          ? null
+          : await appForEnvironment(this.boxRepository.manager, organization.id, options.appEnvironmentId)
+      const needsFreshBox =
+        appId !== null || !!options.onPersist || requiresFreshBox(createBoxDto, organization, resolvedImage)
 
       if (createBoxDto.volumes && createBoxDto.volumes.length > 0) {
         const volumes = await this.volumeService.validateVolumes(
           organization.id,
           createBoxDto.volumes.map((v) => v.volumeId),
+          options.appEnvironmentId,
         )
         // Replace the caller's selector with the volume it resolved to inside
         // this organization. A name is only unique per organization, but
@@ -435,6 +448,8 @@ export class BoxService {
       const box = new Box(region.id, createBoxDto.name)
 
       box.organizationId = organization.id
+      box.appId = appId
+      box.environmentId = options.appEnvironmentId ?? null
 
       //  TODO: make configurable
       box.class = boxClass
@@ -489,12 +504,26 @@ export class BoxService {
 
       // Complete local validation before transferring values. Only references
       // may reach insertion, transactional callbacks, or creation events.
-      box.secrets = await this.secretServerClient.storeBoxSecrets(
-        box.id,
-        organization.id,
-        options.createdBy,
-        createBoxDto.secrets || [],
-      )
+      const inline = secrets.filter((secret) => !secret.secretId)
+      if (this.secretServerClient.enabled) this.secretServerClient.validateInline(inline)
+      const claim =
+        inline.length && this.secretServerClient.enabled
+          ? await reserveBoxSecretTransfer(this.boxRepository.manager, organization.id, box.id)
+          : undefined
+      const initialize = claim
+        ? async (manager: EntityManager) => {
+            await claim(manager)
+            const stored = await this.secretServerClient.storeBoxSecrets(
+              box.id,
+              organization.id,
+              options.createdBy,
+              inline,
+            )
+            let inlineIndex = 0
+            box.secrets = secrets.map((secret) => (secret.secretId ? secret : stored[inlineIndex++]))
+          }
+        : undefined
+      box.secrets = claim ? [] : secrets
 
       // No caller-provided name -> assign a fun default (e.g. "cozy-otter"),
       // falling back to "cozy-otter-{boxId}" if it collides with the per-org
@@ -514,9 +543,11 @@ export class BoxService {
       const insertedBox = await this.persistOnAvailableRunner(box, { regions: [region.id], boxClass }, async () => {
         coldPullTicket = await this.imageAdmissionService.spendColdPullBudget(organization, resolvedImage)
         const insert = () =>
-          options.onPersist
-            ? this.boxRepository.insert(box, options.maxCreatedBoxes, options.onPersist)
-            : this.boxRepository.insert(box, options.maxCreatedBoxes)
+          initialize
+            ? this.boxRepository.insert(box, options.maxCreatedBoxes, options.onPersist, initialize)
+            : options.onPersist
+              ? this.boxRepository.insert(box, options.maxCreatedBoxes, options.onPersist)
+              : this.boxRepository.insert(box, options.maxCreatedBoxes)
         return createBoxDto.name
           ? insert()
           : persistWithGeneratedBoxName(box.id, (name) => {
@@ -539,6 +570,7 @@ export class BoxService {
       if (insertedBox.state === BoxState.STARTED) options.onStarted?.()
       return this.toBoxDto(insertedBox)
     } catch (error) {
+      if (error.code === 'BS001') throw new ConflictException('Referenced secret is being deleted or has been deleted')
       if (error.code === '23505') {
         throw new ConflictException(
           createBoxDto.name
@@ -1087,18 +1119,19 @@ export class BoxService {
       throw new BoxError('Box state change in progress')
     }
 
-    const updateData = Box.getSoftDeleteUpdate(box)
-
     const updatedBox = checkpointState?.activeJobId
       ? await this.boxRepository.deleteCheckpointTarget(box, checkpointState)
-      : await this.boxRepository.updateWhere(box.id, {
-          updateData,
-          whereCondition: { pending: box.pending, state: box.state },
-        })
+      : await this.boxRepository.requestDestroy(box)
 
     recordBoxRequested('box.delete', updatedBox, ctx)
 
-    this.eventEmitter.emit(BoxEvents.DESTROYED, new BoxDestroyedEvent(updatedBox))
+    const committedCheckpointState = checkpointState?.activeJobId
+      ? { ...checkpointState, activeJobId: null, sequence: checkpointState.sequence + 1 }
+      : checkpointState
+    this.eventEmitter.emit(
+      BoxEvents.DESTROYED,
+      new BoxDestroyedEvent(updatedBox, { checkpointState: committedCheckpointState }),
+    )
     return updatedBox
   }
 
@@ -1593,6 +1626,18 @@ export class BoxService {
 
     if (box.state === newState) {
       this.logger.debug(`Box ${boxId} is already in state ${newState}`)
+      return
+    }
+
+    // A stale runner snapshot can say a box that is already up is still
+    // creating: a configured-but-never-booted local record folds into
+    // Creating. Believing it walks STARTED back to CREATING, leaves
+    // desiredState at STARTED, and the pending invariant then blocks destroy
+    // with "state change in progress". The report is stale, not the box —
+    // acknowledge it without writing, so an older runner gains nothing from
+    // retrying. Real runtime exits (STOPPED, ERROR) are unaffected below.
+    if (box.state === BoxState.STARTED && newState === BoxState.CREATING) {
+      this.logger.debug(`Ignoring stale creating report for started box ${boxId}`)
       return
     }
 

@@ -5,9 +5,9 @@ use boxlite::litebox::copy::CopyOptions;
 use boxlite::runtime::advanced_options::{HealthCheckOptions, SecurityOptions};
 use boxlite::runtime::constants::images;
 use boxlite::runtime::options::{
-    BoxOptions, BoxliteOptions, ImageRegistry, ImageRegistryAuth, InboundNetworkConfig,
-    NetworkMode, NetworkSpec, OutboundNetworkConfig, PortProtocol, PortSpec, RegistryTransport,
-    RootfsSpec, VolumeSpec,
+    BoxOptions, BoxliteOptions, CreateBoxOptions, ImageRegistry, ImageRegistryAuth,
+    InboundNetworkConfig, NetworkMode, NetworkSpec, OutboundNetworkConfig, PortProtocol, PortSpec,
+    RegistryTransport, RootfsSpec, VolumeSpec,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -537,6 +537,29 @@ impl PySecret {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum PyCreateSecret {
+    Inline(PySecret),
+    Named(String),
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for PyCreateSecret {
+    type Error = PyErr;
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if let Ok(dict) = obj.cast::<PyDict>() {
+            if dict.len() == 1
+                && let Some(name) = dict.get_item("secret")?
+            {
+                return Ok(Self::Named(name.extract()?));
+            }
+            return Err(PyValueError::new_err(
+                "a named secret takes only the secret key",
+            ));
+        }
+        Ok(Self::Inline(obj.extract()?))
+    }
+}
+
 // ============================================================================
 // Box Options
 // ============================================================================
@@ -603,8 +626,7 @@ pub(crate) struct PyBoxOptions {
     pub(crate) advanced: Option<PyAdvancedBoxOptions>,
 
     /// Secrets to inject into outbound HTTPS requests via MITM proxy.
-    #[pyo3(get)]
-    pub(crate) secrets: Vec<PySecret>,
+    pub(crate) secrets: Vec<PyCreateSecret>,
     collection_options_supplied: bool,
 }
 
@@ -658,7 +680,7 @@ impl PyBoxOptions {
         user: Option<String>,
         tty: Option<bool>,
         advanced: Option<PyAdvancedBoxOptions>,
-        secrets: Option<Vec<PySecret>>,
+        secrets: Option<Vec<PyCreateSecret>>,
         checkpoint: Option<String>,
     ) -> Self {
         let collection_options_supplied =
@@ -697,9 +719,24 @@ impl PyBoxOptions {
         self.env = env;
     }
 
+    #[getter(secrets)]
+    fn get_secrets(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        self.secrets
+            .iter()
+            .map(|entry| match entry {
+                PyCreateSecret::Inline(secret) => Ok(Py::new(py, secret.clone())?.into_any()),
+                PyCreateSecret::Named(name) => {
+                    let reference = PyDict::new(py);
+                    reference.set_item("secret", name)?;
+                    Ok(reference.into_any().unbind())
+                }
+            })
+            .collect()
+    }
+
     /// A supplied empty secret list must not silently inherit checkpoint secrets.
     #[setter]
-    fn set_secrets(&mut self, secrets: Vec<PySecret>) {
+    fn set_secrets(&mut self, secrets: Vec<PyCreateSecret>) {
         self.collection_options_supplied = true;
         self.secrets = secrets;
     }
@@ -716,7 +753,7 @@ impl PyBoxOptions {
     }
 }
 
-impl TryFrom<PyBoxOptions> for BoxOptions {
+impl TryFrom<PyBoxOptions> for CreateBoxOptions {
     type Error = boxlite::BoxliteError;
 
     /// Validate optional input presence before applying the core defaults.
@@ -826,22 +863,22 @@ impl TryFrom<PyBoxOptions> for BoxOptions {
             }
         }
 
-        // Convert Python secrets to Rust secrets
-        opts.secrets = py_opts
-            .secrets
-            .into_iter()
-            .map(|s| boxlite::runtime::options::Secret {
-                name: s.name.clone(),
-                hosts: s.hosts,
-                placeholder: s
-                    .placeholder
-                    .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", s.name)),
-                value: s.value,
-                headers: s.headers,
-            })
-            .collect();
-
-        Ok(opts)
+        let mut options = Self::from(opts);
+        for entry in py_opts.secrets {
+            match entry {
+                PyCreateSecret::Named(name) => options.secrets.push_reference(name),
+                PyCreateSecret::Inline(s) => options.secrets.push(boxlite::Secret {
+                    placeholder: s
+                        .placeholder
+                        .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", s.name)),
+                    name: s.name,
+                    hosts: s.hosts,
+                    value: s.value,
+                    headers: s.headers,
+                }),
+            }
+        }
+        Ok(options)
     }
 }
 
@@ -1338,7 +1375,7 @@ mod tests {
     #[test]
     fn secret_headers_binding_preserves_templates() {
         let mut options = py_box_options_with_tty(None);
-        options.secrets = vec![
+        options.secrets = vec![PyCreateSecret::Inline(
             PySecret::new(
                 "bot".into(),
                 "token".into(),
@@ -1350,9 +1387,12 @@ mod tests {
                 ]),
             )
             .unwrap(),
-        ];
-        let core = BoxOptions::try_from(options).unwrap();
-        let wire = serde_json::to_value(&core.secrets[0]).unwrap();
+        )];
+        let options = BoxOptions::try_from(CreateBoxOptions::try_from(options).unwrap()).unwrap();
+        let [secret] = options.secrets.as_slice() else {
+            panic!("inline expected")
+        };
+        let wire = serde_json::to_value(secret).unwrap();
         assert_eq!(wire["headers"]["Authorization"], "Bot {value}");
         assert_eq!(wire["headers"]["X-Key"], "{value}");
     }
@@ -1373,7 +1413,7 @@ mod tests {
             capabilities: None,
         };
 
-        let opts = BoxOptions::try_from(py_box_options_with_advanced(advanced))
+        let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced))
             .expect("security-only options should convert");
 
         assert!(
@@ -1397,7 +1437,7 @@ mod tests {
             }),
         };
 
-        let opts = BoxOptions::try_from(py_box_options_with_advanced(advanced))
+        let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced))
             .expect("explicit capabilities should convert");
 
         let capabilities = opts
@@ -1415,7 +1455,7 @@ mod tests {
             health_check: None,
             capabilities: None,
         };
-        let opts = BoxOptions::try_from(py_box_options_with_advanced(advanced)).unwrap();
+        let opts = CreateBoxOptions::try_from(py_box_options_with_advanced(advanced)).unwrap();
         assert!(opts.advanced.privileged);
         assert!(opts.advanced.capabilities().is_none());
         assert_eq!(opts.advanced.security, SecurityOptions::default());
@@ -1538,7 +1578,7 @@ mod tests {
     /// terminal — the same class of silent drop this whole change closes.
     #[test]
     fn explicit_tty_reaches_core_box_options() {
-        let opts = BoxOptions::try_from(py_box_options_with_tty(Some(true)))
+        let opts = CreateBoxOptions::try_from(py_box_options_with_tty(Some(true)))
             .expect("tty=True should convert");
 
         assert!(opts.tty, "expected tty to reach core BoxOptions");
@@ -1548,8 +1588,8 @@ mod tests {
     /// than writing `false` over whatever the core decides.
     #[test]
     fn unset_tty_preserves_the_core_default() {
-        let opts =
-            BoxOptions::try_from(py_box_options_with_tty(None)).expect("tty=None should convert");
+        let opts = CreateBoxOptions::try_from(py_box_options_with_tty(None))
+            .expect("tty=None should convert");
 
         assert_eq!(
             opts.tty,
@@ -1562,13 +1602,13 @@ mod tests {
         for cores in [0.125, 0.126, 1.5, 2.0] {
             let mut options = py_box_options_with_tty(None);
             options.cpus = Some(cores);
-            let core = BoxOptions::try_from(options).unwrap();
+            let core = CreateBoxOptions::try_from(options).unwrap();
             assert_eq!(core.cpus, Some(cores));
         }
         for cores in [0.0, -0.5, 0.124, 0.1255, f64::NAN, f64::INFINITY] {
             let mut options = py_box_options_with_tty(None);
             options.cpus = Some(cores);
-            assert!(BoxOptions::try_from(options).is_err(), "{cores}");
+            assert!(CreateBoxOptions::try_from(options).is_err(), "{cores}");
         }
     }
 }

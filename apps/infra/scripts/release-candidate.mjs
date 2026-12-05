@@ -5,9 +5,9 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { copyFile, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
 const digestPattern = /^sha256:[a-f0-9]{64}$/
@@ -109,38 +109,12 @@ export function verifyAcceptedDistribution(candidate, acceptance, pins) {
   }
 }
 
-async function clientArtifactIds(tag) {
-  const groups = Object.keys(linuxClients(tag))
-  const run = numberId(process.env.GITHUB_RUN_ID)
-  const attempt = numberId(process.env.GITHUB_RUN_ATTEMPT)
-  const deadline = Date.now() + 120 * 60_000
-  const producers = ['Build Runtime (linux-x64-gnu)', 'Build (linux-x64-gnu)', 'Build wheels on ubuntu-latest']
-  while (Date.now() < deadline) {
-    const jobs = JSON.parse(
-      gh(
-        'api',
-        '--paginate',
-        '--slurp',
-        'repos/' +
-          process.env.GITHUB_REPOSITORY +
-          '/actions/runs/' +
-          run +
-          '/attempts/' +
-          attempt +
-          '/jobs?per_page=100',
-      ),
-    ).flatMap((page) => page.jobs)
-    const index = artifactIndex(run)
-    const missing = groups.filter((group) => !index.has(group))
-    const linuxJobs = jobs.filter((job) => producers.some((name) => job.name.endsWith(' / ' + name)))
-    const failed = linuxJobs.find((job) => ['failure', 'cancelled', 'timed_out'].includes(job.conclusion))
-    assert.ok(!failed, 'Linux client build failed: ' + failed?.name)
-    if (!missing.length && !linuxJobs.some((job) => job.status !== 'completed'))
-      return groups.map((group) => numberId(index.get(group))).join(',')
-    console.error('Waiting for Linux release clients: ' + (missing.join(', ') || 'producer completion'))
-    await delay(30_000)
-  }
-  throw new Error('Timed out waiting for Linux client artifacts from this run')
+function clientArtifactIds(tag) {
+  const index = artifactIndex(process.env.GITHUB_RUN_ID)
+  return Object.keys(linuxClients(tag)).map((name) => {
+    assert.ok(index.has(name), 'Missing Linux client artifact: ' + name)
+    return numberId(index.get(name))
+  }).join(',')
 }
 
 async function prepareClients(candidate, directory) {
@@ -205,7 +179,7 @@ async function stage(mode, component) {
     }
   }
   const candidate = { tag, sha, run, attempt, producers, assets }
-  if (mode === 'component' && component !== 'runner-linux-amd64') {
+  if (mode === 'draft-component' || (mode === 'component' && component !== 'runner-linux-amd64')) {
     assert.ok(Object.keys(assets).length, 'No files for selected component')
   } else {
     const images = {}
@@ -250,6 +224,18 @@ function releaseAssets(releaseId) {
     ),
   ).flat()
 }
+// Reserve product distribution filenames across platforms, including targets retired since the first draft.
+const managedAssets = [
+  /^(?:install\.sh(?:\.sha256)?|SHA256SUMS)$/,
+  /^boxlite-\d+\.\d+\.\d+-.+\.whl$/,
+  /^boxlite-(?:cli|runtime|runner|c)-v\d+\.\d+\.\d+-.+\.tar\.gz(?:\.sha256)?$/,
+  /^boxlite-ai-boxlite-(?:[a-z0-9-]+-)?\d+\.\d+\.\d+\.tgz$/,
+]
+function assertNoExtraManagedAssets(uploaded, expected) {
+  const extra = [...uploaded.keys()].filter(name => !Object.hasOwn(expected, name) && managedAssets.some(pattern => pattern.test(name)))
+  assert.ok(!extra.length, 'Release contains managed assets outside the candidate: ' + extra.sort().join(', '))
+}
+
 async function verifyPublicCArchives(tag, releaseId) {
   const release = api('releases/' + numberId(releaseId))
   assert.equal(release.tag_name, tag, 'Unexpected product release')
@@ -269,6 +255,184 @@ async function verifyPublicCArchives(tag, releaseId) {
     assert.equal('sha256:' + hash.digest('hex'), asset.digest, 'Public C SDK digest mismatch: ' + name)
   }
 }
+// Actions serializes writers per tag. UI publication requires operators to cancel and drain those writers first.
+async function syncDraft(candidate, releaseId, manifestOnly) {
+  const id = numberId(releaseId)
+  const assertDraft = () => {
+    const release = api('releases/' + id)
+    assert.ok(release.draft && release.tag_name === candidate.tag, 'Expected the matching draft release')
+  }
+  const inventory = () => new Map(releaseAssets(id).map(asset => [asset.name, asset]))
+  const matches = (asset, digest) => asset?.state === 'uploaded' && asset.digest === digest
+  const verify = (list, expected) => {
+    for (const [name, { digest }] of Object.entries(expected))
+      assert.ok(matches(list.get(name), digest), 'Draft asset missing or different: ' + name)
+  }
+  assertDraft()
+  const current = inventory()
+  let expected = candidate.assets
+  if (manifestOnly) {
+    assertNoExtraManagedAssets(current, expected)
+    verify(current, expected)
+    expected = { [metadata]: { digest: await fileDigest(join(bundle, metadata)) } }
+  }
+  const changed = Object.entries(expected).filter(([name, { digest }]) => !matches(current.get(name), digest))
+  if (!changed.length) return
+  // A manifest certifies the entire set. Invalidate it before updating any member.
+  if (current.has(metadata)) {
+    assertDraft()
+    gh('api', '--method', 'DELETE', 'repos/' + process.env.GITHUB_REPOSITORY + '/releases/assets/' + numberId(current.get(metadata).id))
+  }
+  for (const [name] of changed) {
+    assertDraft()
+    const args = ['release', 'upload', candidate.tag, join(bundle, name), '--repo', process.env.GITHUB_REPOSITORY]
+    if (name !== metadata && current.has(name)) args.push('--clobber')
+    gh(...args)
+  }
+  verify(inventory(), expected)
+}
+
+async function repairComponent(tag, sha, releaseId, scope) {
+  await tagIdentity(tag, sha)
+  const release = api('releases/' + numberId(releaseId))
+  assert.ok(release.tag_name === tag && !release.draft, 'Repair requires the public Release for ' + tag)
+  const platforms = (await readJson('release-source/.github/ci-config.json')).platforms
+  const groups = await archiveSources(tag, platforms)
+  const selected = [...groups].filter(([group]) => group.startsWith(scope))
+  assert.ok(scope && selected.length, 'Unknown repair component: ' + scope)
+  const inventory = new Map(releaseAssets(releaseId).map(asset => [asset.name, asset]))
+  const scratch = await mkdtemp(join(tmpdir(), 'release-repair-'))
+  const repo = process.env.GITHUB_REPOSITORY
+  function download(name, directory) {
+    gh('release', 'download', tag, '--repo', repo, '--pattern', name, '--dir', directory)
+  }
+  let manifest
+  async function sourceManifest(missing) {
+    if (manifest) return manifest
+    assert.ok(inventory.has(metadata), 'Missing ' + missing + ' and no fallback manifest')
+    download(metadata, scratch)
+    manifest = await readJson(join(scratch, metadata))
+    assert.ok(manifest.tag === tag && manifest.sha === sha, 'Fallback manifest belongs to a different release')
+    return manifest
+  }
+  try {
+    const expected = new Map()
+    for (const [group, contract] of selected)
+      for (const name of contract.required) expected.set(name, group)
+    if (scope === 'wheels-') {
+      const accepts = selected[0][1].accepts
+      const liveWheels = [...inventory.values()].filter(asset =>
+        assetName.test(asset.name) && accepts(asset.name) && asset.state === 'uploaded' && asset.size > 0)
+      const rows = (await readFile(process.env.WHEEL_IDENTIFIERS, 'utf8')).trim().split(/\r?\n/)
+      for (const row of rows) {
+        const [group, id] = row.split('\t')
+        assert.ok(group.startsWith(scope) && groups.has(group), 'Unknown wheel producer: ' + group)
+        const match = /^(cp\d+)(t?)-(manylinux|macosx)_(x86_64|aarch64|arm64)$/.exec(id)
+        assert.ok(match, 'Unsupported wheel identifier: ' + id)
+        const [, python, threading, platform, arch] = match
+        const prefix = 'boxlite-' + tag.slice(1) + '-' + python + '-' + python + threading + '-'
+        const onPlatform = name => name.slice(0, -4).split('-').at(-1).split('.').some(part =>
+          part.startsWith(platform + '_') && part.endsWith('_' + arch))
+        for (const { name } of liveWheels)
+          if (onPlatform(name)) expected.set(name, group)
+        const matches = name => name.startsWith(prefix) && onPlatform(name)
+        if ([...expected.keys()].some(matches)) continue
+        const fallback = await sourceManifest(id)
+        const found = Object.entries(fallback.assets ?? {}).filter(([name, entry]) =>
+          entry.group === group && assetName.test(name) && accepts(name) && matches(name))
+        assert.ok(found.length, 'Missing Release wheel for ' + id)
+        for (const [name] of found) expected.set(name, group)
+      }
+      for (const { name } of liveWheels) assert.ok(expected.has(name), 'Unknown wheel platform: ' + name)
+    }
+    await mkdir(bundle)
+    const restored = []
+    const archives = new Map()
+    const assets = {}
+    for (const [name, group] of expected) {
+      assert.ok(assetName.test(name), 'Invalid release filename')
+      const path = join(bundle, name)
+      const live = inventory.get(name)
+      if (live?.state === 'uploaded' && live.size > 0) {
+        download(name, bundle)
+      } else {
+        const fallback = await sourceManifest(name)
+        const entry = fallback.assets?.[name]
+        const source = fallback.producers?.[entry?.group]
+        assert.ok(source && digestPattern.test(entry.digest),
+          'Missing Release attachment and matching fallback: ' + name)
+        assert.equal(entry.group, group)
+        const id = numberId(source.id)
+        if (!archives.has(id)) {
+          const artifact = api('actions/artifacts/' + id)
+          assert.ok(!artifact.expired && artifact.name === group && artifact.workflow_run.id === numberId(source.run ?? manifest.run),
+            'Unavailable source artifact for ' + name)
+          const archive = join(scratch, id + '.zip')
+          await toFile(archive, 'gh', ['api', 'repos/' + repo + '/actions/artifacts/' + id + '/zip'])
+          archives.set(id, archive)
+        }
+        await toFile(path, 'unzip', ['-p', archives.get(id), name])
+        assert.equal(await fileDigest(path), entry.digest, 'Recovered file differs from manifest: ' + name)
+        restored.push(name)
+      }
+      assert.ok((await stat(path)).size > 0, 'Empty release attachment: ' + name)
+      assets[name] = { group, digest: await fileDigest(path) }
+    }
+    // Validate the complete selection before writing anything. Never clobber a primary asset during repair.
+    for (const name of restored) {
+      const existing = inventory.get(name)
+      if (existing) {
+        const current = releaseAssets(releaseId).find(asset => asset.name === name)
+        if (current) {
+          assert.ok(current.id === existing.id && current.size === 0 && ['starter', 'uploaded'].includes(current.state),
+            'Release attachment changed or is not an empty upload placeholder: ' + name)
+          gh('api', '--method', 'DELETE', 'repos/' + repo + '/releases/assets/' + numberId(current.id))
+        }
+      }
+      gh('release', 'upload', tag, join(bundle, name), '--repo', repo)
+    }
+    await writeFile(join(bundle, metadata), JSON.stringify({ tag, sha, assets }) + '\n')
+    return fileDigest(join(bundle, metadata))
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
+  }
+}
+
+async function toFile(path, command, args) {
+  const file = await open(path, 'wx')
+  try {
+    execFileSync(command, args, { stdio: ['ignore', file.fd, 'inherit'] })
+  } finally {
+    await file.close()
+  }
+}
+
+// Keep fallback sources and the host's Runner pin aligned with standalone replacements.
+async function updatePublishedSources(candidate, files, releaseId) {
+  if (!releaseAssets(releaseId).some(asset => asset.name === metadata)) return
+  const directory = await mkdtemp(join(tmpdir(), 'release-sources-'))
+  try {
+    gh('release', 'download', candidate.tag, '--repo', process.env.GITHUB_REPOSITORY, '--pattern', metadata, '--dir', directory)
+    const path = join(directory, metadata)
+    const published = await readJson(path)
+    assert.ok(published.tag === candidate.tag && published.sha === candidate.sha, 'Unexpected release manifest identity')
+    published.assets ??= {}
+    published.producers ??= {}
+    for (const [name, entry] of Object.entries(files)) {
+      published.assets[name] = entry
+      published.producers[entry.group] = { ...candidate.producers[entry.group], run: candidate.run }
+    }
+    if (Object.values(files).some(entry => entry.group === 'runner-linux-amd64')) {
+      published.runner = candidate.runner
+      published.producers['ghcr-runner'] = { ...candidate.producers['ghcr-runner'], run: candidate.run }
+    }
+    await writeFile(path, JSON.stringify(published, null, 2) + '\n')
+    gh('release', 'upload', candidate.tag, path, '--repo', process.env.GITHUB_REPOSITORY, '--clobber')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
 async function publishFiles(candidate, id, scope, finalize = false) {
   const release = api('releases/' + numberId(id))
   assert.equal(release.tag_name, candidate.tag)
@@ -279,8 +443,15 @@ async function publishFiles(candidate, id, scope, finalize = false) {
   assert.ok(Object.keys(files).length, 'No files for requested component')
   if (!scope) files[metadata] = { digest: await fileDigest(join(bundle, metadata)) }
   const uploadedAssets = () => new Map(releaseAssets(id).map((entry) => [entry.name, entry]))
+  if (scope && !finalize) {
+    for (const name of Object.keys(files))
+      gh('release', 'upload', candidate.tag, join(bundle, name), '--repo', process.env.GITHUB_REPOSITORY, '--clobber')
+    await updatePublishedSources(candidate, files, id)
+    return
+  }
   if (!finalize) {
     const existing = uploadedAssets()
+    if (!scope) assertNoExtraManagedAssets(existing, files)
     const missing = []
     for (const [name, { digest }] of Object.entries(files)) {
       if (existing.has(name))
@@ -291,6 +462,7 @@ async function publishFiles(candidate, id, scope, finalize = false) {
       gh('release', 'upload', candidate.tag, join(bundle, name), '--repo', process.env.GITHUB_REPOSITORY)
   }
   const uploaded = uploadedAssets()
+  if (!scope) assertNoExtraManagedAssets(uploaded, files)
   for (const [name, { digest }] of Object.entries(files)) {
     assert.equal(uploaded.get(name)?.state, 'uploaded', 'Incomplete upload ' + name)
     assert.equal(uploaded.get(name)?.digest, digest, 'Uploaded asset differs from candidate: ' + name)
@@ -309,17 +481,23 @@ async function publishFiles(candidate, id, scope, finalize = false) {
 }
 async function main(command) {
   const { TAG: tag, SHA: sha, CANDIDATE_DIGEST: fingerprint, RELEASE_ID } = process.env
+  if (command === 'repair') {
+    console.log(await repairComponent(tag, sha, RELEASE_ID, process.env.COMPONENT_GROUP))
+    return
+  }
   if (command === 'verify-public-c') return verifyPublicCArchives(tag, RELEASE_ID)
   if (command === 'client-ids') {
     await tagIdentity(tag, sha)
-    console.log(await clientArtifactIds(tag))
+    console.log(clientArtifactIds(tag))
     return
   }
-  if (['stage', 'deployment', 'component'].includes(command)) {
-    const group = command === 'component' ? process.env.COMPONENT_GROUP : ''
-    if (command === 'component')
+  if (['stage', 'deployment', 'component', 'draft-component'].includes(command)) {
+    const component = command === 'component' || command === 'draft-component'
+    const group = component ? process.env.COMPONENT_GROUP : ''
+    if (component)
       assert.ok(['runtime-distribution', 'wheels-', 'node-packages', 'c-sdk-', 'runner-linux-amd64'].includes(group), 'Unknown component group')
-    await stage(command, group)
+    const candidate = await stage(command, group)
+    if (command === 'draft-component') await syncDraft(candidate, RELEASE_ID, false)
     console.log(await fileDigest(join(bundle, metadata)))
     return
   }
@@ -328,12 +506,21 @@ async function main(command) {
   if (command === 'clients') return prepareClients(candidate, process.env.CLIENT_ARTIFACT_DIR)
   if (command === 'check-acceptance') {
     const acceptance = await readJson(process.env.ACCEPTANCE_FILE)
+    assert.equal(acceptance.status, process.env.E2E_WAIVED === 'true' ? 'waived' : 'passed')
+    const pins = JSON.parse(process.env.DEPLOYMENT_PINS)
+    if (acceptance.status === 'waived') {
+      assert.ok(acceptance.approval?.reviewer && acceptance.approval.reason)
+      assert.match(acceptance.approval.evidence_id, /^[1-9]\d*$/)
+      assert.deepEqual(acceptance.images, pins.images)
+      assert.deepEqual(acceptance.runner, pins.runner)
+    }
     assert.equal(acceptance.digest, process.env.DEPLOYMENT_DIGEST)
     assert.equal(acceptance.candidate, numberId(process.env.DEPLOYMENT_ID))
     assert.equal(acceptance.attempt, numberId(process.env.ACCEPTED_ATTEMPT))
-    return verifyAcceptedDistribution(candidate, acceptance, JSON.parse(process.env.DEPLOYMENT_PINS))
+    return verifyAcceptedDistribution(candidate, acceptance, pins)
   }
   await tagIdentity(tag, sha)
+  if (command === 'draft-manifest') return syncDraft(candidate, RELEASE_ID, true)
   if (command === 'attach') return publishFiles(candidate, RELEASE_ID, process.env.REPAIR_GROUP)
   if (command === 'finalize') return publishFiles(candidate, RELEASE_ID, undefined, true)
   throw new Error('Unknown release candidate operation ' + command)

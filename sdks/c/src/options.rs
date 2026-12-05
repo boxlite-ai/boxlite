@@ -9,7 +9,7 @@ use crate::util::c_str_to_string;
 use crate::{CBoxliteError, CBoxliteOptions};
 
 pub struct OptionsHandle {
-    pub options: BoxOptions,
+    pub options: boxlite::CreateBoxOptions,
     pub name: Option<String>,
     pub(crate) checkpoint_override: bool,
     pub(crate) checkpoint_selected: bool,
@@ -74,7 +74,8 @@ mod required_headers_tests {
             options: BoxOptions {
                 rootfs: boxlite::RootfsSpec::RootfsPath(rootfs.to_string_lossy().into_owned()),
                 ..Default::default()
-            },
+            }
+            .into(),
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
@@ -365,6 +366,29 @@ pub unsafe extern "C" fn boxlite_options_add_secret_with_headers(
     }
 }
 
+/// Add a hosted organization secret by name in request order.
+/// # Safety
+/// A non-null options pointer must reference a live, exclusively accessible handle.
+/// A non-null name must reference a readable NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_options_add_secret_reference(
+    opts: *mut CBoxliteOptions,
+    name: *const c_char,
+) -> BoxliteErrorCode {
+    let Some(opts) = (unsafe { opts.as_mut() }) else {
+        return BoxliteErrorCode::InvalidArgument;
+    };
+    let Ok(name) = (unsafe { c_str_to_string(name) }) else {
+        return BoxliteErrorCode::InvalidArgument;
+    };
+    if name.is_empty() {
+        return BoxliteErrorCode::InvalidArgument;
+    }
+    opts.checkpoint_override = true;
+    opts.options.secrets.push_reference(name);
+    BoxliteErrorCode::Ok
+}
+
 /// Deprecated: use `boxlite_options_set_auto_delete_interval`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_options_set_auto_remove(opts: *mut CBoxliteOptions, val: c_int) {
@@ -508,7 +532,8 @@ pub unsafe fn options_new(
             options: BoxOptions {
                 rootfs: RootfsSpec::Image(image_str),
                 ..Default::default()
-            },
+            }
+            .into(),
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
@@ -889,7 +914,7 @@ mod headers_map_tests {
         let empty = CString::new("").unwrap();
         for (template_ptr, expected) in [(template.as_ptr(), "Bot {value}"), (empty.as_ptr(), "")] {
             let mut handle = OptionsHandle {
-                options: BoxOptions::default(),
+                options: BoxOptions::default().into(),
                 name: None,
                 checkpoint_override: false,
                 checkpoint_selected: false,
@@ -907,7 +932,11 @@ mod headers_map_tests {
                     1,
                 );
             }
-            let wire = serde_json::to_value(&handle.options.secrets[0]).unwrap();
+            let options = BoxOptions::try_from(handle.options.clone()).unwrap();
+            let [secret] = options.secrets.as_slice() else {
+                panic!("expected one inline secret")
+            };
+            let wire = serde_json::to_value(secret).unwrap();
             assert_eq!(wire["headers"]["Authorization"], expected);
         }
     }

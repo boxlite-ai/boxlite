@@ -324,6 +324,34 @@ func TestPerformSyncStaysQuietWhenStatesAgreeAndNothingIsOwed(t *testing.T) {
 	}
 }
 
+// A configured-but-never-booted local record folds into Creating. When that
+// snapshot is stale — the box has since booted and the control plane already
+// says STARTED — reporting it would walk the box back to CREATING, leave
+// desiredState at STARTED, and the pending invariant would then block destroy.
+// A box that is up now was never creating; a real runtime exit (STOPPED,
+// ERROR) must still be reported, so only Creating is held back.
+func TestPerformSyncDoesNotRegressStartedBoxToCreating(t *testing.T) {
+	api := &runnerAPIStub{
+		startedBoxes:      []map[string]any{remoteBox("box-1", apiclient.BOXSTATE_STARTED)},
+		transitionalBoxes: []map[string]any{},
+	}
+	server := httptest.NewServer(api.handler(t))
+	defer server.Close()
+
+	reader := &stubBoxReader{
+		infos: []sdkboxlite.BoxInfo{{ID: "box-1", State: sdkboxlite.StateConfigured}},
+	}
+
+	service := newSyncServiceForTest(server, reader)
+	if err := service.PerformSync(context.Background()); err != nil {
+		t.Fatalf("PerformSync: %v", err)
+	}
+
+	if state := api.updates["/box/box-1/state"]; state != "" {
+		t.Fatalf("stale configured snapshot regressed started box to %q", state)
+	}
+}
+
 func TestPerformSyncStillReconcilesStartedBoxesWhenTransitionalQueryIsRejected(t *testing.T) {
 	api := &runnerAPIStub{
 		rejectTransitional: true,

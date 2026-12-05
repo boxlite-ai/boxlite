@@ -10,12 +10,12 @@ use async_trait::async_trait;
 use crate::litebox::copy::CopyOptions;
 use crate::litebox::snapshot_mgr::SnapshotInfo;
 use crate::litebox::{
-    AttachOptions, BoxCommand, BoxTunnel, Execution, LiteBox, MountInfo, MountRequest, SshConfig,
+    AttachOptions, BoxCommand, BoxTunnel, Execution, LiteBox, MountInfo, MountOptions, SshConfig,
     SshStatus, SyncExecResult,
 };
 use crate::metrics::{BoxMetrics, RuntimeMetrics};
 use crate::runtime::options::{
-    BoxArchive, BoxOptions, CloneOptions, ExportOptions, InboundNetworkConfig,
+    BoxArchive, CloneOptions, CreateBoxOptions, ExportOptions, InboundNetworkConfig,
     OutboundNetworkConfig, SnapshotOptions,
 };
 use crate::runtime::types::BoxInfo;
@@ -36,11 +36,15 @@ use super::id::BoxID;
 )]
 #[async_trait]
 pub(crate) trait RuntimeBackend: Send + Sync {
-    async fn create(&self, options: BoxOptions, name: Option<String>) -> BoxliteResult<LiteBox>;
+    async fn create(
+        &self,
+        options: CreateBoxOptions,
+        name: Option<String>,
+    ) -> BoxliteResult<LiteBox>;
 
     async fn get_or_create(
         &self,
-        options: BoxOptions,
+        options: CreateBoxOptions,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)>;
 
@@ -147,7 +151,7 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
     }
 
     /// Save a directory declaration and deliver it if the box is running.
-    async fn mount_add(&self, _request: MountRequest) -> BoxliteResult<MountInfo> {
+    async fn mount_add(&self, _options: MountOptions) -> BoxliteResult<MountInfo> {
         Err(unsupported_mounts())
     }
 

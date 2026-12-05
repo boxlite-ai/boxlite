@@ -540,6 +540,22 @@ BoxliteErrorCode boxlite_runtime_metrics(
 void boxlite_runtime_free(CBoxliteRuntime* runtime);
 ```
 
+#### Runtime directory mounts (release candidate)
+
+Call `boxlite_box_mount_add`, `boxlite_box_mount_remove`, `boxlite_box_mount_list`,
+or `boxlite_box_mount_get` on a native Box and drain the runtime for the `CBoxMountCb`
+result: JSON for add, list and get (JSON `null` for an absent target or a completed
+removal), or a typed error. Both pointers are borrowed until the callback returns.
+A NULL callback, NULL input string, or invalid UTF-8 returns `InvalidArgument` without
+a callback; a retained Box handle answers `Stopped` synchronously after runtime
+shutdown or closure.
+
+For a local Box with a custom kernel, pass `"native-vmm,custom-kernel"` to
+`boxlite_runtime_new_experimental`. Mount states, lazy removal and REST sources follow the
+[CLI contract](../../docs/reference/cli/README.md#boxlite-mount); none of these calls
+starts a Box. Ending a caller's wait does not cancel an admitted operation, and callback
+user data must stay valid until completion is delivered or the runtime is freed.
+
 #### Box Lifecycle
 
 Nested virtualization is a creation option:
@@ -791,9 +807,9 @@ void boxlite_free_domain_list(CDomainList* list);
 A target is `{ .type = BoxliteDomainTargetBox, .box = "web-a", .port = 3000 }`;
 `box` takes an id or name. In a returned `CDomain`, `hostname` is the full hostname
 and there is no short `name`. Box targets have `target.box` and `target.port`;
-reserved `BoxliteDomainTargetApp` targets have `target.app`. Inactive reference
+`BoxliteDomainTargetApp` targets have `target.app`. Inactive reference
 pointers are NULL; both are NULL while unbound. Initialize unused input fields
-to zero. App binding currently returns `app_target_not_supported`.
+to zero. Hosted Cloud Apps bind the App's main environment.
 `boxlite_domain_bind()` and `boxlite_domain_unbind()` require an owned full hostname.
 Request new names in Dashboard > Domains before binding. A local runtime answers
 `Unsupported`. The changed domain structures require rebuilding C consumers.

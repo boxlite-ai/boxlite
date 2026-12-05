@@ -2,10 +2,12 @@
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
+import { ConsoleTrackerFixture } from '../tests/ConsoleTrackerFixture'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ConsoleTemplatePicker } from './ConsoleTemplatePicker'
 const state = vi.hoisted(() => ({
   create: vi.fn(),
+  post: vi.fn(),
   navigate: vi.fn(),
   isError: false,
   canCreate: true,
@@ -15,6 +17,8 @@ const state = vi.hoisted(() => ({
 vi.mock('@/hooks/mutations/useCreateBoxMutation', () => ({
   useCreateBoxMutation: () => ({ mutateAsync: state.create, reset: vi.fn(), isPending: false, isError: state.isError }),
 }))
+vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ axiosInstance: { post: state.post } }) }))
+vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({}) }))
 vi.mock('react-router-dom', async () => ({
   ...(await vi.importActual('react-router-dom')),
   useNavigate: () => state.navigate,
@@ -29,6 +33,7 @@ let host: HTMLDivElement, root: Root
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   vi.clearAllMocks()
+  state.post.mockResolvedValue({})
   state.isError = false
   state.canCreate = true
   state.memberLoaded = true
@@ -42,11 +47,13 @@ afterEach(async () => {
   host.remove()
   vi.unstubAllGlobals()
 })
-async function mount(url = '/') {
+async function mount(url = '/dashboard/quickstart') {
   await act(async () =>
     root.render(
       <MemoryRouter initialEntries={[url]}>
-        <ConsoleTemplatePicker />
+        <ConsoleTrackerFixture>
+          <ConsoleTemplatePicker />
+        </ConsoleTrackerFixture>
       </MemoryRouter>,
     ),
   )
@@ -78,6 +85,22 @@ it('creates the chosen public image with its startup settings and navigates to t
     }),
   )
   expect(state.navigate).toHaveBeenCalledWith(expect.stringContaining('box-1'))
+  expect(state.post.mock.calls.slice(1)).toEqual([
+    [
+      '/analytics/organizations/org-1/console-events',
+      expect.objectContaining({
+        event: 'console_onboarding_step',
+        action: 'quickstart_template_selected',
+        selection: 'node',
+      }),
+      expect.any(Object),
+    ],
+    [
+      '/analytics/organizations/org-1/console-events',
+      expect.objectContaining({ event: 'console_onboarding_step', action: 'quickstart_template_create_click' }),
+      expect.any(Object),
+    ],
+  ])
 })
 it('filters templates, shows empty searches, and blocks invalid names', async () => {
   await mount()

@@ -316,6 +316,90 @@ paths:
   # -------------------------------------------------------------------------
   # Boxes
   # -------------------------------------------------------------------------
+  /secrets:
+    get:
+      operationId: listOrganizationSecrets
+      summary: List named secrets in the caller's organization
+      description: Requires read:secrets. Results are ordered by immutable secret ID.
+      parameters:
+        - name: pageSize
+          in: query
+          description: Maximum number of organization secrets per page
+          schema: { type: integer, minimum: 1, maximum: 100, default: 100 }
+        - $ref: "#/components/parameters/pageToken"
+      responses:
+        "200":
+          description: Organization secrets with their stored routing policy and placeholder
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [secrets]
+                properties:
+                  secrets:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/OrganizationSecretListItem"
+                  next_page_token:
+                    type: string
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "403":
+          description: Caller lacks permission to list organization secrets
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+    post:
+      operationId: createOrganizationSecret
+      summary: Save a named secret for use by Boxes in the caller's organization
+      description: Requires the hosted secret store and write:secrets permission.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SecretSpec"
+      responses:
+        "201":
+          description: Secret created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationSecretIdentity"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "403":
+          description: Caller lacks permission to provision organization secrets
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+
+  /secrets/{secret_id}:
+    delete:
+      operationId: deleteOrganizationSecret
+      summary: Delete an unused named secret by ID
+      description: Requires write:secrets. A stopped Box retains its reference until destruction.
+      parameters:
+        - name: secret_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Removal confirmed, including a repeated request by the owning organization
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "403":
+          description: Caller lacks permission to delete organization secrets
+        "404":
+          description: No organization secret with this ID belongs to the caller's organization
+        "409":
+          description: A Box still references the secret
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
+
   /{prefix}/boxes:
     parameters:
       - $ref: "#/components/parameters/prefix"
@@ -1925,7 +2009,7 @@ paths:
         example: demo-app.apps.example
     put:
       operationId: bindDomain
-      summary: Route an owned domain to a box port
+      summary: Route an owned domain to a Box port or App environment
       description: |
         Updates a full hostname already owned by the organization; never claims
         or expands a short name. Unknown names and names owned by another
@@ -1938,8 +2022,13 @@ paths:
         The port is not declared public: the domain answers once the tunnel is
         public and the Box allows inbound access, in either order.
         A name bound to another port moves here; other names stay in place.
-        Error codes: `region_not_supported` and `app_target_not_supported` (400).
-        App binding is reserved and remains unsupported.
+        Box targets require `write:boxes`; App targets require `write:apps`.
+        Moving a bound name to another target kind also requires write permission
+        for its existing target. An App is selected by id or name within the
+        organization, and `environment` defaults to `main`.
+        `region_not_supported` (400) refuses a Box behind another regional proxy.
+        `app_domain_managed` (400) prevents moving or unbinding an environment’s
+        generated default hostname; binding it to the same environment is idempotent.
         Custom-domain errors: `subscription_required` (403),
         `subscription_not_ready` and `domain_not_ready` (409).
       tags: [Domains]
@@ -3653,9 +3742,13 @@ components:
         secrets:
           type: array
           items:
-            $ref: "#/components/schemas/SecretSpec"
+            oneOf:
+              - $ref: "#/components/schemas/SecretSpec"
+              - $ref: "#/components/schemas/OrganizationSecretReference"
           description: |
             Secrets injected into a request header on outbound HTTPS requests.
+            Hosted requests may mix inline entries with organization secret references.
+            Each reference uses the stored injection policy and is resolved at Box creation.
             Requests to a secret's hosts replace only configured headers already
             present in the request. A host that echoes the
             injected header returns the value to the guest, so bind secrets only to
@@ -4026,8 +4119,55 @@ components:
             layer enforces an inbound allowlist today, so inbound access is
             controlled by `mode` alone. Omit it, or send an empty array.
 
+    OrganizationSecretReference:
+      type: object
+      additionalProperties: false
+      required: [secret]
+      properties:
+        secret:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Name of a secret in the authenticated caller's organization.
+
+    OrganizationSecretIdentity:
+      type: object
+      required: [id, name]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+
+    OrganizationSecretListItem:
+      type: object
+      required: [id, name, hosts, headers, placeholder]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        hosts:
+          type: array
+          items:
+            type: string
+          description: Stored list of hosts where the secret applies.
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+          description: Stored header templates with the literal {value} substitution marker.
+        placeholder:
+          type: string
+          description: Stored guest placeholder, including any custom value supplied at creation.
+
     SecretSpec:
       type: object
+      additionalProperties: false
       description: Secret injected into a request header on outbound HTTPS requests to its hosts
       required: [name, value, hosts, headers]
       properties:
@@ -4479,7 +4619,7 @@ components:
           description: Null for public tunnels; complete on private creation, masked on subsequent calls.
 
     DomainTarget:
-      description: A Box port or a reserved App reference. App binding currently returns 400 app_target_not_supported.
+      description: A Box port or an App environment in the organization.
       oneOf:
         - $ref: "#/components/schemas/BoxDomainTarget"
         - $ref: "#/components/schemas/AppDomainTarget"
@@ -4513,7 +4653,7 @@ components:
     AppDomainTarget:
       type: object
       additionalProperties: false
-      description: Reserved App identity; App binding is unavailable until the App resource exists.
+      description: An App environment, resolved by id or name within the organization.
       required: [type, app]
       properties:
         type:
@@ -4524,8 +4664,14 @@ components:
           minLength: 1
           maxLength: 255
           pattern: '\S'
-          description: An opaque App reference.
+          description: The App id or name on writes; the stable App id on reads.
           example: shop
+        environment:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: The environment id or name on writes, defaulting to main; its stable id on reads.
+          example: staging
 
     Domain:
       type: object

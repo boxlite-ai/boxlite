@@ -59,6 +59,11 @@ export const ApiKeyResponsePermissionsEnum = {
     WRITE_IMAGES: 'write:images',
     READ_MEMBERS: 'read:members',
     WRITE_MEMBERS: 'write:members',
+    READ_APPS: 'read:apps',
+    WRITE_APPS: 'write:apps',
+    DELETE_APPS: 'delete:apps',
+    WRITE_SECRETS: 'write:secrets',
+    READ_SECRETS: 'read:secrets',
     UNKNOWN_DEFAULT_OPEN_API: '11184809',
 } as const;
 

@@ -28,6 +28,7 @@ import type { Cache, CacheProvider } from './cache.ts'
 import { CACHE_PASSWORD_VARIABLE, cacheEnvironment } from './cache.ts'
 import type { ClickHouse, ClickHouseMode, ClickHouseProvider } from './clickhouse.ts'
 import { CLICKHOUSE_PASSWORD_VARIABLE, clickHouseEnvironment } from './clickhouse.ts'
+import { SECRET_FETCH_INSTANCE_ID } from './runner-enrollment.ts'
 import { DEFAULT_CLICKHOUSE_RETENTION_HOURS } from './clickhouse-retention.ts'
 import type { Cluster, ClusterProvider, WorkloadHost } from './cluster.ts'
 import type { Collector, CollectorProvider } from './collector.ts'
@@ -56,7 +57,7 @@ import {
   registryProxyHostOf,
 } from './registry-proxy.ts'
 import { runnerApiUrl } from './runner-boot.ts'
-import type { RunnerAssignment, RunnerProvider, RunnerSlot, Runners } from './runners.ts'
+import type { DeploySecretFetch, RunnerAssignment, RunnerProvider, RunnerSlot, Runners } from './runners.ts'
 import { API_RUNNER_TOKEN_VARIABLE } from './runners.ts'
 import type { Storage, StorageProvider } from './storage.ts'
 import type { DeployConfig } from '../src/config.ts'
@@ -74,7 +75,7 @@ const CONTAINER_ROLES = ['api', 'proxy', 'otel-collector'] as const
  */
 const imageFor = (
   images: Images,
-  component: 'api' | 'proxy' | 'otel-collector' | 'registry-proxy',
+  component: 'api' | 'proxy' | 'otel-collector' | 'registry-proxy' | 'secret-server',
 ): $util.Input<string> => {
   const address = images[component]
   if (!address) throw new Error(`mbuild published no ${component} image for this commit`)
@@ -130,6 +131,10 @@ export type StackInputs = {
  * which is why the bundle can be built before any resource exists.
  */
 export type StackProviders = {
+  secretServer?: (input: { network: Network; database: Database; image: $util.Input<string> }) => {
+    writeUrl: $util.Output<string>
+    deployFetch: DeploySecretFetch
+  }
   images: (request: ImagesRequest) => Images
   network: NetworkProvider
   storage: StorageProvider
@@ -282,6 +287,7 @@ export const deployStack = ({
   const storage: Storage = providers.storage(config.storage)
   const cluster: Cluster = providers.cluster({ network })({ roles: CONTAINER_ROLES })
   const database: Database = providers.database({ network })(config.database)
+  const secrets = providers.secretServer?.({ network, database, image: imageFor(images, 'secret-server') })
   const cache: Cache = providers.cache({ network })(config.cache)
   const clickhouse: ClickHouse = providers.clickhouse({ network })({
     ...config.clickhouse,
@@ -437,6 +443,7 @@ export const deployStack = ({
 
   const apiEnvironment = {
     ...baseApiEnvironment,
+    ...(secrets && { SECRET_SERVER_URL: secrets.writeUrl }),
     // The first host's token, which is the one row the API seeds itself. Every
     // later host is registered explicitly — see `runner-registration.ts`.
     [API_RUNNER_TOKEN_VARIABLE]: defaultRunnerToken,
@@ -475,6 +482,9 @@ export const deployStack = ({
     MEMORY_CHECKPOINTS_ENABLED: inputs.apiEnvironment.MEMORY_CHECKPOINTS_ENABLED ?? 'false',
     // Supply the archive prefix wherever storage provides the dedicated bucket.
     ...(storage.checkpoints.active ? { CHECKPOINT_ARCHIVE_PREFIX: storage.checkpoints.archivePrefix } : {}),
+    CLOUD_APP_SOURCE_BUCKET: storage.name,
+    CLOUD_APP_SOURCE_BACKEND: storage.binding.cloud === 'gcp' ? 'gcs' : 's3',
+    CLOUD_APP_SOURCE_PREFIX: 'cloud-apps',
   }
   assertOneChannelPerName({
     workload: 'API',
@@ -562,15 +572,20 @@ export const deployStack = ({
     secrets: inputs.proxySecrets,
   })
 
-  const runnerEnvironment = {
+  const runnerEnvironment: Record<string, $util.Input<string>> = {
     ...inputs.runnerEnvironment,
     OTEL_EXPORTER_OTLP_ENDPOINT: collector.otlpUrl,
+  }
+  // OS Config publishes the fetch URL and enrolled host identity together.
+  if (secrets) {
+    delete runnerEnvironment.SECRET_SERVER_URL
+    delete runnerEnvironment[SECRET_FETCH_INSTANCE_ID]
   }
   assertOneChannelPerName({
     workload: 'runner',
     environment: runnerEnvironment,
     secrets: inputs.runnerSecrets,
-    injected: [],
+    injected: secrets ? ['SECRET_SERVER_URL', SECRET_FETCH_INSTANCE_ID] : [],
   })
   /*
    * What registers the hosts the API will not seed.
@@ -601,6 +616,7 @@ export const deployStack = ({
     ...config.runners,
     nestedVirtualization: true,
     fleet,
+    deploySecretFetch: secrets?.deployFetch,
     binary: inputs.runnerBinary,
     apiUrl: api.address,
     otlpUrl: collector.otlpUrl,
@@ -669,6 +685,7 @@ export const capabilitiesFor = ({
     ? ([{ kind: 'manage-checkpoint-archives', checkpoints: storage.checkpoints }] as ApiCapability[])
     : []),
   ...(resizeRunnerDisks ? ([{ kind: 'resize-runner-disks' }] as ApiCapability[]) : []),
+  { kind: 'manage-app-source', storage },
   ...(filestoreProjects.length
     ? ([{ kind: 'read-filestore-instances', projects: filestoreProjects }] as ApiCapability[])
     : []),

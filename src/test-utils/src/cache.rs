@@ -262,12 +262,16 @@ impl SharedResources {
 
 /// Persistent cache directory in `target/boxlite-test/`.
 pub(crate) fn cache_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .unwrap()
-        .join("target")
-        .join("boxlite-test")
+    let root = std::env::var_os("NEXTEST_WORKSPACE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .unwrap()
+                .to_owned()
+        });
+    root.join("target").join("boxlite-test")
 }
 
 /// Create a symlink, ignoring `AlreadyExists` errors (race-safe).

@@ -9,8 +9,20 @@ import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 export const ORGANIZATION_ROLE_PERMISSIONS_GROUPS: { name: string; permissions: OrganizationRolePermissionsEnum[] }[] =
   [
     {
+      name: 'Secrets',
+      permissions: [OrganizationRolePermissionsEnum.READ_SECRETS, OrganizationRolePermissionsEnum.WRITE_SECRETS],
+    },
+    {
       name: 'Boxes',
       permissions: [OrganizationRolePermissionsEnum.WRITE_BOXES, OrganizationRolePermissionsEnum.DELETE_BOXES],
+    },
+    {
+      name: 'Apps',
+      permissions: [
+        OrganizationRolePermissionsEnum.READ_APPS,
+        OrganizationRolePermissionsEnum.WRITE_APPS,
+        OrganizationRolePermissionsEnum.DELETE_APPS,
+      ],
     },
     {
       // Write creates and deletes aliases. An image enters the catalog by being used, so

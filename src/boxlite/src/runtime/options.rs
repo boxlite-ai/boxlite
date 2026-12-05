@@ -376,10 +376,18 @@ mod registry_options_tests {
     }
 }
 
-/// Options used when constructing a box.
+/// Box options with inline secret values. Use [`BoxOptions::with_secret_reference`] to
+/// include hosted organization secrets when creating a box.
+pub type BoxOptions = CreateBoxOptions<Vec<Secret>>;
+
+/// Box creation options with an ordered list of secret entries.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct BoxOptions {
+#[serde(
+    rename = "BoxOptions",
+    default = "CreateBoxOptions::defaults",
+    bound(deserialize = "S: Default + serde::Deserialize<'de>")
+)]
+pub struct CreateBoxOptions<S = SecretBindings> {
     /// CPU allocation; fractional values require a Linux execution host.
     /// For REST runtimes, this requirement applies to the server.
     #[serde(serialize_with = "super::cpu_count::serialize_optional")]
@@ -499,7 +507,7 @@ pub struct BoxOptions {
     #[serde(default)]
     pub tty: bool,
 
-    /// Secrets for MITM proxy injection into outbound HTTPS requests.
+    /// Inline secrets and hosted organization secret references, in request order.
     ///
     /// When the box makes an HTTPS request to a host a secret lists, the proxy
     /// overwrites the secret's configured header only if the original request
@@ -508,7 +516,42 @@ pub struct BoxOptions {
     /// The placeholder (e.g., `<BOXLITE_SECRET:openai>`) is only a dummy value
     /// for the guest's environment; the real value never enters the VM.
     #[serde(default)]
-    pub secrets: Vec<Secret>,
+    pub secrets: S,
+}
+
+/// Ordered secrets for a Box creation request that can include organization references.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct SecretBindings {
+    pub(crate) entries: Vec<SecretBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum SecretBinding {
+    #[serde(rename = "secret")]
+    Named(String),
+    #[serde(untagged)]
+    Inline(Secret),
+}
+
+impl SecretBindings {
+    /// Append a Box-specific value after the existing bindings.
+    pub fn push(&mut self, secret: Secret) {
+        self.entries.push(SecretBinding::Inline(secret));
+    }
+
+    /// Append an organization secret by name after the existing bindings.
+    pub fn push_reference(&mut self, name: impl Into<String>) {
+        self.entries.push(SecretBinding::Named(name.into()));
+    }
+}
+
+impl From<Vec<Secret>> for SecretBindings {
+    fn from(secrets: Vec<Secret>) -> Self {
+        Self {
+            entries: secrets.into_iter().map(SecretBinding::Inline).collect(),
+        }
+    }
 }
 
 /// A secret for MITM proxy injection.
@@ -678,9 +721,29 @@ fn default_detach() -> bool {
     false
 }
 
-#[allow(deprecated)]
 impl Default for BoxOptions {
     fn default() -> Self {
+        Self::defaults()
+    }
+}
+
+impl<S> CreateBoxOptions<S> {
+    /// Append a hosted organization secret by name. Multiple calls preserve their order.
+    #[must_use]
+    pub fn with_secret_reference(self, name: impl Into<String>) -> CreateBoxOptions
+    where
+        S: Into<SecretBindings>,
+    {
+        let mut options = self.into_entries();
+        options.secrets.push_reference(name);
+        options
+    }
+
+    #[allow(deprecated)]
+    fn defaults() -> Self
+    where
+        S: Default,
+    {
         Self {
             cpus: None,
             memory_mib: None,
@@ -703,12 +766,50 @@ impl Default for BoxOptions {
             cmd: None,
             user: None,
             tty: false,
-            secrets: Vec::new(),
+            secrets: S::default(),
         }
     }
-}
 
-impl BoxOptions {
+    #[allow(deprecated)]
+    fn split_secrets<T: Default>(self) -> (CreateBoxOptions<T>, S) {
+        (
+            CreateBoxOptions {
+                cpus: self.cpus,
+                memory_mib: self.memory_mib,
+                disk_size_gb: self.disk_size_gb,
+                working_dir: self.working_dir,
+                env: self.env,
+                rootfs: self.rootfs,
+                volumes: self.volumes,
+                mounts: self.mounts,
+                network: self.network,
+                inbound_network: self.inbound_network,
+                ports: self.ports,
+                auto_remove: self.auto_remove,
+                auto_stop: self.auto_stop,
+                auto_delete: self.auto_delete,
+                auto_resume: self.auto_resume,
+                detach: self.detach,
+                advanced: self.advanced,
+                entrypoint: self.entrypoint,
+                cmd: self.cmd,
+                user: self.user,
+                tty: self.tty,
+                secrets: T::default(),
+            },
+            self.secrets,
+        )
+    }
+
+    pub(crate) fn into_entries(self) -> CreateBoxOptions
+    where
+        S: Into<SecretBindings>,
+    {
+        let (mut options, entries) = self.split_secrets();
+        options.secrets = entries.into();
+        options
+    }
+
     /// Resolve the modern and deprecated deletion inputs to one policy.
     #[allow(deprecated)]
     pub(crate) fn effective_auto_delete(&self) -> u32 {
@@ -729,13 +830,16 @@ impl BoxOptions {
     /// accepts no overrides. Any other option that differs from its default is
     /// therefore rejected here instead of being dropped on the wire.
     #[cfg(feature = "rest")]
-    pub(crate) fn checkpoint_source(&self) -> BoxliteResult<Option<&str>> {
+    pub(crate) fn checkpoint_source(&self) -> BoxliteResult<Option<&str>>
+    where
+        S: Default + serde::Serialize,
+    {
         let RootfsSpec::Checkpoint(checkpoint) = &self.rootfs else {
             return Ok(None);
         };
         let inherited = Self {
             rootfs: self.rootfs.clone(),
-            ..Self::default()
+            ..Self::defaults()
         };
         let serialized = |options: &Self| {
             serde_json::to_value(options).map_err(|error| {
@@ -863,13 +967,52 @@ impl BoxOptions {
 
         Ok(())
     }
+}
 
+impl CreateBoxOptions {
+    #[cfg(feature = "rest")]
+    pub(crate) fn has_named_secrets(&self) -> bool {
+        self.secrets
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, SecretBinding::Named(_)))
+    }
+}
+
+impl From<BoxOptions> for CreateBoxOptions {
+    fn from(options: BoxOptions) -> Self {
+        options.into_entries()
+    }
+}
+
+impl TryFrom<CreateBoxOptions> for BoxOptions {
+    type Error = BoxliteError;
+
+    fn try_from(request: CreateBoxOptions) -> BoxliteResult<Self> {
+        let (mut options, entries) = request.split_secrets();
+        options.secrets = entries
+            .entries
+            .into_iter()
+            .map(|entry| match entry {
+                SecretBinding::Inline(secret) => Ok(secret),
+                SecretBinding::Named(_) => Err(BoxliteError::Unsupported(
+                    "Named secrets require a hosted runtime".into(),
+                )),
+            })
+            .collect::<BoxliteResult<Vec<_>>>()?;
+        Ok(options)
+    }
+}
+
+impl BoxOptions {
     /// `(host, header)` pairs that more than one secret writes. The proxy lets
     /// the last secret win for such a pair.
-    fn secret_header_conflicts(&self) -> Vec<(String, String)> {
+    fn secret_header_conflicts<'a>(
+        secrets: impl Iterator<Item = &'a Secret>,
+    ) -> Vec<(String, String)> {
         let mut seen = std::collections::HashSet::new();
         let mut conflicts = Vec::new();
-        for secret in &self.secrets {
+        for secret in secrets {
             let Some(headers) = &secret.headers else {
                 continue;
             };
@@ -900,9 +1043,13 @@ impl BoxOptions {
 
     /// Validate new secrets, including ingestion-only host and conflict rules.
     pub(crate) fn validate_secrets(&self) -> BoxliteResult<()> {
-        use boxlite_shared::errors::BoxliteError;
+        Self::validate_secret_entries(self.secrets.iter())
+    }
 
-        for secret in &self.secrets {
+    pub(crate) fn validate_secret_entries<'a>(
+        secrets: impl Iterator<Item = &'a Secret> + Clone,
+    ) -> BoxliteResult<()> {
+        for secret in secrets.clone() {
             let name = &secret.name;
             if secret.hosts.is_empty() || secret.hosts.iter().any(String::is_empty) {
                 return Err(BoxliteError::InvalidArgument(format!(
@@ -920,7 +1067,7 @@ impl BoxOptions {
             secret.validate_headers()?;
         }
 
-        if let Some((host, header)) = self.secret_header_conflicts().into_iter().next() {
+        if let Some((host, header)) = Self::secret_header_conflicts(secrets).into_iter().next() {
             return Err(BoxliteError::InvalidArgument(format!(
                 "conflicting secrets on host {host:?} for header {header:?}: \
                  multiple secrets configure the same header"
@@ -951,7 +1098,7 @@ impl BoxOptions {
         self.validate_local_cpu_support()?;
         self.sanitize_common()?;
 
-        for (host, header) in self.secret_header_conflicts() {
+        for (host, header) in Self::secret_header_conflicts(self.secrets.iter()) {
             tracing::warn!(
                 host,
                 header,
@@ -976,7 +1123,9 @@ impl BoxOptions {
 
         Ok(())
     }
+}
 
+impl<S> CreateBoxOptions<S> {
     /// Normalize the public resource quantity before deriving quotas or topology.
     pub(crate) fn cpu_count(&self) -> BoxliteResult<Option<super::cpu_count::CpuCount>> {
         self.cpus.map(super::cpu_count::CpuCount::new).transpose()
@@ -2963,6 +3112,7 @@ mod tests {
         assert!(direct.close_fds);
         assert!(direct.sanitize_env);
         assert_eq!(direct.uid, Some(65534));
+        assert_eq!(direct.resource_limits.max_open_files, Some(65536));
         #[cfg(target_os = "linux")]
         {
             assert!(direct.seccomp_enabled);
@@ -3296,11 +3446,26 @@ mod tests {
         let opts = BoxOptions {
             secrets: vec![test_secret()],
             ..Default::default()
-        };
-        let json = serde_json::to_string(&opts).unwrap();
-        let deserialized: BoxOptions = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.secrets.len(), 1);
-        assert_eq!(deserialized.secrets[0], test_secret());
+        }
+        .with_secret_reference("shared");
+        let json = serde_json::to_value(&opts).unwrap();
+        assert_eq!(
+            json["secrets"],
+            serde_json::json!([test_secret(), {"secret": "shared"}])
+        );
+        let deserialized: CreateBoxOptions = serde_json::from_value(json).unwrap();
+        assert_eq!(deserialized.secrets, opts.secrets);
+    }
+
+    #[test]
+    fn local_secret_validation_rejects_a_stored_organization_reference() {
+        let opts = BoxOptions::default().with_secret_reference("shared");
+        let stored = serde_json::to_value(&opts).unwrap();
+        assert!(serde_json::from_value::<BoxOptions>(stored).is_err());
+        assert!(matches!(
+            BoxOptions::try_from(opts),
+            Err(BoxliteError::Unsupported(_))
+        ));
     }
 
     #[test]
@@ -3618,7 +3783,10 @@ mod tests {
 
         // A stored box from before the rule stays bootable.
         opts.sanitize_persisted().unwrap();
-        assert_eq!(opts.secret_header_conflicts().len(), 1);
+        assert_eq!(
+            BoxOptions::secret_header_conflicts(opts.secrets.iter()).len(),
+            1
+        );
     }
 
     #[test]

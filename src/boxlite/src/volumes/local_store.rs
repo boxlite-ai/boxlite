@@ -1610,10 +1610,11 @@ mod tests {
             ..Default::default()
         };
         let local = crate::runtime::rt_impl::LocalRuntime(Arc::clone(&runtime));
-        let error = crate::runtime::backend::RuntimeBackend::create(&local, options, None)
-            .await
-            .err()
-            .expect("a duplicate name must not select an arbitrary volume");
+        let error =
+            crate::runtime::backend::RuntimeBackend::create(&local, options.into_entries(), None)
+                .await
+                .err()
+                .expect("a duplicate name must not select an arbitrary volume");
         assert!(matches!(error, BoxliteError::MetadataError(_)), "{error:?}");
     }
 
@@ -1671,9 +1672,10 @@ mod tests {
             ..Default::default()
         };
         let local = crate::runtime::rt_impl::LocalRuntime(Arc::clone(&runtime));
-        let box_handle = crate::runtime::backend::RuntimeBackend::create(&local, options, None)
-            .await
-            .expect("resolve a healthy volume by name");
+        let box_handle =
+            crate::runtime::backend::RuntimeBackend::create(&local, options.into_entries(), None)
+                .await
+                .expect("resolve a healthy volume by name");
         let (config, _) = runtime
             .box_manager
             .box_by_id(box_handle.id())

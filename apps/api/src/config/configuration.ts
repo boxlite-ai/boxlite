@@ -9,6 +9,7 @@ import { parseFilestoreInstances } from './filestore-instances'
 import { checkpointConfig } from './checkpoint-config'
 import { customDomainConfig } from './custom-domain-config'
 import { secretServerConfig } from './secret-server-config'
+import { cloudAppConfig } from './cloud-app-config'
 
 /**
  * A whole number at least 1, or a hard failure.
@@ -622,6 +623,7 @@ const configuration = {
   turnstile: turnstileConfig(),
   checkpoint: checkpointConfig(),
   customDomains: customDomainConfig(),
+  cloudApps: cloudAppConfig(),
   production: process.env.NODE_ENV === 'production',
   version: process.env.VERSION || '0.0.0-dev',
   environment: process.env.ENVIRONMENT,
@@ -963,6 +965,7 @@ const configuration = {
   },
   boxMigration: boxMigrationConfig(),
   boxSync: {
+    organizationActivityAsync: process.env.BOX_ORGANIZATION_ACTIVITY_ASYNC !== 'false',
     // How long a claimed startup job may sit without completing before a
     // runner reporting the box as started is allowed to close it out. This is
     // a backstop for a lost job-completion callback, not a fast path: raise it
