@@ -688,12 +688,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         await this.upsertLastActivity(entityManager, id, box.updatedAt)
       }
 
-      this.emitUpdateEvents(box, previousBox)
-      this.invalidateLookupCacheOnUpdate(box, previousBox)
-
       return [box, previousBox] as const
     })
 
+    this.emitUpdateEvents(updatedBox, previousBox)
+    this.invalidateLookupCacheOnUpdate(updatedBox, previousBox)
     await this.afterBoxWrite(updatedBox, previousBox)
     return updatedBox
   }
@@ -705,7 +704,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    */
   async conditionalStartForProxy(boxId: string, organizationId: string): Promise<Box | null> {
     try {
-      return await this.manager.transaction(async (entityManager) => {
+      const updated = await this.manager.transaction(async (entityManager) => {
         // Bound the row-lock wait at the DB level. SET LOCAL scopes the timeout
         // to this transaction only, so it never leaks to other queries sharing
         // the pooled connection. The value is a hardcoded constant — no
@@ -737,9 +736,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         // caller's events → toBoxDto) get an entity, not a raw row.
         const updated = entityManager.create(Box, raw)
 
-        // id / name / org haven't changed, but the cached entity snapshot still
-        // holds the old desiredState/pending — invalidate so subsequent
-        // findOneByIdOrName fetches fresh values.
+        return updated
+      })
+      if (updated) {
         this.invalidateLookupCacheOnUpdate(updated, {
           organizationId: updated.organizationId,
           name: updated.name,
@@ -747,9 +746,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
           state: BoxState.STOPPED,
           desiredState: BoxDesiredState.STOPPED,
         })
-
-        return updated
-      })
+      }
+      return updated
     } catch (err) {
       // Lock wait exceeded lock_timeout: the row is being started/stopped
       // concurrently, so we lost the race. No-op — same semantics as a zero-row
@@ -903,8 +901,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const { previousState, ...raw } = rows[0]
     const box = this.manager.create(Box, raw)
     const previousBox = this.manager.create(Box, { ...raw, state: previousState, pending: true })
+    await this.invalidateLookupCacheOnUpdate(box, previousBox)
     this.emitUpdateEvents(box, previousBox)
-    this.invalidateLookupCacheOnUpdate(box, previousBox)
     await this.afterBoxWrite(box, previousBox)
     return box
   }
@@ -1174,14 +1172,22 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
   private invalidateLookupCacheOnUpdate(
     updatedBox: Box,
     previousBox: Pick<Box, 'organizationId' | 'name' | 'authToken' | 'state' | 'desiredState'>,
-  ): void {
+  ): Promise<void> {
+    let invalidated = Promise.resolve()
     try {
-      this.boxLookupCacheInvalidationService.invalidate({
+      invalidated = this.boxLookupCacheInvalidationService.invalidate({
         id: updatedBox.id,
         organizationId: updatedBox.organizationId,
         previousOrganizationId: previousBox.organizationId,
         name: updatedBox.name,
         previousName: previousBox.name,
+        runnerId: updatedBox.runnerId,
+        state: updatedBox.state,
+        desiredState: updatedBox.desiredState,
+        pending: updatedBox.pending,
+        autoResume: updatedBox.autoResume,
+        autoStop: updatedBox.autoStop,
+        updatedAt: updatedBox.updatedAt,
       })
     } catch (error) {
       this.logger.warn(
@@ -1221,6 +1227,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         `Failed to enqueue box lookup cache invalidation on update (authToken) for ${updatedBox.id}: ${error instanceof Error ? error.message : String(error)}`,
       )
     }
+    return invalidated
   }
 
   /**
