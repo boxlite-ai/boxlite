@@ -76,10 +76,17 @@ export class AuditService implements OnApplicationBootstrap {
   }
 
   @WithInstrumentation('audit.create')
-  async createLog(createDto: CreateAuditLogInternalDto | AuditLog, timeoutMs?: number): Promise<AuditLog> {
+  async createLog(
+    createDto: CreateAuditLogInternalDto | AuditLog,
+    timeoutMs?: number,
+    withInitialLease = false,
+  ): Promise<AuditLog> {
     const auditLog = createDto instanceof AuditLog ? createDto : new AuditLog(createDto)
+    const values = withInitialLease
+      ? { ...auditLog, leaseExpiresAt: () => "clock_timestamp() + interval '5 minutes'" }
+      : auditLog
 
-    await this.writeWithDeadline(timeoutMs, (repository) => repository.insert(auditLog))
+    await this.writeWithDeadline(timeoutMs, (repository) => repository.insert(values))
     if (auditLog.statusCode !== undefined && this.configService.get('audit.consoleLogEnabled')) {
       this.logger.log(`AUDIT_ENTRY: ${JSON.stringify(auditLog)}`)
     }
@@ -128,26 +135,18 @@ export class AuditService implements OnApplicationBootstrap {
   }
 
   @WithInstrumentation('audit.pending_lease')
-  async keepPendingLogAlive(
-    id: string,
-    initialTimeoutMs = AUDIT_WRITE_TIMEOUT_MS,
-    pending: Promise<unknown> = Promise.resolve(),
-  ): Promise<PendingAuditLease> {
-    return this.leasePendingLog(id, initialTimeoutMs, pending)
+  async keepPendingLogAlive(id: string, pending: Promise<unknown> = Promise.resolve()): Promise<PendingAuditLease> {
+    return this.leasePendingLog(id, pending)
   }
 
-  leasePendingLog(
-    id: string,
-    initialTimeoutMs = AUDIT_WRITE_TIMEOUT_MS,
-    pending: Promise<unknown> = Promise.resolve(),
-  ): PendingAuditLease {
+  leasePendingLog(id: string, pending: Promise<unknown> = Promise.resolve()): PendingAuditLease {
     const controller = new AbortController()
-    const renew = async (initial = false) => {
-      await this.writeWithDeadline(initial ? initialTimeoutMs : AUDIT_WRITE_TIMEOUT_MS, async (repository) => {
+    const renew = async () => {
+      await this.writeWithDeadline(AUDIT_WRITE_TIMEOUT_MS, async (repository) => {
         const [rows] = await repository.query(
           `UPDATE audit_log SET "leaseExpiresAt" = clock_timestamp() + interval '5 minutes'
            WHERE id = $1 AND "statusCode" IS NULL
-           ${initial ? '' : 'AND "leaseExpiresAt" > clock_timestamp()'} RETURNING id`,
+           AND "leaseExpiresAt" > clock_timestamp() RETURNING id`,
           [id],
         )
         if (rows.length !== 1) throw new Error('Pending audit lease lost')
@@ -172,8 +171,8 @@ export class AuditService implements OnApplicationBootstrap {
       timer.unref()
     }
 
-    let renewal: Promise<void> | undefined = pending.then(() => renew(true))
-    const ready = renewal
+    let renewal: Promise<void> | undefined
+    const ready = pending.then(() => undefined)
     ready.then(
       () => {
         renewal = undefined

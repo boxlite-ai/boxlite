@@ -186,37 +186,27 @@ describe('audit write deadlines', () => {
     expect(runner.query).toHaveBeenCalledWith(expect.stringContaining('statement_timeout'), ['30ms', '30ms'])
   })
 
-  it.each(['insert', 'lease'])(
-    'bounds pre-handler %s by a shared five-second deadline and returns 503',
-    async (stage) => {
-      const { service, repo } = setup()
-      const gate = deferred()
-      if (stage === 'insert') repo.insert.mockImplementation(() => gate.promise)
-      else {
-        repo.insert.mockImplementation(() => new Promise((resolve) => setTimeout(resolve, 4000)))
-        repo.query.mockImplementation(async () => {
-          await gate.promise
-          return [[{ id: 'audit' }], 1]
-        })
-      }
-      const { response, next, result } = request(service)
-      let status: number | undefined
-      const work = result.catch((error) => {
-        status = error.getStatus()
-      })
-      try {
-        await jest.advanceTimersByTimeAsync(5001)
-        expect(status).toBe(503)
-        expect(next.handle).not.toHaveBeenCalled()
-      } finally {
-        gate.resolve()
-        await jest.advanceTimersByTimeAsync(0)
-        await work
-        response.emit('finish')
-        await jest.advanceTimersByTimeAsync(0)
-      }
-    },
-  )
+  it('bounds the pre-handler INSERT by a five-second deadline and returns 503', async () => {
+    const { service, repo } = setup()
+    const gate = deferred()
+    repo.insert.mockImplementation(() => gate.promise)
+    const { response, next, result } = request(service)
+    let status: number | undefined
+    const work = result.catch((error) => {
+      status = error.getStatus()
+    })
+    try {
+      await jest.advanceTimersByTimeAsync(5001)
+      expect(status).toBe(503)
+      expect(next.handle).not.toHaveBeenCalled()
+    } finally {
+      gate.resolve()
+      await jest.advanceTimersByTimeAsync(0)
+      await work
+      response.emit('finish')
+      await jest.advanceTimersByTimeAsync(0)
+    }
+  })
 
   it('refuses forwarding when the clock expires before the deadline timer runs', async () => {
     const { service } = setup()

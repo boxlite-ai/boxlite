@@ -47,6 +47,16 @@ var startAsyncExec = func(ctx *gin.Context, boxID string, opts boxlite.StartOpti
 }
 
 func resolveManagedExecution(ctx *gin.Context, boxID, execID string, attach bool) (*boxlite.ManagedExec, error) {
+	if attach {
+		live, ok, err := execManager.AttachLive(execID, boxID)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return live, nil
+		}
+	}
+
 	cached, cachedErr := execManager.GetForBox(execID, boxID)
 	if cachedErr != nil && !errors.Is(cachedErr, boxlite.ErrExecNotFound) {
 		return nil, cachedErr
