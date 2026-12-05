@@ -627,7 +627,11 @@ export class BoxliteProxyController {
       timing?: (boxId: string) => Pick<NonNullable<Options['on']>, 'start' | 'proxyRes'>
     },
   ) {
-    const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+    const box =
+      opts?.operation === 'box.exec'
+        ? ((await this.boxService.findStartedExecAdmissionById(boxId, authContext.organizationId)) ??
+          (await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)))
+        : await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (!box) {
       throw new NotFoundException(`Box ${boxId} not found`)
     }

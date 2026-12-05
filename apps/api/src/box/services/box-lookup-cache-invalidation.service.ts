@@ -12,24 +12,52 @@ import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
 import {
   boxLookupCacheKeyByAuthToken,
+  BOX_LOOKUP_CACHE_TTL_MS,
   BOX_ORG_ID_CACHE_TTL_MS,
   boxLookupCacheKeyById,
   boxLookupCacheKeyByName,
   boxOrgIdCacheKeyById,
   boxOrgIdCacheKeyByName,
 } from '../utils/box-lookup-cache.util'
+import { Box } from '../entities/box.entity'
+import { BoxState } from '../enums/box-state.enum'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
+
+export type ExecAdmissionSnapshot = Pick<
+  Box,
+  'id' | 'organizationId' | 'name' | 'runnerId' | 'state' | 'desiredState' | 'pending' | 'autoResume' | 'autoStop'
+> & { updatedAt: number }
 
 type InvalidateBoxLookupCacheArgs =
-  | {
-      id: string
-      organizationId: string
-      name: string
+  | (Omit<ExecAdmissionSnapshot, 'updatedAt'> & {
+      updatedAt: Date
       previousOrganizationId?: string | null
       previousName?: string | null
-    }
+    })
   | {
       authToken: string
     }
+
+// Optimistic create→exec cache. Committed writes replace the projection;
+// updatedAt prevents an older callback from overwriting newer state, and an
+// equal timestamp conservatively favors the non-ready projection.
+const WRITE_EXEC_SNAPSHOT = `
+local incoming = cjson.decode(ARGV[1])
+local current = redis.call('GET', KEYS[1])
+if current then
+  local ok, existing = pcall(cjson.decode, current)
+  if ok and type(existing.updatedAt) == 'number' then
+    if existing.updatedAt > incoming.updatedAt then return 0 end
+    if existing.updatedAt == incoming.updatedAt then
+      local existingReady = existing.state == 'started' and existing.desiredState == 'started' and existing.pending == false
+      local incomingReady = incoming.state == 'started' and incoming.desiredState == 'started' and incoming.pending == false
+      if not existingReady and incomingReady then return 0 end
+    end
+  end
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+return 1
+`
 
 @Injectable()
 export class BoxLookupCacheInvalidationService {
@@ -57,14 +85,38 @@ export class BoxLookupCacheInvalidationService {
     return this.organizationIdCache.get(cacheKey)
   }
 
-  invalidate(args: InvalidateBoxLookupCacheArgs): void {
-    const cache = this.dataSource.queryResultCache
-    if (!cache) {
-      return
+  async getStartedExecSnapshot(boxId: string, organizationId: string): Promise<ExecAdmissionSnapshot | null> {
+    try {
+      const cached = await this.redis.get(`box:exec-snapshot:v1:${boxId}`)
+      if (!cached) return null
+      const snapshot = JSON.parse(cached) as ExecAdmissionSnapshot
+      if (
+        snapshot.id !== boxId ||
+        snapshot.organizationId !== organizationId ||
+        typeof snapshot.name !== 'string' ||
+        typeof snapshot.runnerId !== 'string' ||
+        !snapshot.runnerId ||
+        snapshot.state !== BoxState.STARTED ||
+        snapshot.desiredState !== BoxDesiredState.STARTED ||
+        snapshot.pending !== false ||
+        typeof snapshot.autoResume !== 'boolean' ||
+        typeof snapshot.autoStop !== 'number' ||
+        !Number.isFinite(snapshot.updatedAt)
+      ) {
+        return null
+      }
+      return snapshot
+    } catch {
+      return null
     }
+  }
+
+  invalidate(args: InvalidateBoxLookupCacheArgs): Promise<void> {
+    const cache = this.dataSource.queryResultCache
+    if (!cache) return Promise.resolve()
 
     if ('authToken' in args) {
-      this.redis
+      return this.redis
         .del(`typeorm:${boxLookupCacheKeyByAuthToken({ authToken: args.authToken })}`)
         .then(() => this.logger.debug(`Invalidated box lookup cache for authToken ${args.authToken}`))
         .catch((error) =>
@@ -72,7 +124,6 @@ export class BoxLookupCacheInvalidationService {
             `Failed to invalidate box lookup cache for authToken ${args.authToken}: ${error instanceof Error ? error.message : String(error)}`,
           ),
         )
-      return
     }
 
     const organizationIds = Array.from(
@@ -108,18 +159,43 @@ export class BoxLookupCacheInvalidationService {
       }
     }
 
-    if (cacheIds.length === 0) {
-      return
-    }
+    if (cacheIds.length === 0) return Promise.resolve()
 
-    this.redis
-      .del(...cacheIds.map((cacheId) => `typeorm:${cacheId}`))
-      .then(() => this.logger.debug(`Invalidated box lookup cache for ${args.id}`))
-      .catch((error) =>
+    const snapshot: ExecAdmissionSnapshot = {
+      id: args.id,
+      organizationId: args.organizationId,
+      name: args.name,
+      runnerId: args.runnerId,
+      state: args.state,
+      desiredState: args.desiredState,
+      pending: args.pending,
+      autoResume: args.autoResume,
+      autoStop: args.autoStop,
+      updatedAt: args.updatedAt.getTime(),
+    }
+    const pipeline = this.redis.pipeline()
+    pipeline.del(...cacheIds.map((cacheId) => `typeorm:${cacheId}`))
+    pipeline.eval(
+      WRITE_EXEC_SNAPSHOT,
+      1,
+      `box:exec-snapshot:v1:${args.id}`,
+      JSON.stringify(snapshot),
+      BOX_LOOKUP_CACHE_TTL_MS,
+    )
+    return pipeline
+      .exec()
+      .then((results) => {
+        for (const [error] of results ?? []) {
+          if (error) throw error
+        }
+        this.logger.debug(`Invalidated box lookup cache for ${args.id}`)
+      })
+      .catch(async (error) => {
+        await this.redis.del(`box:exec-snapshot:v1:${args.id}`).catch(() => undefined)
         this.logger.warn(
           `Failed to invalidate box lookup cache for ${args.id}: ${error instanceof Error ? error.message : String(error)}`,
-        ),
-      )
+        )
+      })
   }
 
   invalidateOrgId(args: {
