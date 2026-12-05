@@ -6,7 +6,7 @@
 
 import { randomInt } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
-import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, Not } from 'typeorm'
+import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, LessThan, Not } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
@@ -35,6 +35,8 @@ import { parseImageRef, upstreamRefOf } from '../../image/utils/image-ref.util'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { TypedConfigService } from '../../config/typed-config.service'
+import type { BoxCreationQuotaService } from '../services/box-creation-quota.service'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 
 // SQLSTATE lock_not_available — a statement waited longer than lock_timeout to
 // acquire a lock.
@@ -169,9 +171,62 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     eventEmitter: EventEmitter2,
     private readonly boxLookupCacheInvalidationService: BoxLookupCacheInvalidationService,
     @Optional() private readonly configService?: TypedConfigService,
+    private readonly creationQuota?: BoxCreationQuotaService,
   ) {
     super(dataSource, eventEmitter, Box)
   }
+
+  async findRejectedForCompensation(limit = 100): Promise<Box[]> {
+    return this.repository.find({
+      where: { creationAdmission: BoxCreationAdmission.REJECTED, state: Not(BoxState.DESTROYED) },
+      order: { creationAdmissionUpdatedAt: 'ASC' },
+      take: limit,
+    })
+  }
+
+  async countRejectedForCompensation(): Promise<number> {
+    return this.repository.count({
+      where: { creationAdmission: BoxCreationAdmission.REJECTED, state: Not(BoxState.DESTROYED) },
+    })
+  }
+
+  async findExpiredPendingAdmission(olderThan: Date, limit = 100): Promise<Box[]> {
+    return this.repository.find({
+      where: {
+        creationAdmission: BoxCreationAdmission.PENDING,
+        creationAdmissionUpdatedAt: LessThan(olderThan),
+        state: Not(BoxState.DESTROYED),
+      },
+      order: { creationAdmissionUpdatedAt: 'ASC' },
+      take: limit,
+    })
+  }
+
+  async transitionCreationAdmission(
+    id: string,
+    from: BoxCreationAdmission,
+    to: BoxCreationAdmission,
+    reason?: string,
+  ): Promise<Box> {
+    const [rows] = (await this.manager.query(
+      `UPDATE box
+       SET "creationAdmission" = $3,
+           "creationAdmissionReason" = $4,
+           "creationAdmissionUpdatedAt" = now()
+       WHERE id = $1 AND "creationAdmission" = $2
+       RETURNING *`,
+      [id, from, to, reason ?? null],
+    )) as [Record<string, unknown>[], number]
+    if (rows.length !== 1) throw new BoxConflictError()
+    const box = this.manager.create(Box, rows[0])
+    this.boxLookupCacheInvalidationService.invalidate({
+      id: box.id,
+      organizationId: box.organizationId,
+      name: box.name,
+    })
+    return box
+  }
+
 
   async insert(
     box: Box,
@@ -193,6 +248,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
     await this.withCreationAdmission(
       box.organizationId,
+      box.id,
       maxCreatedBoxes,
       async (entityManager) => {
         // Provisioning work and ownership must commit with the new Box. Run
@@ -207,6 +263,13 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       },
       onPersist === undefined && initialize === undefined && afterInsert === undefined,
     )
+    if (
+      maxCreatedBoxes === undefined &&
+      box.creationAdmission === BoxCreationAdmission.ADMITTED &&
+      this.creationQuota?.enabled
+    ) {
+      void this.creationQuota.trackCommitted(box.organizationId, box.id)
+    }
 
     this.invalidateLookupCacheOnInsert(box)
     await this.afterBoxWrite(box)
@@ -283,7 +346,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     box.assertValid()
     const invariantChanges = box.enforceInvariants()
 
-    await this.withCreationAdmission(box.organizationId, maxCreatedBoxes, async (entityManager) => {
+    await this.withCreationAdmission(box.organizationId, box.id, maxCreatedBoxes, async (entityManager) => {
       const result = await entityManager.update(
         Box,
         {
@@ -307,6 +370,15 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         await this.upsertLastActivity(entityManager, id, box.updatedAt)
       }
     })
+    if (
+      maxCreatedBoxes === undefined &&
+      previousBox.organizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION &&
+      previousBox.organizationId !== box.organizationId &&
+      box.creationAdmission === BoxCreationAdmission.ADMITTED &&
+      this.creationQuota?.enabled
+    ) {
+      void this.creationQuota.trackCommitted(box.organizationId, box.id)
+    }
 
     this.emitUpdateEvents(box, previousBox)
     this.invalidateLookupCacheOnUpdate(box, previousBox)
@@ -317,12 +389,16 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
   private async withCreationAdmission(
     organizationId: string,
+    boxId: string,
     maxCreatedBoxes: number | undefined,
     persist: (entityManager: EntityManager) => Promise<void>,
     singleInsertWithoutCallbacks = false,
   ): Promise<void> {
     if (maxCreatedBoxes === undefined) {
       return this.dataSource.transaction(persist)
+    }
+    if (this.creationQuota?.enabled) {
+      return this.creationQuota.run(organizationId, boxId, maxCreatedBoxes, persist)
     }
 
     const budget = { remainingMs: CREATION_ADMISSION_LOCK_TIMEOUT_MS }

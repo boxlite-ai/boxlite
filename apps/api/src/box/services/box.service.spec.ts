@@ -532,6 +532,72 @@ describe('BoxService inbound defaults', () => {
     return { service, boxRepository, runnerService, warmPoolService }
   }
 
+  it('defers commercial reads and persists speculative creation as pending admission', async () => {
+    const { service, boxRepository } = makeCreateService()
+    const organizationBoxLimits = (service as any).organizationBoxLimits
+    const work = {
+      maxCreatedBoxes: new Promise<number | undefined>(() => undefined),
+      resourceLimits: new Promise<any>(() => undefined),
+      done: jest.fn(),
+    }
+
+    await service.create(
+      { name: 'speculative-box', image: 'quay.io/acme/app:v1' } as any,
+      { id: 'org-1' } as any,
+      Context.user(),
+      { speculativeAdmission: work },
+    )
+
+    expect(organizationBoxLimits.resolve).not.toHaveBeenCalled()
+    expect(boxRepository.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ creationAdmission: 'pending' }),
+      undefined,
+    )
+  })
+
+  it('starts nested-policy, region and per-box-limit reads together', async () => {
+    let resolveNested!: (value: boolean) => void
+    const organizationService = {
+      assertOrganizationIsNotSuspended: jest.fn(),
+      isNestedVirtualizationEnabled: jest.fn().mockReturnValue(
+        new Promise<boolean>((resolve) => {
+          resolveNested = resolve
+        }),
+      ),
+    }
+    const organizationBoxLimits = {
+      resolve: jest.fn().mockResolvedValue({ maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }),
+    }
+    const regionService = { findOne: jest.fn().mockRejectedValue(new Error('stop after parallel reads')) }
+    const { service } = makeCreateService({ organizationService, organizationBoxLimits, regionService })
+    ;(service as any).getValidatedOrDefaultRegion = BoxService.prototype['getValidatedOrDefaultRegion']
+
+    const creating = service.create(
+      { image: 'alpine:latest' } as any,
+      { ...activeOrg, defaultRegionId: 'region-1' },
+      Context.user(),
+    )
+    await new Promise(setImmediate)
+    const regionStarted = regionService.findOne.mock.calls.length > 0
+    const limitsStarted = organizationBoxLimits.resolve.mock.calls.length > 0
+    resolveNested(false)
+    await expect(creating).rejects.toThrow('stop after parallel reads')
+
+    expect(regionStarted).toBe(true)
+    expect(limitsStarted).toBe(true)
+  })
+
+  it('does not persist when the asynchronous admission read rejects', async () => {
+    const { service, boxRepository } = makeCreateService()
+
+    await expect(
+      service.create({ image: 'alpine:latest' } as any, activeOrg, Context.user(), {
+        maxCreatedBoxesPromise: Promise.reject(new Error('admission unavailable')),
+      }),
+    ).rejects.toThrow('admission unavailable')
+    expect(boxRepository.insert).not.toHaveBeenCalled()
+  })
+
   it('CI platform ownership forces fresh creation and forwards the transaction callback', async () => {
     const { service, boxRepository, warmPoolService } = makeCreateService({
       imageResolverService: { resolve: jest.fn().mockResolvedValue({ ref: 'ubuntu:22.04', isOrgOwned: false }) },

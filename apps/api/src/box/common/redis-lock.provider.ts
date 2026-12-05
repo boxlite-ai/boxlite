@@ -42,6 +42,10 @@ export class RedisLockLease {
     return this.abortController.signal
   }
 
+  get fencingToken(): string {
+    return this.owner.getCode()
+  }
+
   async readCheckpoint(): Promise<string | null> {
     return this.withTimeout(
       this.provider.readCheckpoint(this.key),

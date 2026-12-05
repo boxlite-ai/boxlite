@@ -1724,6 +1724,58 @@ failure or process exit before flushing can lose activity updates; set the
 variable to false to wait for one best-effort upsert synchronously after each Box
 commit, without retries.
 
+## Speculative commercial admission
+
+`BOX_CREATION_QUOTA_REDIS_ENABLED` and `BOX_CREATION_SPECULATIVE_CREATE_ENABLED` are
+independent and default to false. Speculative creation requires both. When enabled,
+fresh and warm-pool creates persist `creationAdmission=pending`, dispatch Runner
+creation, and resolve Commerce concurrency and per-box limits concurrently with
+startup. A successful response still requires both `admitted` and `STARTED`;
+checkpoint creation retains synchronous admission.
+
+Only commercial checks move after dispatch. Authentication, organization and data
+permissions, suspension, local validation, registry admission, image resolution,
+and cold-pull accounting retain their existing boundaries. Proxy execution and
+WebSocket attach reject pending/rejected Boxes before activity, resume, audit, or
+Runner side effects. External created notifications and webhooks wait for the
+separate admitted event; the internal created event still drives Runner dispatch.
+
+`BOX_CREATION_SPECULATIVE_INFLIGHT_LIMIT` defaults to 100 per organization. A Redis
+sorted set provides one atomic cross-instance reservation before persistence.
+Success, rejection, and failure release the token once. Abandoned tokens are
+removed after ten minutes during later admissions. This is a soft quota with a
+bounded in-flight burst, not a hard limit on every transient resource.
+
+Redis quota count, Box-ID hash, and readiness marker have no TTL. Atomic INCR and
+Box-ID ownership protect the last slot. Definite rollback releases once; duplicate
+IDs never release another owner's reservation. Unknown commit outcomes remain
+for reconciliation. Reconciliation uses a renewable per-organization distributed
+lease, and active observations carry timestamps so an old PG snapshot cannot remove
+a Box admitted after that snapshot. Replicas do not repeat the same full repair.
+
+Post-dispatch quota errors preserve their HTTP response but are not marked
+`noEffect`, so replay cannot execute the same request as if nothing happened. Once
+ADMITTED commits, later observation failures do not release quota or roll back to
+REJECTED. Rejection persists before quota release and compensation scheduling.
+
+Compensation coalesces per-Box work, with at most 16 active and 128 queued cleanups
+per API process. PG remains the recovery source after queue overflow or process
+exit. An unfinished CREATE/DESTROY Job blocks cleanup; a settled ERROR with no active Job
+does not remain stranded merely because `pending=true`. A leased ten-second worker
+expires five-minute-old pending admissions, retries rejected work, and reports the
+true rejected backlog and oldest age. Permanent Runner loss still has no cleanup
+latency guarantee; this mechanism does not claim Runner-local self-destruction.
+
+The admission migration uses a constant existing-row default, a nullable timestamp,
+`NOT VALID` followed by `VALIDATE`, and a concurrent partial index. It runs without
+an enclosing transaction and supports retry after partial completion. Deploy the
+schema and workers before enabling speculative traffic. Rollback must drain or
+retain ownership of pending/rejected work.
+
+Run `make test:apps:api TEST_FILES='speculative-create-admission|box-creation|creation-admission|create-exec-defaults|box.service|boxlite-proxy.controller|boxlite-ws-proxy.service|notification.service|webhook-event-handler'`.
+Set loopback `DB_*` and `REDIS_*` for the real PostgreSQL/Redis quota and migration
+suites.
+
 ## Mutation auditing
 
 Business writes use `@Audit` to insert a pending `audit_log` row before the handler runs.

@@ -9,6 +9,7 @@ import { OnEvent } from '@nestjs/event-emitter'
 import { NotificationEmitter } from '../gateways/notification-emitter.abstract'
 import { BoxEvents } from '../../box/constants/box-events.constants'
 import { BoxCreatedEvent } from '../../box/events/box-create.event'
+import { isBoxCommerciallyAdmitted } from '../../box/utils/box-admission.util'
 import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
 import { VolumeEvents } from '../../box/constants/volume-events'
 import { VolumeCreatedEvent } from '../../box/events/volume-created.event'
@@ -43,6 +44,16 @@ export class NotificationService {
 
   @OnEvent(BoxEvents.CREATED)
   async handleBoxCreated(event: BoxCreatedEvent) {
+    if (!isBoxCommerciallyAdmitted(event.box)) return
+    await this.publishBoxCreated(event)
+  }
+
+  @OnEvent(BoxEvents.ADMITTED)
+  async handleBoxAdmitted(event: BoxCreatedEvent) {
+    await this.publishBoxCreated(event)
+  }
+
+  private async publishBoxCreated(event: BoxCreatedEvent) {
     const dto = await this.boxService.toBoxDto(event.box)
     this.notificationEmitter.emitBoxCreated(dto)
   }
@@ -61,11 +72,13 @@ export class NotificationService {
     this.notificationEmitter.emitBoxDesiredStateUpdated(dto, event.oldDesiredState, event.newDesiredState)
   }
 
-  private publishBoxTransition(event: BoxStateUpdatedEvent | BoxDesiredStateUpdatedEvent): void {
+  private async publishBoxTransition(event: BoxStateUpdatedEvent | BoxDesiredStateUpdatedEvent): Promise<void> {
     // Readiness waiters need the state as soon as it is observed, before dashboard metadata is loaded.
-    void this.redis.publish(BOX_EVENT_CHANNEL, JSON.stringify(event)).catch((error) => {
+    try {
+      await this.redis.publish(BOX_EVENT_CHANNEL, JSON.stringify(event))
+    } catch (error) {
       this.logger.error('Failed to publish box state for readiness waiters', error)
-    })
+    }
   }
 
   @OnEvent(VolumeEvents.CREATED)
