@@ -71,7 +71,7 @@ test('the public workflow forwards every component selection through preview and
         const result = spawnSync('bash', ['-c', script], {
           encoding: 'utf8',
           cwd: directory,
-          env: { GITHUB_WORKSPACE: directory, PATH: process.env.PATH, COMPONENTS: components, TRACE: trace },
+          env: { SHLVL: '1', GITHUB_WORKSPACE: directory, PATH: process.env.PATH, COMPONENTS: components, TRACE: trace },
         })
         assert.equal(result.status, 0, result.stderr)
         assert.deepEqual(readFileSync(trace, 'utf8').trim().split('\n'), [

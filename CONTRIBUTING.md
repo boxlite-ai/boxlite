@@ -312,6 +312,8 @@ Follow the [Rust style guide](./docs/contributing/development/rust-style.md), wh
 - `make fmt` / `make fmt:check` for formatting checks
 - `make lint` / `make lint:fix` for lint checks and safe autofix
 - The `lint-fix` pre-commit hook runs `make lint:fix`. When any `apps/` file changes, it autofixes apps lint and formats the whole apps workspace. The commit fails if either rewrites a file
+- `make test`, `make lint` and `make lint:fix` compare topic commits against `origin/main` (or `origin/master`), falling back to local `main`/`master` when no remote merge-base is available. Runs on `main`/`master` compare against `HEAD~1`; staged and tracked working-tree changes are always included.
+- Changes to flake files, `Makefile`, `make/`, `scripts/`, `tests/scripts/` or the hook configuration select `make test:dev-tools` in pre-push; run it directly with `nix develop -c make test:dev-tools`.
 - Keep functions focused (single responsibility)
 - Add tests for new functionality
 - Update documentation in the same pull request, in the place [Documentation](#documentation) assigns

@@ -36,7 +36,7 @@ esac
     writeFileSync(output, '')
     const result = spawnSync('bash', ['-c', script], {
       encoding: 'utf8', timeout: 10_000,
-      env: { PATH: `${directory}:${process.env.PATH}`, GITHUB_OUTPUT: output,
+      env: { SHLVL: '1', PATH: `${directory}:${process.env.PATH}`, GITHUB_OUTPUT: output,
         GITHUB_STEP_SUMMARY: join(directory, 'summary'), GITHUB_REPOSITORY: 'example/fixture',
         GHCR_REPOSITORY: 'example/fixture', STAGE: 'dev', LINE: 'fixture', ...env },
     })
