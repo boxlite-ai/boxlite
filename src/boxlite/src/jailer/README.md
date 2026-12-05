@@ -129,9 +129,9 @@ Linux seccomp profiles are allowlists, so any syscall used by the VMM must be
 listed explicitly. The x86_64 profiles allow every syscall the virtio-fs
 passthrough issues for guest requests, from `renameat2`, `mknodat` and `syncfs`
 to `utimensat`, `fchownat` and `fallocate`; trapping one of them kills the VMM.
-`tests/seccomp_virtio_fs.rs` runs each of them under the filter and keeps the
-profiles complete. The ARM64 profiles allow only `renameat2`, `mknodat` and
-`syncfs` so far.
+`tests/seccomp_virtio_fs.rs` runs each of them under the x86_64 filter. ARM64
+coverage is incomplete: both profiles lack 25 backend calls, and the ARM64
+runtime probe checks only `renameat2`, `mknodat` and `syncfs`.
 
 #### macOS Implementation
 

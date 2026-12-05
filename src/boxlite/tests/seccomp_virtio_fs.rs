@@ -115,7 +115,7 @@ fn test_vmm_filter_allows_virtio_fs_syscalls() {
     let file = std::fs::File::create(scratch.path().join("probe")).unwrap();
     let fd = file.as_raw_fd();
 
-    // The ARM64 profiles allow only the shared calls so far.
+    // ARM64 coverage is incomplete; its runtime probe checks the shared calls.
     let probed: &[(&str, libc::c_long)] = if cfg!(target_arch = "x86_64") {
         &PASSTHROUGH_SYSCALLS
     } else {
