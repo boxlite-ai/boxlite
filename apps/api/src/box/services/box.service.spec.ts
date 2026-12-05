@@ -120,6 +120,7 @@ describe('BoxService.ensureStartedForProxy', () => {
     await service.ensureStartedForProxy('box-1', activeOrg)
 
     expect(boxRepository.conditionalStartForProxy).toHaveBeenCalledWith('box-1', 'org-1')
+    expect(service.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
     expect(eventEmitter.emit).toHaveBeenCalledWith(BoxEvents.STARTED, expect.anything())
     // Also raise the desired-state event start() raises, so the notification
     // gateway and analytics observe the STOPPED→STARTED flip on autostart too.
@@ -252,6 +253,27 @@ describe('BoxService uncached runner ownership lookup', () => {
       where: { id: 'box-1' },
       cache: undefined,
     })
+  })
+})
+
+describe('BoxService lookup singleflight', () => {
+  it('coalesces cold lookups and returns independent Box entities', async () => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const box = { id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED }
+    let release!: (value: typeof box) => void
+    const boxRepository = { findOne: jest.fn(() => new Promise<typeof box>((resolve) => (release = resolve))) }
+    Object.assign(service as any, { boxRepository })
+
+    const first = service.findOneByIdOrName('box-1')
+    const second = service.findOneByIdOrName('box-1')
+    await Promise.resolve()
+    expect(boxRepository.findOne).toHaveBeenCalledTimes(1)
+    release(box)
+    const [left, right] = await Promise.all([first, second])
+
+    expect(left).toEqual(box)
+    expect(right).toEqual(box)
+    expect(left).not.toBe(right)
   })
 })
 
@@ -469,6 +491,17 @@ describe('BoxService inbound defaults', () => {
     })
     return { service, boxRepository, runnerService, warmPoolService }
   }
+
+  it('uses a no-external-IO DTO for create orchestration', async () => {
+    const { service } = makeCreateService()
+
+    await service.create({ name: 'lightweight-box', image: 'quay.io/acme/app:v1' } as any, { id: 'org-1' } as any, Context.user())
+
+    expect((service as any).toBoxDto).toHaveBeenCalledWith(expect.anything(), {
+      lastActivityAt: undefined,
+      preparingImage: false,
+    })
+  })
 
   it('defers commercial reads and persists speculative creation as pending admission', async () => {
     const { service, boxRepository } = makeCreateService()
@@ -1562,6 +1595,10 @@ describe('BoxService inbound defaults', () => {
       'warm-box',
       expect.objectContaining({ updateData: expect.objectContaining({ inboundEnabled: expected }) }),
     )
+    expect((service as any).toBoxDto).toHaveBeenCalledWith(warmPoolBox, {
+      lastActivityAt: warmPoolBox.updatedAt,
+      preparingImage: false,
+    })
   })
 })
 

@@ -216,16 +216,35 @@ describe('API timing trace relationships', () => {
     subscriber.subscribe = jest.fn().mockResolvedValue(1)
     const waiter = new BoxStateWaiterService(
       {
-        findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STARTING }),
+        findOneByIdOrName: jest.fn().mockResolvedValue({
+          id: 'box-1',
+          state: BoxState.STARTING,
+          desiredState: BoxDesiredState.STARTED,
+          pending: true,
+        }),
         toBoxDto: jest.fn(async (box) => box),
       } as any,
       { duplicate: () => subscriber } as any,
     )
     const waiting = waiter.waitForStarted('box-1', 'org-1', 5)
     await new Promise((resolve) => setImmediate(resolve))
-    subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED } }))
+    subscriber.emit(
+      'message',
+      BOX_EVENT_CHANNEL,
+      JSON.stringify({
+        box: { id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false },
+      }),
+    )
     await waiting
 
+    expect(finishedSpans().find((span) => span.name === 'box.state_wait')?.attributes).toMatchObject({
+      'box.initial_state': BoxState.STARTING,
+      'box.initial_desired_state': BoxDesiredState.STARTED,
+      'box.initial_pending': true,
+      'box.reread_cache': false,
+      'box.event_state': BoxState.STARTED,
+      'box.event_received_at': expect.any(Number),
+    })
     expectSpanParent('box.state_subscription', 'box.state_wait')
     expectSpanParent('box.state_wait_dto', 'box.state_wait')
 

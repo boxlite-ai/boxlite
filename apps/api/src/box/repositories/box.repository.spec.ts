@@ -19,6 +19,7 @@ function makeQueryBuilder(execute: jest.Mock) {
   qb.where = jest.fn(() => qb)
   qb.andWhere = jest.fn(() => qb)
   qb.returning = jest.fn(() => qb)
+  qb.getQueryAndParameters = jest.fn(() => ['UPDATE "box" SET "state" = $1 WHERE "id" = $2', ['started', 'box-1']])
   qb.execute = execute
   return qb
 }
@@ -38,16 +39,22 @@ function makeRepository(execute: jest.Mock, configService?: { get: (key: string)
     findOne,
     createQueryBuilder: jest.fn(() => queryBuilder),
     create,
+    update: jest.fn().mockResolvedValue({ affected: 1 }),
+    upsert: jest.fn().mockResolvedValue(undefined),
   }
   const manager = {
     transaction: jest.fn(async (cb: (em: typeof entityManager) => Promise<unknown>) => cb(entityManager)),
+    query,
+    createQueryBuilder: entityManager.createQueryBuilder,
+    create: entityManager.create,
   }
-  const dataSource = { getRepository: () => ({ manager }) } as any
+  const dataSource = { getRepository: () => ({ manager }), manager, transaction: manager.transaction } as any
   const repo = new BoxRepository(dataSource, {} as any, {} as any, configService as any)
   // invalidateLookupCacheOnUpdate touches the real cache service; stub it out —
   // it is incidental to the lock-timeout behavior under test.
   jest.spyOn(repo as any, 'invalidateLookupCacheOnUpdate').mockImplementation(() => undefined)
-  return { repo, query, execute, create, findOne }
+  jest.spyOn(repo as any, 'emitUpdateEvents').mockImplementation(() => undefined)
+  return { repo, query, execute, create, findOne, manager, entityManager }
 }
 
 describe('BoxRepository organization activity', () => {
@@ -356,6 +363,66 @@ describe('BoxRepository lifecycle lookup', () => {
       organizationId: 'org-1',
       state: expect.anything(),
     })
+  })
+})
+
+describe('BoxRepository.update state activity', () => {
+  it('uses one atomic statement instead of a transaction with separate UPDATE and activity upsert', async () => {
+    const { repo, query, manager } = makeRepository(jest.fn())
+    const updatedAt = new Date('2026-12-05T00:00:00Z')
+    query.mockResolvedValue([{ id: 'box123456789', updatedAt }])
+    const box = Object.assign(new Box('region-1'), {
+      id: 'box123456789',
+      organizationId: 'org-1',
+      state: BoxState.UNKNOWN,
+      desiredState: BoxDesiredState.STARTED,
+      pending: true,
+      createdAt: new Date('2026-12-04T00:00:00Z'),
+      updatedAt: new Date('2026-12-04T00:00:00Z'),
+    })
+
+    await repo.update('box123456789', { updateData: { state: BoxState.CREATING }, entity: box })
+
+    expect(manager.transaction).not.toHaveBeenCalled()
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0]).toContain('WITH updated_box AS')
+    expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
+    expect(box.updatedAt).toEqual(updatedAt)
+  })
+})
+
+describe('BoxRepository.completeCreateBox', () => {
+  it('returns the updated Box and previous state from one statement', async () => {
+    const { repo, query, manager, create } = makeRepository(jest.fn())
+    const updatedAt = new Date('2026-12-05T00:00:00Z')
+    query.mockResolvedValue([
+      {
+        id: 'box123456789',
+        organizationId: 'org-1',
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        createdAt: new Date('2026-12-04T00:00:00Z'),
+        updatedAt,
+        previousState: BoxState.CREATING,
+      },
+    ])
+
+    const box = await repo.completeCreateBox('box123456789', { state: BoxState.STARTED, errorReason: null })
+
+    expect(manager.transaction).not.toHaveBeenCalled()
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(query.mock.calls[0][0]).toContain('WITH previous_box AS')
+    expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
+    expect(box).toMatchObject({ id: 'box123456789', state: BoxState.STARTED, pending: false, updatedAt })
+    expect(create).toHaveBeenCalledWith(
+      Box,
+      expect.objectContaining({ state: BoxState.CREATING, pending: true }),
+    )
+    expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(
+      box,
+      expect.objectContaining({ state: BoxState.CREATING }),
+    )
   })
 })
 

@@ -103,14 +103,25 @@ describe('create box instrumentation contracts', () => {
     const subscriber = new EventEmitter() as any
     subscriber.subscribe = jest.fn().mockResolvedValue(1)
     const boxService = {
-      findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-1', state: BoxState.STARTING }),
+      findOneByIdOrName: jest.fn().mockResolvedValue({
+        id: 'box-1',
+        state: BoxState.STARTING,
+        desiredState: BoxDesiredState.STARTED,
+        pending: true,
+      }),
       toBoxDto: jest.fn(async (box) => box),
     }
     const waiter = new BoxStateWaiterService(boxService as any, { duplicate: () => subscriber } as any)
 
     const waiting = waiter.waitForStarted('box-1', 'org-1', 5)
     await new Promise((resolve) => setImmediate(resolve))
-    subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED } }))
+    subscriber.emit(
+      'message',
+      BOX_EVENT_CHANNEL,
+      JSON.stringify({
+        box: { id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false },
+      }),
+    )
     await waiting
 
     await expectHistograms('box_state_wait_duration', 'box_state_subscription_duration', 'box_state_wait_dto_duration')
@@ -119,15 +130,18 @@ describe('create box instrumentation contracts', () => {
   it('times notification DTO and fire-and-forget publish independently', async () => {
     let finishPublish!: (value: number) => void
     const publishing = new Promise<number>((resolve) => (finishPublish = resolve))
+    const toBoxDto = jest.fn(async (box) => box)
     const notification = new NotificationService(
       { emitBoxStateUpdated: jest.fn() } as any,
       {} as any,
-      { toBoxDto: jest.fn(async (box) => box) } as any,
+      { toBoxDto } as any,
       { publish: jest.fn(() => publishing) } as any,
     )
-    const event = new BoxStateUpdatedEvent({ id: 'box-1' } as any, BoxState.CREATING, BoxState.STARTED)
+    const updatedAt = new Date('2026-12-05T00:00:00Z')
+    const event = new BoxStateUpdatedEvent({ id: 'box-1', updatedAt } as any, BoxState.CREATING, BoxState.STARTED)
 
     await notification.handleBoxStateUpdated(event)
+    expect(toBoxDto).toHaveBeenCalledWith(event.box, { lastActivityAt: updatedAt })
     const beforePublish = await histogramNames()
     finishPublish(1)
     await publishing

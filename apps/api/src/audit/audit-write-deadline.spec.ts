@@ -78,6 +78,26 @@ describe('audit write deadlines', () => {
     return { response, next, result }
   }
 
+  it('uses asynchronous response writes when the environment flag is absent', async () => {
+    delete process.env.AUDIT_ASYNC_WRITES_ENABLED
+    const { service } = setup()
+    const log = new AuditLog({ id: 'audit', actorId: 'actor', actorEmail: '', action: AuditAction.ATTACH })
+    jest.spyOn(service, 'createLog').mockResolvedValue(log)
+    const lease = {
+      ready: Promise.resolve(),
+      signal: new AbortController().signal,
+      complete: jest.fn().mockResolvedValue(undefined),
+    }
+    const leasePendingLog = jest.spyOn(service, 'leasePendingLog').mockReturnValue(lease as any)
+    const keepPendingLogAlive = jest.spyOn(service, 'keepPendingLogAlive').mockResolvedValue(lease as any)
+
+    const { result } = request(service)
+    await expect(result).resolves.toBe('executed')
+
+    expect(leasePendingLog).toHaveBeenCalled()
+    expect(keepPendingLogAlive).not.toHaveBeenCalled()
+  })
+
   it('returns by the deadline and destroys a stuck database connection', async () => {
     const { repo, client, runner, write } = setup()
     const gate = deferred()

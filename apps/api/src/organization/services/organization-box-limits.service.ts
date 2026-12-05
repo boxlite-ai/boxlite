@@ -9,9 +9,10 @@ import { TypedConfigService } from '../../config/typed-config.service'
 import { PerBoxLimits } from '../../box/services/per-box-limits'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 
 const DEFAULT_LIMITS: PerBoxLimits = { maxCpuPerBox: 4, maxMemoryPerBox: 8, maxDiskPerBox: 10 }
-const CACHE_TTL_SECONDS = 30
+const CACHE_TTL_SECONDS = 60
 const CACHE_TIMEOUT_MS = 1_000
 const CACHE_KEY_PREFIX = 'commerce:box-resource-limits:v1:'
 
@@ -25,6 +26,10 @@ export class OrganizationBoxLimitsService {
   private readonly logger = new Logger(OrganizationBoxLimitsService.name)
   // Redis shares completed grants; concurrent misses are coalesced within this process.
   private readonly inFlightResolutions = new Map<string, Promise<PerBoxLimits>>()
+  // Resource grants are more sensitive than soft box-count quota, so their
+  // stale window stays at 30s locally and 60s in Redis. Concurrent cold reads
+  // for one org share the Commerce loader; failures do not become cached grants.
+  private readonly localLimits = new TtlLruCache<string, PerBoxLimits>(10_000, 30_000)
 
   constructor(
     private readonly configService: TypedConfigService,
@@ -47,6 +52,9 @@ export class OrganizationBoxLimitsService {
         throw new Error('Invalid Commerce URL')
       }
       const cacheKey = `${CACHE_KEY_PREFIX}${encodeURIComponent(organization.id)}`
+      const local = this.localLimits.get(organization.id)
+      if (local) return { ...local }
+
       let resolution = this.inFlightResolutions.get(cacheKey)
       if (!resolution) {
         resolution = this.resolveFromCacheOrCommerce(organization.id, cacheKey, baseUrl, token).finally(() => {
@@ -74,10 +82,14 @@ export class OrganizationBoxLimitsService {
     token: string,
   ): Promise<PerBoxLimits> {
     const cached = await this.getCachedLimits(cacheKey)
-    if (cached) return cached
+    if (cached) {
+      this.localLimits.set(organizationId, cached)
+      return cached
+    }
 
     const { data } = await fetchCommerceOrganizationPlan(baseUrl, organizationId, token)
     const limits = this.parseLimits(data) ?? { ...DEFAULT_LIMITS }
+    this.localLimits.set(organizationId, limits)
     await this.cacheLimits(cacheKey, limits)
     return limits
   }

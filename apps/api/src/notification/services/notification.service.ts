@@ -59,7 +59,7 @@ export class NotificationService {
 
   @WithInstrumentation('box.state_notification_dto')
   private async toBoxDto(box: BoxStateUpdatedEvent['box']) {
-    return this.boxService.toBoxDto(box)
+    return this.boxService.toBoxDto(box, { lastActivityAt: box.updatedAt })
   }
 
   @OnEvent(BoxEvents.DESIRED_STATE_UPDATED)

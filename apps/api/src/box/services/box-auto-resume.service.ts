@@ -17,6 +17,7 @@ import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { beginBoxOperation } from '../utils/box-operation.util'
 import { RequestTiming, requestTiming } from '../../common/utils/request-timing.util'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { context, trace } from '@opentelemetry/api'
 
 export const AUTO_RESUME_TIMEOUT_SECONDS = 30
 
@@ -34,7 +35,7 @@ export const AUTO_RESUMABLE_STATES: readonly BoxState[] = [
   BoxState.RESTORING,
 ]
 
-type ResumeBox = Pick<Box, 'id' | 'state' | 'desiredState'>
+type ResumeBox = Pick<Box, 'id' | 'state' | 'desiredState'> & Partial<Pick<Box, 'pending'>>
 
 function isReady(box: ResumeBox): boolean {
   return box.state === BoxState.STARTED && box.desiredState !== BoxDesiredState.STOPPED
@@ -56,6 +57,12 @@ export class BoxAutoResumeService {
     admit?: ProxyAdmission,
     timing: RequestTiming = requestTiming(),
   ): Promise<void> {
+    const resumeSpan = trace.getSpan(context.active())
+    resumeSpan?.setAttributes({
+      'box.initial_state': admittedBox.state,
+      'box.initial_desired_state': admittedBox.desiredState,
+    })
+    if (admittedBox.pending !== undefined) resumeSpan?.setAttribute('box.initial_pending', admittedBox.pending)
     if (isReady(admittedBox)) return
 
     const boxId = admittedBox.id

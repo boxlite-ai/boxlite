@@ -9,12 +9,16 @@ describe('RunnerService lookup singleflight', () => {
   function makeService() {
     const runner = {
       id: 'runner-1',
+      apiVersion: '2',
       unschedulable: false,
       capabilities: ['filestore'],
       dataDiskRef: { provider: 'gcp', project: 'project-1', zone: 'zone-1', diskName: 'disk-1' },
     }
     let release!: (value: typeof runner) => void
-    const runnerRepository = { findOne: jest.fn(() => new Promise<typeof runner>((resolve) => (release = resolve))) }
+    const runnerRepository = {
+      findOne: jest.fn(() => new Promise<typeof runner>((resolve) => (release = resolve))),
+      findOneOrFail: jest.fn().mockResolvedValue(runner),
+    }
     const service = new RunnerService(
       runnerRepository as any,
       {} as any,
@@ -47,5 +51,31 @@ describe('RunnerService lookup singleflight', () => {
     left!.capabilities![0] = 'changed'
     left!.dataDiskRef!.diskName = 'changed'
     expect(right).toEqual(runner)
+  })
+
+  it('serves subsequent full lookups from the short local cache', async () => {
+    const { service, runnerRepository, release, runner } = makeService()
+    const finding = service.findOne('runner-1')
+    await Promise.resolve()
+    release(runner)
+    const first = await finding
+
+    const second = await service.findOne('runner-1')
+
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
+    expect(second).toEqual(first)
+    expect(second).not.toBe(first)
+  })
+
+  it('reuses apiVersion from the full Runner lookup', async () => {
+    const { service, runnerRepository, release, runner } = makeService()
+    const finding = service.findOne('runner-1')
+    await Promise.resolve()
+    release(runner)
+    await finding
+
+    await expect(service.getRunnerApiVersion('runner-1')).resolves.toBe('2')
+
+    expect(runnerRepository.findOneOrFail).not.toHaveBeenCalled()
   })
 })
