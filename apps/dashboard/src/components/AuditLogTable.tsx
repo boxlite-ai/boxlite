@@ -9,10 +9,12 @@ import { TableEmptyState } from '@/components/TableEmptyState'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { getRelativeTimeString } from '@/lib/utils'
+import { cn, getRelativeTimeString } from '@/lib/utils'
 import { AuditLog } from '@boxlite-ai/api-client'
 import { ColumnDef, flexRender, getCoreRowModel, useReactTable } from '@tanstack/react-table'
 import { TextSearch } from '@/components/ui/icon'
+import { useState } from 'react'
+import { AuditLogDetailsSheet, getActionLabel, getTargetLabel, ResultLabel } from './AuditLogDetailsSheet'
 
 interface Props {
   data: AuditLog[]
@@ -25,6 +27,8 @@ interface Props {
   pageCount: number
   totalItems: number
   onPaginationChange: (pagination: { pageIndex: number; pageSize: number }) => void
+  /** Hide the Target column when every row belongs to one resource. */
+  showTarget?: boolean
 }
 
 export function AuditLogTable({
@@ -35,8 +39,10 @@ export function AuditLogTable({
   pageCount,
   onPaginationChange,
   totalItems,
+  showTarget = true,
 }: Props) {
-  const columns = getColumns()
+  const columns = getColumns(showTarget)
+  const [selectedLog, setSelectedLog] = useState<AuditLog | null>(null)
 
   const table = useReactTable({
     data,
@@ -60,10 +66,10 @@ export function AuditLogTable({
   })
 
   return (
-    <div>
-      <div className="rounded-md border">
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-0 flex-1 flex-col rounded-md border [&>div]:min-h-0">
         <Table>
-          <TableHeader>
+          <TableHeader className="sticky top-0 z-10 bg-background">
             {table.getHeaderGroups().map((headerGroup) => (
               <TableRow key={headerGroup.id}>
                 {headerGroup.headers.map((header) => {
@@ -87,7 +93,11 @@ export function AuditLogTable({
               <AuditLogTableSkeleton columns={columns} />
             ) : table.getRowModel().rows?.length ? (
               table.getRowModel().rows.map((row) => (
-                <TableRow key={row.id} className={isRefetching ? 'opacity-70 transition-opacity' : undefined}>
+                <TableRow
+                  key={row.id}
+                  className={cn('cursor-pointer', isRefetching && 'opacity-70 transition-opacity')}
+                  onClick={() => setSelectedLog(row.original)}
+                >
                   {row.getVisibleCells().map((cell) => (
                     <TableCell
                       key={cell.id}
@@ -104,7 +114,7 @@ export function AuditLogTable({
             ) : (
               <TableEmptyState
                 colSpan={columns.length}
-                message="No logs yet."
+                message="No events yet."
                 icon={<TextSearch className="w-8 h-8" />}
                 description={
                   <div className="space-y-2">
@@ -116,7 +126,14 @@ export function AuditLogTable({
           </TableBody>
         </Table>
       </div>
-      <Pagination table={table} className="mt-4" entityName="Logs" totalItems={totalItems} />
+      <Pagination
+        table={table}
+        className="shrink-0"
+        entityName="Events"
+        totalItems={totalItems}
+        showPageSizeSelector={false}
+      />
+      <AuditLogDetailsSheet log={selectedLog} onOpenChange={(open) => !open && setSelectedLog(null)} />
     </div>
   )
 }
@@ -150,7 +167,19 @@ function AuditLogTableSkeleton({ columns }: { columns: ColumnDef<AuditLog>[] }) 
   )
 }
 
-const getColumns = (): ColumnDef<AuditLog>[] => {
+function TargetCell({ log }: { log: AuditLog }) {
+  if (!log.targetType && !log.targetId) return <>-</>
+  const typeLabel = getTargetLabel(log)
+
+  return (
+    <div className="space-y-1">
+      {typeLabel && <div className="font-medium truncate">{typeLabel}</div>}
+      {log.targetId && <div className="text-body text-muted-foreground truncate font-mono">{log.targetId}</div>}
+    </div>
+  )
+}
+
+const getColumns = (showTarget: boolean): ColumnDef<AuditLog>[] => {
   const columns: ColumnDef<AuditLog>[] = [
     {
       header: 'Time',
@@ -169,12 +198,10 @@ const getColumns = (): ColumnDef<AuditLog>[] => {
       },
     },
     {
-      header: 'User',
+      header: 'Actor',
       size: 240,
       cell: ({ row }) => {
-        const actorEmail = row.original.actorEmail
-        const actorId = row.original.actorId
-        const label = actorEmail || actorId
+        const label = row.original.actorEmail || row.original.actorId
 
         return (
           <Tooltip>
@@ -191,124 +218,23 @@ const getColumns = (): ColumnDef<AuditLog>[] => {
     {
       header: 'Action',
       size: 240,
-      cell: ({ row }) => {
-        const action = row.original.action
-
-        return (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <div className="font-medium truncate w-fit max-w-full">{action}</div>
-            </TooltipTrigger>
-            <TooltipContent>
-              <p>{action}</p>
-            </TooltipContent>
-          </Tooltip>
-        )
-      },
+      cell: ({ row }) => <div className="font-medium truncate">{getActionLabel(row.original)}</div>,
     },
+    ...(showTarget
+      ? [
+          {
+            header: 'Target',
+            size: 320,
+            cell: ({ row }) => <TargetCell log={row.original} />,
+          } satisfies ColumnDef<AuditLog>,
+        ]
+      : []),
     {
-      header: 'Target',
-      size: 360,
-      cell: ({ row }) => {
-        const targetType = row.original.targetType
-        const targetId = row.original.targetId
-
-        if (!targetType && !targetId) {
-          return '-'
-        }
-
-        return (
-          <div className="space-y-1">
-            {targetType && <div className="font-medium truncate">{targetType}</div>}
-            {targetId && <div className="text-body text-muted-foreground truncate">{targetId}</div>}
-          </div>
-        )
-      },
-    },
-    {
-      header: 'Outcome',
+      header: 'Result',
       size: 320,
-      cell: ({ row }) => {
-        const statusCode = row.original.statusCode
-        const errorMessage = row.original.errorMessage
-        const outcomeInfo = getOutcomeInfo(statusCode)
-
-        return (
-          <div className="space-y-1">
-            <div className={`font-medium ${outcomeInfo.colorClass}`}>{outcomeInfo.label}</div>
-            {!errorMessage ? (
-              <div className="text-body text-muted-foreground truncate">{statusCode || '204'}</div>
-            ) : (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <div className="text-body text-muted-foreground truncate">
-                    {statusCode || '500'}
-                    {` - ${errorMessage}`}
-                  </div>
-                </TooltipTrigger>
-                <TooltipContent>
-                  <p>{errorMessage}</p>
-                </TooltipContent>
-              </Tooltip>
-            )}
-          </div>
-        )
-      },
+      cell: ({ row }) => <ResultLabel log={row.original} className="font-medium" />,
     },
   ]
 
   return columns
-}
-
-type OutcomeCategory = 'informational' | 'success' | 'redirect' | 'client-error' | 'server-error' | 'unknown'
-
-interface OutcomeInfo {
-  label: string
-  colorClass: string
-}
-
-const getOutcomeCategory = (statusCode: number | null | undefined): OutcomeCategory => {
-  if (!statusCode) return 'unknown'
-
-  if (statusCode >= 100 && statusCode < 200) return 'informational'
-  if (statusCode >= 200 && statusCode < 300) return 'success'
-  if (statusCode >= 300 && statusCode < 400) return 'redirect'
-  if (statusCode >= 400 && statusCode < 500) return 'client-error'
-  if (statusCode >= 500 && statusCode < 600) return 'server-error'
-
-  return 'unknown'
-}
-
-const getOutcomeInfo = (statusCode: number | null | undefined): OutcomeInfo => {
-  const category = getOutcomeCategory(statusCode)
-
-  switch (category) {
-    case 'informational':
-      return {
-        label: 'Info',
-        colorClass: 'text-blue-500 dark:text-blue-300',
-      }
-    case 'success':
-      return {
-        label: 'Success',
-        colorClass: 'text-green-600 dark:text-green-400',
-      }
-    case 'redirect':
-      return {
-        label: 'Redirect',
-        colorClass: 'text-blue-600 dark:text-blue-400',
-      }
-    case 'client-error':
-    case 'server-error':
-      return {
-        label: 'Error',
-        colorClass: 'text-red-600 dark:text-red-400',
-      }
-    case 'unknown':
-    default:
-      return {
-        label: 'Unknown',
-        colorClass: 'text-gray-600 dark:text-gray-400',
-      }
-  }
 }

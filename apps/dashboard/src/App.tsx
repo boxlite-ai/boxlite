@@ -39,6 +39,7 @@ const Keys = React.lazy(() => import('./pages/Keys'))
 const Billing = React.lazy(() => import('./pages/Billing'))
 const BillingPlanChange = React.lazy(() => import('./pages/BillingPlanChange'))
 const Volumes = React.lazy(() => import('./pages/Volumes'))
+const AuditLogs = React.lazy(() => import('./pages/AuditLogs'))
 const Domains = React.lazy(() => import('./pages/Domains'))
 const Apps = React.lazy(() => import('./pages/Apps'))
 const AppDetails = React.lazy(() => import('./components/apps/AppDetails'))
@@ -58,7 +59,6 @@ const BoxDetails = React.lazy(() => import('./components/boxes').then((m) => ({ 
 
 const HIDDEN_DASHBOARD_ROUTES = [
   RoutePath.ROLES,
-  RoutePath.AUDIT_LOGS,
   RoutePath.REGIONS,
   RoutePath.RUNNERS,
   RoutePath.EXPERIMENTAL,
@@ -163,6 +163,7 @@ function App() {
         <Route path={getRouteSubPath(RoutePath.WELCOME)} element={<FirstBoxWelcome />} />
         <Route path={getRouteSubPath(RoutePath.QUICKSTART)} element={<FirstBoxQuickstart />} />
         <Route path={getRouteSubPath(RoutePath.VOLUMES)} element={<Volumes />} />
+        <Route path={getRouteSubPath(RoutePath.AUDIT_LOGS)} element={<AuditLogs />} />
         <Route path={getRouteSubPath(RoutePath.DOMAINS)} element={<Domains />} />
         <Route path={getRouteSubPath(RoutePath.IMAGES)} element={<Images tab="images" />} />
         <Route path={getRouteSubPath(RoutePath.CI)} element={<CiPage tab="runners" />} />
@@ -203,6 +204,7 @@ function App() {
           }
         >
           <Route path={getRouteSubPath(RoutePath.BOX_TERMINAL)} element={<BoxDetails page="terminal" />} />
+          <Route path={getRouteSubPath(RoutePath.BOX_AUDIT_LOGS)} element={<BoxDetails page="audit" />} />
           <Route path={getRouteSubPath(RoutePath.BOX_DETAILS)} element={<BoxDetails />} />
         </Route>
         {HIDDEN_DASHBOARD_ROUTES.map((path) => (

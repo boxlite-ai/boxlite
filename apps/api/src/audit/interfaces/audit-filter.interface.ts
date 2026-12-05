@@ -7,4 +7,8 @@
 export interface AuditLogFilter {
   from?: Date
   to?: Date
+  /** Only events listed in `USER_VISIBLE_AUDIT_EVENTS`. */
+  userVisible?: boolean
+  targetType?: string
+  targetId?: string
 }

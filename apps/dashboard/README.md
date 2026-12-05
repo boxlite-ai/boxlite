@@ -297,9 +297,10 @@ SSH server or live cloud handshake. Focused checks:
 
 ## Box overview and terminal
 
-Each Box has two pages, linked by **Overview** and **Terminal**. The existing
+Each Box has three pages, linked by **Overview**, **Terminal** and **Audit Logs**. The existing
 `/dashboard/boxes/:boxId` URL opens Overview; `/terminal` opens the dedicated
-shell page. The current destination is marked for assistive technology.
+shell page; `/audit-logs` lists the Box's events, described in [Audit logs](#audit-logs).
+The current destination is marked for assistive technology.
 
 Both routes keep the shared identity, lifecycle actions, SSH controls and navigation stable.
 CPU, memory and disk appear inside Overview and describe provisioned capacity.
@@ -328,6 +329,27 @@ producer backpressure or a throughput benchmark.
 Run `make test:apps:dashboard FILTER=Box` for box page, session,
 and lifecycle checks. The local UI preview may use a simulated transport and
 does not prove live guest-shell connectivity.
+
+## Audit logs
+
+**Audit Logs** sits under Infrastructure and lists the organization's events newest first.
+Each Box's **Audit Logs** tab lists the same events for that Box only, without the Target column.
+Both read `GET /audit/organizations/{organizationId}` with `userVisible=true`; the Box tab
+adds `targetType=box&targetId={boxId}`. The API owns the list of shown events
+(`USER_VISIBLE_AUDIT_EVENTS`): Box create, start, stop and delete; API key, Volume and
+invitation create and delete; member removal and role change. Exec, file transfer, SSH,
+tunnels and platform administration stay in the store but are not shown.
+
+Rows show time, actor, a verb such as **Created** or **Invited**, the target type and ID,
+and **Succeeded**, **Failed**, or **Unknown** for a request still running or one that ended
+without a recorded status. Targets are plain text, not links: a deleted Box has no page,
+and its history stays readable here by ID. Clicking a row opens a side panel with the
+event's details: source, IP address, user agent, copyable target and event IDs, the error for a
+failure, and the request fields the API recorded, with secret values already masked.
+Both entries need the `read:audit_logs` permission; members without it see neither.
+
+The only filter is a time range. Pages hold 25 events; the table scrolls inside the page so
+the pager stays in view. `start:mock` serves events of every shown type across several pages.
 
 ## ASCII action buttons
 

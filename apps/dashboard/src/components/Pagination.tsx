@@ -13,12 +13,14 @@ export function Pagination<TData>({
   className,
   entityName = 'items',
   totalItems,
+  showPageSizeSelector,
 }: {
   table: Table<TData>
   selectionEnabled?: boolean
   className?: string
   entityName?: string
   totalItems?: number
+  showPageSizeSelector?: boolean
 }) {
   const count = totalItems ?? table.getFilteredRowModel().rows.length
   const { pageIndex, pageSize } = table.getState().pagination
@@ -33,6 +35,7 @@ export function Pagination<TData>({
         pageCount={table.getPageCount()}
         totalItems={count}
         itemRangeLabel={label}
+        showPageSizeSelector={showPageSizeSelector}
         onPaginationChange={(next) => table.setPagination(next)}
       />
     </div>

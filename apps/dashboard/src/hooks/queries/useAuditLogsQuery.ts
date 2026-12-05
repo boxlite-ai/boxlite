@@ -15,13 +15,14 @@ export interface AuditLogsQueryParams {
   from?: Date
   to?: Date
   cursor?: string
+  /** Limit the logs to one resource, such as a single Box. */
+  target?: { type: string; id: string }
 }
 
 export function useAuditLogsQuery(
   params: AuditLogsQueryParams,
   options?: {
     enabled?: boolean
-    refetchInterval?: number | false
   },
 ) {
   const { auditApi } = useApi()
@@ -41,12 +42,14 @@ export function useAuditLogsQuery(
         params.from,
         params.to,
         params.cursor,
+        true,
+        params.target?.type,
+        params.target?.id,
       )
 
       return response.data
     },
     enabled: Boolean(selectedOrganization && options?.enabled !== false),
     placeholderData: keepPreviousData,
-    refetchInterval: options?.refetchInterval,
   })
 }

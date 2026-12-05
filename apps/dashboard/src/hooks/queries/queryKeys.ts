@@ -127,6 +127,7 @@ export const queryKeys = {
           ...(params.from && { from: params.from.toISOString() }),
           ...(params.to && { to: params.to.toISOString() }),
           ...(params.cursor && { cursor: params.cursor }),
+          ...(params.target && { targetType: params.target.type, targetId: params.target.id }),
         },
       ] as const,
   },

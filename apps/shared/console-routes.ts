@@ -67,6 +67,7 @@ export enum RoutePath {
   // Boxes
   BOX_DETAILS = '/dashboard/boxes/:boxId',
   BOX_TERMINAL = '/dashboard/boxes/:boxId/terminal',
+  BOX_AUDIT_LOGS = '/dashboard/boxes/:boxId/audit-logs',
 
   // Email verification
   EMAIL_VERIFY = '/dashboard/organization/:organizationId/verify-email/:email/:token',

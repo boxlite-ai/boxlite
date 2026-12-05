@@ -5,6 +5,7 @@ import { subscriptionCancellationHandlers } from './subscription-cancellation-ha
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { auditHandlers } from './audit-handlers'
 import { apiKeyHandlers } from './api-key-handlers'
 import { onboardingHandlers } from './onboarding-handlers'
 import { domainHandlers } from './domain-handlers'
@@ -146,6 +147,7 @@ function planCatalogHandlers(catalog: () => Plan[]) {
 
 export const handlers = [
   ...subscriptionCancellationHandlers(API_URL, BILLING_API_URL),
+  ...auditHandlers(API_URL),
   ...resourceStateHandlers(API_URL),
   ...ciHandlers(newUserPreview),
   ...cloudAppHandlers(),
