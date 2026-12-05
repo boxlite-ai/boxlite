@@ -86,8 +86,8 @@ LEGACY AWS (manual dispatch)            deploy-infra ─┬─▶ build-apps-api
                                                       ├─▶ build-c ──▶ build-runner-binary
                                                       └─▶ e2e-cloud
                                         deploy-release   (no builds; consumes published artifacts)
-DEPLOY (manual dispatch)                mdeploy-all ─┬─▶ parallel plan/build legs (SHA/PR ──▶ dev/stage)
-                                                     └─▶ GHCR import    (release tag ──▶ dev/prod AR/ECR, no build)
+DEPLOY (manual dispatch)                mdeploy-all ──▶ prepare stage environment ─┬─▶ parallel plan/build legs (SHA/PR, dev/stage)
+                                                                                  └─▶ import release digests (stable tag, dev/stage/prod)
 
 CONFIG                                  ci-config action ◀── lint, test, config workflow
                                         config workflow ◀── build workflows

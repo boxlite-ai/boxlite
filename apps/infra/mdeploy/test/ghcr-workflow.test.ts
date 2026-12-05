@@ -86,6 +86,25 @@ test('tag deployment imports before image verification and never calls the relea
   )
 })
 
+test('release import passes the published tag and commit to the selected artifact set', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'release-import-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(join(dir, 'npm'), '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 })
+  const imported = actionSteps('mdeploy').find(step => step.name === 'Import release images from GHCR')
+  assert.ok(imported?.run)
+  for (const components of ['api', 'api+runner']) {
+    const sha = 'a'.repeat(40)
+    const result = spawnSync('bash', ['-c', imported.run], { encoding: 'utf8', env: {
+      PATH: dir + ':' + process.env.PATH, RUNNER_TEMP: dir, COMPONENTS: components, VERSION: 'v0.16.1',
+      SHA: sha, GHCR_REPOSITORY: 'example/fixture', STAGE: 'stage',
+    } })
+    assert.equal(result.status, 0, result.stderr)
+    assert.deepEqual(result.stdout.trim().split('\n'), ['run', '--silent', 'mbuild', 'import-release', '--',
+      '--tag', sha, '--version', 'v0.16.1', '--ghcr', 'example/fixture', '--stage', 'stage',
+      ...(components === 'api' ? ['--artifact', 'api'] : [])])
+  }
+})
+
 test('GCP imports and scans use the publisher, then restore the deployer before deployment checks', () => {
   const steps = actionSteps('mdeploy')
   const imported = steps.findIndex((step) => /mbuild import-release/.test(step.run ?? ''))

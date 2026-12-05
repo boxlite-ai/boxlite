@@ -104,6 +104,36 @@ test('the review authorizes only the candidate, run and immutable failure artifa
   assert.throws(() => approve(evidence, [review], two), /Incomplete prior/)
   assert.throws(() => approve(evidence, [prior, review, { ...review, id: 'C' }], two), /exactly one/)
 
+  const save = (name, json) => writeFileSync(join(cwd, name), JSON.stringify(json))
+  const waiver = { id: 'E', name: 'release-e2e-override' }
+  const page = nodes => ({ nodes, totalCount: nodes.length, pageInfo: { hasNextPage: false } })
+  const history = reviews => save('history.json', { data: { node: { runAttempt: 2, deploymentReviews:
+    page(reviews.map(item => ({ ...item, environments: page([waiver]) }))) } } })
+  save('run.json', { id: 83, run_attempt: 2, node_id: 'run' })
+  save('environment.json', { name: waiver.name, node_id: waiver.id, protection_rules: [{ type: 'required_reviewers', reviewers }] })
+  writeFileSync(join(cwd, 'gh'), `#!/bin/sh
+case "$2" in
+  repos/example/repo/actions/runs/83) cat run.json ;;
+  repos/example/repo/environments/release-e2e-override) cat environment.json ;;
+  graphql) cat history.json ;;
+  *) exit 42 ;;
+esac
+`, { mode: 0o755 })
+  const cliEnv = { ...env, GITHUB_REPOSITORY: 'example/repo', GITHUB_OUTPUT: join(cwd, 'out'), PATH: cwd + ':' + env.PATH }
+  const cli = fileURLToPath(new URL('./release-e2e-override.mjs', import.meta.url))
+  history([prior])
+  execFileSync(process.execPath, [cli, 'request'], { cwd, env: cliEnv })
+  const binding = readFileSync(cliEnv.GITHUB_OUTPUT, 'utf8').trim().slice('binding='.length)
+  assert.deepEqual(JSON.parse(binding), two)
+  mkdirSync(join(cwd, 'e2e-evidence'))
+  save('e2e-evidence/acceptance.json', evidence)
+  const approveCli = () => spawnSync(process.execPath, [cli], { cwd, encoding: 'utf8', env: { ...cliEnv, WAIVER_REQUEST: binding } })
+  assert.match(approveCli().stderr, /Expected exactly one new waiver review/)
+  history([prior, review])
+  const decision = approveCli()
+  assert.equal(decision.status, 0, decision.stderr)
+  assert.deepEqual(JSON.parse(readFileSync(join(cwd, 'acceptance.json'), 'utf8')), approve(evidence, [prior, review], two))
+
 })
 
 test('review history paginates both connections and refuses partial or denied reads', async () => {

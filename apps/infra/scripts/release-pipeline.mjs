@@ -166,7 +166,7 @@ export const releaseReport = ({ repo, tag, runId, results }) => {
     const e2e = results.dev.outputs?.e2e_result
     if (!e2e || e2e === 'skipped') rows.push(['Dev deployment and acceptance', results.dev.result])
     const waiver = results['e2e-override']?.result
-    if (e2e) rows.push(['E2E cloud', waiver === 'success' ? 'dev E2E failed, manually waived' : e2e])
+    if (e2e) rows.push(['E2E cloud', waiver === 'success' ? 'dev E2E 失败，已人工豁免 (dev E2E failed, manually waived)' : e2e])
     if (waiver && waiver !== 'skipped') rows.push(['E2E waiver', waiver])
   }
   for (const [job, label] of Object.entries({

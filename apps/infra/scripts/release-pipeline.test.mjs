@@ -341,6 +341,10 @@ test('release webhook links the failed attempt and its approval with a candidate
   const run = 'https://github.com/' + repo + '/actions/runs/10'
   assert.deepEqual(notice.blocks.at(-1).elements.map(b => b.url), [run + '/job/91', run])
   assert.match(request.summary, /Review deployments → release-e2e-override, enter your reason/)
+  const waived = cli('report', { RELEASE_RESULTS: JSON.stringify({
+    dev: { result: 'success', outputs: { e2e_result: 'failure' } }, 'e2e-override': { result: 'success' },
+  }) })
+  assert.match(waived.summary, /dev E2E 失败，已人工豁免/)
   const rejected = cli('report', { RELEASE_RESULTS: JSON.stringify({
     dev: { result: 'success', outputs: { e2e_result: 'failure' } }, 'e2e-override': { result: 'failure' },
   }) })

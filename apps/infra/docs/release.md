@@ -46,11 +46,17 @@ During a full release on `main`, all three dev test lanes must produce JUnit res
 
 1. Inspect the failed attempt, then open **Review deployments → release-e2e-override** in the same run.
 2. Check the tag, commit, attempt, failure evidence and E2E logs in the run summary. Enter the reason in the review comment and approve. Publication resumes and production still requires its own Environment approval.
-3. The release summary records **dev E2E failed, manually waived**. The acceptance receipt retains the candidate ID and digest, tag, SHA, attempt, failed artifact ID, GitHub review ID, reviewer and reason.
+3. The release summary records **dev E2E 失败，已人工豁免 (dev E2E failed, manually waived)**. The acceptance receipt retains the candidate ID and digest, tag, SHA, attempt, failed artifact ID, GitHub review ID, reviewer and reason.
 
 Before the protected job becomes eligible, its prerequisite binds the run and attempt to the candidate and immutable evidence artifact. It records every existing waiver review ID. After approval the job verifies the same binding and requires exactly one new approved review by a user configured as a required reviewer, with a nonblank reason. Rejection, ambiguity or incomplete GitHub history blocks the release.
 
 Use **Re-run all jobs** to retest. Each attempt requires fresh deployment, evidence and approval even when the tag, SHA and reason are identical. The waiver Environment is restricted to `main`. The dev stage lock is free while reviewers decide.
+
+### Release workflow verification
+
+The [read-only Actions check](https://github.com/boxlite-ai/boxlite/actions/runs/47512699539) retrieved three distinct waiver review IDs from the historical release run using the same token permissions as the waiver jobs. The cross-attempt regression reuses the tag and SHA and requires a new approval for the second evidence artifact.
+
+Linux `make coverage:infra` ran `make test:apps:infra` with 2,278 passing tests and two skips. Local HTTP tests verify the callback bytes and retry count. All 12 snapshot tests also passed against the `v0.16.1` deployment code with a simulated cloud store and Pulumi engine. They check that a receipt for V2 still supplies V2 to preview and apply after latest advances to V3, and that an invalid digest results in zero Pulumi calls.
 
 ### Retries
 

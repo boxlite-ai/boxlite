@@ -2,6 +2,7 @@
 // Copyright (c) 2026 BoxLite AI
 
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
@@ -21,6 +22,13 @@ const { seal } = await source('mstage/src/environment/backend.ts')
 const environment = { MSTAGE_CONFIG: resolve(infra, '.mstage.config.example.json') }
 const config = loadConfig({ cwd: infra, environment })
 const key = Buffer.alloc(32, 3)
+
+test('the workflow entry point loads the deployment tools from the candidate checkout', () => {
+  const adapter = fileURLToPath(new URL('./verified-mdeploy.mjs', import.meta.url))
+  const help = execFileSync(resolve(infra, 'node_modules/.bin/tsx'), ['--conditions=development', adapter, '--help'],
+    { cwd: infra, encoding: 'utf8' })
+  assert.match(help, /usage: npm run mdeploy -- --stage/)
+})
 
 function snapshot(version, corrupt) {
   const values = Object.fromEntries(Object.values(config.envSelectGroup).flat().map(k => [k, version]))
