@@ -1726,9 +1726,14 @@ commit, without retries.
 
 ## Mutation auditing
 
-Business writes use `@Audit` to insert a pending `audit_log` row before the handler runs.
-If insertion fails, the mutation is refused. Completion failures leave a pending row
-for reconciliation; audit status is the HTTP outcome, not an execution's exit code.
+Business writes use `@Audit`. By default, the interceptor creates a stable audit UUID and
+queues the pending insertion without waiting for PostgreSQL before invoking the handler;
+the outcome write uses the same ordered path. This is best-effort auditing: an insertion,
+completion, or queued-command failure is logged without changing the business result, and
+process termination can lose queued writes. Set `AUDIT_ASYNC_WRITES_ENABLED=false` to
+insert the pending row before the handler and refuse the mutation when that insertion fails.
+Completion failures after a successful insertion leave a pending row for reconciliation;
+audit status is the HTTP outcome, not an execution's exit code.
 
 The portable REST aliases share auditing for volume creation/deletion, image deletion,
 domain claim/bind/unbind, execution start/signal/termination, file upload, SSH
@@ -1754,13 +1759,14 @@ while the initial insert is pending prevents forwarding once that insert returns
 
 Before forwarding, response-completion audits acquire a five-minute database lease,
 renewed every minute. Active uploads and streaming responses remain pending beyond
-30 minutes. A failed renewal closes the response; a crashed owner's expired lease
-allows the usual age-based reconciliation. Completion stops renewal and conditionally
-updates only the still-pending, unexpired row, so a late response cannot overwrite an
-unknown result or recreate a published record. Initial audit insertion and lease acquisition
-share one five-second deadline before the handler is called. Later renewals and result
-writes each have their own five-second deadline. Pre-handler acquisition failures and
-database timeouts return 503 without invoking the handler; unexpected audit failures return 500. Result-write failures log their cause and preserve the handler's result.
+30 minutes. A failed renewal closes the response in synchronous mode; asynchronous mode
+records unknown without destroying the response. A crashed owner's expired lease allows
+the usual age-based reconciliation. Completion stops renewal and conditionally updates only
+the still-pending, unexpired row, so a late response cannot overwrite an unknown result or
+recreate a published record. In synchronous mode, initial audit insertion and lease acquisition
+share one five-second deadline before the handler is called. Pre-handler acquisition failures
+and database timeouts return 503 without invoking the handler; unexpected audit failures return 500. Asynchronous acquisition and result-write failures log their cause and preserve the
+handler's result.
 Deploy the additive lease-column migration before the API; all reconcilers must be
 upgraded before this protection applies. Remove new API writers before rolling back
 the column.
@@ -1805,36 +1811,72 @@ SQL timeouts use the budget remaining after acquisition and transaction start, w
 lock wait capped at one second. A timed-out commit can have an uncertain result and
 is not retried. Completion logs are emitted only after a successful commit.
 
-Audit writes queue in the shared PostgreSQL pool. `DB_POOL_CONNECTION_TIMEOUT_MS`
-defaults to 5000 and accepts integers from 1 through 2147483647; zero cannot disable
-the acquisition deadline. This setting applies to all API callers sharing the pool,
-including those outside auditing. Pool size remains controlled by `DB_POOL_MAX`.
+Synchronous, direct-asynchronous, and in-process batched audit writes use the shared
+PostgreSQL pool. The default worker consumer owns a separate one-connection pool per API
+instance, so it does not consume `DB_POOL_MAX` slots and adds one database connection.
+`DB_POOL_CONNECTION_TIMEOUT_MS` defaults to 5000 and accepts integers from 1 through
+2147483647; zero cannot disable the acquisition deadline. This setting applies to the shared
+pool and the audit worker. Shared-pool size remains controlled by `DB_POOL_MAX`.
 The driver removes expired queued acquisitions even while every connection is occupied.
 The acquisition timer starts when each connection is requested, independently of the
 shared HTTP audit deadline: driver cleanup can finish after the caller has timed out.
 Late acquisitions are released without executing SQL. Time limits bound waiting duration,
 not the number of queued requests under arbitrary load.
 
-For example, 100 audit requests can reuse a smaller connection pool; requests wait for
-available connections within their deadlines. If initial insertion takes four seconds,
+For example, 100 synchronous audit requests can reuse a smaller connection pool; requests wait
+for available connections within their deadlines. If initial insertion takes four seconds,
 the response lease has about one second left before forwarding must be refused.
 
 ```text
-HTTP request -> audit insert -> initial lease -> handler -> result audit
-               <--- shared five seconds --->              < five seconds >
-                     expiry -> 503, no handler
+Synchronous: HTTP request -> audit insert -> initial lease -> handler -> result audit
+                          <--- shared five seconds --->              < five seconds >
+                                expiry -> 503, no handler
+
+Asynchronous:  HTTP request -> handler -> response
+                    └-> IPC -> resident audit worker -> ordered queue -> PostgreSQL
 ```
 
 Closed attach sessions remove listeners and socket/request references without waiting
 for persistence. Handler-completion HTTP result writes have independent five-second
 deadlines; response-completion audits use the lease writes described above.
 
+When asynchronous auditing is enabled, `AUDIT_WRITE_BATCHING_ENABLED` and
+`BOXLITE_AUDIT_CONSUMER_THREAD_ENABLED` default to true. A resident `worker_threads` consumer owns the
+bounded FIFO, folding, drain loop, and an independent single-connection `pg` pool. The API
+thread sends plain commands in same-tick IPC frames without awaiting database completion;
+a bounded outstanding-command set prevents unbounded IPC backlog. Telemetry and write results
+return through the worker's message port. Setting `BOXLITE_AUDIT_CONSUMER_THREAD_ENABLED=false` runs the
+same consumer in-process while retaining batching.
+
+Each API instance owns one bounded FIFO of 2,048 commands and one drain loop. A flush grabs
+at most 64 commands and checks out one connection without an explicit multi-statement
+transaction; non-empty batches continue immediately, while an empty queue polls after 50 ms
+or wakes on enqueue. Handler completion folds into a still-queued pending INSERT for the same
+UUID, including final outcome and metadata. An INSERT already in flight instead receives a
+conditional UPDATE. Consecutive lease renewals fold to the latest renewal, while response
+completion retains its pending-and-unexpired lease predicate.
+
+`AUDIT_WRITE_BATCHING_ENABLED=false` selects direct asynchronous writes without changing the
+business-response contract. A full queue drops the incoming command rather than blocking or
+writing directly; a completion that folds into a queued INSERT needs no additional slot.
+Statements are not retried. A failed initial INSERT suppresses later commands for that UUID;
+a failed completion after a successful INSERT remains reconcilable to unknown. Multi-row
+statements are individually atomic, so one invalid row can fail their whole folded group.
+Shutdown stops admission, drains for at most five seconds, and drops the remaining backlog.
+
+OpenTelemetry exposes `audit_write_queue_depth`, `audit_write_oldest_command_age_ms`,
+`audit_write_queue_dropped_total`, `audit_write_flush_size`, `audit_write_flush_duration_ms`,
+`audit_write_statement_failures_total`, `audit_write_folded_total`, and
+`audit_reconciled_unknown_total`. Load comparisons should measure pool wait, connection
+acquisition, statement round trips, transaction count, and database CPU; no production latency
+improvement is asserted by the functional tests.
+
 Account-link adoption audits only after signature and identity validation. It records
 the primary/secondary IDs and the local ownership migration result, without an arbitrary
 organization association. Local success does not claim that subsequent Auth0 linking
 succeeded. Retry attempts are recorded even when adoption is already complete.
 
-Run `make test:apps:api TEST_FILES='audit-refine.spec|audit-targets.spec|audit-special-writes.spec|audit-backfill.integration.spec|audit-response-lease.spec|audit-response-lifetime.integration.spec|1794196800000'`;
+Run `make test:apps:api TEST_FILES='audit-write-batcher.*spec|audit-write-worker.spec|audit-refine.spec|audit-targets.spec|audit-special-writes.spec|audit-backfill.*spec|audit-response-lease.spec|audit-response-lifetime.integration.spec|1794196800000'`;
 set the normal `DB_*` variables to include PostgreSQL concurrency and migration tests.
 Run `make test:apps:api TEST_FILES='attach-audit.*spec|audit-write-deadline.*spec|audit-backfill.*spec|boxlite-ws-proxy.service.spec'`
 for real local WebSocket lifecycle and authentication tests.

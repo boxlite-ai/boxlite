@@ -1,0 +1,467 @@
+/*
+ * Copyright 2025 BoxLite AI
+ * SPDX-License-Identifier: AGPL-3.0
+ */
+
+import { Injectable, Logger, OnApplicationShutdown, ServiceUnavailableException } from '@nestjs/common'
+import { InjectRepository } from '@nestjs/typeorm'
+import { metrics } from '@opentelemetry/api'
+import { Repository } from 'typeorm'
+import { TypedConfigService } from '../../config/typed-config.service'
+import { AUDIT_WRITE_TIMEOUT_MS, remainingAuditTime } from '../audit-write-deadline'
+import { UpdateAuditLogInternalDto } from '../dto/update-audit-log-internal.dto'
+import { AuditLog } from '../entities/audit-log.entity'
+import { AuditWriteSink, AuditWriteSnapshot, AuditWriteTelemetryEvent } from './audit-write.types'
+
+const QUEUE_CAPACITY = 2048
+const BATCH_SIZE = 64
+const IDLE_WAIT_MS = 50
+const SHUTDOWN_DRAIN_MS = 5000
+
+type Waiter = { resolve: () => void; reject: (error: Error) => void }
+type Command = {
+  id: string
+  sequence: number
+  enqueuedAt: number
+  waiters: Waiter[]
+  type: 'insert' | 'lease' | 'complete-handler' | 'complete-response'
+  log?: AuditLog
+  initial?: boolean
+  terminal?: boolean
+  update?: UpdateAuditLogInternalDto
+}
+type Query = (sql: string, params?: unknown[]) => Promise<any>
+
+@Injectable()
+export class AuditWriteBatcher implements AuditWriteSink, OnApplicationShutdown {
+  private readonly logger = new Logger(AuditWriteBatcher.name)
+  private readonly queue: Command[] = []
+  private readonly failedInserts = new Map<string, Error>()
+  private readonly meter = metrics.getMeter('')
+  private readonly dropped = this.meter.createCounter('audit_write_queue_dropped_total', {
+    description: 'Audit commands dropped before durable completion',
+  })
+  private readonly failures = this.meter.createCounter('audit_write_statement_failures_total', {
+    description: 'Failed asynchronous audit SQL statements',
+  })
+  private readonly folded = this.meter.createCounter('audit_write_folded_total', {
+    description: 'Audit commands folded into another command',
+  })
+  private readonly flushSize = this.meter.createHistogram('audit_write_flush_size', {
+    description: 'Commands in an asynchronous audit flush',
+    unit: '{command}',
+  })
+  private readonly flushLatency = this.meter.createHistogram('audit_write_flush_duration_ms', {
+    description: 'Duration of an asynchronous audit flush',
+    unit: 'ms',
+  })
+  private sequence = 0
+  private closing = false
+  private wake?: () => void
+  private drainPromise?: Promise<void>
+  private shutdownPromise?: Promise<void>
+  private inflight: Command[] = []
+  private activeController?: AbortController
+
+  constructor(
+    @InjectRepository(AuditLog)
+    private readonly auditLogRepository: Repository<AuditLog>,
+    private readonly configService: TypedConfigService,
+    private readonly report?: (event: AuditWriteTelemetryEvent) => void,
+  ) {
+    this.meter
+      .createObservableGauge('audit_write_queue_depth', { description: 'Queued asynchronous audit commands' })
+      .addCallback((observation) => observation.observe(this.queue.length))
+    this.meter
+      .createObservableGauge('audit_write_oldest_command_age_ms', {
+        description: 'Age of the oldest queued asynchronous audit command',
+        unit: 'ms',
+      })
+      .addCallback((observation) =>
+        observation.observe(this.queue.length ? performance.now() - this.queue[0].enqueuedAt : 0),
+      )
+    if (
+      this.configService.get('audit.asyncWritesEnabled') &&
+      this.configService.get('audit.writeBatchingEnabled') &&
+      !this.configService.get('audit.consumerThreadEnabled')
+    ) {
+      this.drainPromise = this.drain()
+    }
+  }
+
+  metricsSnapshot(): AuditWriteSnapshot {
+    return {
+      queueDepth: this.queue.length,
+      oldestCommandAgeMs: this.queue.length ? performance.now() - this.queue[0].enqueuedAt : 0,
+    }
+  }
+
+  insert(log: AuditLog): Promise<void> {
+    return this.enqueue({ type: 'insert', log, terminal: log.statusCode !== undefined })
+  }
+
+  completeHandler(id: string, update: UpdateAuditLogInternalDto): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const waiter = { resolve, reject }
+      if (this.closing)
+        return this.drop({ ...this.command(id, 'complete-handler', [waiter]) }, new Error('Audit writer is closing'))
+      const failed = this.failedInserts.get(id)
+      if (failed) {
+        this.failedInserts.delete(id)
+        return this.drop({ ...this.command(id, 'complete-handler', [waiter]) }, failed)
+      }
+      for (let i = this.queue.length - 1; i >= 0; i--) {
+        const queued = this.queue[i]
+        if (queued.id !== id) continue
+        if (queued.type === 'insert' && queued.log) {
+          queued.log = this.foldOutcome(queued.log, update)
+          queued.terminal = true
+          queued.waiters.push(waiter)
+          this.folded.add(1, { type: 'outcome' })
+          this.report?.({ type: 'folded', foldType: 'outcome', count: 1 })
+          return
+        }
+        break
+      }
+      this.admit({ ...this.command(id, 'complete-handler', [waiter]), update })
+    })
+  }
+
+  completeResponse(id: string, update: UpdateAuditLogInternalDto): Promise<void> {
+    return this.enqueue({ id, type: 'complete-response', update })
+  }
+
+  renewLease(id: string, initial = false): Promise<void> {
+    return this.enqueue({ id, type: 'lease', initial })
+  }
+
+  private enqueue(input: Partial<Command> & Pick<Command, 'type'> & { id?: string }): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const id = input.id ?? input.log?.id
+      if (!id) throw new Error('Audit command requires a stable UUID')
+      const command = { ...this.command(id, input.type, [{ resolve, reject }]), ...input, id }
+      const failed = this.failedInserts.get(id)
+      if (failed && command.type !== 'insert') {
+        if (command.type.startsWith('complete')) this.failedInserts.delete(id)
+        this.drop(command, failed)
+        return
+      }
+      this.admit(command)
+    })
+  }
+
+  private command(id: string, type: Command['type'], waiters: Waiter[]): Command {
+    return { id, type, waiters, sequence: ++this.sequence, enqueuedAt: performance.now() }
+  }
+
+  private admit(command: Command): void {
+    if (this.closing) {
+      this.drop(command, new Error('Audit writer is closing'))
+      return
+    }
+    if (this.queue.length >= QUEUE_CAPACITY) {
+      const error = new Error('Audit write queue full')
+      if (command.type === 'insert') this.failedInserts.set(command.id, error)
+      this.drop(command, error)
+      return
+    }
+    this.queue.push(command)
+    this.wake?.()
+  }
+
+  private foldOutcome(log: AuditLog, update: UpdateAuditLogInternalDto): AuditLog {
+    return new AuditLog({
+      ...log,
+      statusCode: update.statusCode ?? log.statusCode,
+      errorMessage: update.errorMessage ?? log.errorMessage,
+      targetId: update.targetId ?? log.targetId,
+      organizationId: update.organizationId ?? log.organizationId,
+      metadata: update.metadata ? { ...log.metadata, ...update.metadata } : log.metadata,
+    })
+  }
+
+  private async drain(): Promise<void> {
+    while (!this.closing || this.queue.length) {
+      if (!this.queue.length) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, IDLE_WAIT_MS)
+          timer.unref()
+          this.wake = () => {
+            clearTimeout(timer)
+            this.wake = undefined
+            resolve()
+          }
+        })
+        continue
+      }
+      const batch = this.queue.splice(0, BATCH_SIZE)
+      this.inflight = batch
+      const started = performance.now()
+      await this.flush(batch)
+      const size = batch.reduce((count, command) => count + command.waiters.length, 0)
+      const latencyMs = performance.now() - started
+      this.flushSize.record(size)
+      this.flushLatency.record(latencyMs)
+      this.report?.({ type: 'flush', size, latencyMs })
+      this.inflight = []
+    }
+  }
+
+  private async flush(batch: Command[]): Promise<void> {
+    const controller = new AbortController()
+    const remaining = new Set(batch)
+    this.activeController = controller
+    try {
+      await this.withConnection(controller, async (query) => {
+        for (const group of this.plan(batch)) {
+          const commands = this.unsuppressed(group)
+          try {
+            if (commands.length) {
+              const { sql, params } = this.statement(group[0].type, commands)
+              const result = await query(sql, params)
+              this.succeed(group[0].type, commands, result)
+            }
+          } catch (cause) {
+            const error = cause instanceof Error ? cause : new Error(String(cause))
+            this.failures.add(1, { type: group[0].type })
+            this.report?.({ type: 'statement-failure', commandType: group[0].type })
+            this.logger.error(
+              `Audit ${group[0].type} statement failed for ${commands.length} commands: ${error.message}`,
+            )
+            this.fail(commands, error)
+          } finally {
+            group.forEach((command) => remaining.delete(command))
+            this.inflight = this.inflight.filter((command) => !group.includes(command))
+          }
+        }
+      })
+    } catch (cause) {
+      this.fail([...remaining], cause instanceof Error ? cause : new Error(String(cause)))
+    } finally {
+      this.activeController = undefined
+    }
+  }
+
+  private plan(batch: Command[]): Command[][] {
+    const previous = new Map<string, Command>()
+    const skipped = new Set<Command>()
+    for (const command of batch) {
+      const prior = previous.get(command.id)
+      if (command.type === 'lease' && !command.initial && prior?.type === 'lease' && !prior.initial) {
+        command.waiters.push(...prior.waiters)
+        skipped.add(prior)
+        this.folded.add(1, { type: 'lease' })
+        this.report?.({ type: 'folded', foldType: 'lease', count: 1 })
+      }
+      previous.set(command.id, command)
+    }
+    const groups: Command[][] = []
+    for (const type of ['insert', 'lease', 'complete-handler', 'complete-response'] as const) {
+      for (const initial of type === 'lease' ? [true, false] : [undefined]) {
+        const commands = batch.filter(
+          (command) => !skipped.has(command) && command.type === type && command.initial === initial,
+        )
+        if (commands.length) groups.push(commands)
+      }
+    }
+    return groups
+  }
+
+  private unsuppressed(commands: Command[]): Command[] {
+    return commands.filter((command) => {
+      const error = this.failedInserts.get(command.id)
+      if (!error || command.type === 'insert') return true
+      if (command.type.startsWith('complete')) this.failedInserts.delete(command.id)
+      this.drop(command, error)
+      return false
+    })
+  }
+
+  private statement(type: Command['type'], commands: Command[]): { sql: string; params: unknown[] } {
+    if (type === 'insert') {
+      const logs = commands.map(({ log }) => {
+        if (!log) throw new Error('INSERT command is missing its audit payload')
+        return log
+      })
+      const params = logs.flatMap((log) => [
+        log.id,
+        log.actorId,
+        log.actorEmail,
+        log.organizationId ?? null,
+        log.action,
+        log.targetType ?? null,
+        log.targetId ?? null,
+        log.statusCode ?? null,
+        log.errorMessage ?? null,
+        log.ipAddress ?? null,
+        log.userAgent ?? null,
+        log.source ?? null,
+        log.metadata ?? null,
+        log.createdAt,
+      ])
+      const values = commands.map((_, i) => `(${Array.from({ length: 14 }, (_, j) => `$${i * 14 + j + 1}`).join(',')})`)
+      return {
+        sql: `INSERT INTO audit_log (id, "actorId", "actorEmail", "organizationId", action, "targetType", "targetId", "statusCode", "errorMessage", "ipAddress", "userAgent", source, metadata, "createdAt") VALUES ${values.join(',')}`,
+        params,
+      }
+    }
+    const width = type === 'lease' ? 1 : 6
+    const casts = ['::uuid', '::integer', '::text', '::text', '::text', '::jsonb']
+    const values = commands.map(
+      (_, i) => `(${Array.from({ length: width }, (_, j) => `$${i * width + j + 1}${casts[j]}`).join(',')})`,
+    )
+    if (type === 'lease') {
+      return {
+        sql: `UPDATE audit_log AS log SET "leaseExpiresAt" = clock_timestamp() + interval '5 minutes'
+          FROM (VALUES ${values.join(',')}) AS command(id)
+          WHERE log.id = command.id AND log."statusCode" IS NULL
+          ${commands[0].initial ? '' : 'AND log."leaseExpiresAt" > clock_timestamp()'} RETURNING log.id`,
+        params: commands.map((command) => command.id),
+      }
+    }
+    const updates = commands.map(({ update }) => {
+      if (!update) throw new Error('Completion command is missing its update payload')
+      return update
+    })
+    const params = commands.flatMap((command, index) => [
+      command.id,
+      updates[index].statusCode ?? null,
+      updates[index].errorMessage ?? null,
+      updates[index].targetId ?? null,
+      updates[index].organizationId ?? null,
+      updates[index].metadata ?? null,
+    ])
+    return {
+      sql: `UPDATE audit_log AS log SET "statusCode" = command.status_code,
+        "errorMessage" = COALESCE(command.error_message, log."errorMessage"),
+        "targetId" = COALESCE(command.target_id, log."targetId"),
+        "organizationId" = COALESCE(command.organization_id, log."organizationId"),
+        metadata = CASE WHEN command.metadata IS NULL THEN log.metadata
+          ELSE COALESCE(log.metadata, '{}'::jsonb) || command.metadata END
+        ${type === 'complete-response' ? ', "leaseExpiresAt" = NULL' : ''}
+        FROM (VALUES ${values.join(',')}) AS command(id, status_code, error_message, target_id, organization_id, metadata)
+        WHERE log.id = command.id AND log."statusCode" IS NULL
+        ${type === 'complete-response' ? 'AND log."leaseExpiresAt" > clock_timestamp()' : ''} RETURNING log.*`,
+      params,
+    }
+  }
+
+  private succeed(type: Command['type'], commands: Command[], result: any): void {
+    if (type === 'insert') {
+      for (const command of commands) {
+        command.waiters.forEach((waiter) => waiter.resolve())
+        if (command.terminal && this.configService.get('audit.consoleLogEnabled')) {
+          this.logger.log(`AUDIT_ENTRY: ${JSON.stringify(command.log)}`)
+        }
+      }
+      return
+    }
+    const rows = Array.isArray(result?.[0]) ? result[0] : (result ?? [])
+    const completed = new Set(rows.map((row) => row.id))
+    for (const command of commands) {
+      if (!completed.has(command.id)) {
+        this.fail([command], new Error(type === 'lease' ? 'Pending audit lease lost' : 'Pending audit log not found'))
+        continue
+      }
+      command.waiters.forEach((waiter) => waiter.resolve())
+      if (type.startsWith('complete') && this.configService.get('audit.consoleLogEnabled')) {
+        const row = rows.find((row) => row.id === command.id)
+        delete row.leaseExpiresAt
+        this.logger.log(`AUDIT_ENTRY: ${JSON.stringify(row)}`)
+      }
+    }
+  }
+
+  private fail(commands: Command[], error: Error): void {
+    for (const command of commands) {
+      if (command.type === 'insert' && !command.terminal) {
+        this.failedInserts.set(command.id, new Error('Audit initial INSERT failed', { cause: error }))
+      }
+      if (command.type.startsWith('complete')) this.failedInserts.delete(command.id)
+      this.drop(command, error)
+    }
+  }
+
+  private drop(command: Command, error: Error): void {
+    this.dropped.add(command.waiters.length, { type: command.type })
+    this.report?.({ type: 'dropped', commandType: command.type, count: command.waiters.length })
+    command.waiters.forEach((waiter) => waiter.reject(error))
+  }
+
+  private async withConnection(controller: AbortController, operation: (query: Query) => Promise<void>): Promise<void> {
+    const deadlineAt = performance.now() + AUDIT_WRITE_TIMEOUT_MS
+    const runner = this.auditLogRepository.manager.connection.createQueryRunner()
+    let client: { end(): Promise<void>; connection: { stream: { destroy(): void } } } | undefined
+    let timer: ReturnType<typeof setTimeout>
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new ServiceUnavailableException('Audit write deadline exceeded')
+        controller.abort(error)
+        if (client) {
+          void client.end().catch(() => undefined)
+          client.connection.stream.destroy()
+        }
+        reject(error)
+      }, AUDIT_WRITE_TIMEOUT_MS)
+      timer.unref()
+    })
+    const work = (async () => {
+      try {
+        client = await runner.connect()
+        controller.signal.throwIfAborted()
+        const remaining = remainingAuditTime(deadlineAt)
+        await runner.query("SELECT set_config('statement_timeout', $1, false), set_config('lock_timeout', $2, false)", [
+          `${remaining}ms`,
+          `${Math.min(remaining, 1000)}ms`,
+        ])
+        await operation(async (sql, params) => {
+          controller.signal.throwIfAborted()
+          remainingAuditTime(deadlineAt)
+          return runner.query(sql, params)
+        })
+      } catch (error) {
+        const code = error?.driverError?.code ?? error?.code
+        if (code === '57014' || code === '55P03') {
+          throw new ServiceUnavailableException('Audit database operation timed out', { cause: error })
+        }
+        throw error
+      } finally {
+        try {
+          if (client && !controller.signal.aborted) {
+            await runner.query(
+              "SELECT set_config('statement_timeout', '0', false), set_config('lock_timeout', '0', false)",
+            )
+          }
+        } finally {
+          if (client) await runner.release()
+        }
+      }
+    })()
+    try {
+      await Promise.race([work, deadline])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  onApplicationShutdown(): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise
+    this.closing = true
+    this.wake?.()
+    if (!this.drainPromise) return Promise.resolve()
+    let timer: ReturnType<typeof setTimeout>
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        const error = new Error('Audit shutdown drain deadline exceeded')
+        this.activeController?.abort(error)
+        this.fail([...this.inflight, ...this.queue], error)
+        this.inflight = []
+        this.queue.length = 0
+        resolve()
+      }, SHUTDOWN_DRAIN_MS)
+      timer.unref()
+    })
+    this.shutdownPromise = Promise.race([this.drainPromise, timeout]).finally(() => clearTimeout(timer))
+    return this.shutdownPromise
+  }
+}
