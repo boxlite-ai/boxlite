@@ -958,6 +958,57 @@ fn open_subscription(
     });
 }
 
+/// Return the session ID as owned UTF-8. Release it with boxlite_free_string.
+/// Provide a live agent, a writable out pointer, and a null or writable error pointer.
+/// A supplied output is cleared on failure, including an embedded NUL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_agent_id(
+    agent: *mut CAgent,
+    out: *mut *mut c_char,
+    error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe { identity_string(agent, out, error, boxlite::agents::Agent::id) }
+}
+
+/// Return the implementation name as owned UTF-8. Release it with boxlite_free_string.
+/// Provide a live agent, a writable out pointer, and a null or writable error pointer.
+/// A supplied output is cleared on failure, including an embedded NUL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_agent_implementation(
+    agent: *mut CAgent,
+    out: *mut *mut c_char,
+    error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe { identity_string(agent, out, error, boxlite::agents::Agent::implementation) }
+}
+
+unsafe fn identity_string(
+    agent: *mut CAgent,
+    out: *mut *mut c_char,
+    error: *mut CBoxliteError,
+    field: fn(&boxlite::agents::Agent) -> &str,
+) -> BoxliteErrorCode {
+    if !out.is_null() {
+        unsafe { *out = ptr::null_mut() };
+    }
+    if agent.is_null() || out.is_null() {
+        unsafe { write_error(error, null_pointer_error("agent or out")) };
+        return BoxliteErrorCode::InvalidArgument;
+    }
+    let value = crate::util::alloc_c_string(field(unsafe { &(*agent).core }));
+    if value.is_null() {
+        unsafe {
+            write_error(
+                error,
+                BoxliteError::Internal("agent identity contains NUL".into()),
+            )
+        };
+        return BoxliteErrorCode::Internal;
+    }
+    unsafe { *out = value };
+    BoxliteErrorCode::Ok
+}
+
 /// Read a consistent agent state snapshot.
 /// Release a returned JSON string with boxlite_free_string.
 /// out_json and out_error may be null or writable. out_json is cleared on error.

@@ -89,48 +89,6 @@ func BoxliteFileDownload(ctx *gin.Context) {
 	panic(http.ErrAbortHandler)
 }
 
-// copyErrorClass is the (status, type, code) triple a BoxLite error crosses the
-// wire as. Mirrors `BoxliteError::http()` in src/shared/src/errors.rs, which the
-// client inverts in src/boxlite/src/rest/error.rs by dispatching on `code` —
-// both sides have to name the same triple or a refusal arrives as something
-// else.
-type copyErrorClass struct {
-	status    int
-	errorType string
-	code      string
-}
-
-var internalCopyErrorClass = copyErrorClass{http.StatusInternalServerError, "InternalError", "internal"}
-
-// copyErrorClasses covers every code the Go SDK can return (sdks/go/errors.go),
-// which is every runtime error variant — the FFI maps them one-for-one in
-// sdks/c/src/error.rs. The whole table rather than the mount refusal alone: a
-// copy also reports a missing source, an oversized upload and a stopped box,
-// and every one of those was being reported as a server fault too.
-var copyErrorClasses = map[boxlite.ErrorCode]copyErrorClass{
-	boxlite.ErrInternal:          internalCopyErrorClass,
-	boxlite.ErrNotFound:          {http.StatusNotFound, "NotFoundError", "not_found"},
-	boxlite.ErrAlreadyExists:     {http.StatusConflict, "AlreadyExistsError", "already_exists"},
-	boxlite.ErrInvalidState:      {http.StatusConflict, "InvalidStateError", "invalid_state"},
-	boxlite.ErrInvalidArgument:   {http.StatusBadRequest, "InvalidArgumentError", "invalid_argument"},
-	boxlite.ErrConfig:            {http.StatusInternalServerError, "ConfigError", "config_error"},
-	boxlite.ErrStorage:           {http.StatusInternalServerError, "StorageError", "storage_error"},
-	boxlite.ErrImage:             {http.StatusUnprocessableEntity, "ImageError", "image_pull_failed"},
-	boxlite.ErrNetwork:           {http.StatusServiceUnavailable, "NetworkError", "network_unavailable"},
-	boxlite.ErrExecution:         {http.StatusUnprocessableEntity, "ExecutionError", "execution_failed"},
-	boxlite.ErrStopped:           {http.StatusConflict, "StoppedError", "stopped"},
-	boxlite.ErrEngine:            {http.StatusServiceUnavailable, "EngineError", "engine_unavailable"},
-	boxlite.ErrUnsupported:       {http.StatusBadRequest, "UnsupportedError", "unsupported"},
-	boxlite.ErrDatabase:          {http.StatusInternalServerError, "DatabaseError", "database_error"},
-	boxlite.ErrPortal:            {http.StatusServiceUnavailable, "UpstreamUnavailableError", "upstream_unavailable"},
-	boxlite.ErrRpc:               {http.StatusServiceUnavailable, "UpstreamUnavailableError", "upstream_unavailable"},
-	boxlite.ErrRpcTransport:      {http.StatusServiceUnavailable, "UpstreamUnavailableError", "upstream_unavailable"},
-	boxlite.ErrMetadata:          {http.StatusInternalServerError, "MetadataError", "metadata_error"},
-	boxlite.ErrUnsupportedEngine: {http.StatusBadRequest, "UnsupportedError", "unsupported"},
-	boxlite.ErrResourceExhausted: {http.StatusTooManyRequests, "ResourceExhaustedError", "resource_exhausted"},
-	boxlite.ErrSessionReaped:     {http.StatusGone, "SessionReapedError", "session_reaped"},
-}
-
 // respondCopyError answers a failed copy with the class the runtime gave it.
 //
 // A destination the guest refuses because a mount hides it is the caller's
@@ -141,13 +99,11 @@ var copyErrorClasses = map[boxlite.ErrorCode]copyErrorClass{
 // already worked out, and left the client (src/boxlite/src/rest/error.rs) no
 // envelope to read it from.
 func respondCopyError(ctx *gin.Context, err error) {
-	class, message := internalCopyErrorClass, err.Error()
+	class, message := internalSDKError, err.Error()
 
 	var runtimeErr *boxlite.Error
 	if errors.As(err, &runtimeErr) {
-		if known, ok := copyErrorClasses[runtimeErr.Code]; ok {
-			class = known
-		}
+		class = classifySDKError(runtimeErr.Code)
 		// Message already holds the runtime's own rendering of the failure,
 		// which is exactly what the local `boxlite serve` route emits for the
 		// same refusal. `err.Error()` would wrap it in Go framing that route
