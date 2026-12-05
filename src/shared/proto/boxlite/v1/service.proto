@@ -95,6 +95,9 @@ service Execution {
   // Start execution immediately.
   rpc Exec(ExecRequest) returns (ExecResponse);
 
+  // Start execution, stream its output, and report its exit status.
+  rpc ExecStream(ExecRequest) returns (stream ExecStreamResponse);
+
   // Snapshot of live registered sessions, including the container init.
   rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse);
 
@@ -651,6 +654,26 @@ message ExecResponse {
 message ExecError {
   string reason = 1;
   string detail = 2;
+}
+
+message ExecStreamResponse {
+  oneof event {
+    // Always first. A start error ends the stream without an exit frame.
+    ExecResponse started = 1;
+    ExecOutput output = 2;
+    // Last on a successful start, after output has ended.
+    WaitResponse exit = 3;
+    // Optional early exit status: the leader exited but output may still be
+    // open in descendants. Identical to the final exit status.
+    WaitResponse process_exited = 4;
+    // Closes both output channels independently of process exit. A nonempty
+    // diagnostic reports an output failure without invalidating exit status.
+    ExecStreamOutputFinished output_finished = 5;
+  }
+}
+
+message ExecStreamOutputFinished {
+  string diagnostic = 1;
 }
 
 // Attach: output only
