@@ -302,7 +302,7 @@ export interface SimpleBoxOptions {
   /** Number of CPU cores */
   cpus?: number;
 
-  /** Disk size in GB for container rootfs (sparse, grows as needed) */
+  /** Disk size in GiB for container rootfs (sparse, grows as needed) */
   diskSizeGb?: number;
 
   /** Optional runtime instance (uses global default if not provided) */

@@ -359,7 +359,7 @@ Configuration options for creating a box.
 - `image: str` - OCI image URI (default: `"python:slim"`)
 - `cpus: float` - CPU allocation (default: 1, range: 0.125–16, step: 0.001); fractions require a Linux execution host
 - `memory_mib: int` - Memory in MiB (default: 512, range: 128-65536)
-- `disk_size_gb: int | None` - Container disk size in GB, never smaller than the image (default: None, the image size)
+- `disk_size_gb: int | None` - Container disk size in GiB, never smaller than the image (default: None, the image size)
 - `working_dir: str` - Working directory in container (default: `"/root"`)
 - `env: List[Tuple[str, str]]` - Environment variables as (key, value) pairs
 - `volumes: List[Tuple | Dict]` - Volume mounts; a tuple is a host bind, a dict takes `managed_volume` (id or name) or `host_path`
@@ -408,7 +408,7 @@ options = boxlite.BoxOptions(
     image="postgres:latest",
     cpus=2,
     memory_mib=1024,
-    disk_size_gb=10,  # 10 GB disk
+    disk_size_gb=10,  # 10 GiB disk
     env=[
         ("POSTGRES_PASSWORD", "secret"),
         ("POSTGRES_DB", "mydb"),
@@ -831,7 +831,7 @@ boxlite.BoxOptions(image="postgres")
 # Kept - the box and its QCOW2 disk survive stop/restart
 boxlite.BoxOptions(
     image="postgres",
-    disk_size_gb=20,  # 20 GB disk
+    disk_size_gb=20,  # 20 GiB disk
     auto_delete=0,  # keep the box after stop
 )
 ```

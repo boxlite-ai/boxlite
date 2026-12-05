@@ -1292,7 +1292,7 @@ export class BoxService {
       await runnerAdapter.recoverBox(box)
     } catch (error) {
       if (error instanceof Error && error.message.includes('storage cannot be further expanded')) {
-        const errorMsg = `Box storage cannot be further expanded. Maximum expansion of ${(box.disk * 0.1).toFixed(2)}GB (10% of original ${box.disk.toFixed(2)}GB) has been reached. Please contact support for further assistance.`
+        const errorMsg = `Box storage cannot be further expanded. Maximum expansion of ${(box.disk * 0.1).toFixed(2)}GiB (10% of original ${box.disk.toFixed(2)}GiB) has been reached. Please contact support for further assistance.`
         throw new ForbiddenException(errorMsg)
       }
       throw error

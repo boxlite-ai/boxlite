@@ -297,7 +297,7 @@ func WithMemory(mib int) BoxOption {
 	}
 }
 
-// WithDiskSize sets the per-box COW disk virtual size in GB.
+// WithDiskSize sets the per-box COW disk virtual size in GiB (1 GiB = 1,073,741,824 bytes).
 // When unset, the COW disk inherits the base ext4 image size, which is
 // content-fitted (~256 MB minimum). Set this to give the sandbox runtime
 // write headroom; the guest's ext4 is automatically resized via resize2fs
