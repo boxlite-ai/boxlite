@@ -47,11 +47,11 @@ boxlite-vmm
 | `vcpu` | x86_64 vCPU workers create and configure each vCPU, hold them at a start gate, check for pause or stop before guest entry, and dispatch guest exits |
 | `chipset` | `ChipsetBuilder`, the one registry of ranges and interrupt lines, and `Chipset`, the read-only machine it builds |
 | `bus` | `Bus`, `BusRange` and `BusDevice`, and `Buses::dispatch`, which serves the MMIO and port exits of a vCPU |
-| `virtio` | The virtio common infrastructure: the synchronous device contract (`VirtioDevice`, `DeviceSpec`, `DeviceEvent`, `ActivationContext`, `EventRegistrar`, `Waker`, `WorkerControl`), the `VirtQueues` facade (dense preparation and validation, EVENT_IDX, exactly-once deferred completion, notification drain, the stored guest-memory view and negotiated indirect flag, and `save`/`restore` stubs that report snapshots unsupported until M8), the 4 KiB virtio-mmio transport (register file, feature negotiation, queue configuration and activation, Status=0 reset, post-activation queue-write rejection), `mmio::add_device`, which attaches any device through that transport, the MMIO interrupt handle, the default snapshot methods, and the virtio workers (`VirtioWorkers` over a `WorkerRuntime`; `SharedRuntime` runs every device's events on one thread) |
+| `virtio` | The virtio common infrastructure: the synchronous device contract (`VirtioDevice`, `DeviceSpec`, `DeviceEvent`, `ActivationContext`, `RestoreContext`, `EventRegistrar`, `Waker`, `WorkerControl`), the `VirtQueues` facade (dense preparation and validation, EVENT_IDX, exactly-once deferred completion, notification drain, the stored guest-memory view and negotiated indirect flag, and `save`/`restore` via `QueueSnapshot`), the 4 KiB virtio-mmio transport (register file, feature negotiation, queue configuration and activation, Status=0 reset, post-activation queue-write rejection, and `save_state`/`restore_state`), `mmio::add_device`, which attaches any device through that transport, the MMIO interrupt handle (`save_state`/`restore_state`), the default snapshot methods, and the virtio workers (`VirtioWorkers` over a `WorkerRuntime`; `SharedRuntime` runs every device's events on one thread) |
 | `irq` | `IrqChip`, the host interrupt controller as devices see it, and `IrqLine`, one device line; HVF and KVM provide the controller, WHP (M10) only local APICs |
 | `devices` | `devices::add_all`, the one composition helper (add a device type as one `add_slot_device` line), the console queue, internal virtio-net device, output-only virtio console device, and on x86_64 the 8250 UART at COM1, the CMOS RTC and the i8042 reset, with `add_legacy_devices` |
 | `devices::balloon` | Reporting-only `VirtioBalloon`: configuration, negotiation, whole-chain prevalidation and a `ReclaimPolicy` chosen when the device is constructed; `devices::add_all` composes it after the disks, so it never renumbers them |
-| `virtio::worker` | One lazy shared poller/thread, coalesced generation-bound queue kicks, backend readiness, stop barriers and VM shutdown |
+| `virtio::worker` | One lazy shared poller/thread, coalesced generation-bound queue kicks, backend readiness, reversible `pause`/`resume` barriers, stop barriers and VM shutdown |
 | `events` | `Event`, which ends the VM, `EventSender`, which queues terminal events or wakes the driver for control work, and `EventLoop`, which polls for both |
 
 The Linux x86_64 native engine composes disks, reporting balloon, aggregate
@@ -948,6 +948,16 @@ through `ActivationContext`.
   configuration interrupt; `Fatal` sends `Event::DeviceFailed` with
   `Error::VirtioDevice` and never stops the worker slot synchronously. The
   bus stays infallible.
+- **Snapshots.** `MmioTransport::save_state` and `restore_state` (with
+  `MmioInterrupt::save_state` and `restore_state`) persist and restore
+  register, queue, interrupt, and active device state for devices declaring
+  `SnapshotSupport::Stopped`. `restore_state` requires a cold reset
+  transport, validates all invariants and (for active snapshots) ready-queue
+  guest memory before mutating state while preserving staged `QueueReady`
+  registers on inactive `FEATURES_OK` snapshots without validating ring memory,
+  restores interrupt registers without pulsing the edge line, and rolls back
+  worker preparation and interrupt registers (with best-effort device reset)
+  if `prepare`, `device.restore_state`, or `start` fails.
 
 ## Virtio workers
 
@@ -961,11 +971,11 @@ replace the shared one without changing the transport, the devices or `Vm`.
   one `virtio-worker` thread that starts at the first `start`. Every device's
   `on_event` runs there under the device lock. A synchronous request can block
   other devices; the common one-chain budget bounds work count, not duration.
-- **Generations.** Each slot is stopped, prepared, running, halted, stopping
-  or failed. `prepare` opens a generation and clears its kicks; `stop` and
-  `cancel_prepare` close it with its sources, and kicks and sources never
-  reach a later generation. `stop` waits up to 300 s for the event in flight
-  and never joins the thread.
+- **Generations.** Each slot is stopped, prepared, running, pausing, paused,
+  halted, stopping or failed. `prepare` opens a generation and clears its
+  kicks; `stop` and `cancel_prepare` close it with its sources, and kicks and
+  sources never reach a later generation. `stop` waits up to 300 s for the event
+  in flight and never joins the thread.
 - **Kicks.** `kick(index)` sets the queue's bit and wakes the poller only when
   the bit was clear. Each pass delivers one `QueueKick` per set bit, so kicks
   that arrive before their event runs coalesce, and one that arrives during
@@ -986,6 +996,11 @@ replace the shared one without changing the transport, the devices or `Vm`.
   `DeviceFailed(Error::VirtioDevice)`; a `stop` that outlives its timeout fails
   the slot too. A poll error or a panic of the thread itself sends
   `DeviceFailed(Error::VirtioWorker)`.
+- **Pause and resume.** `pause` waits for any in-flight `on_event` without
+  closing registered sources or joining the worker thread, then calls
+  `VirtioDevice::quiesce` on each device. A transport restored while the runtime
+  is paused starts its slot directly in `Paused`. `resume` calls
+  `VirtioDevice::resume` and re-enables event delivery.
 - **Shutdown.** `shutdown` closes every source, wakes the thread and waits up
   to 300 s for it to exit before it joins it. A timeout reports
   `Error::VirtioWorker` with `TimedOut`, and a later call retries without having
