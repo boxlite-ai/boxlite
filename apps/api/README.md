@@ -2131,6 +2131,38 @@ with a different definition.
 For online rollback, use TypeORM revert with `--transaction none` when this is
 the latest applied migration. The concurrent drop does not require an API rollback.
 
+### Create metadata I/O and cache consistency
+
+Create and readiness responses reuse the Box's committed `updatedAt` as last
+activity and skip image-preparation reads when create orchestration already knows
+that value. State-notification conversion uses the event's `updatedAt` as well.
+These paths must not add an activity or preparation query back into response DTO
+conversion.
+
+Cold lookups for the same Box, runner, or image share an in-flight read. Proxy
+lifecycle admission and the post-subscription readiness gap check bypass cached
+Box reads. Runner snapshots have a three-second local TTL; API-version reads keep
+the existing one-hour shared TTL and invalidate both local and shared entries when
+the version changes.
+
+Image catalog entries have a ten-second local TTL. Local catalog writes and
+image-related create failures invalidate that organization's entries, and an
+invalidated in-flight read cannot repopulate the cache. Registry credential routes
+are coalesced only while concurrent reads are in flight: sequential creates still
+revalidate additions and removals before selecting the runner image reference.
+Commerce box-count, resource-limit, and plan-catalog caches retain bounded 30-second
+windows.
+
+CREATE completion uses one PostgreSQL statement to lock the eligible Box row,
+update it to `STARTED`, upsert last activity, and return both the new row and
+previous state. Cache invalidation, events, and organization activity run after the
+write. TypeORM uses Redis key prefix `typeorm:`; direct Box-cache invalidation must
+preserve that prefix and delete every current and previous lookup-key variant.
+
+Run `make test:apps:api TEST_FILES='box-activity.service.integration|box.repository.spec|box.service|box-state-waiter|job-state-handler|runner.service|commerce-box-limit|image-'`.
+Set the normal loopback `DB_*` variables to execute the real-PostgreSQL CTE cases;
+without `DB_HOST`, that integration suite skips.
+
 ## Native hosted CI Listener (in development)
 
 `CiListenerService` imports the shared TypeScript `Listener` directly. Every API

@@ -219,6 +219,9 @@ describe('create box instrumentation contracts', () => {
         desiredState: BoxDesiredState.STARTED,
       }),
       update: jest.fn().mockResolvedValue(undefined),
+      completeCreateBox: jest
+        .fn()
+        .mockResolvedValue({ id: 'box-1', organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION }),
     }
     const handler = new JobStateHandlerService(
       boxRepository as any,
@@ -260,10 +263,11 @@ describe('create box instrumentation contracts', () => {
       { get: jest.fn().mockResolvedValue('limit:8'), set: jest.fn().mockResolvedValue('OK') } as any,
     )
     await expect(commerce.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
-    jest
-      .spyOn(axios, 'get')
-      .mockResolvedValueOnce({ data: [{ id: 'pro', concurrencyLimit: 8 }] })
-      .mockResolvedValueOnce({ data: { plan: { planId: 'pro' } } })
+    jest.spyOn(axios, 'get').mockImplementation(async (url: string) =>
+      String(url).includes('/organization/')
+        ? { data: { plan: { planId: 'pro' } } }
+        : { data: [{ id: 'pro', concurrencyLimit: 8 }] },
+    )
     await (commerce as any).fetchMaxCreatedBoxes('org-1', 'https://commerce.test/api/billing', 'token')
     await (commerce as any).cacheResolvedLimit('cache-key', 8)
 
@@ -304,6 +308,7 @@ describe('create box instrumentation contracts', () => {
       .mockResolvedValueOnce({ data: { plan: { planId: 'pro' } } })
     const first = commerce.resolveMaxCreatedBoxes('org-join')
     const joined = commerce.resolveMaxCreatedBoxes('org-join')
+    await new Promise((resolve) => setImmediate(resolve))
     completeRead('limit:8')
     await expect(Promise.all([first, joined])).resolves.toEqual([8, 8])
     expect(await histogramCount('commerce_box_limit_resolve_duration')).toBe(1)
@@ -327,6 +332,7 @@ describe('create box instrumentation contracts', () => {
 
     const first = limits.resolve(organization)
     const joined = limits.resolve(organization)
+    await new Promise((resolve) => setImmediate(resolve))
     completeRead(null)
     await expect(Promise.all([first, joined])).resolves.toEqual([grant, grant])
     expect(await histogramCount('commerce_box_resource_limits_resolve_duration')).toBe(1)

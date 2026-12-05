@@ -103,6 +103,23 @@ describe('ImageResolverService', () => {
       expect(resolved.ref).toBe(`quay.io/acme/app@${DIGEST}`)
     })
 
+    it('starts the registry credential lookup before the catalog query completes', async () => {
+      const { repository } = makeRepository(undefined)
+      const builder = repository.createQueryBuilder('version')
+      let finishCatalog!: (value: undefined) => void
+      jest.mocked(builder.getRawOne).mockReturnValue(new Promise<undefined>((resolve) => (finishCatalog = resolve)))
+      const registryCredentials = { routesThroughProxy: jest.fn(async () => false) }
+      const resolving = new ImageResolverService(repository, registryCredentials as any).resolve(
+        organization,
+        'quay.io/acme/app:v1',
+      )
+      await Promise.resolve()
+
+      expect(registryCredentials.routesThroughProxy).toHaveBeenCalledWith('org-1', 'quay.io', 'acme/app')
+      finishCatalog(undefined)
+      await resolving
+    })
+
     it('reports the row for a ref the caller already pinned', async () => {
       const { repository } = makeRepository({ imageId: 'img-1' })
 
@@ -159,6 +176,100 @@ describe('ImageResolverService', () => {
       )
 
       expect(resolved).toEqual({ ref: `quay.io/acme/app@${DIGEST}`, isOrgOwned: true })
+    })
+  })
+
+  describe('resolution cache', () => {
+    it('coalesces 100 concurrent catalog and credential reads and returns independent results', async () => {
+      const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+      const registryCredentials = { routesThroughProxy: jest.fn(async () => false) }
+      const service = new ImageResolverService(repository, registryCredentials as any)
+
+      const results = await Promise.all(
+        Array.from({ length: 100 }, () => service.resolve(organization, 'quay.io/acme/app:v1')),
+      )
+      await service.resolve(organization, 'quay.io/acme/app:v1')
+
+      expect(createQueryBuilder).toHaveBeenCalledTimes(1)
+      expect(registryCredentials.routesThroughProxy).toHaveBeenCalledTimes(2)
+      expect(results[0]).not.toBe(results[1])
+      results[0].ref = 'mutated'
+      expect(results[1].ref).toBe(`quay.io/acme/app@${DIGEST}`)
+    })
+
+    it('expires catalog entries after ten seconds and always revalidates sequential credential reads', async () => {
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000)
+      try {
+        const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+        const registryCredentials = { routesThroughProxy: jest.fn(async () => false) }
+        const service = new ImageResolverService(repository, registryCredentials as any)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+
+        now.mockReturnValue(12_000)
+        await service.resolve(organization, 'quay.io/acme/app:v1')
+
+        expect(createQueryBuilder).toHaveBeenCalledTimes(2)
+        expect(registryCredentials.routesThroughProxy).toHaveBeenCalledTimes(2)
+      } finally {
+        now.mockRestore()
+      }
+    })
+
+    it('retries a failed catalog read without caching the failure', async () => {
+      const { repository, createQueryBuilder } = makeRepository(undefined)
+      const builder = repository.createQueryBuilder('version')
+      jest.mocked(builder.getRawOne).mockRejectedValueOnce(new Error('database unavailable'))
+      const service = new ImageResolverService(repository, noLogins)
+      await expect(service.resolve(organization, 'quay.io/acme/app:v1')).rejects.toThrow('database unavailable')
+
+      jest.mocked(builder.getRawOne).mockResolvedValue({ digest: DIGEST, imageId: 'img-1' })
+      await expect(service.resolve(organization, 'quay.io/acme/app:v1')).resolves.toMatchObject({
+        ref: `quay.io/acme/app@${DIGEST}`,
+      })
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+    })
+
+    it('retries a failed credential read without caching the failure', async () => {
+      const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+      const registryCredentials = {
+        routesThroughProxy: jest.fn().mockRejectedValueOnce(new Error('database unavailable')).mockResolvedValue(false),
+      }
+      const service = new ImageResolverService(repository, registryCredentials as any)
+      await expect(service.resolve(organization, 'quay.io/acme/app:v1')).rejects.toThrow('database unavailable')
+      await service.resolve(organization, 'quay.io/acme/app:v1')
+
+      expect(registryCredentials.routesThroughProxy).toHaveBeenCalledTimes(2)
+      expect(createQueryBuilder).toHaveBeenCalledTimes(1)
+    })
+
+    it('invalidates only the requested organization', async () => {
+      const { repository, createQueryBuilder } = makeRepository({ digest: DIGEST, imageId: 'img-1' })
+      const service = new ImageResolverService(repository, noLogins)
+      const otherOrganization = { id: 'org-2' } as Organization
+      await service.resolve(organization, 'quay.io/acme/app:v1')
+      await service.resolve(otherOrganization, 'quay.io/acme/app:v1')
+
+      service.invalidateOrganization('org-1')
+      await service.resolve(organization, 'quay.io/acme/app:v1')
+      await service.resolve(otherOrganization, 'quay.io/acme/app:v1')
+
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+    })
+
+    it('does not write an in-flight result invalidated before its loader completes', async () => {
+      const { repository, createQueryBuilder } = makeRepository(undefined)
+      const builder = repository.createQueryBuilder('version')
+      let finish!: (value: { digest: string; imageId: string }) => void
+      jest.mocked(builder.getRawOne).mockReturnValue(new Promise((resolve) => (finish = resolve)))
+      const service = new ImageResolverService(repository, noLogins)
+      const first = service.resolve(organization, 'quay.io/acme/app:v1')
+      await Promise.resolve()
+      service.invalidateOrganization('org-1')
+      finish({ digest: DIGEST, imageId: 'img-1' })
+      await first
+
+      await service.resolve(organization, 'quay.io/acme/app:v1')
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
     })
   })
 
