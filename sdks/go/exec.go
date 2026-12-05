@@ -8,6 +8,8 @@ import "C"
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"runtime/cgo"
 	"sort"
@@ -20,9 +22,12 @@ import (
 
 // ExecResult contains the result of a buffered command execution.
 type ExecResult struct {
-	ExitCode int
-	Stdout   string
-	Stderr   string
+	ExitCode        int
+	Stdout          string
+	Stderr          string
+	StdoutTruncated bool
+	StderrTruncated bool
+	ErrorMessage    string
 }
 
 // envMapToFlatPairs flattens an env map into a [k0, v0, k1, v1, ...]
@@ -569,11 +574,12 @@ func (b *Box) Command(name string, arg ...string) *Cmd {
 }
 
 // Cmd represents a command to execute inside a box.
-// It mirrors the os/exec.Cmd pattern: callers configure Env/Dir/Timeout
-// on the struct before invoking Run/Output/CombinedOutput. Zero-value
-// fields inherit the container default — same semantics as os/exec.Cmd
-// with the addition of Timeout, which bounds wall-clock lifetime
-// (zero = unbounded, matching the C-FFI's `timeout_secs <= 0` convention).
+// It mirrors the os/exec.Cmd pattern: callers configure Env/Dir/User/Timeout
+// (and optionally Sync/MaxOutputBytes) on the struct before invoking
+// Exec/Run/Output/CombinedOutput. Zero-value fields inherit the container
+// default — same semantics as os/exec.Cmd with the addition of Timeout, which
+// bounds wall-clock lifetime (zero = unbounded for streaming, or 30s default
+// when Sync is true).
 type Cmd struct {
 	Path   string
 	Args   []string
@@ -585,21 +591,179 @@ type Cmd struct {
 	// Dir is the working directory inside the container. Empty inherits
 	// the container default. Named Dir (not WorkingDir) to match os/exec.
 	Dir string
-	// Timeout bounds wall-clock lifetime. Zero = no timeout.
+	// User is the user the process runs as, in Docker's
+	// "<name|uid>[:<group|gid>]" form. Empty inherits the box default.
+	User string
+	// Timeout bounds wall-clock lifetime. Zero = no timeout for streaming,
+	// or 30s default when Sync is true.
 	Timeout time.Duration
+	// Sync opts in to the synchronous non-interactive fast path (POST /exec
+	// with sync: true) instead of streaming execution. When Sync is true,
+	// canceling ctx only stops waiting locally and does not terminate a
+	// command already submitted to the runtime or guest; set Timeout to
+	// bound command execution duration.
+	Sync bool
+	// MaxOutputBytes caps per-stream captured output in bytes when Sync is
+	// true (0 = runtime default 1 MiB). Setting MaxOutputBytes when Sync is
+	// false returns ErrInvalidArgument.
+	MaxOutputBytes int
 
 	box      *Box
 	exitCode int
 	done     bool
 }
 
-// Run executes the command. If Stdout/Stderr are set, output is streamed to them.
+// Exec executes the command and returns the buffered result.
+// When Sync is true, it uses the synchronous non-interactive fast path and
+// populates StdoutTruncated, StderrTruncated, and ErrorMessage; if Stdout or
+// Stderr writers are set, the captured output is also written to them.
+// Canceling ctx while Sync is true only stops waiting locally and does not
+// terminate a command already submitted to the runtime or guest; set
+// Cmd.Timeout to bound command execution duration.
+func (c *Cmd) Exec(ctx context.Context) (*ExecResult, error) {
+	if c == nil || c.box == nil {
+		return nil, errBoxClosed
+	}
+	if c.Sync {
+		res, err := c.box.execSync(ctx, c.Path, c.Args, &syncExecConfig{
+			Env:            c.Env,
+			WorkingDir:     c.Dir,
+			User:           c.User,
+			Timeout:        c.Timeout,
+			MaxOutputBytes: c.MaxOutputBytes,
+		})
+		if err != nil {
+			return nil, err
+		}
+		c.exitCode = res.ExitCode
+		c.done = true
+		var writeErr error
+		if c.Stdout != nil && res.Stdout != "" {
+			if _, werr := io.WriteString(c.Stdout, res.Stdout); werr != nil {
+				writeErr = joinErrors(writeErr, werr)
+			}
+		}
+		if c.Stderr != nil && res.Stderr != "" {
+			if _, werr := io.WriteString(c.Stderr, res.Stderr); werr != nil {
+				writeErr = joinErrors(writeErr, werr)
+			}
+		}
+		if writeErr != nil {
+			return res, writeErr
+		}
+		return res, nil
+	}
+	if c.MaxOutputBytes != 0 {
+		return nil, &Error{
+			Code:    ErrInvalidArgument,
+			Message: "max_output_bytes requires Sync=true",
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.box.runtime == nil {
+		return nil, errBoxClosed
+	}
+	c.box.runtime.agentMu.RLock()
+	runtimeClosed := c.box.runtime.agentClosed
+	if !runtimeClosed && c.box.runtime.closing != nil {
+		select {
+		case <-c.box.runtime.closing:
+			runtimeClosed = true
+		default:
+		}
+	}
+	c.box.runtime.agentMu.RUnlock()
+	if runtimeClosed {
+		return nil, ErrRuntimeClosed
+	}
+
+	var stdoutBuf, stderrBuf []byte
+	var stdoutCapture, stderrCapture *errCaptureWriter
+	stdoutWriter := io.Writer(&bytesCollector{buf: &stdoutBuf})
+	if c.Stdout != nil {
+		stdoutCapture = &errCaptureWriter{w: c.Stdout}
+		stdoutWriter = io.MultiWriter(stdoutWriter, stdoutCapture)
+	}
+	stderrWriter := io.Writer(&bytesCollector{buf: &stderrBuf})
+	if c.Stderr != nil {
+		stderrCapture = &errCaptureWriter{w: c.Stderr}
+		stderrWriter = io.MultiWriter(stderrWriter, stderrCapture)
+	}
+
+	execution, err := c.box.StartExecution(ctx, c.Path, c.Args, &ExecutionOptions{
+		Stdout:     stdoutWriter,
+		Stderr:     stderrWriter,
+		Env:        c.Env,
+		WorkingDir: c.Dir,
+		User:       c.User,
+		Timeout:    c.Timeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer execution.Close()
+
+	if execution.Stdin != nil {
+		if err := execution.Stdin.Close(); err != nil {
+			return nil, err
+		}
+	}
+
+	exitCode, err := execution.Wait(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	c.exitCode = exitCode
+	c.done = true
+	res := &ExecResult{
+		ExitCode: exitCode,
+		Stdout:   string(stdoutBuf),
+		Stderr:   string(stderrBuf),
+	}
+	var writeErr error
+	if stdoutCapture != nil {
+		writeErr = joinErrors(writeErr, stdoutCapture.firstErr())
+	}
+	if stderrCapture != nil {
+		writeErr = joinErrors(writeErr, stderrCapture.firstErr())
+	}
+	if writeErr != nil {
+		return res, writeErr
+	}
+	return res, nil
+}
+
+// Run executes the command. If Stdout/Stderr are set, output is written to them.
+// When Sync is true, Run returns an error wrapping ErrOutputTruncated if any
+// requested output stream (non-nil Stdout or Stderr) was truncated (exceeded
+// MaxOutputBytes or guest output buffering dropped data).
 func (c *Cmd) Run(ctx context.Context) error {
+	if c == nil || c.box == nil {
+		return errBoxClosed
+	}
+	if !c.Sync && c.MaxOutputBytes != 0 {
+		return &Error{
+			Code:    ErrInvalidArgument,
+			Message: "max_output_bytes requires Sync=true",
+		}
+	}
+	if c.Sync {
+		res, err := c.Exec(ctx)
+		if res == nil {
+			return err
+		}
+		return joinErrors(err, c.syncTruncationError(res))
+	}
+
 	execution, err := c.box.StartExecution(ctx, c.Path, c.Args, &ExecutionOptions{
 		Stdout:     c.Stdout,
 		Stderr:     c.Stderr,
 		Env:        c.Env,
 		WorkingDir: c.Dir,
+		User:       c.User,
 		Timeout:    c.Timeout,
 	})
 	if err != nil {
@@ -618,6 +782,9 @@ func (c *Cmd) Run(ctx context.Context) error {
 }
 
 // Output runs the command and returns its standard output.
+// When Sync is true, it returns the captured bytes along with an error
+// wrapping ErrOutputTruncated if stdout (or a pre-configured Stderr writer)
+// was truncated (exceeded MaxOutputBytes or guest output buffering dropped data).
 func (c *Cmd) Output(ctx context.Context) ([]byte, error) {
 	var buf bytes.Buffer
 	c.Stdout = &buf
@@ -626,6 +793,9 @@ func (c *Cmd) Output(ctx context.Context) ([]byte, error) {
 }
 
 // CombinedOutput runs the command and returns combined stdout and stderr.
+// When Sync is true, it returns the captured bytes along with an error
+// wrapping ErrOutputTruncated if either stdout or stderr was truncated (exceeded
+// MaxOutputBytes or guest output buffering dropped data).
 func (c *Cmd) CombinedOutput(ctx context.Context) ([]byte, error) {
 	var buf bytes.Buffer
 	c.Stdout = &buf
@@ -646,4 +816,56 @@ type bytesCollector struct {
 func (w *bytesCollector) Write(p []byte) (int, error) {
 	*w.buf = append(*w.buf, p...)
 	return len(p), nil
+}
+
+type errCaptureWriter struct {
+	mu  sync.Mutex
+	w   io.Writer
+	err error
+}
+
+func (e *errCaptureWriter) Write(p []byte) (int, error) {
+	if e.w == nil {
+		return len(p), nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.err != nil {
+		return len(p), nil
+	}
+	if _, err := e.w.Write(p); err != nil {
+		e.err = err
+	}
+	return len(p), nil
+}
+
+func (e *errCaptureWriter) firstErr() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.err
+}
+
+func (c *Cmd) syncTruncationError(res *ExecResult) error {
+	outTrunc := c.Stdout != nil && res.StdoutTruncated
+	errTrunc := c.Stderr != nil && res.StderrTruncated
+	switch {
+	case outTrunc && errTrunc:
+		return fmt.Errorf("%w (stdout and stderr)", ErrOutputTruncated)
+	case outTrunc:
+		return fmt.Errorf("%w (stdout)", ErrOutputTruncated)
+	case errTrunc:
+		return fmt.Errorf("%w (stderr)", ErrOutputTruncated)
+	default:
+		return nil
+	}
+}
+
+func joinErrors(a, b error) error {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	return errors.Join(a, b)
 }

@@ -860,6 +860,72 @@ local-only host listener that accepts repeated connections.
 
 ### Command execution
 
+#### Synchronous execution (`boxlite_box_exec_sync`)
+
+```c
+typedef struct CSyncExecResult {
+    int exit_code;
+    char* stdout_text;     // Always non-NULL, NUL-terminated (stdout_len + 1 bytes)
+    size_t stdout_len;     // Exact byte length (preserves interior NULs)
+    char* stderr_text;     // Always non-NULL, NUL-terminated (stderr_len + 1 bytes)
+    size_t stderr_len;     // Exact byte length (preserves interior NULs)
+    bool stdout_truncated;
+    bool stderr_truncated;
+    char* error_message;   // NULL when none
+} CSyncExecResult;
+
+typedef void (*CBoxSyncExecCb)(
+    CSyncExecResult* result,
+    CBoxliteError* error,
+    void* user_data
+);
+
+BoxliteErrorCode boxlite_box_exec_sync(
+    CBoxHandle* handle,
+    const BoxliteCommand* cmd,
+    size_t max_output_bytes,
+    CBoxSyncExecCb cb,
+    void* user_data,
+    CBoxliteError* out_error
+);
+
+void boxlite_free_sync_exec_result(CSyncExecResult* result);
+```
+
+Queues a non-interactive execution (`cmd->tty` must be `0`) and delivers the
+result via `boxlite_runtime_drain`. `cmd->timeout_secs == 0.0` uses the default
+30-second timeout (not no timeout); non-zero `timeout_secs` must be in
+`0.1..=300.0`. Pass `0` for `max_output_bytes` to use the 1 MiB default. On
+success, the callback owns `result` and must free it with
+`boxlite_free_sync_exec_result` (NULL-safe). Shares the strict
+`BoxliteCommand` validation contract documented under
+[BoxliteCommand validation](#boxlitecommand-validation).
+
+#### BoxliteCommand validation
+
+Both `boxlite_box_exec` (streaming) and `boxlite_box_exec_sync` (synchronous)
+share strict `BoxliteCommand` validation and return `InvalidArgument` before
+starting the command when: `cmd->command` is `NULL` or invalid UTF-8; `argc` or
+`env_count` is negative, or positive with a `NULL` array pointer (including
+`env_count == 1`, where `env_pairs` must still be non-`NULL`); any entry in
+`args[0..argc)` or paired `env_pairs[0..env_count-(env_count%2))` is `NULL` or
+invalid UTF-8 (`env_count` counts string entries, not key/value pairs, and an
+odd trailing element is not read); or non-`NULL` `workdir` or `user` is invalid
+UTF-8.
+
+```c
+BoxliteErrorCode boxlite_box_exec(
+    CBoxHandle* handle,
+    const BoxliteCommand* cmd,
+    CExecutionHandle** out_execution,
+    CBoxliteError* out_error
+);
+```
+
+For streaming execution, register callbacks on the returned `CExecutionHandle*`
+with `boxlite_execution_on_stdout`, `boxlite_execution_on_stderr`, and
+`boxlite_execution_on_exit` (see `sdks/c/include/boxlite.h`).
+
 #### Live execution inventory and recovery
 
 `boxlite_box_executions_list(box, callback, user_data, out_error)` queues a

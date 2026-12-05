@@ -119,6 +119,7 @@ class SyncSimpleBox:
         self._name = name
         self._reuse_existing = reuse_existing
         self._box: SyncBox | None = None
+        self._started: bool = False
         self._created: bool | None = None
         self._executions = None
 
@@ -140,17 +141,20 @@ class SyncSimpleBox:
         else:
             self._box = self._runtime.create(self._box_opts, name=self._name)
             self._created = True
+        self._started = True
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         """Exit context - stops the box, then stops runtime if owned."""
-        # Stop the box (SyncBox.stop() is already sync)
-        if self._box is not None:
-            self._box.stop()
-
-        # Stop runtime if we own it
-        if self._owns_runtime:
-            self._runtime.stop()
+        try:
+            # Stop the box (SyncBox.stop() is already sync)
+            if self._box is not None:
+                self._box.stop()
+        finally:
+            self._started = False
+            # Stop runtime if we own it
+            if self._owns_runtime:
+                self._runtime.stop()
 
     @property
     def id(self) -> str:
@@ -178,6 +182,8 @@ class SyncSimpleBox:
         user: str | None = None,
         timeout: float | None = None,
         cwd: str | None = None,
+        sync: bool = False,
+        max_output_bytes: int | None = None,
     ) -> ExecResult:
         """
         Execute a command in the box synchronously.
@@ -188,23 +194,52 @@ class SyncSimpleBox:
             env: Environment variables as dict
             user: User to run as (format: <name|uid>[:<group|gid>], like docker exec --user).
                   If None, uses the container's default user from image config.
-            timeout: Execution timeout in seconds (default: no timeout).
+            timeout: Execution timeout in seconds (default: no timeout for streaming,
+                     30.0s in 0.1..=300.0 when sync=True).
             cwd: Working directory inside the container (default: container's configured workdir).
+            sync: If True, use the synchronous non-interactive fast path (default: False).
+            max_output_bytes: Per-stream capture limit in bytes when sync=True
+                              (1024..=10485760, default: 1 MiB).
 
         Returns:
-            ExecResult with exit_code, stdout, and stderr
+            ExecResult with exit_code, stdout, and stderr (plus truncation flags when sync=True)
 
         Example:
             result = box.exec("ls", "-la")
             print(f"Exit code: {result.exit_code}")
             print(f"Output: {result.stdout}")
         """
+        if not sync and max_output_bytes is not None:
+            raise ValueError("max_output_bytes requires sync=True")
+
+        arg_list = list(args) if args else None
+        env_list = list(env.items()) if env else None
+
+        if sync:
+            if not self._started or self._box is None:
+                raise RuntimeError("SimpleBox is not running")
+            res = self._box.exec_sync(
+                cmd,
+                args=arg_list,
+                env=env_list,
+                user=user,
+                timeout_secs=timeout,
+                cwd=cwd,
+                max_output_bytes=max_output_bytes,
+            )
+            return ExecResult(
+                exit_code=res.exit_code,
+                stdout=res.stdout,
+                stderr=res.stderr,
+                error_message=res.error_message,
+                stdout_truncated=res.stdout_truncated,
+                stderr_truncated=res.stderr_truncated,
+            )
+
         # Run the entire exec+collect as a single async operation through
         # the greenlet bridge. This avoids the deadlock that occurs with
         # sequential sync iteration (stdout then stderr), where filling one
         # pipe buffer blocks the process while we're reading the other.
-        arg_list = list(args) if args else None
-        env_list = list(env.items()) if env else None
 
         # Access the underlying async Box directly
         async_box = self._box._box
@@ -307,6 +342,7 @@ class SyncSimpleBox:
     def stop(self) -> None:
         """Stop the box (preserves state for restart)."""
         self._box.stop()
+        self._started = False
 
     def metrics(self):
         """Get box metrics (CPU, memory usage)."""

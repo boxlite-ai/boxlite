@@ -631,6 +631,14 @@ BoxliteErrorCode boxlite_execution_resize_tty(CExecutionHandle* execution, int r
 void boxlite_execution_free(CExecutionHandle* execution);
 ```
 
+> **Strict `BoxliteCommand` validation:** Both `boxlite_box_exec` (streaming)
+> and `boxlite_box_exec_sync` (sync) reject `NULL` or invalid UTF-8 `command`,
+> negative `argc`/`env_count` (or positive counts with `NULL` pointers, including
+> `env_count == 1`), any `NULL` or invalid UTF-8 entry in `args[0..argc)` or
+> paired `env_pairs[0..env_count-(env_count%2))` (`env_count` counts string
+> entries, not pairs, and an odd trailing element is not read), and invalid
+> UTF-8 `workdir`/`user` with `InvalidArgument` before starting the command.
+
 **Example: structured command with options**
 
 ```c
@@ -652,6 +660,22 @@ if (boxlite_execute(box, &cmd, my_callback, NULL, &execution, &error) == Ok) {
     boxlite_execution_free(execution);
 }
 ```
+
+#### Synchronous Non-Interactive Execution
+
+`boxlite_box_exec_sync(box, &cmd, max_output_bytes, cb, user_data, &error)` runs a
+non-interactive command to completion and delivers a `CSyncExecResult*` via the
+runtime event queue (`boxlite_runtime_drain`). Pass `0` for `max_output_bytes`
+to use the 1 MiB default (valid non-zero range: `1024..=10485760`), and `0.0`
+for `cmd->timeout_secs` to use the default 30-second timeout (valid non-zero
+range: `0.1..=300.0` seconds; `cmd->tty` must be `0`).
+
+`stdout_text` and `stderr_text` are always non-NULL and NUL-terminated
+(`len + 1` bytes allocated), while `stdout_len` and `stderr_len` store the exact
+byte lengths of the returned UTF-8 text (preserving any interior NULs; after
+lossy UTF-8 conversion this may differ from the raw guest byte count). Check
+`stdout_truncated` / `stderr_truncated` and `error_message` (NULL when absent),
+and release the result with `boxlite_free_sync_exec_result`.
 
 #### Live Execution Discovery and Recovery
 

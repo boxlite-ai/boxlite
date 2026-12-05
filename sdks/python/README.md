@@ -459,6 +459,12 @@ Handle to a running or stopped box.
 - `exec(command, args=None, env=None, tty=False, user=None, timeout_secs=None, cwd=None) -> Execution`
   Execute a command in the box (async); `args` is a list
 
+- `exec_sync(command, args=None, env=None, user=None, timeout_secs=None, cwd=None, max_output_bytes=None) -> SyncExecResult`
+  Execute a non-interactive command synchronously and return bounded output (async).
+  - `timeout_secs`: Execution timeout in seconds (`0.1..=300.0`, default: `30.0`)
+  - `max_output_bytes`: Per-stream capture limit in bytes (`1024..=10485760`, default: `1048576`)
+  - Returns `SyncExecResult(exit_code, stdout, stderr, stdout_truncated, stderr_truncated, error_message)`
+
 - `stop() -> None`
   Stop the box gracefully (async)
 
@@ -589,12 +595,15 @@ Context manager for basic execution with automatic cleanup.
 
 **Methods:**
 
-- `exec(cmd, *args, env=None, user=None, timeout=None, cwd=None) -> ExecResult`
+- `exec(cmd, *args, env=None, user=None, timeout=None, cwd=None, sync=False, max_output_bytes=None) -> ExecResult`
   Execute command and wait for result
   - `env`: Dict of environment variables (e.g., `{"FOO": "bar"}`)
   - `user`: Run as user (format: `name` or `uid:gid`, like `docker exec --user`)
-  - `timeout`: Timeout in seconds (default: no timeout)
+  - `timeout`: Timeout in seconds (default: no timeout for streaming; `0.1..=300.0`, default `30.0` when `sync=True`)
   - `cwd`: Working directory inside the container
+  - `sync`: If `True`, use the synchronous non-interactive fast path (default: `False`)
+  - `max_output_bytes`: Per-stream capture limit in bytes when `sync=True` (`1024..=10485760`, default: `1048576`; raises `ValueError` if set when `sync=False`)
+  - Low-level bounded synchronous execution is also available via `Box.exec_sync(...)` and `SyncBox.exec_sync(...)`
 
 **Example:**
 
