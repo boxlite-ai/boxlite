@@ -232,8 +232,15 @@ and permanent deletion of the entire App require `delete:apps`.
 | `GET` / WebSocket | `/v1/{organizationId}/apps/{app}/envs/{env}/db/connect` | Opens a read-only PostgreSQL session by default. Writes require `write=1` and write permission. The proxy authenticates to the hosted database over TLS using SCRAM-SHA-256 or password authentication. |
 | HTTP / WebSocket | `/internal/apps/ingress/{environmentId}/...` | Proxy-authenticated App ingress. Validates the preview or bound hostname, then applies App access and end-user authentication. |
 | HTTP | `/internal/apps/sv/v1/...` | Environment-token-authenticated Supervisor callbacks and release data. |
-| HTTP | `/internal/apps/auth/...` | Organization-aware App OAuth flow; independent of the dashboard's OIDC session. |
+| `GET` | `/api/apps/auth/start` | Starts a hosted App sign-in on the public API origin and redirects the browser to its provider. |
+| `GET`, `POST` | `/api/apps/auth/callback/{provider}` | Uses the signed state to select the organization and hands the browser back to the App. Apple returns the authorization code by form POST. |
 | `GET` | `/internal/apps/artifacts/{version}/{file}` | Agent instructions and Supervisor binaries bundled with the API image. |
+
+Register the full callback URL for each stage on both platform-managed and App-owned
+OAuth clients before switching traffic. For example, a GitHub client for
+`https://api.example.com` uses `https://api.example.com/api/apps/auth/callback/github`.
+The API scopes its PKCE verifier cookie to `/api/apps/auth/`. The browser completes
+sign-in on the App's own origin at `/.boxlite/auth/complete`.
 
 An early purge closes the restore window before resource cleanup starts. If cleanup
 fails partway through, retry the same request or let the App worker retry on its
