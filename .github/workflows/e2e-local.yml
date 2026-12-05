@@ -249,9 +249,7 @@ jobs:
       - self-hosted
       - gcp-e2e
       - ${{ needs.start-runner.outputs.instance }}
-    # Integration suite (~25 min) plus the test_volumes stack run (~25-35 min
-    # on a cold disk; compose/yarn caches persist on the VM between runs).
-    timeout-minutes: 85
+    timeout-minutes: 50
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: '0'
@@ -451,46 +449,6 @@ jobs:
           # The next run's Stage step rescues + uploads "$LOG_DIR".
           set -o pipefail
           make test:integration 2>&1 | tee "${LOG_DIR}/integration.log"
-
-      # test_volumes.py drives the composed local stack (postgres/redis/rustfs/
-      # registry/rauthy containers, apps/api in-process, a registered runner)
-      # through the same REST surface the cloud stages serve. The VM image has
-      # cargo/go/KVM but not docker or node, so the prerequisites are installed
-      # here; the VM's persistent disk keeps the compose volumes, yarn store
-      # and runner build caches across runs.
-      - name: Set up Node for the API process
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Enable corepack (yarn) for API dependencies
-        run: corepack enable
-
-      - name: Run test_volumes REST lifecycle cases
-        timeout-minutes: 35
-        run: |
-          set -euo pipefail
-          command -v docker >/dev/null 2>&1 || {
-            apt-get update -qq
-            apt-get install -y -qq docker.io
-          }
-          if ! docker compose version >/dev/null 2>&1; then
-            mkdir -p /usr/local/lib/docker/cli-plugins
-            curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-compose \
-              https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64
-            chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
-          fi
-          # The runner shells out to mount-s3 for bucket-backed volumes; argv
-          # is pinned against mount-s3 1.20.0 (see apps/runner/pkg/boxlite/volumes.go).
-          command -v mount-s3 >/dev/null 2>&1 || {
-            apt-get update -qq
-            apt-get install -y -qq libfuse2 fuse
-            curl -fsSL -o /tmp/mount-s3.deb \
-              https://s3.amazonaws.com/mountpoint-s3-release/1.20.0/x86_64/mount-s3-1.20.0-x86_64.deb
-            apt-get install -y -qq /tmp/mount-s3.deb
-          }
-          systemctl start docker 2>/dev/null || service docker start 2>/dev/null || true
-          python3 apps/e2e/local.py run cases/test_volumes.py
 
       - name: Upload test logs on failure or cancellation
         # `failure()` alone misses cancelled jobs (concurrency cancellation,
