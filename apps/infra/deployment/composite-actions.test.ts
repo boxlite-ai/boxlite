@@ -100,7 +100,7 @@ test('every apps/infra step runs a script apps/infra declares', () => {
       const shared = container.defaults?.run?.['working-directory'] ?? document.defaults?.run?.['working-directory']
       for (const step of container.steps ?? []) {
         if (step.run === undefined) continue
-        if ((step['working-directory'] ?? shared) !== 'apps/infra') continue
+        if (!/(^|\/)apps\/infra$/.test(step['working-directory'] ?? shared ?? '')) continue
         for (const [, script] of String(step.run).matchAll(/npm run (?:--silent )?([A-Za-z0-9:_-]+)/g)) {
           assert.ok(scripts.has(script), `${name} runs 'npm run ${script}', which apps/infra does not declare`)
           checked += 1

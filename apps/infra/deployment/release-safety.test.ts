@@ -1878,7 +1878,7 @@ test('every workflow that selects a deployment Environment does so from an allow
  * `runner-update.ts`), and pinning the set is what makes a sixth one a reviewed
  * addition rather than one that appeared.
  */
-const SESSION_CHECKING = /npm run (?:--silent )?(?:mstage login|mdeploy|runner:build|runner:promote|runner:update)\b/
+const SESSION_CHECKING = /(?:npm run (?:--silent )?(?:mstage login|mdeploy|runner:build|runner:promote|runner:update)\b|verified-mdeploy\.mjs)/
 
 test('every workflow and composite session-checking step receives its caller token', () => {
   const workflowDirectory = join(REPO_ROOT, '.github/workflows')
@@ -1912,7 +1912,7 @@ test('every workflow and composite session-checking step receives its caller tok
   }
   // Plan read; grouped image check; Runner check/build; two apply callers;
   // and the reusable image wrapper's session check.
-  assert.equal(checked, 9, `expected every session-checking step swept, saw ${checked}`)
+  assert.equal(checked, 11, `expected every session-checking step swept, saw ${checked}`)
 })
 
 test('API publishing builds once and promotes that exact image without rebuilding', () => {
