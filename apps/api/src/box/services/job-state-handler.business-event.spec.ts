@@ -167,6 +167,22 @@ describe('JobStateHandlerService business events', () => {
     expect(boxRepository.findOne).not.toHaveBeenCalled()
   })
 
+  // The daemon version travels in the job's result metadata; recording it with
+  // the STARTED state is what dashboard version filters read.
+  it('carries the reported daemon version into the create completion write', async () => {
+    const completeCreateBox = jest.fn().mockResolvedValue({ id: 'box-1', organizationId: 'org-1' })
+    const service = makeService(BoxDesiredState.STARTED, jest.fn(), 'org-1', completeCreateBox)
+    const created = job(JobType.CREATE_BOX, JobStatus.COMPLETED)
+    created.resultMetadata = JSON.stringify({ daemonVersion: '2.4.1' })
+
+    await service.handleJobCompletion(created)
+
+    expect(completeCreateBox).toHaveBeenCalledWith(
+      'box-1',
+      expect.objectContaining({ state: 'started', errorReason: null, daemonVersion: '2.4.1' }),
+    )
+  })
+
   // The event claims the outcome was persisted, so a failed write must not emit it.
   it('records nothing when the box row cannot be written', async () => {
     const service = makeService(

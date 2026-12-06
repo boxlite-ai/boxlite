@@ -343,6 +343,23 @@ describe('CommerceBoxLimitService', () => {
     expect(get).toHaveBeenCalledTimes(2)
   })
 
+  it('serves the plan catalog from a valid shared cache record without contacting Commerce', async () => {
+    const catalogKey = 'commerce:plan-catalog:v1:https%3A%2F%2Fcommerce.test%2Fapi%2Fbilling'
+    const cached = JSON.stringify({ plans: catalog, expiresAt: Date.now() + 30_000 })
+    get.mockResolvedValueOnce({ data: { plan: { planId: 'pro', entitlements: 'active' } } })
+    const { service, redis } = makeService(
+      {},
+      { get: jest.fn(async (key: string) => (key === catalogKey ? cached : null)) },
+    )
+
+    await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
+
+    expect(get).toHaveBeenCalledTimes(1)
+    expect(get.mock.calls[0][0]).toContain('/organization/')
+    expect(redis.set).toHaveBeenCalledTimes(1)
+    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 30)
+  })
+
   it('serves later organizations from the local plan catalog copy without a new request', async () => {
     get.mockImplementation(async (url: string) =>
       url.includes('/organization/')
