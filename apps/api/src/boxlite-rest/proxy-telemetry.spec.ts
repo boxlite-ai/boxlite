@@ -294,12 +294,15 @@ describe('runner proxy telemetry', () => {
   ])('records an upstream %s once across terminal callbacks', async (status, message) => {
     const { options, req, res } = await httpHarness()
     const upstreamReq = proxyRequest()
+    const closeListeners = res.listenerCount('close')
     options.on!.proxyReq!(upstreamReq as any, req as any, res as any, {} as any)
     const error = Object.assign(new Error(message), { code: status === 'timeout' ? 'ETIMEDOUT' : 'ECONNRESET' })
     if (status === 'timeout') upstreamReq.emit('timeout')
+    upstreamReq.emit('error', error)
     options.on!.error!(error, req as any, res as any)
     options.on!.error!(error, req as any, res as any)
 
+    expect(res.listenerCount('close')).toBe(closeListeners)
     expect(spans('box.runner_proxy_upstream')).toHaveLength(1)
     expect(spans('box.runner_proxy_upstream')[0].status.code).toBe(SpanStatusCode.ERROR)
     expect(spans('box.runner_proxy_connect')).toHaveLength(1)
