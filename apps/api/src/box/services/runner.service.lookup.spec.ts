@@ -71,3 +71,61 @@ describe('RunnerService lookup caching', () => {
     expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(2)
   })
 })
+
+describe('RunnerService scheduling status and the local lookup cache', () => {
+  // The repository serves a fresh snapshot per read whose scheduling state is
+  // the test's stand-in for database truth, so a stale local cache entry can
+  // only be detected by re-reading the repository.
+  function makeCachingService() {
+    const dbState = { unschedulable: false }
+    const makeRunner = () => ({ id: 'runner-1', apiVersion: '2', state: 'ready', unschedulable: dbState.unschedulable })
+    const runnerRepository = {
+      findOne: jest.fn(async () => makeRunner()),
+      findOneOrFail: jest.fn(async () => makeRunner()),
+      save: jest.fn(async (runner: unknown) => runner),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+    }
+    const queryCache = { remove: jest.fn().mockResolvedValue(undefined) }
+    const entityManager = { delete: jest.fn().mockResolvedValue(undefined) }
+    const dataSource = {
+      queryResultCache: queryCache,
+      transaction: jest.fn(async (work: (em: typeof entityManager) => Promise<unknown>) => work(entityManager)),
+    }
+    const service = new RunnerService(
+      runnerRepository as any,
+      {} as any,
+      { count: jest.fn().mockResolvedValue(0) } as any,
+      {} as any,
+      { getOrThrow: jest.fn().mockReturnValue(1) } as any,
+      {} as any,
+      { emitAsync: jest.fn().mockResolvedValue(undefined) } as any,
+      dataSource as any,
+      {} as any,
+    )
+    return { service, dbState, runnerRepository, queryCache }
+  }
+
+  it('re-reads the repository after updateSchedulingStatus instead of serving the stale local snapshot', async () => {
+    const { service, dbState, runnerRepository } = makeCachingService()
+
+    await service.findOne('runner-1')
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
+
+    dbState.unschedulable = true
+    await service.updateSchedulingStatus('runner-1', true)
+
+    const after = await service.findOne('runner-1')
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(2)
+    expect(after?.unschedulable).toBe(true)
+  })
+
+  it('does not reject remove() with the stale scheduling snapshot after marking the runner unschedulable', async () => {
+    const { service, dbState } = makeCachingService()
+
+    await service.findOne('runner-1')
+    dbState.unschedulable = true
+    await service.updateSchedulingStatus('runner-1', true)
+
+    await expect(service.remove('runner-1')).resolves.toBeUndefined()
+  })
+})

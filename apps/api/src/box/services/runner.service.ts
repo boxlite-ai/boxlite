@@ -857,6 +857,7 @@ export class RunnerService {
     const runner = await this.findOneOrFail(id)
     runner.unschedulable = unschedulable
     await this.runnerRepository.save(runner)
+    this.invalidateRunnerCache(id)
     return runner
   }
 
