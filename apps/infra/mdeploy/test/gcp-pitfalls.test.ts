@@ -326,7 +326,7 @@ test('the runner is told to mount with the tool its host was actually given', ()
    * every box that asks for a volume fails on a missing executable.
    */
   const source = sourceOf('runners')
-  assert.match(source, /apt-get install -y gcsfuse/, 'the host is not given gcsfuse')
+  assert.match(source, /apt_with_lock_retry install -y gcsfuse/, 'the host is not given gcsfuse')
   assert.match(source, /const VOLUME_BACKEND = 'gcs'/, 'the backend this cloud mounts with is not named')
   assert.match(source, /VOLUME_STORAGE_BACKEND: VOLUME_BACKEND/, 'the runner is not told to use it')
   /*

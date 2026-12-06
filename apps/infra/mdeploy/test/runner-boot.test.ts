@@ -65,7 +65,7 @@ test('cloud boot installs the NFS client filestore volumes mount with', () => {
   // a host without it fails the first filestore box with "unknown filesystem
   // type nfs", on an instance whose script nobody will read again.
   const script = render()
-  const installs = script.search(/^apt-get install -y .*nfs-common.*$/m)
+  const installs = script.search(/^apt_with_lock_retry install -y .*nfs-common.*$/m)
   assert.notEqual(installs, -1, 'the NFS client package is not installed')
   assert.ok(installs < script.indexOf('systemctl start boxlite-runner'))
 })
@@ -76,7 +76,7 @@ test('the script fails fast, and logs where a person can find it', () => {
   assert.match(script, /exec > \/var\/log\/runner-setup\.log 2>&1/)
   assert.match(script, /set -euo pipefail/)
   const fails = script.indexOf('set -euo pipefail')
-  const installs = script.indexOf('apt-get update')
+  const installs = script.indexOf('apt_with_lock_retry update')
   assert.ok(fails < installs, 'a half-finished bootstrap must not survive its first failure')
 })
 
