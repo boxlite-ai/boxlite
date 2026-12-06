@@ -1,3 +1,4 @@
+import { billingAdmission } from './billing-admission'
 import { BoxSecretCleanup1796083200000 } from '../../migrations/pre-deploy/1796083200000-box-secret-cleanup-migration'
 import { SecretCredentialService } from './secret-credential.service'
 import { AddSecretCredential1794873600000 } from '../../migrations/pre-deploy/1794873600000-add-secret-credential-migration'
@@ -52,6 +53,8 @@ const schema = `checkpoint_api_${process.pid}_${randomUUID().replaceAll('-', '')
 const organizationId = randomUUID()
 const otherOrganizationId = randomUUID()
 
+// Export and recovery scenarios span several transactions on the integration database.
+jest.setTimeout(60_000)
 describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => {
   let dataSource: DataSource
   let checkpoints: Repository<Checkpoint>
@@ -231,6 +234,24 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     await boxes.save(box)
     return box
   }
+
+  it.each(['disk', 'full'] as const)(
+    'blocks a %s checkpoint without a job and preserves resource ownership',
+    async (kind) => {
+      settings.memoryEnabled = true
+      const box = await source()
+      billingAdmission.replace([organizationId])
+      try {
+        await expect(service.create(organizationId, box.id, undefined, kind)).rejects.toMatchObject({
+          response: { code: 'insufficient_balance' },
+        })
+        await expect(service.create(randomUUID(), box.id, undefined, kind)).rejects.toMatchObject({ status: 404 })
+        expect(await jobs.count()).toBe(0)
+      } finally {
+        billingAdmission.replace([])
+      }
+    },
+  )
 
   function archive(checkpoint: Checkpoint): CheckpointArchive {
     return {

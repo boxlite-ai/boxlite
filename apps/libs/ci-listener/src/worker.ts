@@ -53,8 +53,9 @@ export class ConfirmedWorkerCreationRejected extends Error {
     readonly rejectedCreationEffect: string,
     readonly reason: 'admission' | 'before-persistence' | 'undispatched' | 'recorded' = 'recorded',
     readonly platformStatus?: number,
+    readonly rejection?: { code: string; message: string },
   ) {
-    super('Original CI Box creation was definitively rejected')
+    super(rejection?.message ?? 'Original CI Box creation was definitively rejected')
     if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(rejectedCreationEffect))
       throw new Error('Original CI creation operation required')
   }

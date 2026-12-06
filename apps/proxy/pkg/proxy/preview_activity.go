@@ -38,6 +38,7 @@ func (p *Proxy) recordPreviewOpen(parent context.Context, boxID string) {
 		if err != nil {
 			return "request", err
 		}
+		request.Header = boxOwner(ctx).activityHeaders()
 		request.Header.Set("Authorization", configuration.DefaultHeader["Authorization"])
 		request.Header.Set("X-BoxLite-Preview-Open", "1")
 		client := configuration.HTTPClient

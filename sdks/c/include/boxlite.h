@@ -63,6 +63,8 @@ typedef enum BoxliteErrorCode {
   // Interactive execution session was reaped server-side after disconnect.
   // Reattach is no longer possible — start a new exec.
   SessionReaped = 21,
+  // Hosted organization balance is insufficient for the operation.
+  InsufficientBalance = 22,
 } BoxliteErrorCode;
 
 // Network mode exposed by [`CNetworkInfo`].

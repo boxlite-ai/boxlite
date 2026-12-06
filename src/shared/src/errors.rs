@@ -5,7 +5,7 @@ use thiserror::Error;
 /// Result type for Boxlite operations.
 pub type BoxliteResult<T> = Result<T, BoxliteError>;
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum BoxliteError {
     #[error("unsupported engine kind")]
     UnsupportedEngine,
@@ -74,6 +74,10 @@ pub enum BoxliteError {
     /// System resource limit reached (e.g., VM address spaces exhausted).
     #[error("resource exhausted: {0}")]
     ResourceExhausted(String),
+
+    /// A hosted organization must top up before starting billable work.
+    #[error("insufficient_balance: {0}")]
+    InsufficientBalance(String),
 
     /// An interactive execution session was reaped server-side after the
     /// client disconnected and did not reconnect within the grace window
@@ -170,6 +174,9 @@ impl BoxliteError {
                 (400, "UnsupportedError", "unsupported")
             }
             BoxliteError::NotFound(_) => (404, "NotFoundError", "not_found"),
+            BoxliteError::InsufficientBalance(_) => {
+                (403, "InsufficientBalanceError", "insufficient_balance")
+            }
             BoxliteError::SessionReaped(_) => (410, "SessionReapedError", "session_reaped"),
             BoxliteError::AlreadyExists(_) => (409, "AlreadyExistsError", "already_exists"),
             BoxliteError::InvalidState(_) => (409, "InvalidStateError", "invalid_state"),
@@ -247,6 +254,12 @@ mod tests {
                 404,
                 "NotFoundError",
                 "not_found",
+            ),
+            (
+                BoxliteError::InsufficientBalance("余额不足请充值".into()),
+                403,
+                "InsufficientBalanceError",
+                "insufficient_balance",
             ),
             (
                 BoxliteError::SessionReaped("exec 123".into()),
@@ -377,6 +390,7 @@ mod tests {
             BoxliteError::Unsupported(String::new()),
             BoxliteError::UnsupportedEngine,
             BoxliteError::NotFound(String::new()),
+            BoxliteError::InsufficientBalance(String::new()),
             BoxliteError::SessionReaped(String::new()),
             BoxliteError::AlreadyExists(String::new()),
             BoxliteError::InvalidState(String::new()),

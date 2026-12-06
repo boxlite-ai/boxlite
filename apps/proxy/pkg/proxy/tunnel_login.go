@@ -64,7 +64,7 @@ func (p *Proxy) getAuthUrl(ctx *gin.Context, boxID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	state := loginState{Grant: *grant, ReturnTo: p.config.ProxyProtocol + "://" + ctx.Request.Host + ctx.Request.URL.RequestURI(), NonceHash: loginDigest(nonce), IssuedAt: time.Now().Unix()}
+	state := loginState{Grant: grant.tunnelGrant, ReturnTo: p.config.ProxyProtocol + "://" + ctx.Request.Host + ctx.Request.URL.RequestURI(), NonceHash: loginDigest(nonce), IssuedAt: time.Now().Unix()}
 	value, err := p.sessionCodec().Encode("boxlite-login-state", state)
 	if err != nil {
 		return "", err
@@ -202,11 +202,11 @@ func (p *Proxy) FinishTunnelLogin(ctx *gin.Context) {
 		return
 	}
 	grant, accessErr := p.tunnelAccess(ctx.Request.Context(), handoff.State.Grant.BoxID, handoff.State.Grant.Port, nil, handoff.UserID)
-	if accessErr != nil || *grant != handoff.State.Grant {
+	if accessErr != nil || grant.tunnelGrant != handoff.State.Grant {
 		ctx.String(403, "tunnel access changed")
 		return
 	}
-	if p.issueTunnelSession(ctx.Writer, grant, time.Now(), handoff.UserID) != nil {
+	if p.issueTunnelSession(ctx.Writer, &grant.tunnelGrant, time.Now(), handoff.UserID) != nil {
 		ctx.String(500, "cannot create tunnel session")
 		return
 	}

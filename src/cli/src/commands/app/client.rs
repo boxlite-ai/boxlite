@@ -184,10 +184,13 @@ pub async fn send(builder: RequestBuilder) -> Result<Response> {
             retries_left -= 1;
             continue;
         }
-        if let Ok(body) = response.json::<Value>().await
-            && body["error"]["code"].is_string()
-        {
-            return Err(detailed_failure(body["error"].clone()));
+        if let Ok(body) = response.json::<Value>().await {
+            if body["error"]["code"].is_string() {
+                return Err(detailed_failure(body["error"].clone()));
+            }
+            if let Some(error) = balance_refusal(status, &body) {
+                return Err(error);
+            }
         }
         let code = match status.as_u16() {
             401 => "unauthenticated",
@@ -203,4 +206,22 @@ pub async fn send(builder: RequestBuilder) -> Result<Response> {
             "check the App, organization and request",
         ));
     }
+}
+
+/// Workload traffic can be refused by either the Apps gateway or the preview proxy.
+pub(super) fn balance_refusal(status: reqwest::StatusCode, body: &Value) -> Option<anyhow::Error> {
+    let reason = body
+        .get("error")
+        .filter(|value| value.is_object())
+        .unwrap_or(body);
+    if status != reqwest::StatusCode::FORBIDDEN || reason["code"] != "insufficient_balance" {
+        return None;
+    }
+    Some(failure(
+        "insufficient_balance",
+        reason["message"].as_str()?,
+        reason["next"]
+            .as_str()
+            .unwrap_or("充值到账且状态同步后重试"),
+    ))
 }

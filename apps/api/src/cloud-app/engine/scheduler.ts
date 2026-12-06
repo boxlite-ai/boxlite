@@ -1,3 +1,4 @@
+import { balanceError } from './billing'
 import { Cron } from 'croner'
 import type { AppRow, EnvRow } from './db'
 import { now } from './db'
@@ -99,7 +100,13 @@ export class Scheduler {
     await res.body?.cancel().catch(() => undefined)
     const ms = Date.now() - started
     const starting = res.headers.get('x-boxlite-starting') === '1'
-    const line = starting ? `${name}: Box is starting, will retry` : `${name}: POST ${path} → ${res.status} in ${ms} ms`
+    const denied =
+      res.status === 403 && res.headers.get('x-boxlite-error-code') === 'insufficient_balance' ? balanceError() : null
+    const line = denied
+      ? `${name}: ${denied.code} ${denied.message}`
+      : starting
+        ? `${name}: Box is starting, will retry`
+        : `${name}: POST ${path} → ${res.status} in ${ms} ms`
     await recordLogs(this.ctx, env.id, [
       {
         ts: now(),
@@ -118,6 +125,7 @@ export class Scheduler {
         res.status,
       )
     }
+    if (denied) throw denied
     return { name, status: res.status, ms, starting }
   }
 }

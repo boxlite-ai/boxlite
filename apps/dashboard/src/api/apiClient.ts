@@ -38,7 +38,7 @@ import {
   User,
 } from '@boxlite-ai/api-client'
 import axios, { AxiosError, AxiosInstance, type AxiosRequestConfig } from 'axios'
-import { BoxliteError } from './errors'
+import { BoxliteError, isInsufficientBalance } from './errors'
 import { couponClaimReceipt, CouponClaimUnconfirmedError, type CouponClaimReceipt } from './coupon-claim'
 import type { DomainList, HeldDomain, CustomDomain, CustomDomainList } from './domain-types'
 import type { Checkpoint, CheckpointPage } from './checkpoint-types'
@@ -428,7 +428,7 @@ export class ApiClient {
         clearReauthAttempted()
         return response
       },
-      (error) => {
+      async (error) => {
         // A 401 means the access token is no longer accepted — it expired, or
         // (the common case in the local stack) it was signed by a key that
         // rotated when the Rauthy box was recreated. oidc-client-ts only tracks
@@ -439,25 +439,25 @@ export class ApiClient {
           return this.handleUnauthorized(error)
         }
 
+        // File downloads return a Blob even when the server refuses the request with JSON.
+        let body = error.response?.data
+        if (body instanceof Blob && body.type.includes('json')) {
+          body = await new Response(body).json().catch(() => undefined)
+        }
         let errorMessage: string
 
         if (error instanceof AxiosError && error.message.includes('timeout of')) {
           errorMessage = 'Operation timed out'
         } else {
-          errorMessage =
-            error.response?.data?.error?.message ||
-            error.response?.data?.message ||
-            error.response?.data ||
-            error.message ||
-            String(error)
+          errorMessage = body?.error?.message || body?.message || body || error.message || String(error)
         }
 
         // The envelope's machine-readable `code` is what the UI branches on; the
         // message is only for display. A rejection the API describes (say, an
         // unverified email) must not be flattened into an anonymous error here.
-        const responseCode = error?.response?.data?.error?.code ?? error?.response?.data?.code
-        const responseBoxId = error?.response?.data?.boxId
-        const responseStatus = error?.response?.data?.statusCode
+        const responseCode = body?.error?.code ?? body?.code
+        const responseBoxId = body?.boxId
+        const responseStatus = body?.statusCode
         const retryAfter = Number(error?.response?.headers?.['retry-after'])
 
         throw BoxliteError.fromString(String(errorMessage), {
@@ -704,6 +704,10 @@ export class ApiClient {
     const executionPath = this.v1BoxPath(organizationId, boxId, `/executions/${encodeURIComponent(execId)}`)
     const { data } = await this._boxApi.createAttachTicket(boxId, { executionId: execId }, organizationId)
     const url = new URL(`${this.config.basePath}${executionPath}/attach`, window.location.origin)
+    const { attachError } = data
+    if (attachError?.code === 'insufficient_balance') {
+      throw BoxliteError.fromString(attachError.message, { code: attachError.code, statusCode: 403 })
+    }
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     url.searchParams.set('ticket', data.ticket)
     return url.toString()
@@ -734,7 +738,7 @@ export class ApiClient {
         })
         .catch((error) => {
           const status = error?.cause?.response?.status ?? error?.response?.status
-          if (status === 403) onForbidden?.()
+          if (status === 403 && !isInsufficientBalance(error)) onForbidden?.()
           throw error
         })
     }

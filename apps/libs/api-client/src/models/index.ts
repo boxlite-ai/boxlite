@@ -38,6 +38,7 @@ export * from './admin-usage-values';
 export * from './announcement';
 export * from './api-key-list';
 export * from './api-key-response';
+export * from './attach-error';
 export * from './attach-ticket';
 export * from './audit-log';
 export * from './box';

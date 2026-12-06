@@ -5,7 +5,12 @@ use std::net::TcpListener;
 use tempfile::tempdir;
 
 fn cli() -> Command {
-    Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("boxlite"));
+    command.env_clear();
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+    command
 }
 
 #[test]
@@ -31,7 +36,6 @@ fn api_streams_preview_bytes_for_the_selected_environment() {
     });
     cli()
         .current_dir(dir.path())
-        .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("HOME", dir.path())
         .env("BOXLITE_API_URL", api)
@@ -87,7 +91,6 @@ async fn raw_requests_and_domain_binding_use_the_selected_platform_context() {
     let call = |args: &[&str]| {
         let mut command = cli();
         command
-            .env_clear()
             .env("BOXLITE_HOME", dir.path())
             .env("BOXLITE_API_KEY", "test-key")
             .args(["--url", &address, "--path-prefix", "team"])
@@ -127,5 +130,33 @@ async fn raw_requests_and_domain_binding_use_the_selected_platform_context() {
         "/%2e%2e/other",
     ] {
         call(&["api", "GET", path]).assert().failure().stdout("");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_api_reports_insufficient_balance_from_both_cloud_envelopes() {
+    use axum::{Json, Router, http::StatusCode};
+    use serde_json::json;
+    let org = Router::new()
+        .route("/v1/team/volumes", axum::routing::post(|| async {
+            (StatusCode::FORBIDDEN, Json(json!({"error":"Forbidden","code":"insufficient_balance","message":"余额不足请充值"})))
+        }))
+        .route("/v1/team/apps/shop/actions", axum::routing::post(|| async {
+            (StatusCode::FORBIDDEN, Json(json!({"error":{"code":"insufficient_balance","message":"余额不足请充值","next":"充值到账且状态同步后重试"}})))
+        }));
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listen.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listen, org).await.unwrap() });
+    let dir = tempdir().unwrap();
+    for path in ["/volumes", "/apps/shop/actions"] {
+        let refused = cli()
+            .env("BOXLITE_HOME", dir.path())
+            .env("BOXLITE_API_KEY", "key")
+            .args(["--url", &url, "--path-prefix", "team", "api", "POST", path])
+            .assert()
+            .failure();
+        let body: serde_json::Value = serde_json::from_slice(&refused.get_output().stderr).unwrap();
+        assert_eq!(body["error"]["code"], "insufficient_balance");
+        assert_eq!(body["error"]["message"], "余额不足请充值");
     }
 }

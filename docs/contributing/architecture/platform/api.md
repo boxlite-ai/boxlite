@@ -1906,6 +1906,67 @@ that nothing in this repository calls.
 
 </details>
 
+### Organization billing admission
+
+The Cloud API reads Commerce once per collection under a renewable Redis lease.
+The request timeout is 10 seconds. The next collection starts 30 seconds after
+the request finishes, including after an HTTP failure. Each accepted result
+publishes a shared negative-organization set and a separate batch for stopping
+running Boxes. The Redis write checks lease ownership.
+
+```text
+Commerce snapshot → Redis publication → API and Proxy memory (5-second refresh)
+                                      → stop worker → Box lifecycle
+```
+
+A negative balance adds the organization. Zero or positive removes it. A missing,
+invalid or errored row keeps the last admission decision for that organization.
+An unsuccessful collection keeps the previous successful timestamp and snapshot.
+Each process serves its last loaded set during read failures. Every API replica
+loads the Redis baseline at startup, including replicas without Commerce
+credentials. It uses ordinary admission until a baseline is available.
+
+Box, Checkpoint and Volume creation, Box start, tenant recovery, exec and Box
+file transfers use the method-level `BillingAdmissionGuard`. After authentication
+and organization permission checks, it checks the selected organization before
+resource lookup or idempotency replay. A member of both A and B receives
+`403 insufficient_balance` when acting for a blocked A, even for a missing
+Box or source Checkpoint. With B's credentials, the same member can use B's
+Boxes when B is funded. A Box outside B still returns 404.
+
+WebSocket attach checks the authenticated organization during the upgrade.
+A Box-scoped ticket used with a Box name resolves the name to validate the
+grant first. Admin recovery and public tunnel traffic obtain the billing
+organization from the target Box.
+
+A Volume create that passes the guard can write its record and finish provisioning,
+even if the organization turns negative before either step. When an App deployment
+changes the current Box's image, size or volume mounts, the API checks the balance
+at submission and saves that decision with the deployment. Its worker can
+provision missing volumes, delete the old Box, create the replacement and
+activate the release. A subsequent replacement request checks the current
+balance. The replacement Box is eligible for the normal billing stop scan.
+Initial deployments and CI jobs check again at dispatch.
+
+The Proxy authenticates with its service key to
+`GET /api/internal/box-billing/negative-organizations`. The response is 503 before
+the first publication. A full response supplies an ETag, `version`, `publishedAt`
+and `negativeOrganizationIds`. A matching `If-None-Match` returns 304 after a
+version-only read. The first published empty set has its own version. Equal
+membership preserves the version and updates collection freshness.
+
+Apps service-status views read the last stored Supervisor report while an
+organization is blocked. Stored logs and their follow stream remain available.
+An explicit `?box=1` log read requires a connection to the Box and returns
+the billing refusal before contacting the Supervisor.
+
+The stop worker owns a separate lease and keeps its position by creation time
+and Box ID. Each new batch authorizes stops only for organizations it confirms
+as negative. The worker submits each normal platform stop within 30 seconds of
+the **start** of the Commerce request. An accepted stop can finish later.
+For example, an eight-second request leaves 22 seconds for stop submissions.
+The next collection begins at second 38 even if a stop is still running.
+
 ## Services without a first-party API
 
 <details>

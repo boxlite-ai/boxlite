@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { isInsufficientBalance } from '@/api/errors'
 import { Button } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { ArrowDown, Maximize2, Minimize2, RefreshCw, Trash2 } from '@/components/ui/icon'
@@ -15,7 +16,7 @@ import '@xterm/xterm/css/xterm.css'
 import { useEffect, useRef, useState } from 'react'
 import { decodeAttachFrame } from './attachFrame'
 
-type Status = 'connecting' | 'open' | 'exited' | 'failed' | 'lost' | 'timed-out'
+type Status = 'connecting' | 'open' | 'exited' | 'failed' | 'lost' | 'timed-out' | 'insufficient-balance'
 
 const STATUS_LINE: Record<Status, string> = {
   connecting: 'Connecting…',
@@ -24,6 +25,7 @@ const STATUS_LINE: Record<Status, string> = {
   failed: 'Could not connect',
   lost: 'Connection lost',
   'timed-out': 'Connection timed out',
+  'insufficient-balance': '余额不足请充值',
 }
 const FONT_SIZES = [12, 13, 14, 16]
 
@@ -166,10 +168,19 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
         }
         // A socket closed by cleanup reports late, after the next attempt
         // has started; its close is not that attempt's failure.
-        socket.onclose = () => finish(opened ? 'lost' : 'failed')
-        socket.onerror = () => finish('failed')
-      } catch {
-        finish('failed')
+        const refused = () => {
+          if (stopped || !execId) return
+          // Browser WebSockets hide failed handshake bodies. A fresh ticket reports the current admission reason.
+          const hint = api.terminalAttachUrl(organizationId, boxId, execId)
+          finish('failed')
+          void hint.catch((error) => {
+            if (!disposed && isInsufficientBalance(error)) setStatus('insufficient-balance')
+          })
+        }
+        socket.onclose = () => (opened ? finish('lost') : refused())
+        socket.onerror = () => (opened ? finish('failed') : refused())
+      } catch (error) {
+        finish(isInsufficientBalance(error) ? 'insufficient-balance' : 'failed')
       }
     })()
 

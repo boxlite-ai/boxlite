@@ -1,3 +1,5 @@
+import { billingAdmission } from '../../../box/services/billing-admission'
+import { InsufficientBalanceError } from '../../../box/errors/insufficient-balance.error'
 import { createHash, generateKeyPairSync } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { buffer } from 'node:stream/consumers'
@@ -473,6 +475,32 @@ suite('Hosted App management over HTTP and PostgreSQL', () => {
       url: null,
       reason: 'not_deployed',
     })
+  })
+
+  it('reports billing denials from both the tunnel and the control plane when probing a deployed App', async () => {
+    await apply()
+    await db.store.updateEnv(env.id, {
+      public_url: 'https://journal.example.test',
+      box_url: 'https://box.example.test',
+      active_box_id: 'box',
+    })
+    const probe = async () => {
+      const response = await request(main + '/probe')
+      expect(response.status).toBe(403)
+      expect(await response.json()).toMatchObject({
+        error: { code: 'insufficient_balance', message: '余额不足请充值' },
+      })
+    }
+    const upstream = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response('forbidden', { status: 403, headers: { 'X-BoxLite-Error-Code': 'insufficient_balance' } }),
+      )
+    await probe()
+    expect(upstream).toHaveBeenCalledTimes(1)
+    jest.spyOn(ctx.resources, 'appUrl').mockRejectedValueOnce(new InsufficientBalanceError())
+    await probe()
+    expect(upstream).toHaveBeenCalledTimes(1)
   })
 
   it('reports CLI context, acknowledges the public access finding and reopens it when requested', async () => {
@@ -981,6 +1009,42 @@ MAIL_TOKEN = "app/mail"`)
     expect(ctx.appdb.copyMigrationLedger).toHaveBeenCalledWith(mainUrl, expect.stringContaining('preview.example.test'))
     expect(await responseBody(await request('/envs/preview', { method: 'DELETE' }))).toEqual({ deleted: 'preview' })
     expect(ctx.neon.deleteBranch).toHaveBeenCalledWith('project', 'preview-branch')
+  })
+
+  it('serves cached service reports and stored logs while the Box is blocked for billing', async () => {
+    await db.store.updateEnv(env.id, {
+      active_box_id: 'owned-box',
+      box_url: 'https://box.example.test',
+      services: JSON.stringify([{ name: 'web', state: 'starting' }]),
+      services_at: '2026-12-01T00:00:00.000Z',
+    })
+    const [line] = await db.store.appendLogs(env.id, [
+      { ts: '2026-12-01T00:00:00.000Z', source: 'web', level: 'info', line: 'started' },
+    ])
+    const health = jest.spyOn(ctx.supervisor, 'health')
+    billingAdmission.replace([app.org_id])
+    try {
+      expect(await responseBody(await request(main + '/services'))).toEqual([
+        expect.objectContaining({
+          name: 'web',
+          state: 'starting',
+          reported_at: expect.any(String),
+          memory_bytes: null,
+        }),
+      ])
+      expect(await responseBody(await request(main + '/logs?source=web'))).toEqual([{ ...line, deployment: null }])
+      expect(await responseBody(await request(main + '/logs?box=1'), 403)).toMatchObject({
+        error: { code: 'insufficient_balance', message: '余额不足请充值' },
+      })
+      expect(health).not.toHaveBeenCalled()
+      expect(ctx.supervisor.logs).not.toHaveBeenCalled()
+      expect(ctx.boxlite.startBox).not.toHaveBeenCalled()
+    } finally {
+      billingAdmission.replace([])
+    }
+    expect(await responseBody(await request(main + '/services'))).toEqual([
+      expect.objectContaining({ state: 'running' }),
+    ])
   })
 
   it('reads live service state, runs a schedule, restarts the service and puts the Box to sleep', async () => {
