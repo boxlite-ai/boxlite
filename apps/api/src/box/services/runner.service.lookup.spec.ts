@@ -60,6 +60,81 @@ describe('RunnerService lookup caching', () => {
     }
   })
 
+  it('serves repeated apiVersion reads from the local hour-long cache', async () => {
+    const { service, runnerRepository } = makeService()
+
+    await expect(service.getRunnerApiVersion('runner-1')).resolves.toBe('2')
+    await expect(service.getRunnerApiVersion('runner-1')).resolves.toBe('2')
+
+    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(1)
+  })
+
+  it('drops the local apiVersion cache only when the update carries a version', async () => {
+    const { service, runnerRepository } = makeService()
+
+    await service.getRunnerApiVersion('runner-1')
+    await (service as any).updateRunner('runner-1', { state: 'ready' })
+    await service.getRunnerApiVersion('runner-1')
+    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(1)
+
+    await (service as any).updateRunner('runner-1', { apiVersion: '3' })
+    await service.getRunnerApiVersion('runner-1')
+
+    // The version update dropped the local entry, so the read went back to the repository.
+    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the update alive and logs when the shared cache removal fails', async () => {
+    const { service, queryCache } = makeService()
+    queryCache.remove.mockRejectedValue(new Error('cache backend down'))
+    const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await expect((service as any).updateRunner('runner-1', { state: 'busy' })).resolves.toEqual({ affected: 1 })
+    await Promise.resolve()
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Failed to invalidate runner lookup cache for runner-1'))
+    warn.mockRestore()
+  })
+
+  it('invalidates the local caches even when TypeORM query caching is disabled', async () => {
+    const runner = { id: 'runner-1', apiVersion: '2', state: 'ready' }
+    const runnerRepository = {
+      findOne: jest.fn(async () => ({ ...runner, state: 'busy' })),
+      findOneOrFail: jest.fn(async () => ({ ...runner, state: 'busy' })),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+    }
+    const service = new RunnerService(
+      runnerRepository as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      { getOrThrow: jest.fn().mockReturnValue(1) } as any,
+      {} as any,
+      {} as any,
+      {} as any, // no queryResultCache: TypeORM caching disabled
+      {} as any,
+    )
+
+    await service.findOne('runner-1')
+    await (service as any).updateRunner('runner-1', { state: 'busy' })
+
+    const after = await service.findOne('runner-1')
+    expect(runnerRepository.findOne).toHaveBeenCalledTimes(2)
+    expect(after?.state).toBe('busy')
+  })
+
+  it('invalidates through the decommission guard with the same apiVersion rule', async () => {
+    const { service, runnerRepository, queryCache } = makeService()
+    await service.getRunnerApiVersion('runner-1')
+
+    const changed = await (service as any).updateRunnerUnlessDecommissioned('runner-1', { apiVersion: '3' })
+
+    expect(changed).toBe(true)
+    expect(queryCache.remove).toHaveBeenCalledWith(['runner:lookup:by-id:runner-1', 'runner:apiVersion:runner-1'])
+    await service.getRunnerApiVersion('runner-1')
+    expect(runnerRepository.findOneOrFail).toHaveBeenCalledTimes(2)
+  })
+
   it('invalidates local and shared apiVersion caches when the version changes', async () => {
     const { service, runnerRepository, queryCache } = makeService()
     await service.getRunnerApiVersion('runner-1')

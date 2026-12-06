@@ -180,4 +180,15 @@ describe('JobStateHandlerService business events', () => {
 
     expect(recordBusinessEvent).not.toHaveBeenCalled()
   })
+
+  // An ineligible box (wrong desired state or pending flag) yields no updated
+  // row; treating that as a completed create would emit an event for a Box that
+  // is still pending.
+  it('records nothing when the box is not eligible for CREATE_BOX completion', async () => {
+    const service = makeService(BoxDesiredState.STARTED, jest.fn(), 'org-1', jest.fn().mockResolvedValue(null))
+
+    await service.handleJobCompletion(job(JobType.CREATE_BOX, JobStatus.COMPLETED))
+
+    expect(recordBusinessEvent).not.toHaveBeenCalled()
+  })
 })

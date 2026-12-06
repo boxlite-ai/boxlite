@@ -67,4 +67,40 @@ describe('ImageRegistrarService cache invalidation', () => {
       else expect(imageResolver.invalidateOrganization).not.toHaveBeenCalled()
     },
   )
+
+  // A tag-only ref whose version row cannot be found yet still credits the
+  // invalidation to the version upsert, not to the missing alias.
+  it.each([true, false])(
+    'keeps the version-upsert verdict when the version row is missing (inserted=%s)',
+    async (versionInserted) => {
+      const image = queryBuilder([{ id: 'image-1' }])
+      const versionUpsert = queryBuilder([{ id: 'version-1', inserted: versionInserted }])
+      const version = queryBuilder([])
+      const manager = {
+        exists: jest.fn().mockResolvedValue(true),
+        createQueryBuilder: jest
+          .fn()
+          .mockReturnValueOnce(image)
+          .mockReturnValueOnce(versionUpsert)
+          .mockReturnValueOnce(version),
+        insert: jest.fn().mockResolvedValue(undefined),
+      }
+      const dataSource = { transaction: jest.fn(async (callback) => callback(manager)) }
+      const imageResolver = { invalidateOrganization: jest.fn().mockResolvedValue(undefined) }
+      const registrar = new ImageRegistrarService(
+        dataSource as any,
+        { remember: jest.fn() } as any,
+        imageResolver as any,
+      )
+
+      await registrar.onBoxStarted(
+        'org-1',
+        { ref: 'quay.io/acme/app:v1', isOrgOwned: true },
+        { digest: `sha256:${'a'.repeat(64)}`, sizeBytes: 4096 },
+      )
+
+      if (versionInserted) expect(imageResolver.invalidateOrganization).toHaveBeenCalledWith('org-1')
+      else expect(imageResolver.invalidateOrganization).not.toHaveBeenCalled()
+    },
+  )
 })

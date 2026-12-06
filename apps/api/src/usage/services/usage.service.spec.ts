@@ -120,6 +120,20 @@ describe('UsageService event subscriptions', () => {
 })
 
 describe('UsageService.handleBoxStateUpdate', () => {
+  // Transitions that never change billing (provisioning, resuming from ERROR)
+  // must not touch the lock or the periods at all.
+  it.each([BoxState.UNKNOWN, BoxState.CREATING, BoxState.STARTING, BoxState.ARCHIVING])(
+    'ignores a transition into %s without acquiring the box lease',
+    async (newState) => {
+      const { service, redisLockProvider, usagePeriodRepository } = makeService()
+
+      await service.handleBoxStateUpdate(event(newState))
+
+      expect(redisLockProvider.waitForLease).not.toHaveBeenCalled()
+      expect(usagePeriodRepository.save).not.toHaveBeenCalled()
+    },
+  )
+
   it('cancels a pending lock wait during application shutdown', async () => {
     const { service, redisLockProvider } = makeService()
     redisLockProvider.waitForLease.mockImplementation(

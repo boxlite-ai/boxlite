@@ -12,6 +12,8 @@ import { BoxMigration } from '../entities/box-migration.entity'
 import { BoxActivityService } from './box-activity.service'
 import { BoxRepository } from '../repositories/box.repository'
 import { BoxState } from '../enums/box-state.enum'
+import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { BoxEvents } from '../constants/box-events.constants'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
@@ -186,6 +188,61 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
       BoxEvents.STATE_UPDATED,
       expect.objectContaining({ oldState: BoxState.UNKNOWN, newState: BoxState.STARTED }),
     )
+  })
+
+  // The CTE only completes a pending, start-wanted box in a pre-STARTED state;
+  // anything else updates nothing and must read as null rather than as a
+  // completed create.
+  it.each([
+    ['a box no longer pending', (target: Box) => (target.pending = false)],
+    ['a box whose desired state is not STARTED', (target: Box) => (target.desiredState = BoxDesiredState.STOPPED)],
+  ])('returns null without touching the row or its activity for %s', async (_label, bend) => {
+    const target = box('ineligible-create')
+    target.pending = true
+    bend(target)
+    await boxes.insert(target)
+    const eventEmitter = { emit: jest.fn() }
+    const repository = new BoxRepository(
+      dataSource,
+      eventEmitter as any,
+      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { get: () => true } as any,
+    )
+
+    await expect(
+      repository.completeCreateBox(target.id, { state: BoxState.STARTED, errorReason: null }),
+    ).resolves.toBeNull()
+
+    const row = await boxes.findOneByOrFail({ id: target.id })
+    expect(row.state).toBe(BoxState.UNKNOWN)
+    expect(row.pending).toBe(target.pending)
+    expect(row.desiredState).toBe(target.desiredState)
+    expect(await activity.findOneBy({ boxId: target.id })).toBeNull()
+    expect(eventEmitter.emit).not.toHaveBeenCalled()
+  })
+
+  // A write that lost the race against a concurrent transition must fail with a
+  // conflict instead of silently overwriting the newer state.
+  it('rejects a stale entity snapshot with a conflict and leaves the newer row state alone', async () => {
+    const target = box('stale-snapshot')
+    await boxes.insert(target)
+    const repository = new BoxRepository(
+      dataSource,
+      { emit: jest.fn() } as any,
+      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { get: () => true } as any,
+    )
+    // The concurrent write moved the row after the entity was read; its
+    // where-clause (state UNKNOWN, pending false) no longer matches anything.
+    await boxes.update({ id: target.id }, { state: BoxState.CREATING, pending: true })
+
+    await expect(
+      repository.update(target.id, { updateData: { state: BoxState.STARTED }, entity: target }),
+    ).rejects.toThrow(BoxConflictError)
+
+    const row = await boxes.findOneByOrFail({ id: target.id })
+    expect(row.state).toBe(BoxState.CREATING)
+    expect(row.pending).toBe(true)
   })
 
   it('flushes the boxes that still exist when one in the batch is gone', async () => {

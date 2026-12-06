@@ -131,8 +131,12 @@ describe('CommerceBoxLimitService', () => {
         'https://commerce.test/api/billing/organization/org%2Fwith%20space/plan',
       ]),
     )
-    expect(calls[0].config).toEqual(expect.objectContaining({ timeout: 2_000, headers: { authorization: 'Bearer shared-token' } }))
-    expect(calls[1].config).toEqual(expect.objectContaining({ timeout: 2_000, headers: { authorization: 'Bearer shared-token' } }))
+    expect(calls[0].config).toEqual(
+      expect.objectContaining({ timeout: 2_000, headers: { authorization: 'Bearer shared-token' } }),
+    )
+    expect(calls[1].config).toEqual(
+      expect.objectContaining({ timeout: 2_000, headers: { authorization: 'Bearer shared-token' } }),
+    )
 
     resolveCatalog({ data: catalog })
     resolveOrganization({ data: { plan: { planId: 'pro', entitlements: 'active' } } })
@@ -209,7 +213,9 @@ describe('CommerceBoxLimitService', () => {
 
     await Promise.all([service.resolveMaxCreatedBoxes('org-1'), service.resolveMaxCreatedBoxes('org-2')])
 
-    expect(get.mock.calls.filter(([url]) => String(url).endsWith('/plan') && !String(url).includes('/organization/'))).toHaveLength(1)
+    expect(
+      get.mock.calls.filter(([url]) => String(url).endsWith('/plan') && !String(url).includes('/organization/')),
+    ).toHaveLength(1)
     expect(get.mock.calls.filter(([url]) => String(url).includes('/organization/'))).toHaveLength(2)
     expect(redis.set).toHaveBeenCalledWith(
       'commerce:plan-catalog:v1:https%3A%2F%2Fcommerce.test%2Fapi%2Fbilling',
@@ -286,6 +292,71 @@ describe('CommerceBoxLimitService', () => {
     expect(get).toHaveBeenCalledTimes(3)
     expect(redis.set).toHaveBeenCalledTimes(2)
     expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 30)
+  })
+
+  it('falls back to fetching the plan catalog over HTTP when the catalog cache read fails', async () => {
+    mockCommerce(catalog, { plan: { planId: 'pro' } })
+    const catalogKey = 'commerce:plan-catalog:v1:https%3A%2F%2Fcommerce.test%2Fapi%2Fbilling'
+    const { service, redis } = makeService(
+      {},
+      {
+        get: jest.fn(async (key: string) => {
+          if (key === catalogKey) throw new Error('Redis read failed')
+          return null
+        }),
+      },
+    )
+    const warn = jest.spyOn((service as unknown as { logger: { warn: (message: string) => void } }).logger, 'warn')
+
+    await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
+
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Failed to read Commerce plan catalog cache/))
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(redis.set).toHaveBeenCalledWith(catalogKey, expect.any(String), 'EX', 30)
+  })
+
+  it('keeps resolving the limit when the catalog cache write fails', async () => {
+    mockCommerce(catalog, { plan: { planId: 'pro' } })
+    const { service, redis } = makeService(
+      {},
+      {
+        set: jest.fn(async (key: string) => {
+          if (String(key).startsWith('commerce:plan-catalog:')) throw new Error('Redis write failed')
+          return 'OK'
+        }),
+      },
+    )
+    const warn = jest.spyOn((service as unknown as { logger: { warn: (message: string) => void } }).logger, 'warn')
+
+    await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Failed to write Commerce plan catalog cache/))
+    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', 'limit:8', 'EX', 30)
+  })
+
+  it('ignores an expired catalog cache record and fetches a fresh catalog', async () => {
+    const catalogKey = 'commerce:plan-catalog:v1:https%3A%2F%2Fcommerce.test%2Fapi%2Fbilling'
+    const expired = JSON.stringify({ plans: catalog, expiresAt: Date.now() - 1_000 })
+    mockCommerce(catalog, { plan: { planId: 'pro' } })
+    const { service } = makeService({}, { get: jest.fn(async (key: string) => (key === catalogKey ? expired : null)) })
+
+    await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
+    expect(get).toHaveBeenCalledTimes(2)
+  })
+
+  it('serves later organizations from the local plan catalog copy without a new request', async () => {
+    get.mockImplementation(async (url: string) =>
+      url.includes('/organization/')
+        ? { data: { plan: { planId: 'pro', entitlements: 'active' } } }
+        : { data: catalog },
+    )
+    const { service } = makeService()
+
+    await service.resolveMaxCreatedBoxes('org-1')
+    await service.resolveMaxCreatedBoxes('org-2')
+
+    const catalogRequests = get.mock.calls.filter(([url]) => String(url).endsWith('/billing/plan'))
+    expect(catalogRequests).toHaveLength(1)
+    expect(get.mock.calls.filter(([url]) => String(url).includes('/organization/'))).toHaveLength(2)
   })
 
   it('rejects a configured Commerce API without the shared token before making a request', async () => {
