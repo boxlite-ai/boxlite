@@ -83,11 +83,14 @@ fn bind_mounts_writable_parent_preserves_readonly_override_after_rw() {
     );
 }
 
+// The same path mounted both read-write and read-only resolves to the
+// writable grant: per-mount read-only enforcement belongs to the VMM, so a
+// read-only twin must not strip the writable mount's host access.
 #[test]
-fn bind_mounts_exact_path_conflict_keeps_readonly() {
+fn bind_mounts_exact_path_conflict_resolves_writable() {
     let (_dir, root) = tempdir_with(&["shared"]);
     let mounts = mount_plan(&root, &[("shared", true), ("shared", false)]);
-    assert_eq!(mounts, [("shared".into(), false)]);
+    assert_eq!(mounts, [("shared".into(), true)]);
 }
 
 #[test]
