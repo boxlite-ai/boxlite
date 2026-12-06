@@ -1329,6 +1329,11 @@ writeback, the calling thread temporarily drops effective CAP_FSETID so the
 host kernel clears privileges during the write. The original capability is
 restored on success, failure and unwind; restoration failure terminates the
 process rather than reusing a thread with changed authority.
+The opt-in foreign-owner regression test runs as root, or requires subordinate
+UID/GID ranges and `newuidmap`/`newgidmap`. Run it with
+`make test:unit:vmm CARGOTEST_FILTER='parity_foreign_owned_setuid_write_without_fowner --ignored --nocapture'`.
+It checks both flagged and mapped-writeback writes with CAP_FSETID but without
+CAP_FOWNER, including unchanged ownership and capability restoration.
 SETATTR retains the source's host-authority semantics.
 Read-only enforcement also covers truncating opens and metadata changes.
 Raw parent lookup is refused for every export directory. Nested directory

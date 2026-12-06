@@ -1506,6 +1506,79 @@ fn parity_privilege_clearing_write_drops_fsetid_through_io_and_restores_on_error
 }
 
 #[test]
+#[ignore = "requires root or subordinate UID/GID ranges and newuidmap/newgidmap"]
+fn parity_foreign_owned_setuid_write_without_fowner() {
+    use caps::{CapSet, Capability};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    if ctx().uid != 0 {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let status = std::process::Command::new("unshare")
+            .args(["--map-auto", "--map-root-user"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--ignored", "--nocapture"])
+            .status()
+            .expect("start a user namespace with multiple mapped owners");
+        assert!(status.success(), "foreign-owner test failed: {status}");
+        return;
+    }
+
+    let dir = Directory::new();
+    let path = dir.0.join("foreign");
+    fs::write(&path, b"before").unwrap();
+    let file = File::options().read(true).write(true).open(&path).unwrap();
+    // Both identities are mapped, so ownership and capability checks exercise
+    // a foreign inode rather than the unmapped overflow identity.
+    // SAFETY: file owns a valid descriptor, and uid/gid 1 are mapped by unshare.
+    assert_eq!(unsafe { libc::fchown(file.as_raw_fd(), 1, 1) }, 0);
+    assert_eq!(fs::metadata(&path).unwrap().uid(), 1);
+    assert_eq!(ctx().uid, 0);
+    let fs = dir.backend();
+    let (rw, _, _) = roots(&fs);
+    let inode = lookup(&fs, rw, c"foreign");
+    let original = caps::read(None, CapSet::Effective).unwrap();
+    let writer_caps = std::collections::HashSet::from([Capability::CAP_FSETID]);
+
+    for (delayed_write, kill_priv) in [(false, true), (true, false)] {
+        // Setup retains CAP_FOWNER; the backend gets only CAP_FSETID and must
+        // let the host write clear setuid without a chmod of the foreign file.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o4777)).unwrap();
+        caps::set(None, CapSet::Effective, &writer_caps).unwrap();
+        let handle = open(&fs, inode, libc::O_RDWR);
+        assert_eq!(caps::read(None, CapSet::Effective).unwrap(), writer_caps);
+        assert_eq!(
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o4777))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EPERM)
+        );
+        let result = fs.write(
+            ctx(),
+            inode,
+            handle,
+            Input(Cursor::new(b"after!".to_vec())),
+            6,
+            0,
+            None,
+            delayed_write,
+            kill_priv,
+            0,
+        );
+        let restored = caps::read(None, CapSet::Effective).unwrap();
+        caps::set(None, CapSet::Effective, &original).unwrap();
+        assert_eq!(restored, writer_caps);
+        assert_eq!(result.unwrap(), 6);
+        assert_eq!(fs::read(&path).unwrap(), b"after!");
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.uid(), 1);
+        assert_eq!(metadata.mode() & 0o4000, 0);
+        fs.release(ctx(), inode, 0, handle, false, false, None)
+            .unwrap();
+    }
+}
+
+#[test]
 fn setattr_metadata_and_truncate_do_not_require_read_permission() {
     use std::os::unix::fs::PermissionsExt;
     let dir = Directory::new();
