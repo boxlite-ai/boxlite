@@ -290,7 +290,7 @@ export class BoxService {
       ...runnerParams,
       ...(box.privileged ? { requiresPrivileged: true } : {}),
       ...(box.requiresVolumeMountOptions || requiresVolumeMountOptions(box.volumes)
-        ? { requiresVolumeMountOptions: true }
+        ? { requiredCapability: VOLUME_MOUNT_OPTIONS_CAPABILITY }
         : {}),
     })
     box.runnerId = runner.id
