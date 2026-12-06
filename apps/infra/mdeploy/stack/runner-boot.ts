@@ -71,6 +71,9 @@ export type BootPlatform = {
   /**
    * Shell that installs whatever mounts a volume. Different products, same job:
    * Mountpoint for Amazon S3 on one cloud, gcsfuse on the other.
+   * The GCP hook calls `apt_with_lock_retry` with ordinary apt-get arguments.
+   * A lock conflict retries that call every 15 seconds for up to 600 seconds
+   * of sleeps. Each attempt writes the APT diagnostic to runner-setup.log.
    */
   installVolumeMount: string
   /**
@@ -151,13 +154,45 @@ exec > /var/log/runner-setup.log 2>&1
 # looks up but silently skipped the binary download or its checksum check.
 set -euo pipefail
 
-# A package manager still holding the lock from the image's own first boot.
-while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do sleep 5; done
+# Retry the command that lost the lock. Each update or install gets its own
+# 600-second sleep budget, including calls made by the GCP volume-mount hook.
+apt_with_lock_retry() (
+  local errors status waited=0 interval=15 budget=600
+  local lock='/var/(lib/apt/lists/lock|cache/apt/archives/lock|lib/dpkg/lock(-frontend)?)'
+  local busy='([.] It is held by process [0-9]+( [(].*[)])?| - open [(]11: Resource temporarily unavailable[)])'
+  errors=$(mktemp)
+  trap 'rm -f -- "$errors"' EXIT
+  while true; do
+    status=0
+    LC_ALL=C apt-get "$@" 2>"$errors" || status=$?
+    cat "$errors" >&2
+    if (( status != 100 )); then
+      return "$status"
+    fi
+    # APT can follow its lock error with a directory or frontend-lock summary.
+    # Any independent fatal diagnostic still needs immediate attention.
+    if ! awk -v contention="^E: Could not get lock $lock$busy$" '
+      $0 ~ contention { held = 1; next }
+      /^E: Unable to (lock directory |acquire the dpkg frontend lock |lock the administration directory )/ { next }
+      /^E:/ { other_error = 1 }
+      END { exit !(held && !other_error) }
+    ' "$errors"; then
+      return "$status"
+    fi
+    if (( waited >= budget )); then
+      echo "APT lock wait exhausted after \${waited}s: apt-get $*" >&2
+      return "$status"
+    fi
+    echo "Waiting \${interval}s for APT lock: apt-get $*" >&2
+    sleep "$interval"
+    waited=$((waited + interval))
+  done
+)
 
-apt-get update
+apt_with_lock_retry update
 # nfs-common is the NFSv4.1 client filestore volumes mount with "mount -t nfs";
 # the Ubuntu cloud image does not carry it by default, so the boot has to install it.
-apt-get install -y curl ca-certificates iproute2 nfs-common
+apt_with_lock_retry install -y curl ca-certificates iproute2 nfs-common
 
 ${platform.installVolumeMount}
 

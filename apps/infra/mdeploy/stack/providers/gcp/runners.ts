@@ -256,8 +256,8 @@ export const gcpRunnerProvider =
       installVolumeMount: `# gcsfuse, which is what mounts a box volume here.
 curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg
 echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt gcsfuse-noble main" > /etc/apt/sources.list.d/gcsfuse.list
-apt-get update
-apt-get install -y gcsfuse`,
+apt_with_lock_retry update
+apt_with_lock_retry install -y gcsfuse`,
       /*
        * What `scripts/deploy/gcp/setup-kvm.sh` does, made part of the boot.
        *
