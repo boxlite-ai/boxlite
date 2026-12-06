@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { InsufficientBalanceError } from '../box/errors/insufficient-balance.error'
+import { BillingAdmissionGuard } from '../box/guards/billing-admission.guard'
+import { billingAdmission } from '../box/services/billing-admission'
 import { Audit, AUDIT_TARGET_ID } from '../audit/decorators/audit.decorator'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
@@ -58,7 +61,8 @@ type RunnerProxyRequest = Request & {
   [RUNNER_ROUTE]: { target: string; path: string; apiKey: string; timeout: number }
 }
 
-type ProxyActivityPolicy = { activity: boolean; autoResume: boolean }
+type ProxyActivityPolicy = { activity: boolean; autoResume: boolean; guestWork?: boolean }
+const GUEST_WORK: ProxyActivityPolicy = { activity: true, autoResume: true, guestWork: true }
 const USER_OPERATION: ProxyActivityPolicy = { activity: true, autoResume: true }
 const OBSERVATION_ONLY: ProxyActivityPolicy = { activity: false, autoResume: false }
 
@@ -146,6 +150,7 @@ export class BoxliteProxyController {
   ) {}
 
   @All(':boxId/exec')
+  @UseGuards(BillingAdmissionGuard)
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
   @Audit({
     action: AuditAction.EXECUTE,
@@ -168,7 +173,7 @@ export class BoxliteProxyController {
       req,
       res,
       next,
-      USER_OPERATION,
+      GUEST_WORK,
       {
         operation: req.method === 'POST' ? 'box.exec' : undefined,
         admit: req.method === 'POST' ? requireExecReady : undefined,
@@ -301,6 +306,7 @@ export class BoxliteProxyController {
   // a NestJS 404, which is the correct answer.
 
   @All(':boxId/files')
+  @UseGuards(BillingAdmissionGuard)
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
   @Audit({
     action: AuditAction.UPLOAD_FILES,
@@ -324,7 +330,7 @@ export class BoxliteProxyController {
       req,
       res,
       next,
-      USER_OPERATION,
+      GUEST_WORK,
       { proxyTimeoutMs: 0, operation: req.method === 'PUT' ? 'box.file_upload' : undefined },
     )
   }
@@ -497,9 +503,10 @@ export class BoxliteProxyController {
     // AutoStop sweeper cannot reap the box we are about to hand out; the
     // sweeper rechecks this Redis-buffered timestamp after taking its state
     // lock.
-    await this.boxService
-      .updateLastActivityAt(box.id, new Date())
-      .catch((err) => this.logger.warn(`updateLastActivityAt failed for ${box.id}: ${err}`))
+    if (!billingAdmission.isBlocked(organizationId))
+      await this.boxService
+        .updateLastActivityAt(box.id, new Date())
+        .catch((err) => this.logger.warn(`updateLastActivityAt failed for ${box.id}: ${err}`))
 
     // Refuse at once a box the CONNECT could never wake. A box it can wake
     // gets its URI as it is: the proxy wakes it on the CONNECT, and waits for
@@ -553,6 +560,22 @@ export class BoxliteProxyController {
     }
 
     req[AUDIT_TARGET_ID] = box.id
+    if (policy.guestWork) billingAdmission.assertAllowed(box.organizationId)
+    if (policy.activity && billingAdmission.isBlocked(box.organizationId)) {
+      try {
+        opts?.admit?.(box, boxId)
+      } catch (err) {
+        if (err instanceof Error) throw noEffect(err)
+        throw err
+      }
+      if (
+        box.autoResume &&
+        (box.desiredState === BoxDesiredState.STOPPED || [BoxState.STOPPED, BoxState.STOPPING].includes(box.state))
+      ) {
+        billingAdmission.assertAllowed(box.organizationId)
+      }
+      policy = OBSERVATION_ONLY
+    }
     if (opts?.operation) {
       this.recordProxiedOperation(opts.operation, box, requestContext(req), res)
     }
@@ -571,7 +594,7 @@ export class BoxliteProxyController {
       // still activity for its whole lifetime, not just its first request.
       // Refresh the idle timer periodically so the AutoStop sweeper does not
       // reap the box mid-transfer; stop once the response completes or errors.
-      const stopHeartbeat = this.startActivityHeartbeat(box.id, box.autoStop)
+      const stopHeartbeat = this.startActivityHeartbeat(box.id, box.autoStop, box.organizationId)
       let stopped = false
       const stop = (): void => {
         if (stopped) return
@@ -614,6 +637,7 @@ export class BoxliteProxyController {
         timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
       },
     })
+    if (policy.guestWork && billingAdmission.isBlocked(box.organizationId)) throw new InsufficientBalanceError()
     return this.runnerProxy(request, res, next)
   }
 
@@ -648,12 +672,13 @@ export class BoxliteProxyController {
     else if (res.destroyed || res.closed) onClose()
   }
 
-  private startActivityHeartbeat(boxId: string, autoStopSeconds: number): () => void {
+  private startActivityHeartbeat(boxId: string, autoStopSeconds: number, organizationId: string): () => void {
     // Half the autoStop window (in ms) so the idle deadline can never lapse
     // between two beats, however the sweeper samples it. Redis writes are
     // throttled by the activity service's own per-box lock.
     const intervalMs = autoStopSeconds * 500
     const timer = setInterval(() => {
+      if (billingAdmission.isBlocked(organizationId)) return
       void this.boxService
         .updateLastActivityAt(boxId, new Date())
         .catch((err) => this.logger.warn(`updateLastActivityAt heartbeat failed for ${boxId}: ${err}`))

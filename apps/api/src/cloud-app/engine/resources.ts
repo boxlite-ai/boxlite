@@ -1,4 +1,5 @@
 /** An env's platform resources behind one object (`ctx.resources`): URLs, current spec and runtime env here; Box, database, volumes and wake in resources/. */
+import { billingAdmission } from '../../box/services/billing-admission'
 import { secretValue } from './orgs'
 import type { BoxUsage, VolumeSpec } from '@boxlite-ai/cloud-app-shared'
 import { now, type AppRow, type EnvRow } from './db'
@@ -131,8 +132,8 @@ export class Resources {
 
   /**
    * The env's Box state and its services as they are now: asked from the supervisor when the Box
-   * is up (within `timeoutMs`; never wakes it), else the last report. A fresh answer is stored as
-   * the new last report. The console, `GET …/services` and the agent context all read this.
+   * is up and its organization can use it, else the last stored report.
+   * The console, `GET …/services` and the agent context all read this.
    */
   /** `usage` is read only from a running Box: null when it sleeps or does not answer. */
   async liveServices(
@@ -140,7 +141,8 @@ export class Resources {
     timeoutMs = 3_000,
   ): Promise<{ box: string | null; services: ServiceState[]; fresh: boolean; usage: BoxUsage | null }> {
     const box = env.active_box_id ? await this.boxStatus(env.active_box_id).catch(() => 'unknown') : null
-    if (box === 'running' && env.box_url) {
+    const owner = this.ctx.store.organizationId
+    if (box === 'running' && env.box_url && !(owner && billingAdmission.isBlocked(owner))) {
       let timer: NodeJS.Timeout | undefined
       const h = await Promise.race([
         this.ctx.supervisor.health(env.box_url, env.control_secret).catch(() => null),

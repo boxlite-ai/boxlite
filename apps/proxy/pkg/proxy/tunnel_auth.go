@@ -35,6 +35,11 @@ type tunnelGrant struct {
 	Generation int    `json:"authGeneration"`
 }
 
+type tunnelAccessGrant struct {
+	tunnelGrant
+	boxBillingOwner
+}
+
 type tunnelSession struct {
 	Grant     tunnelGrant `json:"grant"`
 	AuthKind  string      `json:"authKind"`
@@ -50,7 +55,7 @@ type tunnelAuthError struct {
 
 func (err *tunnelAuthError) Error() string { return err.message }
 
-func (p *Proxy) tunnelAccess(ctx context.Context, boxID string, port uint16, token *string, identity ...string) (*tunnelGrant, *tunnelAuthError) {
+func (p *Proxy) tunnelAccess(ctx context.Context, boxID string, port uint16, token *string, identity ...string) (*tunnelAccessGrant, *tunnelAuthError) {
 	configuration := p.apiclient.GetConfig()
 	endpoint, err := url.JoinPath(configuration.Servers[0].URL, "preview", boxID, "tunnels", strconv.Itoa(int(port)), "access")
 	if err != nil {
@@ -85,13 +90,16 @@ func (p *Proxy) tunnelAccess(ctx context.Context, boxID string, port uint16, tok
 		return nil, &tunnelAuthError{404, "tunnel not found"}
 	}
 	if response.StatusCode == 403 {
+		if billingRefusal(response) {
+			return nil, balanceAuthError
+		}
 		return nil, &tunnelAuthError{401, "invalid tunnel token"}
 	}
 	if response.StatusCode != 200 {
 		return nil, &tunnelAuthError{502, "tunnel access unavailable"}
 	}
-	var grant tunnelGrant
-	if json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&grant) != nil || grant.ID == "" || grant.BoxID != boxID || grant.Port != port || grant.Generation < 1 {
+	var grant tunnelAccessGrant
+	if json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&grant) != nil || grant.OrganizationID == "" || grant.ID == "" || grant.BoxID != boxID || grant.Port != port || grant.Generation < 1 {
 		return nil, &tunnelAuthError{502, "invalid tunnel access response"}
 	}
 	return &grant, nil
@@ -143,10 +151,12 @@ func (p *Proxy) authorizeTunnel(writer http.ResponseWriter, request *http.Reques
 	if extractionErr != nil {
 		proof = nil
 	}
-	grant, err := p.tunnelAccess(request.Context(), boxID, port, proof)
+	access, err := p.tunnelAccess(request.Context(), boxID, port, proof)
 	if err != nil {
 		return err
 	}
+	grant := &access.tunnelGrant
+	setBoxOwner(request, access.boxBillingOwner)
 	defer request.Header.Del(platformAuthorizationHeader)
 	defer request.Header.Del(accessTokenHeader)
 	defer stripPlatformCookies(request)
@@ -187,7 +197,7 @@ func (p *Proxy) authorizeTunnel(writer http.ResponseWriter, request *http.Reques
 			if err != nil {
 				return err
 			}
-			if *current != *grant {
+			if current.tunnelGrant != *grant {
 				return &tunnelAuthError{401, "tunnel session changed"}
 			}
 		}
@@ -304,6 +314,13 @@ func tunnelToken(request *http.Request) (*string, *tunnelAuthError) {
 
 func sanitizeTunnelRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		request.Header.Del(ownerOrganizationHeader)
+		request.Header.Del(activityLifetimeHeader)
+		request.Header.Del(activeReplacementHeader)
+		if proof := request.Header.Get(replacementProofHeader); proof != "" {
+			request.Header.Del(replacementProofHeader)
+			request = request.WithContext(context.WithValue(request.Context(), replacementProofKey{}, proof))
+		}
 		if request.URL.Path == loginCallbackPath {
 			query := request.URL.Query()
 			ticket := query.Get(loginTicketQuery)

@@ -3,6 +3,8 @@
  * Copyright (c) 2025 BoxLite AI
  */
 
+import { InsufficientBalanceError } from '../box/errors/insufficient-balance.error'
+import { billingAdmission } from '../box/services/billing-admission'
 import { Inject, Injectable, Logger } from '@nestjs/common'
 import type { ClientRequest, IncomingMessage } from 'http'
 import type { Socket } from 'net'
@@ -158,15 +160,23 @@ export class BoxliteWsProxyService {
     req.url = withoutTicket(req.url ?? '')
 
     try {
+      // A ticket used with a Box name needs the scoped lookup to verify its grant.
+      if (auth.ticketBoxId === undefined || auth.ticketBoxId === match.boxId)
+        billingAdmission.assertAllowed(auth.organization.id)
       const box = await this.boxService.findOneByIdOrName(match.boxId, auth.organization.id)
       if (socket.destroyed) return
-      if (!box?.runnerId) {
+      if (!box) {
         respondAndClose(socket, 404, 'Not Found')
         return
       }
       // A ticket names the box it was issued for, by id; the URL may use a name.
       if (auth.ticketBoxId !== undefined && auth.ticketBoxId !== box.id) {
         respondAndClose(socket, 401, 'Unauthorized')
+        return
+      }
+      billingAdmission.assertAllowed(box.organizationId)
+      if (!box.runnerId) {
+        respondAndClose(socket, 404, 'Not Found')
         return
       }
       if (box.autoResume) {
@@ -176,6 +186,7 @@ export class BoxliteWsProxyService {
       // Opening a WS attach is user activity,
       // so the autostop cron does not reap a session that's still connected.
       // Best-effort: do not fail the upgrade if this errors.
+      billingAdmission.assertAllowed(box.organizationId)
       this.boxService
         .updateLastActivityAt(box.id, new Date())
         .catch((err) => this.logger.warn(`updateLastActivityAt failed for ${box.id}: ${err}`))
@@ -207,6 +218,8 @@ export class BoxliteWsProxyService {
         return
       }
       if (!session) return
+      const unregister = billingAdmission.register(box.organizationId, () => session.disconnect())
+      socket.once('close', unregister)
       upgradeReq.__boxliteAttachAudit = session
       upgradeReq.__boxliteAttachHandshake = handshake
       ;(
@@ -215,6 +228,26 @@ export class BoxliteWsProxyService {
         }
       ).upgrade(req, socket, head)
     } catch (err) {
+      if (err instanceof InsufficientBalanceError) {
+        const body = Buffer.from(
+          JSON.stringify({
+            ...(err.getResponse() as object),
+            statusCode: 403,
+            timestamp: new Date().toISOString(),
+            path: req.url?.split('?')[0],
+          }),
+        )
+        socket.end(
+          Buffer.concat([
+            Buffer.from(
+              `HTTP/1.1 403 Forbidden\r\nX-BoxLite-Error-Code: insufficient_balance\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n`,
+            ),
+            body,
+          ]),
+          () => socket.destroy(),
+        )
+        return
+      }
       this.logger.warn(`upgrade failed for ${req.url}: ${(err as Error).message}`)
       respondAndClose(socket, 404, 'Not Found')
     }

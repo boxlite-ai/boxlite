@@ -199,11 +199,22 @@ async fn online(
                 ),
                 "inspect boxlite app logs and the service health path",
             ),
-            Err(e) => r.check(
-                "reachable",
-                "skipped",
-                format!("could not run the platform probe: {e}"),
-            ),
+            Err(e) => {
+                if let Some(refusal) = e.downcast_ref::<super::Failure>()
+                    && refusal.0["code"] == "insufficient_balance"
+                {
+                    r.finding(json!({
+                        "id": "reachable", "severity": "error", "title": e.to_string(),
+                        "code": refusal.0["code"], "message": refusal.0["message"], "fix": refusal.0["next"],
+                    }));
+                } else {
+                    r.check(
+                        "reachable",
+                        "skipped",
+                        format!("could not run the platform probe: {e}"),
+                    );
+                }
+            }
         }
     }
     Ok(())

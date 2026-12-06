@@ -1183,6 +1183,7 @@ answers the same failure with the same `code`. Every class is also a
 | `UnsupportedError` | `unsupported` | The operation is not available on this runtime |
 | `ResourceExhaustedError` | `resource_exhausted` | A limit was reached |
 | `StoppedError` | `stopped` | The box has stopped |
+| `InsufficientBalanceError` | `insufficient_balance` | The hosted organization must top up |
 | `SessionReapedError` | `session_reaped` | The session was reaped |
 | `ImageError` | `image_pull_failed` | An image could not be pulled or read |
 | `ExecutionError` | `execution_failed` | A process could not be run |

@@ -1,6 +1,7 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
+import { billingAdmission } from './billing-admission'
 import {
   BadRequestException,
   ConflictException,
@@ -83,6 +84,7 @@ export class CheckpointService {
             lock: { mode: 'pessimistic_write' },
           }))
         if (!box) throw new NotFoundException('Source box not found')
+        billingAdmission.assertAllowed(box.organizationId)
         // The parent lock also serializes first use, when no coordination row exists yet.
         const checkpointState =
           (await manager.findOne(BoxCheckpointState, {

@@ -11,6 +11,7 @@ import { OrganizationAuthContext } from '../common/interfaces/auth-context.inter
 import { UserContext } from '../common/decorators/user-context.decorator'
 import { Context } from '../common/context/context'
 import { VolumeService } from '../box/services/volume.service'
+import { BillingAdmissionGuard } from '../box/guards/billing-admission.guard'
 import { CreateVolumeDto } from '../box/dto/create-volume.dto'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
@@ -42,6 +43,7 @@ export class BoxliteVolumeController {
   constructor(private readonly volumeService: VolumeService) {}
 
   @Post()
+  @UseGuards(BillingAdmissionGuard)
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_VOLUMES])
   @Audit({ action: AuditAction.CREATE, targetType: AuditTarget.VOLUME, targetIdFromResult: (result) => result.id })
   async create(

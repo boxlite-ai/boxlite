@@ -7,6 +7,7 @@ import { ExpressAdapter } from '@nestjs/platform-express'
 import { ScheduleModule } from '@nestjs/schedule'
 import { Test } from '@nestjs/testing'
 import axios from 'axios'
+import { StopBatch, STOP_LOCK } from './billing-snapshots'
 import { BoxBillingStateService } from './box-billing-state.service'
 
 function deferred<T>() {
@@ -32,6 +33,7 @@ class GatedHttpAdapter extends ExpressAdapter {
 
 function makeWorker(boxIds = ['box-1']) {
   const settings: Record<string, string> = {
+    disableCronJobs: 'true',
     billingApiUrl: 'https://service.test',
     'usageExport.url': 'https://service.test',
     'usageExport.token': 'test-token',
@@ -48,15 +50,29 @@ function makeWorker(boxIds = ['box-1']) {
     readCheckpoint: jest.fn().mockResolvedValue(null),
     saveCheckpoint: jest.fn().mockResolvedValue(undefined),
   }
-  const locks = { acquireLease: jest.fn().mockResolvedValue(lease) }
+  let batch: StopBatch | null = null
+  const pollLease = { ...lease, publish: jest.fn(), release: jest.fn() }
+  const locks = {
+    acquireLease: jest.fn(async (key) => (key === STOP_LOCK ? { ...lease, publish: jest.fn() } : pollLease)),
+  }
+  const snapshots = {
+    admission: async () => null,
+    nextPollAt: async () => 0,
+    publish: async (_lease: unknown, value: StopBatch) => {
+      batch = value
+    },
+    pendingBatch: async () => batch,
+    currentBatchId: async () => batch?.id,
+  }
   const worker = new BoxBillingStateService(
     { get: (key: string) => settings[key] } as never,
     repository as never,
     boxService as never,
     locks as never,
+    snapshots as never,
   )
   Object.assign(worker, { logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() } })
-  return { worker, boxService, lease }
+  return { worker, boxService, lease, pollLease }
 }
 
 async function application(worker: BoxBillingStateService) {
@@ -112,7 +128,7 @@ describe('Automatic stop worker application shutdown', () => {
 
       expect(harness.boxService.stop).not.toHaveBeenCalled()
       expect(signal.aborted).toBe(true)
-      expect(harness.lease.release).toHaveBeenCalledTimes(1)
+      expect(harness.pollLease.release).toHaveBeenCalledTimes(1)
       await harness.worker.reconcile()
       expect(get).toHaveBeenCalledTimes(1)
     } finally {
@@ -131,7 +147,8 @@ describe('Automatic stop worker application shutdown', () => {
       stopStarted.resolve()
       return stopCompleted.promise
     })
-    const run = harness.worker.reconcile()
+    await harness.worker.reconcile()
+    const run = harness.worker.sweep()
     await stopStarted.promise
     const closing = app.close()
     try {

@@ -105,7 +105,10 @@ export class CloudAppService implements OnModuleInit {
         boxlite: this.resources.forOrganization(organizationId),
         neon,
         appdb,
-        supervisor: new HttpSupervisorClient((url) => this.resources.tunnelHeaders(url)),
+        supervisor: new HttpSupervisorClient(
+          (url) => this.resources.tunnelHeaders(url),
+          this.config.get('proxy.apiKey'),
+        ),
         tunnelHeaders: (url) => this.resources.tunnelHeaders(url),
         origins: {
           apiUrl: settings.publicUrl,

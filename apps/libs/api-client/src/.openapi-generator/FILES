@@ -65,6 +65,7 @@ docs/Announcement.md
 docs/ApiKeyList.md
 docs/ApiKeyResponse.md
 docs/ApiKeysApi.md
+docs/AttachError.md
 docs/AttachTicket.md
 docs/AuditApi.md
 docs/AuditLog.md
@@ -223,6 +224,7 @@ models/admin-usage-values.ts
 models/announcement.ts
 models/api-key-list.ts
 models/api-key-response.ts
+models/attach-error.ts
 models/attach-ticket.ts
 models/audit-log.ts
 models/box-class.ts

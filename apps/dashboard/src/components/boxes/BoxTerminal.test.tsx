@@ -7,6 +7,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { BoxliteError } from '@/api/errors'
 import { BoxTerminal } from './BoxTerminal'
 
 const mocks = vi.hoisted(() => ({
@@ -290,6 +291,19 @@ describe('BoxTerminal', () => {
     act(() => open().onclose?.())
     expect(container.textContent).toContain('Connection lost')
     expect(mocks.api.killTerminalExec).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['exec', 'upgrade'])('shows insufficient balance on %s refusal', async (phase) => {
+    const error = BoxliteError.fromString('余额不足请充值', { statusCode: 403, code: 'insufficient_balance' })
+    if (phase === 'exec') mocks.api.startTerminalExec.mockRejectedValue(error)
+    render()
+    await settle()
+    if (phase === 'upgrade') {
+      mocks.api.terminalAttachUrl.mockRejectedValue(error)
+      act(() => FakeSocket.instances[0].onerror?.())
+      await settle()
+    }
+    expect(container.textContent).toContain('余额不足请充值')
   })
 
   it('releases the shell when attach-ticket acquisition fails', async () => {

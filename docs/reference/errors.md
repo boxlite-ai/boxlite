@@ -1,5 +1,21 @@
 # Error codes and handling
 
+## Hosted organization balance
+
+BoxLite Cloud returns HTTP 403 with `code: insufficient_balance` and
+`message: 余额不足请充值` when a negative organization balance blocks an operation.
+For Box, Volume or Checkpoint creation, Box start or recovery by a tenant,
+command execution and Box file transfers, Cloud checks the authenticated request
+organization before looking up the resource. A member of two organizations can
+still use a funded organization's Boxes with that organization's credentials.
+Requests in the funded organization for another organization's Box return 404.
+Top up the organization and retry after the updated balance reaches Cloud.
+
+The CLI prints the code and message. Rust returns `BoxliteError::InsufficientBalance`,
+Python raises `InsufficientBalanceError`, Node exposes `errorCode(error) === "insufficient_balance"`,
+C returns `InsufficientBalance`, and Go exposes `ErrInsufficientBalance` on `*boxlite.Error`.
+An ordinary 403 continues to indicate insufficient permissions.
+
 ## Error types
 
 BoxLite uses a centralized error enum with specific variants for different error categories.

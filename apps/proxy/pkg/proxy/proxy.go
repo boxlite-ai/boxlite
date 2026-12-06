@@ -61,7 +61,8 @@ func stopActivityPoll(ctx *gin.Context) {
 }
 
 type Proxy struct {
-	config *config.Config
+	billing billingAdmission
+	config  *config.Config
 
 	apiclient                  *apiclient.APIClient
 	runnerCache                common_cache.ICache[RunnerInfo]
@@ -89,6 +90,7 @@ func StartProxy(ctx context.Context, config *config.Config) error {
 	proxy.apiclient = config.ApiClient
 	usageContext, stopUsage := context.WithCancel(ctx)
 	defer stopUsage()
+	go proxy.pollBilling(usageContext)
 	proxy.startFeatureUsage(usageContext)
 	proxy.guestPortTransport = proxy.newGuestPortTransport()
 
@@ -275,7 +277,7 @@ func (p *Proxy) handleHTTP(ctx *gin.Context) {
 						p.AuthCallback(ctx)
 						return
 					case "/health":
-						ctx.JSON(http.StatusOK, gin.H{"status": "ok", "version": internal.Version})
+						ctx.JSON(http.StatusOK, gin.H{"status": "ok", "version": internal.Version, "billingSnapshot": p.billing.snapshotStatus()})
 						return
 					}
 				}
@@ -290,7 +292,22 @@ func (p *Proxy) handleHTTP(ctx *gin.Context) {
 		}
 	}
 
-	common_proxy.NewProxyRequestHandler(p.GetProxyTarget, nil)(ctx)
+	var release func()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+	common_proxy.NewProxyRequestHandler(p.GetProxyTarget, func(response *http.Response) error {
+		org := boxOwner(ctx.Request.Context()).OrganizationID
+		if org == "" || response.StatusCode != http.StatusSwitchingProtocols {
+			return nil
+		}
+		var err error
+		upstream := response.Body
+		release, err = p.billing.register(org, func() { _ = upstream.Close() })
+		return err
+	})(ctx)
 }
 
 func (p *Proxy) newGuestPortTransport() *http.Transport {

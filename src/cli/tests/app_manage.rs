@@ -20,6 +20,9 @@ fn cli(dir: &TempDir, url: Option<&str>, args: &[&str]) -> Command {
     cmd.env_clear()
         .env("HOME", dir.path())
         .current_dir(dir.path());
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
     if let Some(url) = url {
         cmd.args(["--url", url, "--path-prefix", "org"])
             .env("BOXLITE_API_KEY", "test-key");
@@ -287,6 +290,50 @@ async fn app_rollback_waits_for_the_new_release_and_updates_only_its_environment
     let saved: Value = serde_json::from_slice(&fs::read(link).unwrap()).unwrap();
     assert_eq!(saved["base_version"], 4);
     assert_eq!(saved["base_versions"]["qa"], 9);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_rollback_reports_the_billing_refusal_from_the_failed_deployment() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = server(|method, uri, _, _| {
+        let path = uri
+            .path()
+            .strip_prefix("/v1/org/apps/shop/envs/main/")
+            .unwrap();
+        match (method.as_str(), path) {
+            ("POST", "deployments") => (
+                "application/json",
+                json!({"number":8,"kind":"rollback","status":"queued"}).to_string(),
+            ),
+            ("GET", "deployments/8/events") => (
+                "text/event-stream",
+                format!(
+                    "event: done\ndata: {}\n\n",
+                    json!({"deployment":{"status":"failed"}})
+                ),
+            ),
+            ("GET", "deployments/8") => (
+                "application/json",
+                json!({"error":{"code":"insufficient_balance","message":"余额不足请充值"}})
+                    .to_string(),
+            ),
+            _ => panic!("unexpected {method} {uri}"),
+        }
+    })
+    .await;
+    let refused = cli(
+        &dir,
+        Some(&url),
+        &["--app", "shop", "rollback", "2", "--yes"],
+    )
+    .assert()
+    .failure()
+    .stdout("");
+    let detail: Value = serde_json::from_slice(&refused.get_output().stderr).unwrap();
+    assert_eq!(
+        detail["error"],
+        json!({"code":"insufficient_balance","message":"余额不足请充值","next":"充值到账且状态同步后重试","deployment":8})
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

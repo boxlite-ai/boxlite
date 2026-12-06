@@ -4,6 +4,7 @@
  */
 
 import WebSocket from 'ws'
+import { INSUFFICIENT_BALANCE_CODE, INSUFFICIENT_BALANCE_MESSAGE } from '../box/errors/insufficient-balance.error'
 
 /** Per-stream output kept for a tool result; matches the runner's replay backlog. */
 export const MCP_ATTACH_STREAM_CAP = 256 * 1024
@@ -20,6 +21,8 @@ export interface McpAttachResult {
   stderr: string
   /** True when either stream passed {@link MCP_ATTACH_STREAM_CAP} and its tail was dropped. */
   truncated: boolean
+  code?: string
+  message?: string
   error?: string
 }
 
@@ -38,7 +41,7 @@ export function collectAttach(url: string, executionId: string, timeoutMs: numbe
     let settled = false
     const socket = new WebSocket(url)
     socket.binaryType = 'arraybuffer'
-    const finish = (complete: boolean, exitCode: number | null, error?: string) => {
+    const finish = (complete: boolean, exitCode: number | null, error?: string, code?: string) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
@@ -51,6 +54,7 @@ export function collectAttach(url: string, executionId: string, timeoutMs: numbe
         stderr: streams[STDERR].text(),
         truncated: streams[STDOUT].truncated || streams[STDERR].truncated,
         ...(error ? { error } : {}),
+        ...(code ? { code, message: error } : {}),
       })
     }
     const timer = setTimeout(() => finish(false, null), timeoutMs)
@@ -64,9 +68,16 @@ export function collectAttach(url: string, executionId: string, timeoutMs: numbe
       const stream = streams[frame[0] as typeof STDOUT | typeof STDERR]
       stream?.append(frame.subarray(1))
     }
-    // The upgrade is refused with a status (409 when another client is attached,
-    // 404 when the execution is gone) that a WebSocket client cannot read.
-    socket.onerror = () => finish(false, null, 'Attach refused: another client may be attached, or the execution ended')
+    const refused = () => finish(false, null, 'Attach refused: another client may be attached, or the execution ended')
+    socket.on('unexpected-response', (_request, response) => {
+      if (response.statusCode === 403 && response.headers['x-boxlite-error-code'] === INSUFFICIENT_BALANCE_CODE) {
+        finish(false, null, INSUFFICIENT_BALANCE_MESSAGE, INSUFFICIENT_BALANCE_CODE)
+      } else {
+        refused()
+      }
+      response.destroy()
+    })
+    socket.onerror = refused
     socket.onclose = () => finish(false, null, 'Attach closed before the process exited')
   })
 }
