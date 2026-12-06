@@ -8,6 +8,7 @@ import { GUARDS_METADATA } from '@nestjs/common/constants'
 import { BoxController } from './box.controller'
 import { BoxAccessGuard } from '../guards/box-access.guard'
 import { AttachTicketService } from '../services/attach-ticket.service'
+import { billingAdmission } from '../services/billing-admission'
 import { RequiredOrganizationResourcePermissions } from '../../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../../organization/enums/organization-resource-permission.enum'
 
@@ -25,7 +26,7 @@ function fakeRedis() {
 }
 
 function makeController() {
-  const boxService = { findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-uuid' }) }
+  const boxService = { findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-uuid', organizationId: 'org-1' }) }
   // The constructor subscribes to box events on a duplicate connection.
   const redis = { duplicate: () => ({ subscribe: jest.fn(), on: jest.fn() }) }
   const attachTickets = new AttachTicketService(fakeRedis() as never)
@@ -53,12 +54,26 @@ describe('BoxController.createAttachTicket', () => {
 
     expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('my-box', 'org-1')
     expect(issued.expiresIn).toBe(30)
+    expect(issued).not.toHaveProperty('attachError')
     await expect(attachTickets.consume(issued.ticket)).resolves.toEqual({
       userId: 'user-1',
       organizationId: 'org-1',
       boxId: 'box-uuid',
       execId: 'exec-1',
     })
+  })
+
+  it('returns a usable ticket with the current billing reason when attach is blocked', async () => {
+    const { controller, attachTickets } = makeController()
+    const caller = { userId: 'user-1', organizationId: 'org-1' } as never
+    billingAdmission.replace(['org-1'])
+    try {
+      const issued = await controller.createAttachTicket(caller, 'my-box', { executionId: 'exec-1' })
+      expect(issued.attachError).toEqual({ code: 'insufficient_balance', message: '余额不足请充值' })
+      await expect(attachTickets.consume(issued.ticket)).resolves.toMatchObject({ boxId: 'box-uuid', execId: 'exec-1' })
+    } finally {
+      billingAdmission.replace([])
+    }
   })
 
   // So the attach is judged by the key's permissions, and refused once the

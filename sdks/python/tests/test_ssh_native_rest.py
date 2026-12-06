@@ -285,6 +285,28 @@ class TestAsyncSshOverRest:
 @requires_native
 class TestAsyncSshErrorsKeepTheirClass:
     @pytest.mark.asyncio
+    async def test_configure_preserves_insufficient_balance(self, server):
+        import boxlite
+
+        url = _answered_box(server)
+        _, replies, _ = server
+        replies[("POST", f"/v1/boxes/{BOX_ID}/ssh")] = (
+            403,
+            {
+                "error": "Forbidden",
+                "code": "insufficient_balance",
+                "message": "余额不足请充值",
+            },
+        )
+        runtime = boxlite.Boxlite.rest(boxlite.BoxliteRestOptions(url=url))
+        box = await runtime.get(BOX_ID)
+        with pytest.raises(
+            boxlite.InsufficientBalanceError, match="余额不足请充值"
+        ) as caught:
+            await box.ssh.configure(_native_config())
+        assert caught.value.code == "insufficient_balance"
+
+    @pytest.mark.asyncio
     async def test_configure_surfaces_invalid_argument(self, server):
         import boxlite
 

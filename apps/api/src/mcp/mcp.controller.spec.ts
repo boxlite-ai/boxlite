@@ -29,6 +29,8 @@ import { CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY } from '@modelc
 import { MCP_STRATEGY } from '@rekog/mcp-nest'
 import { ApiOperation, DocumentBuilder, SwaggerModule } from '@nestjs/swagger'
 import type { Request } from 'express'
+import type { Socket } from 'node:net'
+import { InsufficientBalanceError } from '../box/errors/insufficient-balance.error'
 import { readFileSync } from 'node:fs'
 import http from 'node:http'
 import { resolve } from 'node:path'
@@ -95,7 +97,8 @@ class BoxRoute {
   /** Like the real exec proxy: an `@All` route that declares its permission. */
   @All(':boxId/exec')
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
-  startExecution() {
+  startExecution(@Param('boxId') boxId: string) {
+    if (boxId === 'unfunded') throw new InsufficientBalanceError()
     return { execution_id: 'exec-1' }
   }
 
@@ -124,11 +127,7 @@ class EchoRoute {
 
 @Controller()
 class AppStreamRoute {
-  @Post([
-    'v1/:organizationId/apps',
-    'v1/:organizationId/apps/{*path}',
-    'internal/apps/ingress/:environmentId/{*path}',
-  ])
+  @Post(['v1/:organizationId/apps', 'v1/:organizationId/apps/{*path}', 'internal/apps/ingress/:environmentId/{*path}'])
   async receive(@Req() request: Request) {
     return { body: await cloudAppRequest(request, 'https://app.example.test/webhook').text() }
   }
@@ -148,11 +147,18 @@ class AttachTicketRoute {
 const attachSockets = new WebSocketServer({ noServer: true })
 const wsProxy = {
   matchAttachPath: (url?: string) => (url?.includes('/attach?') ? {} : null),
-  upgrade: async (req: never, socket: never, head: never) =>
+  upgrade: async (req: http.IncomingMessage, socket: Socket, head: Buffer) => {
+    if (req.url?.includes('/unfunded/')) {
+      socket.end(
+        'HTTP/1.1 403 Forbidden\r\nX-BoxLite-Error-Code: insufficient_balance\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+      )
+      return
+    }
     attachSockets.handleUpgrade(req, socket, head, (ws) => {
       ws.send(Buffer.from([0x01, ...Buffer.from('2\n')]))
       ws.send(JSON.stringify({ type: 'exit', exit_code: 0 }))
-    }),
+    })
+  },
 }
 
 /**
@@ -484,6 +490,19 @@ describe('/mcp', () => {
 
     expect(uploaded.status).toBe(200)
     expect(uploaded.json.result.structuredContent).toEqual({ bytes: tar.length })
+  })
+
+  it.each([
+    ['startExecution', { box_id: 'unfunded', body: { command: 'true' } }],
+    ['read_api_endpoint', { operationId: 'attachExecution', arguments: { box_id: 'unfunded', exec_id: 'exec-1' } }],
+  ] as const)('preserves insufficient balance for %s', async (name, args) => {
+    const response = await call(name, args, 'Bearer good')
+    expect(response.status).toBe(200)
+    expect(response.json.result).toMatchObject({
+      isError: true,
+      structuredContent: { code: 'insufficient_balance', message: '余额不足请充值' },
+      content: [{ type: 'text', text: expect.stringContaining('余额不足请充值') }],
+    })
   })
 
   it('reads execution output over the private socket even when the API serves TLS', async () => {

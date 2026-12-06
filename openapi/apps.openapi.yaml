@@ -142,6 +142,7 @@ paths:
       responses:
         '202': { $ref: '#/components/responses/Deployment' }
         '200': { $ref: '#/components/responses/Deployment' }
+        '403': { $ref: '#/components/responses/BillableOperationForbidden' }
         default: { $ref: '#/components/responses/Error' }
     get:
       operationId: listDeployments
@@ -228,6 +229,7 @@ paths:
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/VariableChange' } } } }
       responses:
         '200': { description: Updated App details, content: { application/json: { schema: { $ref: '#/components/schemas/AppSummary' } } } }
+        '403': { $ref: '#/components/responses/BillableOperationForbidden' }
         default: { $ref: '#/components/responses/Error' }
   /apps/{app}/secrets/{name}:
     parameters: [{ $ref: '#/components/parameters/App' }, { $ref: '#/components/parameters/Name' }]
@@ -393,6 +395,7 @@ paths:
       parameters: [{ name: path, in: query, schema: { type: string } }]
       responses:
         '200': { description: Health probe result, content: { application/json: { schema: { type: object, required: [ok], properties: { ok: { type: boolean }, url: { type: [string, 'null'] }, reason: { type: string } } } } } }
+        '403': { $ref: '#/components/responses/BillableOperationForbidden' }
         default: { $ref: '#/components/responses/Error' }
   /apps/{app}/envs/{env}/db/sql:
     parameters: [{ $ref: '#/components/parameters/App' }, { $ref: '#/components/parameters/Env' }]
@@ -446,6 +449,15 @@ components:
             required: [error]
             properties:
               error: { type: object, required: [code, message], properties: { code: { type: string }, message: { type: string }, next: { type: string }, request_id: { type: string } } }
+    BillableOperationForbidden:
+      description: Authorization failed, or this operation would incur new charges for an organization with a negative balance.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/responses/Error/content/application~1json/schema'
+          examples:
+            insufficientBalance:
+              value: { error: { code: insufficient_balance, message: 余额不足请充值, next: 充值到账且状态同步后重试 } }
     Deployment:
       description: Deployment and its current state
       content:
@@ -536,7 +548,13 @@ components:
         status: { type: string }
         spec_version: { type: [integer, 'null'] }
         snapshot_id: { type: [string, 'null'] }
-        error: { type: [object, 'null'] }
+        error:
+          type: [object, 'null']
+          properties:
+            code: { type: string, description: A deferred billing refusal carries insufficient_balance. }
+            message: { type: string }
+            step: { type: string }
+            log_tail: { type: array, items: { type: string } }
     Log:
       type: object
       required: [ts, source, line]

@@ -9,6 +9,7 @@ import addFormats from 'ajv-formats'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parse } from 'yaml'
+import { InsufficientBalanceError } from '../box/errors/insufficient-balance.error'
 import { AllExceptionsFilter } from '../filters/all-exceptions.filter'
 import { ImageCatalogService } from '../image/services/image-catalog.service'
 import { RegistriesService } from '../registry/services/registries.service'
@@ -31,6 +32,36 @@ function validator(name: string) {
   if (!validate) throw new Error(`Missing Box API schema: ${name}`)
   return validate
 }
+
+it('documents the hosted balance refusal for each billable Box operation', () => {
+  const refusal = new InsufficientBalanceError()
+  const response = '#/components/responses/OperationForbidden'
+  const validate = ajv.getSchema(`box-api${response}/content/application~1json/schema`)!
+  expect(validate(refusal.getResponse())).toBe(true)
+  expect(
+    Object.values(spec.paths)
+      .flatMap((path) =>
+        Object.values(path as Record<string, { operationId: string; responses?: Record<string, { $ref?: string }> }>)
+          .filter((operation) => operation.responses?.[refusal.getStatus()]?.$ref === response)
+          .map((operation) => operation.operationId),
+      )
+      .sort(),
+  ).toEqual([
+    'attachExecution',
+    'configureSsh',
+    'createBox',
+    'createCheckpoint',
+    'createVolume',
+    'downloadFiles',
+    'getExecution',
+    'killExecution',
+    'resizeExecution',
+    'signalExecution',
+    'startBox',
+    'startExecution',
+    'uploadFiles',
+  ])
+})
 
 describe('Box API checkpoint schemas', () => {
   it('accepts omission or known kinds in a closed capture request', () => {
