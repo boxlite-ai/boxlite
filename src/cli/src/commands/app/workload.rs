@@ -230,6 +230,13 @@ async fn access_cookie(
     {
         return Ok(cookie.to_string());
     }
+    let status = reply.status();
+    if status == reqwest::StatusCode::FORBIDDEN
+        && let Ok(body) = reply.json::<Value>().await
+        && let Some(error) = super::client::balance_refusal(status, &body)
+    {
+        return Err(error);
+    }
     Err(failure(
         "unauthenticated",
         "the App did not accept its one-time link",
@@ -397,6 +404,18 @@ pub(super) async fn request(ctx: &Context<'_>, options: Request) -> Result<()> {
         })?;
     let elapsed = start.elapsed().as_millis();
     let status = response.status();
+    if status == reqwest::StatusCode::FORBIDDEN
+        && response
+            .headers()
+            .get("x-boxlite-error-code")
+            .is_some_and(|code| code == "insufficient_balance")
+    {
+        return Err(failure(
+            "insufficient_balance",
+            "余额不足请充值",
+            "充值到账且状态同步后重试",
+        ));
+    }
     let mut response_headers = json!({});
     for (key, value) in response.headers() {
         if key != header::SET_COOKIE {
@@ -419,6 +438,16 @@ pub(super) async fn request(ctx: &Context<'_>, options: Request) -> Result<()> {
         Value::Null
     };
     let text = response.text().await?;
+    let body_json = response_headers["content-type"]
+        .as_str()
+        .filter(|t| t.contains("json"))
+        .and_then(|_| serde_json::from_str::<Value>(&text).ok());
+    if let Some(error) = body_json
+        .as_ref()
+        .and_then(|body| super::client::balance_refusal(status, body))
+    {
+        return Err(error);
+    }
     let code = status.as_u16();
     let mismatch = !options.expect.is_empty() && !options.expect.contains(&code);
     if mismatch
@@ -439,10 +468,6 @@ pub(super) async fn request(ctx: &Context<'_>, options: Request) -> Result<()> {
             "body":clip(&text,2000),"next":"rerun without --fail or --expect to view the response"}),
         ));
     }
-    let body_json = response_headers["content-type"]
-        .as_str()
-        .filter(|t| t.contains("json"))
-        .and_then(|_| serde_json::from_str::<Value>(&text).ok());
     if options.body {
         if ctx.json {
             return ctx.print(&body_json.unwrap_or(Value::String(text)));

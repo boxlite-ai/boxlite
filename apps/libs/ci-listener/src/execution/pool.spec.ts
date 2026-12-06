@@ -205,6 +205,78 @@ describe('CI shared worker lifecycle', () => {
     await reconcile()
     await reconcile()
   }
+  it('releases a negative owner reservation with its reason and ignores repeated assigned demand', async () => {
+    const [check] = await state.read(['journal/format'], lease)
+    const target = {
+      id: 9,
+      labels: ['boxlite'],
+      held: 0,
+      assigned: 1,
+      check,
+      delivery: { covered: 0, waitingForDispatch: true, offline: false },
+    }
+    const reservation = (await journal.reserve(lease, key, null, limits, {
+      labels: target.labels,
+      scaleSet: target.id,
+    }))!
+    const rejection = { code: 'insufficient_balance', message: '余额不足请充值' }
+    backend.creationRejection = () => rejection
+    const balance = () => pool.balanceScaleSets(lease, [target], limits, new AbortController().signal)
+    await balance()
+    await balance()
+    expect(await journal.used(definition.organization)).toBe(0)
+    expect(backend.workers.create).not.toHaveBeenCalled()
+    expect(jest.mocked(backend.admit)).not.toHaveBeenCalled()
+    const [outcome] = await state.read(['worker-rejection/' + reservation.value.name.slice(7)])
+    expect(outcome.payload).toMatchObject(rejection)
+    backend.creationRejection = () => undefined
+    await balance()
+    expect(backend.workers.create).toHaveBeenCalledTimes(1)
+  })
+  it('closes an unpaid pending runner before registration and preserves its work result', async () => {
+    const create = backend.workers.create
+    const rejection = { code: 'insufficient_balance', message: '余额不足请充值' }
+    backend.workers.create = async (launch) => {
+      const box = await create(launch)
+      backend.creationRejection = () => rejection
+      return box
+    }
+    await tick()
+    const row = await allocation()
+    expect(row.value.closing).toBe(true)
+    expect(backend.runners).not.toHaveBeenCalled()
+    expect(backend.workers.deliverJit).not.toHaveBeenCalled()
+    expect(backend.workers.stop).toHaveBeenCalledTimes(1)
+    const [outcome] = await state.read(['worker-rejection/' + row.value.name.slice(7)])
+    expect(outcome.payload).toMatchObject(rejection)
+  })
+  it.each([0, 1])('honors a billing change during admission with %i worker slots reserved', async (slots) => {
+    const rejection = { code: 'insufficient_balance', message: '余额不足请充值' }
+    jest.mocked(backend.admit).mockImplementation(async () => {
+      if ((await journal.used(definition.organization)) === slots) backend.creationRejection = () => rejection
+    })
+    await tick()
+    expect(backend.creationRejection?.()).toEqual(rejection)
+    expect(await journal.used(definition.organization)).toBe(0)
+    expect(backend.workers.create).not.toHaveBeenCalled()
+    expect(backend.runners).not.toHaveBeenCalled()
+  })
+
+  it('records a billing refusal from Box creation and can create immediately after recharge', async () => {
+    const rejection = { code: 'insufficient_balance', message: '余额不足请充值' }
+    jest.mocked(backend.workers.create).mockImplementationOnce(async ({ name }) => {
+      const row = await byName(name)
+      throw new ConfirmedWorkerCreationRejected(row.value.effect!.id, 'before-persistence', 403, rejection)
+    })
+    await tick()
+    expect(await journal.used(definition.organization)).toBe(0)
+    expect(events).toContainEqual(
+      expect.objectContaining({ event: 'ci-worker-create-rejected', platformStatus: 403, ...rejection }),
+    )
+    await tick()
+    expect(backend.workers.create).toHaveBeenCalledTimes(2)
+    expect(await journal.used(definition.organization)).toBe(1)
+  })
   it.each(['new', 'existing'])('retries a rejected %s reservation during poll backoff', async (origin) => {
     const [check] = await state.read(['journal/format'], lease)
     const target = {

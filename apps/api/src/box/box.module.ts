@@ -60,6 +60,8 @@ import { BoxActivityService } from './services/box-activity.service'
 import { BoxStateWaiterService } from './services/box-state-waiter.service'
 import { BoxAutoResumeService } from './services/box-auto-resume.service'
 import { BoxMigrationService } from './services/box-migration.service'
+import { BillingSnapshotController } from './controllers/billing-snapshot.controller'
+import { BillingSnapshots } from './services/billing-snapshots'
 import { BoxBillingStateService } from './services/box-billing-state.service'
 import { BoxMigrationJobReceiver } from './services/box-migration-job-receiver.service'
 import { Tunnel } from './entities/tunnel.entity'
@@ -116,6 +118,7 @@ import { GcpDiskClient } from './services/gcp-disk-client'
     ]),
   ],
   controllers: [
+    BillingSnapshotController,
     SecretCredentialController,
     BoxController,
     RunnerController,
@@ -158,6 +161,7 @@ import { GcpDiskClient } from './services/gcp-disk-client'
     BoxAutoResumeService,
     BoxMigrationService,
     BoxBillingStateService,
+    BillingSnapshots,
     BoxMigrationManager,
     BoxMigrationJobReceiver,
     TunnelService,

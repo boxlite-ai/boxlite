@@ -314,16 +314,19 @@ func TestSSHConfigPrintingRedactsCredentials(t *testing.T) {
 
 func TestRestSSHCarriesTheServersRefusal(t *testing.T) {
 	tests := []struct {
-		name     string
-		reply    sshReply
-		wantCode ErrorCode
+		name        string
+		reply       sshReply
+		wantCode    ErrorCode
+		wantMessage string
 	}{
 		{"invalid argument", sshReply{http.StatusBadRequest,
-			`{"error":{"code":"invalid_argument","message":"invalid SSH configuration"}}`}, ErrInvalidArgument},
+			`{"error":{"code":"invalid_argument","message":"invalid SSH configuration"}}`}, ErrInvalidArgument, "invalid SSH configuration"},
 		{"not found", sshReply{http.StatusNotFound,
-			`{"error":{"code":"not_found","message":"no ssh listener"}}`}, ErrNotFound},
+			`{"error":{"code":"not_found","message":"no ssh listener"}}`}, ErrNotFound, "no ssh listener"},
 		{"invalid state", sshReply{http.StatusConflict,
-			`{"error":{"code":"invalid_state","message":"box is spent"}}`}, ErrInvalidState},
+			`{"error":{"code":"invalid_state","message":"box is spent"}}`}, ErrInvalidState, "box is spent"},
+		{"insufficient balance", sshReply{http.StatusForbidden,
+			`{"error":"Forbidden","code":"insufficient_balance","message":"余额不足请充值"}`}, ErrInsufficientBalance, "余额不足请充值"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -335,6 +338,9 @@ func TestRestSSHCarriesTheServersRefusal(t *testing.T) {
 				var e *Error
 				if status != nil || !errors.As(err, &e) || e.Code != test.wantCode {
 					t.Fatalf("%s: got (%v, %v), want code %d", op.name, status, err, test.wantCode)
+				}
+				if !strings.Contains(e.Message, test.wantMessage) {
+					t.Errorf("%s message %q does not contain %q", op.name, e.Message, test.wantMessage)
 				}
 				if strings.Contains(err.Error(), "LEAKCHECK") {
 					t.Errorf("%s error exposes key material: %v", op.name, err)
