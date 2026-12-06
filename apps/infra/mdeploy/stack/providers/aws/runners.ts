@@ -418,6 +418,7 @@ rm -rf /tmp/awscliv2.zip /tmp/aws`,
           create: REGISTER_RUNNERS_COMMAND,
           update: REGISTER_RUNNERS_COMMAND,
           environment: {
+            REGISTRATION_CLOUD: 'aws',
             API_URL: request.apiUrl,
             // Sealed in state rather than handed over plain. `local.Command`
             // marks nothing on this resource secret, so an admin-scoped

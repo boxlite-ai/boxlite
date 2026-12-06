@@ -624,6 +624,7 @@ udevadm trigger --name-match=kvm || true`,
           create: REGISTER_RUNNERS_COMMAND,
           update: REGISTER_RUNNERS_COMMAND,
           environment: {
+            REGISTRATION_CLOUD: 'gcp',
             API_URL: request.apiUrl,
             // Sealed in state rather than handed over plain. `local.Command`
             // marks nothing on this resource secret, so an admin-scoped

@@ -362,6 +362,14 @@ and high successful fetch counts.
 The default volume threshold is 100 successful requests for one Runner in five minutes, summed across revisions.
 `SECRET_SERVER_FETCH_LIMIT` overrides that count. Fetch-side metrics start receiving events when the fetch handler is deployed.
 
+### Extra Runner registration
+
+Registration accepts HTTP 201 and 409. On GCP, a non-redirected HTML 401 with Cloud Run's exact token-verification challenge in `WWW-Authenticate` triggers a retry.
+Other 401s and all 403s fail immediately.
+
+Retries wait 5, 10, then 20 seconds, followed by 30-second intervals. The five-minute deadline starts at the first POST for each Runner.
+Network errors, 429s and server errors share a four-attempt budget.
+
 ### Verify a rollout
 
 1. For dev infrastructure changes, dispatch from an upstream task branch at the exact deployment PR head, targeting a PR based on `main`.
