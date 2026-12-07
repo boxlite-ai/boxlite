@@ -218,8 +218,7 @@ export class BoxliteWsProxyService {
         return
       }
       if (!session) return
-      const unregister = billingAdmission.register(box.organizationId, () => session.disconnect())
-      socket.once('close', unregister)
+      billingAdmission.assertAllowed(box.organizationId)
       upgradeReq.__boxliteAttachAudit = session
       upgradeReq.__boxliteAttachHandshake = handshake
       ;(

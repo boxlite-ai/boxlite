@@ -135,11 +135,6 @@ func (p *Proxy) forwardToGuest(ctx *gin.Context, boxId string, targetPort uint16
 	if replacement {
 		ctx.Request = ctx.Request.WithContext(context.WithValue(ctx.Request.Context(), activeReplacementKey{}, true))
 	}
-	blocked := p.billing.check(boxOwner(ctx.Request.Context()).OrganizationID)
-	if err := blocked; err != nil && !replacement {
-		writeBillingRefusal(ctx.Writer, ctx.Request)
-		return nil, err
-	}
 	// Stamp the API's span vocabulary (boxlite.* — see the API's
 	// ObservabilityContextInterceptor) so one key filters a box across
 	// services. The Box owner comes from the service-authenticated lookup.
@@ -154,9 +149,7 @@ func (p *Proxy) forwardToGuest(ctx *gin.Context, boxId string, targetPort uint16
 		ctx.Set(ACTIVITY_POLL_STOP_KEY, controller)
 	}
 	activityCtx := context.WithoutCancel(ctx.Request.Context())
-	if blocked == nil {
-		go p.updateLastActivity(activityCtx, boxId, true, controller.done)
-	}
+	go p.updateLastActivity(activityCtx, boxId, true, controller.done)
 
 	forwardedProto := "http"
 	if p.config != nil && p.config.ProxyProtocol != "" {
@@ -175,7 +168,7 @@ func (p *Proxy) forwardToGuest(ctx *gin.Context, boxId string, targetPort uint16
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse guest target URL: %w", err)
 	}
-	if blocked == nil && ctx.Request.Method == http.MethodGet && ctx.Request.Header.Get("Sec-Fetch-Mode") == "navigate" && ctx.Request.Header.Get("Sec-Fetch-Dest") == "document" {
+	if ctx.Request.Method == http.MethodGet && ctx.Request.Header.Get("Sec-Fetch-Mode") == "navigate" && ctx.Request.Header.Get("Sec-Fetch-Dest") == "document" {
 		go p.recordPreviewOpen(activityCtx, boxId)
 	}
 	return &common_proxy.RequestTarget{
@@ -460,9 +453,6 @@ func (p *Proxy) updateLastActivity(ctx context.Context, boxId string, shouldPoll
 	}
 
 	owner := boxOwner(ctx)
-	if owner.ActivityExtendsLifetime && p.billing.check(owner.OrganizationID) != nil {
-		return
-	}
 	updateCtx, cancel := context.WithTimeout(ctx, activityUpdateTimeout)
 	defer cancel()
 

@@ -22,7 +22,7 @@ C returns `InsufficientBalance`, and Go exposes `ErrInsufficientBalance` on `*bo
 An ordinary 403 continues to indicate insufficient permissions.
 
 The Dashboard terminal shows the server's message when the balance refuses a
-new session or closes an open one.
+new session, or when an open session ends while the organization is blocked.
 
 ## Error types
 

@@ -245,7 +245,7 @@ cannot change logs already written by the edge.
 
 | Situation                                                  | HTTP or WebSocket                                                   | `CONNECT`                    |
 | ---------------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------- |
-| The Box owner has a confirmed negative balance | `403`, code `insufficient_balance`, message `Insufficient balance. Top up your organization to continue.` | Same JSON error before the tunnel opens |
+| The API refuses the Box owner for a negative balance | `403`, code `insufficient_balance`, message `Insufficient balance. Top up your organization to continue.` | Same JSON error before the tunnel opens |
 | Inbound is disabled                                        | `403`, whatever the credential                                      | `403`, whatever the credential |
 | Inbound is enabled but the port has no active declaration  | `404`                                     | `404` |
 | A private tunnel gets no credential                        | `302` to OIDC login for HTML navigation when OIDC is configured; otherwise `401` | `401` |
@@ -265,17 +265,19 @@ Access failures happen before the proxy wakes the box or records activity.
 
 ## Organization billing admission
 
-The proxy authenticates a generated tunnel or resolves a public domain before checking the Box owner's balance.
-It checks the local organization set before recording activity, waking the Box, or forwarding traffic.
-A failed tunnel credential keeps its authentication error. A negative balance also blocks an actual SSH connection to a running Box.
-The App gateway checks visitors after its own access rules and before waking or reaching the deployment.
+The proxy keeps no balance state. The API decides, and the proxy relays its refusal:
+when the tunnel-access lookup, the Box-domain lookup, or the ensure-ready call that wakes a stopped Box
+returns `403 insufficient_balance`, the proxy answers with the same JSON error before it opens a tunnel.
+A failed tunnel credential keeps its authentication error.
 
-Every proxy loads the Cloud billing snapshot at startup and checks its version every five seconds with its existing service credential.
-For a rolling upgrade, deploy the Cloud API first. The proxy requires the Box owner's `organizationId` in the tunnel-access and Box-domain lookup responses.
-The proxy's own `GET /health` reports the last successful check as `billingSnapshot: {version, readAt}`. A conditional 304 advances `readAt`. Before the first successful read, `billingSnapshot` is null.
-An unchanged version returns HTTP 304. A refresh failure keeps the last valid set.
-Until the first valid snapshot arrives, the proxy serves traffic under the existing access rules.
-A newly blocked organization loses its open WebSockets and CONNECT tunnels. After a recharge reaches the local set, reconnect using the original address.
+Traffic to a running Box continues until the Cloud API's billing stop stops the Box; its open WebSockets,
+CONNECT tunnels and SSH connections close with it. Waking it again goes through the API's balance check.
+An Apps worker signs its private supervisor calls for an admitted Box replacement, so the wake for that
+replacement passes the API's check. The App gateway checks visitors after its own access rules and before
+waking or reaching the deployment.
+
+For a rolling upgrade, deploy the Cloud API first. The proxy requires the Box owner's `organizationId` in the
+tunnel-access and Box-domain lookup responses, and forwards it with activity reports.
 
 ## Box activity
 
@@ -319,7 +321,6 @@ is internal and changes together with the API and the runner.
 
 | Service | Call                                                                                                     | Credential                                              |
 | ------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| API     | `GET /api/internal/box-billing/negative-organizations` (conditional snapshot read)                             | `PROXY_API_KEY`                                         |
 | API     | `GET /api/config` at startup, for unset OIDC settings                                                    | `PROXY_API_KEY`                                         |
 | API     | `GET /api/preview/{boxId}/inbound`, `POST /api/preview/{boxId}/tunnels/{port}/access`                                                    | `PROXY_API_KEY`                                         |
 | API     | `GET /api/preview/{boxId}/access`                                                                        | The caller's bearer token                               |

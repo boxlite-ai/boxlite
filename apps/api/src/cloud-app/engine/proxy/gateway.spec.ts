@@ -177,9 +177,7 @@ describe('App origin gateway', () => {
         '/socket?room=one',
         expect.objectContaining({ cookie: 'theme=dark', 'x-boxlite-gateway': 'gateway' }),
       )
-      const closed = once(client, 'close')
       billingAdmission.replace(['org-one'])
-      await closed
       const refused = new WebSocket(url)
       expect((await once(refused, 'error'))[0].message).toContain('403')
       expect(resources.wake).not.toHaveBeenCalled()

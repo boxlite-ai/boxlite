@@ -620,30 +620,6 @@ describe('BoxliteWsProxyService', () => {
         }
       })
 
-      it('closes both ends of an established attach on a negative balance', async () => {
-        const h = buildAuthHarness()
-        h.boxService.findOneByIdOrName.mockResolvedValue({
-          id: 'box-uuid',
-          runnerId: 'runner-1',
-          organizationId: 'org-1',
-        })
-        const { socket, req, proxyReqWs } = await handOff(h)
-        const proxyReq = fakeProxyReq()
-        const guest = fakeSocket()
-        proxyReqWs(proxyReq as never, req, socket as never, {} as never, Buffer.alloc(0))
-        proxyReq.emit('upgrade', undefined, guest, Buffer.alloc(0))
-        try {
-          billingAdmission.replace(['other'])
-          expect(socket.destroyed).toBe(false)
-          expect(guest.destroyed).toBe(false)
-          billingAdmission.replace(['org-1'])
-          expect(socket.destroyed).toBe(true)
-          expect(guest.destroyed).toBe(true)
-        } finally {
-          billingAdmission.replace([])
-        }
-      })
-
       it('drops the deadline once the runner answers 101', async () => {
         jest.useFakeTimers()
         try {
