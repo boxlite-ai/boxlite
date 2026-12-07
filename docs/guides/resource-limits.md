@@ -216,9 +216,13 @@ The jailer applies host limits to a separate cgroup for each Box. It caches
 successful cgroup v2 controller delegation in-process, keyed by the parent
 cgroup path, so later launches under the same parent skip the delegation check.
 If creating a child cgroup or writing a controller file returns `ENOENT` (not
-found), the jailer refreshes delegation and retries the failed operation once.
-Concurrent callers that observed the same stale entry can share the refresh.
-Other errors do not trigger a retry, and limits are still written per Box.
+found), the jailer refreshes delegation and retries once. During cgroup setup, if
+an `ENOENT` or concurrent delegation change occurs while applying a Box's
+limits, the jailer replays all configured limits for that Box once so any
+earlier limits reset by the kernel are preserved, and returns an error if the
+replay fails or delegation changes again. Concurrent callers that observed the
+same stale entry can share the refresh. Other errors do not trigger a retry, and
+limits are still written per Box.
 
 Jailer preparation uses a lightweight `SandboxContext` containing launch
 metadata such as resource limits. It does not build the filesystem or Unix
