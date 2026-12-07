@@ -305,6 +305,14 @@ func (b *Box) StartExecution(ctx context.Context, name string, args []string, op
 		return nil, ErrRuntimeClosed
 	}
 	b.runtime.ensureDrainRunning()
+	if b.runtime.closing != nil {
+		select {
+		case <-b.runtime.closing:
+			unlock()
+			return nil, ErrRuntimeClosed
+		default:
+		}
+	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			unlock()

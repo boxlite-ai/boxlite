@@ -900,6 +900,93 @@ func TestRestStartExecutionCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T)
 	}
 }
 
+func TestRestStartExecutionRuntimeClosedWhileWaitingForDrainMuSkipsHTTP(t *testing.T) {
+	waitForEmptyActiveHandles(t, "before test")
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	box := server.box(t)
+
+	box.runtime.drainMu.Lock()
+	drainLocked := true
+	defer func() {
+		if drainLocked {
+			box.runtime.drainMu.Unlock()
+		}
+	}()
+
+	type startResult struct {
+		exec *Execution
+		err  error
+	}
+	resCh := make(chan startResult, 1)
+	go func() {
+		exec, err := box.StartExecution(context.Background(), "echo", []string{"closed-during-drain"}, nil)
+		resCh <- startResult{exec: exec, err: err}
+	}()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		stacks := captureAllGoroutineStacks()
+		if hasGoroutineWithActiveFrames(stacks, "(*Box).StartExecution(", "(*Runtime).ensureDrainRunning(") {
+			break
+		}
+		select {
+		case res := <-resCh:
+			t.Fatalf("StartExecution returned unexpectedly before runtime.Close: exec=%v err=%v", res.exec, res.err)
+		case <-deadline:
+			t.Fatal("timed out waiting for StartExecution to block in ensureDrainRunning")
+		default:
+			runtime.Gosched()
+		}
+	}
+
+	closeErrCh := make(chan error, 1)
+	go func() {
+		closeErrCh <- box.runtime.Close()
+	}()
+
+	select {
+	case <-box.runtime.closing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for runtime.closing to fire")
+	}
+
+	box.runtime.drainMu.Unlock()
+	drainLocked = false
+
+	var res startResult
+	select {
+	case res = <-resCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for StartExecution after runtime.Close")
+	}
+
+	select {
+	case err := <-closeErrCh:
+		if err != nil {
+			t.Fatalf("runtime.Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for runtime.Close")
+	}
+
+	if !errors.Is(res.err, ErrRuntimeClosed) {
+		t.Fatalf("StartExecution during runtime.Close: got %v, want ErrRuntimeClosed", res.err)
+	}
+	if res.exec != nil {
+		t.Fatalf("StartExecution during runtime.Close: got non-nil execution %v, want nil", res.exec)
+	}
+
+	if !box.mu.TryLock() {
+		t.Fatal("box.mu.TryLock failed after StartExecution during runtime.Close; unlock() was not called")
+	}
+	box.mu.Unlock()
+
+	waitForEmptyActiveHandles(t, "after test")
+	if got := server.received(); len(got) != 0 {
+		t.Fatalf("expected 0 HTTP requests for StartExecution during runtime.Close, got %+v", got)
+	}
+}
+
 func captureAllGoroutineStacks() []byte {
 	buf := make([]byte, 64*1024)
 	for {
