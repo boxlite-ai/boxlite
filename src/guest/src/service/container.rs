@@ -308,23 +308,23 @@ fn mount_status(error: BoxliteError) -> Status {
 /// Prepare container rootfs based on the initialization strategy.
 ///
 /// Handles three strategies:
-/// - Merged: Shared rootfs already exists (no-op)
-/// - Overlay: Bind-mount layers to diff dir, create overlayfs
-/// - Disk: Mount block device to shared rootfs
-fn prepare_rootfs(
+/// - Merged: Bind the existing shared rootfs into the bundle
+/// - Overlay: Bind-mount layers to diff dir, then bind the shared rootfs
+/// - Disk: Use the block device mount at the shared rootfs directly
+fn prepare_rootfs<'a>(
     rootfs_init: &RootfsInit,
     container_id: &str,
-    shared_rootfs: &Path,
+    shared_rootfs: &'a Path,
+    bundle_rootfs: &'a Path,
     layout: &GuestLayout,
-) -> Result<(), String> {
+) -> Result<&'a Path, String> {
     match &rootfs_init.strategy {
         Some(rootfs_init::Strategy::Merged(_)) => {
-            info!("Rootfs strategy: merged (using shared rootfs)");
-            // Shared rootfs already exists, nothing to do
-            Ok(())
+            debug!("Rootfs strategy: merged (using shared rootfs)");
+            // Shared rootfs already exists.
         }
         Some(rootfs_init::Strategy::Overlay(overlay)) => {
-            info!(
+            debug!(
                 "Rootfs strategy: overlay ({} layers, copy={})",
                 overlay.layer_names.len(),
                 overlay.copy_layers
@@ -348,15 +348,17 @@ fn prepare_rootfs(
             .map_err(|e| format!("Failed to bind-mount layers to diff: {}", e))?;
 
             // TODO: Create overlayfs and mount to shared_rootfs
-            Ok(())
         }
         Some(rootfs_init::Strategy::Disk(disk)) => {
-            info!("Rootfs strategy: disk (device={})", disk.device);
+            debug!("Rootfs strategy: disk (device={})", disk.device);
 
-            std::fs::create_dir_all(shared_rootfs)
-                .map_err(|e| format!("Failed to create shared rootfs directory: {}", e))?;
+            // Exec resolves user overrides through the bundle's rootfs path.
+            // Keep that path without bind-mounting the disk a second time.
+            let bundle_dir = bundle_rootfs.parent().expect("rootfs lives in the bundle");
+            std::fs::create_dir_all(bundle_dir)
+                .map_err(|e| format!("Failed to create bundle directory: {e}"))?;
 
-            // Mount container rootfs disk with options from host
+            // BlockDeviceMount creates the mountpoint if needed.
             BlockDeviceMount::mount(
                 Path::new(&disk.device),
                 shared_rootfs,
@@ -366,10 +368,26 @@ fn prepare_rootfs(
             )
             .map_err(|e| format!("Failed to mount rootfs disk: {}", e))?;
 
-            Ok(())
+            std::os::unix::fs::symlink(shared_rootfs, bundle_rootfs)
+                .map_err(|e| format!("Failed to link bundle rootfs: {e}"))?;
+
+            // Files RPCs and OCI use the same mount at the shared path.
+            return Ok(shared_rootfs);
         }
-        None => Err("Missing rootfs strategy in Container.Init request".to_string()),
+        None => return Err("Missing rootfs strategy in Container.Init request".to_string()),
     }
+
+    std::fs::create_dir_all(bundle_rootfs)
+        .map_err(|e| format!("Failed to create bundle rootfs directory: {e}"))?;
+    mount(
+        Some(shared_rootfs),
+        bundle_rootfs,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .map_err(|e| format!("Failed to bind mount rootfs: {e}"))?;
+    Ok(bundle_rootfs)
 }
 
 #[tonic::async_trait]
@@ -482,51 +500,30 @@ impl ContainerService for GuestServer {
             .container_bundle_dir(&container_id)
             .join("rootfs");
 
-        // Create bundle rootfs directory
-        if let Err(e) = std::fs::create_dir_all(&bundle_rootfs) {
-            error!("Failed to create bundle rootfs directory: {}", e);
-            return Ok(Response::new(ContainerInitResponse {
-                result: Some(container_init_response::Result::Error(internal_init_error(
-                    format!("Failed to create bundle rootfs directory: {}", e),
-                ))),
-            }));
-        }
-
-        // Handle rootfs initialization based on strategy
         let rootfs_init = init_req
             .rootfs
             .ok_or_else(|| Status::invalid_argument("Missing rootfs in Container.Init request"))?;
-
-        if let Err(reason) =
-            prepare_rootfs(&rootfs_init, &container_id, &shared_rootfs, &self.layout)
-        {
-            error!("{}", reason);
-            return Ok(Response::new(ContainerInitResponse {
-                result: Some(container_init_response::Result::Error(internal_init_error(
-                    reason,
-                ))),
-            }));
-        }
-
-        // Bind mount shared rootfs to bundle rootfs
-        if let Err(e) = mount(
-            Some(shared_rootfs.as_path()),
+        let rootfs = match prepare_rootfs(
+            &rootfs_init,
+            &container_id,
+            &shared_rootfs,
             &bundle_rootfs,
-            None::<&str>,
-            MsFlags::MS_BIND,
-            None::<&str>,
+            &self.layout,
         ) {
-            error!("Failed to bind mount rootfs: {}", e);
-            return Ok(Response::new(ContainerInitResponse {
-                result: Some(container_init_response::Result::Error(internal_init_error(
-                    format!("Failed to bind mount rootfs: {}", e),
-                ))),
-            }));
-        }
+            Ok(rootfs) => rootfs,
+            Err(reason) => {
+                error!("{reason}");
+                return Ok(Response::new(ContainerInitResponse {
+                    result: Some(container_init_response::Result::Error(internal_init_error(
+                        reason,
+                    ))),
+                }));
+            }
+        };
 
         // Install CA certs into container trust store (from gRPC CACert field).
         if !init_req.ca_certs.is_empty() {
-            let bundle = bundle_rootfs.join("etc/ssl/certs/ca-certificates.crt");
+            let bundle = rootfs.join("etc/ssl/certs/ca-certificates.crt");
             let installer = crate::ca_trust::CaInstaller::with_bundle(bundle);
             let mut installed = 0;
             for ca in &init_req.ca_certs {
@@ -611,7 +608,7 @@ impl ContainerService for GuestServer {
                     position,
                     &init_req.mounts,
                     &earlier,
-                    &bundle_rootfs,
+                    rootfs,
                 );
                 if let Err(error) = checked {
                     return Ok(Response::new(ContainerInitResponse {
@@ -637,8 +634,7 @@ impl ContainerService for GuestServer {
             entrypoint = ?config.entrypoint,
             workdir = %config.workdir,
             env_count = config.env.len(),
-            shared_rootfs = %shared_rootfs.display(),
-            bundle_rootfs = %bundle_rootfs.display(),
+            rootfs = %rootfs.display(),
             container_id = %container_id,
             user_mounts_count = user_mounts.len(),
             device_count = devices.len(),
@@ -662,7 +658,7 @@ impl ContainerService for GuestServer {
             }
         }
 
-        // Start container using OCI bundle rootfs. Init is the box's main
+        // Start container using the prepared rootfs. Init is the box's main
         // command (docker semantics) and may exit on its own; its stdio is
         // pipe-based so the session registered below can stream it, and the
         // guest holds the stdin write-end until a client attaches.
@@ -679,7 +675,7 @@ impl ContainerService for GuestServer {
             .as_millis() as u64;
         let container_result = Container::start(
             &container_id,
-            &bundle_rootfs,
+            rootfs,
             config.entrypoint,
             config.env,
             &config.workdir,
@@ -715,11 +711,6 @@ impl ContainerService for GuestServer {
                         ))),
                     }));
                 }
-
-                info!(
-                    container_id = %container_id,
-                    "✅ Container started successfully and ready for exec"
-                );
 
                 // Expose init as an attachable exec session under the
                 // host-assigned execution_id: the host's `run` attaches to it

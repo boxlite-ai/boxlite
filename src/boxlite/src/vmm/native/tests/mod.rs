@@ -342,6 +342,59 @@ fn each_environment_entry_stays_one_kernel_parameter() {
 }
 
 #[test]
+fn custom_cmdline_env_vars_override_entrypoint_env() {
+    let test_box = TestBox::new();
+    let mut spec = runtime_like_spec(&test_box, None);
+    spec.guest_entrypoint.env = vec![
+        ("RUST_LOG".to_string(), "info".to_string()),
+        ("FOO".to_string(), "bar".to_string()),
+        ("QUOTED".to_string(), "default".to_string()),
+        ("AFTER_SEP".to_string(), "kept".to_string()),
+    ];
+
+    let cmdline = build_cmdline(
+        &spec,
+        Some(
+            "console=hvc0 panic=-1 reboot=k \
+             RUST_LOG=warn,boxlite_guest::storage::block_device=debug \
+             \"QUOTED=hello world\" -- AFTER_SEP=ignored",
+        ),
+    );
+
+    assert!(
+        cmdline.contains("RUST_LOG=warn,boxlite_guest::storage::block_device=debug"),
+        "{cmdline}"
+    );
+    assert!(
+        !cmdline.contains("\"RUST_LOG=info\""),
+        "custom RUST_LOG should suppress forwarded RUST_LOG=info: {cmdline}"
+    );
+    assert!(
+        !cmdline.contains("\"QUOTED=default\""),
+        "quoted custom env should suppress forwarded QUOTED=default: {cmdline}"
+    );
+    assert!(
+        cmdline.contains("\"FOO=bar\""),
+        "non-conflicting env should be kept: {cmdline}"
+    );
+    assert!(
+        cmdline.contains("\"AFTER_SEP=kept\""),
+        "tokens after `--` must not be treated as env overrides: {cmdline}"
+    );
+
+    let quoted_rust_log = build_cmdline(&spec, Some("console=hvc0 \"RUST_LOG=debug a b\""));
+    assert!(
+        quoted_rust_log.contains("\"RUST_LOG=debug a b\""),
+        "{quoted_rust_log}"
+    );
+    assert!(
+        !quoted_rust_log.contains("\"RUST_LOG=info\""),
+        "{quoted_rust_log}"
+    );
+    assert!(quoted_rust_log.contains("\"FOO=bar\""), "{quoted_rust_log}");
+}
+
+#[test]
 fn the_vm_config_keeps_disk_ids_and_attach_order() {
     let test_box = TestBox::new();
     let kernel = test_box.stage_kernel(&fake_kernel(), Some(b"070701"));

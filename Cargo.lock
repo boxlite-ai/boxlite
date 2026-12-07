@@ -696,7 +696,6 @@ dependencies = [
  "base64 0.22.1",
  "boxlite-shared",
  "bytes",
- "clap",
  "futures",
  "hyper-util",
  "libcontainer",
