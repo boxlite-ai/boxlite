@@ -169,8 +169,12 @@ export class CloudAppService implements OnModuleInit {
   }
 
   async internal(request: Request, organizationId: string): Promise<Response> {
-    this.context(organizationId)
-    return this.servers.get(organizationId)!.fetch(request)
+    const id = organizationId.toLowerCase()
+    // Browser sign-in supplies the organization before the App context is cached.
+    if (!this.contexts.has(id) && !(await this.organizations.findOne(id)))
+      throw new NotFoundException('App organization not found')
+    this.context(id)
+    return this.servers.get(id)!.fetch(request)
   }
 
   async supervisorOrganization(token: string): Promise<string> {

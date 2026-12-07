@@ -698,6 +698,19 @@ export const gcpApiProvider =
           },
         },
         {
+          priority: 110,
+          action: 'throttle',
+          match: {
+            expr: { expression: "request.path.urlDecode().lower().matches('^(?:/api)?/apps/auth(?:/|$)')" },
+          },
+          rateLimitOptions: {
+            conformAction: 'allow',
+            enforceOnKey: 'IP',
+            exceedAction: 'deny(429)',
+            rateLimitThreshold: { count: 120, intervalSec: 60 },
+          },
+        },
+        {
           priority: 2147483647,
           action: 'allow',
           match: {

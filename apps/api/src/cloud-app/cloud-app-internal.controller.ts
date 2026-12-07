@@ -7,7 +7,6 @@ import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { TypedConfigService } from '../config/typed-config.service'
 import { bearer } from './engine/auth'
-import { verifyState } from './engine/enduser/state'
 import { CloudAppService } from './cloud-app.service'
 import { cloudAppRequest, sendCloudAppResponse } from './cloud-app-http'
 
@@ -34,23 +33,11 @@ export class CloudAppInternalController {
     const token = bearer(request.headers.authorization)
     if (!token) throw new ForbiddenException('Supervisor authentication required')
     const organizationId = await this.apps.supervisorOrganization(token)
-    await this.engineRequest(request, response, organizationId)
-  }
-
-  @All(['auth/start', 'auth/callback/:provider'])
-  async oauth(@Req() request: Request, @Res() response: Response) {
-    const url = new URL(request.originalUrl, 'http://platform.local')
-    const settings = this.config.get('cloudApps')
-    const state = verifyState(
-      settings.sessionSecret || '',
-      String(request.body?.state || url.searchParams.get('state') || ''),
+    const path = request.originalUrl.slice('/api/internal/apps'.length)
+    await sendCloudAppResponse(
+      await this.apps.internal(cloudAppRequest(request, `http://platform.local${path}`), organizationId),
+      response,
     )
-    const organizationId = url.pathname.endsWith('/auth/start')
-      ? url.searchParams.get('organization')
-      : state?.organization
-    if (!organizationId || !/^[0-9a-f-]{36}$/i.test(organizationId))
-      throw new ForbiddenException('Invalid App sign-in state')
-    await this.engineRequest(request, response, organizationId)
   }
 
   @Get(['artifacts/:version/:file', 'sv/bin/:file'])
@@ -75,13 +62,5 @@ export class CloudAppInternalController {
     )
     response.setHeader('cache-control', 'public, max-age=300')
     await pipeline(createReadStream(path), response)
-  }
-
-  private async engineRequest(request: Request, response: Response, organizationId: string) {
-    const path = request.originalUrl.slice('/api/internal/apps'.length)
-    await sendCloudAppResponse(
-      await this.apps.internal(cloudAppRequest(request, `http://platform.local${path}`), organizationId),
-      response,
-    )
   }
 }

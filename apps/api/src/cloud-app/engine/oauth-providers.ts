@@ -1,6 +1,6 @@
 /**
  * OAuth providers for end-user sign-in. Adding one means adding an entry here; the callback URL is
- * `${PUBLIC_URL}/auth/callback/<name>`. GitHub and Google can also use BoxLite's own OAuth app
+ * `/api/apps/auth/callback/<name>` on the API origin. GitHub and Google can also use BoxLite's own OAuth app
  * (`<NAME>_CLIENT_ID` / `<NAME>_CLIENT_SECRET` in the CP's env); the rest only an App's own.
  */
 import { sign } from 'node:crypto'
