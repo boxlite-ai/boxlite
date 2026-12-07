@@ -25,10 +25,12 @@ import { RegionService } from '../../region/services/region.service'
 import { BoxService } from '../../box/services/box.service'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
+import { context } from '@opentelemetry/api'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { OnAsyncEvent } from '../../common/decorators/on-async-event.decorator'
 import { OrganizationEvents } from '../../organization/constants/organization-events.constant'
 import { OrganizationUserRemovedEvent } from '../../organization/events/organization-user-removed.event'
+import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 @Injectable()
 export class NotificationService {
@@ -48,23 +50,38 @@ export class NotificationService {
   }
 
   @OnEvent(BoxEvents.STATE_UPDATED)
+  @WithInstrumentation('box.state_notification')
   async handleBoxStateUpdated(event: BoxStateUpdatedEvent) {
-    this.publishBoxTransition(event)
-    const dto = await this.boxService.toBoxDto(event.box)
+    // Readiness waiters need the event before the dashboard DTO is built.
+    void this.publishBoxTransition(event)
+    const dto = await this.toBoxDto(event.box)
     this.notificationEmitter.emitBoxStateUpdated(dto, event.oldState, event.newState)
+  }
+
+  @WithInstrumentation('box.state_notification_dto')
+  private async toBoxDto(box: BoxStateUpdatedEvent['box']) {
+    return this.boxService.toBoxDto(box)
   }
 
   @OnEvent(BoxEvents.DESIRED_STATE_UPDATED)
   async handleBoxDesiredStateUpdated(event: BoxDesiredStateUpdatedEvent) {
-    this.publishBoxTransition(event)
+    void this.publishBoxTransition(event)
     const dto = await this.boxService.toBoxDto(event.box)
     this.notificationEmitter.emitBoxDesiredStateUpdated(dto, event.oldDesiredState, event.newDesiredState)
   }
 
-  private publishBoxTransition(event: BoxStateUpdatedEvent | BoxDesiredStateUpdatedEvent): void {
+  private async publishBoxTransition(event: BoxStateUpdatedEvent | BoxDesiredStateUpdatedEvent): Promise<void> {
+    const attributes = { component: NotificationService.name, method: 'publishBoxTransition' }
+    const timed = startTimedOperation('box.state_notification_publish', attributes, attributes)
     // Readiness waiters need the state as soon as it is observed, before dashboard metadata is loaded.
-    void this.redis.publish(BOX_EVENT_CHANNEL, JSON.stringify(event)).catch((error) => {
-      this.logger.error('Failed to publish box state for readiness waiters', error)
+    return context.with(timed.ctx, async () => {
+      try {
+        await this.redis.publish(BOX_EVENT_CHANNEL, JSON.stringify(event))
+        timed.finish()
+      } catch (error) {
+        timed.finish('error', error)
+        this.logger.error('Failed to publish box state for readiness waiters', error)
+      }
     })
   }
 

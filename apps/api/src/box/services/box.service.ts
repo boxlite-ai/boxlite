@@ -87,7 +87,8 @@ import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { nanoid } from 'nanoid'
-import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { context as otelContext } from '@opentelemetry/api'
 import { validateMountPaths, validateSubpaths } from '../utils/volume-mount-path-validation.util'
 import { BoxRepository } from '../repositories/box.repository'
 import { Job } from '../entities/job.entity'
@@ -265,6 +266,7 @@ export class BoxService {
    * and resets its counter while any remain, so the runner keeps draining and
    * the box keeps running.
    */
+  @WithInstrumentation('box.persist_available_runner')
   private async persistOnAvailableRunner(
     box: Box,
     runnerParams: GetRunnerParams,
@@ -323,6 +325,7 @@ export class BoxService {
     )
   }
 
+  @WithInstrumentation('box.service_create')
   async create(
     createBoxDto: CreateBoxDto,
     organization: Organization,
@@ -583,6 +586,7 @@ export class BoxService {
     }
   }
 
+  @WithInstrumentation('box.warm_pool_claim')
   private async assignWarmPoolBox(
     warmPoolBox: Box,
     createBoxDto: CreateBoxDto,
@@ -944,6 +948,7 @@ export class BoxService {
     return boxes
   }
 
+  @WithInstrumentation('box.lookup')
   async findOneByIdOrName(
     boxIdOrName: string,
     organizationId?: string,
@@ -1196,6 +1201,7 @@ export class BoxService {
    * states are returned unchanged so the caller can wait and retry. Unexpected
    * database errors propagate; AutoResume must never proxy before readiness.
    */
+  @WithInstrumentation('box.proxy_start')
   async ensureStartedForProxy(boxIdOrName: string, organization: Organization, admit?: ProxyAdmission): Promise<Box> {
     this.organizationService.assertOrganizationIsNotSuspended(organization)
     const box = await this.findOneByIdOrName(boxIdOrName, organization.id)
@@ -1330,6 +1336,12 @@ export class BoxService {
 
   async updateLastActivityAt(boxId: string, lastActivityAt: Date, previewOpen = false): Promise<void> {
     if (!previewOpen) return this.boxActivityService.updateLastActivityAt(boxId, lastActivityAt)
+    return this.observePreviewOpen(boxId, lastActivityAt)
+  }
+
+  private async observePreviewOpen(boxId: string, lastActivityAt: Date): Promise<void> {
+    const attributes = { component: BoxService.name, method: 'observePreviewOpen' }
+    const timed = startTimedOperation('box.activity_update', attributes, attributes)
     const controller = new AbortController()
     const { signal } = controller
     let operation = 'update_activity'
@@ -1353,19 +1365,26 @@ export class BoxService {
       })
     }
     try {
-      await Promise.race([
-        observe(),
-        new Promise<never>((_, reject) => {
-          timeout = setTimeout(() => {
-            const error = new Error('Preview activity deadline exceeded')
-            controller.abort(error)
-            reject(error)
-          }, PREVIEW_ACTIVITY_TIMEOUT_MS)
-        }),
-      ])
+      await otelContext.with(timed.ctx, () =>
+        Promise.race([
+          observe(),
+          new Promise<never>((_, reject) => {
+            timeout = setTimeout(() => {
+              const error = new Error('Preview activity deadline exceeded')
+              controller.abort(error)
+              reject(error)
+            }, PREVIEW_ACTIVITY_TIMEOUT_MS)
+          }),
+        ]),
+      )
+      timed.finish()
     } catch (error) {
       // Preserve activity-buffer failures; only preview observation/timeouts fail closed.
-      if (operation === 'update_activity' && !signal.aborted) throw error
+      if (operation === 'update_activity' && !signal.aborted) {
+        timed.finish('error', error)
+        throw error
+      }
+      timed.finish(signal.aborted ? 'timeout' : 'error', error)
       this.logger.warn('Preview activity observation could not be recorded', {
         boxId,
         operation,

@@ -12,6 +12,7 @@ import { GoogleAuth } from 'google-auth-library'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { BoxSecret } from '../dto/box.dto'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
+import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 const TRANSFER_TIMEOUT_MS = 6000
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -263,6 +264,7 @@ export class SecretServerClient {
     return entries.map((entry) => ('secret' in entry ? resolved.get(entry.secret)! : entry))
   }
 
+  @WithInstrumentation({ name: 'secret.store_http', recordErrorDetails: false })
   private async request(
     path: string,
     payload: unknown,
@@ -272,9 +274,7 @@ export class SecretServerClient {
   ): Promise<Response> {
     const url = this.config.get('secretServer.url')
     const devToken = this.config.get('secretServer.devToken')
-    const authorization = devToken
-      ? `Bearer ${devToken}`
-      : (await (await this.auth.getIdTokenClient(url)).getRequestHeaders()).get('authorization')
+    const authorization = devToken ? `Bearer ${devToken}` : await this.googleAuthorization(url)
     // Identity acquisition cannot be cancelled by the library. Never start a late POST.
     signal.throwIfAborted()
     if (!authorization) throw new Error('Caller identity unavailable')
@@ -287,6 +287,12 @@ export class SecretServerClient {
     })
   }
 
+  @WithInstrumentation({ name: 'secret.store_auth', recordErrorDetails: false })
+  private async googleAuthorization(url: string): Promise<string | undefined> {
+    return (await (await this.auth.getIdTokenClient(url)).getRequestHeaders()).get('authorization')
+  }
+
+  @WithInstrumentation({ name: 'secret.store_transfer', recordErrorDetails: false })
   private async transfer(
     boxId: string,
     orgId: string,

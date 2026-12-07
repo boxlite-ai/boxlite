@@ -18,6 +18,7 @@ import { JobStateHandlerService } from './job-state-handler.service'
 import { propagation, context as otelContext } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
+import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
@@ -40,6 +41,7 @@ export class JobService {
    * With null, insertion commits before this method notifies the runner.
    * @template T The JobType enum value - ensures compile-time type safety for resourceType and payload
    */
+  @WithInstrumentation('box.job_create')
   async createJob<T extends JobType>(
     manager: EntityManager | null,
     type: T,
@@ -108,13 +110,19 @@ export class JobService {
 
   /** Best-effort wake-up for a committed job; polling recovers missed notifications. */
   async notifyRunner(runnerId: string, jobId: string): Promise<void> {
-    try {
-      await this.redis.lpush(runnerJobQueueKey(runnerId), jobId)
-      this.logger.debug(`Notified runner ${runnerId} about job ${jobId} via Redis`)
-    } catch (error) {
-      this.logger.warn(`Failed to notify runner ${runnerId} via Redis: ${error.message}`)
-      // Job is still in DB, runner will pick it up via fallback polling
-    }
+    const attributes = { component: JobService.name, method: 'notifyRunner' }
+    const timed = startTimedOperation('box.job_notify', attributes, attributes)
+    return otelContext.with(timed.ctx, async () => {
+      try {
+        await this.redis.lpush(runnerJobQueueKey(runnerId), jobId)
+        timed.finish()
+        this.logger.debug(`Notified runner ${runnerId} about job ${jobId} via Redis`)
+      } catch (error) {
+        timed.finish('error', error)
+        this.logger.warn(`Failed to notify runner ${runnerId} via Redis: ${error.message}`)
+        // Job is still in DB, runner will pick it up via fallback polling
+      }
+    })
   }
 
   async findOne(jobId: string): Promise<Job | null> {
@@ -235,6 +243,7 @@ export class JobService {
     return claimedJobs
   }
 
+  @WithInstrumentation('box.job_status_update')
   async updateJobStatus(
     jobId: string,
     status: JobStatus,
