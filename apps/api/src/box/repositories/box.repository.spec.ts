@@ -41,6 +41,10 @@ function makeRepository(execute: jest.Mock, configService?: { get: (key: string)
     upsert: jest.fn().mockResolvedValue(undefined),
     createQueryBuilder: jest.fn(() => queryBuilder),
     create,
+    update: jest.fn().mockResolvedValue({ affected: 1 }),
+    upsert: jest.fn().mockResolvedValue(undefined),
+    createQueryBuilder: jest.fn(() => queryBuilder),
+    create,
   }
   const manager = {
     query,

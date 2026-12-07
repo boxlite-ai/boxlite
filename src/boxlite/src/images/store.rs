@@ -280,7 +280,60 @@ struct VerifiedCachedImage {
     digest_ref: String,
 }
 
+enum DiskCacheLookup {
+    Hit(ImageManifest),
+    Miss,
+    MissingLayers {
+        missing: Vec<String>,
+        manifest_digest: String,
+        config_digest: String,
+    },
+}
+
+const MAX_REGISTRY_CLIENTS: usize = 32;
+
 type RegistryClientCell = Arc<OnceCell<Arc<oci_client::Client>>>;
+
+struct RegistryClientCache {
+    capacity: usize,
+    entries: Vec<(String, RegistryClientCell)>,
+}
+
+impl RegistryClientCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: Vec::new(),
+        }
+    }
+
+    fn get_or_insert(&mut self, host: &str) -> RegistryClientCell {
+        if let Some(pos) = self.entries.iter().position(|(h, _)| h == host) {
+            let entry = self.entries.remove(pos);
+            let cell = entry.1.clone();
+            self.entries.push(entry);
+            return cell;
+        }
+
+        if self.entries.len() >= self.capacity {
+            self.entries.remove(0);
+        }
+        let cell = Arc::new(OnceCell::new());
+        self.entries.push((host.to_owned(), cell.clone()));
+        cell
+    }
+
+    fn remove_if_uninitialized(&mut self, host: &str, cell: &RegistryClientCell) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(h, c)| h == host && Arc::ptr_eq(c, cell))
+            && !cell.initialized()
+        {
+            self.entries.remove(pos);
+        }
+    }
+}
 
 impl ImageStoreInner {
     fn new(images_dir: PathBuf, db: Database) -> BoxliteResult<Self> {
@@ -573,7 +626,6 @@ impl ImageStore {
     /// what changed. The cache stands in only for a registry that did not
     /// answer — see [`RegistryPullError`] — never for one that said the image
     /// is gone or not this caller's to read.
-    #[allow(dead_code)]
     pub async fn refresh(&self, image_ref: &str) -> BoxliteResult<ImageManifest> {
         self.resolve(image_ref, CacheUse::Fallback).await
     }
@@ -1322,8 +1374,8 @@ impl ImageStore {
     /// entry keeps the build this host first cached for it, as it always has,
     /// because a box made before builds were recorded restarts by reading it,
     /// and moving it to follow the tag would pair a newer build's config with
-    /// that box's disk. New disks also use this cached entry by default; an
-    /// explicit refresh returns the registry's current build without moving it.
+    /// that box's disk. A new disk never reads it — a refresh hands its answer
+    /// straight back — so nothing needs it to move.
     async fn record_in_index(
         &self,
         reference: &Reference,
@@ -4851,6 +4903,7 @@ pub(super) mod tests {
                 verified_config: None,
                 diff_ids: vec![layer_digest.clone()],
                 verified_config: None,
+                diff_ids: vec![layer_digest.clone()],
             }
         };
         store
@@ -5061,6 +5114,7 @@ pub(super) mod tests {
                 verified_config: None,
                 diff_ids: vec![layer_digest.clone()],
                 verified_config: None,
+                diff_ids: vec![layer_digest.clone()],
             };
             (manifest, layer_path)
         };

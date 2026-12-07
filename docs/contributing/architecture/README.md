@@ -405,7 +405,7 @@ Runs inside the Box, receives commands from host via gRPC.
 **Services:**
 
 - `Guest`: Environment initialization (mounts, rootfs, network)
-- `Container`: OCI container lifecycle management (via libcontainer). `Mount`
+- `Container`: OCI container lifecycle management through BoxLite's lightweight guest runner. `Mount`
   binds a folder of the container's share (`source`, a folder name, never a path)
   read-only at `destination` in the running container: the agent clones a child
   with exit signal 0 and a pidfd, which closes every other descriptor, joins the
@@ -426,8 +426,12 @@ Runs inside the Box, receives commands from host via gRPC.
 
 **Guest-side modules:**
 
-- `container/`: OCI container lifecycle using libcontainer
-- `storage/`: Filesystem mounts and overlayfs management
+- `container/`: Builds launch plans and connects process I/O and exit status to guest services.
+- `container/runner/`: Runs inside the single-threaded zygote. Each init or exec takes one successful `clone3` on supported kernels, without an intermediate process. The runner tracks init handles, namespaces, and lifecycle state in memory and manages cgroup v2 placement, resource limits, and teardown. Exec joins init's existing mount namespace without rebuilding its mounts. The guest reaper collects exit status.
+- `storage/`: Filesystem mounts and overlayfs management. Writable container
+  rootfs COW ext4 disks mount with `commit=60,data=writeback` and fall
+  back to default options on `EINVAL`; user block device volumes keep default
+  ext4 durability options.
 - `network.rs`: Brings up loopback and the virtual NIC and applies the configured
   IPv4 address, netmask, and default route using Linux socket ioctls. It leaves
   the device MTU unchanged and needs neither `rtnetlink` nor the `ip` command.
@@ -437,6 +441,8 @@ uses same-filesystem atomic replacements for CA trust and SSH state files.
 `procfs` and `tempfile` are development dependencies only, for the boot probe
 and tests respectively. The unused parallel layer-copy code was removed along
 with the guest's direct dependency on `rayon`.
+
+See [Container init creation via the zygote](../investigations/init-build-via-zygote.md) for the launch and reaping contracts.
 
 ## Image store
 
@@ -675,8 +681,13 @@ Host                              Guest (Box)
   │                                 │
 ```
 
-`Guest.Bootstrap` combines `Guest.Init` and `Container.Init` in one RPC. It can
-also start init for a fresh boot with no user main command or published ports.
+`Guest.Bootstrap` combines `Guest.Init` and `Container.Init` in one RPC. On the
+guest, `serve_after_bind` initiates the host ready notification synchronously
+via `futures::poll!` and spawns it only if `Pending`, before boot hardening and
+layout preparation. On the host, `GuestInitTask` uses `tokio::try_join!` to
+start the lazy gRPC channel handshake concurrently with assembling the bootstrap
+configuration before issuing `Guest.Bootstrap`. `Guest.Bootstrap` can also start
+init for a fresh boot with no user main command or published ports.
 Attach-before-start leaves init staged for a later `Container.Start`. The host
 falls back to the separate `Guest.Init` and `Container.Init` RPCs only when
 `Guest.Bootstrap` returns `Unimplemented`; it uses `Ping` on that path only if

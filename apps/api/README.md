@@ -2174,6 +2174,40 @@ workaround is replaced by the formal image-admission change when that lands.
 Run the focused unit coverage with
 `make test:apps:api TEST_FILES='speculative-create-admission|box-creation-compensation|creation-admission|boxlite-box.controller.creation-limit|box-state-waiter|box.service'`.
 
+## Destroy persistence and organization activity
+
+Ordinary destroy persistence uses one conditional `UPDATE` CTE that also deletes
+`secret_credential`; it does not open a separate transaction. A state/pending
+mismatch returns a Box conflict, and because credential deletion selects only
+updated rows, a conflict cannot revoke credentials. The CTE returns the committed
+`runnerId` and places it on the event's Box. A migration import that commits before
+the update therefore cannot send reconciliation to the previous Runner. The CTE also
+binds the post-invariant `pending` value, so re-destroying an already-destroyed Box
+keeps its terminal `pending=false` instead of recording a new state change. Checkpoint
+targets retain their separate multi-row locking and cancellation transaction. The explicit
+`DESTROYED` event carries the committed Box and post-cancellation checkpoint
+snapshot, which the manager uses after acquiring the lifecycle Redis lock.
+Events without that marker and periodic reconciliation still read fresh Box and
+checkpoint state. Conditional state writes and the lock-code check remain in
+force. Entering `DESTROYING` or `DESTROYED` does not advance `box_last_activity`;
+existing activity rows are retained for other readers. The destroy action returns
+the API version from the Runner it already loaded, so the manager does not issue
+a second Runner query; other lifecycle actions retain their existing cache.
+
+`BOX_ORGANIZATION_ACTIVITY_ASYNC` defaults to true. Organization activation-fact writes
+run after the Box transaction without delaying its caller. A one-second in-memory
+buffer coalesces each organization's maximum timestamps and flushes pending
+organizations in ID order, in chunks of at most 1000 with one transaction and
+upsert per chunk, with at most three attempts and
+jittered exponential backoff. At most one flush runs per process; writes buffered
+while a flush is in flight are written by the flush scheduled after it finishes.
+A write whose organization row no longer exists fails the foreign-key check once
+and is dropped without retries. Module shutdown cancels the scheduled flush.
+`GREATEST` keeps timestamps monotonic. A final
+failure or process exit before flushing can lose activity updates; set the
+variable to false to wait for one best-effort upsert synchronously after each Box
+commit, without retries.
+
 ## Mutation auditing
 
 `AUDIT_ASYNC_WRITES_ENABLED` defaults to false, so business writes wait for the pending

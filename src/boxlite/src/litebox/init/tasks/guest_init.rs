@@ -7,6 +7,7 @@ use super::{InitCtx, log_task_error, task_start};
 use crate::net::constants::{GATEWAY_IP, GUEST_CIDR, GUEST_INTERFACE};
 use crate::pipeline::PipelineTask;
 use crate::portal::GuestSession;
+use crate::portal::interfaces::guest::GuestInterface;
 use crate::portal::interfaces::{ContainerInitConfig, GuestInitConfig, NetworkInitConfig};
 use crate::runtime::constants::vm_defaults::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB};
 use crate::runtime::cpu_count::{CPU_PERIOD_US, CpuCount};
@@ -153,12 +154,8 @@ impl PipelineTask<InitCtx> for GuestInitTask {
         if !outcome.records_boot_mounts {
             // The guest got plain binds, so no directory of this run has an
             // identity an online removal could select.
-            ctx.confirmed.clear();
+            ctx.lock().await.confirmed.clear();
         }
-        ctx.guest_session = Some(guest_session);
-        ctx.volume_mgr = Some(volume_mgr);
-        ctx.rootfs_init = Some(rootfs_init);
-        ctx.container_mounts = Some(container_mounts);
 
         Ok(())
     }
@@ -166,6 +163,63 @@ impl PipelineTask<InitCtx> for GuestInitTask {
     fn name(&self) -> &str {
         "guest_init"
     }
+}
+
+async fn prepare_bootstrap(ctx: &InitCtx) -> BoxliteResult<GuestBootstrapConfig> {
+    let ctx = ctx.lock().await;
+    let image = ctx
+        .container_image_config
+        .clone()
+        .ok_or_else(|| BoxliteError::Internal("rootfs task must run first".into()))?;
+    let volume_mgr = ctx
+        .volume_mgr
+        .as_ref()
+        .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?;
+    let rootfs = ctx
+        .rootfs_init
+        .clone()
+        .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?;
+    let mounts = ctx
+        .container_mounts
+        .clone()
+        .ok_or_else(|| BoxliteError::Internal("vmm_spawn task must run first".into()))?;
+
+    let network = match &ctx.config.options.network {
+        crate::runtime::options::NetworkSpec::Enabled { .. } => Some(NetworkInitConfig {
+            interface: GUEST_INTERFACE.to_string(),
+            ip: Some(GUEST_CIDR.to_string()),
+            gateway: Some(GATEWAY_IP.to_string()),
+        }),
+        crate::runtime::options::NetworkSpec::Disabled => None,
+    };
+    let advanced = ctx.config.options.advanced.resolve_container_security()?;
+    Ok(GuestBootstrapConfig {
+        guest: GuestInitConfig {
+            volumes: if ctx.config.engine_kind == crate::vmm::VmmKind::Native {
+                volume_mgr
+                    .build_aggregate_mounts(boxlite_shared::constants::mount_tags::AGGREGATE)?
+                    .guest_mounts
+            } else {
+                volume_mgr.build_guest_mounts()
+            },
+            network,
+        },
+        container: ContainerInitConfig {
+            container_id: ctx.config.container.id.as_str().to_owned(),
+            image,
+            rootfs,
+            mounts,
+            ca_certs: ctx.ca_cert_pem.iter().cloned().collect(),
+            tty: ctx.config.options.tty,
+            devices: if ctx.config.options.advanced.nested_virtualization {
+                vec![kvm_device()]
+            } else {
+                Vec::new()
+            },
+            resources: container_resources(&ctx.config.options)?,
+            advanced: advanced.into(),
+        },
+    })
 }
 
 fn requires_safe_volume_sub_path(mounts: &[crate::volumes::ContainerMount]) -> bool {
@@ -196,6 +250,16 @@ struct GuestInitOutcome {
 /// Initialize the guest and create the container.
 async fn run_guest_init(
     guest_session: GuestSession,
+    bootstrap: GuestBootstrapConfig,
+    auto_start: bool,
+) -> BoxliteResult<(bool, bool)> {
+    let guest_interface = guest_session.guest().await?;
+    run_guest_init_with_interface(guest_session, guest_interface, bootstrap, auto_start).await
+}
+
+async fn run_guest_init_with_interface(
+    guest_session: GuestSession,
+    mut guest_interface: GuestInterface,
     mut bootstrap: GuestBootstrapConfig,
     auto_start: bool,
     shutdown_token: &CancellationToken,
@@ -270,6 +334,7 @@ async fn run_guest_init(
         }
     };
 
+    let needs_safe_subpaths = requires_safe_volume_sub_path(&bootstrap.container.mounts);
     let guest_init = GuestInitRequest::from(bootstrap.guest);
     let container_init = ContainerInitRequest::from(bootstrap.container);
     let container_id = container_init.container_id.clone();
@@ -913,3 +978,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/guest_init_concurrent.rs"]
+mod concurrent_tests;

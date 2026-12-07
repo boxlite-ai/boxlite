@@ -15,6 +15,7 @@ function makeDestroyService(box: any) {
   const updatedBox = { ...box, desiredState: BoxDesiredState.DESTROYED }
   const boxRepository = {
     findWithCheckpointState: jest.fn().mockResolvedValue({ box, checkpointState: null }),
+    findWithCheckpointStateForLifecycle: jest.fn().mockResolvedValue({ box, checkpointState: null }),
     requestDestroy: jest.fn().mockResolvedValue(updatedBox),
   }
   const eventEmitter = { emit: jest.fn() }

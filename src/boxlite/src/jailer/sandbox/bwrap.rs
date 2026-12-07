@@ -65,7 +65,16 @@ impl Sandbox for BwrapSandbox {
     }
 
     fn apply(&self, ctx: &SandboxContext, cmd: &mut Command) {
-        self.wrap_command(ctx, cmd);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let shim_plan =
+            crate::jailer::shim_cache::plan_bwrap_shim_mounts(Path::new(cmd.get_program()));
+        let bwrap_cmd = self.build_bwrap_command_with_plan(ctx, &shim_plan);
+
+        // Replace the command with bwrap-wrapped version.
+        *cmd = bwrap_cmd.build(&shim_plan.executable, &args);
 
         // Add cgroup join as a pre_exec hook (async-signal-safe).
         if let Some(cgroup_procs) = cgroup::build_cgroup_procs_path(ctx.id) {
@@ -78,22 +87,13 @@ impl Sandbox for BwrapSandbox {
             }
         }
     }
+
+    fn name(&self) -> &'static str {
+        "bwrap"
+    }
 }
 
 impl BwrapSandbox {
-    pub(crate) fn wrap_command(&self, ctx: &SandboxContext, cmd: &mut Command) {
-        let args: Vec<String> = cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        let shim_plan =
-            crate::jailer::shim_cache::plan_bwrap_shim_mounts(Path::new(cmd.get_program()));
-        let bwrap_cmd = self.build_bwrap_command_with_plan(ctx, &shim_plan);
-
-        // Replace the command with bwrap-wrapped version.
-        *cmd = bwrap_cmd.build(&shim_plan.executable, &args);
-    }
-
     #[cfg(test)]
     pub(crate) fn build_bwrap_command(
         &self,

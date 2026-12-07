@@ -1650,6 +1650,11 @@ impl BoxImpl {
             let _ = self.container_start.set(());
         }
 
+        // Archive any leftover crash artifact from a prior lifecycle so
+        // the next attach preflight doesn't trip on stale evidence.
+        // Stash (rename → exit.previous) preserves forensic data.
+        crate::runtime::rt_impl::stash_exit_file(&self.layout);
+
         if adopting_running || container_started {
             let _ = self.container_start.set(());
         }

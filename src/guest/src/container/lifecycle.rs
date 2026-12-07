@@ -760,6 +760,58 @@ fn pid_handles_sigterm(pid: nix::unistd::Pid) -> bool {
     pid_handles_sigterm_at(&PathBuf::from(format!("/proc/{pid}/status")))
 }
 
+/// Parse `/proc/<pid>/status` text and return whether SIGTERM is caught (`SigCgt`)
+/// or blocked (`SigBlk`). Returns `None` if either field is missing or invalid hex.
+fn parse_sigterm_handled(status: &str) -> Option<bool> {
+    let mut sigcgt: Option<u64> = None;
+    let mut sigblk: Option<u64> = None;
+
+    for line in status.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        match key {
+            "SigCgt" => {
+                sigcgt = Some(u64::from_str_radix(val.trim(), 16).ok()?);
+            }
+            "SigBlk" => {
+                sigblk = Some(u64::from_str_radix(val.trim(), 16).ok()?);
+            }
+            _ => continue,
+        }
+        if sigcgt.is_some() && sigblk.is_some() {
+            break;
+        }
+    }
+
+    Some(((sigcgt? | sigblk?) & SIGTERM_MASK) != 0)
+}
+
+/// Read a `/proc/<pid>/status`-formatted file; returns `true` (conservative fallback)
+/// on I/O or parse failure so graceful SIGTERM shutdown is preserved when uncertain.
+fn pid_handles_sigterm_at(status_path: &Path) -> bool {
+    let content = match std::fs::read_to_string(status_path) {
+        Ok(c) => c,
+        Err(error) => {
+            tracing::debug!(path = %status_path.display(), %error, "Failed to read proc status, assuming SIGTERM is handled");
+            return true;
+        }
+    };
+
+    match parse_sigterm_handled(&content) {
+        Some(handled) => handled,
+        None => {
+            tracing::debug!(path = %status_path.display(), "Failed to parse SigCgt/SigBlk, assuming SIGTERM is handled");
+            true
+        }
+    }
+}
+
+/// Thin wrapper over `pid_handles_sigterm_at` for `/proc/{pid}/status`.
+fn pid_handles_sigterm(pid: nix::unistd::Pid) -> bool {
+    pid_handles_sigterm_at(&PathBuf::from(format!("/proc/{pid}/status")))
+}
+
 fn init_pipe_handle(
     pid: nix::unistd::Pid,
     stdin: std::os::fd::OwnedFd,

@@ -182,7 +182,6 @@ impl CapabilitySet {
         set_capabilities(if uid.is_root() { mask } else { 0 })
     }
 
-    /// Canonical names accepted by libcontainer's tenant builder.
     #[cfg(test)]
     pub(crate) fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
