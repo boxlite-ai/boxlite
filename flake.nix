@@ -44,7 +44,7 @@
           # Make recipes call jq and rg by name.
           jq ripgrep prek gh
           zip unzip perl xz zstd
-          util-linux
+          util-linux bubblewrap
           flex bison bc elfutils
           meson ninja libcap libseccomp
           protobuf cmake

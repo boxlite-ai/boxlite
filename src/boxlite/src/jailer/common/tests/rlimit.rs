@@ -11,7 +11,7 @@ fn file_size_limit_follows_launch_configuration() {
 }
 
 fn launch_file_size_limits(max_file_size: Option<u64>) -> (libc::rlim_t, libc::rlim_t) {
-    let mut child = Command::new("/bin/cat");
+    let mut child = Command::new("cat");
     child.arg("/proc/self/limits");
 
     // SAFETY: the test installs finite process limits in the child only.
