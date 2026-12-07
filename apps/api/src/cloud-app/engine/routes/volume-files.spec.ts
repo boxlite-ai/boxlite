@@ -271,7 +271,9 @@ describe('App volume files through a private Box tunnel', () => {
     files.mockResolvedValueOnce(denial)
     const response = await request(filePath('/upload.bin'), { method: 'PUT', body: contents })
     expect(response.status).toBe(403)
-    expect(await response.json()).toMatchObject({ error: { code: 'insufficient_balance', message: '余额不足请充值' } })
+    expect(await response.json()).toMatchObject({
+      error: { code: 'insufficient_balance', message: 'Insufficient balance. Top up your organization to continue.' },
+    })
     expect(recordActivity).not.toHaveBeenCalled()
   })
 

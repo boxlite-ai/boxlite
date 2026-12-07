@@ -139,10 +139,10 @@ async fn raw_api_reports_insufficient_balance_from_both_cloud_envelopes() {
     use serde_json::json;
     let org = Router::new()
         .route("/v1/team/volumes", axum::routing::post(|| async {
-            (StatusCode::FORBIDDEN, Json(json!({"error":"Forbidden","code":"insufficient_balance","message":"余额不足请充值"})))
+            (StatusCode::FORBIDDEN, Json(json!({"error":"Forbidden","code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue."})))
         }))
         .route("/v1/team/apps/shop/actions", axum::routing::post(|| async {
-            (StatusCode::FORBIDDEN, Json(json!({"error":{"code":"insufficient_balance","message":"余额不足请充值","next":"充值到账且状态同步后重试"}})))
+            (StatusCode::FORBIDDEN, Json(json!({"error":{"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue.","next":"Top up the organization, wait for the balance to sync, then retry."}})))
         }));
     let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listen.local_addr().unwrap());
@@ -157,6 +157,9 @@ async fn raw_api_reports_insufficient_balance_from_both_cloud_envelopes() {
             .failure();
         let body: serde_json::Value = serde_json::from_slice(&refused.get_output().stderr).unwrap();
         assert_eq!(body["error"]["code"], "insufficient_balance");
-        assert_eq!(body["error"]["message"], "余额不足请充值");
+        assert_eq!(
+            body["error"]["message"],
+            "Insufficient balance. Top up your organization to continue."
+        );
     }
 }

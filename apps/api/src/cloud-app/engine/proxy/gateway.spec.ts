@@ -52,7 +52,11 @@ describe('App origin gateway', () => {
     const response = await request()
     expect(response.status).toBe(403)
     expect(await response.json()).toEqual({
-      error: { code: 'insufficient_balance', message: '余额不足请充值', next: '充值到账且状态同步后重试' },
+      error: {
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+        next: 'Top up the organization, wait for the balance to sync, then retry.',
+      },
     })
     expect(resources.boxStatus).not.toHaveBeenCalled()
     expect(resources.wake).not.toHaveBeenCalled()
@@ -207,7 +211,9 @@ describe('App origin gateway', () => {
       const [, response] = await once(client, 'unexpected-response')
       expect(response.statusCode).toBe(403)
       expect(response.headers['x-boxlite-error-code']).toBe('insufficient_balance')
-      expect(await json(response)).toMatchObject({ error: { code: 'insufficient_balance', message: '余额不足请充值' } })
+      expect(await json(response)).toMatchObject({
+        error: { code: 'insufficient_balance', message: 'Insufficient balance. Top up your organization to continue.' },
+      })
     }
     try {
       for (const state of ['stopped', 'running']) {

@@ -83,7 +83,7 @@ func TestEnsureReadyPreservesBillingRefusalAndTrustedReplacement(t *testing.T) {
 			return
 		}
 		w.WriteHeader(403)
-		fmt.Fprint(w, `{"code":"insufficient_balance","message":"余额不足请充值"}`)
+		fmt.Fprint(w, `{"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue."}`)
 	}))
 	defer api.Close()
 	config := apiclient.NewConfiguration()

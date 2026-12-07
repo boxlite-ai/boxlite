@@ -222,6 +222,6 @@ pub(super) fn balance_refusal(status: reqwest::StatusCode, body: &Value) -> Opti
         reason["message"].as_str()?,
         reason["next"]
             .as_str()
-            .unwrap_or("充值到账且状态同步后重试"),
+            .unwrap_or(boxlite::INSUFFICIENT_BALANCE_NEXT),
     ))
 }

@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { InsufficientBalanceError } from '../box/errors/insufficient-balance.error'
 import { BillingAdmissionGuard } from '../box/guards/billing-admission.guard'
 import { billingAdmission } from '../box/services/billing-admission'
 import { Audit, AUDIT_TARGET_ID } from '../audit/decorators/audit.decorator'
@@ -637,7 +636,7 @@ export class BoxliteProxyController {
         timeout: opts?.proxyTimeoutMs ?? 5 * 60 * 1000,
       },
     })
-    if (policy.guestWork && billingAdmission.isBlocked(box.organizationId)) throw new InsufficientBalanceError()
+    if (policy.guestWork) billingAdmission.assertAllowed(box.organizationId)
     return this.runnerProxy(request, res, next)
   }
 

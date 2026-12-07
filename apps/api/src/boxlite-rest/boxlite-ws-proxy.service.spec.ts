@@ -202,7 +202,11 @@ describe('BoxliteWsProxyService', () => {
       const [headers, body] = socket.end.mock.calls[0][0].toString().split('\r\n\r\n')
       expect(headers).toContain('403 Forbidden')
       expect(headers).toContain('X-BoxLite-Error-Code: insufficient_balance')
-      expect(JSON.parse(body)).toMatchObject({ code: 'insufficient_balance', message: '余额不足请充值', path })
+      expect(JSON.parse(body)).toMatchObject({
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+        path,
+      })
       expect(h.boxService.updateLastActivityAt).not.toHaveBeenCalled()
       expect(h.autoResume.ensureReady).not.toHaveBeenCalled()
     } finally {

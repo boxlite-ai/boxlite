@@ -5,6 +5,14 @@ use thiserror::Error;
 /// Result type for Boxlite operations.
 pub type BoxliteResult<T> = Result<T, BoxliteError>;
 
+/// Message for an `insufficient_balance` refusal whose response carries only the code.
+pub const INSUFFICIENT_BALANCE_MESSAGE: &str =
+    "Insufficient balance. Top up your organization to continue.";
+
+/// Next step for an `insufficient_balance` refusal that names none.
+pub const INSUFFICIENT_BALANCE_NEXT: &str =
+    "Top up the organization, wait for the balance to sync, then retry.";
+
 #[derive(Clone, Debug, Error)]
 pub enum BoxliteError {
     #[error("unsupported engine kind")]
@@ -256,7 +264,9 @@ mod tests {
                 "not_found",
             ),
             (
-                BoxliteError::InsufficientBalance("余额不足请充值".into()),
+                BoxliteError::InsufficientBalance(
+                    "Insufficient balance. Top up your organization to continue.".into(),
+                ),
                 403,
                 "InsufficientBalanceError",
                 "insufficient_balance",

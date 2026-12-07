@@ -218,7 +218,7 @@ func TestBillingRefusesBeforeActivityOrDialAfterAccess(t *testing.T) {
 				}
 				if tc.status == 403 {
 					var e commonerrors.ErrorResponse
-					if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil || e.Code != "insufficient_balance" || e.StatusCode != 403 || e.Message != "余额不足请充值" || e.Timestamp.IsZero() || e.Path != path || e.Method != method {
+					if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil || e.Code != "insufficient_balance" || e.StatusCode != 403 || e.Message != "Insufficient balance. Top up your organization to continue." || e.Timestamp.IsZero() || e.Path != path || e.Method != method {
 						t.Fatalf("error=%+v decode=%v", e, err)
 					}
 				}

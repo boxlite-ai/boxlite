@@ -164,7 +164,10 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       const queued = job()
       await queue.publish(claim, [queued], ['boxlite'])
       const [notice] = await state.read(['notice/1/55'])
-      const rejection = { code: 'insufficient_balance', message: '余额不足请充值' }
+      const rejection = {
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+      }
       await rejectQueuedJob(state, main, notice, rejection)
       await queue.publish(claim, [queued], ['boxlite'])
       const inbox = new ListenerInbox(state)

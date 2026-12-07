@@ -25,7 +25,7 @@ type boxBillingOwner struct {
 	ActivityExtendsLifetime bool   `json:"activityExtendsLifetime"`
 }
 
-var errInsufficientBalance = &commonerrors.CustomError{StatusCode: http.StatusForbidden, Code: "insufficient_balance", Message: "余额不足请充值"}
+var errInsufficientBalance = &commonerrors.CustomError{StatusCode: http.StatusForbidden, Code: "insufficient_balance", Message: "Insufficient balance. Top up your organization to continue."}
 
 var balanceAuthError = &tunnelAuthError{errInsufficientBalance.StatusCode, errInsufficientBalance.Message}
 

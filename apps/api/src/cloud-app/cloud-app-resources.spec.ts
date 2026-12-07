@@ -121,7 +121,9 @@ describe('hosted App platform resource adapters', () => {
         await expect(h.client.startBox('box', 'other-env')).rejects.toMatchObject({ code: 'insufficient_balance' })
         await expect(h.client.startBox('box')).rejects.toMatchObject({ code: 'insufficient_balance' })
       })
-      await expect(boxes.start('box', h.organization as never, Context.user())).rejects.toThrow('余额不足请充值')
+      await expect(boxes.start('box', h.organization as never, Context.user())).rejects.toThrow(
+        'Insufficient balance. Top up your organization to continue.',
+      )
       expect(updateWhere).toHaveBeenCalledTimes(1)
     } finally {
       billingAdmission.replace([])

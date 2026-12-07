@@ -119,7 +119,7 @@ describe('Volume HTTP admission and caller attribution', () => {
           statusCode: 403,
           error: 'Forbidden',
           code: 'insufficient_balance',
-          message: '余额不足请充值',
+          message: 'Insufficient balance. Top up your organization to continue.',
         })
       }
       expect(repository.save).not.toHaveBeenCalled()

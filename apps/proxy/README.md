@@ -245,7 +245,7 @@ cannot change logs already written by the edge.
 
 | Situation                                                  | HTTP or WebSocket                                                   | `CONNECT`                    |
 | ---------------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------- |
-| The Box owner has a confirmed negative balance | `403`, code `insufficient_balance`, message `余额不足请充值` | Same JSON error before the tunnel opens |
+| The Box owner has a confirmed negative balance | `403`, code `insufficient_balance`, message `Insufficient balance. Top up your organization to continue.` | Same JSON error before the tunnel opens |
 | Inbound is disabled                                        | `403`, whatever the credential                                      | `403`, whatever the credential |
 | Inbound is enabled but the port has no active declaration  | `404`                                     | `404` |
 | A private tunnel gets no credential                        | `302` to OIDC login for HTML navigation when OIDC is configured; otherwise `401` | `401` |

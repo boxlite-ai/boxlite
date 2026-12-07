@@ -614,7 +614,10 @@ integration('CI native host (Postgres binding and shared inbox)', () => {
       const [fact] = await store.state.read(['job-fact/10/50'])
       expect(fact.payload).toMatchObject({
         status: 'queued',
-        rejection: { code: 'insufficient_balance', message: '余额不足请充值' },
+        rejection: {
+          code: 'insufficient_balance',
+          message: 'Insufficient balance. Top up your organization to continue.',
+        },
       })
       expect(await store.state.read(['notice/10/50'])).toEqual([])
       billingAdmission.replace([])
