@@ -543,6 +543,7 @@ struct CompletedRecoveryFixture {
     url: String,
     state: Arc<AppState>,
     requests: Arc<std::sync::Mutex<Vec<String>>>,
+    control_calls: Arc<std::sync::atomic::AtomicUsize>,
     servers: [tokio::task::JoinHandle<()>; 2],
 }
 
@@ -554,10 +555,16 @@ impl Drop for CompletedRecoveryFixture {
     }
 }
 
-async fn completed_recovery_fixture(fail_wait: bool) -> CompletedRecoveryFixture {
+/// `status` is what the guest inventory reports for `exec-1`. `fail_wait`
+/// makes its status observation fail after the control handle opens.
+async fn completed_recovery_fixture(
+    fail_wait: bool,
+    status: &'static str,
+) -> CompletedRecoveryFixture {
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded_requests = Arc::clone(&requests);
     let status_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let control_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let app = axum::Router::new()
         .route(
             "/v1/boxes/{id}",
@@ -578,12 +585,12 @@ async fn completed_recovery_fixture(fail_wait: bool) -> CompletedRecoveryFixture
         )
         .route(
             "/v1/boxes/{id}/executions",
-            axum::routing::get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+            axum::routing::get(move |axum::extract::Path(id): axum::extract::Path<String>| async move {
                 let executions = if id == STUB_BOX_ID {
                     serde_json::json!([{
                         "execution_id": "exec-1", "argv": ["sh", "-c", "exit 7"],
                         "started_at": 1, "tty": false, "is_main_session": false,
-                        "status": "completed",
+                        "status": status,
                     }])
                 } else {
                     serde_json::json!([])
@@ -610,24 +617,22 @@ async fn completed_recovery_fixture(fail_wait: bool) -> CompletedRecoveryFixture
                         // after the control handle opens and before its wait settles.
                         Json(serde_json::json!({
                             "execution_id": "exec-1",
-                            "status": if fail_wait { "running" } else { "completed" },
-                            "exit_code": if fail_wait { None } else { Some(7) },
+                            "status": if fail_wait { "running" } else { status },
+                            "exit_code": if fail_wait || status == "running" { None } else { Some(7) },
                         }))
                         .into_response()
                     }
                 },
-            ),
+            )
+            .delete(count_control(Arc::clone(&control_calls))),
         )
         .route(
-            "/v1/boxes/{id}/executions/{exec_id}/attach",
-            axum::routing::get(|| async {
-                (
-                    StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({
-                        "error": {"message": "execution output retired", "type": "NotFoundError", "code": "not_found"}
-                    })),
-                )
-            }),
+            "/v1/boxes/{id}/executions/{exec_id}/signal",
+            axum::routing::post(count_control(Arc::clone(&control_calls))),
+        )
+        .route(
+            "/v1/boxes/{id}/executions/{exec_id}/resize",
+            axum::routing::post(count_control(Arc::clone(&control_calls))),
         )
         .layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
@@ -652,13 +657,24 @@ async fn completed_recovery_fixture(fail_wait: bool) -> CompletedRecoveryFixture
         url,
         state,
         requests,
+        control_calls,
         servers: [upstream, server],
+    }
+}
+
+/// Answers a mutating control request and counts it.
+fn count_control(
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+) -> impl Fn() -> std::future::Ready<StatusCode> + Clone + Send + 'static {
+    move || {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::ready(StatusCode::NO_CONTENT)
     }
 }
 
 #[tokio::test]
 async fn fresh_completed_recovery_wait_failure_remains_an_error() {
-    let fixture = completed_recovery_fixture(true).await;
+    let fixture = completed_recovery_fixture(true, "completed").await;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
@@ -696,29 +712,27 @@ async fn fresh_completed_recovery_wait_failure_remains_an_error() {
 }
 
 #[tokio::test]
-async fn completed_recovery_retired_output_rejects_attach_and_preserves_status() {
-    let fixture = completed_recovery_fixture(false).await;
+async fn completed_inventory_entry_rejects_attach_and_preserves_status() {
+    let fixture = completed_recovery_fixture(false, "completed").await;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
     let status_url = format!("{}/v1/boxes/{STUB_BOX_ID}/executions/exec-1", fixture.url);
-    for after_attach in [false, true] {
-        if after_attach {
-            let ws_url = status_url.replacen("http://", "ws://", 1);
-            let error = tokio::time::timeout(
-                Duration::from_secs(2),
-                tokio_tungstenite::connect_async(format!("{ws_url}/attach")),
-            )
-            .await
-            .expect("retired-output attach did not settle")
-            .expect_err("retired output must reject the handshake");
-            match error {
-                tokio_tungstenite::tungstenite::Error::Http(response) => {
-                    assert_eq!(response.status().as_u16(), 410);
-                }
-                other => panic!("expected a session-reaped HTTP rejection, got {other:?}"),
+    let ws_url = status_url.replacen("http://", "ws://", 1);
+    for _ in 0..2 {
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(format!("{ws_url}/attach")),
+        )
+        .await
+        .expect("attach of a completed entry did not settle")
+        .expect_err("a completed entry must reject the attach handshake");
+        match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                assert_eq!(response.status().as_u16(), 404);
             }
+            other => panic!("expected a not-found HTTP rejection, got {other:?}"),
         }
         let response = client.get(&status_url).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -726,23 +740,70 @@ async fn completed_recovery_retired_output_rejects_attach_and_preserves_status()
         assert_eq!(body["status"], "completed");
         assert_eq!(body["exit_code"], 7);
         assert!(fixture.state.executions.read().await.is_empty());
+    }
+    assert!(
+        fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|path| !path.ends_with("/attach")),
+        "a completed inventory entry must not acquire output"
+    );
+}
+
+#[tokio::test]
+async fn control_handlers_admit_only_running_recovered_executions() {
+    for status in ["running", "completed"] {
+        let fixture = completed_recovery_fixture(false, status).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let execution_url = format!("{}/v1/boxes/{STUB_BOX_ID}/executions/exec-1", fixture.url);
+        let expected = if status == "running" {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        let response = client.delete(&execution_url).send().await.unwrap();
+        assert_eq!(response.status(), expected, "kill on a {status} execution");
+        let response = client
+            .post(format!("{execution_url}/signal"))
+            .json(&serde_json::json!({"signal": 15}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            expected,
+            "signal on a {status} execution"
+        );
+        let response = client
+            .post(format!("{execution_url}/resize"))
+            .json(&serde_json::json!({"rows": 24, "cols": 80}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            expected,
+            "resize on a {status} execution"
+        );
+        let expected_calls = usize::from(status == "running") * 3;
         assert_eq!(
             fixture
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|path| path.ends_with("/attach"))
-                .count(),
-            usize::from(after_attach),
-            "status recovery must not claim output"
+                .control_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            expected_calls,
+            "guest control calls for a {status} execution"
         );
     }
 }
 
 #[tokio::test]
 async fn completed_recovery_cache_is_scoped_to_its_box_for_get_and_attach() {
-    let fixture = completed_recovery_fixture(false).await;
+    let fixture = completed_recovery_fixture(false, "completed").await;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()

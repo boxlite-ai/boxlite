@@ -126,7 +126,9 @@ After terminal output settles, output normally remains for five minutes, then
 terminal metadata for fifty-five minutes. Capacity pressure can evict sooner,
 active readers can delay retirement, and guest shutdown clears records. Listing
 never starts a box or renews retention; absence does not prove non-execution.
-Retrieve terminal results through existing get/wait operations. Adding the public
+Retrieve terminal results through existing get/wait operations. Over REST, attach,
+kill, signal, and TTY resize answer `404` for a completed entry, so read its
+result from `GET …/executions/{exec_id}` instead. Adding the public
 Rust field changes struct construction; the C inventory layout requires matching
 headers/libraries and rebuilt C/Go consumers. Request parameters remain unchanged.
 

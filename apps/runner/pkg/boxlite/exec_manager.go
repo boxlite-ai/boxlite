@@ -153,8 +153,14 @@ type ManagedExec struct {
 	streamExecution execHandle
 
 	// A terminal control result does not consume or discard retained output.
-	// handleMu also guards the optional stream handle and outputClosed.
+	// handleMu also guards the optional stream handle, outputClosed and the
+	// retained-output drain.
 	outputClosed bool
+
+	// drainDone closes once output attached after completion has drained;
+	// drainErr records that drain's result.
+	drainDone <-chan struct{}
+	drainErr  error
 
 	// handleMu serializes all operations on `execution` and `stdinW`
 	// against the deferred Close in the wait goroutine. Without this,
@@ -632,39 +638,82 @@ func (m *ExecManager) attach(ctx context.Context, source executionSource, execut
 	if current != execution {
 		return nil, fmt.Errorf("%w: %s", ErrExecNotFound, execution.ID)
 	}
-	if !execution.recovered || execution.streamExecution != nil {
+	if !execution.recovered {
 		return execution, nil
 	}
-	if execution.outputClosed {
-		return nil, fmt.Errorf("%w: %s", ErrExecClosed, execution.ID)
-	}
-	ctx, attachSpan := otel.Tracer("runner").Start(ctx, "box.exec.attach_output",
-		trace.WithAttributes(attribute.String("box_id", execution.BoxID), attribute.String("execution_id", execution.ID)))
-	stream, stdin, err := source.attach(ctx, execution.ID, execution.stdoutBus, execution.stderrBus)
-	if err != nil {
-		attachSpan.SetStatus(codes.Error, "execution output attach failed")
-		attachSpan.End()
-		return nil, err
-	}
-	attachSpan.SetStatus(codes.Ok, "")
-	attachSpan.End()
-	execution.streamExecution = stream
-	execution.stdinW = stdin
-	if execution.closed {
-		// Done already publishes the terminal result. Drain before returning
-		// so an attach handler cannot send exit ahead of the retained output.
-		_, err := stream.Wait(ctx)
-		_ = stream.Close()
-		execution.outputClosed = true
-		execution.stdoutBus.close()
-		execution.stderrBus.close()
+	if execution.streamExecution == nil {
+		if execution.outputClosed {
+			return nil, fmt.Errorf("%w: %s", ErrExecClosed, execution.ID)
+		}
+		ctx, attachSpan := otel.Tracer("runner").Start(ctx, "box.exec.attach_output",
+			trace.WithAttributes(attribute.String("box_id", execution.BoxID), attribute.String("execution_id", execution.ID)))
+		stream, stdin, err := source.attach(ctx, execution.ID, execution.stdoutBus, execution.stderrBus)
 		if err != nil {
-			execution.streamExecution = nil
-			execution.stdinW = nil
+			attachSpan.SetStatus(codes.Error, "execution output attach failed")
+			attachSpan.End()
+			return nil, err
+		}
+		attachSpan.SetStatus(codes.Ok, "")
+		attachSpan.End()
+		execution.streamExecution = stream
+		execution.stdinW = stdin
+		if execution.closed {
+			// Done already publishes the terminal result. Drain before returning
+			// so an attach handler cannot send exit ahead of the retained output.
+			// A descendant can hold the guest stream open after exit, so the
+			// drain runs without handleMu and control and cleanup stay available.
+			execution.drainDone = drainClosedStream(execution, stream)
+		}
+	}
+	if execution.drainDone != nil {
+		drainDone := execution.drainDone
+		execution.handleMu.Unlock()
+		err := waitDrained(ctx, drainDone)
+		// Balance the deferred unlock; a cancelled attach leaves the drain
+		// running for the next caller.
+		execution.handleMu.Lock()
+		if err == nil {
+			err = execution.drainErr
+		}
+		if err != nil {
 			return nil, err
 		}
 	}
 	return execution, nil
+}
+
+// drainClosedStream drains a stream attached after Done closed and closes its
+// buses. The guest stream ends only once every writer exits, so it runs
+// without handleMu: control and cleanup stay available meanwhile.
+func drainClosedStream(execution *ManagedExec, stream execHandle) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, drainErr := stream.Wait(context.Background())
+		execution.handleMu.Lock()
+		defer execution.handleMu.Unlock()
+		_ = stream.Close()
+		execution.drainErr = drainErr
+		execution.outputClosed = true
+		execution.stdoutBus.close()
+		execution.stderrBus.close()
+		if drainErr != nil {
+			execution.streamExecution = nil
+			execution.stdinW = nil
+		}
+	}()
+	return done
+}
+
+// waitDrained reports a completed execution's attached output as drained, or
+// the attach's own cancellation first.
+func waitDrained(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (m *ExecManager) watchRecovered(execution *ManagedExec) {

@@ -509,6 +509,127 @@ func TestAttachCompletedInventoryPropagatesDrainFailure(t *testing.T) {
 	}
 }
 
+// blockingRetainedSource serves a completed entry whose attached output drains
+// only after release closes. started closes once that drain begins.
+func blockingRetainedSource() (source *inventoryExecutionSource, stream *inventoryExecHandle, started, release chan struct{}) {
+	source, stream = retainedOutputSource("completed")
+	started, release = make(chan struct{}), make(chan struct{})
+	attach := source.attachFn
+	source.attachFn = func(stdout, stderr io.Writer) (execHandle, io.Writer, error) {
+		handle, stdin, err := attach(stdout, stderr)
+		stream.waitFn = func(context.Context) (int, error) {
+			close(started)
+			<-release
+			return 42, nil
+		}
+		return handle, stdin, err
+	}
+	return source, stream, started, release
+}
+
+// completes runs op and releases the drain if op stays blocked: control and
+// cleanup must not wait for a completed execution's output to end.
+func completes(t *testing.T, release chan struct{}, what string, op func() error) error {
+	t.Helper()
+	result := make(chan error, 1)
+	go func() { result <- op() }()
+	select {
+	case err := <-result:
+		return err
+	case <-time.After(2 * time.Second):
+		close(release)
+		<-result
+		t.Fatalf("%s waited for a completed execution's output to end", what)
+		return nil
+	}
+}
+
+func attachResult(t *testing.T, result <-chan error, what string) {
+	t.Helper()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s did not return after the retained output drained", what)
+	}
+}
+
+func TestAttachCompletedDrainKeepsControlAndCleanupAvailable(t *testing.T) {
+	manager := newQuietManager(t)
+	source, stream, started, release := blockingRetainedSource()
+	execution, err := manager.resolve(context.Background(), source, "retained-output", "api-box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	attached := make(chan error, 1)
+	go func() {
+		_, err := manager.attach(context.Background(), source, execution)
+		attached <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("completed attachment did not begin draining")
+	}
+	manager.runCleanupOnce(time.Now())
+
+	err = completes(t, release, "signal", func() error {
+		return manager.Signal(execution.ID, int(syscall.SIGTERM))
+	})
+	if !errors.Is(err, ErrExecClosed) {
+		t.Fatalf("signal reached a completed execution: %v", err)
+	}
+	completes(t, release, "cleanup", func() error {
+		manager.runCleanupOnce(time.Now().Add(6 * time.Minute))
+		return nil
+	})
+
+	close(release)
+	attachResult(t, attached, "completed attachment")
+	if stream.closeCount() != 1 {
+		t.Fatalf("drained stream closed %d times", stream.closeCount())
+	}
+}
+
+func TestAttachWaitsForAnInFlightRetainedDrain(t *testing.T) {
+	manager := newQuietManager(t)
+	source, _, started, release := blockingRetainedSource()
+	execution, err := manager.resolve(context.Background(), source, "retained-output", "api-box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := manager.attach(context.Background(), source, execution)
+		first <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("completed attachment did not begin draining")
+	}
+	second := make(chan error, 1)
+	go func() {
+		_, err := manager.attach(context.Background(), source, execution)
+		second <- err
+	}()
+	select {
+	case err := <-second:
+		close(release)
+		t.Fatalf("second attach overtook the retained output: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	attachResult(t, first, "first attachment")
+	attachResult(t, second, "second attachment")
+	if source.attaches != 1 {
+		t.Fatalf("second attach claimed another output reader: attaches=%d", source.attaches)
+	}
+}
+
 func TestAttachCompletedInventoryRejectsEvictedCacheEntry(t *testing.T) {
 	manager := newQuietManager(t)
 	source, stream := retainedOutputSource("completed")

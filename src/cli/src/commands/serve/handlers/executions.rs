@@ -205,14 +205,17 @@ pub(in crate::commands::serve) async fn list_executions(
 
 enum ExecutionControl {
     Registered(Arc<ActiveExecution>),
-    Recovered(boxlite::Execution),
+    Recovered {
+        execution: boxlite::Execution,
+        completed: bool,
+    },
 }
 
 impl ExecutionControl {
     fn execution(&self) -> &boxlite::Execution {
         match self {
             Self::Registered(active) => active.execution(),
-            Self::Recovered(execution) => execution,
+            Self::Recovered { execution, .. } => execution,
         }
     }
 }
@@ -250,9 +253,33 @@ async fn execution_control(
             state
                 .watch_recovered(&canonical, exec_id, execution.clone(), completed)
                 .await;
-            Ok(ExecutionControl::Recovered(execution))
+            Ok(ExecutionControl::Recovered {
+                execution,
+                completed,
+            })
         }
         Err(error) => Err(error_from_boxlite(&error)),
+    }
+}
+
+/// Signal, kill and resize act on a running session. A retained completed
+/// entry is discoverable and waitable, not a control target.
+#[allow(clippy::result_large_err)]
+async fn running_execution_control(
+    state: &AppState,
+    box_id: &str,
+    exec_id: &str,
+) -> Result<ExecutionControl, Response> {
+    match execution_control(state, box_id, exec_id).await? {
+        ExecutionControl::Recovered {
+            completed: true, ..
+        } => Err(error_response(
+            StatusCode::NOT_FOUND,
+            format!("execution not found: {exec_id}"),
+            "NotFoundError",
+            "not_found",
+        )),
+        control => Ok(control),
     }
 }
 
@@ -280,13 +307,14 @@ async fn recover_attached_execution(
     // Both guest calls below are network round trips. Hold no registry lock
     // across them: recovery only has to be consistent at the insert, and a
     // stalled VM must not freeze status, signal, kill or AutoStop sweeps.
+    // Attachment follows a running session; a completed entry only reports status.
     let info = litebox
         .executions()
         .list()
         .await
         .map_err(|error| error_from_boxlite(&error))?
         .into_iter()
-        .find(|info| info.execution_id == exec_id)
+        .find(|info| info.execution_id == exec_id && info.status == "running")
         .ok_or_else(|| {
             error_response(
                 StatusCode::NOT_FOUND,
@@ -405,7 +433,7 @@ pub(in crate::commands::serve) async fn send_signal(
         );
     }
 
-    let active = match execution_control(&state, &box_id, &exec_id).await {
+    let active = match running_execution_control(&state, &box_id, &exec_id).await {
         Ok(control) => control,
         Err(response) => return response,
     };
@@ -434,7 +462,7 @@ pub(in crate::commands::serve) async fn kill_execution(
     State(state): State<Arc<AppState>>,
     Path((box_id, exec_id)): Path<(String, String)>,
 ) -> Response {
-    let active = match execution_control(&state, &box_id, &exec_id).await {
+    let active = match running_execution_control(&state, &box_id, &exec_id).await {
         Ok(control) => control,
         Err(response) => return response,
     };
@@ -464,7 +492,7 @@ pub(in crate::commands::serve) async fn resize_tty(
     Path((box_id, exec_id)): Path<(String, String)>,
     Json(req): Json<ResizeRequest>,
 ) -> Response {
-    let active = match execution_control(&state, &box_id, &exec_id).await {
+    let active = match running_execution_control(&state, &box_id, &exec_id).await {
         Ok(control) => control,
         Err(response) => return response,
     };

@@ -264,6 +264,9 @@ await execution.kill()
 
 From the CLI, the same three steps are `boxlite top BOX`,
 `boxlite attach BOX EXECUTION_ID` and `boxlite kill BOX EXECUTION_ID`.
+`boxlite top` lists running sessions only, and the other two commands reject a
+completed ID. The REST attach, kill, signal, and resize routes reject one with
+`404`.
 
 REST execution routes use the API's `box_id` together with the listed
 `execution_id`. The runner maps that box ID to a local runtime handle whose
