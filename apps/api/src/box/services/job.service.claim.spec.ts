@@ -159,8 +159,10 @@ describe('JobService.claimPendingJobs', () => {
     const claimed = await claimPendingJobs(service, 'runner-1', 2)
 
     expect(claimed.map((job) => job.id)).toEqual(['job-plain'])
+    // The classification query covers every BOX job in the batch; gating is
+    // applied to the classified set before the window.
     expect(boxRepository.find).toHaveBeenCalledWith({
-      where: { id: In(['box-job-gated-1', 'box-job-gated-2']) },
+      where: { id: In(['box-job-gated-1', 'box-job-gated-2', 'box-job-plain']) },
       select: ['id', 'volumes'],
     })
   })

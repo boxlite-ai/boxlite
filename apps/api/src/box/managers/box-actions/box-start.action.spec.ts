@@ -341,7 +341,13 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     const action = new BoxStartAction(
       // The stored row lags the runner upgrade: no capability recorded yet.
       { findOneOrFail: jest.fn(async () => ({ id: ownRunnerId, state: RunnerState.READY, capabilities: [] })) } as any,
-      { create: jest.fn(async () => ({ startBox, runnerInfo })) } as any,
+      {
+        create: jest.fn(async () => ({
+          startBox,
+          runnerInfo,
+          assertFilestoreVolumeSupport: jest.fn(async () => undefined),
+        })),
+      } as any,
       { update } as any,
       { findOne: jest.fn(async () => ({ boxMetadata: {} })) } as any,
       { getOrThrow: () => 1 } as any,
