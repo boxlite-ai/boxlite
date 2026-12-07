@@ -314,6 +314,29 @@ describe('runner proxy telemetry', () => {
     expect(points[0].attributes.status).toBe(status)
   })
 
+  it.each(['error', 'close'])('records an incomplete upstream response on %s', async (terminalEvent) => {
+    const { options, req, res } = await httpHarness()
+    const upstreamReq = proxyRequest()
+    options.on!.proxyReq!(upstreamReq as any, req as any, res as any, {} as any)
+    const upstreamRes = Object.assign(new EventEmitter(), { statusCode: 200, readableEnded: false })
+    options.on!.proxyRes!(upstreamRes as any, req as any, res as any)
+
+    if (terminalEvent === 'error') upstreamRes.emit('error', new Error('response stream failed'))
+    else upstreamRes.emit('close')
+    upstreamRes.readableEnded = true
+    upstreamRes.emit('end')
+
+    expect(spans('box.runner_proxy_upstream')).toHaveLength(1)
+    expect(spans('box.runner_proxy_upstream')[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(spans('box.runner_proxy_ttfb')[0].status.code).toBe(SpanStatusCode.OK)
+    const upstreamPoints = await histogramPoints('box_runner_proxy_upstream_duration')
+    expect(upstreamPoints).toHaveLength(1)
+    expect(upstreamPoints[0].attributes.status).toBe('error')
+    const ttfbPoints = await histogramPoints('box_runner_proxy_ttfb_duration')
+    expect(ttfbPoints).toHaveLength(1)
+    expect(ttfbPoints[0].attributes.status).toBe('success')
+  })
+
   it('finishes upstream and TTFB when the client disconnects before response headers', async () => {
     const { options, req, res } = await httpHarness()
     const upstreamReq = proxyRequest()
