@@ -98,7 +98,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       createOrganizationDto,
       createdBy,
       creatorEmailVerified,
-      defaultForCreator,
+      { defaultForCreator },
     )
   }
 
@@ -436,8 +436,11 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     createOrganizationDto: CreateOrganizationInternalDto,
     createdBy: string,
     creatorEmailVerified: boolean,
-    defaultForCreator = false,
-    boxLimitedNetworkEgress: boolean = this.defaultBoxLimitedNetworkEgress,
+    {
+      defaultForCreator,
+      boxLimitedNetworkEgress = this.defaultBoxLimitedNetworkEgress,
+      referredByOrganizationId = null,
+    }: { defaultForCreator: boolean; boxLimitedNetworkEgress?: boolean; referredByOrganizationId?: string | null },
   ): Promise<Organization> {
     if (defaultForCreator) {
       const count = await entityManager.count(OrganizationUser, {
@@ -463,6 +466,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
 
     organization.name = createOrganizationDto.name
     organization.createdBy = createdBy
+    organization.referredByOrganizationId = referredByOrganizationId
 
     if (!creatorEmailVerified && !this.configService.get('skipUserEmailVerification')) {
       organization.suspended = true
@@ -660,8 +664,11 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       },
       payload.user.id,
       payload.user.role === SystemRole.ADMIN ? true : payload.user.emailVerified,
-      true,
-      payload.user.role === SystemRole.ADMIN ? false : undefined,
+      {
+        defaultForCreator: true,
+        boxLimitedNetworkEgress: payload.user.role === SystemRole.ADMIN ? false : undefined,
+        referredByOrganizationId: payload.referredByOrganizationId,
+      },
     )
   }
 

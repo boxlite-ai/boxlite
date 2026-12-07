@@ -274,7 +274,7 @@ state inline.
 | Column | Type | Notes |
 | ------ | ---- | ----- |
 | `id` | `uuid` | primary key |
-| `referredByOrganizationId` | `uuid` | nullable; ID of the organization that referred this organization |
+| `referredByOrganizationId` | `uuid` | nullable; inviting organization ID resolved from `X-BoxLite-Referral-Code` when sign-up creates the default organization |
 | `name` | `character varying` | |
 | `createdBy` | `character varying` | |
 | `telemetryEnabled` | `boolean` | default `true` |
