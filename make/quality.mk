@@ -8,6 +8,12 @@ audit\:apps:
 clippy\:vmm:
 	@cargo clippy -p boxlite-hypervisor -p boxlite-vmm --all-targets -- -D warnings
 
+# Smart format and lint cover only changed components. For apps they receive
+# the branch's changed TypeScript files, because the workspace-wide runs also
+# rewrite or report files a commit did not touch.
+prettier_files = $(if $(filter apps,$(1)),FILES="$(CHANGED_PRETTIER_FILES)")
+apps_files = $(if $(filter apps,$(1)),FILES="$(CHANGED_APPS_FILES)")
+
 # Smart format: only format changed components.
 fmt:
 ifeq ($(FMT_COMPONENTS),)
@@ -15,7 +21,7 @@ ifeq ($(FMT_COMPONENTS),)
 	@echo "   (Use 'make fmt:all' to format everything)"
 else
 	@echo "📋 Formatting changed components: $(FMT_COMPONENTS)"
-	@$(foreach comp,$(FMT_COMPONENTS),$(MAKE) fmt:$(comp) &&) true
+	@$(foreach comp,$(FMT_COMPONENTS),$(MAKE) fmt:$(comp) $(call prettier_files,$(comp)) &&) true
 	@echo "✅ Formatting complete"
 endif
 
@@ -36,7 +42,7 @@ ifeq ($(FMT_COMPONENTS),)
 	@echo "   (Use 'make fmt:check:all' to check everything)"
 else
 	@echo "📋 Checking formatting for changed components: $(FMT_COMPONENTS)"
-	@$(foreach comp,$(FMT_COMPONENTS),$(MAKE) fmt:check:$(comp) &&) true
+	@$(foreach comp,$(FMT_COMPONENTS),$(MAKE) fmt:check:$(comp) $(call prettier_files,$(comp)) &&) true
 	@echo "✅ Formatting checks passed"
 endif
 
@@ -99,23 +105,32 @@ fmt\:check\:c:
 	"$$CLANG_FORMAT" --dry-run --Werror sdks/c/tests/*.c
 
 # Format the apps/ workspace via the repo's own blessed script
-# (nx run-many format + root-level prettier over TS/JSON/YAML).
+# (nx run-many format + root-level prettier over TS/JSON/YAML). FILES limits a
+# run to listed paths relative to apps/; an empty FILES has nothing to format.
 fmt\:apps: _ensure-apps-deps
+ifeq ($(origin FILES),undefined)
 	@echo "🔧 Formatting apps workspace..."
-ifneq ($(FILES),)
+	@cd apps && yarn format
+else ifneq ($(FILES),)
 	@cd apps && yarn prettier --write $(FILES)
 else
-	@cd apps && yarn format
+	@echo "📋 No changed prettier-formatted apps files — skipping apps formatting."
 endif
 
 fmt\:apps\:proxy:
 	@cd apps/proxy && gofmt -w .
 
 # apps/ has no `format:check` script; prettier --check over the same TS globs
-# `lint:ts` uses is the check counterpart.
+# `lint:ts` uses is the check counterpart. FILES limits it like fmt:apps.
 fmt\:check\:apps: _ensure-apps-deps
+ifeq ($(origin FILES),undefined)
 	@echo "🔍 Checking apps workspace formatting..."
 	@cd apps && yarn prettier --check "{apps,libs,test}/**/*.{ts,tsx}"
+else ifneq ($(FILES),)
+	@cd apps && yarn prettier --check $(FILES)
+else
+	@echo "📋 No changed prettier-formatted apps files — skipping apps format check."
+endif
 
 # Smart lint: only lint changed components.
 lint:
@@ -124,7 +139,7 @@ ifeq ($(FMT_COMPONENTS),)
 	@echo "   (Use 'make lint:all' to lint everything)"
 else
 	@echo "📋 Linting changed components: $(FMT_COMPONENTS)"
-	@$(foreach comp,$(FMT_COMPONENTS),$(MAKE) lint:$(comp) &&) true
+	@$(foreach comp,$(FMT_COMPONENTS),$(MAKE) lint:$(comp) $(call apps_files,$(comp)) &&) true
 	@echo "✅ Lint checks passed"
 endif
 
@@ -148,11 +163,19 @@ lint\:fix:
 	@$(MAKE) lint
 
 # Lint the apps/ workspace TypeScript via the repo's own blessed script
-# (eslint "{apps,libs,test}/**/*.{ts,tsx}").
+# (eslint "{apps,libs,test}/**/*.{ts,tsx}"). FILES limits a run to listed paths
+# relative to apps/; an empty FILES has nothing to lint.
 lint\:apps: _ensure-apps-deps
+ifeq ($(origin FILES),undefined)
 	@echo "🔍 Linting apps workspace (TypeScript)..."
 	@cd apps && yarn lint:ts
 	@echo "✅ apps workspace lint passed"
+else ifneq ($(FILES),)
+	@echo "🔍 Linting apps TypeScript files: $(FILES)"
+	@cd apps && yarn eslint $(FILES)
+else
+	@echo "📋 No changed apps TypeScript files — skipping apps lint."
+endif
 
 lint\:rust:
 	@$(MAKE) clippy

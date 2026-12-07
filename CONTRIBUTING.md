@@ -42,6 +42,7 @@ Key test entry points:
 - `make test:all:c` - C SDK suite via CMake/CTest
 - `make test:apps:runner FILTER=NetworkPolicy` - runner Go tests with the local C/Go SDK
 - `make fmt:apps FILES='api/src/path.ts'` - format selected files relative to `apps/`
+- `make lint:apps FILES='api/src/path.ts'` - lint selected files relative to `apps/`
 
 Python SDK tests run in two environments. Without the native extension
 (`make test:unit:python`, `make coverage:python` — the shape of the CI unit
@@ -290,9 +291,10 @@ Follow the [Rust style guide](./docs/contributing/development/rust-style.md), wh
 
 - `make fmt` / `make fmt:check` for formatting checks
 - `make lint` / `make lint:fix` for lint checks and safe autofix
-- The `lint-fix` pre-commit hook runs `make lint:fix`, which formats the whole apps workspace when any `apps/` file changes and fails the commit if the formatter rewrites any file
+- The `lint-fix` pre-commit hook runs `make lint:fix`. For `apps/` it formats and lints only the TypeScript files the branch changed (formatting covers `api/` and `dashboard/`), and fails the commit if the formatter rewrites one of them. `make fmt:apps` and `make lint:apps` alone cover the whole workspace
 - `make test`, `make lint` and `make lint:fix` compare topic commits against `origin/main` (or `origin/master`), falling back to local `main`/`master` when no remote merge-base is available. Runs on `main`/`master` compare against `HEAD~1`; staged and tracked working-tree changes are always included.
 - Changes to flake files, `Makefile`, `make/`, `scripts/`, `tests/scripts/` or the hook configuration select `make test:dev-tools` in pre-push; run it directly with `nix develop -c make test:dev-tools`.
+- Changes confined to `apps/infra/` or `apps/e2e/` run `make test:apps:infra` in pre-push instead of the apps matrix, as the test workflow does; other `apps/` changes run `make test:apps`
 - Keep functions focused (single responsibility)
 - Add tests for new functionality
 - Update documentation in the same pull request, in the place [Documentation](#documentation) assigns

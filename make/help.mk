@@ -21,7 +21,7 @@ help:
 	@echo "    make lint:fix              - Auto-fix via formatters + Python lint fixes, then re-check"
 	@echo "    make clippy                - Run Rust clippy checks (includes macOS cross-target guest)"
 	@echo "    make clippy:vmm            - Lint only the hypervisor and VMM crates"
-	@echo "    make lint:apps             - Lint the apps workspace TypeScript (eslint)"
+	@echo "    make lint:apps             - Lint apps TypeScript (eslint); FILES='a.ts' selects files relative to apps/"
 	@echo "    make audit:apps            - Audit production app dependencies at high severity"
 	@echo "    make lint:apps:secret-server - Vet and check formatting of Secret Server Go code"
 	@echo "    make fmt:apps:secret-server - Format Secret Server Go code"

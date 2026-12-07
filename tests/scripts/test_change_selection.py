@@ -1,5 +1,6 @@
 """Exercise component selection against real local and remote Git histories."""
 
+import json
 import os
 import subprocess
 import tempfile
@@ -7,6 +8,7 @@ import unittest
 from pathlib import Path
 
 CHANGES = Path(__file__).resolve().parents[2] / "make/changes.mk"
+SUITES = Path(__file__).resolve().parents[2] / "make/test.mk"
 
 
 class ChangeSelectionTest(unittest.TestCase):
@@ -162,3 +164,67 @@ class ChangeSelectionTest(unittest.TestCase):
         self.change("src/vmm/change.rs")
         self.commit()
         self.assertEqual(self.select(), "dev rust")
+
+    def test_changed_apps_files_lists_typescript_relative_to_apps(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.git("checkout", "-qb", "topic")
+        self.change("apps/api/change.ts")
+        self.change("apps/dashboard/panel.tsx")
+        self.change("apps/e2e/local.py")
+        self.change("src/vmm/change.rs")
+        self.git("add", "--all")
+        self.assertEqual(
+            self.select("CHANGED_APPS_FILES"), "api/change.ts dashboard/panel.tsx"
+        )
+
+    def test_changed_apps_files_omits_deleted_paths(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.git("checkout", "-qb", "topic")
+        self.git("rm", "-q", "apps/api/change.ts")
+        self.assertEqual(self.select(), "apps")
+        self.assertEqual(self.select("CHANGED_APPS_FILES"), "")
+
+    def test_prettier_files_keep_the_formatter_covered_apps_paths(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.git("checkout", "-qb", "topic")
+        self.change("apps/api/change.ts")
+        self.change("apps/dashboard/panel.tsx")
+        self.change("apps/infra/tool.test.ts")
+        self.git("add", "--all")
+        self.assertEqual(
+            self.select("CHANGED_PRETTIER_FILES"), "api/change.ts dashboard/panel.tsx"
+        )
+
+
+class AppsSuiteSelectionTest(unittest.TestCase):
+    """Route apps changes to the suite the test workflow runs for those paths."""
+
+    def setUp(self):
+        self.scratch = self.enterContext(tempfile.TemporaryDirectory())
+        recorder = Path(self.scratch) / "record-make"
+        recorder.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "with pathlib.Path(__file__).with_suffix('.log').open('a') as log:\n"
+            '    log.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+        )
+        recorder.chmod(0o755)
+        self.recorder = recorder
+        (Path(self.scratch) / "Makefile").write_text(f"include {SUITES}\n")
+
+    def selected_suite(self, paths):
+        result = subprocess.run(
+            ["make", "--no-print-directory", "test:changed:apps",
+             f"MAKE={self.recorder}", f"CHANGED_APPS_PATHS={paths}"],
+            cwd=self.scratch, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(self.recorder.with_suffix(".log").read_text())
+
+    def test_infrastructure_and_e2e_changes_run_the_infrastructure_suite(self):
+        paths = "apps/infra/mdeploy/test/workflow.test.ts apps/e2e/local.py"
+        self.assertEqual(self.selected_suite(paths), ["test:apps:infra"])
+
+    def test_any_other_apps_change_runs_the_workspace_matrix(self):
+        paths = "apps/api/src/main.ts apps/e2e/local.py"
+        self.assertEqual(self.selected_suite(paths), ["test:apps"])
