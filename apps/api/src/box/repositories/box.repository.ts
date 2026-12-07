@@ -37,7 +37,6 @@ import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constant
 import { TypedConfigService } from '../../config/typed-config.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import type { BoxCreationQuotaService } from '../services/box-creation-quota.service'
-import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 
 // SQLSTATE lock_not_available — a statement waited longer than lock_timeout to
@@ -490,6 +489,41 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       raw[0].checkpoint_sequence === null
         ? null
         : { boxId: id, activeJobId: raw[0].checkpoint_job_id, sequence: raw[0].checkpoint_sequence }
+    return { box, checkpointState }
+  }
+
+  async findWithCheckpointStateForLifecycle(
+    idOrName: string,
+    organizationId: string | undefined,
+    lookup: 'id' | 'id-or-name',
+  ): Promise<{ box: Box; checkpointState: BoxCheckpointState | null }> {
+    if (lookup === 'id' && !organizationId) throw new NotFoundException(`Box with ID ${idOrName} not found`)
+    const organization = organizationId ? { organizationId } : {}
+    const state = { state: Not(BoxState.DESTROYED) }
+    const find = (where: FindOptionsWhere<Box>) =>
+      this.repository
+        .createQueryBuilder('box')
+        .leftJoin(BoxCheckpointState, 'checkpoint', 'checkpoint.boxId = box.id')
+        .addSelect('checkpoint.activeJobId', 'checkpoint_job_id')
+        .addSelect('checkpoint.sequence', 'checkpoint_sequence')
+        .where(where)
+        .getRawAndEntities<{ checkpoint_job_id: string | null; checkpoint_sequence: number | null }>()
+
+    let { entities, raw } = await find({ id: idOrName, ...organization, ...state })
+    if (!entities[0] && lookup === 'id-or-name') {
+      ;({ entities, raw } = await find({ name: idOrName, ...organization, ...state }))
+    }
+    const box = entities[0]
+    if (
+      !box ||
+      (lookup === 'id-or-name' && box.state === BoxState.ERROR && box.desiredState === BoxDesiredState.DESTROYED)
+    ) {
+      throw new NotFoundException(`Box with ID or name ${idOrName} not found`)
+    }
+    const checkpointState =
+      raw[0].checkpoint_sequence === null
+        ? null
+        : { boxId: box.id, activeJobId: raw[0].checkpoint_job_id, sequence: raw[0].checkpoint_sequence }
     return { box, checkpointState }
   }
 

@@ -16,7 +16,6 @@ import { Organization } from '../entities/organization.entity'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { OrganizationUser } from '../entities/organization-user.entity'
 import { OrganizationAccessCache } from '../services/organization-access-cache.service'
-import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 @Injectable()
 export class OrganizationAccessGuard implements CanActivate {

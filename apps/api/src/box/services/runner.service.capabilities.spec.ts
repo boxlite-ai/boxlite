@@ -5,6 +5,7 @@
 
 import { validateSync } from 'class-validator'
 import { RunnerService } from './runner.service'
+import { Singleflight } from '../../common/utils/singleflight.util'
 import { RunnerHealthcheckDto } from '../dto/runner-health.dto'
 import { RunnerState } from '../enums/runner-state.enum'
 import type { Runner } from '../entities/runner.entity'
@@ -16,7 +17,10 @@ describe('RunnerService.findAvailableRunners capability filtering', () => {
 
   function serviceWithRunners(runners: Pick<Runner, 'id' | 'availabilityScore' | 'capabilities'>[]): RunnerService {
     const service = Object.create(RunnerService.prototype) as RunnerService
-    return Object.assign(service, { runnerRepository: { find: jest.fn().mockResolvedValue(runners) } })
+    return Object.assign(service, {
+      runnerRepository: { find: jest.fn().mockResolvedValue(runners) },
+      lookupSingleflight: new Singleflight(),
+    })
   }
 
   it('excludes runners with no declaration or without the required capability', async () => {

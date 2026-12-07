@@ -222,6 +222,11 @@ describe('create box instrumentation contracts', () => {
         desiredState: BoxDesiredState.STARTED,
       }),
       update: jest.fn().mockResolvedValue(undefined),
+      completeCreateBox: jest.fn().mockResolvedValue({
+        id: 'box-1',
+        organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+        creationAdmission: 'admitted',
+      }),
     }
     const handler = new JobStateHandlerService(
       boxRepository as any,
@@ -246,7 +251,6 @@ describe('create box instrumentation contracts', () => {
       'box_job_notify_duration',
       'box_job_status_update_duration',
       'box_create_job_completion_duration',
-      'box_create_job_completion_update_duration',
     )
   })
 
@@ -263,10 +267,9 @@ describe('create box instrumentation contracts', () => {
       { get: jest.fn().mockResolvedValue('limit:8'), set: jest.fn().mockResolvedValue('OK') } as any,
     )
     await expect(commerce.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
-    jest
-      .spyOn(axios, 'get')
-      .mockResolvedValueOnce({ data: [{ id: 'pro', concurrencyLimit: 8 }] })
-      .mockResolvedValueOnce({ data: { plan: { planId: 'pro' } } })
+    jest.spyOn(axios, 'get').mockImplementation(async (url) => ({
+      data: String(url).includes('/organization/') ? { plan: { planId: 'pro' } } : [{ id: 'pro', concurrencyLimit: 8 }],
+    }))
     await (commerce as any).fetchMaxCreatedBoxes('org-1', 'https://commerce.test/api/billing', 'token')
     await (commerce as any).cacheResolvedLimit('cache-key', 8)
 
@@ -301,10 +304,9 @@ describe('create box instrumentation contracts', () => {
       { get: jest.fn(() => new Promise<string>((resolve) => (completeRead = resolve))) } as any,
     )
 
-    jest
-      .spyOn(axios, 'get')
-      .mockResolvedValueOnce({ data: [{ id: 'pro', concurrencyLimit: 8 }] })
-      .mockResolvedValueOnce({ data: { plan: { planId: 'pro' } } })
+    jest.spyOn(axios, 'get').mockImplementation(async (url) => ({
+      data: String(url).includes('/organization/') ? { plan: { planId: 'pro' } } : [{ id: 'pro', concurrencyLimit: 8 }],
+    }))
     const first = commerce.resolveMaxCreatedBoxes('org-join')
     const joined = commerce.resolveMaxCreatedBoxes('org-join')
     completeRead('limit:8')

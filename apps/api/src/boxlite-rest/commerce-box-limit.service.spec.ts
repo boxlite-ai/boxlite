@@ -98,7 +98,7 @@ describe('CommerceBoxLimitService', () => {
   })
 
   it('counts invalid cached limits as misses before consulting Commerce', async () => {
-    get.mockResolvedValueOnce({ data: catalog }).mockResolvedValueOnce({ data: { plan: { planId: 'pro' } } })
+    mockCommerce(catalog, { plan: { planId: 'pro' } })
     const { service } = makeService({}, { get: jest.fn().mockResolvedValue('limit:not-a-number') })
 
     await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(8)
@@ -128,8 +128,12 @@ describe('CommerceBoxLimitService', () => {
         'https://commerce.test/api/billing/organization/org%2Fwith%20space/plan',
       ]),
     )
-    expect(calls[0].config).toEqual(expect.objectContaining({ timeout: 2_000, headers: { authorization: 'Bearer shared-token' } }))
-    expect(calls[1].config).toEqual(expect.objectContaining({ timeout: 2_000, headers: { authorization: 'Bearer shared-token' } }))
+    expect(calls[0].config).toEqual(
+      expect.objectContaining({ timeout: 2_000, headers: { authorization: 'Bearer shared-token' } }),
+    )
+    expect(calls[1].config).toEqual(
+      expect.objectContaining({ timeout: 2_000, headers: { authorization: 'Bearer shared-token' } }),
+    )
 
     resolveCatalog({ data: catalog })
     resolveOrganization({ data: { plan: { planId: 'pro', entitlements: 'active' } } })
@@ -145,7 +149,12 @@ describe('CommerceBoxLimitService', () => {
     const { service, redis } = makeService()
 
     await expect(service.resolveMaxCreatedBoxes('org-1')).resolves.toBe(expected)
-    expect(redis.set).toHaveBeenCalledWith('commerce:box-limit:v1:org-1', cached, 'EX', expected === undefined ? 30 : 120)
+    expect(redis.set).toHaveBeenCalledWith(
+      'commerce:box-limit:v1:org-1',
+      cached,
+      'EX',
+      expected === undefined ? 30 : 120,
+    )
   })
 
   it('coalesces concurrent cache misses for the same organization', async () => {
@@ -160,7 +169,7 @@ describe('CommerceBoxLimitService', () => {
     expect(resolved).toEqual([8, 8])
     expect(redis.get).toHaveBeenCalledTimes(2)
     expect(get).toHaveBeenCalledTimes(2)
-    expect(redis.set).toHaveBeenCalledTimes(1)
+    expect(redis.set).toHaveBeenCalledTimes(2)
     expect(cacheAccess).toHaveBeenCalledTimes(1)
     expect(cacheAccess).toHaveBeenCalledWith('commerce_box_limit', 'miss')
   })
@@ -206,7 +215,9 @@ describe('CommerceBoxLimitService', () => {
 
     await Promise.all([service.resolveMaxCreatedBoxes('org-1'), service.resolveMaxCreatedBoxes('org-2')])
 
-    expect(get.mock.calls.filter(([url]) => String(url).endsWith('/plan') && !String(url).includes('/organization/'))).toHaveLength(1)
+    expect(
+      get.mock.calls.filter(([url]) => String(url).endsWith('/plan') && !String(url).includes('/organization/')),
+    ).toHaveLength(1)
     expect(get.mock.calls.filter(([url]) => String(url).includes('/organization/'))).toHaveLength(2)
     expect(redis.set).toHaveBeenCalledWith(
       'commerce:plan-catalog:v1:https%3A%2F%2Fcommerce.test%2Fapi%2Fbilling',

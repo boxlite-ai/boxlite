@@ -238,10 +238,10 @@ describe('BoxliteProxyController', () => {
 
     const pending = controller.proxyExec(
       activeAuth as never,
-      { id: 'box-uuid', runnerId: 'runner-1', autoResume: true, state: 'stopped', desiredState: 'stopped' } as never,
-      activeAuth.organization as never,
-      undefined,
-      requestTiming(),
+      'box-uuid',
+      { method: 'GET', params: {} } as never,
+      new EventEmitter() as never,
+      jest.fn(),
     )
     await new Promise((resolve) => setImmediate(resolve))
 
@@ -251,7 +251,7 @@ describe('BoxliteProxyController', () => {
   })
 
   it('waits for both parallel failures and reports the auto-resume error first', async () => {
-    const { controller, runnerService, autoResume } = makeHarness()
+    const { controller, runnerService, autoResume, proxyHandler } = makeHarness()
     let rejectResume!: (error: Error) => void
     let rejectRunner!: (error: Error) => void
     autoResume.ensureReady.mockReturnValue(new Promise((_resolve, reject) => (rejectResume = reject)))
@@ -259,10 +259,10 @@ describe('BoxliteProxyController', () => {
 
     const pending = controller.proxyExec(
       activeAuth as never,
-      { id: 'box-uuid', runnerId: 'runner-1', autoResume: true, state: 'stopped', desiredState: 'stopped' } as never,
-      activeAuth.organization as never,
-      undefined,
-      requestTiming(),
+      'box-uuid',
+      { method: 'GET', params: {} } as never,
+      new EventEmitter() as never,
+      jest.fn(),
     )
     let settled = false
     void pending.finally(() => (settled = true)).catch(() => undefined)
@@ -273,7 +273,7 @@ describe('BoxliteProxyController', () => {
     rejectResume(new Error('resume failed'))
 
     await expect(pending).rejects.toThrow('resume failed')
-    expect(createProxyMiddleware).not.toHaveBeenCalled()
+    expect(proxyHandler).not.toHaveBeenCalled()
   })
 
   it('lists a stopped box without resuming it or extending its idle lifetime', async () => {

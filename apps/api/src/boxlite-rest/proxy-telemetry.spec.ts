@@ -120,6 +120,7 @@ describe('runner proxy telemetry', () => {
                 }),
             )
           : jest.fn().mockResolvedValue(box),
+      findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
       updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
     }
     const controller = new BoxliteProxyController(
@@ -127,6 +128,7 @@ describe('runner proxy telemetry', () => {
       { findProxyTarget: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }) } as any,
       { ensureReady: jest.fn() } as any,
       {} as any,
+      { forTarget: () => ({}) } as any,
     )
     const req = {
       method: 'POST',
@@ -150,6 +152,7 @@ describe('runner proxy telemetry', () => {
     if (disconnectBeforeLookup) {
       res.destroyed = true
       res.emit('close')
+      await new Promise(setImmediate)
       releaseBox(box)
     }
     if (deferMiddleware || deferLookup) await new Promise(setImmediate)
@@ -436,7 +439,7 @@ describe('runner proxy telemetry', () => {
     jest.mocked(createProxyMiddleware).mockReturnValue({ upgrade: jest.fn() } as never)
     const service = new BoxliteWsProxyService(
       {
-        getApiKeyByValue: jest.fn().mockResolvedValue(
+        findApiKey: jest.fn().mockResolvedValue(
           authorized
             ? {
                 organizationId: 'org-1',
@@ -446,6 +449,7 @@ describe('runner proxy telemetry', () => {
               }
             : null,
         ),
+        findUser: jest.fn().mockResolvedValue({ userId: 'user-1', role: 'user', email: 'dev@acme.test' }),
       } as any,
       { findOne: jest.fn().mockResolvedValue({ organizationId: 'org-1', userId: 'user-1' }) } as any,
       { findOne: jest.fn().mockResolvedValue({ id: 'org-1', suspended: false }) } as any,
@@ -455,11 +459,12 @@ describe('runner proxy telemetry', () => {
       } as any,
       { findProxyTarget: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }) } as any,
       { ensureReady: jest.fn() } as any,
-      { findOne: jest.fn().mockResolvedValue({ id: 'user-1', role: 'user', email: 'dev@acme.test' }) } as any,
       undefined,
       {} as any,
       { createLog: jest.fn().mockResolvedValue({ id: 'audit-1' }), updateLog: jest.fn().mockResolvedValue({}) } as any,
+      { http: {}, https: {} } as any,
     )
+    Object.assign(service, { redis: { get: jest.fn().mockResolvedValue(null), eval: jest.fn().mockResolvedValue(1) } })
     return { service, options: jest.mocked(createProxyMiddleware).mock.calls[0][0] }
   }
 
@@ -535,7 +540,7 @@ describe('runner proxy telemetry', () => {
   it('runs authentication dependencies in the WS auth context', async () => {
     const { service } = wsHarness(false)
     let activeSpanName: string | undefined
-    jest.mocked((service as any).apiKeyService.getApiKeyByValue).mockImplementation(async () => {
+    jest.mocked((service as any).apiKeyStrategy.findApiKey).mockImplementation(async () => {
       activeSpanName = (trace.getActiveSpan() as any)?.name
       return null
     })
@@ -619,7 +624,7 @@ describe('runner proxy telemetry', () => {
       Buffer.alloc(0),
     )
 
-    expect((service as any).apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
+    expect((service as any).apiKeyStrategy.findApiKey).not.toHaveBeenCalled()
     expect(spans('box.exec.ws_auth')[0].status.code).toBe(SpanStatusCode.ERROR)
     expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
   })
@@ -671,7 +676,7 @@ describe('runner proxy telemetry', () => {
 
   it('fails the upgrade when the runner no longer exists', async () => {
     const { service } = wsHarness()
-    jest.mocked((service as any).runnerService.findOne).mockResolvedValue(null)
+    jest.mocked((service as any).runnerService.findProxyTarget).mockResolvedValue(null)
     const clientSocket = socket()
 
     await service.upgrade(
@@ -714,7 +719,7 @@ describe('runner proxy telemetry', () => {
     const clientSocket = socket()
     let release!: (value: null) => void
     jest
-      .mocked((service as any).apiKeyService.getApiKeyByValue)
+      .mocked((service as any).apiKeyStrategy.findApiKey)
       .mockReturnValue(new Promise((resolve) => (release = resolve)))
     const pending = service.upgrade(
       {
@@ -740,7 +745,7 @@ describe('runner proxy telemetry', () => {
     let release!: (value: unknown) => void
     let markStarted!: () => void
     const started = new Promise<void>((resolve) => (markStarted = resolve))
-    jest.mocked((service as any).apiKeyService.getApiKeyByValue).mockResolvedValue({
+    jest.mocked((service as any).apiKeyStrategy.findApiKey).mockResolvedValue({
       organizationId: 'org-1',
       userId: 'user-1',
       expiresAt: null,
