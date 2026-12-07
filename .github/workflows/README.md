@@ -416,6 +416,8 @@ Composite action manifests have a narrower context set than workflows and cannot
 
 The reusable image workflow carries the promotion source declaration separately through `stage-config-from`.
 
+GitHub Runner rejects YAML anchors in composite action manifests. Keep the pinned-version and latest deployment commands in explicit `run` blocks in the mdeploy action. The mdeploy tests check that both blocks invoke the same command.
+
 The mdeploy tests parse composite-step input expressions against the Runner's supported contexts and check every caller's configuration bindings.
 Run them with `make test:apps:mdeploy`; workflow lint alone does not exercise loading a local action manifest.
 
