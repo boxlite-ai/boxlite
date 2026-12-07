@@ -813,7 +813,17 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       .returning('*')
     const [updateStatement, parameters] = update.getQueryAndParameters()
     const previousIdParameter = parameters.length + 1
-    const rows: Array<Partial<Box> & { previousState: BoxState }> = await this.manager.query(
+    // RETURNING * answers in database column names; app_id, environment_id and
+    // memory_mib are the columns this table renames away from its property
+    // names, so they travel under their column keys.
+    const rows: Array<
+      Partial<Box> & {
+        previousState: BoxState
+        app_id?: string | null
+        environment_id?: string | null
+        memory_mib?: number | null
+      }
+    > = await this.manager.query(
       `WITH previous_box AS (
          SELECT id, state FROM box WHERE id = $${previousIdParameter} FOR UPDATE
        ), updated_box AS (${updateStatement}), activity AS (
@@ -828,9 +838,13 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     )
     if (rows.length === 0) return null
 
-    const { previousState, ...raw } = rows[0]
-    const box = this.manager.create(Box, raw)
-    const previousBox = this.manager.create(Box, { ...raw, state: previousState, pending: true })
+    // create() maps by property name, so the renamed columns are handed over
+    // explicitly before both snapshots — passing the raw row on would leave
+    // appId, environmentId and memoryMib unset.
+    const { previousState, app_id: appId, environment_id: environmentId, memory_mib: memoryMib, ...raw } = rows[0]
+    const returned = { ...raw, appId, environmentId, memoryMib }
+    const box = this.manager.create(Box, returned)
+    const previousBox = this.manager.create(Box, { ...returned, state: previousState, pending: true })
     this.emitUpdateEvents(box, previousBox)
     this.invalidateLookupCacheOnUpdate(box, previousBox)
     await this.afterBoxWrite(box, previousBox)

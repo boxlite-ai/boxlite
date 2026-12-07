@@ -190,6 +190,30 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
     )
   })
 
+  // The completed row answers in database column names, so the three renamed
+  // columns must reach the returned entity or memory reads through the DTO
+  // would fall back to the rounded mem GiB.
+  it('maps the renamed columns of the completed CREATE row onto the returned entity', async () => {
+    const target = box('complete-create-columns')
+    target.pending = true
+    target.mem = 2
+    target.memoryMib = 1536
+    target.appId = 'app-1'
+    target.environmentId = 'env-1'
+    await boxes.insert(target)
+    const repository = new BoxRepository(
+      dataSource,
+      { emit: jest.fn() } as any,
+      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as any,
+      { get: () => true } as any,
+    )
+
+    const updated = await repository.completeCreateBox(target.id, { state: BoxState.STARTED, errorReason: null })
+
+    expect(updated).toMatchObject({ appId: 'app-1', environmentId: 'env-1', memoryMib: 1536 })
+    expect((await boxes.findOneByOrFail({ id: target.id })).memoryMib).toBe(1536)
+  })
+
   // The CTE only completes a pending, start-wanted box in a pre-STARTED state;
   // anything else updates nothing and must read as null rather than as a
   // completed create.

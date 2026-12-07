@@ -9,6 +9,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxConflictError } from '../errors/box-conflict.error'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { memoryMibOf } from '../utils/memory-allocation'
 
 // A chainable UPDATE query-builder stub whose terminal execute() is supplied
 // per-test. update/set/where/andWhere/returning all return the same builder.
@@ -464,13 +465,48 @@ describe('BoxRepository.completeCreateBox', () => {
     expect(query.mock.calls[0][0]).toContain('WITH previous_box AS')
     expect(query.mock.calls[0][0]).toContain('INSERT INTO box_last_activity')
     expect(box).toMatchObject({ id: 'box123456789', state: BoxState.STARTED, pending: false, updatedAt })
-    expect(create).toHaveBeenCalledWith(
-      Box,
-      expect.objectContaining({ state: BoxState.CREATING, pending: true }),
-    )
+    expect(create).toHaveBeenCalledWith(Box, expect.objectContaining({ state: BoxState.CREATING, pending: true }))
     expect((repo as any).emitUpdateEvents).toHaveBeenCalledWith(
       box,
       expect.objectContaining({ state: BoxState.CREATING }),
+    )
+  })
+
+  // RETURNING * answers in database column names, and `create()` maps by
+  // property name — the columns the table renames would otherwise never reach
+  // either snapshot.
+  it('maps the renamed database columns into both returned snapshots', async () => {
+    const { repo, query, create } = makeRepository(jest.fn())
+    query.mockResolvedValue([
+      {
+        id: 'box123456789',
+        organizationId: 'org-1',
+        app_id: 'app-1',
+        environment_id: 'env-1',
+        memory_mib: 1536,
+        mem: 2,
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        previousState: BoxState.CREATING,
+      },
+    ])
+
+    const box = await repo.completeCreateBox('box123456789', { state: BoxState.STARTED, errorReason: null })
+
+    expect(box).toMatchObject({ appId: 'app-1', environmentId: 'env-1', memoryMib: 1536 })
+    // A 1.5 GiB box must not read as its rounded mem GiB through the DTOs.
+    expect(memoryMibOf(box!)).toBe(1536)
+    expect(create).toHaveBeenNthCalledWith(
+      2,
+      Box,
+      expect.objectContaining({
+        appId: 'app-1',
+        environmentId: 'env-1',
+        memoryMib: 1536,
+        state: BoxState.CREATING,
+        pending: true,
+      }),
     )
   })
 })
