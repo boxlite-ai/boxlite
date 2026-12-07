@@ -153,6 +153,42 @@ describe('ApiKeyStrategy', () => {
     expect(fresh.mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledWith('cached-key')
   })
 
+  it('does not treat the Passport done callback as runner-only mode', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.apiKeyService.getApiKeyByValue.mockResolvedValue({
+      userId: 'owner',
+      organizationId: 'org-1',
+      name: 'key',
+      keyHash: 'hash',
+      permissions: ['write:boxes'],
+      expiresAt: null,
+    })
+    mocks.userService.findOne.mockResolvedValue({ id: 'owner', email: 'owner@example.com', role: 'user' })
+
+    // passport-http-bearer invokes the verify callback as _verify(token, done), and
+    // @nestjs/passport forwards every argument to validate(). A user key must still
+    // authenticate through that real seam, not only through direct validate(token) calls.
+    const principal = await new Promise((resolve, reject) => {
+      ;(strategy as any)._verify('user-key', (error: unknown, user: unknown) => (error ? reject(error) : resolve(user)))
+    })
+
+    expect(principal).toMatchObject({ userId: 'owner' })
+    expect(() => new CombinedAuthGuard().handleRequest(null, principal)).not.toThrow()
+    expect(mocks.apiKeyService.getApiKeyByValue).toHaveBeenCalledWith('user-key')
+    expect(mocks.runnerService.findByApiKey).not.toHaveBeenCalled()
+  })
+
+  it('authenticates runner-only requests without querying user API keys', async () => {
+    const { strategy, mocks } = createStrategy()
+    mocks.runnerService.findByApiKey.mockResolvedValue({ id: 'runner-1', apiKey: 'runner-token' })
+
+    const context = await strategy.validateRunner('runner-token')
+
+    expect(context).toMatchObject({ role: 'runner', runnerId: 'runner-1' })
+    expect(mocks.apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
+    expect(mocks.runnerService.findByApiKey).toHaveBeenCalledTimes(1)
+  })
+
   it('caches runner authentication before the user API-key lookup', async () => {
     const { strategy, mocks } = createStrategy()
     mocks.runnerService.findByApiKey.mockResolvedValue({ id: 'runner-1', apiKey: 'runner-token' })

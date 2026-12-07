@@ -259,6 +259,14 @@ export class BoxliteBoxController {
               request?.[ON_BOX_STARTED],
               undefined,
               signal,
+              box.state && box.desiredState
+                ? {
+                    id: box.id,
+                    state: box.state,
+                    desiredState: box.desiredState,
+                    errorReason: box.errorReason,
+                  }
+                : undefined,
             )
             status = 'ok'
             return started

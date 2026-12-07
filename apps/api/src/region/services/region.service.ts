@@ -33,10 +33,12 @@ import { Singleflight } from '../../common/utils/singleflight.util'
 import { copyEntity } from '../../common/utils/entity-copy.util'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 
 @Injectable()
 export class RegionService {
   private readonly lookupSingleflight = new Singleflight()
+  private readonly localRegionCache = new TtlLruCache<string, Region>(1_000, 5 * 60_000)
 
   constructor(
     @InjectRepository(Region)
@@ -118,12 +120,15 @@ export class RegionService {
 
     const milliseconds = cache === true ? 30000 : 60000
     const cacheKey = `region:${cache === true ? '30s' : '60s'}:${id}`
+    const local = this.localRegionCache.get(cacheKey)
+    if (local) return copyEntity(local)
     const region = await this.lookupSingleflight.run(cacheKey, () =>
       this.regionRepository.findOne({
         where: { id },
         cache: { id: cacheKey, milliseconds },
       }),
     )
+    if (region) this.localRegionCache.set(cacheKey, region)
     return region ? copyEntity(region) : null
   }
 
@@ -246,6 +251,7 @@ export class RegionService {
       await this.eventEmitter.emitAsync(RegionEvents.DELETED, new RegionDeletedEvent(em, region))
       await em.remove(region)
     })
+    this.localRegionCache.deleteWhere((key) => key.endsWith(`:${id}`))
   }
 
   async update(regionId: string, updateRegion: UpdateRegionDto): Promise<void> {
@@ -262,6 +268,7 @@ export class RegionService {
 
       await em.save(region)
     })
+    this.localRegionCache.deleteWhere((key) => key.endsWith(`:${regionId}`))
   }
 
   /**
@@ -285,6 +292,7 @@ export class RegionService {
     region.proxyApiKeyHash = generateApiKeyHash(newApiKey)
 
     await this.regionRepository.save(region)
+    this.localRegionCache.deleteWhere((key) => key.endsWith(`:${regionId}`))
 
     return newApiKey
   }

@@ -80,6 +80,10 @@ export class RunnerService {
   // invalidation; singleflight only coalesces cold reads for the same runner.
   private readonly runnerLookupCache = new TtlLruCache<string, Runner>(10_000, 3_000)
   private readonly runnerApiVersionCache = new TtlLruCache<string, string>(10_000, 60 * 60 * 1000)
+  // Scheduling may use a candidate snapshot for up to one second across API
+  // instances. Eligibility writes clear it; health and score changes expire by TTL.
+  // Empty results and failures stay uncached.
+  private readonly topScoreRunnersCache = new TtlLruCache<string, Runner[]>(1_000, 1_000)
 
   constructor(
     @InjectRepository(Runner)
@@ -149,7 +153,7 @@ export class RunnerService {
 
     try {
       const savedRunner = await this.runnerRepository.save(runner)
-      this.invalidateRunnerCache(savedRunner.id)
+      this.invalidateRunnerCache(savedRunner.id, true)
       return { runner: savedRunner, apiKey }
     } catch (error) {
       if (error.code === '23505') {
@@ -378,8 +382,19 @@ export class RunnerService {
       runnerFilter.supportsPrivileged = true
     }
 
-    const runners = await this.runnerRepository.find({
-      where: runnerFilter,
+    const cacheKey = `available:${JSON.stringify(params)}`
+    const cached = this.topScoreRunnersCache.get(cacheKey)
+    if (cached) return cached.map((runner) => copyEntity(runner))
+
+    const runners = await this.lookupSingleflight.run(cacheKey, async () => {
+      const candidates = (await this.runnerRepository.find({ where: runnerFilter }))
+        .filter(
+          (runner) => params.requiredCapability === undefined || runner.capabilities?.includes(params.requiredCapability),
+        )
+        .sort((a, b) => b.availabilityScore - a.availabilityScore)
+        .slice(0, 10)
+      if (candidates.length > 0) this.topScoreRunnersCache.set(cacheKey, candidates)
+      return candidates
     })
 
     const { requiredCapability } = params
@@ -426,7 +441,7 @@ export class RunnerService {
       await em.delete(Runner, id)
       await this.eventEmitter.emitAsync(RunnerEvents.DELETED, new RunnerDeletedEvent(em, id))
     })
-    this.invalidateRunnerCache(id)
+    this.invalidateRunnerCache(id, true)
     this.invalidateRunnerProxyTargetCache(id)
     this.runnerApiVersionCache.delete(id)
   }
@@ -870,7 +885,7 @@ export class RunnerService {
                   await this.redis.del(redisKey)
                 }
                 if (decommissioned === 'decommissioned') {
-                  this.invalidateRunnerCache(runner.id)
+                  this.invalidateRunnerCache(runner.id, true)
                   this.logger.log(`Runner ${runner.id} has been decommissioned after 3 successful draining checks`)
                 }
               } else {
@@ -892,6 +907,7 @@ export class RunnerService {
     const runner = await this.findOneOrFail(id)
     runner.unschedulable = unschedulable
     await this.runnerRepository.save(runner)
+    this.invalidateRunnerCache(id, true)
     return runner
   }
 
@@ -917,7 +933,7 @@ export class RunnerService {
     })
 
     await this.redis.del(`runner:draining-check:${id}`)
-    this.invalidateRunnerCache(id)
+    this.invalidateRunnerCache(id, true)
     return runner
   }
 
@@ -958,7 +974,7 @@ export class RunnerService {
     data: Partial<Omit<Runner, 'id' | 'createdAt' | 'updatedAt'>>,
   ): Promise<UpdateResult> {
     const result = await this.runnerRepository.update(id, data)
-    this.invalidateRunnerCache(id)
+    this.invalidateRunnerCache(id, this.changesRunnerSelection(data))
     if ('apiUrl' in data || 'proxyUrl' in data || 'apiKey' in data) this.invalidateRunnerProxyTargetCache(id)
     if ('apiVersion' in data) this.runnerApiVersionCache.delete(id)
     return result
@@ -969,14 +985,19 @@ export class RunnerService {
     data: Partial<Omit<Runner, 'id' | 'createdAt' | 'updatedAt'>>,
   ): Promise<boolean> {
     const result = await this.runnerRepository.update({ id, state: Not(RunnerState.DECOMMISSIONED) }, data)
-    this.invalidateRunnerCache(id)
+    this.invalidateRunnerCache(id, this.changesRunnerSelection(data))
     if ('apiUrl' in data || 'proxyUrl' in data || 'apiKey' in data) this.invalidateRunnerProxyTargetCache(id)
     if ('apiVersion' in data) this.runnerApiVersionCache.delete(id)
     return (result.affected ?? 0) > 0
   }
 
-  private invalidateRunnerCache(runnerId: string): void {
+  private changesRunnerSelection(data: Partial<Runner>): boolean {
+    return ['state', 'unschedulable', 'draining', 'class', 'region'].some((field) => field in data)
+  }
+
+  private invalidateRunnerCache(runnerId: string, invalidateCandidates = false): void {
     this.runnerLookupCache.delete(runnerId)
+    if (invalidateCandidates) this.topScoreRunnersCache.clear()
     const cache = this.dataSource.queryResultCache
     if (!cache) {
       return

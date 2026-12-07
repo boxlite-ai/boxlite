@@ -83,7 +83,7 @@ export class BoxStartAction extends BoxAction {
       return DONT_SYNC_AGAIN
     }
 
-    const organization = await this.organizationService.findOne(box.organizationId)
+    const organization = await this.organizationService.findOne(box.organizationId, true)
 
     const volumes = await this.resolveBoxVolumes(box)
     const metadata = this.volumeMetadata({ ...organization?.boxMetadata }, volumes)
@@ -116,7 +116,7 @@ export class BoxStartAction extends BoxAction {
   }
 
   private async handleRunnerBoxStoppedStateOnDesiredStateStart(box: Box, lockCode: LockCode): Promise<SyncState> {
-    const organization = await this.organizationService.findOne(box.organizationId)
+    const organization = await this.organizationService.findOne(box.organizationId, true)
 
     //  A stopped box restarts on its own runner. Cross-runner recovery is not supported.
     if (box.runnerId === null) {

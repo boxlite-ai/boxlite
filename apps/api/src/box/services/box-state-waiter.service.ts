@@ -66,6 +66,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     onStarted?: () => void,
     initialBox?: InitialWaitBox,
     signal?: AbortSignal,
+    initialBox?: InitialWaitBox,
   ): Promise<BoxDto> {
     return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, onStarted, initialBox, signal)
   }
@@ -83,6 +84,7 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     onReached?: () => void,
     initialBox?: InitialWaitBox,
     signal?: AbortSignal,
+    initialBox?: InitialWaitBox,
   ): Promise<BoxDto> {
     if (signal?.aborted) throw this.abortError()
     const current = initialBox ?? (await this.boxService.findOneByIdOrName(boxId, organizationId))

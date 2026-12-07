@@ -71,4 +71,15 @@ describe('TtlLruCache', () => {
     expect(cache.get('a')).toBeUndefined()
     expect(cache.get('b')).toBeUndefined()
   })
+
+  it('clears all entries', () => {
+    const cache = new TtlLruCache<string, number>(2, 60_000)
+    cache.set('first', 1)
+    cache.set('second', 2)
+
+    cache.clear()
+
+    expect(cache.get('first')).toBeUndefined()
+    expect(cache.get('second')).toBeUndefined()
+  })
 })

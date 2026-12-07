@@ -154,6 +154,8 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     }
 
 
+    if (runnerOnly) return this.findRunner(token)
+
     try {
       const keyHash = generateApiKeyHash(token)
       const cachedPrincipal = await this.getPrincipalCache(keyHash)
@@ -206,6 +208,24 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
     }
 
     return null
+  }
+
+  private async findRunner(token: string): Promise<AuthContextType | null> {
+    try {
+      const runner = await this.runnerService.findByApiKey(token)
+      if (!runner) return null
+      this.logger.debug(`Runner API key found for runner: ${runner.id}`)
+      const context: AuthContextType = {
+        role: 'runner',
+        runnerId: runner.id,
+        runner,
+      }
+      if (this.isRunnerAuthCacheEnabled()) this.runnerAuthCache.set(generateApiKeyHash(token), context)
+      return context
+    } catch (error) {
+      this.logger.debug('Error checking runner API key:', error)
+      return null
+    }
   }
 
   private isRunnerAuthCacheEnabled(): boolean {

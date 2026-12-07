@@ -2001,10 +2001,15 @@ override can supersede the global default.
 
 Runner bearer-token authentication has a separate in-process, 60-second LRU keyed by the
 SHA-256 token hash. A hit bypasses both the user-key miss and Runner lookup; revocation or
-rotation can take up to 60 seconds and each API instance has its own cache. Set
+rotation can take up to 60 seconds and each API instance has its own cache. JobController uses
+this runner-only path directly, so a cold miss queries Runner credentials without first paying
+for a user API-key lookup. `RunnerAuthGuard` enters it through the dedicated
+`ApiKeyStrategy.validateRunner(token)` method; the Passport-facing `validate(token)` entry point
+never selects runner-only mode, because Passport forwards its `done` callback as an extra
+argument to `validate`. Set
 `ENABLE_RUNNER_AUTH_CACHE=false` to bypass both cache reads and writes independently of the
 metadata-cache switch. Existing explicit `findOne(id, true)` region lookups retain their
-original 30-second TTL and use cache keys separate from the switch-enabled 60-second path.
+original 30-second shared TTL and use cache keys separate from the switch-enabled 60-second path.
 Runner IDs, region lookups and organization policy must not be used as a substitute for the
 required organization-suspension check on proxy execution.
 
@@ -2020,7 +2025,9 @@ a final Redis invalidation failure can leave an entry until its TTL.
 
 Organization snapshots use a 1,000-entry local LRU for 60 seconds and Redis for 72 hours.
 Organization-scoped API keys with matching permissions skip membership loading; JWT requests keep
-the existing membership path. Name, default Region, network, suspension, and experimental-config
+the existing membership path. BoxStartAction also reads start metadata through this access cache,
+while ordinary `OrganizationService.findOne()` callers retain their uncached default. Name,
+default Region, network, suspension, and experimental-config
 writes invalidate the shared snapshot. Organization deletion removes all of its API keys in the
 same current PostgreSQL operation, then sets `api-key:org-blocked:<orgId>` for seven days and
 deletes their validation entries. A Lua write barrier prevents a pre-delete in-flight lookup from
@@ -2037,11 +2044,13 @@ fields for scheduling and lifecycle callers.
 
 API-key validation, nested-policy reads, Region lookups, Runner lookups, and organization or
 membership cache misses share one in-flight Promise per resource key within each API process.
-This coalesces concurrent cold reads without a Redis distributed lock. Completed loads are
-removed from the in-flight map and failures are not memoized, so later requests can retry.
-Runner and Region callers receive independent entity objects rather than a shared mutable ORM
-instance. Cache hits do not require singleflight and multiple API instances can still each
-perform one backfill.
+Identical available-Runner scheduling queries also share their in-flight database read and retain
+a non-empty Top-10 candidate list in a 1,000-entry local LRU for one second. Scheduling-eligibility
+writes clear the local candidate cache; health and score changes rely on the TTL. Other API
+instances can use a stale scheduling snapshot until it expires. Empty results and failures are not
+memoized, so later requests can retry. Every caller receives independent entities rather than a
+shared mutable ORM instance. Cache hits do not require
+singleflight and multiple API instances can still each perform one backfill.
 
 Create entry tracing separates `auth.api_key_validate`, organization access/permission guards,
 `audit.request_prepare`, image and warm-pool work, Runner selection, and `box.repository_insert`; the
@@ -2049,8 +2058,23 @@ existing `box.create_http`, `box.service_create`, and dispatch spans remain thei
 neighbors. Cache reads add `cache.name` and `cache.result` (`hit`, `miss`, or `bypass`) to the
 active span. TypeORM query-cache reads use `typeorm.query_cache_read` and report the actual result
 as `hit`, `miss`, or `stale`, rather than treating a singleflight join as a cache hit. PG, Redis,
-and HTTP automatic instrumentation remains enabled under the active parent span.
+and HTTP automatic instrumentation remains enabled under the active parent span. Commerce
+singleflight joins and local LRU hits for nested virtualization and Runner proxy targets do not
+create another span or histogram. Only the loader emits the Redis/PG/Commerce resolution operation.
+Region uses a 1,000-entry local positive-result LRU for five minutes in front of its shared
+30/60-second query cache. Region update, deletion, and proxy-key regeneration clear the local
+variants after the write; other API instances retain entries until their local TTL expires.
 
+Fresh create passes the already known initial Box state into the state waiter. The waiter skips
+its redundant pre-subscription cached read but still performs the post-subscription uncached
+read that closes the event-registration race. This removes PG/Redis work without weakening the
+readiness guarantee.
+
+Before the API listens, bootstrap issues `SELECT 1` through `DB_POOL_MIN` connections in
+parallel. This makes the configured minimum an eager warm pool rather than only an idle-retention
+floor. Warmup waits for all attempts and logs failures without preventing startup, preserving
+existing database-outage behavior while avoiding cold physical connection setup on the first
+requests when PostgreSQL is healthy.
 `DatabaseTelemetry` exposes the current `pg.Pool` counts as `db_pool_connections_total`,
 `db_pool_connections_idle`, and `db_pool_requests_waiting`. Its `db_pool_connection_wait_duration`
 histogram wraps both Promise and Callback forms of `pool.connect()`, measuring connection checkout
