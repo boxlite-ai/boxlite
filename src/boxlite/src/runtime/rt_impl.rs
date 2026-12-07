@@ -3,7 +3,9 @@ use crate::experimental::ExperimentalFeatures;
 use crate::images::{ImageDiskManager, ImageManager};
 use crate::litebox::box_impl::{BoxEvent, BoxRun};
 use crate::litebox::config::BoxConfig;
-use crate::litebox::{BoxManager, LiteBox, LocalSnapshotBackend, SharedBoxImpl};
+use crate::litebox::{
+    BoxManager, BoxWatcher, LiteBox, LocalSnapshotBackend, RecoveredWatchers, SharedBoxImpl,
+};
 use crate::lock::{FileLockManager, LockGuard, LockManager, Locker};
 use crate::metrics::{RuntimeMetrics, RuntimeMetricsStorage};
 use crate::rootfs::guest::{GuestRootfs, GuestRootfsManager};
@@ -23,15 +25,7 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 fn litebox_from_impl(box_impl: SharedBoxImpl) -> LiteBox {
-    // Every handle this runtime hands out starts following its box's main
-    // command, if the box is running and nobody is following it yet.
-    //
-    // `start()` arms the watcher for boxes *we* start. This covers the ones we
-    // merely adopt — recovered from a previous process, already Running with a
-    // live shim. That is what a long-lived runtime meets on every restart
-    // (`boxlite serve`, the cloud), and without it such a box would run to
-    // completion entirely unobserved and be reported Running forever: exactly
-    // the lie the watcher exists to stop telling.
+    // A recovered facade shares the watcher already armed during startup.
     box_impl.arm_watcher(None);
 
     let box_backend: Arc<dyn crate::runtime::backend::BoxBackend> = box_impl.clone();
@@ -193,6 +187,7 @@ pub struct RuntimeImpl {
 /// Acquire this when you need atomicity across multiple operations on
 /// box_manager or image_manager.
 pub struct SynchronizedState {
+    recovered_watchers: RecoveredWatchers,
     /// Cache of active BoxImpl instances by ID.
     /// Uses Weak to allow automatic cleanup when all handles are dropped.
     active_boxes_by_id: HashMap<BoxID, Weak<crate::litebox::box_impl::BoxImpl>>,
@@ -393,6 +388,7 @@ impl RuntimeImpl {
             sync_state: RwLock::new(SynchronizedState {
                 active_boxes_by_id: HashMap::new(),
                 active_boxes_by_name: HashMap::new(),
+                recovered_watchers: RecoveredWatchers::new(),
             }),
             box_manager,
             local_volume_store,
@@ -416,7 +412,10 @@ impl RuntimeImpl {
         tracing::debug!("initialized runtime");
 
         // Recover boxes from database
-        inner.recover_boxes()?;
+        let watchers = inner.recover_boxes()?;
+        let mut sync = inner.sync_state.write().unwrap();
+        sync.recovered_watchers = BoxWatcher::spawn_recovered(watchers)?;
+        drop(sync);
 
         Ok(inner)
     }
@@ -1597,7 +1596,7 @@ impl RuntimeImpl {
     }
 
     /// Recover boxes from persistent storage on runtime startup.
-    fn recover_boxes(&self) -> BoxliteResult<()> {
+    fn recover_boxes(self: &Arc<Self>) -> BoxliteResult<Vec<BoxWatcher>> {
         use crate::util::{PidFileReader, ProcessIdentity};
 
         // Check for system reboot and reset active boxes
@@ -1717,6 +1716,7 @@ impl RuntimeImpl {
             }
         }
 
+        let mut watchers = Vec::new();
         for (config, mut state) in persisted {
             let box_id = &config.id;
             let original_status = state.status;
@@ -1831,6 +1831,13 @@ impl RuntimeImpl {
             {
                 self.box_manager.save_box(box_id, &state)?;
             }
+            if state.status == BoxStatus::Running
+                && let Some(pid) = state.pid
+            {
+                let started_at = state.started_at;
+                let (bx, _) = self.get_or_create_box_impl(config, state);
+                watchers.push(BoxWatcher::new(&bx, pid, started_at, None));
+            }
         }
 
         // GC unreferenced guest rootfs entries
@@ -1846,7 +1853,7 @@ impl RuntimeImpl {
         }
 
         tracing::info!("Box recovery complete");
-        Ok(())
+        Ok(watchers)
     }
 
     /// Scan filesystem for orphaned box directories and remove them.
@@ -1979,7 +1986,17 @@ impl RuntimeImpl {
         // Create new BoxImpl and cache in both maps
         // Pass a child token so box can be cancelled independently or via runtime shutdown
         let box_token = self.shutdown_token.child_token();
-        let box_impl = Arc::new(BoxImpl::new(config, state, Arc::clone(self), box_token));
+        let recovered = sync.recovered_watchers.get(&box_id).filter(|(run, task)| {
+            !task.is_finished()
+                && state.status == BoxStatus::Running
+                && state.pid == Some(run.pid)
+                && state.started_at == run.started_at
+        });
+        let mut box_impl = BoxImpl::new(config, state, Arc::clone(self), box_token);
+        if let Some((_, task)) = recovered {
+            box_impl.use_recovered_watcher(task.clone());
+        }
+        let box_impl = Arc::new(box_impl);
         let weak = Arc::downgrade(&box_impl);
 
         sync.active_boxes_by_id.insert(box_id.clone(), weak.clone());
@@ -1999,6 +2016,7 @@ impl RuntimeImpl {
     /// new handles from runtime.get() will get a fresh BoxImpl.
     pub(crate) fn invalidate_box_impl(&self, box_id: &BoxID, box_name: Option<&str>) {
         let mut sync = self.sync_state.write().unwrap();
+        sync.recovered_watchers.remove(box_id);
         sync.active_boxes_by_id.remove(box_id);
         if let Some(name) = box_name {
             sync.active_boxes_by_name.remove(name);

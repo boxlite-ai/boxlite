@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 use tokio::sync::OnceCell;
+use tokio::task::AbortHandle;
+#[cfg(test)]
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -162,7 +164,7 @@ pub(crate) struct BoxImpl {
     /// first arm — `arm_watcher` is called on every handle the runtime hands out
     /// (and on start), so the `OnceLock` makes "one watcher per box" race-free,
     /// exactly as [`Self::live`] does for the VM. Held so `stop()` can abort it.
-    watcher: std::sync::OnceLock<JoinHandle<()>>,
+    watcher: std::sync::OnceLock<AbortHandle>,
 
     /// Runs the container's init exactly once. Booting only *creates* the
     /// container now (docker's create); running its init is a separate step so a
@@ -221,6 +223,10 @@ impl BoxImpl {
         }
     }
 
+    pub(crate) fn use_recovered_watcher(&mut self, task: AbortHandle) {
+        self.watcher = task.into();
+    }
+
     /// Watch this box's main command, if it is running and nobody is watching it
     /// yet.
     ///
@@ -258,7 +264,9 @@ impl BoxImpl {
         health: Option<super::watcher::HealthProbe>,
     ) {
         self.watcher.get_or_init(|| {
-            super::watcher::BoxWatcher::new(self, shim_pid, started_at, health).spawn()
+            super::watcher::BoxWatcher::new(self, shim_pid, started_at, health)
+                .spawn()
+                .abort_handle()
         });
     }
 
@@ -1502,7 +1510,7 @@ impl BoxImpl {
         // the original spawn and is still valid.
         // Only a *fresh boot* (Configured/Stopped → start) gets a health probe.
         // An adopted box — already Running when we reached here — was armed
-        // exit-only by the handout that first observed it, so a probe built here
+        // exit-only during recovery, so a probe built here
         // would be stranded (the watcher's cell is already taken). Adopted boxes
         // are exit-only by design; see [`BoxWatcher`](super::watcher::BoxWatcher).
         // Gating here also skips a guest fetch whose result we would discard.
@@ -1526,8 +1534,8 @@ impl BoxImpl {
 
             let mut state = self.state.write();
             // An adopted box can lose its shim between the build's last live
-            // operation and this publish: the exit-only watcher armed when the
-            // box was first handed out records `Stopped` here first. Publishing
+            // operation and this publish: the exit-only watcher armed during
+            // recovery records `Stopped` here first. Publishing
             // `Running` over that would report a live box with a dead PID, and
             // the watcher's cell is already taken — nothing would observe the
             // death again. A fresh start always publishes from `Configured` or

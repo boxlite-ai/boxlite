@@ -121,6 +121,10 @@ and [Darwin blocking semantics](https://github.com/apple-oss-distributions/xnu/b
 
 ### Per-box lifecycle ownership
 
+At startup, the native runtime attaches its existing exit watcher to each live
+shim it adopts. A client can observe the terminal state and guest exit code
+through `list_info()` without opening a box handle.
+
 `BoxImpl::with_operation` acquires the box's lifecycle write lock and refreshes
 persisted state before start/stop, implicit boot/adoption, outbound updates, resize,
 and watcher reports. Internal boot and attach helpers reuse that admission; they never

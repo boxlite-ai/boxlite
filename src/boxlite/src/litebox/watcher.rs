@@ -26,7 +26,7 @@ mod operation_lock_tests;
 /// Installed only by a *fresh boot* (start or restart) with a HEALTHCHECK: that
 /// path has the live guest and arms the watcher itself, under the state lock, so
 /// its probe cannot be raced away. An *adopted* box — recovered already Running —
-/// is armed exit-only by the handout that first observed it and never carries a
+/// is armed exit-only during recovery and never carries a
 /// probe (adopted boxes are exit-only by design). Owns the ping and its timing /
 /// threshold config; state writes are reported through the BoxImpl operation gate.
 pub(crate) struct HealthProbe {
@@ -72,6 +72,9 @@ impl HealthProbe {
     }
 }
 
+pub(crate) type RecoveredWatchers =
+    std::collections::HashMap<BoxID, (BoxRun, tokio::task::AbortHandle)>;
+
 /// A single task that observes one box's process for its whole life.
 pub(crate) struct BoxWatcher {
     shim_pid: u32,
@@ -105,6 +108,45 @@ impl BoxWatcher {
             box_id: bx.config.id.clone(),
             health,
         }
+    }
+
+    /// Recovery runs in synchronous SDK constructors, including on threads without
+    /// a Tokio executor. One thread drives the existing watchers until they finish.
+    pub(crate) fn spawn_recovered(
+        watchers: Vec<Self>,
+    ) -> boxlite_shared::errors::BoxliteResult<RecoveredWatchers> {
+        if watchers.is_empty() {
+            return Ok(RecoveredWatchers::new());
+        }
+        let (ready, registrations) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("boxlite-recovery".into())
+            .spawn(move || {
+                let executor = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(executor) => executor,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                let mut registered = RecoveredWatchers::new();
+                let mut tasks = tokio::task::JoinSet::new();
+                for watcher in watchers {
+                    let id = watcher.box_id.clone();
+                    let run = watcher.observed_run();
+                    let task = tasks.spawn_on(watcher.run(), executor.handle());
+                    registered.insert(id, (run, task));
+                }
+                if ready.send(Ok(registered)).is_ok() {
+                    executor.block_on(async { while tasks.join_next().await.is_some() {} });
+                }
+            })?;
+        Ok(registrations
+            .recv()
+            .map_err(|error| BoxliteError::Internal(error.to_string()))??)
     }
 
     /// Spawn the watcher onto the current tokio runtime. Must be called from a
