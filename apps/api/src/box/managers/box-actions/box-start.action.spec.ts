@@ -322,7 +322,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     expect(volumes[0].subpath).toBe('team/backend')
   })
 
-  it('does not restart a read-only box on a runner without mount options', async () => {
+  it('restarts a read-only box when the stored row is stale but the live runner supports the mounts', async () => {
     const ownRunnerId = 'runner-own-1'
     const box = new Box('region-1', 'readonly-box')
     box.runnerId = ownRunnerId
@@ -333,6 +333,48 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
 
     const startBox = jest.fn(async () => undefined)
     const runnerInfo = jest.fn(async () => ({ capabilities: ['volume-mount-options'] }))
+    const lockCode = new LockCode('lock-readonly-stale-row')
+    const update = jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => {
+      Object.assign(box, opts.updateData)
+      return box
+    })
+    const action = new BoxStartAction(
+      // The stored row lags the runner upgrade: no capability recorded yet.
+      { findOneOrFail: jest.fn(async () => ({ id: ownRunnerId, state: RunnerState.READY, capabilities: [] })) } as any,
+      { create: jest.fn(async () => ({ startBox, runnerInfo })) } as any,
+      { update } as any,
+      { findOne: jest.fn(async () => ({ boxMetadata: {} })) } as any,
+      { getOrThrow: () => 1 } as any,
+      { getCode: jest.fn(async () => lockCode) } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    )
+
+    await (action as BoxAction).run(box, new LockCode('lock-readonly-stale-row'))
+
+    // The live probe decides: a supported probe must not condemn the box to
+    // ERROR just because the stored row has not heartbeated the capability.
+    expect(startBox).toHaveBeenCalled()
+    expect(box.state).not.toBe(BoxState.ERROR)
+    expect(
+      update.mock.calls.every(
+        ([, opts]) => !String(opts.updateData.errorReason ?? '').includes('VOLUME_MOUNT_OPTIONS'),
+      ),
+    ).toBe(true)
+  })
+
+  it('does not restart a read-only box when the live probe reports no mount options', async () => {
+    const ownRunnerId = 'runner-own-1'
+    const box = new Box('region-1', 'readonly-box')
+    box.runnerId = ownRunnerId
+    box.state = BoxState.STOPPED
+    box.desiredState = BoxDesiredState.STARTED
+    box.pending = true
+    box.volumes = [{ volumeId: 'volume-1', mountPath: '/data', readOnly: true }] as any
+
+    const startBox = jest.fn(async () => undefined)
+    const runnerInfo = jest.fn(async () => ({ capabilities: [] }))
     const lockCode = new LockCode('lock-readonly-unsupported')
     const update = jest.fn(async (_id: string, opts: { updateData: Partial<Box> }) => {
       Object.assign(box, opts.updateData)
@@ -352,7 +394,6 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
 
     await expect((action as BoxAction).run(box, lockCode)).resolves.toBe(DONT_SYNC_AGAIN)
     expect(startBox).not.toHaveBeenCalled()
-    expect(runnerInfo).not.toHaveBeenCalled()
     expect(box.state).toBe(BoxState.ERROR)
     expect(update.mock.calls[0][1].updateData.errorReason).toContain('VOLUME_MOUNT_OPTIONS_UNSUPPORTED')
   })

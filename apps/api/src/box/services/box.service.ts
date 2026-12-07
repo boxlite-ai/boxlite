@@ -123,7 +123,6 @@ import { reserveBoxSecretTransfer } from './box-secret-cleanup.service'
 import {
   probeVolumeMountOptions,
   requiresVolumeMountOptions,
-  runnerSupportsVolumeMountOptions,
   VOLUME_MOUNT_OPTIONS_CAPABILITY,
   VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
 } from '../utils/runner-volume-mount-options'
@@ -1311,12 +1310,12 @@ export class BoxService {
       throw new ForbiddenException('Recovering boxes with runner API version 2 is not supported')
     }
 
-    if (requiresVolumeMountOptions(box.volumes) && !runnerSupportsVolumeMountOptions(runner)) {
-      throw new ForbiddenException(VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE)
-    }
-
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
 
+    // The live probe decides: a stored capability row lags a runner upgrade,
+    // so rejecting recovery on the stored row alone would strand the box
+    // until the next heartbeat. Unsupported stays forbidden; a probe that
+    // cannot run keeps recovery retryable.
     if (requiresVolumeMountOptions(box.volumes)) {
       const probe = await probeVolumeMountOptions(
         runnerAdapter,

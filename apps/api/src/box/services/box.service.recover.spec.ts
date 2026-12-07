@@ -10,13 +10,18 @@ import { Context } from '../../common/context/context'
 import { ForbiddenException, ServiceUnavailableException } from '@nestjs/common'
 
 describe('BoxService.recover volume mount options', () => {
-  it('rejects recovery before contacting a runner without the capability', async () => {
+  it('recovers a stale-lacking row when the live probe supports the capability', async () => {
+    // A runner that has upgraded but not yet heartbeated still carries a
+    // stored row without the capability. The live probe decides: rejecting
+    // on the stored row alone would strand the box in ERROR until the next
+    // heartbeat.
     const runner = { id: 'runner-1', apiVersion: '0', capabilities: [] }
     const runnerService = { findOneOrFail: jest.fn().mockResolvedValue(runner) } as any
+    const recoverBox = jest.fn().mockResolvedValue(undefined)
     const runnerAdapterFactory = {
       create: jest.fn().mockResolvedValue({
-        recoverBox: jest.fn(),
-        runnerInfo: jest.fn().mockResolvedValue({ capabilities: [] }),
+        recoverBox,
+        runnerInfo: jest.fn().mockResolvedValue({ capabilities: [VOLUME_MOUNT_OPTIONS_CAPABILITY] }),
       }),
     } as any
     const boxRepository = {
@@ -57,13 +62,13 @@ describe('BoxService.recover volume mount options', () => {
       noop as any,
     )
 
-    jest.spyOn(service, 'findOneByIdOrName').mockResolvedValue(boxRepository.findOneByIdOrName())
+    const box = boxRepository.findOneByIdOrName()
+    jest.spyOn(service, 'findOneByIdOrName').mockResolvedValue(box)
+    jest.spyOn(service, 'start').mockResolvedValue(box)
 
-    await expect(service.recover('box-1', { id: 'org-1' } as any, Context.user())).rejects.toThrow(
-      'VOLUME_MOUNT_OPTIONS_UNSUPPORTED',
-    )
-    expect(runnerAdapterFactory.create).not.toHaveBeenCalled()
-    expect(boxRepository.updateWhere).not.toHaveBeenCalled()
+    await expect(service.recover('box-1', { id: 'org-1' } as any, Context.user())).resolves.toBeDefined()
+    expect(runnerAdapterFactory.create).toHaveBeenCalledWith(runner)
+    expect(recoverBox).toHaveBeenCalledWith(expect.objectContaining({ id: 'box-1' }))
   })
 
   it('recovers when the runner advertises the capability', async () => {

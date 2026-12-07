@@ -25,7 +25,6 @@ import { FilestoreInstanceResolver } from '../../services/filestore-instance.res
 import {
   probeVolumeMountOptions,
   requiresVolumeMountOptions,
-  runnerSupportsVolumeMountOptions,
   VOLUME_MOUNT_OPTIONS_CAPABILITY,
   VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
 } from '../../utils/runner-volume-mount-options'
@@ -212,9 +211,12 @@ export class BoxStartAction extends BoxAction {
   }
 
   /**
-   * A stale capability row is not enough to change mount safety, and a probe
-   * that cannot run is not the same answer as "unsupported". Explicitly absent
-   * capability fails admission; a timeout or transport failure stays retryable.
+   * The live probe is the decision, for both directions of staleness: a
+   * stored row can lag a runner upgrade (stale-lacking — the box must not
+   * be condemned to ERROR while the runner now supports the mounts), and it
+   * can outlive a downgrade (stale-supporting — the probe must not trust
+   * it). A supported probe allows the start; an unsupported probe keeps the
+   * ERROR transition; a failed or timed-out probe stays retryable.
    */
   private async mountOptionsAdmission(
     runner: Runner,
@@ -223,7 +225,6 @@ export class BoxStartAction extends BoxAction {
     },
     timeoutMs: number,
   ): Promise<'allowed' | 'blocked' | 'retry'> {
-    if (!runnerSupportsVolumeMountOptions(runner)) return 'blocked'
     const probe = await probeVolumeMountOptions(runnerAdapter, timeoutMs)
     if (probe.status === 'supported') return 'allowed'
     if (probe.status === 'unsupported') return 'blocked'

@@ -36,7 +36,12 @@ function makeService(pendingJobs: Job[], claimMatches: (id: string) => boolean, 
     save: jest.fn(),
   }
   const boxRepository = {
-    find: jest.fn().mockResolvedValue(mountOptionsBoxIds.map((id) => ({ id }))),
+    find: jest.fn().mockResolvedValue(
+      mountOptionsBoxIds.map((id) => ({
+        id,
+        volumes: [{ volumeId: 'vol-1', mountPath: '/data', readOnly: true }],
+      })),
+    ),
   }
 
   const service = new JobService(jobRepository as any, boxRepository as any, {} as any, {} as any)
@@ -111,9 +116,13 @@ describe('JobService.claimPendingJobs', () => {
     const claimed = await claimPendingJobs(service, 'runner-1', 10)
 
     expect(claimed).toEqual([])
-    expect(boxRepository.find).toHaveBeenCalledWith(
-      expect.objectContaining({ where: expect.objectContaining({ requiresVolumeMountOptions: true }) }),
-    )
+    // Classification reads the persisted volumes with a valid query: a
+    // where-clause on the transient `requiresVolumeMountOptions` marker
+    // throws EntityPropertyNotFoundError in TypeORM.
+    expect(boxRepository.find).toHaveBeenCalledWith({
+      where: { id: In(['box-job-1']) },
+      select: ['id', 'volumes'],
+    })
   })
 
   it('claims a mount-options job when the poll itself declares the capability', async () => {
@@ -138,6 +147,22 @@ describe('JobService.claimPendingJobs', () => {
       expect.objectContaining({ status: JobStatus.IN_PROGRESS }),
       { returning: ['id'] },
     )
+  })
+
+  it('does not let gated jobs starve ordinary jobs queued behind them', async () => {
+    const jobs = [makePendingJob('job-gated-1'), makePendingJob('job-gated-2'), makePendingJob('job-plain')]
+    const { service, boxRepository } = makeService(jobs, () => true, ['box-job-gated-1', 'box-job-gated-2'])
+
+    // limit 2: the two gated jobs sit ahead of the plain job in createdAt
+    // order. Eligibility is applied before the window, so the plain job is
+    // claimed instead of the poll returning nothing forever.
+    const claimed = await claimPendingJobs(service, 'runner-1', 2)
+
+    expect(claimed.map((job) => job.id)).toEqual(['job-plain'])
+    expect(boxRepository.find).toHaveBeenCalledWith({
+      where: { id: In(['box-job-gated-1', 'box-job-gated-2']) },
+      select: ['id', 'volumes'],
+    })
   })
 })
 

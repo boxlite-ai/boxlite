@@ -16,7 +16,7 @@ import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { JobStateHandlerService } from './job-state-handler.service'
-import { VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
+import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 import { propagation, context as otelContext } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
@@ -472,8 +472,12 @@ export class JobService {
    * This prevents duplicate processing of the same job
    */
   private async claimPendingJobs(runnerId: string, limit: number, declaredCapabilities: string[] = []): Promise<JobDto[]> {
-    // Find pending jobs
-    const jobs = await this.jobRepository.find({
+    // Find pending jobs. Mount-options eligibility is applied BEFORE the
+    // limit window: gated jobs must not occupy the head of the queue and
+    // starve the ordinary jobs queued behind them — a poll that cannot claim
+    // the gated head would otherwise re-select the same gated window on
+    // every tick and return nothing while eligible work waits.
+    const pending = await this.jobRepository.find({
       where: {
         runnerId,
         status: JobStatus.PENDING,
@@ -481,10 +485,9 @@ export class JobService {
       order: {
         createdAt: 'ASC',
       },
-      take: limit,
     })
 
-    if (jobs.length === 0) {
+    if (pending.length === 0) {
       return []
     }
 
@@ -494,18 +497,19 @@ export class JobService {
     // the poll. Jobs that demand mount options therefore only go to a poll
     // that itself declares the capability; the rest stay pending for a binary
     // that can honor them.
-    const gatedBoxIds = await this.boxIdsRequiringVolumeMountOptions(jobs)
+    const gatedBoxIds = await this.boxIdsRequiringVolumeMountOptions(pending)
     const declaresMountOptions = declaredCapabilities.includes(VOLUME_MOUNT_OPTIONS_CAPABILITY)
-    const claimableJobs = jobs.filter(
+    const eligibleJobs = pending.filter(
       (job) => job.resourceType !== ResourceType.BOX || !gatedBoxIds.has(job.resourceId) || declaresMountOptions,
     )
-    if (claimableJobs.length < jobs.length) {
+    if (eligibleJobs.length < pending.length) {
       this.logger.warn(
         `Runner ${runnerId} polled without ${VOLUME_MOUNT_OPTIONS_CAPABILITY}; ${
-          jobs.length - claimableJobs.length
+          pending.length - eligibleJobs.length
         } mount-options job(s) stay pending`,
       )
     }
+    const claimableJobs = eligibleJobs.slice(0, limit)
     if (claimableJobs.length === 0) {
       return []
     }
@@ -553,10 +557,14 @@ export class JobService {
     if (boxIds.length === 0) {
       return new Set()
     }
+    // `Box.requiresVolumeMountOptions` is a transient create-time marker with
+    // no column: a where-clause on it throws EntityPropertyNotFoundError in
+    // TypeORM. Classify from the persisted volumes instead — the same
+    // read-only rule start placement uses.
     const boxes = await this.boxRepository.find({
-      where: { id: In(boxIds), requiresVolumeMountOptions: true },
-      select: ['id'],
+      where: { id: In(boxIds) },
+      select: ['id', 'volumes'],
     })
-    return new Set(boxes.map((box) => box.id))
+    return new Set(boxes.filter((box) => requiresVolumeMountOptions(box.volumes)).map((box) => box.id))
   }
 }
