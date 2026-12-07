@@ -2,6 +2,7 @@ PHONY_TARGETS += test test\:unit\:cli test\:unit\:vmm test\:unit\:guest test\:gu
 PHONY_TARGETS += test\:integration\:vmm\:kvm test\:integration\:vmm\:elf test\:integration\:vmm\:linux _ensure-kvm _ensure-vmm-kernel test\:vmm\:boot
 PHONY_TARGETS += test\:integration\:vmm\:hvf _ensure-hvf
 PHONY_TARGETS += test\:dev-tools test\:changed\:dev
+PHONY_TARGETS += build\:test\:jailer-probe
 PHONY_TARGETS += test\:apps\:runner
 PHONY_TARGETS += test\:unit\:openapi\:server
 PHONY_TARGETS += test\:apps\:infra-local
@@ -64,6 +65,19 @@ RUST_UNIT_CORE_ARGS   = -p boxlite --no-default-features --features native --lib
 RUST_UNIT_SHARED_ARGS = -p boxlite-shared --lib
 RUST_UNIT_REST_ARGS   = -p boxlite --no-default-features --features rest --lib
 RUST_UNIT_VMM_ARGS    = -p boxlite-hypervisor -p boxlite-vmm --lib
+
+# Sandbox tests use a static executable instead of host shells and their loaders.
+BOXLITE_TEST_JAILER_PROBE ?= $(PROJECT_ROOT)/target/test-fixtures/jailer-probe
+export BOXLITE_TEST_JAILER_PROBE
+
+build\:test\:jailer-probe:
+ifeq ($(shell uname -s),Linux)
+	@$(MAKE) "$(BOXLITE_TEST_JAILER_PROBE)"
+endif
+
+$(BOXLITE_TEST_JAILER_PROBE): $(PROJECT_ROOT)/src/boxlite/src/jailer/sandbox/tests/probe.rs
+	@mkdir -p "$(@D)"
+	rustc --edition=2024 -O -C target-feature=+crt-static -C relocation-model=static "$<" -o "$@"
 
 CLI_INTEGRATION_TESTS = $(basename $(notdir $(filter-out src/cli/tests/stress_disk.rs,$(wildcard src/cli/tests/*.rs))))
 
@@ -266,7 +280,7 @@ test\:integration\:sdk:
 # regression isn't masked by a `-p boxlite` failure aborting first), but
 # the recipe exits non-zero if ANY of them failed. POSIX shell otherwise
 # evaluates `cmd_a; cmd_b` as the rc of cmd_b, silently swallowing cmd_a.
-test\:unit\:rust:
+test\:unit\:rust: build\:test\:jailer-probe
 	@echo "🧪 Running Rust unit tests..."
 	@rc=0; \
 	if command -v cargo-nextest >/dev/null 2>&1; then \

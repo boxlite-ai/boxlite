@@ -657,7 +657,7 @@ mod tests {
 
     #[test]
     fn terminate_child_kills_and_reaps_process() {
-        let mut child = std::process::Command::new("/bin/sh")
+        let mut child = std::process::Command::new("sh")
             .args(["-c", "sleep 30"])
             .spawn()
             .unwrap();

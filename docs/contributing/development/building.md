@@ -28,6 +28,8 @@ repo root instead. It needs [flakes enabled](https://wiki.nixos.org/wiki/Flakes)
 is community-maintained, and is verified on x86_64 NixOS only.
 
 ```bash
+# Initialize this checkout's missing submodules, including new worktrees.
+nix develop -c make setup:submodules
 # Check development and build-script contracts without building a runtime.
 nix develop -c make test:dev-tools
 nix develop -c make cli
@@ -37,6 +39,13 @@ nix develop -c prek install -t pre-commit -t pre-push
 nix develop -c git commit
 nix develop -c git push
 ```
+
+Each worktree uses its own `flake.nix`; environment fixes on another branch do
+not change the shell here. Update this checkout before entering its dev shell.
+Host-run tests resolve ordinary commands through `PATH`. The dev shell supplies
+`bwrap`; Linux sandbox tests use a static probe built by `make test:unit:rust`
+and the unit coverage targets, so their assertions do not depend on a host shell
+or dynamic loader in the sandbox.
 
 - `flake.lock` pins nixpkgs (`nixos-26.05`), so every host gets the same gcc,
   musl, glibc, Go, and LLVM. Run `nix flake update` to move the pin. Go is `go_1_25`,

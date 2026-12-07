@@ -875,12 +875,7 @@ mod tests {
 
     #[test]
     fn init_pipe_handle_failure_reaps_init() {
-        let child = ChildGuard(
-            Command::new("/bin/sh")
-                .args(["-c", "sleep 30"])
-                .spawn()
-                .unwrap(),
-        );
+        let child = ChildGuard(Command::new("sh").args(["-c", "sleep 30"]).spawn().unwrap());
         let pid = Pid::from_raw(child.0.id() as i32);
         let (_stdin_read, stdin_write) = pipe().unwrap();
         let stdout: OwnedFd = std::fs::File::open("/proc/self/stat").unwrap().into();

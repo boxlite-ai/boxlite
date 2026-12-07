@@ -103,7 +103,7 @@ mod tests {
     #[tokio::test]
     async fn process_group_signal_refuses_a_non_leader() {
         let _test_guard = crate::reaper::reap_test_guard().await;
-        let mut child = Command::new("/bin/sleep")
+        let mut child = Command::new("sleep")
             .arg("30")
             .spawn()
             .expect("spawn sleep");
@@ -129,7 +129,7 @@ mod tests {
     #[tokio::test]
     async fn process_group_signal_reaches_a_background_descendant() {
         let _test_guard = crate::reaper::reap_test_guard().await;
-        let mut command = Command::new("/bin/sh");
+        let mut command = Command::new("sh");
         command
             .arg("-c")
             .arg("trap '' HUP TERM; sleep 30 & echo $!; wait")

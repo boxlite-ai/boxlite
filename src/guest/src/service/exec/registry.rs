@@ -1338,7 +1338,7 @@ mod release_tests {
     #[tokio::test]
     async fn shutdown_does_not_signal_an_execution_without_identity() {
         let _test_guard = crate::reaper::reap_test_guard().await;
-        let mut child = std::process::Command::new("/bin/sleep")
+        let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .expect("spawn sleep");
@@ -1370,7 +1370,7 @@ mod release_tests {
     #[tokio::test]
     async fn shutdown_does_not_signal_an_init_target() {
         let _test_guard = crate::reaper::reap_test_guard().await;
-        let mut child = std::process::Command::new("/bin/sleep")
+        let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .expect("spawn sleep");
