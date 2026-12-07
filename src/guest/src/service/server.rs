@@ -41,7 +41,7 @@ pub(crate) struct GuestServer {
     pub registry: ExecutionRegistry,
 
     /// Independently reconfigurable embedded SSH listener.
-    pub ssh_manager: crate::service::ssh::SshManager,
+    pub ssh_manager: Arc<crate::service::ssh::SshManager>,
 
     /// Mount points frozen by Quiesce RPC, thawed by Thaw RPC.
     pub frozen_mounts: Mutex<Vec<PathBuf>>,
@@ -77,7 +77,7 @@ impl GuestServer {
             init_state: Arc::new(Mutex::new(GuestInitState::default())),
             containers: Arc::new(Mutex::new(HashMap::new())),
             registry: ExecutionRegistry::new(),
-            ssh_manager: crate::service::ssh::SshManager::default(),
+            ssh_manager: Arc::new(crate::service::ssh::SshManager::default()),
             frozen_mounts: Mutex::new(Vec::new()),
             allow_clock_sync: false,
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
