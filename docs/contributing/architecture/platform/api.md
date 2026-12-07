@@ -369,10 +369,24 @@ await usersApi.getAuthenticatedUser({
   ID and writes it to `organization.referredByOrganizationId` on the default
   organization created at sign-up. Other organizations the user creates or joins
   keep their own attribution. Case and surrounding spaces are ignored.
-- A malformed or unknown code returns 422 `invalid_referral_code`, and a Commerce
-  failure returns 503 `referral_unavailable`. Neither creates the account.
+- An unknown or malformed code returns 422 `invalid_referral_code`. A referred
+  registration with an email Commerce cannot accept returns 422 `referral_email_required`.
+  Both checks run before the API writes any rows.
 - Existing accounts ignore the header. Attribution requires both `BILLING_API_URL`
   and `USAGE_EXPORT_TOKEN`.
+
+#### Referral billing event
+
+After saving the default organization, the API reads its `referredByOrganizationId`
+and sends `referral-newer` to `POST /internal/organization/{inviterId}/billing-events`.
+The event carries `inviteeUserId` and `inviteeEmail`, with `occurredAt` taken from
+the user's creation time. Registration commits after Commerce accepts the event.
+
+A conflict over the invitee returns 409 `referral_conflict`. An unavailable
+Commerce service returns 503 `referral_unavailable`. A refusal rolls back the
+user, default organization, and owner membership together. If Commerce accepted
+the event but its response was lost, a retry with the same user ID sends the
+same event ID.
 
 </details>
 
@@ -1888,7 +1902,7 @@ is unset; the same document carries PostHog's key and host to the browser.
 | Billing API   | [`billingApiClient.ts`](../../../../apps/dashboard/src/billing-api/billingApiClient.ts), hand-written  | `billingApiUrl`                  | 22 routes: wallet and top-ups, signup credit delivery, plans, payment methods, invoices, usage series and prices, coupons, billing emails, portal and checkout URLs.                                                               |
 | Box admission | [`commerce-box-limit.service.ts`](../../../../apps/api/src/boxlite-rest/commerce-box-limit.service.ts) | `billingApiUrl`                  | 2 server-side reads on Commerce: `GET /plan` and `GET /organization/{organizationId}/plan`, bearer `USAGE_EXPORT_TOKEN`, used by hosted CREATE BOX.                                                        |
 | Usage export  | [`api/src/usage/services`](../../../../apps/api/src/usage/services/), hand-written                     | `usageExport.url`                | 2 routes on the same Commerce service, server-side: `POST /internal/usage-events` and `POST /internal/allocation-snapshot`, bearer `USAGE_EXPORT_TOKEN`, which must equal Commerce's `USAGE_INGEST_TOKEN`. |
-| Referral code | [`commerce-internal.client.ts`](../../../../apps/api/src/commerce/commerce-internal.client.ts) | `usageExport.url` | `GET /internal/organization?referral-code=`, authenticated with `USAGE_EXPORT_TOKEN` at account creation. |
+| Referral | [`commerce-internal.client.ts`](../../../../apps/api/src/commerce/commerce-internal.client.ts) | `usageExport.url` | `GET /internal/organization?referral-code=` and `POST /internal/organization/{organizationId}/billing-events`, authenticated with `USAGE_EXPORT_TOKEN` at account creation. |
 | Internal state reads | [`box-billing-state.service.ts`](../../../../apps/api/src/box/services/box-billing-state.service.ts) | `usageExport.url` | `GET /internal/billing-states`, server-side bearer `USAGE_EXPORT_TOKEN`. |
 | PostHog              | `posthog-js` in the dashboard; `posthog-node` in the API                                               | `posthog.apiKey`, `posthog.host` | Browser analytics; legacy `api_*` captures; shared business and [Cloud readiness events](../../../../apps/api/README.md#cloud-readiness-metrics); organization grouping; feature flags. Shared events also reach OTLP. |
 | Pylon         | [`App.tsx`](../../../../apps/dashboard/src/App.tsx) widget, production builds only                     | `pylonAppId`                     | Outbound support-chat widget; it registers no route here.                                                                                                                                                  |

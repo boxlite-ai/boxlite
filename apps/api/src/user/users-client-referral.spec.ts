@@ -75,10 +75,13 @@ describe('getAuthenticatedUser OpenAPI contract', () => {
     )
   })
 
-  it.each(['invalid_referral_code', 'referral_unavailable'] as const)('documents the %s response', (code) => {
-    const error = new ReferralRegistrationException(code)
-    const response = operation.responses[error.getStatus()]
-    expect(response?.description).toContain(code)
-    expect(response.content['application/json'].examples[code].value).toMatchObject(error.getResponse())
-  })
+  it.each(['invalid_referral_code', 'referral_email_required', 'referral_conflict', 'referral_unavailable'] as const)(
+    'documents the %s response',
+    (code) => {
+      const error = new ReferralRegistrationException(code)
+      const response = operation.responses[error.getStatus()]
+      expect(response?.description).toContain(code)
+      expect(response.content['application/json'].examples[code].value).toMatchObject(error.getResponse())
+    },
+  )
 })
