@@ -209,7 +209,7 @@ pub(in super::super) async fn follow(
             refusal.insert("deployment".into(), json!(number));
             refusal
                 .entry("next")
-                .or_insert_with(|| json!("充值到账且状态同步后重试"));
+                .or_insert_with(|| json!(boxlite::INSUFFICIENT_BALANCE_NEXT));
             return Err(detailed_failure(Value::Object(refusal)));
         }
         let step = error["step"].as_str().or_else(|| {

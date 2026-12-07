@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::RwLock;
 
-use boxlite_shared::errors::{BoxliteError, BoxliteResult};
+use boxlite_shared::errors::{BoxliteError, BoxliteResult, INSUFFICIENT_BALANCE_MESSAGE};
 
 use super::credential::{AccessToken, Credential};
 use super::error::{map_http_body, map_plain_reply};
@@ -75,7 +75,7 @@ fn handshake_refusal(
         && headers
             .get("x-boxlite-error-code")
             .is_some_and(|code| code == "insufficient_balance"))
-    .then(|| BoxliteError::InsufficientBalance("余额不足请充值".into()))
+    .then(|| BoxliteError::InsufficientBalance(INSUFFICIENT_BALANCE_MESSAGE.into()))
 }
 
 /// Read the sentence a peer sent with its non-2xx CONNECT reply.
@@ -1433,8 +1433,8 @@ mod tests {
             ),
             (
                 "403 Forbidden",
-                r#"{"statusCode":403,"code":"insufficient_balance","message":"余额不足请充值"}"#,
-                |e| matches!(e, BoxliteError::InsufficientBalance(msg) if msg == "余额不足请充值"),
+                r#"{"statusCode":403,"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue."}"#,
+                |e| matches!(e, BoxliteError::InsufficientBalance(msg) if msg == "Insufficient balance. Top up your organization to continue."),
             ),
             ("502 Bad Gateway", "runner unavailable", |e| {
                 matches!(e, BoxliteError::Network(_))
@@ -1552,9 +1552,9 @@ mod tests {
             )
         };
 
-        let body = r#"{"code":"insufficient_balance","message":"余额不足请充值"}"#;
+        let body = r#"{"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue."}"#;
         assert!(
-            matches!(map_ws_error(http_reject(403, body)), BoxliteError::InsufficientBalance(msg) if msg == "余额不足请充值")
+            matches!(map_ws_error(http_reject(403, body)), BoxliteError::InsufficientBalance(msg) if msg == "Insufficient balance. Top up your organization to continue.")
         );
         let without_body = TgErr::Http(
             tokio_tungstenite::tungstenite::http::Response::builder()

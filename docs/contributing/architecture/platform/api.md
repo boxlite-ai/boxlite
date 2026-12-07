@@ -1915,7 +1915,7 @@ publishes a shared negative-organization set and a separate batch for stopping
 running Boxes. The Redis write checks lease ownership.
 
 ```text
-Commerce snapshot → Redis publication → API and Proxy memory (5-second refresh)
+Commerce snapshot → Redis publication → API memory (5-second refresh)
                                       → stop worker → Box lifecycle
 ```
 
@@ -1948,12 +1948,9 @@ activate the release. A subsequent replacement request checks the current
 balance. The replacement Box is eligible for the normal billing stop scan.
 Initial deployments and CI jobs check again at dispatch.
 
-The Proxy authenticates with its service key to
-`GET /api/internal/box-billing/negative-organizations`. The response is 503 before
-the first publication. A full response supplies an ETag, `version`, `publishedAt`
-and `negativeOrganizationIds`. A matching `If-None-Match` returns 304 after a
-version-only read. The first published empty set has its own version. Equal
-membership preserves the version and updates collection freshness.
+The Proxy keeps no balance state. Connections that are already open, including
+public tunnel traffic, continue until the stop worker stops the Box. Waking it
+again goes through the API's balance check, and the Proxy relays the refusal.
 
 Apps service-status views read the last stored Supervisor report while an
 organization is blocked. Stored logs and their follow stream remain available.

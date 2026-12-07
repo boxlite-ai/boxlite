@@ -240,7 +240,10 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
     checkpoints.create.mockRejectedValue(missing)
     const response = await request(path, 'checkpoint-write-key', body, method)
     expect(response.status).toBe(403)
-    expect(await response.json()).toMatchObject({ code: 'insufficient_balance', message: '余额不足请充值' })
+    expect(await response.json()).toMatchObject({
+      code: 'insufficient_balance',
+      message: 'Insufficient balance. Top up your organization to continue.',
+    })
     expect(boxes.findOneByIdOrName).not.toHaveBeenCalled()
     expect(boxes.getOrganizationId).not.toHaveBeenCalled()
     expect(checkpoints.create).not.toHaveBeenCalled()
@@ -301,7 +304,10 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
     const responses = await Promise.all(Array.from({ length: 20 }, send))
     for (const response of responses) {
       expect(response.status).toBe(403)
-      expect(await response.json()).toMatchObject({ code: 'insufficient_balance', message: '余额不足请充值' })
+      expect(await response.json()).toMatchObject({
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+      })
     }
     expect(limits.resolveMaxCreatedBoxes).not.toHaveBeenCalled()
     expect(boxes.create).not.toHaveBeenCalled()
@@ -623,7 +629,10 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
     billingAdmission.replace([organizationId])
     const refused = await send()
     expect(refused.status).toBe(403)
-    expect(await refused.json()).toMatchObject({ code: 'insufficient_balance', message: '余额不足请充值' })
+    expect(await refused.json()).toMatchObject({
+      code: 'insufficient_balance',
+      message: 'Insufficient balance. Top up your organization to continue.',
+    })
     expect(recovery.createBox).not.toHaveBeenCalled()
     expect(replay.session).not.toHaveBeenCalled()
     billingAdmission.replace([])

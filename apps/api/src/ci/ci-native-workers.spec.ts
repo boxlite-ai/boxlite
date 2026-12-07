@@ -372,7 +372,10 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       const proof = {
         rejectedCreationEffect: row.value.effect!.id,
         platformStatus: 403,
-        rejection: { code: 'insufficient_balance', message: '余额不足请充值' },
+        rejection: {
+          code: 'insufficient_balance',
+          message: 'Insufficient balance. Top up your organization to continue.',
+        },
       }
       await expect(host.create(config)).rejects.toMatchObject(proof)
       await expect(host.get(config.name)).rejects.toMatchObject(proof)
@@ -1493,14 +1496,16 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       return 204
     }
     try {
-      await expect(host.deliverJit(config.name, jit)).rejects.toThrow('余额不足请充值')
+      await expect(host.deliverJit(config.name, jit)).rejects.toThrow(
+        'Insufficient balance. Top up your organization to continue.',
+      )
       expect(await host.recoverJit!(config.name, row.value.effect!.id)).toBe('replace')
       expect(received.map((r) => r.file)).toEqual(['.boxlite-jitconfig'])
       const [ledger] = await store.state.read(['box-native/' + config.name.slice(7)])
       expect(ledger.payload).toMatchObject({
         deliveryPhase: 'abandoned',
         code: 'insufficient_balance',
-        message: '余额不足请充值',
+        message: 'Insufficient balance. Top up your organization to continue.',
       })
     } finally {
       billingAdmission.replace([])

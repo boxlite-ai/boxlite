@@ -4622,7 +4622,7 @@ components:
         expiresIn: 30
         attachError:
           code: insufficient_balance
-          message: 余额不足请充值
+          message: Insufficient balance. Top up your organization to continue.
       properties:
         ticket:
           description: "Single-use credential for the attach WebSocket, sent as its\
@@ -4638,7 +4638,7 @@ components:
           description: Current reason an attach handshake would be refused
           example:
             code: insufficient_balance
-            message: 余额不足请充值
+            message: Insufficient balance. Top up your organization to continue.
       required:
       - expiresIn
       - ticket

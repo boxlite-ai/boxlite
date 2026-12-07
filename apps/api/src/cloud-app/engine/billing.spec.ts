@@ -13,10 +13,16 @@ describe('replacement supervisor admission', () => {
     await inDeployment('main', 'org', true, async () => {
       billingAdmission.replace(['org', 'other-org'])
       expect(() => assertProvisioningAllowed('org', 'main')).not.toThrow()
-      expect(() => assertProvisioningAllowed('org', 'preview')).toThrow('余额不足请充值')
-      expect(() => assertProvisioningAllowed('other-org', 'main')).toThrow('余额不足请充值')
+      expect(() => assertProvisioningAllowed('org', 'preview')).toThrow(
+        'Insufficient balance. Top up your organization to continue.',
+      )
+      expect(() => assertProvisioningAllowed('other-org', 'main')).toThrow(
+        'Insufficient balance. Top up your organization to continue.',
+      )
     })
-    expect(() => assertProvisioningAllowed('org', 'main')).toThrow('余额不足请充值')
+    expect(() => assertProvisioningAllowed('org', 'main')).toThrow(
+      'Insufficient balance. Top up your organization to continue.',
+    )
   })
 
   it('signs only worker requests to the replacement tunnel for an admitted replacement', async () => {

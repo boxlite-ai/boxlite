@@ -285,7 +285,11 @@ withPostgres('hosted App deployment worker', () => {
       const fresh = await h.request(path, { ...deploy, base_version: 2 })
       expect(fresh.status).toBe(403)
       expect(await fresh.json()).toEqual({
-        error: { code: 'insufficient_balance', message: '余额不足请充值', next: '充值到账且状态同步后重试' },
+        error: {
+          code: 'insufficient_balance',
+          message: 'Insufficient balance. Top up your organization to continue.',
+          next: 'Top up the organization, wait for the balance to sync, then retry.',
+        },
       })
     },
   )
@@ -360,7 +364,7 @@ withPostgres('hosted App deployment worker', () => {
     await h.ctx.orchestrator.runQueued(h.env.id)
     expect(await store.deployment(h.env.id, number)).toMatchObject({
       status: 'failed',
-      error: { code: 'insufficient_balance', message: '余额不足请充值' },
+      error: { code: 'insufficient_balance', message: 'Insufficient balance. Top up your organization to continue.' },
     })
     expect(h.boxlite.createBox).not.toHaveBeenCalled()
     expect(h.volumes.create).not.toHaveBeenCalled()

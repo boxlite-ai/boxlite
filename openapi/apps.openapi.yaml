@@ -457,7 +457,7 @@ components:
             $ref: '#/components/responses/Error/content/application~1json/schema'
           examples:
             insufficientBalance:
-              value: { error: { code: insufficient_balance, message: 余额不足请充值, next: 充值到账且状态同步后重试 } }
+              value: { error: { code: insufficient_balance, message: "Insufficient balance. Top up your organization to continue.", next: "Top up the organization, wait for the balance to sync, then retry." } }
     Deployment:
       description: Deployment and its current state
       content:

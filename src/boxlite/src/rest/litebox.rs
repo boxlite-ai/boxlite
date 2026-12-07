@@ -2126,7 +2126,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                matches!(result, Err(BoxliteError::InsufficientBalance(message)) if message == "余额不足请充值")
+                matches!(result, Err(BoxliteError::InsufficientBalance(message)) if message == "Insufficient balance. Top up your organization to continue.")
             );
         }
         server.await.unwrap();

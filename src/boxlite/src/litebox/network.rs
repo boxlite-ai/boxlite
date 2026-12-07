@@ -1151,7 +1151,9 @@ mod tests {
     #[tokio::test]
     async fn forward_reports_insufficient_balance_to_waiters() {
         let tunnel = BoxTunnel::new(None, || async {
-            Err(BoxliteError::InsufficientBalance("余额不足请充值".into()))
+            Err(BoxliteError::InsufficientBalance(
+                "Insufficient balance. Top up your organization to continue.".into(),
+            ))
         });
         let forwarder = tunnel
             .forward(SocketAddress::Tcp(localhost(0)))

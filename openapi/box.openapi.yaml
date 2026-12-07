@@ -2820,7 +2820,7 @@ components:
                 statusCode: 403
                 error: Forbidden
                 code: insufficient_balance
-                message: 余额不足请充值
+                message: Insufficient balance. Top up your organization to continue.
 
     BadRequestError:
       description: Invalid request parameters or body, including malformed or duplicate Idempotency-Key headers and non-JSON keyed request bodies on hosted writes.
@@ -3359,7 +3359,7 @@ components:
       properties:
         message:
           type: string
-          example: 余额不足请充值
+          example: Insufficient balance. Top up your organization to continue.
         type:
           type: string
           enum:
