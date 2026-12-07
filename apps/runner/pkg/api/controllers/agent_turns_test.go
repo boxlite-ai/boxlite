@@ -151,9 +151,16 @@ func TestAgentPOSTRejectsUnfinishedRequestBody(t *testing.T) {
 		return nil, &boxlite.Error{Code: boxlite.ErrNotFound, Message: "box not found"}
 	})
 	const request = "POST /v1/boxes/box1/agents/session/turns HTTP/1.1\r\n" +
-		"Host: localhost\r\nAuthorization: Bearer secret\r\nContent-Length: 3\r\n" +
-		"Idempotency-Key: first\r\nIdempotency-Key: second\r\n\r\n"
-	checkAgentHTTPRejectionCloses(t, router, request, "invalid idempotency key")
+		"Host: localhost\r\nContent-Length: 3\r\n"
+	t.Run("invalid idempotency key", func(t *testing.T) {
+		checkAgentHTTPRejectionCloses(t, router, request+
+			"Authorization: Bearer secret\r\nIdempotency-Key: first\r\nIdempotency-Key: second\r\n\r\n",
+			http.StatusBadRequest, "invalid_argument", "invalid idempotency key")
+	})
+	t.Run("unauthorized", func(t *testing.T) {
+		checkAgentHTTPRejectionCloses(t, router, request+"Authorization: Bearer wrong\r\n\r\n",
+			http.StatusUnauthorized, "unauthenticated", "unauthorized")
+	})
 }
 
 func TestAgentTurnForwardingThroughSDK(t *testing.T) {

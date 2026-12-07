@@ -22,8 +22,9 @@ read the turn under the same Box and agent.
 
 Agent POST routes accept up to 2 MiB of JSON, including whitespace.
 Requests that exceed the limit return HTTP 413 with `resource_exhausted`.
-When validation rejects a request with a body over HTTP/1, the runner sends
-the error and closes the connection without waiting for the rest of the body.
+When authentication or input validation rejects an HTTP/1 request with a
+body, the runner sends the error and closes the connection even if the upload
+is still in progress.
 Encode identifiers as URL path segments. The runner decodes each segment once,
 preserving a literal `+` and keeping an encoded slash within the identifier.
 

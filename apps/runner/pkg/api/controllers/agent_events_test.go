@@ -122,10 +122,11 @@ func TestAgentEventsRejectsUnfinishedRequestBody(t *testing.T) {
 	}
 	router := gin.New()
 	router.GET("/events", agentEventsHandler(context.Background(), open, time.Second, time.Second))
-	checkAgentHTTPRejectionCloses(t, router, "GET /events HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n", "event subscriptions accept no request body")
+	checkAgentHTTPRejectionCloses(t, router, "GET /events HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n",
+		http.StatusBadRequest, "invalid_argument", "event subscriptions accept no request body")
 }
 
-func checkAgentHTTPRejectionCloses(t *testing.T, router http.Handler, request, message string) {
+func checkAgentHTTPRejectionCloses(t *testing.T, router http.Handler, request string, status int, code, message string) {
 	t.Helper()
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
@@ -146,11 +147,11 @@ func checkAgentHTTPRejectionCloses(t *testing.T, router http.Handler, request, m
 		t.Fatal(err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusBadRequest || !response.Close {
+	if response.StatusCode != status || !response.Close {
 		t.Fatalf("status=%d closes=%t", response.StatusCode, response.Close)
 	}
 	var payload agentErrorResponse
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil || payload.Error.Code != "invalid_argument" || payload.Error.Message != message {
+	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil || payload.Error.Code != code || payload.Error.Message != message {
 		t.Fatalf("body=%+v err=%v", payload, err)
 	}
 	if _, err := reader.Peek(1); err != io.EOF {

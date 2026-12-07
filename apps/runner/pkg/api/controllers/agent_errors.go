@@ -73,6 +73,7 @@ func AgentAuthentication(token string) gin.HandlerFunc {
 			var unauthorized *commonerrors.UnauthorizedError
 			if errors.As(item.Err, &unauthorized) {
 				ctx.Errors = nil
+				closeUnreadAgentBody(ctx)
 				detail := agentErrorDetail{Message: "unauthorized", Type: "AuthError", Code: "unauthenticated"}
 				if requestID := ctx.GetHeader("X-Request-Id"); requestID != "" {
 					detail.RequestID = &requestID
