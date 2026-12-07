@@ -263,7 +263,7 @@ runs:
         COMPONENTS: ${{ inputs.components }}
         MSTAGE_VERSION: ${{ inputs.mstage-version }}
       shell: bash
-      run: &deploy-command |
+      run: |
         set -Eeuo pipefail
         args=(--stage "${{ inputs.stage }}")
         if [[ "$COMPONENTS" != api+runner ]]; then args+=(--components "$COMPONENTS"); fi
@@ -290,7 +290,13 @@ runs:
       env:
         COMPONENTS: ${{ inputs.components }}
         MSTAGE_VERSION: ''
-      run: *deploy-command
+      run: |
+        set -Eeuo pipefail
+        args=(--stage "${{ inputs.stage }}")
+        if [[ "$COMPONENTS" != api+runner ]]; then args+=(--components "$COMPONENTS"); fi
+        if [[ "${{ inputs.apply }}" != true ]]; then args+=(--diff)
+        elif [[ "${{ inputs.confirm }}" == true ]]; then args+=(--confirm); fi
+        node_modules/.bin/tsx --conditions=development "$GITHUB_WORKSPACE/apps/infra/scripts/verified-mdeploy.mjs" "${args[@]}"
 
     # Apply can generate the platform. Save it before returning to a caller
     # that may change the workspace, retaining the key from this restore.

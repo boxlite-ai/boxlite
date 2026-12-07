@@ -15,7 +15,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { load } from 'js-yaml'
-import { actionSteps, expandedSteps, workflowSource } from './workflow-source.js'
+import { actionSource, actionSteps, expandedSteps, workflowSource } from './workflow-source.js'
 import { parseBase } from 'mstage/config'
 import { variableNameFor } from 'mstage/config-variable'
 
@@ -26,14 +26,33 @@ const rawWorkflow = readFileSync(
 const workflow = workflowSource('mdeploy-all.yml')
 const ENV_CONFIG = fileURLToPath(new URL('../../mstage.env.json', import.meta.url))
 
+test('the mdeploy composite manifest loads without YAML anchors', () => {
+  load(actionSource('mdeploy'), {
+    listener(event, node) {
+      if (event === 'close') {
+        assert.ok('anchor' in node && node.anchor === null, 'GitHub Runner rejects YAML anchors in action manifests')
+      }
+    },
+  })
+})
+
 test('the public workflow forwards every component selection through preview and apply', () => {
   const parsed = load(rawWorkflow) as any
   for (const job of [parsed.jobs.plan, parsed.jobs.deploy]) {
     const deploy = job.steps.find((step: any) => step.uses === './.github/actions/mdeploy')
     assert.equal(deploy.with.components, '${{ inputs.components }}')
   }
-  const apply = actionSteps('mdeploy').find((step: any) => step.name === 'Apply')
-  assert.equal(apply.env?.COMPONENTS, '${{ inputs.components }}')
+  const steps = actionSteps('mdeploy')
+  const apply = steps.find(step => step.id === 'apply')
+  const latest = steps.find(step => step.name === 'Deploy with verified latest')
+  assert.equal(latest.if, "steps.apply.outputs.retry_latest == 'true'")
+  assert.equal(apply.env.MSTAGE_VERSION, '${{ inputs.mstage-version }}')
+  assert.equal(latest.env.MSTAGE_VERSION, '')
+  assert.equal(latest.run, apply.run, 'both snapshot paths must invoke the same deployment command')
+  for (const step of [apply, latest]) {
+    assert.equal(step.env.COMPONENTS, '${{ inputs.components }}')
+    assert.equal(step['working-directory'], 'candidate-source/apps/infra')
+  }
   const directory = mkdtempSync(join(tmpdir(), 'mdeploy-components-'))
   try {
     const trace = join(directory, 'arguments')
