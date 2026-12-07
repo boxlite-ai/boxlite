@@ -1190,7 +1190,7 @@ Use `cloud.api.operation` for finished Cloud API requests. Select `properties['a
 | Domains                        | Claim, bind, unbind; create, verify, prepare, advance or delete a custom domain                                                                                             |
 | CI                             | Start/cancel a connection flow, select/complete an installation, update/remove a connection, change CI settings                                                             |
 | Onboarding and billing actions | Rename an organization, save onboarding, create/copy a quickstart handoff, submit a coupon claim or cancellation feedback. Only the operation and HTTP result are captured. |
-| Organization infrastructure    | Create/update/delete a region, rotate its proxy key, create/delete one's own API key, open the webhook portal                                                               |
+| Organization infrastructure    | Create/delete one's own API key, open the webhook portal                                                                                                                    |
 
 For `volume.create`, group by `volume.storage_backend` to distinguish standard object storage (`standard`) from GCP Filestore (`performance`). The field reflects the requested class, including the default `standard` when omitted. Filter on `http.status_class=2xx` for successful requests. An unrecognized or null class leaves the field absent. Historical events without the field have an unknown class.
 

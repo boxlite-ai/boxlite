@@ -376,7 +376,7 @@ organization boundaries.
 </details>
 
 <details>
-<summary><b>Roles and regions</b> · 10 routes</summary>
+<summary><b>Roles and regions</b> · 5 routes</summary>
 
 All four organization-role routes require OWNER membership, subject to the existing
 system administrator exemption. Custom-role mutations require the role ID to belong
@@ -390,11 +390,6 @@ for metadata precedence and membership-cache timing.
 | `POST`   | `/organizations/{organizationId}/roles`          | Creates an organization role.                |
 | `PUT`    | `/organizations/{organizationId}/roles/{roleId}` | Updates an organization role.                |
 | `DELETE` | `/organizations/{organizationId}/roles/{roleId}` | Deletes an organization role.                |
-| `POST`   | `/regions`                                       | Creates a region.                            |
-| `GET`    | `/regions/{id}`                                  | Gets a region by ID.                         |
-| `PATCH`  | `/regions/{id}`                                  | Updates a region's configuration.            |
-| `DELETE` | `/regions/{id}`                                  | Deletes a region.                            |
-| `POST`   | `/regions/{id}/regenerate-proxy-api-key`         | Regenerates the region proxy's API key.      |
 | `GET`    | `/shared-regions`                                | Lists shared regions.                        |
 
 </details>
@@ -475,22 +470,18 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 </details>
 
 <details>
-<summary><b>Runners and jobs</b> · 16 routes</summary>
+<summary><b>Runners and jobs</b> · 11 routes</summary>
+
+Platform operators register and manage runners through the administrator API. Runners use the endpoints below to report health and process jobs.
 
 | Method   | Path                                   | What it does                                                   |
 | -------- | -------------------------------------- | -------------------------------------------------------------- |
-| `GET`    | `/runners`                         | Lists runners.                                                 |
-| `POST`   | `/runners`                         | Registers a runner.                                            |
 | `GET`    | `/runners/me`                      | Returns the authenticated runner's identity and configuration. |
 | `POST`   | `/runners/me/cpu-incidents`         | Internal runner-only CPU incident ingestion; excluded from customer OpenAPI and SDKs. |
 | `POST`   | `/runners/me/memory-incidents`      | Internal runner-only top-five memory snapshot ingestion; excluded from customer OpenAPI and SDKs. |
 | `GET`    | `/runners/me/images/registry-credentials` | Internal registry-proxy lookup; excluded from customer OpenAPI and SDKs. |
 | `GET`    | `/runners/by-box/{boxId}`          | Resolves the runner assigned to a box.                         |
-| `GET`    | `/runners/{id}`                    | Gets a runner by ID.                                           |
 | `GET`    | `/runners/{id}/full`               | Gets a runner with its full related data.                      |
-| `DELETE` | `/runners/{id}`                    | Deletes a runner.                                              |
-| `PATCH`  | `/runners/{id}/scheduling`         | Enables or disables scheduling onto a runner.                  |
-| `PATCH`  | `/runners/{id}/draining`           | Enables or disables runner draining.                           |
 | `POST`   | `/runners/healthcheck`             | Records or checks runner health; the optional `dataDiskRef` field refreshes the runner's data-disk identity (never cleared when omitted). |
 | `GET`    | `/jobs`                            | Lists jobs assigned to the authenticated runner.               |
 | `GET`    | `/jobs/poll`                       | Long-polls for work assigned to the runner.                    |

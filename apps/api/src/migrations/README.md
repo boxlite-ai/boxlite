@@ -264,3 +264,11 @@ is not a production capacity guarantee.
 - Always test revert scripts in development before relying on them in production
 
 **Recommendation:** After reverting, you may need to also revert the corresponding entity changes and regenerate migrations to keep everything in sync.
+
+## Organization Region and Runner permissions
+
+After the new API is serving traffic, the post-deploy migration removes the five
+Region and Runner grants from API keys and organization roles, and removes their
+labels from both PostgreSQL enums. A key or role with only those grants keeps
+its identity and has an empty permission list. The migration rewrites the two
+permissions columns under table locks. Rollback restores the enum labels only.

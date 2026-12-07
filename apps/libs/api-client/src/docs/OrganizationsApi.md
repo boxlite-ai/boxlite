@@ -10,19 +10,16 @@ All URIs are relative to *http://localhost:3000*
 |[**createOrganizationInvitation**](#createorganizationinvitation) | **POST** /organizations/{organizationId}/invitations | Create organization invitation|
 |[**createOrganizationRole**](#createorganizationrole) | **POST** /organizations/{organizationId}/roles | Create organization role|
 |[**createQuickstartHandoff**](#createquickstarthandoff) | **POST** /organizations/{organizationId}/quickstart/handoffs | Prepare an immutable prompt handoff|
-|[**createRegion**](#createregion) | **POST** /regions | Create a new region|
 |[**declineOrganizationInvitation**](#declineorganizationinvitation) | **POST** /organizations/invitations/{invitationId}/decline | Decline organization invitation|
 |[**deleteOrganization**](#deleteorganization) | **DELETE** /organizations/{organizationId} | Delete organization|
 |[**deleteOrganizationMember**](#deleteorganizationmember) | **DELETE** /organizations/{organizationId}/users/{userId} | Delete organization member|
 |[**deleteOrganizationRole**](#deleteorganizationrole) | **DELETE** /organizations/{organizationId}/roles/{roleId} | Delete organization role|
-|[**deleteRegion**](#deleteregion) | **DELETE** /regions/{id} | Delete a region|
 |[**getOrganization**](#getorganization) | **GET** /organizations/{organizationId} | Get organization by ID|
 |[**getOrganizationByBoxId**](#getorganizationbyboxid) | **GET** /organizations/by-box-id/{boxId} | Get organization by box ID|
 |[**getOrganizationInvitationsCountForAuthenticatedUser**](#getorganizationinvitationscountforauthenticateduser) | **GET** /organizations/invitations/count | Get count of organization invitations for authenticated user|
 |[**getOrganizationOnboarding**](#getorganizationonboarding) | **GET** /organizations/{organizationId}/onboarding | Read organization onboarding answers|
 |[**getOrganizationOtelConfigByBoxAuthToken**](#getorganizationotelconfigbyboxauthtoken) | **GET** /organizations/otel-config/by-box-auth-token/{authToken} | Get organization OTEL config by box auth token|
 |[**getQuickstartPrompt**](#getquickstartprompt) | **GET** /organizations/{organizationId}/quickstart/prompt | Read your prompt draft in this organization|
-|[**getRegionById**](#getregionbyid) | **GET** /regions/{id} | Get region by ID|
 |[**leaveOrganization**](#leaveorganization) | **POST** /organizations/{organizationId}/leave | Leave organization|
 |[**listOrganizationInvitations**](#listorganizationinvitations) | **GET** /organizations/{organizationId}/invitations | List pending organization invitations|
 |[**listOrganizationInvitationsForAuthenticatedUser**](#listorganizationinvitationsforauthenticateduser) | **GET** /organizations/invitations | List organization invitations for authenticated user|
@@ -30,7 +27,6 @@ All URIs are relative to *http://localhost:3000*
 |[**listOrganizationRoles**](#listorganizationroles) | **GET** /organizations/{organizationId}/roles | List organization roles|
 |[**listOrganizations**](#listorganizations) | **GET** /organizations | List organizations|
 |[**markQuickstartHandoffCopied**](#markquickstarthandoffcopied) | **PATCH** /organizations/{organizationId}/quickstart/handoffs/{requestId}/copied | Record successful clipboard copy|
-|[**regenerateProxyApiKey**](#regenerateproxyapikey) | **POST** /regions/{id}/regenerate-proxy-api-key | Regenerate proxy API key for a region|
 |[**saveOrganizationOnboarding**](#saveorganizationonboarding) | **PUT** /organizations/{organizationId}/onboarding | Save organization onboarding answers|
 |[**saveQuickstartPrompt**](#savequickstartprompt) | **PUT** /organizations/{organizationId}/quickstart/prompt | Save your prompt draft with revision checking|
 |[**setOrganizationDefaultRegion**](#setorganizationdefaultregion) | **PATCH** /organizations/{organizationId}/default-region | Set default region for organization|
@@ -42,7 +38,6 @@ All URIs are relative to *http://localhost:3000*
 |[**updateOrganizationInvitation**](#updateorganizationinvitation) | **PUT** /organizations/{organizationId}/invitations/{invitationId} | Update organization invitation|
 |[**updateOrganizationName**](#updateorganizationname) | **PATCH** /organizations/{organizationId}/name | Update organization name|
 |[**updateOrganizationRole**](#updateorganizationrole) | **PUT** /organizations/{organizationId}/roles/{roleId} | Update organization role|
-|[**updateRegion**](#updateregion) | **PATCH** /regions/{id} | Update region configuration|
 
 # **acceptOrganizationInvitation**
 > OrganizationInvitation acceptOrganizationInvitation()
@@ -360,60 +355,6 @@ const { status, data } = await apiInstance.createQuickstartHandoff(
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 
-# **createRegion**
-> CreateRegionResponse createRegion(createRegion)
-
-
-### Example
-
-```typescript
-import {
-    OrganizationsApi,
-    Configuration,
-    CreateRegion
-} from './api';
-
-const configuration = new Configuration();
-const apiInstance = new OrganizationsApi(configuration);
-
-let createRegion: CreateRegion; //
-let xBoxLiteOrganizationID: string; //Use with JWT to specify the organization ID (optional) (default to undefined)
-
-const { status, data } = await apiInstance.createRegion(
-    createRegion,
-    xBoxLiteOrganizationID
-);
-```
-
-### Parameters
-
-|Name | Type | Description  | Notes|
-|------------- | ------------- | ------------- | -------------|
-| **createRegion** | **CreateRegion**|  | |
-| **xBoxLiteOrganizationID** | [**string**] | Use with JWT to specify the organization ID | (optional) defaults to undefined|
-
-
-### Return type
-
-**CreateRegionResponse**
-
-### Authorization
-
-[bearer](../README.md#bearer), [oauth2](../README.md#oauth2)
-
-### HTTP request headers
-
- - **Content-Type**: application/json
- - **Accept**: application/json
-
-
-### HTTP response details
-| Status code | Description | Response headers |
-|-------------|-------------|------------------|
-|**201** | The region has been successfully created. |  -  |
-
-[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
-
 # **declineOrganizationInvitation**
 > declineOrganizationInvitation()
 
@@ -617,59 +558,6 @@ void (empty response body)
 | Status code | Description | Response headers |
 |-------------|-------------|------------------|
 |**204** | Organization role deleted successfully |  -  |
-
-[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
-
-# **deleteRegion**
-> deleteRegion()
-
-
-### Example
-
-```typescript
-import {
-    OrganizationsApi,
-    Configuration
-} from './api';
-
-const configuration = new Configuration();
-const apiInstance = new OrganizationsApi(configuration);
-
-let id: string; //Region ID
-let xBoxLiteOrganizationID: string; //Use with JWT to specify the organization ID (optional) (default to undefined)
-
-const { status, data } = await apiInstance.deleteRegion(
-    id,
-    xBoxLiteOrganizationID
-);
-```
-
-### Parameters
-
-|Name | Type | Description  | Notes|
-|------------- | ------------- | ------------- | -------------|
-| **id** | [**string**] | Region ID | |
-| **xBoxLiteOrganizationID** | [**string**] | Use with JWT to specify the organization ID | (optional) defaults to undefined|
-
-
-### Return type
-
-void (empty response body)
-
-### Authorization
-
-[bearer](../README.md#bearer), [oauth2](../README.md#oauth2)
-
-### HTTP request headers
-
- - **Content-Type**: Not defined
- - **Accept**: Not defined
-
-
-### HTTP response details
-| Status code | Description | Response headers |
-|-------------|-------------|------------------|
-|**204** | The region has been successfully deleted. |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 
@@ -952,59 +840,6 @@ const { status, data } = await apiInstance.getQuickstartPrompt(
 ### Authorization
 
 [bearer](../README.md#bearer)
-
-### HTTP request headers
-
- - **Content-Type**: Not defined
- - **Accept**: application/json
-
-
-### HTTP response details
-| Status code | Description | Response headers |
-|-------------|-------------|------------------|
-|**200** |  |  -  |
-
-[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
-
-# **getRegionById**
-> Region getRegionById()
-
-
-### Example
-
-```typescript
-import {
-    OrganizationsApi,
-    Configuration
-} from './api';
-
-const configuration = new Configuration();
-const apiInstance = new OrganizationsApi(configuration);
-
-let id: string; //Region ID
-let xBoxLiteOrganizationID: string; //Use with JWT to specify the organization ID (optional) (default to undefined)
-
-const { status, data } = await apiInstance.getRegionById(
-    id,
-    xBoxLiteOrganizationID
-);
-```
-
-### Parameters
-
-|Name | Type | Description  | Notes|
-|------------- | ------------- | ------------- | -------------|
-| **id** | [**string**] | Region ID | |
-| **xBoxLiteOrganizationID** | [**string**] | Use with JWT to specify the organization ID | (optional) defaults to undefined|
-
-
-### Return type
-
-**Region**
-
-### Authorization
-
-[bearer](../README.md#bearer), [oauth2](../README.md#oauth2)
 
 ### HTTP request headers
 
@@ -1355,59 +1190,6 @@ const { status, data } = await apiInstance.markQuickstartHandoffCopied(
 | Status code | Description | Response headers |
 |-------------|-------------|------------------|
 |**200** |  |  -  |
-
-[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
-
-# **regenerateProxyApiKey**
-> RegenerateApiKeyResponse regenerateProxyApiKey()
-
-
-### Example
-
-```typescript
-import {
-    OrganizationsApi,
-    Configuration
-} from './api';
-
-const configuration = new Configuration();
-const apiInstance = new OrganizationsApi(configuration);
-
-let id: string; //Region ID
-let xBoxLiteOrganizationID: string; //Use with JWT to specify the organization ID (optional) (default to undefined)
-
-const { status, data } = await apiInstance.regenerateProxyApiKey(
-    id,
-    xBoxLiteOrganizationID
-);
-```
-
-### Parameters
-
-|Name | Type | Description  | Notes|
-|------------- | ------------- | ------------- | -------------|
-| **id** | [**string**] | Region ID | |
-| **xBoxLiteOrganizationID** | [**string**] | Use with JWT to specify the organization ID | (optional) defaults to undefined|
-
-
-### Return type
-
-**RegenerateApiKeyResponse**
-
-### Authorization
-
-[bearer](../README.md#bearer), [oauth2](../README.md#oauth2)
-
-### HTTP request headers
-
- - **Content-Type**: Not defined
- - **Accept**: application/json
-
-
-### HTTP response details
-| Status code | Description | Response headers |
-|-------------|-------------|------------------|
-|**200** | The proxy API key has been successfully regenerated. |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 
@@ -2011,63 +1793,6 @@ const { status, data } = await apiInstance.updateOrganizationRole(
 | Status code | Description | Response headers |
 |-------------|-------------|------------------|
 |**200** | Role updated successfully |  -  |
-
-[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
-
-# **updateRegion**
-> updateRegion(updateRegion)
-
-
-### Example
-
-```typescript
-import {
-    OrganizationsApi,
-    Configuration,
-    UpdateRegion
-} from './api';
-
-const configuration = new Configuration();
-const apiInstance = new OrganizationsApi(configuration);
-
-let id: string; //Region ID
-let updateRegion: UpdateRegion; //
-let xBoxLiteOrganizationID: string; //Use with JWT to specify the organization ID (optional) (default to undefined)
-
-const { status, data } = await apiInstance.updateRegion(
-    id,
-    updateRegion,
-    xBoxLiteOrganizationID
-);
-```
-
-### Parameters
-
-|Name | Type | Description  | Notes|
-|------------- | ------------- | ------------- | -------------|
-| **updateRegion** | **UpdateRegion**|  | |
-| **id** | [**string**] | Region ID | |
-| **xBoxLiteOrganizationID** | [**string**] | Use with JWT to specify the organization ID | (optional) defaults to undefined|
-
-
-### Return type
-
-void (empty response body)
-
-### Authorization
-
-[bearer](../README.md#bearer), [oauth2](../README.md#oauth2)
-
-### HTTP request headers
-
- - **Content-Type**: application/json
- - **Accept**: Not defined
-
-
-### HTTP response details
-| Status code | Description | Response headers |
-|-------------|-------------|------------------|
-|**200** |  |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 
