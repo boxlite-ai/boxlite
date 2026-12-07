@@ -94,7 +94,10 @@ describe('ApiClient cloud Apps', () => {
 
   it('returns an insufficient balance refusal without refreshing permissions', async () => {
     const onForbidden = vi.fn()
-    const refusal = { code: 'insufficient_balance', message: '余额不足请充值' }
+    const refusal = {
+      code: 'insufficient_balance',
+      message: 'Insufficient balance. Top up your organization to continue.',
+    }
     const api = await makeClient(vi.fn(), 403, { error: refusal })
     await expect(api.cloudApps('org', onForbidden).post('/apps/demo/restart')).rejects.toMatchObject(refusal)
     expect(onForbidden).not.toHaveBeenCalled()
@@ -102,7 +105,10 @@ describe('ApiClient cloud Apps', () => {
 
   it('decodes insufficient balance when a volume file download returns a JSON blob', async () => {
     const onForbidden = vi.fn()
-    const refusal = { code: 'insufficient_balance', message: '余额不足请充值' }
+    const refusal = {
+      code: 'insufficient_balance',
+      message: 'Insufficient balance. Top up your organization to continue.',
+    }
     const { Blob: FetchBlob } = await import('node:buffer')
     vi.stubGlobal('Blob', FetchBlob)
     try {
@@ -825,7 +831,10 @@ describe('ApiClient terminal session', () => {
   })
 
   it('reads an insufficient balance hint from an issued terminal ticket', async () => {
-    const attachError = { code: 'insufficient_balance', message: '余额不足请充值' }
+    const attachError = {
+      code: 'insufficient_balance',
+      message: 'Insufficient balance. Top up your organization to continue.',
+    }
     const { api } = await clientRecording({ '/attach-tickets': { ticket: 'tkt', attachError } })
     await expect(api.terminalAttachUrl('org', 'box', 'exec')).rejects.toMatchObject(attachError)
   })

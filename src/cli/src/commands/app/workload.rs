@@ -412,8 +412,8 @@ pub(super) async fn request(ctx: &Context<'_>, options: Request) -> Result<()> {
     {
         return Err(failure(
             "insufficient_balance",
-            "余额不足请充值",
-            "充值到账且状态同步后重试",
+            boxlite::INSUFFICIENT_BALANCE_MESSAGE,
+            boxlite::INSUFFICIENT_BALANCE_NEXT,
         ));
     }
     let mut response_headers = json!({});

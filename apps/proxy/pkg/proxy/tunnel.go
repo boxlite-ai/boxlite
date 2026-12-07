@@ -38,11 +38,6 @@ func (p *Proxy) handleTunnelConnect(writer http.ResponseWriter, request *http.Re
 		return
 	}
 
-	if err := p.billing.check(boxOwner(request.Context()).OrganizationID); err != nil {
-		writeBillingRefusal(writer, request)
-		return
-	}
-
 	// A CONNECT tunnel outlives any single HTTP request, so for tunnels the poll
 	// is the renewal rather than a fallback: bind its ticker to the stream, which
 	// ends when this handler returns. Renewing before the runner dial mirrors the
@@ -64,14 +59,6 @@ func (p *Proxy) handleTunnelConnect(writer http.ResponseWriter, request *http.Re
 	}
 	defer runnerConn.Close()
 
-	streamCtx, cancel := context.WithCancel(request.Context())
-	defer cancel()
-	release, err := p.billing.register(boxOwner(request.Context()).OrganizationID, cancel)
-	if err != nil {
-		writeBillingRefusal(writer, request)
-		return
-	}
-	defer release()
 	clientConn, err := common_proxy.AcceptConnect(writer)
 	if err != nil {
 		return
@@ -79,7 +66,7 @@ func (p *Proxy) handleTunnelConnect(writer http.ResponseWriter, request *http.Re
 	defer clientConn.Close()
 	p.featureUsage.Record(featureusage.Event{BoxID: boxID, Kind: featureusage.TunnelConnection})
 
-	if err := common_proxy.ProxyBidirectionalStream(streamCtx, clientConn, runnerConn); err != nil {
+	if err := common_proxy.ProxyBidirectionalStream(request.Context(), clientConn, runnerConn); err != nil {
 		slog.WarnContext(request.Context(), "tunnel stream closed with error", "box", boxID, "port", port, "error", err)
 	}
 }

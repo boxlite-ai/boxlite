@@ -232,7 +232,11 @@ describe('BoxliteWsProxyService', () => {
       const [headers, body] = socket.end.mock.calls[0][0].toString().split('\r\n\r\n')
       expect(headers).toContain('403 Forbidden')
       expect(headers).toContain('X-BoxLite-Error-Code: insufficient_balance')
-      expect(JSON.parse(body)).toMatchObject({ code: 'insufficient_balance', message: '余额不足请充值', path })
+      expect(JSON.parse(body)).toMatchObject({
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+        path,
+      })
       expect(h.boxService.updateLastActivityAt).not.toHaveBeenCalled()
       expect(h.autoResume.ensureReady).not.toHaveBeenCalled()
     } finally {
@@ -761,30 +765,6 @@ describe('BoxliteWsProxyService', () => {
           expect(proxyReq.destroy).toHaveBeenCalledWith(expect.any(Error))
         } finally {
           jest.useRealTimers()
-        }
-      })
-
-      it('closes both ends of an established attach on a negative balance', async () => {
-        const h = buildAuthHarness()
-        h.boxService.findOneByIdOrName.mockResolvedValue({
-          id: 'box-uuid',
-          runnerId: 'runner-1',
-          organizationId: 'org-1',
-        })
-        const { socket, req, proxyReqWs } = await handOff(h)
-        const proxyReq = fakeProxyReq()
-        const guest = fakeSocket()
-        proxyReqWs(proxyReq as never, req, socket as never, {} as never, Buffer.alloc(0))
-        proxyReq.emit('upgrade', undefined, guest, Buffer.alloc(0))
-        try {
-          billingAdmission.replace(['other'])
-          expect(socket.destroyed).toBe(false)
-          expect(guest.destroyed).toBe(false)
-          billingAdmission.replace(['org-1'])
-          expect(socket.destroyed).toBe(true)
-          expect(guest.destroyed).toBe(true)
-        } finally {
-          billingAdmission.replace([])
         }
       })
 

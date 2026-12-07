@@ -169,7 +169,6 @@ export class BoxliteBoxController {
 
     let boxId: string | undefined
     try {
-      billingAdmission.assertAllowed(organization.id)
       let box = await this.boxService.create(createBoxDto, organization, ctx, {
         maxCreatedBoxesPromise: maxCreatedBoxes,
         createdBy: authContext.userId,

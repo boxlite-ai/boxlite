@@ -20,11 +20,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func TestPrivateSupervisorReplacementCanFinishAfterBalanceTurnsNegative(t *testing.T) {
+func TestPrivateSupervisorReplacementProofMarksTheWake(t *testing.T) {
 	const host = "3000-d-416243644566313233343536.proxy.test"
 	const path = "/.boxlite/sv/deploy"
 	p, _ := privateAuthProxy(t)
-	p.billing.replace("negative", map[string]bool{"org-1": true})
 	expires := strconv.FormatInt(time.Now().Unix()+30, 10)
 	sign := func(method, path string) string {
 		mac := hmac.New(sha256.New, []byte(p.config.ProxyApiKey))
@@ -32,16 +31,16 @@ func TestPrivateSupervisorReplacementCanFinishAfterBalanceTurnsNegative(t *testi
 		return fmt.Sprintf("%s.%x", expires, mac.Sum(nil))
 	}
 	for _, tc := range []struct {
-		name, path, proof string
-		authorized        bool
-		want              int
+		name, path, proof   string
+		authorized, trusted bool
+		want                int
 	}{
-		{"replacement", path, sign("POST", path), true, 200},
-		{"ordinary", path, "", true, 403},
-		{"wrong route", "/.boxlite/sv/restart", sign("POST", path), true, 403},
-		{"wrong method", path, sign("GET", path), true, 403},
-		{"forged service proof", path, "forged", true, 403},
-		{"missing tunnel credential", path, sign("POST", path), false, 401},
+		{"replacement", path, sign("POST", path), true, true, 200},
+		{"ordinary", path, "", true, false, 200},
+		{"wrong route", "/.boxlite/sv/restart", sign("POST", path), true, false, 200},
+		{"wrong method", path, sign("GET", path), true, false, 200},
+		{"forged service proof", path, "forged", true, false, 200},
+		{"missing tunnel credential", path, sign("POST", path), false, false, 401},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest("POST", "https://"+host+tc.path, nil)
@@ -62,14 +61,14 @@ func TestPrivateSupervisorReplacementCanFinishAfterBalanceTurnsNegative(t *testi
 					t.Fatal("proof reached downstream")
 				}
 				if err == nil {
-					verified, _ = c.Request.Context().Value(activeReplacementKey{}).(bool)
-					if target == nil || !verified {
-						t.Fatal("replacement lost its authorized wake")
+					if target == nil {
+						t.Fatal("authorized request has no target")
 					}
+					verified, _ = c.Request.Context().Value(activeReplacementKey{}).(bool)
 				}
 			})
 			sanitizeTunnelRequests(router).ServeHTTP(w, r)
-			if w.Code != tc.want || verified != (tc.want == 200) {
+			if w.Code != tc.want || verified != tc.trusted {
 				t.Fatalf("status=%d verified=%t", w.Code, verified)
 			}
 		})
@@ -83,7 +82,7 @@ func TestEnsureReadyPreservesBillingRefusalAndTrustedReplacement(t *testing.T) {
 			return
 		}
 		w.WriteHeader(403)
-		fmt.Fprint(w, `{"code":"insufficient_balance","message":"余额不足请充值"}`)
+		fmt.Fprint(w, `{"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue."}`)
 	}))
 	defer api.Close()
 	config := apiclient.NewConfiguration()

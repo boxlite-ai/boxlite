@@ -209,7 +209,7 @@ integration('Replay HTTP contract with shared Redis', () => {
       expect(denied.status).toBe(403)
       expect(JSON.parse(denied.text)).toMatchObject({
         code: 'insufficient_balance',
-        message: '余额不足请充值',
+        message: 'Insufficient balance. Top up your organization to continue.',
         path: '/api/v1/boxes',
       })
       expect(effects).toBe(before)

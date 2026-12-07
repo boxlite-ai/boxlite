@@ -488,7 +488,7 @@ suite('Hosted App management over HTTP and PostgreSQL', () => {
       const response = await request(main + '/probe')
       expect(response.status).toBe(403)
       expect(await response.json()).toMatchObject({
-        error: { code: 'insufficient_balance', message: '余额不足请充值' },
+        error: { code: 'insufficient_balance', message: 'Insufficient balance. Top up your organization to continue.' },
       })
     }
     const upstream = jest
@@ -1034,7 +1034,7 @@ MAIL_TOKEN = "app/mail"`)
       ])
       expect(await responseBody(await request(main + '/logs?source=web'))).toEqual([{ ...line, deployment: null }])
       expect(await responseBody(await request(main + '/logs?box=1'), 403)).toMatchObject({
-        error: { code: 'insufficient_balance', message: '余额不足请充值' },
+        error: { code: 'insufficient_balance', message: 'Insufficient balance. Top up your organization to continue.' },
       })
       expect(health).not.toHaveBeenCalled()
       expect(ctx.supervisor.logs).not.toHaveBeenCalled()

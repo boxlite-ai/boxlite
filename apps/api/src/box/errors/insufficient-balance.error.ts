@@ -5,7 +5,7 @@
 import { ForbiddenException } from '@nestjs/common'
 
 export const INSUFFICIENT_BALANCE_CODE = 'insufficient_balance'
-export const INSUFFICIENT_BALANCE_MESSAGE = '余额不足请充值'
+export const INSUFFICIENT_BALANCE_MESSAGE = 'Insufficient balance. Top up your organization to continue.'
 
 export class InsufficientBalanceError extends ForbiddenException {
   constructor() {

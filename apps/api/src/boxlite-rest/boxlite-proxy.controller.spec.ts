@@ -78,7 +78,12 @@ describe('BoxliteProxyController', () => {
     const response = new EventEmitter()
     await expect(
       controller.proxyExec(activeAuth as never, 'box', { method: 'POST' } as never, response as never, jest.fn()),
-    ).rejects.toMatchObject({ response: { code: 'insufficient_balance', message: '余额不足请充值' } })
+    ).rejects.toMatchObject({
+      response: {
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+      },
+    })
     expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
     expect(autoResume.ensureReady).not.toHaveBeenCalled()
     expect(proxyHandler).not.toHaveBeenCalled()
@@ -89,9 +94,11 @@ describe('BoxliteProxyController', () => {
     autoResume.ensureReady.mockImplementationOnce(async () => billingAdmission.replace(['org-1']))
 
     const request = { method: 'GET', url: '/files' }
-    await expect(
-      controller.proxyFiles(activeAuth as never, 'box', request as never, {} as never, jest.fn()),
-    ).rejects.toMatchObject({ response: { code: 'insufficient_balance' } })
+    const error = await controller
+      .proxyFiles(activeAuth as never, 'box', request as never, {} as never, jest.fn())
+      .catch((error: unknown) => error)
+    expect(error).toMatchObject({ response: { code: 'insufficient_balance' } })
+    expect(hasNoEffect(error)).toBe(true)
     expect(proxyHandler).not.toHaveBeenCalled()
   })
 

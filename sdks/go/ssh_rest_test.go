@@ -326,7 +326,7 @@ func TestRestSSHCarriesTheServersRefusal(t *testing.T) {
 		{"invalid state", sshReply{http.StatusConflict,
 			`{"error":{"code":"invalid_state","message":"box is spent"}}`}, ErrInvalidState, "box is spent"},
 		{"insufficient balance", sshReply{http.StatusForbidden,
-			`{"error":"Forbidden","code":"insufficient_balance","message":"余额不足请充值"}`}, ErrInsufficientBalance, "余额不足请充值"},
+			`{"error":"Forbidden","code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue."}`}, ErrInsufficientBalance, "Insufficient balance. Top up your organization to continue."},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

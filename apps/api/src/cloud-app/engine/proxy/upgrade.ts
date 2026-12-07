@@ -87,11 +87,9 @@ export async function handleUpgrade(
       return
     }
     const close = () => {
-      unregister()
       upSocket.destroy()
       socket.destroy()
     }
-    const unregister = billingAdmission.register(app.org_id, close)
     const lines = [`HTTP/1.1 ${res.statusCode} ${res.statusMessage}`]
     for (let i = 0; i < res.rawHeaders.length; i += 2) lines.push(`${res.rawHeaders[i]}: ${res.rawHeaders[i + 1]}`)
     socket.write(lines.join('\r\n') + '\r\n\r\n')

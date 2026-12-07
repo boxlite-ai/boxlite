@@ -151,8 +151,8 @@ App output masks organization keys, Box tokens and passwords in PostgreSQL URLs,
 ## Organization balance
 
 Hosted operations that would deploy, wake, or send traffic to an App can fail
-with `insufficient_balance: 余额不足请充值`. In JSON mode, read `error.code` and
-`error.message`. A live probe in `app status --diagnostics` reports the refusal
+with `insufficient_balance: Insufficient balance. Top up your organization to
+continue.` In JSON mode, read `error.code`, `error.message` and `error.next`. A live probe in `app status --diagnostics` reports the refusal
 under its reachability finding. Top up the App's organization and retry after
 the balance synchronizes. You can still inspect or delete the environment.
 

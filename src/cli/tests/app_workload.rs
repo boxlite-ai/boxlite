@@ -187,7 +187,7 @@ async fn app_workload_exchanges_oidc_ticket_and_keeps_redirects_and_credentials_
 
 #[tokio::test]
 async fn app_workload_reports_insufficient_balance_without_status_flags() {
-    let reason = json!({"code":"insufficient_balance","message":"余额不足请充值","next":"充值到账且状态同步后重试"});
+    let reason = json!({"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue.","next":"Top up the organization, wait for the balance to sync, then retry."});
     let expected = reason.clone();
     let (site, _) = server(move |request| {
         if request.path == "/headers" {
@@ -241,7 +241,7 @@ async fn private_app_request_reports_insufficient_balance_when_exchanging_its_ti
     let (app, requests) = server(|_| {
         (
             StatusCode::FORBIDDEN,
-            axum::Json(json!({"code":"insufficient_balance","message":"余额不足请充值"})),
+            axum::Json(json!({"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue."})),
         )
             .into_response()
     })
@@ -266,7 +266,7 @@ async fn private_app_request_reports_insufficient_balance_when_exchanging_its_ti
     let refusal = run(home.path(), &["request", "/private"], false).await;
     assert_eq!(
         refusal["error"],
-        json!({"code":"insufficient_balance","message":"余额不足请充值","next":"充值到账且状态同步后重试"})
+        json!({"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue.","next":"Top up the organization, wait for the balance to sync, then retry."})
     );
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
