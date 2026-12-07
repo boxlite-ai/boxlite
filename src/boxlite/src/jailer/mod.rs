@@ -351,6 +351,16 @@ fn build_path_access(
             continue;
         }
         let p = PathBuf::from(&vol.host_path);
+        // A cloud root was already validated at resolve time by the bounded
+        // probe (real directory, no symlink). Re-statting it here would hang
+        // on a backend that wedged after the probe, so grant it directly.
+        if vol.has_cloud_compat_marker() {
+            paths.push(PathAccess {
+                path: p,
+                writable: !vol.read_only,
+            });
+            continue;
+        }
         if let Some(VolumeShare::Dir(dir)) = classify_volume_share(&p) {
             paths.push(PathAccess {
                 path: dir,
