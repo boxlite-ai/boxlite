@@ -121,8 +121,12 @@ export class ImageResolverService {
     const cached = this.catalogCache.get(key)
     if (cached) return { ...cached }
 
-    const resolved = await this.singleflight.run(`catalog:${key}`, async () => {
-      const generation = this.catalogGeneration
+    // The generation is captured before the lane key is built: callers that
+    // arrive after an invalidation must open their own query rather than join
+    // the one in flight from before it, whose stale answer they would then
+    // receive and persist. The fill guard below only protects the cache.
+    const generation = this.catalogGeneration
+    const resolved = await this.singleflight.run(`catalog:${generation}:${key}`, async () => {
       const resolved = digest
         ? await this.resolveByDigest(organization, name, ref, digest)
         : await this.resolveByTag(organization, name, ref, tag ?? IMPLICIT_TAG)

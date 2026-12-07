@@ -13,6 +13,16 @@ import { assertPinnedOnCatalogHit, ImageResolverService } from './image-resolver
 
 const DIGEST = `sha256:${'a'.repeat(64)}`
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes
+    reject = no
+  })
+  return { promise, resolve, reject }
+}
+
 describe('ImageResolverService', () => {
   const organization = { id: 'org-1' } as Organization
   /** An organization with no registered logins, which every pull before them was. */
@@ -269,6 +279,47 @@ describe('ImageResolverService', () => {
       await first
 
       await service.resolve(organization, 'quay.io/acme/app:v1')
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+    })
+
+    /**
+     * A caller that arrives after an invalidation must open its own query, not
+     * join the one in flight from before it: joining would serve and cache the
+     * pre-invalidation digest, and the fill guard only protects the cache.
+     */
+    it('starts a fresh query for a caller that arrives after an invalidation', async () => {
+      const { repository, createQueryBuilder } = makeRepository(undefined)
+      const builder = repository.createQueryBuilder('version')
+      const STALE = `sha256:${'b'.repeat(64)}`
+      const FRESH = `sha256:${'c'.repeat(64)}`
+      const stale = deferred<{ digest: string; imageId: string }>()
+      const fresh = deferred<{ digest: string; imageId: string }>()
+      jest
+        .mocked(builder.getRawOne)
+        .mockReset()
+        .mockImplementationOnce(() => stale.promise)
+        .mockImplementationOnce(() => fresh.promise)
+      const service = new ImageResolverService(repository, noLogins)
+
+      const first = service.resolve(organization, 'quay.io/acme/app:v1')
+      await Promise.resolve()
+      service.invalidateOrganization('org-1')
+      const second = service.resolve(organization, 'quay.io/acme/app:v1')
+      await Promise.resolve()
+
+      // The pre-change read is still in flight; the post-change caller must
+      // have opened its own.
+      expect(createQueryBuilder).toHaveBeenCalledTimes(3)
+
+      stale.resolve({ digest: STALE, imageId: 'img-stale' })
+      fresh.resolve({ digest: FRESH, imageId: 'img-fresh' })
+      expect((await first).ref).toBe(`quay.io/acme/app@${STALE}`)
+      expect((await second).ref).toBe(`quay.io/acme/app@${FRESH}`)
+
+      // The stale answer was not cached: the next read is served fresh without
+      // another query.
+      const third = await service.resolve(organization, 'quay.io/acme/app:v1')
+      expect(third.ref).toBe(`quay.io/acme/app@${FRESH}`)
       expect(createQueryBuilder).toHaveBeenCalledTimes(3)
     })
   })
