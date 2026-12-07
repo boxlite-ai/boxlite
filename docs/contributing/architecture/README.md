@@ -343,7 +343,15 @@ Runs inside the Box, receives commands from host via gRPC.
 
 - `container/`: OCI container lifecycle using libcontainer
 - `storage/`: Filesystem mounts and overlayfs management
-- `network.rs`: Virtual NIC configuration and DHCP
+- `network.rs`: Brings up loopback and the virtual NIC and applies the configured
+  IPv4 address, netmask, and default route using Linux socket ioctls. It leaves
+  the device MTU unchanged and needs neither `rtnetlink` nor the `ip` command.
+
+The guest reads process stats and mount information directly from `/proc` and
+uses same-filesystem atomic replacements for CA trust and SSH state files.
+`procfs` and `tempfile` are development dependencies only, for the boot probe
+and tests respectively. The unused parallel layer-copy code was removed along
+with the guest's direct dependency on `rayon`.
 
 ## Image store
 
