@@ -63,7 +63,8 @@ func TestIntegrationExecutionInventoryRecoveryHTTP(t *testing.T) {
 	t.Cleanup(manager.Stop)
 	previous := getExecutionBox
 	getExecutionBox = func(_ *gin.Context, id string) (*sdk.Box, error) {
-		if id != box.Name() {
+		// Runtime.Get hands back the restarted box without a name.
+		if id != "e2e-api-box" {
 			return nil, &sdk.Error{Code: sdk.ErrNotFound, Message: "box not found"}
 		}
 		return box, nil
