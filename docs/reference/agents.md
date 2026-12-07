@@ -13,6 +13,16 @@ Use agent methods to send work and handle requests, and turn methods to observe,
 steer or interrupt that work. See [the failure contract](#failure-contract) for
 operation availability.
 
+### Hosted API
+
+The hosted API exposes the nine Agent operations to organizations with the
+`agent_api` feature flag (off by default). All nine require `write:boxes`.
+Cloud JSON requests have a 100 KB limit. Keep the events subscription open
+while a turn runs to keep the Box active for AutoStop. Disconnecting stops
+observation and the turn can continue until the Box stops. If the proxy loses
+the runner before a mutation returns headers, its 503 response reports an
+unknown outcome. Check the agent or turn state before submitting more work.
+
 ### API by purpose
 
 | Purpose | Rust | Python | Node.js | Go |

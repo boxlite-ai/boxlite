@@ -51,6 +51,7 @@ import { recordBusinessEvent, recordOutcomes } from '../common/utils/business-ev
 import { noEffect } from '../common/replay-no-effect'
 import { ReplayParseIntPipe, ReplayValidationPipe } from '../common/replay-validation.pipe'
 import { trackReplayUpstream } from './request-replay-response'
+import { AgentRoute, createAgentProxy } from './agent-proxy'
 
 type ProxyActivityPolicy = { activity: boolean; autoResume: boolean }
 const USER_OPERATION: ProxyActivityPolicy = { activity: true, autoResume: true }
@@ -113,12 +114,77 @@ function requireSshRunning(box: Box, boxId: string): void {
 export class BoxliteProxyController {
   private readonly logger = new Logger(BoxliteProxyController.name)
 
+  private agentProxy?: ReturnType<typeof createAgentProxy>
+
   constructor(
     private readonly boxService: BoxService,
     private readonly runnerService: RunnerService,
     private readonly autoResume: BoxAutoResumeService,
     private readonly tunnelService: TunnelService,
   ) {}
+
+  @AgentRoute('', AuditAction.CREATE_AGENT)
+  createAgent(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next)
+  }
+
+  @AgentRoute('/:agentId')
+  getAgent(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next)
+  }
+
+  @AgentRoute('/:agentId/close', AuditAction.CLOSE_AGENT)
+  closeAgent(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next)
+  }
+
+  @AgentRoute('/:agentId/turns', AuditAction.SEND_AGENT_TURN)
+  sendAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next)
+  }
+
+  @AgentRoute('/:agentId/turns/:turnId')
+  getAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next)
+  }
+
+  @AgentRoute('/:agentId/events')
+  getAgentEvents(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next)
+  }
+
+  @AgentRoute('/:agentId/requests/:requestId/respond', AuditAction.RESPOND_AGENT_REQUEST)
+  respondAgentRequest(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next)
+  }
+
+  @AgentRoute('/:agentId/turns/:turnId/steer', AuditAction.STEER_AGENT_TURN)
+  steerAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next)
+  }
+
+  @AgentRoute('/:agentId/turns/:turnId/interrupt', AuditAction.INTERRUPT_AGENT_TURN)
+  interruptAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next)
+  }
+
+  private proxyAgent(req: Request, res: Response, next: NextFunction) {
+    // Express supplies the registered template and decoded path parameters.
+    const template: string = req.route.path
+    const suffix = template.slice(template.lastIndexOf('/:boxId/agents') + '/:boxId'.length)
+    const path = suffix.replace(/:(agentId|turnId|requestId)/g, (_, key) => encodeURIComponent(String(req.params[key])))
+    const query = req.originalUrl.indexOf('?')
+    return this.proxyToRunner(
+      req.user as OrganizationAuthContext,
+      String(req.params.boxId),
+      (id) => `/v1/boxes/${id}${path}${query < 0 ? '' : req.originalUrl.slice(query)}`,
+      req,
+      res,
+      next,
+      USER_OPERATION,
+      { agent: true, admit: requireExecReady },
+    )
+  }
 
   @All(':boxId/exec')
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
@@ -520,7 +586,13 @@ export class BoxliteProxyController {
     policy: ProxyActivityPolicy,
     // admit throws to refuse the request after activity is recorded and before
     // any resume.
-    opts?: { ws?: boolean; proxyTimeoutMs?: number; admit?: ProxyAdmission; operation?: ProxiedOperation },
+    opts?: {
+      ws?: boolean
+      proxyTimeoutMs?: number
+      admit?: ProxyAdmission
+      operation?: ProxiedOperation
+      agent?: boolean
+    },
   ) {
     const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (!box) {
@@ -541,6 +613,7 @@ export class BoxliteProxyController {
         .catch((err) => this.logger.warn(`updateLastActivityAt failed for ${box.id}: ${err}`))
     }
 
+    if (opts?.agent && res.destroyed) return
     if (policy.activity && typeof box.autoStop === 'number' && box.autoStop > 0) {
       // A long-running operation (a file upload/download, a streaming exec) is
       // still activity for its whole lifetime, not just its first request.
@@ -572,6 +645,7 @@ export class BoxliteProxyController {
     }
 
     const runner = await this.runnerService.findOne(box.runnerId)
+    if (opts?.agent && res.destroyed) return
     if (!runner) {
       throw new NotFoundException(`Runner for box ${boxId} not found`)
     }
@@ -579,6 +653,15 @@ export class BoxliteProxyController {
     const targetUrl = runner.apiUrl || runner.proxyUrl
     if (!targetUrl) {
       throw new NotFoundException(`Runner endpoint for box ${boxId} not found`)
+    }
+
+    if (opts?.agent) {
+      this.agentProxy ??= createAgentProxy()
+      return this.agentProxy(req, res, next, {
+        target: targetUrl,
+        path: targetPathForRunnerBox(box.id),
+        apiKey: runner.apiKey,
+      })
     }
 
     const proxyOptions: Options = {

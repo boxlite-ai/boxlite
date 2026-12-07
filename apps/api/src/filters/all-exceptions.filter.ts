@@ -19,8 +19,9 @@ import {
 } from '@nestjs/common'
 import { ThrottlerException } from '@nestjs/throttler'
 import { FailedAuthTrackerService } from '../auth/failed-auth-tracker.service'
+import { isAgentApiPath } from '../boxlite-rest/agent-path'
 
-const ADMIN_ERRORS: Record<number, [string, string]> = {
+const API_ERRORS: Record<number, [string, string]> = {
   400: ['InvalidArgumentError', 'invalid_argument'],
   401: ['AuthError', 'unauthenticated'],
   403: ['AuthError', 'permission_denied'],
@@ -43,6 +44,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const response = ctx.getResponse<Response>()
     const request = ctx.getRequest<Request>()
     const isAdminApi = /^\/(?:api\/)?v1\/organizations(?:\/|$)/.test(request.path)
+    const isAgentApi = isAgentApiPath(request.path)
 
     let statusCode: number
     let error: string
@@ -60,7 +62,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
     // routes ignore case, so the check does too.
     const path = request.path.toLowerCase()
     const servesDashboard = !path.startsWith('/api/') && !path.startsWith('/.well-known/')
-    if (exception instanceof NotFoundException && servesDashboard && !isAdminApi) {
+    if (exception instanceof NotFoundException && servesDashboard && !isAdminApi && !isAgentApi) {
       const response = ctx.getResponse()
       response.sendFile(join(__dirname, '..', 'dashboard', 'index.html'))
       return
@@ -112,9 +114,9 @@ export class AllExceptionsFilter implements ExceptionFilter {
       statusCode = HttpStatus.INTERNAL_SERVER_ERROR
     }
 
-    if (isAdminApi) {
-      const [type, code] = ADMIN_ERRORS[statusCode] ?? ['InternalError', 'internal']
-      const requestId = response.getHeader('X-Request-Id')
+    if (isAdminApi || isAgentApi) {
+      const [type, code] = API_ERRORS[statusCode] ?? ['InternalError', 'internal']
+      const requestId = response.getHeader('X-Request-Id') ?? (isAgentApi ? request.get('X-Request-Id') : undefined)
       response
         .status(statusCode)
         .json({ error: { message, type, code, ...(typeof requestId === 'string' ? { request_id: requestId } : {}) } })

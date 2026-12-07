@@ -106,6 +106,14 @@ export class McpCatalog {
         if (typeof operationId !== 'string' || this.operations.has(operationId) || !admit(operationId)) {
           continue
         }
+        // A tool call returns a complete result and cannot subscribe to a live event stream.
+        if (
+          Object.values(operation.responses ?? {}).some((raw) => {
+            const response = resolve(raw) as { content?: Record<string, unknown> }
+            return response?.content && 'text/event-stream' in response.content
+          })
+        )
+          continue
         const op = toOperation(operationId, method, toRoute(path), shared, operation, resolve)
         if (this.sources.served(op)) {
           this.operations.set(operationId, op)

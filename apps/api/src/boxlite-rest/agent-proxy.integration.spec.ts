@@ -1,0 +1,318 @@
+/* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { setTimeout as delay } from 'node:timers/promises'
+import { ExecutionContext, INestApplication, UnauthorizedException } from '@nestjs/common'
+import { Test } from '@nestjs/testing'
+import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
+import { OpenFeature, TypedInMemoryProvider } from '@openfeature/server-sdk'
+import { AUDIT_CONTEXT_KEY } from '../audit/decorators/audit.decorator'
+import { CombinedAuthGuard } from '../auth/combined-auth.guard'
+import { BoxAutoResumeService } from '../box/services/box-auto-resume.service'
+import { BoxService } from '../box/services/box.service'
+import { RunnerService } from '../box/services/runner.service'
+import { BodyParserErrorModule } from '../common/modules/body-parser-error.module'
+import { AllExceptionsFilter } from '../filters/all-exceptions.filter'
+import { useApiBodyParsers } from '../mcp/mcp-body'
+import { OrganizationService } from '../organization/services/organization.service'
+import { OrganizationUserService } from '../organization/services/organization-user.service'
+import { BoxliteProxyController } from './boxlite-proxy.controller'
+import { RequestReplayInterceptor } from './request-replay.interceptor'
+
+// Load the real ESM proxy using the Node loader used in production.
+jest.mock('http-proxy-middleware', () =>
+  process.getBuiltinModule('node:module').createRequire(__filename)('http-proxy-middleware'),
+)
+
+describe('hosted Agent proxy', () => {
+  let app: INestApplication
+  let runner: Server
+  let base: string
+  let reply: (req: IncomingMessage, res: ServerResponse, body: string) => void
+  let calls: number
+  const running = {
+    id: 'real-box',
+    runnerId: 'runner',
+    state: 'started',
+    desiredState: 'started',
+    autoResume: false,
+    autoStop: 0,
+  }
+  const lookup = jest.fn()
+  const resume = jest.fn()
+  const activity = jest.fn().mockResolvedValue(undefined)
+  const setFlag = (enabled: boolean) =>
+    OpenFeature.setProviderAndWait(
+      new TypedInMemoryProvider({
+        agent_api: { variants: { enabled }, defaultVariant: 'enabled', disabled: false },
+      }),
+    )
+
+  beforeAll(async () => {
+    runner = createServer(async (req, res) => {
+      calls++
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      reply(req, res, Buffer.concat(chunks).toString())
+    })
+    runner.listen(0, '127.0.0.1')
+    await once(runner, 'listening')
+    const apiUrl = `http://127.0.0.1:${(runner.address() as AddressInfo).port}`
+    const module = await Test.createTestingModule({
+      imports: [BodyParserErrorModule],
+      controllers: [BoxliteProxyController],
+      providers: [
+        { provide: BoxService, useValue: { findOneByIdOrName: lookup, updateLastActivityAt: activity } },
+        { provide: RunnerService, useValue: { findOne: async () => ({ apiUrl, apiKey: 'runner-token' }) } },
+        { provide: BoxAutoResumeService, useValue: { ensureReady: resume } },
+        { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
+        { provide: OrganizationUserService, useValue: { findOne: async () => ({ role: 'member' }) } },
+        { provide: getRedisConnectionToken(), useValue: { get: async () => null, set: async () => 'OK' } },
+      ],
+    })
+      .useMocker(() => ({}))
+      .overrideGuard(CombinedAuthGuard)
+      .useValue({
+        canActivate(context: ExecutionContext) {
+          const req = context.switchToHttp().getRequest()
+          if (req.headers['x-anonymous']) throw new UnauthorizedException()
+          req.user = {
+            userId: 'caller',
+            role: 'user',
+            organizationId: 'org',
+            apiKey: {
+              organizationId: 'org',
+              permissions: req.headers['x-read-only'] ? [] : ['write:boxes'],
+            },
+          }
+          return true
+        },
+      })
+      .compile()
+    app = module.createNestApplication({ bodyParser: false })
+    useApiBodyParsers(app)
+    app.setGlobalPrefix('api')
+    app.useGlobalFilters(new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never))
+    app.useGlobalInterceptors(new RequestReplayInterceptor({} as never))
+    await app.listen(0, '127.0.0.1')
+    base = (await app.getUrl()) + '/api/v1/default/boxes/my-box/agents'
+  })
+  beforeEach(async () => {
+    await setFlag(true)
+    calls = 0
+    activity.mockClear()
+    resume.mockClear()
+    lookup.mockResolvedValue(running)
+    reply = (req, res, body) =>
+      res.end(JSON.stringify({ method: req.method, url: req.url, headers: req.headers, body }))
+  })
+  afterAll(async () => {
+    await app?.close()
+    runner?.closeAllConnections()
+    if (runner?.listening) await new Promise<void>((resolve) => runner.close(() => resolve()))
+    await OpenFeature.clearProviders()
+  })
+
+  it.each([
+    ['POST', ''],
+    ['GET', '/a%2Fb'],
+    ['POST', '/a%2Fb/close'],
+    ['POST', '/a%2Fb/turns'],
+    ['GET', '/a%2Fb/turns/t%25'],
+    ['GET', '/a%2Fb/events?turn_id=t%2B1'],
+    ['POST', '/a%2Fb/requests/r%2Fq/respond'],
+    ['POST', '/a%2Fb/turns/t%25/steer'],
+    ['POST', '/a%2Fb/turns/t%25/interrupt'],
+  ])('forwards %s agents%s to its runner Box', async (method, suffix) => {
+    const body = method === 'POST' ? '{"test":false}' : undefined
+    const res = await fetch(base + suffix, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer caller-token',
+        'Idempotency-Key': 'adapter-key',
+        'Last-Event-ID': 'cursor',
+        'X-Request-Id': 'trace',
+      },
+      body,
+    })
+    expect(res.status).toBe(200)
+    expect(await res.json()).toMatchObject({
+      method,
+      url: '/v1/boxes/real-box/agents' + suffix,
+      body: body ?? '',
+      headers: {
+        authorization: 'Bearer runner-token',
+        'idempotency-key': 'adapter-key',
+        'last-event-id': 'cursor',
+        'x-request-id': 'trace',
+      },
+    })
+    expect(lookup).toHaveBeenCalledWith('my-box', 'org')
+    expect(calls).toBe(1)
+    expect(activity).toHaveBeenCalledWith('real-box', expect.any(Date))
+    await setFlag(false)
+    expect((await fetch(base + suffix, { method })).status).toBe(404)
+    expect(calls).toBe(1)
+  })
+
+  it('audits six mutations on response completion', () => {
+    const actions = {
+      createAgent: 'create_agent',
+      closeAgent: 'close_agent',
+      sendAgentTurn: 'send_agent_turn',
+      respondAgentRequest: 'respond_agent_request',
+      steerAgentTurn: 'steer_agent_turn',
+      interruptAgentTurn: 'interrupt_agent_turn',
+    }
+    for (const [method, action] of Object.entries(actions)) {
+      expect(Reflect.getMetadata(AUDIT_CONTEXT_KEY, BoxliteProxyController.prototype[method])).toMatchObject({
+        action,
+        completion: 'response',
+      })
+    }
+    for (const method of ['getAgent', 'getAgentTurn', 'getAgentEvents']) {
+      expect(Reflect.getMetadata(AUDIT_CONTEXT_KEY, BoxliteProxyController.prototype[method])).toBeUndefined()
+    }
+  })
+
+  it('gates reads by permission, flag and Box readiness before dispatch', async () => {
+    const anonymous = await fetch(base + '/a', { headers: { 'x-anonymous': 'yes' } })
+    expect(anonymous.status).toBe(401)
+    expect(await anonymous.json()).toMatchObject({ error: { code: 'unauthenticated' } })
+    const denied = await fetch(base + '/a', { headers: { 'x-read-only': 'yes' } })
+    expect(denied.status).toBe(403)
+    expect(await denied.json()).toMatchObject({ error: { code: 'permission_denied' } })
+    lookup.mockResolvedValue({ ...running, state: 'stopped', desiredState: 'stopped' })
+    expect((await fetch(base + '/a')).status).toBe(409)
+    lookup.mockResolvedValue(undefined)
+    expect((await fetch(base + '/a')).status).toBe(404)
+    expect(calls).toBe(0)
+  })
+  it.each([
+    [400, '{', 'invalid_argument'],
+    [413, JSON.stringify('x'.repeat(110_000)), 'resource_exhausted'],
+  ] as const)('returns the Agent envelope for parser status %s', async (status, body, code) => {
+    const res = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json' }, body })
+    expect(res.status).toBe(status)
+    expect(await res.json()).toMatchObject({ error: { code } })
+    expect(calls).toBe(0)
+  })
+  it('awaits auto-resume before sending the request', async () => {
+    lookup.mockResolvedValue({ ...running, state: 'stopped', desiredState: 'stopped', autoResume: true })
+    const entered = Promise.withResolvers<void>()
+    const ready = Promise.withResolvers<void>()
+    resume.mockImplementationOnce(() => {
+      entered.resolve()
+      return ready.promise
+    })
+    const response = fetch(base + '/a')
+    try {
+      await entered.promise
+      expect(calls).toBe(0)
+    } finally {
+      ready.resolve()
+    }
+    expect((await response).status).toBe(200)
+  })
+  it('preserves the status, body and headers of a runner rejection', async () => {
+    const body = '{"error":{"code":"not_found","message":"unknown agent"}}'
+    reply = (_req, res) => {
+      res.writeHead(404, { 'content-type': 'application/json', 'x-runner': 'agent' })
+      res.end(body)
+    }
+    const result = await fetch(base + '/different/events')
+    expect(result.status).toBe(404)
+    expect(result.headers.get('x-runner')).toBe('agent')
+    expect(await result.text()).toBe(body)
+  })
+  it('preserves opaque ID boundaries and the raw query at the runner', async () => {
+    const origin = new URL(base)
+    // Supply the HTTP request target directly so the test client does not normalize dot segments.
+    const path = '/%2e/turns/%2e%2e?tag=a%2Fb&tag=%2B'
+    const result = await new Promise<string>((resolve, reject) => {
+      request({ hostname: origin.hostname, port: origin.port, path: origin.pathname + path }, (res) => {
+        let body = ''
+        res.setEncoding('utf8').on('data', (chunk) => {
+          body += chunk
+        })
+        res.once('end', () => resolve(body))
+        res.once('error', reject)
+      })
+        .once('error', reject)
+        .end()
+    })
+    expect(JSON.parse(result).url).toBe('/v1/boxes/real-box/agents/./turns/..?tag=a%2Fb&tag=%2B')
+  })
+  it('closes the runner and stops activity when the client cancels before headers', async () => {
+    lookup.mockResolvedValue({ ...running, autoStop: 0.1 })
+    const received = Promise.withResolvers<ServerResponse>()
+    reply = (_req, res) => received.resolve(res)
+    const abort = new AbortController()
+    const response = fetch(base + '/a/events', { signal: abort.signal })
+    const rejected = expect(response).rejects.toMatchObject({ name: 'AbortError' })
+    try {
+      const upstream = await received.promise
+      const closed = once(upstream, 'close')
+      abort.abort()
+      await Promise.all([closed, rejected])
+      const count = activity.mock.calls.length
+      await delay(150)
+      expect(activity).toHaveBeenCalledTimes(count)
+    } finally {
+      abort.abort()
+    }
+  })
+  it('signals a broken stream when the runner disconnects after headers', async () => {
+    const received = Promise.withResolvers<ServerResponse>()
+    reply = (_req, res) => {
+      received.resolve(res)
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: start\n\n')
+    }
+    const res = await fetch(base + '/a/events')
+    assert(res.body)
+    const stream = res.body.getReader()
+    expect(new TextDecoder().decode((await stream.read()).value)).toBe('data: start\n\n')
+    const upstream = await received.promise
+    upstream.destroy()
+    await expect(stream.read()).rejects.toThrow()
+  })
+  it('reports uncertain submission once when the runner drops the connection', async () => {
+    reply = (req) => req.socket.destroy()
+    const res = await fetch(base + '/a/turns', { method: 'POST' })
+    expect(res.status).toBe(503)
+    expect(await res.json()).toMatchObject({
+      error: { code: 'upstream_unavailable', message: expect.stringContaining('unknown') },
+    })
+    expect(calls).toBe(1)
+  })
+  it('delivers runner headers before the first event, then forwards bytes and closes upstream', async () => {
+    const received = Promise.withResolvers<ServerResponse>()
+    reply = (_req, res) => {
+      received.resolve(res)
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'x-runner': 'ready' })
+      res.flushHeaders()
+    }
+    const abort = new AbortController()
+    try {
+      const response = await fetch(base + '/a/events', { signal: abort.signal })
+      expect(response.headers.get('x-runner')).toBe('ready')
+      assert(response.body)
+      const reader = response.body.getReader()
+      const upstream = await received.promise
+      const closed = once(upstream, 'close')
+      for (const bytes of [': heartbeat\n\n', 'data: next\n\n']) {
+        upstream.write(bytes)
+        expect(new TextDecoder().decode((await reader.read()).value)).toBe(bytes)
+      }
+      abort.abort()
+      await closed
+    } finally {
+      abort.abort()
+    }
+  })
+})
