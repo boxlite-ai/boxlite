@@ -591,6 +591,91 @@ describe('runner proxy telemetry', () => {
     expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
   })
 
+  it('finishes authentication when the client closes as authentication starts', async () => {
+    const { service } = wsHarness()
+    const clientSocket = socket()
+    Object.defineProperty(clientSocket, 'destroyed', {
+      get: jest.fn().mockReturnValueOnce(false).mockReturnValueOnce(true),
+    })
+
+    await service.upgrade(
+      {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer blk_live_test' },
+      } as any,
+      clientSocket as any,
+      Buffer.alloc(0),
+    )
+
+    expect((service as any).apiKeyService.getApiKeyByValue).not.toHaveBeenCalled()
+    expect(spans('box.exec.ws_auth')[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
+  })
+
+  it('finishes lookup when the client closes as lookup starts', async () => {
+    const { service } = wsHarness()
+    const clientSocket = socket()
+    Object.defineProperty(clientSocket, 'destroyed', {
+      get: jest
+        .fn()
+        .mockReturnValueOnce(false)
+        .mockReturnValueOnce(false)
+        .mockReturnValueOnce(false)
+        .mockReturnValue(true),
+    })
+
+    await service.upgrade(
+      {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer blk_live_test' },
+      } as any,
+      clientSocket as any,
+      Buffer.alloc(0),
+    )
+
+    expect((service as any).boxService.findOneByIdOrName).not.toHaveBeenCalled()
+    expect(spans('box.exec.ws_lookup')[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
+  })
+
+  it('fails the upgrade when the box no longer exists', async () => {
+    const { service } = wsHarness()
+    jest.mocked((service as any).boxService.findOneByIdOrName).mockResolvedValue(null)
+    const clientSocket = socket()
+
+    await service.upgrade(
+      {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer blk_live_test' },
+      } as any,
+      clientSocket as any,
+      Buffer.alloc(0),
+    )
+
+    expect(clientSocket.write).toHaveBeenCalledWith(expect.stringContaining('HTTP/1.1 404 Not Found'))
+    expect(spans('box.exec.ws_lookup')[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
+  })
+
+  it('fails the upgrade when the runner no longer exists', async () => {
+    const { service } = wsHarness()
+    jest.mocked((service as any).runnerService.findOne).mockResolvedValue(null)
+    const clientSocket = socket()
+
+    await service.upgrade(
+      {
+        url: '/api/v1/org-1/boxes/public-box/executions/exec-1/attach',
+        headers: { authorization: 'Bearer blk_live_test' },
+      } as any,
+      clientSocket as any,
+      Buffer.alloc(0),
+    )
+
+    expect(clientSocket.write).toHaveBeenCalledWith(expect.stringContaining('HTTP/1.1 404 Not Found'))
+    expect(spans('box.exec.ws_lookup')[0].status.code).toBe(SpanStatusCode.ERROR)
+    expect(spans('box.exec.ws')[0].status.code).toBe(SpanStatusCode.ERROR)
+  })
+
   it('records a client disconnect during audit creation as an unsuccessful upgrade', async () => {
     const { service } = wsHarness()
     const clientSocket = socket()
