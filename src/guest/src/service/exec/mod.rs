@@ -36,9 +36,10 @@ use crate::service::exec::registry::ExecutionLookup;
 use crate::service::exec::state::ExecutionExit;
 use crate::service::server::GuestServer;
 use boxlite_shared::{
-    constants::executor as executor_const, AttachRequest, ExecError, ExecOutput, ExecRequest,
-    ExecResponse, ExecStdin, Execution, KillRequest, KillResponse, ResizeTtyRequest,
-    ResizeTtyResponse, SendInputAck, WaitRequest, WaitResponse,
+    constants::executor as executor_const, exec_stream_response::Event as ExecStreamEvent,
+    AttachRequest, ExecError, ExecOutput, ExecRequest, ExecResponse, ExecStdin,
+    ExecStreamOutputFinished, ExecStreamResponse, Execution, KillRequest, KillResponse,
+    ResizeTtyRequest, ResizeTtyResponse, SendInputAck, WaitRequest, WaitResponse,
 };
 use futures::stream::{Stream, StreamExt as _};
 use std::future::Future;
@@ -69,7 +70,7 @@ impl GuestServer {
         &self,
         exec_id: &str,
     ) -> Result<mpsc::Receiver<Result<ExecOutput, Status>>, ExecutionError> {
-        info!(execution_id = %exec_id, "attach request");
+        debug!(execution_id = %exec_id, "attach request");
         match self.execution_lookup(exec_id).await? {
             ExecutionLookup::Live(state) => match state.attach(exec_id).await {
                 Ok(output) => Ok(output),
@@ -121,12 +122,7 @@ impl GuestServer {
         exec_id: &str,
     ) -> Result<ExecutionExit, ExecutionError> {
         debug!(execution_id = %exec_id, "wait request");
-        match self.execution_lookup(exec_id).await? {
-            ExecutionLookup::Live(state) => Ok(state.wait_exit(exec_id).await),
-            ExecutionLookup::Retained { snapshot, .. } | ExecutionLookup::Tombstone(snapshot) => {
-                Ok(snapshot.exit)
-            }
-        }
+        Ok(wait_for_execution(self.execution_lookup(exec_id).await?, exec_id).await)
     }
 
     /// Signal the execution. `false` means the process had already exited.
@@ -219,6 +215,29 @@ impl Execution for GuestServer {
         Ok(Response::new(start_execution(self, req, None).await))
     }
 
+    type ExecStreamStream =
+        Pin<Box<dyn Stream<Item = Result<ExecStreamResponse, Status>> + Send + 'static>>;
+
+    async fn exec_stream(
+        &self,
+        request: Request<ExecRequest>,
+    ) -> Result<Response<Self::ExecStreamStream>, Status> {
+        let started = start_execution(self, request.into_inner(), None).await;
+        if started.error.is_some() {
+            return Ok(Response::new(Box::pin(futures::stream::iter([Ok(
+                exec_stream_frame(ExecStreamEvent::Started(started)),
+            )]))));
+        }
+
+        let id = started.execution_id.clone();
+        let lookup = self.execution_lookup(&id).await;
+        let output = self.attach_execution(&id).await;
+        let exit = async move { Ok(wait_for_execution(lookup?, &id).await.into()) };
+        Ok(Response::new(Box::pin(execution_frames(
+            started, output, exit,
+        ))))
+    }
+
     async fn list_executions(
         &self,
         _request: Request<boxlite_shared::ListExecutionsRequest>,
@@ -267,13 +286,7 @@ impl Execution for GuestServer {
         let exit = self
             .wait_execution(&request.into_inner().execution_id)
             .await?;
-        Ok(Response::new(WaitResponse {
-            exit_code: exit.exit_code,
-            signal: exit.signal,
-            timed_out: false,
-            duration_ms: 0,
-            error_message: exit.error_message,
-        }))
+        Ok(Response::new(exit.into()))
     }
 
     async fn kill(&self, request: Request<KillRequest>) -> Result<Response<KillResponse>, Status> {
@@ -311,6 +324,85 @@ impl Execution for GuestServer {
                 error: Some(reason.to_string()),
             },
         }))
+    }
+}
+
+async fn wait_for_execution(lookup: ExecutionLookup, exec_id: &str) -> ExecutionExit {
+    match lookup {
+        ExecutionLookup::Live(state) => state.wait_exit(exec_id).await,
+        ExecutionLookup::Retained { snapshot, .. } | ExecutionLookup::Tombstone(snapshot) => {
+            snapshot.exit
+        }
+    }
+}
+
+impl From<ExecutionExit> for WaitResponse {
+    fn from(exit: ExecutionExit) -> Self {
+        Self {
+            exit_code: exit.exit_code,
+            signal: exit.signal,
+            timed_out: false,
+            duration_ms: 0,
+            error_message: exit.error_message,
+        }
+    }
+}
+
+fn exec_stream_frame(event: ExecStreamEvent) -> ExecStreamResponse {
+    ExecStreamResponse { event: Some(event) }
+}
+
+fn execution_frames(
+    started: ExecResponse,
+    output: Result<mpsc::Receiver<Result<ExecOutput, Status>>, ExecutionError>,
+    exit: impl Future<Output = Result<WaitResponse, Status>> + Send,
+) -> impl Stream<Item = Result<ExecStreamResponse, Status>> + Send {
+    async_stream::stream! {
+        yield Ok(exec_stream_frame(ExecStreamEvent::Started(started)));
+        tokio::pin!(exit);
+        let mut exited = None;
+        let diagnostic = match output {
+            Ok(mut output) => loop {
+                tokio::select! {
+                    biased;
+                    result = &mut exit, if exited.is_none() => {
+                        let status = match result {
+                            Ok(status) => status,
+                            Err(error) => {
+                                yield Err(error);
+                                return;
+                            }
+                        };
+                        // Keep Wait independent of EOF, which a descendant
+                        // can hold open indefinitely. No early frame is needed
+                        // if the output receiver is already drained.
+                        if !(output.is_closed() && output.is_empty()) {
+                            yield Ok(exec_stream_frame(ExecStreamEvent::ProcessExited(status.clone())));
+                        }
+                        exited = Some(status);
+                    }
+                    next = output.recv() => match next {
+                        Some(Ok(event)) => yield Ok(exec_stream_frame(ExecStreamEvent::Output(event))),
+                        Some(Err(error)) => break format!("Attach stream error: {error}"),
+                        None => break String::new(),
+                    },
+                }
+            },
+            Err(error) => format!("Attach failed: {}", Status::from(error)),
+        };
+        // If exit was already reported, a clean final frame can also close
+        // the output channels. Send a separate marker when EOF comes first
+        // or when a diagnostic must be delivered.
+        if exited.is_none() || !diagnostic.is_empty() {
+            yield Ok(exec_stream_frame(ExecStreamEvent::OutputFinished(
+                ExecStreamOutputFinished { diagnostic },
+            )));
+        }
+        let status = match exited {
+            Some(status) => Ok(status),
+            None => exit.await,
+        };
+        yield status.map(|status| exec_stream_frame(ExecStreamEvent::Exit(status)));
     }
 }
 
@@ -358,6 +450,17 @@ async fn start_execution(
         };
 
     let reservation = if ssh_workload.is_some() {
+        if server
+            .shutting_down
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || server.registry.is_shutting_down().await
+        {
+            return error_response(
+                execution_id,
+                "execution_cancelled",
+                "Execution registry is shutting down",
+            );
+        }
         if server.registry.exists(&execution_id).await {
             return error_response(execution_id, "execution_exists", "Execution already exists");
         }
@@ -633,9 +736,8 @@ async fn spawn_with_executor(
                     format!("Invalid {}: missing container_id", executor_const::ENV_VAR),
                 ));
             }
-            // Caller-controllable (a client can override BOXLITE_EXECUTOR in its
-            // exec env) and joined into a filesystem path below, so require a
-            // single normal component — `..`/`/…` must not escape containers/.
+            // BOXLITE_EXECUTOR can be overridden by the caller. Require the
+            // same single-component ID shape as the container's state paths.
             if !is_single_path_component(container_id) {
                 return Err(spawn_error(
                     execution_id,
@@ -650,21 +752,6 @@ async fn spawn_with_executor(
                 container_id = %container_id,
                 "Using ContainerExecutor"
             );
-            // Refuse exec in a stopped container before asking the runner to
-            // build a tenant. Include init's exit code when it is available.
-            // Presence is the signal: even a torn record means init is gone.
-            let exit_file = server.layout.shared().container(container_id).exit_file();
-            if exit_file.exists() {
-                let how = boxlite_shared::layout::ExitRecord::read(&exit_file).map_or_else(
-                    || "init exited".to_string(),
-                    |record| format!("init exited with code {}", record.exit_code),
-                );
-                return Err(spawn_error(
-                    execution_id,
-                    format!("container is not running: {how}"),
-                ));
-            }
-
             // Look up container from registry
             let container_arc = {
                 let containers_guard = server.containers.lock().await;
@@ -675,6 +762,14 @@ async fn spawn_with_executor(
                     )
                 })?
             };
+            // The reaper fills the slot before the exit action writes to
+            // virtiofs. No exec in a container whose init has exited.
+            if let Some(code) = server.init_exit_code(container_id).await {
+                return Err(spawn_error(
+                    execution_id,
+                    format!("container is not running: init exited with code {code}"),
+                ));
+            }
             let executor = ContainerExecutor::new(container_arc);
             let container_ref = executor.container_ref();
             let spawn = match ssh_workload.as_ref() {
@@ -755,13 +850,13 @@ async fn spawn_with_executor(
 /// One revival attempt for a failed exec spawn.
 ///
 /// Retries via `spawn_again` only when the container is provably not running:
-/// a Created container can never have spawned the command (the runner refuses
-/// to build into Created), so the first failure was the Created-window
+/// a non-running container can never have spawned the command (libcontainer
+/// refuses to build into Created), so the first failure was the Created-window
 /// build error and one retry after run_init is safe. A *running* container
-/// must NOT be retried: `spawn_request` can fail while constructing the PTY
-/// handle after spawning the process, and a retry would execute the user's
-/// command twice. A Stopped container fails run_init and the original error
-/// is returned unchanged.
+/// must NOT be retried: `spawn_request` can fail in Phase 2 (the PTY console
+/// handshake) after Phase 1 already spawned the process, and a retry would
+/// execute the user's command twice. A Stopped container fails run_init and
+/// the original error is returned unchanged.
 async fn revive_and_retry<F, Fut, E>(
     container_ref: &std::sync::Arc<tokio::sync::Mutex<crate::container::Container>>,
     spawn_again: F,
@@ -808,7 +903,7 @@ mod container_id_path_tests {
     use nix::unistd::{pipe, write, Pid};
 
     /// The retry gate must not re-spawn when the container is already running:
-    /// `spawn_request` can fail after spawning (PTY handle construction), and
+    /// `spawn_request` can fail after spawning (the PTY console handshake), and
     /// a retry would execute the user's command twice. With the old
     /// `is_running() || run_init()` condition the assertion below fails:
     /// "a running container must not be retried — the command may already have
@@ -867,6 +962,45 @@ mod container_id_path_tests {
             execution_id_for_request(Some("ssh-id"), true).unwrap(),
             "ssh-id"
         );
+    }
+
+    #[tokio::test]
+    async fn ssh_execution_is_rejected_before_spawn_when_shutting_down() {
+        use crate::service::ssh::SshWorkload;
+        use boxlite_shared::ExecRequest;
+        use std::collections::HashMap;
+        use std::sync::atomic::Ordering;
+
+        let make_req = |id: &str| ExecRequest {
+            execution_id: Some(id.to_string()),
+            program: "boxlite-internal:ssh".to_string(),
+            args: Vec::new(),
+            env: HashMap::from([("BOXLITE_EXECUTOR".to_string(), "container=c1".to_string())]),
+            workdir: "/".to_string(),
+            timeout_ms: 0,
+            tty: None,
+            user: None,
+        };
+
+        let server = GuestServer::new(GuestLayout::new());
+        server.shutting_down.store(true, Ordering::SeqCst);
+        let response =
+            super::start_ssh_execution(&server, make_req("ssh-1"), SshWorkload::Shell).await;
+        let error = response
+            .error
+            .expect("shutting_down flag must reject ssh exec");
+        assert_eq!(error.reason, "execution_cancelled");
+        assert_eq!(error.detail, "Execution registry is shutting down");
+
+        let server = GuestServer::new(GuestLayout::new());
+        server.registry.shutdown_all(0).await;
+        let response =
+            super::start_ssh_execution(&server, make_req("ssh-2"), SshWorkload::Shell).await;
+        let error = response
+            .error
+            .expect("registry shutdown must reject ssh exec");
+        assert_eq!(error.reason, "execution_cancelled");
+        assert_eq!(error.detail, "Execution registry is shutting down");
     }
 
     /// A failure that is not a command refusal still reaches the host as an error.
@@ -1307,4 +1441,75 @@ mod container_id_path_tests {
         assert!(stdout.data.is_empty());
         assert_eq!(stdout.total_bytes, Some(0));
     }
+
+    #[tokio::test]
+    async fn spawn_with_executor_rejects_exec_when_container_init_exited() {
+        use super::spawn_with_executor;
+        use crate::container::Container;
+        use boxlite_shared::constants::executor as executor_const;
+        use boxlite_shared::ExecRequest;
+        use nix::sys::signal::Signal;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        for (container_id, status, expected_code) in [
+            ("init-exited-code", ExitStatus::Code(42), 42),
+            (
+                "init-exited-sigterm",
+                ExitStatus::Signal(Signal::SIGTERM),
+                143,
+            ),
+            (
+                "init-exited-sigkill",
+                ExitStatus::Signal(Signal::SIGKILL),
+                137,
+            ),
+        ] {
+            let server = GuestServer::new(GuestLayout::new());
+            let dir = tempfile::tempdir().unwrap();
+            let container = Container::for_unit_test(
+                container_id,
+                dir.path().to_path_buf(),
+                dir.path().join("bundle"),
+            );
+            server
+                .containers
+                .lock()
+                .await
+                .insert(container_id.to_string(), Arc::new(Mutex::new(container)));
+            server
+                .init_exits
+                .lock()
+                .await
+                .insert(container_id.to_string(), ExitSlot::settled(status));
+
+            let mut env = HashMap::new();
+            env.insert(
+                executor_const::ENV_VAR.to_string(),
+                format!("{}={container_id}", executor_const::CONTAINER_KEY),
+            );
+            let req = ExecRequest {
+                program: "/bin/sh".to_string(),
+                args: vec![],
+                env,
+                ..Default::default()
+            };
+
+            let err = match spawn_with_executor(&server, &req, "exec-1", None).await {
+                Ok(_) => panic!("exec must be rejected once container init has exited"),
+                Err(err) => err,
+            };
+            let exec_err = err.error.expect("rejection must include ExecError");
+            assert_eq!(exec_err.reason, "spawn_failed");
+            assert_eq!(
+                exec_err.detail,
+                format!("container is not running: init exited with code {expected_code}")
+            );
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "tests/exec_stream.rs"]
+mod exec_stream_tests;

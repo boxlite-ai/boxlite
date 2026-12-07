@@ -69,6 +69,9 @@ pub struct UserMount {
     pub owner_uid: u32,
     /// Owner GID of host directory (for auto-idmap)
     pub owner_gid: u32,
+    /// Declared after the box was created (requires boot mount recording).
+    #[serde(default)]
+    pub added: bool,
 }
 
 /// Device nodes the host asked to republish inside the container, resolved
