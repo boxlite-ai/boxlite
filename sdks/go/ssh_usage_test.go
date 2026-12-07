@@ -80,6 +80,28 @@ func TestSSHUsageRejectsCanceledAndClosedHandles(t *testing.T) {
 	}
 }
 
+func TestSSHUsageWatchValidatesReceiverContextAndHandle(t *testing.T) {
+	box := newSSHServer(t).box(t)
+	receive := func(*SSHUsageBatch) { t.Error("unexpected batch") }
+
+	if err := box.SSH().RunnerWatchUsage(t.Context(), nil); !IsInvalidArgument(err) {
+		t.Fatalf("nil receiver: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := box.SSH().RunnerWatchUsage(ctx, receive); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled context: %v", err)
+	}
+	var ssh *SSH
+	if err := ssh.RunnerWatchUsage(t.Context(), receive); !IsInvalidState(err) {
+		t.Fatalf("nil SSH handle: %v", err)
+	}
+	box.Close()
+	if err := box.SSH().RunnerWatchUsage(t.Context(), receive); !IsInvalidState(err) {
+		t.Fatalf("closed box: %v", err)
+	}
+}
+
 // Signal when TakeUsage has submitted the native operation and selects a completion.
 type usageWaitContext struct {
 	context.Context
