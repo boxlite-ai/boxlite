@@ -123,7 +123,7 @@ func recoveryHarness(t *testing.T) (Restorer, RestoreRequest, *recoveryNative, *
 	}
 	operations := Operations{Root: filepath.Join(t.TempDir(), "operations")}
 	native.operations, native.target = operations, target
-	return Restorer{Operations: operations, Artifacts: artifacts, Store: store, Backend: native}, request, native, store
+	return Restorer{Operations: operations, Downloads: NewDownloads(artifacts.Root, store), Backend: native}, request, native, store
 }
 
 func TestCheckpointRestoreKindValidation(t *testing.T) {

@@ -151,7 +151,7 @@ func TestCheckpointClientRestorePropagatesInvalidAdmission(t *testing.T) {
 		t.Error("invalid restore reached native REST")
 		w.WriteHeader(http.StatusInternalServerError)
 	})
-	if _, err := client.RestoreCheckpoint(t.Context(), checkpoint.RestoreRequest{}, "bad-attempt", checkpoint.Artifacts{}, nil); err == nil {
+	if _, err := client.RestoreCheckpoint(t.Context(), checkpoint.RestoreRequest{}, "bad-attempt", nil); err == nil {
 		t.Fatal("client accepted invalid checkpoint restore")
 	}
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/boxlite-ai/runner/internal/metrics"
 	runnerapiclient "github.com/boxlite-ai/runner/pkg/apiclient"
 	"github.com/boxlite-ai/runner/pkg/backend"
+	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/storage"
 )
 
@@ -51,6 +52,7 @@ type Executor struct {
 	archiveStore      storage.ArchiveStore
 	migrateWorkDir    string
 	checkpointWorkDir string
+	archiveDownloads  *checkpoint.Downloads
 	operationMu       sync.Mutex
 	boxOperations     map[string]*boxOperation
 	secretFetcher     *secretFetcher
@@ -101,6 +103,7 @@ func NewExecutor(reportCtx context.Context, cfg *ExecutorConfig) (*Executor, err
 		archiveStore:      cfg.ArchiveStore,
 		migrateWorkDir:    cfg.MigrateWorkDir,
 		checkpointWorkDir: cfg.CheckpointWorkDir,
+		archiveDownloads:  checkpoint.NewDownloads(cfg.CheckpointWorkDir, cfg.ArchiveStore),
 		secretFetcher:     newSecretFetcher(os.Getenv("SECRET_SERVER_URL"), os.Getenv("BOXLITE_RUNNER_ATTESTOR")),
 	}, nil
 }

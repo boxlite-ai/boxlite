@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"reflect"
 
-	"github.com/boxlite-ai/runner/pkg/storage"
 	"github.com/google/uuid"
 )
 
@@ -82,8 +81,7 @@ type RestoreResult struct {
 // Lifecycle calls sharing Operations cannot run inside the replacement window.
 type Restorer struct {
 	Operations Operations
-	Artifacts  Artifacts
-	Store      storage.ArchiveStore
+	Downloads  *Downloads
 	Backend    RecoveryBackend
 }
 
@@ -204,7 +202,7 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 		return RestoreResult{}, err
 	}
 	if candidate == nil {
-		download, downloadErr := r.Artifacts.Download(ctx, request.Archive, attemptID, r.Store)
+		download, downloadErr := r.Downloads.Acquire(ctx, request.Archive, attemptID)
 		if downloadErr != nil {
 			return RestoreResult{}, downloadErr
 		}

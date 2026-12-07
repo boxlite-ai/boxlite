@@ -26,15 +26,15 @@ import (
 type checkpointBackend struct {
 	*fakeBackend
 	capture func(context.Context, string, string, string) (checkpoint.CaptureResult, error)
-	restore func(context.Context, checkpoint.RestoreRequest, string, checkpoint.Artifacts, storage.ArchiveStore) (checkpoint.RestoreResult, error)
+	restore func(context.Context, checkpoint.RestoreRequest, string, *checkpoint.Downloads) (checkpoint.RestoreResult, error)
 	start   func()
 }
 
-func (b *checkpointBackend) RestoreCheckpoint(ctx context.Context, request checkpoint.RestoreRequest, attemptID string, artifacts checkpoint.Artifacts, store storage.ArchiveStore) (checkpoint.RestoreResult, error) {
+func (b *checkpointBackend) RestoreCheckpoint(ctx context.Context, request checkpoint.RestoreRequest, attemptID string, downloads *checkpoint.Downloads) (checkpoint.RestoreResult, error) {
 	if b.restore == nil {
 		return checkpoint.RestoreResult{}, errors.New("unexpected checkpoint restore")
 	}
-	return b.restore(ctx, request, attemptID, artifacts, store)
+	return b.restore(ctx, request, attemptID, downloads)
 }
 
 func (b *checkpointBackend) RetireCheckpointTarget(_ context.Context, target string) error {
@@ -82,6 +82,7 @@ func checkpointHarness(t *testing.T) (*harness, *checkpointBackend, *apiclient.J
 	t.Helper()
 	h := newHarness(t, nil)
 	h.executor.checkpointWorkDir = filepath.Join(h.workDir, "checkpoints")
+	h.executor.archiveDownloads = checkpoint.NewDownloads(h.executor.checkpointWorkDir, h.executor.archiveStore)
 	backend := &checkpointBackend{fakeBackend: h.backend}
 	h.executor.backend = backend
 	payload, err := json.Marshal(ExportCheckpointPayload{CheckpointID: uuid.NewString(), ArcPath: "gs://bucket/checkpoints/" + uuid.NewString() + ".boxlite"})
@@ -359,9 +360,9 @@ func TestCheckpointImportJobReportsItsOwnedNativeResult(t *testing.T) {
 	}
 	job.SetPayload(string(payload))
 	var restoreCalls atomic.Int32
-	backend.restore = func(ctx context.Context, actual checkpoint.RestoreRequest, attemptID string, artifacts checkpoint.Artifacts, store storage.ArchiveStore) (checkpoint.RestoreResult, error) {
+	backend.restore = func(ctx context.Context, actual checkpoint.RestoreRequest, attemptID string, downloads *checkpoint.Downloads) (checkpoint.RestoreResult, error) {
 		restoreCalls.Add(1)
-		if actual.Target != testBoxId || actual.OperationID != operationID || attemptID != job.Id || artifacts.Root != h.executor.checkpointWorkDir || store != h.executor.archiveStore {
+		if actual.Target != testBoxId || actual.OperationID != operationID || attemptID != job.Id || downloads != h.executor.archiveDownloads || downloads == nil {
 			t.Error("executor changed recovery identity or transfer ownership")
 		}
 		if ctx.Err() != nil {
@@ -415,7 +416,7 @@ func TestCheckpointJobsRejectInvalidPayloadOwnershipAndConfiguration(t *testing.
 					}
 					job.SetPayload(string(payload))
 				}
-				backend.restore = func(context.Context, checkpoint.RestoreRequest, string, checkpoint.Artifacts, storage.ArchiveStore) (checkpoint.RestoreResult, error) {
+				backend.restore = func(context.Context, checkpoint.RestoreRequest, string, *checkpoint.Downloads) (checkpoint.RestoreResult, error) {
 					t.Error("rejected job reached native restore")
 					return checkpoint.RestoreResult{}, nil
 				}

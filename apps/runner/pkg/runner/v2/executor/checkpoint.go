@@ -100,13 +100,12 @@ func (e *Executor) importCheckpoint(ctx context.Context, job *apiclient.Job) (an
 	if job.ResourceType != "BOX" || request.Target != job.ResourceId {
 		return nil, fmt.Errorf("checkpoint import must own the target BOX job slot")
 	}
-	artifacts, err := e.checkpointSetup(request.Archive.ArcPath)
-	if err != nil {
+	if _, err := e.checkpointSetup(request.Archive.ArcPath); err != nil {
 		return nil, err
 	}
 	restorer, ok := e.backend.(backend.CheckpointRestorer)
 	if !ok {
 		return nil, fmt.Errorf("backend does not support checkpoint restore")
 	}
-	return restorer.RestoreCheckpoint(ctx, request, job.Id, artifacts, e.archiveStore)
+	return restorer.RestoreCheckpoint(ctx, request, job.Id, e.archiveDownloads)
 }

@@ -192,7 +192,8 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 				t.Fatal(err)
 			}
 			request := checkpoint.RestoreRequest{OperationID: uuid.NewString(), Sequence: 1, Target: target, Mode: "recover", Archive: artifact, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target}}
-			result, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), artifacts, store)
+			downloads := checkpoint.NewDownloads(artifacts.Root, store)
+			result, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), downloads)
 			if corrupt {
 				if err == nil {
 					t.Fatal("native disk checksum failure was hidden")
@@ -235,12 +236,12 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 			if err != nil || info.ID != result.NativeID {
 				t.Fatalf("restart lost mapping: %#v %v", info, err)
 			}
-			replay, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), artifacts, store)
+			replay, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), downloads)
 			if err != nil || replay.NativeID != result.NativeID || store.downloads != 1 {
 				t.Fatalf("replay imported again: %#v %v downloads=%d", replay, err, store.downloads)
 			}
 			request.OperationID, request.Sequence = uuid.NewString(), 2
-			second, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), artifacts, store)
+			second, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), downloads)
 			if err != nil || second.NativeID == result.NativeID {
 				t.Fatalf("second replacement: %#v %v", second, err)
 			}

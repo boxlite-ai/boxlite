@@ -1076,13 +1076,24 @@ the large archive while retaining a small record that prevents a late export
 job from capturing the changed source again. These rules apply to checkpoint
 jobs; the migration job sequence keeps its existing export/upload contract.
 
-Checkpoint downloads stay under the fixed
-`<BOXLITE_HOME_DIR>/work/checkpoints/<checkpoint-id>/` root, in a private
-`.download-<import-job-id>-*` directory per import attempt, including
-duplicate deliveries of the same job. Transfer failures, unexpected lengths,
-SHA-256 mismatches and link destinations are rejected and staging is removed.
-Runner owns these cloud metadata checks and the pinned-image/platform-identity
-policy; native runtime has no checkpoint-specific archive preparer.
+On one runner, overlapping checkpoint imports share a single download of the
+same capture, object URI, checkpoint kind, byte length and SHA-256. The runner
+verifies the file before linking it into each import's private
+`.download-<import-job-id>-*` directory under
+`<BOXLITE_HOME_DIR>/work/checkpoints/<checkpoint-id>/`. Each target prepares
+its own manifest alongside that read-only link.
+
+Two Boxes restoring the same checkpoint share these steps:
+
+```text
+                 Time ────────────────────────────────────────────────────→
+Box A            request ─────────────── import A ── release A
+Box B               request ──────────── import B ───────────── release B
+Shared archive   download once → verify → retain for active imports → remove
+```
+
+Canceling one waiter lets the other continue. After the last release, a later
+restore downloads the archive again.
 
 `IMPORT_CHECKPOINT` downloads and verifies SHA-256, imports a candidate under an
 operation-specific native name, publishes its public-to-native identity mapping,

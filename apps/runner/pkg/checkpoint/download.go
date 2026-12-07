@@ -9,24 +9,59 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/boxlite-ai/runner/pkg/storage"
 	"github.com/google/uuid"
 )
 
-// DownloadedArchive owns one import attempt's source file. Keep it until native
-// import finishes; each attempt has a distinct private staging directory.
+// DownloadedArchive owns one import's path. Imports prepare target-specific
+// files beside it and release the shared source when native import finishes.
 type DownloadedArchive struct {
 	Path      string
 	Artifact  Artifact
 	directory string
+	release   func() error
 }
 
-func (d *DownloadedArchive) Close() error { return os.RemoveAll(d.directory) }
+func (a *DownloadedArchive) Close() error {
+	err := os.RemoveAll(a.directory)
+	if a.release != nil {
+		err = errors.Join(err, a.release())
+	}
+	return err
+}
 
-// Download owns cloud integrity checks. Native import subsequently validates
-// archive members, disks and configuration before publishing a replacement.
-func (a Artifacts) Download(ctx context.Context, record Artifact, importJobID string, store storage.ArchiveStore) (_ *DownloadedArchive, err error) {
+// Downloads shares verified archives among restores using one runner's storage credentials.
+type Downloads struct {
+	root   string
+	store  storage.ArchiveStore
+	mu     sync.Mutex
+	active map[downloadKey]*archiveTransfer
+}
+
+type downloadKey struct {
+	Reference
+	size   int64
+	digest string
+}
+
+type archiveTransfer struct {
+	ready  chan struct{}
+	cancel context.CancelFunc
+	users  int
+	// The worker publishes directory and err by closing ready.
+	directory string
+	err       error
+}
+
+// NewDownloads scopes in-flight transfers to a single runner store and work directory.
+func NewDownloads(root string, store storage.ArchiveStore) *Downloads {
+	return &Downloads{root: root, store: store, active: make(map[downloadKey]*archiveTransfer)}
+}
+
+// Acquire returns a private import path to validated bytes. The caller owns Close.
+func (d *Downloads) Acquire(ctx context.Context, record Artifact, importJobID string) (*DownloadedArchive, error) {
 	if err := validateReference(record.Reference); err != nil {
 		return nil, err
 	}
@@ -34,10 +69,10 @@ func (a Artifacts) Download(ctx context.Context, record Artifact, importJobID st
 	if err != nil || id.String() != importJobID || record.SizeBytes <= 0 || !sha256Digest(record.SHA256) || !pinnedImage(record.PinnedImage) {
 		return nil, fmt.Errorf("invalid checkpoint import identity or archive metadata")
 	}
-	if a.Root == "" || store == nil {
+	if d == nil || d.root == "" || d.store == nil {
 		return nil, fmt.Errorf("checkpoint download requires a work directory and archive store")
 	}
-	if scheme, ok := store.(*storage.SchemeArchiveStore); ok {
+	if scheme, ok := d.store.(*storage.SchemeArchiveStore); ok {
 		if err := scheme.Check(record.ArcPath); err != nil {
 			return nil, err
 		}
@@ -45,10 +80,10 @@ func (a Artifacts) Download(ctx context.Context, record Artifact, importJobID st
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(a.Root, 0700); err != nil {
+	if err := os.MkdirAll(d.root, 0700); err != nil {
 		return nil, err
 	}
-	root := filepath.Join(a.Root, record.CheckpointID)
+	root := filepath.Join(d.root, record.CheckpointID)
 	if err := privateDirectory(root); err != nil {
 		return nil, err
 	}
@@ -56,27 +91,99 @@ func (a Artifacts) Download(ctx context.Context, record Artifact, importJobID st
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, os.RemoveAll(directory))
+
+	ref := record.Reference
+	ref.Kind = ref.NormalizedKind()
+	key := downloadKey{Reference: ref, size: record.SizeBytes, digest: record.SHA256}
+	transfer := d.join(ctx, root, key)
+	archive := &DownloadedArchive{
+		Path:      filepath.Join(directory, "archive.boxlite"),
+		Artifact:  record,
+		directory: directory,
+		release:   sync.OnceValue(func() error { return d.release(key, transfer) }),
+	}
+	select {
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-transfer.ready:
+		err = errors.Join(ctx.Err(), transfer.err)
+		if err == nil {
+			err = os.Link(filepath.Join(transfer.directory, "archive.boxlite"), archive.Path)
+		}
+	}
+	if err != nil {
+		return nil, errors.Join(err, archive.Close())
+	}
+	return archive, nil
+}
+
+func (d *Downloads) join(ctx context.Context, root string, key downloadKey) *archiveTransfer {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if t := d.active[key]; t != nil {
+		t.users++
+		return t
+	}
+	// A caller may leave while another import still needs the transfer.
+	worker, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	t := &archiveTransfer{ready: make(chan struct{}), cancel: cancel, users: 1}
+	d.active[key] = t
+	go func() {
+		defer close(t.ready)
+		t.directory, t.err = os.MkdirTemp(root, ".transfer-")
+		if t.err == nil {
+			t.err = d.download(worker, key, filepath.Join(t.directory, "archive.boxlite"))
+		}
+		if t.err != nil {
+			// A fresh attempt may retry while earlier waiters collect their error.
+			d.mu.Lock()
+			d.forget(key, t)
+			d.mu.Unlock()
 		}
 	}()
-	path := filepath.Join(directory, "archive.boxlite")
-	if err := store.Download(ctx, record.ArcPath, path); err != nil {
-		return nil, err
+	return t
+}
+
+// Called with mu held. A retried transfer may already own the same key.
+func (d *Downloads) forget(key downloadKey, t *archiveTransfer) {
+	if d.active[key] == t {
+		delete(d.active, key)
+	}
+}
+
+func (d *Downloads) release(key downloadKey, t *archiveTransfer) error {
+	d.mu.Lock()
+	t.users--
+	last := t.users == 0
+	if last {
+		d.forget(key, t)
+		t.cancel()
+	}
+	d.mu.Unlock()
+	if !last {
+		return nil
+	}
+	// Wait outside the map lock before removing a possibly unfinished write.
+	<-t.ready
+	if t.directory == "" {
+		return nil
+	}
+	return os.RemoveAll(t.directory)
+}
+
+func (d *Downloads) download(ctx context.Context, key downloadKey, path string) error {
+	if err := d.store.Download(ctx, key.ArcPath, path); err != nil {
+		return err
 	}
 	size, digest, err := checksum(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if size != record.SizeBytes {
-		return nil, fmt.Errorf("downloaded checkpoint length does not match its recorded size")
+	if size != key.size {
+		return fmt.Errorf("downloaded checkpoint length does not match its recorded size")
 	}
-	if digest != record.SHA256 {
-		return nil, fmt.Errorf("downloaded checkpoint SHA-256 does not match its record")
+	if digest != key.digest {
+		return fmt.Errorf("downloaded checkpoint SHA-256 does not match its record")
 	}
-	if err := os.Chmod(path, 0400); err != nil {
-		return nil, err
-	}
-	return &DownloadedArchive{Path: path, Artifact: record, directory: directory}, nil
+	return os.Chmod(path, 0400)
 }
