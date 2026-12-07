@@ -242,12 +242,21 @@ impl RegistryClientCache {
         cell
     }
 
-    fn remove_if_uninitialized(&mut self, host: &str, cell: &RegistryClientCell) {
-        if let Some(pos) = self
+    /// Remove an uninitialized slot only when `cell` was the last external
+    /// reference to it. Dropping `cell` under the cache lock keeps the shared
+    /// cell pooled for any concurrent waiter while letting the last failing
+    /// caller reclaim an unused slot.
+    fn remove_if_uninitialized(&mut self, host: &str, cell: RegistryClientCell) {
+        let Some(pos) = self
             .entries
             .iter()
-            .position(|e| e.host == host && Arc::ptr_eq(&e.cell, cell))
-            && !cell.initialized()
+            .position(|e| e.host == host && Arc::ptr_eq(&e.cell, &cell))
+        else {
+            return;
+        };
+        drop(cell);
+        if let Some(once_cell) = Arc::get_mut(&mut self.entries[pos].cell)
+            && !once_cell.initialized()
         {
             self.entries.remove(pos);
         }
@@ -1771,18 +1780,22 @@ impl ImageStore {
             .registry_clients
             .lock()
             .get_or_insert(host, reference.repository());
-        match cell.get_or_try_init(|| self.build_client(host)).await {
-            Ok(client) => Ok(Arc::clone(client)),
+        let result = cell
+            .get_or_try_init(|| self.build_client(host))
+            .await
+            .map(Arc::clone);
+        match result {
+            Ok(client) => Ok(client),
             Err(ClientBuildError::UncachedFallback(client)) => {
                 self.registry_clients
                     .lock()
-                    .remove_if_uninitialized(host, &cell);
+                    .remove_if_uninitialized(host, cell);
                 Ok(client)
             }
             Err(ClientBuildError::Failed(err)) => {
                 self.registry_clients
                     .lock()
-                    .remove_if_uninitialized(host, &cell);
+                    .remove_if_uninitialized(host, cell);
                 Err(err)
             }
         }
@@ -2731,6 +2744,167 @@ pub(super) mod tests {
         assert!(
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "isolated HTTP client_for fallback retry test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[tokio::test]
+    async fn client_for_http_registry_keeps_recovered_waiter_client_pooled() {
+        use std::future::Future;
+        use std::task::Poll;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        const CHILD_HTTP_WAITER_ENV: &str = "BOXLITE_TEST_CLIENT_FOR_HTTP_FALLBACK_WAITER";
+        if let Some(cert_file) = std::env::var_os(CHILD_HTTP_WAITER_ENV) {
+            let cert_path = std::path::PathBuf::from(cert_file);
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(&dir.path().join("test.db")).unwrap();
+            let store = ImageStore::new(
+                dir.path().join("images"),
+                db,
+                vec![ImageRegistry::http("registry.local:5000")],
+                None,
+            )
+            .unwrap();
+            let reference: Reference = "registry.local:5000/acme/app:v1".parse().unwrap();
+
+            let mut first_fut = Box::pin(store.client_for(&reference));
+            let mut second_fut = Box::pin(store.client_for(&reference));
+
+            let first_poll =
+                std::future::poll_fn(|cx| Poll::Ready(first_fut.as_mut().poll(cx))).await;
+            assert!(
+                first_poll.is_pending(),
+                "first client_for must be in-flight while the waiter queues on the shared cell"
+            );
+            let second_poll =
+                std::future::poll_fn(|cx| Poll::Ready(second_fut.as_mut().poll(cx))).await;
+            assert!(
+                second_poll.is_pending(),
+                "second client_for must queue behind the first call on the shared cell"
+            );
+
+            let first = first_fut.await.expect(
+                "first HTTP client_for must return a one-off fallback client while CA is missing",
+            );
+
+            let (ca_pem, _) = tls_issued_by_a_private_ca();
+            std::fs::write(&cert_path, ca_pem).unwrap();
+
+            let recovered = second_fut
+                .await
+                .expect("waiting client_for must build a healthy client once CA recovers");
+            assert!(
+                !Arc::ptr_eq(&first, &recovered),
+                "waiter must build a fresh healthy client instead of reusing the fallback client"
+            );
+
+            let third = store.client_for(&reference).await.unwrap();
+            assert!(
+                Arc::ptr_eq(&recovered, &third),
+                "subsequent client_for must reuse the waiter's recovered pooled client"
+            );
+            assert_eq!(store.registry_clients.lock().entries.len(), 1);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("does-not-exist-ca.pem");
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "images::store::tests::client_for_http_registry_keeps_recovered_waiter_client_pooled",
+                "--nocapture",
+            ])
+            .env(CHILD_HTTP_WAITER_ENV, &cert_path)
+            .env("SSL_CERT_FILE", &cert_path)
+            .env_remove("SSL_CERT_DIR")
+            .kill_on_drop(true);
+        let output = timeout(Duration::from_secs(10), command.output())
+            .await
+            .expect("isolated HTTP client_for waiter recovery test must finish")
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated HTTP client_for waiter recovery test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[tokio::test]
+    async fn client_for_https_registry_keeps_recovered_waiter_client_pooled() {
+        use std::future::Future;
+        use std::task::Poll;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        const CHILD_HTTPS_WAITER_ENV: &str = "BOXLITE_TEST_CLIENT_FOR_HTTPS_FAILED_WAITER";
+        if let Some(cert_file) = std::env::var_os(CHILD_HTTPS_WAITER_ENV) {
+            let cert_path = std::path::PathBuf::from(cert_file);
+            let dir = tempfile::tempdir().unwrap();
+            let store = store_with_tmp(dir.path());
+            let reference: Reference = "quay.io/acme/app:v1".parse().unwrap();
+
+            let mut first_fut = Box::pin(store.client_for(&reference));
+            let mut second_fut = Box::pin(store.client_for(&reference));
+
+            let first_poll =
+                std::future::poll_fn(|cx| Poll::Ready(first_fut.as_mut().poll(cx))).await;
+            assert!(
+                first_poll.is_pending(),
+                "first client_for must be in-flight while the waiter queues on the shared cell"
+            );
+            let second_poll =
+                std::future::poll_fn(|cx| Poll::Ready(second_fut.as_mut().poll(cx))).await;
+            assert!(
+                second_poll.is_pending(),
+                "second client_for must queue behind the first call on the shared cell"
+            );
+
+            assert!(
+                first_fut.await.is_err(),
+                "first HTTPS client_for must fail while SSL_CERT_FILE is unreadable"
+            );
+
+            let (ca_pem, _) = tls_issued_by_a_private_ca();
+            std::fs::write(&cert_path, ca_pem).unwrap();
+
+            let recovered = second_fut
+                .await
+                .expect("waiting HTTPS client_for must build a healthy client once CA recovers");
+            let third = store.client_for(&reference).await.unwrap();
+            assert!(
+                Arc::ptr_eq(&recovered, &third),
+                "subsequent HTTPS client_for must reuse the waiter's recovered pooled client"
+            );
+            assert_eq!(store.registry_clients.lock().entries.len(), 1);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("does-not-exist-ca.pem");
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "images::store::tests::client_for_https_registry_keeps_recovered_waiter_client_pooled",
+                "--nocapture",
+            ])
+            .env(CHILD_HTTPS_WAITER_ENV, &cert_path)
+            .env("SSL_CERT_FILE", &cert_path)
+            .env_remove("SSL_CERT_DIR")
+            .kill_on_drop(true);
+        let output = timeout(Duration::from_secs(10), command.output())
+            .await
+            .expect("isolated HTTPS client_for waiter recovery test must finish")
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated HTTPS client_for waiter recovery test failed:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -5868,11 +6042,11 @@ pub(super) mod tests {
 
         // Replaced cell must not be removed by an older ptr.
         let stale_cell: RegistryClientCell = Arc::new(OnceCell::new());
-        cache.remove_if_uninitialized("a.example.com", &stale_cell);
+        cache.remove_if_uninitialized("a.example.com", stale_cell);
         assert_eq!(cache.entries.len(), 1);
 
         // Uninitialized matching cell is removed so failed builds do not occupy slots.
-        cache.remove_if_uninitialized("a.example.com", &cell_a);
+        cache.remove_if_uninitialized("a.example.com", cell_a);
         assert_eq!(cache.entries.len(), 0);
 
         // Initialized cell must be retained.
@@ -5881,7 +6055,38 @@ pub(super) mod tests {
             .map(Arc::new)
             .unwrap();
         assert!(cell_b.set(client).is_ok());
-        cache.remove_if_uninitialized("b.example.com", &cell_b);
+        cache.remove_if_uninitialized("b.example.com", cell_b);
+        assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn registry_client_cache_keeps_uninitialized_cell_while_waiter_holds_reference() {
+        let mut cache = RegistryClientCache::new(2);
+        let first = cache.get_or_insert("a.example.com", "acme/app");
+        let waiter = cache.get_or_insert("a.example.com", "acme/app");
+        assert!(Arc::ptr_eq(&first, &waiter));
+
+        // First caller fails while waiter still holds the shared cell: slot stays pooled.
+        cache.remove_if_uninitialized("a.example.com", first);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(Arc::ptr_eq(
+            &waiter,
+            &cache.get_or_insert("a.example.com", "acme/app")
+        ));
+
+        // Once the last waiter also fails without initializing, the empty slot is reclaimed.
+        cache.remove_if_uninitialized("a.example.com", waiter);
+        assert_eq!(cache.entries.len(), 0);
+
+        // If the waiter initializes and drops before the first caller cleans up, the slot stays.
+        let first_b = cache.get_or_insert("b.example.com", "acme/app");
+        let waiter_b = cache.get_or_insert("b.example.com", "acme/app");
+        let client = oci_client::Client::try_from(oci_client::client::ClientConfig::default())
+            .map(Arc::new)
+            .unwrap();
+        assert!(waiter_b.set(client).is_ok());
+        drop(waiter_b);
+        cache.remove_if_uninitialized("b.example.com", first_b);
         assert_eq!(cache.entries.len(), 1);
     }
 
@@ -5904,7 +6109,7 @@ pub(super) mod tests {
         assert_eq!(cache.entries.len(), 1);
 
         // A failure on the old uninitialized cell must not evict the rotated cell.
-        cache.remove_if_uninitialized("a.example.com", &c1);
+        cache.remove_if_uninitialized("a.example.com", c1);
         assert_eq!(cache.entries.len(), 1);
         assert!(Arc::ptr_eq(
             &c3,
