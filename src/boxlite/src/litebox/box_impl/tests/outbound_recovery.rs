@@ -62,6 +62,66 @@ async fn wait_for_cleanup(config: &NetworkBackendConfig) {
     .expect("backend sockets must be removed before restart");
 }
 
+#[tokio::test]
+async fn outbound_recovery_replaces_legacy_rules_installed_at_boot() {
+    let rules = [
+        "api.example.com.:443",
+        "*.example.net:https",
+        "[api.example.org]:443",
+    ];
+    replace_installed_rules(rules.map(str::to_string).to_vec(), false).await;
+}
+
+#[tokio::test]
+async fn outbound_recovery_replaces_large_rules_installed_at_boot() {
+    let rules = vec!["api.example.com".to_string(); 18_000];
+    assert!(serde_json::to_vec(&rules).unwrap().len() > 256 * 1024);
+    replace_installed_rules(rules, true).await;
+}
+
+async fn replace_installed_rules(rules: Vec<String>, valid_new_rules: bool) {
+    let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+    let original = &fixture.box_impl;
+    original.layout.prepare().unwrap();
+    let config = NetworkBackendConfig {
+        outbound_disabled: false,
+        socket_path: original.layout.net_backend_socket_path(),
+        allow_net: rules.clone(),
+        secrets: vec![],
+        ca_dir: original.layout.ca_dir(),
+        rate_limit: Default::default(),
+    };
+    let backend = GvproxyBackend::from_config(&config);
+    let initial = original.outbound_snapshot().await.unwrap();
+    let (_instance, _) =
+        GvproxyInstance::from_config_with_revision(&backend.spec(), &initial.revision).unwrap();
+    let coordinator = reacquire(original);
+    attach_test_vm(&coordinator, original, &backend);
+
+    let status = coordinator.outbound_status().await.unwrap();
+    let observed = status.observed.unwrap_or_else(|| {
+        panic!(
+            "reading an installed policy failed: {:?}",
+            status.observation_error
+        )
+    });
+    assert_eq!(observed.snapshot.policy.allow_net, rules);
+    assert_eq!(observed.snapshot.policy.validate().is_ok(), valid_new_rules);
+
+    let disabled = candidate("replacement", NetworkMode::Disabled);
+    coordinator
+        .update_outbound(disabled.policy.clone())
+        .await
+        .unwrap();
+    let status = coordinator.outbound_status().await.unwrap();
+    assert_eq!(
+        status.application_state,
+        OutboundApplicationState::Confirmed
+    );
+    assert_eq!(status.persisted.policy, disabled.policy);
+    assert_eq!(status.observed.unwrap().snapshot, status.persisted);
+}
+
 async fn recovery_after_ack(restart_backend: bool) {
     let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
     let original = &fixture.box_impl;

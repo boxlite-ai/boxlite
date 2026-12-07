@@ -19,7 +19,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
 use hyper::{HeaderMap, Method, Request};
 use hyper_util::rt::TokioIo;
@@ -91,6 +91,7 @@ pub struct GvproxyBackend {
     config: NetworkBackendConfig,
     /// gvproxy's control socket (`gvproxy-ctl.sock`) — dialed for control.
     control_socket_path: PathBuf,
+    outbound_status_limit: usize,
 }
 
 impl GvproxyBackend {
@@ -99,9 +100,21 @@ impl GvproxyBackend {
     /// ([`super::control_socket_path`]), so no gvproxy-specific socket path leaks
     /// into neutral layers.
     pub fn from_config(config: &NetworkBackendConfig) -> Self {
+        // Startup also accepts persisted lists larger than the replacement
+        // limit. Size readback from trusted configuration, never peer input.
+        // JSON escaping needs at most six bytes per source byte, with room
+        // for quotes, separators, and the snapshot metadata.
+        let outbound_status_limit = config
+            .allow_net
+            .iter()
+            .fold(512usize, |size, rule| {
+                size.saturating_add(rule.len().saturating_mul(6).saturating_add(3))
+            })
+            .max(256 * 1024);
         Self {
             control_socket_path: super::control_socket_path(&config.socket_path),
             config: config.clone(),
+            outbound_status_limit,
         }
     }
 
@@ -163,10 +176,15 @@ impl GvproxyBackend {
 
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            let bytes = resp
-                .into_body()
-                .collect()
-                .await
+            let body = resp.into_body();
+            let collected = if path == "/network/outbound/status" {
+                Limited::new(body, self.outbound_status_limit)
+                    .collect()
+                    .await
+            } else {
+                body.collect().await.map_err(Into::into)
+            };
+            let bytes = collected
                 .map_err(|e| {
                     BoxliteError::Network(format!("gvproxy services read {path} failed: {e}"))
                 })?
@@ -352,6 +370,14 @@ fn bind_conflict_error(context: &str, status: u16, body: &str) -> BoxliteError {
 #[async_trait]
 impl NetworkBackend for GvproxyBackend {
     async fn outbound_snapshot(&self) -> BoxliteResult<crate::net::OutboundSnapshotStatus> {
+        self.outbound_recovery_status()
+            .await
+            .map(|(status, _)| status)
+    }
+
+    async fn outbound_recovery_status(
+        &self,
+    ) -> BoxliteResult<(crate::net::OutboundSnapshotStatus, bool)> {
         #[derive(serde::Deserialize)]
         struct StatusResponse {
             #[serde(flatten)]
@@ -389,9 +415,13 @@ impl NetworkBackend for GvproxyBackend {
             .status
             .snapshot
             .policy
-            .validate()
+            .equivalent_gvproxy_policy()
             .map_err(|e| BoxliteError::Network(format!("invalid outbound status policy: {e}")))?;
-        Ok(observed.status)
+        let bounded_retries = observed
+            .capabilities
+            .iter()
+            .any(|value| value == "bounded-retry-v1");
+        Ok((observed.status, bounded_retries))
     }
 
     async fn replace_outbound_snapshot(

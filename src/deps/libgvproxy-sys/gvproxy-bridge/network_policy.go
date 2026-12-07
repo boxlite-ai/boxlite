@@ -30,6 +30,7 @@ type nicOperations interface {
 // Forwarders capture immutable snapshots, so established flows keep their policy and transport.
 type outboundPolicyController struct {
 	mu      sync.Mutex
+	writes  sync.Map // candidate revision -> in-flight versioned write
 	active  atomic.Pointer[outboundSnapshot]
 	config  *types.Configuration
 	guestIP string
@@ -129,8 +130,6 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 	switch r.Method {
 	case http.MethodGet:
 	case http.MethodPut:
-		p.mu.Lock()
-		defer p.mu.Unlock()
 		var policy outboundPolicy
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 		decoder.DisallowUnknownFields()
@@ -144,6 +143,24 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 		}
 		if err := policy.validate(); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if r.URL.Path == outboundSnapshotPath {
+			candidate, err := requestedOutboundCandidate(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if _, running := p.writes.LoadOrStore(candidate, struct{}{}); running {
+				http.Error(w, "candidate write in progress", http.StatusServiceUnavailable)
+				return
+			}
+			defer p.writes.Delete(candidate)
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if r.Context().Err() != nil {
+			http.Error(w, "outbound request canceled", http.StatusServiceUnavailable)
 			return
 		}
 		revision, status, err := revisionForOutboundUpdate(r, p.active.Load().revision)

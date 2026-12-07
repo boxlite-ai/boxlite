@@ -219,22 +219,36 @@ These tests exercise the new revision protocol; the existing unversioned setter'
 
 `NetworkHandle::outbound_status` compares a durable snapshot with the backend's observed snapshot and installation phase.
 It reports `persisted`, optional `observed`, overall `application_state`, optional `pending_revision`, and optional `observation_error` outside user policy JSON.
-The durable policy, revision, pending attempt, and VM identity come from one SQLite row version.
+The durable policy, revision, pending attempts, and VM identity come from one SQLite row version.
 Neither this status call nor `outbound_snapshot` acquires the mutating Box operation lock, so reads remain available during a pending update.
 Both calls leave pending records and policy unchanged.
 
 Overall `confirmed` requires an exact policy/revision match, a confirmed backend phase, and no durable pending attempt.
 A pending backend phase remains `pending`; any mismatch or unresolved attempt is `uncertain`.
-Backend observation has a ten-second bound; a failed observation retains durable intent and a diagnostic without claiming live confirmation.
+
+Backend observation has a ten-second bound. The response limit is the larger of 256 KiB and the encoded size bound of the startup allowlist.
+
+Failed observations preserve durable intent and include a diagnostic.
 An unsupported backend returns an explicit unsupported error.
+
 A stopped Box returns uncertainty without starting a VM; a handle from an older VM epoch cannot query through its cached backend.
 A newly acquired running handle can read the existing control socket without booting or attaching the guest.
 
-After coordinator loss, a surviving backend can report the confirmed pending candidate while durable policy still identifies its predecessor.
-GET preserves that divergence as uncertainty.
-A subsequent mutating operation can reconcile the matching confirmed candidate before evaluating the caller's precondition; a caller using the predecessor then receives `PreconditionFailed`.
-When the backend restarts from committed policy, matching the old durable revision still does not resolve the pending attempt.
-A new unconditional complete intent can replace that uncertain state with a fresh candidate through CAS.
+After coordinator loss, a surviving backend can report an earlier confirmed candidate even if a newer update is unresolved. Status reports the latest pending revision.
+
+Recovery verifies that queued successors cannot apply to the earlier candidate. It then settles that candidate and evaluates the caller's precondition.
+
+On a verified fresh VM run, the coordinator drops requests bound to the previous VM and retains untagged records until exact readback resolves them.
+
+At 16 outstanding writes, a complete update can reserve one extra revision carrying the current effective policy. Readback of that revision proves earlier requests against its predecessor cannot apply. The requested update can then proceed.
+
+Some installed allowlists exceed the 64 KiB gvproxy write limit. In that case the extra revision carries the caller's valid complete policy, allowing the coordinator to replace the large snapshot without sending it back.
+
+gvproxy admits one versioned write per candidate revision at a time, including queued writes.
+
+Status preserves stored hostname spellings accepted by the startup matcher, including a trailing root dot or a host/port rule. New writes still use the strict replacement grammar. For example, an installed `api.example.com.:443` can be read unchanged and replaced with a valid policy.
+
+An active recovery record may contain multiple candidates or VM metadata. Before downgrading the Runtime, quiesce updates and use the compatible Runtime to settle all pending records.
 
 Recovery acceptance uses real SQLite storage and a real gvproxy instance over its Unix control socket.
 A test-only cancellation point stops the coordinator after a matching backend ACK and before durable commit, then reacquires the Box handle with the backend surviving or restarting.
@@ -289,7 +303,10 @@ Observing the expected revision does not prove rejection while the original requ
 Keep uncertainty until completion or fencing is established; this contract does not require a new fencing API.
 
 After confirmed application, persistence failure can trigger conditional compensation against the candidate revision.
-Restoration uses a fresh token, so stale clients cannot succeed after a change-and-restore cycle.
+Restoration uses a fresh token and is recorded durably before dispatch.
+
+The coordinator checks write syntax and size before reserving a restoration. If it cannot send the previous policy, it keeps the applied candidate's recovery record.
+
 Do not replay or compensate blindly after an ambiguous timeout.
 
 If recovery cannot confirm both application and persistence, return failure and preserve readback diagnostics.
@@ -334,6 +351,7 @@ sequenceDiagram
             alt Persistence succeeds
                 Note over C,D: Application and persistence confirmed
             else Persistence fails
+                C->>D: Save compensation intent with fresh token
                 C->>S: Conditional compensation against candidate with fresh token
                 C->>D: Persist restoration if application confirmed
                 Note over C,D: Unconfirmed restoration or persistence remains uncertain

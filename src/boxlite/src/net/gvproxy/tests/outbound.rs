@@ -264,6 +264,39 @@ async fn outbound_snapshot_status_preserves_application_phase() {
 }
 
 #[tokio::test]
+async fn outbound_snapshot_status_preserves_legacy_hostname_spelling() {
+    let rules = [
+        "api.example.com.",
+        "api.example.com.:443",
+        "*.example.com:https",
+        "[api.example.com]:443",
+    ];
+    let body = serde_json::json!({
+        "policy": {"mode": "enabled", "allow_net": rules},
+        "revision": "rev-b",
+        "application_state": "confirmed",
+        "capabilities": ["revision-v1"]
+    });
+    let (_dir, backend, server) = control_peer(200, "", &body.to_string());
+    let observed = backend.outbound_snapshot().await.unwrap();
+    assert_eq!(observed.snapshot.policy.allow_net, rules);
+    assert!(observed.snapshot.policy.validate().is_err());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn outbound_snapshot_status_rejects_overlarge_body() {
+    let body = serde_json::json!({
+        "policy": {"mode": "enabled", "allow_net": []},
+        "revision": "rev-b",
+        "application_state": "confirmed",
+        "capabilities": ["revision-v1", "x".repeat(1024 * 1024)]
+    });
+    let (_dir, backend, _server) = control_peer(200, "", &body.to_string());
+    assert!(backend.outbound_snapshot().await.is_err());
+}
+
+#[tokio::test]
 async fn outbound_snapshot_status_rejects_missing_capabilities_and_invalid_identity_or_policy() {
     let valid = serde_json::json!({"policy":{"mode":"enabled","allow_net":[]}, "revision":"rev-b", "application_state":"confirmed", "capabilities":["revision-v1"]});
     for (field, invalid) in [
@@ -276,6 +309,10 @@ async fn outbound_snapshot_status_rejects_missing_capabilities_and_invalid_ident
         (
             "policy",
             serde_json::json!({"mode":"enabled", "allow_net":["bad host"]}),
+        ),
+        (
+            "policy",
+            serde_json::json!({"mode":"enabled", "allow_net":["192.0.2.1:443"]}),
         ),
         (
             "policy",

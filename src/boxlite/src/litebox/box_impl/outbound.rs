@@ -3,25 +3,115 @@
 use super::*;
 use crate::net::{
     OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
-    OutboundSnapshot, OutboundStatus,
+    OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
 };
 use crate::runtime::options::OutboundNetworkConfig;
 
 // Bound observation independently of an updater and of custom backend behavior.
 const STATUS_READBACK_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_OUTBOUND_DISPATCHES: usize = 16;
+const GVPROXY_REPLACEMENT_BODY_LIMIT: usize = 64 * 1024;
+// One observed candidate is evidence rather than a dispatch. One extra slot
+// lets the coordinator advance the live revision even at capacity.
+pub(crate) const MAX_OUTBOUND_RECORDS: usize = MAX_OUTBOUND_DISPATCHES + 2;
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OutboundControl {
     pub revision: OutboundRevision,
     pub pending: Option<PendingOutbound>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<PendingOutbound>,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingOutbound {
     pub expected: OutboundRevision,
     pub candidate: OutboundSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<OutboundProcess>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fence: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OutboundProcess {
+    pid: u32,
+    started_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl OutboundControl {
+    pub(crate) fn settled(revision: OutboundRevision) -> Self {
+        Self {
+            revision,
+            pending: None,
+            earlier: Vec::new(),
+        }
+    }
+
+    pub(crate) fn attempts(&self) -> impl Iterator<Item = &PendingOutbound> {
+        self.earlier.iter().chain(self.pending.iter())
+    }
+
+    fn reserve(
+        &mut self,
+        replacement: &OutboundReplacement,
+        process: Option<OutboundProcess>,
+        fence: bool,
+    ) {
+        self.earlier.extend(self.pending.take());
+        self.pending = Some(PendingOutbound {
+            expected: replacement.expected().clone(),
+            candidate: replacement.candidate().clone(),
+            process,
+            fence,
+        });
+    }
+
+    fn retain_attempts(&mut self, keep: impl FnMut(&PendingOutbound) -> bool) {
+        self.earlier.extend(self.pending.take());
+        self.earlier.retain(keep);
+        self.pending = self.earlier.pop();
+    }
+
+    fn recognize(&self, observed: &OutboundSnapshot) -> bool {
+        self.attempts()
+            .any(|attempt| attempt.candidate == *observed)
+    }
+
+    fn retain_reachable(&mut self, live: &OutboundRevision) {
+        // Each candidate is unique. Follow every still-valid predecessor edge,
+        // including a queued restoration that expects the current candidate.
+        let mut reachable = vec![live.clone()];
+        loop {
+            let len = reachable.len();
+            for attempt in self.attempts() {
+                if reachable.contains(&attempt.expected)
+                    && !reachable.contains(&attempt.candidate.revision)
+                {
+                    reachable.push(attempt.candidate.revision.clone());
+                }
+            }
+            if reachable.len() == len {
+                break;
+            }
+        }
+        self.retain_attempts(|attempt| reachable.contains(&attempt.candidate.revision));
+        // Once observed, the fence is live evidence rather than a reserved slot.
+        for attempt in self.earlier.iter_mut().chain(self.pending.iter_mut()) {
+            if attempt.candidate.revision == *live {
+                attempt.fence = false;
+            }
+        }
+    }
+}
+
+impl PendingOutbound {
+    fn replacement(&self) -> BoxliteResult<OutboundReplacement> {
+        OutboundReplacement::new(self.expected.clone(), self.candidate.clone())
+    }
 }
 
 impl BoxImpl {
@@ -127,83 +217,220 @@ impl BoxImpl {
         expected: Option<OutboundRevision>,
     ) -> BoxliteResult<OutboundReplaceOutcome> {
         candidate.policy.validate()?;
-        self.with_operation(async {
-            if self.shutdown_token.is_cancelled() || self.state.read().status != BoxStatus::Running {
-                return Err(BoxliteError::InvalidState("outbound policy updates require a running box".into()));
+        self.with_operation(self.replace_outbound_locked(candidate, expected))
+            .await
+    }
+
+    async fn replace_outbound_locked(
+        &self,
+        candidate: OutboundSnapshot,
+        expected: Option<OutboundRevision>,
+    ) -> BoxliteResult<OutboundReplaceOutcome> {
+        if self.shutdown_token.is_cancelled() || self.state.read().status != BoxStatus::Running {
+            return Err(BoxliteError::InvalidState(
+                "outbound policy updates require a running box".into(),
+            ));
+        }
+        let live = self.ensure_booted_locked().await?;
+        let backend = live
+            .network
+            .as_deref()
+            .ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))?;
+        let (state, mut stored) = self.runtime.box_manager.outbound_state(&self.config.id)?;
+        let process = state
+            .pid
+            .zip(state.started_at)
+            .map(|(pid, started_at)| OutboundProcess { pid, started_at });
+        let mut previous = self.snapshot_from_state(&state, stored.as_ref());
+        let (mut observed, bounded_retry) = match backend.outbound_recovery_status().await {
+            Ok(value) => value,
+            Err(BoxliteError::Unsupported(_)) if expected.is_none() && stored.is_none() => {
+                return self
+                    .replace_legacy_outbound(backend, &candidate.policy)
+                    .await;
             }
-            let live = self.ensure_booted_locked().await?;
-            let backend = live.network.as_deref().ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))?;
-            let manager = &self.runtime.box_manager;
-            let mut control = manager.outbound_control(&self.config.id)?;
-            let mut previous = self.persisted_outbound()?;
-            let observed = match backend.outbound_snapshot().await {
-                Ok(value) => value,
-                Err(BoxliteError::Unsupported(_)) if expected.is_none() && control.is_none() => {
-                    return self.replace_legacy_outbound(backend, &candidate.policy).await;
-                }
-                Err(error) => return Err(error),
-            };
-            // A matching completed attempt can recover a lost ACK or a crash
-            // before final persistence. Reading its old expected ID cannot.
-            if let Some(pending) = control.as_ref().and_then(|value| value.pending.as_ref())
-                && observed.application_state == OutboundApplicationState::Confirmed && observed.snapshot == pending.candidate {
-                self.confirm_outbound(&pending.candidate)?;
-                previous = pending.candidate.clone();
-                control = Some(OutboundControl { revision: previous.revision.clone(), pending: None });
+            Err(error) => return Err(error),
+        };
+
+        let mut control = stored
+            .clone()
+            .unwrap_or_else(|| OutboundControl::settled(previous.revision.clone()));
+        control.retain_attempts(|attempt| {
+            !matches!((attempt.process, process), (Some(old), Some(current)) if old != current)
+        });
+        let known_attempt = control.recognize(&observed.snapshot);
+        if known_attempt || observed.snapshot == previous {
+            control.retain_reachable(&observed.snapshot.revision);
+        }
+        if known_attempt
+            && observed.application_state == OutboundApplicationState::Confirmed
+            && !control
+                .attempts()
+                .any(|attempt| attempt.expected == observed.snapshot.revision)
+        {
+            self.confirm_outbound(&observed.snapshot)?;
+            previous = observed.snapshot.clone();
+            control = OutboundControl::settled(previous.revision.clone());
+            stored = Some(control.clone());
+        } else if stored.as_ref().is_some_and(|old| old != &control) {
+            self.save_outbound_attempts(Some(&control))?;
+            stored = Some(control.clone());
+        }
+
+        if let Some(expected) = &expected {
+            if expected != &previous.revision {
+                return Ok(OutboundReplaceOutcome::PreconditionFailed);
             }
-            if let Some(expected) = &expected {
-                if expected != &previous.revision {
-                    return Ok(OutboundReplaceOutcome::PreconditionFailed);
+            if control.pending.is_some()
+                || observed.application_state != OutboundApplicationState::Confirmed
+                || observed.snapshot != previous
+            {
+                return Err(BoxliteError::InvalidState(
+                    "outbound application is uncertain; conditional replacement requires confirmed matching live and persisted state".into(),
+                ));
+            }
+        }
+
+        if !outbound_policy_fits(&candidate.policy)? {
+            return Err(BoxliteError::InvalidArgument(
+                "requested outbound policy exceeds gvproxy's replacement body limit".into(),
+            ));
+        }
+        let fence_pending = control.attempts().any(|attempt| attempt.fence);
+        let outstanding = control
+            .attempts()
+            .filter(|attempt| attempt.candidate.revision != observed.snapshot.revision)
+            .count();
+        let mut retry = None;
+        if outstanding >= MAX_OUTBOUND_DISPATCHES && !fence_pending && bounded_retry {
+            retry = control
+                .pending
+                .as_ref()
+                .filter(|attempt| {
+                    attempt.expected == observed.snapshot.revision
+                        && attempt.candidate.policy == candidate.policy
+                })
+                .cloned();
+        }
+        if retry.is_none() && (outstanding >= MAX_OUTBOUND_DISPATCHES || fence_pending) {
+            observed = self
+                .advance_outbound_fence(
+                    backend,
+                    &mut control,
+                    &observed.snapshot,
+                    &candidate.policy,
+                    bounded_retry,
+                    process,
+                )
+                .await?;
+            stored = Some(control.clone());
+        }
+
+        let replacement = if let Some(attempt) = &retry {
+            attempt.replacement()?
+        } else {
+            let replacement = OutboundReplacement::new(observed.snapshot.revision, candidate)?;
+            if control
+                .attempts()
+                .any(|attempt| attempt.candidate.revision == replacement.candidate().revision)
+            {
+                return Err(BoxliteError::InvalidArgument(
+                    "candidate outbound revision must be fresh".into(),
+                ));
+            }
+            control.reserve(&replacement, process, false);
+            self.save_outbound_attempts(Some(&control))?;
+            replacement
+        };
+        let applied = replacement.candidate();
+        let result = backend.replace_outbound_snapshot(&replacement).await;
+        match result {
+            Ok(OutboundReplaceOutcome::PreconditionFailed) | Err(BoxliteError::Unsupported(_)) => {
+                if retry.is_none() {
+                    self.save_outbound_attempts(stored.as_ref())?;
                 }
-                if control.as_ref().is_some_and(|value| value.pending.is_some())
-                    || observed.application_state != OutboundApplicationState::Confirmed
-                    || observed.snapshot != previous
-                {
-                    return Err(BoxliteError::InvalidState("outbound application is uncertain; conditional replacement requires confirmed matching live and persisted state".into()));
+                return result;
+            }
+            Err(error) => {
+                if let Err(readback) = read_confirmed_candidate(backend, applied).await {
+                    return Err(BoxliteError::Network(format!(
+                        "outbound application is uncertain ({error}); readback did not confirm completion ({readback})"
+                    )));
                 }
             }
-            let replacement = OutboundReplacement::new(observed.snapshot.revision, candidate.clone())?;
-            let pending = OutboundControl {
-                revision: previous.revision.clone(),
-                pending: Some(PendingOutbound { expected: replacement.expected().clone(), candidate: candidate.clone() }),
-            };
-            // Persist before external work: cancellation and process death must
-            // leave evidence that the old revision may still change later.
-            manager.save_outbound_control(&self.config.id, Some(&pending), None)?;
-            match backend.replace_outbound_snapshot(&replacement).await {
-                Ok(OutboundReplaceOutcome::PreconditionFailed) => {
-                    manager.save_outbound_control(&self.config.id, control.as_ref(), None)?;
-                    return Ok(OutboundReplaceOutcome::PreconditionFailed);
-                }
-                Err(error @ BoxliteError::Unsupported(_)) => {
-                    manager.save_outbound_control(&self.config.id, control.as_ref(), None)?;
-                    return Err(error);
-                }
-                Err(error) => {
-                    if let Err(readback) = read_confirmed_candidate(backend, &candidate).await {
-                        return Err(BoxliteError::Network(format!("outbound application is uncertain ({error}); readback did not confirm completion ({readback})")));
-                    }
-                }
-                Ok(OutboundReplaceOutcome::Applied) => {}
+            Ok(OutboundReplaceOutcome::Applied) => {}
+        }
+        #[cfg(test)]
+        if let Some(entered) = &self.outbound_before_persist {
+            entered.notify_one();
+            std::future::pending::<()>().await;
+        }
+        if let Err(error) = self.confirm_outbound(applied) {
+            return self
+                .restore_outbound(backend, previous, applied, control, process, error)
+                .await;
+        }
+        Ok(OutboundReplaceOutcome::Applied)
+    }
+
+    async fn advance_outbound_fence(
+        &self,
+        backend: &dyn NetworkBackend,
+        control: &mut OutboundControl,
+        observed: &OutboundSnapshot,
+        requested: &OutboundNetworkConfig,
+        bounded_retry: bool,
+        process: Option<OutboundProcess>,
+    ) -> BoxliteResult<OutboundSnapshotStatus> {
+        let fence = control.attempts().find(|attempt| attempt.fence).cloned();
+        let replacement = if let Some(attempt) = &fence {
+            if !bounded_retry || attempt.expected != observed.revision {
+                return Err(BoxliteError::InvalidState(
+                    "outbound capacity fence is unresolved; read back its revision or restart the Box".into(),
+                ));
             }
-            // Test-only cancellation point after the ACK, before durable commit.
-            #[cfg(test)]
-            if let Some(entered) = &self.outbound_before_persist {
-                entered.notify_one();
-                std::future::pending::<()>().await;
-            }
-            if let Err(error) = self.confirm_outbound(&candidate) {
-                return self.restore_outbound(backend, previous, &candidate, error).await;
-            }
-            Ok(OutboundReplaceOutcome::Applied)
-        }).await
+            attempt.replacement()?
+        } else {
+            let replacement = OutboundReplacement::new(
+                observed.revision.clone(),
+                OutboundSnapshot {
+                    policy: outbound_fence_policy(&observed.policy, requested)?,
+                    revision: OutboundRevision::fresh(),
+                },
+            )?;
+            control.reserve(&replacement, process, true);
+            self.save_outbound_attempts(Some(control))?;
+            replacement
+        };
+        let result = backend.replace_outbound_snapshot(&replacement).await;
+        if fence.is_none()
+            && matches!(
+                &result,
+                Ok(OutboundReplaceOutcome::PreconditionFailed) | Err(BoxliteError::Unsupported(_))
+            )
+        {
+            control.retain_attempts(|attempt| attempt.candidate != *replacement.candidate());
+            self.save_outbound_attempts(Some(control))?;
+        }
+        let current = backend.outbound_snapshot().await?;
+        if current.snapshot != *replacement.candidate() {
+            return Err(BoxliteError::InvalidState(format!(
+                "outbound capacity fence has not become live ({result:?}); retry the complete update"
+            )));
+        }
+        control.retain_reachable(&current.snapshot.revision);
+        self.save_outbound_attempts(Some(control))?;
+        Ok(current)
+    }
+
+    fn save_outbound_attempts(&self, control: Option<&OutboundControl>) -> BoxliteResult<()> {
+        self.runtime
+            .box_manager
+            .save_outbound_control(&self.config.id, control, None)
     }
 
     fn confirm_outbound(&self, snapshot: &OutboundSnapshot) -> BoxliteResult<()> {
-        let control = OutboundControl {
-            revision: snapshot.revision.clone(),
-            pending: None,
-        };
+        let control = OutboundControl::settled(snapshot.revision.clone());
         self.runtime.box_manager.save_outbound_control(
             &self.config.id,
             Some(&control),
@@ -218,13 +445,32 @@ impl BoxImpl {
         backend: &dyn NetworkBackend,
         mut previous: OutboundSnapshot,
         candidate: &OutboundSnapshot,
+        mut control: OutboundControl,
+        process: Option<OutboundProcess>,
         persistence_error: BoxliteError,
     ) -> BoxliteResult<OutboundReplaceOutcome> {
         // Compensation is permitted only after confirmed application. Its
         // fresh identity prevents an old precondition becoming valid again.
+        if !outbound_policy_fits(&previous.policy)? {
+            return Err(persistence_error);
+        }
         previous.revision = OutboundRevision::fresh();
-        let restoration = OutboundReplacement::new(candidate.revision.clone(), previous.clone())?;
+        let Ok(restoration) =
+            OutboundReplacement::new(candidate.revision.clone(), previous.clone())
+        else {
+            return Err(persistence_error);
+        };
+        control.retain_reachable(&candidate.revision);
+        let applied_control = control.clone();
+        control.reserve(&restoration, process, false);
+        self.save_outbound_attempts(Some(&control))?;
         let result = backend.replace_outbound_snapshot(&restoration).await;
+        if matches!(
+            &result,
+            Ok(OutboundReplaceOutcome::PreconditionFailed) | Err(BoxliteError::Unsupported(_))
+        ) {
+            self.save_outbound_attempts(Some(&applied_control))?;
+        }
         let restored = matches!(result, Ok(OutboundReplaceOutcome::Applied))
             || result.is_err() && read_confirmed_candidate(backend, &previous).await.is_ok();
         if !restored {
@@ -262,6 +508,25 @@ impl BoxImpl {
         self.state.write().outbound_policy = Some(policy.clone());
         Ok(OutboundReplaceOutcome::Applied)
     }
+}
+
+fn outbound_fence_policy(
+    observed: &OutboundNetworkConfig,
+    requested: &OutboundNetworkConfig,
+) -> BoxliteResult<OutboundNetworkConfig> {
+    let same_policy = observed.equivalent_gvproxy_policy()?;
+    if outbound_policy_fits(&same_policy)? {
+        return Ok(same_policy);
+    }
+    // A saved startup list may be too large to write back. The same CAS can
+    // advance the revision using the caller's already-authorized full update.
+    Ok(requested.clone())
+}
+
+fn outbound_policy_fits(policy: &OutboundNetworkConfig) -> BoxliteResult<bool> {
+    serde_json::to_vec(policy)
+        .map(|bytes| bytes.len() <= GVPROXY_REPLACEMENT_BODY_LIMIT)
+        .map_err(|error| BoxliteError::Internal(error.to_string()))
 }
 
 async fn read_confirmed_candidate(

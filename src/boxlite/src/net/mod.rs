@@ -398,6 +398,11 @@ pub trait NetworkBackend: Send + Sync + std::fmt::Debug {
         Err(control_unsupported("outbound_snapshot"))
     }
 
+    /// Observe state and whether this backend bounds duplicate writes for one revision.
+    async fn outbound_recovery_status(&self) -> BoxliteResult<(OutboundSnapshotStatus, bool)> {
+        self.outbound_snapshot().await.map(|status| (status, false))
+    }
+
     /// Apply one complete candidate conditionally; never fall back to an unchecked PUT.
     async fn replace_outbound_snapshot(
         &self,

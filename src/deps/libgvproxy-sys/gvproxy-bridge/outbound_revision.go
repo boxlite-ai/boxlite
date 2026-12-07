@@ -76,19 +76,23 @@ func matchesOutboundRevision(condition, revision string) bool {
 	return false
 }
 
+func requestedOutboundCandidate(r *http.Request) (string, error) {
+	values := r.Header.Values(outboundRevisionHeader)
+	if len(values) != 1 {
+		return "", fmt.Errorf("expected one candidate revision")
+	}
+	candidate := values[0]
+	if !validOutboundRevision(candidate) || candidate == "initial" {
+		return "", fmt.Errorf("invalid candidate revision")
+	}
+	return candidate, nil
+}
+
 func revisionForOutboundUpdate(r *http.Request, current string) (string, int, error) {
 	conditions := r.Header.Values("If-Match")
 	condition := strings.TrimSpace(strings.Join(conditions, ","))
-	values := r.Header.Values(outboundRevisionHeader)
-	if len(values) > 1 {
-		return "", http.StatusBadRequest, fmt.Errorf("expected one candidate revision")
-	}
-	candidate := ""
-	if len(values) == 1 {
-		candidate = values[0]
-		if !validOutboundRevision(candidate) || candidate == "initial" {
-			return "", http.StatusBadRequest, fmt.Errorf("invalid candidate revision")
-		}
+	candidate := r.Header.Get(outboundRevisionHeader)
+	if r.URL.Path == outboundSnapshotPath {
 		if len(condition) < 2 || condition[0] != '"' || condition[len(condition)-1] != '"' || !validOutboundRevision(condition[1:len(condition)-1]) {
 			return "", http.StatusBadRequest, fmt.Errorf("candidate revision requires one strong expected revision")
 		}
@@ -122,7 +126,7 @@ func (p *outboundPolicyController) serveStatus(w http.ResponseWriter, r *http.Re
 		Revision     string         `json:"revision"`
 		State        string         `json:"application_state"`
 		Capabilities []string       `json:"capabilities"`
-	}{snapshot.policy, snapshot.revision, snapshot.state, []string{"revision-v1"}})
+	}{snapshot.policy, snapshot.revision, snapshot.state, []string{"revision-v1", "bounded-retry-v1"}})
 }
 
 func outboundETag(revision string) string { return strconv.Quote(revision) }
