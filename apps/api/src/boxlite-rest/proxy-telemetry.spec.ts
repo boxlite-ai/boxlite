@@ -121,6 +121,7 @@ describe('runner proxy telemetry', () => {
                 }),
             )
           : jest.fn().mockResolvedValue(box),
+      findStartedExecAdmissionById: jest.fn().mockResolvedValue(null),
       updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
     }
     const controller = new BoxliteProxyController(
@@ -152,6 +153,7 @@ describe('runner proxy telemetry', () => {
     if (disconnectBeforeLookup) {
       res.destroyed = true
       res.emit('close')
+      await new Promise(setImmediate)
       releaseBox(box)
     }
     if (deferMiddleware || deferLookup) await new Promise(setImmediate)
@@ -677,7 +679,7 @@ describe('runner proxy telemetry', () => {
 
   it('fails the upgrade when the runner no longer exists', async () => {
     const { service } = wsHarness()
-    jest.mocked((service as any).runnerService.findOne).mockResolvedValue(null)
+    jest.mocked((service as any).runnerService.findProxyTarget).mockResolvedValue(null)
     const clientSocket = socket()
 
     await service.upgrade(

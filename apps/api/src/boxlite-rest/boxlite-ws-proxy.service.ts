@@ -15,7 +15,6 @@ import { JwtStrategy, jwtUserId } from '../auth/jwt.strategy'
 import { OrganizationUserService } from '../organization/services/organization-user.service'
 import { OrganizationService } from '../organization/services/organization.service'
 import { Organization } from '../organization/entities/organization.entity'
-import { UserService } from '../user/user.service'
 import { User } from '../user/user.entity'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import Redis from 'ioredis'
@@ -124,12 +123,14 @@ export class BoxliteWsProxyService {
       },
       // Target is resolved per-upgrade and stashed on the request before
       // delegating into the proxy.
-      router: (req: IncomingMessage) => {
+      router: (req: IncomingMessage, _res, options) => {
         const runner = (req as RunnerUpgradeRequest).__boxliteRunner
         if (!runner) {
           throw new Error('ws proxy: runner not resolved before upgrade — bug in caller')
         }
-        return runner.apiUrl || runner.proxyUrl || ''
+        const target = runner.apiUrl || runner.proxyUrl || ''
+        options.agent = this.proxyAgents.forTarget(target)
+        return target
       },
       on: {
         proxyReqWs: (proxyReq: ClientRequest, req: IncomingMessage) => {

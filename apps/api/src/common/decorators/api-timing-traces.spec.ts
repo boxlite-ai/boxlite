@@ -168,7 +168,8 @@ describe('API timing trace relationships', () => {
       {},
       { resolveMaxCreatedBoxes: async () => undefined },
       {},
-      {}, { get: async () => '203.0.113.10' },
+      {},
+      { get: async () => '203.0.113.10' },
     )
 
     await expect(
@@ -371,6 +372,8 @@ describe('API timing trace relationships', () => {
       organizationService: { assertOrganizationIsNotSuspended: jest.fn() },
       eventEmitter: { emit: jest.fn() },
       findOneByIdOrName: BoxService.prototype.findOneByIdOrName,
+      findStartedExecAdmissionById: async () => null,
+      loadOneByIdOrName: (BoxService.prototype as any).loadOneByIdOrName,
       updateLastActivityAt: BoxService.prototype.updateLastActivityAt,
       ensureStartedForProxy: BoxService.prototype.ensureStartedForProxy,
       assertOrganizationIsNotSuspended: BoxService.prototype.assertOrganizationIsNotSuspended,
@@ -438,7 +441,8 @@ describe('API timing trace relationships', () => {
     expect(finishedSpans().some((span) => span.name === 'box.activity_update')).toBe(false)
     expect(await histogramPoints('box_activity_update_duration')).toHaveLength(0)
     expectSpanParent('box.auto_resume', 'box.runner_proxy_setup')
-    expectSpanParent('box.proxy_start', 'box.auto_resume')
+    expectSpanParent('box.auto_resume_start', 'box.auto_resume')
+    expectSpanParent('box.proxy_start', 'box.auto_resume_start')
     expectSpanParent('box.runner_lookup', 'box.runner_proxy_setup')
     expect(finishedSpans().find((span) => span.name === 'box.lookup')?.parentSpanContext?.spanId).toBe(
       finishedSpans()
@@ -452,10 +456,9 @@ describe('API timing trace relationships', () => {
       boxService: { assertOrganizationIsNotSuspended: jest.fn() },
     })
 
-    await autoResume.ensureReady(
-      { id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED },
-      { id: 'org-1' } as any,
-    )
+    await autoResume.ensureReady({ id: 'box-1', state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED }, {
+      id: 'org-1',
+    } as any)
 
     expect(await histogramPoints('box_proxy_start_duration')).toHaveLength(0)
     expect(finishedSpans().some((span) => span.name === 'box.proxy_start')).toBe(false)

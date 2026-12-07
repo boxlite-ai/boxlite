@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { NotFoundException } from '@nestjs/common'
 import { BoxRepository } from './box.repository'
 import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
@@ -37,10 +38,6 @@ function makeRepository(execute: jest.Mock, configService?: { get: (key: string)
   const entityManager = {
     query,
     findOne,
-    update: jest.fn().mockResolvedValue({ affected: 1 }),
-    upsert: jest.fn().mockResolvedValue(undefined),
-    createQueryBuilder: jest.fn(() => queryBuilder),
-    create,
     update: jest.fn().mockResolvedValue({ affected: 1 }),
     upsert: jest.fn().mockResolvedValue(undefined),
     createQueryBuilder: jest.fn(() => queryBuilder),
@@ -639,7 +636,8 @@ describe('BoxRepository terminal activity', () => {
   )
 
   it('does not upsert lifecycle activity when update enters DESTROYED', async () => {
-    const { repo, entityManager } = makeRepository(jest.fn())
+    const { repo, entityManager, query } = makeRepository(jest.fn())
+    query.mockResolvedValue([{ updatedAt: new Date('2026-01-01T00:00:01Z') }])
     const box = pendingDestroyBox()
 
     await repo.update(box.id, { updateData: { state: BoxState.DESTROYED }, entity: box })

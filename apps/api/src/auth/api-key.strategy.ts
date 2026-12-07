@@ -30,7 +30,6 @@ import { TtlLruCache } from '../common/utils/ttl-lru-cache.util'
 import { Singleflight } from '../common/utils/singleflight.util'
 import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
 import { Singleflight } from '../common/utils/singleflight.util'
-import { WithInstrumentation } from '../common/decorators/otel.decorator'
 
 export type ApiKeyUserCache = {
   userId: string

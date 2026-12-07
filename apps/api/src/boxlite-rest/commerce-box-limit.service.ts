@@ -12,7 +12,6 @@ import { BoxCreationAdmissionUnavailableError } from '../box/errors/box-creation
 import { WithInstrumentation } from '../common/decorators/otel.decorator'
 import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
 import { fetchCommerceOrganizationPlan } from '../common/utils/commerce-organization-plan.util'
-import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
 import { TtlLruCache } from '../common/utils/ttl-lru-cache.util'
 
 export { withCommerceOrganizationPlanScope } from '../common/utils/commerce-organization-plan.util'
@@ -143,7 +142,6 @@ export class CommerceBoxLimitService {
     try {
       cached = await this.redis.get(cacheKey)
     } catch {
-      recordApiModuleCacheAccess('commerce_box_limit', 'miss')
       this.logger.warn(`Failed to read Commerce box limit cache for ${cacheKey}; falling back to Commerce`)
       recordApiModuleCacheAccess('commerce_box_limit', 'miss')
       return { hit: false }
@@ -167,7 +165,6 @@ export class CommerceBoxLimitService {
       }
     }
 
-    recordApiModuleCacheAccess('commerce_box_limit', 'miss')
     this.logger.warn(`Ignoring invalid Commerce box limit cache value for ${cacheKey}`)
     recordApiModuleCacheAccess('commerce_box_limit', 'miss')
     return { hit: false }
@@ -177,7 +174,8 @@ export class CommerceBoxLimitService {
     const cachedValue =
       maxCreatedBoxes === undefined ? UNLIMITED_CACHE_VALUE : `${LIMIT_CACHE_VALUE_PREFIX}${maxCreatedBoxes}`
 
-    const ttl = maxCreatedBoxes === undefined ? COMMERCE_UNLIMITED_CACHE_TTL_SECONDS : COMMERCE_BOX_LIMIT_CACHE_TTL_SECONDS
+    const ttl =
+      maxCreatedBoxes === undefined ? COMMERCE_UNLIMITED_CACHE_TTL_SECONDS : COMMERCE_BOX_LIMIT_CACHE_TTL_SECONDS
     try {
       await this.redis.set(cacheKey, cachedValue, 'EX', ttl)
     } catch {

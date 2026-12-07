@@ -53,7 +53,7 @@ func acceptDirectCreate(executor *Executor, ctx context.Context, job *apiclient.
 
 func directCreateJob() *apiclient.Job {
 	job := apiclient.NewJob(testJobId, apiclient.JOBTYPE_CREATE_BOX, apiclient.JOBSTATUS_IN_PROGRESS, "BOX", testBoxId, time.Now().Format(time.RFC3339Nano))
-	job.SetPayload(`{"id":"box-1","image":"alpine","secretCredential":{"token":"private"}}`)
+	job.SetPayload(`{"id":"box-1","image":"alpine"}`)
 	return job
 }
 

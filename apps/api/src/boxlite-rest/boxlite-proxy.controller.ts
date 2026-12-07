@@ -790,6 +790,7 @@ export class BoxliteProxyController {
       admitRunner?: (runner: Runner, boxId: string) => void
       operation?: ProxiedOperation
       transfer?: boolean
+      timing?: (boxId: string) => RunnerProxyTiming
     },
   ) {
     if (res.destroyed || res.writableEnded) return
@@ -906,7 +907,10 @@ export class BoxliteProxyController {
       policy.autoResume && box.autoResume
         ? this.autoResume.ensureReady(box, authContext.organization, opts?.admit, requestTiming(req))
         : Promise.resolve()
-    const [resumeResult, runnerResult] = await Promise.allSettled([resume, this.runnerService.findProxyTarget(box.runnerId)])
+    const [resumeResult, runnerResult] = await Promise.allSettled([
+      resume,
+      this.runnerService.findProxyTarget(box.runnerId),
+    ])
     if (resumeResult.status === 'rejected') throw resumeResult.reason
     if (runnerResult.status === 'rejected') throw runnerResult.reason
     const runner = runnerResult.value
