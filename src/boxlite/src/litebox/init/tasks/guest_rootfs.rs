@@ -132,7 +132,7 @@ async fn pull_guest_rootfs_image(
 async fn extract_env_from_image(
     image: &crate::images::ImageObject,
 ) -> BoxliteResult<Vec<(String, String)>> {
-    let image_config = image.load_config().await?;
+    let image_config = image.load_config_shared().await?;
 
     let env: Vec<(String, String)> = if let Some(config) = image_config.config() {
         if let Some(envs) = config.env() {
