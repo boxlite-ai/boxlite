@@ -405,6 +405,7 @@ mod tests {
     use crate::db::{CachedImage, Database, ImageIndexStore};
     use crate::images::store::tests::seed_cached_build;
     use chrono::{DateTime, Utc};
+    use std::sync::Arc;
 
     const FIRST: &str = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee0";
     const NEWER: &str = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1";
@@ -526,6 +527,54 @@ mod tests {
             seed_cached_build(images.store(), reference, build).await;
         }
         (dir, images)
+    }
+
+    #[tokio::test]
+    async fn tag_and_digest_share_the_parsed_config_until_evicted() {
+        let tag = "quay.io/acme/app:v1";
+        let digest_ref = format!("quay.io/acme/app@{FIRST}");
+        let (_dir, images) = seeded(&[(tag, FIRST)]).await;
+
+        let from_tag = images
+            .pull(tag)
+            .await
+            .unwrap()
+            .load_config_shared()
+            .await
+            .unwrap();
+        let from_digest = images
+            .pull(&digest_ref)
+            .await
+            .unwrap()
+            .load_config_shared()
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&from_tag, &from_digest));
+
+        // Public `load_config()` returns an owned `ImageConfiguration` so
+        // external callers can mutate it without cloning out of an `Arc`.
+        let mut owned = images.pull(tag).await.unwrap().load_config().await.unwrap();
+        owned.set_author(Some("boxlite-test".to_string()));
+        assert_eq!(owned.author().as_deref(), Some("boxlite-test"));
+        assert_ne!(from_tag.author().as_deref(), Some("boxlite-test"));
+
+        // Removing the digest alias also invalidates the tag's memory entry.
+        assert_eq!(
+            images
+                .store()
+                .forget_matching(|reference| reference == digest_ref)
+                .await
+                .unwrap(),
+            1
+        );
+        let reloaded = images
+            .pull(tag)
+            .await
+            .unwrap()
+            .load_config_shared()
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&from_tag, &reloaded));
     }
 
     /// A row's repository is the name `get` and `remove` take — registry

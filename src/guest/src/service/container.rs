@@ -320,11 +320,11 @@ fn prepare_rootfs<'a>(
 ) -> Result<&'a Path, String> {
     match &rootfs_init.strategy {
         Some(rootfs_init::Strategy::Merged(_)) => {
-            info!("Rootfs strategy: merged (using shared rootfs)");
+            debug!("Rootfs strategy: merged (using shared rootfs)");
             // Shared rootfs already exists.
         }
         Some(rootfs_init::Strategy::Overlay(overlay)) => {
-            info!(
+            debug!(
                 "Rootfs strategy: overlay ({} layers, copy={})",
                 overlay.layer_names.len(),
                 overlay.copy_layers
@@ -350,20 +350,30 @@ fn prepare_rootfs<'a>(
             // TODO: Create overlayfs and mount to shared_rootfs
         }
         Some(rootfs_init::Strategy::Disk(disk)) => {
-            info!("Rootfs strategy: disk (device={})", disk.device);
+            debug!("Rootfs strategy: disk (device={})", disk.device);
+
+            // Exec resolves user overrides through the bundle's rootfs path.
+            // Keep that path without bind-mounting the disk a second time.
+            let bundle_dir = bundle_rootfs.parent().expect("rootfs lives in the bundle");
+            std::fs::create_dir_all(bundle_dir)
+                .map_err(|e| format!("Failed to create bundle directory: {e}"))?;
 
             // BlockDeviceMount creates the mountpoint if needed.
-            BlockDeviceMount::mount(
+            // Container rootfs COW disks trade crash durability for lower write I/O.
+            BlockDeviceMount::mount_with_options(
                 Path::new(&disk.device),
                 shared_rootfs,
                 Filesystem::Ext4,
                 disk.need_format,
                 disk.need_resize,
+                true,
             )
             .map_err(|e| format!("Failed to mount rootfs disk: {}", e))?;
 
-            // Files RPCs still require the shared path. Point OCI at that same
-            // mount rather than creating a second mount inside the bundle.
+            std::os::unix::fs::symlink(shared_rootfs, bundle_rootfs)
+                .map_err(|e| format!("Failed to link bundle rootfs: {e}"))?;
+
+            // Files RPCs and OCI use the same mount at the shared path.
             return Ok(shared_rootfs);
         }
         None => return Err("Missing rootfs strategy in Container.Init request".to_string()),
@@ -600,7 +610,7 @@ impl ContainerService for GuestServer {
                     position,
                     &init_req.mounts,
                     &earlier,
-                    &bundle_rootfs,
+                    rootfs,
                 );
                 if let Err(error) = checked {
                     return Ok(Response::new(ContainerInitResponse {
@@ -636,7 +646,8 @@ impl ContainerService for GuestServer {
         // A new container run starts here, so drop the exit file the
         // previous run left behind. The file is per-run state: a box that is
         // stopped and started again must not inherit the exit its last init
-        // died with, or the host would report an exit from the previous run.
+        // died with, or the guard in Exec would refuse every exec against the
+        // freshly running container ("container is not running: init exited").
         let exit_file = self.layout.shared().container(&container_id).exit_file();
         if let Err(e) = std::fs::remove_file(&exit_file) {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -703,11 +714,6 @@ impl ContainerService for GuestServer {
                         ))),
                     }));
                 }
-
-                info!(
-                    container_id = %container_id,
-                    "✅ Container started successfully and ready for exec"
-                );
 
                 // Expose init as an attachable exec session under the
                 // host-assigned execution_id: the host's `run` attaches to it
@@ -886,8 +892,13 @@ impl ContainerService for GuestServer {
                     }
                 };
 
-                // Publish the slot before making the container accessible to
-                // Start or Exec. Shutdown also reads the slot to write the exit record
+                // Store container in registry
+                self.containers.lock().await.insert(
+                    container_id.clone(),
+                    std::sync::Arc::new(tokio::sync::Mutex::new(container)),
+                );
+
+                // The Shutdown RPC reads this slot to write the exit record
                 // itself before answering the host — the reaper's action may
                 // still be running on its own task when that RPC returns.
                 self.init_exits
@@ -895,36 +906,24 @@ impl ContainerService for GuestServer {
                     .await
                     .insert(container_id.clone(), init_exit);
 
-                self.containers.lock().await.insert(
-                    container_id.clone(),
-                    std::sync::Arc::new(tokio::sync::Mutex::new(container)),
-                );
-
+                // Restore is owned by a task so cancellation cannot release its
+                // serialization lock while storage work is still running.
                 if let Some(guest) = self.ssh_manager.guest() {
-                    let missing_config =
-                        std::fs::symlink_metadata(shared_rootfs.join("etc/boxlite/ssh.cfg"))
-                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-                    let result = if missing_config {
-                        // Still select the rootfs for later Ssh.Control calls.
-                        // No saved listener to activate in the common case.
-                        guest.ssh_manager.restore(shared_rootfs).await
-                    } else {
-                        // Keep restore's lock and activation alive if this RPC
-                        // is cancelled while restoring persisted state.
-                        match tokio::spawn(
-                            async move { guest.ssh_manager.restore(shared_rootfs).await },
-                        )
-                        .await
-                        {
-                            Ok(result) => result,
-                            Err(error) => Err(Status::internal(format!(
-                                "SSH state restore task failed: {error}"
-                            ))
-                            .into()),
-                        }
-                    };
-                    if let Err(error) = result {
-                        warn!(%container_id, %error, "SSH state could not be restored");
+                    let root = shared_rootfs.clone();
+                    let result =
+                        tokio::spawn(async move { guest.ssh_manager.restore(root).await }).await;
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => tracing::warn!(
+                            %container_id,
+                            %error,
+                            "SSH state could not be restored"
+                        ),
+                        Err(error) => tracing::warn!(
+                            %container_id,
+                            reason = if error.is_panic() { "panic" } else { "cancelled" },
+                            "SSH state restore task failed"
+                        ),
                     }
                 }
 

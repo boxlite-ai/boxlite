@@ -1,10 +1,11 @@
 # Hosted App commands
 
-The [hosted Apps OpenAPI contract](../../../openapi/apps.openapi.yaml) describes these management requests. On your API server, open `/api` and select **Hosted Apps**, or download the YAML from `/api/apps.openapi.yaml`.
-
 `boxlite app` deploys a local project to BoxLite Cloud and manages its environments.
 The installed BoxLite executable contains these commands. Use `boxlite app --help`
 for the command list or `boxlite app deploy --help` for the options on a specific command.
+
+To browse the CLI’s management requests, open `/api` on your API server and expand
+**Applet**. The CLI uses the [hosted Apps OpenAPI contract](../../../openapi/apps.openapi.yaml).
 
 ## Authenticate and select an App
 

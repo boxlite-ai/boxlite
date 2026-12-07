@@ -1248,18 +1248,19 @@ export class BoxService {
       throw new BoxError('Box state change in progress')
     }
 
-    const updateData = Box.getSoftDeleteUpdate(box)
-
     const updatedBox = checkpointState?.activeJobId
       ? await this.boxRepository.deleteCheckpointTarget(box, checkpointState)
-      : await this.boxRepository.updateWhere(box.id, {
-          updateData,
-          whereCondition: { pending: box.pending, state: box.state },
-        })
+      : await this.boxRepository.requestDestroy(box)
 
     recordBoxRequested('box.delete', updatedBox, ctx)
 
-    this.eventEmitter.emit(BoxEvents.DESTROYED, new BoxDestroyedEvent(updatedBox))
+    const committedCheckpointState = checkpointState?.activeJobId
+      ? { ...checkpointState, activeJobId: null, sequence: checkpointState.sequence + 1 }
+      : checkpointState
+    this.eventEmitter.emit(
+      BoxEvents.DESTROYED,
+      new BoxDestroyedEvent(updatedBox, { checkpointState: committedCheckpointState }),
+    )
     return updatedBox
   }
 
@@ -1769,6 +1770,18 @@ export class BoxService {
 
     if (box.state === newState) {
       this.logger.debug(`Box ${boxId} is already in state ${newState}`)
+      return
+    }
+
+    // A stale runner snapshot can say a box that is already up is still
+    // creating: a configured-but-never-booted local record folds into
+    // Creating. Believing it walks STARTED back to CREATING, leaves
+    // desiredState at STARTED, and the pending invariant then blocks destroy
+    // with "state change in progress". The report is stale, not the box —
+    // acknowledge it without writing, so an older runner gains nothing from
+    // retrying. Real runtime exits (STOPPED, ERROR) are unaffected below.
+    if (box.state === BoxState.STARTED && newState === BoxState.CREATING) {
+      this.logger.debug(`Ignoring stale creating report for started box ${boxId}`)
       return
     }
 

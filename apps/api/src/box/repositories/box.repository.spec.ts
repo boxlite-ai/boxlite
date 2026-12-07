@@ -8,6 +8,7 @@ import { BoxRepository } from './box.repository'
 import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 
 // A chainable UPDATE query-builder stub whose terminal execute() is supplied
@@ -37,19 +38,21 @@ function makeRepository(execute: jest.Mock, configService?: { get: (key: string)
   const entityManager = {
     query,
     findOne,
+    update: jest.fn().mockResolvedValue({ affected: 1 }),
+    upsert: jest.fn().mockResolvedValue(undefined),
     createQueryBuilder: jest.fn(() => queryBuilder),
     create,
     update: jest.fn().mockResolvedValue({ affected: 1 }),
     upsert: jest.fn().mockResolvedValue(undefined),
   }
   const manager = {
-    transaction: jest.fn(async (cb: (em: typeof entityManager) => Promise<unknown>) => cb(entityManager)),
     query,
+    transaction: jest.fn(async (cb: (em: typeof entityManager) => Promise<unknown>) => cb(entityManager)),
     createQueryBuilder: entityManager.createQueryBuilder,
     create: entityManager.create,
   }
   const dataSource = { getRepository: () => ({ manager }), manager, transaction: manager.transaction } as any
-  const repo = new BoxRepository(dataSource, {} as any, {} as any, configService as any)
+  const repo = new BoxRepository(dataSource, { emit: jest.fn() } as any, {} as any, configService as any)
   // invalidateLookupCacheOnUpdate touches the real cache service; stub it out —
   // it is incidental to the lock-timeout behavior under test.
   const invalidate = jest.spyOn(repo as any, 'invalidateLookupCacheOnUpdate').mockResolvedValue(undefined)
@@ -58,157 +61,18 @@ function makeRepository(execute: jest.Mock, configService?: { get: (key: string)
 }
 
 describe('BoxRepository organization activity', () => {
-  afterEach(() => {
-    jest.useRealTimers()
-  })
-
-  function activityBox(id: string, organizationId: string, createdAt: Date, updatedAt = createdAt) {
-    return Object.assign(new Box('region-1'), {
-      id,
-      organizationId,
-      state: BoxState.CREATING,
-      desiredState: BoxDesiredState.STARTED,
-      createdAt,
-      updatedAt,
-    })
-  }
-
   it('does not make the committed Box write wait for activity persistence', async () => {
-    jest.useFakeTimers()
-    const { repo } = makeRepository(jest.fn())
-    let finish!: () => void
-    ;(repo as any).manager.transaction = jest.fn().mockReturnValue(new Promise<void>((resolve) => (finish = resolve)))
-    const box = activityBox('box-1', 'org-1', new Date())
-
-    let settled = false
-    const afterWrite = (repo as any).afterBoxWrite(box).finally(() => (settled = true))
-    await jest.advanceTimersByTimeAsync(100)
-    expect(settled).toBe(true)
-    finish()
-    await afterWrite
-  })
-
-  it('coalesces organization ids into one multi-row upsert using the flush timestamp', async () => {
-    jest.useFakeTimers()
-    const { repo, query } = makeRepository(jest.fn())
-    const manager = (repo as any).manager
-    const first = activityBox('box-1', 'org-1', new Date('2026-01-01T00:00:01Z'))
-    const second = activityBox('box-2', 'org-1', new Date('2026-01-01T00:00:03Z'))
-    const started = activityBox('box-3', 'org-1', new Date('2026-01-01T00:00:00Z'))
-    started.state = BoxState.STARTED
-    const deleting = activityBox('box-4', 'org-1', new Date('2026-01-01T00:00:00Z'))
-    deleting.state = BoxState.STARTED
-    deleting.desiredState = BoxDesiredState.DESTROYED
-
-    await (repo as any).afterBoxWrite(first)
-    await (repo as any).afterBoxWrite(second)
-    await (repo as any).afterBoxWrite(started, {
+    const { repo, manager } = makeRepository(jest.fn())
+    const box = Object.assign(new Box('region-1'), {
+      id: 'box-1',
       organizationId: 'org-1',
-      state: BoxState.CREATING,
-      desiredState: BoxDesiredState.STARTED,
-      createdAt: started.createdAt,
+      createdAt: new Date(),
+      updatedAt: new Date(),
     })
-    await (repo as any).afterBoxWrite(deleting, {
-      organizationId: 'org-1',
-      state: BoxState.STARTED,
-      desiredState: BoxDesiredState.STARTED,
-      createdAt: deleting.createdAt,
-    })
-    expect(manager.transaction).not.toHaveBeenCalled()
-
-    await jest.advanceTimersByTimeAsync(100)
-
-    expect(manager.transaction).toHaveBeenCalledTimes(1)
-    const upserts = query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO organization_activation_facts'))
-    expect(upserts).toHaveLength(1)
-    expect(upserts[0][0]).toContain('UNNEST')
-    const [organizations, createdTimestamps, modifiedTimestamps] = upserts[0][1]
-    expect(organizations).toEqual(['org-1'])
-    expect(createdTimestamps).toHaveLength(1)
-    expect(modifiedTimestamps).toEqual(createdTimestamps)
-    expect(createdTimestamps[0]).toBeInstanceOf(Date)
-  })
-
-  it('writes organizations arriving during a flush in a later batch', async () => {
-    jest.useFakeTimers()
-    const { repo, query } = makeRepository(jest.fn())
-    const manager = (repo as any).manager
-    let releaseFirst!: () => void
-    manager.transaction = jest.fn(async (cb: (em: { query: jest.Mock }) => Promise<unknown>) => {
-      const call = manager.transaction.mock.calls.length
-      await cb({ query })
-      if (call === 1) await new Promise<void>((resolve) => (releaseFirst = resolve))
-    })
-    const first = activityBox('box-1', 'org-1', new Date('2026-01-01T00:00:01Z'))
-    const second = activityBox('box-2', 'org-2', new Date('2026-01-01T00:00:02Z'))
-
-    await (repo as any).afterBoxWrite(first)
-    await jest.advanceTimersByTimeAsync(100)
-    expect(manager.transaction).toHaveBeenCalledTimes(1)
-
-    await (repo as any).afterBoxWrite(second)
-    await jest.advanceTimersByTimeAsync(100)
-    expect(manager.transaction).toHaveBeenCalledTimes(1)
-
-    releaseFirst()
-    await jest.advanceTimersByTimeAsync(100)
-
-    expect(manager.transaction).toHaveBeenCalledTimes(2)
-    const upserts = query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO organization_activation_facts'))
-    expect(upserts.map(([, parameters]) => parameters[0])).toEqual([['org-1'], ['org-2']])
-  })
-
-  it('writes different organizations in one multi-row statement', async () => {
-    jest.useFakeTimers()
-    const { repo, query } = makeRepository(jest.fn())
-    const manager = (repo as any).manager
-    const first = activityBox('box-1', 'org-1', new Date('2026-01-01T00:00:01Z'))
-    const second = activityBox('box-2', 'org-2', new Date('2026-01-01T00:00:02Z'))
-
-    await (repo as any).afterBoxWrite(first)
-    await (repo as any).afterBoxWrite(second)
-    await jest.advanceTimersByTimeAsync(100)
-
-    expect(manager.transaction).toHaveBeenCalledTimes(1)
-    const upserts = query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO organization_activation_facts'))
-    expect(upserts).toHaveLength(1)
-    expect(upserts[0][1][0]).toEqual(['org-1', 'org-2'])
-    expect(upserts[0][1][1]).toHaveLength(2)
-    expect(upserts[0][1][2]).toHaveLength(2)
-  })
-
-  it('pops at most 1000 organizations per batch', async () => {
-    jest.useFakeTimers()
-    const { repo, query } = makeRepository(jest.fn())
-
-    for (let index = 0; index < 1001; index++) {
-      await (repo as any).afterBoxWrite(activityBox(`box-${index}`, `org-${index}`, new Date()))
-    }
-    await jest.advanceTimersByTimeAsync(100)
-
-    const first = query.mock.calls.find(([sql]) => sql.includes('INSERT INTO organization_activation_facts'))
-    expect(first[1][0]).toHaveLength(1000)
-    await jest.advanceTimersByTimeAsync(100)
-    const upserts = query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO organization_activation_facts'))
-    expect(upserts).toHaveLength(2)
-    expect(upserts[1][1][0]).toEqual(['org-1000'])
-  })
-
-  it('retries and drops a failed asynchronous batch with bounded backoff', async () => {
-    jest.useFakeTimers()
-    const { repo } = makeRepository(jest.fn())
-    const manager = (repo as any).manager
-    const error = jest.spyOn((repo as any).logger, 'error')
-    manager.transaction = jest.fn().mockRejectedValue(new Error('persistent failure'))
-    const box = activityBox('box-1', 'org-1', new Date())
 
     await (repo as any).afterBoxWrite(box)
-    await jest.advanceTimersByTimeAsync(1_000)
 
-    expect(manager.transaction).toHaveBeenCalledTimes(3)
-    expect(error).toHaveBeenCalledWith(
-      expect.objectContaining({ event: 'organization.activity.dropped', organizationCount: 1, attempt: 3 }),
-    )
+    expect(manager.transaction).not.toHaveBeenCalled()
   })
 
   it('captures malformed activity snapshots without rejecting the background write', async () => {
@@ -290,6 +154,267 @@ describe('BoxRepository organization activity', () => {
     await expect(recording).resolves.toBeUndefined()
     expect(manager.transaction).toHaveBeenCalledTimes(2)
     jest.useRealTimers()
+  })
+  it('batches committed activity by organization and keeps only the newest timestamps', async () => {
+    jest.useFakeTimers()
+    try {
+      const { repo, manager, query } = makeRepository(jest.fn())
+      const first = Object.assign(new Box('region-1'), {
+        organizationId: 'org-1',
+        state: BoxState.STOPPED,
+        desiredState: BoxDesiredState.DESTROYED,
+        pending: true,
+        createdAt: new Date('2026-01-01T00:00:00Z'),
+        updatedAt: new Date('2026-01-01T00:00:01Z'),
+      })
+      const second = Object.assign(new Box('region-1'), {
+        organizationId: 'org-1',
+        state: BoxState.STOPPED,
+        desiredState: BoxDesiredState.DESTROYED,
+        pending: true,
+        createdAt: new Date('2026-01-01T00:00:00Z'),
+        updatedAt: new Date('2026-01-01T00:00:02Z'),
+      })
+      const previous = {
+        organizationId: 'org-1',
+        state: BoxState.STOPPED,
+        desiredState: BoxDesiredState.STOPPED,
+        createdAt: first.createdAt,
+      }
+
+      await (repo as any).afterBoxWrite(first, previous)
+      await (repo as any).afterBoxWrite(second, previous)
+      expect(manager.transaction).not.toHaveBeenCalled()
+
+      await jest.advanceTimersByTimeAsync(1_000)
+
+      expect(manager.transaction).toHaveBeenCalledTimes(1)
+      expect(query).toHaveBeenCalledTimes(2)
+      expect(query.mock.calls[1][0]).toContain('INSERT INTO organization_activation_facts')
+      expect(query.mock.calls[1][1]).toEqual(['org-1', null, second.updatedAt])
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('flushes different organizations in one transaction and one upsert', async () => {
+    jest.useFakeTimers()
+    try {
+      const { repo, manager, query } = makeRepository(jest.fn())
+      for (const organizationId of ['org-1', 'org-2']) {
+        const box = Object.assign(new Box('region-1'), {
+          organizationId,
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+          updatedAt: new Date('2026-01-01T00:00:00Z'),
+        })
+        await (repo as any).afterBoxWrite(box)
+      }
+
+      await jest.advanceTimersByTimeAsync(1_000)
+
+      expect(manager.transaction).toHaveBeenCalledTimes(1)
+      expect(query).toHaveBeenCalledTimes(2)
+      expect(query.mock.calls[1][0]).toContain('VALUES ($1::uuid, $2::timestamptz, $3::timestamptz)')
+      expect(query.mock.calls[1][0]).toContain('($4::uuid, $5::timestamptz, $6::timestamptz)')
+      expect(query.mock.calls[1][1]).toEqual([
+        'org-1',
+        new Date('2026-01-01T00:00:00Z'),
+        null,
+        'org-2',
+        new Date('2026-01-01T00:00:00Z'),
+        null,
+      ])
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('sorts organizations and flushes at most 1000 per transaction', async () => {
+    jest.useFakeTimers()
+    try {
+      const { repo, manager, query } = makeRepository(jest.fn())
+      for (let index = 1000; index >= 0; index--) {
+        ;(repo as any).bufferOrganizationActivity({
+          organizationId: `org-${index.toString().padStart(4, '0')}`,
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+          modifiedAt: null,
+        })
+      }
+
+      await (repo as any).flushOrganizationActivity()
+
+      expect(manager.transaction).toHaveBeenCalledTimes(2)
+      expect(query).toHaveBeenCalledTimes(4)
+      expect(query.mock.calls[1][1][0]).toBe('org-0000')
+      expect(query.mock.calls[1][1][3]).toBe('org-0001')
+      expect(query.mock.calls[1][1]).toHaveLength(3000)
+      expect(query.mock.calls[3][1]).toEqual(['org-1000', new Date('2026-01-01T00:00:00Z'), null])
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('drops a single-organization foreign-key violation without retrying', async () => {
+    jest.useFakeTimers()
+    try {
+      const { repo, manager } = makeRepository(jest.fn())
+      const error = jest.spyOn((repo as any).logger, 'error')
+      manager.transaction = jest
+        .fn()
+        .mockRejectedValue(Object.assign(new Error('violates foreign key constraint'), { code: '23503' }))
+      const box = Object.assign(new Box('region-1'), {
+        id: 'box-1',
+        organizationId: 'org-1',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      })
+
+      await (repo as any).afterBoxWrite(box)
+      await jest.advanceTimersByTimeAsync(2_000)
+
+      expect(manager.transaction).toHaveBeenCalledTimes(1)
+      expect(error).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'organization.activity.dropped', organizationId: 'org-1', attempt: 1 }),
+      )
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('keeps a single flush in flight and drains activity buffered during it', async () => {
+    jest.useFakeTimers()
+    try {
+      const { repo } = makeRepository(jest.fn())
+      const manager = (repo as any).manager
+      const pendingTransactions: Array<() => void> = []
+      manager.transaction = jest.fn(() => new Promise<void>((resolve) => pendingTransactions.push(resolve)))
+      const boxOf = (organizationId: string) =>
+        Object.assign(new Box('region-1'), {
+          organizationId,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        })
+
+      await (repo as any).afterBoxWrite(boxOf('org-1'))
+      await jest.advanceTimersByTimeAsync(1_000)
+      expect(manager.transaction).toHaveBeenCalledTimes(1)
+
+      await (repo as any).afterBoxWrite(boxOf('org-2'))
+      await jest.advanceTimersByTimeAsync(2_000)
+      expect(manager.transaction).toHaveBeenCalledTimes(1)
+
+      pendingTransactions[0]()
+      await jest.advanceTimersByTimeAsync(1_000)
+      expect(manager.transaction).toHaveBeenCalledTimes(2)
+
+      pendingTransactions[1]()
+      await jest.advanceTimersByTimeAsync(1_000)
+      expect((repo as any).pendingOrganizationActivity.size).toBe(0)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('stops scheduling activity flushes once the module is destroyed', async () => {
+    jest.useFakeTimers()
+    try {
+      const { repo, manager } = makeRepository(jest.fn())
+      const box = Object.assign(new Box('region-1'), {
+        organizationId: 'org-1',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      })
+
+      await (repo as any).afterBoxWrite(box)
+      repo.onModuleDestroy()
+      await jest.advanceTimersByTimeAsync(2_000)
+      expect(manager.transaction).not.toHaveBeenCalled()
+
+      await (repo as any).afterBoxWrite(box)
+      await jest.advanceTimersByTimeAsync(2_000)
+      expect(manager.transaction).not.toHaveBeenCalled()
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+})
+
+describe('BoxRepository.requestDestroy', () => {
+  function destroyableBox() {
+    return Object.assign(new Box('region-1', 'box-name'), {
+      organizationId: 'org-1',
+      state: BoxState.STOPPED,
+      desiredState: BoxDesiredState.STOPPED,
+      pending: false,
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    })
+  }
+
+  it('marks the Box and deletes its credentials in one statement', async () => {
+    const { repo, query } = makeRepository(jest.fn())
+    const box = destroyableBox()
+    query.mockResolvedValue([{ id: box.id }])
+    jest.spyOn(repo as any, 'afterBoxWrite').mockResolvedValue(undefined)
+
+    const updated = await (repo as any).requestDestroy(box)
+
+    expect(query).toHaveBeenCalledTimes(1)
+    const [sql, parameters] = query.mock.calls[0]
+    expect(sql).toContain('WITH destroyed AS')
+    expect(sql).toContain('DELETE FROM secret_credential')
+    expect(sql).toContain('box_id IN (SELECT id FROM destroyed)')
+    expect(parameters).toEqual([
+      box.id,
+      updated.name,
+      updated.updatedAt,
+      BoxDesiredState.DESTROYED,
+      BoxState.STOPPED,
+      false,
+      true,
+    ])
+    expect(updated).toMatchObject({ desiredState: BoxDesiredState.DESTROYED, pending: true })
+  })
+
+  it('preserves the invariant pending value for an already-destroyed Box', async () => {
+    const { repo, query } = makeRepository(jest.fn())
+    const box = Object.assign(destroyableBox(), {
+      state: BoxState.DESTROYED,
+      desiredState: BoxDesiredState.DESTROYED,
+      runnerId: 'runner-1',
+    })
+    query.mockResolvedValue([{ id: box.id, runnerId: null }])
+    jest.spyOn(repo as any, 'afterBoxWrite').mockResolvedValue(undefined)
+
+    const updated = await (repo as any).requestDestroy(box)
+
+    const [sql, parameters] = query.mock.calls[0]
+    expect(sql).toContain('SET pending = $7')
+    expect(parameters[6]).toBe(false)
+    expect(updated).toMatchObject({ pending: false, runnerId: null })
+  })
+
+  it('persists the Runner release required for an archived Box', async () => {
+    const { repo, query } = makeRepository(jest.fn())
+    const box = Object.assign(destroyableBox(), {
+      state: BoxState.ARCHIVED,
+      runnerId: 'runner-1',
+    })
+    query.mockResolvedValue([{ id: box.id, runnerId: null }])
+    jest.spyOn(repo as any, 'afterBoxWrite').mockResolvedValue(undefined)
+
+    await (repo as any).requestDestroy(box)
+
+    expect(box.runnerId).toBeNull()
+    expect(query.mock.calls[0][0]).toContain('"runnerId" = NULL')
+  })
+
+  it('turns a zero-row conditional update into a conflict', async () => {
+    const { repo, query } = makeRepository(jest.fn())
+    query.mockResolvedValue([])
+
+    await expect((repo as any).requestDestroy(destroyableBox())).rejects.toThrow(BoxConflictError)
+    expect(query).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -482,6 +607,44 @@ describe('BoxRepository.updateWhere', () => {
       }
     },
   )
+})
+
+describe('BoxRepository terminal activity', () => {
+  function pendingDestroyBox() {
+    return Object.assign(new Box('region-1', 'box-name'), {
+      organizationId: 'org-1',
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.DESTROYED,
+      pending: true,
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+      updatedAt: new Date('2026-01-01T00:00:00Z'),
+    })
+  }
+
+  it.each([BoxState.DESTROYING, BoxState.DESTROYED])(
+    'does not upsert lifecycle activity when updateWhere enters %s',
+    async (state) => {
+      const { repo, findOne, entityManager } = makeRepository(jest.fn())
+      const box = pendingDestroyBox()
+      findOne.mockResolvedValue(box)
+
+      await repo.updateWhere(box.id, {
+        updateData: { state },
+        whereCondition: { state: BoxState.STARTED, pending: true },
+      })
+
+      expect(entityManager.upsert).not.toHaveBeenCalled()
+    },
+  )
+
+  it('does not upsert lifecycle activity when update enters DESTROYED', async () => {
+    const { repo, entityManager } = makeRepository(jest.fn())
+    const box = pendingDestroyBox()
+
+    await repo.update(box.id, { updateData: { state: BoxState.DESTROYED }, entity: box })
+
+    expect(entityManager.upsert).not.toHaveBeenCalled()
+  })
 })
 
 const startedRow = {

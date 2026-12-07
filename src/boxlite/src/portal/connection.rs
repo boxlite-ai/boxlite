@@ -2,14 +2,20 @@
 //!
 //! Converts BoxTransport to tonic Channel with lazy initialization.
 
+use std::io::{self, ErrorKind};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use boxlite_shared::{BoxTransport, BoxliteError, BoxliteResult};
 use hyper_util::rt::TokioIo;
+use tokio::net::UnixStream;
 use tokio::sync::OnceCell;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
+
+const INITIAL_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(1);
+const MAX_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Lazy connection to guest.
 ///
@@ -58,45 +64,40 @@ async fn connect_transport(transport: &BoxTransport) -> BoxliteResult<Channel> {
     }
 }
 
-fn unix_retry_delays() -> impl Iterator<Item = Duration> {
-    std::iter::successors(Some(Duration::from_millis(1)), |delay| {
-        Some((*delay * 2).min(Duration::from_millis(100)))
-    })
-}
-
-async fn connect_unix(socket_path: &std::path::Path) -> BoxliteResult<Channel> {
+async fn connect_unix(socket_path: &Path) -> BoxliteResult<Channel> {
     let socket_path = socket_path.to_path_buf();
 
     let channel = Endpoint::try_from("http://[::]:50051")?
         .connect_timeout(Duration::from_secs(30))
         .connect_with_connector(service_fn(move |_: Uri| {
             let socket_path = socket_path.clone();
-            async move {
-                // Guest-ready can precede libkrun's host listener. Retry only
-                // connection establishment; tonic's connect_timeout bounds
-                // this entire future, including every asynchronous backoff.
-                let mut retry_delays = unix_retry_delays();
-                loop {
-                    match tokio::net::UnixStream::connect(&socket_path).await {
-                        Ok(stream) => return Ok::<_, std::io::Error>(TokioIo::new(stream)),
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                std::io::ErrorKind::NotFound
-                                    | std::io::ErrorKind::ConnectionRefused
-                            ) =>
-                        {
-                            tokio::time::sleep(retry_delays.next().unwrap()).await;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-            }
+            async move { connect_with_retry(&socket_path).await.map(TokioIo::new) }
         }))
         .await?;
 
     tracing::debug!("Connected via Unix socket");
     Ok(channel)
+}
+
+async fn connect_with_retry(socket_path: &Path) -> io::Result<UnixStream> {
+    // Guest readiness can precede libkrun's host listener. Tonic's connect
+    // timeout bounds this entire future, including every asynchronous backoff.
+    let mut retry_delay = INITIAL_CONNECT_RETRY_DELAY;
+    loop {
+        match UnixStream::connect(socket_path).await {
+            Ok(stream) => return Ok(stream),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                tokio::time::sleep(retry_delay).await;
+                retry_delay = (retry_delay * 2).min(MAX_CONNECT_RETRY_DELAY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 async fn connect_tcp(port: u16) -> BoxliteResult<Channel> {
@@ -112,13 +113,3 @@ async fn connect_tcp(port: u16) -> BoxliteResult<Channel> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-#[test]
-fn unix_retry_backoff_starts_at_one_millisecond_and_caps_at_100() {
-    let delays: Vec<_> = unix_retry_delays()
-        .take(10)
-        .map(|delay| delay.as_millis())
-        .collect();
-    assert_eq!(delays, [1, 2, 4, 8, 16, 32, 64, 100, 100, 100]);
-}

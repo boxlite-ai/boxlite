@@ -96,12 +96,7 @@ impl ContainerExecutor {
         let result = match spawn_result {
             SpawnResult::Ready(handle) => Ok(handle),
             SpawnResult::PtyPending(pending) => {
-                tokio::task::spawn_blocking(move || pending.finish())
-                    .await
-                    .map_err(|error| {
-                        BoxliteError::Internal(format!("PTY handshake task: {error}"))
-                    })?
-                    .map_err(SpawnFailure::from)
+                finish_pty_cancellable(move || pending.finish()).await
             }
         };
 
@@ -117,6 +112,82 @@ impl ContainerExecutor {
 
 /// Executes commands directly on guest (no container).
 pub struct GuestExecutor;
+
+/// Guard for an `ExecHandle` produced by a blocking PTY handshake before
+/// ownership is claimed by the async caller.
+///
+/// If dropped without being claimed (e.g. caller cancelled after the
+/// handshake sent the handle over the oneshot channel), `Drop` sends
+/// `SIGKILL` without blocking the async event loop; the guest `REAPER`
+/// reaps the child on `SIGCHLD`.
+struct UnclaimedPtyHandle {
+    handle: Option<ExecHandle>,
+}
+
+impl UnclaimedPtyHandle {
+    fn new(handle: ExecHandle) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    /// Claim ownership of the `ExecHandle`, disarming cancellation cleanup.
+    fn claim(mut self) -> ExecHandle {
+        self.handle
+            .take()
+            .expect("UnclaimedPtyHandle claimed more than once")
+    }
+
+    /// Terminate and reap the process synchronously on a blocking thread.
+    fn terminate_blocking(mut self) {
+        if let Some(handle) = self.handle.take() {
+            let pid = handle.pid();
+            drop(handle);
+            let _fence = crate::reaper::reap_fence();
+            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+            let _ = nix::sys::wait::waitpid(pid, None);
+        }
+    }
+}
+
+impl Drop for UnclaimedPtyHandle {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let pid = handle.pid();
+            drop(handle);
+            // Never block the async event loop on `reap_fence()` / `waitpid`;
+            // the guest `REAPER` reaps the killed child on `SIGCHLD`.
+            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
+/// Run a blocking PTY handshake without leaking the child process if cancelled.
+///
+/// Two cancellation windows exist once `spawn_blocking` is launched:
+/// 1. Caller cancels before the handshake finishes: `tx.send` fails because `rx`
+///    was dropped, so the blocking thread terminates and reaps the child directly.
+/// 2. Caller cancels after `tx.send` succeeds but before `claim()` takes ownership:
+///    `UnclaimedPtyHandle::drop` sends `SIGKILL` without blocking the async
+///    event loop; the guest `REAPER` reaps the child on `SIGCHLD`.
+async fn finish_pty_cancellable<F>(finish: F) -> Result<ExecHandle, SpawnFailure>
+where
+    F: FnOnce() -> BoxliteResult<ExecHandle> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel::<BoxliteResult<UnclaimedPtyHandle>>();
+    tokio::task::spawn_blocking(move || {
+        let result = finish().map(UnclaimedPtyHandle::new);
+        if let Err(Ok(unclaimed)) = tx.send(result) {
+            unclaimed.terminate_blocking();
+        }
+    });
+
+    let unclaimed = rx
+        .await
+        .map_err(|_| BoxliteError::Internal("PTY handshake task exited without result".into()))?
+        .map_err(SpawnFailure::from)?;
+    Ok(unclaimed.claim())
+}
 
 pub(in crate::service) struct GuestCommandOutput {
     pub status: ExitStatus,
@@ -594,5 +665,87 @@ mod tests {
         terminate_child(&mut child);
 
         assert!(child.try_wait().unwrap().is_some());
+    }
+
+    fn spawn_sleep_handle() -> (std::process::Child, ExecHandle) {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .unwrap();
+        let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+        let (_stdin_r, stdin_w) = nix::unistd::pipe().unwrap();
+        let (stdout_r, _stdout_w) = nix::unistd::pipe().unwrap();
+        let handle = ExecHandle::new(pid, stdin_w, stdout_r, None).unwrap();
+        (child, handle)
+    }
+
+    #[tokio::test]
+    async fn pty_cancel_before_handshake_terminates_unclaimed_process() {
+        let _guard = crate::reaper::reap_test_guard().await;
+        let (mut child, handle) = spawn_sleep_handle();
+        let pid = handle.pid();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+
+        let mut fut = Box::pin(finish_pty_cancellable(move || {
+            let _ = started_tx.send(());
+            let _ = proceed_rx.recv();
+            Ok(handle)
+        }));
+
+        tokio::select! {
+            _ = &mut fut => panic!("handshake must wait on proceed_rx"),
+            res = started_rx => res.unwrap(),
+        }
+        drop(fut);
+
+        proceed_tx.send(()).unwrap();
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while nix::sys::signal::kill(pid, None).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "unclaimed process {pid} was not terminated after cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let _ = child.try_wait();
+    }
+
+    #[tokio::test]
+    async fn pty_unclaimed_handle_drop_kills_process() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let _guard = crate::reaper::reap_test_guard().await;
+        let (mut child, handle) = spawn_sleep_handle();
+        let unclaimed = UnclaimedPtyHandle::new(handle);
+
+        drop(unclaimed);
+
+        let status = tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
+    }
+
+    #[tokio::test]
+    async fn pty_handshake_claim_disarms_cleanup() {
+        let _guard = crate::reaper::reap_test_guard().await;
+        let (mut child, handle) = spawn_sleep_handle();
+        let pid = handle.pid();
+
+        let claimed = finish_pty_cancellable(move || Ok(handle))
+            .await
+            .expect("normal handshake must succeed");
+        assert_eq!(claimed.pid(), pid);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "claimed process must remain alive"
+        );
+
+        drop(claimed);
+        terminate_child(&mut child);
     }
 }

@@ -104,7 +104,7 @@ impl Zygote {
             }
             ForkResult::Parent { child: pid } => {
                 drop(child);
-                tracing::debug!(zygote_pid = pid.as_raw(), "zygote started");
+                tracing::info!(zygote_pid = pid.as_raw(), "zygote started");
                 Ok(Self {
                     sock: Mutex::new(parent),
                 })
@@ -235,7 +235,21 @@ fn serve(sock: OwnedFd, mut registry: RunnerRegistry) {
         };
         let response = match request {
             Request::Build(spec) => Response::Build(build(registry.build(spec, fds))),
-            Request::BuildInit(spec) => Response::BuildInit(build(registry.build_init(spec, fds))),
+            Request::BuildInit(spec) => {
+                let id = spec.container_id.clone();
+                let result = build(registry.build_init(spec, fds));
+                // The guest console marker proves that init ran through the zygote.
+                match &result {
+                    BuildResult::Spawned { pid } => {
+                        eprintln!("[zygote] init build: container_id={id} pid={pid}");
+                    }
+                    BuildResult::Failed { error }
+                    | BuildResult::Rejected { message: error, .. } => {
+                        eprintln!("[zygote] init build failed: container_id={id} error={error}");
+                    }
+                }
+                Response::BuildInit(result)
+            }
             Request::Start(id) => Response::Start(registry.start(&id).map_err(Into::into)),
             Request::Status(id) => Response::Status(registry.status(&id)),
             Request::Signal { id, force } => {

@@ -68,8 +68,12 @@ async fn first_box_runs_boxlite_guest_as_pid_1_on_the_ext4_root() {
         &mut options,
         KernelOptions::new(kernel)
             .with_format(KernelFormat::Elf)
-            // Linux passes the timing flag to PID 1 as an environment variable.
-            .with_command_line("console=hvc0 panic=-1 reboot=k BOXLITE_GUEST_BOOT_TIMING=1"),
+            // Linux passes these variables to PID 1. Enable device logging
+            // so the console can distinguish a plain mount from a resize.
+            .with_command_line(
+                "console=hvc0 panic=-1 reboot=k BOXLITE_GUEST_BOOT_TIMING=1 \
+                 RUST_LOG=warn,boxlite_guest::storage::block_device=debug",
+            ),
     );
     native_vmm::configure(&mut options);
     let bx = runtime.create(options, None).await.expect("create the box");
@@ -84,7 +88,7 @@ async fn first_box_runs_boxlite_guest_as_pid_1_on_the_ext4_root() {
         .expect("create a script entrypoint");
     assert_eq!(setup.wait().await.unwrap().exit_code, 0);
     let execution = bx
-        .exec(boxlite::BoxCommand::new("/tmp/native-entrypoint"))
+        .exec(boxlite::BoxCommand::new("/tmp/native-entrypoint").user("root"))
         .await
         .expect("native exec of a shebang script");
     assert_eq!(execution.wait().await.unwrap().exit_code, 23);
@@ -106,6 +110,10 @@ async fn first_box_runs_boxlite_guest_as_pid_1_on_the_ext4_root() {
     );
     assert!(!console.contains("Failed to connect to notify vsock"));
     assert!(!console.contains("Kernel panic"), "console:\n{console}");
+    assert!(
+        console.contains("Mounted block device:"),
+        "console:\n{console}"
+    );
     assert!(
         !console.contains("Resizing ext4 filesystem on"),
         "default disk sizing must not resize the mounted root filesystem"

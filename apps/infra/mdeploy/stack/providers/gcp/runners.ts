@@ -48,6 +48,7 @@ import {
   registrationPayload,
 } from '../../runner-registration.ts'
 import { renderPolicyScripts, renderUnitEnvironmentPolicyScripts } from '../../runner-upgrade.ts'
+import { thpDeployment } from '../../runner-thp.ts'
 import { REGISTRY_PROXY_HOST_VARIABLE } from '../../registry-proxy.ts'
 import { splitSecretRef } from './secret-env.ts'
 import { volumeConditionFor } from './storage.ts'
@@ -217,6 +218,28 @@ chmod +x /usr/local/bin/boxlite-runner-start.sh
  */
 const VOLUME_BACKEND = 'gcs'
 
+/** Only `"1"` enables `KRUN_USE_THP` in `bwrap.rs`; keep step ordering consistent with runtime opt-in. */
+const isThpOptInEnabled = (raw?: string): boolean => {
+  if (raw === undefined || raw === '') return false
+  if (typeof raw !== 'string') {
+    throw new Error('BOXLITE_RUNNER_ENV must be a JSON object of strings')
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new Error('BOXLITE_RUNNER_ENV must be a JSON object of strings')
+  }
+  if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') {
+    throw new Error('BOXLITE_RUNNER_ENV must be a JSON object of strings')
+  }
+  const value = (parsed as Record<string, unknown>).KRUN_USE_THP
+  if (value !== undefined && typeof value !== 'string') {
+    throw new Error('BOXLITE_RUNNER_ENV requires valid environment names and single-line string values')
+  }
+  return value === '1'
+}
+
 export const gcpRunnerProvider =
   ({
     project,
@@ -249,6 +272,7 @@ export const gcpRunnerProvider =
         'GCP runner labels must be unique; DEFAULT_RUNNER_NAME overlaps another runner after normalization',
       )
     }
+    const thp = thpDeployment()
     const platform: BootPlatform = {
       // Google's metadata server. `Metadata-Flavor` is what distinguishes a
       // real request from a browser that wandered onto the address.
@@ -277,6 +301,7 @@ udevadm control --reload-rules
 udevadm trigger --name-match=kvm || true`,
       // Box state on a disk of its own: see `renderDataDiskMount`.
       prepareHome: PREPARE_HOME,
+      prepareThp: thp.install,
       startWrapper: null,
       unitEnvironment: {
         /*
@@ -746,6 +771,35 @@ udevadm trigger --name-match=kvm || true`,
       port: RUNNER_PORT,
       requireServingVersion: Boolean(request.deploySecretFetch),
     })
+    const thpStep = {
+      id: 'configure-thp',
+      exec: {
+        validate: { interpreter: 'NONE', script: thp.policyScripts.validate },
+        enforce: { interpreter: 'NONE', script: thp.policyScripts.enforce },
+      },
+    }
+    const swapBinaryStep = {
+      id: 'swap-binary',
+      exec: {
+        validate: { interpreter: 'NONE', script: scripts.validate },
+        enforce: { interpreter: 'NONE', script: scripts.enforce },
+      },
+    }
+    const thpOptIn = $resolve([request.environment.BOXLITE_RUNNER_ENV ?? '']).apply(([runnerEnv]) =>
+      isThpOptInEnabled(runnerEnv as string | undefined),
+    )
+    // Gate KRUN_USE_THP=1 activation on host THP convergence. When disabled,
+    // opt-out, unrelated environment updates, and enrolled swap-binary complete
+    // before configure-thp on the current host, while a configure-thp failure
+    // still leaves that policy non-compliant: runner:update polls canary
+    // compliance for 900s and stops before the fleet assignment until repaired,
+    // whereas mdeploy only awaits the canary assignment rollout LRO.
+    const enrolledResources = thpOptIn.apply((optIn: boolean) =>
+      optIn ? [thpStep, environmentStep, swapBinaryStep] : [environmentStep, swapBinaryStep, thpStep],
+    )
+    const unitEnvResources = thpOptIn.apply((optIn: boolean) =>
+      optIn ? [thpStep, environmentStep] : [environmentStep, thpStep],
+    )
     let previousBatch: any
     for (const batch of runnerPolicyBatches({ app: $app.name, stage: $app.stage }, assignments)) {
       previousBatch = new gcp.osconfig.OsPolicyAssignment(
@@ -769,17 +823,8 @@ udevadm trigger --name-match=kvm || true`,
               mode: 'ENFORCEMENT',
               resourceGroups: [
                 {
-                  resources: [
-                    // OS Config applies resources within a group in order.
-                    ...(request.deploySecretFetch ? [environmentStep] : []),
-                    {
-                      id: 'swap-binary',
-                      exec: {
-                        validate: { interpreter: 'NONE', script: scripts.validate },
-                        enforce: { interpreter: 'NONE', script: scripts.enforce },
-                      },
-                    },
-                  ],
+                  // OS Config applies resources within a group in order.
+                  resources: request.deploySecretFetch ? enrolledResources : [swapBinaryStep],
                 },
               ],
             },
@@ -803,7 +848,7 @@ udevadm trigger --name-match=kvm || true`,
                   {
                     id: 'runner-unit-env',
                     mode: 'ENFORCEMENT',
-                    resourceGroups: [{ resources: [environmentStep] }],
+                    resourceGroups: [{ resources: unitEnvResources }],
                   },
                 ]),
           ],

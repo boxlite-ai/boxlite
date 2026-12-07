@@ -182,6 +182,14 @@ schema and drops it afterward; it skips without `DB_HOST`. Authentication guards
 and enrichment dependencies are replaced in this harness, so it does not establish
 credential-policy enforcement or deployed infrastructure behavior.
 
+## HTTP forwarding to runners
+
+The REST controller owns one HTTP proxy for execution, file, metrics and SSH
+management requests. After admission it resolves the runner for the current Box.
+The destination, internal Box path, credential and timeout belong to that request.
+File transfers disable the upstream timeout, while other routes use five minutes.
+Overlapping operations can complete or disconnect independently.
+
 ## Request idempotency and replay
 
 Hosted `/api/v1` writes returning finite JSON or empty responses honour an optional
@@ -201,14 +209,14 @@ Hosted Box API errors expose `code` and `message` at the top level; local runtim
 nest these fields under `error`. Both use the shared OpenAPI `ErrorResponse` definition.
 The mismatch, pending, and unknown status/code pairs follow [E2B's idempotent creation contract](https://docs.e2b.dev/sandbox/idempotency).
 
-| Condition | Response |
-| --- | --- |
-| Original success recorded | Original status, serialized bytes, Content-Type and Location |
-| Invalid or duplicate key, or a keyed request body with a non-JSON content type | `400` |
-| Same key with changed business input | `409 idempotency_request_mismatch` |
-| Original owner still active | `409 idempotency_in_progress` |
-| Outcome cannot be confirmed | `422 idempotency_outcome_unknown`; no redispatch |
-| Reservation storage unavailable | `503 idempotency_storage_unavailable`; no dispatch |
+| Condition                                                                      | Response                                                     |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------ |
+| Original success recorded                                                      | Original status, serialized bytes, Content-Type and Location |
+| Invalid or duplicate key, or a keyed request body with a non-JSON content type | `400`                                                        |
+| Same key with changed business input                                           | `409 idempotency_request_mismatch`                           |
+| Original owner still active                                                    | `409 idempotency_in_progress`                                |
+| Outcome cannot be confirmed                                                    | `422 idempotency_outcome_unknown`; no redispatch             |
+| Reservation storage unavailable                                                | `503 idempotency_storage_unavailable`; no dispatch           |
 
 Records expire 24 hours after first use. Heartbeats and retries preserve this absolute deadline.
 Only trusted validation or proven pre-effect admission errors make the same key retryable.
@@ -643,6 +651,17 @@ The same identity accompanies other Box state-wait timeouts.
 Image-preparation timeouts retain `progress` and `Retry-After`. The ID remains
 available even if the best-effort progress lookup fails. HTTP status, message,
 and synchronous SDK behavior are unchanged; a timeout is not a running Box.
+
+## Runner state reports
+
+Runners push their local view to `PUT /box/{boxId}/state`, and `BoxService.updateState`
+is the entry point. A report matching the stored state is a no-op, and a stale
+`creating` report for a `started` Box is acknowledged without writing: writing it
+would move the Box backwards, leave `desiredState` at `started`, and the pending
+invariant would then block destroy with "state change in progress". Real runtime
+exits (`stopped`, `error`) still write. A `started` report for a Box still shown
+as starting completes its stalled startup job once that job has stopped making
+progress on its own.
 
 ## Registry credential rotation
 
@@ -1122,13 +1141,13 @@ See PostHog's [aggregations](https://posthog.com/docs/sql/aggregations) and
 established tunnels, GitHub-reported CI job activity on an assigned BoxLite JIT runner, successful starts with tenant-owned images and committed checkpoint use.
 It uses `cloud_metrics_schema='1'` and the same occurrence UUID/time in PostHog and OTLP logs.
 
-| Feature      | Evidence boundary                                                                                                           | Excluded evidence                                                           |
-| ------------ | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| SSH          | Accepted signed key or certificate, once per authenticated connection                                                       | Key probes, denied logins, SSH configuration                                |
-| Tunnel       | Accepted CONNECT with a Runner connection, HTTP 101, or guest HTTP 2xx/3xx                                                  | Tunnel preparation, authorization failures, failed upstream requests        |
-| CI           | Signed `workflow_job.in_progress` or `completed` with a BoxLite label and assigned JIT runner | Worker creation, queued jobs, external runners, unassigned cancellations       |
-| Custom image | Successful create/start job with stored `imageIsOrgOwned=true`                                                              | Admission alone, failed jobs, curated images, unknown historical provenance |
-| Checkpoint | Archive upload committed as ready (`archive_ready`), or an owned import receipt committed as completed (`box_restored`) | Create clicks, queued exports, failed or cancelled imports and replay |
+| Feature      | Evidence boundary                                                                                                       | Excluded evidence                                                           |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| SSH          | Accepted signed key or certificate, once per authenticated connection                                                   | Key probes, denied logins, SSH configuration                                |
+| Tunnel       | Accepted CONNECT with a Runner connection, HTTP 101, or guest HTTP 2xx/3xx                                              | Tunnel preparation, authorization failures, failed upstream requests        |
+| CI           | Signed `workflow_job.in_progress` or `completed` with a BoxLite label and assigned JIT runner                           | Worker creation, queued jobs, external runners, unassigned cancellations    |
+| Custom image | Successful create/start job with stored `imageIsOrgOwned=true`                                                          | Admission alone, failed jobs, curated images, unknown historical provenance |
+| Checkpoint   | Archive upload committed as ready (`archive_ready`), or an owned import receipt committed as completed (`box_restored`) | Create clicks, queued exports, failed or cancelled imports and replay       |
 
 Feature attributes are `feature.name`, `feature.evidence` and `feature.source`.
 `correlation.id` identifies the CI Job for CI events and the Box for other features. Login, key, command, URL, repository and workflow names are omitted.
@@ -1211,16 +1230,16 @@ Filter on `properties.environment` to select the deployment for Cloud API operat
 
 Use `cloud.api.operation` for finished Cloud API requests. Select `properties['api.operation']` for the action, `properties['http.status_class']` for `2xx`, `4xx` or `5xx`, and `properties['client.source']` for attribution. For example, filter on `image.alias.create` and `2xx` to count successful alias requests across the supported clients. Each completed HTTP attempt counts separately, including client retries.
 
-| Product | Actions measured |
-| --- | --- |
-| Boxes, executions, files | Create, delete, start, stop, recover, request an attach ticket, start/signal/kill an execution, upload/download files |
-| Network, SSH, tunnels | Update inbound/outbound settings, configure/enable/disable SSH, prepare/revoke a tunnel |
-| Checkpoints | Request capture, delete, create a Box from a checkpoint (`checkpoint.restore`) |
-| Images, registries, volumes | Add/remove an alias, remove an image, create/update/delete credentials, create/delete a volume |
-| Domains | Claim, bind, unbind; create, verify, prepare, advance or delete a custom domain |
-| CI | Start/cancel a connection flow, select/complete an installation, update/remove a connection, change CI settings |
+| Product                        | Actions measured                                                                                                                                                            |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Boxes, executions, files       | Create, delete, start, stop, recover, request an attach ticket, start/signal/kill an execution, upload/download files                                                       |
+| Network, SSH, tunnels          | Update inbound/outbound settings, configure/enable/disable SSH, prepare/revoke a tunnel                                                                                     |
+| Checkpoints                    | Request capture, delete, create a Box from a checkpoint (`checkpoint.restore`)                                                                                              |
+| Images, registries, volumes    | Add/remove an alias, remove an image, create/update/delete credentials, create/delete a volume                                                                              |
+| Domains                        | Claim, bind, unbind; create, verify, prepare, advance or delete a custom domain                                                                                             |
+| CI                             | Start/cancel a connection flow, select/complete an installation, update/remove a connection, change CI settings                                                             |
 | Onboarding and billing actions | Rename an organization, save onboarding, create/copy a quickstart handoff, submit a coupon claim or cancellation feedback. Only the operation and HTTP result are captured. |
-| Organization infrastructure | Create/update/delete a region, rotate its proxy key, create/delete one's own API key, open the webhook portal |
+| Organization infrastructure    | Create/update/delete a region, rotate its proxy key, create/delete one's own API key, open the webhook portal                                                               |
 
 For `volume.create`, group by `volume.storage_backend` to distinguish standard object storage (`standard`) from GCP Filestore (`performance`). The field reflects the requested class, including the default `standard` when omitted. Filter on `http.status_class=2xx` for successful requests. An unrecognized or null class leaves the field absent. Historical events without the field have an unknown class.
 
@@ -1290,6 +1309,20 @@ to report truncation. Include requested/exception outcomes plus successes for `o
 `user.login` and `user.registration`; ordinary success records confirm requests already listed.
 Only requested outcomes contribute to operation totals. Preview presence remains anonymous and sampled.
 
+### Console onboarding analytics
+
+Filter `console_onboarding_step` by `action` for Welcome and Quickstart interactions. Use `selection` to
+break down the saved Use Case, deployment mode, SDK tab or template. Welcome Starter subscription
+confirmation records `starter_sub_click`. The Quickstart template picker records
+`quickstart_template_create_click` when the user clicks Create Box.
+
+Welcome form clicks record `org_name_submit_click` or `use_case_submit_click`. A successful Use Case
+save separately records `use_case_selected` with the saved option. Use Case and Credits record separate
+Back actions. Check card status, Explore with BoxLite and Start quickstart also have distinct actions.
+
+The organization ID is the `organization` group. These events use the existing Console consent checks,
+and entries before an active grant are not replayed.
+
 ### Signup attribution
 
 The Console keeps the first eligible source in the current tab for up to 24 hours. At a signup entry it checks `utm_source`, `ref`, the hostname forwarded by the website, then the browser’s external HTTP(S) referrer. An untagged link from X can produce `x.com` or `t.co`, depending on the hostname the browser supplies.
@@ -1301,6 +1334,13 @@ An identifier that fits the same format can also pass, so keep personal identifi
 Signup attribution uses the same **Product analytics** choice as Console page visits and clicks. After a saved grant, the Console may submit the pending source to `POST /analytics/signup-source`. The API verifies the grant, the account creation window and the creator-owned default organization.
 
 The API accepts one eligible claim per account, including across UTC midnight and concurrent tabs. It marks the claim in the existing consent row and submits `signup_attributed` with `signup.source` and `signup.source_type` for best-effort delivery. A delivery failure after the claim can therefore leave the signup unattributed.
+
+Filter the API's info logs by `event.name = signup.attribution`. The `received` outcome lists the
+validated source and source type, plus medium and campaign when present. It is emitted before eligibility
+checks, so a receipt can be followed by a skip or no PostHog delivery.
+
+The `skipped` outcome includes a `reason`, `sending` marks the HTTP request start, and `delivered`
+includes the observed PostHog 2xx `http_status`. Visibility in PostHog queries depends on subsequent ingestion.
 
 A refusal, account switch or expiry discards the pending source. Earlier page visits and clicks are never replayed.
 
@@ -1629,12 +1669,19 @@ delayed physical cleanup do not advance them. Use current Box state to identify
 running Boxes; timestamps do not measure ongoing execution or user interaction.
 Automatic lifecycle actions also count.
 
-`BoxRepository` records these times after the Box write commits, with one
-upsert that only moves a time forward. Box transactions never wait
-on the facts row, and the follow-up waits at most one second for it before giving
-up. The update is best effort: a failure, or a process exit right
-after the commit, loses that advance and only logs it. A later event of the same
-kind repairs it. Writes that bypass `BoxRepository`, such as raw SQL, are not recorded.
+`BoxRepository` records these times after the Box write commits. By default it
+buffers activity in memory for one second, keeps the newest creation and
+modification times per organization, then writes pending organizations in ID
+order and chunks of at most 1000. Each chunk uses one transaction and one
+multi-row upsert. If an organization was deleted before flushing, the chunk's
+foreign-key failure falls back to per-organization writes so healthy
+organizations still commit. `GREATEST` keeps timestamps monotonic.
+Box transactions never wait on the facts row. Each attempt waits at most one
+second for it before giving up; the synchronous configuration instead performs one
+upsert immediately after each Box commit. Updates are best effort: a final
+failure is logged and drops the affected advances; a process exit before the
+buffer flushes loses unflushed advances. A later event of the same kind repairs
+them. Writes that bypass `BoxRepository`, such as raw SQL, are not recorded.
 
 Facts survive Box deletion and are removed with the organization; a deleted
 organization's foreign key rejects new writes. Preexisting organizations only
@@ -1901,6 +1948,40 @@ workaround is replaced by the formal image-admission change when that lands.
 
 Run the focused unit coverage with
 `make test:apps:api TEST_FILES='speculative-create-admission|box-creation-compensation|creation-admission|boxlite-box.controller.creation-limit|box-state-waiter|box.service'`.
+
+## Destroy persistence and organization activity
+
+Ordinary destroy persistence uses one conditional `UPDATE` CTE that also deletes
+`secret_credential`; it does not open a separate transaction. A state/pending
+mismatch returns a Box conflict, and because credential deletion selects only
+updated rows, a conflict cannot revoke credentials. The CTE returns the committed
+`runnerId` and places it on the event's Box. A migration import that commits before
+the update therefore cannot send reconciliation to the previous Runner. The CTE also
+binds the post-invariant `pending` value, so re-destroying an already-destroyed Box
+keeps its terminal `pending=false` instead of recording a new state change. Checkpoint
+targets retain their separate multi-row locking and cancellation transaction. The explicit
+`DESTROYED` event carries the committed Box and post-cancellation checkpoint
+snapshot, which the manager uses after acquiring the lifecycle Redis lock.
+Events without that marker and periodic reconciliation still read fresh Box and
+checkpoint state. Conditional state writes and the lock-code check remain in
+force. Entering `DESTROYING` or `DESTROYED` does not advance `box_last_activity`;
+existing activity rows are retained for other readers. The destroy action returns
+the API version from the Runner it already loaded, so the manager does not issue
+a second Runner query; other lifecycle actions retain their existing cache.
+
+`BOX_ORGANIZATION_ACTIVITY_ASYNC` defaults to true. Organization activation-fact writes
+run after the Box transaction without delaying its caller. A one-second in-memory
+buffer coalesces each organization's maximum timestamps and flushes pending
+organizations in ID order, in chunks of at most 1000 with one transaction and
+upsert per chunk, with at most three attempts and
+jittered exponential backoff. At most one flush runs per process; writes buffered
+while a flush is in flight are written by the flush scheduled after it finishes.
+A write whose organization row no longer exists fails the foreign-key check once
+and is dropped without retries. Module shutdown cancels the scheduled flush.
+`GREATEST` keeps timestamps monotonic. A final
+failure or process exit before flushing can lose activity updates; set the
+variable to false to wait for one best-effort upsert synchronously after each Box
+commit, without retries.
 
 ## Mutation auditing
 

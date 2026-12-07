@@ -15,7 +15,7 @@ use nix::mount::{mount, MsFlags};
 pub struct BlockDeviceMount;
 
 impl BlockDeviceMount {
-    /// Mount block device with optional formatting and resizing.
+    /// Mount block device with default durability options.
     ///
     /// # Arguments
     /// * `device` - Block device path (e.g., "/dev/vda")
@@ -29,6 +29,29 @@ impl BlockDeviceMount {
         filesystem: Filesystem,
         need_format: bool,
         need_resize: bool,
+    ) -> BoxliteResult<()> {
+        Self::mount_with_options(
+            device,
+            mount_point,
+            filesystem,
+            need_format,
+            need_resize,
+            false,
+        )
+    }
+
+    /// Mount block device with optional fast writeback ext4 options.
+    ///
+    /// When `fast_writeback` is true on a writable ext4 filesystem, mounts with
+    /// `commit=60,data=writeback` and falls back to default options if
+    /// the kernel or filesystem rejects them with `EINVAL`.
+    pub fn mount_with_options(
+        device: &Path,
+        mount_point: &Path,
+        filesystem: Filesystem,
+        need_format: bool,
+        need_resize: bool,
+        fast_writeback: bool,
     ) -> BoxliteResult<()> {
         let fs_name = filesystem_to_str(filesystem);
 
@@ -71,15 +94,13 @@ impl BlockDeviceMount {
         // These flags significantly reduce I/O overhead, especially for read-heavy
         // workloads. Access time tracking is rarely needed in container contexts.
         let mount_flags = MsFlags::MS_NOATIME | MsFlags::MS_NODIRATIME;
+        let options = ext4_mount_options(filesystem, mount_flags, fast_writeback);
 
-        // Mount using nix
-        mount(
-            Some(device),
-            mount_point,
-            Some(fs_name),
-            mount_flags,
-            None::<&str>,
-        )
+        // Mount using nix, falling back to default options if the kernel or
+        // filesystem (e.g., journal-less ext4) rejects writeback options.
+        mount_with_einval_fallback(options, |opts| {
+            mount(Some(device), mount_point, Some(fs_name), mount_flags, opts)
+        })
         .map_err(|e| {
             BoxliteError::Storage(format!(
                 "Failed to mount {} to {}: {}",
@@ -230,17 +251,18 @@ impl BlockDeviceMount {
             unsafe { libc::geteuid() }
         );
 
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            if let Ok(metadata) = std::fs::metadata(device) {
-                use std::os::unix::fs::MetadataExt;
-                tracing::debug!(
-                    "Device {} mode={:o}, uid={}, gid={}",
-                    device.display(),
-                    metadata.mode(),
-                    metadata.uid(),
-                    metadata.gid()
-                );
-            }
+        let metadata = tracing::enabled!(tracing::Level::DEBUG)
+            .then(|| std::fs::metadata(device).ok())
+            .flatten();
+        if let Some(metadata) = metadata {
+            use std::os::unix::fs::MetadataExt;
+            tracing::debug!(
+                "Device {} mode={:o}, uid={}, gid={}",
+                device.display(),
+                metadata.mode(),
+                metadata.uid(),
+                metadata.gid()
+            );
         }
 
         let mkfs_cmd = format!("{BIN_DIR}/mkfs.{}", filesystem);
@@ -269,6 +291,39 @@ impl BlockDeviceMount {
     }
 }
 
+/// Longer commit intervals and writeback ordering trade crash durability
+/// for less I/O on writable ext4 container rootfs disks while preserving
+/// block-layer flush barriers across VM stop/clone/snapshot.
+fn ext4_mount_options(
+    filesystem: Filesystem,
+    mount_flags: MsFlags,
+    fast_writeback: bool,
+) -> Option<&'static str> {
+    (fast_writeback
+        && matches!(filesystem, Filesystem::Ext4 | Filesystem::Unspecified)
+        && !mount_flags.contains(MsFlags::MS_RDONLY))
+    .then_some("commit=60,data=writeback")
+}
+
+fn mount_with_einval_fallback<F>(
+    options: Option<&str>,
+    mut do_mount: F,
+) -> Result<(), nix::errno::Errno>
+where
+    F: FnMut(Option<&str>) -> Result<(), nix::errno::Errno>,
+{
+    match do_mount(options) {
+        Err(nix::errno::Errno::EINVAL) if options.is_some() => {
+            tracing::warn!(
+                "Mount with options {:?} returned EINVAL, retrying with default options",
+                options
+            );
+            do_mount(None)
+        }
+        result => result,
+    }
+}
+
 /// Convert Filesystem enum to string for mkfs command.
 fn filesystem_to_str(fs: Filesystem) -> &'static str {
     match fs {
@@ -294,3 +349,7 @@ fn human_readable_size(bytes: u64) -> String {
         format!("{:.2} {}", size, UNITS[unit_idx])
     }
 }
+
+#[cfg(test)]
+#[path = "tests/block_device_ext4.rs"]
+mod tests;

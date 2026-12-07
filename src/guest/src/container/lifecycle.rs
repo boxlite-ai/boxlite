@@ -33,9 +33,17 @@ const DEFAULT_INIT_PTY: PtyConfig = PtyConfig {
     modes: Vec::new(),
 };
 
+/// Bit mask for SIGTERM (15) in `/proc/<pid>/status` hex signal masks.
+/// Linux signal masks are 0-indexed (`bit = signo - 1`, so SIGTERM = 15 -> bit 14 = `0x4000`).
+const SIGTERM_MASK: u64 = 1u64 << (nix::libc::SIGTERM as u32 - 1);
+
 #[cfg(test)]
 #[path = "tests/pty_init.rs"]
 mod pty_init_tests;
+
+#[cfg(test)]
+#[path = "tests/shutdown.rs"]
+mod shutdown_tests;
 
 /// Guest-side handle to a container registered in the zygote.
 #[derive(Debug)]
@@ -466,23 +474,79 @@ impl Container {
         result
     }
 
-    /// Send SIGTERM to init, then kill the PID namespace and cgroup on timeout.
+    /// Send SIGTERM to init when it handles it, then kill the PID namespace and cgroup on timeout.
     pub fn shutdown(&self, timeout_ms: u64) -> BoxliteResult<()> {
         let Some(zygote) = ZYGOTE.get() else {
             return Ok(());
         };
         if self.status() == Status::Running {
-            zygote.signal(&self.id, false)?;
-            let start = std::time::Instant::now();
-            while start.elapsed().as_millis() < u128::from(timeout_ms) {
-                if self.status() == Status::Stopped {
-                    break;
+            let should_try_sigterm =
+                timeout_ms > 0 && self.init_pid.is_none_or(pid_handles_sigterm);
+            if should_try_sigterm {
+                zygote.signal(&self.id, false)?;
+                let start = std::time::Instant::now();
+                while start.elapsed().as_millis() < u128::from(timeout_ms) {
+                    if self.status() == Status::Stopped {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
         zygote.signal(&self.id, true)
     }
+}
+
+/// Parse `/proc/<pid>/status` text and return whether SIGTERM is caught (`SigCgt`)
+/// or blocked (`SigBlk`). Returns `None` if either field is missing or invalid hex.
+fn parse_sigterm_handled(status: &str) -> Option<bool> {
+    let mut sigcgt: Option<u64> = None;
+    let mut sigblk: Option<u64> = None;
+
+    for line in status.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        match key {
+            "SigCgt" => {
+                sigcgt = Some(u64::from_str_radix(val.trim(), 16).ok()?);
+            }
+            "SigBlk" => {
+                sigblk = Some(u64::from_str_radix(val.trim(), 16).ok()?);
+            }
+            _ => continue,
+        }
+        if sigcgt.is_some() && sigblk.is_some() {
+            break;
+        }
+    }
+
+    Some(((sigcgt? | sigblk?) & SIGTERM_MASK) != 0)
+}
+
+/// Read a `/proc/<pid>/status`-formatted file; returns `true` (conservative fallback)
+/// on I/O or parse failure so graceful SIGTERM shutdown is preserved when uncertain.
+fn pid_handles_sigterm_at(status_path: &Path) -> bool {
+    let content = match std::fs::read_to_string(status_path) {
+        Ok(c) => c,
+        Err(error) => {
+            tracing::debug!(path = %status_path.display(), %error, "Failed to read proc status, assuming SIGTERM is handled");
+            return true;
+        }
+    };
+
+    match parse_sigterm_handled(&content) {
+        Some(handled) => handled,
+        None => {
+            tracing::debug!(path = %status_path.display(), "Failed to parse SigCgt/SigBlk, assuming SIGTERM is handled");
+            true
+        }
+    }
+}
+
+/// Thin wrapper over `pid_handles_sigterm_at` for `/proc/{pid}/status`.
+fn pid_handles_sigterm(pid: nix::unistd::Pid) -> bool {
+    pid_handles_sigterm_at(&PathBuf::from(format!("/proc/{pid}/status")))
 }
 
 fn init_pipe_handle(

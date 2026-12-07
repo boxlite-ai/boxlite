@@ -1,6 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
 import { http, HttpResponse } from 'msw'
+import { BOXLITE_APPLET_AGENT_GUIDE_URL } from '@/constants/ExternalLinks'
 import { nameProblem } from '@/lib/apps/format'
 import type { AppDetail, AppRelease } from '@/lib/apps/types'
 import { MOCK_ORGANIZATION_ID } from './fixtures'
@@ -40,7 +41,7 @@ function draftApp(name: string): AppDetail {
     metrics: null,
     preview: null,
     previewAttempt: null,
-    handoffPrompt: `Build ${name} with the BoxLite CLI.
+    handoffPrompt: `Read the Applet agent guide at ${BOXLITE_APPLET_AGENT_GUIDE_URL} before building and deploying ${name} with the BoxLite CLI.
 Connect using an organization API key with Apps read and write permissions.
 Guide the user through boxlite auth login --url ${server} --method api-key and have them enter the key at the secure prompt.
 In the project directory, run BOXLITE_API_URL=${server}/v1/${MOCK_ORGANIZATION_ID} boxlite app init --app ${name} --env main.`,

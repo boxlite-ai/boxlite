@@ -16,7 +16,7 @@ function makeDestroyService(box: any) {
   const boxRepository = {
     findWithCheckpointState: jest.fn().mockResolvedValue({ box, checkpointState: null }),
     findWithCheckpointStateForLifecycle: jest.fn().mockResolvedValue({ box, checkpointState: null }),
-    updateWhere: jest.fn().mockResolvedValue(updatedBox),
+    requestDestroy: jest.fn().mockResolvedValue(updatedBox),
   }
   const eventEmitter = { emit: jest.fn() }
   const service = Object.create(BoxService.prototype) as BoxService
@@ -53,10 +53,7 @@ describe('BoxService Filestore restart deletion', () => {
     Object.assign(service as any, { filestoreInstanceResolver })
 
     await expect(service.destroy('box-1', 'org-1', Context.user())).resolves.toBe(updatedBox)
-    expect(boxRepository.updateWhere).toHaveBeenCalledWith('box-1', {
-      updateData: expect.objectContaining({ desiredState: BoxDesiredState.DESTROYED, pending: true }),
-      whereCondition: { pending: true, state: BoxState.STOPPED },
-    })
+    expect(boxRepository.requestDestroy).toHaveBeenCalledWith(expect.objectContaining({ id: 'box-1' }))
     expect(eventEmitter.emit).toHaveBeenCalledWith(BoxEvents.DESTROYED, expect.anything())
     expect(filestoreInstanceResolver.resolve).not.toHaveBeenCalled()
     expect(boxRepository.findWithCheckpointStateForLifecycle).toHaveBeenCalledWith('box-1', 'org-1', 'id-or-name')
@@ -70,7 +67,7 @@ describe('BoxService Filestore restart deletion', () => {
     })
 
     await expect(service.destroy('box-1', 'org-1', Context.user())).rejects.toThrow('Box state change in progress')
-    expect(boxRepository.updateWhere).not.toHaveBeenCalled()
+    expect(boxRepository.requestDestroy).not.toHaveBeenCalled()
     expect(eventEmitter.emit).not.toHaveBeenCalled()
   })
 })

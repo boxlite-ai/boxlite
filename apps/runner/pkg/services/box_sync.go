@@ -250,12 +250,20 @@ func (s *BoxSyncService) PerformSync(ctx context.Context) error {
 // local snapshot while keeping state and timestamp tied to the same lifecycle.
 // Every fact comes from one `BoxInfo`, so they cannot describe two lifecycles.
 //
+// A control plane that already shows the box STARTED is never told Creating:
+// a configured-but-never-booted record in a stale snapshot folds into
+// Creating, and reporting it would walk the box backwards and raise a false
+// pending that blocks destroy. A real runtime exit still reports through —
+// Stopped, Stopping, Error carry news even against a remote STARTED.
+//
 // Every other remote state keeps the long-standing behaviour: the local view
 // wins unconditionally.
 func (s *BoxSyncService) canReport(local localContainerState, remoteState apiclient.BoxState) bool {
 	switch remoteState {
 	case apiclient.BOXSTATE_CREATING, apiclient.BOXSTATE_STARTING:
 		return local.state == enums.BoxStateStarted && local.startedAt != nil
+	case apiclient.BOXSTATE_STARTED:
+		return local.state != enums.BoxStateCreating
 	default:
 		return true
 	}

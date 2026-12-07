@@ -177,6 +177,7 @@ fn exercise_startup() {
                 read_only: true,
                 owner_uid: 0,
                 owner_gid: 0,
+                added: false,
             });
         }
     }
@@ -186,6 +187,7 @@ fn exercise_startup() {
         read_only: false,
         owner_uid: 0,
         owner_gid: 0,
+        added: false,
     });
     crate::container::start::create_container_etc_files(root.path(), &id).unwrap();
     let spec = spec::init_spec(

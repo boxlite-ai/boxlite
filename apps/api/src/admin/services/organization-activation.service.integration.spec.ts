@@ -76,6 +76,10 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
   const at = (written: Box) => written.updatedAt.toISOString()
   const factRows = async (id: string) =>
     dataSource.query('SELECT * FROM organization_activation_facts WHERE "organizationId" = $1', [id])
+  const cancelAutomaticFlush = (repository: BoxRepository) => {
+    clearTimeout((repository as any).organizationActivityFlushTimer)
+    ;(repository as any).organizationActivityFlushTimer = undefined
+  }
   const waitFor = async (check: () => Promise<boolean>, failure: string) => {
     const deadline = Date.now() + 2000
     while (Date.now() < deadline) {
@@ -160,7 +164,13 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
       ])
       const [row] = await dataSource.query('SELECT state FROM box WHERE id = $1', [boxId])
       expect([started.state, row.state]).toEqual([BoxState.STARTED, BoxState.STARTED])
-      expect(error).toHaveBeenCalledWith(expect.objectContaining({ event: 'organization.activity.dropped', boxId }))
+      expect(error).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'organization.activity.dropped',
+          boxId,
+          error: expect.stringContaining('lock timeout'),
+        }),
+      )
       expect(await service.get(id)).toMatchObject({ lastBoxModifiedAt: null })
     } finally {
       clearTimeout(deadline)
@@ -191,7 +201,6 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
     expect(error).toHaveBeenCalledWith(
       expect.objectContaining({
         event: 'organization.activity.dropped',
-        boxId: orphan,
         error: expect.stringContaining('organization_activation_facts'),
       }),
     )
@@ -318,7 +327,13 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
       await dataSource.query('ALTER TABLE organization_activation_facts_moved RENAME TO organization_activation_facts')
     }
     expect(started.state).toBe(BoxState.STARTED)
-    expect(error).toHaveBeenCalledWith(expect.objectContaining({ event: 'organization.activity.dropped', boxId }))
+    expect(error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'organization.activity.dropped',
+        boxId,
+        error: expect.stringContaining('organization_activation_facts'),
+      }),
+    )
     expect(await service.get(id)).toMatchObject({ lastBoxModifiedAt: null })
     await transition(boxId, BoxState.STOPPED, BoxDesiredState.STOPPED)
     const restarted = await transition(boxId, BoxState.STARTED, BoxDesiredState.STARTED)
@@ -339,7 +354,7 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
 
   it('backfills only retained creation maxima for existing organizations', async () => {
     // Without the facts table, the repository's follow-up updates fail and only log.
-    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
     await migrate('down')
     const older = await legacyOrganization()
     const unknown = await legacyOrganization()
@@ -379,5 +394,75 @@ describeIfDatabase('AdminOrganizationActivationService (real PostgreSQL, applica
       await installer.release()
       await writer.release()
     }
+  })
+
+  it('flushes buffered creation maxima for multiple organizations with one upsert', async () => {
+    const asyncBoxes = new BoxRepository(
+      dataSource,
+      { emit: jest.fn() } as never,
+      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as never,
+      { get: (key: string) => (key === 'boxSync.organizationActivityAsync' ? true : undefined) } as never,
+    )
+    const insert = async (organizationId: string, createdAt: string) => {
+      const entity = new Box('test-region', `box-${randomUUID().slice(0, 8)}`)
+      Object.assign(entity, {
+        organizationId,
+        osUser: 'fixture',
+        labels: {},
+        createdAt: new Date(createdAt),
+      })
+      await asyncBoxes.insert(entity)
+      cancelAutomaticFlush(asyncBoxes)
+    }
+    const first = await organization()
+    const second = await organization()
+
+    await insert(first, later)
+    await insert(first, earlier)
+    await insert(second, earlier)
+    expect(await factRows(first)).toEqual([])
+    expect(await factRows(second)).toEqual([])
+
+    await (asyncBoxes as any).flushOrganizationActivity()
+
+    expect(await service.get(first)).toMatchObject({ lastBoxCreatedAt: later })
+    expect(await service.get(second)).toMatchObject({ lastBoxCreatedAt: earlier })
+  })
+
+  it('keeps healthy organization updates when another buffered organization is deleted', async () => {
+    const asyncBoxes = new BoxRepository(
+      dataSource,
+      { emit: jest.fn() } as never,
+      { invalidate: jest.fn(), invalidateOrgId: jest.fn() } as never,
+      { get: (key: string) => (key === 'boxSync.organizationActivityAsync' ? true : undefined) } as never,
+    )
+    const insert = async (organizationId: string) => {
+      const entity = new Box('test-region', `box-${randomUUID().slice(0, 8)}`)
+      Object.assign(entity, {
+        organizationId,
+        osUser: 'fixture',
+        labels: {},
+        createdAt: new Date(later),
+      })
+      await asyncBoxes.insert(entity)
+      cancelAutomaticFlush(asyncBoxes)
+    }
+    const healthy = await organization()
+    const removed = await organization()
+    await insert(healthy)
+    await insert(removed)
+    await dataSource.getRepository(Organization).delete(removed)
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
+
+    await (asyncBoxes as any).flushOrganizationActivity()
+
+    expect(error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'organization.activity.dropped',
+        error: expect.stringContaining('organization_activation_facts'),
+      }),
+    )
+    expect(await service.get(healthy)).toMatchObject({ lastBoxCreatedAt: later })
+    expect(await factRows(removed)).toEqual([])
   })
 })

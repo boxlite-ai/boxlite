@@ -69,7 +69,8 @@ pub struct UserMount {
     pub owner_uid: u32,
     /// Owner GID of host directory (for auto-idmap)
     pub owner_gid: u32,
-    /// Saved while the box was stopped: its owner is never remapped.
+    /// Declared after the box was created (requires boot mount recording).
+    #[serde(default)]
     pub added: bool,
 }
 
