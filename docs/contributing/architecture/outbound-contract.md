@@ -56,8 +56,8 @@ Proxy credentials use a separate host-only channel and do not enter Guest config
 
 | Replacement input | Required behavior |
 | --- | --- |
-| Current mode/allowlist request without a precondition | Preserve its unconditional public operation; serialize the internal replacement under the existing lock. |
-| Versioned request | Require backend revision support and an internal expected revision; reject unsupported peers before claiming success. |
+| Current mode/allowlist request without a precondition | Preserve its unconditional public operation, subject to pending-attempt recovery. |
+| Versioned request | Use a dedicated snapshot write resource with an expected revision. An unsupported peer rejects the request before application. |
 | Unsupported deny, proxy, or IPv6 input | Reject before application; parsing or retaining a field is not capability delivery. |
 | Omitted future protection while it is active | Reject the incomplete replacement rather than clearing the protection. |
 | Explicit empty deny list | Clears user denies once that feature is supported; does not clear platform constraints. |
@@ -79,11 +79,11 @@ Internal metadata does not become an extra field accepted by strict policy decod
 | Boundary | Contract |
 | --- | --- |
 | Public policy read | Return the existing policy shape and a strong ETag identifying its persisted revision. |
-| Conditional public replacement | Evaluate `If-Match` under the update lock; a false precondition returns 412 before applying the candidate. |
+| Cloud conditional replacement | Reconcile pending work under the Box row lock. An unresolved attempt returns 409. On a settled revision, a false `If-Match` returns 412 before application. |
 | Internal replacement | Compare the expected current revision under the existing ownership lock, then apply the complete candidate snapshot. |
 | Applied acknowledgement | Identify the exact installed candidate; missing, malformed, stale, or mismatched identity is not success. |
 | Live status | Distinguish persisted revision, observed applied revision when available, and an explicit application state. |
-| Old backend | Reject version-aware operations explicitly rather than silently discarding metadata or using unchecked replacement. |
+| Old backend | Return unsupported when the dedicated snapshot write resource is unavailable. Keep the versioned request off the legacy PUT path, where an old handler may ignore revision metadata. |
 
 Expose application metadata through a separate outbound status resource.
 A stored policy or a successful HTTP status alone does not prove that the matching snapshot is live.
@@ -93,12 +93,18 @@ Example: connection A captures `rev-a`, which permits `api.example.com` through 
 A conditional replacement installs `rev-b`, which permits only `updates.example.com`.
 Later `api.example.com` connections are rejected before dialing, while A retains its original snapshot.
 
-An update carrying stale `If-Match: "rev-a"` receives 412 without application.
+Once `rev-b` is settled, an update carrying `If-Match: "rev-a"` receives 412 without application.
 
 ## Application and recovery
 
-Reuse the current Box update lock, Runtime persistence operation, and Cloud row-lock transaction.
-All complete replacements, including future proxy rotation, share this ownership boundary.
+Reuse the Runtime Box operation lock and the Cloud Box row lock.
+Before dispatch, persist the complete pending candidate, its expected revision and its ownership separately from the last committed policy.
+
+On Cloud, commit the reservation before reacquiring the row lock in a second transaction.
+Verify the exact reservation and assigned Runner before applying and finalizing the candidate.
+
+On restart, Runtime seeds gvproxy with the committed policy and revision while preserving unresolved pending work.
+Matching old committed and observed revisions after both processes restart still leaves the candidate unresolved.
 Validate and compile the entire candidate before publishing it for new flows.
 
 Install stable TCP and UDP entry points before guest traffic starts, with one shared snapshot reference.
@@ -109,67 +115,82 @@ A mode gate before IP endpoint demultiplexing also covers registered services su
 This gate uses the same snapshot and leaves enabled-mode DNS behavior unchanged.
 Packets arriving under disabled mode cannot start new DNS forwarding; work accepted before publication retains established-work semantics.
 
-To disable, publish the disabled snapshot before suspending the NIC, then acknowledge only after suspension succeeds.
-To enable, retain the disabled snapshot until NIC enabling succeeds, then publish the enabled candidate.
-Mark application pending before publication or a mode transition.
-On a failed mode transition, retain the disabled gate and report uncertainty; do not confirm the candidate or a stale previous revision.
+To disable, publish the candidate with the disabled gate and mark it `pending` before suspending the NIC.
+To enable, keep the previous disabled snapshot and its revision while the NIC enables.
+
+On failure, keep the disabled snapshot and report its revision as `uncertain`. The internal recovery CAS checks that active revision under the backend lock.
+
+Only an exact snapshot and revision with application state `confirmed` can substitute for a matching acknowledgement.
 Compilation failure before publication preserves the previous confirmed snapshot.
+An acknowledgement timeout needs bounded readback because the original request can still apply after an observation of its expected revision.
 
-An acknowledgement timeout leaves the outcome uncertain because the candidate may already be live.
-Perform bounded readback and distinguish the expected, candidate, and another revision; unresolved state remains explicit.
-Observing the expected revision does not prove rejection while the original request can still apply later.
+Cloud reconciles any pending attempt with bounded readback before evaluating a new public PUT.
+If the pending candidate is confirmed, finalize it before evaluating `If-Match` against the resulting committed revision.
+While an attempt remains unresolved, a conditional PUT returns 409.
 
-Keep uncertainty until completion or fencing is established; this contract does not require a new fencing API.
+An unconditional complete replacement may reserve a fresh candidate and use the observed live revision as its expected revision.
+Without a usable live observation, reject the request or propagate the readback error.
+Successful application of the new CAS fences the older write.
 
-After confirmed application, persistence failure can trigger conditional compensation against the candidate revision.
-Restoration uses a fresh token, so stale clients cannot succeed after a change-and-restore cycle.
-Do not replay or compensate blindly after an ambiguous timeout.
+To recover a Cloud publication failure, exit the failed transaction before taking a new primary transaction and row lock.
+If the COMMIT result is unknown, read the durable state first. Keep an already committed candidate.
 
-If recovery cannot confirm both application and persistence, return failure and preserve readback diagnostics.
+Cloud confirms failed publication by reading the unchanged durable predecessor under the same pending owner and assigned Runner.
+It persists the restoration intent with a fresh revision before issuing the conditional restore against the acknowledged candidate.
+Unavailable durable state, changed ownership or unconfirmed restoration keeps the result uncertain.
 
-Database unavailability cannot support a durable-state claim; require readback after recovery.
+Runtime restores by CAS with a fresh revision under its operation lock after confirmed application and a local persistence failure.
 
-The crash check stops the coordinator after a matching acknowledgement and before persistence.
-Repeat with gvproxy surviving the coordinator, then with gvproxy restarting too.
-Reconcile observed and persisted revisions or expose uncertainty; never label a stale stored revision as confirmed live state.
+The crash check covers both a surviving gvproxy and a backend restarted from the prior committed policy.
 
 ## Application and recovery timing
 
-The coordinator marks application pending before publication or a NIC transition.
-The following sequence expresses the application and recovery contract above; it is an implementation target.
+The coordinator records durable intent before dispatch. The backend marks application pending before publication or a NIC transition.
+This sequence follows a Cloud replacement from the coordinator through gvproxy.
 
 ```mermaid
 sequenceDiagram
     participant C as Coordinator
-    participant S as gvproxy snapshot
+    participant S as gvproxy
     participant N as Guest NIC
     participant D as Persistence
-    Note over C,S: Complete candidate is validated and compiled
-    C->>S: Mark application pending
+    C->>C: Validate complete candidate
+    C->>D: Commit expected revision, complete candidate and owner
+    C->>D: Recheck reservation ownership under the application lock
+    C->>S: Request replacement with expected revision
+    S->>S: Check revision and compile candidate
+    S->>S: Mark application pending
     alt Disable
-        C->>S: Publish disabled snapshot
-        C->>N: Suspend NIC
+        S->>S: Publish disabled snapshot as pending
+        S->>N: Suspend NIC
     else Enable
         Note over S,N: Keep disabled snapshot during NIC enabling
-        C->>N: Enable NIC
+        S->>N: Enable NIC
     else Enabled-to-enabled replacement
-        C->>S: Publish candidate once
+        S->>S: Publish candidate once
     end
     alt Mode transition fails
-        Note over C,N: Retain disabled gate; report uncertainty without confirmation
+        Note over C,N: Keep the disabled gate and report its revision as uncertain
     else Publication or transition succeeds
         opt Enabling
-            C->>S: Publish enabled candidate after NIC enabling succeeds
+            S->>S: Publish enabled candidate after NIC enabling succeeds
         end
         alt Exact candidate application confirmed
-            S-->>C: Acknowledgement or readback identifies exact installed candidate
+            S-->>C: Exact acknowledgement or matching confirmed readback
             C->>D: Persist candidate
             alt Persistence succeeds
                 Note over C,D: Application and persistence confirmed
-            else Persistence fails
-                C->>S: Conditional compensation against candidate with fresh token
-                C->>D: Persist restoration if application confirmed
-                Note over C,D: Unconfirmed restoration or persistence remains uncertain
+            else Publication fails or COMMIT reply is lost
+                C->>D: Read durable state under a fresh primary transaction and lock
+                alt Candidate already committed
+                    Note over C,D: Keep committed candidate
+                else Failed publication proven and original attempt still owns the durable predecessor
+                    C->>D: Commit restoration intent with a fresh revision
+                    C->>S: Restore using the acknowledged revision as expected
+                    C->>D: Finalize after exact restoration confirmation
+                else Recovery preconditions cannot be established
+                    Note over C,D: Preserve uncertainty
+                end
             end
         else Application unresolved
             C->>S: Bounded readback after acknowledgement timeout

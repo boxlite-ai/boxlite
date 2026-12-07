@@ -68,8 +68,8 @@ The applied acknowledgement identifies `rev-b`; a later update with stale `If-Ma
 Guest flow → capture snapshot → identify/check target → controlled resolution
            → check each candidate → selected transport dials approved IP
 
-Complete replacement + expected revision → existing update lock → validate/compile
-           → apply candidate revision → validate matching acknowledgement → persist
+Complete replacement + expected revision → reserve durable intent
+           → verify owner → apply → confirm exact snapshot → finalize
 ```
 
 ### Connection boundary
@@ -101,11 +101,13 @@ Existing records start with a documented initial token; successful changes recei
 The initiating trusted coordinator chooses a candidate once and propagates it unchanged through API, Runner, Runtime, and gvproxy.
 
 Keep the existing PUT policy body and successful policy response shape.
-Add GET on the outbound policy resource with its strong ETag; conditional PUT uses `If-Match`, and a false precondition returns 412 before application.
+Add GET on the outbound policy resource with its strong ETag.
+On a settled Cloud revision, conditional PUT with a false `If-Match` returns 412 before application.
+
 Expose live/persisted comparison through a separate outbound status resource so application metadata does not enter strict policy decoders.
 
 Current legacy mode/allowlist setters remain unconditional at the public boundary, while the server uses its locked current revision internally.
-Version-aware operations must fail explicitly against an old backend rather than silently degrade to an unchecked update.
+Versioned writes use a dedicated snapshot resource, so an old peer rejects them before applying a policy.
 New protections cannot be cleared by an old caller omitting fields: future deny and proxy integration must reject incomplete replacements when those fields are active.
 Explicit empty deny clears user denies; explicit null proxy clears the binding; neither clears platform constraints.
 
@@ -114,8 +116,10 @@ Future deny/proxy configuration may remain stored while disabled, but cannot ena
 
 ### Application, persistence, and recovery
 
-Compare-and-swap is performed under the current Box update lock and Cloud row lock; all callers, including future rotation jobs, share it.
+Compare-and-swap uses the Runtime Box operation lock and the Cloud Box row lock.
+Persist the pending candidate before dispatch and verify the same owner before application.
 Compile and validate the complete candidate before publication.
+
 Install stable TCP and UDP entry points before guest traffic starts; each new flow loads one shared immutable snapshot, including mode, filter, transport, and revision.
 Enabled-to-enabled replacement publishes one snapshot reference; existing flows retain their captured snapshot for delayed resolution, retries, and MITM upstream connections.
 
@@ -129,29 +133,29 @@ To enable from disabled, retain the disabled snapshot while enabling the NIC, th
 Thus a packet arriving between either NIC operation and publication remains denied.
 NIC disable continues to suspend traffic rather than promising to terminate every established connection.
 
-Mark application pending before publication or a NIC transition.
-An installation or NIC failure cannot acknowledge the candidate or describe the previous revision as confirmed live state.
-Keep the disabled flow gate on a failed mode transition, expose uncertainty, and require readback/reconciliation before confirming another replacement.
-Compilation failure before any publication preserves the previous confirmed snapshot.
+A failed disable retains the candidate revision behind the disabled gate, and a failed enable retains the previous disabled revision.
+Both report `uncertain`. Readback requires the exact candidate with state `confirmed` to establish successful application.
 
-An acknowledgement timeout is uncertain, because the candidate may already be live.
-Use bounded status readback to reconcile the expected, candidate, or another revision; unresolved state is reported explicitly and never acknowledged as success.
-Do not replay or compensate blindly after a timeout.
+Compilation failure before publication preserves the previous confirmed snapshot.
 
-Reading the expected revision after a timeout does not prove rejection: the original application may still be in flight.
-Keep the outcome uncertain until that request is known complete or fenced against later application.
-This foundation need not add a fencing API; without such proof, preserve uncertainty and require subsequent readback.
+Bound readback after an acknowledgement timeout and reconcile pending work before checking the next Cloud public precondition.
+Cloud returns 409 when a conditional write encounters an unresolved attempt. An unconditional complete replacement may reserve a fresh CAS against the observed live revision.
 
-If persistence fails after confirmed application, compensate conditionally against the candidate revision.
-Restoration uses a fresh revision rather than reusing an old token, preventing stale clients from succeeding after a change-and-restore cycle.
-If compensation or its persistence cannot be confirmed, retain diagnostic context and expose uncertainty through live status readback.
-When the database itself is unavailable, durable status cannot be promised; return failure and require readback after recovery.
+Observing the old revision alone leaves the first attempt unresolved.
+
+Cloud opens a new primary transaction and locks the row to read durable state after an unknown COMMIT outcome.
+
+Cloud confirms failed publication by reading the unchanged durable predecessor under the same pending owner and assigned Runner.
+It reserves restoration with a fresh revision before applying it against the acknowledged candidate.
+
+Runtime restores by CAS with a fresh revision under its operation lock after a local persistence failure.
+On restart, Runtime uses the committed revision and keeps pending work available for recovery.
 
 See the [application and recovery timing visual](../architecture/outbound-contract.md#application-and-recovery-timing) for named actors, NIC publication order, delayed application, and conditional compensation.
 
 ## Validation
 
-Source inspection is complete; implementation and traffic validation below are planned.
+The following table defines the evidence required from the implementing layers.
 
 | Claim or risk | Check | Expected result |
 | --- | --- | --- |
