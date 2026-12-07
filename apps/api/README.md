@@ -359,14 +359,14 @@ Cancellation does not undo an accepted Stop intent. Integration tests check
 persisted intent and lifecycle events; physical Runner shutdown requires
 end-to-end verification.
 
-Run `make test:apps:api TEST_FILES='box-billing-state|billing-snapshots|billing-snapshot.controller|redis-lock.provider'`
+Run `make test:apps:api TEST_FILES='box-billing-state|billing-snapshots|redis-lock.provider'`
 with the test PostgreSQL and Redis settings to exercise publication, fencing,
-HTTP deadlines, the Proxy conditional read, stop dispatch and shutdown.
+HTTP deadlines, stop dispatch and shutdown.
 
 ### Billing snapshot load and partial-stack verification
 
-A local run on December 6, 2026 used two Nest API processes, the Go Proxy
-billing poller and a separate Nest process serving the Commerce controller.
+A local run on December 6, 2026 used two Nest API processes and a separate
+Nest process serving the Commerce controller.
 PostgreSQL held 100 synthetic wallet organizations in connection-local tables
 created from the Commerce table definitions. The fixture included negative,
 zero and positive balances and 49 remaining subscription lots, 25 expired.
@@ -384,41 +384,35 @@ callback held the sweep lease while collection and distribution continued.
 | Margin to the 10-second deadline at HTTP p99 | 9,995.50 ms |
 
 The request test measured elapsed milliseconds from acknowledged Redis
-publication to each API's in-memory update and to completion of the Proxy's
-two private-tunnel requests. It held the stop callback for 185 seconds.
+publication to each API's in-memory update. It held the stop callback for
+185 seconds.
 
-| Wallet transition | API 1 | API 2 | Go Proxy |
-| --- | ---: | ---: | ---: |
-| Nonnegative to negative | 4,962 | 4,962 | 34 |
-| Negative through ERROR and absence to zero | 4,933 | 4,936 | 4,992 |
-| Zero to negative | 4,930 | 4,935 | 4,984 |
-| Negative to positive | 4,848 | 4,853 | 4,899 |
+| Wallet transition | API 1 | API 2 |
+| --- | ---: | ---: |
+| Nonnegative to negative | 4,962 | 4,962 |
+| Negative through ERROR and absence to zero | 4,933 | 4,936 |
+| Zero to negative | 4,930 | 4,935 |
+| Negative to positive | 4,848 | 4,853 |
 
-All three processes retained the same blocked version during the ERROR and
+Both processes retained the same blocked version during the ERROR and
 missing-row collections. The other organization stayed allowed. Across six
 collections, the interval from HTTP completion to the next request ranged
 from 30,002 to 30,080 ms.
 
 A stable-version run recorded API check completions 4,986–5,013 ms apart.
-The Proxy received HTTP 200 followed by three 304 responses. Response
-completion intervals were 4,997, 5,001 and 5,183 ms, including service latency.
 
 For both organizations, the harness sent `POST /api/v1/boxes` to each Nest
-listener and a `GET /` with a tunnel token and the Box's hostname to the Go
 listener. Both APIs returned 403 for the restricted organization and 201 for
-the other. The Proxy returned 403 and 200, respectively. The denied responses
-carried `insufficient_balance`. Fresh requests to all three listeners returned
-the same statuses after the single-organization ERROR and again after the
-wallet row was absent. After either zero or positive recovery, both APIs
-returned 201 for both organizations, and both tunnel requests reached the
-guest handler with HTTP 200.
+the other. The denied responses carried `insufficient_balance`. Fresh requests
+returned the same statuses after the single-organization ERROR and again after
+the wallet row was absent. After either zero or positive recovery, both APIs
+returned 201 for both organizations.
 
 The benchmark exercised the production Commerce aggregate query, controller
 and service authentication with the three wallet tables at this fixture size.
 The Box request test used the production Box controller and organization
 permission guard with fixture tenant identities, membership, quota and Box
-creation. The Proxy used its production visitor handler with fixture tunnel
-grants, Runner and guest responses. The separate lifecycle integration suite
+creation. The separate lifecycle integration suite
 verifies persisted stop intents. Physical Runner execution remains outside
 this test.
 

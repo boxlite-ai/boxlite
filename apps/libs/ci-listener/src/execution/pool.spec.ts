@@ -219,7 +219,10 @@ describe('CI shared worker lifecycle', () => {
       labels: target.labels,
       scaleSet: target.id,
     }))!
-    const rejection = { code: 'insufficient_balance', message: '余额不足请充值' }
+    const rejection = {
+      code: 'insufficient_balance',
+      message: 'Insufficient balance. Top up your organization to continue.',
+    }
     backend.creationRejection = () => rejection
     const balance = () => pool.balanceScaleSets(lease, [target], limits, new AbortController().signal)
     await balance()
@@ -235,7 +238,10 @@ describe('CI shared worker lifecycle', () => {
   })
   it('closes an unpaid pending runner before registration and preserves its work result', async () => {
     const create = backend.workers.create
-    const rejection = { code: 'insufficient_balance', message: '余额不足请充值' }
+    const rejection = {
+      code: 'insufficient_balance',
+      message: 'Insufficient balance. Top up your organization to continue.',
+    }
     backend.workers.create = async (launch) => {
       const box = await create(launch)
       backend.creationRejection = () => rejection
@@ -251,7 +257,10 @@ describe('CI shared worker lifecycle', () => {
     expect(outcome.payload).toMatchObject(rejection)
   })
   it.each([0, 1])('honors a billing change during admission with %i worker slots reserved', async (slots) => {
-    const rejection = { code: 'insufficient_balance', message: '余额不足请充值' }
+    const rejection = {
+      code: 'insufficient_balance',
+      message: 'Insufficient balance. Top up your organization to continue.',
+    }
     jest.mocked(backend.admit).mockImplementation(async () => {
       if ((await journal.used(definition.organization)) === slots) backend.creationRejection = () => rejection
     })
@@ -263,7 +272,10 @@ describe('CI shared worker lifecycle', () => {
   })
 
   it('records a billing refusal from Box creation and can create immediately after recharge', async () => {
-    const rejection = { code: 'insufficient_balance', message: '余额不足请充值' }
+    const rejection = {
+      code: 'insufficient_balance',
+      message: 'Insufficient balance. Top up your organization to continue.',
+    }
     jest.mocked(backend.workers.create).mockImplementationOnce(async ({ name }) => {
       const row = await byName(name)
       throw new ConfirmedWorkerCreationRejected(row.value.effect!.id, 'before-persistence', 403, rejection)

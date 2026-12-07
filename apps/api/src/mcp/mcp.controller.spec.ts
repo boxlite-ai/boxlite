@@ -500,8 +500,13 @@ describe('/mcp', () => {
     expect(response.status).toBe(200)
     expect(response.json.result).toMatchObject({
       isError: true,
-      structuredContent: { code: 'insufficient_balance', message: '余额不足请充值' },
-      content: [{ type: 'text', text: expect.stringContaining('余额不足请充值') }],
+      structuredContent: {
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+      },
+      content: [
+        { type: 'text', text: expect.stringContaining('Insufficient balance. Top up your organization to continue.') },
+      ],
     })
   })
 

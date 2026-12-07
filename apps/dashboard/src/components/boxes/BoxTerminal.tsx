@@ -18,14 +18,14 @@ import { decodeAttachFrame } from './attachFrame'
 
 type Status = 'connecting' | 'open' | 'exited' | 'failed' | 'lost' | 'timed-out' | 'insufficient-balance'
 
-const STATUS_LINE: Record<Status, string> = {
+// The insufficient-balance line is the server's message.
+const STATUS_LINE: Record<Exclude<Status, 'insufficient-balance'>, string> = {
   connecting: 'Connecting…',
   open: 'Connected',
   exited: 'Session ended',
   failed: 'Could not connect',
   lost: 'Connection lost',
   'timed-out': 'Connection timed out',
-  'insufficient-balance': '余额不足请充值',
 }
 const FONT_SIZES = [12, 13, 14, 16]
 
@@ -48,6 +48,7 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
   const refitRef = useRef<(() => void) | null>(null)
   const fontSizeRef = useRef(13)
   const [status, setStatus] = useState<Status>('connecting')
+  const [balanceMessage, setBalanceMessage] = useState('')
   const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
@@ -137,6 +138,10 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
       releaseShell()
     }
     const connectionTimer = setTimeout(() => finish('timed-out'), 30_000)
+    const showBalance = (error: Error) => {
+      setBalanceMessage(error.message)
+      setStatus('insufficient-balance')
+    }
 
     void (async () => {
       try {
@@ -168,19 +173,23 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
         }
         // A socket closed by cleanup reports late, after the next attempt
         // has started; its close is not that attempt's failure.
-        const refused = () => {
+        const ended = (next: 'failed' | 'lost') => {
           if (stopped || !execId) return
-          // Browser WebSockets hide failed handshake bodies. A fresh ticket reports the current admission reason.
+          // Browser WebSockets hide why a handshake failed or an open session closed.
+          // A fresh ticket reports the current admission reason.
           const hint = api.terminalAttachUrl(organizationId, boxId, execId)
-          finish('failed')
+          finish(next)
           void hint.catch((error) => {
-            if (!disposed && isInsufficientBalance(error)) setStatus('insufficient-balance')
+            if (!disposed && isInsufficientBalance(error)) showBalance(error)
           })
         }
-        socket.onclose = () => (opened ? finish('lost') : refused())
-        socket.onerror = () => (opened ? finish('failed') : refused())
+        socket.onclose = () => ended(opened ? 'lost' : 'failed')
+        socket.onerror = () => ended('failed')
       } catch (error) {
-        finish(isInsufficientBalance(error) ? 'insufficient-balance' : 'failed')
+        if (isInsufficientBalance(error)) {
+          finish('insufficient-balance')
+          showBalance(error)
+        } else finish('failed')
       }
     })()
 
@@ -254,7 +263,7 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
             aria-hidden="true"
             className={cn('size-1.5 shrink-0', status === 'open' ? 'bg-success' : 'bg-muted-foreground')}
           />
-          <span>{STATUS_LINE[status]}</span>
+          <span>{status === 'insufficient-balance' ? balanceMessage : STATUS_LINE[status]}</span>
           {maximized && <span className="ml-2 text-muted-foreground">Ctrl+Shift+F6: toolbar</span>}
         </div>
         <div role="group" aria-label="Terminal controls" className="flex flex-wrap items-center gap-1">

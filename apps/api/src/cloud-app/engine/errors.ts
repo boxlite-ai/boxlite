@@ -29,7 +29,7 @@ const NEXT_BY_CODE: Record<string, string> = {
   not_found_app: 'check the App name and organization; `boxlite app init --app <name>` links the project',
   not_found_env: '`boxlite app status` lists the environments',
   not_found: '`boxlite app status` shows what this App has',
-  insufficient_balance: '充值到账且状态同步后重试',
+  insufficient_balance: 'Top up the organization, wait for the balance to sync, then retry.',
   forbidden: 'check the required App permissions on the organization API key',
   write_requires_flag: 'rerun with --write once you have checked the statement',
   unavailable: 'wait 30 s and rerun (at most 3 times); `boxlite app status` checks the connection',

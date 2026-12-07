@@ -404,8 +404,7 @@ export class BoxliteWsProxyService {
         root.finish('error', new Error('client socket closed before the upgrade completed'))
         return
       }
-      const unregister = billingAdmission.register(box.organizationId, () => session.disconnect())
-      socket.once('close', unregister)
+      billingAdmission.assertAllowed(box.organizationId)
       upgradeReq.__boxliteAttachAudit = session
       upgradeReq.__boxliteAttachHandshake = handshake
       ;(

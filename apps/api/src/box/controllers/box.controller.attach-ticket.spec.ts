@@ -69,7 +69,10 @@ describe('BoxController.createAttachTicket', () => {
     billingAdmission.replace(['org-1'])
     try {
       const issued = await controller.createAttachTicket(caller, 'my-box', { executionId: 'exec-1' })
-      expect(issued.attachError).toEqual({ code: 'insufficient_balance', message: '余额不足请充值' })
+      expect(issued.attachError).toEqual({
+        code: 'insufficient_balance',
+        message: 'Insufficient balance. Top up your organization to continue.',
+      })
       await expect(attachTickets.consume(issued.ticket)).resolves.toMatchObject({ boxId: 'box-uuid', execId: 'exec-1' })
     } finally {
       billingAdmission.replace([])

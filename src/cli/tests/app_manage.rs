@@ -314,7 +314,7 @@ async fn app_rollback_reports_the_billing_refusal_from_the_failed_deployment() {
             ),
             ("GET", "deployments/8") => (
                 "application/json",
-                json!({"error":{"code":"insufficient_balance","message":"余额不足请充值"}})
+                json!({"error":{"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue."}})
                     .to_string(),
             ),
             _ => panic!("unexpected {method} {uri}"),
@@ -332,7 +332,7 @@ async fn app_rollback_reports_the_billing_refusal_from_the_failed_deployment() {
     let detail: Value = serde_json::from_slice(&refused.get_output().stderr).unwrap();
     assert_eq!(
         detail["error"],
-        json!({"code":"insufficient_balance","message":"余额不足请充值","next":"充值到账且状态同步后重试","deployment":8})
+        json!({"code":"insufficient_balance","message":"Insufficient balance. Top up your organization to continue.","next":"Top up the organization, wait for the balance to sync, then retry.","deployment":8})
     );
 }
 

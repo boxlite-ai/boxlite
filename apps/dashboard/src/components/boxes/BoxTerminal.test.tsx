@@ -293,8 +293,8 @@ describe('BoxTerminal', () => {
     expect(mocks.api.killTerminalExec).toHaveBeenCalledTimes(1)
   })
 
-  it.each(['exec', 'upgrade'])('shows insufficient balance on %s refusal', async (phase) => {
-    const error = BoxliteError.fromString('余额不足请充值', { statusCode: 403, code: 'insufficient_balance' })
+  it.each(['exec', 'upgrade'])('shows the server balance message on %s refusal', async (phase) => {
+    const error = BoxliteError.fromString('Server balance reason', { statusCode: 403, code: 'insufficient_balance' })
     if (phase === 'exec') mocks.api.startTerminalExec.mockRejectedValue(error)
     render()
     await settle()
@@ -303,7 +303,20 @@ describe('BoxTerminal', () => {
       act(() => FakeSocket.instances[0].onerror?.())
       await settle()
     }
-    expect(container.textContent).toContain('余额不足请充值')
+    expect(container.textContent).toContain('Server balance reason')
+  })
+
+  it('explains an open session closed for insufficient balance', async () => {
+    render()
+    await settle()
+    const socket = open()
+    mocks.api.terminalAttachUrl.mockRejectedValue(
+      BoxliteError.fromString('Server balance reason', { statusCode: 403, code: 'insufficient_balance' }),
+    )
+    act(() => socket.onclose?.())
+    await settle()
+    expect(container.textContent).toContain('Server balance reason')
+    expect(mocks.api.killTerminalExec).toHaveBeenCalledTimes(1)
   })
 
   it('releases the shell when attach-ticket acquisition fails', async () => {
