@@ -939,9 +939,31 @@ EXPORT_CHECKPOINT, UPLOAD_CHECKPOINT, IMPORT_CHECKPOINT
 ```
 
 After the handler returns, `updateJobStatus` reports `COMPLETED` or
-`FAILED` to the API with exponential backoff. W3C trace context is
-extracted from the job's `traceContext` map so the runner's spans chain
-under the API-side trace.
+`FAILED` to `POST /api/jobs/{jobId}/status`. HTTP 429, network errors and
+server failures are retried; other 4xx responses end delivery. Retries send
+the same result without executing the local operation again.
+
+A valid `Retry-After` specifies the minimum wait, in seconds or as an HTTP
+date. Otherwise nominal waits double from 1 s to a 30 s cap, with each wait
+chosen randomly between half and all of that interval. Zero or past
+`Retry-After` values use this positive backoff too.
+
+Delivery ends five seconds before the claimed job's `updatedAt` plus the
+API's ten-minute stale threshold. Execution and request time consume this
+same budget; completion does not restart it. Each request has at most ten
+seconds and respects any earlier reporting deadline. A server-directed wait
+that cannot fit ends delivery instead of triggering an early request.
+Missing or invalid `updatedAt` allows one bounded request without retries.
+Shutdown cancels requests and waits. Checkpoint upload acknowledgement
+follows successful delivery.
+
+The five-second margin assumes synchronized API and Runner clocks; it does
+not establish a server lease. Delivery after an API timeout and recovery of
+existing ERROR boxes require separate handling. An accepted result whose
+response is lost can be delivered again, including API completion handling.
+
+W3C trace context is extracted from the job's `traceContext` map so the
+runner's spans chain under the API-side trace.
 
 This is the production path. The HTTP routes under `/boxes/` and
 `/artifacts/` exist for direct/SDK use; v2 turns those into pull-based
