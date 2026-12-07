@@ -70,7 +70,7 @@ const USAGE = [
   '       npm run mbuild verify -- --tag <commit-sha> --stage <stage> [--artifact <name>] [--version v<X.Y.Z>]',
   '       npm run mbuild inspect -- --stage <stage>',
   '       npm run mbuild publish|verify -- --tag <sha> --ghcr <owner/repository> --version v<X.Y.Z>',
-  '       npm run mbuild import-release -- --tag <sha> --ghcr <owner/repository> --stage <stage> --version v<X.Y.Z>',
+  '       npm run mbuild import-release -- --tag <sha> --ghcr <owner/repository> --stage <stage> --version v<X.Y.Z> [--check-manifest]',
   '',
   '--artifact narrows the command to one declared artifact. Absent means every',
   'one, which is what a deploy asks about.',
@@ -190,10 +190,15 @@ const main = async (): Promise<number> => {
     const tag = tagOf(argv)
     if (command === 'import-release') {
       const stage = required(argv, 'stage')
+      stageIn(config, stage)
       const selected = narrowed(config, argv, stage)
-      const target = resolveRegistry({ config, stage, region: regionOf(stage), ...(await coordinates(config, stage)) })
       const pins = process.env.BOXLITE_RELEASE_DIGESTS
-      const digests = pins ? releaseImageDigests(pins, tag) : undefined
+      const digests = pins ? releaseImageDigests(pins, tag, Object.keys(selected.artifacts)) : undefined
+      if (argv.includes('--check-manifest')) {
+        if (!digests) throw new Error('--check-manifest requires BOXLITE_RELEASE_DIGESTS')
+        return 0
+      }
+      const target = resolveRegistry({ config, stage, region: regionOf(stage), ...(await coordinates(config, stage)) })
       for (const outcome of await promote({ config: selected, tag, digests, from: { stage: 'ghcr', registry }, to: { stage, registry: target }, run, log })) {
         console.log(`${outcome.artifact}=${outcome.address}`)
       }

@@ -65,7 +65,7 @@ For `verify --ghcr --stage <name>`, declare that stage in the mstage config. Its
 select the deployment images to verify in GHCR.
 For publication, use `MSTAGE_ENV_CONFIG` to select the release source's declaration and build context.
 `import-release` imports and verifies the artifacts required by its current declaration;
-an older release lacking a required artifact fails this import.
+an older release lacking a required artifact fails this import. Add `--check-manifest` to check the pins in `BOXLITE_RELEASE_DIGESTS` for the same stage and artifact selection before any registry access.
 
 Publication audits dependencies and reuses existing images without overwriting them.
 Workflow concurrency serializes the full publication interval for one release;

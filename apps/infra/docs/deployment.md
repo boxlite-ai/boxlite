@@ -44,7 +44,9 @@ GitHub fixes the workflow commit at dispatch. All local action definitions, incl
 
 Dev and stage admit custom workflow branches for preview and apply. Prod verifies that the workflow runs from `main` and the stable tag's commit belongs to `main` before requesting production approval. Recheck the resolved SHA when starting a new run for a PR.
 
-The release manifest supplies the digests. API-only imports the API image and pins that same digest for the targeted API and CloudAppWorker services. A full deployment requires every image selected by its current declaration. For example, `v0.16.1` includes the API and Runner but predates the Secret Server image. A missing required digest stops that import.
+The release manifest supplies the digests. API-only imports the API image and pins that same digest for the targeted API and CloudAppWorker services. A full deployment requires every image selected by its current declaration.
+
+For example, `v0.16.1` includes the API and Runner but predates the Secret Server image. A missing required image digest stops preview or apply before Backoffice can write mstage.
 
 Example stage preview after its prerequisites and artifacts are prepared:
 
@@ -84,16 +86,17 @@ When the target Environment has required reviewers:
 
 | Path | Protected work | Approval rounds |
 | --- | --- | --- |
-| Commit or PR to dev/stage | Prepare the environment, plan/build selected components in parallel, then deploy | 3 batches |
+| Commit or PR to dev/stage | Approve the selected builds, then approve the final deployment job | 2 |
 | Published release to any admitted stage | Verify release artifacts, prepare the environment, import and deploy in one job | 1 |
 
 Ref validation runs before either protected path.
 Both paths retain stage concurrency, image verification, scan policy, configuration fingerprint and protected-stage confirmation.
 The shared deployment action owns the apply checks; the shared image action also backs the reusable `mbuild` workflow.
 
-Commit image and Runner preparation run in separate matrix jobs, each checking only its selected artifact.
-Both jobs bind the target Environment; approve the preparation batch after both are awaiting review, then approve deployment separately.
-Approval covers jobs currently waiting: a queued or later job can require another review.
+1. **Approve the builds.** Image and Runner builds use separate jobs in the target Environment. When both are selected, wait for both to appear in **Review deployments** to approve them together.
+2. **Approve deployment.** After all selected builds succeed, the final job requests its own Environment approval. Once approved, it calls Backoffice to prepare mstage, then runs preview or apply.
+
+If a build fails or the final approval is rejected or cancelled, the mstage callback never runs. A stable tag uses one protected deployment job and one target Environment approval.
 
 The matrix permits two concurrent legs with separate artifact locks and keeps a successful sibling running when another fails.
 Deploy waits for the complete preparation matrix to succeed; commit routes do not depend on matrix output ordering.

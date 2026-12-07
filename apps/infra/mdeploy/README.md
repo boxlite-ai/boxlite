@@ -227,8 +227,9 @@ Pulumi still evaluates the full inline program and validates its inputs, using r
 New API secret references and a Runner release-to-build transition include their required read grants, even when absent from old state.
 Shared infrastructure changes require a full deployment; scoped updates skip the unrelated DNS/certificate preflight.
 On GCP, a Runner-only release plan validates the Runner manifest and archive digests and targets the Runner OS policies and artifact access grant.
-It can use a release that predates the Secret Server image. API and full GCP release plans require a digest for each image deployed in the selected stage.
-For example, `dev2` uses four images. GCP `dev`, `stage` and `prod` also require the Secret Server digest.
+It can use a release that predates the Secret Server image. API-only checks the API digest. A full deployment checks all images selected for its stage and cloud before the mstage callback.
+
+For example, a full GCP `stage` deployment requires the Secret Server digest, which is absent from `v0.16.1`. The same version passes the API-only image check.
 On the dev/prod release path, API-only runs require a published release and can proceed without Runner attachments.
 For a commit, API-only runs verify and, when necessary, build the single API image shared by the API and CloudAppWorker.
 For an intentional host downgrade, use `runner:update --allow-downgrade` from a checkout that understands the deployed policy.
@@ -238,9 +239,13 @@ Dev and stage accept a full SHA, an open mergeable PR into `main`, or `HEAD` (th
 
 The Runner archive version comes from the same commit as the build, including when the deployment workflow runs from another branch.
 Release deployments import the existing version-qualified images from GHCR.
-Commit images and Runner artifacts each have a parallel plan/build matrix leg with isolated checkout and cloud credentials.
-After environment preparation, review both pending build jobs as one target Environment batch; commit deployment requires a separate approval.
-Published releases verify, import and deploy within one protected job, requiring one approval.
+When the target GitHub Environment requires reviewers, a commit or PR has two approval stages.
+
+1. **Approve the selected builds.** Images and Runner artifacts have separate parallel jobs. When both are selected, wait until both jobs are pending to approve them together.
+2. **Approve deployment after all selected builds succeed.** The final job calls Backoffice to prepare mstage only after approval, then runs preview or apply.
+
+A failed build or a rejected or cancelled final approval prevents the mstage callback. A stable tag uses one protected deployment job and one target Environment approval for verification, import and deployment.
+
 The shared image and deployment actions preserve the same artifact and apply checks. Check actual environment reviewers and branch protections separately: source
 configuration is not evidence of the live GitHub settings.
 

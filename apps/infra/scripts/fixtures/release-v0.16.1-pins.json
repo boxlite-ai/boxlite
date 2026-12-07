@@ -1,0 +1,14 @@
+{
+  "tag": "v0.16.1",
+  "sha": "350284f44153084ff7ac10f55f04fe442140ce78",
+  "images": {
+    "api": "sha256:892e5d080c02d81c61621cca44553d4455d66a234e5e0c265fd710bb560485a2",
+    "otel-collector": "sha256:27bfafab791ff5cb5da8fe7bca50c79959cf8947b5f3d1e6718e49f3b7da7432",
+    "proxy": "sha256:ecec7d0a8613902c74d0e784f38d329fea0ca45e8aa3ea853e96a9da3ff749ef",
+    "registry-proxy": "sha256:3a5b283141c1164a1043e9b8d9641b60c926109de19e03c44e9e8032369c7aff"
+  },
+  "runner": {
+    "manifest": "sha256:17ef7e6d5a863bda8e284f3f009d53ecc043b4518e9a28c51b4b5e72555e70fa",
+    "archive": "sha256:6e740adae64d87c295138b21e0098d09b1002d0a5736c7679f897783125d2c7b"
+  }
+}

@@ -72,6 +72,8 @@ test('GHCR CLI rejects unsupported operations, incomplete releases and unknown a
   const run = fixture(t, true)
   for (const [args, expected] of [
     [['import-release', '--tag', sha], /requires --ghcr/],
+    [['import-release', '--ghcr', 'boxlite-ai/boxlite', '--stage', 'dev', '--tag', sha, '--version', 'v1.2.3', '--check-manifest'],
+      /--check-manifest requires BOXLITE_RELEASE_DIGESTS/],
     [['inspect', '--ghcr', 'boxlite-ai/boxlite'], /requires.*verify/],
     [['verify', '--ghcr', 'boxlite-ai/boxlite', '--tag', sha], /requires --version/],
     [['verify', '--ghcr', 'boxlite-ai/boxlite', '--tag', 'short', '--version', 'v1.2.3'], /full commit SHA/],

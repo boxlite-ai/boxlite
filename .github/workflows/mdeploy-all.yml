@@ -629,6 +629,23 @@ jobs:
           elif [[ "$CONFIRMED" == true ]]; then args+=(--confirm); fi
           node_modules/.bin/tsx --conditions=development "$GITHUB_WORKSPACE/apps/infra/scripts/check-mdeploy-scope.mjs" "${args[@]}"
 
+      - name: Check required release image digests
+        id: release_images
+        if: needs.resolve.outputs.version != '' && inputs.components != 'runner'
+        working-directory: candidate-source/apps/infra
+        env:
+          BOXLITE_RELEASE_DIGESTS: ${{ needs.resolve.outputs.registry_digests }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          STAGE: ${{ inputs.stage }}
+          COMPONENTS: ${{ inputs.components }}
+          GHCR_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          args=(--tag "$SHA" --version "$VERSION" --ghcr "$GHCR_REPOSITORY" --stage "$STAGE")
+          if [[ "$COMPONENTS" == api ]]; then args+=(--artifact "$COMPONENTS"); fi
+          npm run --silent mbuild import-release -- "${args[@]}" --check-manifest
+
       # Stable tags run workflow-owned infrastructure. Commit build legs leave the
       # callback to the separately approved deploy job after this matrix succeeds.
       - &prepare-environment

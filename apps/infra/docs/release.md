@@ -36,7 +36,9 @@ Both entry points prepare the selected GitHub Environment while holding the stag
 
 For a commit or PR, the selected image and Runner builds must succeed before the final deployment job requests Environment approval. That job prepares mstage after approval. If a build fails or the final approval is rejected or cancelled, the callback never starts.
 
-A stable tag uses the workflow commit’s deployment CLI and imports published artifacts in one approved job. For a GCP single-component request, the workflow checks the resolved CLI with the requested component and preview/apply flags before the callback. The check stops before cloud target creation.
+A stable tag checks the release manifest against the images selected for the stage, cloud and component scope before calling Backoffice. The same protected job imports those images and deploys with the workflow commit’s CLI.
+
+For a GCP single-component request, the workflow checks the resolved CLI with the requested component and preview/apply flags before the callback. The check stops before cloud target creation.
 
 Set the Actions variable `BACKOFFICE_ADMIN_API_URL` on each deployment GitHub Environment to its Backoffice console’s HTTPS admin API base, including `/api/admin`. The callback appends `/v1/environment/release`. If the variable is missing or invalid, the job skips token issuance, sends the usual Slack advisory and continues with latest.
 
