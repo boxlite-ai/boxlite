@@ -105,6 +105,9 @@ func testRunnerRouteContracts(t *testing.T, client *http.Client, baseURL string)
 		{"box info", "GET", "/boxes/box", "", "", 401, "UNAUTHORIZED", false},
 		{"escaped box name", "GET", "/boxes/a+b%2Cc", "", "", 401, "UNAUTHORIZED", false},
 		{"exec", "POST", "/v1/boxes/box/exec", "", "", 401, "UNAUTHORIZED", false},
+		{"encoded static segment", "GET", "/v1/boxes/box/%65xecutions", "", "", 401, "UNAUTHORIZED", false},
+		{"encoded slash in legacy route", "GET", "/v1/boxes/box%2Fother/executions", "", "", 404, "", false},
+		{"encoded slash across route boundary", "GET", "/v1/boxes/box%2Fagents/session", "", "", 404, "", false},
 		{"files", "GET", "/v1/boxes/box/files?path=%2Ftmp%2Ffile", "", "", 401, "UNAUTHORIZED", false},
 		{"agent events", "GET", "/v1/boxes/box/agents/a%2Fb/events", "", "", 401, "unauthenticated", true},
 		{"agent turn", "GET", "/v1/boxes/box/agents/agent/turns/turn", "wrong", "", 401, "unauthenticated", true},
@@ -128,6 +131,12 @@ func testRunnerRouteContracts(t *testing.T, client *http.Client, baseURL string)
 				t.Fatal(err)
 			}
 			defer response.Body.Close()
+			if response.StatusCode != tc.status {
+				t.Fatalf("status=%d want=%d", response.StatusCode, tc.status)
+			}
+			if tc.status == http.StatusNotFound {
+				return
+			}
 			var body struct {
 				Code  string `json:"code"`
 				Error *struct {
@@ -135,8 +144,8 @@ func testRunnerRouteContracts(t *testing.T, client *http.Client, baseURL string)
 					RequestID string `json:"request_id"`
 				} `json:"error"`
 			}
-			if err := json.NewDecoder(response.Body).Decode(&body); err != nil || response.StatusCode != tc.status {
-				t.Fatalf("status=%d decode=%v", response.StatusCode, err)
+			if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+				t.Fatal(err)
 			}
 			if tc.agent {
 				if body.Error == nil || body.Error.Code != tc.code || body.Error.RequestID != "route-trace" {

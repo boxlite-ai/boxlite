@@ -27,6 +27,8 @@ body, the runner sends the error and closes the connection even if the upload
 is still in progress.
 Encode identifiers as URL path segments. The runner decodes each segment once,
 preserving a literal `+` and keeping an encoded slash within the identifier.
+Legacy Box routes match the fully decoded URL path, including encoded letters
+in static route names such as `%65xecutions`.
 
 For a pending request, POST to `requests/{requestId}/respond` under the agent.
 Use `{"response":{"type":"answer","text":"yes"}}` to answer a question, or

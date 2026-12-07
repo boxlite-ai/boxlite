@@ -26,14 +26,14 @@ const sdkAgentRecord = `{"id":"session","agent":"opencode","state":null,"config"
 
 // Only the SDK's upstream HTTP service is substituted; requests traverse the
 // runner routes, Go binding, C ABI and Rust REST backend.
-func newAgentSDKRouter(t *testing.T, upstream http.HandlerFunc) *gin.Engine {
+func newAgentSDKRouter(t *testing.T, upstream http.HandlerFunc) http.Handler {
 	t.Helper()
 	router, group, lookup, _ := agentSDKTestGroup(t, upstream)
 	registerAgentRoutes(group, context.Background(), lookup)
 	return router
 }
 
-func agentSDKTestGroup(t *testing.T, upstream http.HandlerFunc) (*gin.Engine, *gin.RouterGroup, agentBoxLookup, *boxlite.Runtime) {
+func agentSDKTestGroup(t *testing.T, upstream http.HandlerFunc) (http.Handler, *gin.RouterGroup, agentBoxLookup, *boxlite.Runtime) {
 	t.Helper()
 	server := httptest.NewServer(upstream)
 	t.Cleanup(server.Close)
@@ -43,8 +43,8 @@ func agentSDKTestGroup(t *testing.T, upstream http.HandlerFunc) (*gin.Engine, *g
 	}
 	t.Cleanup(func() { rt.Close() })
 	router := gin.New()
-	middlewares.UseEscapedPathParameters(router)
-	return router, router.Group("/v1/boxes", AgentAuthentication("secret")), func(ctx context.Context, id string) (*boxlite.Box, error) {
+	handler := middlewares.WithAgentPathRouting(router)
+	return handler, router.Group("/v1/boxes", AgentAuthentication("secret")), func(ctx context.Context, id string) (*boxlite.Box, error) {
 		box, err := rt.Get(ctx, id)
 		if err == nil {
 			t.Cleanup(func() { box.Close() })
@@ -71,7 +71,7 @@ func TestAgentPathParametersDecodeOnce(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
-	req := httptest.NewRequest(http.MethodGet, boxLookup+"/agents/session+one/turns/t%2F1%252F", nil)
+	req := httptest.NewRequest(http.MethodGet, boxLookup+"/ag%65nts/session+one/tur%6Es/t%2F1%252F", nil)
 	req.Header.Set("Authorization", "Bearer secret")
 	out := httptest.NewRecorder()
 	router.ServeHTTP(out, req)

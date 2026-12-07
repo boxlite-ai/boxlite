@@ -138,7 +138,7 @@ func newAgentTestVM(t *testing.T, ctx context.Context) *agentTestVM {
 		t.Fatal(err)
 	}
 	router := gin.New()
-	middlewares.UseEscapedPathParameters(router)
+	handler := middlewares.WithAgentPathRouting(router)
 	observerDone := make(chan struct{})
 	group := router.Group("/v1/boxes", AgentAuthentication("test-token"), func(c *gin.Context) {
 		if strings.HasSuffix(c.Request.URL.Path, "/events") {
@@ -148,7 +148,7 @@ func newAgentTestVM(t *testing.T, ctx context.Context) *agentTestVM {
 	})
 	streamLifetime, stopStreams := context.WithCancel(ctx)
 	registerAgentRoutes(group, streamLifetime, client.GetBox)
-	server := httptest.NewServer(router)
+	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	t.Cleanup(stopStreams)
 	t.Cleanup(releaseModel)

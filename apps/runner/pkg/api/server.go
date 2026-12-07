@@ -103,7 +103,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 
 	a.router = gin.New()
 	a.router.Use(common_errors.Recovery())
-	middlewares.UseEscapedPathParameters(a.router)
+	handler := middlewares.WithAgentPathRouting(a.router)
 
 	gin.SetMode(gin.ReleaseMode)
 	if config.GetEnvironment() == "development" {
@@ -176,7 +176,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 
 	a.httpServer = &http.Server{
 		Addr:    address,
-		Handler: a.router,
+		Handler: handler,
 	}
 
 	listener, err := net.Listen("tcp", a.httpServer.Addr)

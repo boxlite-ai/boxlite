@@ -1551,6 +1551,7 @@ paths:
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
         "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
         "422": {$ref: "#/components/responses/AgentUnprocessable"}
         "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
@@ -1606,6 +1607,7 @@ paths:
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
         "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
         "422": {$ref: "#/components/responses/AgentUnprocessable"}
         "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
@@ -1644,6 +1646,7 @@ paths:
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
         "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
         "422": {$ref: "#/components/responses/AgentUnprocessable"}
         "429": {$ref: "#/components/responses/AgentExhausted"}
         "500": {$ref: "#/components/responses/AgentInternal"}
@@ -1713,6 +1716,7 @@ paths:
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
         "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
         "422": {$ref: "#/components/responses/AgentUnprocessable"}
         "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
@@ -1747,6 +1751,7 @@ paths:
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
         "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
         "422": {$ref: "#/components/responses/AgentUnprocessable"}
         "429": {$ref: "#/components/responses/AgentExhausted"}
         "500": {$ref: "#/components/responses/AgentInternal"}
@@ -1778,6 +1783,7 @@ paths:
         "404": {$ref: "#/components/responses/AgentNotFound"}
         "409": {$ref: "#/components/responses/AgentConflict"}
         "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "413": {$ref: "#/components/responses/AgentRequestTooLarge"}
         "422": {$ref: "#/components/responses/AgentUnprocessable"}
         "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
@@ -2631,6 +2637,13 @@ components:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorResponse"}
           example: {error: {message: "invalid agent state", type: InvalidStateError, code: invalid_state, request_id: req_1}}
+
+    AgentRequestTooLarge:
+      description: Agent request body exceeds the 2 MiB Runner limit
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+          example: {error: {message: "http: request body too large", type: ResourceExhaustedError, code: resource_exhausted, request_id: req_1}}
 
     AgentExhausted:
       description: Native queue or steering capacity exhausted

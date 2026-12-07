@@ -69,6 +69,18 @@ class AgentSpecTest(unittest.TestCase):
                             count += 1
         self.assertGreaterEqual(count, 10)
 
+    def test_agent_post_body_limit_responses(self):
+        for path, item in SPEC["paths"].items():
+            if "/agents" not in path or "post" not in item:
+                continue
+            operation = item["post"]
+            with self.subTest(operation=operation["operationId"]):
+                response = dereference(operation["responses"]["413"])
+                media = response["content"]["application/json"]
+                self.assertEqual(media["schema"]["$ref"], "#/components/schemas/ErrorResponse")
+                self.assertEqual(media["example"]["error"]["code"], "resource_exhausted")
+                self.assertIn("2 MiB", response["description"])
+
     def test_shared_examples_and_parameters(self):
         components = SPEC["components"]
         for name, response in components["responses"].items():
