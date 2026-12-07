@@ -12,41 +12,88 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
+use parking_lot::RwLock;
 
-#[cfg(target_os = "macos")]
-const LIBRARY_PATH_VARS: &[&str] = &["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"];
-#[cfg(target_os = "linux")]
-const LIBRARY_PATH_VARS: &[&str] = &["LD_LIBRARY_PATH"];
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-const LIBRARY_PATH_VARS: &[&str] = &[];
-
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct BinarySearchEnv {
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BinaryCacheKey {
+    binary_name: String,
     runtime_dir: Option<String>,
-    library_paths: Vec<Option<String>>,
+    #[cfg(target_os = "macos")]
+    dyld_library_path: Option<String>,
+    #[cfg(target_os = "macos")]
+    dyld_fallback_library_path: Option<String>,
+    #[cfg(target_os = "linux")]
+    ld_library_path: Option<String>,
 }
 
-impl BinarySearchEnv {
-    fn capture() -> Self {
+impl BinaryCacheKey {
+    fn from_env(binary_name: &str) -> Self {
+        Self::from_lookup(binary_name, |name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(binary_name: &str, mut env: impl FnMut(&str) -> Option<String>) -> Self {
         Self {
-            runtime_dir: std::env::var("BOXLITE_RUNTIME_DIR").ok(),
-            library_paths: LIBRARY_PATH_VARS
-                .iter()
-                .map(|name| std::env::var(name).ok())
-                .collect(),
+            binary_name: binary_name.to_owned(),
+            runtime_dir: env("BOXLITE_RUNTIME_DIR"),
+            #[cfg(target_os = "macos")]
+            dyld_library_path: env("DYLD_LIBRARY_PATH"),
+            #[cfg(target_os = "macos")]
+            dyld_fallback_library_path: env("DYLD_FALLBACK_LIBRARY_PATH"),
+            #[cfg(target_os = "linux")]
+            ld_library_path: env("LD_LIBRARY_PATH"),
         }
     }
+}
 
-    fn runtime_dirs(&self) -> Vec<PathBuf> {
-        runtime_dirs_from(
-            self.runtime_dir.as_deref(),
-            option_env!("BOXLITE_DEFAULT_RUNTIME_DIR"),
-        )
+/// Process-wide env-keyed cache of resolved runtime binary paths.
+#[derive(Default)]
+struct BinaryPathCache {
+    entries: RwLock<HashMap<BinaryCacheKey, PathBuf>>,
+}
+
+impl BinaryPathCache {
+    fn get_or_resolve(&self, binary_name: &str) -> BoxliteResult<PathBuf> {
+        let key = BinaryCacheKey::from_env(binary_name);
+        let finder_key = key.clone();
+        self.get_or_resolve_with(key, || {
+            RuntimeBinaryFinder::from_cache_key(&finder_key).find(binary_name)
+        })
+    }
+
+    fn get_or_resolve_with(
+        &self,
+        key: BinaryCacheKey,
+        resolver: impl FnOnce() -> BoxliteResult<PathBuf>,
+    ) -> BoxliteResult<PathBuf> {
+        let cached = self.entries.read().get(&key).cloned();
+        if let Some(cached_path) = cached.as_ref()
+            && cached_path.exists()
+        {
+            return Ok(cached_path.clone());
+        }
+
+        match resolver() {
+            Ok(resolved) => {
+                self.entries.write().insert(key, resolved.clone());
+                Ok(resolved)
+            }
+            Err(err) => {
+                if let Some(stale) = cached {
+                    let mut entries = self.entries.write();
+                    if entries.get(&key) == Some(&stale) {
+                        entries.remove(&key);
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 }
+
+static BINARY_PATH_CACHE: LazyLock<BinaryPathCache> = LazyLock::new(BinaryPathCache::default);
 
 /// Builder for configuring [`RuntimeBinaryFinder`] with custom search paths.
 ///
@@ -112,13 +159,16 @@ impl RuntimeBinaryFinder {
     /// 4. `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` (user-specified runtime location)
     /// 5. dladdr-based detection (for packaged scenarios)
     pub fn from_env() -> Self {
-        Self::from_search_env(&BinarySearchEnv::capture())
+        Self::from_cache_key(&BinaryCacheKey::from_env(""))
     }
 
-    fn from_search_env(env: &BinarySearchEnv) -> Self {
+    fn from_cache_key(key: &BinaryCacheKey) -> Self {
         let mut builder = Self::builder();
 
-        for path in env.runtime_dirs() {
+        for path in runtime_dirs_from(
+            key.runtime_dir.as_deref(),
+            option_env!("BOXLITE_DEFAULT_RUNTIME_DIR"),
+        ) {
             builder = builder.with_path(path);
         }
 
@@ -129,9 +179,26 @@ impl RuntimeBinaryFinder {
         }
 
         // 3. Library path environment variables
-        for paths in env.library_paths.iter().flatten() {
-            for path in paths.split(':').filter(|s| !s.is_empty()) {
-                builder = builder.with_path(path);
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(dyld_path) = key.dyld_library_path.as_deref() {
+                for path in dyld_path.split(':').filter(|s| !s.is_empty()) {
+                    builder = builder.with_path(path);
+                }
+            }
+            if let Some(dyld_fallback) = key.dyld_fallback_library_path.as_deref() {
+                for path in dyld_fallback.split(':').filter(|s| !s.is_empty()) {
+                    builder = builder.with_path(path);
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(ld_path) = key.ld_library_path.as_deref() {
+                for path in ld_path.split(':').filter(|s| !s.is_empty()) {
+                    builder = builder.with_path(path);
+                }
             }
         }
 
@@ -173,46 +240,14 @@ impl RuntimeBinaryFinder {
     }
 }
 
-#[derive(Default)]
-struct BinaryPathCache {
-    paths: Mutex<HashMap<BinarySearchEnv, HashMap<String, PathBuf>>>,
-}
-
-impl BinaryPathCache {
-    fn find(&self, binary_name: &str, env: BinarySearchEnv) -> BoxliteResult<PathBuf> {
-        if let Some(path) = self
-            .paths
-            .lock()
-            .unwrap()
-            .get(&env)
-            .and_then(|paths| paths.get(binary_name))
-            .cloned()
-        {
-            return Ok(path);
-        }
-
-        // Search using the same environment snapshot as the key, without
-        // holding the mutex during filesystem probes or embedded extraction.
-        let finder = RuntimeBinaryFinder::from_search_env(&env);
-        let path = finder.find(binary_name)?;
-        // Relative search directories (even ones that didn't match) make the
-        // result sensitive to the current working directory. Don't cache them.
-        if finder.search_paths.iter().all(|dir| dir.is_absolute()) && path.is_absolute() {
-            self.paths
-                .lock()
-                .unwrap()
-                .entry(env)
-                .or_default()
-                .insert(binary_name.to_owned(), path.clone());
-        }
-        Ok(path)
-    }
-}
-
 /// Find a runtime binary by name using the default search configuration.
 ///
-/// Successful absolute lookups are cached for the life of the process, keyed
-/// by binary name and the search environment. Failed lookups are retried.
+/// This is a convenience wrapper around [`RuntimeBinaryFinder::from_env`].
+/// Resolved paths are cached process-wide keyed by `binary_name`, `BOXLITE_RUNTIME_DIR`,
+/// and the platform library path environment variables (`DYLD_LIBRARY_PATH` /
+/// `DYLD_FALLBACK_LIBRARY_PATH` on macOS, `LD_LIBRARY_PATH` on Linux). Cache hits
+/// verify `exists()` and automatically re-resolve if the cached file was removed;
+/// lookup failures are never cached.
 ///
 /// # Example
 ///
@@ -220,8 +255,7 @@ impl BinaryPathCache {
 /// let shim_path = find_binary("boxlite-shim")?;
 /// ```
 pub fn find_binary(binary_name: &str) -> BoxliteResult<PathBuf> {
-    static CACHE: LazyLock<BinaryPathCache> = LazyLock::new(BinaryPathCache::default);
-    CACHE.find(binary_name, BinarySearchEnv::capture())
+    BINARY_PATH_CACHE.get_or_resolve(binary_name)
 }
 
 /// Directories from `BOXLITE_RUNTIME_DIR`, else the debug non-embed compile-time path.
@@ -317,55 +351,6 @@ mod tests {
         assert_eq!(result, temp_dir1.path().join("test-binary"));
     }
 
-    fn search_env(dir: &std::path::Path) -> BinarySearchEnv {
-        BinarySearchEnv {
-            runtime_dir: Some(dir.to_str().unwrap().to_owned()),
-            library_paths: vec![],
-        }
-    }
-
-    #[test]
-    fn caches_hits_per_binary_and_environment_snapshot() {
-        let cache = BinaryPathCache::default();
-        let first = TempDir::new().unwrap();
-        let second = TempDir::new().unwrap();
-        let binary = "test-binary-cache-hit";
-        let first_path = first.path().join(binary);
-        let second_path = second.path().join(binary);
-        fs::write(&first_path, []).unwrap();
-        fs::write(&second_path, []).unwrap();
-
-        assert_eq!(
-            cache.find(binary, search_env(first.path())).unwrap(),
-            first_path
-        );
-        fs::remove_file(&first_path).unwrap();
-        assert_eq!(
-            cache.find(binary, search_env(first.path())).unwrap(),
-            first_path
-        );
-        assert_eq!(
-            cache.find(binary, search_env(second.path())).unwrap(),
-            second_path
-        );
-        assert!(
-            cache
-                .find("test-binary-cache-other", search_env(first.path()))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn retries_misses_after_binary_appears_in_same_environment() {
-        let cache = BinaryPathCache::default();
-        let dir = TempDir::new().unwrap();
-        let binary = "test-binary-cache-miss";
-        assert!(cache.find(binary, search_env(dir.path())).is_err());
-        let path = dir.path().join(binary);
-        fs::write(&path, []).unwrap();
-        assert_eq!(cache.find(binary, search_env(dir.path())).unwrap(), path);
-    }
-
     #[test]
     fn process_env_overrides_compile_time_default() {
         let dirs = runtime_dirs_from(Some("/explicit/runtime"), Some("/compiled/default"));
@@ -387,3 +372,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/binary_finder.rs"]
+mod cache_tests;

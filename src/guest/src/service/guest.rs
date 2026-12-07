@@ -86,11 +86,7 @@ impl GuestService for GuestServer {
 
     async fn ping(&self, _request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
         debug!("Received ping request");
-        Ok(Response::new(PingResponse {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            safe_managed_volume_sub_path: true,
-            records_boot_mounts: crate::storage::attach::identifies_namespaces(),
-        }))
+        Ok(Response::new(guest_info()))
     }
 
     async fn shutdown(

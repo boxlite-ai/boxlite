@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 
 /// Localhost is required even when Guest.Init has no external network config.
-pub(crate) fn configure_loopback() -> BoxliteResult<()> {
+pub(crate) async fn configure_loopback() -> BoxliteResult<()> {
     let fd = ipv4_socket()?;
     bring_up_interface(&fd, &mut interface_request(OsStr::new("lo"))?)
 }
@@ -43,6 +43,7 @@ pub async fn configure_network_from_config(
     let fd = ipv4_socket()?;
     bring_up_interface(&fd, &mut req)?;
 
+    // Leave the MTU unchanged so the device retains its configured default.
     if let Some((address, prefix)) = ip {
         // Prefix 0 has an all-zero mask; avoid shifting a u32 by 32 bits.
         let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);

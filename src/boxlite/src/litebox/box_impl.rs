@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
-use tokio::sync::OnceCell;
+use parking_lot::{Mutex, RwLock};
+use tokio::sync::{OnceCell, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -164,13 +164,14 @@ pub(crate) struct BoxImpl {
     /// exactly as [`Self::live`] does for the VM. Held so `stop()` can abort it.
     watcher: std::sync::OnceLock<JoinHandle<()>>,
 
-    /// Runs the container's init exactly once. Booting only *creates* the
-    /// container now (docker's create); running its init is a separate step so a
-    /// client can attach first. This single-flights that step across every
-    /// implicit-boot caller and an explicit `start()`, and is pre-set when we
-    /// reattach to a box whose init is already running.
+    /// Single-flights Container.Start across implicit and explicit callers.
+    /// Bootstrap and reattach pre-set the cell when init is already running.
     container_start: Arc<OnceCell<()>>,
+    /// Completion of the one background start scheduled by explicit callers.
+    started_rx: Mutex<Option<oneshot::Receiver<()>>>,
 
+    #[cfg(test)]
+    background_starts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     background_starts_finished: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -214,6 +215,9 @@ impl BoxImpl {
             live: OnceCell::new(),
             watcher: std::sync::OnceLock::new(),
             container_start: Arc::new(OnceCell::new()),
+            started_rx: Mutex::new(None),
+            #[cfg(test)]
+            background_starts: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             background_starts_finished: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
@@ -418,15 +422,29 @@ impl BoxImpl {
         // A fresh default-command boot can start init inside Bootstrap. User
         // commands and containers already created by attach use Container.Start.
         let (live, started_here) = self.ensure_booted_with_start_locked(true).await?;
-        if started_here || self.container_start.initialized() {
+        if started_here || self.is_started() {
             return Ok(started_here);
         }
+        let mut started_rx = self.started_rx.lock();
+        if started_rx
+            .as_mut()
+            .is_some_and(|rx| matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
+            || self.is_started()
+        {
+            return Ok(false);
+        }
+        // A completed or cancelled worker may be replaced on retry. Only the
+        // caller that actually runs Container.Start can emit the started event.
+        let (started_tx, rx) = oneshot::channel();
+        *started_rx = Some(rx);
         let guest_session = live.guest_session.clone();
         let container_start = Arc::clone(&self.container_start);
         let shutdown_token = self.shutdown_token.child_token();
         let container_id = self.container_id().to_owned();
         let box_id = self.config.id.clone();
         let event_listeners = self.event_listeners.clone();
+        #[cfg(test)]
+        self.background_starts.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         let background_starts_finished = Arc::clone(&self.background_starts_finished);
         #[cfg(test)]
@@ -467,6 +485,7 @@ impl BoxImpl {
                 }
             }
 
+            let _ = started_tx.send(());
             #[cfg(test)]
             {
                 background_starts_finished.fetch_add(1, Ordering::SeqCst);
@@ -1409,10 +1428,14 @@ impl BoxImpl {
         Ok(())
     }
 
+    fn is_started(&self) -> bool {
+        self.container_start.initialized()
+    }
+
     /// Run the container's init exactly once. Bootstrap and reattach pre-set
     /// the cell; otherwise it single-flights Container.Start.
     async fn ensure_container_started(&self, live: &LiveState) -> BoxliteResult<()> {
-        if self.container_start.initialized() && !self.shutdown_token.is_cancelled() {
+        if self.is_started() && !self.shutdown_token.is_cancelled() {
             return Ok(());
         }
         Self::ensure_container_started_owned(
@@ -1517,11 +1540,6 @@ impl BoxImpl {
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
         let builder = BoxBuilder::new(Arc::clone(&self.runtime), config, state)?;
         let auto_start = start_container && !self.has_user_main_command();
-        if !adopting_running {
-            // Rotate the *previous* run's exit file before the new guest can
-            // write one of its own (a default command can exit in Bootstrap).
-            crate::runtime::rt_impl::stash_exit_file(&self.layout);
-        }
         let crate::litebox::init::BuiltBox {
             live: live_state,
             guard: mut cleanup_guard,
@@ -1649,6 +1667,11 @@ impl BoxImpl {
 
         // All operations succeeded - disarm the cleanup guard
         cleanup_guard.disarm();
+
+        // Archive any leftover crash artifact from a prior lifecycle so
+        // the next attach preflight doesn't trip on stale evidence.
+        // Stash (rename → exit.previous) preserves forensic data.
+        crate::runtime::rt_impl::stash_exit_file(&self.layout);
 
         if adopting_running || container_started {
             let _ = self.container_start.set(());
@@ -2577,7 +2600,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), fixture.listener.wait_for(1))
             .await
             .expect("successful Container.Start did not emit started event");
-        wait_for_background_starts(&fixture.box_impl, 2).await;
+        wait_for_background_starts(&fixture.box_impl, 1).await;
 
         fixture
             .box_impl
@@ -2585,12 +2608,9 @@ mod tests {
             .await
             .expect("idempotent explicit start failed");
         assert_eq!(
-            fixture
-                .box_impl
-                .background_starts_finished
-                .load(Ordering::SeqCst),
-            2,
-            "an already started container does not need another background start"
+            fixture.box_impl.background_starts.load(Ordering::SeqCst),
+            1,
+            "concurrent and repeated explicit starts share one background start"
         );
         assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.listener.count.load(Ordering::SeqCst), 1);

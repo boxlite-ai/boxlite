@@ -204,17 +204,11 @@ pub fn setup_cgroup(box_id: &str, config: &CgroupConfig) -> Result<PathBuf, Jail
     DELEGATION.retry_missing(
         &boxlite_cgroup,
         &mut generation,
-        || create_cgroup_dir(&box_cgroup),
+        || create_cgroup_dir(&box_cgroup).map(|_| ()),
         |e| create_error(&box_cgroup, e),
     )?;
-    apply_limits(config, |file, value| {
-        DELEGATION.write_child_file(
-            &boxlite_cgroup,
-            &mut generation,
-            &box_cgroup.join(file),
-            value,
-        )
-    })?;
+    generation = DELEGATION.generation(&boxlite_cgroup).or(generation);
+    DELEGATION.apply_limits(&boxlite_cgroup, &mut generation, &box_cgroup, config)?;
 
     tracing::debug!(
         box_id = %box_id,
@@ -250,8 +244,14 @@ impl DelegationCache {
         {
             return Ok(current);
         }
-        create_cgroup_dir(parent).map_err(|e| create_error(parent, e))?;
-        enable_controllers(parent)?;
+        let created = create_cgroup_dir(parent).map_err(|e| create_error(parent, e))?;
+        let enabled = enable_controllers(parent)?;
+        if let Some(current) = current
+            && !created
+            && !enabled
+        {
+            return Ok(current);
+        }
         let next = current.unwrap_or_default() + 1;
         cache.insert(parent.to_path_buf(), next);
         Ok(next)
@@ -264,14 +264,66 @@ impl DelegationCache {
         path: &Path,
         value: &str,
     ) -> Result<(), JailerError> {
-        // Do not use O_CREAT: a missing controller file must surface as ENOENT.
-        let write = || {
-            fs::File::options()
-                .write(true)
-                .open(path)?
-                .write_all(value.as_bytes())
-        };
-        self.retry_missing(parent, generation, write, |e| write_error(path, e))
+        self.retry_missing(
+            parent,
+            generation,
+            || write_existing_file(path, value),
+            |e| write_error(path, e),
+        )
+    }
+
+    fn apply_limits(
+        &self,
+        parent: &Path,
+        generation: &mut Option<u64>,
+        box_cgroup: &Path,
+        config: &CgroupConfig,
+    ) -> Result<(), JailerError> {
+        self.apply_limits_with(parent, generation, box_cgroup, config, write_existing_file)
+    }
+
+    fn apply_limits_with(
+        &self,
+        parent: &Path,
+        generation: &mut Option<u64>,
+        box_cgroup: &Path,
+        config: &CgroupConfig,
+        mut write_limit: impl FnMut(&Path, &str) -> io::Result<()>,
+    ) -> Result<(), JailerError> {
+        let mut refreshed = false;
+        loop {
+            let mut wrote_any = false;
+            let result = apply_limits(config, |file, value| {
+                wrote_any = true;
+                let path = box_cgroup.join(file);
+                write_limit(&path, value).map_err(|e| (path, e))
+            });
+            match result {
+                Ok(()) => {
+                    if wrote_any {
+                        let current = self.generation(parent);
+                        if current != *generation {
+                            *generation = current;
+                            if !refreshed {
+                                refreshed = true;
+                                continue;
+                            }
+                            return Err(JailerError::Cgroup(format!(
+                                "Cgroup delegation for {} changed again while replaying limits for {}",
+                                parent.display(),
+                                box_cgroup.display()
+                            )));
+                        }
+                    }
+                    return Ok(());
+                }
+                Err((_, e)) if e.kind() == io::ErrorKind::NotFound && !refreshed => {
+                    *generation = Some(self.ensure(parent, *generation)?);
+                    refreshed = true;
+                }
+                Err((path, e)) => return Err(write_error(&path, e)),
+            }
+        }
     }
 
     fn retry_missing(
@@ -292,10 +344,10 @@ impl DelegationCache {
     }
 }
 
-fn create_cgroup_dir(path: &Path) -> io::Result<()> {
+fn create_cgroup_dir(path: &Path) -> io::Result<bool> {
     match fs::create_dir(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -315,7 +367,7 @@ fn create_error(path: &Path, e: io::Error) -> JailerError {
 /// and the DoS limits silently unenforced. Enable the intersection of what we
 /// want with `cgroup.controllers` instead, so memory/pids still apply when cpu
 /// isn't delegated.
-fn enable_controllers(cgroup_path: &Path) -> Result<(), JailerError> {
+fn enable_controllers(cgroup_path: &Path) -> Result<bool, JailerError> {
     let controllers_path = cgroup_path.join("cgroup.controllers");
     let available = fs::read_to_string(&controllers_path).map_err(|e| {
         JailerError::Cgroup(format!(
@@ -348,8 +400,10 @@ fn enable_controllers(cgroup_path: &Path) -> Result<(), JailerError> {
         .collect();
     if !missing.is_empty() {
         write_file(&control, &missing.join(" "))?;
+        Ok(true)
+    } else {
+        Ok(false)
     }
-    Ok(())
 }
 
 use crate::runtime::cpu_count::CPU_PERIOD_US;
@@ -376,10 +430,10 @@ fn cpu_quota_us(cpus: crate::runtime::cpu_count::CpuCount, limits: &ResourceLimi
 }
 
 /// Apply resource limits to a cgroup.
-fn apply_limits(
+fn apply_limits<E>(
     config: &CgroupConfig,
-    mut write: impl FnMut(&str, &str) -> Result<(), JailerError>,
-) -> Result<(), JailerError> {
+    mut write: impl FnMut(&str, &str) -> Result<(), E>,
+) -> Result<(), E> {
     // Memory limit
     if let Some(memory_max) = config.memory_max {
         write("memory.max", &memory_max.to_string())?;
@@ -450,6 +504,15 @@ pub fn remove_cgroup(box_id: &str) -> Result<(), JailerError> {
     }
 
     Ok(())
+}
+
+/// Write to an existing cgroup file without `O_CREAT` so missing controllers surface as `ENOENT`.
+fn write_existing_file(path: &Path, value: &str) -> io::Result<()> {
+    fs::File::options()
+        .write(true)
+        .truncate(true)
+        .open(path)?
+        .write_all(value.as_bytes())
 }
 
 /// Helper to write to a cgroup file.
@@ -656,7 +719,6 @@ mod tests {
         assert!(config.cpu_max.is_some());
     }
 
-    /// The whole point of the rootless fix in this PR: when the parent's
     fn delegation_fixture() -> tempfile::TempDir {
         let parent = tempfile::tempdir().unwrap();
         fs::write(parent.path().join("cgroup.controllers"), "memory pids\n").unwrap();
@@ -771,7 +833,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&control).unwrap(), "memory pids\n");
     }
 
-    /// `cgroup.controllers` doesn't list `cpu` (the common rootless case),
+    /// When the parent's `cgroup.controllers` doesn't list `cpu` (the common rootless case),
     /// the atomic `+cpu +memory +pids` write fails and takes memory+pids
     /// down with it. `enable_controllers` must intersect what we want with
     /// what's available, so memory/pids still get delegated when cpu isn't.
@@ -844,5 +906,289 @@ mod tests {
             msg.contains("none of cpu/memory/pids"),
             "error must spell out the missing controllers; got {msg:?}"
         );
+    }
+
+    #[test]
+    fn apply_limits_replays_all_limits_after_enoent_refresh() {
+        let parent = delegation_fixture();
+        let cache = DelegationCache::default();
+        let old = cache.ensure(parent.path(), None).unwrap();
+        let mut generation = Some(old);
+
+        let box_dir = parent.path().join("box");
+        fs::create_dir_all(&box_dir).unwrap();
+        fs::write(box_dir.join("memory.max"), "max").unwrap();
+        fs::write(box_dir.join("memory.high"), "max").unwrap();
+        fs::write(box_dir.join("pids.max"), "max").unwrap();
+
+        let config = CgroupConfig {
+            memory_max: Some(1024),
+            memory_high: Some(900),
+            pids_max: Some(64),
+            ..Default::default()
+        };
+
+        let control = parent.path().join("cgroup.subtree_control");
+        let mut simulated_reset = false;
+        cache
+            .apply_limits_with(
+                parent.path(),
+                &mut generation,
+                &box_dir,
+                &config,
+                |path, value| {
+                    if path.ends_with("pids.max")
+                        && !path.exists()
+                        && fs::read_to_string(&control)
+                            .unwrap()
+                            .split_whitespace()
+                            .any(|c| c == "+pids")
+                    {
+                        fs::write(path, "max").unwrap();
+                    }
+                    write_existing_file(path, value)?;
+                    if !simulated_reset && path.ends_with("memory.high") {
+                        simulated_reset = true;
+                        fs::write(&control, "").unwrap();
+                        fs::write(box_dir.join("memory.max"), "max").unwrap();
+                        fs::write(box_dir.join("memory.high"), "max").unwrap();
+                        fs::remove_file(box_dir.join("pids.max")).unwrap();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(generation, Some(old + 1));
+        assert_eq!(fs::read_to_string(&control).unwrap(), "+memory +pids");
+        assert_eq!(
+            fs::read_to_string(box_dir.join("memory.max")).unwrap(),
+            "1024"
+        );
+        assert_eq!(
+            fs::read_to_string(box_dir.join("memory.high")).unwrap(),
+            "900"
+        );
+        assert_eq!(fs::read_to_string(box_dir.join("pids.max")).unwrap(), "64");
+    }
+
+    #[test]
+    fn apply_limits_replays_on_concurrent_refresh_and_errors_if_generation_changes_again() {
+        let parent = delegation_fixture();
+        let cache = DelegationCache::default();
+        let old = cache.ensure(parent.path(), None).unwrap();
+        let mut generation = Some(old);
+
+        let box_dir = parent.path().join("box");
+        fs::create_dir_all(&box_dir).unwrap();
+        fs::write(box_dir.join("memory.max"), "max").unwrap();
+        fs::write(box_dir.join("memory.high"), "max").unwrap();
+        fs::write(box_dir.join("pids.max"), "max").unwrap();
+
+        let config = CgroupConfig {
+            memory_max: Some(2048),
+            memory_high: Some(1800),
+            pids_max: Some(128),
+            ..Default::default()
+        };
+
+        let control = parent.path().join("cgroup.subtree_control");
+        let mut concurrent_refreshed = false;
+        cache
+            .apply_limits_with(
+                parent.path(),
+                &mut generation,
+                &box_dir,
+                &config,
+                |path, value| {
+                    write_existing_file(path, value)?;
+                    if !concurrent_refreshed && path.ends_with("memory.max") {
+                        concurrent_refreshed = true;
+                        fs::write(&control, "").unwrap();
+                        fs::write(box_dir.join("memory.max"), "max").unwrap();
+                        fs::write(box_dir.join("memory.high"), "max").unwrap();
+                        cache.ensure(parent.path(), Some(old)).unwrap();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(generation, Some(old + 1));
+        assert_eq!(
+            fs::read_to_string(box_dir.join("memory.max")).unwrap(),
+            "2048"
+        );
+        assert_eq!(
+            fs::read_to_string(box_dir.join("memory.high")).unwrap(),
+            "1800"
+        );
+        assert_eq!(fs::read_to_string(box_dir.join("pids.max")).unwrap(), "128");
+
+        // If generation changes again during the replay round, return an error instead of looping.
+        let mut generation = Some(old + 1);
+        let mut refreshes = 0;
+        let err = cache
+            .apply_limits_with(
+                parent.path(),
+                &mut generation,
+                &box_dir,
+                &config,
+                |path, value| {
+                    write_existing_file(path, value)?;
+                    if path.ends_with("memory.max") {
+                        refreshes += 1;
+                        fs::write(&control, "").unwrap();
+                        cache.ensure(parent.path(), Some(old + refreshes)).unwrap();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("changed again"));
+        assert_eq!(refreshes, 2);
+        assert_eq!(generation, Some(old + 3));
+    }
+
+    #[test]
+    fn apply_limits_boundary_cases() {
+        // 1. Still ENOENT after one refresh (e.g. undelegated cpu.max): refreshes once and errors.
+        let parent = delegation_fixture();
+        let cache = DelegationCache::default();
+        let old = cache.ensure(parent.path(), None).unwrap();
+        let mut generation = Some(old);
+        let control = parent.path().join("cgroup.subtree_control");
+        fs::write(&control, "").unwrap();
+
+        let box_dir = parent.path().join("box");
+        fs::create_dir_all(&box_dir).unwrap();
+        let cpu_only = CgroupConfig {
+            cpu_max: Some((50_000, 100_000)),
+            ..Default::default()
+        };
+        let err = cache
+            .apply_limits_with(
+                parent.path(),
+                &mut generation,
+                &box_dir,
+                &cpu_only,
+                write_existing_file,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("cpu.max"));
+        assert_eq!(generation, Some(old + 1));
+
+        // 2. Non-ENOENT error (EACCES): errors immediately without refreshing.
+        fs::write(&control, "sentinel").unwrap();
+        let mut calls = 0;
+        let err = cache
+            .apply_limits_with(
+                parent.path(),
+                &mut generation,
+                &box_dir,
+                &cpu_only,
+                |_, _| {
+                    calls += 1;
+                    Err(io::Error::from_raw_os_error(libc::EACCES))
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("cpu.max"));
+        assert_eq!(calls, 1);
+        assert_eq!(generation, Some(old + 1));
+        assert_eq!(fs::read_to_string(&control).unwrap(), "sentinel");
+
+        // 3. Empty CgroupConfig::default(): zero writes, returns Ok without touching delegation.
+        let mut empty_calls = 0;
+        cache
+            .apply_limits_with(
+                parent.path(),
+                &mut generation,
+                &box_dir,
+                &CgroupConfig::default(),
+                |_, _| {
+                    empty_calls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(empty_calls, 0);
+        assert_eq!(fs::read_to_string(&control).unwrap(), "sentinel");
+    }
+
+    #[test]
+    fn no_op_refresh_preserves_generation_and_avoids_spurious_replay() {
+        let parent = delegation_fixture();
+        let control = parent.path().join("cgroup.subtree_control");
+        fs::write(&control, "memory pids\n").unwrap();
+
+        let cache = DelegationCache::default();
+        let old = cache.ensure(parent.path(), None).unwrap();
+
+        let box_dir = parent.path().join("box");
+        fs::create_dir_all(&box_dir).unwrap();
+        fs::write(box_dir.join("memory.max"), "max").unwrap();
+        fs::write(box_dir.join("memory.high"), "max").unwrap();
+        fs::write(box_dir.join("pids.max"), "max").unwrap();
+
+        // Missing cpu.max on a rootless host (only memory/pids delegated) triggers a no-op refresh
+        // without incrementing generation.
+        let mut cpu_gen = Some(old);
+        let err = cache
+            .write_child_file(
+                parent.path(),
+                &mut cpu_gen,
+                &box_dir.join("cpu.max"),
+                "50000 100000",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("cpu.max"));
+        assert_eq!(cpu_gen, Some(old));
+        assert_eq!(cache.generation(parent.path()), Some(old));
+
+        // Concurrent no-op refreshes during apply_limits_with must not trigger replay or error.
+        let config = CgroupConfig {
+            memory_max: Some(2048),
+            memory_high: Some(1800),
+            pids_max: Some(128),
+            ..Default::default()
+        };
+        let mut generation = Some(old);
+        let mut writes = 0;
+        cache
+            .apply_limits_with(
+                parent.path(),
+                &mut generation,
+                &box_dir,
+                &config,
+                |path, value| {
+                    writes += 1;
+                    write_existing_file(path, value)?;
+                    if path.ends_with("memory.max") || path.ends_with("memory.high") {
+                        let mut other_gen = Some(old);
+                        let _ = cache.write_child_file(
+                            parent.path(),
+                            &mut other_gen,
+                            &box_dir.join("cpu.max"),
+                            "50000 100000",
+                        );
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(writes, 3);
+        assert_eq!(generation, Some(old));
+        assert_eq!(cache.generation(parent.path()), Some(old));
+        assert_eq!(
+            fs::read_to_string(box_dir.join("memory.max")).unwrap(),
+            "2048"
+        );
+        assert_eq!(
+            fs::read_to_string(box_dir.join("memory.high")).unwrap(),
+            "1800"
+        );
+        assert_eq!(fs::read_to_string(box_dir.join("pids.max")).unwrap(), "128");
     }
 }

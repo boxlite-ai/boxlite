@@ -386,7 +386,43 @@ mod plan_tests {
     use super::*;
     use crate::experimental::ExperimentalFeatures;
     use crate::experimental::custom_kernel::{KernelFormat, KernelOptions};
-    use crate::pipeline::ExecutionMode;
+    use crate::pipeline::{ExecutionMode, StageMetrics, TaskMetrics};
+
+    fn pipeline_metrics(tasks: &[(&str, u128)]) -> PipelineMetrics {
+        PipelineMetrics {
+            total_duration_ms: tasks.iter().map(|&(_, duration_ms)| duration_ms).sum(),
+            stages: tasks
+                .iter()
+                .enumerate()
+                .map(|(index, &(name, duration_ms))| StageMetrics {
+                    index,
+                    execution: ExecutionMode::Sequential,
+                    duration_ms,
+                    tasks: vec![TaskMetrics {
+                        name: name.to_string(),
+                        duration_ms,
+                    }],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn guest_connect_duration_is_reported_as_guest_boot_duration() {
+        let pipeline = pipeline_metrics(&[("vmm_spawn", 10), ("guest_connect", 42)]);
+        let metrics = box_metrics_from_pipeline(&pipeline);
+
+        assert_eq!(metrics.guest_boot_duration_ms, Some(42));
+    }
+
+    #[test]
+    fn running_box_reattach_does_not_report_guest_boot_duration() {
+        let pipeline = pipeline_metrics(&[("vmm_attach", 5), ("guest_connect", 42)]);
+        let metrics = box_metrics_from_pipeline(&pipeline);
+
+        assert_eq!(metrics.stage_box_spawn_ms, Some(5));
+        assert_eq!(metrics.guest_boot_duration_ms, None);
+    }
 
     #[tokio::test]
     async fn required_headers_activation_preserves_stored_state() {

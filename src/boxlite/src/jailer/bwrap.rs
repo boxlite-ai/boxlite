@@ -356,7 +356,19 @@ fn inspect_system_dirs(root: &Path) -> Vec<SystemDir> {
 /// non-`NotFound` metadata errors.
 fn resolve_destination(dest: &Path) -> Option<PathBuf> {
     let dest: PathBuf = dest.components().collect();
-    for ancestor in dest.ancestors() {
+    match dest.canonicalize() {
+        Ok(canonical) => return Some(canonical),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // `canonicalize` returns `NotFound` for dangling symlinks too.
+            match std::fs::symlink_metadata(&dest) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return None,
+            }
+        }
+        Err(_) => return None,
+    }
+
+    for ancestor in dest.ancestors().skip(1) {
         match std::fs::symlink_metadata(ancestor) {
             Ok(_) => {
                 let canonical = ancestor.canonicalize().ok()?;
@@ -386,7 +398,7 @@ impl BwrapCommand {
     /// Create a new bwrap command builder with default isolation settings.
     pub fn new() -> Self {
         Self {
-            args: Vec::new(),
+            args: Vec::with_capacity(64),
             env_vars: Vec::new(),
         }
     }
@@ -439,20 +451,50 @@ impl BwrapCommand {
 
     pub(crate) fn with_system_dirs(&mut self, extra_destinations: &[&Path]) -> &mut Self {
         let dirs = SYSTEM_DIRS.get_or_init(|| inspect_system_dirs(Path::new("/")));
+        let entries: Vec<(&Path, Option<&Path>)> =
+            extra_destinations.iter().map(|&d| (d, None)).collect();
+        self.add_system_dirs(dirs, &entries)
+    }
+
+    pub(crate) fn with_system_dirs_resolved(
+        &mut self,
+        extra_destinations: &[(&Path, Option<&Path>)],
+    ) -> &mut Self {
+        let dirs = SYSTEM_DIRS.get_or_init(|| inspect_system_dirs(Path::new("/")));
         self.add_system_dirs(dirs, extra_destinations)
     }
 
-    fn add_system_dirs(&mut self, dirs: &[SystemDir], extra_destinations: &[&Path]) -> &mut Self {
-        let resolved_destinations: Vec<_> = extra_destinations
-            .iter()
-            .map(|dest| {
-                let resolved = (dest.is_absolute()
-                    && !dest.components().any(|part| part == Component::ParentDir))
-                .then(|| resolve_destination(dest))
-                .flatten();
-                (*dest, resolved)
-            })
-            .collect();
+    fn add_system_dirs(
+        &mut self,
+        dirs: &[SystemDir],
+        extra_destinations: &[(&Path, Option<&Path>)],
+    ) -> &mut Self {
+        if !dirs.iter().any(|d| matches!(d, SystemDir::UsrAlias { .. })) {
+            for dir in dirs {
+                if let SystemDir::Bind(path) = dir {
+                    self.ro_bind(path, path);
+                }
+            }
+            return self;
+        }
+
+        let mut resolved_destinations: std::collections::HashMap<
+            &Path,
+            Option<std::borrow::Cow<'_, Path>>,
+        > = std::collections::HashMap::with_capacity(extra_destinations.len());
+        for &(dest, pre_resolved) in extra_destinations {
+            resolved_destinations.entry(dest).or_insert_with(|| {
+                let valid = dest.is_absolute()
+                    && !dest.components().any(|part| part == Component::ParentDir);
+                if !valid {
+                    None
+                } else if let Some(canonical) = pre_resolved {
+                    Some(std::borrow::Cow::Borrowed(canonical))
+                } else {
+                    resolve_destination(dest).map(std::borrow::Cow::Owned)
+                }
+            });
+        }
 
         for dir in dirs {
             match dir {
@@ -462,7 +504,7 @@ impl BwrapCommand {
                     // An explicit mount on either side can change one view but not
                     // the other. Keep independent binds when that is possible.
                     let conflicts = resolved_destinations.iter().any(|(dest, resolved)| {
-                        let Some(resolved) = resolved else {
+                        let Some(resolved) = resolved.as_deref() else {
                             return true;
                         };
                         [path.as_path(), &absolute_target].iter().any(|alias| {

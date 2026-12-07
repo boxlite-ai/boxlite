@@ -272,12 +272,22 @@ Box process takeover from the host application.
 - Clean process tree management
 - Enables jailer to sandbox the shim process
 
+Binary lookup via `find_binary` (`src/boxlite/src/util/binary_finder.rs`) uses a process-wide,
+env-keyed `BinaryPathCache` to avoid rescanning runtime directories on every launch. Cache hits
+re-verify `exists()`, and lookup errors are never cached (evicting any stale entry).
+
 ### Jailer (security isolation)
 
 Defense-in-depth sandbox around the shim process. The layers, platforms, and configuration are
 described in [Security](../../concepts/security.md).
 
 **Source:** `src/boxlite/src/jailer/`
+
+On Linux (`bwrap`), `BwrapSandbox::apply` calls `canonicalize` once per `PathAccess` and shares
+successful results between `BwrapCommand::with_system_dirs_resolved` (falling back to
+`resolve_destination` on failures, with per-destination deduplication; `shim_plan.ro_binds` passes
+`None` for on-demand resolution) and `bind_mounts_resolved`, and omits `/etc/resolv.conf`,
+`/etc/hosts`, `/etc/nsswitch.conf`, and `/dev/net/tun` mounts when `network_enabled` is `false`.
 
 ### Portal (host-guest communication)
 
@@ -310,7 +320,7 @@ Runs inside the Box, receives commands from host via gRPC.
 **Services:**
 
 - `Guest`: Environment initialization (mounts, rootfs, network)
-- `Container`: OCI container lifecycle management (via libcontainer). `Mount`
+- `Container`: OCI container lifecycle management through BoxLite's lightweight guest runner. `Mount`
   binds a folder of the container's share (`source`, a folder name, never a path)
   read-only at `destination` in the running container: the agent clones a child
   with exit signal 0 and a pidfd, which closes every other descriptor, joins the
@@ -331,9 +341,23 @@ Runs inside the Box, receives commands from host via gRPC.
 
 **Guest-side modules:**
 
-- `container/`: OCI container lifecycle using libcontainer
-- `storage/`: Filesystem mounts and overlayfs management
-- `network.rs`: Virtual NIC configuration and DHCP
+- `container/`: Builds launch plans and connects process I/O and exit status to guest services.
+- `container/runner/`: Runs inside the single-threaded zygote. Each init or exec takes one successful `clone3` on supported kernels, without an intermediate process. The runner tracks init handles, namespaces, and lifecycle state in memory and manages cgroup v2 placement, resource limits, and teardown. Exec joins init's existing mount namespace without rebuilding its mounts. The guest reaper collects exit status.
+- `storage/`: Filesystem mounts and overlayfs management. Writable container
+  rootfs COW ext4 disks mount with `commit=60,data=writeback` and fall
+  back to default options on `EINVAL`; user block device volumes keep default
+  ext4 durability options.
+- `network.rs`: Brings up loopback and the virtual NIC and applies the configured
+  IPv4 address, netmask, and default route using Linux socket ioctls. It leaves
+  the device MTU unchanged and needs neither `rtnetlink` nor the `ip` command.
+
+The guest reads process stats and mount information directly from `/proc` and
+uses same-filesystem atomic replacements for CA trust and SSH state files.
+`procfs` and `tempfile` are development dependencies only, for the boot probe
+and tests respectively. The unused parallel layer-copy code was removed along
+with the guest's direct dependency on `rayon`.
+
+See [Container init creation via the zygote](../investigations/init-build-via-zygote.md) for the launch and reaping contracts.
 
 ## Image store
 
@@ -491,6 +515,7 @@ Defined in `src/shared/proto/boxlite/v1/service.proto`:
 
 ```protobuf
 service Guest {
+  rpc Bootstrap(GuestBootstrapRequest) returns (GuestBootstrapResponse);
   rpc Init(GuestInitRequest) returns (GuestInitResponse);
   rpc Ping(PingRequest) returns (PingResponse);
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
@@ -502,6 +527,7 @@ service Container {
 
 service Execution {
   rpc Exec(ExecRequest) returns (ExecResponse);
+  rpc ExecStream(ExecRequest) returns (stream ExecStreamResponse);
   rpc Attach(AttachRequest) returns (stream ExecOutput);
   rpc SendInput(stream ExecStdin) returns (SendInputAck);
   rpc Wait(WaitRequest) returns (WaitResponse);
@@ -512,11 +538,40 @@ service Execution {
 
 ### Execution streams and init exit status
 
+New command executions use the server-streaming `ExecStream` RPC so start,
+stdout/stderr output, and exit status share a single gRPC stream:
+
+1. `started` (`ExecResponse`) is always the first frame; if `started.error` is
+   set, the stream ends immediately without an `exit` frame.
+2. `output` (`ExecOutput`) carries stdout/stderr chunks; `output_finished`
+   (`ExecStreamOutputFinished`) closes both output channels independently of
+   process exit and may carry a non-empty `diagnostic` if output attachment or
+   streaming failed.
+3. `process_exited` (`WaitResponse`) is emitted as soon as the leader process
+   exits while output pipes remain open (for example, held by descendants),
+   delivering the exit status without waiting for pipe EOF.
+4. `exit` (`WaitResponse`) is the final frame once output has finished.
+
+If the guest returns `Code::Unimplemented` in response headers or before the
+`started` frame, the host falls back to `Exec` + `Attach` + `Wait` for legacy
+guests; if the stream ends at EOF or fails with any other error before
+`started`, `exec()` fails directly without replaying `Exec` or calling `Wait`.
+Once `started` arrives with an `execution_id`, `Exec` is never replayed and
+unknown `oneof` frames are ignored for forward compatibility; if the stream then
+ends at EOF or fails with a non-`Code::Unimplemented` transport error before an
+exit status is received, the host recovers the exit status via `Wait` by
+`execution_id`. Existing sessions (`Attach` / `Wait`) and dropping both output
+receivers on `ExecStream` release the single guest output reader lease while
+keeping `Wait` active.
+
 The host opens the `SendInput` stream only when stdin first receives data or its
 sender closes. Closing stdin without writing still sends an explicit EOF frame.
-Read-only attaches never open `SendInput`. The host drives stdin alongside `Wait`
-in one task, but a `Wait` result does not stop stdin forwarding: descendants may
-still be using stdin after the original process exits.
+Read-only attaches never open `SendInput`. The host drives stdin alongside
+`ExecStream` (or `Wait` on fallback/existing sessions) in one task: an
+already-open `SendInput` stream keeps forwarding to descendants holding stdin
+after the leader process exits (neither `ProcessExited` nor `Wait` stops it),
+whereas once output also closes and the guest moves the session to `Retained`, a
+lazily opened `SendInput` stream is rejected.
 
 Before starting a container command, the guest checks the init process's exit
 slot in memory. The reaper fills that slot before the exit action writes the
@@ -533,16 +588,26 @@ Host                              Guest (Box)
   │                                 │
   │◀─── ready notification ─────────│ (vsock connect to port 2696)
   │                                 │
-  │──── Guest.Init ────────────────▶│ (mounts, rootfs, network)
-  │◀─── GuestInitResponse ──────────│
+  │──── Guest.Bootstrap ───────────▶│ (volumes, network, OCI container setup)
+  │◀─── GuestBootstrapResponse ─────│ (container result, guest info, started flag)
   │                                 │
-  │──── Container.Init ────────────▶│ (OCI container setup)
-  │◀─── ContainerInitResponse ──────│
-  │                                 │
-  │──── Execution.Exec ────────────▶│ (run commands)
-  │◀─── streaming stdout/stderr ────│
+  │──── Execution.ExecStream ──────▶│ (run commands)
+  │◀─── started / output / exit ────│
   │                                 │
 ```
+
+`Guest.Bootstrap` combines `Guest.Init` and `Container.Init` in one RPC. On the
+guest, `serve_after_bind` initiates the host ready notification synchronously
+via `futures::poll!` and spawns it only if `Pending`, before boot hardening and
+layout preparation. On the host, `GuestInitTask` uses `tokio::try_join!` to
+start the lazy gRPC channel handshake concurrently with assembling the bootstrap
+configuration before issuing `Guest.Bootstrap`. `Guest.Bootstrap` can also start
+init for a fresh boot with no user main command or published ports.
+Attach-before-start leaves init staged for a later `Container.Start`. The host
+falls back to the separate `Guest.Init` and `Container.Init` RPCs only when
+`Guest.Bootstrap` returns `Unimplemented`; it uses `Ping` on that path only if
+it needs to check a guest version or capability. Other bootstrap errors are
+reported without replaying initialization.
 
 ## SDK architecture
 

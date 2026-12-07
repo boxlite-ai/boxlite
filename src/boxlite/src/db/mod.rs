@@ -60,7 +60,7 @@ impl Database {
 
         // SQLite configuration (matches Podman patterns)
         // - WAL mode: Better concurrent read performance
-        // - NORMAL sync: Avoid sync on each WAL commit; recent commits may be lost on power failure
+        // - NORMAL sync: Avoids syncing the WAL on every commit
         // - Foreign keys: Referential integrity
         // - Busy timeout: 100s to handle long operations (Podman uses 100s)
         db_err!(conn.execute_batch(
@@ -177,8 +177,9 @@ mod tests {
         let synchronous: i32 = conn
             .pragma_query_value(None, "synchronous", |row| row.get(0))
             .unwrap();
+
         assert_eq!(journal_mode, "wal");
-        assert_eq!(synchronous, 1); // NORMAL
+        assert_eq!(synchronous, 1);
     }
 
     #[test]

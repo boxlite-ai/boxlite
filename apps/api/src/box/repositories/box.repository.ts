@@ -385,13 +385,10 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         }
         box.updatedAt = new Date()
 
-      if (
-        (previousBox.state !== box.state || previousBox.organizationId !== box.organizationId) &&
-        ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)
-      ) {
-        await this.upsertLastActivity(entityManager, id, box.updatedAt)
-      }
-    })
+        if (activityChanged && ![BoxState.DESTROYING, BoxState.DESTROYED].includes(box.state)) {
+          await this.upsertLastActivity(entityManager, id, box.updatedAt)
+        }
+      })
     }
     if (
       maxCreatedBoxes === undefined &&

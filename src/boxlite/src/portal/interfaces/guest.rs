@@ -67,8 +67,6 @@ impl GuestInterface {
                 self.bootstrap_info = Some(PingResponse {
                     version: response.guest_version.clone(),
                     safe_managed_volume_sub_path: response.safe_volume_sub_path,
-                    // Bootstrap's Ping snapshot predates the mount-record probe;
-                    // require_boot_mount_records checks the guest directly.
                     records_boot_mounts: false,
                 });
                 Self::decode_bootstrap_response(&container_id, response).map(Some)
