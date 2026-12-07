@@ -301,7 +301,8 @@ class TestAsyncSshErrorsKeepTheirClass:
         runtime = boxlite.Boxlite.rest(boxlite.BoxliteRestOptions(url=url))
         box = await runtime.get(BOX_ID)
         with pytest.raises(
-            boxlite.InsufficientBalanceError, match="Insufficient balance. Top up your organization to continue."
+            boxlite.InsufficientBalanceError,
+            match="Insufficient balance. Top up your organization to continue.",
         ) as caught:
             await box.ssh.configure(_native_config())
         assert caught.value.code == "insufficient_balance"

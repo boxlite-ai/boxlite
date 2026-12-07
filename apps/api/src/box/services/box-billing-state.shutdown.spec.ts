@@ -78,7 +78,8 @@ function makeWorker(boxIds = ['box-1']) {
 async function application(worker: BoxBillingStateService) {
   const beforeShutdown = deferred<void>()
   const module = await Test.createTestingModule({
-    imports: [ScheduleModule.forRoot()],
+    // Each test starts the operation it expects shutdown to drain.
+    imports: [ScheduleModule.forRoot({ cronJobs: false })],
     providers: [
       { provide: BoxBillingStateService, useValue: worker },
       {

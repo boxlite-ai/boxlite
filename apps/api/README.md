@@ -359,6 +359,10 @@ Cancellation does not undo an accepted Stop intent. Integration tests check
 persisted intent and lifecycle events; physical Runner shutdown requires
 end-to-end verification.
 
+The shutdown tests start collection and sweeping explicitly while the HTTP
+adapter holds the drain open. A separate integration test runs the real
+scheduler and checks that it submits Stop intents for running Boxes.
+
 Run `make test:apps:api TEST_FILES='box-billing-state|billing-snapshots|redis-lock.provider'`
 with the test PostgreSQL and Redis settings to exercise publication, fencing,
 HTTP deadlines, stop dispatch and shutdown.
