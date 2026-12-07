@@ -113,7 +113,7 @@ impl ZeroCopyReader for Input {
                     1,
                     0 as libc::c_long,
                     0 as libc::c_long,
-                    libc::RWF_APPEND,
+                    libc::RWF_APPEND as libc::c_long,
                 )
             };
             if result < 0 {
@@ -406,9 +406,11 @@ fn syncfs_synchronizes_every_export_and_reports_an_unreadable_export_root() {
     let dir = Directory::new();
     let fs = dir.backend();
     fs.syncfs().unwrap();
-    let _cleanup = SearchableOnDrop(dir.0.clone());
-    fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o333)).unwrap();
-    error(fs.syncfs(), libc::EACCES);
+    let unreadable_dir = Directory::new();
+    let _cleanup = SearchableOnDrop(unreadable_dir.0.clone());
+    fs::set_permissions(&unreadable_dir.0, fs::Permissions::from_mode(0o333)).unwrap();
+    let unreadable = unreadable_dir.backend();
+    error(unreadable.syncfs(), libc::EACCES);
 }
 
 #[test]
@@ -2003,6 +2005,13 @@ fn removed_export_keeps_open_references_until_released() {
     // proving the write reached the host file through the old handle.
     write(&fs, entry.inode, handle, b"!").unwrap();
     assert_eq!(fs::read(dir.0.join("data")).unwrap(), b"!ayload");
+    super::linux_tests::reset_syncfs_calls();
+    fs.syncfs().unwrap();
+    assert_eq!(
+        super::linux_tests::syncfs_calls(),
+        1,
+        "retired export with live handles must still be synced"
+    );
     let mut names = Vec::new();
     fs.readdir(ctx(), root, dir_handle, 4096, 0, |dirent| {
         names.push(dirent.name.to_vec());

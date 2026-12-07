@@ -21,7 +21,7 @@ const SHARED_CALLS: [(&str, libc::c_long); 2] = [
 /// Every syscall the virtio-fs backend issues while serving a guest request.
 /// The x86_64 profiles allow all of them; the VMM filter traps anything else
 /// with SIGSYS, which kills the Box. The backend's ACCESS check calls
-/// `faccessat(AT_EACCESS)`, which libc serves through `faccessat2`.
+/// `SYS_faccessat2(..., AT_EACCESS)` directly.
 const PASSTHROUGH_SYSCALLS: [(&str, libc::c_long); 39] = [
     ("capget", libc::SYS_capget),
     ("capset", libc::SYS_capset),
@@ -143,10 +143,16 @@ fn test_vmm_filter_allows_virtio_fs_syscalls() {
         let proc_fds = std::fs::File::open("/proc/self/fd").unwrap();
         let name = std::ffi::CString::new(fd.to_string()).unwrap();
         for mode in 0..=(libc::R_OK | libc::W_OK | libc::X_OK) {
-            survives_the_filter(vmm_filter, "libc faccessat(AT_EACCESS)", || {
+            survives_the_filter(vmm_filter, "faccessat2(AT_EACCESS)", || {
                 // SAFETY: the directory and name address the owned scratch file.
                 let result = unsafe {
-                    libc::faccessat(proc_fds.as_raw_fd(), name.as_ptr(), mode, libc::AT_EACCESS)
+                    libc::syscall(
+                        libc::SYS_faccessat2,
+                        proc_fds.as_raw_fd(),
+                        name.as_ptr(),
+                        mode,
+                        libc::AT_EACCESS,
+                    )
                 };
                 if result != 0 {
                     unsafe { libc::_exit(3) };
@@ -185,6 +191,22 @@ fn test_vmm_filter_rejects_unsupported_access_arguments() {
             "faccessat2 mode={mode} flags={flags} must trap: status {status}"
         );
     }
+    // Plain faccessat must also be trapped so callers cannot bypass faccessat2 bounds.
+    let status = filter_status(vmm_filter, || {
+        // SAFETY: the path is valid; the filter must trap SYS_faccessat.
+        unsafe {
+            libc::syscall(
+                libc::SYS_faccessat,
+                libc::AT_FDCWD,
+                c".".as_ptr(),
+                libc::R_OK,
+            );
+        }
+    });
+    assert!(
+        libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+        "plain faccessat must trap: status {status}"
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -215,7 +237,7 @@ fn test_vmm_filter_allows_only_append_pwritev2() {
                 iovecs.len(),
                 0 as libc::c_long,
                 0 as libc::c_long,
-                libc::RWF_APPEND,
+                libc::RWF_APPEND as libc::c_long,
             )
         };
         if written != 6 {
@@ -234,7 +256,7 @@ fn test_vmm_filter_allows_only_append_pwritev2() {
                     iovecs.len(),
                     0 as libc::c_long,
                     0 as libc::c_long,
-                    flags,
+                    flags as libc::c_long,
                 );
             }
         });
@@ -307,6 +329,10 @@ fn test_linux_vmm_profiles_allow_virtio_fs_syscalls() {
                     );
                 }
             }
+            assert!(
+                !allowed.contains(&"faccessat"),
+                "{profile_name}: unconstrained faccessat must not bypass faccessat2"
+            );
         } else {
             assert!(
                 !allowed.contains(&"syncfs"),

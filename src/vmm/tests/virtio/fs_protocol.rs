@@ -1332,28 +1332,6 @@ fn wire_created_objects_keep_data_attributes_names_and_handles_consistent() {
         fs::metadata(dir.0.join("nested/hardlink")).unwrap().ino(),
         fs::metadata(&path).unwrap().ino()
     );
-    // RENAME_WHITEOUT leaves a character device with rdev 0:0 at the old name.
-    let whiteout = named(
-        Rename2In {
-            newdir: nested,
-            flags: libc::RENAME_WHITEOUT,
-            ..Default::default()
-        },
-        b"hardlink\0placeholder\0",
-    );
-    assert_eq!(
-        wire(&server, Opcode::Rename2, nested, &whiteout, 0).len(),
-        16
-    );
-    let placeholder = lookup(&server, nested, b"hardlink\0");
-    assert_eq!(placeholder.attr.mode & libc::S_IFMT, libc::S_IFCHR);
-    assert_eq!(placeholder.attr.rdev, 0);
-    assert_eq!(
-        fs::metadata(dir.0.join("nested/placeholder"))
-            .unwrap()
-            .ino(),
-        fs::metadata(&path).unwrap().ino()
-    );
     wire(
         &server,
         Opcode::Rename2,
@@ -1364,7 +1342,7 @@ fn wire_created_objects_keep_data_attributes_names_and_handles_consistent() {
                 flags: libc::RENAME_WHITEOUT | libc::RENAME_EXCHANGE,
                 ..Default::default()
             },
-            b"placeholder\0other\0",
+            b"hardlink\0other\0",
         ),
         libc::EINVAL,
     );
@@ -1386,7 +1364,6 @@ fn wire_created_objects_keep_data_attributes_names_and_handles_consistent() {
         b"renamed\0".as_slice(),
         b"hardlink\0".as_slice(),
         b"symbol\0".as_slice(),
-        b"placeholder\0".as_slice(),
     ] {
         wire(&server, Opcode::Unlink, nested, name, 0);
     }
@@ -1868,4 +1845,26 @@ fn readdirplus_returns_accepted_prefix_before_unlinked_directory_error() {
         assert_eq!(result.unwrap(), 16);
         assert_eq!(header(&reply).error, -libc::ENOENT);
     }
+}
+
+#[test]
+fn rename2_whiteout_leaves_character_device_placeholder_over_wire() {
+    let dir = TempDir::new();
+    fs::write(dir.0.join("src"), b"payload").unwrap();
+    let server = dir.server();
+    init(&server);
+    let root = lookup(&server, ROOT_ID, b"shared\0").nodeid;
+    let whiteout = named(
+        Rename2In {
+            newdir: root,
+            flags: libc::RENAME_WHITEOUT,
+            ..Default::default()
+        },
+        b"src\0dst\0",
+    );
+    assert_eq!(wire(&server, Opcode::Rename2, root, &whiteout, 0).len(), 16);
+    let placeholder = lookup(&server, root, b"src\0");
+    assert_eq!(placeholder.attr.mode & libc::S_IFMT, libc::S_IFCHR);
+    assert_eq!(placeholder.attr.rdev, 0);
+    assert_eq!(fs::read(dir.0.join("dst")).unwrap(), b"payload");
 }

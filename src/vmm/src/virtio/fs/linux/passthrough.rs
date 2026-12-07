@@ -208,6 +208,11 @@ struct State {
 pub(crate) struct PassthroughFs {
     root: Arc<InodeData>,
     root_key: InodeAltKey,
+    /// Persistent readable descriptor kept across `syncfs(2)` calls so
+    /// `errseq_t` writeback errors are sampled from export lifetime rather
+    /// than reset by reopening per request; initialized lazily when the root
+    /// is readable.
+    sync_root: Mutex<Option<File>>,
     proc_self_fd: File,
     my_uid: libc::uid_t,
     my_gid: libc::gid_t,
@@ -321,6 +326,13 @@ impl PassthroughFs {
         if attr.st_mode & libc::S_IFMT != libc::S_IFDIR {
             return Err(errno(libc::ENOTDIR));
         }
+        let proc_self_fd = openat(
+            libc::AT_FDCWD,
+            c"/proc/self/fd",
+            libc::O_PATH | libc::O_DIRECTORY,
+            0,
+        )?;
+        let sync_root = Self::open_sync_root(&proc_self_fd, &file).ok();
         let fs = Self {
             root: Arc::new(InodeData {
                 inode: ROOT,
@@ -328,12 +340,8 @@ impl PassthroughFs {
                 file,
             }),
             root_key: InodeAltKey::new(&attr, mount),
-            proc_self_fd: openat(
-                libc::AT_FDCWD,
-                c"/proc/self/fd",
-                libc::O_PATH | libc::O_DIRECTORY,
-                0,
-            )?,
+            sync_root: Mutex::new(sync_root),
+            proc_self_fd,
             // SAFETY: these syscalls always succeed and change no credentials.
             my_uid: unsafe { libc::getuid() },
             my_gid: unsafe { libc::getgid() },
@@ -352,6 +360,16 @@ impl PassthroughFs {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn open_sync_root(proc_self_fd: &File, root: &File) -> io::Result<File> {
+        let name = Self::proc_name(root)?;
+        openat(
+            proc_self_fd.as_raw_fd(),
+            &name,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        )
     }
 
     fn install_root(&self) {
@@ -623,8 +641,16 @@ impl PassthroughFs {
         Ok((path, node))
     }
 
-    fn has_default_acl(&self, inode: u64) -> io::Result<bool> {
-        let (path, _held) = self.xattr_path(inode)?;
+    fn has_default_acl(&self, parent: &File) -> io::Result<bool> {
+        if stat(parent)?.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err(errno(libc::ENOTDIR));
+        }
+        let path = CString::new(format!(
+            "/proc/self/fd/{}/{}",
+            self.proc_self_fd.as_raw_fd(),
+            parent.as_raw_fd(),
+        ))
+        .map_err(|_| errno(libc::EINVAL))?;
         // No data-open permission is needed to query the parent's system ACL.
         // SAFETY: the pinned path and NUL-terminated xattr name outlive the call.
         let size = unsafe {
@@ -640,7 +666,7 @@ impl PassthroughFs {
         }
         let error = io::Error::last_os_error();
         match error.raw_os_error() {
-            Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(false),
+            Some(libc::ENODATA | libc::EOPNOTSUPP | libc::ENOSYS) => Ok(false),
             _ => Err(error),
         }
     }
@@ -983,7 +1009,7 @@ impl FileSystem for PassthroughFs {
         }
         let parent = self.inode(parent)?;
         let mode = mode & !umask & 0o7777;
-        let inherit_acl = self.has_default_acl(parent.data.inode)?;
+        let inherit_acl = self.has_default_acl(&parent.data.file)?;
         // O_EXCL pins a new regular file. Existing names are first opened with
         // O_PATH so CREATE cannot block on a FIFO or open a device or symlink.
         let file = match openat_beneath(
@@ -1051,7 +1077,7 @@ impl FileSystem for PassthroughFs {
         self.creation_credentials(ctx)?;
         let parent = self.inode(parent)?;
         let mode = mode & !umask & 0o7777;
-        let inherit_acl = self.has_default_acl(parent.data.inode)?;
+        let inherit_acl = self.has_default_acl(&parent.data.file)?;
         // SAFETY: the parent descriptor and component remain alive.
         cvt(unsafe { libc::mkdirat(parent.data.file.as_raw_fd(), name.as_ptr(), mode) })?;
         let file = openat_beneath(
@@ -1089,7 +1115,7 @@ impl FileSystem for PassthroughFs {
         }
         let parent = self.inode(parent)?;
         let mode = mode & !umask & 0o7777;
-        let inherit_acl = self.has_default_acl(parent.data.inode)?;
+        let inherit_acl = self.has_default_acl(&parent.data.file)?;
         // SAFETY: this creates only a regular file, FIFO or socket, never a
         // device node, so the device number stays zero.
         cvt(unsafe { libc::mknodat(parent.data.file.as_raw_fd(), name.as_ptr(), kind | mode, 0) })?;
@@ -1184,7 +1210,7 @@ impl FileSystem for PassthroughFs {
 
     fn rename(
         &self,
-        _ctx: Context,
+        ctx: Context,
         olddir: u64,
         oldname: &CStr,
         newdir: u64,
@@ -1199,6 +1225,9 @@ impl FileSystem for PassthroughFs {
             || (flags & libc::RENAME_EXCHANGE != 0 && flags != libc::RENAME_EXCHANGE)
         {
             return Err(errno(libc::EINVAL));
+        }
+        if flags & libc::RENAME_WHITEOUT != 0 {
+            self.creation_credentials(ctx)?;
         }
         let old = self.inode(olddir)?;
         let new = self.inode(newdir)?;
@@ -1333,10 +1362,19 @@ impl FileSystem for PassthroughFs {
     }
 
     fn syncfs(&self) -> io::Result<()> {
-        // syncfs(2) rejects O_PATH descriptors, so the root is reopened for reading.
-        let root = self.reopen(&self.root.file, libc::O_RDONLY)?;
-        // SAFETY: the descriptor is owned by this call.
-        cvt(unsafe { libc::syncfs(root.as_raw_fd()) })
+        // Keep one readable descriptor across calls so errseq_t writeback
+        // errors remain observable to the guest even after another process
+        // syncs the same host filesystem.
+        let mut guard = self
+            .sync_root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(Self::open_sync_root(&self.proc_self_fd, &self.root.file)?);
+        }
+        let fd = guard.as_ref().expect("sync_root populated").as_raw_fd();
+        // SAFETY: the guard holds the readable root descriptor open for the call.
+        cvt(unsafe { libc::syncfs(fd) })
     }
 
     fn setattr(
@@ -1512,12 +1550,13 @@ impl FileSystem for PassthroughFs {
         let path = Self::proc_name(&node.data.file)?;
         // SAFETY: this internal path addresses the pinned object, not a guest path.
         cvt(unsafe {
-            libc::faccessat(
+            libc::syscall(
+                libc::SYS_faccessat2,
                 self.proc_self_fd.as_raw_fd(),
                 path.as_ptr(),
-                mask as i32,
+                mask as libc::c_int,
                 libc::AT_EACCESS,
-            )
+            ) as libc::c_int
         })
     }
 

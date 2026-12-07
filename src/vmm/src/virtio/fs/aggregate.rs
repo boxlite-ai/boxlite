@@ -1079,16 +1079,28 @@ impl FileSystem for AggregateFs {
     }
 
     fn syncfs(&self) -> io::Result<()> {
-        // Exports may live on different host filesystems; reach every one
+        // Exports may live on different host filesystems; reach every registered
+        // export and any retired export still retained by live nodes or handles
         // before reporting the first failure.
-        let exports: Vec<Arc<Export>> = self
-            .registry
-            .lock()
-            .unwrap()
-            .exports
-            .values()
-            .cloned()
-            .collect();
+        let exports: Vec<Arc<Export>> = {
+            let registry = self.registry.lock().unwrap();
+            let state = self.state.lock().unwrap();
+            let mut seen = BTreeMap::<u64, Arc<Export>>::new();
+            for (&root, export) in &registry.exports {
+                seen.insert(root, export.clone());
+            }
+            for record in state.nodes.values() {
+                seen.entry(record.node.export.root)
+                    .or_insert_with(|| record.node.export.clone());
+            }
+            for handle in state.handles.values() {
+                if let Some(node) = &handle.node {
+                    seen.entry(node.export.root)
+                        .or_insert_with(|| node.export.clone());
+                }
+            }
+            seen.into_values().collect()
+        };
         let mut first = None;
         for export in &exports {
             if let Err(error) = export.backend.syncfs() {

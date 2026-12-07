@@ -1312,9 +1312,10 @@ Regular OPEN/CREATE return `DIRECT_IO`, not host `O_DIRECT`; entry/attribute
 timeouts are zero and writeback is not negotiated. Directory handles do not
 enable data caching. INIT advertises `FUSE_DIRECT_IO_ALLOW_MMAP` and
 `FUSE_ALLOW_IDMAP` when the guest offers extended INIT flags. Shared and private
-mappings work: a mapped write reaches the host on `msync`, `munmap` or kernel
-writeback. A mapping sees later host rewrites only after a direct write in the
-same range invalidates its pages; a direct read flushes dirty mapped pages and
+mappings work: a `MAP_SHARED` write reaches the host on `msync`, `munmap` or
+kernel writeback, while `MAP_PRIVATE` writes remain copy-on-write private. A
+mapping sees later host rewrites only after a direct write in the same range
+invalidates its pages; a direct read flushes dirty mapped pages and
 keeps the mapping's cached pages. Linux boot tests check coordinated host
 rewrites through an open guest descriptor and read both mappings.
 Mapped writeback uses the requested file offset even when the guest originally
@@ -1360,10 +1361,12 @@ contexts are unsupported.
 
 FSYNC/FSYNCDIR finish the host sync before replying and propagate errors;
 FLUSH and RELEASE (including RELEASE_FLUSH) do not promise durability.
-SYNCFS runs syncfs(2) on every export root: one guest syncfs costs one
-whole-filesystem sync per export and stalls the shared worker until they
-finish. An export root the VMM cannot reopen for reading fails with its host
-error after the other exports were synced.
+SYNCFS runs syncfs(2) on every registered export root and any retired export
+still retained by live nodes or handles, keeping a persistent readable root
+descriptor per export so `errseq_t` writeback errors remain observable across
+calls. One guest syncfs costs one whole-filesystem sync per export and stalls
+the shared worker until they finish; an export root that cannot be opened for
+reading fails with its host error after the other exports were synced.
 FORGET/BATCH_FORGET/DESTROY use zero reply
 bytes but still complete the descriptor. Reset clears session state and objects
 after the caller has stopped callbacks; it keeps export roots and ID counters.

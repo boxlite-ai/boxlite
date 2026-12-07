@@ -243,8 +243,9 @@ Read-only mutation policy belongs to the aggregate layer. Protocol lengths, desc
 
 INIT advertises `FUSE_DIRECT_IO_ALLOW_MMAP` and `FUSE_ALLOW_IDMAP` when the
 guest offers extended INIT flags. Shared and private mappings therefore work:
-a mapped write reaches the host on `msync`, `munmap` or kernel writeback, and a
-mapping sees later host rewrites only after a direct write in the same range
+a `MAP_SHARED` write reaches the host on `msync`, `munmap` or kernel writeback
+(`MAP_PRIVATE` writes stay copy-on-write private), and a mapping sees later host
+rewrites only after a direct write in the same range
 invalidates its pages. The idmapped-mount flag lets the guest agent show an
 export's host owner as the container user; creation requests keep accepting
 only root or the host identity. A write flagged `FUSE_WRITE_KILL_SUIDGID` and
@@ -253,11 +254,12 @@ write, so the host kernel clears setuid and setgid bits.
 
 MKNOD creates regular files, FIFOs and socket nodes, which accept metadata
 changes; device nodes and data opens of special files are refused. SYNCFS runs
-syncfs(2) on every export root, so one guest syncfs costs one
-whole-filesystem sync per export and stalls the shared worker until they
-finish; exports retired while handles stay open are not covered. RENAME2
-passes NOREPLACE, EXCHANGE and WHITEOUT to the host, which leaves a character
-device with rdev 0:0 under the old name. LSEEK hands negative SEEK_DATA and
+syncfs(2) on every registered export root and any retired export still retained
+by live nodes or handles, using a persistent readable root descriptor per export
+so `errseq_t` writeback errors stay observable across calls; one guest syncfs
+costs one whole-filesystem sync per export and stalls the shared worker until
+they finish. RENAME2 passes NOREPLACE, EXCHANGE and WHITEOUT to the host, which
+leaves a character device with rdev 0:0 under the old name. LSEEK hands negative SEEK_DATA and
 SEEK_HOLE offsets to the host. IOCTL replies EOPNOTSUPP, which the guest sees
 as ENOTSUP; other unhandled opcodes reply ENOSYS for the kernel's standard
 fallback.

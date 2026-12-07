@@ -65,6 +65,16 @@ unsafe extern "C" fn host_statx(
 
 thread_local! {
     static SYNCFS_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static SYNCFS_LAST_FD: std::cell::Cell<libc::c_int> = const { std::cell::Cell::new(-1) };
+}
+
+pub(super) fn reset_syncfs_calls() {
+    SYNCFS_CALLS.with(|calls| calls.set(0));
+    SYNCFS_LAST_FD.with(|fd| fd.set(-1));
+}
+
+pub(super) fn syncfs_calls() -> u32 {
+    SYNCFS_CALLS.with(|calls| calls.get())
 }
 
 // Interpose only in the test binary, counting the host calls that production
@@ -72,6 +82,7 @@ thread_local! {
 #[unsafe(export_name = "syncfs")]
 unsafe extern "C" fn host_syncfs(fd: libc::c_int) -> libc::c_int {
     SYNCFS_CALLS.with(|calls| calls.set(calls.get() + 1));
+    SYNCFS_LAST_FD.with(|last| last.set(fd));
     // SAFETY: forward the libc ABI argument unchanged to the Linux syscall.
     unsafe { libc::syscall(libc::SYS_syncfs, fd) as libc::c_int }
 }
@@ -178,7 +189,7 @@ impl ZeroCopyReader for Input {
                     1,
                     0 as libc::c_long,
                     0 as libc::c_long,
-                    libc::RWF_APPEND,
+                    libc::RWF_APPEND as libc::c_long,
                 )
             };
             if result < 0 {
@@ -235,17 +246,90 @@ fn write(fs: &PassthroughFs, inode: u64, handle: u64, bytes: &[u8]) -> io::Resul
 }
 
 #[test]
-fn syncfs_calls_the_host_once_through_a_readable_export_root() {
+fn syncfs_reuses_persistent_root_descriptor_and_reports_unreadable_export_root() {
     let directory = Directory::new();
     let fs = directory.backend();
-    SYNCFS_CALLS.with(|calls| calls.set(0));
+    reset_syncfs_calls();
     fs.syncfs().unwrap();
-    assert_eq!(SYNCFS_CALLS.with(|calls| calls.get()), 1);
+    let first_fd = SYNCFS_LAST_FD.with(|fd| fd.get());
+    assert_eq!(syncfs_calls(), 1);
+    assert!(first_fd >= 0);
+    // Subsequent calls reuse the persistent readable descriptor even after
+    // host permissions tighten, preserving errseq_t sampling across calls.
     fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o333)).unwrap();
-    let unreadable = fs.syncfs();
+    fs.syncfs().unwrap();
+    assert_eq!(syncfs_calls(), 2);
+    assert_eq!(SYNCFS_LAST_FD.with(|fd| fd.get()), first_fd);
+
+    // A backend created over an initially unreadable export root cannot open
+    // the persistent descriptor and reports EACCES on syncfs.
+    let unreadable_fs = directory.backend();
+    let denied = unreadable_fs.syncfs();
     fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o700)).unwrap();
-    error(unreadable, libc::EACCES);
-    assert_eq!(SYNCFS_CALLS.with(|calls| calls.get()), 1);
+    error(denied, libc::EACCES);
+    assert_eq!(syncfs_calls(), 2);
+}
+
+#[test]
+fn rename_whiteout_rejects_disallowed_creation_credentials() {
+    let directory = Directory::new();
+    fs::write(directory.0.join("src"), b"keep").unwrap();
+    let fs = directory.backend();
+    let bad_uid = Context {
+        uid: foreign(ctx().uid),
+        gid: ctx().gid,
+        pid: 0,
+    };
+    let bad_gid = Context {
+        uid: ctx().uid,
+        gid: foreign(ctx().gid),
+        pid: 0,
+    };
+    for bad in [bad_uid, bad_gid] {
+        error(
+            fs.rename(bad, 1, c"src", 1, c"dst", libc::RENAME_WHITEOUT),
+            libc::EPERM,
+        );
+    }
+    assert_eq!(fs::read(directory.0.join("src")).unwrap(), b"keep");
+    assert!(!directory.0.join("dst").exists());
+}
+
+#[test]
+fn create_mkdir_mknod_on_non_directory_parent_return_enotdir() {
+    let directory = Directory::new();
+    fs::write(directory.0.join("file"), b"plain").unwrap();
+    let fs = directory.backend();
+    let file = fs.lookup(ctx(), 1, c"file").unwrap().inode;
+    error(
+        fs.create(
+            ctx(),
+            file,
+            c"child",
+            0o644,
+            false,
+            libc::O_RDWR as u32,
+            0,
+            Extensions::default(),
+        ),
+        libc::ENOTDIR,
+    );
+    error(
+        fs.mkdir(ctx(), file, c"sub", 0o755, 0, Extensions::default()),
+        libc::ENOTDIR,
+    );
+    error(
+        fs.mknod(
+            ctx(),
+            file,
+            c"fifo",
+            libc::S_IFIFO | 0o644,
+            0,
+            0,
+            Extensions::default(),
+        ),
+        libc::ENOTDIR,
+    );
 }
 
 #[test]

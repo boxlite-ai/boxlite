@@ -242,7 +242,7 @@ impl<'a> Buffers<'a> {
                         iovecs.len(),
                         0 as libc::c_long,
                         0 as libc::c_long,
-                        libc::RWF_APPEND,
+                        libc::RWF_APPEND as libc::c_long,
                     )
                 };
                 if result >= 0 {

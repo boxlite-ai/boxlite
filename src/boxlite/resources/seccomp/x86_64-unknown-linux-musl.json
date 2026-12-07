@@ -601,10 +601,6 @@
         ]
       },
       {
-        "syscall": "faccessat",
-        "comment": "virtio-fs passthrough: plain faccessat. The backend's ACCESS check passes AT_EACCESS and uses faccessat2 instead."
-      },
-      {
         "syscall": "symlinkat",
         "comment": "virtio-fs passthrough: guest SYMLINK uses SYS_symlinkat. A blocked call SIGSYS-kills the VMM."
       },
