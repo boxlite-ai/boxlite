@@ -8,6 +8,7 @@ import { DataSource, Repository } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { Box } from '../entities/box.entity'
+import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { Job } from '../entities/job.entity'
 import { JobService } from './job.service'
@@ -54,7 +55,7 @@ describeIfDatabase('JobService.claimPendingJobs (integration, real Postgres)', (
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
       schema: schemaName,
-      entities: [Job, Box, BoxLastActivity],
+      entities: [Job, Box, BoxLastActivity, BoxCheckpointState],
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
       synchronize: false,
