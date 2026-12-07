@@ -87,7 +87,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
   const [startInProgress, setStartInProgress] = useState(false)
   const [onboardingProgress, setOnboardingProgress] = useState<OnboardingProgress>(() => readOnboardingProgress(userId))
   const [copiedName, setCopiedName] = useState(false)
-  const [sshRefreshSignal, setSshRefreshSignal] = useState(0)
+  const [refreshSignal, setRefreshSignal] = useState(0)
   const [sshStatusContainer, setSshStatusContainer] = useState<HTMLDivElement | null>(null)
   const refreshRef = useRef<HTMLSpanElement>(null)
 
@@ -203,7 +203,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
 
   const handleRefresh = () => {
     refetch()
-    setSshRefreshSignal((signal) => signal + 1)
+    setRefreshSignal((signal) => signal + 1)
     const el = refreshRef.current
     if (el) {
       el.style.animation = 'none'
@@ -297,7 +297,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
 
             <div className="flex flex-none flex-wrap items-center gap-2 sm:gap-[10px]">
               {/* SSH comes first in every state, then the state action, then the menu and refresh. */}
-              <BoxSshTab box={box} refreshSignal={sshRefreshSignal} statusContainer={sshStatusContainer} />
+              <BoxSshTab box={box} refreshSignal={refreshSignal} statusContainer={sshStatusContainer} />
               {writePermitted && isRecoverable(box) && (
                 <Button variant="outline" type="button" onClick={handleRecover} disabled={actionsDisabled}>
                   <RotateCcw className="size-[14px]" /> Recover
@@ -390,7 +390,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
               />
             </div>
           ) : page === 'audit' ? (
-            <AuditLogsView target={auditTarget} />
+            <AuditLogsView target={auditTarget} refreshSignal={refreshSignal} />
           ) : (
             <BoxOverview box={box} canManage={writePermitted} sshStatusRef={setSshStatusContainer} />
           )}

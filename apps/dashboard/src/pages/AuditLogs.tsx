@@ -14,7 +14,7 @@ import { useAuditLogsQuery, type AuditLogsQueryParams } from '@/hooks/queries/us
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { handleApiError } from '@/lib/error-handling'
 import { OrganizationRolePermissionsEnum, PaginatedAuditLogs } from '@boxlite-ai/api-client'
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { DateRange } from 'react-day-picker'
 import { CONSOLE_AUDIT_EVENTS, type ConsoleAuditTarget } from '../../../shared/audit-events'
 
@@ -112,8 +112,14 @@ function useAuditLogsPagination(initialPageSize: number) {
 
 type AuditLogsTarget = { type: string; id: string }
 
+interface AuditLogsViewProps {
+  target?: AuditLogsTarget
+  /** Refetch the current page whenever this changes, such as from a page-level Refresh button. */
+  refreshSignal?: number
+}
+
 /** Audit log toolbar and table for members who can read audit logs; `target` narrows them to one resource. */
-export function AuditLogsView({ target }: { target?: AuditLogsTarget }) {
+export function AuditLogsView({ target, refreshSignal }: AuditLogsViewProps) {
   const { authenticatedUserHasPermission, organizationMembersStatus } = useSelectedOrganization()
   if (organizationMembersStatus === 'loading') return null
   if (organizationMembersStatus === 'error')
@@ -128,14 +134,14 @@ export function AuditLogsView({ target }: { target?: AuditLogsTarget }) {
         Ask your organization administrator for audit log read permission to view Audit Logs.
       </p>
     )
-  return <AuditLogsContent target={target} />
+  return <AuditLogsContent target={target} refreshSignal={refreshSignal} />
 }
 
 /**
  * Filters narrow from resource type to that type's actions and one resource ID. A `target`
  * fixes the type and ID, leaving only its actions.
  */
-function AuditLogsContent({ target }: { target?: AuditLogsTarget }) {
+function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
   const [dateRange, setDateRange] = useState<DateRange>({ from: undefined, to: undefined })
   const [chosenType, setChosenType] = useState<ConsoleAuditTarget | typeof ALL>(ALL)
   const [action, setAction] = useState(ALL)
@@ -174,7 +180,21 @@ function AuditLogsContent({ target }: { target?: AuditLogsTarget }) {
     [pagination.pageIndex, pagination.pageSize, dateRange.from, dateRange.to, currentCursor, queryTarget, action],
   )
 
-  const { data = EMPTY_AUDIT_LOGS, isLoading, isRefetching, isPlaceholderData, error } = useAuditLogsQuery(queryParams)
+  const {
+    data = EMPTY_AUDIT_LOGS,
+    isLoading,
+    isRefetching,
+    isPlaceholderData,
+    error,
+    refetch,
+  } = useAuditLogsQuery(queryParams)
+
+  const refreshedSignal = useRef(refreshSignal)
+  useEffect(() => {
+    if (refreshedSignal.current === refreshSignal) return
+    refreshedSignal.current = refreshSignal
+    void refetch()
+  }, [refreshSignal, refetch])
 
   const handlePaginationChange = useCallback(
     ({ pageIndex, pageSize }: { pageIndex: number; pageSize: number }) => {

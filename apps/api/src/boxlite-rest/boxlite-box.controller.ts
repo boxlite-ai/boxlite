@@ -349,7 +349,8 @@ export class BoxliteBoxController {
   ) {
     const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (request) request[AUDIT_TARGET_ID] = box.id
-    await this.boxService.destroy(box.id, authContext.organizationId, ctx)
+    // ID only: a name fallback could select another Box whose name equals this ID.
+    await this.boxService.destroy(box.id, authContext.organizationId, ctx, 'id')
   }
 
   @Post(':boxId/start')
@@ -415,7 +416,7 @@ export class BoxliteBoxController {
   ): Promise<BoxResponseDto> {
     const found = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (request) request[AUDIT_TARGET_ID] = found.id
-    const box = await this.boxService.stop(found.id, authContext.organizationId, ctx)
+    const box = await this.boxService.stop(found.id, authContext.organizationId, ctx, undefined, 'id')
     const dto = await this.boxService.toBoxDto(box)
     return boxToBoxResponse(dto)
   }

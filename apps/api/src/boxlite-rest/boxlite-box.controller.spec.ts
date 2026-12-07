@@ -476,8 +476,15 @@ describe('BoxliteBoxController lifecycle audit target', () => {
     }
 
     await firstValueFrom(interceptor.intercept(context, next), { defaultValue: undefined }).catch(() => undefined)
-    return auditService.updateLog
+    return Object.assign(auditService.updateLog, { boxService })
   }
+
+  it('acts on the resolved Box by ID only, never falling back to a name', async () => {
+    const { boxService } = await audit('removeBox')
+    expect(boxService.destroy).toHaveBeenCalledWith(box.id, 'org-1', expect.anything(), 'id')
+    const stopped = await audit('stopBox')
+    expect(stopped.boxService.stop).toHaveBeenCalledWith(box.id, 'org-1', expect.anything(), undefined, 'id')
+  })
 
   it('records the Box ID when a Box is deleted by name', async () => {
     expect(await audit('removeBox')).toHaveBeenCalledWith(

@@ -30,12 +30,13 @@ describe('AuditLogsView', () => {
   let root: Root
   let host: HTMLDivElement
 
-  async function render(target?: { type: string; id: string }) {
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  let client: QueryClient
+
+  async function render(target?: { type: string; id: string }, refreshSignal?: number) {
     await act(async () =>
       root.render(
         <QueryClientProvider client={client}>
-          <AuditLogsView target={target} />
+          <AuditLogsView target={target} refreshSignal={refreshSignal} />
         </QueryClientProvider>,
       ),
     )
@@ -49,6 +50,7 @@ describe('AuditLogsView', () => {
     state.getOrganizationAuditLogs
       .mockReset()
       .mockResolvedValue({ data: { items: [], total: 0, page: 1, totalPages: 0 } })
+    client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
     host = document.createElement('div')
     document.body.append(host)
     root = createRoot(host)
@@ -181,6 +183,14 @@ describe('AuditLogsView', () => {
       ),
     )
     expect(document.querySelector('[aria-label="Resource ID"]')).toBeNull()
+  })
+
+  it('refetches the current page when the refresh signal changes', async () => {
+    await render({ type: 'box', id: 'box-1' }, 0)
+    await render({ type: 'box', id: 'box-1' }, 0)
+    expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(1)
+    await render({ type: 'box', id: 'box-1' }, 1)
+    await act(async () => vi.waitFor(() => expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(2)))
   })
 
   it('offers no resource type filter on a single resource', async () => {
