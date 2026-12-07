@@ -26,7 +26,9 @@ where
             .map_err(|e| {
                 BoxliteError::Internal(format!("system certificate store task failed: {e}"))
             })?
-            .inspect_err(|e| tracing::warn!("could not read the system certificate store: {e}"))
+            .inspect_err(
+                |e| tracing::warn!(error = %e, "could not read the system certificate store"),
+            )
     })
     .await
     .map(Vec::as_slice)

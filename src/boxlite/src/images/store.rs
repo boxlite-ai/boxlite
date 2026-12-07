@@ -1079,19 +1079,19 @@ impl ImageStore {
                         recheck_on_gen_change = Some(inner.generation);
                         None
                     } else {
-                        match self.load_cached_from_disk(&inner, &by_ref, Some(manifest))? {
-                            DiskCacheLookup::Hit(first) => {
+                        match self.load_cached_from_disk(&inner, &by_ref, Some(manifest)) {
+                            Ok(DiskCacheLookup::Hit(first)) => {
                                 Some((inner.layer_eviction_gen, Arc::clone(&inner.storage), first))
                             }
-                            DiskCacheLookup::Miss => {
+                            Ok(DiskCacheLookup::Miss) => {
                                 recheck_on_gen_change = Some(inner.generation);
                                 None
                             }
-                            DiskCacheLookup::MissingLayers {
+                            Ok(DiskCacheLookup::MissingLayers {
                                 missing,
                                 manifest_digest,
                                 config_digest,
-                            } => {
+                            }) => {
                                 drop(inner);
                                 let mut inner = self.inner.write().await;
                                 for digest in &missing {
@@ -1099,6 +1099,23 @@ impl ImageStore {
                                 }
                                 invalid_first = Some((manifest_digest, config_digest));
                                 None
+                            }
+                            Err(err) => {
+                                drop(inner);
+                                let mut inner = self.inner.write().await;
+                                inner.upsert(&by_digest, manifest)?;
+                                if manifest.verified_config.is_some()
+                                    && inner.layer_eviction_gen == verified_evict_gen
+                                {
+                                    let mut manifest_to_cache = manifest.clone();
+                                    inner.dedup_verified_config(&mut manifest_to_cache);
+                                    let digest_entry = VerifiedCachedImage {
+                                        manifest: manifest_to_cache,
+                                        digest_ref: by_digest.clone(),
+                                    };
+                                    inner.verified.insert(by_digest, digest_entry);
+                                }
+                                return Err(err);
                             }
                         }
                     }
@@ -1607,7 +1624,10 @@ impl ImageStore {
         Ok(())
     }
 
-    async fn client_for(&self, reference: &Reference) -> BoxliteResult<Arc<oci_client::Client>> {
+    async fn client_for(
+        &self,
+        reference: &Reference,
+    ) -> Result<Arc<oci_client::Client>, RegistryPullError> {
         let host = reference.registry();
         let cell = self.registry_clients.lock().get_or_insert(host);
         match cell.get_or_try_init(|| self.build_client(host)).await {
@@ -1623,7 +1643,7 @@ impl ImageStore {
 
     /// Build lazily, off the async runtime. Unlike `Client::new`, propagate
     /// errors rather than falling back to a client without the TLS/proxy settings.
-    async fn build_client(&self, host: &str) -> BoxliteResult<Arc<oci_client::Client>> {
+    async fn build_client(&self, host: &str) -> Result<Arc<oci_client::Client>, RegistryPullError> {
         let mut config = client_config_for_registry(host, &self.image_registries);
         image_registry_proxy::apply(self.image_registry_proxy.as_ref(), &mut config);
         // `skip_verify` disables TLS verification and `ClientProtocol::Http` connects to the
@@ -1632,7 +1652,9 @@ impl ImageStore {
         let roots = if !config.accept_invalid_certificates
             && !matches!(config.protocol, ClientProtocol::Http)
         {
-            system_trust::root_certificates().await?
+            system_trust::root_certificates()
+                .await
+                .map_err(RegistryPullError::Unanswered)?
         } else {
             &[]
         };
@@ -1641,7 +1663,11 @@ impl ImageStore {
             oci_client::Client::try_from(config).map(Arc::new)
         })
         .await
-        .map_err(|e| BoxliteError::Internal(format!("registry client task failed: {e}")))?
+        .map_err(|e| {
+            RegistryPullError::Failed(BoxliteError::Internal(format!(
+                "registry client task failed: {e}"
+            )))
+        })?
         .map_err(|e| {
             let mut message = e.to_string();
             let mut source = std::error::Error::source(&e);
@@ -1649,9 +1675,9 @@ impl ImageStore {
                 message.push_str(&format!(": {cause}"));
                 source = cause.source();
             }
-            BoxliteError::Config(format!(
+            RegistryPullError::Failed(BoxliteError::Config(format!(
                 "failed to create registry client for '{host}': {message}"
-            ))
+            )))
         })
     }
 
@@ -2383,6 +2409,98 @@ pub(super) mod tests {
             "isolated client_for retry test failed:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_falls_back_to_cache_on_system_trust_error_and_errors_without_cache() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        const CHILD_ENV: &str = "BOXLITE_TEST_REFRESH_SYSTEM_TRUST_FALLBACK";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(&dir.path().join("test.db")).unwrap();
+            let store = ImageStore::new(dir.path().join("images"), db, vec![], None).unwrap();
+            let cached_ref = "quay.io/acme/app:v1";
+            let seeded = seed_cached_image(&store, cached_ref).await;
+
+            // Warm verified cache via pull (CacheUse::First does not build a registry client).
+            let warmed = store.pull(cached_ref).await.unwrap();
+            assert!(warmed.verified_config.is_some());
+
+            // With system_trust failing, refresh (CacheUse::Fallback) must fall back to local cache.
+            let refreshed = store
+                .refresh(cached_ref)
+                .await
+                .expect("refresh must fall back to verified local cache when system_trust fails");
+            assert_eq!(refreshed.manifest_digest, seeded.manifest_digest);
+
+            // Without a local cache entry, refresh must surface the original system_trust error.
+            let missing_err = store
+                .refresh("quay.io/acme/missing:v1")
+                .await
+                .expect_err("refresh without local cache must fail when system_trust fails");
+            assert!(
+                missing_err
+                    .to_string()
+                    .contains("could not read the system certificate store"),
+                "expected system_trust error, got: {missing_err}"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing_cert = dir.path().join("missing-ca.pem");
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "images::store::tests::refresh_falls_back_to_cache_on_system_trust_error_and_errors_without_cache",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env("SSL_CERT_FILE", &missing_cert)
+            .env_remove("SSL_CERT_DIR")
+            .kill_on_drop(true);
+        let output = timeout(Duration::from_secs(10), command.output())
+            .await
+            .expect("isolated refresh system_trust fallback test must finish")
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated refresh system_trust fallback test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_fall_back_to_cache_on_client_config_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).unwrap();
+        let bad_proxy = ImageRegistryProxy {
+            http_proxy: None,
+            https_proxy: Some("http://[::1".to_string()),
+            no_proxy: None,
+        };
+        let store = ImageStore::new(
+            dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            Some(bad_proxy),
+        )
+        .unwrap();
+        let cached_ref = "127.0.0.1:1/acme/app:v1";
+        seed_cached_image(&store, cached_ref).await;
+
+        let err = store
+            .refresh(cached_ref)
+            .await
+            .expect_err("Client::try_from config error must remain Failed and not fall back");
+        assert!(
+            err.to_string().contains("failed to create registry client"),
+            "expected client creation error, got: {err}"
         );
     }
 
@@ -5902,8 +6020,14 @@ pub(super) mod tests {
         let (store, image_ref, first) = store_with_cached_image(&temp_dir, "127.0.0.1:1").await;
         let newer_digest =
             "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeef";
-        let newer =
+        let mut newer =
             seed_cached_build(&store, "127.0.0.1:1/acme/app:seed-newer", newer_digest).await;
+        let newer_config: ImageConfiguration = serde_json::from_slice(
+            br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#,
+        )
+        .unwrap();
+        let newer_config_arc = Arc::new(newer_config);
+        newer.verified_config = Some(Arc::clone(&newer_config_arc));
         let reference: Reference = image_ref.parse().unwrap();
 
         // Write a second valid config blob Y on disk and rewrite A's manifest file to point to Y,
@@ -5969,6 +6093,19 @@ pub(super) mod tests {
             matches!(record_err, BoxliteError::Storage(_)),
             "expected Storage error, got: {record_err}"
         );
+
+        let digest_ref_str = format!("127.0.0.1:1/acme/app@{}", newer.manifest_digest);
+        let digest_ref: Reference = digest_ref_str.parse().unwrap();
+        let cached_digest = store
+            .cached_manifest(&digest_ref, &digest_ref_str)
+            .await
+            .unwrap()
+            .expect("newly pulled digest must remain indexed when old tag disk cache is corrupt");
+        assert_eq!(cached_digest.manifest_digest, newer.manifest_digest);
+        assert!(Arc::ptr_eq(
+            cached_digest.verified_config.as_ref().unwrap(),
+            &newer_config_arc,
+        ));
     }
 
     #[tokio::test]
