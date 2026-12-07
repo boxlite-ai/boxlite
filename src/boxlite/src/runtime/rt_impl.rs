@@ -2321,6 +2321,8 @@ impl Drop for RuntimeImpl {
 
 #[cfg(test)]
 mod tests {
+    mod watcher_recovery;
+
     use super::*;
     use crate::experimental::custom_kernel::KernelOptions;
     use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
