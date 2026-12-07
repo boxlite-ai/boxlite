@@ -9,7 +9,7 @@ pub(crate) fn install_panic_hook() {
         // A failed console write must not panic recursively and abort init.
         let _ = writeln!(
             std::io::stderr(),
-            "[PANIC] Guest agent panicked: {panic_info}"
+            "[guest] [PANIC] Guest agent panicked: {panic_info}"
         );
         if owns_init && getpid().as_raw() == 1 {
             restart(1);

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 /// Represents the OCI bundle directory for a single container:
 /// ```text
 /// /run/boxlite/containers/{cid}/
-/// ├── rootfs/            # Container rootfs (bind → shared/containers/{cid}/rootfs)
+/// ├── rootfs/            # Container rootfs (symlink under Disk, bind under Merged/Overlay → shared/containers/{cid}/rootfs)
 /// └── state/             # libcontainer state directory
 /// ```
 #[derive(Clone, Debug)]
@@ -37,7 +37,7 @@ impl ContainerLayout {
 
     /// Rootfs directory: /run/boxlite/containers/{cid}/rootfs
     ///
-    /// Bind mount target for shared/containers/{cid}/rootfs/.
+    /// Symlink (Disk strategy) or bind mount target (Merged/Overlay) for shared/containers/{cid}/rootfs/.
     pub fn rootfs_dir(&self) -> PathBuf {
         self.root.join(dirs::ROOTFS)
     }
@@ -69,7 +69,7 @@ impl ContainerLayout {
 /// └── containers/                     # OCI containers
 ///     └── {cid}/
 ///         ├── config.json             # OCI bundle config
-///         ├── rootfs/                 # bind mount to shared/.../rootfs
+///         ├── rootfs/                 # symlink (Disk) or bind mount (Merged/Overlay) to shared/.../rootfs
 ///         └── state/                  # libcontainer state
 /// ```
 #[derive(Clone, Debug)]
@@ -134,7 +134,7 @@ impl GuestLayout {
     ///
     /// Returns /run/boxlite/containers/{cid}/ which contains:
     /// - config.json (OCI bundle config)
-    /// - rootfs/ (bind mount to shared/.../rootfs)
+    /// - rootfs/ (symlink under Disk, bind mount under Merged/Overlay, to shared/.../rootfs)
     /// - state/ (libcontainer state)
     pub fn container_bundle_dir(&self, container_id: &str) -> PathBuf {
         self.containers_dir().join(container_id)

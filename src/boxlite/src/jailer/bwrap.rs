@@ -774,6 +774,9 @@ pub fn build_shim_command(
     if let Ok(rust_backtrace) = std::env::var("RUST_BACKTRACE") {
         bwrap.setenv("RUST_BACKTRACE", rust_backtrace);
     }
+    if std::env::var_os("BOXLITE_SHIM_TIMING").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        bwrap.setenv("BOXLITE_SHIM_TIMING", "1");
+    }
 
     // Set working directory
     bwrap.chdir("/");

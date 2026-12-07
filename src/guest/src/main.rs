@@ -63,29 +63,42 @@ pub(crate) fn boot_timing_log(msg: impl std::fmt::Display) {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct GuestArgs {
     listen: String,
     notify: Option<String>,
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ArgsAction {
+    Run(GuestArgs),
+    Help,
+    Version,
+}
+
+#[cfg(target_os = "linux")]
 impl GuestArgs {
-    fn parse() -> Result<Self, String> {
-        let mut args = std::env::args().skip(1).peekable();
+    fn parse() -> Result<ArgsAction, String> {
+        Self::parse_from(std::env::args_os().skip(1))
+    }
+
+    fn parse_from<I>(args: I) -> Result<ArgsAction, String>
+    where
+        I: IntoIterator<Item = std::ffi::OsString>,
+    {
+        let mut args = args.into_iter().peekable();
         let (mut listen, mut notify) = (None, None);
-        while let Some(arg) = args.next() {
+        while let Some(raw) = args.next() {
+            let arg = raw
+                .into_string()
+                .map_err(|bad| format!("non-UTF-8 argument: {}", bad.to_string_lossy()))?;
             let (flag, value) = arg
                 .split_once('=')
                 .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
             let slot = match (flag, value) {
-                ("--help" | "-h", None) => {
-                    println!("Usage: boxlite-guest -l|--listen URI [-n|--notify URI]");
-                    lifecycle::exit(0);
-                }
-                ("--version" | "-V", None) => {
-                    println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-                    lifecycle::exit(0);
-                }
+                ("--help" | "-h", None) => return Ok(ArgsAction::Help),
+                ("--version" | "-V", None) => return Ok(ArgsAction::Version),
                 ("--listen" | "-l", _) => &mut listen,
                 ("--notify" | "-n", _) => &mut notify,
                 _ => return Err(format!("unknown argument: {arg}")),
@@ -93,18 +106,34 @@ impl GuestArgs {
             if slot.is_some() {
                 return Err(format!("duplicate argument: {flag}"));
             }
-            *slot = Some(
-                value
-                    .map(str::to_owned)
-                    .or_else(|| args.next_if(|arg| !arg.starts_with('-')))
-                    .filter(|v| !v.is_empty())
-                    .ok_or_else(|| format!("{flag} requires a URI"))?,
-            );
+            let val = if let Some(v) = value {
+                v.to_owned()
+            } else {
+                match args.peek() {
+                    Some(next) => {
+                        let next_str = next.to_str().ok_or_else(|| {
+                            format!("non-UTF-8 argument: {}", next.to_string_lossy())
+                        })?;
+                        if next_str.starts_with('-') {
+                            return Err(format!("{flag} requires a URI"));
+                        }
+                        args.next()
+                            .expect("peeked element")
+                            .into_string()
+                            .expect("validated UTF-8")
+                    }
+                    None => return Err(format!("{flag} requires a URI")),
+                }
+            };
+            if val.is_empty() {
+                return Err(format!("{flag} requires a URI"));
+            }
+            *slot = Some(val);
         }
-        Ok(Self {
+        Ok(ArgsAction::Run(Self {
             listen: listen.ok_or("--listen is required")?,
             notify,
-        })
+        }))
     }
 }
 
@@ -118,7 +147,7 @@ fn main() {
     lifecycle::install_panic_hook();
     if let Err(error) = run() {
         use std::io::Write;
-        let _ = writeln!(std::io::stderr(), "Error: {error:?}");
+        let _ = writeln!(std::io::stderr(), "[guest] Error: {error:?}");
         lifecycle::exit(1);
     }
     lifecycle::exit(0);
@@ -133,10 +162,21 @@ fn run() -> BoxliteResult<()> {
         eprintln!("[guest] T+0ms: agent starting");
     }
 
-    let args = GuestArgs::parse().unwrap_or_else(|error| {
-        eprintln!("Error: {error}. See --help for usage.");
-        lifecycle::exit(2);
-    });
+    let args = match GuestArgs::parse() {
+        Ok(ArgsAction::Run(args)) => args,
+        Ok(ArgsAction::Help) => {
+            println!("Usage: boxlite-guest -l|--listen URI [-n|--notify URI]");
+            lifecycle::exit(0);
+        }
+        Ok(ArgsAction::Version) => {
+            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            lifecycle::exit(0);
+        }
+        Err(error) => {
+            eprintln!("[guest] Error: {error}. See --help for usage.");
+            lifecycle::exit(2);
+        }
+    };
     let subscriber = tracing_subscriber::fmt()
         .with_target(true)
         .with_writer(std::io::stderr);
@@ -214,15 +254,107 @@ async fn async_main(args: GuestArgs) -> BoxliteResult<()> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
 
     #[test]
-    fn test_args_structure() {
-        // Test that the args structure compiles
-        let args = GuestArgs {
-            listen: "vsock://2695".to_string(),
-            notify: Some("vsock://2696".to_string()),
-        };
-        assert_eq!(args.listen, "vsock://2695");
-        assert_eq!(args.notify, Some("vsock://2696".to_string()));
+    fn parse_from_accepts_valid_args() {
+        let cases: &[(&[&str], ArgsAction)] = &[
+            (
+                &["--listen", "vsock://2695"],
+                ArgsAction::Run(GuestArgs {
+                    listen: "vsock://2695".into(),
+                    notify: None,
+                }),
+            ),
+            (
+                &["-l", "vsock://2695"],
+                ArgsAction::Run(GuestArgs {
+                    listen: "vsock://2695".into(),
+                    notify: None,
+                }),
+            ),
+            (
+                &["--listen=vsock://2695"],
+                ArgsAction::Run(GuestArgs {
+                    listen: "vsock://2695".into(),
+                    notify: None,
+                }),
+            ),
+            (
+                &["-l", "vsock://2695", "--notify", "vsock://2696"],
+                ArgsAction::Run(GuestArgs {
+                    listen: "vsock://2695".into(),
+                    notify: Some("vsock://2696".into()),
+                }),
+            ),
+            (
+                &[
+                    "--listen=tcp://127.0.0.1:2695",
+                    "-n",
+                    "tcp://127.0.0.1:2696",
+                ],
+                ArgsAction::Run(GuestArgs {
+                    listen: "tcp://127.0.0.1:2695".into(),
+                    notify: Some("tcp://127.0.0.1:2696".into()),
+                }),
+            ),
+            (&["--help"], ArgsAction::Help),
+            (&["-h"], ArgsAction::Help),
+            (&["--version"], ArgsAction::Version),
+            (&["-V"], ArgsAction::Version),
+        ];
+
+        for (raw, expected) in cases {
+            assert_eq!(
+                GuestArgs::parse_from(os_args(raw)),
+                Ok(expected.clone()),
+                "args: {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_from_rejects_invalid_args() {
+        let cases: &[(&[&str], &str)] = &[
+            (&[], "--listen is required"),
+            (&["--notify", "vsock://2696"], "--listen is required"),
+            (&["--listen"], "--listen requires a URI"),
+            (&["-l", "-n", "vsock://2696"], "-l requires a URI"),
+            (&["--listen="], "--listen requires a URI"),
+            (&["--listen", ""], "--listen requires a URI"),
+            (
+                &["--listen", "vsock://1", "--listen", "vsock://2"],
+                "duplicate argument: --listen",
+            ),
+            (
+                &["--listen", "vsock://1", "-l", "vsock://2"],
+                "duplicate argument: -l",
+            ),
+            (&["--unknown-option"], "unknown argument: --unknown-option"),
+        ];
+
+        for (raw, expected_err) in cases {
+            let err = GuestArgs::parse_from(os_args(raw)).unwrap_err();
+            assert_eq!(err, *expected_err, "args: {raw:?}");
+        }
+    }
+
+    #[test]
+    fn parse_from_rejects_non_utf8_args() {
+        let bad_flag = OsString::from_vec(vec![0xff, 0xfe]);
+        assert!(GuestArgs::parse_from([bad_flag.clone()])
+            .unwrap_err()
+            .contains("non-UTF-8"));
+
+        assert!(
+            GuestArgs::parse_from([OsString::from("--listen"), bad_flag])
+                .unwrap_err()
+                .contains("non-UTF-8")
+        );
     }
 }

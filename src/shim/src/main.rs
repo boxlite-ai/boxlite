@@ -63,9 +63,9 @@ fn init_logging(box_dir: &Path) -> tracing_appender::non_blocking::WorkerGuard {
 }
 
 fn main() -> BoxliteResult<()> {
-    let t0 = std::env::var_os("BOXLITE_SHIM_TIMING")
-        .is_some()
-        .then(Instant::now);
+    let t0 = (std::env::var_os("BOXLITE_SHIM_TIMING").as_deref()
+        == Some(std::ffi::OsStr::new("1")))
+    .then(Instant::now);
     let timing = |msg: &str| {
         if let Some(t0) = t0 {
             eprintln!("[shim] T+{}ms: {msg}", t0.elapsed().as_millis());
