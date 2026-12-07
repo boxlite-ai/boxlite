@@ -33,8 +33,8 @@ use crate::runtime::layout::FilesystemLayout;
 use crate::util::{HostDiagnostic, find_binary};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Cached path to the bwrap binary (system or bundled).
 ///
@@ -93,6 +93,7 @@ pub fn is_available() -> bool {
 }
 
 static USERNS_VERIFIED: AtomicBool = AtomicBool::new(false);
+static USERNS_PROBE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Probe whether bwrap can create user namespaces, caching only success.
 ///
@@ -108,13 +109,19 @@ static USERNS_VERIFIED: AtomicBool = AtomicBool::new(false);
 ///
 /// Returns `Ok(())` if working, `Err` with diagnostic guidance.
 pub(crate) fn can_create_user_namespace() -> Result<(), HostDiagnostic> {
-    verify_user_namespace(&USERNS_VERIFIED, probe_user_namespace)
+    verify_user_namespace(&USERNS_VERIFIED, &USERNS_PROBE_LOCK, probe_user_namespace)
 }
 
 fn verify_user_namespace(
     verified: &AtomicBool,
+    probe_lock: &Mutex<()>,
     probe: impl FnOnce() -> Result<(), HostDiagnostic>,
 ) -> Result<(), HostDiagnostic> {
+    if verified.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
+    let _guard = probe_lock.lock().unwrap_or_else(|e| e.into_inner());
     if verified.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -789,15 +796,53 @@ mod tests {
     #[test]
     fn user_namespace_probe_retries_failures_and_caches_success() {
         let verified = AtomicBool::new(false);
-        let result = verify_user_namespace(&verified, || {
+        let probe_lock = Mutex::new(());
+        let result = verify_user_namespace(&verified, &probe_lock, || {
             Err(HostDiagnostic::new("unavailable", "probe failed"))
         });
         assert!(result.is_err());
         assert!(!verified.load(Ordering::Acquire));
 
-        verify_user_namespace(&verified, || Ok(())).unwrap();
+        verify_user_namespace(&verified, &probe_lock, || Ok(())).unwrap();
         assert!(verified.load(Ordering::Acquire));
-        verify_user_namespace(&verified, || panic!("successful probe must be cached")).unwrap();
+        verify_user_namespace(&verified, &probe_lock, || {
+            panic!("successful probe must be cached")
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn user_namespace_probe_singleflights_concurrent_callers() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let verified = Arc::new(AtomicBool::new(false));
+        let probe_lock = Arc::new(Mutex::new(()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let verified = Arc::clone(&verified);
+                let probe_lock = Arc::clone(&probe_lock);
+                let calls = Arc::clone(&calls);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    verify_user_namespace(&verified, &probe_lock, || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Ok(())
+                    })
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(verified.load(Ordering::Acquire));
     }
 
     #[test]

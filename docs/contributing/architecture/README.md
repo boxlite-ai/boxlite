@@ -262,6 +262,10 @@ Box process takeover from the host application.
 Defense-in-depth sandbox around the shim process. The layers, platforms, and configuration are
 described in [Security](../../concepts/security.md).
 
+On Linux, `bwrap` user-namespace capability probing (`src/boxlite/src/jailer/bwrap.rs`) uses a
+double-checked lock to singleflight concurrent cold starts, caching only successful probes so
+failed probes remain retryable.
+
 **Source:** `src/boxlite/src/jailer/`
 
 ### Portal (host-guest communication)
