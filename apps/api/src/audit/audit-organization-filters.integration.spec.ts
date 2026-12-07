@@ -104,6 +104,18 @@ databaseSuite('organization audit log filters on PostgreSQL', () => {
     expect(events(result.items)).toEqual(['box:create:box-1'])
   })
 
+  it('narrows user-visible events to one action across target types', async () => {
+    const result = await adapter.getOrganizationLogs(ORG, 1, 100, { userVisible: true, action: 'create' })
+    expect(events(result.items)).toEqual(['box:create:box-1', 'api_key:create:deploy'])
+    expect(result.total).toBe(2)
+  })
+
+  it('returns nothing for an action outside the user-visible list', async () => {
+    const result = await adapter.getOrganizationLogs(ORG, 1, 100, { userVisible: true, action: 'execute' })
+    expect(result.items).toEqual([])
+    expect(result.total).toBe(0)
+  })
+
   it('returns nothing for a target type outside the user-visible list', async () => {
     const result = await adapter.getOrganizationLogs(ORG, 1, 100, { userVisible: true, targetType: 'runner' })
     expect(result.items).toEqual([])

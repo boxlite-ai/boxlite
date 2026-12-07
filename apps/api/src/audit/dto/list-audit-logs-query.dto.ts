@@ -60,4 +60,9 @@ export class ListOrganizationAuditLogsQueryDto extends ListAuditLogsQueryDto {
   @IsOptional()
   @IsString()
   targetId?: string
+
+  @ApiPropertyOptional({ type: String, description: 'Return only events with this action, such as delete' })
+  @IsOptional()
+  @IsString()
+  action?: string
 }

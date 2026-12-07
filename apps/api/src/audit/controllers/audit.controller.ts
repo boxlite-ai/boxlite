@@ -87,6 +87,7 @@ export class AuditController {
         userVisible: query.userVisible,
         targetType: query.targetType,
         targetId: query.targetId,
+        action: query.action,
       },
       query.nextToken,
     )

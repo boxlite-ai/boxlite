@@ -93,6 +93,7 @@ let nextToken: string; //Token for cursor-based pagination. When provided, takes
 let userVisible: boolean; //Return only the events shown in the console Audit Logs (optional) (default to undefined)
 let targetType: string; //Return only events on this target type, such as box (optional) (default to undefined)
 let targetId: string; //Return only events on this target ID (optional) (default to undefined)
+let action: string; //Return only events with this action, such as delete (optional) (default to undefined)
 
 const { status, data } = await apiInstance.getOrganizationAuditLogs(
     organizationId,
@@ -103,7 +104,8 @@ const { status, data } = await apiInstance.getOrganizationAuditLogs(
     nextToken,
     userVisible,
     targetType,
-    targetId
+    targetId,
+    action
 );
 ```
 
@@ -120,6 +122,7 @@ const { status, data } = await apiInstance.getOrganizationAuditLogs(
 | **userVisible** | [**boolean**] | Return only the events shown in the console Audit Logs | (optional) defaults to undefined|
 | **targetType** | [**string**] | Return only events on this target type, such as box | (optional) defaults to undefined|
 | **targetId** | [**string**] | Return only events on this target ID | (optional) defaults to undefined|
+| **action** | [**string**] | Return only events with this action, such as delete | (optional) defaults to undefined|
 
 
 ### Return type

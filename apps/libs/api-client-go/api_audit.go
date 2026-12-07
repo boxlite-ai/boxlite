@@ -220,6 +220,7 @@ type AuditAPIGetOrganizationAuditLogsRequest struct {
 	userVisible *bool
 	targetType *string
 	targetId *string
+	action *string
 }
 
 // Page number of the results
@@ -267,6 +268,12 @@ func (r AuditAPIGetOrganizationAuditLogsRequest) TargetType(targetType string) A
 // Return only events on this target ID
 func (r AuditAPIGetOrganizationAuditLogsRequest) TargetId(targetId string) AuditAPIGetOrganizationAuditLogsRequest {
 	r.targetId = &targetId
+	return r
+}
+
+// Return only events with this action, such as delete
+func (r AuditAPIGetOrganizationAuditLogsRequest) Action(action string) AuditAPIGetOrganizationAuditLogsRequest {
+	r.action = &action
 	return r
 }
 
@@ -342,6 +349,9 @@ func (a *AuditAPIService) GetOrganizationAuditLogsExecute(r AuditAPIGetOrganizat
 	}
 	if r.targetId != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "targetId", r.targetId, "form", "")
+	}
+	if r.action != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "action", r.action, "form", "")
 	}
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{}

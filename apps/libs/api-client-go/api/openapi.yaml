@@ -3462,6 +3462,14 @@ paths:
         schema:
           type: string
         style: form
+      - description: "Return only events with this action, such as delete"
+        explode: true
+        in: query
+        name: action
+        required: false
+        schema:
+          type: string
+        style: form
       responses:
         "200":
           content:

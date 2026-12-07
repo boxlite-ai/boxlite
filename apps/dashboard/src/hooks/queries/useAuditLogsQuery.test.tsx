@@ -70,6 +70,7 @@ describe('useAuditLogsQuery', () => {
       true,
       'box',
       'box-b',
+      undefined,
     )
     expect(host.textContent).toBe('box-b')
   })

@@ -335,10 +335,13 @@ does not prove live guest-shell connectivity.
 **Audit Logs** sits under Infrastructure and lists the organization's events newest first.
 Each Box's **Audit Logs** tab lists the same events for that Box only, without the Target column.
 Both read `GET /audit/organizations/{organizationId}` with `userVisible=true`; the Box tab
-adds `targetType=box&targetId={boxId}`. The API owns the list of shown events
-(`USER_VISIBLE_AUDIT_EVENTS`): Box create, start, stop and delete; API key, Volume and
-invitation create and delete; member removal and role change. Exec, file transfer, SSH,
-tunnels and platform administration stay in the store but are not shown.
+adds `targetType=box&targetId={boxId}` with the Box's resolved ID, so a route that names the
+Box still finds its events. One list, `CONSOLE_AUDIT_EVENTS` in `apps/shared/audit-events.ts`,
+names the shown events and their labels: the API filters by it and the console labels rows
+from it, so adding an event is one edit. It covers Box create, start, stop and delete; API
+key, Volume and invitation create and delete; member removal and role change. Exec, file
+transfer, SSH, tunnels and platform administration stay in the store but are not shown.
+Box delete and stop record the Box's ID even when the caller names the Box.
 
 Rows show time, actor, a verb such as **Created** or **Invited**, the target type and ID,
 and **Succeeded**, **Failed**, or **Unknown** for a request still running or one that ended
@@ -346,10 +349,15 @@ without a recorded status. Targets are plain text, not links: a deleted Box has 
 and its history stays readable here by ID. Clicking a row opens a side panel with the
 event's details: source, IP address, user agent, copyable target and event IDs, the error for a
 failure, and the request fields the API recorded, with secret values already masked.
-Both entries need the `read:audit_logs` permission; members without it see neither.
+Both entries need the `read:audit_logs` permission; members without it see neither, and
+opening either URL directly shows a request to ask an administrator instead of a failed read.
 
-The only filter is a time range. Pages hold 25 events; the table scrolls inside the page so
-the pager stays in view. `start:mock` serves events of every shown type across several pages.
+Filters narrow from a time range to a resource type, then to that type's actions and one
+resource ID, all drawn from the same list and sent as `targetType`, `action` and `targetId`.
+Changing the type clears its action and ID; the ID applies after typing pauses. The Box tab
+fixes the type and ID, so it offers only actions. Pages hold 25 events; the table scrolls
+inside the page so the pager stays in view, and a new page or filter returns it to the first
+row. `start:mock` serves events of every shown type across several pages.
 
 ## ASCII action buttons
 

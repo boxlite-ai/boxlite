@@ -15,8 +15,10 @@ export interface AuditLogsQueryParams {
   from?: Date
   to?: Date
   cursor?: string
-  /** Limit the logs to one resource, such as a single Box. */
-  target?: { type: string; id: string }
+  /** Limit the logs to one resource type, or with `id` to one resource such as a single Box. */
+  target?: { type: string; id?: string }
+  /** Limit the logs to one action, such as delete. */
+  action?: string
 }
 
 export function useAuditLogsQuery(
@@ -45,6 +47,7 @@ export function useAuditLogsQuery(
         true,
         params.target?.type,
         params.target?.id,
+        params.action,
       )
 
       return response.data

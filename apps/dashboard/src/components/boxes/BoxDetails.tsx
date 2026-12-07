@@ -118,7 +118,8 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
 
   const { data: box, isLoading, isError, isFetching, error, refetch } = useBoxQuery(boxId ?? '')
   usePageTitle(box ? `${getBoxDisplayName(box)}${PAGE_TITLE_SUFFIX[page]}` : 'Box')
-  const auditTarget = useMemo(() => ({ type: 'box', id: boxId ?? '' }), [boxId])
+  // The route may name the Box; audit rows always record its ID.
+  const auditTarget = useMemo(() => ({ type: 'box', id: box?.id ?? '' }), [box?.id])
 
   const isNotFound = isError && isAxiosError(error?.cause) && error.cause?.status === 404
   useBoxWsSync({ boxId })

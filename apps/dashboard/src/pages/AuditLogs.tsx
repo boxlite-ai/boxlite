@@ -7,12 +7,16 @@
 import { AuditLogTable } from '@/components/AuditLogTable'
 import { PageContent, PageHeader, PageLayout, PageTitle } from '@/components/PageLayout'
 import { DateRangePicker, QuickRangesConfig } from '@/components/ui/date-range-picker'
+import { Input } from '@/components/ui/input'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { useAuditLogsQuery, type AuditLogsQueryParams } from '@/hooks/queries/useAuditLogsQuery'
+import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { handleApiError } from '@/lib/error-handling'
-import { PaginatedAuditLogs } from '@boxlite-ai/api-client'
+import { OrganizationRolePermissionsEnum, PaginatedAuditLogs } from '@boxlite-ai/api-client'
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { DateRange } from 'react-day-picker'
+import { CONSOLE_AUDIT_EVENTS, type ConsoleAuditTarget } from '../../../shared/audit-events'
 
 const EMPTY_AUDIT_LOGS: PaginatedAuditLogs = {
   items: [],
@@ -29,6 +33,9 @@ const AUDIT_LOG_QUICK_RANGES: QuickRangesConfig = {
   months: [6],
   years: [1],
 }
+
+const ALL = 'all'
+const TARGET_ID_DEBOUNCE_MS = 300
 
 interface AuditLogsPaginationState {
   pageIndex: number
@@ -103,15 +110,57 @@ function useAuditLogsPagination(initialPageSize: number) {
   }
 }
 
-/** Audit log toolbar and table; `target` narrows them to one resource. */
-export function AuditLogsView({ target }: { target?: AuditLogsQueryParams['target'] }) {
+type AuditLogsTarget = { type: string; id: string }
+
+/** Audit log toolbar and table for members who can read audit logs; `target` narrows them to one resource. */
+export function AuditLogsView({ target }: { target?: AuditLogsTarget }) {
+  const { authenticatedUserHasPermission, organizationMembersStatus } = useSelectedOrganization()
+  if (organizationMembersStatus === 'loading') return null
+  if (organizationMembersStatus === 'error')
+    return (
+      <p role="alert" className="p-6">
+        Unable to load audit log permissions. Refresh the page to try again.
+      </p>
+    )
+  if (!authenticatedUserHasPermission(OrganizationRolePermissionsEnum.READ_AUDIT_LOGS))
+    return (
+      <p role="alert" className="p-6">
+        Ask your organization administrator for audit log read permission to view Audit Logs.
+      </p>
+    )
+  return <AuditLogsContent target={target} />
+}
+
+/**
+ * Filters narrow from resource type to that type's actions and one resource ID. A `target`
+ * fixes the type and ID, leaving only its actions.
+ */
+function AuditLogsContent({ target }: { target?: AuditLogsTarget }) {
   const [dateRange, setDateRange] = useState<DateRange>({ from: undefined, to: undefined })
+  const [chosenType, setChosenType] = useState<ConsoleAuditTarget | typeof ALL>(ALL)
+  const [action, setAction] = useState(ALL)
+  const [targetIdInput, setTargetIdInput] = useState('')
+  const [targetId, setTargetId] = useState('')
   const { pagination, currentCursor, resetPagination, setOffsetPage, goNextWithCursor, goPreviousPage } =
     useAuditLogsPagination(DEFAULT_PAGE_SIZE)
-  const scrollToTableTop = useCallback(() => {
-    window.scrollTo({ top: 0, behavior: 'smooth' })
-  }, [])
 
+  const targetType = (target?.type as ConsoleAuditTarget | undefined) ?? chosenType
+  const actions = targetType === ALL ? undefined : CONSOLE_AUDIT_EVENTS[targetType]?.actions
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const next = targetIdInput.trim()
+      if (next === targetId) return
+      setTargetId(next)
+      resetPagination()
+    }, TARGET_ID_DEBOUNCE_MS)
+    return () => clearTimeout(timer)
+  }, [targetIdInput, targetId, resetPagination])
+
+  const queryTarget = useMemo<AuditLogsQueryParams['target']>(
+    () => target ?? (chosenType === ALL ? undefined : { type: chosenType, id: targetId || undefined }),
+    [target, chosenType, targetId],
+  )
   const queryParams = useMemo<AuditLogsQueryParams>(
     () => ({
       page: pagination.pageIndex + 1,
@@ -119,9 +168,10 @@ export function AuditLogsView({ target }: { target?: AuditLogsQueryParams['targe
       from: dateRange.from,
       to: dateRange.to,
       cursor: currentCursor,
-      target,
+      target: queryTarget,
+      action: action === ALL ? undefined : action,
     }),
-    [pagination.pageIndex, pagination.pageSize, dateRange.from, dateRange.to, currentCursor, target],
+    [pagination.pageIndex, pagination.pageSize, dateRange.from, dateRange.to, currentCursor, queryTarget, action],
   )
 
   const { data = EMPTY_AUDIT_LOGS, isLoading, isRefetching, isPlaceholderData, error } = useAuditLogsQuery(queryParams)
@@ -139,13 +189,11 @@ export function AuditLogsView({ target }: { target?: AuditLogsQueryParams['targe
       }
 
       if (Math.abs(pageDelta) > 1) {
-        scrollToTableTop()
         setOffsetPage(pageIndex, pageSize)
         return
       }
 
       if (pageDelta > 0) {
-        scrollToTableTop()
         if (data.nextToken) {
           goNextWithCursor(data.nextToken)
         } else {
@@ -154,7 +202,6 @@ export function AuditLogsView({ target }: { target?: AuditLogsQueryParams['targe
         return
       }
 
-      scrollToTableTop()
       if (currentCursor !== undefined) {
         goPreviousPage()
       } else {
@@ -168,7 +215,6 @@ export function AuditLogsView({ target }: { target?: AuditLogsQueryParams['targe
       goNextWithCursor,
       goPreviousPage,
       setOffsetPage,
-      scrollToTableTop,
       data.nextToken,
     ],
   )
@@ -193,11 +239,32 @@ export function AuditLogsView({ target }: { target?: AuditLogsQueryParams['targe
     [resetPagination],
   )
 
+  // Actions and IDs belong to one resource type, so a new type clears them.
+  const handleTargetTypeChange = useCallback(
+    (value: string) => {
+      setChosenType(value as ConsoleAuditTarget | typeof ALL)
+      setAction(ALL)
+      setTargetIdInput('')
+      setTargetId('')
+      resetPagination()
+    },
+    [resetPagination],
+  )
+
+  const handleActionChange = useCallback(
+    (value: string) => {
+      setAction(value)
+      resetPagination()
+    },
+    [resetPagination],
+  )
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-        <div className="flex gap-2 items-center">
+        <div className="flex flex-wrap gap-2 items-center">
           <DateRangePicker
+            className="w-[300px] shrink-0"
             value={dateRange}
             onChange={handleDateRangeChange}
             quickRangesEnabled
@@ -205,6 +272,45 @@ export function AuditLogsView({ target }: { target?: AuditLogsQueryParams['targe
             timeSelection
             disabled={isLoading}
           />
+          {!target && (
+            <Select value={chosenType} onValueChange={handleTargetTypeChange}>
+              <SelectTrigger aria-label="Resource type" className="w-[160px] shrink-0">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={ALL}>All resources</SelectItem>
+                {Object.entries(CONSOLE_AUDIT_EVENTS).map(([type, { label }]) => (
+                  <SelectItem key={type} value={type}>
+                    {label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+          {actions && (
+            <Select value={action} onValueChange={handleActionChange}>
+              <SelectTrigger aria-label="Action" className="w-[160px] shrink-0">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={ALL}>All actions</SelectItem>
+                {Object.entries(actions).map(([value, label]) => (
+                  <SelectItem key={value} value={value}>
+                    {label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+          {!target && chosenType !== ALL && (
+            <Input
+              aria-label="Resource ID"
+              placeholder={`${CONSOLE_AUDIT_EVENTS[chosenType].label} ID`}
+              value={targetIdInput}
+              onChange={(event) => setTargetIdInput(event.target.value)}
+              className="w-[200px] shrink-0 font-mono"
+            />
+          )}
         </div>
       </div>
 
@@ -220,6 +326,7 @@ export function AuditLogsView({ target }: { target?: AuditLogsQueryParams['targe
           pageSize: pagination.pageSize,
         }}
         showTarget={!target}
+        resetScrollKey={JSON.stringify(queryParams)}
       />
     </div>
   )

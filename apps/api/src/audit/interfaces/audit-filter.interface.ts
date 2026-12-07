@@ -11,4 +11,5 @@ export interface AuditLogFilter {
   userVisible?: boolean
   targetType?: string
   targetId?: string
+  action?: string
 }

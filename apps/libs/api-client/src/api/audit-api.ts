@@ -105,10 +105,11 @@ export const AuditApiAxiosParamCreator = function (configuration?: Configuration
          * @param {boolean} [userVisible] Return only the events shown in the console Audit Logs
          * @param {string} [targetType] Return only events on this target type, such as box
          * @param {string} [targetId] Return only events on this target ID
+         * @param {string} [action] Return only events with this action, such as delete
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        getOrganizationAuditLogs: async (organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, userVisible?: boolean, targetType?: string, targetId?: string, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
+        getOrganizationAuditLogs: async (organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, userVisible?: boolean, targetType?: string, targetId?: string, action?: string, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
             // verify required parameter 'organizationId' is not null or undefined
             assertParamExists('getOrganizationAuditLogs', 'organizationId', organizationId)
             const localVarPath = `/audit/organizations/{organizationId}`
@@ -166,6 +167,10 @@ export const AuditApiAxiosParamCreator = function (configuration?: Configuration
                 localVarQueryParameter['targetId'] = targetId;
             }
 
+            if (action !== undefined) {
+                localVarQueryParameter['action'] = action;
+            }
+
             localVarHeaderParameter['Accept'] = 'application/json';
 
             setSearchParams(localVarUrlObj, localVarQueryParameter);
@@ -215,11 +220,12 @@ export const AuditApiFp = function(configuration?: Configuration) {
          * @param {boolean} [userVisible] Return only the events shown in the console Audit Logs
          * @param {string} [targetType] Return only events on this target type, such as box
          * @param {string} [targetId] Return only events on this target ID
+         * @param {string} [action] Return only events with this action, such as delete
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        async getOrganizationAuditLogs(organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, userVisible?: boolean, targetType?: string, targetId?: string, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<PaginatedAuditLogs>> {
-            const localVarAxiosArgs = await localVarAxiosParamCreator.getOrganizationAuditLogs(organizationId, page, limit, from, to, nextToken, userVisible, targetType, targetId, options);
+        async getOrganizationAuditLogs(organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, userVisible?: boolean, targetType?: string, targetId?: string, action?: string, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<PaginatedAuditLogs>> {
+            const localVarAxiosArgs = await localVarAxiosParamCreator.getOrganizationAuditLogs(organizationId, page, limit, from, to, nextToken, userVisible, targetType, targetId, action, options);
             const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
             const localVarOperationServerBasePath = operationServerMap['AuditApi.getOrganizationAuditLogs']?.[localVarOperationServerIndex]?.url;
             return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
@@ -259,11 +265,12 @@ export const AuditApiFactory = function (configuration?: Configuration, basePath
          * @param {boolean} [userVisible] Return only the events shown in the console Audit Logs
          * @param {string} [targetType] Return only events on this target type, such as box
          * @param {string} [targetId] Return only events on this target ID
+         * @param {string} [action] Return only events with this action, such as delete
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        getOrganizationAuditLogs(organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, userVisible?: boolean, targetType?: string, targetId?: string, options?: RawAxiosRequestConfig): AxiosPromise<PaginatedAuditLogs> {
-            return localVarFp.getOrganizationAuditLogs(organizationId, page, limit, from, to, nextToken, userVisible, targetType, targetId, options).then((request) => request(axios, basePath));
+        getOrganizationAuditLogs(organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, userVisible?: boolean, targetType?: string, targetId?: string, action?: string, options?: RawAxiosRequestConfig): AxiosPromise<PaginatedAuditLogs> {
+            return localVarFp.getOrganizationAuditLogs(organizationId, page, limit, from, to, nextToken, userVisible, targetType, targetId, action, options).then((request) => request(axios, basePath));
         },
     };
 };
@@ -299,11 +306,12 @@ export class AuditApi extends BaseAPI {
      * @param {boolean} [userVisible] Return only the events shown in the console Audit Logs
      * @param {string} [targetType] Return only events on this target type, such as box
      * @param {string} [targetId] Return only events on this target ID
+     * @param {string} [action] Return only events with this action, such as delete
      * @param {*} [options] Override http request option.
      * @throws {RequiredError}
      */
-    public getOrganizationAuditLogs(organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, userVisible?: boolean, targetType?: string, targetId?: string, options?: RawAxiosRequestConfig) {
-        return AuditApiFp(this.configuration).getOrganizationAuditLogs(organizationId, page, limit, from, to, nextToken, userVisible, targetType, targetId, options).then((request) => request(this.axios, this.basePath));
+    public getOrganizationAuditLogs(organizationId: string, page?: number, limit?: number, from?: Date, to?: Date, nextToken?: string, userVisible?: boolean, targetType?: string, targetId?: string, action?: string, options?: RawAxiosRequestConfig) {
+        return AuditApiFp(this.configuration).getOrganizationAuditLogs(organizationId, page, limit, from, to, nextToken, userVisible, targetType, targetId, action, options).then((request) => request(this.axios, this.basePath));
     }
 }
 

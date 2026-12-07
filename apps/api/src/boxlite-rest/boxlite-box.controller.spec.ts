@@ -8,7 +8,7 @@ import 'reflect-metadata'
 import { BadRequestException, CallHandler, ExecutionContext, ValidationPipe } from '@nestjs/common'
 import { PIPES_METADATA } from '@nestjs/common/constants'
 import { Reflector } from '@nestjs/core'
-import { firstValueFrom, of } from 'rxjs'
+import { firstValueFrom, from, of } from 'rxjs'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
 import { AuditInterceptor } from '../audit/interceptors/audit.interceptor'
@@ -438,6 +438,59 @@ describe('BoxliteBoxController inbound audit', () => {
         targetId: 'box-1',
         metadata: { body: { mode: 'enabled' } },
       }),
+      expect.any(Number),
+    )
+  })
+})
+
+describe('BoxliteBoxController lifecycle audit target', () => {
+  const box = Object.assign(new Box('region-1', 'my-box'), { id: 'box-id-1' })
+
+  async function audit(handler: 'removeBox' | 'stopBox', stopError?: Error) {
+    const auditService = {
+      createLog: jest.fn().mockResolvedValue({ id: 'audit-1' }),
+      updateLog: jest.fn().mockResolvedValue({ id: 'audit-1' }),
+    }
+    const boxService = {
+      findOneByIdOrName: jest.fn().mockResolvedValue(box),
+      destroy: jest.fn().mockResolvedValue(box),
+      stop: stopError ? jest.fn().mockRejectedValue(stopError) : jest.fn().mockResolvedValue(box),
+      toBoxDto: jest.fn().mockResolvedValue({ id: box.id, name: box.name, state: 'stopped' }),
+    }
+    const controller = new BoxliteBoxController(boxService as any, {} as any, {} as any, {} as any, {} as any)
+    const interceptor = new AuditInterceptor(new Reflector(), auditService as any)
+    const request = {
+      url: `/api/v1/boxes/${box.name}`,
+      ip: '127.0.0.1',
+      params: { boxId: box.name },
+      user: { userId: 'user-1', email: 'dev@example.com', organizationId: 'org-1' },
+      get: jest.fn(),
+    }
+    const context = {
+      getHandler: () => BoxliteBoxController.prototype[handler],
+      switchToHttp: () => ({ getRequest: () => request, getResponse: () => ({ statusCode: 200 }) }),
+    } as unknown as ExecutionContext
+    const next: CallHandler = {
+      handle: () =>
+        from(controller[handler]({ organizationId: 'org-1' } as any, box.name, {} as Context, request as any)),
+    }
+
+    await firstValueFrom(interceptor.intercept(context, next), { defaultValue: undefined }).catch(() => undefined)
+    return auditService.updateLog
+  }
+
+  it('records the Box ID when a Box is deleted by name', async () => {
+    expect(await audit('removeBox')).toHaveBeenCalledWith(
+      'audit-1',
+      expect.objectContaining({ targetId: box.id }),
+      expect.any(Number),
+    )
+  })
+
+  it('records the Box ID when stopping a Box by name fails', async () => {
+    expect(await audit('stopBox', new BadRequestException('Box is not started'))).toHaveBeenCalledWith(
+      'audit-1',
+      expect.objectContaining({ targetId: box.id, statusCode: 400 }),
       expect.any(Number),
     )
   })

@@ -197,7 +197,12 @@ const ROTATING_EVENTS: ((cycle: number) => Omit<Seed, 'minutesAgo' | 'actor'>)[]
     statusCode: 201,
     metadata: { body: { name: `deploy-${cycle}`, permissions: ['write:boxes'], expiresAt: null } },
   }),
-  (cycle) => ({ action: 'delete', targetType: 'api_key', targetId: `deploy-${cycle - 1}`, statusCode: 204 }),
+  (cycle) => ({
+    action: 'delete',
+    targetType: 'api_key',
+    targetId: cycle > 0 ? `deploy-${cycle - 1}` : 'legacy-ci',
+    statusCode: 204,
+  }),
   (cycle) => ({
     action: 'create',
     targetType: 'volume',
@@ -300,13 +305,15 @@ export function auditHandlers(apiUrl: string) {
       const to = url.searchParams.get('to')
       const targetType = url.searchParams.get('targetType')
       const requestedTargetId = url.searchParams.get('targetId')
+      const action = url.searchParams.get('action')
       const targetId = requestedTargetId && (FIXTURE_BOX_IDS[requestedTargetId] ?? requestedTargetId)
       const items = buildLogs(String(params.organizationId), Date.now()).filter(
         (log) =>
           (!from || log.createdAt >= new Date(from)) &&
           (!to || log.createdAt <= new Date(to)) &&
           (!targetType || log.targetType === targetType) &&
-          (!targetId || log.targetId === targetId),
+          (!targetId || log.targetId === targetId) &&
+          (!action || log.action === action),
       )
       return HttpResponse.json({
         items: items.slice((page - 1) * limit, page * limit),

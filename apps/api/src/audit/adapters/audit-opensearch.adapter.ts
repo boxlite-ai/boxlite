@@ -377,6 +377,9 @@ export class AuditOpenSearchStorageAdapter implements AuditLogStorageAdapter, On
     if (filters?.targetId !== undefined) {
       filter.push({ term: { targetId: filters.targetId } })
     }
+    if (filters?.action !== undefined) {
+      filter.push({ term: { action: filters.action } })
+    }
     if (filters?.userVisible) {
       filter.push({
         bool: {

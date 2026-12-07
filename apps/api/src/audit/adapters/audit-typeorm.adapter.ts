@@ -86,12 +86,15 @@ function organizationLogsWhere(organizationId: string, filters?: AuditLogFilter)
     createdAt: createRangeFilter(filters?.from, filters?.to),
     ...(filters?.targetType !== undefined && { targetType: filters.targetType }),
     ...(filters?.targetId !== undefined && { targetId: filters.targetId }),
+    ...(filters?.action !== undefined && { action: filters.action }),
   }
   if (!filters?.userVisible) {
     return [base]
   }
 
-  return Object.entries(USER_VISIBLE_AUDIT_EVENTS)
-    .filter(([targetType]) => filters.targetType === undefined || filters.targetType === targetType)
-    .map(([targetType, actions]) => ({ ...base, targetType, action: In([...actions]) }))
+  return Object.entries(USER_VISIBLE_AUDIT_EVENTS).flatMap(([targetType, actions]) => {
+    const shown = actions.filter((action) => filters.action === undefined || filters.action === action)
+    if (shown.length === 0 || (filters.targetType !== undefined && filters.targetType !== targetType)) return []
+    return [{ ...base, targetType, action: In(shown) }]
+  })
 }

@@ -13,7 +13,7 @@ import { cn, getRelativeTimeString } from '@/lib/utils'
 import { AuditLog } from '@boxlite-ai/api-client'
 import { ColumnDef, flexRender, getCoreRowModel, useReactTable } from '@tanstack/react-table'
 import { TextSearch } from '@/components/ui/icon'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AuditLogDetailsSheet, getActionLabel, getTargetLabel, ResultLabel } from './AuditLogDetailsSheet'
 
 interface Props {
@@ -29,6 +29,8 @@ interface Props {
   onPaginationChange: (pagination: { pageIndex: number; pageSize: number }) => void
   /** Hide the Target column when every row belongs to one resource. */
   showTarget?: boolean
+  /** Scroll the table back to its first row whenever this changes, such as on a new page or filter. */
+  resetScrollKey?: string
 }
 
 export function AuditLogTable({
@@ -40,9 +42,16 @@ export function AuditLogTable({
   onPaginationChange,
   totalItems,
   showTarget = true,
+  resetScrollKey,
 }: Props) {
   const columns = getColumns(showTarget)
   const [selectedLog, setSelectedLog] = useState<AuditLog | null>(null)
+  // The table scrolls inside its frame, not the window; Table renders that scroller as the frame's child.
+  const frameRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const scroller = frameRef.current?.firstElementChild
+    if (scroller) scroller.scrollTop = 0
+  }, [resetScrollKey])
 
   const table = useReactTable({
     data,
@@ -67,7 +76,7 @@ export function AuditLogTable({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-0 flex-1 flex-col rounded-md border [&>div]:min-h-0">
+      <div ref={frameRef} className="flex min-h-0 flex-1 flex-col rounded-md border [&>div]:min-h-0">
         <Table>
           <TableHeader className="sticky top-0 z-10 bg-background">
             {table.getHeaderGroups().map((headerGroup) => (
@@ -183,7 +192,7 @@ const getColumns = (showTarget: boolean): ColumnDef<AuditLog>[] => {
   const columns: ColumnDef<AuditLog>[] = [
     {
       header: 'Time',
-      size: 200,
+      size: 180,
       cell: ({ row }) => {
         const createdAt = new Date(row.original.createdAt)
         const localeString = createdAt.toLocaleString()
@@ -199,7 +208,7 @@ const getColumns = (showTarget: boolean): ColumnDef<AuditLog>[] => {
     },
     {
       header: 'Actor',
-      size: 240,
+      size: 220,
       cell: ({ row }) => {
         const label = row.original.actorEmail || row.original.actorId
 
@@ -217,21 +226,21 @@ const getColumns = (showTarget: boolean): ColumnDef<AuditLog>[] => {
     },
     {
       header: 'Action',
-      size: 240,
+      size: 140,
       cell: ({ row }) => <div className="font-medium truncate">{getActionLabel(row.original)}</div>,
     },
     ...(showTarget
       ? [
           {
             header: 'Target',
-            size: 320,
+            size: 220,
             cell: ({ row }) => <TargetCell log={row.original} />,
           } satisfies ColumnDef<AuditLog>,
         ]
       : []),
     {
       header: 'Result',
-      size: 320,
+      size: 110,
       cell: ({ row }) => <ResultLabel log={row.original} className="font-medium" />,
     },
   ]

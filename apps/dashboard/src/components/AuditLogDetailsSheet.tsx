@@ -12,29 +12,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sh
 import { cn } from '@/lib/utils'
 import { AuditLog } from '@boxlite-ai/api-client'
 import type { ReactNode } from 'react'
-
-/** Readable verbs for the events the console shows; the Target column names the resource. */
-const ACTION_LABELS: Record<string, string> = {
-  create: 'Created',
-  start: 'Started',
-  stop: 'Stopped',
-  delete: 'Deleted',
-  update_access: 'Changed role',
-}
-
-/** Membership events read better as their own verbs than as create/delete. */
-const TARGET_ACTION_LABELS: Record<string, Record<string, string>> = {
-  organization_invitation: { create: 'Invited', delete: 'Revoked' },
-  organization_user: { delete: 'Removed' },
-}
-
-const TARGET_LABELS: Record<string, string> = {
-  box: 'Box',
-  api_key: 'API key',
-  volume: 'Volume',
-  organization_invitation: 'Invitation',
-  organization_user: 'Member',
-}
+import { CONSOLE_AUDIT_EVENTS, type ConsoleAuditTarget } from '../../../shared/audit-events'
 
 /** Labels for request fields the API records; other fields fall back to their humanized key. */
 const DETAIL_LABELS: Record<string, string> = {
@@ -82,12 +60,19 @@ function getDetails(log: AuditLog): [string, string][] {
   })
 }
 
+function consoleEvent(log: AuditLog) {
+  return Object.hasOwn(CONSOLE_AUDIT_EVENTS, log.targetType ?? '')
+    ? CONSOLE_AUDIT_EVENTS[log.targetType as ConsoleAuditTarget]
+    : undefined
+}
+
 export function getActionLabel(log: AuditLog): string {
-  return TARGET_ACTION_LABELS[log.targetType ?? '']?.[log.action] ?? ACTION_LABELS[log.action] ?? log.action
+  const actions: Record<string, string> | undefined = consoleEvent(log)?.actions
+  return actions?.[log.action] ?? log.action
 }
 
 export function getTargetLabel(log: AuditLog): string | undefined {
-  return TARGET_LABELS[log.targetType ?? ''] ?? log.targetType
+  return consoleEvent(log)?.label ?? log.targetType
 }
 
 type AuditResult = 'Succeeded' | 'Failed' | 'Unknown'
