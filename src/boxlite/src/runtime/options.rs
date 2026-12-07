@@ -1295,6 +1295,15 @@ impl VolumeSpec {
     /// shape, so this runs at create rather than only in the constructors.
     pub fn validate(&self) -> BoxliteResult<()> {
         let guest_path = &self.guest_path;
+        // Only `cloud_bind_mount` may set the cloud flag: it writes the empty
+        // managed_volume marker that keeps a rolled-back runtime from falling
+        // back to a whole-root bind. A hand-built cloud volume without the
+        // marker would silently mount the entire root after a rollback.
+        if self.cloud_volume && self.managed_volume.is_none() {
+            return Err(boxlite_shared::errors::BoxliteError::InvalidArgument(
+                format!("cloud volume mount {guest_path:?} lacks the cloud compatibility marker"),
+            ));
+        }
         if self.cloud_volume && !self.has_cloud_compat_marker() && self.managed_volume.is_some() {
             return Err(boxlite_shared::errors::BoxliteError::InvalidArgument(
                 format!("cloud volume mount {guest_path:?} cannot also set managed_volume"),
