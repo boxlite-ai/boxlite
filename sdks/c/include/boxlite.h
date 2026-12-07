@@ -1823,11 +1823,27 @@ enum BoxliteErrorCode boxlite_network_outbound_status(CBoxNetworkHandle *network
                                                       char **out_json,
                                                       CBoxliteError *out_error);
 
+// Read the private recovery snapshot and boot identity as JSON.
+// On success, release *out_json with boxlite_free_string. On error it is NULL.
+enum BoxliteErrorCode boxlite_network_outbound_recovery_status(CBoxNetworkHandle *network,
+                                                               char **out_json,
+                                                               CBoxliteError *out_error);
+
 // Apply a trusted coordinator's complete policy and fresh candidate revision.
 // Inputs are borrowed UTF-8 strings for the call; revisions are outside policy JSON.
 // Ok with *out_applied=1 means applied; Ok with 0 means the precondition failed.
 // *out_applied is initialized to 0 before input validation. No legacy fallback occurs.
 enum BoxliteErrorCode boxlite_network_replace_outbound_snapshot(CBoxNetworkHandle *network,
+                                                                const char *expected_revision,
+                                                                const char *candidate_revision,
+                                                                const char *policy_json,
+                                                                uint8_t *out_applied,
+                                                                CBoxliteError *out_error);
+
+// Recover a trusted reservation against the supplied boot and live revision.
+// The expected revision remains fixed across retries. *out_applied follows the snapshot ABI.
+enum BoxliteErrorCode boxlite_network_recover_outbound_snapshot(CBoxNetworkHandle *network,
+                                                                const char *boot_id,
                                                                 const char *expected_revision,
                                                                 const char *candidate_revision,
                                                                 const char *policy_json,

@@ -16,6 +16,13 @@ type outboundControl interface {
 	ReplaceOutboundSnapshot(context.Context, string, string, sdk.OutboundSnapshot) (sdk.OutboundReplaceOutcome, error)
 }
 
+type outboundRecoveryControl interface {
+	OutboundRecoveryStatus(context.Context, string) (sdk.OutboundRecoveryStatus, error)
+	RecoverOutboundSnapshot(context.Context, string, string, string, sdk.OutboundSnapshot) (sdk.OutboundReplaceOutcome, error)
+}
+
+const outboundBootHeader = "X-Boxlite-Outbound-Boot"
+
 type outboundRevisionHandlers struct {
 	client func() (outboundControl, error)
 }
@@ -41,6 +48,10 @@ func BoxliteReplaceOutboundSnapshot(ctx *gin.Context) {
 	(outboundRevisionHandlers{runnerOutboundControl}).replace(ctx)
 }
 
+func BoxliteRecoverOutboundSnapshot(ctx *gin.Context) {
+	(outboundRevisionHandlers{runnerOutboundControl}).recover(ctx)
+}
+
 func (h outboundRevisionHandlers) snapshot(ctx *gin.Context) {
 	client, err := h.client()
 	if err != nil {
@@ -62,15 +73,22 @@ func (h outboundRevisionHandlers) status(ctx *gin.Context) {
 		respondCopyError(ctx, err)
 		return
 	}
-	status, err := client.OutboundStatus(ctx.Request.Context(), ctx.Param("boxId"))
+	var status sdk.OutboundRecoveryStatus
+	capabilities := []string{"revision-v1"}
+	if recovery, supported := client.(outboundRecoveryControl); supported {
+		status, err = recovery.OutboundRecoveryStatus(ctx.Request.Context(), ctx.Param("boxId"))
+		capabilities = append(capabilities, "revision-recovery-v1")
+	} else {
+		status.OutboundStatus, err = client.OutboundStatus(ctx.Request.Context(), ctx.Param("boxId"))
+	}
 	if err != nil {
 		respondCopyError(ctx, err)
 		return
 	}
 	ctx.JSON(http.StatusOK, struct {
-		sdk.OutboundStatus
+		sdk.OutboundRecoveryStatus
 		Capabilities []string `json:"capabilities"`
-	}{status, []string{"revision-v1"}})
+	}{status, capabilities})
 }
 
 func outboundHeaders(header http.Header) (string, string, bool) {
@@ -87,6 +105,23 @@ func outboundHeaders(header http.Header) (string, string, bool) {
 }
 
 func (h outboundRevisionHandlers) replace(ctx *gin.Context) {
+	if len(ctx.Request.Header.Values(outboundBootHeader)) != 0 {
+		respondError(ctx, http.StatusBadRequest, "boot identity requires the recovery resource", "InvalidArgumentError", "invalid_argument")
+		return
+	}
+	h.write(ctx, "")
+}
+
+func (h outboundRevisionHandlers) recover(ctx *gin.Context) {
+	boot := ctx.Request.Header.Values(outboundBootHeader)
+	if len(boot) != 1 || !sdk.ValidOutboundRevision(boot[0]) {
+		respondError(ctx, http.StatusBadRequest, "one outbound boot identity is required", "InvalidArgumentError", "invalid_argument")
+		return
+	}
+	h.write(ctx, boot[0])
+}
+
+func (h outboundRevisionHandlers) write(ctx *gin.Context, bootID string) {
 	expected, candidate, valid := outboundHeaders(ctx.Request.Header)
 	if !valid {
 		respondError(ctx, http.StatusBadRequest, "one strong expected revision and a fresh candidate are required", "InvalidArgumentError", "invalid_argument")
@@ -104,9 +139,20 @@ func (h outboundRevisionHandlers) replace(ctx *gin.Context) {
 		respondCopyError(ctx, err)
 		return
 	}
-	outcome, err := client.ReplaceOutboundSnapshot(ctx.Request.Context(), ctx.Param("boxId"), expected, sdk.OutboundSnapshot{
+	next := sdk.OutboundSnapshot{
 		Revision: candidate, Policy: sdk.OutboundPolicy{Mode: policy.Mode, AllowNet: policy.AllowNet},
-	})
+	}
+	var outcome sdk.OutboundReplaceOutcome
+	if bootID != "" {
+		recovery, supported := client.(outboundRecoveryControl)
+		if !supported {
+			respondCopyError(ctx, &sdk.Error{Code: sdk.ErrUnsupported, Message: "runner does not support boot-bound outbound recovery"})
+			return
+		}
+		outcome, err = recovery.RecoverOutboundSnapshot(ctx.Request.Context(), ctx.Param("boxId"), bootID, expected, next)
+	} else {
+		outcome, err = client.ReplaceOutboundSnapshot(ctx.Request.Context(), ctx.Param("boxId"), expected, next)
+	}
 	if err != nil {
 		respondCopyError(ctx, err)
 		return

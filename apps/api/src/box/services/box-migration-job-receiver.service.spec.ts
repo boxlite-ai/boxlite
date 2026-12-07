@@ -281,8 +281,8 @@ describe('BoxMigrationJobReceiver IMPORT_BOX', () => {
     expect(h.writes).toEqual([
       {
         table: 'box',
-        values: { runnerId: TARGET_RUNNER },
-        params: { id: BOX_ID },
+        values: { runnerId: TARGET_RUNNER, outboundControl: expect.any(Function) },
+        params: { id: BOX_ID, target: TARGET_RUNNER },
       },
       {
         table: 'migrate',
@@ -352,8 +352,8 @@ describe('BoxMigrationJobReceiver IMPORT_BOX', () => {
     expect(h.writes).toEqual([
       {
         table: 'box',
-        values: { runnerId: TARGET_RUNNER },
-        params: { id: BOX_ID },
+        values: { runnerId: TARGET_RUNNER, outboundControl: expect.any(Function) },
+        params: { id: BOX_ID, target: TARGET_RUNNER },
       },
       {
         table: 'migrate',

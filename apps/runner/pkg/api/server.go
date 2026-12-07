@@ -161,6 +161,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 		boxliteApi.GET("/:boxId/network/outbound", controllers.BoxliteGetOutboundNetwork)
 		boxliteApi.GET("/:boxId/network/outbound/status", controllers.BoxliteOutboundStatus)
 		boxliteApi.PUT("/:boxId/network/outbound/snapshot", controllers.BoxliteReplaceOutboundSnapshot)
+		boxliteApi.PUT("/:boxId/network/outbound/recovery", controllers.BoxliteRecoverOutboundSnapshot)
 		boxliteApi.POST("/:boxId/ssh", controllers.BoxliteSSHConfigure)
 		boxliteApi.POST("/:boxId/ssh/enable", controllers.BoxliteSSHEnable)
 		boxliteApi.GET("/:boxId/ssh", controllers.BoxliteSSHStatus)

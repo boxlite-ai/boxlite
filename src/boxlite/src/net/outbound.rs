@@ -90,6 +90,15 @@ pub struct OutboundStatus {
     pub observation_error: Option<String>,
 }
 
+/// Private Runner readback binding an observed policy to the current Box boot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundRecoveryStatus {
+    #[serde(flatten)]
+    pub status: OutboundStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+}
+
 /// Validated internal compare-and-swap operation with a coordinator-owned ID.
 #[derive(Clone, Debug)]
 pub struct OutboundReplacement {

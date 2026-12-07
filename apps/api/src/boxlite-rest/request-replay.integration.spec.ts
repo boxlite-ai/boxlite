@@ -17,6 +17,7 @@ import {
   INestApplication,
   Param,
   Post,
+  Put,
   Res,
   UseInterceptors,
   UsePipes,
@@ -103,6 +104,13 @@ class VolumeWriteController {
   @Post()
   create() {
     return { id: ++effects }
+  }
+
+  @Put(':boxId/network/outbound')
+  replaceOutbound(@Res({ passthrough: true }) response: Response) {
+    const revision = `revision-${++effects}`
+    response.setHeader('ETag', `"${revision}"`)
+    return { mode: 'disabled', allow_net: [] }
   }
 }
 
@@ -230,6 +238,44 @@ integration('Replay HTTP contract with shared Redis', () => {
       expect((await send(key)).status).toBe(400)
     }
     expect(effects).toBe(before + 2)
+  })
+
+  async function replaceOutbound(key: string, precondition: string, replica = 0) {
+    return fetch(`${bases[replica]}/api/v1/boxes/box/network/outbound`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key, 'If-Match': precondition },
+      body: JSON.stringify({ mode: 'disabled', allow_net: [] }),
+    })
+  }
+
+  it('replays the original outbound ETag across API replicas', async () => {
+    const before = effects
+    const key = randomUUID()
+    const original = await replaceOutbound(key, '"initial"')
+    const policy = await original.json()
+    expect(original.status).toBe(200)
+    expect(original.headers.get('etag')).toBe(`"revision-${before + 1}"`)
+    await completed(key)
+
+    const replay = await replaceOutbound(key, '"initial"', 1)
+    expect(replay.status).toBe(200)
+    expect(await replay.json()).toEqual(policy)
+    expect(replay.headers.get('etag')).toBe(original.headers.get('etag'))
+    expect(effects).toBe(before + 1)
+  })
+
+  it('rejects reusing an outbound idempotency key with a different precondition', async () => {
+    const before = effects
+    const key = randomUUID()
+    const original = await replaceOutbound(key, '"initial"')
+    expect(original.status).toBe(200)
+    await original.text()
+    await completed(key)
+
+    const mismatch = await replaceOutbound(key, '"another-revision"', 1)
+    expect(mismatch.status).toBe(409)
+    expect(await mismatch.json()).toMatchObject({ code: 'idempotency_request_mismatch' })
+    expect(effects).toBe(before + 1)
   })
 
   it('rejects unauthenticated callers, unauthorized volumes and non-JSON keyed bodies before effects', async () => {

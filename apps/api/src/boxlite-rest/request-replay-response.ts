@@ -22,6 +22,7 @@ export function captureReplayResponse(
   complete: (result: ReplayResponse) => void,
   unknown: () => void,
   stopHeartbeat: () => void,
+  captureETag: boolean,
 ): () => void {
   const write = response.write
   const end = response.end
@@ -76,7 +77,7 @@ export function captureReplayResponse(
       collect(args[0], args[1])
       const status = response.statusCode
       const headers: Record<string, string> = {}
-      for (const name of ['content-type', 'location']) {
+      for (const name of captureETag ? ['content-type', 'location', 'etag'] : ['content-type', 'location']) {
         const value = response.getHeader(name)
         if (typeof value === 'string') headers[name] = value
       }

@@ -31,8 +31,8 @@ pub mod gvproxy;
 mod outbound;
 
 pub use outbound::{
-    OutboundApplicationState, OutboundReplaceOutcome, OutboundReplacement, OutboundRevision,
-    OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
+    OutboundApplicationState, OutboundRecoveryStatus, OutboundReplaceOutcome, OutboundReplacement,
+    OutboundRevision, OutboundSnapshot, OutboundSnapshotStatus, OutboundStatus,
 };
 
 pub use gvproxy::GvproxyBackend;
@@ -396,6 +396,11 @@ pub trait NetworkBackend: Send + Sync + std::fmt::Debug {
     /// Observe a revision-capable backend without assuming policy persistence.
     async fn outbound_snapshot(&self) -> BoxliteResult<OutboundSnapshotStatus> {
         Err(control_unsupported("outbound_snapshot"))
+    }
+
+    /// Observe state and whether this backend bounds duplicate writes for one revision.
+    async fn outbound_recovery_status(&self) -> BoxliteResult<(OutboundSnapshotStatus, bool)> {
+        self.outbound_snapshot().await.map(|status| (status, false))
     }
 
     /// Apply one complete candidate conditionally; never fall back to an unchecked PUT.

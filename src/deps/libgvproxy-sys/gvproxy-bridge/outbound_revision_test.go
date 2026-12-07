@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -158,7 +159,7 @@ func TestOutboundRevisionPendingIsNotAnAcknowledgement(t *testing.T) {
 		State        string   `json:"application_state"`
 		Capabilities []string `json:"capabilities"`
 	}
-	if err := json.Unmarshal(status.Body.Bytes(), &observed); err != nil || status.Code != 200 || observed.Revision != "rev-b" || observed.State != "pending" || len(observed.Capabilities) != 1 || observed.Capabilities[0] != "revision-v1" {
+	if err := json.Unmarshal(status.Body.Bytes(), &observed); err != nil || status.Code != 200 || observed.Revision != "rev-b" || observed.State != "pending" || !slices.Equal(observed.Capabilities, []string{"revision-v1", "bounded-retry-v1"}) {
 		t.Fatalf("pending status: %d %s err=%v", status.Code, status.Body, err)
 	}
 	second := make(chan *httptest.ResponseRecorder, 1)
@@ -184,6 +185,55 @@ func TestOutboundRevisionPendingIsNotAnAcknowledgement(t *testing.T) {
 		}
 	case <-time.After(forwardWindow):
 		t.Fatal("queued stale update did not complete")
+	}
+}
+
+func TestOutboundRevisionDuplicatesDoNotWaitForWriter(t *testing.T) {
+	tap := startNetwork(t, nil)
+	paused := &pausedNICOperations{nicOperations: tap.policy.stack,
+		entered: make(chan string, 1), resume: make(chan struct{})}
+	var once sync.Once
+	release := func() { once.Do(func() { close(paused.resume) }) }
+	t.Cleanup(release)
+	tap.policy.nicOps = paused
+
+	start := func(expected, candidate string) <-chan *httptest.ResponseRecorder {
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			done <- outboundControl(tap, outboundUpdate(`{"mode":"disabled"}`, expected, candidate))
+		}()
+		return done
+	}
+	owner := start(`"initial"`, "rev-b")
+	select {
+	case <-paused.entered:
+	case <-time.After(forwardWindow):
+		t.Fatal("owner did not enter the NIC transition")
+	}
+	fence := start(`"rev-b"`, "rev-fence")
+	for i := 0; i < 3; i++ {
+		select {
+		case rejected := <-start(`"initial"`, "rev-b"):
+			if rejected.Code != http.StatusServiceUnavailable || rejected.Header().Get("ETag") != "" {
+				t.Fatalf("duplicate response: %d %s", rejected.Code, rejected.Body)
+			}
+		case <-time.After(forwardWindow):
+			t.Fatal("duplicate waited behind the active writer")
+		}
+	}
+	release()
+	for _, entry := range []struct {
+		done <-chan *httptest.ResponseRecorder
+		etag string
+	}{{owner, `"rev-b"`}, {fence, `"rev-fence"`}} {
+		select {
+		case response := <-entry.done:
+			if response.Code != http.StatusOK || response.Header().Get("ETag") != entry.etag {
+				t.Fatalf("write %s returned %d %s", entry.etag, response.Code, response.Body)
+			}
+		case <-time.After(forwardWindow):
+			t.Fatalf("write %s did not complete", entry.etag)
+		}
 	}
 }
 

@@ -10,11 +10,14 @@ export type OutboundStatus = {
   observed: (OutboundSnapshot & { application_state: OutboundPhase }) | null
   application_state: OutboundPhase
   pending_revision?: string
+  boot_id?: string
+  recovery?: boolean
 }
 
 export interface OutboundControl {
   status(): Promise<OutboundStatus>
   replace(expected: string, candidate: OutboundSnapshot): Promise<'applied' | 'precondition_failed'>
+  recover(bootId: string, expected: string, candidate: OutboundSnapshot): Promise<'applied' | 'precondition_failed'>
 }
 
 export function validOutboundRevision(value: unknown): value is string {
@@ -22,10 +25,10 @@ export function validOutboundRevision(value: unknown): value is string {
 }
 
 export function sameOutboundSnapshot(left: OutboundSnapshot, right: OutboundSnapshot): boolean {
-  return left.revision === right.revision && samePolicy(left.policy, right.policy)
+  return left.revision === right.revision && sameOutboundPolicy(left.policy, right.policy)
 }
 
-function samePolicy(left: OutboundPolicy, right: OutboundPolicy): boolean {
+export function sameOutboundPolicy(left: OutboundPolicy, right: OutboundPolicy): boolean {
   return (
     left.mode === right.mode &&
     left.allow_net.length === right.allow_net.length &&
@@ -37,10 +40,14 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-function policy(value: unknown): value is OutboundPolicy {
+function observedPolicy(value: unknown): value is OutboundPolicy {
   if (!record(value) || Object.keys(value).some((key) => !['mode', 'allow_net'].includes(key))) return false
   if (!['enabled', 'disabled'].includes(value.mode as string) || !Array.isArray(value.allow_net)) return false
-  if (value.allow_net.some((rule) => typeof rule !== 'string' || !rule || rule !== rule.trim())) return false
+  return value.allow_net.every((rule) => typeof rule === 'string')
+}
+
+function policy(value: unknown): value is OutboundPolicy {
+  if (!observedPolicy(value) || value.allow_net.some((rule) => !rule || rule !== rule.trim())) return false
   if (value.mode === 'disabled' && value.allow_net.length) return false
   try {
     validateNetworkAllowList(value.allow_net)
@@ -52,6 +59,10 @@ function policy(value: unknown): value is OutboundPolicy {
 
 export function validOutboundSnapshot(value: unknown): value is OutboundSnapshot {
   return record(value) && validOutboundRevision(value.revision) && policy(value.policy)
+}
+
+export function validOutboundObservation(value: unknown): value is OutboundSnapshot {
+  return record(value) && validOutboundRevision(value.revision) && observedPolicy(value.policy)
 }
 
 function phase(value: unknown): value is OutboundPhase {
@@ -78,11 +89,12 @@ export class RunnerOutboundControl implements OutboundControl {
       throw new ServiceUnavailableException('Runner lacks revision-v1 outbound status')
     }
     if (
-      !validOutboundSnapshot(body.persisted) ||
+      !validOutboundObservation(body.persisted) ||
       !phase(body.application_state) ||
       (body.pending_revision !== undefined && !validOutboundRevision(body.pending_revision)) ||
+      (body.boot_id !== undefined && !validOutboundRevision(body.boot_id)) ||
       (body.observed !== null &&
-        (!record(body.observed) || !phase(body.observed.application_state) || !validOutboundSnapshot(body.observed)))
+        (!record(body.observed) || !phase(body.observed.application_state) || !validOutboundObservation(body.observed)))
     ) {
       throw new ServiceUnavailableException('Runner returned invalid outbound status')
     }
@@ -98,10 +110,28 @@ export class RunnerOutboundControl implements OutboundControl {
     ) {
       throw new ServiceUnavailableException('Runner returned inconsistent confirmed outbound status')
     }
-    return result
+    const recovery = body.capabilities.includes('revision-recovery-v1')
+    return { ...result, boot_id: recovery ? result.boot_id : undefined, recovery }
   }
 
   async replace(expected: string, candidate: OutboundSnapshot): Promise<'applied' | 'precondition_failed'> {
+    return this.write(expected, candidate)
+  }
+
+  async recover(
+    bootId: string,
+    expected: string,
+    candidate: OutboundSnapshot,
+  ): Promise<'applied' | 'precondition_failed'> {
+    if (!validOutboundRevision(bootId)) throw new BadRequestException('A valid outbound boot identity is required')
+    return this.write(expected, candidate, bootId)
+  }
+
+  private async write(
+    expected: string,
+    candidate: OutboundSnapshot,
+    bootId?: string,
+  ): Promise<'applied' | 'precondition_failed'> {
     if (
       !validOutboundRevision(expected) ||
       !validOutboundSnapshot(candidate) ||
@@ -110,8 +140,12 @@ export class RunnerOutboundControl implements OutboundControl {
     ) {
       throw new BadRequestException('A valid expected revision and fresh outbound candidate are required')
     }
-    const { response, body } = await this.request('/snapshot', 'PUT', {
-      headers: { 'If-Match': `"${expected}"`, 'X-Boxlite-Outbound-Revision': candidate.revision },
+    const { response, body } = await this.request(bootId ? '/recovery' : '/snapshot', 'PUT', {
+      headers: {
+        'If-Match': `"${expected}"`,
+        'X-Boxlite-Outbound-Revision': candidate.revision,
+        ...(bootId ? { 'X-Boxlite-Outbound-Boot': bootId } : {}),
+      },
       body: JSON.stringify(candidate.policy),
     })
     if (response.status === 412) return 'precondition_failed'
@@ -119,7 +153,7 @@ export class RunnerOutboundControl implements OutboundControl {
     if (
       response.headers.get('etag') !== `"${candidate.revision}"` ||
       !policy(body) ||
-      !samePolicy(body, candidate.policy)
+      !sameOutboundPolicy(body, candidate.policy)
     ) {
       throw new ServiceUnavailableException('Runner did not acknowledge the exact outbound candidate')
     }

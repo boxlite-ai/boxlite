@@ -35,6 +35,12 @@ export class ApiEnvironmentError extends Error {
 
 const optional = (environment: Environment, key: string): string | null => environment[key]?.trim() || null
 
+export function resolveApiRunMigrations(environment: Environment): 'true' | 'false' {
+  const value = optional(environment, 'RUN_MIGRATIONS') ?? 'true'
+  if (value !== 'true' && value !== 'false') throw new ApiEnvironmentError('RUN_MIGRATIONS must be true or false')
+  return value
+}
+
 /** A stage flag, rejected here rather than at the service's boot. */
 const flag = (environment: Environment, key: string): boolean => {
   const value = optional(environment, key) ?? 'false'
@@ -358,10 +364,7 @@ export const apiEnvironmentFrom = ({
 }): { environment: Record<string, string>; secrets: Record<string, string>; filestoreProjects: string[] } => {
   const domain = optional(environment, 'STACK_DOMAIN')
   if (!domain) throw new ApiEnvironmentError('STACK_DOMAIN is required — every URL the API composes starts with it')
-  const runMigrations = optional(environment, 'RUN_MIGRATIONS') ?? 'true'
-  if (runMigrations !== 'true' && runMigrations !== 'false') {
-    throw new ApiEnvironmentError('RUN_MIGRATIONS must be true or false')
-  }
+  const runMigrations = resolveApiRunMigrations(environment)
   const hosts = publicHostsFor({ domain, dashboardDomain: optional(environment, 'DASHBOARD_DOMAIN') })
 
   // The API's own group, before it is split by channel. Read once: `held`

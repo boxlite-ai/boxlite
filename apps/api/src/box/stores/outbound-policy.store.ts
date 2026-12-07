@@ -1,8 +1,18 @@
 import { NotFoundException, ServiceUnavailableException } from '@nestjs/common'
 import { DataSource, EntityManager } from 'typeorm'
 import { Box } from '../entities/box.entity'
-import { OutboundControlRecord } from '../entities/outbound-control-record'
-import { OutboundSnapshot, validOutboundRevision, validOutboundSnapshot } from '../runner-adapter/outbound-control'
+import {
+  MAX_OUTBOUND_ATTEMPTS,
+  outboundAttempts,
+  OutboundControlRecord,
+  OutboundPending,
+} from '../entities/outbound-control-record'
+import {
+  OutboundSnapshot,
+  validOutboundObservation,
+  validOutboundRevision,
+  validOutboundSnapshot,
+} from '../runner-adapter/outbound-control'
 
 /** COMMIT may have succeeded; callers must inspect a new primary transaction before recovery. */
 export class OutboundCommitUnknown extends Error {
@@ -14,30 +24,64 @@ export class OutboundCommitUnknown extends Error {
 export function outboundRecord(box: Box): OutboundControlRecord {
   const control = box.outboundControl
   if (control == null) return { version: 1, revision: 'initial' }
-  const pending = control.pending
   if (
     control.version !== 1 ||
     !validOutboundRevision(control.revision) ||
-    (pending !== undefined &&
-      (!pending ||
-        !validOutboundRevision(pending.expected) ||
-        !validOutboundSnapshot(pending.candidate) ||
-        pending.expected === pending.candidate.revision ||
-        pending.candidate.revision === 'initial' ||
-        typeof pending.runnerId !== 'string' ||
-        !pending.runnerId))
+    (control.handoffRunnerId !== undefined &&
+      (typeof control.handoffRunnerId !== 'string' || !control.handoffRunnerId)) ||
+    (control.pending !== undefined && !validAttempt(control.pending)) ||
+    (control.earlier !== undefined &&
+      (!control.pending || !Array.isArray(control.earlier) || !control.earlier.every(validAttempt)))
   ) {
     throw new ServiceUnavailableException('Stored outbound control metadata is invalid')
   }
+  const attempts = outboundAttempts(control)
+  const attemptLimit = control.handoffRunnerId ? MAX_OUTBOUND_ATTEMPTS + 1 : MAX_OUTBOUND_ATTEMPTS
+  if (
+    attempts.length > attemptLimit ||
+    new Set(attempts.map((attempt) => attempt.candidate.revision)).size !== attempts.length
+  ) {
+    throw new ServiceUnavailableException('Stored outbound attempts are invalid')
+  }
   return control
+}
+
+function validAttempt(attempt: OutboundPending): boolean {
+  return (
+    !!attempt &&
+    validOutboundRevision(attempt.expected) &&
+    validOutboundSnapshot(attempt.candidate) &&
+    attempt.expected !== attempt.candidate.revision &&
+    attempt.candidate.revision !== 'initial' &&
+    typeof attempt.runnerId === 'string' &&
+    attempt.runnerId.length > 0 &&
+    (attempt.bootId === undefined || validOutboundRevision(attempt.bootId))
+  )
+}
+
+/** The migration receiver already holds the Box row lock. Keep ownership and intent in one write. */
+export async function bindImportedOutboundOwner(manager: EntityManager, id: string, runnerId: string): Promise<void> {
+  await manager
+    .createQueryBuilder()
+    .update(Box)
+    .set({
+      runnerId,
+      outboundControl: () =>
+        `jsonb_set(COALESCE("outboundControl", '{"version":1,"revision":"initial"}'::jsonb),
+          '{handoffRunnerId}', to_jsonb(CAST(:target AS text)))`,
+    })
+    .where('id = :id', { id, target: runnerId })
+    .execute()
 }
 
 export function persistedOutbound(box: Box): OutboundSnapshot {
   const result: OutboundSnapshot = {
     revision: outboundRecord(box).revision,
-    policy: { mode: box.outboundEnabled ? 'enabled' : 'disabled', allow_net: box.outboundAllowNet ?? [] },
+    policy: box.outboundEnabled
+      ? { mode: 'enabled', allow_net: box.outboundAllowNet ?? [] }
+      : { mode: 'disabled', allow_net: [] },
   }
-  if (!validOutboundSnapshot(result)) throw new ServiceUnavailableException('Stored outbound policy is invalid')
+  if (!validOutboundObservation(result)) throw new ServiceUnavailableException('Stored outbound policy is invalid')
   return result
 }
 

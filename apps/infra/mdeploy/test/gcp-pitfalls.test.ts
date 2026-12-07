@@ -444,21 +444,16 @@ test('the volume grant cannot reach the bucket the staged binary lives in', () =
 })
 
 test('the API is told to apply its own schema, as the incumbent stack tells it', () => {
-  /*
-   * `stack/api.ts` — the path that deploys today — sets this unconditionally.
-   * The port dropped it, which changes nothing against a database that already
-   * has a schema and is fatal against one that does not: the first deploy of a
-   * new stage connects and exits on `42P01 undefined_table`, with every
-   * resource created and nothing in the deploy having failed.
-   */
   for (const home of ['aws', 'gcp'] as const) {
     assert.equal(apiEnvironment(home).RUN_MIGRATIONS, 'true', `${home} deploys an unmigrated database`)
   }
 })
 
 test('a phased rollout keeps API startup migrations disabled', () => {
-  assert.equal(apiEnvironment('gcp', { RUN_MIGRATIONS: 'false' }).RUN_MIGRATIONS, 'false')
-  assert.throws(() => apiEnvironment('gcp', { RUN_MIGRATIONS: 'fales' }), /RUN_MIGRATIONS/)
+  for (const home of ['aws', 'gcp'] as const) {
+    assert.equal(apiEnvironment(home, { RUN_MIGRATIONS: 'false' }).RUN_MIGRATIONS, 'false')
+    assert.throws(() => apiEnvironment(home, { RUN_MIGRATIONS: 'fales' }), /RUN_MIGRATIONS/)
+  }
 })
 
 // ── who may invoke the control plane ────────────────────────────────────────

@@ -13,7 +13,7 @@ import (
 
 // BoxliteSetOutboundNetwork handles a complete replacement, never a patch.
 func BoxliteSetOutboundNetwork(ctx *gin.Context) {
-	if len(ctx.Request.Header.Values("If-Match")) != 0 || len(ctx.Request.Header.Values("X-Boxlite-Outbound-Revision")) != 0 {
+	if len(ctx.Request.Header.Values("If-Match")) != 0 || len(ctx.Request.Header.Values("X-Boxlite-Outbound-Revision")) != 0 || len(ctx.Request.Header.Values(outboundBootHeader)) != 0 {
 		respondError(ctx, http.StatusBadRequest, "use the revisioned snapshot resource for conditional replacement", "UnsupportedError", "unsupported")
 		return
 	}

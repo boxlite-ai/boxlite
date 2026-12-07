@@ -411,6 +411,37 @@ GET does not reconcile pending or wait behind the writer's row lock.
 A later mutation may finalize a completed pending candidate before checking its public precondition; stale callers then receive 412.
 An unconditional complete replacement may fence unresolved older requests through a fresh CAS.
 
+Cloud retains earlier reservations under the Box row lock. It confirms an earlier winner only if the current Runner reports the exact policy and revision and no remaining reservation can still apply against that revision. At capacity, it can resume the current boot's latest reservation before reserving a different requested policy.
+
+Migration completion records the target Runner beside the existing reservations. A Box with no control record starts at revision `initial`. While the imported Box is stopped, status stays pending and policy GET returns the last committed Cloud policy.
+
+After the target starts, a conditional update can first settle a recognized imported policy using a fresh revision, or the caller can submit a complete replacement for the current Runner. A handoff with all 16 source reservations occupied can reserve one target attempt while retaining the source evidence. Exact target confirmation retires those reservations.
+
+Runners that advertise `revision-recovery-v1` report the boot identity for the observed policy. Recovery binds the candidate to that boot and its original expected live revision. A restart may restore the same policy revision, but the old boot's request is refused by Runtime.
+
+```mermaid
+sequenceDiagram
+    participant M as Migration receiver
+    participant DB as Cloud Box row
+    participant C as Cloud coordinator
+    participant R as Target Runner and Runtime
+    M->>DB: Commit target Runner and handoff marker together
+    Note over DB: Keep source reservations until target confirmation
+    R->>R: Start imported Box with a new boot identity
+    C->>R: Read effective policy, revision and boot identity
+    C->>DB: Reserve target candidate against observed revision
+    C->>R: Recover candidate for the observed boot
+    alt The boot still matches the reservation
+        R-->>C: Confirm exact live and persistent policy
+        C->>DB: Commit target revision and retire source reservations
+    else Target restarted again before dispatch
+        R-->>C: Refuse the stale boot before applying policy
+        Note over C,DB: Retain evidence for reconciliation
+    end
+```
+
+An older `revision-v1` Runner can still apply a replacement against settled state. A recovery that requires an unresolved live revision on such a Runner returns a conflict. Upgrade the Runner pool before enabling Cloud writers that need recovery, and settle retained work before downgrading.
+
 Run `make test:apps:api TEST_FILES=outbound-policy.store.integration` with loopback `DB_HOST`, `DB_PORT`, `DB_USERNAME`, and `DB_DATABASE`.
 The suite owns a temporary schema and a PostgreSQL frame proxy that disconnects before forwarding COMMIT or before forwarding its server completion.
 It combines real transactions and HTTP with a controlled Runner peer; it does not exercise a guest VM or deployed Cloud instance.
@@ -424,9 +455,15 @@ Public policy GET returns the existing policy object with a strong revision ETag
 Policy PUT retains its complete-replacement body and accepts optional HTTP `If-Match`, including strong tag lists and wildcard matching.
 The coordinator allocates candidate revisions; caller-supplied internal candidate headers are rejected.
 
+For a disabled legacy Box, Cloud reads the effective policy as disabled with an empty `allow_net`, even if the stored row has old rules. New writes still reject a nonempty list in disabled mode.
+
 Public lists ignore empty elements; an empty list matches no revision, while weak tags never satisfy strong comparison.
 Wildcard stands alone, and the complete field is validated before any matching tag can authorize a mutation.
 Only HTTP SP and HTAB count as surrounding whitespace, including on internal single-revision control resources.
+
+An idempotency key for outbound PUT binds the policy body and the normalized `If-Match` condition. A matching replay returns the original body and strong ETag without sending another update. The same key with a different condition returns 409.
+
+Outbound records whose older fingerprint did not include the precondition remain reserved until they expire. Drain writers that use the old fingerprint before changing it across replicas. Before downgrading, keep a compatible replay reader until the last newer outbound record expires under the existing 24-hour retention.
 
 These rules follow [RFC 9110 list parsing and whitespace](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6).
 
@@ -441,22 +478,36 @@ It checks canonical, organization-prefixed, and legacy paths; it does not boot t
 
 `NetworkHandle::outbound_status` compares a durable snapshot with the backend's observed snapshot and installation phase.
 It reports `persisted`, optional `observed`, overall `application_state`, optional `pending_revision`, and optional `observation_error` outside user policy JSON.
-The durable policy, revision, pending attempt, and VM identity come from one SQLite row version.
+The durable policy, revision, pending attempts, and VM identity come from one SQLite row version.
 Neither this status call nor `outbound_snapshot` acquires the mutating Box operation lock, so reads remain available during a pending update.
 Both calls leave pending records and policy unchanged.
 
 Overall `confirmed` requires an exact policy/revision match, a confirmed backend phase, and no durable pending attempt.
 A pending backend phase remains `pending`; any mismatch or unresolved attempt is `uncertain`.
-Backend observation has a ten-second bound; a failed observation retains durable intent and a diagnostic without claiming live confirmation.
+
+Backend observation has a ten-second bound. The response limit is the larger of 256 KiB and the encoded size bound of the startup allowlist.
+
+Failed observations preserve durable intent and include a diagnostic.
 An unsupported backend returns an explicit unsupported error.
+
 A stopped Box returns uncertainty without starting a VM; a handle from an older VM epoch cannot query through its cached backend.
 A newly acquired running handle can read the existing control socket without booting or attaching the guest.
 
-After coordinator loss, a surviving backend can report the confirmed pending candidate while durable policy still identifies its predecessor.
-GET preserves that divergence as uncertainty.
-A subsequent mutating operation can reconcile the matching confirmed candidate before evaluating the caller's precondition; a caller using the predecessor then receives `PreconditionFailed`.
-When the backend restarts from committed policy, matching the old durable revision still does not resolve the pending attempt.
-A new unconditional complete intent can replace that uncertain state with a fresh candidate through CAS.
+After coordinator loss, a surviving backend can report an earlier confirmed candidate even if a newer update is unresolved. Status reports the latest pending revision.
+
+Recovery verifies that queued successors cannot apply to the earlier candidate. It then settles that candidate and evaluates the caller's precondition.
+
+On a verified fresh VM run, the coordinator drops requests bound to the previous VM and retains untagged records until exact readback resolves them.
+
+At 16 outstanding writes, a complete update can reserve one extra revision carrying the current effective policy. Readback of that revision proves earlier requests against its predecessor cannot apply. The requested update can then proceed.
+
+Some installed allowlists exceed the 64 KiB gvproxy write limit. In that case the extra revision carries the caller's valid complete policy, allowing the coordinator to replace the large snapshot without sending it back.
+
+gvproxy admits one versioned write per candidate revision at a time, including queued writes.
+
+Status preserves stored hostname spellings accepted by the startup matcher, including a trailing root dot or a host/port rule. New writes still use the strict replacement grammar. For example, an installed `api.example.com.:443` can be read unchanged and replaced with a valid policy.
+
+An active recovery record may contain multiple candidates or VM metadata. Before downgrading the Runtime, quiesce updates and use the compatible Runtime to settle all pending records.
 
 Recovery acceptance uses real SQLite storage and a real gvproxy instance over its Unix control socket.
 A test-only cancellation point stops the coordinator after a matching backend ACK and before durable commit, then reacquires the Box handle with the backend surviving or restarting.
@@ -511,7 +562,10 @@ Observing the expected revision does not prove rejection while the original requ
 Keep uncertainty until completion or fencing is established; this contract does not require a new fencing API.
 
 After confirmed application, persistence failure can trigger conditional compensation against the candidate revision.
-Restoration uses a fresh token, so stale clients cannot succeed after a change-and-restore cycle.
+Restoration uses a fresh token and is recorded durably before dispatch.
+
+The coordinator checks write syntax and size before reserving a restoration. If it cannot send the previous policy, it keeps the applied candidate's recovery record.
+
 Do not replay or compensate blindly after an ambiguous timeout.
 
 If recovery cannot confirm both application and persistence, return failure and preserve readback diagnostics.
@@ -556,6 +610,7 @@ sequenceDiagram
             alt Persistence succeeds
                 Note over C,D: Application and persistence confirmed
             else Persistence fails
+                C->>D: Save compensation intent with fresh token
                 C->>S: Conditional compensation against candidate with fresh token
                 C->>D: Persist restoration if application confirmed
                 Note over C,D: Unconfirmed restoration or persistence remains uncertain

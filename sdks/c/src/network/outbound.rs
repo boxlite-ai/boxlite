@@ -40,6 +40,23 @@ pub unsafe extern "C" fn boxlite_network_outbound_status(
     }
 }
 
+/// Read the private recovery snapshot and boot identity as JSON.
+/// On success, release *out_json with boxlite_free_string. On error it is NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_network_outbound_recovery_status(
+    network: *mut CBoxNetworkHandle,
+    out_json: *mut *mut c_char,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe {
+        read_json(network, out_json, out_error, |network| {
+            network
+                .tokio_rt
+                .block_on(network.handle.outbound_recovery_status())
+        })
+    }
+}
+
 /// Apply a trusted coordinator's complete policy and fresh candidate revision.
 /// Inputs are borrowed UTF-8 strings for the call; revisions are outside policy JSON.
 /// Ok with *out_applied=1 means applied; Ok with 0 means the precondition failed.
@@ -47,6 +64,53 @@ pub unsafe extern "C" fn boxlite_network_outbound_status(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boxlite_network_replace_outbound_snapshot(
     network: *mut CBoxNetworkHandle,
+    expected_revision: *const c_char,
+    candidate_revision: *const c_char,
+    policy_json: *const c_char,
+    out_applied: *mut u8,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe {
+        write_snapshot(
+            network,
+            None,
+            expected_revision,
+            candidate_revision,
+            policy_json,
+            out_applied,
+            out_error,
+        )
+    }
+}
+
+/// Recover a trusted reservation against the supplied boot and live revision.
+/// The expected revision remains fixed across retries. *out_applied follows the snapshot ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_network_recover_outbound_snapshot(
+    network: *mut CBoxNetworkHandle,
+    boot_id: *const c_char,
+    expected_revision: *const c_char,
+    candidate_revision: *const c_char,
+    policy_json: *const c_char,
+    out_applied: *mut u8,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe {
+        write_snapshot(
+            network,
+            Some(boot_id),
+            expected_revision,
+            candidate_revision,
+            policy_json,
+            out_applied,
+            out_error,
+        )
+    }
+}
+
+unsafe fn write_snapshot(
+    network: *mut CBoxNetworkHandle,
+    boot_id: Option<*const c_char>,
     expected_revision: *const c_char,
     candidate_revision: *const c_char,
     policy_json: *const c_char,
@@ -68,9 +132,18 @@ pub unsafe extern "C" fn boxlite_network_replace_outbound_snapshot(
                 revision: unsafe { revision(candidate_revision, "candidate_revision") }?,
             },
         )?;
-        let outcome = network
-            .tokio_rt
-            .block_on(network.handle.replace_outbound_snapshot(replacement))?;
+        let outcome = if let Some(boot_id) = boot_id {
+            let boot_id = unsafe { revision(boot_id, "boot_id") }?;
+            network.tokio_rt.block_on(
+                network
+                    .handle
+                    .recover_outbound_snapshot(boot_id.as_str(), replacement),
+            )?
+        } else {
+            network
+                .tokio_rt
+                .block_on(network.handle.replace_outbound_snapshot(replacement))?
+        };
         unsafe {
             *out_applied = u8::from(outcome == OutboundReplaceOutcome::Applied);
         }

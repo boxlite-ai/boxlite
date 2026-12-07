@@ -151,7 +151,10 @@ function storedResponse(raw: string): ReplayResponse | undefined {
       (!value.headers ||
         typeof value.headers !== 'object' ||
         Object.entries(value.headers).some(
-          ([key, item]) => !['content-type', 'location'].includes(key) || typeof item !== 'string',
+          ([key, item]) =>
+            !['content-type', 'location', 'etag'].includes(key) ||
+            typeof item !== 'string' ||
+            (key === 'etag' && !/^"[A-Za-z0-9_-]{1,128}"$/.test(item)),
         ))
     )
       return undefined

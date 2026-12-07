@@ -17,6 +17,7 @@ import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
 import { getMigrateJobLockKey } from '../utils/lock-key.util'
+import { bindImportedOutboundOwner } from '../stores/outbound-policy.store'
 
 /** The jobs a migration hands out, and the only ones this receiver answers for. */
 const MIGRATION_JOB_TYPES: ReadonlySet<JobType> = new Set([
@@ -220,12 +221,7 @@ export class BoxMigrationJobReceiver {
         //  compares against, and this is the last step that reads it: past the
         //  commit point the migration only discards what it left behind, and a
         //  re-drain re-copies the box's own `updatedAt` when it claims the row.
-        await entityManager
-          .createQueryBuilder()
-          .update(Box)
-          .set({ runnerId: targetRunnerId })
-          .where('id = :id', { id: box.id })
-          .execute()
+        await bindImportedOutboundOwner(entityManager, box.id, targetRunnerId)
 
         await this.updateMigration(entityManager, box.id, BoxMigrationState.PENDING_IMPORT, {
           state: BoxMigrationState.PENDING_DISCARD_EXPORTED,

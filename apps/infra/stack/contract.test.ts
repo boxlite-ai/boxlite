@@ -93,6 +93,70 @@ test('pins the AWS provider used by the deployed stack', () => {
   assert.match(liveConfig, /aws:\s*\{\s*version: '7\.24\.0',\s*region: REGION,/)
 })
 
+test('the incumbent stack supplies the migration setting to the API service', async (t) => {
+  // SST supplies ambient resource types only after its platform is installed.
+  const apiModule = './api.js'
+  const { buildApi } = await import(apiModule)
+  const serviceBoundary = new Error('Captured API service environment')
+  let actual: unknown
+  const globals = {
+    sst: {
+      aws: {
+        Service: class {
+          constructor(_name: string, args: { environment: Record<string, unknown> }) {
+            actual = args.environment.RUN_MIGRATIONS
+            throw serviceBoundary
+          }
+        },
+      },
+    },
+    aws: {
+      getRegionOutput: () => ({ name: 'us-east-1' }),
+      getCallerIdentityOutput: () => ({ accountId: '000000000000' }),
+    },
+    $interpolate: String.raw,
+  }
+  for (const [key, value] of Object.entries(globals)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key)
+    t.after(() => {
+      if (original) Object.defineProperty(globalThis, key, original)
+      else Reflect.deleteProperty(globalThis, key)
+    })
+    Object.defineProperty(globalThis, key, { configurable: true, value })
+  }
+
+  const secret = { value: '' }
+  const generated = { result: '' }
+  const port = { apply: (format: (value: number) => string) => format(1234) }
+  const input = {
+    foundation: { db: { port }, redis: { port }, storage: {} },
+    serviceDomain: () => ({}),
+    oidcClientId: secret,
+    accountLinkSecret: secret,
+    posthogApiKey: secret,
+    svixAuthToken: secret,
+    encryptionKey: generated,
+    encryptionSalt: generated,
+    proxyApiKey: generated,
+    adminApiKey: generated,
+    defaultRunnerApiKey: generated,
+    clickHouseResources: { mode: 'disabled' },
+  }
+  const original = process.env.RUN_MIGRATIONS
+  t.after(() => {
+    if (original === undefined) delete process.env.RUN_MIGRATIONS
+    else process.env.RUN_MIGRATIONS = original
+  })
+
+  process.env.RUN_MIGRATIONS = 'false'
+  await assert.rejects(buildApi(input), (error: unknown) => error === serviceBoundary)
+  assert.equal(actual, 'false')
+
+  delete process.env.RUN_MIGRATIONS
+  await assert.rejects(buildApi(input), (error: unknown) => error === serviceBoundary)
+  assert.equal(actual, 'true')
+})
+
 test('pins every Service load balancer type at the provider boundary', () => {
   const services = [
     {

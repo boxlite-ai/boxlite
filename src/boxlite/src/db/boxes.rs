@@ -17,7 +17,7 @@ use std::sync::{
 };
 
 use crate::BaseDiskID;
-use crate::litebox::box_impl::outbound::OutboundControl;
+use crate::litebox::box_impl::outbound::{MAX_OUTBOUND_RECORDS, OutboundControl};
 use crate::litebox::config::BoxConfig;
 use crate::runtime::id::BoxID;
 use crate::runtime::types::BoxState;
@@ -519,7 +519,21 @@ fn validate_outbound_control(
     box_id: &str,
     control: OutboundControl,
 ) -> BoxliteResult<OutboundControl> {
-    if let Some(pending) = &control.pending {
+    if control.attempts().count() > MAX_OUTBOUND_RECORDS
+        || (control.pending.is_none() && !control.earlier.is_empty())
+        || control.attempts().filter(|attempt| attempt.fence).count() > 1
+    {
+        return Err(BoxliteError::Database(format!(
+            "invalid outbound control history for {box_id}"
+        )));
+    }
+    let mut revisions = std::collections::HashSet::new();
+    for pending in control.attempts() {
+        if !revisions.insert(pending.candidate.revision.as_str()) {
+            return Err(BoxliteError::Database(format!(
+                "duplicate outbound candidate revision for {box_id}"
+            )));
+        }
         crate::net::OutboundReplacement::new(pending.expected.clone(), pending.candidate.clone())
             .map_err(|e| {
             BoxliteError::Database(format!(

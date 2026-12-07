@@ -49,6 +49,12 @@ type OutboundStatus struct {
 	ObservationError string                   `json:"observation_error,omitempty"`
 }
 
+// OutboundRecoveryStatus binds a status observation to the current Box boot.
+type OutboundRecoveryStatus struct {
+	OutboundStatus
+	BootID string `json:"boot_id,omitempty"`
+}
+
 // OutboundReplaceOutcome must be checked even when the returned error is nil.
 type OutboundReplaceOutcome string
 
@@ -72,6 +78,15 @@ func (n *Network) OutboundStatus(ctx context.Context) (OutboundStatus, error) {
 	var result OutboundStatus
 	err := n.readOutbound(ctx, &result, func(handle *C.CBoxNetworkHandle, value **C.char, failure *C.CBoxliteError) C.enum_BoxliteErrorCode {
 		return C.boxlite_network_outbound_status(handle, value, failure)
+	})
+	return result, err
+}
+
+// OutboundRecoveryStatus reads boot-bound status for the private Runner control API.
+func (n *Network) OutboundRecoveryStatus(ctx context.Context) (OutboundRecoveryStatus, error) {
+	var result OutboundRecoveryStatus
+	err := n.readOutbound(ctx, &result, func(handle *C.CBoxNetworkHandle, value **C.char, failure *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.boxlite_network_outbound_recovery_status(handle, value, failure)
 	})
 	return result, err
 }
@@ -106,6 +121,18 @@ func (n *Network) readOutbound(ctx context.Context, result any, read func(*C.CBo
 // The coordinator allocates a fresh Box-scoped revision once and preserves it end to end.
 // A rejected precondition is a distinct outcome; errors can leave application uncertain.
 func (n *Network) ReplaceOutboundSnapshot(ctx context.Context, expected string, candidate OutboundSnapshot) (OutboundReplaceOutcome, error) {
+	return n.writeOutboundSnapshot(ctx, "", expected, candidate)
+}
+
+// RecoverOutboundSnapshot resumes a reservation without changing its boot or expected revision.
+func (n *Network) RecoverOutboundSnapshot(ctx context.Context, bootID, expected string, candidate OutboundSnapshot) (OutboundReplaceOutcome, error) {
+	if !ValidOutboundRevision(bootID) {
+		return "", &Error{Code: ErrInvalidArgument, Message: "invalid outbound boot identity"}
+	}
+	return n.writeOutboundSnapshot(ctx, bootID, expected, candidate)
+}
+
+func (n *Network) writeOutboundSnapshot(ctx context.Context, bootID, expected string, candidate OutboundSnapshot) (OutboundReplaceOutcome, error) {
 	if n == nil {
 		return "", ErrRuntimeClosed
 	}
@@ -139,7 +166,15 @@ func (n *Network) ReplaceOutboundSnapshot(ctx context.Context, expected string, 
 	defer runtime.KeepAlive(n)
 	var applied C.uint8_t
 	var failure C.CBoxliteError
-	if C.boxlite_network_replace_outbound_snapshot(n.handle, previous, revision, policy, &applied, &failure) != C.Ok {
+	var code C.enum_BoxliteErrorCode
+	if bootID == "" {
+		code = C.boxlite_network_replace_outbound_snapshot(n.handle, previous, revision, policy, &applied, &failure)
+	} else {
+		boot := C.CString(bootID)
+		defer C.free(unsafe.Pointer(boot))
+		code = C.boxlite_network_recover_outbound_snapshot(n.handle, boot, previous, revision, policy, &applied, &failure)
+	}
+	if code != C.Ok {
 		return "", freeError(&failure)
 	}
 	if applied == 1 {

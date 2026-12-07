@@ -16,6 +16,8 @@ enum Reply {
     BeforeApply,
     Pending,
     Delayed,
+    DelayedRestoration,
+    NicFailure,
     Held,
     Unsupported,
     ReadError,
@@ -31,6 +33,7 @@ struct RevisionBackend {
     release: Arc<Semaphore>,
     late: Arc<Mutex<Option<JoinHandle<bool>>>>,
     advance_after_ack: Arc<AtomicBool>,
+    bounded_retry: Arc<AtomicBool>,
     entered: Arc<Notify>,
     legacy_calls: Arc<AtomicUsize>,
 }
@@ -51,6 +54,11 @@ fn replacement(expected: &str, candidate: OutboundSnapshot) -> OutboundReplaceme
 
 #[async_trait::async_trait]
 impl NetworkBackend for RevisionBackend {
+    async fn outbound_recovery_status(&self) -> BoxliteResult<(OutboundSnapshotStatus, bool)> {
+        let observed = self.outbound_snapshot().await?;
+        Ok((observed, self.bounded_retry.load(Ordering::SeqCst)))
+    }
+
     async fn outbound_snapshot(&self) -> BoxliteResult<OutboundSnapshotStatus> {
         let reply = *self.reply.lock().unwrap();
         match reply {
@@ -78,6 +86,15 @@ impl NetworkBackend for RevisionBackend {
     ) -> BoxliteResult<OutboundReplaceOutcome> {
         let first = self.calls.lock().unwrap().is_empty();
         self.calls.lock().unwrap().push(replacement.clone());
+        if serde_json::to_vec(&replacement.candidate().policy)
+            .unwrap()
+            .len()
+            > 64 * 1024
+        {
+            return Err(BoxliteError::Network(
+                "replacement exceeds gvproxy's request limit".into(),
+            ));
+        }
         if first {
             let (path, id) = self.probe.lock().unwrap().clone().unwrap();
             let database = rusqlite::Connection::open(path).unwrap();
@@ -98,7 +115,7 @@ impl NetworkBackend for RevisionBackend {
                 "timeout before known completion".into(),
             ));
         }
-        if matches!(reply, Reply::Delayed) {
+        if matches!(reply, Reply::Delayed) || !first && matches!(reply, Reply::DelayedRestoration) {
             let observed = self.observed.clone();
             let release = self.release.clone();
             let replacement = replacement.clone();
@@ -119,6 +136,16 @@ impl NetworkBackend for RevisionBackend {
         let mut observed = self.observed.lock().unwrap();
         if observed.snapshot.revision != *replacement.expected() {
             return Ok(OutboundReplaceOutcome::PreconditionFailed);
+        }
+        if matches!(reply, Reply::NicFailure) {
+            // A failed enable keeps the disabled predecessor, while a failed
+            // disable publishes its candidate before the driver operation.
+            if replacement.candidate().policy.mode == NetworkMode::Disabled {
+                observed.snapshot = replacement.candidate().clone();
+                *self.reply.lock().unwrap() = Reply::Ack;
+            }
+            observed.application_state = OutboundApplicationState::Uncertain;
+            return Err(BoxliteError::Network("NIC transition failed".into()));
         }
         observed.snapshot = replacement.candidate().clone();
         observed.application_state = if matches!(reply, Reply::Pending) {
@@ -157,6 +184,7 @@ async fn fixture(reply: Reply) -> (StartFixture, RevisionBackend) {
         release: Arc::new(Semaphore::new(0)),
         late: Default::default(),
         advance_after_ack: Default::default(),
+        bounded_retry: Default::default(),
         entered: Default::default(),
         legacy_calls: Default::default(),
     };
@@ -177,6 +205,85 @@ fn control(bx: &BoxImpl) -> Option<OutboundControl> {
 
 fn database(bx: &BoxImpl) -> rusqlite::Connection {
     rusqlite::Connection::open(bx.runtime.layout.db_dir().join("boxlite.db")).unwrap()
+}
+
+fn set_fixture_boot(bx: &BoxImpl, started_at: chrono::DateTime<chrono::Utc>) {
+    let mut state = bx.state.write();
+    state.set_pid(Some(2_000_000_000));
+    state.started_at = Some(started_at);
+    bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+}
+
+#[tokio::test]
+async fn outbound_recovery_refuses_an_earlier_boot_with_the_same_revision() {
+    let (fixture, backend) = fixture(Reply::Ack).await;
+    let bx = &fixture.box_impl;
+    let started_at = chrono::Utc::now();
+    set_fixture_boot(bx, started_at);
+    let earlier_boot = bx
+        .outbound_recovery_status()
+        .await
+        .unwrap()
+        .boot_id
+        .unwrap();
+    set_fixture_boot(bx, started_at + chrono::Duration::seconds(1));
+    assert_eq!(
+        bx.outbound_snapshot().await.unwrap().revision.as_str(),
+        "initial"
+    );
+
+    let result = bx
+        .recover_outbound_snapshot(
+            &earlier_boot,
+            replacement("initial", snapshot("rev-other-boot", NetworkMode::Disabled)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result, OutboundReplaceOutcome::PreconditionFailed);
+    assert!(backend.calls.lock().unwrap().is_empty());
+    let current_boot = bx
+        .outbound_recovery_status()
+        .await
+        .unwrap()
+        .boot_id
+        .unwrap();
+    assert_ne!(current_boot, earlier_boot);
+    assert_eq!(
+        bx.recover_outbound_snapshot(
+            &current_boot,
+            replacement(
+                "initial",
+                snapshot("rev-current-boot", NetworkMode::Disabled)
+            ),
+        )
+        .await
+        .unwrap(),
+        OutboundReplaceOutcome::Applied
+    );
+}
+
+#[tokio::test]
+async fn outbound_recovery_confirms_a_reserved_candidate_already_live() {
+    let (fixture, backend) = fixture(Reply::BeforeApply).await;
+    let bx = &fixture.box_impl;
+    set_fixture_boot(bx, chrono::Utc::now());
+    let candidate = snapshot("rev-live", NetworkMode::Disabled);
+    let request = replacement("initial", candidate.clone());
+    assert!(bx.replace_outbound_snapshot(request.clone()).await.is_err());
+    backend.observed.lock().unwrap().snapshot = candidate.clone();
+
+    let boot = bx
+        .outbound_recovery_status()
+        .await
+        .unwrap()
+        .boot_id
+        .unwrap();
+    let result = bx.recover_outbound_snapshot(&boot, request).await.unwrap();
+
+    assert_eq!(result, OutboundReplaceOutcome::Applied);
+    assert_eq!(bx.outbound_snapshot().await.unwrap(), candidate);
+    assert_eq!(backend.calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -429,6 +536,351 @@ async fn outbound_revision_recovers_completed_pending_attempt_before_next_precon
 }
 
 #[tokio::test]
+async fn outbound_revision_recovers_earlier_candidate_after_uncertain_successor() {
+    let (fixture, backend) = fixture(Reply::Delayed).await;
+    let bx = &fixture.box_impl;
+    let earlier = snapshot("rev-b", NetworkMode::Disabled);
+    assert!(
+        bx.replace_outbound_snapshot(replacement("initial", earlier.clone()))
+            .await
+            .is_err()
+    );
+
+    *backend.reply.lock().unwrap() = Reply::BeforeApply;
+    assert!(
+        bx.update_outbound(OutboundNetworkConfig::default())
+            .await
+            .is_err()
+    );
+    let late = backend.late.lock().unwrap().take().unwrap();
+    backend.release.add_permits(1);
+    assert!(
+        late.await.unwrap(),
+        "the earlier CAS must win on the backend"
+    );
+    assert_eq!(backend.outbound_snapshot().await.unwrap().snapshot, earlier);
+
+    let next = bx
+        .replace_outbound_snapshot(replacement(
+            "initial",
+            snapshot("rev-d", NetworkMode::Enabled),
+        ))
+        .await;
+    assert_eq!(
+        bx.outbound_snapshot().await.unwrap(),
+        earlier,
+        "the earlier backend winner must become the durable snapshot"
+    );
+    assert_eq!(next.unwrap(), OutboundReplaceOutcome::PreconditionFailed);
+    assert_eq!(backend.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn outbound_revision_does_not_reserve_an_oversized_update() {
+    let (fixture, backend) = fixture(Reply::Ack).await;
+    let bx = &fixture.box_impl;
+    let oversized = OutboundNetworkConfig {
+        allow_net: vec!["api.example.com".to_string(); 5_000],
+        ..Default::default()
+    };
+
+    let error = bx.update_outbound(oversized).await.unwrap_err();
+    assert!(backend.calls.lock().unwrap().is_empty());
+    assert!(control(bx).is_none());
+    assert!(matches!(error, BoxliteError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn outbound_revision_keeps_applied_identity_if_restoration_exceeds_wire_limit() {
+    let (fixture, backend) = fixture(Reply::Ack).await;
+    let bx = &fixture.box_impl;
+    let mut predecessor = snapshot("initial", NetworkMode::Enabled);
+    predecessor.policy.allow_net = vec!["api.example.com".to_string(); 5_000];
+    bx.runtime
+        .box_manager
+        .save_outbound(bx.id(), &predecessor.policy)
+        .unwrap();
+    backend.observed.lock().unwrap().snapshot = predecessor;
+
+    let db = database(bx);
+    db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
+    let candidate = snapshot("rev-b", NetworkMode::Disabled);
+    let result = bx
+        .replace_outbound_snapshot(replacement("initial", candidate.clone()))
+        .await;
+    db.execute_batch("DROP TRIGGER reject_candidate").unwrap();
+    assert_eq!(
+        backend.calls.lock().unwrap().len(),
+        1,
+        "an unsendable restoration must never be dispatched"
+    );
+    assert!(matches!(result, Err(BoxliteError::Database(_))));
+    assert_eq!(control(bx).unwrap().pending.unwrap().candidate, candidate);
+
+    let next = replacement("initial", snapshot("rev-next", NetworkMode::Enabled));
+    assert_eq!(
+        bx.replace_outbound_snapshot(next).await.unwrap(),
+        OutboundReplaceOutcome::PreconditionFailed
+    );
+    assert_eq!(bx.persisted_outbound().unwrap(), candidate);
+    assert!(control(bx).unwrap().pending.is_none());
+}
+
+#[tokio::test]
+async fn outbound_revision_can_advance_when_failed_enables_fill_history() {
+    let (fixture, backend) = fixture(Reply::Ack).await;
+    let bx = &fixture.box_impl;
+    let disabled = snapshot("disabled-a", NetworkMode::Disabled);
+    assert_eq!(
+        bx.replace_outbound_snapshot(replacement("initial", disabled.clone()))
+            .await
+            .unwrap(),
+        OutboundReplaceOutcome::Applied
+    );
+
+    *backend.reply.lock().unwrap() = Reply::NicFailure;
+    for _ in 0..16 {
+        assert!(
+            bx.update_outbound(OutboundNetworkConfig::default())
+                .await
+                .is_err()
+        );
+    }
+    bx.update_outbound(disabled.policy.clone()).await.unwrap();
+
+    let calls = backend.calls.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        19,
+        "the update must dispatch a fence before the requested policy"
+    );
+    assert_eq!(calls[17].expected(), &disabled.revision);
+    assert_eq!(calls[17].candidate().policy, disabled.policy);
+    assert_eq!(calls[18].expected(), &calls[17].candidate().revision);
+    assert_eq!(bx.persisted_outbound().unwrap(), *calls[18].candidate());
+}
+
+#[tokio::test]
+async fn outbound_revision_at_capacity_can_replace_an_oversized_installed_policy() {
+    let (fixture, backend) = fixture(Reply::BeforeApply).await;
+    let bx = &fixture.box_impl;
+    let mut installed = snapshot("initial", NetworkMode::Enabled);
+    installed.policy.allow_net = vec!["api.example.com".to_string(); 5_000];
+    assert!(serde_json::to_vec(&installed.policy).unwrap().len() > 64 * 1024);
+    backend.observed.lock().unwrap().snapshot = installed;
+
+    for _ in 0..16 {
+        assert!(
+            bx.update_outbound(OutboundNetworkConfig::default())
+                .await
+                .is_err()
+        );
+    }
+    *backend.reply.lock().unwrap() = Reply::Ack;
+    let replacement = snapshot("unused", NetworkMode::Disabled).policy;
+    bx.update_outbound(replacement.clone()).await.unwrap();
+
+    let calls = backend.calls.lock().unwrap();
+    assert_eq!(calls.len(), 18);
+    assert_eq!(calls[16].expected().as_str(), "initial");
+    assert_eq!(calls[16].candidate().policy, replacement);
+    assert_eq!(calls[17].expected(), &calls[16].candidate().revision);
+    assert_eq!(bx.persisted_outbound().unwrap(), *calls[17].candidate());
+}
+
+#[tokio::test]
+async fn outbound_revision_reuses_the_reserved_identity_for_a_bounded_retry() {
+    let (fixture, backend) = fixture(Reply::BeforeApply).await;
+    let bx = &fixture.box_impl;
+    backend.bounded_retry.store(true, Ordering::SeqCst);
+    let proposed = snapshot("unused", NetworkMode::Disabled).policy;
+    for _ in 0..16 {
+        assert!(bx.update_outbound(proposed.clone()).await.is_err());
+    }
+    let reserved = backend.calls.lock().unwrap().last().unwrap().clone();
+    assert!(bx.update_outbound(proposed.clone()).await.is_err());
+    assert_eq!(
+        control(bx).unwrap().pending.unwrap().candidate,
+        *reserved.candidate(),
+        "a failed bounded retry must keep the original reserved identity"
+    );
+
+    *backend.reply.lock().unwrap() = Reply::Ack;
+    bx.update_outbound(proposed).await.unwrap();
+    let calls = backend.calls.lock().unwrap();
+    assert_eq!(calls.len(), 18);
+    for retry in &calls[16..] {
+        assert_eq!(retry.expected(), reserved.expected());
+        assert_eq!(retry.candidate(), reserved.candidate());
+    }
+    assert_eq!(bx.persisted_outbound().unwrap(), *reserved.candidate());
+    assert!(control(bx).unwrap().pending.is_none());
+}
+
+#[tokio::test]
+async fn outbound_revision_restart_at_capacity_requires_verified_process_identity() {
+    for tagged in [true, false] {
+        let (fixture, backend) = fixture(Reply::Pending).await;
+        let bx = &fixture.box_impl;
+        let mut state = bx.runtime.box_manager.update_box(bx.id()).unwrap();
+        if tagged {
+            state.pid = Some(4111);
+            bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+            *bx.state.write() = state.clone();
+        }
+        let disabled = snapshot("rev-b", NetworkMode::Disabled);
+        assert!(
+            bx.replace_outbound_snapshot(replacement("initial", disabled.clone()))
+                .await
+                .is_err()
+        );
+        *backend.reply.lock().unwrap() = Reply::BeforeApply;
+        for _ in 0..16 {
+            assert!(
+                bx.update_outbound(OutboundNetworkConfig::default())
+                    .await
+                    .is_err()
+            );
+        }
+
+        state.pid = Some(4111);
+        state.started_at = state
+            .started_at
+            .map(|time| time + chrono::Duration::seconds(1));
+        bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+        let rebooted = BoxImpl::new(
+            bx.config.clone(),
+            state,
+            bx.runtime.clone(),
+            bx.runtime.shutdown_token.child_token(),
+        );
+        let original = bx.live.get().unwrap();
+        assert!(
+            rebooted
+                .live
+                .set(LiveState::new(
+                    Box::new(InfoTestHandler(0)),
+                    original.guest_session.clone(),
+                    Some(Box::new(backend.clone())),
+                    None,
+                    BoxMetricsStorage::new(),
+                    Disk::new(
+                        rebooted.layout.disks_dir().join("rebooted.qcow2"),
+                        DiskFormat::Qcow2,
+                        true
+                    ),
+                    None,
+                    #[cfg(target_os = "linux")]
+                    None,
+                ))
+                .is_ok()
+        );
+        *backend.observed.lock().unwrap() = OutboundSnapshotStatus {
+            snapshot: snapshot("initial", NetworkMode::Enabled),
+            application_state: OutboundApplicationState::Confirmed,
+        };
+
+        *backend.reply.lock().unwrap() = Reply::Delayed;
+        assert!(
+            rebooted
+                .update_outbound(disabled.policy.clone())
+                .await
+                .is_err()
+        );
+        let call = backend.calls.lock().unwrap().last().unwrap().clone();
+        assert_eq!(call.expected().as_str(), "initial");
+        assert_eq!(
+            call.candidate().policy.mode,
+            if tagged {
+                NetworkMode::Disabled
+            } else {
+                NetworkMode::Enabled
+            },
+            "untagged history requires a same-mode fence even when the VM restarted",
+        );
+        let retains_original_candidate: bool = database(bx)
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM json_tree(json_extract(box_state.json, '$.outbound_control')) \
+                 WHERE key = 'revision' AND value = 'rev-b') FROM box_state WHERE id = ?1",
+                [bx.id().as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retains_original_candidate, !tagged, "{:?}", control(bx));
+
+        if !tagged {
+            let calls = backend.calls.lock().unwrap().len();
+            assert!(
+                rebooted
+                    .update_outbound(disabled.policy.clone())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                backend.calls.lock().unwrap().len(),
+                calls,
+                "old backends cannot repeat an unanswered fence"
+            );
+        }
+        let late = backend.late.lock().unwrap().take().unwrap();
+        backend.release.add_permits(1);
+        assert!(late.await.unwrap());
+        *backend.reply.lock().unwrap() = Reply::Ack;
+        rebooted
+            .update_outbound(disabled.policy.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            rebooted.persisted_outbound().unwrap().policy,
+            disabled.policy
+        );
+    }
+}
+
+#[tokio::test]
+async fn outbound_revision_waits_for_an_eligible_restoration() {
+    let (fixture, backend) = fixture(Reply::DelayedRestoration).await;
+    let bx = &fixture.box_impl;
+    let db = database(bx);
+    db.execute_batch("CREATE TRIGGER reject_candidate BEFORE UPDATE ON box_state WHEN json_extract(NEW.json, '$.outbound_control.revision') = 'rev-b' BEGIN SELECT RAISE(ABORT, 'candidate commit rejected'); END;").unwrap();
+    let candidate = snapshot("rev-b", NetworkMode::Disabled);
+    assert!(
+        bx.replace_outbound_snapshot(replacement("initial", candidate.clone()))
+            .await
+            .is_err()
+    );
+    db.execute_batch("DROP TRIGGER reject_candidate").unwrap();
+    assert_eq!(
+        backend.outbound_snapshot().await.unwrap().snapshot,
+        candidate
+    );
+    assert_eq!(backend.calls.lock().unwrap().len(), 2);
+
+    let next = replacement("initial", snapshot("rev-c", NetworkMode::Enabled));
+    assert!(
+        matches!(
+            bx.replace_outbound_snapshot(next.clone()).await,
+            Err(BoxliteError::InvalidState(_))
+        ),
+        "exact readback of B cannot settle it while a queued restoration expects B",
+    );
+    assert_eq!(
+        bx.persisted_outbound().unwrap().revision.as_str(),
+        "initial"
+    );
+    let late = backend.late.lock().unwrap().take().unwrap();
+    backend.release.add_permits(1);
+    assert!(late.await.unwrap());
+    let restored = backend.outbound_snapshot().await.unwrap().snapshot;
+    assert_eq!(
+        bx.replace_outbound_snapshot(next).await.unwrap(),
+        OutboundReplaceOutcome::PreconditionFailed,
+    );
+    assert_eq!(bx.persisted_outbound().unwrap(), restored);
+    assert_eq!(backend.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn outbound_revision_serializes_competing_writers_under_the_existing_lock() {
     let (fixture, backend) = fixture(Reply::Held).await;
     let bx = &fixture.box_impl;
@@ -485,17 +937,12 @@ async fn outbound_revision_restoration_persistence_failure_retains_pending_evide
         .unwrap();
     assert!(error.to_string().contains("restoration persistence failed"));
     assert!(error.to_string().contains("uncertain"));
-    assert_eq!(
-        control(bx)
-            .unwrap()
-            .pending
-            .unwrap()
-            .candidate
-            .revision
-            .as_str(),
-        "rev-b"
-    );
     let observed = backend.outbound_snapshot().await.unwrap();
+    assert_eq!(
+        control(bx).unwrap().pending.unwrap().candidate,
+        observed.snapshot,
+        "the acknowledged restoration needs its own durable identity"
+    );
     assert_eq!(observed.snapshot.policy, OutboundNetworkConfig::default());
     assert_ne!(observed.snapshot.revision.as_str(), "initial");
     assert_eq!(
@@ -537,10 +984,7 @@ async fn outbound_revision_old_backend_compatibility_cannot_downgrade_versioned_
         .box_manager
         .save_outbound_control(
             bx.id(),
-            Some(&OutboundControl {
-                revision: OutboundRevision::initial(),
-                pending: None,
-            }),
+            Some(&OutboundControl::settled(OutboundRevision::initial())),
             None,
         )
         .unwrap();

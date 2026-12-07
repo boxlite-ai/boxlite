@@ -1961,13 +1961,32 @@ impl crate::runtime::backend::BoxNetworkBackend for BoxImpl {
         self.persisted_outbound()
     }
 
+    async fn outbound_recovery_status(&self) -> BoxliteResult<crate::net::OutboundRecoveryStatus> {
+        self.read_outbound_recovery_status().await
+    }
+
+    async fn recover_outbound_snapshot(
+        &self,
+        boot_id: &str,
+        replacement: crate::net::OutboundReplacement,
+    ) -> BoxliteResult<crate::net::OutboundReplaceOutcome> {
+        self.replace_outbound_control(
+            replacement.candidate().clone(),
+            outbound::OutboundWrite::Recovery {
+                expected: replacement.expected().clone(),
+                boot_id,
+            },
+        )
+        .await
+    }
+
     async fn replace_outbound_snapshot(
         &self,
         replacement: crate::net::OutboundReplacement,
     ) -> BoxliteResult<crate::net::OutboundReplaceOutcome> {
         self.replace_outbound_control(
             replacement.candidate().clone(),
-            Some(replacement.expected().clone()),
+            outbound::OutboundWrite::Conditional(replacement.expected().clone()),
         )
         .await
     }
@@ -1980,7 +1999,10 @@ impl crate::runtime::backend::BoxNetworkBackend for BoxImpl {
             policy,
             revision: crate::net::OutboundRevision::fresh(),
         };
-        match self.replace_outbound_control(candidate, None).await? {
+        match self
+            .replace_outbound_control(candidate, outbound::OutboundWrite::Complete)
+            .await?
+        {
             crate::net::OutboundReplaceOutcome::Applied => Ok(()),
             crate::net::OutboundReplaceOutcome::PreconditionFailed => {
                 Err(BoxliteError::InvalidState(

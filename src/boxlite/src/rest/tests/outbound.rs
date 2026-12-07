@@ -20,8 +20,17 @@ async fn peer(
     headers: &str,
     body: &str,
 ) -> (NetworkHandle, tokio::task::JoinHandle<(String, String)>) {
+    let (url, server) = recording_peer(status, headers, body).await;
+    (network_at(url), server)
+}
+
+async fn recording_peer(
+    status: u16,
+    headers: &str,
+    body: &str,
+) -> (String, tokio::task::JoinHandle<(String, String)>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let handle = network_at(format!("http://{}", listener.local_addr().unwrap()));
+    let url = format!("http://{}", listener.local_addr().unwrap());
     let response = format!(
         "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
         body.len()
@@ -52,7 +61,7 @@ async fn peer(
         .await
         .unwrap()
     });
-    (handle, server)
+    (url, server)
 }
 
 fn replacement() -> OutboundReplacement {
@@ -64,6 +73,45 @@ fn replacement() -> OutboundReplacement {
         },
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn outbound_rest_public_put_preserves_optional_precondition_on_the_wire() {
+    let policy = OutboundNetworkConfig::default();
+    let (handle, unconditional) = peer(200, "Content-Type: application/json\r\n", "{}").await;
+    handle.update_outbound(policy.clone()).await.unwrap();
+    let (url, conditional) = recording_peer(200, "", "").await;
+    let client = ApiClient::new(&BoxliteRestOptions::new(url)).unwrap();
+    let response = client
+        .authorized_request(Method::PUT, "/boxes/policy-box/network/outbound")
+        .await
+        .unwrap()
+        .header(reqwest::header::IF_MATCH, "\"rev-a\"")
+        .json(&policy)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+
+    let (unconditional_head, unconditional_body) = unconditional.await.unwrap();
+    let (conditional_head, conditional_body) = conditional.await.unwrap();
+    for head in [&unconditional_head, &conditional_head] {
+        assert!(head.starts_with("PUT /v1/boxes/policy-box/network/outbound HTTP/1.1\r\n"));
+    }
+    assert!(
+        !unconditional_head
+            .to_ascii_lowercase()
+            .contains("\r\nif-match:")
+    );
+    assert!(
+        conditional_head
+            .to_ascii_lowercase()
+            .contains("\r\nif-match: \"rev-a\"\r\n")
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&conditional_body).unwrap(),
+        serde_json::from_str::<serde_json::Value>(&unconditional_body).unwrap(),
+    );
 }
 
 #[tokio::test]
