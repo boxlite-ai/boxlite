@@ -107,6 +107,7 @@ func TestAgentResourceForwarding(t *testing.T) {
 		{"empty active turn", "GET", member, "", strings.Replace(stateRecord, `"cursor":"c","active_turn_id":"turn"`, `"cursor":null,"active_turn_id":""`, 1), 1, 200, ""},
 		{"wrong agent", "GET", member, "", "null", 1, 404, "resolve"},
 		{"box missing", "GET", member, "", "null", 1, 404, "box"},
+		{"create in missing box", "POST", collection, create, "null", 1, 404, "box"},
 		{"create conflict", "POST", collection, create, "null", 1, 409, "resolve"},
 		{"state unavailable after create", "POST", collection, create, "null", 1, 503, "state"},
 		{"unsupported config after create", "POST", collection, create, "null", 1, 400, "metadata"},

@@ -36,6 +36,7 @@ func TestAgentControlThroughSDK(t *testing.T) {
 		{"steer with empty text", turn + "/steer", `{"text":""}`, `{"text":""}`, receipt, 200, true, false},
 		{"close unsupported", agent + "/close", "{}", "{}", unsupported, 400, false, false},
 		{"interrupt outside parent", turn + "/interrupt", "", "", missing, 404, true, true},
+		{"steer outside parent", turn + "/steer", `{"text":"focus"}`, "", missing, 404, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -125,6 +126,7 @@ func TestAgentControlRejectsInvalidInputBeforeSubmission(t *testing.T) {
 		{"/close", "[1]", "valid"},
 		{"/turns/turn/interrupt", "{}", "bad key"},
 		{"/close", "{}", strings.Repeat("k", 257)},
+		{"/turns/turn/steer", `{"text":"focus"}`, "bad key"},
 		{"/turns/turn/steer", `{}`, "valid"},
 		{"/turns/turn/steer", `null`, "valid"},
 		{"/turns/turn/steer", `{"text":null}`, "valid"},
