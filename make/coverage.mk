@@ -10,7 +10,6 @@ COVERAGE_REPORT_ARGS = --ignore-filename-regex '(^|/)(src/deps/[^/]+/vendor|src/
 # in and inflate the numbers. As in test:unit:rust, every pass runs even when
 # an earlier one fails, and the recipe exits non-zero if any pass failed.
 define run_unit_coverage
-	@$(MAKE) build:test:jailer-probe
 	@cargo llvm-cov clean --workspace
 	@rc=0; \
 	cargo llvm-cov nextest --no-report --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_CORE_ARGS) $(NEXTEST_FILTER) || rc=$$?; \

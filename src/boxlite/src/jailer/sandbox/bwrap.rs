@@ -188,11 +188,10 @@ impl Sandbox for BwrapSandbox {
     }
 }
 
+/// Static executable the build script compiles for tests that run inside bwrap.
 #[cfg(test)]
 fn jailer_test_probe() -> std::path::PathBuf {
-    std::env::var_os("BOXLITE_TEST_JAILER_PROBE")
-        .expect("run make build:test:jailer-probe and set BOXLITE_TEST_JAILER_PROBE")
-        .into()
+    std::path::PathBuf::from(env!("BOXLITE_TEST_JAILER_PROBE"))
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
