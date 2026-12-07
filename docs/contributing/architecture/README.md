@@ -93,6 +93,21 @@ with the box and rechecked on every local start. The VMM exposes virtualization
 extensions to the guest, then the guest agent grants only its `/dev/kvm` device
 to the OCI workload.
 
+### Guest agent runtime
+
+The guest starts the container zygote before creating Tokio threads. With one
+schedulable vCPU, the guest uses Tokio's `current_thread` runtime; with more
+than one, it uses the multithreaded runtime. On a 1-vCPU guest, blocking the
+runtime thread stalls all async tasks, including RPCs and the child reaper.
+Use `tokio::task::spawn_blocking` for blocking work in async guest paths,
+including synchronous storage I/O, process waits, and PTY handshakes. Do not
+use `block_in_place`, which requires the multithreaded runtime.
+
+The guest binds its listener and schedules the host notification before finishing
+boot preparation. The notification means the listener is bound, not that RPCs
+are already being served. The server processes RPCs only after preparation
+succeeds.
+
 ### Reader/writer locks
 
 `LockGuard::new_async` and `ReadLockGuard::new_async` first await a shared per-ID
