@@ -90,6 +90,24 @@ func requireSpanAttribute(t *testing.T, span sdktrace.ReadOnlySpan, key attribut
 	t.Fatalf("span %s attributes = %v, want %s=%q", span.Name(), span.Attributes(), key, value)
 }
 
+func requireSpanExcludes(t *testing.T, span sdktrace.ReadOnlySpan, sensitive ...string) {
+	t.Helper()
+	for _, event := range span.Events() {
+		for _, attr := range event.Attributes {
+			for _, value := range sensitive {
+				if strings.Contains(attr.Value.AsString(), value) {
+					t.Fatalf("span %s exported sensitive error attribute %s=%q", span.Name(), attr.Key, attr.Value.AsString())
+				}
+			}
+		}
+	}
+	for _, value := range sensitive {
+		if strings.Contains(span.Status().Description, value) {
+			t.Fatalf("span %s exported sensitive status %q", span.Name(), span.Status().Description)
+		}
+	}
+}
+
 func TestExecManagerTracesStartAndWaitAtSDKBoundary(t *testing.T) {
 	recorder := spanRecorder(t)
 	manager := newQuietManager(t)
@@ -142,7 +160,7 @@ func TestExecManagerTracesStartAndWaitAtSDKBoundary(t *testing.T) {
 func TestExecManagerTracesWaitFailure(t *testing.T) {
 	recorder := spanRecorder(t)
 	manager := newQuietManager(t)
-	handle := &telemetryExecHandle{done: make(chan struct{}), waitErr: errors.New("wait failed")}
+	handle := &telemetryExecHandle{done: make(chan struct{}), waitErr: errors.New("wait failed for alice at /home/alice/private")}
 	source := &telemetryExecutionSource{handle: handle}
 
 	id, err := manager.start(context.Background(), source, "box-1", StartOptions{})
@@ -160,23 +178,24 @@ func TestExecManagerTracesWaitFailure(t *testing.T) {
 	if waitSpan == nil || waitSpan.Status().Code != codes.Error {
 		t.Fatalf("Wait span = %#v, want error status", waitSpan)
 	}
-	if len(waitSpan.Events()) == 0 || waitSpan.Events()[0].Name != "exception" {
-		t.Fatalf("Wait span events = %v, want recorded exception", waitSpan.Events())
-	}
+	requireSpanExcludes(t, waitSpan, "alice", "/home/")
 }
 
 func TestExecManagerTracesStartFailure(t *testing.T) {
 	recorder := spanRecorder(t)
 	manager := newQuietManager(t)
-	source := &telemetryExecutionSource{startErr: errors.New("start denied")}
+	startErr := errors.New("guest user alice cannot access /home/alice/private")
+	source := &telemetryExecutionSource{startErr: startErr}
 
-	if _, err := manager.start(context.Background(), source, "box-1", StartOptions{}); err == nil {
-		t.Fatal("expected start failure")
+	_, err := manager.start(context.Background(), source, "box-1", StartOptions{})
+	if !errors.Is(err, startErr) {
+		t.Fatalf("start error = %v, want original error", err)
 	}
 	span := findRecordedSpan(recorder, "box.exec.start_execution")
 	if span == nil || span.Status().Code != codes.Error {
 		t.Fatalf("StartExecution span = %#v, want error status", span)
 	}
+	requireSpanExcludes(t, span, "alice", "/home/")
 	if findRecordedSpan(recorder, "box.exec.wait") != nil {
 		t.Fatal("failed start must not spawn a Wait span")
 	}
@@ -189,7 +208,7 @@ func TestExecManagerTracesOutputAttachSuccessAndFailure(t *testing.T) {
 		wantCode  codes.Code
 	}{
 		{name: "success", wantCode: codes.Ok},
-		{name: "failure", attachErr: errors.New("output already claimed"), wantCode: codes.Error},
+		{name: "failure", attachErr: errors.New("output claimed by alice at /home/alice/private"), wantCode: codes.Error},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			recorder := spanRecorder(t)
@@ -211,6 +230,7 @@ func TestExecManagerTracesOutputAttachSuccessAndFailure(t *testing.T) {
 			}
 			requireSpanAttribute(t, span, "box_id", "box-1")
 			requireSpanAttribute(t, span, "execution_id", "exec-1")
+			requireSpanExcludes(t, span, "alice", "/home/")
 		})
 	}
 }

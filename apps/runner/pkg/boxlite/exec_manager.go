@@ -438,7 +438,6 @@ func (m *ExecManager) start(ctx context.Context, source executionStarter, boxID 
 		trace.WithAttributes(attribute.String("box_id", boxID)))
 	handle, stdin, id, err := source.start(ctx, opts, exec.stdoutBus, exec.stderrBus)
 	if err != nil {
-		startSpan.RecordError(err)
 		startSpan.SetStatus(codes.Error, "StartExecution failed")
 		startSpan.End()
 		return "", fmt.Errorf("failed to start execution: %w", err)
@@ -469,7 +468,6 @@ func (m *ExecManager) start(ctx context.Context, source executionStarter, boxID 
 		exec.Err = err
 		waitSpan.SetAttributes(attribute.Int("exit_code", exitCode))
 		if err != nil {
-			waitSpan.RecordError(err)
 			waitSpan.SetStatus(codes.Error, "execution Wait failed")
 		} else {
 			waitSpan.SetStatus(codes.Ok, "")
@@ -603,7 +601,6 @@ func (m *ExecManager) attach(ctx context.Context, source executionSource, execut
 		trace.WithAttributes(attribute.String("box_id", execution.BoxID), attribute.String("execution_id", execution.ID)))
 	stream, stdin, err := source.attach(ctx, execution.ID, execution.stdoutBus, execution.stderrBus)
 	if err != nil {
-		attachSpan.RecordError(err)
 		attachSpan.SetStatus(codes.Error, "execution output attach failed")
 		attachSpan.End()
 		return nil, err
