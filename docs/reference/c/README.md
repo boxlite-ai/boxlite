@@ -898,9 +898,10 @@ result via `boxlite_runtime_drain`. `cmd->timeout_secs == 0.0` uses the default
 `0.1..=300.0`. Pass `0` for `max_output_bytes` to use the 1 MiB default;
 non-zero `max_output_bytes` must be in `1024..=10485760` (1 KiB to 10 MiB). On
 success, the callback owns `result` and must free it with
-`boxlite_free_sync_exec_result` (NULL-safe). Shares the strict
-`BoxliteCommand` validation contract documented under
-[BoxliteCommand validation](#boxlitecommand-validation).
+`boxlite_free_sync_exec_result` (NULL-safe). On failure (including timeout),
+`result` is `NULL` and `error` is borrowed; check `error` before reading
+`result`. Shares the strict `BoxliteCommand` validation contract documented
+under [BoxliteCommand validation](#boxlitecommand-validation).
 
 #### BoxliteCommand validation
 
