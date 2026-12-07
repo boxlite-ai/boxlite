@@ -194,3 +194,25 @@ fn add_system_dirs_without_usr_alias_binds_directly() {
         ["--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib"]
     );
 }
+
+#[test]
+fn add_system_dirs_rejects_invalid_destination_even_with_pre_resolved() {
+    let dirs = [
+        SystemDir::Bind("/usr".into()),
+        SystemDir::UsrAlias {
+            path: "/lib".into(),
+            target: "usr/lib".into(),
+        },
+    ];
+
+    for invalid_dest in [Path::new("relative/path"), Path::new("/tmp/../lib")] {
+        let mut bwrap = BwrapCommand::new();
+        bwrap.add_system_dirs(&dirs, &[(invalid_dest, Some(Path::new("/opt/safe")))]);
+        assert_eq!(
+            bwrap.get_args(),
+            ["--ro-bind", "/usr", "/usr", "--ro-bind", "/lib", "/lib"],
+            "invalid destination should fall back to ro-bind: {}",
+            invalid_dest.display()
+        );
+    }
+}

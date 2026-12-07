@@ -360,8 +360,9 @@ fn resolve_destination(dest: &Path) -> Option<PathBuf> {
         Ok(canonical) => return Some(canonical),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // `canonicalize` returns `NotFound` for dangling symlinks too.
-            if std::fs::symlink_metadata(&dest).is_ok() {
-                return None;
+            match std::fs::symlink_metadata(&dest) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return None,
             }
         }
         Err(_) => return None,
@@ -477,29 +478,23 @@ impl BwrapCommand {
             return self;
         }
 
-        let mut seen: std::collections::HashMap<&Path, Option<PathBuf>> =
-            std::collections::HashMap::with_capacity(extra_destinations.len());
-        let resolved_destinations: Vec<(&Path, Option<PathBuf>)> = extra_destinations
-            .iter()
-            .map(|&(dest, pre_resolved)| {
-                let resolved = if let Some(cached) = seen.get(dest) {
-                    cached.clone()
+        let mut resolved_destinations: std::collections::HashMap<
+            &Path,
+            Option<std::borrow::Cow<'_, Path>>,
+        > = std::collections::HashMap::with_capacity(extra_destinations.len());
+        for &(dest, pre_resolved) in extra_destinations {
+            resolved_destinations.entry(dest).or_insert_with(|| {
+                let valid = dest.is_absolute()
+                    && !dest.components().any(|part| part == Component::ParentDir);
+                if !valid {
+                    None
+                } else if let Some(canonical) = pre_resolved {
+                    Some(std::borrow::Cow::Borrowed(canonical))
                 } else {
-                    let valid = dest.is_absolute()
-                        && !dest.components().any(|part| part == Component::ParentDir);
-                    let r = if !valid {
-                        None
-                    } else if let Some(canonical) = pre_resolved {
-                        Some(canonical.to_path_buf())
-                    } else {
-                        resolve_destination(dest)
-                    };
-                    seen.insert(dest, r.clone());
-                    r
-                };
-                (dest, resolved)
-            })
-            .collect();
+                    resolve_destination(dest).map(std::borrow::Cow::Owned)
+                }
+            });
+        }
 
         for dir in dirs {
             match dir {
@@ -509,7 +504,7 @@ impl BwrapCommand {
                     // An explicit mount on either side can change one view but not
                     // the other. Keep independent binds when that is possible.
                     let conflicts = resolved_destinations.iter().any(|(dest, resolved)| {
-                        let Some(resolved) = resolved else {
+                        let Some(resolved) = resolved.as_deref() else {
                             return true;
                         };
                         [path.as_path(), &absolute_target].iter().any(|alias| {
