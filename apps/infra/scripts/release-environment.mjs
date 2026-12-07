@@ -5,11 +5,6 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { sendSlack } from './release-pipeline.mjs'
 
-const origins = new Map([
-  ['dev', 'https://backoffice.dev.boxlite.ai'],
-  ['stage', 'https://backoffice.stage.boxlite.ai'],
-  ['prod', 'https://backoffice.boxlite.ai'],
-])
 const releaseTag = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 const developmentRef = /^(?:#[1-9]\d*|[a-f0-9]{40})$/
 const timeoutCodes = new Set(['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'])
@@ -21,12 +16,16 @@ const problemCodes = new Set([
 
 // A timeout can follow a committed write. The same bearer identifies every replay.
 export async function applyReleaseEnvironment(stage, ref, getIDToken, {
-  request = fetch, wait = sleep, timeoutMs = 30_000,
+  adminApiUrl, request = fetch, wait = sleep, timeoutMs = 30_000,
 } = {}) {
-  const origin = origins.get(stage)
-  if (!origin || typeof ref !== 'string' || ref.length > 100 || /\s/.test(ref)
+  if (!['dev', 'stage', 'prod'].includes(stage) || typeof ref !== 'string' || ref.length > 100 || /\s/.test(ref)
     || !(releaseTag.test(ref) || (stage !== 'prod' && developmentRef.test(ref))))
     return { attempts: 0, reason: 'Invalid deployment stage or ref' }
+
+  const base = URL.parse(adminApiUrl)
+  if (!base || base.protocol !== 'https:' || base.pathname === '/' || base.href !== base.origin + base.pathname)
+    return { attempts: 0, reason: 'BACKOFFICE_ADMIN_API_URL must be an HTTPS admin API base in the selected GitHub Environment' }
+  const endpoint = base.href.replace(/\/$/, '') + '/v1/environment/release'
 
   let token
   try {
@@ -40,7 +39,7 @@ export async function applyReleaseEnvironment(stage, ref, getIDToken, {
     const signal = AbortSignal.timeout(timeoutMs)
     let timeoutReason = 'Request timed out'
     try {
-      const response = await request(origin + '/api/admin/v1/environment/release', {
+      const response = await request(endpoint, {
         method: 'POST', headers, signal, redirect: 'manual',
       })
       if (response.status === 504) {
@@ -48,12 +47,11 @@ export async function applyReleaseEnvironment(stage, ref, getIDToken, {
         // A closed gateway connection still counts as a 504.
         await response.body?.cancel().catch(() => {})
       } else if (response.status !== 200) {
-        const problem = await response.json().catch(error => {
-          if (signal.aborted) throw error
-          return null
-        })
+        // The received status settles retry eligibility even if the error body stalls.
+        const problem = await response.json().catch(() => null)
         const code = problemCodes.has(problem?.code) ? ' ' + problem.code : ''
-        const uncertain = signal.aborted || attempts > 1 || problem?.code === 'environment_set_unverified' ? ' (write outcome unknown)' : ''
+        const unverified = problem?.code === 'environment_set_unverified' || problem?.code === 'environment_release_preparation_unverified'
+        const uncertain = attempts > 1 || unverified || (response.status === 409 && !problem) ? ' (write outcome unknown)' : ''
         return { attempts, reason: 'HTTP ' + response.status + code + uncertain }
       } else {
         const receipt = await response.json()

@@ -83,5 +83,5 @@ esac
   assert.deepEqual(plan.outputs, { deployment_attempt: '${{ steps.applied.outputs.attempt }}' })
   assert.equal(plan.steps.find((s: any) => s.id === 'applied').if, "inputs.apply && inputs.release_sha && inputs.stage == 'dev'")
   assert.equal(workflow.jobs.deploy.steps.find((step: any) => step.uses === './.github/actions/mdeploy').with['api-route'], 'skip')
-  assert.deepEqual(workflow.jobs.deploy.needs, ['resolve', 'prepare', 'plan', 'notify-deploy'])
+  assert.deepEqual(workflow.jobs.deploy.needs, ['resolve', 'plan', 'notify-deploy'])
 })

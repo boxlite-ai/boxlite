@@ -2,7 +2,7 @@
 // Copyright (c) 2026 BoxLite AI
 
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { load } from 'js-yaml'
@@ -32,6 +32,26 @@ test('the workflow entry point loads the deployment tools from the candidate che
     { cwd: infra, encoding: 'utf8' })
   assert.match(help, /usage: npm run mdeploy -- --stage/)
 })
+
+for (const components of ['api', 'runner']) {
+  test('GCP plan admits ' + components + ' only if the candidate mdeploy accepts that scope', async () => {
+    const { jobs } = load(readFileSync(new URL('../../../.github/workflows/mdeploy-all.yml', import.meta.url), 'utf8'))
+    const gate = jobs.plan.steps.find(step => step.name === 'Check component deployment support')
+    const enabled = new Function('inputs', 'steps', 'return ' + gate.if)({ components }, { config: { outputs: { kind: 'artifact-registry' } } })
+    // Compare the workflow decision with the actual deployment parser, with login disabled.
+    for (const apply of [true, false]) {
+      const accepted = new Error('parsed')
+      const parseError = await run({ argv: ['--stage', 'dev2', '--components', components, apply ? '--confirm' : '--diff'],
+        cwd: infra, environment, checkLogin: () => { throw accepted } }).catch(error => error)
+      if (parseError !== accepted) assert.match(parseError.message, /Unknown option --components/)
+      const admission = enabled ? spawnSync('bash', ['-c', gate.run], { cwd: infra, encoding: 'utf8',
+        env: { ...process.env, ...environment, STAGE: 'dev2', KIND: 'artifact-registry', COMPONENTS: components,
+          APPLY: String(apply), CONFIRMED: 'true', GITHUB_WORKSPACE: fileURLToPath(new URL('../../../', import.meta.url)) } }) : { status: 0, stderr: '' }
+      assert.equal(admission.status === 0, parseError === accepted, components + ': ' + parseError.message + ' / ' + admission.stderr)
+      if (parseError !== accepted) assert.match(admission.stderr, /Unknown option --components/)
+    }
+  })
+}
 
 function snapshot(version, corrupt) {
   const values = Object.fromEntries(Object.values(config.envSelectGroup).flat().map(k => [k, version]))

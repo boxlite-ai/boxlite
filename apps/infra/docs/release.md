@@ -34,11 +34,19 @@ The Runner package at `ghcr.io/boxlite-ai/boxlite/runner` must allow anonymous p
 
 Both entry points prepare the selected GitHub Environment while holding the stage lock. A preview can write the approved mstage configuration. Confirm a protected stage before requesting preview or apply.
 
+For a commit or PR, the selected image and Runner builds must succeed before the final deployment job requests Environment approval. That job prepares mstage after approval. If a build fails or the final approval is rejected or cancelled, the callback never starts.
+
+A stable tag uses the workflow commit’s deployment CLI and imports published artifacts in one approved job. For a GCP single-component request, the workflow checks the resolved CLI with the requested component and preview/apply flags before the callback. The check stops before cloud target creation.
+
+Set the Actions variable `BACKOFFICE_ADMIN_API_URL` on each deployment GitHub Environment to its Backoffice console’s HTTPS admin API base, including `/api/admin`. The callback appends `/v1/environment/release`. If the variable is missing or invalid, the job skips token issuance, sends the usual Slack advisory and continues with latest.
+
 The callback job name records the stage, canonical selector and pinned infrastructure SHA. It uses the workflow checkout to obtain a stage-scoped OIDC token and sends an empty POST to Backoffice. An independent deployment selects the most recently approved exact-name application in that stage. A Backoffice dispatch can acknowledge its prepared version with `already_set`.
 
 The deploy process reads the receipt’s `mstageVersion` once. It verifies the candidate’s declared digest and selects the deploy and service groups from that same in-memory snapshot. A concurrent change to latest cannot change those inputs.
 
-Timeouts and HTTP 504 permit three retries after the first request with the same bearer. A terminal callback failure sends one advisory to the selected deployment Slack channel and continues with latest. A lost response or unverified write leaves the write outcome unknown. An unreadable pinned version or latest-only tool also sends one advisory and reads latest once. A digest mismatch, missing required group value or unreadable latest blocks the engine. Slack delivery failure does not block deployment.
+A request timeout before a status arrives, a timeout reading a success receipt, or HTTP 504 permits up to three retries with the same bearer. Once a terminal error status such as 404 or 409 arrives, a stalled error body only omits the optional Backoffice error code. A terminal callback failure sends one Slack advisory with the HTTP status when available, identifies an uncertain write, and continues with latest.
+
+An unreadable pinned version or latest-only tool also sends one advisory and reads latest once. A digest mismatch, missing required group value or unreadable latest blocks the engine. Slack delivery failure does not block deployment.
 
 ### Review a failed dev E2E
 

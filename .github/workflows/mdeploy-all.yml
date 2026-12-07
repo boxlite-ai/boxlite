@@ -534,18 +534,31 @@ jobs:
           ACCEPTED_TAG: ${{ inputs.stage == 'prod' && inputs.accepted_attempt && inputs.ref || '' }}
         run: node apps/infra/scripts/release-pipeline.mjs approval
 
-  prepare:
-    name: ${{ format('mstage release env v1 | {0} | {1} | {2}', needs.resolve.outputs.stage, needs.resolve.outputs.selector, needs.resolve.outputs.infra_sha) }}
-    needs: resolve
-    if: ${{ needs.resolve.outputs.version == '' && (github.ref == 'refs/heads/main' || inputs.stage == 'dev' || inputs.stage == 'stage') }}
-    environment: ${{ inputs.stage }}
-    runs-on: ubuntu-latest
+  # Each commit artifact plans/builds on its own runner; releases use one apply leg.
+  plan:
+    name: ${{ matrix.component == 'release' && format('mstage release env v1 | {0} | {1} | {2}', needs.resolve.outputs.stage, needs.resolve.outputs.selector, needs.resolve.outputs.infra_sha) || format('plan and build {0} {1}', matrix.component, inputs.stage) }}
     permissions:
+      actions: read
       contents: read
       id-token: write
+      packages: read
+    needs: [resolve]
+    if: ${{ github.ref == 'refs/heads/main' || inputs.stage == 'dev' || inputs.stage == 'stage' }}
+    environment: ${{ inputs.stage }}
+    runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.release_env.outputs.version }}
+      deployment_attempt: ${{ steps.applied.outputs.attempt }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        component: ${{ fromJSON(needs.resolve.outputs.prepare_components) }}
+    concurrency:
+      group: ${{ matrix.component == 'runner' && 'runner-build' || 'mbuild-publish' }}-${{ inputs.stage }}
+      cancel-in-progress: false
+      queue: max
     steps:
+      - *verify-dev-acceptance
       - &workflow-checkout
         uses: actions/checkout@v5
         with:
@@ -554,7 +567,6 @@ jobs:
       - &confirm-environment
         name: Check stage confirmation before preparing the environment
         id: confirm_env
-        if: &environment-job github.job == 'prepare' || needs.resolve.outputs.version != ''
         env:
           STAGE: ${{ inputs.stage }}
           STAGE_CONFIG: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
@@ -575,71 +587,6 @@ jobs:
             exit 1
           fi
 
-      - &prepare-environment
-        name: Prepare the deployment environment
-        id: release_env
-        if: *environment-job
-        continue-on-error: true
-        uses: actions/github-script@v8
-        env:
-          STAGE: ${{ inputs.stage }}
-          REF: ${{ needs.resolve.outputs.selector }}
-        with:
-          script: |
-            const { pathToFileURL } = require('node:url')
-            const script = pathToFileURL(process.env.GITHUB_WORKSPACE + '/apps/infra/scripts/release-environment.mjs')
-            const { applyReleaseEnvironment } = await import(script.href)
-            const result = await applyReleaseEnvironment(process.env.STAGE, process.env.REF, core.getIDToken)
-            if (result.reason) {
-              core.setOutput('reason', result.reason)
-              core.setOutput('attempts', result.attempts)
-              core.setFailed('Release environment application was not verified')
-            } else {
-              core.setOutput('version', result.version)
-            }
-
-      - &notify-environment
-        name: Notify Slack of an unverified environment
-        if: ${{ !cancelled() && steps.release_env.outcome == 'failure' }}
-        continue-on-error: true
-        env:
-          SLACK_WEBHOOK_URL: ${{ case(inputs.release_sha != '' || inputs.stage == 'prod', secrets.SLACK_WEBHOOK_URL, secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL) }}
-          STAGE: ${{ inputs.stage }}
-          REF: ${{ needs.resolve.outputs.selector }}
-          OPERATION: ${{ inputs.apply && 'apply' || 'preview' }}
-          REASON: ${{ steps.release_env.outputs.reason }}
-          ATTEMPTS: ${{ steps.release_env.outputs.attempts }}
-        run: node apps/infra/scripts/release-environment.mjs
-
-  # Each commit artifact plans/builds on its own runner; releases use one apply leg.
-  plan:
-    name: ${{ matrix.component == 'release' && format('mstage release env v1 | {0} | {1} | {2}', needs.resolve.outputs.stage, needs.resolve.outputs.selector, needs.resolve.outputs.infra_sha) || format('plan and build {0} {1}', matrix.component, inputs.stage) }}
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-      packages: read
-    needs: [resolve, prepare]
-    if: ${{ !cancelled() && !failure() && needs.resolve.result == 'success' && (needs.prepare.result == 'success' || needs.resolve.outputs.version != '') && (github.ref == 'refs/heads/main' || inputs.stage == 'dev' || inputs.stage == 'stage') }}
-    environment: ${{ inputs.stage }}
-    runs-on: ubuntu-latest
-    outputs:
-      deployment_attempt: ${{ steps.applied.outputs.attempt }}
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        component: ${{ fromJSON(needs.resolve.outputs.prepare_components) }}
-    concurrency:
-      group: ${{ matrix.component == 'runner' && 'runner-build' || 'mbuild-publish' }}-${{ inputs.stage }}
-      cancel-in-progress: false
-      queue: max
-    steps:
-      - *verify-dev-acceptance
-      - *workflow-checkout
-      - *confirm-environment
-      - *prepare-environment
-      - *notify-environment
       - &candidate-checkout
         name: Check out the resolved infrastructure
         uses: actions/checkout@v5
@@ -663,10 +610,65 @@ jobs:
           echo "$output" >> "$GITHUB_OUTPUT"
 
       - name: Check component deployment support
-        if: inputs.components != 'api+runner' && steps.config.outputs.kind != 'artifact-registry'
+        if: inputs.components != 'api+runner'
+        working-directory: candidate-source/apps/infra
+        env:
+          COMPONENTS: ${{ inputs.components }}
+          STAGE: ${{ inputs.stage }}
+          KIND: ${{ steps.config.outputs.kind }}
+          APPLY: ${{ inputs.apply }}
+          CONFIRMED: ${{ inputs.confirm }}
         run: |
-          echo '::error title=components::AWS/SST does not support independent API/Runner deployment; select api+runner'
-          exit 1
+          set -euo pipefail
+          if [[ "$KIND" != artifact-registry ]]; then
+            echo '::error title=components::AWS/SST does not support independent API/Runner deployment; select api+runner'
+            exit 1
+          fi
+          args=(--stage "$STAGE" --components "$COMPONENTS")
+          if [[ "$APPLY" != true ]]; then args+=(--diff)
+          elif [[ "$CONFIRMED" == true ]]; then args+=(--confirm); fi
+          node_modules/.bin/tsx --conditions=development "$GITHUB_WORKSPACE/apps/infra/scripts/check-mdeploy-scope.mjs" "${args[@]}"
+
+      # Stable tags run workflow-owned infrastructure. Commit build legs leave the
+      # callback to the separately approved deploy job after this matrix succeeds.
+      - &prepare-environment
+        name: Prepare the deployment environment
+        id: release_env
+        if: github.job == 'deploy' || needs.resolve.outputs.version != ''
+        continue-on-error: true
+        uses: actions/github-script@v8
+        env:
+          BACKOFFICE_ADMIN_API_URL: ${{ vars.BACKOFFICE_ADMIN_API_URL }}
+          STAGE: ${{ inputs.stage }}
+          REF: ${{ needs.resolve.outputs.selector }}
+        with:
+          script: |
+            const { pathToFileURL } = require('node:url')
+            const script = pathToFileURL(process.env.GITHUB_WORKSPACE + '/apps/infra/scripts/release-environment.mjs')
+            const { applyReleaseEnvironment } = await import(script.href)
+            const result = await applyReleaseEnvironment(process.env.STAGE, process.env.REF, core.getIDToken, {
+              adminApiUrl: process.env.BACKOFFICE_ADMIN_API_URL,
+            })
+            if (result.reason) {
+              core.setOutput('reason', result.reason)
+              core.setOutput('attempts', result.attempts)
+              core.setFailed('Release environment application was not verified')
+            } else {
+              core.setOutput('version', result.version)
+            }
+
+      - &notify-environment
+        name: Notify Slack of an unverified environment
+        if: ${{ !cancelled() && steps.release_env.outcome == 'failure' }}
+        continue-on-error: true
+        env:
+          SLACK_WEBHOOK_URL: ${{ case(inputs.release_sha != '' || inputs.stage == 'prod', secrets.SLACK_WEBHOOK_URL, secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL) }}
+          STAGE: ${{ inputs.stage }}
+          REF: ${{ needs.resolve.outputs.selector }}
+          OPERATION: ${{ inputs.apply && 'apply' || 'preview' }}
+          REASON: ${{ steps.release_env.outputs.reason }}
+          ATTEMPTS: ${{ steps.release_env.outputs.attempts }}
+        run: node apps/infra/scripts/release-environment.mjs
 
       - name: Federate an AWS identity
         if: steps.config.outputs.kind == 'ecr'
@@ -839,12 +841,12 @@ jobs:
         run: node apps/infra/scripts/release-pipeline.mjs approval
 
   deploy:
-    name: ${{ inputs.apply && 'deploy' || 'preview' }} ${{ inputs.stage }}
+    name: ${{ format('mstage release env v1 | {0} | {1} | {2}', needs.resolve.outputs.stage, needs.resolve.outputs.selector, needs.resolve.outputs.infra_sha) }}
     permissions:
       contents: read
       id-token: write
       packages: read
-    needs: [resolve, prepare, plan, notify-deploy]
+    needs: [resolve, plan, notify-deploy]
     if: >-
       ${{ !cancelled() && needs.resolve.result == 'success' && needs.plan.result == 'success' && needs.resolve.outputs.version == ''
       && (github.ref == 'refs/heads/main' || inputs.stage == 'dev' || inputs.stage == 'stage') }}
@@ -852,10 +854,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - *workflow-checkout
+      - *confirm-environment
+      - *prepare-environment
+      - *notify-environment
       - *candidate-checkout
       - uses: ./.github/actions/mdeploy
         with:
-          mstage-version: ${{ needs.prepare.outputs.version }}
+          mstage-version: ${{ steps.release_env.outputs.version }}
           slack-webhook: ${{ case(inputs.release_sha != '' || inputs.stage == 'prod', secrets.SLACK_WEBHOOK_URL, secrets.SLACK_DEV_DEPLOYMENT_WEBHOOK_URL) }}
           stage-config: ${{ vars.BOXLITE_MSTAGE_BOXLITE_APP_CONFIG }}
           aws-account-id: ${{ vars.AWS_ACCOUNT_ID }}

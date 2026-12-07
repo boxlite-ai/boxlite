@@ -75,8 +75,8 @@ test('component-specific artifact and cloud checks stay aligned with the public 
   const gate = steps.findIndex((step: any) => step.name === 'Check component deployment support')
   assert.ok(gate > steps.findIndex((step: any) => step.name === 'Resolve the stage'))
   assert.ok(gate < steps.findIndex((step: any) => step.name === 'Federate an AWS identity'))
-  assert.equal(steps[gate].if, "inputs.components != 'api+runner' && steps.config.outputs.kind != 'artifact-registry'")
-  assert.notEqual(spawnSync('bash', ['-c', steps[gate].run]).status, 0)
+  assert.equal(steps[gate].if, "inputs.components != 'api+runner'")
+  assert.notEqual(spawnSync('bash', ['-c', steps[gate].run], { env: { ...process.env, KIND: 'ecr' } }).status, 0)
   const images = actionSteps('mdeploy').find((step: any) => step.name === 'Verify the images')
   assert.equal(images.if, "inputs.components != 'runner' && inputs.api-route != 'release-import'")
   const importer = actionSteps('mdeploy').find((s: any) => s.run?.includes('mbuild import-release'))
@@ -400,7 +400,7 @@ test('both deployment paths reuse one ordered set of apply gates', () => {
   const protectedJobs = Object.entries<any>(parsed.jobs)
     .filter(([, job]) => job.environment)
     .map(([name]) => name)
-  assert.deepEqual(protectedJobs, ['prepare', 'plan', 'deploy'])
+  assert.deepEqual(protectedJobs, ['plan', 'deploy'])
   for (const name of ['plan', 'deploy']) {
     assert.equal(parsed.jobs[name].steps.filter((step: any) => step.uses === './.github/actions/mdeploy').length, 1)
   }

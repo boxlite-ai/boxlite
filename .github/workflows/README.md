@@ -86,8 +86,8 @@ LEGACY AWS (manual dispatch)            deploy-infra ─┬─▶ build-apps-api
                                                       ├─▶ build-c ──▶ build-runner-binary
                                                       └─▶ e2e-cloud
                                         deploy-release   (no builds; consumes published artifacts)
-DEPLOY (manual dispatch)                mdeploy-all ──▶ prepare stage environment ─┬─▶ parallel plan/build legs (SHA/PR, dev/stage)
-                                                                                  └─▶ import release digests (stable tag, dev/stage/prod)
+DEPLOY (manual dispatch)                mdeploy-all ─┬─▶ SHA/PR: build selected artifacts ─▶ deployment approval ─▶ prepare mstage ─▶ preview/apply
+                                                     └─▶ stable tag: approval ─▶ prepare mstage ─▶ import release digests ─▶ preview/apply
 
 CONFIG                                  ci-config action ◀── lint, test, config workflow
                                         config workflow ◀── build workflows
@@ -141,8 +141,9 @@ The prod Environment requires reviewers. The optional prod Slack message include
 
 Deployment applies can also notify #dev_deployment for dev or #release for prod before each approval batch. Each button opens the corresponding GitHub run.
 
-Release deployments need one target Environment approval; commit deployments approve environment preparation, parallel artifact builds and deployment in sequence.
-Wait until both preparation legs are awaiting review before approving their shared Environment; queued or later jobs can require another review.
+A stable tag uses one target Environment approval. For a commit or PR, approve the requested artifact builds first, then review the deployment after those builds succeed. Only the deployment approval lets the callback apply the requested mstage configuration.
+
+When both build legs need review, wait until both appear in the shared Environment before approving them together.
 
 Cloud E2E accepts an optional release-client `tag`; see the
 [suite guide](../../apps/e2e/README.md) for downloaded clients and remaining dev driver builds.
@@ -537,6 +538,7 @@ review their independent `stage`/`source_stage` choices and capability checks as
 ## Deploy configuration
 
 The current [deployment runbook](../../apps/infra/docs/deployment.md) owns setup and apply instructions.
+The release callback reads `BACKOFFICE_ADMIN_API_URL` from the deployment GitHub Environment. See [release environment preparation](../../apps/infra/docs/release.md#prepare-the-environment-for-preview-or-apply) for its format and failure policy.
 Stage declarations travel through `BOXLITE_MSTAGE_BOXLITE_APP_CONFIG` on the matching GitHub Environment;
 [setup-infra](../actions/setup-infra/action.yml) restores the ignored `.mstage.config.json` for each job.
 

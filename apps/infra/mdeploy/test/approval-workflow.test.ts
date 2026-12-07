@@ -16,7 +16,6 @@ const approvedJobs = (stage: string, version: string) => {
   const github = { ref: 'refs/heads/main' }
   const needs = {
     resolve: { result: 'success', outputs: { version } },
-    prepare: { result: version ? 'skipped' : 'success' },
     plan: {
       result: 'success',
     },
@@ -37,7 +36,7 @@ const approvedJobs = (stage: string, version: string) => {
 }
 
 test('commit deployments plan and build under one approval, then separately approve deployment', () => {
-  for (const stage of ['dev', 'stage']) assert.deepEqual(approvedJobs(stage, ''), ['prepare', 'plan', 'deploy'])
+  for (const stage of ['dev', 'stage']) assert.deepEqual(approvedJobs(stage, ''), ['plan', 'deploy'])
 })
 
 test('published releases require one target Environment approval for verification, import and apply', () => {
@@ -52,7 +51,7 @@ test('apply notices precede each protected batch and never fall back to another 
   assert.deepEqual(notices.map((step: any) => step.env.SLACK_WEBHOOK_URL), [devSecret, prodSecret])
   assert.deepEqual(resolve.steps.slice(-2), notices)
   for (const step of notices) assert.equal(step['continue-on-error'], true)
-  assert.deepEqual(plan.needs, ['resolve', 'prepare'])
+  assert.deepEqual(plan.needs, ['resolve'])
   assert.deepEqual(second.needs, ['resolve', 'plan'])
   assert.ok(deploy.needs.includes('notify-deploy'))
   assert.equal(second.environment, undefined)
