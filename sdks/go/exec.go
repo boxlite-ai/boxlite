@@ -75,8 +75,8 @@ type ExecutionOptions struct {
 	// "<name|uid>[:<group|gid>]" form. Empty inherits the box default.
 	User string
 	// Timeout bounds the wall-clock lifetime of the execution. Zero
-	// means no timeout (the C side treats `timeout_secs <= 0` as
-	// unbounded — see `sdks/c/src/exec/command.rs`).
+	// means no timeout (the C side treats `timeout_secs == 0` as
+	// unbounded and rejects negative values — see `sdks/c/src/exec/command.rs`).
 	Timeout time.Duration
 }
 
@@ -222,8 +222,12 @@ func (b *Box) Exec(ctx context.Context, name string, arg ...string) (*ExecResult
 //
 // boxlite_box_exec is synchronous on the C side; once it returns, we
 // register stream callbacks (which post events into the runtime queue).
-func (b *Box) StartExecution(_ context.Context, name string, args []string, opts *ExecutionOptions) (*Execution, error) {
-	b.runtime.ensureDrainRunning()
+func (b *Box) StartExecution(ctx context.Context, name string, args []string, opts *ExecutionOptions) (*Execution, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 
 	cCmd := toCString(name)
 	defer C.free(unsafe.Pointer(cCmd))
@@ -279,9 +283,33 @@ func (b *Box) StartExecution(_ context.Context, name string, args []string, opts
 	// implicitly boot the box while waiting on the guest's exec service,
 	// so the guard spans the entire call — potentially seconds. Close
 	// waits for it by contract.
+	if b == nil || b.runtime == nil {
+		return nil, errBoxClosed
+	}
 	boxHandle, unlock, err := b.acquire()
 	if err != nil {
 		return nil, err
+	}
+	b.runtime.agentMu.RLock()
+	runtimeClosed := b.runtime.agentClosed
+	if !runtimeClosed && b.runtime.closing != nil {
+		select {
+		case <-b.runtime.closing:
+			runtimeClosed = true
+		default:
+		}
+	}
+	b.runtime.agentMu.RUnlock()
+	if runtimeClosed {
+		unlock()
+		return nil, ErrRuntimeClosed
+	}
+	b.runtime.ensureDrainRunning()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			unlock()
+			return nil, err
+		}
 	}
 	code := C.boxlite_box_exec(boxHandle, &cCommand, &handle, &cerr)
 	unlock()
@@ -664,19 +692,6 @@ func (c *Cmd) Exec(ctx context.Context) (*ExecResult, error) {
 	}
 	if c.box.runtime == nil {
 		return nil, errBoxClosed
-	}
-	c.box.runtime.agentMu.RLock()
-	runtimeClosed := c.box.runtime.agentClosed
-	if !runtimeClosed && c.box.runtime.closing != nil {
-		select {
-		case <-c.box.runtime.closing:
-			runtimeClosed = true
-		default:
-		}
-	}
-	c.box.runtime.agentMu.RUnlock()
-	if runtimeClosed {
-		return nil, ErrRuntimeClosed
 	}
 
 	var stdoutBuf, stderrBuf []byte

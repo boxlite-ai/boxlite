@@ -710,6 +710,196 @@ func TestRestCmdSyncExecCanceledWhileWaitingForAgentMuSkipsHTTP(t *testing.T) {
 	}
 }
 
+func TestRestCmdStreamingExecCanceledWhileWaitingForAgentMuSkipsHTTP(t *testing.T) {
+	waitForEmptyActiveHandles(t, "before test")
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	box := server.box(t)
+
+	box.runtime.agentMu.Lock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		cmd := box.Command("echo", "canceled")
+		_, err := cmd.Exec(ctx)
+		errCh <- err
+	}()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		stacks := captureAllGoroutineStacks()
+		if hasGoroutineWithActiveFrames(stacks, "(*Cmd).Exec(", "sync.(*RWMutex).RLock(") {
+			break
+		}
+		select {
+		case err := <-errCh:
+			box.runtime.agentMu.Unlock()
+			t.Fatalf("Cmd.Exec returned unexpectedly before cancel: %v", err)
+		case <-deadline:
+			box.runtime.agentMu.Unlock()
+			t.Fatal("timed out waiting for Cmd.Exec to block on agentMu.RLock")
+		default:
+			runtime.Gosched()
+		}
+	}
+
+	cancel()
+	box.runtime.agentMu.Unlock()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled streaming Cmd.Exec: got %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled streaming Cmd.Exec")
+	}
+
+	waitForEmptyActiveHandles(t, "after test")
+	if got := server.received(); len(got) != 0 {
+		t.Fatalf("expected 0 HTTP requests for canceled streaming Cmd.Exec, got %+v", got)
+	}
+}
+
+func TestRestStartExecutionCanceledWhileWaitingForBoxMuSkipsHTTP(t *testing.T) {
+	waitForEmptyActiveHandles(t, "before test")
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	box := server.box(t)
+
+	box.mu.Lock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := box.StartExecution(ctx, "echo", []string{"canceled"}, nil)
+		errCh <- err
+	}()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		stacks := captureAllGoroutineStacks()
+		if hasGoroutineWithActiveFrames(stacks, "(*Box).StartExecution(", "(*Box).acquire(") {
+			break
+		}
+		select {
+		case err := <-errCh:
+			box.mu.Unlock()
+			t.Fatalf("StartExecution returned unexpectedly before cancel: %v", err)
+		case <-deadline:
+			box.mu.Unlock()
+			t.Fatal("timed out waiting for StartExecution to block in acquire")
+		default:
+			runtime.Gosched()
+		}
+	}
+
+	cancel()
+	box.mu.Unlock()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled StartExecution: got %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled StartExecution")
+	}
+
+	if !box.mu.TryLock() {
+		t.Fatal("box.mu.TryLock failed after canceled StartExecution; unlock() was not called")
+	}
+	box.mu.Unlock()
+
+	waitForEmptyActiveHandles(t, "after test")
+	if got := server.received(); len(got) != 0 {
+		t.Fatalf("expected 0 HTTP requests for canceled StartExecution, got %+v", got)
+	}
+}
+
+func TestRestStartExecutionAfterRuntimeCloseReturnsErrRuntimeClosed(t *testing.T) {
+	waitForEmptyActiveHandles(t, "before test")
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	box := server.box(t)
+
+	if err := box.runtime.Close(); err != nil {
+		t.Fatalf("runtime.Close: %v", err)
+	}
+
+	sent := len(server.received())
+	_, err := box.StartExecution(context.Background(), "echo", []string{"after-close"}, nil)
+	if !errors.Is(err, ErrRuntimeClosed) {
+		t.Fatalf("StartExecution after runtime.Close: got %v, want ErrRuntimeClosed", err)
+	}
+	if got := len(server.received()); got != sent {
+		t.Fatalf("StartExecution after runtime.Close sent %d HTTP request(s)", got-sent)
+	}
+	waitForEmptyActiveHandles(t, "after test")
+}
+
+func TestRestStartExecutionCanceledWhileWaitingForDrainMuSkipsHTTP(t *testing.T) {
+	waitForEmptyActiveHandles(t, "before test")
+	server := newSyncExecServer(t, `{"capabilities":{"sync_exec_enabled":true}}`)
+	box := server.box(t)
+
+	box.runtime.drainMu.Lock()
+	drainLocked := true
+	defer func() {
+		if drainLocked {
+			box.runtime.drainMu.Unlock()
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := box.StartExecution(ctx, "echo", []string{"canceled"}, nil)
+		errCh <- err
+	}()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		stacks := captureAllGoroutineStacks()
+		if hasGoroutineWithActiveFrames(stacks, "(*Box).StartExecution(", "(*Runtime).ensureDrainRunning(") {
+			break
+		}
+		select {
+		case err := <-errCh:
+			t.Fatalf("StartExecution returned unexpectedly before cancel: %v", err)
+		case <-deadline:
+			t.Fatal("timed out waiting for StartExecution to block in ensureDrainRunning")
+		default:
+			runtime.Gosched()
+		}
+	}
+
+	cancel()
+	box.runtime.drainMu.Unlock()
+	drainLocked = false
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled StartExecution: got %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled StartExecution")
+	}
+
+	if !box.mu.TryLock() {
+		t.Fatal("box.mu.TryLock failed after canceled StartExecution; unlock() was not called")
+	}
+	box.mu.Unlock()
+
+	waitForEmptyActiveHandles(t, "after test")
+	if got := server.received(); len(got) != 0 {
+		t.Fatalf("expected 0 HTTP requests for canceled StartExecution, got %+v", got)
+	}
+}
+
 func captureAllGoroutineStacks() []byte {
 	buf := make([]byte, 64*1024)
 	for {

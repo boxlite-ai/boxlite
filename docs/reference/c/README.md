@@ -895,7 +895,8 @@ void boxlite_free_sync_exec_result(CSyncExecResult* result);
 Queues a non-interactive execution (`cmd->tty` must be `0`) and delivers the
 result via `boxlite_runtime_drain`. `cmd->timeout_secs == 0.0` uses the default
 30-second timeout (not no timeout); non-zero `timeout_secs` must be in
-`0.1..=300.0`. Pass `0` for `max_output_bytes` to use the 1 MiB default. On
+`0.1..=300.0`. Pass `0` for `max_output_bytes` to use the 1 MiB default;
+non-zero `max_output_bytes` must be in `1024..=10485760` (1 KiB to 10 MiB). On
 success, the callback owns `result` and must free it with
 `boxlite_free_sync_exec_result` (NULL-safe). Shares the strict
 `BoxliteCommand` validation contract documented under
