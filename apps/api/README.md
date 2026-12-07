@@ -26,6 +26,12 @@ dependency's type mapping because TypeScript replaces inherited `paths` as a who
 Account-link flow tests load the Auth0 Action template with every deployment placeholder filled.
 Their SPA fixtures leave the optional MCP resource URL empty, matching the deployment default.
 
+The MCP attach telemetry fixture uses Node's event emitter for WebSocket listeners.
+It checks that a ticketed attach request produces no outgoing client span and
+that exported span attributes and events omit the ticket. The MCP controller
+tests use a real private WebSocket to check execution output and
+insufficient-balance refusals.
+
 The MCP dispatcher streaming test sends data every 50 ms for longer than its
 one-second idle deadline, leaving scheduling room on coverage-instrumented CI.
 It checks every response byte and total elapsed time; a separate stalled-route
@@ -416,6 +422,10 @@ connections drain, so a long request cannot keep a worker submitting new stops.
 Cancellation does not undo an accepted Stop intent. Integration tests check
 persisted intent and lifecycle events; physical Runner shutdown requires
 end-to-end verification.
+
+The shutdown tests start collection and sweeping explicitly while the HTTP
+adapter holds the drain open. A separate integration test runs the real
+scheduler and checks that it submits Stop intents for running Boxes.
 
 Run `make test:apps:api TEST_FILES='box-billing-state|billing-snapshots|redis-lock.provider'`
 with the test PostgreSQL and Redis settings to exercise publication, fencing,
