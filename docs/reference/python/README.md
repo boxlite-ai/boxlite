@@ -1025,6 +1025,11 @@ InteractiveBox(
 | `True` | Force TTY mode with I/O forwarding |
 | `False` | No I/O forwarding (programmatic control) |
 
+In TTY mode, a failure while reading the shell's stdout or stderr stops
+forwarding for that stream. It is logged at `ERROR` on the
+`boxlite.interactivebox` logger as `Error forwarding output: <error>` or
+`Error forwarding stderr: <error>`; the session continues until the shell exits.
+
 #### Methods
 
 | Method | Signature | Description |
