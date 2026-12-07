@@ -65,7 +65,7 @@ describe('ApiKeyStrategy', () => {
           userId: 'owner',
           organizationId: 'org-1',
           name: 'key',
-          permissions: ['read:tenant', 'write:tenant', 'write:boxes'],
+          permissions: ['read:tenant', 'write:tenant', 'write:boxes', 'read:runners', 'write:regions'],
         }),
       ],
     ])

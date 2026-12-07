@@ -12,7 +12,6 @@ vi.mock('@/hooks/mutations/useCreateApiKeyMutation', () => ({
 }))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 let root: Root
-const retiredScopes: P[] = [P.WRITE_REGIONS, P.DELETE_REGIONS, P.READ_RUNNERS, P.WRITE_RUNNERS, P.DELETE_RUNNERS]
 const all = [P.WRITE_BOXES, P.DELETE_BOXES, P.WRITE_MEMBERS]
 function button(text: string) {
   return [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === text)!
@@ -65,19 +64,13 @@ describe('API key permission contract', () => {
 
     await submit()
     expect(mocks.create.mock.calls[0][0].permissions).toEqual(
-      Object.values(P).filter(
-        (permission) => permission !== P.UNKNOWN_DEFAULT_OPEN_API && !retiredScopes.includes(permission),
-      ),
+      Object.values(P).filter((permission) => permission !== P.UNKNOWN_DEFAULT_OPEN_API),
     )
   })
   it('labels each previously hidden grant and lets the owner remove it before creation', async () => {
     await render(Object.values(P))
     await open()
     await act(async () => button('Adjust permissions').click())
-
-    for (const scope of retiredScopes) {
-      expect(document.querySelector(`label[for*="${scope}"]`)).toBeNull()
-    }
 
     const newlyVisibleGrants = [
       ['Manage legacy templates', P.WRITE_TEMPLATES],

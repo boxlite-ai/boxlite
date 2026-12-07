@@ -18,6 +18,7 @@ import { SystemRole } from '../user/enums/system-role.enum'
 import { RunnerService } from '../box/services/runner.service'
 import { apiKeyValidationCacheKey, generateApiKeyHash } from '../common/utils/api-key'
 import { RegionService } from '../region/services/region.service'
+import { isCurrentResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { JWT_REGEX } from './constants/jwt-regex.constant'
 
 type UserCache = {
@@ -188,9 +189,11 @@ export class ApiKeyStrategy extends PassportStrategy(Strategy, 'api-key') implem
         this.logger.debug('Using cached API key validation')
         const apiKey = JSON.parse(cached)
         // Preserve the shared revocation key while old cache entries age out after the scope migration.
-        apiKey.permissions = apiKey.permissions?.map((permission: string) =>
-          permission === 'read:tenant' ? 'read:members' : permission === 'write:tenant' ? 'write:members' : permission,
-        )
+        apiKey.permissions = apiKey.permissions
+          ?.map((permission: string) =>
+            permission === 'read:tenant' ? 'read:members' : permission === 'write:tenant' ? 'write:members' : permission,
+          )
+          .filter(isCurrentResourcePermission)
         // Parse Date fields from cached data
         if (apiKey.createdAt) {
           apiKey.createdAt = new Date(apiKey.createdAt)
