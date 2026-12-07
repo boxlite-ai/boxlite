@@ -30,9 +30,10 @@ use oci_client::manifest::{
 use oci_client::secrets::RegistryAuth as OciRegistryAuth;
 use oci_spec::image::{ImageConfiguration, MediaType};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use tokio::sync::{OnceCell, RwLock, watch};
 
 // ============================================================================
@@ -75,31 +76,44 @@ enum DiskCacheLookup {
 
 const MAX_VERIFIED_MANIFESTS: usize = 128;
 
+struct VerifiedCacheEntry {
+    value: VerifiedCachedImage,
+    last_used: AtomicU64,
+}
+
 struct VerifiedManifestCache {
     capacity: usize,
-    entries: HashMap<String, VerifiedCachedImage>,
-    order: VecDeque<String>,
+    access_tick: AtomicU64,
+    entries: HashMap<String, VerifiedCacheEntry>,
 }
 
 impl VerifiedManifestCache {
     fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            access_tick: AtomicU64::new(0),
             entries: HashMap::new(),
-            order: VecDeque::new(),
         }
     }
 
-    fn move_to_back(&mut self, key: &str) {
-        if let Some(pos) = self.order.iter().position(|existing| existing == key)
-            && let Some(existing) = self.order.remove(pos)
-        {
-            self.order.push_back(existing);
+    fn next_tick(&self) -> u64 {
+        self.access_tick
+            .fetch_add(1, AtomicOrdering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    fn record_use(&self, last_used: &AtomicU64) {
+        let current = self.access_tick.load(AtomicOrdering::Relaxed);
+        if last_used.load(AtomicOrdering::Relaxed) != current {
+            let tick = self.next_tick();
+            last_used.fetch_max(tick, AtomicOrdering::Relaxed);
         }
     }
 
     fn get(&self, key: &str) -> Option<&VerifiedCachedImage> {
-        self.entries.get(key)
+        let entry = self.entries.get(key)?;
+        self.record_use(&entry.last_used);
+        Some(&entry.value)
     }
 
     fn contains_key(&self, key: &str) -> bool {
@@ -107,8 +121,8 @@ impl VerifiedManifestCache {
     }
 
     fn touch(&mut self, key: &str) -> bool {
-        if self.entries.contains_key(key) {
-            self.move_to_back(key);
+        if let Some(entry) = self.entries.get(key) {
+            self.record_use(&entry.last_used);
             true
         } else {
             false
@@ -116,29 +130,38 @@ impl VerifiedManifestCache {
     }
 
     fn insert(&mut self, key: String, value: VerifiedCachedImage) {
+        let tick = self.next_tick();
         if let Some(existing) = self.entries.get_mut(&key) {
-            *existing = value;
-            self.move_to_back(&key);
+            existing.value = value;
+            *existing.last_used.get_mut() = tick;
             return;
         }
         while self.entries.len() >= self.capacity {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-            } else {
+            let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used.load(AtomicOrdering::Relaxed))
+                .map(|(k, _)| k.clone())
+            else {
                 break;
-            }
+            };
+            self.entries.remove(&lru_key);
         }
-        self.order.push_back(key.clone());
-        self.entries.insert(key, value);
+        self.entries.insert(
+            key,
+            VerifiedCacheEntry {
+                value,
+                last_used: AtomicU64::new(tick),
+            },
+        );
     }
 
-    fn retain(&mut self, f: impl FnMut(&String, &mut VerifiedCachedImage) -> bool) {
-        self.entries.retain(f);
-        self.order.retain(|k| self.entries.contains_key(k));
+    fn retain(&mut self, mut f: impl FnMut(&String, &mut VerifiedCachedImage) -> bool) {
+        self.entries.retain(|k, entry| f(k, &mut entry.value));
     }
 
     fn values(&self) -> impl Iterator<Item = &VerifiedCachedImage> {
-        self.entries.values()
+        self.entries.values().map(|entry| &entry.value)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -154,6 +177,14 @@ impl VerifiedManifestCache {
 
 const MAX_REGISTRY_CLIENTS: usize = 32;
 const MAX_REGISTRY_CLIENT_REPOSITORIES: usize = 64;
+
+enum ClientBuildError {
+    /// Plain-HTTP fallback client built without system roots while the system
+    /// trust store is unreadable. Returned for the current pull only so the
+    /// host slot stays uncached and the next pull retries loading system roots.
+    UncachedFallback(Arc<oci_client::Client>),
+    Failed(RegistryPullError),
+}
 
 type RegistryClientCell = Arc<OnceCell<Arc<oci_client::Client>>>;
 
@@ -1742,7 +1773,13 @@ impl ImageStore {
             .get_or_insert(host, reference.repository());
         match cell.get_or_try_init(|| self.build_client(host)).await {
             Ok(client) => Ok(Arc::clone(client)),
-            Err(err) => {
+            Err(ClientBuildError::UncachedFallback(client)) => {
+                self.registry_clients
+                    .lock()
+                    .remove_if_uninitialized(host, &cell);
+                Ok(client)
+            }
+            Err(ClientBuildError::Failed(err)) => {
                 self.registry_clients
                     .lock()
                     .remove_if_uninitialized(host, &cell);
@@ -1753,35 +1790,39 @@ impl ImageStore {
 
     /// Build lazily, off the async runtime. Unlike `Client::new`, propagate
     /// errors rather than falling back to a client without the TLS/proxy settings.
-    async fn build_client(&self, host: &str) -> Result<Arc<oci_client::Client>, RegistryPullError> {
+    async fn build_client(&self, host: &str) -> Result<Arc<oci_client::Client>, ClientBuildError> {
         let mut config = client_config_for_registry(host, &self.image_registries);
         image_registry_proxy::apply(self.image_registry_proxy.as_ref(), &mut config);
         // `skip_verify` disables TLS verification, so it does not consult the system certificate
         // store. `ClientProtocol::Http` connects to the registry over plain HTTP, but still
         // attaches system roots when readable so HTTPS Bearer token endpoints and redirects
-        // signed by a private CA verify; if the store is unreadable, plain HTTP continues with
-        // the bundled Mozilla roots.
-        let roots = if config.accept_invalid_certificates {
-            &[]
+        // signed by a private CA verify; if the store is unreadable, plain HTTP uses a one-off
+        // fallback client with the bundled Mozilla roots for the current pull and leaves the
+        // host slot uncached so the next pull retries loading system roots.
+        let (roots, cacheable) = if config.accept_invalid_certificates {
+            (&[][..], true)
         } else if matches!(config.protocol, ClientProtocol::Http) {
             match system_trust::root_certificates().await {
-                Ok(roots) => roots,
-                Err(_) => &[],
+                Ok(roots) => (roots, true),
+                Err(_) => (&[][..], false),
             }
         } else {
-            system_trust::root_certificates()
-                .await
-                .map_err(RegistryPullError::Unanswered)?
+            (
+                system_trust::root_certificates()
+                    .await
+                    .map_err(|err| ClientBuildError::Failed(RegistryPullError::Unanswered(err)))?,
+                true,
+            )
         };
-        tokio::task::spawn_blocking(move || {
+        let client = tokio::task::spawn_blocking(move || {
             config.extra_root_certificates = roots.to_vec();
             oci_client::Client::try_from(config).map(Arc::new)
         })
         .await
         .map_err(|e| {
-            RegistryPullError::Failed(BoxliteError::Internal(format!(
+            ClientBuildError::Failed(RegistryPullError::Failed(BoxliteError::Internal(format!(
                 "registry client task failed: {e}"
-            )))
+            ))))
         })?
         .map_err(|e| {
             let mut message = e.to_string();
@@ -1790,10 +1831,15 @@ impl ImageStore {
                 message.push_str(&format!(": {cause}"));
                 source = cause.source();
             }
-            RegistryPullError::Failed(BoxliteError::Config(format!(
+            ClientBuildError::Failed(RegistryPullError::Failed(BoxliteError::Config(format!(
                 "failed to create registry client for '{host}': {message}"
-            )))
-        })
+            ))))
+        })?;
+        if cacheable {
+            Ok(client)
+        } else {
+            Err(ClientBuildError::UncachedFallback(client))
+        }
     }
 
     /// Parse OCI image manifest from file path.
@@ -2620,12 +2666,13 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn client_for_http_registry_skips_system_trust_with_missing_ssl_cert_file() {
+    async fn client_for_http_registry_uses_uncached_fallback_until_system_trust_recovers() {
         use std::time::Duration;
         use tokio::time::timeout;
 
-        const CHILD_HTTP_ENV: &str = "BOXLITE_TEST_CLIENT_FOR_HTTP_SKIPS_SYSTEM_TRUST";
-        if std::env::var_os(CHILD_HTTP_ENV).is_some() {
+        const CHILD_HTTP_ENV: &str = "BOXLITE_TEST_CLIENT_FOR_HTTP_FALLBACK_RETRY";
+        if let Some(cert_file) = std::env::var_os(CHILD_HTTP_ENV) {
+            let cert_path = std::path::PathBuf::from(cert_file);
             let dir = tempfile::tempdir().unwrap();
             let db = Database::open(&dir.path().join("test.db")).unwrap();
             let store = ImageStore::new(
@@ -2637,34 +2684,53 @@ pub(super) mod tests {
             .unwrap();
             let reference: Reference = "registry.local:5000/acme/app:v1".parse().unwrap();
 
-            let client = store.client_for(&reference).await.expect(
-                "HTTP registry must still build a client when system trust store is unreadable",
+            let first = store.client_for(&reference).await.expect(
+                "HTTP registry must still build a fallback client when system trust store is unreadable",
             );
+            assert!(
+                store.registry_clients.lock().entries.is_empty(),
+                "fallback HTTP client without system roots must not be cached"
+            );
+            let second = store.client_for(&reference).await.unwrap();
+            assert!(
+                !Arc::ptr_eq(&first, &second),
+                "subsequent call while roots are unreadable must retry instead of reusing fallback client"
+            );
+            assert!(store.registry_clients.lock().entries.is_empty());
+
+            let (ca_pem, _) = tls_issued_by_a_private_ca();
+            std::fs::write(&cert_path, ca_pem).unwrap();
+
+            let recovered = store.client_for(&reference).await.unwrap();
             let cached = store.client_for(&reference).await.unwrap();
-            assert!(Arc::ptr_eq(&client, &cached));
+            assert!(
+                Arc::ptr_eq(&recovered, &cached),
+                "HTTP client built after system roots recover must be cached and reused"
+            );
+            assert_eq!(store.registry_clients.lock().entries.len(), 1);
             return;
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let missing_cert_path = dir.path().join("does-not-exist-ca.pem");
+        let cert_path = dir.path().join("does-not-exist-ca.pem");
         let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
         command
             .args([
                 "--exact",
-                "images::store::tests::client_for_http_registry_skips_system_trust_with_missing_ssl_cert_file",
+                "images::store::tests::client_for_http_registry_uses_uncached_fallback_until_system_trust_recovers",
                 "--nocapture",
             ])
-            .env(CHILD_HTTP_ENV, "1")
-            .env("SSL_CERT_FILE", &missing_cert_path)
+            .env(CHILD_HTTP_ENV, &cert_path)
+            .env("SSL_CERT_FILE", &cert_path)
             .env_remove("SSL_CERT_DIR")
             .kill_on_drop(true);
         let output = timeout(Duration::from_secs(10), command.output())
             .await
-            .expect("isolated HTTP client_for test must finish")
+            .expect("isolated HTTP client_for fallback retry test must finish")
             .unwrap();
         assert!(
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "isolated HTTP client_for test failed:\n{}\n{}",
+            "isolated HTTP client_for fallback retry test failed:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -5998,6 +6064,192 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn http_registry_refresh_retries_system_ca_after_missing_ssl_cert_file_recovers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::timeout;
+
+        const CHILD_HOST_ENV: &str = "BOXLITE_TEST_HTTP_REFRESH_CA_RETRY_HOST";
+        const CHILD_CA_SRC_ENV: &str = "BOXLITE_TEST_HTTP_REFRESH_CA_RETRY_SRC";
+        if let (Some(http_host), Some(ca_src)) = (
+            std::env::var_os(CHILD_HOST_ENV),
+            std::env::var_os(CHILD_CA_SRC_ENV),
+        ) {
+            let http_host = http_host.to_str().unwrap().to_string();
+            let ca_dest = std::path::PathBuf::from(std::env::var_os("SSL_CERT_FILE").unwrap());
+            assert!(
+                !ca_dest.exists(),
+                "child must start with missing SSL_CERT_FILE"
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(&dir.path().join("test.db")).unwrap();
+            let store = ImageStore::new(
+                dir.path().join("images"),
+                db,
+                vec![ImageRegistry::http(&http_host)],
+                None,
+            )
+            .unwrap();
+            let tag_ref = format!("{http_host}/acme/app:v1");
+            let seeded = seed_cached_image(&store, &tag_ref).await;
+
+            // First refresh: SSL_CERT_FILE is missing, so HTTP uses an uncached fallback client
+            // without system roots, fails TLS handshake to the private-CA token endpoint, and
+            // falls back to the cached image without retaining the degraded client.
+            let first = store
+                .refresh(&tag_ref)
+                .await
+                .expect("refresh should fall back to cached image when token TLS handshake fails");
+            assert_eq!(first.manifest_digest, seeded.manifest_digest);
+            assert!(
+                store.registry_clients.lock().entries.is_empty(),
+                "fallback HTTP client without system roots must not remain cached"
+            );
+
+            // Restore SSL_CERT_FILE and refresh the same host again.
+            std::fs::copy(&ca_src, &ca_dest).unwrap();
+
+            // Second refresh must retry loading system roots, trust the private token CA,
+            // authenticate, and reach the registry's authoritative 404 instead of falling back
+            // to the cached image.
+            let err = store
+                .refresh(&tag_ref)
+                .await
+                .expect_err("refresh after restoring SSL_CERT_FILE must reach authoritative 404");
+            assert!(
+                err.to_string().contains("MANIFEST_UNKNOWN"),
+                "expected authoritative MANIFEST_UNKNOWN 404 after CA recovery, got: {err}"
+            );
+            assert_eq!(
+                store.registry_clients.lock().entries.len(),
+                1,
+                "recovered HTTP client with system roots must be cached"
+            );
+            let reference: Reference = tag_ref.parse().unwrap();
+            let c1 = store.client_for(&reference).await.unwrap();
+            let c2 = store.client_for(&reference).await.unwrap();
+            assert!(Arc::ptr_eq(&c1, &c2));
+            return;
+        }
+
+        let (token_ca, tls) = tls_issued_by_a_private_ca();
+        let ca_dir = tempfile::tempdir().unwrap();
+        let ca_source = ca_dir.path().join("token-ca-source.pem");
+        let ca_file = ca_dir.path().join("token-ca.pem");
+        std::fs::write(&ca_source, token_ca).unwrap();
+
+        let token_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_port = token_listener.local_addr().unwrap().port();
+        let token_server = tokio::spawn(async move {
+            while let Ok((tcp, _)) = token_listener.accept().await {
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    let Ok(mut stream) = tls.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !buf.ends_with(b"\r\n\r\n")
+                        && stream.read(&mut byte).await.ok() == Some(1)
+                    {
+                        buf.push(byte[0]);
+                    }
+                    let body = r#"{"token":"test-bearer-token"}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_host = http_listener.local_addr().unwrap().to_string();
+        let authorized_manifest_seen = Arc::new(AtomicBool::new(false));
+        let authorized_flag = Arc::clone(&authorized_manifest_seen);
+        let http_server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = http_listener.accept().await {
+                let authorized_flag = Arc::clone(&authorized_flag);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !buf.ends_with(b"\r\n\r\n")
+                        && socket.read(&mut byte).await.ok() == Some(1)
+                    {
+                        buf.push(byte[0]);
+                    }
+                    let req = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                    let request_line = req.lines().next().unwrap_or_default();
+                    if request_line.contains("/v2/acme/app/manifests/v1")
+                        && req.contains("authorization: bearer test-bearer-token")
+                    {
+                        authorized_flag.store(true, Ordering::SeqCst);
+                        let body = r#"{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}"#;
+                        let response = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    } else {
+                        let response = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"https://localhost:{token_port}/token\",service=\"registry\",scope=\"repository:acme/app:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "images::store::tests::http_registry_refresh_retries_system_ca_after_missing_ssl_cert_file_recovers",
+                "--nocapture",
+            ])
+            .env(CHILD_HOST_ENV, &http_host)
+            .env(CHILD_CA_SRC_ENV, &ca_source)
+            .env("SSL_CERT_FILE", &ca_file)
+            .env_remove("SSL_CERT_DIR")
+            .kill_on_drop(true);
+        for name in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
+            command.env_remove(name);
+        }
+        let output = timeout(Duration::from_secs(10), command.output())
+            .await
+            .expect("isolated HTTP refresh CA retry test must finish")
+            .unwrap();
+        token_server.abort();
+        http_server.abort();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated HTTP refresh CA retry test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            authorized_manifest_seen.load(Ordering::SeqCst),
+            "second HTTP refresh must authenticate with recovered CA and reach the manifest endpoint"
+        );
+    }
+
+    #[tokio::test]
     async fn client_for_rotates_cached_client_after_max_repositories_per_host() {
         let host = registry_answering(404).await;
         let dir = tempfile::tempdir().unwrap();
@@ -6492,16 +6744,144 @@ pub(super) mod tests {
     #[tokio::test]
     async fn verified_manifest_cache_is_bounded_and_evicted_digests_fall_back_to_disk_index() {
         use sha2::{Digest, Sha256};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let host = "127.0.0.1:1";
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http(host)],
+            None,
+        )
+        .unwrap();
 
         let layer_bytes = b"shared-layer-payload-for-bounded-cache";
+        let layer_digest = format!("sha256:{}", hex::encode(Sha256::digest(layer_bytes)));
+        let config_json = image_config_with_diff_ids(&[&layer_digest]);
+        let config_bytes = config_json.as_bytes();
+        let config_digest = format!("sha256:{}", hex::encode(Sha256::digest(config_bytes)));
+        let parsed_config: Arc<ImageConfiguration> =
+            Arc::new(serde_json::from_str(&config_json).unwrap());
+
+        let storage = store.storage().await;
+        for path in [
+            storage.config_path(&config_digest),
+            storage.layer_tarball_path(&layer_digest),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        std::fs::write(storage.config_path(&config_digest), config_bytes).unwrap();
+        std::fs::write(storage.layer_tarball_path(&layer_digest), layer_bytes).unwrap();
+
+        let tag_ref = format!("{host}/acme/app:latest");
+        let tag_reference: Reference = tag_ref.parse().unwrap();
+        let total_revisions = MAX_VERIFIED_MANIFESTS + 7;
+        let mut digests = Vec::with_capacity(total_revisions);
+
+        for seq in 0..total_revisions {
+            let mut annotations = std::collections::BTreeMap::new();
+            annotations.insert("org.boxlite.test.seq".to_string(), seq.to_string());
+            let oci = oci_client::manifest::OciImageManifest {
+                schema_version: 2,
+                media_type: Some("application/vnd.oci.image.manifest.v1+json".to_string()),
+                config: oci_client::manifest::OciDescriptor {
+                    media_type: "application/vnd.oci.image.config.v1+json".to_string(),
+                    digest: config_digest.clone(),
+                    size: config_bytes.len() as i64,
+                    ..Default::default()
+                },
+                layers: vec![oci_client::manifest::OciDescriptor {
+                    media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_string(),
+                    digest: layer_digest.clone(),
+                    size: layer_bytes.len() as i64,
+                    ..Default::default()
+                }],
+                annotations: Some(annotations),
+                ..Default::default()
+            };
+            let manifest_bytes = serde_json::to_vec(&oci).unwrap();
+            let manifest_digest =
+                format!("sha256:{}", hex::encode(Sha256::digest(&manifest_bytes)));
+            storage
+                .save_manifest(
+                    &oci_client::manifest::OciManifest::Image(oci),
+                    &manifest_digest,
+                )
+                .unwrap();
+
+            let manifest = ImageManifest {
+                manifest_digest: manifest_digest.clone(),
+                layers: vec![LayerInfo {
+                    digest: layer_digest.clone(),
+                    media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_string(),
+                    size: layer_bytes.len() as i64,
+                }],
+                config_digest: config_digest.clone(),
+                verified_config: Some(Arc::clone(&parsed_config)),
+                diff_ids: vec![layer_digest.clone()],
+            };
+            let evict_gen = store.inner.read().await.layer_eviction_gen;
+            store
+                .record_in_index(&tag_reference, &manifest, evict_gen)
+                .await
+                .unwrap();
+            digests.push(manifest_digest);
+        }
+
+        let evicted_digest = &digests[1];
+        let evicted_digest_ref = format!("{host}/acme/app@{evicted_digest}");
+        {
+            let inner = store.inner.read().await;
+            assert_eq!(
+                inner.verified.len(),
+                MAX_VERIFIED_MANIFESTS,
+                "verified manifest cache must stay bounded at {MAX_VERIFIED_MANIFESTS}"
+            );
+            assert!(
+                inner.verified.contains_key(&tag_ref),
+                "frequently touched tag ref must remain in verified cache"
+            );
+            assert!(
+                !inner.verified.contains_key(&evicted_digest_ref),
+                "older digest entry must be evicted from in-memory verified cache"
+            );
+            assert!(
+                inner.index.get(&evicted_digest_ref).unwrap().is_some(),
+                "evicted digest must remain in disk index"
+            );
+        }
+
+        // Host 127.0.0.1:1 has no listener, so pull succeeding proves disk-index reload.
+        let pulled_evicted = store.pull(&evicted_digest_ref).await.unwrap();
+        assert_eq!(pulled_evicted.manifest_digest, *evicted_digest);
+
+        {
+            let inner = store.inner.read().await;
+            assert!(
+                inner.verified.contains_key(&evicted_digest_ref),
+                "disk-index fallback must repopulate verified cache"
+            );
+            assert_eq!(inner.verified.len(), MAX_VERIFIED_MANIFESTS);
+            assert!(inner.verified.contains_key(&tag_ref));
+        }
+
+        let pulled_tag = store.pull(&tag_ref).await.unwrap();
+        assert_eq!(pulled_tag.manifest_digest, digests[0]);
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_first_tag_binding_and_caches_refreshed_digests() {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let layer_bytes = b"shared-layer-payload-for-refresh-cache";
         let layer_digest = format!("sha256:{}", hex::encode(Sha256::digest(layer_bytes)));
         let config_bytes = image_config_with_diff_ids(&[&layer_digest]).into_bytes();
         let config_digest = format!("sha256:{}", hex::encode(Sha256::digest(&config_bytes)));
 
-        let total_refreshes = 135usize;
-        let manifests: Vec<(String, Vec<u8>)> = (0..total_refreshes)
+        let manifests: Vec<(String, Vec<u8>)> = (0..3usize)
             .map(|seq| {
                 let manifest_json = serde_json::json!({
                     "schemaVersion": 2,
@@ -6541,7 +6921,7 @@ pub(super) mod tests {
         let layer_digest_srv = layer_digest.clone();
         let layer_bytes_srv = layer_bytes.to_vec();
 
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let manifests = manifests_srv.clone();
                 let manifest_requests = Arc::clone(&manifest_requests_srv);
@@ -6551,8 +6931,15 @@ pub(super) mod tests {
                 let layer_digest = layer_digest_srv.clone();
                 let layer_bytes = layer_bytes_srv.clone();
                 tokio::spawn(async move {
-                    let mut req_line = String::new();
-                    let _ = BufReader::new(&mut socket).read_line(&mut req_line).await;
+                    let mut buf = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !buf.ends_with(b"\r\n\r\n")
+                        && socket.read(&mut byte).await.ok() == Some(1)
+                    {
+                        buf.push(byte[0]);
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let req_line = req.lines().next().unwrap_or_default();
                     let target = req_line.split_whitespace().nth(1).unwrap_or_default();
                     let path = target.split('?').next().unwrap_or_default();
                     total_requests.fetch_add(1, Ordering::SeqCst);
@@ -6597,6 +6984,7 @@ pub(super) mod tests {
                     );
                     let _ = socket.write_all(response.as_bytes()).await;
                     let _ = socket.write_all(&body).await;
+                    let _ = socket.shutdown().await;
                 });
             }
         });
@@ -6617,50 +7005,20 @@ pub(super) mod tests {
             assert_eq!(&refreshed.manifest_digest, expected_digest);
         }
 
-        let evicted_digest = &manifests[1].0;
-        let evicted_digest_ref = format!("{host}/acme/app@{evicted_digest}");
-        {
-            let inner = store.inner.read().await;
-            assert!(
-                inner.verified.len() <= MAX_VERIFIED_MANIFESTS,
-                "verified manifest cache exceeded bound: {} > {MAX_VERIFIED_MANIFESTS}",
-                inner.verified.len()
-            );
-            assert!(
-                inner.verified.contains_key(&tag_ref),
-                "frequently refreshed tag ref must remain in verified cache"
-            );
-            assert!(
-                !inner.verified.contains_key(&evicted_digest_ref),
-                "older digest entry must be evicted from in-memory verified cache"
-            );
-            assert!(
-                inner.index.get(&evicted_digest_ref).unwrap().is_some(),
-                "evicted digest must remain in disk index"
-            );
-        }
-
         let requests_before_pull = total_requests.load(Ordering::SeqCst);
-        let pulled_evicted = store.pull(&evicted_digest_ref).await.unwrap();
-        assert_eq!(pulled_evicted.manifest_digest, *evicted_digest);
+        let pulled_tag = store.pull(&tag_ref).await.unwrap();
+        assert_eq!(pulled_tag.manifest_digest, manifests[0].0);
+        for (digest, _) in &manifests {
+            let digest_ref = format!("{host}/acme/app@{digest}");
+            let pulled = store.pull(&digest_ref).await.unwrap();
+            assert_eq!(&pulled.manifest_digest, digest);
+        }
         assert_eq!(
             total_requests.load(Ordering::SeqCst),
             requests_before_pull,
-            "pulling evicted digest must fall back to disk index without hitting registry"
+            "warm tag and refreshed digest pulls must not hit the registry"
         );
-
-        {
-            let inner = store.inner.read().await;
-            assert!(
-                inner.verified.contains_key(&evicted_digest_ref),
-                "disk-index fallback must repopulate verified cache"
-            );
-            assert!(inner.verified.len() <= MAX_VERIFIED_MANIFESTS);
-            assert!(inner.verified.contains_key(&tag_ref));
-        }
-
-        let pulled_tag = store.pull(&tag_ref).await.unwrap();
-        assert_eq!(pulled_tag.manifest_digest, manifests[0].0);
+        server.abort();
     }
 
     #[test]
@@ -6692,7 +7050,7 @@ pub(super) mod tests {
         assert!(!cache.contains_key("k2"));
         assert!(cache.contains_key("k3"));
 
-        // Touching k1 moves it to the back, so inserting k4 evicts k3.
+        // Touching k1 refreshes its recency, so inserting k4 evicts k3.
         assert!(cache.touch("k1"));
         assert!(!cache.touch("missing"));
         cache.insert("k4".to_string(), make_entry("d4"));
@@ -6700,12 +7058,110 @@ pub(super) mod tests {
         assert!(!cache.contains_key("k3"));
         assert!(cache.contains_key("k4"));
 
-        // Retain removes entries from both map and order queue.
+        // Retain removes entries cleanly.
         cache.retain(|k, _| k == "k4");
         assert_eq!(cache.len(), 1);
         assert!(!cache.contains_key("k1"));
         assert!(cache.contains_key("k4"));
-        assert_eq!(cache.order.len(), 1);
+    }
+
+    #[test]
+    fn verified_manifest_cache_counts_reads_toward_lru_eviction() {
+        let make_entry = |seq: usize| {
+            let digest = format!("sha256:{seq:064x}");
+            VerifiedCachedImage {
+                manifest: ImageManifest {
+                    manifest_digest: digest.clone(),
+                    layers: Vec::new(),
+                    config_digest: format!("sha256:{}", "c".repeat(64)),
+                    verified_config: None,
+                    diff_ids: Vec::new(),
+                },
+                digest_ref: format!("example.com/acme/app@{digest}"),
+            }
+        };
+
+        let mut cache = VerifiedManifestCache::new(MAX_VERIFIED_MANIFESTS);
+        for i in 0..MAX_VERIFIED_MANIFESTS {
+            cache.insert(format!("k{i}"), make_entry(i));
+        }
+        assert_eq!(cache.len(), MAX_VERIFIED_MANIFESTS);
+
+        // Read the oldest entry 100 times; read recency must protect it from eviction.
+        for _ in 0..100 {
+            assert_eq!(
+                cache.get("k0").unwrap().manifest.manifest_digest,
+                format!("sha256:{:064x}", 0)
+            );
+        }
+
+        // Inserting one more entry must evict the untouched oldest entry (k1), not k0.
+        cache.insert(
+            format!("k{MAX_VERIFIED_MANIFESTS}"),
+            make_entry(MAX_VERIFIED_MANIFESTS),
+        );
+        assert_eq!(cache.len(), MAX_VERIFIED_MANIFESTS);
+        assert!(
+            cache.contains_key("k0"),
+            "frequently read oldest entry must survive eviction"
+        );
+        assert!(
+            !cache.contains_key("k1"),
+            "least recently used untouched entry must be evicted"
+        );
+        assert!(cache.contains_key(&format!("k{MAX_VERIFIED_MANIFESTS}")));
+    }
+
+    #[tokio::test]
+    async fn verified_manifest_cache_pull_reads_keep_oldest_entry_warm_across_eviction() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http("127.0.0.1:1")],
+            None,
+        )
+        .unwrap();
+
+        let mut refs = Vec::with_capacity(MAX_VERIFIED_MANIFESTS + 1);
+        for i in 0..=MAX_VERIFIED_MANIFESTS {
+            let digest = format!("sha256:{i:064x}");
+            let digest_ref = format!("127.0.0.1:1/acme/app@{digest}");
+            seed_cached_build(&store, &digest_ref, &digest).await;
+            refs.push(digest_ref);
+        }
+
+        // Fill the 128-entry verified cache in insertion order via cache-first pulls.
+        for image_ref in &refs[..MAX_VERIFIED_MANIFESTS] {
+            store.pull(image_ref).await.unwrap();
+        }
+        assert_eq!(
+            store.inner.read().await.verified.len(),
+            MAX_VERIFIED_MANIFESTS
+        );
+
+        // Repeatedly read the oldest entry through the read-locked warm path.
+        for _ in 0..100 {
+            let hit = store.pull(&refs[0]).await.unwrap();
+            assert_eq!(hit.manifest_digest, format!("sha256:{:064x}", 0));
+        }
+
+        // Pull one more entry to trigger capacity eviction.
+        store.pull(&refs[MAX_VERIFIED_MANIFESTS]).await.unwrap();
+        {
+            let inner = store.inner.read().await;
+            assert_eq!(inner.verified.len(), MAX_VERIFIED_MANIFESTS);
+            assert!(
+                inner.verified.contains_key(&refs[0]),
+                "frequently read oldest entry must stay warm in verified cache"
+            );
+            assert!(
+                !inner.verified.contains_key(&refs[1]),
+                "untouched older entry must be evicted"
+            );
+            assert!(inner.verified.contains_key(&refs[MAX_VERIFIED_MANIFESTS]));
+        }
     }
 
     #[tokio::test]

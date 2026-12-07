@@ -100,20 +100,23 @@ flight, and a completed flight does not change how later requests use the cache.
 - **Registry clients** are built lazily and reused per registry host in a
   bounded LRU cache (up to 32 hosts) within an image store; a host's pooled
   client also rotates to a fresh client after reaching 64 distinct repositories
-  to bound token cache size, failed client builds are not retained, and evicted
-  or rotated clients already in use continue unaffected. This reuses connections
-  while keeping registry TLS settings, proxy configuration, and auth state
-  separate across hosts and across image stores.
+  to bound token cache size, failed client builds and plain-HTTP fallback clients
+  built while the system trust store is unreadable are not retained (so the next
+  pull retries loading system roots), and evicted or rotated clients already in
+  use continue unaffected. This reuses connections while keeping registry TLS
+  settings, proxy configuration, and auth state separate across hosts and across
+  image stores.
 - **Verified manifests and parsed image configs** are cached in memory per
-  image store up to 128 entries. On a ref-cache hit, image resolution skips the
-  on-disk index, blob reads, and layer checks. On a ref-cache miss (including
-  entries evicted from memory, which remain in the disk index), loading from
-  disk verifies cached layers with `verify_layer`, reuses an already-cached
-  parsed config when another cached reference resolves to the same manifest and
-  config digest, and only on a parsed-config miss reads, digest-checks, and
-  parses the config blob before repopulating the memory cache. Tag and digest
-  references to the same manifest share that parsed config. Local OCI bundles
-  read their config from the bundle instead.
+  image store in a bounded LRU cache (up to 128 entries, tracking warm reads as
+  well as writes). On a ref-cache hit, image resolution skips the on-disk index,
+  blob reads, and layer checks. On a ref-cache miss (including entries evicted
+  from memory, which remain in the disk index), loading from disk verifies
+  cached layers with `verify_layer`, reuses an already-cached parsed config when
+  another cached reference resolves to the same manifest and config digest, and
+  only on a parsed-config miss reads, digest-checks, and parses the config blob
+  before repopulating the memory cache. Tag and digest references to the same
+  manifest share that parsed config. Local OCI bundles read their config from
+  the bundle instead.
 
 Through the image store, removing or replacing an index entry invalidates its
 in-memory entry and any cached references that depend on it as a digest alias.
