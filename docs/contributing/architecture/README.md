@@ -272,12 +272,22 @@ Box process takeover from the host application.
 - Clean process tree management
 - Enables jailer to sandbox the shim process
 
+Binary lookup via `find_binary` (`src/boxlite/src/util/binary_finder.rs`) uses a process-wide,
+env-keyed `BinaryPathCache` to avoid rescanning runtime directories on every launch. Cache hits
+re-verify `exists()`, and lookup errors are never cached (evicting any stale entry).
+
 ### Jailer (security isolation)
 
 Defense-in-depth sandbox around the shim process. The layers, platforms, and configuration are
 described in [Security](../../concepts/security.md).
 
 **Source:** `src/boxlite/src/jailer/`
+
+On Linux (`bwrap`), `BwrapSandbox::apply` calls `canonicalize` once per `PathAccess` and shares
+successful results between `BwrapCommand::with_system_dirs_resolved` (falling back to
+`resolve_destination` on failures, with per-destination deduplication; `shim_plan.ro_binds` passes
+`None` for on-demand resolution) and `bind_mounts_resolved`, and omits `/etc/resolv.conf`,
+`/etc/hosts`, `/etc/nsswitch.conf`, and `/dev/net/tun` mounts when `network_enabled` is `false`.
 
 ### Portal (host-guest communication)
 
