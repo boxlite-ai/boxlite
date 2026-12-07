@@ -734,7 +734,7 @@ duplicates, updates with fixed scope, write permissions, and refusals named by b
 
 **New API key** defaults to **All available permissions** and **30 days**.
 This selects every grant the signed-in member can choose in the current
-organization. Owners can choose every permission in the API key schema.
+organization. Region and Runner grants appear only on existing keys that hold them.
 
 The Console includes new schema permissions when it is built with the updated
 API client.

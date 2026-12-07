@@ -12,6 +12,7 @@ vi.mock('@/hooks/mutations/useCreateApiKeyMutation', () => ({
 }))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 let root: Root
+const retiredScopes: P[] = [P.WRITE_REGIONS, P.DELETE_REGIONS, P.READ_RUNNERS, P.WRITE_RUNNERS, P.DELETE_RUNNERS]
 const all = [P.WRITE_BOXES, P.DELETE_BOXES, P.WRITE_MEMBERS]
 function button(text: string) {
   return [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === text)!
@@ -54,7 +55,7 @@ afterEach(() => {
 })
 describe('API key permission contract', () => {
   it('selects all available permissions in the dropdown and submits the full supported set', async () => {
-    await render(SUPPORTED_API_KEY_PERMISSIONS)
+    await render(Object.values(P))
     await open()
     expect(document.querySelector('[aria-label="Access preset"]')!.textContent).toBe('All available permissions')
     await openAccessMenu()
@@ -64,22 +65,23 @@ describe('API key permission contract', () => {
 
     await submit()
     expect(mocks.create.mock.calls[0][0].permissions).toEqual(
-      Object.values(P).filter((permission) => permission !== P.UNKNOWN_DEFAULT_OPEN_API),
+      Object.values(P).filter(
+        (permission) => permission !== P.UNKNOWN_DEFAULT_OPEN_API && !retiredScopes.includes(permission),
+      ),
     )
   })
   it('labels each previously hidden grant and lets the owner remove it before creation', async () => {
-    await render(SUPPORTED_API_KEY_PERMISSIONS)
+    await render(Object.values(P))
     await open()
     await act(async () => button('Adjust permissions').click())
+
+    for (const scope of retiredScopes) {
+      expect(document.querySelector(`label[for*="${scope}"]`)).toBeNull()
+    }
 
     const newlyVisibleGrants = [
       ['Manage legacy templates', P.WRITE_TEMPLATES],
       ['Delete legacy templates', P.DELETE_TEMPLATES],
-      ['Manage regions', P.WRITE_REGIONS],
-      ['Delete regions', P.DELETE_REGIONS],
-      ['View runners', P.READ_RUNNERS],
-      ['Manage runners', P.WRITE_RUNNERS],
-      ['Delete runners', P.DELETE_RUNNERS],
       ['View audit logs', P.READ_AUDIT_LOGS],
     ] as const
     for (const [label, permission] of newlyVisibleGrants) {

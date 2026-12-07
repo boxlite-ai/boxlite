@@ -39,9 +39,17 @@ export const API_KEY_PERMISSION_HELP: Record<string, string> = {
   'write:images': 'Includes creating and deleting image aliases.',
   'write:members': 'Includes member and invitation management, and API key revocation.',
 }
-// The generated fallback represents an unknown API value, not a grant.
+// Stored keys can still carry the retired Region and Runner grants.
+const unavailableForNewKeys = new Set<Permission>([
+  Permission.UNKNOWN_DEFAULT_OPEN_API,
+  Permission.WRITE_REGIONS,
+  Permission.DELETE_REGIONS,
+  Permission.READ_RUNNERS,
+  Permission.WRITE_RUNNERS,
+  Permission.DELETE_RUNNERS,
+])
 export const SUPPORTED_API_KEY_PERMISSIONS = Object.values(Permission).filter(
-  (permission) => permission !== Permission.UNKNOWN_DEFAULT_OPEN_API,
+  (permission) => !unavailableForNewKeys.has(permission),
 )
 
 const primaryGroupNames = ['Boxes', 'Apps', 'Volumes', 'Images', 'Registries', 'Members', 'Secrets']
