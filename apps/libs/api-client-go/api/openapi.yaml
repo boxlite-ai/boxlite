@@ -851,6 +851,16 @@ paths:
         schema:
           type: number
         style: form
+      - description: "Comma-separated capabilities the polling runner binary itself\
+          \ provides (e.g. filestore,volume-mount-options). Jobs that require a capability\
+          \ only return to a poll that declares it."
+        explode: true
+        in: query
+        name: capabilities
+        required: false
+        schema:
+          type: string
+        style: form
       responses:
         "200":
           content:
