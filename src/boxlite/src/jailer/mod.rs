@@ -218,6 +218,10 @@ fn build_path_access(
     mounts: &[MountSpec],
 ) -> Vec<PathAccess> {
     let mut paths = Vec::new();
+    // Runtime-owned directories granted read-only below. A user volume or
+    // bind mount naming one of these must not strip its read-only sandbox
+    // grant (see the retain before the return).
+    let mut runtime_ro = Vec::new();
 
     // Writable directories (shim creates files inside these at runtime)
     // Note: mounts_dir not included — host writes before spawn, shim accesses via shared_dir
@@ -283,6 +287,7 @@ fn build_path_access(
 
     let boot_dir = layout.boot_dir();
     if boot_dir.exists() {
+        runtime_ro.push(boot_dir.clone());
         paths.push(PathAccess {
             path: boot_dir,
             writable: false,
@@ -316,6 +321,7 @@ fn build_path_access(
         // mounting the logical path while libkrun opens the canonical one —
         // "Disk image not found" inside the sandbox.
         let bases_dir = bases_dir.canonicalize().unwrap_or(bases_dir);
+        runtime_ro.push(bases_dir.clone());
         paths.push(PathAccess {
             path: bases_dir,
             writable: false,
@@ -327,6 +333,7 @@ fn build_path_access(
     // stores readable inside the sandbox without granting broader /etc access.
     for path in system_ca_paths() {
         if path.exists() {
+            runtime_ro.push(path.clone());
             paths.push(PathAccess {
                 path,
                 writable: false,
@@ -371,6 +378,22 @@ fn build_path_access(
             });
         }
     }
+
+    // A user volume or bind mount naming a runtime-owned path (boot state,
+    // bases, host trust stores) must not strip that path's read-only sandbox
+    // grant: the writable twin is dropped and the volume fails closed, rather
+    // than exposing the runtime's own files to writes from inside the box.
+    let runtime_ro: Vec<PathBuf> = runtime_ro
+        .iter()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .collect();
+    paths.retain(|pa| {
+        if !pa.writable {
+            return true;
+        }
+        let canonical = pa.path.canonicalize().unwrap_or_else(|_| pa.path.clone());
+        !runtime_ro.iter().any(|runtime| runtime == &canonical)
+    });
 
     paths
 }
@@ -526,6 +549,17 @@ impl<S: Sandbox> Jail for Jailer<S> {
                 .into_iter()
                 .chain(effective_dir.as_deref())
             {
+                // A user volume naming the shim directory must not strip its
+                // read-only sandbox binding: drop the writable twin, the
+                // runtime binding wins (fail closed).
+                let dir_canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+                ctx.paths.retain(|pa| {
+                    if !pa.writable {
+                        return true;
+                    }
+                    let canonical = pa.path.canonicalize().unwrap_or_else(|_| pa.path.clone());
+                    canonical != dir_canonical
+                });
                 if !ctx.paths.iter().any(|pa| pa.path == dir && !pa.writable) {
                     ctx.paths.push(PathAccess {
                         path: dir.to_path_buf(),
@@ -1167,6 +1201,43 @@ mod tests {
             .find(|access| access.path == cloud_root && !access.writable)
             .expect("grant the RO cloud root read-only");
         assert!(!ro.writable);
+    }
+
+    #[test]
+    fn test_build_path_access_does_not_make_runtime_paths_writable() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        let box_dir = home.join("boxes/box-1");
+        std::fs::create_dir_all(&box_dir).unwrap();
+        let bases_dir = home.join("bases");
+        std::fs::create_dir_all(&bases_dir).unwrap();
+        let layout = test_layout(box_dir);
+
+        // A user volume names the runtime-owned bases directory and asks for
+        // a writable mount.
+        let volumes = vec![VolumeSpec::bind_mount(
+            bases_dir.to_string_lossy().to_string(),
+            "/data",
+        )];
+        let paths = build_path_access(&layout, &volumes, &[]);
+
+        // The runtime read-only grant survives; no writable twin leaks for it.
+        // The pushed grant is the canonicalized bases path, so compare through
+        // canonicalize() the same way build_path_access does.
+        let bases_canonical = bases_dir.canonicalize().unwrap();
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.path == bases_canonical && !p.writable),
+            "the bases grant must stay read-only"
+        );
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.path == bases_canonical && p.writable),
+            "a volume naming the runtime bases directory must not gain \
+             writable sandbox access"
+        );
     }
 
     #[test]
