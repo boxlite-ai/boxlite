@@ -365,8 +365,10 @@ success-path logs or per-output-frame telemetry:
 | `box.start` | Immediately around `Box.Start`; includes image pull and total VM startup | `box_id` |
 | `update_job_status` | Job status report → API response/retry outcome | `job.id`, `job.status` |
 | `box.exec.start_execution` | Immediately around `Box.StartExecution`, not map registration | `box_id`, `execution_id` |
+| `box.exec.sync` | Synchronous `Cmd.Exec` call → native execution and bounded output result; excludes HTTP response writing | `box_id`, `exit_code` |
+| `box.exec.sync_response` | Successful `SyncExecResponse` JSON write start → write return | `box_id`, `http.status_code` |
 | `box.exec.ws_resolve` | Attach execution lookup/adoption → resolution outcome | `box_id`, `execution_id` |
-| `box.exec.ws_accept` | Single-attach claim and WebSocket Upgrade → 101 or rejection | `box_id`, `execution_id` |
+| `box.exec.ws_accept` | Single-attach claim and WebSocket Upgrade → 101 write or rejection; the attach loop is outside this span | `box_id`, `execution_id` |
 | `box.exec.attach_output` | Immediately around the SDK output-reader attach | `box_id`, `execution_id` |
 | `box.exec.wait` | Execution `Wait` start → process exit/error | `box_id`, `execution_id`, `exit_code` |
 | `box.exec.exit_frame` | Exit JSON write start → WebSocket write outcome | `box_id`, `execution_id`, `exit_code` |
@@ -389,6 +391,13 @@ directly via `Cmd.Exec(ctx)`. Completed runs (including non-zero and negative
 signal exit codes) return `200 SyncExecResponse`; timeouts return `408`
 `TimeoutError`, stopped/invalid-state boxes return `409` `InvalidStateError`,
 and missing boxes return `404` `NotFoundError`.
+
+Sync execution does not emit the async `box.exec.start_execution` or `box.exec.wait` spans.
+`box.exec.sync` measures the single observable `Cmd.Exec` boundary: native submission/spawn,
+process waiting and bounded stdout/stderr collection are internal to that call and cannot be
+split truthfully at the controller. `box.exec.sync_response` starts only after that span ends
+and measures the successful JSON response write, keeping command execution and response writing
+separate without applying the async ExecManager lifecycle to the sync path.
 
 #### Execution lifecycle
 

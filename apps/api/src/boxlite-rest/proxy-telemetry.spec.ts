@@ -492,6 +492,9 @@ describe('runner proxy telemetry', () => {
     const upstreamSocket = socket()
     upstreamReq.emit('upgrade', {}, upstreamSocket, Buffer.alloc(0))
     expect(upstreamReq.listenerCount('upgrade')).toBe(0)
+    clientSocket.write('HTTP/1.1 101 Switching Protocols\r\n\r\n')
+    expect(spans('box.exec.ws_handshake')).toHaveLength(0)
+    expect(spans('box.exec.ws')).toHaveLength(0)
     options.on!.open!(upstreamSocket as any)
     expect(spans('box.exec.ws_handshake')).toHaveLength(1)
     expect(spans('box.exec.ws_handshake')[0].attributes).toMatchObject({

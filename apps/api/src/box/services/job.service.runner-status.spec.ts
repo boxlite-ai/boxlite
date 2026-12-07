@@ -4,6 +4,10 @@
  */
 
 import { ConflictException, NotFoundException } from '@nestjs/common'
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
+import { context, propagation, ROOT_CONTEXT, trace } from '@opentelemetry/api'
+import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base'
+import { W3CTraceContextPropagator } from '@opentelemetry/core'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { Job } from '../entities/job.entity'
 import { JobService } from './job.service'
@@ -61,6 +65,21 @@ function makeService(returnedRows: Array<Partial<Job>>, storedJob: Job | null) {
 }
 
 describe('JobService.updateRunnerJobStatus', () => {
+  const tracerProvider = new BasicTracerProvider()
+
+  beforeAll(() => {
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
+    trace.setGlobalTracerProvider(tracerProvider)
+    propagation.setGlobalPropagator(new W3CTraceContextPropagator())
+  })
+
+  afterAll(async () => {
+    await tracerProvider.shutdown()
+    trace.disable()
+    propagation.disable()
+    context.disable()
+  })
+
   it('uses one conditional UPDATE and restores the returned row to a Job', async () => {
     const storedJob = makeJob(JobStatus.IN_PROGRESS)
     const returnedRow = {
@@ -125,6 +144,44 @@ describe('JobService.updateRunnerJobStatus', () => {
     expect(jobRepository.query).toHaveBeenCalledTimes(1)
     const [, params] = jobRepository.query.mock.calls[0]
     expect(JSON.parse(params[0]).map((update: { jobId: string }) => update.jobId)).toEqual([first.id, second.id])
+  })
+
+  it('restores each job trace context when a batch completes different boxes', async () => {
+    const first = makeJob(JobStatus.COMPLETED)
+    const second = {
+      ...makeJob(JobStatus.COMPLETED),
+      id: '00000000-0000-4000-8000-000000000003',
+      resourceId: 'box-2',
+    }
+    const tracer = tracerProvider.getTracer('job-status-test')
+    const requestContexts = [first, second].map((job, index) => {
+      const span = tracer.startSpan(`box.create_${index + 1}`)
+      const requestContext = trace.setSpan(ROOT_CONTEXT, span)
+      job.traceContext = {}
+      propagation.inject(requestContext, job.traceContext)
+      return { requestContext, traceId: span.spanContext().traceId }
+    })
+    const completionTraceIds = new Map<string, string | undefined>()
+    const { service, jobStateHandlerService } = makeService([first, second], null)
+    jobStateHandlerService.handleJobCompletion.mockImplementation(async (job: Job) => {
+      completionTraceIds.set(job.id, trace.getActiveSpan()?.spanContext().traceId)
+    })
+
+    await Promise.all(
+      [first, second].map((job, index) =>
+        context.with(requestContexts[index].requestContext, () =>
+          updateRunnerJobStatus(service, job.id, job.runnerId, JobStatus.COMPLETED),
+        ),
+      ),
+    )
+
+    expect(completionTraceIds).toEqual(
+      new Map([
+        [first.id, requestContexts[0].traceId],
+        [second.id, requestContexts[1].traceId],
+      ]),
+    )
+    expect(requestContexts[0].traceId).not.toBe(requestContexts[1].traceId)
   })
 
   it('hides a job owned by another runner as NotFound', async () => {
