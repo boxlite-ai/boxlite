@@ -18,6 +18,7 @@ import { Cron, CronExpression } from '@nestjs/schedule'
 import { JobStateHandlerService } from './job-state-handler.service'
 import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 import { propagation, context as otelContext } from '@opentelemetry/api'
+import { propagation, context as otelContext, ROOT_CONTEXT } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
 import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
@@ -479,8 +480,11 @@ export class JobService {
       this.logger.debug(`Updated job ${update.jobId} status to ${update.status}`)
       update.resolve(updatedJob)
       if (update.status === JobStatus.COMPLETED || update.status === JobStatus.FAILED) {
-        this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
-          this.logger.error(`Error handling job completion for job ${update.jobId}:`, error)
+        const jobContext = propagation.extract(ROOT_CONTEXT, updatedJob.traceContext ?? {})
+        otelContext.with(jobContext, () => {
+          this.jobStateHandlerService.handleJobCompletion(updatedJob).catch((error) => {
+            this.logger.error(`Error handling job completion for job ${update.jobId}:`, error)
+          })
         })
       }
     }

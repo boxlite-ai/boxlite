@@ -17,6 +17,10 @@ import (
 	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/gin-gonic/gin"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // signalCapturingExec is a minimal boxlite.ExecHandle stub that records
@@ -935,5 +939,63 @@ func TestBoxliteExecSyncSDKErrorMapping(t *testing.T) {
 			w := runExecRequest(t, nil, `{"command":"echo","sync":true}`)
 			assertErrorEnvelope(t, w, tc.wantStatus, tc.wantType, tc.wantCode)
 		})
+	}
+}
+
+func TestBoxliteExecSyncTracesNativeExecutionAndResponseWrite(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previousProvider := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Errorf("shutdown tracer provider: %v", err)
+		}
+	})
+
+	requestCtx, requestSpan := provider.Tracer("test").Start(context.Background(), "request")
+	var activeExecSpanID string
+	withSyncExecTestStubs(t,
+		func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) {
+			return &sdkboxlite.Box{}, nil
+		},
+		func(ctx context.Context, _ *sdkboxlite.Cmd) (*sdkboxlite.ExecResult, error) {
+			activeExecSpanID = trace.SpanFromContext(ctx).SpanContext().SpanID().String()
+			return &sdkboxlite.ExecResult{ExitCode: 0, Stdout: "done"}, nil
+		},
+		nil,
+	)
+
+	w := runExecRequest(t, requestCtx, `{"command":"echo","sync":true}`)
+	requestSpan.End()
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", w.Code, w.Body.String())
+	}
+
+	var execSpan, responseSpan sdktrace.ReadOnlySpan
+	for _, span := range recorder.Ended() {
+		switch span.Name() {
+		case "box.exec.sync":
+			execSpan = span
+		case "box.exec.sync_response":
+			responseSpan = span
+		case "box.exec.start_execution", "box.exec.wait":
+			t.Fatalf("sync request emitted async span %q", span.Name())
+		}
+	}
+	if execSpan == nil || responseSpan == nil {
+		t.Fatalf("missing sync spans: exec=%v response=%v", execSpan != nil, responseSpan != nil)
+	}
+	if execSpan.Parent().SpanID() != requestSpan.SpanContext().SpanID() ||
+		responseSpan.Parent().SpanID() != requestSpan.SpanContext().SpanID() {
+		t.Fatalf("sync spans must belong to the HTTP request: exec parent=%s response parent=%s request=%s",
+			execSpan.Parent().SpanID(), responseSpan.Parent().SpanID(), requestSpan.SpanContext().SpanID())
+	}
+	if activeExecSpanID != execSpan.SpanContext().SpanID().String() {
+		t.Fatalf("Cmd.Exec context span=%s, ended exec span=%s", activeExecSpanID, execSpan.SpanContext().SpanID())
+	}
+	if responseSpan.StartTime().Before(execSpan.EndTime()) {
+		t.Fatalf("response write started before Cmd.Exec ended: exec end=%s response start=%s", execSpan.EndTime(), responseSpan.StartTime())
 	}
 }

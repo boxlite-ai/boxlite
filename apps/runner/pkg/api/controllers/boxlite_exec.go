@@ -14,6 +14,9 @@ import (
 	"github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 var execManager = boxlite.NewExecManager()
@@ -255,11 +258,21 @@ func boxliteExecSync(ctx *gin.Context, req ExecRequest) {
 	}
 
 	cmd := buildSyncCmd(bx, req, timeout, maxOutputBytes)
-	res, err := runSyncCmd(ctx.Request.Context(), cmd)
+	execCtx, execSpan := otel.Tracer("runner").Start(ctx.Request.Context(), "box.exec.sync")
+	execSpan.SetAttributes(attribute.String("box_id", ctx.Param("boxId")))
+	res, err := runSyncCmd(execCtx, cmd)
+	if res != nil {
+		execSpan.SetAttributes(attribute.Int("exit_code", res.ExitCode))
+	}
 	if err != nil {
+		execSpan.RecordError(err)
+		execSpan.SetStatus(codes.Error, "synchronous execution failed")
+		execSpan.End()
 		respondSyncExecError(ctx, err)
 		return
 	}
+	execSpan.SetStatus(codes.Ok, "")
+	execSpan.End()
 
 	resp := SyncExecResponse{
 		ExitCode:        res.ExitCode,
@@ -272,7 +285,11 @@ func boxliteExecSync(ctx *gin.Context, req ExecRequest) {
 		msg := res.ErrorMessage
 		resp.ErrorMessage = &msg
 	}
+	_, responseSpan := otel.Tracer("runner").Start(ctx.Request.Context(), "box.exec.sync_response")
+	responseSpan.SetAttributes(attribute.String("box_id", ctx.Param("boxId")), attribute.Int("http.status_code", http.StatusOK))
 	ctx.JSON(http.StatusOK, resp)
+	responseSpan.SetStatus(codes.Ok, "")
+	responseSpan.End()
 }
 
 // startOptionsFrom translates the wire request into the exec start options.
