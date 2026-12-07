@@ -1122,6 +1122,37 @@ impl RuntimeImpl {
             .and_then(|weak| weak.upgrade())
     }
 
+    /// Wait for the lifecycle lock without keeping the runtime home or a box handle alive.
+    pub(crate) async fn observe_exit(
+        owner: &Weak<Self>,
+        id: &BoxID,
+        run: BoxRun,
+        health_checked: bool,
+    ) -> BoxliteResult<()> {
+        let Some(locker) = owner
+            .upgrade()
+            .map(|rt| rt.box_locker(id))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(());
+        };
+        let guard = LockGuard::new_async(locker.as_ref()).await;
+        let Some(rt) = owner.upgrade() else {
+            return Ok(());
+        };
+        let Some((config, state)) = rt.box_manager.box_by_id(id)? else {
+            return Ok(());
+        };
+        if state.lock_id != Some(guard.id()) {
+            return Ok(());
+        }
+        let (bx, _) = rt.get_or_create_box_impl(config, state);
+        bx.apply_admitted_observation(run, BoxEvent::Exited { health_checked }, guard)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn apply_box_observation(
         self: &Arc<Self>,
         id: &BoxID,
@@ -1597,7 +1628,7 @@ impl RuntimeImpl {
 
     /// Recover boxes from persistent storage on runtime startup.
     fn recover_boxes(self: &Arc<Self>) -> BoxliteResult<Vec<BoxWatcher>> {
-        use crate::util::{PidFileReader, ProcessIdentity};
+        use crate::util::PidFileReader;
 
         // Check for system reboot and reset active boxes
         self.box_manager.check_and_handle_reboot()?;
@@ -1733,50 +1764,23 @@ impl RuntimeImpl {
             let exit_path = box_layout.exit_file_path();
             let had_stale_exit = exit_path.exists();
 
-            // Truth-source precedence: a live shim (ProcessIdentity) is
-            // ground truth. The exit file is at-best an artifact of a past
-            // lifecycle, so it only matters when no shim is alive.
-            match PidFileReader::at(&pid_path).process_identity() {
-                ProcessIdentity::Verified(pid) => {
-                    state.adopt_recovered_shim(pid);
-                    // Live shim wins — archive any prior-lifecycle exit
-                    // file so the next crash gets the canonical slot.
+            let shim = PidFileReader::at(&pid_path)
+                .live_shim()
+                .map(|record| record.identity());
+            match shim {
+                Some(record) => {
+                    state.adopt_recovered_shim(record.pid);
                     if had_stale_exit {
                         stash_exit_file(&box_layout);
-                        tracing::warn!(
-                            box_id = %box_id,
-                            pid,
-                            "Stale exit file alongside live shim; stashed to exit.previous \
-                             (post-start cleanup may have been skipped or external interference)"
-                        );
+                        tracing::warn!(box_id = %box_id, pid = record.pid, "Stashed exit file from an earlier lifecycle");
                     }
-                    tracing::info!(
-                        box_id = %box_id,
-                        pid,
-                        "Recovered running box from PID file"
-                    );
-                }
-                ProcessIdentity::Legacy(pid) => {
-                    // Pre-fingerprint PID file. Adopt the live PID so VMs
-                    // aren't lost on upgrade; the next stop/start writes a
-                    // two-line file and the fingerprint check takes over.
-                    state.adopt_recovered_shim(pid);
-                    if had_stale_exit {
-                        stash_exit_file(&box_layout);
-                        tracing::warn!(
-                            box_id = %box_id,
-                            pid,
-                            "Stale exit file alongside live (legacy) shim; stashed to exit.previous"
-                        );
+                    if record.start_time.is_none() {
+                        tracing::warn!(box_id = %box_id, pid = record.pid, "Recovered legacy shim without a start-time fingerprint");
+                    } else {
+                        tracing::info!(box_id = %box_id, pid = record.pid, "Recovered running box from PID file");
                     }
-                    tracing::warn!(
-                        box_id = %box_id,
-                        pid,
-                        "Recovered legacy box without start-time fingerprint; \
-                         restart to upgrade"
-                    );
                 }
-                ProcessIdentity::Absent => {
+                None => {
                     // PID is dead or missing — clean the stale PID file.
                     let _ = std::fs::remove_file(&pid_path);
 
@@ -1831,12 +1835,10 @@ impl RuntimeImpl {
             {
                 self.box_manager.save_box(box_id, &state)?;
             }
-            if state.status == BoxStatus::Running
-                && let Some(pid) = state.pid
-            {
+            if let Some(shim) = shim {
                 let started_at = state.started_at;
                 let (bx, _) = self.get_or_create_box_impl(config, state);
-                watchers.push(BoxWatcher::new(&bx, pid, started_at, None));
+                watchers.push(BoxWatcher::new(&bx, shim, started_at, None));
             }
         }
 

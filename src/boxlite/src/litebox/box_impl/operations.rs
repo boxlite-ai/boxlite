@@ -30,12 +30,32 @@ impl BoxImpl {
     where
         F: Future<Output = BoxliteResult<R>>,
     {
+        let locker = self.operation_locker()?;
+        let _guard = LockGuard::new_async(locker.as_ref()).await;
+        self.refresh_state()?;
+        operation.await
+    }
+
+    fn operation_locker(&self) -> BoxliteResult<Arc<dyn crate::lock::Locker>> {
         let lock_id = self.state.read().lock_id.ok_or_else(|| {
             BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
         })?;
-        let locker = self.runtime.lock_manager.retrieve(lock_id)?;
-        let _guard = LockGuard::new_async(locker.as_ref()).await;
-        self.refresh_state()?;
+        self.runtime.lock_manager.retrieve(lock_id)
+    }
+
+    async fn with_observation_admission<F, R>(
+        &self,
+        guard: LockGuard<'_>,
+        operation: F,
+    ) -> BoxliteResult<R>
+    where
+        F: Future<Output = BoxliteResult<R>>,
+    {
+        let current = self.runtime.box_manager.update_box(self.id())?;
+        if current.lock_id != Some(guard.id()) {
+            return Err(BoxliteError::Stopped("Box lifecycle lock changed".into()));
+        }
+        self.refresh_to(current)?;
         operation.await
     }
 
@@ -43,7 +63,10 @@ impl BoxImpl {
     /// holds the box's lifecycle lock, so nothing can move the lifecycle on
     /// between this read and the operation that follows it.
     pub(super) fn refresh_state(&self) -> BoxliteResult<crate::runtime::types::BoxState> {
-        let current = self.runtime.box_manager.update_box(self.id())?;
+        self.refresh_to(self.runtime.box_manager.update_box(self.id())?)
+    }
+
+    fn refresh_to(&self, current: BoxState) -> BoxliteResult<BoxState> {
         {
             let mut state = self.state.write();
             if self.live.initialized()
@@ -88,10 +111,21 @@ impl BoxImpl {
         run: BoxRun,
         event: BoxEvent,
     ) -> BoxliteResult<Option<super::super::HealthStatus>> {
+        let locker = self.operation_locker()?;
+        let guard = LockGuard::new_async(locker.as_ref()).await;
+        self.apply_admitted_observation(run, event, guard).await
+    }
+
+    pub(crate) async fn apply_admitted_observation(
+        &self,
+        run: BoxRun,
+        event: BoxEvent,
+        guard: LockGuard<'_>,
+    ) -> BoxliteResult<Option<super::super::HealthStatus>> {
         let (health, commit) = self
-            .with_operation(async {
+            .with_observation_admission(guard, async {
                 let current = self.state.read().clone();
-                if self.shutdown_token.is_cancelled()
+                if self.runtime.shutdown_token.is_cancelled()
                     || current.started_at != run.started_at
                     || (current.status.is_active() && current.pid != Some(run.pid))
                 {
@@ -103,7 +137,9 @@ impl BoxImpl {
                         Ok((None, commit))
                     }
                     BoxEvent::Health { healthy, retries } => {
-                        if current.status != BoxStatus::Running {
+                        if self.shutdown_token.is_cancelled()
+                            || current.status != BoxStatus::Running
+                        {
                             return Ok((None, StopCommit::Settled));
                         }
                         let mut state = self.state.write();

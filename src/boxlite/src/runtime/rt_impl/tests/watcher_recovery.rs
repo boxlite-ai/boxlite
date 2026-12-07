@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 #[tokio::test]
 async fn recovered_shims_publish_exit_codes_with_and_without_a_box_handle() {
@@ -65,4 +66,225 @@ async fn recovered_shims_publish_exit_codes_with_and_without_a_box_handle() {
             Some(code)
         );
     }
+}
+
+fn recover_detached() -> (
+    SharedRuntimeImpl,
+    BoxliteOptions,
+    TempDir,
+    BoxID,
+    tokio::process::Child,
+) {
+    let (first, home) = create_test_runtime();
+    let child = tokio::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    let config = test_box_config_in_layout(true, &first);
+    let layout = first.layout.box_layout(config.id.as_str(), false).unwrap();
+    write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+    let exit = layout.container_exit_file(config.container.id.as_str());
+    std::fs::create_dir_all(exit.parent().unwrap()).unwrap();
+    boxlite_shared::layout::ExitRecord { exit_code: 7 }
+        .write(&exit)
+        .unwrap();
+    first
+        .box_manager
+        .add_box(&config, &running_state(pid))
+        .unwrap();
+    drop(first);
+    let options = BoxliteOptions {
+        home_dir: home.path().into(),
+        ..Default::default()
+    };
+    let runtime = RuntimeImpl::new_for_test(options.clone()).unwrap();
+    (runtime, options, home, config.id, child)
+}
+
+async fn wait_until(mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("watcher reached the expected state");
+}
+
+#[tokio::test]
+async fn recovered_exit_retries_failed_write_and_revalidates_the_run() {
+    for replace in [false, true] {
+        let (runtime, _, _home, id, child) = recover_detached();
+        let db = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
+        // FAIL retains the marker inserted by this trigger, so the test knows
+        // SQLite rejected a real write before it allows the next attempt.
+        db.execute_batch("CREATE TABLE rejected_exit (n INTEGER);
+            CREATE TRIGGER reject_stop BEFORE UPDATE ON box_state WHEN NEW.status = 'stopped'
+            BEGIN INSERT INTO rejected_exit VALUES (1); SELECT RAISE(FAIL, 'temporary failure'); END;").unwrap();
+        let task = runtime.sync_state.read().unwrap().recovered_watchers[&id]
+            .1
+            .clone();
+        drop(child);
+        wait_until(|| {
+            db.query_row("SELECT EXISTS(SELECT 1 FROM rejected_exit)", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        })
+        .await;
+        if replace {
+            let mut state = runtime.box_manager.update_box(&id).unwrap();
+            state.set_pid(Some(std::process::id()));
+            runtime.box_manager.save_box(&id, &state).unwrap();
+        }
+        db.execute_batch("DROP TRIGGER reject_stop").unwrap();
+        wait_until(|| task.is_finished()).await;
+        let info = runtime
+            .list_info()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|b| b.id == id)
+            .unwrap();
+        if replace {
+            assert_eq!(
+                (info.status, info.pid, info.exit_code),
+                (BoxStatus::Running, Some(std::process::id()), None)
+            );
+        } else {
+            assert_eq!((info.status, info.exit_code), (BoxStatus::Stopped, Some(7)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn recovered_exit_last_sdk_owner_releases_home_while_lifecycle_is_locked() {
+    let (runtime, options, _home, id, child) = recover_detached();
+    let lock = runtime.box_locker(&id).unwrap().unwrap();
+    let _guard = LockGuard::new(lock.as_ref());
+    let watcher = runtime.sync_state.read().unwrap().recovered_watchers[&id]
+        .1
+        .clone();
+    let owner = crate::runtime::BoxliteRuntime::from_local(LocalRuntime(runtime));
+    let last_owner = owner.clone();
+    drop(owner);
+    drop(child);
+    wait_until(|| lock.gate().unwrap().try_write().is_err()).await;
+    assert!(RuntimeImpl::new_for_test(options.clone()).is_err());
+    drop(last_owner);
+    RuntimeImpl::new_for_test(options)
+        .expect("last SDK owner releases home with lifecycle lock held");
+    wait_until(|| watcher.is_finished()).await;
+}
+
+#[tokio::test]
+async fn recovered_exit_survives_failed_stop_write() {
+    let (runtime, _, _home, id, child) = recover_detached();
+    let handle = runtime.get(id.as_str()).await.unwrap().unwrap();
+    let watcher = runtime.sync_state.read().unwrap().recovered_watchers[&id]
+        .1
+        .clone();
+    let db = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE rejected (n INTEGER);
+        CREATE TRIGGER reject_stop BEFORE UPDATE ON box_state WHEN NEW.status = 'stopped'
+        BEGIN INSERT INTO rejected VALUES (1); SELECT RAISE(FAIL, 'stop write rejected'); END;",
+    )
+    .unwrap();
+    drop(child);
+    wait_until(|| {
+        db.query_row("SELECT EXISTS(SELECT 1 FROM rejected)", [], |r| r.get(0))
+            .unwrap()
+    })
+    .await;
+    let error = handle
+        .stop()
+        .await
+        .expect_err("explicit stop write should fail");
+    assert!(error.to_string().contains("stop write rejected"), "{error}");
+    db.execute_batch("DROP TRIGGER reject_stop").unwrap();
+    wait_until(|| watcher.is_finished()).await;
+    let row = runtime.list_info().await.unwrap().pop().unwrap();
+    assert_eq!((row.status, row.exit_code), (BoxStatus::Stopped, Some(7)));
+    drop(handle);
+}
+
+#[tokio::test]
+async fn recovered_exit_survives_cancelled_stop() {
+    let (runtime, _, _home, id, child) = recover_detached();
+    let handle = runtime.get(id.as_str()).await.unwrap().unwrap();
+    let lock = runtime.box_locker(&id).unwrap().unwrap();
+    let watcher = runtime.sync_state.read().unwrap().recovered_watchers[&id]
+        .1
+        .clone();
+    {
+        let mut stopping = Box::pin(handle.stop());
+        assert!(futures::poll!(stopping.as_mut()).is_pending());
+        assert!(
+            lock.gate().unwrap().try_write().is_err(),
+            "stop holds lifecycle admission"
+        );
+    }
+    assert!(crate::util::is_process_alive(child.id().unwrap()));
+    drop(handle);
+    drop(child);
+    wait_until(|| watcher.is_finished()).await;
+    let row = runtime.list_info().await.unwrap().pop().unwrap();
+    assert_eq!((row.status, row.exit_code), (BoxStatus::Stopped, Some(7)));
+}
+
+#[tokio::test]
+async fn recovered_exit_does_not_wait_for_a_reused_pid() {
+    let (runtime, _home) = create_test_runtime();
+    let config = test_box_config_in_layout(true, &runtime);
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    let shim = tokio::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = shim.id().unwrap();
+    write_pid_file_with_fingerprint(&layout.pid_file_path(), pid);
+    runtime
+        .box_manager
+        .add_box(&config, &running_state(pid))
+        .unwrap();
+    let watcher = runtime.recover_boxes().unwrap().pop().unwrap();
+    let exit = layout.container_exit_file(config.container.id.as_str());
+    std::fs::create_dir_all(exit.parent().unwrap()).unwrap();
+    boxlite_shared::layout::ExitRecord { exit_code: 7 }
+        .write(&exit)
+        .unwrap();
+    let original_start = crate::util::process_start_time(pid).unwrap();
+    // Linux's start time has clock-tick resolution. Require two distinct OS fingerprints.
+    let mut replacement = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let child = tokio::process::Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            if crate::util::process_start_time(child.id().unwrap()).unwrap() != original_start {
+                break child;
+            }
+            drop(child);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(shim);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        watcher.watch_reused_pid(replacement.id().unwrap()),
+    )
+    .await
+    .expect("watcher waited for a process with a different start time");
+    let row = runtime.list_info().await.unwrap().pop().unwrap();
+    assert_eq!((row.status, row.exit_code), (BoxStatus::Stopped, Some(7)));
+    assert!(replacement.try_wait().unwrap().is_none());
+    drop(replacement.stdin.take());
+    assert!(replacement.wait().await.unwrap().success());
 }

@@ -264,9 +264,17 @@ impl BoxImpl {
         health: Option<super::watcher::HealthProbe>,
     ) {
         self.watcher.get_or_init(|| {
-            super::watcher::BoxWatcher::new(self, shim_pid, started_at, health)
-                .spawn()
-                .abort_handle()
+            super::watcher::BoxWatcher::new(
+                self,
+                crate::util::PidRecord {
+                    pid: shim_pid,
+                    start_time: None,
+                },
+                started_at,
+                health,
+            )
+            .spawn()
+            .abort_handle()
         });
     }
 
@@ -889,18 +897,6 @@ impl BoxImpl {
             return Ok(());
         }
 
-        // Abort the box watcher (if armed) so it does not run past stop().
-        // `stop()` also cancels the shutdown token the watcher selects on, but the
-        // abort stops it immediately even if it is mid-probe. `abort` takes `&self`,
-        // so the `OnceLock` need not be emptied.
-        if let Some(task) = self.watcher.get() {
-            tracing::debug!(
-                box_id = %self.config.id,
-                "Aborting box watcher"
-            );
-            task.abort();
-        }
-
         // Clear health status (box is no longer running)
         {
             let mut state = self.state.write();
@@ -952,7 +948,11 @@ impl BoxImpl {
             ),
         }
 
-        if matches!(self.finish_stop(StopReason::Requested)?, StopCommit::Remove) {
+        let commit = self.finish_stop(StopReason::Requested)?;
+        if let Some(task) = self.watcher.get() {
+            task.abort();
+        }
+        if matches!(commit, StopCommit::Remove) {
             self.runtime.remove_box_locked(self.id(), false)?;
             self.auto_removed.store(true, Ordering::Release);
         }

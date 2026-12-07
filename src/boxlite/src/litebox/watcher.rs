@@ -77,7 +77,7 @@ pub(crate) type RecoveredWatchers =
 
 /// A single task that observes one box's process for its whole life.
 pub(crate) struct BoxWatcher {
-    shim_pid: u32,
+    shim: crate::util::PidRecord,
     started_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Weak, and load-bearing. The task parks on the shim for the box's life, and
     /// `RuntimeImpl::Drop` runs `shutdown_sync` to kill shims. A strong `Arc`
@@ -96,15 +96,15 @@ impl BoxWatcher {
     /// a HEALTHCHECK and a reachable guest (the caller supplies the probe).
     pub(crate) fn new(
         bx: &BoxImpl,
-        shim_pid: u32,
+        shim: crate::util::PidRecord,
         started_at: Option<chrono::DateTime<chrono::Utc>>,
         health: Option<HealthProbe>,
     ) -> Self {
         Self {
-            shim_pid,
+            shim,
             started_at,
             runtime: Arc::downgrade(&bx.runtime),
-            shutdown: bx.shutdown_token.child_token(),
+            shutdown: bx.runtime.shutdown_token.child_token(),
             box_id: bx.config.id.clone(),
             health,
         }
@@ -155,8 +155,12 @@ impl BoxWatcher {
         tokio::spawn(self.run())
     }
 
-    async fn run(mut self) {
-        let shim = crate::util::ProcessMonitor::new(self.shim_pid);
+    async fn run(self) {
+        let shim = crate::util::ProcessMonitor::from_record(self.shim);
+        self.watch_process(shim).await;
+    }
+
+    async fn watch_process(mut self, shim: crate::util::ProcessMonitor) {
         // Cloned so the nested probe select can watch shim-exit/cancellation with
         // locals while `on_health_tick` borrows `self` mutably.
         let shutdown = self.shutdown.clone();
@@ -166,9 +170,7 @@ impl BoxWatcher {
 
         loop {
             tokio::select! {
-                // stop() / runtime shutdown cancel the token *and* kill the shim
-                // themselves; that path owns and persists the transition, so stand
-                // down rather than race it to the same fields.
+                // A runtime shutdown releases the watcher, including a pending exit.
                 _ = shutdown.cancelled() => return,
                 _ = shim.wait_for_exit() => {
                     self.on_shim_exit().await;
@@ -200,24 +202,32 @@ impl BoxWatcher {
 
     /// Report process exit; BoxImpl owns state changes and configured cleanup.
     async fn on_shim_exit(&mut self) {
-        if self.shutdown.is_cancelled() {
-            return;
-        }
-        let Some(runtime) = self.runtime.upgrade() else {
-            return;
-        };
-        if let Err(error) = runtime
-            .apply_box_observation(
-                &self.box_id,
-                self.observed_run(),
-                BoxEvent::Exited {
-                    health_checked: self.health.is_some(),
-                },
-            )
-            .await
-            && !matches!(error, BoxliteError::NotFound(_) | BoxliteError::Stopped(_))
-        {
-            tracing::warn!(box_id = %self.box_id, %error, "Failed to report box exit");
+        let mut backoff = Duration::from_millis(100);
+        loop {
+            let result = tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => return,
+                result = RuntimeImpl::observe_exit(&self.runtime, &self.box_id, self.observed_run(), self.health.is_some()) => result,
+            };
+            match result {
+                Ok(_) | Err(BoxliteError::Stopped(_)) => return,
+                Err(
+                    error @ (BoxliteError::Database(_)
+                    | BoxliteError::Storage(_)
+                    | BoxliteError::NotFound(_)),
+                ) => {
+                    tracing::warn!(box_id = %self.box_id, %error, ?backoff, "Retrying box exit persistence");
+                }
+                Err(error) => {
+                    tracing::warn!(box_id = %self.box_id, %error, "Failed to report box exit");
+                    return;
+                }
+            }
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return,
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(30));
         }
     }
 
@@ -262,9 +272,20 @@ impl BoxWatcher {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn watch_reused_pid(self, replacement: u32) {
+        // Redirect OS lookups while keeping the original database run and verified start time.
+        let lookup = crate::util::PidRecord {
+            pid: replacement,
+            ..self.shim
+        };
+        self.watch_process(crate::util::ProcessMonitor::from_record(lookup))
+            .await;
+    }
+
     fn observed_run(&self) -> BoxRun {
         BoxRun {
-            pid: self.shim_pid,
+            pid: self.shim.pid,
             started_at: self.started_at,
         }
     }
