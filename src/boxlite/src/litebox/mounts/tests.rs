@@ -446,3 +446,23 @@ async fn a_volume_request_is_checked_before_anything_is_declared() {
     assert!(next_options(&fx).mounts.is_empty());
     volumes.remove(&volume.id, false).unwrap();
 }
+
+#[tokio::test]
+async fn duplicate_creation_binds_keep_last_source() {
+    let first = tempfile::tempdir_in("/tmp").unwrap();
+    let second = tempfile::tempdir_in("/tmp").unwrap();
+    let fx = Fixture::with_mounts(
+        BoxStatus::Stopped,
+        vec![
+            MountSpec::bind_mount(first.path().to_str().unwrap(), WORK),
+            MountSpec::bind_mount(second.path().to_str().unwrap(), WORK),
+        ],
+    );
+    let entry = fx
+        .handle()
+        .mount_get(Path::new(WORK))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.source, second.path());
+}

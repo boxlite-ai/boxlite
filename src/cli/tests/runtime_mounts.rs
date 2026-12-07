@@ -152,6 +152,29 @@ async fn runtime_mounts_round_trip_across_cli_processes() {
     output(&home.path, None, &remove).await;
     assert_eq!(output(&home.path, None, &inspect).await, b"null\n");
 
+    // Managed volume add/list/rm through the embedded CLI before the server
+    // acquires the home lock.
+    let added = output(
+        &home.path,
+        None,
+        &["mount", "add", &id, "--volume", "data", "--target", "/data"],
+    )
+    .await;
+    let added = String::from_utf8(added).unwrap();
+    assert!(added.contains("configured"));
+    assert!(added.contains(&format!("volume:{volume}")));
+    let listed: Value = serde_json::from_slice(
+        &output(&home.path, None, &["mount", "ls", &id, "--format", "json"]).await,
+    )
+    .unwrap();
+    assert_eq!(listed[0]["managed_volume"], volume);
+    assert_eq!(listed[0]["target"], "/data");
+    assert_eq!(listed[0]["state"], "configured");
+    output(&home.path, None, &["mount", "rm", &id, "--target", "/data"]).await;
+    assert_eq!(
+        output(&home.path, None, &["mount", "ls", &id, "--format", "json"]).await,
+        b"[]\n"
+    );
     let home_path = home.path.clone();
     let mut serve = ServeChild::start_with_home(home, &[], None, Some(FEATURES));
     let url = serve.url();
@@ -216,38 +239,60 @@ async fn runtime_mounts_round_trip_across_cli_processes() {
     assert_eq!(listed, json!([]));
     assert!(!run(&home_path, remote, &remove).await.status.success());
 
-    for url in [None, remote] {
-        let added = output(
+    let added = output(
+        &home_path,
+        remote,
+        &["mount", "add", &id, "--volume", "data", "--target", "/data"],
+    )
+    .await;
+    let added = String::from_utf8(added).unwrap();
+    assert!(added.contains("mounted"));
+    assert!(added.contains(&format!("volume:{volume}")));
+    let listed: Value = serde_json::from_slice(
+        &output(
             &home_path,
-            url,
-            &["mount", "add", &id, "--volume", "data", "--target", "/data"],
+            remote,
+            &["mount", "ls", &id, "--format", "json"],
         )
-        .await;
-        let added = String::from_utf8(added).unwrap();
-        assert!(added.contains("mounted"));
-        assert!(added.contains(&format!("volume:{volume}")));
-        let listed: Value = serde_json::from_slice(
-            &output(&home_path, url, &["mount", "ls", &id, "--format", "json"]).await,
+        .await,
+    )
+    .unwrap();
+    assert_eq!(listed[0]["managed_volume"], volume);
+    assert_eq!(listed[0]["target"], "/data");
+    assert_eq!(listed[0]["state"], "mounted");
+    assert_eq!(
+        output(
+            &home_path,
+            remote,
+            &["exec", &id, "--", "cat", "/data/probe"],
         )
-        .unwrap();
-        assert_eq!(listed[0]["managed_volume"], volume);
-        assert_eq!(listed[0]["target"], "/data");
-        assert_eq!(listed[0]["state"], "mounted");
-        assert_eq!(
-            output(&home_path, url, &["exec", &id, "--", "cat", "/data/probe"]).await,
-            b"from volume\n"
-        );
-        output(&home_path, url, &["mount", "rm", &id, "--target", "/data"]).await;
-        assert_eq!(
-            output(&home_path, url, &["mount", "ls", &id, "--format", "json"]).await,
-            b"[]\n"
-        );
-        assert!(
-            !run(&home_path, url, &["exec", &id, "--", "cat", "/data/probe"])
-                .await
-                .status
-                .success()
-        );
-    }
+        .await,
+        b"from volume\n"
+    );
+    output(
+        &home_path,
+        remote,
+        &["mount", "rm", &id, "--target", "/data"],
+    )
+    .await;
+    assert_eq!(
+        output(
+            &home_path,
+            remote,
+            &["mount", "ls", &id, "--format", "json"]
+        )
+        .await,
+        b"[]\n"
+    );
+    assert!(
+        !run(
+            &home_path,
+            remote,
+            &["exec", &id, "--", "cat", "/data/probe"],
+        )
+        .await
+        .status
+        .success()
+    );
     output(&home_path, remote, &["rm", "--force", &id]).await;
 }

@@ -168,11 +168,7 @@ impl From<ContainerInitConfig> for ContainerInitRequest {
                     crate::volumes::ContainerMountPayload::ManagedSubDirectory {
                         sub_path,
                         create_missing,
-                    } => (
-                        BindMountKind::ManagedSubDirectory,
-                        sub_path,
-                        create_missing,
-                    ),
+                    } => (BindMountKind::ManagedSubDirectory, sub_path, create_missing),
                 };
                 // The runtime mounts a recorded mount as its kind says; the
                 // guest then records the mount it made under the key.

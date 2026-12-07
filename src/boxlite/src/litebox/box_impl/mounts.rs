@@ -532,7 +532,7 @@ impl BoxImpl {
                 .await
                 .map_err(|error| BoxliteError::Internal(format!("open source task: {error}")))??;
         self.mount_change(
-            || self.add_while_stopped(&request, &root),
+            |lifecycle| self.add_while_stopped(lifecycle, &request, &root),
             |run| Self::add_while_running(run, request.clone(), directory, root.clone()),
         )
         .await
@@ -545,7 +545,7 @@ impl BoxImpl {
         self.require_aggregate_mounts()?;
         let target = target_key(target)?;
         self.mount_change(
-            || self.remove_while_stopped(&target),
+            |lifecycle| self.remove_while_stopped(lifecycle, &target),
             |run| Self::remove_while_running(run, target.clone()),
         )
         .await
@@ -585,7 +585,7 @@ impl BoxImpl {
         running: impl FnOnce(Running) -> R,
     ) -> BoxliteResult<T>
     where
-        S: FnOnce() -> F,
+        S: FnOnce(OwnedLockGuard) -> F,
         F: Future<Output = BoxliteResult<T>>,
         R: Future<Output = BoxliteResult<T>> + Send + 'static,
         T: Send + 'static,
@@ -619,7 +619,9 @@ impl BoxImpl {
                     .await?;
                 self.owned_mount(running(run)).await
             }
-            BoxStatus::Configured | BoxStatus::Stopped | BoxStatus::Failed => stopped().await,
+            BoxStatus::Configured | BoxStatus::Stopped | BoxStatus::Failed => {
+                stopped(lifecycle).await
+            }
             status => Err(BoxliteError::InvalidState(format!(
                 "Cannot change mounts of box {} while it is {status}",
                 self.id()
@@ -657,6 +659,7 @@ impl BoxImpl {
     /// directory now: every delivery opens it again.
     async fn add_while_stopped(
         &self,
+        lifecycle: OwnedLockGuard,
         request: &CheckedRequest,
         root: &Path,
     ) -> BoxliteResult<MountInfo> {
@@ -669,6 +672,9 @@ impl BoxImpl {
             self.runtime.box_manager.store(),
             self.id().as_str(),
             move |store, id| {
+                // Hold the box lifecycle lock until the registry + SQLite
+                // transaction finishes, even if the awaiting future is cancelled.
+                let _lifecycle = lifecycle;
                 volumes.with_mount_reference(request.managed_volume.as_deref(), || {
                     require_disjoint_source(&volumes, &store.mounts(id)?, &request, &root)?;
                     store.update_mounts(id, |mounts| {
@@ -685,12 +691,19 @@ impl BoxImpl {
 
     /// Drop the declaration at `target`. The host source plays no part, so a
     /// declaration whose source is gone still goes.
-    async fn remove_while_stopped(&self, target: &str) -> BoxliteResult<()> {
+    async fn remove_while_stopped(
+        &self,
+        lifecycle: OwnedLockGuard,
+        target: &str,
+    ) -> BoxliteResult<()> {
         let target = target.to_owned();
         on_mount_store(
             self.runtime.box_manager.store(),
             self.id().as_str(),
             move |store, id| {
+                // Hold the box lifecycle lock until the SQLite transaction
+                // finishes, even if the awaiting future is cancelled.
+                let _lifecycle = lifecycle;
                 store.update_mounts(id, |mounts| {
                     if !mounts.declarations.contains_key(&target) {
                         return Err(missing(&target));
@@ -968,7 +981,18 @@ mod tests {
 
             // Pause the add after opening its source, and let removal finish first.
             volumes.remove(&volume.id, false).unwrap();
-            let result = fx.handle().add_while_stopped(&request, &root).await;
+            let state = fx.runtime.box_manager.update_box(&fx.id).unwrap();
+            let lifecycle = OwnedLockGuard::new_async(
+                fx.runtime
+                    .lock_manager
+                    .retrieve(state.lock_id.unwrap())
+                    .unwrap(),
+            )
+            .await;
+            let result = fx
+                .handle()
+                .add_while_stopped(lifecycle, &request, &root)
+                .await;
             assert!(
                 matches!(result, Err(BoxliteError::NotFound(_))),
                 "a deleted volume must not become a saved mount: {result:?}"

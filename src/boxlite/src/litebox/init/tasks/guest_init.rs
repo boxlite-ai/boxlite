@@ -857,6 +857,7 @@ mod tests {
             owner_gid: 0,
             payload: crate::volumes::ContainerMountPayload::ManagedSubDirectory {
                 sub_path: "team/backend".to_string(),
+                create_missing: false,
             },
             record: Some(crate::volumes::MountRecord {
                 key: "delivery-1".to_string(),

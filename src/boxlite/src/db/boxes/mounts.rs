@@ -182,7 +182,11 @@ impl Creation {
             let Some(key) = normalize_target(target) else {
                 continue;
             };
-            if this.declarations.contains_key(&key) {
+            if this
+                .declarations
+                .get(&key)
+                .is_some_and(|declaration| declaration.managed_volume.is_some())
+            {
                 continue;
             }
             // Both creation formats take a file in the same field. A bind whose
