@@ -4,12 +4,14 @@
  */
 
 import { RunnerService } from './runner.service'
+import { BoxClass } from '../enums/box-class.enum'
 
 describe('RunnerService lookup singleflight', () => {
   function makeService() {
     const runner = {
       id: 'runner-1',
       apiVersion: '2',
+      class: BoxClass.SMALL,
       unschedulable: false,
       capabilities: ['filestore'],
       dataDiskRef: { provider: 'gcp', project: 'project-1', zone: 'zone-1', diskName: 'disk-1' },
@@ -18,6 +20,9 @@ describe('RunnerService lookup singleflight', () => {
     const runnerRepository = {
       findOne: jest.fn(() => new Promise<typeof runner>((resolve) => (release = resolve))),
       findOneOrFail: jest.fn().mockResolvedValue(runner),
+      find: jest.fn(),
+      save: jest.fn((value) => Promise.resolve(value)),
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
     }
     const service = new RunnerService(
       runnerRepository as any,
@@ -65,6 +70,85 @@ describe('RunnerService lookup singleflight', () => {
     expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
     expect(second).toEqual(first)
     expect(second).not.toBe(first)
+  })
+
+  it('coalesces identical available-runner queries and caches non-empty results', async () => {
+    const { service, runnerRepository, runner } = makeService()
+    let release!: (value: (typeof runner)[]) => void
+    runnerRepository.find.mockReturnValue(new Promise<(typeof runner)[]>((resolve) => (release = resolve)))
+
+    const params = { regions: ['region-1'], boxClass: runner.class }
+    const first = service.getRandomAvailableRunner(params)
+    const second = service.getRandomAvailableRunner(params)
+    await Promise.resolve()
+    release([runner])
+    const [left, right] = await Promise.all([first, second])
+
+    expect(runnerRepository.find).toHaveBeenCalledTimes(1)
+    expect(left).toEqual(runner)
+    expect(right).toEqual(runner)
+    expect(left).not.toBe(right)
+
+    const cached = await service.getRandomAvailableRunner(params)
+    expect(runnerRepository.find).toHaveBeenCalledTimes(1)
+    expect(cached).toEqual(runner)
+    expect(cached).not.toBe(left)
+  })
+
+  it('expires available-runner results after one second', async () => {
+    jest.useFakeTimers()
+    try {
+      const { service, runnerRepository, runner } = makeService()
+      runnerRepository.find.mockResolvedValue([runner])
+      const params = { regions: ['region-1'], boxClass: runner.class }
+
+      await service.getRandomAvailableRunner(params)
+      jest.advanceTimersByTime(999)
+      await service.getRandomAvailableRunner(params)
+      expect(runnerRepository.find).toHaveBeenCalledTimes(1)
+
+      jest.advanceTimersByTime(1)
+      await service.getRandomAvailableRunner(params)
+      expect(runnerRepository.find).toHaveBeenCalledTimes(2)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  it('does not cache an empty available-runner result', async () => {
+    const { service, runnerRepository } = makeService()
+    runnerRepository.find.mockResolvedValue([])
+    const params = { regions: ['region-1'], boxClass: BoxClass.SMALL }
+
+    await service.findAvailableRunners(params)
+    await service.findAvailableRunners(params)
+
+    expect(runnerRepository.find).toHaveBeenCalledTimes(2)
+  })
+
+  it('invalidates cached available-runner results after a scheduling write', async () => {
+    const { service, runnerRepository, runner } = makeService()
+    runnerRepository.findOne.mockResolvedValue(runner)
+    runnerRepository.find.mockResolvedValue([runner])
+    const params = { regions: ['region-1'], boxClass: runner.class }
+
+    await service.getRandomAvailableRunner(params)
+    await service.updateSchedulingStatus(runner.id, true)
+    await service.getRandomAvailableRunner(params)
+
+    expect(runnerRepository.find).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps cached available-runner results across score-only health writes', async () => {
+    const { service, runnerRepository, runner } = makeService()
+    runnerRepository.find.mockResolvedValue([runner])
+    const params = { regions: ['region-1'], boxClass: runner.class }
+
+    await service.getRandomAvailableRunner(params)
+    await (service as any).updateRunner(runner.id, { availabilityScore: 0 })
+    await service.getRandomAvailableRunner(params)
+
+    expect(runnerRepository.find).toHaveBeenCalledTimes(1)
   })
 
   it('reuses apiVersion from the full Runner lookup', async () => {

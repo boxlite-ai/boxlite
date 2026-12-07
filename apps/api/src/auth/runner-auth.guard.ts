@@ -4,16 +4,28 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, CanActivate, ExecutionContext, Logger } from '@nestjs/common'
+import { Injectable, CanActivate, ExecutionContext, Logger, UnauthorizedException } from '@nestjs/common'
+import { ModuleRef } from '@nestjs/core'
 import { isRunnerContext } from '../common/interfaces/runner-context.interface'
 import { getAuthContext } from './get-auth-context'
+import { ApiKeyStrategy } from './api-key.strategy'
 
 @Injectable()
 export class RunnerAuthGuard implements CanActivate {
   private readonly logger = new Logger(RunnerAuthGuard.name)
 
+  constructor(private readonly moduleRef: ModuleRef) {}
+
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    // Throws if not runner context
+    const request = context.switchToHttp().getRequest()
+    if (!request.user) {
+      const authorization = request.headers.authorization
+      const match = typeof authorization === 'string' ? /^Bearer\s+(.+)$/i.exec(authorization) : null
+      if (!match) throw new UnauthorizedException('Invalid credentials')
+      const strategy = this.moduleRef.get(ApiKeyStrategy, { strict: false })
+      request.user = await strategy.validateRunner(match[1])
+      if (!request.user) throw new UnauthorizedException('Invalid credentials')
+    }
     getAuthContext(context, isRunnerContext)
     return true
   }

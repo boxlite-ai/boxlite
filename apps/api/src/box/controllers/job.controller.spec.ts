@@ -4,7 +4,6 @@
  */
 
 import { GUARDS_METADATA } from '@nestjs/common/constants'
-import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { RunnerAuthGuard } from '../../auth/runner-auth.guard'
 import { RunnerContext } from '../../common/interfaces/runner-context.interface'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
@@ -14,7 +13,7 @@ import { JobController } from './job.controller'
 
 describe('JobController runner status updates', () => {
   it('keeps class authentication and removes the duplicate job read only from status updates', () => {
-    expect(Reflect.getMetadata(GUARDS_METADATA, JobController)).toEqual([CombinedAuthGuard, RunnerAuthGuard])
+    expect(Reflect.getMetadata(GUARDS_METADATA, JobController)).toEqual([RunnerAuthGuard])
     expect(Reflect.getMetadata(GUARDS_METADATA, JobController.prototype.updateJobStatus) ?? []).not.toContain(
       JobAccessGuard,
     )

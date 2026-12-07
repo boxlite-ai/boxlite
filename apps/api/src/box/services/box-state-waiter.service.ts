@@ -17,6 +17,9 @@ import { BoxService } from './box.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { context, trace } from '@opentelemetry/api'
 
+type InitialWaitBox = Pick<BoxDto, 'id' | 'errorReason'> &
+  Required<Pick<BoxDto, 'state' | 'desiredState'>> & { pending?: boolean }
+
 @Injectable()
 export class BoxStateWaiterService implements OnModuleDestroy {
   private readonly logger = new Logger(BoxStateWaiterService.name)
@@ -62,8 +65,9 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     timeoutSeconds: number,
     onStarted?: () => void,
     signal?: AbortSignal,
+    initialBox?: InitialWaitBox,
   ): Promise<BoxDto> {
-    return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, onStarted, signal)
+    return this.waitForState(boxId, organizationId, BoxState.STARTED, timeoutSeconds, onStarted, signal, initialBox)
   }
 
   waitForStopped(boxId: string, organizationId: string, timeoutSeconds: number): Promise<BoxDto> {
@@ -78,9 +82,10 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     timeoutSeconds: number,
     onReached?: () => void,
     signal?: AbortSignal,
+    initialBox?: InitialWaitBox,
   ): Promise<BoxDto> {
     if (signal?.aborted) throw this.abortError()
-    const current = await this.boxService.findOneByIdOrName(boxId, organizationId)
+    const current = initialBox ?? (await this.boxService.findOneByIdOrName(boxId, organizationId))
     const waitSpan = trace.getSpan(context.active())
     waitSpan?.setAttributes({
       'box.initial_state': current.state,
@@ -89,7 +94,8 @@ export class BoxStateWaiterService implements OnModuleDestroy {
     })
     if (current.state === targetState) {
       onReached?.()
-      return this.toBoxDto(current)
+      const ready = initialBox ? await this.boxService.findOneByIdOrName(boxId, organizationId) : current
+      return this.toBoxDto(ready as BoxStateUpdatedEvent['box'])
     }
     await this.ensureSubscribed()
     this.assertNotFailed(current.id, current.state, current.errorReason)

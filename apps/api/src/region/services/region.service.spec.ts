@@ -50,4 +50,15 @@ describe('RegionService query cache', () => {
     expect(left).toEqual(right)
     expect(left).not.toBe(right)
   })
+
+  it('serves repeated enabled lookups from the local result cache', async () => {
+    const { service, regionRepository } = makeService(true)
+
+    const first = await service.findOne('region-1')
+    const second = await service.findOne('region-1')
+
+    expect(regionRepository.findOne).toHaveBeenCalledTimes(1)
+    expect(second).toEqual(first)
+    expect(second).not.toBe(first)
+  })
 })

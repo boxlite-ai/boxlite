@@ -55,7 +55,11 @@ import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { isEnableApiModuleCache } from '../../common/utils/api-module-cache.util'
 import { recordApiModuleCacheAccess } from '../../common/utils/cache-metrics.util'
 import { Singleflight } from '../../common/utils/singleflight.util'
-import { invalidateMembershipAccessCache, invalidateOrganizationAccessCache } from './organization-access-cache.service'
+import {
+  invalidateMembershipAccessCache,
+  invalidateOrganizationAccessCache,
+  OrganizationAccessCache,
+} from './organization-access-cache.service'
 import { ApiKey } from '../../api-key/api-key.entity'
 import { apiKeyOrganizationBlockedCacheKey, apiKeyValidationCacheKey } from '../../common/utils/api-key'
 
@@ -70,6 +74,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
   private defaultBoxLimitedNetworkEgress: boolean
   private readonly nestedVirtualizationCache = new TtlLruCache<string, boolean>(1_000, 60_000)
   private readonly nestedVirtualizationSingleflight = new Singleflight()
+  private organizationAccessCache?: OrganizationAccessCache
 
   constructor(
     @InjectRepository(Organization)
@@ -121,7 +126,11 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     })
   }
 
-  async findOne(organizationId: string): Promise<Organization | null> {
+  async findOne(organizationId: string, useAccessCache = false): Promise<Organization | null> {
+    if (useAccessCache) {
+      this.organizationAccessCache ??= new OrganizationAccessCache(this.redis)
+      return this.organizationAccessCache.getOrganization(organizationId, () => this.findOne(organizationId))
+    }
     return this.organizationRepository.findOne({
       where: { id: organizationId },
     })

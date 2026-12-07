@@ -51,6 +51,21 @@ describe('BoxStateWaiterService', () => {
     await pending
   })
 
+  it('reuses the create snapshot while preserving the post-subscription fresh read', async () => {
+    const { waiter, boxService } = makeWaiter()
+    const controller = new AbortController()
+    const initial = { id: 'box-1', state: BoxState.CREATING }
+    const pending = (waiter.waitForStarted as any)('box-1', 'org-1', 30, undefined, controller.signal, initial).catch(
+      (error: unknown) => error,
+    )
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+    controller.abort()
+    await pending
+  })
+
   it('keeps the immediate ready path on the initial cached read', async () => {
     const { waiter, boxService } = makeWaiter(BoxState.STARTED)
 

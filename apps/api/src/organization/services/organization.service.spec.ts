@@ -28,7 +28,7 @@ const makeService = (found: Organization | null) => {
     save: jest.fn().mockImplementation((org: Organization) => Promise.resolve(org)),
   }
   const configService = { getOrThrow: jest.fn().mockReturnValue(false), get: jest.fn() }
-  const redis = { eval: jest.fn().mockResolvedValue(1) }
+  const redis = { eval: jest.fn().mockResolvedValue(1), get: jest.fn().mockResolvedValue(null) }
 
   const service = new OrganizationService(
     organizationRepository as any,
@@ -76,6 +76,24 @@ describe('OrganizationService nested virtualization cache', () => {
 })
 
 describe('OrganizationService configuration cache invalidation', () => {
+  it('reuses the shared access cache for dispatch metadata reads', async () => {
+    const { service, organizationRepository } = makeService(organization())
+
+    await (service.findOne as any)('org-1', true)
+    await (service.findOne as any)('org-1', true)
+
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps ordinary reads uncached', async () => {
+    const { service, organizationRepository } = makeService(organization())
+
+    await service.findOne('org-1')
+    await service.findOne('org-1')
+
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(2)
+  })
+
   it('invalidates the long-lived organization snapshot after renaming', async () => {
     const { service, redis } = makeService(organization())
 
