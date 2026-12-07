@@ -59,10 +59,6 @@
         "syscall": "mknodat",
         "comment": "virtio-fs passthrough: guest MKNOD creates regular files, FIFOs and sockets with SYS_mknodat. A blocked call SIGSYS-kills the VMM."
       },
-      {
-        "syscall": "syncfs",
-        "comment": "virtio-fs passthrough: guest syncfs() uses SYS_syncfs. A blocked call SIGSYS-kills the VMM."
-      },
             {
                 "syscall": "newfstatat",
                 "comment": "Used when creating snapshots in vmm:persist::snapshot_memory_to_file through std::fs::File::metadata"

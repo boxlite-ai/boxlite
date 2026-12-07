@@ -13,22 +13,20 @@ const PROFILE_NAMES: [&str; 4] = [
 ];
 
 /// Calls every profile allows for the virtio-fs backend.
-const SHARED_CALLS: [(&str, libc::c_long); 3] = [
+const SHARED_CALLS: [(&str, libc::c_long); 2] = [
     ("renameat2", libc::SYS_renameat2),
     ("mknodat", libc::SYS_mknodat),
-    ("syncfs", libc::SYS_syncfs),
 ];
 
 /// Every syscall the virtio-fs backend issues while serving a guest request.
 /// The x86_64 profiles allow all of them; the VMM filter traps anything else
 /// with SIGSYS, which kills the Box. The backend's ACCESS check calls
 /// `faccessat(AT_EACCESS)`, which libc serves through `faccessat2`.
-const PASSTHROUGH_SYSCALLS: [(&str, libc::c_long); 40] = [
+const PASSTHROUGH_SYSCALLS: [(&str, libc::c_long); 39] = [
     ("capget", libc::SYS_capget),
     ("capset", libc::SYS_capset),
     ("close", libc::SYS_close),
     ("copy_file_range", libc::SYS_copy_file_range),
-    ("faccessat2", libc::SYS_faccessat2),
     ("fallocate", libc::SYS_fallocate),
     ("fchmod", libc::SYS_fchmod),
     ("fchmodat", libc::SYS_fchmodat),
@@ -66,9 +64,8 @@ const PASSTHROUGH_SYSCALLS: [(&str, libc::c_long); 40] = [
     ("utimensat", libc::SYS_utimensat),
 ];
 
-/// Runs `call` in a forked child under the filter and fails with `name` when
-/// the child dies instead of returning.
-fn survives_the_filter(vmm_filter: &[u64], name: &str, call: impl FnOnce()) {
+/// Runs `call` in a forked child under the filter and returns its wait status.
+fn filter_status(vmm_filter: &[u64], call: impl FnOnce()) -> i32 {
     // fork() so a SIGSYS from the `trap` default action kills only the child.
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0, "fork failed");
@@ -94,6 +91,12 @@ fn survives_the_filter(vmm_filter: &[u64], name: &str, call: impl FnOnce()) {
             std::io::Error::last_os_error()
         );
     }
+    status
+}
+
+/// Fails with `name` when the filtered child dies instead of returning.
+fn survives_the_filter(vmm_filter: &[u64], name: &str, call: impl FnOnce()) {
+    let status = filter_status(vmm_filter, call);
     assert!(
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
         "{name} is trapped by the VMM filter (SIGSYS=31): status {status}"
@@ -107,6 +110,7 @@ fn survives_the_filter(vmm_filter: &[u64], name: &str, call: impl FnOnce()) {
 #[test]
 fn test_vmm_filter_allows_virtio_fs_syscalls() {
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
 
     let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/seccomp_filter.bpf"));
     let filters = deserialize_binary(&bytes[..]).expect("deserialize embedded filter");
@@ -134,14 +138,52 @@ fn test_vmm_filter_allows_virtio_fs_syscalls() {
         });
     }
     if cfg!(target_arch = "x86_64") {
-        // The backend checks ACCESS through faccessat(AT_EACCESS), and libc
-        // serves that call through faccessat2, not faccessat.
-        survives_the_filter(vmm_filter, "libc faccessat(AT_EACCESS)", || {
-            // SAFETY: the call only touches a descriptor owned by the test.
+        file.set_permissions(std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let proc_fds = std::fs::File::open("/proc/self/fd").unwrap();
+        let name = std::ffi::CString::new(fd.to_string()).unwrap();
+        for mode in 0..=(libc::R_OK | libc::W_OK | libc::X_OK) {
+            survives_the_filter(vmm_filter, "libc faccessat(AT_EACCESS)", || {
+                // SAFETY: the directory and name address the owned scratch file.
+                let result = unsafe {
+                    libc::faccessat(proc_fds.as_raw_fd(), name.as_ptr(), mode, libc::AT_EACCESS)
+                };
+                if result != 0 {
+                    unsafe { libc::_exit(3) };
+                }
+            });
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn test_vmm_filter_rejects_unsupported_access_arguments() {
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/seccomp_filter.bpf"));
+    let filters = deserialize_binary(&bytes[..]).expect("deserialize embedded filter");
+    let vmm_filter = get_filter(&filters, SeccompRole::Vmm).expect("vmm filter present");
+    for (mode, flags) in [
+        (libc::R_OK, 0),
+        (libc::R_OK, libc::AT_EACCESS | libc::AT_SYMLINK_NOFOLLOW),
+        (8, libc::AT_EACCESS),
+        (-1, libc::AT_EACCESS),
+    ] {
+        let status = filter_status(vmm_filter, || {
+            // SAFETY: the path is a valid string; the filter must reject the scalars.
             unsafe {
-                libc::faccessat(fd, c"".as_ptr(), libc::R_OK, libc::AT_EACCESS);
+                libc::syscall(
+                    libc::SYS_faccessat2,
+                    libc::AT_FDCWD,
+                    c".".as_ptr(),
+                    mode,
+                    flags,
+                );
             }
         });
+        assert!(
+            libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+            "faccessat2 mode={mode} flags={flags} must trap: status {status}"
+        );
     }
 }
 
@@ -169,6 +211,29 @@ fn test_linux_vmm_profiles_allow_virtio_fs_syscalls() {
         let mut required: Vec<&str> = SHARED_CALLS.iter().map(|(name, _)| *name).collect();
         if profile_name.starts_with("x86_64") {
             required.extend(PASSTHROUGH_SYSCALLS.iter().map(|(name, _)| *name));
+            required.push("faccessat2");
+            for rule in profile["vmm"]["filter"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|rule| rule["syscall"] == "faccessat2")
+            {
+                let args = rule["args"].as_array().expect("faccessat2 requires bounds");
+                for condition in [
+                    serde_json::json!({"index": 3, "type": "dword", "op": "eq", "val": 512}),
+                    serde_json::json!({"index": 2, "type": "dword", "op": "le", "val": 7}),
+                ] {
+                    assert!(
+                        args.contains(&condition),
+                        "{profile_name}: missing {condition}"
+                    );
+                }
+            }
+        } else {
+            assert!(
+                !allowed.contains(&"syncfs"),
+                "{profile_name}: ARM has no host SYNCFS consumer"
+            );
         }
         for syscall in required {
             assert!(

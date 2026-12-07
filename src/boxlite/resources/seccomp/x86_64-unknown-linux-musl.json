@@ -584,7 +584,21 @@
       },
       {
         "syscall": "faccessat2",
-        "comment": "virtio-fs passthrough: ACCESS checks call faccessat with AT_EACCESS, which libc serves through SYS_faccessat2. A blocked call SIGSYS-kills the VMM."
+        "comment": "Native virtio-fs ACCESS uses AT_EACCESS and only read, write and execute mode bits.",
+        "args": [
+          {
+            "index": 3,
+            "type": "dword",
+            "op": "eq",
+            "val": 512
+          },
+          {
+            "index": 2,
+            "type": "dword",
+            "op": "le",
+            "val": 7
+          }
+        ]
       },
       {
         "syscall": "faccessat",
