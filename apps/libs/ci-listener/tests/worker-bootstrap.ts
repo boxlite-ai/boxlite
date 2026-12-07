@@ -61,7 +61,7 @@ exit 1`,
 printf 'dockerd\\n' >> "$CI_BOOTSTRAP_TRACE"
 if [[ "$CI_BOOTSTRAP_CASE" == crash ]]; then printf 'fixture-daemon-failed\\n' >&2; exit 7; fi
 touch "$CI_BOOTSTRAP_DIR/started"
-exec /bin/sleep 30`,
+exec "$(command -v sleep)" 30`,
   }
   for (const [name, script] of Object.entries(scripts))
     writeFileSync(join(bin, name), '#!/bin/bash\n' + script + '\n', { mode: 0o755 })
@@ -87,7 +87,7 @@ printf '%s' "$ACTIONS_RUNNER_INPUT_JITCONFIG" > "$CI_BOOTSTRAP_DIR/received-jit"
     environment,
     `sleep() {
   if [[ "$CI_BOOTSTRAP_CASE" == timeout ]]; then SECONDS=$((SECONDS + 120)); else SECONDS=$((SECONDS + 1)); fi
-  /bin/sleep 0.01
+  builtin command sleep 0.01
 }
 command() {
   if [[ "$1" == -v && "$2" == iptables && "$CI_BOOTSTRAP_CASE" == install-* ]]; then return 1; fi

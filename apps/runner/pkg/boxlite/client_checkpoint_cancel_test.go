@@ -134,7 +134,7 @@ func TestCheckpointCreateCancellationReleasesLeaseDuringVolumePreparation(t *tes
 	}
 	bin := t.TempDir()
 	signal := filepath.Join(bin, "probe-started")
-	if err := os.WriteFile(filepath.Join(bin, "mountpoint"), []byte("#!/bin/sh\necho $$ > \"$CHECKPOINT_PROBE_SIGNAL\"\nexec /bin/sleep 10\n"), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, "mountpoint"), []byte("#!/bin/sh\necho $$ > \"$CHECKPOINT_PROBE_SIGNAL\"\nexec sleep 10\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
