@@ -4,12 +4,6 @@
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 
-const challenge = 'Bearer error="invalid_token" error_description="The access token could not be verified"'
-const denied = () => new Response('private response', {
-  status: 401,
-  headers: { 'www-authenticate': challenge, 'content-type': 'text/html; charset=UTF-8' },
-})
-
 async function run(t: TestContext, replies: (Response | Error)[], cloud = 'gcp', latency = 0) {
   const env = { API_URL: 'https://example.invalid', ADMIN_API_KEY: 'private-admin', REGION_ID: 'us',
     RUNNERS: JSON.stringify([{ name: 'runner-2', apiKey: 'private-runner' }]), REGISTRATION_CLOUD: cloud }
@@ -44,41 +38,34 @@ async function run(t: TestContext, replies: (Response | Error)[], cloud = 'gcp',
   return { posts, now, error, messages }
 }
 
-test('GCP invocation challenge retries the registration until created', async t => {
-  const result = await run(t, [denied(), new Response(null, { status: 201 })])
+test('GCP retries a registration 401 and accepts the subsequent 201', async t => {
+  const denial = Response.json({ message: 'private-diagnostic' }, { status: 401 })
+  const result = await run(t, [denial, new Response(null, { status: 201 })])
   assert.equal(result.error, '')
   assert.deepEqual(result.posts, [0, 5000])
 })
 
-test('persistent invocation denials exhaust the five-minute deadline including request time', async t => {
-  const result = await run(t, [denied()], 'gcp', 1000)
+test('persistent GCP 401s exhaust the five-minute deadline including request time', async t => {
+  const result = await run(t, [new Response(null, { status: 401 })], 'gcp', 1000)
   assert.match(result.error, /401.*deadline/)
   assert.deepEqual(result.posts.slice(0, 4), [0, 6000, 17000, 38000])
   assert.ok(result.posts.at(-1)! >= 228000)
   assert.ok(result.posts.at(-1)! < 300000)
   assert.equal(result.now, 300000)
-  assert.match(result.messages.join(' '), /runner-2 attempt 1 got invocation 401/)
+  assert.match(result.messages.join(' '), /runner-2 attempt 1 got 401/)
 })
 
-for (const [name, cloud, response] of [
-  ['application 401', 'gcp', Response.json({}, { status: 401, headers: { 'www-authenticate': challenge } })],
-  ['unknown 401', 'gcp', new Response(null, { status: 401 })],
-  ['generic challenge', 'gcp', new Response(null, { status: 401,
-    headers: { 'www-authenticate': 'Bearer error="invalid_token"', 'content-type': 'text/html' } })],
-  ['unidentified HTML denial', 'gcp', new Response(null, { status: 401, headers: { 'content-type': 'text/html' } })],
-  ['redirected challenge', 'gcp', Object.defineProperty(denied(), 'redirected', { value: true }) as Response],
-  ['AWS denial', 'aws', denied()],
-  ['forbidden', 'gcp', new Response(null, { status: 403, headers: denied().headers })],
-  ['created', 'gcp', new Response(null, { status: 201 })],
-  ['already registered', 'gcp', new Response(null, { status: 409 })],
-] as const) {
-  test(name, async t => {
-    const result = await run(t, [response], cloud)
-    assert.deepEqual(result.posts, [0])
-    if ([201, 409].includes(response.status)) assert.equal(result.error, '')
-    else assert.match(result.error, new RegExp(String(response.status)))
-  })
-}
+test('AWS rejects a registration 401 immediately', async t => {
+  const result = await run(t, [new Response(null, { status: 401 })], 'aws')
+  assert.deepEqual(result.posts, [0])
+  assert.match(result.error, /401/)
+})
+
+test('an already registered runner succeeds on 409', async t => {
+  const result = await run(t, [new Response(null, { status: 409 })])
+  assert.deepEqual(result.posts, [0])
+  assert.equal(result.error, '')
+})
 
 test('network, 429 and server errors retain their shared four-attempt budget', async t => {
   const result = await run(t, [new Error('private-network'), new Response(null, { status: 429 }), new Response(null, { status: 502 })])
@@ -86,8 +73,8 @@ test('network, 429 and server errors retain their shared four-attempt budget', a
   assert.match(result.error, /502/)
 })
 
-test('an application denial stops even after a recognized invocation denial', async t => {
-  const result = await run(t, [denied(), Response.json({}, { status: 401 })])
+test('a 403 ends registration even after a retryable GCP 401', async t => {
+  const result = await run(t, [new Response(null, { status: 401 }), new Response(null, { status: 403 })])
   assert.deepEqual(result.posts, [0, 5000])
-  assert.match(result.error, /failed \(401\)/)
+  assert.match(result.error, /403/)
 })

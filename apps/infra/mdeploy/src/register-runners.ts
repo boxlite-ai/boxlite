@@ -16,8 +16,8 @@
  * Idempotent by design: a 409 means the row is already there, which is the
  * ordinary case on every redeploy after the first. A 429 or 5xx is transient —
  * the API answered `/api/health` but a single request can still blip — so it is
- * retried with a growing pause. On GCP a recognized Cloud Run invocation
- * challenge has its own five-minute deadline. Other denials fail immediately.
+ * retried with a growing pause. GCP registration retries HTTP 401 within
+ * a five-minute window. Other denials fail immediately.
  *
  * Env:
  *   REGISTRATION_CLOUD  provider hosting this deployment (gcp or aws)
@@ -44,15 +44,7 @@ const base = API_URL.replace(/\/+$/, '')
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const REQUEST_TIMEOUT_MS = 10_000
 const MAX_ATTEMPTS = 4
-const INVOCATION_WINDOW_MS = 300_000
-const CLOUD_RUN_CHALLENGE = 'Bearer error="invalid_token" error_description="The access token could not be verified"'
-
-function isCloudRunInvocationDenial(answer: Response): boolean {
-  const mediaType = answer.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
-  return process.env.REGISTRATION_CLOUD === 'gcp' && answer.status === 401 && !answer.redirected &&
-    mediaType === 'text/html' && answer.headers.get('www-authenticate') === CLOUD_RUN_CHALLENGE
-}
-
+const GCP_401_WINDOW_MS = 300_000
 const isRetryable = (status: number) => status === 429 || status >= 500
 
 /*
@@ -79,10 +71,10 @@ const waitForApi = async (): Promise<void> => {
 const register = async ({ name, apiKey }: Registration): Promise<void> => {
   const started = performance.now()
   let deadline = Infinity
-  let invocationDelay = 5000
+  let authRetryDelay = 5000
   let transientFailures = 0
   const wait = (ms: number) => sleep(Math.min(ms, Math.max(0, deadline - performance.now())))
-  const deadlineError = () => new Error(`register-extra-runners: ${name} failed (401 invocation retry deadline reached)`)
+  const deadlineError = () => new Error(`register-extra-runners: ${name} failed (401 retry deadline reached)`)
   for (let attempt = 1; ; attempt++) {
     const remaining = deadline - performance.now()
     if (remaining <= 0) throw deadlineError()
@@ -111,13 +103,13 @@ const register = async ({ name, apiKey }: Registration): Promise<void> => {
       console.log(`register-extra-runners: ${name} already registered`)
       return
     }
-    if (isCloudRunInvocationDenial(answer)) {
-      deadline = started + INVOCATION_WINDOW_MS
+    if (answer.status === 401 && process.env.REGISTRATION_CLOUD === 'gcp') {
+      deadline = started + GCP_401_WINDOW_MS
       const elapsed = Math.round(performance.now() - started)
       if (performance.now() >= deadline) throw deadlineError()
-      console.warn(`register-extra-runners: ${name} attempt ${attempt} got invocation 401 after ${elapsed}ms; waiting`)
-      await wait(invocationDelay)
-      invocationDelay = Math.min(invocationDelay * 2, 30_000)
+      console.warn(`register-extra-runners: ${name} attempt ${attempt} got 401 after ${elapsed}ms; waiting`)
+      await wait(authRetryDelay)
+      authRetryDelay = Math.min(authRetryDelay * 2, 30_000)
       continue
     }
     if (isRetryable(answer.status) && ++transientFailures < MAX_ATTEMPTS) {

@@ -361,8 +361,8 @@ The default volume threshold is 100 successful requests for one Runner in five m
 
 ### Extra Runner registration
 
-Registration accepts HTTP 201 and 409. On GCP, a non-redirected HTML 401 with Cloud Run's exact token-verification challenge in `WWW-Authenticate` triggers a retry.
-Other 401s and all 403s fail immediately.
+Registration accepts HTTP 201 and 409. On GCP, every registration POST that returns 401 triggers a retry, including failures caused by an invalid admin key.
+AWS registration fails immediately on 401. Both providers fail immediately on 403.
 
 Retries wait 5, 10, then 20 seconds, followed by 30-second intervals. The five-minute deadline starts at the first POST for each Runner.
 Network errors, 429s and server errors share a four-attempt budget.
