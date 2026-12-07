@@ -348,6 +348,32 @@ organization boundaries.
 | `POST`   | `/auth/link/adopt`                                   | Moves a linked account's data for the Action.  |
 | `GET`    | `/auth/link/status`                                  | Tells the Action whether BoxLite knows a user. |
 
+#### Referral attribution at sign-up
+
+Send `X-BoxLite-Referral-Code` on the first JWT-authenticated request that creates
+the account (for example, `GET /api/users/me`). With Turnstile enabled, send it
+on `POST /api/auth/register`.
+
+TypeScript callers can use `usersApi.getAuthenticatedUser({ signal, timeout: 10_000 })`
+for an ordinary sign-up. For a referred sign-up, include the header on that first request.
+
+```ts
+await usersApi.getAuthenticatedUser({
+  signal,
+  timeout: 10_000,
+  headers: { 'X-BoxLite-Referral-Code': code },
+})
+```
+
+- With Commerce configured, the API resolves the code to the inviting organization's
+  ID and writes it to `organization.referredByOrganizationId` on the default
+  organization created at sign-up. Other organizations the user creates or joins
+  keep their own attribution. Case and surrounding spaces are ignored.
+- A malformed or unknown code returns 422 `invalid_referral_code`, and a Commerce
+  failure returns 503 `referral_unavailable`. Neither creates the account.
+- Existing accounts ignore the header. Attribution requires both `BILLING_API_URL`
+  and `USAGE_EXPORT_TOKEN`.
+
 </details>
 
 <details>
@@ -1854,7 +1880,7 @@ their base URL from `GET /config` and disable the corresponding UI when it
 is unset; the same document carries PostHog's key and host to the browser.
 
 <details>
-<summary><b>External interfaces</b> · 5 APIs, 2 SaaS integrations</summary>
+<summary><b>External interfaces</b> · 6 APIs, 2 SaaS integrations</summary>
 
 | Interface     | Client                                                                                  | Base URL source                  | What it covers                                                                                                                                                                                             |
 | ------------- | --------------------------------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1862,6 +1888,7 @@ is unset; the same document carries PostHog's key and host to the browser.
 | Billing API   | [`billingApiClient.ts`](../../../../apps/dashboard/src/billing-api/billingApiClient.ts), hand-written  | `billingApiUrl`                  | 22 routes: wallet and top-ups, signup credit delivery, plans, payment methods, invoices, usage series and prices, coupons, billing emails, portal and checkout URLs.                                                               |
 | Box admission | [`commerce-box-limit.service.ts`](../../../../apps/api/src/boxlite-rest/commerce-box-limit.service.ts) | `billingApiUrl`                  | 2 server-side reads on Commerce: `GET /plan` and `GET /organization/{organizationId}/plan`, bearer `USAGE_EXPORT_TOKEN`, used by hosted CREATE BOX.                                                        |
 | Usage export  | [`api/src/usage/services`](../../../../apps/api/src/usage/services/), hand-written                     | `usageExport.url`                | 2 routes on the same Commerce service, server-side: `POST /internal/usage-events` and `POST /internal/allocation-snapshot`, bearer `USAGE_EXPORT_TOKEN`, which must equal Commerce's `USAGE_INGEST_TOKEN`. |
+| Referral code | [`commerce-internal.client.ts`](../../../../apps/api/src/commerce/commerce-internal.client.ts) | `usageExport.url` | `GET /internal/organization?referral-code=`, authenticated with `USAGE_EXPORT_TOKEN` at account creation. |
 | Internal state reads | [`box-billing-state.service.ts`](../../../../apps/api/src/box/services/box-billing-state.service.ts) | `usageExport.url` | `GET /internal/billing-states`, server-side bearer `USAGE_EXPORT_TOKEN`. |
 | PostHog              | `posthog-js` in the dashboard; `posthog-node` in the API                                               | `posthog.apiKey`, `posthog.host` | Browser analytics; legacy `api_*` captures; shared business and [Cloud readiness events](../../../../apps/api/README.md#cloud-readiness-metrics); organization grouping; feature flags. Shared events also reach OTLP. |
 | Pylon         | [`App.tsx`](../../../../apps/dashboard/src/App.tsx) widget, production builds only                     | `pylonAppId`                     | Outbound support-chat widget; it registers no route here.                                                                                                                                                  |

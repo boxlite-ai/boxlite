@@ -26,6 +26,7 @@ import { RegionService } from '../region/services/region.service'
 import { SystemRole } from './enums/system-role.enum'
 import { UserCreatedEvent } from './events/user-created.event'
 import { User } from './user.entity'
+import { CommerceInternalClient } from '../commerce/commerce-internal.client'
 import { UserService } from './user.service'
 
 const integration = process.env.DB_HOST ? describe : describe.skip
@@ -39,6 +40,7 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
     let service: UserService
     let events: EventEmitter2
     let createDefaultOrganization: jest.SpyInstance
+    const resolveReferralCode = jest.fn<Promise<string>, [string]>()
 
     beforeAll(async () => {
       db = await new DataSource({
@@ -77,6 +79,7 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
         imports: [EventEmitterModule.forRoot()],
         providers: [
           UserService,
+          { provide: CommerceInternalClient, useValue: { isConfigured: () => true, resolveReferralCode } },
           OrganizationService,
           { provide: DataSource, useValue: db },
           { provide: getRepositoryToken(User), useValue: db.getRepository(User) },
@@ -97,7 +100,28 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
 
     afterEach(async () => {
       await module?.close()
+      resolveReferralCode.mockReset()
       jest.restoreAllMocks()
+    })
+
+    it('attributes only the default organization created at sign-up, including after a duplicate registration', async () => {
+      const organizations = db.getRepository(Organization)
+      const memberships = db.getRepository(OrganizationUser)
+      const inviter = await service.create({ id: 'inviter', name: 'Inviter' }, Context.user())
+      const invitingOrganization = await organizations.findOneByOrFail({ createdBy: inviter.id })
+      resolveReferralCode.mockResolvedValueOnce(invitingOrganization.id).mockResolvedValueOnce(randomUUID())
+
+      const invitee = { id: 'invitee', name: 'Invitee', email: 'invitee@gmail.com' }
+      const user = await service.create(invitee, Context.user(), 'ABCD2345EF')
+      const other = await module.get(OrganizationService).create({ name: 'Another organization' }, user.id)
+      await expect(service.create(invitee, Context.user(), 'WXYZ2345EF')).rejects.toMatchObject({ status: 409 })
+
+      const owner = await memberships.findOneByOrFail({ userId: user.id, isDefaultForUser: true })
+      expect(await organizations.findOneByOrFail({ id: owner.organizationId })).toMatchObject({
+        referredByOrganizationId: invitingOrganization.id,
+      })
+      expect(await organizations.findOneByOrFail({ id: other.id })).toMatchObject({ referredByOrganizationId: null })
+      expect(invitingOrganization).toMatchObject({ referredByOrganizationId: null })
     })
 
     it('rejects a duplicate ID with 409 without changing the user or emitting another creation event', async () => {
