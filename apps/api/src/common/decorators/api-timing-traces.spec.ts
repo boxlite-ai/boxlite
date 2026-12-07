@@ -187,6 +187,7 @@ describe('API timing trace relationships', () => {
 
     const jobs = new JobService(
       { insert: jest.fn().mockResolvedValue(undefined) } as any,
+      {} as any,
       { lpush: jest.fn().mockResolvedValue(1) } as any,
       {} as any,
     )
@@ -213,6 +214,7 @@ describe('API timing trace relationships', () => {
     await new Promise(setImmediate)
 
     const jobs = new JobService(
+      {} as any,
       {} as any,
       {
         lpush: jest.fn(async () => {
