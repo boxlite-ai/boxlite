@@ -10,12 +10,19 @@ function deferred<T>() {
   return { promise, resolve, reject }
 }
 
+// The telemetry write runs in the background: one macrotask drains every
+// microtask the loader chain queued, so assertions observe its final state.
+function flush() {
+  return new Promise<void>((resolve) => setImmediate(resolve))
+}
+
 describe('ApiKeyService last-used pre-throttle', () => {
   function setup() {
     const repository = { update: jest.fn().mockResolvedValue(undefined) }
     const locks = { lock: jest.fn().mockResolvedValue(true) }
     const service = new ApiKeyService(repository as never, locks as never, {} as never, {} as never)
-    return { service, repository, locks }
+    const warn = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+    return { service, repository, locks, warn }
   }
 
   it('suppresses duplicate Redis and PG writes for the same key', async () => {
@@ -23,6 +30,7 @@ describe('ApiKeyService last-used pre-throttle', () => {
     await service.updateLastUsedAt('org', 'user', 'key', new Date(1))
     await service.updateLastUsedAt('org', 'user', 'key', new Date(2))
     await service.updateLastUsedAt('org', 'user', 'other', new Date(3))
+    await flush()
 
     expect(locks.lock).toHaveBeenCalledTimes(2)
     expect(repository.update).toHaveBeenCalledTimes(2)
@@ -39,18 +47,57 @@ describe('ApiKeyService last-used pre-throttle', () => {
     expect(locks.lock).toHaveBeenCalledTimes(1)
 
     pending.resolve(true)
+    await flush()
     await Promise.all([first, second])
     expect(repository.update).toHaveBeenCalledTimes(1)
   })
 
-  it('does not cache a failed update', async () => {
-    const { service, locks } = setup()
+  it('resolves before the repository update completes', async () => {
+    const { service, repository, locks } = setup()
+    let updateSettled = false
+    const pending = deferred<void>()
+    void pending.promise.then(
+      () => {
+        updateSettled = true
+      },
+      () => {
+        updateSettled = true
+      },
+    )
+    repository.update.mockReturnValue(pending.promise)
+
+    await service.updateLastUsedAt('org', 'user', 'key', new Date(1))
+    await flush()
+
+    // Authentication must not wait on the write: the caller's promise is
+    // settled while the repository update is still pending.
+    expect(locks.lock).toHaveBeenCalledTimes(1)
+    expect(repository.update).toHaveBeenCalledTimes(1)
+    expect(updateSettled).toBe(false)
+
+    pending.resolve(undefined)
+    await flush()
+    expect(repository.update).toHaveBeenCalledWith(
+      { organizationId: 'org', userId: 'user', name: 'key' },
+      { lastUsedAt: new Date(1) },
+    )
+  })
+
+  it('logs a failed write, leaves the throttle unset, and retries on the next request', async () => {
+    const { service, repository, locks, warn } = setup()
     locks.lock.mockRejectedValueOnce(new Error('Redis unavailable')).mockResolvedValueOnce(true)
 
-    await expect(service.updateLastUsedAt('org', 'user', 'key', new Date(1))).rejects.toThrow('Redis unavailable')
+    await service.updateLastUsedAt('org', 'user', 'key', new Date(1))
+    await flush()
+
+    expect(warn).toHaveBeenCalledWith(expect.any(String), expect.any(Error))
+    expect(repository.update).not.toHaveBeenCalled()
+
     await service.updateLastUsedAt('org', 'user', 'key', new Date(2))
+    await flush()
 
     expect(locks.lock).toHaveBeenCalledTimes(2)
+    expect(repository.update).toHaveBeenCalledTimes(1)
   })
 
   it('uses an existing remote cooldown without issuing a PG update', async () => {
@@ -59,6 +106,7 @@ describe('ApiKeyService last-used pre-throttle', () => {
 
     await service.updateLastUsedAt('org', 'user', 'key', new Date(1))
     await service.updateLastUsedAt('org', 'user', 'key', new Date(2))
+    await flush()
 
     expect(locks.lock).toHaveBeenCalledTimes(1)
     expect(repository.update).not.toHaveBeenCalled()
