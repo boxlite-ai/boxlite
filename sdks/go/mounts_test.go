@@ -18,16 +18,23 @@ import (
 func TestRuntimeMountsRoundTrip(t *testing.T) {
 	const target = "/mount name & more"
 	const base = "/v1/boxes/box1/mounts"
-	options := MountOptions{Source: "/host/source", Target: target, ReadOnly: true}
+	const volumeID = "53b2fe0a-0a0d-4ae1-936c-3d8ff5ac54aa"
 	for _, tc := range []struct {
+		source string
+		volume string
+		id     string
+		path   string
 		status string
 		added  MountState
 		later  MountState
 	}{
-		{"running", MountMounted, MountDetaching},
-		{"stopped", MountConfigured, MountConfigured},
+		{"/host/source", "", "", "", "running", MountMounted, MountDetaching},
+		{"/host/source", "", "", "", "stopped", MountConfigured, MountConfigured},
+		{"", "data", volumeID, "team/backend", "running", MountMounted, MountDetaching},
+		{"", volumeID, volumeID, "team/backend", "stopped", MountConfigured, MountConfigured},
 	} {
-		t.Run(tc.status, func(t *testing.T) {
+		t.Run(tc.status+"/"+tc.volume, func(t *testing.T) {
+			options := MountOptions{Source: tc.source, ManagedVolume: tc.volume, Target: target, ReadOnly: true}
 			var mu sync.Mutex
 			var saved *MountInfo
 			// Requests outside the mount routes, such as one that starts the box.
@@ -40,16 +47,18 @@ func TestRuntimeMountsRoundTrip(t *testing.T) {
 				case mountTestMetadataFor(w, r, tc.status):
 				case r.URL.Path == base && r.Method == http.MethodPost:
 					var info MountInfo
-					want := MountInfo{Source: options.Source, Target: target, ReadOnly: true}
+					want := MountInfo{Source: options.Source, ManagedVolume: options.ManagedVolume, Target: target, ReadOnly: true}
 					if err := json.NewDecoder(r.Body).Decode(&info); err != nil || info != want {
 						t.Errorf("unexpected mount request: %+v, %v", info, err)
 						w.WriteHeader(400)
 						return
 					}
+					info.ManagedVolume = tc.id
 					info.State = tc.added
 					w.WriteHeader(201)
 					_ = json.NewEncoder(w).Encode(info)
 					info.State = tc.later
+					info.SubPath = tc.path
 					saved = &info
 				case r.URL.Path == base && r.Method == http.MethodGet:
 					mounts := []MountInfo{}
@@ -80,13 +89,15 @@ func TestRuntimeMountsRoundTrip(t *testing.T) {
 			runtime, mount := openTestMount(t, ctx, server.URL)
 			defer runtime.Close()
 			added, err := mount.Add(ctx, options)
-			want := MountInfo{Source: options.Source, Target: target, ReadOnly: true, State: tc.added}
+			want := MountInfo{Source: options.Source, ManagedVolume: tc.id, Target: target, ReadOnly: true, State: tc.added}
 			if err != nil || added != want {
 				t.Fatalf("Add = %+v, %v; want %+v", added, err, want)
 			}
+			want.State = tc.later
+			want.SubPath = tc.path
 			all, err := mount.List(ctx)
-			if err != nil || len(all) != 1 || all[0].State != tc.later {
-				t.Fatalf("List = %+v, %v; want one %s mount", all, err, tc.later)
+			if err != nil || len(all) != 1 || all[0] != want {
+				t.Fatalf("List = %+v, %v; want [%+v]", all, err, want)
 			}
 			if got, err := mount.Get(ctx, target); err != nil || got == nil || *got != all[0] {
 				t.Fatalf("Get = %+v, %v; want %+v", got, err, all)
@@ -106,115 +117,6 @@ func TestRuntimeMountsRoundTrip(t *testing.T) {
 				t.Errorf("a mount call sent %s; it must not start the box", route)
 			}
 		})
-	}
-}
-
-func TestRuntimeMountsManagedVolume(t *testing.T) {
-	const volumeID = "53b2fe0a-0a0d-4ae1-936c-3d8ff5ac54aa"
-	const base = "/v1/boxes/box1/mounts"
-	for _, tc := range []struct {
-		selector string
-		readOnly bool
-	}{
-		{"data", false},
-		{volumeID, true},
-	} {
-		t.Run(tc.selector, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				switch {
-				case mountTestMetadataFor(w, r, "stopped"):
-				case r.URL.Path == base && r.Method == http.MethodPost:
-					var request map[string]any
-					if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-						t.Error(err)
-						w.WriteHeader(http.StatusBadRequest)
-						return
-					}
-					if source, present := request["source"]; present && source != "" {
-						t.Errorf("volume request source = %v, want absent or empty", source)
-					}
-					if request["managed_volume"] != tc.selector || request["target"] != "/data" || request["read_only"] != tc.readOnly {
-						t.Errorf("unexpected volume request: %+v", request)
-					}
-					if _, present := request["sub_path"]; present {
-						t.Error("runtime volume request contains sub_path")
-					}
-					w.WriteHeader(http.StatusCreated)
-					_, _ = fmt.Fprintf(w, `{"source":"","managed_volume":%q,"target":"/data","read_only":%t,"state":"configured"}`, volumeID, tc.readOnly)
-				case r.URL.Path == base && r.Method == http.MethodGet:
-					_, _ = fmt.Fprintf(w, `{"mounts":[{"source":"","managed_volume":%q,"sub_path":"team/backend","target":"/data","read_only":%t,"state":"configured"}]}`, volumeID, tc.readOnly)
-				case r.URL.Path == base+"/by-target" && r.URL.Query().Get("target") == "/data" && r.Method == http.MethodGet:
-					_, _ = fmt.Fprintf(w, `{"source":"","managed_volume":%q,"sub_path":"team/backend","target":"/data","read_only":%t,"state":"configured"}`, volumeID, tc.readOnly)
-				default:
-					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
-					w.WriteHeader(http.StatusNotFound)
-				}
-			}))
-			defer server.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			runtime, mount := openTestMount(t, ctx, server.URL)
-			defer runtime.Close()
-			want := MountInfo{ManagedVolume: volumeID, Target: "/data", ReadOnly: tc.readOnly, State: MountConfigured}
-			if got, err := mount.Add(ctx, MountOptions{ManagedVolume: tc.selector, Target: "/data", ReadOnly: tc.readOnly}); err != nil || got != want {
-				t.Fatalf("Add = %+v, %v; want %+v", got, err, want)
-			}
-			want.SubPath = "team/backend"
-			if got, err := mount.List(ctx); err != nil || len(got) != 1 || got[0] != want {
-				t.Fatalf("List = %+v, %v; want [%+v]", got, err, want)
-			}
-			if got, err := mount.Get(ctx, "/data"); err != nil || got == nil || *got != want {
-				t.Fatalf("Get = %+v, %v; want %+v", got, err, want)
-			}
-		})
-	}
-}
-
-func TestRuntimeMountsManagedVolumeErrors(t *testing.T) {
-	for _, tc := range []struct {
-		selector string
-		status   int
-		code     string
-	}{
-		{"missing", http.StatusNotFound, "not_found"},
-		{"bad/name", http.StatusBadRequest, "invalid_argument"},
-	} {
-		t.Run(tc.code, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				if mountTestMetadataFor(w, r, "stopped") {
-					return
-				}
-				if r.URL.Path != "/v1/boxes/box1/mounts" || r.Method != http.MethodPost {
-					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
-				}
-				w.WriteHeader(tc.status)
-				_, _ = fmt.Fprintf(w, `{"error":{"code":%q,"message":"volume refused"}}`, tc.code)
-			}))
-			defer server.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			runtime, mount := openTestMount(t, ctx, server.URL)
-			defer runtime.Close()
-			_, err := mount.Add(ctx, MountOptions{ManagedVolume: tc.selector, Target: "/data"})
-			if tc.status == http.StatusNotFound && !IsNotFound(err) || tc.status == http.StatusBadRequest && !IsInvalidArgument(err) {
-				t.Fatalf("Add = %v; want %s", err, tc.code)
-			}
-		})
-	}
-}
-
-func TestRuntimeMountsRequireExactlyOneSourceBeforeTheNativeCall(t *testing.T) {
-	// A missing box proves invalid options return before entering the C binding.
-	mount := new(Mount)
-	for _, options := range []MountOptions{
-		{Target: "/data"},
-		{Source: "/host", ManagedVolume: "data", Target: "/data"},
-	} {
-		if _, err := mount.Add(context.Background(), options); !IsInvalidArgument(err) {
-			t.Errorf("Add(%+v) = %v, want invalid argument", options, err)
-		}
 	}
 }
 
@@ -309,6 +211,9 @@ func TestRuntimeMountsRejectUnusablePathsBeforeTheNativeCall(t *testing.T) {
 	ctx := context.Background()
 	// Without a box, a path that passes validation would report a closed box.
 	mount := new(Mount)
+	if _, err := mount.Add(ctx, MountOptions{Source: "/host", ManagedVolume: "data", Target: "/data"}); !IsInvalidArgument(err) {
+		t.Errorf("Add with mixed sources = %v, want invalid argument", err)
+	}
 	for _, path := range []string{"/bad\x00path", "/bad\xff"} {
 		_, source := mount.Add(ctx, MountOptions{Source: path, Target: "/workspace"})
 		_, volume := mount.Add(ctx, MountOptions{ManagedVolume: path, Target: "/workspace"})

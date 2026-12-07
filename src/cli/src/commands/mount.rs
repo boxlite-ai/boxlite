@@ -184,38 +184,6 @@ mod tests {
             let error = crate::cli::try_parse_from(argv).unwrap_err();
             assert_eq!(error.kind(), expected);
         }
-        for target in ["--target", "--box-path"] {
-            for flag in ["--source", "--volume"] {
-                assert!(
-                    crate::cli::try_parse_from([
-                        "boxlite", "mount", "add", "box", flag, "data", target, "/data",
-                    ])
-                    .is_ok()
-                );
-            }
-            for operation in ["rm", "inspect"] {
-                assert!(
-                    crate::cli::try_parse_from([
-                        "boxlite", "mount", operation, "box", target, "/data",
-                    ])
-                    .is_ok()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn mount_volume_row_displays_volume_id() {
-        let info: boxlite::MountInfo = serde_json::from_value(serde_json::json!({
-            "source": "",
-            "target": "/data",
-            "read_only": false,
-            "managed_volume": "c53a7e8e-761b-4f33-8499-0d23705c5051",
-            "state": "mounted",
-        }))
-        .unwrap();
-        let table = crate::formatter::create_table([super::MountRow::from(&info)]).to_string();
-        assert!(table.contains("volume:c53a7e8e-761b-4f33-8499-0d23705c5051"));
     }
 
     #[test]

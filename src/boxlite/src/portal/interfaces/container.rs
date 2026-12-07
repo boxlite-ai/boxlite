@@ -697,15 +697,23 @@ mod tests {
     async fn container_init_sends_explicit_mount_kinds() {
         let seen = Arc::new(Mutex::new(None));
         let mut iface = interface_recording(StartReply::Success, None, Arc::clone(&seen)).await;
-        let mount = |payload, record| ContainerMount {
+        let mount = |payload| ContainerMount {
             volume_name: "uservol0".to_string(),
             destination: "/data".to_string(),
             read_only: false,
             owner_uid: 0,
             owner_gid: 0,
             payload,
-            record,
+            record: None,
         };
+        let mut managed = mount(crate::volumes::ContainerMountPayload::ManagedSubDirectory {
+            sub_path: "team/backend".to_string(),
+            create_missing: false,
+        });
+        managed.record = Some(crate::volumes::MountRecord {
+            key: "delivery-1".to_string(),
+            added: true,
+        });
 
         iface
             .init(ContainerInitConfig {
@@ -713,25 +721,11 @@ mod tests {
                 image: crate::images::ContainerImageConfig::default(),
                 rootfs: ContainerRootfsInitConfig::Merged,
                 mounts: vec![
-                    mount(crate::volumes::ContainerMountPayload::WholeDirectory, None),
-                    mount(
-                        crate::volumes::ContainerMountPayload::SingleFile {
-                            file_name: "app.conf".to_string(),
-                        },
-                        None,
-                    ),
-                    // A record rides on any kind: the guest pins the directory
-                    // and records the mount it made.
-                    mount(
-                        crate::volumes::ContainerMountPayload::ManagedSubDirectory {
-                            sub_path: "team/backend".to_string(),
-                            create_missing: false,
-                        },
-                        Some(crate::volumes::MountRecord {
-                            key: "delivery-1".to_string(),
-                            added: true,
-                        }),
-                    ),
+                    mount(crate::volumes::ContainerMountPayload::WholeDirectory),
+                    mount(crate::volumes::ContainerMountPayload::SingleFile {
+                        file_name: "app.conf".to_string(),
+                    }),
+                    managed,
                 ],
                 ca_certs: Vec::new(),
                 tty: false,
@@ -744,26 +738,20 @@ mod tests {
 
         let request = seen.lock().unwrap().take().expect("guest saw Init");
         let expected = [
-            (boxlite_shared::BindMountKind::WholeDirectory, "", "", false),
-            (
-                boxlite_shared::BindMountKind::SingleFile,
-                "app.conf",
-                "",
-                false,
-            ),
+            (boxlite_shared::BindMountKind::WholeDirectory, ""),
+            (boxlite_shared::BindMountKind::SingleFile, "app.conf"),
             (
                 boxlite_shared::BindMountKind::ManagedSubDirectory,
                 "team/backend",
-                "delivery-1",
-                true,
             ),
         ];
         assert_eq!(request.mounts.len(), expected.len());
-        for (mount, (kind, subpath, key, added)) in request.mounts.iter().zip(expected) {
+        for (mount, (kind, subpath)) in request.mounts.iter().zip(expected) {
             assert_eq!(mount.kind, kind as i32);
             assert_eq!(mount.subpath, subpath);
-            assert_eq!(mount.record_key, key);
-            assert_eq!(mount.added, added);
+            let recorded = kind == boxlite_shared::BindMountKind::ManagedSubDirectory;
+            assert_eq!(mount.record_key, if recorded { "delivery-1" } else { "" });
+            assert_eq!(mount.added, recorded);
         }
     }
 

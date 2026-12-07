@@ -123,38 +123,22 @@ async fn runtime_mount_routes_preserve_authentication_and_strict_targets() {
 async fn runtime_mount_add_parses_a_volume_request_without_source() {
     let (url, server) = start_app(true, false).await;
     let client = reqwest::Client::new();
-    // A body that parses stops at box resolution, which this app cannot reach.
-    async fn post(client: &reqwest::Client, url: &str, body: Value) -> (StatusCode, Value) {
+    let mut replies = Vec::new();
+    for body in [
+        serde_json::json!({"source": "/srv/data", "target": "/data"}),
+        serde_json::json!({"target": "/data", "managed_volume": "data"}),
+        serde_json::json!({"target": "/data", "managed_volume": 5}),
+    ] {
         let response = client
             .post(format!("{url}{COLLECTION}"))
             .json(&body)
             .send()
             .await
             .unwrap();
-        let status = response.status();
-        let json = response.json::<Value>().await.unwrap();
-        (status, json)
+        replies.push((response.status(), response.json::<Value>().await.unwrap()));
     }
-    let directory = post(
-        &client,
-        &url,
-        serde_json::json!({"source": "/srv/data", "target": "/data"}),
-    )
-    .await;
-    let volume = post(
-        &client,
-        &url,
-        serde_json::json!({"target": "/data", "managed_volume": "data"}),
-    )
-    .await;
-    assert_eq!(volume, directory, "a volume request needs no `source`");
-    let (status, error) = post(
-        &client,
-        &url,
-        serde_json::json!({"target": "/data", "managed_volume": 5}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(error["error"]["code"], "invalid_argument");
+    assert_eq!(replies[0], replies[1], "a volume request needs no source");
+    assert_eq!(replies[2].0, StatusCode::BAD_REQUEST);
+    assert_eq!(replies[2].1["error"]["code"], "invalid_argument");
     server.abort();
 }

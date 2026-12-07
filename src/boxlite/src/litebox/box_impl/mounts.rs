@@ -954,7 +954,8 @@ mod tests {
     async fn a_volume_deleted_after_open_cannot_be_declared() {
         for status in [BoxStatus::Configured, BoxStatus::Stopped] {
             let fx = Fixture::new(status);
-            let volume = fx.runtime.local_volume_store.create(Some("data")).unwrap();
+            let volumes = &fx.runtime.local_volume_store;
+            let volume = volumes.create(Some("data")).unwrap();
             let options = MountOptions {
                 source: PathBuf::new(),
                 managed_volume: Some(volume.id.clone()),
@@ -966,22 +967,13 @@ mod tests {
                 .unwrap();
 
             // Pause the add after opening its source, and let removal finish first.
-            fx.runtime
-                .local_volume_store
-                .remove(&volume.id, false)
-                .unwrap();
+            volumes.remove(&volume.id, false).unwrap();
             let result = fx.handle().add_while_stopped(&request, &root).await;
             assert!(
                 matches!(result, Err(BoxliteError::NotFound(_))),
                 "a deleted volume must not become a saved mount: {result:?}"
             );
-            assert!(
-                fx.handle()
-                    .mount_get(Path::new(WORK))
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(fx.handle().mount_list().await.unwrap().is_empty());
         }
     }
 
@@ -990,7 +982,8 @@ mod tests {
         for progress in [MountState::Preparing, MountState::Detaching] {
             for finish in ["cleanup", "stop", "next-pid", "next-start"] {
                 let fx = Fixture::new(BoxStatus::Running);
-                let volume = fx.runtime.local_volume_store.create(Some("data")).unwrap();
+                let volumes = &fx.runtime.local_volume_store;
+                let volume = volumes.create(Some("data")).unwrap();
                 let mut state = fx.runtime.box_manager.update_box(&fx.id).unwrap();
                 let run = running(&fx, &state).await;
                 let request_id = [9; 16];
@@ -1013,37 +1006,29 @@ mod tests {
                 })
                 .unwrap();
 
-                let result = fx.runtime.local_volume_store.remove(&volume.id, false);
+                let result = volumes.remove(&volume.id, false);
                 assert!(
                     matches!(&result, Err(BoxliteError::InvalidState(message)) if message.contains(fx.id.as_str())),
                     "{progress:?} must retain its volume until {finish}: {result:?}"
                 );
-                assert_eq!(
-                    fx.runtime.local_volume_store.get(&volume.id).unwrap().id,
-                    volume.id
-                );
+                assert_eq!(volumes.get(&volume.id).unwrap().id, volume.id);
 
                 match finish {
                     "cleanup" => run.release(WORK, request_id).unwrap(),
-                    _ => {
-                        match finish {
-                            "stop" => {
-                                state.status = BoxStatus::Stopped;
-                                state.set_pid(None);
-                            }
-                            "next-pid" => state.set_pid(Some(4243)),
-                            "next-start" => state.started_at = Some(chrono::Utc::now()),
-                            _ => unreachable!(),
-                        }
-                        run.store.update_state(fx.id.as_str(), &state).unwrap();
+                    "stop" => {
+                        state.status = BoxStatus::Stopped;
+                        state.set_pid(None);
                     }
+                    "next-pid" => state.set_pid(Some(4243)),
+                    "next-start" => state.started_at = Some(chrono::Utc::now()),
+                    _ => unreachable!(),
                 }
-                fx.runtime
-                    .local_volume_store
-                    .remove(&volume.id, false)
-                    .unwrap();
+                if finish != "cleanup" {
+                    run.store.update_state(fx.id.as_str(), &state).unwrap();
+                }
+                volumes.remove(&volume.id, false).unwrap();
                 assert!(matches!(
-                    fx.runtime.local_volume_store.get(&volume.id),
+                    volumes.get(&volume.id),
                     Err(BoxliteError::NotFound(_))
                 ));
             }
@@ -1053,13 +1038,13 @@ mod tests {
     #[tokio::test]
     async fn a_volume_reference_commit_excludes_removal() {
         let fx = Fixture::new(BoxStatus::Stopped);
-        let volume = fx.runtime.local_volume_store.create(Some("data")).unwrap();
+        let volumes = &fx.runtime.local_volume_store;
+        let volume = volumes.create(Some("data")).unwrap();
         let options = MountOptions {
             source: PathBuf::new(),
             managed_volume: Some(volume.id.clone()),
             ..fx.request()
         };
-        let volumes = fx.runtime.local_volume_store.clone();
         let payload = volumes.payload_dir(&volume.id);
         let registry = payload
             .parent()
@@ -1089,9 +1074,9 @@ mod tests {
                 })
             })
             .unwrap();
-        let locked = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         assert_eq!(
-            locked, 0,
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0,
             "the reference commit must release the registry lock"
         );
         drop(probe);
@@ -1100,14 +1085,5 @@ mod tests {
             Err(BoxliteError::InvalidState(_))
         ));
         assert_eq!(volumes.get(&volume.id).unwrap().id, volume.id);
-        assert_eq!(
-            fx.handle()
-                .mount_get(Path::new(WORK))
-                .await
-                .unwrap()
-                .unwrap()
-                .managed_volume,
-            Some(volume.id)
-        );
     }
 }

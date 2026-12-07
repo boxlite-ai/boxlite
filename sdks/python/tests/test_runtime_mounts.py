@@ -114,26 +114,34 @@ def stopped_box(replies, record):
 
 
 @pytest.mark.asyncio
-async def test_runtime_mounts_async_and_simple_box(mount_server):
+@pytest.mark.parametrize("selector", [None, "my-data"])
+async def test_runtime_mounts_async_and_simple_box(mount_server, selector):
     url, replies, requests, record = mount_server
+    volume_id = "7adf5f5d-9830-4424-894e-58b36e97cc87" if selector else None
+    source = "" if selector else "/host/project"
+    record.update(source=source, managed_volume=volume_id)
     runtime = Boxlite.rest(BoxliteRestOptions(url=url))
     box = await runtime.get(BOX)
     async with SimpleBox(
         image="alpine:latest", runtime=runtime, name=BOX, reuse_existing=True
     ) as simple:
         mount = simple.mount
-        added = await mount.add(MountOptions(source="/host/project", target=TARGET))
-        assert fields(added) == ("/host/project", TARGET, False, "mounted")
-        assert added.managed_volume is None
+        added = await mount.add(
+            MountOptions(source=source, managed_volume=selector, target=TARGET)
+        )
+        assert fields(added) == (source, TARGET, False, "mounted")
+        assert added.managed_volume == volume_id
         assert added.sub_path is None
-        assert posted_mount(requests) == {
-            "source": "/host/project",
-            "target": TARGET,
-            "read_only": False,
-        }
+        expected = {"source": source, "target": TARGET, "read_only": False}
+        if selector:
+            expected["managed_volume"] = selector
+        assert posted_mount(requests) == expected
         record["state"] = "detaching"
-        assert (await box.mount.list())[0].state == "detaching"
-        assert (await mount.get(TARGET)).state == "detaching"
+        record["sub_path"] = "team/backend" if selector else None
+        for info in [(await box.mount.list())[0], await mount.get(TARGET)]:
+            assert info.state == "detaching"
+            assert info.managed_volume == volume_id
+            assert info.sub_path == record["sub_path"]
         await mount.remove(TARGET)
         assert ("DELETE", DETAIL, "") in requests
         replies["GET", DETAIL] = (200, None)
@@ -212,6 +220,16 @@ async def test_absent_and_unsupported_mounts_keep_their_error_classes(mount_serv
         await box.mount.get(TARGET)
     with pytest.raises(NotFoundError, match="no mount"):
         await box.mount.remove(TARGET)
+    replies["POST", COLLECTION] = (
+        400,
+        {"error": {"code": "invalid_argument", "message": "mixed sources"}},
+    )
+    with pytest.raises(InvalidArgumentError, match="mixed sources"):
+        await box.mount.add(
+            MountOptions(
+                source="/host/project", managed_volume="my-data", target=TARGET
+            )
+        )
 
     # Capabilities are static for a server, so each client reads them once.
     replies["GET", "/v1/config"] = (
@@ -221,71 +239,3 @@ async def test_absent_and_unsupported_mounts_keep_their_error_classes(mount_serv
     box = await Boxlite.rest(BoxliteRestOptions(url=url)).get(BOX)
     with pytest.raises(UnsupportedError, match="runtime directory mounts"):
         await box.mount.get(TARGET)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "selector,source",
-    [
-        ("my-data", None),
-        ("7adf5f5d-9830-4424-894e-58b36e97cc87", None),
-        ("my-data", ""),
-    ],
-)
-async def test_runtime_mounts_managed_volume_add(mount_server, selector, source):
-    url, _, requests, record = mount_server
-    volume_id = "7adf5f5d-9830-4424-894e-58b36e97cc87"
-    record.update(source="", managed_volume=volume_id, read_only=True)
-    runtime = Boxlite.rest(BoxliteRestOptions(url=url))
-    box = await runtime.get(BOX)
-
-    options = {"managed_volume": selector, "target": TARGET, "read_only": True}
-    if source is not None:
-        options["source"] = source
-    added = await box.mount.add(MountOptions(**options))
-
-    assert posted_mount(requests) == {
-        "source": "",
-        "managed_volume": selector,
-        "target": TARGET,
-        "read_only": True,
-    }
-    assert fields(added) == ("", TARGET, True, "mounted")
-    assert added.managed_volume == volume_id
-    assert added.sub_path is None
-    record["sub_path"] = "team/backend"
-    for entry in [(await box.mount.list())[0], await box.mount.get(TARGET)]:
-        assert fields(entry) == ("", TARGET, True, "mounted")
-        assert entry.managed_volume == volume_id
-        assert entry.sub_path == "team/backend"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "source,selector,status,code",
-    [
-        ("/host/project", "my-data", 400, "invalid_argument"),
-        (None, "missing", 404, "not_found"),
-    ],
-)
-async def test_runtime_mounts_source_errors_keep_their_classes(
-    mount_server, source, selector, status, code
-):
-    url, replies, requests, _ = mount_server
-    replies["POST", COLLECTION] = (
-        status,
-        {"error": {"code": code, "message": "mount source rejected"}},
-    )
-    runtime = Boxlite.rest(BoxliteRestOptions(url=url))
-    box = await runtime.get(BOX)
-    error_class = NotFoundError if status == 404 else InvalidArgumentError
-
-    with pytest.raises(error_class, match="mount source rejected"):
-        await box.mount.add(
-            MountOptions(source=source, managed_volume=selector, target=TARGET)
-        )
-
-    expected = {"source": source or "", "target": TARGET, "read_only": False}
-    if selector is not None:
-        expected["managed_volume"] = selector
-    assert posted_mount(requests) == expected

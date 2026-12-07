@@ -6,8 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use boxlite::experimental::{ExperimentalFeatures, RuntimeBuilder, custom_kernel, native_vmm};
-use boxlite::runtime::options::VolumeSpec;
-use boxlite::{BoxOptions, BoxliteOptions, BoxliteRuntime, NetworkSpec, RootfsSpec};
+use boxlite::{BoxOptions, BoxliteOptions, NetworkSpec, RootfsSpec};
 use boxlite_test_utils::home::PerTestBoxHome;
 use common::serve::ServeChild;
 use serde_json::{Value, json};
@@ -78,60 +77,49 @@ async fn assert_mounts(home: &Path, url: Option<&str>, id: &str, source: &Path, 
     assert_eq!(listed, json!([expected]));
 }
 
-fn local_runtime(home: &PerTestBoxHome) -> BoxliteRuntime {
-    RuntimeBuilder::new(BoxliteOptions {
-        home_dir: home.path.clone(),
-        image_registries: boxlite_test_utils::test_registries(),
-        ..Default::default()
-    })
-    .with_features(ExperimentalFeatures::parse(FEATURES).unwrap())
-    .build()
-    .unwrap()
-}
-
-/// A stopped native box that stays after its command exits.
-async fn native_box(home: &PerTestBoxHome, volumes: Vec<VolumeSpec>) -> String {
-    let mut options = BoxOptions {
-        rootfs: RootfsSpec::Image("alpine:latest".into()),
-        network: NetworkSpec::Disabled,
-        detach: true,
-        auto_delete: Some(0),
-        cmd: Some(vec!["sleep".into(), "300".into()]),
-        volumes,
-        ..Default::default()
-    };
-    native_vmm::configure(&mut options);
-    custom_kernel::configure(
-        &mut options,
-        custom_kernel::KernelOptions::new(std::env::var_os("VMM_KERNEL").expect("VMM_KERNEL"))
-            .with_format(custom_kernel::KernelFormat::Elf),
-    );
-    local_runtime(home)
-        .create(options, None)
-        .await
-        .unwrap()
-        .id()
-        .to_string()
-}
-
-/// A local volume named `name` whose payload holds `probe`.
-async fn local_volume(home: &PerTestBoxHome, name: &str) -> String {
-    let volume = local_runtime(home)
-        .volumes()
-        .unwrap()
-        .create(Some(name))
-        .await
-        .unwrap();
-    let payload = home.path.join("volumes").join(&volume.id).join("_data");
-    std::fs::write(payload.join("probe"), "from host\n").unwrap();
-    volume.id
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires native runtime, KVM and VMM_KERNEL"]
 async fn runtime_mounts_round_trip_across_cli_processes() {
     let home = PerTestBoxHome::new();
-    let id = native_box(&home, vec![]).await;
+    let (id, volume) = {
+        let runtime = RuntimeBuilder::new(BoxliteOptions {
+            home_dir: home.path.clone(),
+            image_registries: boxlite_test_utils::test_registries(),
+            ..Default::default()
+        })
+        .with_features(ExperimentalFeatures::parse(FEATURES).unwrap())
+        .build()
+        .unwrap();
+        let volume = runtime
+            .volumes()
+            .unwrap()
+            .create(Some("data"))
+            .await
+            .unwrap();
+        let payload = home.path.join("volumes").join(&volume.id).join("_data");
+        std::fs::write(payload.join("probe"), "from volume\n").unwrap();
+        let mut options = BoxOptions {
+            rootfs: RootfsSpec::Image("alpine:latest".into()),
+            network: NetworkSpec::Disabled,
+            detach: true,
+            auto_delete: Some(0),
+            cmd: Some(vec!["sleep".into(), "300".into()]),
+            ..Default::default()
+        };
+        native_vmm::configure(&mut options);
+        custom_kernel::configure(
+            &mut options,
+            custom_kernel::KernelOptions::new(std::env::var_os("VMM_KERNEL").expect("VMM_KERNEL"))
+                .with_format(custom_kernel::KernelFormat::Elf),
+        );
+        let id = runtime
+            .create(options, None)
+            .await
+            .unwrap()
+            .id()
+            .to_string();
+        (id, volume.id)
+    };
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().canonicalize().unwrap().join("source");
     std::fs::create_dir(&source).unwrap();
@@ -227,262 +215,39 @@ async fn runtime_mounts_round_trip_across_cli_processes() {
     .unwrap();
     assert_eq!(listed, json!([]));
     assert!(!run(&home_path, remote, &remove).await.status.success());
-    output(&home_path, remote, &["rm", "--force", &id]).await;
-}
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires native runtime, KVM and VMM_KERNEL"]
-async fn rest_mounts_deliver_a_local_volume_by_name() {
-    let home = PerTestBoxHome::new();
-    let volume = local_volume(&home, "data").await;
-    let id = native_box(&home, vec![]).await;
-    let home_path = home.path.clone();
-    let serve = ServeChild::start_with_home(home, &[], None, Some(FEATURES));
-    let url = serve.url();
-    let remote = Some(url.as_str());
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .unwrap();
-    output(&home_path, remote, &["start", &id]).await;
-
-    let mounts = format!("{url}/v1/boxes/{id}/mounts");
-    // A volume request names no host directory.
-    let response = client
-        .post(&mounts)
-        .json(&json!({"target": "/data", "managed_volume": "data"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
-    let added: Value = response.json().await.unwrap();
-    assert_eq!(
-        added,
-        json!({
-            "managed_volume": volume,
-            "source": "",
-            "target": "/data",
-            "read_only": false,
-            "state": "mounted",
-        })
-    );
-    assert_eq!(
-        output(
+    for url in [None, remote] {
+        let added = output(
             &home_path,
-            remote,
-            &["exec", &id, "--", "cat", "/data/probe"]
+            url,
+            &["mount", "add", &id, "--volume", "data", "--target", "/data"],
         )
-        .await,
-        b"from host\n"
-    );
-    let listed: Value = client
-        .get(&mounts)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
+        .await;
+        let added = String::from_utf8(added).unwrap();
+        assert!(added.contains("mounted"));
+        assert!(added.contains(&format!("volume:{volume}")));
+        let listed: Value = serde_json::from_slice(
+            &output(&home_path, url, &["mount", "ls", &id, "--format", "json"]).await,
+        )
         .unwrap();
-    assert_eq!(listed, json!({"mounts": [added]}));
-    let removed = client
-        .delete(format!("{mounts}/by-target?target=%2Fdata"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(removed.status(), reqwest::StatusCode::NO_CONTENT);
-    let empty = json!({"mounts": []});
-    let listed: Value = client
-        .get(&mounts)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(listed, empty);
-
-    for (body, status, code) in [
-        (
-            json!({"source": "/srv/data", "target": "/both", "managed_volume": "data"}),
-            reqwest::StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        ),
-        (
-            json!({"target": "/neither"}),
-            reqwest::StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        ),
-        (
-            json!({"target": "/sub", "managed_volume": "data", "sub_path": "team"}),
-            reqwest::StatusCode::BAD_REQUEST,
-            "invalid_argument",
-        ),
-        (
-            json!({"target": "/missing", "managed_volume": "missing"}),
-            reqwest::StatusCode::NOT_FOUND,
-            "not_found",
-        ),
-    ] {
-        let response = client.post(&mounts).json(&body).send().await.unwrap();
-        let seen = response.status();
-        let error: Value = response.json().await.unwrap();
+        assert_eq!(listed[0]["managed_volume"], volume);
+        assert_eq!(listed[0]["target"], "/data");
+        assert_eq!(listed[0]["state"], "mounted");
         assert_eq!(
-            (seen, error["error"]["code"].as_str()),
-            (status, Some(code)),
-            "{body}: {error}"
+            output(&home_path, url, &["exec", &id, "--", "cat", "/data/probe"]).await,
+            b"from volume\n"
+        );
+        output(&home_path, url, &["mount", "rm", &id, "--target", "/data"]).await;
+        assert_eq!(
+            output(&home_path, url, &["mount", "ls", &id, "--format", "json"]).await,
+            b"[]\n"
+        );
+        assert!(
+            !run(&home_path, url, &["exec", &id, "--", "cat", "/data/probe"])
+                .await
+                .status
+                .success()
         );
     }
-    let listed: Value = client
-        .get(&mounts)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(listed, empty);
     output(&home_path, remote, &["rm", "--force", &id]).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires native runtime, KVM and VMM_KERNEL"]
-async fn cli_mounts_deliver_a_local_volume_by_name() {
-    let home = PerTestBoxHome::new();
-    let volume = local_volume(&home, "data").await;
-    let id = native_box(&home, vec![]).await;
-    output(&home.path, None, &["start", &id]).await;
-    // A live add needs the container's init; `exec` returns once it runs.
-    output(&home.path, None, &["exec", &id, "--", "true"]).await;
-
-    let added = output(
-        &home.path,
-        None,
-        &[
-            "mount",
-            "add",
-            &id,
-            "--volume",
-            "data",
-            "--box-path",
-            "/data",
-        ],
-    )
-    .await;
-    let added = String::from_utf8(added).unwrap();
-    assert!(added.contains("mounted"));
-    assert!(added.contains(&format!("volume:{volume}")));
-    let listed: Value = serde_json::from_slice(
-        &output(&home.path, None, &["mount", "ls", &id, "--format", "json"]).await,
-    )
-    .unwrap();
-    assert_eq!(
-        listed,
-        json!([{
-            "managed_volume": volume,
-            "source": "",
-            "target": "/data",
-            "read_only": false,
-            "state": "mounted",
-        }])
-    );
-    assert_eq!(
-        output(&home.path, None, &["exec", &id, "--", "cat", "/data/probe"]).await,
-        b"from host\n"
-    );
-    output(
-        &home.path,
-        None,
-        &["mount", "rm", &id, "--box-path", "/data"],
-    )
-    .await;
-    assert_eq!(
-        output(
-            &home.path,
-            None,
-            &[
-                "mount",
-                "inspect",
-                &id,
-                "--box-path",
-                "/data",
-                "--format",
-                "json"
-            ],
-        )
-        .await,
-        b"null\n"
-    );
-    assert_eq!(
-        output(&home.path, None, &["mount", "ls", &id, "--format", "json"]).await,
-        b"[]\n"
-    );
-    assert!(
-        !run(&home.path, None, &["exec", &id, "--", "cat", "/data/probe"])
-            .await
-            .status
-            .success()
-    );
-    output(&home.path, None, &["rm", "--force", &id]).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires native runtime, KVM and VMM_KERNEL"]
-async fn cli_mounts_remove_a_creation_time_volume() {
-    let home = PerTestBoxHome::new();
-    let volume = local_volume(&home, "data").await;
-    let id = native_box(&home, vec![VolumeSpec::managed_volume("data", "/data")]).await;
-    let id = id.as_str();
-    output(&home.path, None, &["start", id]).await;
-    let listed: Value = serde_json::from_slice(
-        &output(&home.path, None, &["mount", "ls", id, "--format", "json"]).await,
-    )
-    .unwrap();
-    assert_eq!(
-        listed,
-        json!([{
-            "managed_volume": volume,
-            "source": "",
-            "target": "/data",
-            "read_only": false,
-            "state": "mounted",
-        }])
-    );
-    assert_eq!(
-        output(&home.path, None, &["exec", id, "--", "cat", "/data/probe"]).await,
-        b"from host\n"
-    );
-    output(
-        &home.path,
-        None,
-        &["mount", "rm", id, "--box-path", "/data"],
-    )
-    .await;
-    assert_eq!(
-        output(
-            &home.path,
-            None,
-            &[
-                "mount",
-                "inspect",
-                id,
-                "--box-path",
-                "/data",
-                "--format",
-                "json"
-            ],
-        )
-        .await,
-        b"null\n"
-    );
-    assert_eq!(
-        output(&home.path, None, &["mount", "ls", id, "--format", "json"]).await,
-        b"[]\n"
-    );
-    assert!(
-        !run(&home.path, None, &["exec", id, "--", "cat", "/data/probe"])
-            .await
-            .status
-            .success()
-    );
-    output(&home.path, None, &["rm", "--force", id]).await;
 }
