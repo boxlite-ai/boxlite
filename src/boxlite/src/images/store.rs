@@ -30,7 +30,7 @@ use oci_client::manifest::{
 use oci_client::secrets::RegistryAuth as OciRegistryAuth;
 use oci_spec::image::{ImageConfiguration, MediaType};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{OnceCell, RwLock, watch};
@@ -50,7 +50,7 @@ struct ImageStoreInner {
     /// Positive entries only, backed by immutable, content-addressed blobs.
     /// Kept under the same lock as index mutations to make invalidation atomic.
     /// Direct edits to the files or index outside this store are not tracked.
-    verified: HashMap<String, VerifiedCachedImage>,
+    verified: VerifiedManifestCache,
     /// Monotonic counter incremented on index mutations, removals, and evictions.
     generation: u64,
     /// Monotonic counter incremented whenever a corrupt or missing layer evicts entries.
@@ -73,27 +73,126 @@ enum DiskCacheLookup {
     },
 }
 
+const MAX_VERIFIED_MANIFESTS: usize = 128;
+
+struct VerifiedManifestCache {
+    capacity: usize,
+    entries: HashMap<String, VerifiedCachedImage>,
+    order: VecDeque<String>,
+}
+
+impl VerifiedManifestCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn move_to_back(&mut self, key: &str) {
+        if let Some(pos) = self.order.iter().position(|existing| existing == key)
+            && let Some(existing) = self.order.remove(pos)
+        {
+            self.order.push_back(existing);
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&VerifiedCachedImage> {
+        self.entries.get(key)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn touch(&mut self, key: &str) -> bool {
+        if self.entries.contains_key(key) {
+            self.move_to_back(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert(&mut self, key: String, value: VerifiedCachedImage) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = value;
+            self.move_to_back(&key);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    fn retain(&mut self, f: impl FnMut(&String, &mut VerifiedCachedImage) -> bool) {
+        self.entries.retain(f);
+        self.order.retain(|k| self.entries.contains_key(k));
+    }
+
+    fn values(&self) -> impl Iterator<Item = &VerifiedCachedImage> {
+        self.entries.values()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 const MAX_REGISTRY_CLIENTS: usize = 32;
+const MAX_REGISTRY_CLIENT_REPOSITORIES: usize = 64;
 
 type RegistryClientCell = Arc<OnceCell<Arc<oci_client::Client>>>;
 
+struct RegistryClientEntry {
+    host: String,
+    cell: RegistryClientCell,
+    repositories: HashSet<String>,
+}
+
 struct RegistryClientCache {
     capacity: usize,
-    entries: Vec<(String, RegistryClientCell)>,
+    max_repositories: usize,
+    entries: Vec<RegistryClientEntry>,
 }
 
 impl RegistryClientCache {
     fn new(capacity: usize) -> Self {
+        Self::with_limits(capacity, MAX_REGISTRY_CLIENT_REPOSITORIES)
+    }
+
+    fn with_limits(capacity: usize, max_repositories: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            max_repositories: max_repositories.max(1),
             entries: Vec::new(),
         }
     }
 
-    fn get_or_insert(&mut self, host: &str) -> RegistryClientCell {
-        if let Some(pos) = self.entries.iter().position(|(h, _)| h == host) {
-            let entry = self.entries.remove(pos);
-            let cell = entry.1.clone();
+    fn get_or_insert(&mut self, host: &str, repository: &str) -> RegistryClientCell {
+        if let Some(pos) = self.entries.iter().position(|e| e.host == host) {
+            let mut entry = self.entries.remove(pos);
+            if !entry.repositories.contains(repository) {
+                if entry.repositories.len() >= self.max_repositories {
+                    entry.cell = Arc::new(OnceCell::new());
+                    entry.repositories.clear();
+                }
+                entry.repositories.insert(repository.to_owned());
+            }
+            let cell = entry.cell.clone();
             self.entries.push(entry);
             return cell;
         }
@@ -102,7 +201,13 @@ impl RegistryClientCache {
             self.entries.remove(0);
         }
         let cell = Arc::new(OnceCell::new());
-        self.entries.push((host.to_owned(), cell.clone()));
+        let mut repositories = HashSet::new();
+        repositories.insert(repository.to_owned());
+        self.entries.push(RegistryClientEntry {
+            host: host.to_owned(),
+            cell: cell.clone(),
+            repositories,
+        });
         cell
     }
 
@@ -110,7 +215,7 @@ impl RegistryClientCache {
         if let Some(pos) = self
             .entries
             .iter()
-            .position(|(h, c)| h == host && Arc::ptr_eq(c, cell))
+            .position(|e| e.host == host && Arc::ptr_eq(&e.cell, cell))
             && !cell.initialized()
         {
             self.entries.remove(pos);
@@ -125,7 +230,7 @@ impl ImageStoreInner {
         Ok(Self {
             index,
             storage,
-            verified: HashMap::new(),
+            verified: VerifiedManifestCache::new(MAX_VERIFIED_MANIFESTS),
             generation: 0,
             layer_eviction_gen: 0,
         })
@@ -1070,13 +1175,14 @@ impl ImageStore {
         let by_digest = digest_key(reference, manifest);
 
         loop {
+            let mut saw_verified_hit = false;
             let mut recheck_on_gen_change = None;
             let mut invalid_first = None;
             let first_verified = if by_digest != by_ref {
                 let disk_first = {
                     let inner = self.inner.read().await;
                     if inner.verified.contains_key(&by_ref) {
-                        recheck_on_gen_change = Some(inner.generation);
+                        saw_verified_hit = true;
                         None
                     } else {
                         match self.load_cached_from_disk(&inner, &by_ref, Some(manifest)) {
@@ -1146,7 +1252,7 @@ impl ImageStore {
 
             let mut inner = self.inner.write().await;
             let (keep_first, verified_first_to_cache) = if by_digest != by_ref {
-                if inner.verified.contains_key(&by_ref) {
+                if inner.verified.touch(&by_ref) {
                     (true, None)
                 } else if let Some((first_evict_gen, first_manifest)) = first_verified {
                     if inner.layer_eviction_gen != first_evict_gen {
@@ -1174,8 +1280,9 @@ impl ImageStore {
                 {
                     drop(inner);
                     continue;
-                } else if let Some(snapshot_gen) = recheck_on_gen_change
-                    && inner.generation != snapshot_gen
+                } else if (saw_verified_hit
+                    || recheck_on_gen_change
+                        .is_some_and(|snapshot_gen| inner.generation != snapshot_gen))
                     && inner.index.get(&by_ref)?.is_some_and(|c| c.complete)
                 {
                     drop(inner);
@@ -1629,7 +1736,10 @@ impl ImageStore {
         reference: &Reference,
     ) -> Result<Arc<oci_client::Client>, RegistryPullError> {
         let host = reference.registry();
-        let cell = self.registry_clients.lock().get_or_insert(host);
+        let cell = self
+            .registry_clients
+            .lock()
+            .get_or_insert(host, reference.repository());
         match cell.get_or_try_init(|| self.build_client(host)).await {
             Ok(client) => Ok(Arc::clone(client)),
             Err(err) => {
@@ -1646,17 +1756,22 @@ impl ImageStore {
     async fn build_client(&self, host: &str) -> Result<Arc<oci_client::Client>, RegistryPullError> {
         let mut config = client_config_for_registry(host, &self.image_registries);
         image_registry_proxy::apply(self.image_registry_proxy.as_ref(), &mut config);
-        // `skip_verify` disables TLS verification and `ClientProtocol::Http` connects to the
-        // registry over plain HTTP (any follow-up HTTPS token/redirect still uses bundled roots),
-        // so neither consults the system certificate store.
-        let roots = if !config.accept_invalid_certificates
-            && !matches!(config.protocol, ClientProtocol::Http)
-        {
+        // `skip_verify` disables TLS verification, so it does not consult the system certificate
+        // store. `ClientProtocol::Http` connects to the registry over plain HTTP, but still
+        // attaches system roots when readable so HTTPS Bearer token endpoints and redirects
+        // signed by a private CA verify; if the store is unreadable, plain HTTP continues with
+        // the bundled Mozilla roots.
+        let roots = if config.accept_invalid_certificates {
+            &[]
+        } else if matches!(config.protocol, ClientProtocol::Http) {
+            match system_trust::root_certificates().await {
+                Ok(roots) => roots,
+                Err(_) => &[],
+            }
+        } else {
             system_trust::root_certificates()
                 .await
                 .map_err(RegistryPullError::Unanswered)?
-        } else {
-            &[]
         };
         tokio::task::spawn_blocking(move || {
             config.extra_root_certificates = roots.to_vec();
@@ -2522,10 +2637,9 @@ pub(super) mod tests {
             .unwrap();
             let reference: Reference = "registry.local:5000/acme/app:v1".parse().unwrap();
 
-            let client = store
-                .client_for(&reference)
-                .await
-                .expect("HTTP registry must not consult system trust store");
+            let client = store.client_for(&reference).await.expect(
+                "HTTP registry must still build a client when system trust store is unreadable",
+            );
             let cached = store.client_for(&reference).await.unwrap();
             assert!(Arc::ptr_eq(&client, &cached));
             return;
@@ -5683,7 +5797,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn registry_client_cache_removes_uninitialized_cell_on_failure() {
         let mut cache = RegistryClientCache::new(2);
-        let cell_a = cache.get_or_insert("a.example.com");
+        let cell_a = cache.get_or_insert("a.example.com", "acme/app");
         assert_eq!(cache.entries.len(), 1);
 
         // Replaced cell must not be removed by an older ptr.
@@ -5696,13 +5810,246 @@ pub(super) mod tests {
         assert_eq!(cache.entries.len(), 0);
 
         // Initialized cell must be retained.
-        let cell_b = cache.get_or_insert("b.example.com");
+        let cell_b = cache.get_or_insert("b.example.com", "acme/app");
         let client = oci_client::Client::try_from(oci_client::client::ClientConfig::default())
             .map(Arc::new)
             .unwrap();
         assert!(cell_b.set(client).is_ok());
         cache.remove_if_uninitialized("b.example.com", &cell_b);
         assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn registry_client_cache_rotates_cell_when_repository_limit_reached() {
+        let mut cache = RegistryClientCache::with_limits(2, 2);
+
+        let c1 = cache.get_or_insert("a.example.com", "acme/repo1");
+        let c1_repeat = cache.get_or_insert("a.example.com", "acme/repo1");
+        assert!(Arc::ptr_eq(&c1, &c1_repeat));
+
+        let c2 = cache.get_or_insert("a.example.com", "acme/repo2");
+        assert!(Arc::ptr_eq(&c1, &c2));
+        assert_eq!(cache.entries.len(), 1);
+
+        // Third distinct repository exceeds max_repositories (2), rotating the cell
+        // while keeping the host slot.
+        let c3 = cache.get_or_insert("a.example.com", "acme/repo3");
+        assert!(!Arc::ptr_eq(&c1, &c3));
+        assert_eq!(cache.entries.len(), 1);
+
+        // A failure on the old uninitialized cell must not evict the rotated cell.
+        cache.remove_if_uninitialized("a.example.com", &c1);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(Arc::ptr_eq(
+            &c3,
+            &cache.get_or_insert("a.example.com", "acme/repo3")
+        ));
+    }
+
+    #[tokio::test]
+    async fn http_registry_trusts_system_ca_for_https_bearer_token_endpoint() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::timeout;
+
+        const CHILD_ENV: &str = "BOXLITE_TEST_HTTP_REGISTRY_HTTPS_TOKEN_CA";
+        if let Some(http_host) = std::env::var_os(CHILD_ENV) {
+            let http_host = http_host.to_str().unwrap().to_string();
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(&dir.path().join("test.db")).unwrap();
+            let store = ImageStore::new(
+                dir.path().join("images"),
+                db,
+                vec![ImageRegistry::http(&http_host)],
+                None,
+            )
+            .unwrap();
+            let reference: Reference = format!("{http_host}/acme/app:v1").parse().unwrap();
+            let client = store.client_for(&reference).await.unwrap();
+            timeout(
+                Duration::from_secs(5),
+                client.pull_manifest_raw(
+                    &reference,
+                    &OciRegistryAuth::Anonymous,
+                    &["application/vnd.oci.image.manifest.v1+json"],
+                ),
+            )
+            .await
+            .expect("pull_manifest_raw must finish")
+            .expect(
+                "HTTP registry client must trust SSL_CERT_FILE CA for HTTPS bearer token endpoint",
+            );
+            return;
+        }
+
+        let (token_ca, tls) = tls_issued_by_a_private_ca();
+        let ca_dir = tempfile::tempdir().unwrap();
+        let ca_file = ca_dir.path().join("token-ca.pem");
+        std::fs::write(&ca_file, token_ca).unwrap();
+
+        let token_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_port = token_listener.local_addr().unwrap().port();
+        let token_server = tokio::spawn(async move {
+            while let Ok((tcp, _)) = token_listener.accept().await {
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    let Ok(mut stream) = tls.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !buf.ends_with(b"\r\n\r\n")
+                        && stream.read(&mut byte).await.ok() == Some(1)
+                    {
+                        buf.push(byte[0]);
+                    }
+                    let body = r#"{"token":"test-bearer-token"}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_host = http_listener.local_addr().unwrap().to_string();
+        let authorized_manifest_seen = Arc::new(AtomicBool::new(false));
+        let authorized_flag = Arc::clone(&authorized_manifest_seen);
+        let http_server = tokio::spawn(async move {
+            use sha2::{Digest, Sha256};
+            let manifest_body = b"{}";
+            let digest = hex::encode(Sha256::digest(manifest_body));
+            while let Ok((mut socket, _)) = http_listener.accept().await {
+                let authorized_flag = Arc::clone(&authorized_flag);
+                let digest = digest.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !buf.ends_with(b"\r\n\r\n")
+                        && socket.read(&mut byte).await.ok() == Some(1)
+                    {
+                        buf.push(byte[0]);
+                    }
+                    let req = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                    let request_line = req.lines().next().unwrap_or_default();
+                    if request_line.contains("/v2/acme/app/manifests/v1")
+                        && req.contains("authorization: bearer test-bearer-token")
+                    {
+                        authorized_flag.store(true, Ordering::SeqCst);
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\nDocker-Content-Digest: sha256:{digest}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            manifest_body.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        let _ = socket.write_all(manifest_body).await;
+                    } else {
+                        let response = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"https://localhost:{token_port}/token\",service=\"registry\",scope=\"repository:acme/app:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "images::store::tests::http_registry_trusts_system_ca_for_https_bearer_token_endpoint",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, &http_host)
+            .env("SSL_CERT_FILE", &ca_file)
+            .env_remove("SSL_CERT_DIR")
+            .kill_on_drop(true);
+        for name in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
+            command.env_remove(name);
+        }
+        let output = timeout(Duration::from_secs(10), command.output())
+            .await
+            .expect("isolated HTTP+HTTPS token test must finish")
+            .unwrap();
+        token_server.abort();
+        http_server.abort();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated HTTP+HTTPS token test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            authorized_manifest_seen.load(Ordering::SeqCst),
+            "HTTP registry must receive authorized manifest request after HTTPS token exchange"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_for_rotates_cached_client_after_max_repositories_per_host() {
+        let host = registry_answering(404).await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http(&host)],
+            None,
+        )
+        .unwrap();
+
+        let ref_0: Reference = format!("{host}/acme/repo-0:v1").parse().unwrap();
+        let c0 = store.client_for(&ref_0).await.unwrap();
+        for i in 1..64 {
+            let ref_i: Reference = format!("{host}/acme/repo-{i}:v1").parse().unwrap();
+            let ci = store.client_for(&ref_i).await.unwrap();
+            assert!(
+                Arc::ptr_eq(&c0, &ci),
+                "repositories within limit should reuse the cached client (i={i})"
+            );
+        }
+
+        // Revisiting an already-seen repository must continue reusing the same client.
+        assert!(Arc::ptr_eq(&c0, &store.client_for(&ref_0).await.unwrap()));
+
+        // Accessing the 65th distinct repository must rotate to a fresh client.
+        let ref_64: Reference = format!("{host}/acme/repo-64:v1").parse().unwrap();
+        let c64 = store.client_for(&ref_64).await.unwrap();
+        assert!(
+            !Arc::ptr_eq(&c0, &c64),
+            "exceeding per-host repository limit must rotate to a new client"
+        );
+        assert!(Arc::ptr_eq(&c64, &store.client_for(&ref_64).await.unwrap()));
+
+        // Previously held old Arc<Client> remains valid.
+        let err = c0
+            .pull_manifest_raw(
+                &ref_0,
+                &OciRegistryAuth::Anonymous,
+                &["application/vnd.oci.image.manifest.v1+json"],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                oci_client::errors::OciDistributionError::ImageManifestNotFoundError(_)
+                    | oci_client::errors::OciDistributionError::ServerError { code: 404, .. }
+            ),
+            "expected HTTP 404 / manifest-not-found error, got: {err}"
+        );
     }
 
     #[tokio::test]
@@ -6140,5 +6487,302 @@ pub(super) mod tests {
             &returned_arc,
             cached_digest.verified_config.as_ref().unwrap(),
         ));
+    }
+
+    #[tokio::test]
+    async fn verified_manifest_cache_is_bounded_and_evicted_digests_fall_back_to_disk_index() {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let layer_bytes = b"shared-layer-payload-for-bounded-cache";
+        let layer_digest = format!("sha256:{}", hex::encode(Sha256::digest(layer_bytes)));
+        let config_bytes = image_config_with_diff_ids(&[&layer_digest]).into_bytes();
+        let config_digest = format!("sha256:{}", hex::encode(Sha256::digest(&config_bytes)));
+
+        let total_refreshes = 135usize;
+        let manifests: Vec<(String, Vec<u8>)> = (0..total_refreshes)
+            .map(|seq| {
+                let manifest_json = serde_json::json!({
+                    "schemaVersion": 2,
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "config": {
+                        "mediaType": "application/vnd.oci.image.config.v1+json",
+                        "digest": config_digest,
+                        "size": config_bytes.len(),
+                    },
+                    "layers": [{
+                        "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                        "digest": layer_digest,
+                        "size": layer_bytes.len(),
+                    }],
+                    "annotations": {
+                        "org.boxlite.test.seq": seq.to_string(),
+                    },
+                })
+                .to_string()
+                .into_bytes();
+                let manifest_digest =
+                    format!("sha256:{}", hex::encode(Sha256::digest(&manifest_json)));
+                (manifest_digest, manifest_json)
+            })
+            .collect();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let manifest_requests = Arc::new(AtomicUsize::new(0));
+        let total_requests = Arc::new(AtomicUsize::new(0));
+
+        let manifests_srv = manifests.clone();
+        let manifest_requests_srv = Arc::clone(&manifest_requests);
+        let total_requests_srv = Arc::clone(&total_requests);
+        let config_digest_srv = config_digest.clone();
+        let config_bytes_srv = config_bytes.clone();
+        let layer_digest_srv = layer_digest.clone();
+        let layer_bytes_srv = layer_bytes.to_vec();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let manifests = manifests_srv.clone();
+                let manifest_requests = Arc::clone(&manifest_requests_srv);
+                let total_requests = Arc::clone(&total_requests_srv);
+                let config_digest = config_digest_srv.clone();
+                let config_bytes = config_bytes_srv.clone();
+                let layer_digest = layer_digest_srv.clone();
+                let layer_bytes = layer_bytes_srv.clone();
+                tokio::spawn(async move {
+                    let mut req_line = String::new();
+                    let _ = BufReader::new(&mut socket).read_line(&mut req_line).await;
+                    let target = req_line.split_whitespace().nth(1).unwrap_or_default();
+                    let path = target.split('?').next().unwrap_or_default();
+                    total_requests.fetch_add(1, Ordering::SeqCst);
+
+                    let (status, content_type, digest_header, body) = if path == "/v2/" {
+                        (200, "application/json", None, b"{}".to_vec())
+                    } else if path == "/v2/acme/app/manifests/latest" {
+                        let idx = manifest_requests.fetch_add(1, Ordering::SeqCst);
+                        let (digest, body) = &manifests[idx.min(manifests.len() - 1)];
+                        (
+                            200,
+                            "application/vnd.oci.image.manifest.v1+json",
+                            Some(digest.clone()),
+                            body.clone(),
+                        )
+                    } else if path.ends_with(&format!("/blobs/{config_digest}")) {
+                        (
+                            200,
+                            "application/octet-stream",
+                            Some(config_digest),
+                            config_bytes,
+                        )
+                    } else if path.ends_with(&format!("/blobs/{layer_digest}")) {
+                        (
+                            200,
+                            "application/octet-stream",
+                            Some(layer_digest),
+                            layer_bytes,
+                        )
+                    } else {
+                        (404, "text/plain", None, Vec::new())
+                    };
+
+                    let computed_digest = digest_header.unwrap_or_else(|| {
+                        format!("sha256:{}", hex::encode(Sha256::digest(&body)))
+                    });
+                    let response = format!(
+                        "HTTP/1.1 {status} Status\r\nContent-Type: {content_type}\r\n\
+                         Docker-Content-Digest: {computed_digest}\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&temp_dir.path().join("test.db")).unwrap();
+        let store = ImageStore::new(
+            temp_dir.path().join("images"),
+            db,
+            vec![ImageRegistry::http(&host)],
+            None,
+        )
+        .unwrap();
+
+        let tag_ref = format!("{host}/acme/app:latest");
+        for (expected_digest, _) in &manifests {
+            let refreshed = store.refresh(&tag_ref).await.unwrap();
+            assert_eq!(&refreshed.manifest_digest, expected_digest);
+        }
+
+        let evicted_digest = &manifests[1].0;
+        let evicted_digest_ref = format!("{host}/acme/app@{evicted_digest}");
+        {
+            let inner = store.inner.read().await;
+            assert!(
+                inner.verified.len() <= MAX_VERIFIED_MANIFESTS,
+                "verified manifest cache exceeded bound: {} > {MAX_VERIFIED_MANIFESTS}",
+                inner.verified.len()
+            );
+            assert!(
+                inner.verified.contains_key(&tag_ref),
+                "frequently refreshed tag ref must remain in verified cache"
+            );
+            assert!(
+                !inner.verified.contains_key(&evicted_digest_ref),
+                "older digest entry must be evicted from in-memory verified cache"
+            );
+            assert!(
+                inner.index.get(&evicted_digest_ref).unwrap().is_some(),
+                "evicted digest must remain in disk index"
+            );
+        }
+
+        let requests_before_pull = total_requests.load(Ordering::SeqCst);
+        let pulled_evicted = store.pull(&evicted_digest_ref).await.unwrap();
+        assert_eq!(pulled_evicted.manifest_digest, *evicted_digest);
+        assert_eq!(
+            total_requests.load(Ordering::SeqCst),
+            requests_before_pull,
+            "pulling evicted digest must fall back to disk index without hitting registry"
+        );
+
+        {
+            let inner = store.inner.read().await;
+            assert!(
+                inner.verified.contains_key(&evicted_digest_ref),
+                "disk-index fallback must repopulate verified cache"
+            );
+            assert!(inner.verified.len() <= MAX_VERIFIED_MANIFESTS);
+            assert!(inner.verified.contains_key(&tag_ref));
+        }
+
+        let pulled_tag = store.pull(&tag_ref).await.unwrap();
+        assert_eq!(pulled_tag.manifest_digest, manifests[0].0);
+    }
+
+    #[test]
+    fn verified_manifest_cache_bounds_capacity_touches_and_retains() {
+        let make_entry = |digest: &str| VerifiedCachedImage {
+            manifest: ImageManifest {
+                manifest_digest: digest.to_string(),
+                layers: Vec::new(),
+                config_digest: format!("sha256:{}", "c".repeat(64)),
+                verified_config: None,
+                diff_ids: Vec::new(),
+            },
+            digest_ref: format!("example.com/acme/app@{digest}"),
+        };
+
+        let mut cache = VerifiedManifestCache::new(2);
+        assert!(cache.is_empty());
+
+        cache.insert("k1".to_string(), make_entry("d1"));
+        cache.insert("k2".to_string(), make_entry("d2"));
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.is_empty());
+
+        // Reinserting k1 refreshes its recency, so inserting k3 evicts k2.
+        cache.insert("k1".to_string(), make_entry("d1b"));
+        cache.insert("k3".to_string(), make_entry("d3"));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get("k1").unwrap().manifest.manifest_digest, "d1b");
+        assert!(!cache.contains_key("k2"));
+        assert!(cache.contains_key("k3"));
+
+        // Touching k1 moves it to the back, so inserting k4 evicts k3.
+        assert!(cache.touch("k1"));
+        assert!(!cache.touch("missing"));
+        cache.insert("k4".to_string(), make_entry("d4"));
+        assert!(cache.contains_key("k1"));
+        assert!(!cache.contains_key("k3"));
+        assert!(cache.contains_key("k4"));
+
+        // Retain removes entries from both map and order queue.
+        cache.retain(|k, _| k == "k4");
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.contains_key("k1"));
+        assert!(cache.contains_key("k4"));
+        assert_eq!(cache.order.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn record_in_index_preserves_warm_tag_after_verified_cache_capacity_eviction() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (store, image_ref, first) = store_with_cached_image(&temp_dir, "127.0.0.1:1").await;
+        let other_digest =
+            "sha256:ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd1";
+        let other_digest_ref = format!("127.0.0.1:1/acme/app@{other_digest}");
+        let _other = seed_cached_build(&store, &other_digest_ref, other_digest).await;
+        let newer_digest =
+            "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee4";
+        let newer = seed_cached_build(&store, "127.0.0.1:1/acme/app:unused", newer_digest).await;
+        let reference: Reference = image_ref.parse().unwrap();
+
+        // Use capacity 1 so a single disk-index warm lookup evicts `image_ref` from `verified`.
+        store.inner.write().await.verified = VerifiedManifestCache::new(1);
+        assert_eq!(
+            store.pull(&image_ref).await.unwrap().manifest_digest,
+            first.manifest_digest
+        );
+
+        let (gen_before, evict_gen) = {
+            let inner = store.inner.read().await;
+            assert!(inner.verified.contains_key(&image_ref));
+            (inner.generation, inner.layer_eviction_gen)
+        };
+
+        let mut record = std::pin::pin!(store.record_in_index(&reference, &newer, evict_gen));
+        // First poll sees `inner.verified.contains_key(&by_ref)` and yields before write lock.
+        assert!(futures::poll!(&mut record).is_pending());
+
+        // Concurrently pull an already-indexed digest from disk: evicts `image_ref` from
+        // `inner.verified` via capacity without incrementing `inner.generation`.
+        assert_eq!(
+            store.pull(&other_digest_ref).await.unwrap().manifest_digest,
+            other_digest
+        );
+        {
+            let inner = store.inner.read().await;
+            assert_eq!(
+                inner.generation, gen_before,
+                "disk-index cache refill must not bump generation"
+            );
+            assert!(
+                !inner.verified.contains_key(&image_ref),
+                "capacity eviction must remove the warm tag from in-memory verified cache"
+            );
+            assert!(inner.verified.contains_key(&other_digest_ref));
+        }
+
+        record.await.unwrap();
+
+        {
+            let inner = store.inner.read().await;
+            assert_eq!(
+                inner
+                    .index
+                    .get(&image_ref)
+                    .unwrap()
+                    .unwrap()
+                    .manifest_digest,
+                first.manifest_digest,
+                "first cached tag binding in SQLite index must survive capacity eviction during record_in_index"
+            );
+        }
+        assert_eq!(
+            store.pull(&image_ref).await.unwrap().manifest_digest,
+            first.manifest_digest
+        );
+        assert_eq!(
+            store
+                .pull(&format!("127.0.0.1:1/acme/app@{newer_digest}"))
+                .await
+                .unwrap()
+                .manifest_digest,
+            newer_digest
+        );
     }
 }
