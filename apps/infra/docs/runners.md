@@ -26,6 +26,18 @@ changing the boot image or startup script does not replace an existing runner du
 
 Use new image tags or digests when box-image bytes change; a runner can retain an already-cached ref.
 
+## OpenCode binary cache
+
+Runner first boot and host convergence provision the standard Linux AMD64 OpenCode 2.2.2 build.
+The installer verifies the archive and unpacked executable against separate pinned SHA-256 digests.
+It then selects the release at `/opt/boxlite/agents/opencode/2.2.2/linux-amd64/current`.
+Only the selected generation contains files intended for a Box mount. The archive and host lock stay outside it.
+
+Convergence verifies the selected executable even when the Runner version is current. It can repair a damaged
+executable from a valid local archive and leaves earlier generation directories available to running Boxes.
+Cache failures are logged separately from ordinary Runner health. This cache is a prerequisite for Box-level
+delivery and the Agent API, which also need the Runner runtime and hosted proxy to support them.
+
 ## Build and promote
 
 Run from `apps/infra`. The checkout, including submodules, must be clean for a build.

@@ -41,6 +41,7 @@ import { registrySetup, runnerInstallLock, recordRunnerDigest, recordInstalledRu
 import { fetchVerifiedRunner, type RunnerArtifact } from './runner-binary.ts'
 import { kernelDeployment } from './runner-kernel.ts'
 import { renderRunnerEnvironment } from './runner-environment.ts'
+import { openCodeDeployment } from './runner-opencode.ts'
 
 /**
  * Where the unit environment lives on a host.
@@ -182,6 +183,7 @@ chmod +x /usr/local/bin/boxlite-runner
 ${input.binary.release ? recordRunnerDigest : `installed_identity='${input.binary.identity}'\n${recordInstalledRunnerVersion}`}
 
 ${kernelDeployment().install}
+${openCodeDeployment().install}
 
 ${platform.prepareThp ?? ''}
 

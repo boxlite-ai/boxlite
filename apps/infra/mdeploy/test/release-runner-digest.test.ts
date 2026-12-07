@@ -272,7 +272,9 @@ for (const source of ['release', 'build'] as const) test(`a healthy legacy ${sou
       .replaceAll('/etc/systemd/system/boxlite-runner.service', join(dir, 'unit'))
       .replaceAll('/run/lock/', dir + '/')
       .replaceAll('/proc/', dir + '/proc/')
+      .replaceAll('/opt/boxlite/', join(dir, 'opt') + '/')
       .replaceAll('runner_kernel_matches() {', 'runner_kernel_matches() { return 0;')
+      .replaceAll('runner_opencode_matches() {', 'runner_opencode_matches() { return 0;')
     const mocks = `systemctl() { case "$1" in show) echo 123 ;; is-enabled|is-active) return 0 ;; *) echo "$*" >> "$MUTATIONS"; return 1 ;; esac; }
 curl() { case "$*" in
   *127.0.0.1*) [[ "$HEALTHY" == true ]] && echo '{"version":"${current.identity}"}' ;;
