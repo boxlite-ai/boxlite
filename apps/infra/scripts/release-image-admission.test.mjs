@@ -16,8 +16,6 @@ import { load } from 'js-yaml'
 const infra = fileURLToPath(new URL('../', import.meta.url))
 const workspace = fileURLToPath(new URL('../../../', import.meta.url))
 const { jobs } = load(readFileSync(join(workspace, '.github/workflows/mdeploy-all.yml'), 'utf8'))
-// tag, sha, images and runner from the published v0.16.1 release-candidate.json.
-const published = JSON.parse(readFileSync(new URL('fixtures/release-v0.16.1-pins.json', import.meta.url)))
 const { stages } = JSON.parse(readFileSync(join(infra, '.mstage.config.example.json')))
 
 for (const apply of [false, true]) {
@@ -43,15 +41,22 @@ for (const apply of [false, true]) {
     const shell = (step, env, cwd) => spawnSync('bash', ['-c', step.run], { cwd, encoding: 'utf8',
       env: { ...process.env, ...env, PATH: directory + ':' + process.env.PATH, MSTAGE_CONFIG: manifestFile } })
 
+    const digest = digit => 'sha256:' + digit.repeat(64)
+    const releasePins = {
+      tag: 'v1.2.3',
+      sha: 'a'.repeat(40),
+      images: { api: digest('1'), proxy: digest('2'), 'otel-collector': digest('3'), 'registry-proxy': digest('4') },
+      runner: { manifest: digest('6'), archive: digest('7') },
+    }
     for (const [name, components, stage, pins, expectedError] of [
-      ['missing stage image', 'api+runner', stages.dev2, published, /secret-server/],
-      ['only the API image', 'api', stages.dev2, published],
-      ['Runner only', 'runner', stages.dev2, published],
-      ['all required stage images', 'api+runner', stages.dev2, { ...published, images: { ...published.images, 'secret-server': published.images.api } }],
-      ['full AWS stage without the GCP image', 'api+runner', stages.dev, published],
-      ['invalid image digest', 'api', stages.dev2, { ...published, images: { api: 'invalid' } }, /^resolve:/],
+      ['missing stage image', 'api+runner', stages.dev2, releasePins, /secret-server/],
+      ['only the API image', 'api', stages.dev2, releasePins],
+      ['Runner only', 'runner', stages.dev2, releasePins],
+      ['all required stage images', 'api+runner', stages.dev2, { ...releasePins, images: { ...releasePins.images, 'secret-server': digest('5') } }],
+      ['full AWS stage without the GCP image', 'api+runner', stages.dev, releasePins],
+      ['invalid image digest', 'api', stages.dev2, { ...releasePins, images: { api: 'invalid' } }, /^resolve:/],
       ...['manifest', 'archive'].map(key => ['invalid Runner ' + key, 'runner', stages.dev2,
-        { ...published, runner: { ...published.runner, [key]: 'invalid' } }, /^resolve:/]),
+        { ...releasePins, runner: { ...releasePins.runner, [key]: 'invalid' } }, /^resolve:/]),
     ]) {
       writeFileSync(manifestFile, JSON.stringify({ stages: { stage } }))
       writeFileSync(output, '')
@@ -59,13 +64,13 @@ for (const apply of [false, true]) {
       // Resolve validates the manifest and supplies the pins to the protected job.
       const resolved = shell(jobs.resolve.steps.find(step => step.id === 'pins'), {
         PINS: JSON.stringify(pins), TAG: pins.tag, SHA: pins.sha, RELEASE_CALLER: pins.sha,
-        CANDIDATE_ID: '1', CANDIDATE_DIGEST: published.runner.manifest, GITHUB_OUTPUT: output,
+        CANDIDATE_ID: '1', CANDIDATE_DIGEST: digest('8'), GITHUB_OUTPUT: output,
       }, directory)
       let failure = resolved.status === 0 ? '' : 'resolve: ' + resolved.stderr
       const registry_digests = readFileSync(output, 'utf8').trim().replace(/^digests=/, '')
       const inputs = { components, stage: 'stage', apply }
       const needs = { resolve: { outputs: { version: pins.tag, selector: pins.tag, sha: pins.sha, registry_digests } } }
-      const github = { job: 'plan', repository: 'boxlite-ai/boxlite' }
+      const github = { job: 'plan', repository: 'example/fixture' }
       const evaluate = expression => new Function('needs', 'inputs', 'github', 'return (' + expression.replace(/^\$\{\{\s*|\s*\}\}$/g, '') + ')')(needs, inputs, github)
       for (const step of jobs.plan.steps) {
         if (failure) break
