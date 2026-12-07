@@ -15,7 +15,7 @@
  */
 
 import { addressesFor, releaseImageDigests, resolveRegistry } from 'mbuild/address'
-import { deploymentArtifacts, loadBuildConfig, type BuildConfig } from 'mbuild/config'
+import { deploymentArtifacts, loadBuildConfig, onlyArtifact, type BuildConfig } from 'mbuild/config'
 
 export type ImagesRequest = {
   /** The commit being deployed. mbuild refuses anything but a full SHA. */
@@ -61,22 +61,26 @@ export const gcpImages =
     region,
     project,
     releaseImageManifest,
+    apiOnly = false,
     config = loadBuildConfig(),
   }: {
     stage: string
     region: string
     project: string
     releaseImageManifest?: string
+    apiOnly?: boolean
     config?: BuildConfig
   }) =>
-  (request: ImagesRequest): Images =>
-    Object.fromEntries(
-      Object.entries(
-        addressesFor({
-          config: deploymentArtifacts(config, stage),
-          registry: resolveRegistry({ config, stage, region, project }),
-          tag: request.tag,
-          digests: imageDigests(request.tag, releaseImageManifest),
-        }),
-      ).map(([artifact, address]) => [artifact, $util.output(address)]),
-    )
+  (request: ImagesRequest): Images => {
+    const source = {
+      config: deploymentArtifacts(config, stage),
+      registry: resolveRegistry({ config, stage, region, project }),
+      tag: request.tag,
+    }
+    const digests = imageDigests(request.tag, releaseImageManifest)
+    // Pulumi evaluates the entire graph, even when only the API and worker are targeted.
+    const addresses = apiOnly && digests
+      ? { ...addressesFor(source), ...addressesFor({ ...source, config: onlyArtifact(source.config, 'api'), digests }) }
+      : addressesFor({ ...source, digests })
+    return Object.fromEntries(Object.entries(addresses).map(([artifact, address]) => [artifact, $util.output(address)]))
+  }

@@ -122,6 +122,9 @@ run-name: E2E cloud against ${{ inputs.stage || 'dev' }}${{ inputs.tag && format
 on:
   workflow_call:
     outputs:
+      failure_job_id:
+        description: Check run containing the failed E2E logs
+        value: ${{ jobs.e2e.outputs.failure_job_id }}
       failure_evidence_id:
         description: Immutable artifact recording verified clients and a failed release test
         value: ${{ jobs.e2e.outputs.failure_evidence_id }}
@@ -278,6 +281,7 @@ jobs:
     cache-mode: read
     outputs:
       release_result: ${{ steps.acceptance.outputs.result }}
+      failure_job_id: ${{ steps.verdict.outputs.result == 'failure' && job.check_run_id || '' }}
       failure_evidence_id: ${{ steps.verdict.outputs.result == 'failure' && steps.receipt.outputs.artifact-id || '' }}
     env:
       # Precedence: a dispatch input overrides for one run; otherwise the

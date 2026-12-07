@@ -86,8 +86,8 @@ LEGACY AWS (manual dispatch)            deploy-infra ─┬─▶ build-apps-api
                                                       ├─▶ build-c ──▶ build-runner-binary
                                                       └─▶ e2e-cloud
                                         deploy-release   (no builds; consumes published artifacts)
-DEPLOY (manual dispatch)                mdeploy-all ─┬─▶ parallel plan/build legs (SHA/PR ──▶ dev/stage; stable tag as commit ──▶ stage)
-                                                     └─▶ GHCR import    (release tag ──▶ dev/prod AR/ECR, no build)
+DEPLOY (manual dispatch)                mdeploy-all ─┬─▶ SHA/PR: build selected artifacts ─▶ deployment approval ─▶ prepare mstage ─▶ preview/apply
+                                                     └─▶ stable tag: approval ─▶ prepare mstage ─▶ import release digests ─▶ preview/apply
 
 CONFIG                                  ci-config action ◀── lint, test, config workflow
                                         config workflow ◀── build workflows
@@ -117,7 +117,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `deploy-infra.yml` | dispatch | — | Builds and deploys one commit to a stage. Retained legacy AWS path |
 | `deploy-release.yml` | dispatch | — | Deploys already-published artifacts for one `X.Y.Z`. Compiles nothing. Retained legacy AWS path |
 | `e2e-cloud.yml` | dispatch, `workflow_call` | yes | End-to-end against a deployed stage: main suite, identity and isolated catalog lanes on `dev`/`stage`, `-m smoke` on `prod`. Run by `deploy-infra` after it applies, or dispatched with a `stage` |
-| `mdeploy-all.yml` | dispatch, `workflow_call` | yes | Dev/stage accept SHA/PR; stage treats stable tags as commit references. Dev/prod release dispatches run from main and import existing GHCR images into the target cloud registry |
+| `mdeploy-all.yml` | dispatch, `workflow_call` | yes | Dev/stage accept SHA/PR and custom workflow branches. All stages import stable releases by digest. Prod requires main. |
 | `mbuild.yml` | `workflow_call` | call-only | Reusable wrapper for the shared stage-image action; mdeploy-all invokes it in its image preparation leg |
 | `mbuild-release.yml` | dispatch | — | Owns product builds, GHCR publication, dev acceptance, draft attachment, package publication and approved prod deployment. Also dispatches individual component builds and publications. |
 | `e2e-local.yml` | push, `pull_request_target`, dispatch | — | VM-based tests on a self-hosted GCP VM runner. Needs `/dev/kvm`; PRs need the `e2e-local` label |
@@ -141,8 +141,9 @@ The prod Environment requires reviewers. The optional prod Slack message include
 
 Deployment applies can also notify #dev_deployment for dev or #release for prod before each approval batch. Each button opens the corresponding GitHub run.
 
-Release deployments need one target Environment approval; commit deployments use two batches: parallel artifact preparation, then deploy.
-Wait until both preparation legs are awaiting review before approving their shared Environment; queued or later jobs can require another review.
+A stable tag uses one target Environment approval. For a commit or PR, approve the requested artifact builds first, then review the deployment after those builds succeed. Only the deployment approval lets the callback apply the requested mstage configuration.
+
+When both build legs need review, wait until both appear in the shared Environment before approving them together.
 
 Cloud E2E accepts an optional release-client `tag`; see the
 [suite guide](../../apps/e2e/README.md) for downloaded clients and remaining dev driver builds.
@@ -537,6 +538,7 @@ review their independent `stage`/`source_stage` choices and capability checks as
 ## Deploy configuration
 
 The current [deployment runbook](../../apps/infra/docs/deployment.md) owns setup and apply instructions.
+The release callback reads `BACKOFFICE_ADMIN_API_URL` from the deployment GitHub Environment. See [release environment preparation](../../apps/infra/docs/release.md#prepare-the-environment-for-preview-or-apply) for its format and failure policy.
 Stage declarations travel through `BOXLITE_MSTAGE_BOXLITE_APP_CONFIG` on the matching GitHub Environment;
 [setup-infra](../actions/setup-infra/action.yml) restores the ignored `.mstage.config.json` for each job.
 

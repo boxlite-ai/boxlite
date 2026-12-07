@@ -17,6 +17,9 @@ name: Set up apps/infra
 description: Node, the apps/infra install, the pulumi CLI, the stage declaration, and the build artefacts sst resolves without conditions.
 
 inputs:
+  source-root:
+    description: Checkout containing the infrastructure sources and lockfile
+    default: '.'
   stages:
     description: >-
       Whitespace-separated stages whose declarations to restore. One for a
@@ -61,13 +64,13 @@ runs:
       id: modules
       uses: actions/cache/restore@v4
       with:
-        path: apps/infra/node_modules
-        key: infra-modules-v2-${{ runner.os }}-node22-${{ hashFiles('apps/infra/package-lock.json') }}
+        path: ${{ inputs.source-root }}/apps/infra/node_modules
+        key: infra-modules-v2-${{ runner.os }}-node22-${{ hashFiles(format('{0}/apps/infra/package-lock.json', inputs.source-root)) }}
 
     - name: Install
       if: steps.modules.outputs.cache-hit != 'true'
       shell: bash
-      working-directory: apps/infra
+      working-directory: ${{ inputs.source-root }}/apps/infra
       env:
         npm_config_fetch_retries: '3'
       run: npm ci
@@ -78,7 +81,7 @@ runs:
       if: steps.modules.outputs.cache-hit != 'true' && steps.modules.outputs.cache-primary-key != ''
       uses: actions/cache/save@v4
       with:
-        path: apps/infra/node_modules
+        path: ${{ inputs.source-root }}/apps/infra/node_modules
         key: ${{ steps.modules.outputs.cache-primary-key }}
 
     # Only `platform/`. The rest of `.sst` is one run's own state — `outputs.json`
@@ -88,8 +91,8 @@ runs:
       id: platform
       uses: actions/cache/restore@v4
       with:
-        path: apps/infra/mdeploy/.sst/platform
-        key: sst-platform-v2-${{ runner.os }}-${{ hashFiles('apps/infra/package-lock.json', 'apps/infra/mdeploy/sst.config.ts') }}
+        path: ${{ inputs.source-root }}/apps/infra/mdeploy/.sst/platform
+        key: sst-platform-v2-${{ runner.os }}-${{ hashFiles(format('{0}/apps/infra/package-lock.json', inputs.source-root), format('{0}/apps/infra/mdeploy/sst.config.ts', inputs.source-root)) }}
 
     # `@pulumi/pulumi/automation` does not bundle the engine — it spawns the
     # `pulumi` binary — so a GCP stage cannot deploy without this on PATH.
@@ -119,7 +122,7 @@ runs:
     # merges them, which is what makes a two-stage restore one file.
     - name: Restore the stage declaration
       shell: bash
-      working-directory: apps/infra
+      working-directory: ${{ inputs.source-root }}/apps/infra
       env:
         # The name `mstage config get` derives from `app` in mstage.env.json.
         BOXLITE_MSTAGE_BOXLITE_APP_CONFIG: ${{ inputs.stage-config }}
@@ -170,7 +173,7 @@ runs:
     # `mbuild/address` and `mbuild/config`, and each is resolved the same way.
     - name: Build what sst resolves without the development condition
       shell: bash
-      working-directory: apps/infra
+      working-directory: ${{ inputs.source-root }}/apps/infra
       run: |
         npm run build:mstage
         npm run build:mbuild
