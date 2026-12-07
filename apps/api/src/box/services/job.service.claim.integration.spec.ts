@@ -59,6 +59,7 @@ describeIfDatabase('JobService.claimPendingJobs (integration, real Postgres)', (
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
       synchronize: false,
+      extra: { options: `-c search_path=${schemaName},public` },
     }).initialize()
 
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
@@ -110,7 +111,7 @@ describeIfDatabase('JobService.claimPendingJobs (integration, real Postgres)', (
   // to end against Postgres.
   it('keeps a read-only box pending for a poll without the capability and claims it for one that declares it', async () => {
     const box = new Box('us', 'readonly-gated')
-    box.id = '00000000-0000-4000-8000-0000000000a1'
+    box.id = 'roboxgate001'
     box.organizationId = '00000000-0000-4000-8000-0000000000ff'
     box.osUser = 'boxlite'
     box.volumes = [{ volumeId: 'vol-1', mountPath: '/data', readOnly: true }]
