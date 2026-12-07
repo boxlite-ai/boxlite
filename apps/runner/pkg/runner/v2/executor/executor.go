@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"os"
 	"sync"
 
@@ -21,7 +20,6 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
-	"github.com/boxlite-ai/common-go/pkg/utils"
 	"github.com/boxlite-ai/runner/internal/metrics"
 	runnerapiclient "github.com/boxlite-ai/runner/pkg/apiclient"
 	"github.com/boxlite-ai/runner/pkg/backend"
@@ -165,7 +163,7 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 		return
 	}
 	reportCtx := trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(ctx))
-	if err := e.updateJobStatus(reportCtx, job.GetId(), status, resultMetadata, errorMessage); err != nil {
+	if err := e.updateJobStatus(reportCtx, job, status, resultMetadata, errorMessage); err != nil {
 		jobLog.ErrorContext(ctx, "Failed to update job status", "error", err)
 	} else {
 		e.acknowledgeCheckpointUpload(ctx, job)
@@ -240,13 +238,13 @@ func (e *Executor) executeJob(ctx context.Context, job *apiclient.Job) (any, err
 }
 
 // updateJobStatus reports job completion status to the API
-func (e *Executor) updateJobStatus(ctx context.Context, jobID string, status apiclient.JobStatus, resultMetadata any, errorMessage *string) error {
+func (e *Executor) updateJobStatus(ctx context.Context, job *apiclient.Job, status apiclient.JobStatus, resultMetadata any, errorMessage *string) error {
 	// Create a span for the API call - otelhttp will create a child span for the HTTP request
 	tracer := otel.Tracer("runner")
 	ctx, span := tracer.Start(ctx, "update_job_status",
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(
-			attribute.String("job.id", jobID),
+			attribute.String("job.id", job.GetId()),
 			attribute.String("job.status", string(status)),
 		),
 	)
@@ -269,21 +267,7 @@ func (e *Executor) updateJobStatus(ctx context.Context, jobID string, status api
 		updateStatus.SetResultMetadata(string(resultMetadataJSON))
 	}
 
-	err := utils.RetryWithExponentialBackoff(
-		ctx,
-		fmt.Sprintf("update job %s status to %s", jobID, status),
-		utils.DEFAULT_MAX_RETRIES,
-		utils.DEFAULT_BASE_DELAY,
-		utils.DEFAULT_MAX_DELAY,
-		func() error {
-			req := e.client.JobsAPI.UpdateJobStatus(ctx, jobID).UpdateJobStatus(*updateStatus)
-			_, httpResp, err := req.Execute()
-			if err != nil && httpResp != nil && httpResp.StatusCode >= http.StatusBadRequest && httpResp.StatusCode < http.StatusInternalServerError {
-				return &utils.NonRetryableError{Err: fmt.Errorf("HTTP %d: %w", httpResp.StatusCode, err)}
-			}
-			return err
-		},
-	)
+	err := e.reportJobStatus(ctx, job, updateStatus)
 
 	if err != nil {
 		span.RecordError(err)
